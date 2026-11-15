@@ -557,6 +557,9 @@ ifeq ($(USE_DU),1)
   LINKER := $(DEVICE_LINKER)
   LINKER_FLAGS := $(DEVICE_LINK_FLAG)
 endif
+ifeq ($(USE_XPUNETIO),1)
+  LINKER_FLAGS += -Wl,-rpath,$(XPU_NETIO_LIBDIR)
+endif
 
 # Native MACA relocatable objects are finalized by mxcc. Mark ordinary C++
 # objects as host input so mxcc does not try to unbundle their device code.
