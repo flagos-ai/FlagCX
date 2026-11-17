@@ -172,6 +172,12 @@ struct flagcxComm {
   uint64_t
       shmGeneration; // root-issued creation sequence, never reused on retire
   flagcxDevComm_t activeDevComms;
+#if defined(FLAGCX_USE_GDA)
+  // Public Window handles, including vendor Windows. GDA activation replays
+  // registrations when these Windows precede DevComm creation.
+  struct flagcxWindow *devNetWindows;
+  flagcxDevComm_t devNetCommHandle;
+#endif
 
   // Custom op state (NULL = not enabled)
   struct flagcxDevCommState *devCommState;
