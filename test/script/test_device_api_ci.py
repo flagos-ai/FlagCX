@@ -42,6 +42,49 @@ def result_log(binary, ranks, sizes):
 
 
 class DeviceApiCiTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "C++ compiler is required")
+    def test_stress_round_reports_are_unique_and_keep_earlier_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            source = directory / "report.cpp"
+            source.write_text('''
+#include "device_api_report.h"
+#include <cstdlib>
+int main(int argc, char **argv) {
+  int injected = std::atoi(argv[1]);
+  DeviceApiRepeatedReporter reporters[] = {
+    {"test_device_ir_unified_intra", 0, 3},
+    {"test_device_ir_unified_intra", 1, 3}};
+  for (int round = 0; round < 3; ++round)
+    for (size_t bytes : {size_t(1024), size_t(2048)}) {
+      if (round == 0) std::printf("# Size = %zu bytes\\n", bytes);
+      for (auto &reporter : reporters)
+        for (int c = 16; c <= 25; ++c) {
+          char name[8]; std::snprintf(name, sizeof(name), "S%d", c);
+          const char *status = round == 0 && c == 21 && bytes == 1024
+              ? injected == 1 ? "FAIL" : injected == 2 ? "SKIP" : "PASS"
+              : "PASS";
+          reporter.report(name, bytes, status);
+        }
+    }
+  std::puts("=== Final Result: ALL PASS ===");
+}
+''')
+            binary = directory / "report"
+            subprocess.run(["g++", "-std=c++11", "-I" + str(
+                ROOT / "test/unittest/device_api"), str(source), "-o", str(binary)],
+                check=True, capture_output=True, text=True)
+            for injected in (0, 1, 2):
+                log = subprocess.run([str(binary), str(injected)], check=True,
+                                     capture_output=True, text=True).stdout
+                records = [json.loads(line.split(" ", 1)[1])
+                           for line in log.splitlines()
+                           if line.startswith("FLAGCX_DEVICE_API_RESULT ")]
+                self.assertEqual(len(records), 40)
+                errors = CHECK.check_results(log, "test_device_ir_unified_intra",
+                                             2, [1024, 2048])
+                self.assertEqual(bool(errors), injected != 0, errors)
+
     def test_musa_configuration_rejects_non_four_gpu_layouts(self):
         for devices in ("0,1", "0,1,2,3,4,5,6,7"):
             result = subprocess.run(

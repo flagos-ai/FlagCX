@@ -34,6 +34,7 @@
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
 #include "device_ir.h"
+#include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
 
@@ -65,6 +66,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   initMpiEnv(argc, argv, worldRank, worldSize, proc, totalProcs, color,
              splitComm, splitMask);
   resources.check(flagcxDeviceHandleInit(&devHandle));
+  const auto signalOptions = flagcxSignalTestOptions(splitComm);
 
   size_t minBytes = args.getMinBytes();
   size_t maxBytes = args.getMaxBytes();
@@ -96,8 +98,9 @@ static int runDeviceApiTest(int argc, char *argv[],
   flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
   reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
-  reqs.interSignalCount = 3;
-  reqs.interCounterCount = 1;
+  reqs.interContextCount = signalOptions.contexts;
+  reqs.interSignalCount = legacySignalCount(FLAGCX_DEVICE_CTA_COUNT);
+  reqs.interCounterCount = FLAGCX_DEVICE_CTA_COUNT;
 
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
@@ -153,7 +156,8 @@ static int runDeviceApiTest(int argc, char *argv[],
   // Allocate results buffer
   auto &devResults = resources.devResults;
   resources.check(devHandle->deviceMalloc(
-      (void **)&devResults, 256 * sizeof(int), flagcxMemDevice, NULL));
+      (void **)&devResults, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+      flagcxMemDevice, NULL));
 
   // Host scratch
   auto &hostBuf = resources.hostBuf;
@@ -181,6 +185,8 @@ static int runDeviceApiTest(int argc, char *argv[],
   resources.check(devHandle->deviceMemcpy(hostS1, devResults, 4 * sizeof(int),
                                           flagcxMemcpyDeviceToHost, stream));
 
+  resources.check(devHandle->streamSynchronize(stream));
+  flagcxSignalTestCheckContexts(hostS1[2], splitComm);
   bool s1Pass = (hostS1[0] == 1);
   bool s1Skip = (hostS1[0] == 0);
   int intraSize = hostS1[1] > 0 ? hostS1[1] : totalProcs;
@@ -200,12 +206,15 @@ static int runDeviceApiTest(int argc, char *argv[],
   launchKernelNetResetS(devCommPtr, devResults, stream);
   resources.check(devHandle->streamSynchronize(stream));
 
-  int hostS2[4] = {0};
-  resources.check(devHandle->deviceMemcpy(hostS2, devResults, 4 * sizeof(int),
+  int hostS2[3 * FLAGCX_DEVICE_CTA_COUNT] = {};
+  resources.check(devHandle->deviceMemcpy(hostS2, devResults, sizeof(hostS2),
                                           flagcxMemcpyDeviceToHost, stream));
+  resources.check(devHandle->streamSynchronize(stream));
 
-  bool s2Pass = (hostS2[0] == 1) && (hostS2[1] == 1) && (hostS2[2] == 1);
-  bool s2Skip = (hostS2[0] == 0) && (hostS2[1] == 0) && (hostS2[2] == 0);
+  bool s2Pass = true;
+  for (int v : hostS2)
+    s2Pass &= v == 1;
+  bool s2Skip = s1Skip;
   printf("[rank %d] S2  ResetS: %s\n", proc,
          s2Skip ? "SKIP (no transport contexts)" : (s2Pass ? "PASS" : "FAIL"));
   if (s2Skip)
@@ -243,9 +252,11 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->deviceMemcpy(hostContextResults, devResults,
                                             sizeof(hostContextResults),
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(
         multiRecv.data(), (char *)recvBuff + multiContextBase,
         multiContextBytes, flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
 
     int contextCount = hostContextResults[FLAGCX_DEVICE_CTA_COUNT];
     int nNodes = intraSize > 0 ? totalProcs / intraSize : 0;
@@ -361,14 +372,22 @@ static int runDeviceApiTest(int argc, char *argv[],
       MPI_Barrier(MPI_COMM_WORLD);
 
       launchKernelNetCounterPipelineS(devCommPtr, sendMemPtr, recvMemPtr,
-                                      countPerPeer, stream);
+                                      countPerPeer, stream,
+                                      (uint64_t *)devResults);
       resources.check(devHandle->streamSynchronize(stream));
 
       // Custom verification: round 2 sends stamped data (999.0f at offset 0)
       devHandle->deviceMemcpy(hostBuf, recvBuff,
                               (size_t)totalProcs * countPerPeer * sizeof(float),
                               flagcxMemcpyDeviceToHost, stream);
-      bool s5Ok = true;
+      uint64_t pipelineResults[4 * FLAGCX_DEVICE_CTA_COUNT] = {};
+      resources.check(devHandle->deviceMemcpy(
+          pipelineResults, devResults, sizeof(pipelineResults),
+          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
+      bool s5Ok =
+          flagcxPipelineResults(pipelineResults, FLAGCX_DEVICE_CTA_COUNT, 128,
+                                totalProcs, proc, intraBase, intraSize);
       for (int src = 0; src < totalProcs; src++) {
         if (src >= intraBase && src < intraBase + intraSize)
           continue;
@@ -417,6 +436,7 @@ static int runDeviceApiTest(int argc, char *argv[],
           devHandle->deviceMemcpy(hostVals, (char *)recvBuff + putValBase,
                                   (size_t)totalProcs * sizeof(uint64_t),
                                   flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       bool s7Ok = true;
       for (int src = 0; src < totalProcs; src++) {
         if (src >= intraBase && src < intraBase + intraSize)
@@ -472,9 +492,27 @@ static int runDeviceApiTest(int argc, char *argv[],
     // --- S11: WaitSignal + Flush (standalone) ---
     if (!s1Skip) {
       MPI_Barrier(MPI_COMM_WORLD);
-      launchKernelNetWaitSignalFlushS(devCommPtr, stream);
-      resources.check(devHandle->streamSynchronize(stream));
-      printf("[rank %d] S11 WaitSignal+Flush: PASS\n", proc);
+      bool s11Ok = true, sawOverlap = false;
+      uint64_t waitResults[kFlagcxTestWaitResultWords *
+                           FLAGCX_DEVICE_CTA_COUNT] = {};
+      for (int iteration = 0; iteration < signalOptions.repeats; ++iteration) {
+        resources.check(devHandle->deviceMemset(
+            devResults, 0, sizeof(waitResults), flagcxMemDevice, stream));
+        launchKernelNetWaitSignalFlushS(
+            devCommPtr, stream, (uint64_t *)devResults, signalOptions.skew);
+        resources.check(devHandle->streamSynchronize(stream));
+        resources.check(devHandle->deviceMemcpy(
+            waitResults, devResults, sizeof(waitResults),
+            flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        s11Ok &= flagcxWaitSignalResults(waitResults, FLAGCX_DEVICE_CTA_COUNT,
+                                         totalProcs - intraSize, &sawOverlap);
+      }
+      s11Ok &=
+          flagcxSignalOverlapResult(sawOverlap, signalOptions.skew, splitComm);
+      allInterPass &= s11Ok;
+      printf("[rank %d] S11 WaitSignal+Flush: %s\n", proc,
+             s11Ok ? "PASS" : "FAIL");
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);
     }
@@ -490,6 +528,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes[1] = {0};
       resources.check(devHandle->deviceMemcpy(
           hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       printf("[rank %d] S12 InterBarrier: %s\n", proc,
              hostRes[0] == 1 ? "PASS" : (hostRes[0] == -1 ? "SKIP" : "FAIL"));
       fflush(stdout);

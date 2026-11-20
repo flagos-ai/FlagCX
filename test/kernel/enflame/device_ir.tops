@@ -816,7 +816,10 @@ kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
 }
 
 void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                     flagcxStream_t stream) {
+                                     flagcxStream_t stream,
+                                     uint64_t *results, unsigned skew) {
+  (void)results;
+  (void)skew;
   if (!devCommPtr) return;
   launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelNetWaitSignalFlushS, stream, devCommPtr);
 }
@@ -1231,7 +1234,8 @@ void launchKernelNetCounterPipelineS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, uint64_t *results) {
+  (void)results;
   if (!devCommPtr || !sendMemPtr || !recvMemPtr) return;
   launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelNetCounterPipelineS, stream, devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
 }

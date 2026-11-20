@@ -50,6 +50,8 @@ FLAGCX_CI_DEVICE_API_INTER=0
 # the inter executables, but enabling those and the FORCE_NET matrix is a
 # separate coverage change.
 FLAGCX_CI_UNIFIED_IR_INTER=0
+# Completion-based S20-S25 are compiled out on this device.
+FLAGCX_CI_DEVICE_SIGNAL_REGRESSION=0
 FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
 
 # The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep

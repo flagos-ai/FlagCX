@@ -136,3 +136,5 @@ ifeq ($(USE_XPUNETIO),1)
 $(BINDIR)/test_net_gda_put_signal $(BINDIR)/test_net_gda_wait_control: $(DEVICE_CONFIG_STAMP)
 -include $(wildcard $(BINDIR)/test_net_gda_*.d)
 endif
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
+    ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
