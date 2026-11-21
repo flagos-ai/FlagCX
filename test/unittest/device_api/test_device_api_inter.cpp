@@ -305,7 +305,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         flagcxMemcpyDeviceToHost, stream));
     resources.check(devHandle->streamSynchronize(stream));
     bool k2Ok = true;
-    for (int b = 0; b < FLAGCX_DEVICE_CTA_COUNT; ++b)
+    for (int b = 0; b < flagcxTestLegacyCtas(); ++b)
       k2Ok &= verifyReset(hResultBuf + 4 * b);
     printResult("K2 Reset", k2Ok, proc);
     allPass &= k2Ok;
@@ -384,9 +384,15 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
     resources.check(devHandle->streamSynchronize(stream));
+#if defined(USE_ASCEND_ADAPTOR)
+    // This native single-core pipeline sends to every other world rank.
+    bool k5Ok = hResultBuf[1] == uint64_t(totalProcs - 1) &&
+                hResultBuf[0] == 2 * uint64_t(totalProcs - 1);
+#else
     bool k5Ok = flagcxPipelineResults(hResultBuf, FLAGCX_DEVICE_CTA_COUNT,
                                       FLAGCX_DEVICE_THREADS_PER_CTA, totalProcs,
                                       proc, proc - comm->localRank, intraSize);
+#endif
     for (int src = 0; src < totalProcs; ++src)
       k5Ok &= ((const float *)hostBuff)[(size_t)src * countPerPeer] == 999.0f;
     printResult("K5 CounterPipeline", k5Ok, proc);
@@ -476,7 +482,7 @@ static int runDeviceApiTest(int argc, char *argv[],
           devHandle->deviceMemcpy(hResultBuf, dResultBuf, sizeof(hResultBuf),
                                   flagcxMemcpyDeviceToHost, stream));
       resources.check(devHandle->streamSynchronize(stream));
-      k11Ok &= flagcxWaitSignalResults(hResultBuf, FLAGCX_DEVICE_CTA_COUNT,
+      k11Ok &= flagcxWaitSignalResults(hResultBuf, flagcxTestLegacyCtas(),
                                        totalProcs - intraSize, &sawOverlap);
     }
     k11Ok &=

@@ -7,6 +7,14 @@
 #include <cstdlib>
 #include <mpi.h>
 
+static constexpr int flagcxTestLegacyCtas() {
+#if defined(USE_ASCEND_ADAPTOR)
+  return 1;
+#else
+  return FLAGCX_DEVICE_CTA_COUNT;
+#endif
+}
+
 struct FlagcxSignalTestOptions {
   int contexts;
   int repeats;
@@ -88,7 +96,9 @@ static bool flagcxSignalOverlapResult(bool observed, unsigned skew,
                                       MPI_Comm group) {
   int local = observed ? 1 : 0, any = 0;
   MPI_Allreduce(&local, &any, 1, MPI_INT, MPI_MAX, group);
-  if (skew && FLAGCX_DEVICE_CTA_COUNT > 1 && !any) {
+  if (skew && flagcxTestLegacyCtas() == 1)
+    std::printf("# CTA overlap: SKIP (single AI-core test launch)\n");
+  if (skew && flagcxTestLegacyCtas() > 1 && !any) {
     std::fprintf(stderr,
                  "Signal skew did not produce a completed CTA before "
                  "a late CTA initialized; increase FLAGCX_TEST_SIGNAL_SKEW.\n");

@@ -11,15 +11,17 @@
  ************************************************************************/
 
 #include "flagcx.h"
+#include "flagcx_device_internal.h"
 #include "flagcx_kernel.h"
 #include "metax_adaptor.h"
-#include "flagcx_device_internal.h"
 
-// IR wrapper declarations + implementations (needed for mxcc inline compilation)
+// IR wrapper declarations + implementations (needed for mxcc inline
+// compilation)
 #include "flagcx_device_wrapper.h"
 #include "flagcx_device_wrapper_impl.h" // also pulls in scalar_ir_impl.h
 
 #include "device_ir.h"
+#include "device_signal_test_layout.h"
 
 // Resolve the backend's completion width without inspecting its storage.
 static constexpr int kCompletionBits =
@@ -33,7 +35,8 @@ static constexpr int kCompletionBits =
 // S1: Comm Queries (Scalar)
 // ---------------------------------------------------------------------------
 
-__global__ void kernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
+__global__ void kernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     results[0] = flagcxDevCommGetRank(devCommPtr);
     results[1] = flagcxDevCommGetSize(devCommPtr);
@@ -42,8 +45,8 @@ __global__ void kernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
   }
 }
 
-void launchKernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                              flagcxStream_t stream) {
+void launchKernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              int *devResults, flagcxStream_t stream) {
   kernelCommQueriesS<<<1, 1, 0, stream->base>>>(devCommPtr, devResults);
 }
 
@@ -59,12 +62,14 @@ __global__ void kernelCoopGroupsS_block(int *results) {
 
   // Thread 0 checks all threads got correct rank/size
   __shared__ int pass;
-  if (FLAGCX_THREAD_IDX_X == 0) pass = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    pass = 1;
   __syncthreads();
   if (rank != (int)FLAGCX_THREAD_IDX_X || size != (int)FLAGCX_BLOCK_DIM_X)
     atomicExch(&pass, 0);
   __syncthreads();
-  if (FLAGCX_THREAD_IDX_X == 0) results[0] = pass;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    results[0] = pass;
 }
 
 // Sub-kernel: tile_span coop check.
@@ -80,13 +85,15 @@ __global__ void kernelCoopGroupsS_tileSpan(int *results) {
 
   // Expected group geometry follows the exact supported span.
   __shared__ int pass;
-  if (FLAGCX_THREAD_IDX_X == 0) pass = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    pass = 1;
   __syncthreads();
   if (rank != (int)(FLAGCX_THREAD_IDX_X % FLAGCX_SIMT_WIDTH) ||
       size != FLAGCX_SIMT_WIDTH)
     atomicExch(&pass, 0);
   __syncthreads();
-  if (FLAGCX_THREAD_IDX_X == 0) results[1] = pass;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    results[1] = pass;
 }
 
 // Sub-kernel: lanes coop check (one complete hardware warp/wave).
@@ -101,18 +108,21 @@ __global__ void kernelCoopGroupsS_lanes(int *results) {
 
   // Expected: rank = lane index, size = hardware SIMT width.
   __shared__ int pass;
-  if (FLAGCX_THREAD_IDX_X == 0) pass = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    pass = 1;
   __syncthreads();
   if (rank != (int)FLAGCX_THREAD_IDX_X || size != FLAGCX_SIMT_WIDTH ||
       laneValues[FLAGCX_SIMT_WIDTH - 1] != FLAGCX_SIMT_WIDTH)
     atomicExch(&pass, 0);
   __syncthreads();
-  if (FLAGCX_THREAD_IDX_X == 0) results[2] = pass;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    results[2] = pass;
 }
 
-void launchKernelCoopGroupsS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                             flagcxStream_t stream) {
-  kernelCoopGroupsS_block<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(devResults);
+void launchKernelCoopGroupsS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                             int *devResults, flagcxStream_t stream) {
+  kernelCoopGroupsS_block<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(
+      devResults);
   kernelCoopGroupsS_tileSpan<<<1, 128, 0, stream->base>>>(devResults);
   kernelCoopGroupsS_lanes<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(
       devResults);
@@ -122,7 +132,8 @@ void launchKernelCoopGroupsS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *d
 // S3: Team Queries (Scalar)
 // ---------------------------------------------------------------------------
 
-__global__ void kernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
+__global__ void kernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
     int worldRank =
@@ -133,8 +144,8 @@ __global__ void kernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
   }
 }
 
-void launchKernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                                   flagcxStream_t stream) {
+void launchKernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              int *devResults, flagcxStream_t stream) {
   kernelTeamQueriesS<<<1, 1, 0, stream->base>>>(devCommPtr, devResults);
 }
 
@@ -142,8 +153,8 @@ void launchKernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *
 // S4: Local Pointer (Scalar)
 // ---------------------------------------------------------------------------
 
-__global__ void kernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, void *rawBuff,
-                                         int *results) {
+__global__ void kernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                                    void *rawBuff, int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     void *localPtr = flagcxGetLocalPointerS(devMemPtr, 0);
     // Verify local pointer is non-null and points to same data as rawBuff
@@ -158,10 +169,11 @@ __global__ void kernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, 
   }
 }
 
-void launchKernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, void *rawBuff,
-                                    int *devResults, flagcxStream_t stream) {
+void launchKernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                               void *rawBuff, int *devResults,
+                               flagcxStream_t stream) {
   kernelLocalPointerS<<<1, 1, 0, stream->base>>>(devMemPtr, rawBuff,
-                                                       devResults);
+                                                 devResults);
 }
 
 // ---------------------------------------------------------------------------
@@ -184,9 +196,10 @@ __global__ void kernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   }
 }
 
-__global__ void kernelIntraPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-                                              float *output, int count) {
+__global__ void
+kernelIntraPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                              float *output, int count) {
   int myRank = flagcxDevCommGetIntraRank(devCommPtr);
   int nRanks = flagcxDevCommGetIntraSize(devCommPtr);
   int peer = (myRank + 1) % nRanks;
@@ -203,11 +216,11 @@ __global__ void kernelIntraPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *d
 }
 
 void launchKernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                    const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *devOutput,
-                                    int count,
-                                    flagcxStream_t stream) {
-  kernelIntraPointerS<<<4, 256, 0, stream->base>>>(
-      devCommPtr, devMemPtr, devOutput, count);
+                               const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                               float *devOutput, int count,
+                               flagcxStream_t stream) {
+  kernelIntraPointerS<<<4, 256, 0, stream->base>>>(devCommPtr, devMemPtr,
+                                                   devOutput, count);
   kernelIntraPointerWithAccessS<<<4, 256, 0, stream->base>>>(
       devCommPtr, devMemPtr, devOutput, count);
 }
@@ -216,10 +229,10 @@ void launchKernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S8: Intra Barrier Sync (Scalar)
 // ---------------------------------------------------------------------------
 
-__global__ void kernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-                                        float *buffer, float *output,
-                                        int count) {
+__global__ void
+kernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                        float *buffer, float *output, int count) {
   int myRank = flagcxDevCommGetIntraRank(devCommPtr);
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
@@ -228,8 +241,8 @@ __global__ void kernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     buffer[i] = (float)(myRank + 1);
   }
 
-  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderAcqRel);
+  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
+                          false, flagcxDeviceMemoryOrderAcqRel);
 
   int nRanks = flagcxDevCommGetIntraSize(devCommPtr);
   int peer = (myRank + 1) % nRanks;
@@ -241,21 +254,21 @@ __global__ void kernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devComm
 }
 
 void launchKernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *buffer,
-                                        float *output, int N,
-                                        flagcxStream_t stream) {
-  kernelIntraBarrierSyncS<<<4, 256, 0, stream->base>>>(
-      devCommPtr, devMemPtr, buffer, output, N);
+                                   const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                                   float *buffer, float *output, int N,
+                                   flagcxStream_t stream) {
+  kernelIntraBarrierSyncS<<<4, 256, 0, stream->base>>>(devCommPtr, devMemPtr,
+                                                       buffer, output, N);
 }
 
 // ---------------------------------------------------------------------------
 // S9: Intra Barrier Sync Split (Release + read + Acquire)
 // ---------------------------------------------------------------------------
 
-__global__ void kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-                                              float *buffer, float *output,
-                                              int count) {
+__global__ void
+kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                              float *buffer, float *output, int count) {
   int myRank = flagcxDevCommGetIntraRank(devCommPtr);
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
@@ -264,8 +277,8 @@ __global__ void kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *d
     buffer[i] = (float)(myRank + 500);
   }
 
-  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelease);
+  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
+                          false, flagcxDeviceMemoryOrderRelease);
 
   int nRanks = flagcxDevCommGetIntraSize(devCommPtr);
   int peer = (myRank + 1) % nRanks;
@@ -275,14 +288,14 @@ __global__ void kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *d
     output[i] = *peerPtr;
   }
 
-  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderAcquire);
+  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
+                          false, flagcxDeviceMemoryOrderAcquire);
 }
 
-void launchKernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *buffer,
-                                        float *output, int N,
-                                        flagcxStream_t stream) {
+void launchKernelIntraBarrierArriveWaitS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *buffer, float *output,
+    int N, flagcxStream_t stream) {
   kernelIntraBarrierArriveWaitS<<<4, 256, 0, stream->base>>>(
       devCommPtr, devMemPtr, buffer, output, N);
 }
@@ -308,9 +321,10 @@ __global__ void kernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   }
 }
 
-__global__ void kernelPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                             const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-                                             float *output, int count) {
+__global__ void
+kernelPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                             const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                             float *output, int count) {
   int myRank = flagcxDevCommGetIntraRank(devCommPtr);
   int nRanks = flagcxDevCommGetIntraSize(devCommPtr);
   int peer = (myRank + 1) % nRanks;
@@ -328,11 +342,11 @@ __global__ void kernelPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *de
 }
 
 void launchKernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *devOutput,
-                              int count,
+                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                              float *devOutput, int count,
                               flagcxStream_t stream) {
-  kernelPeerPointerS<<<4, 256, 0, stream->base>>>(
-      devCommPtr, devMemPtr, devOutput, count);
+  kernelPeerPointerS<<<4, 256, 0, stream->base>>>(devCommPtr, devMemPtr,
+                                                  devOutput, count);
   kernelPeerPointerWithAccessS<<<4, 256, 0, stream->base>>>(
       devCommPtr, devMemPtr, devOutput, count);
 }
@@ -341,21 +355,23 @@ void launchKernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S10: Intra AllReduce (Scalar) — composite using barriers + pointers
 // ---------------------------------------------------------------------------
 
-__global__ void kernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-                                           float *buffer, int count) {
+__global__ void
+kernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                      const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *buffer,
+                      int count) {
   int myRank = flagcxDevCommGetIntraRank(devCommPtr);
   int nRanks = flagcxDevCommGetIntraSize(devCommPtr);
 
   // Cooperative indexing: partition elements across all ranks so each element
   // is processed by exactly one rank (eliminates cross-GPU race).
   int localNthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
-  int globalTid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_DIM_X * (myRank + FLAGCX_BLOCK_IDX_X * nRanks);
+  int globalTid = FLAGCX_THREAD_IDX_X +
+                  FLAGCX_BLOCK_DIM_X * (myRank + FLAGCX_BLOCK_IDX_X * nRanks);
   int globalNthreads = localNthreads * nRanks;
 
   // Pre-reduce barrier (acquire — ensure peer writes are visible)
-  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderAcquire);
+  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
+                          false, flagcxDeviceMemoryOrderAcquire);
 
   // Reduce + write: each rank handles a disjoint subset of elements,
   // reads from all peers, writes result to all peers.
@@ -374,24 +390,27 @@ __global__ void kernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPt
   }
 
   // Post-reduce barrier (release — ensure writes are visible)
-  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelease);
+  flagcxIntraBarrierSyncS(devCommPtr, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
+                          false, flagcxDeviceMemoryOrderRelease);
 }
 
 void launchKernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                  const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *buffer,
-                                  int count, flagcxStream_t stream) {
-  kernelIntraAllReduceS<<<4, 256, 0, stream->base>>>(
-      devCommPtr, devMemPtr, buffer, count);
+                                 const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
+                                 float *buffer, int count,
+                                 flagcxStream_t stream) {
+  kernelIntraAllReduceS<<<4, 256, 0, stream->base>>>(devCommPtr, devMemPtr,
+                                                     buffer, count);
 }
 
 // ---------------------------------------------------------------------------
 // S7: Multicast Pointer (Scalar) — NVLS-dependent, commented out
 // ---------------------------------------------------------------------------
 
-// __global__ void kernelScalarMulticastPointer(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-//                                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
-//                                              float *output, int nElems) {
+// __global__ void kernelScalarMulticastPointer(const void FLAGCX_IR_GLOBAL_PTR
+// *devCommPtr,
+//                                              const void FLAGCX_IR_GLOBAL_PTR
+//                                              *devMemPtr, float *output, int
+//                                              nElems) {
 //   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
 //   if (tid < nElems) {
 //     size_t offset = tid * sizeof(float);
@@ -401,10 +420,11 @@ void launchKernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 //   }
 // }
 //
-// void launchKernelMulticastPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-//                                    const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, float *devOutput,
-//                                    int nBlocks, int nThreads,
-//                                    flagcxStream_t stream) {
+// void launchKernelMulticastPointerS(const void FLAGCX_IR_GLOBAL_PTR
+// *devCommPtr,
+//                                    const void FLAGCX_IR_GLOBAL_PTR
+//                                    *devMemPtr, float *devOutput, int nBlocks,
+//                                    int nThreads, flagcxStream_t stream) {
 //   int nElems = nBlocks * nThreads;
 //   kernelScalarMulticastPointer<<<nBlocks, nThreads, 0, stream->base>>>(
 //       devCommPtr, devMemPtr, devOutput, nElems);
@@ -418,62 +438,66 @@ void launchKernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S1: Transport Handle — GetFromCommS
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
+__global__ void
+kernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                      int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
-    const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+    const void FLAGCX_IR_GLOBAL_PTR *net =
+        flagcxDevNetGetFromCommS(devCommPtr, 0);
     results[0] = (net != nullptr) ? 1 : 0;
     results[1] = flagcxDevCommGetIntraSize(devCommPtr);
+    results[2] = ((const flagcxDevComm *)devCommPtr)->getContextCount();
   }
 }
 
-void launchKernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                                 flagcxStream_t stream) {
-  kernelNetGetFromCommS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, devResults);
+void launchKernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                 int *devResults, flagcxStream_t stream) {
+  kernelNetGetFromCommS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, devResults);
 }
 
 // ---------------------------------------------------------------------------
 // S2: Signal/Counter Reset
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
-  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
-    const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-    if (net == nullptr) {
-      results[0] = 0;
-      return;
-    }
-
-    const flagcxDevNet *netObj = (const flagcxDevNet *)net;
-    if (!netObj->isValid()) {
-      results[0] = 0;
-      return;
-    }
-
-    // Reset signal slot 0
-    flagcxDevNetResetSignal(net, (flagcxDevSignal_t)0);
-    // Read it — should be 0
-    uint64_t sig0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                            flagcxDeviceMemoryOrderRelaxed);
-    results[0] = (sig0 == 0) ? 1 : 0;
-
-    // Increase shadow by 5, read signal (still 0, shadow is separate)
-    flagcxDevNetIncreaseSignalShadow(net, (flagcxDevSignal_t)0, 5);
-    uint64_t sig1 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                            flagcxDeviceMemoryOrderRelaxed);
-    results[1] = (sig1 == 0) ? 1 : 0;
-
-    // Reset counter slot 0
-    flagcxDevNetResetCounter(net, (flagcxDevCounter_t)0);
-    // Read counter — should be 0
-    uint64_t ctr0 = flagcxDevNetReadCounterS(net, (flagcxDevCounter_t)0, kCompletionBits,
-                                             flagcxDeviceMemoryOrderRelaxed);
-    results[2] = (ctr0 == 0) ? 1 : 0;
+__global__ void kernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                int *results) {
+  if (FLAGCX_THREAD_IDX_X != 0)
+    return;
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
+  int *r = results + FLAGCX_BLOCK_IDX_X * 3;
+  r[0] = r[1] = r[2] = 0;
+  if (!net || !((const flagcxDevNet *)net)->isValid())
+    return;
+  bool ok = true;
+  for (int kind = 0; kind < FlagcxTestSignalKinds; ++kind) {
+    int sig = legacySignalId((FlagcxTestSignalKind)kind, FLAGCX_BLOCK_IDX_X,
+                             FLAGCX_GRID_DIM_X);
+    flagcxDevNetResetSignal(net, sig);
+    ok &= flagcxDevNetReadSignalS(net, sig, kCompletionBits,
+                                  flagcxDeviceMemoryOrderAcquire) == 0;
   }
+  r[0] = ok ? 1 : 0;
+  int sig =
+      legacySignalId(FlagcxTestPipeline, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+  flagcxDevNetIncreaseSignalShadow(net, sig, 5);
+  r[1] = flagcxDevNetReadSignalS(net, sig, kCompletionBits,
+                                 flagcxDeviceMemoryOrderAcquire) == 0
+             ? 1
+             : 0;
+  flagcxDevNetResetSignal(net, sig);
+  flagcxDevNetResetCounter(net, FLAGCX_BLOCK_IDX_X);
+  r[2] = flagcxDevNetReadCounterS(net, FLAGCX_BLOCK_IDX_X, kCompletionBits,
+                                  flagcxDeviceMemoryOrderAcquire) == 0
+             ? 1
+             : 0;
 }
 
-void launchKernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                           flagcxStream_t stream) {
-  kernelNetResetS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, devResults);
+void launchKernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                           int *devResults, flagcxStream_t stream) {
+  kernelNetResetS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, devResults);
 }
 
 // ===========================================================================
@@ -490,69 +514,90 @@ void launchKernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *dev
 // Reset signal, signal all inter peers, wait for signals, then flush.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+__global__ void
+kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                          uint64_t *results, unsigned skew) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
 
-
   int nInterRanks = nRanks - intraSize;
-  int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
-  int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+  int tid = FLAGCX_THREAD_IDX_X;
+  int nthreads = FLAGCX_BLOCK_DIM_X;
 
-  // Reset signal slot 0 (aligned with K11:1410) — no guard, matches K11
-  flagcxDevNetResetSignal(net, (flagcxDevSignal_t)0);
-
-
-  // Read baseline signal (aligned with K11:1411)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  const int sig = legacySignalId(FlagcxTestWaitFlush, FLAGCX_BLOCK_IDX_X,
+                                 FLAGCX_GRID_DIM_X);
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    unsigned observed = 0;
+    for (int b = 0; b < FLAGCX_GRID_DIM_X; ++b)
+      if (b != FLAGCX_BLOCK_IDX_X)
+        observed +=
+            atomicAdd(
+                (unsigned int *)(results + b * kFlagcxTestWaitResultWords + 2),
+                0u) != 0;
+    results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 3] = observed;
+  }
+  if (FLAGCX_THREAD_IDX_X == 0)
+    flagcxDevNetResetSignal(net, sig);
+  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords] =
+        flagcxDevNetReadSignalS(net, sig, kCompletionBits,
+                                flagcxDeviceMemoryOrderAcquire);
 
   // World barrier sync (aligned with K11:1412)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDeviceMemoryOrderAcqRel,
                           flagcxDevNetFenceLevel::Relaxed);
-
 
   // Signal all inter peers (aligned with K11:1417-1420)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
     if (peer < intraBase || peer >= intraBase + intraSize) {
       flagcxDevNetSignalSigIncS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                                FLAGCX_COOP_THREAD, (flagcxDevSignal_t)0);
+                                FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig);
     }
   }
 
-
   // Wait for signals from all inter peers (aligned with K11:1423-1424)
   if (nInterRanks > 0) {
-    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                            s0 + (uint64_t)nInterRanks, kCompletionBits,
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            (uint64_t)nInterRanks, kCompletionBits,
                             flagcxDeviceMemoryOrderAcquire);
   }
 
-
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 1] =
+        flagcxDevNetReadSignalS(net, sig, kCompletionBits,
+                                flagcxDeviceMemoryOrderAcquire);
+  }
   // Flush (aligned with K11:1427)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
   // Final world barrier (aligned with K11:1429)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderAcqRel,
+                          flagcxDevNetFenceLevel::Relaxed);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    atomicAdd((unsigned int *)(results +
+                               FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords +
+                               2),
+              1u);
 }
 
-void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                     flagcxStream_t stream) {
-  kernelNetWaitSignalFlushS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr);
+void launchKernelNetWaitSignalFlushS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxStream_t stream,
+    uint64_t *results, unsigned skew) {
+  kernelNetWaitSignalFlushS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, results, skew);
 }
 
 // ---------------------------------------------------------------------------
@@ -560,26 +605,30 @@ void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr
 // by the GIN protocol. Counter wait is tested in S5 via PutS_RSigInc_LCtrInc.)
 // ---------------------------------------------------------------------------
 
-// __global__ void kernelNetWaitCounterS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+// __global__ void kernelNetWaitCounterS(const void FLAGCX_IR_GLOBAL_PTR
+// *devCommPtr) {
 //   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
 //     int myRank = flagcxDevCommGetRank(devCommPtr);
 //     int nRanks = flagcxDevCommGetSize(devCommPtr);
 //     int next = (myRank + 1) % nRanks;
 //
-//     const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-//     if (!net) return;
+//     const void FLAGCX_IR_GLOBAL_PTR *net =
+//     flagcxDevNetGetFromCommS(devCommPtr, 0); if (!net) return;
 //
-//     uint64_t c0 = flagcxDevNetReadCounterS(net, (flagcxDevCounter_t)0, kCompletionBits,
+//     uint64_t c0 = flagcxDevNetReadCounterS(net, (flagcxDevCounter_t)0,
+//     kCompletionBits,
 //                                            flagcxDeviceMemoryOrderRelaxed);
 //
 //     flagcxDevNetWaitCounterS(net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)0,
-//                              c0 + 1, kCompletionBits, flagcxDeviceMemoryOrderAcquire);
+//                              c0 + 1, kCompletionBits,
+//                              flagcxDeviceMemoryOrderAcquire);
 //   }
 // }
 //
 // void launchKernelNetWaitCounterS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 //                                  flagcxStream_t stream) {
-//   kernelNetWaitCounterS<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(devCommPtr);
+//   kernelNetWaitCounterS<<<1, FLAGCX_SIMT_WIDTH, 0,
+//   stream->base>>>(devCommPtr);
 // }
 
 // ---------------------------------------------------------------------------
@@ -587,15 +636,18 @@ void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr
 // increaseSignalShadow + signalSigInc to inter peers + waitSignalMeetShadow
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+__global__ void
+kernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-  if (!net) return;
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
+  if (!net)
+    return;
 
   int nInterPeers = nRanks - intraSize;
 
@@ -619,7 +671,8 @@ __global__ void kernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *
   // Single-thread: signal all inter peers, then wait
   if (FLAGCX_THREAD_IDX_X == 0) {
     for (int peer = 0; peer < nRanks; peer++) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
       flagcxDevNetSignalSigIncS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
                                 FLAGCX_COOP_THREAD, (flagcxDevSignal_t)2);
     }
@@ -631,9 +684,10 @@ __global__ void kernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *
   }
 }
 
-void launchKernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                          flagcxStream_t stream) {
-  kernelNetWaitSignalMeetShadowS<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(devCommPtr);
+void launchKernelNetWaitSignalMeetShadowS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxStream_t stream) {
+  kernelNetWaitSignalMeetShadowS<<<1, FLAGCX_SIMT_WIDTH, 0, stream->base>>>(
+      devCommPtr);
 }
 
 // ---------------------------------------------------------------------------
@@ -645,19 +699,19 @@ void launchKernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCo
 // Tests inter-node barrier synchronization with multiple iterations.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelInterBarrierStress(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                         int *devResults, int nIters) {
+__global__ void
+kernelInterBarrierStress(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                         int *devResults, int nIters) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
       devResults[0] = -1; // no net context
     }
     return;
   }
-
 
   // Inter barrier loop (aligned with K12:1461-1463)
   for (int i = 0; i < nIters; i++) {
@@ -671,95 +725,100 @@ __global__ void kernelInterBarrierStress(const void FLAGCX_IR_GLOBAL_PTR *devCom
   }
 }
 
-void launchKernelInterBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResults,
-                               int nIters, flagcxStream_t stream) {
-  kernelInterBarrierStress<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, devResults,
-                                                         nIters);
+void launchKernelInterBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                               int *devResults, int nIters,
+                               flagcxStream_t stream) {
+  kernelInterBarrierStress<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, devResults, nIters);
 }
 
 // ---------------------------------------------------------------------------
-// S6: FlushDecouple — PutS(None,None) + FlushS + SignalSigIncS + WaitSignalS + FlushS
-// AlltoAll: put with no signal, flush, then signal separately, wait, flush.
+// S6: FlushDecouple — PutS(None,None) + FlushS + SignalSigIncS + WaitSignalS +
+// FlushS AlltoAll: put with no signal, flush, then signal separately, wait,
+// flush.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                        size_t countPerPeer) {
+__global__ void
+kernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                        size_t countPerPeer, unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestFlush, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   size_t chunkBytes = countPerPeer * sizeof(float);
   int nInterRanks = nRanks - intraSize;
 
   // Read baseline signal (aligned with K6:692)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s0 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // Pre-barrier (aligned with K6:693)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
 
   // Thread-parallelized put with None+None (aligned with K6:701-708)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetPutS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                     recvMemPtr, (size_t)myRank * chunkBytes,
-                     sendMemPtr, (size_t)peer * chunkBytes,
-                     chunkBytes, FLAGCX_COOP_THREAD);
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
+    flagcxDevNetPutS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+                     (size_t)myRank * chunkBytes, sendMemPtr,
+                     (size_t)peer * chunkBytes, chunkBytes, FLAGCX_COOP_THREAD);
   }
-
 
   // Flush BEFORE signaling (aligned with K6:709)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
   // Thread-parallelized signal loop (aligned with K6:712-716)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
     flagcxDevNetSignalSigIncS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                              FLAGCX_COOP_THREAD, (flagcxDevSignal_t)0);
+                              FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig);
   }
 
-
   // WaitSignal (aligned with K6:717)
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          s0 + (uint64_t)nInterRanks, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
-
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + (uint64_t)nInterRanks, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
 
   // Flush after wait (aligned with K6:718)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
   // Final barrier (aligned with K6:719)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
 void launchKernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                   const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-                                   flagcxStream_t stream) {
-  kernelNetFlushDecoupleS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, sendMemPtr,
-                                                        recvMemPtr, countPerPeer);
+                                   const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                                   size_t countPerPeer, flagcxStream_t stream) {
+  kernelNetFlushDecoupleS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer,
+      flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -767,17 +826,24 @@ void launchKernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // AlltoAll with fused remote signal increment.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                       const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                       const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                       size_t countPerPeer) {
+__global__ void
+kernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                       const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                       const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                       size_t countPerPeer, unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestPutInc, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
@@ -790,8 +856,10 @@ __global__ void kernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
                           flagcxDevNetFenceLevel::Relaxed);
 
   // Read baseline signal (aligned with K3:388)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s0 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // World barrier sync (aligned with K3:395)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
@@ -803,25 +871,27 @@ __global__ void kernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
 
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
     flagcxDevNetPutS_RSigInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
                              recvMemPtr, (size_t)myRank * chunkBytes,
-                             sendMemPtr, (size_t)peer * chunkBytes,
-                             chunkBytes, FLAGCX_COOP_THREAD,
-                             (flagcxDevSignal_t)0);
+                             sendMemPtr, (size_t)peer * chunkBytes, chunkBytes,
+                             FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig);
   }
 
   // WaitSignal + Flush (aligned with K3:429-430)
   int nInterRanks = nRanks - intraSize;
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          s0 + (uint64_t)nInterRanks, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + (uint64_t)nInterRanks, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
 
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
   // Final world barrier (aligned with K3:436)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
 void launchKernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
@@ -829,7 +899,8 @@ void launchKernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
                                   size_t countPerPeer, flagcxStream_t stream) {
   kernelNetPutSignalIncS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
-      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer,
+      flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -873,11 +944,12 @@ kernelNetMultiContextPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   }
 
   if (FLAGCX_THREAD_IDX_X == 0)
-    flagcxDevNetResetSignal(net, (flagcxDevSignal_t)0);
+    flagcxDevNetResetSignal(
+        net, (flagcxDevSignal_t)dedicatedSignalId(FLAGCX_GRID_DIM_X));
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  uint64_t baseline =
-      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                              flagcxDeviceMemoryOrderRelaxed);
+  uint64_t baseline = flagcxDevNetReadSignalS(
+      net, (flagcxDevSignal_t)dedicatedSignalId(FLAGCX_GRID_DIM_X),
+      kCompletionBits, flagcxDeviceMemoryOrderRelaxed);
 
   // All ranks reset this context's signal before any rank sends on it.
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, (uint32_t)contextId, false,
@@ -892,16 +964,17 @@ kernelNetMultiContextPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     size_t dstOffset = dataBase + ((size_t)myRank * FLAGCX_DEVICE_CTA_COUNT +
                                    (size_t)contextId) *
                                       sizeof(float);
-    flagcxDevNetPutS_RSigInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                             recvMemPtr, dstOffset, sendMemPtr, srcOffset,
-                             sizeof(float), FLAGCX_COOP_THREAD,
-                             (flagcxDevSignal_t)0);
+    flagcxDevNetPutS_RSigInc(
+        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr, dstOffset,
+        sendMemPtr, srcOffset, sizeof(float), FLAGCX_COOP_THREAD,
+        (flagcxDevSignal_t)dedicatedSignalId(FLAGCX_GRID_DIM_X));
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          baseline + 1, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
+  flagcxDevNetWaitSignalS(
+      net, FLAGCX_COOP_BLOCK,
+      (flagcxDevSignal_t)dedicatedSignalId(FLAGCX_GRID_DIM_X), baseline + 1,
+      kCompletionBits, flagcxDeviceMemoryOrderAcquire);
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire);
 
   // Keep the context alive until every rank has observed its release.
@@ -927,22 +1000,27 @@ void launchKernelNetMultiContextPutSignalIncS(
 // AlltoAll with remote signal add (value = 1 per peer).
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                       const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                       const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                       size_t countPerPeer) {
+__global__ void
+kernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                       const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                       const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                       size_t countPerPeer, unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestPutAdd, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   size_t chunkBytes = countPerPeer * sizeof(float);
 
@@ -951,17 +1029,16 @@ __global__ void kernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Read baseline signal (aligned with K4:472)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s0 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // World barrier sync (aligned with K4:473)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
-
 
   int nInterRanks = nRanks - intraSize;
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
@@ -969,40 +1046,39 @@ __global__ void kernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
 
   // Thread-parallelized put + separate signal loop (aligned with K4:477-486)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
     // Put with None+None (aligned with K4:479-483)
-    flagcxDevNetPutS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                     recvMemPtr, (size_t)myRank * chunkBytes,
-                     sendMemPtr, (size_t)peer * chunkBytes,
-                     chunkBytes, FLAGCX_COOP_THREAD);
+    flagcxDevNetPutS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+                     (size_t)myRank * chunkBytes, sendMemPtr,
+                     (size_t)peer * chunkBytes, chunkBytes, FLAGCX_COOP_THREAD);
     // Separate SignalAdd with value=2 (aligned with K4:484-485)
     flagcxDevNetSignalSigAddS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                              FLAGCX_COOP_THREAD, (flagcxDevSignal_t)0, 2);
+                              FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig, 2);
   }
 
-
   // WaitSignal for s0 + nInterRanks * 2 (aligned with K4:487)
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          s0 + (uint64_t)nInterRanks * 2, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
-
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + (uint64_t)nInterRanks * 2, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
 
   // Flush (aligned with K4:488)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
   // Final world barrier (aligned with K4:489)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
 void launchKernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                  const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-                                  flagcxStream_t stream) {
-  kernelNetPutSignalAddS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, sendMemPtr,
-                                                       recvMemPtr, countPerPeer);
+                                  const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                                  size_t countPerPeer, flagcxStream_t stream) {
+  kernelNetPutSignalAddS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer,
+      flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,68 +1086,81 @@ void launchKernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // AlltoAll with both remote signal inc and local counter inc.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                          const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                          const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                          size_t countPerPeer) {
+__global__ void
+kernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                          const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                          const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                          size_t countPerPeer, uint64_t *results,
+                          unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestPipeline, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   size_t chunkBytes = countPerPeer * sizeof(float);
   int nInterRanks = nRanks - intraSize;
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
 
+  const uint64_t sent = countInterPeersAssignedTo(
+      FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X, nRanks,
+      intraBase, intraSize);
   // World barrier before reading baselines (aligned with K5:521-522)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Read baseline signal and counter (aligned with K5:523-524)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-  uint64_t c0 = flagcxDevNetReadCounterS(net, (flagcxDevCounter_t)0, kCompletionBits,
-                                          flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s0 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
+  uint64_t c0 =
+      flagcxDevNetReadCounterS(net, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
+                               kCompletionBits, flagcxDeviceMemoryOrderRelaxed);
 
   // World barrier sync (aligned with K5:525)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Round 1: Put with SignalInc + CounterInc (aligned with K5:529-536)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetPutS_RSigInc_LCtrInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                                     recvMemPtr, (size_t)myRank * chunkBytes,
-                                     sendMemPtr, (size_t)peer * chunkBytes,
-                                     chunkBytes, FLAGCX_COOP_THREAD,
-                                     (flagcxDevSignal_t)0,
-                                     (flagcxDevCounter_t)0);
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
+    flagcxDevNetPutS_RSigInc_LCtrInc(
+        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+        (size_t)myRank * chunkBytes, sendMemPtr, (size_t)peer * chunkBytes,
+        chunkBytes, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig,
+        (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X);
   }
 
-
   // WaitCounter (aligned with K5:537)
-  flagcxDevNetWaitCounterS(net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)0,
-                           c0 + (uint64_t)nInterRanks, kCompletionBits,
-                           flagcxDeviceMemoryOrderAcquire);
+  flagcxDevNetWaitCounterS(net, FLAGCX_COOP_BLOCK,
+                           (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X, c0 + sent,
+                           kCompletionBits, flagcxDeviceMemoryOrderAcquire);
 
-
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + (uint64_t)nInterRanks, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
+  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
   // Stamp sentinel (aligned with K5:540-541)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    float *slot = (float *)flagcxGetLocalPointerS(sendMemPtr, (size_t)peer * chunkBytes);
+    float *slot =
+        (float *)flagcxGetLocalPointerS(sendMemPtr, (size_t)peer * chunkBytes);
     *slot = 999.0f;
   }
 
@@ -1080,48 +1169,56 @@ __global__ void kernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCo
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Round 2: Put with SignalInc + CounterInc again (aligned with K5:546-553)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetPutS_RSigInc_LCtrInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                                     recvMemPtr, (size_t)myRank * chunkBytes,
-                                     sendMemPtr, (size_t)peer * chunkBytes,
-                                     chunkBytes, FLAGCX_COOP_THREAD,
-                                     (flagcxDevSignal_t)0,
-                                     (flagcxDevCounter_t)0);
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
+    flagcxDevNetPutS_RSigInc_LCtrInc(
+        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+        (size_t)myRank * chunkBytes, sendMemPtr, (size_t)peer * chunkBytes,
+        chunkBytes, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig,
+        (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X);
   }
 
-
   // WaitCounter for c0 + 2*nInterRanks (aligned with K5:554)
-  flagcxDevNetWaitCounterS(net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)0,
-                           c0 + 2 * (uint64_t)nInterRanks, kCompletionBits,
-                           flagcxDeviceMemoryOrderAcquire);
-
+  flagcxDevNetWaitCounterS(
+      net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
+      c0 + 2 * sent, kCompletionBits, flagcxDeviceMemoryOrderAcquire);
 
   // WaitSignal for s0 + 2*nInterRanks (aligned with K5:555)
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          s0 + 2 * (uint64_t)nInterRanks, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
-
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + 2 * (uint64_t)nInterRanks, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
 
   // Flush (aligned with K5:556)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    uint64_t *r = results + FLAGCX_BLOCK_IDX_X * kFlagcxTestPipelineResultWords;
+    r[0] = flagcxDevNetReadCounterS(net, FLAGCX_BLOCK_IDX_X, kCompletionBits,
+                                    flagcxDeviceMemoryOrderAcquire) -
+           c0;
+    r[1] = sent + 1; // Nonzero also proves an idle CTA executed.
+    r[2] = flagcxDevNetReadSignalS(net, sig, kCompletionBits,
+                                   flagcxDeviceMemoryOrderAcquire) -
+           s0;
+    r[3] = receives ? 2 * (uint64_t)nInterRanks : 0;
+  }
   // Final world barrier (aligned with K5:562)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
-void launchKernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                     const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                     const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                     size_t countPerPeer,
-                                     flagcxStream_t stream) {
+void launchKernelNetCounterPipelineS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
+    flagcxStream_t stream, uint64_t *results) {
   kernelNetCounterPipelineS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
-      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer, results,
+      flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,19 +1226,24 @@ void launchKernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr
 // Tests both SignalSigIncS and SignalSigAddS + WaitSignalS in sequence.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+__global__ void kernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                 unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestSignal, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   int nInterRanks = nRanks - intraSize;
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
@@ -1152,43 +1254,43 @@ __global__ void kernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Read baseline signal on slot 1 (aligned with K9:655)
-  uint64_t s1 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)1, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s1 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // World barrier sync (aligned with K9:656)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Signal loop (aligned with K9:659-662)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
     if (peer != myRank && (peer < intraBase || peer >= intraBase + intraSize)) {
       flagcxDevNetSignalSigIncS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                                FLAGCX_COOP_THREAD, (flagcxDevSignal_t)1);
+                                FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig);
     }
   }
 
-
   // WaitSignal (aligned with K9:663-664)
   if (nInterRanks > 0) {
-    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)1,
-                            s1 + (uint64_t)nInterRanks, kCompletionBits,
-                            flagcxDeviceMemoryOrderAcquire);
+    if (receives)
+      flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                              s1 + (uint64_t)nInterRanks, kCompletionBits,
+                              flagcxDeviceMemoryOrderAcquire);
   }
-
 
   // Final world barrier (aligned with K9:665)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
-void launchKernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxStream_t stream) {
-  kernelNetSignalS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr);
+void launchKernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                            flagcxStream_t stream) {
+  kernelNetSignalS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,19 +1302,23 @@ void launchKernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxS
 
 __global__ void kernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                   size_t putValBase) {
+                                   size_t putValBase, unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestPutValue, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   int nInterRanks = nRanks - intraSize;
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
@@ -1223,46 +1329,47 @@ __global__ void kernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Read baseline signal on slot 1 (aligned with K7:606)
-  uint64_t s1 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)1, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s1 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // World barrier sync (aligned with K7:607)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // PutValue loop (aligned with K7:608-620)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
     uint64_t val = (uint64_t)myRank * 1000u + (uint64_t)peer;
-    flagcxDevNetPutValueS_RSigInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                                  recvMemPtr, putValBase + (size_t)myRank * sizeof(uint64_t),
-                                  val, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)1);
+    flagcxDevNetPutValueS_RSigInc(
+        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+        putValBase + (size_t)myRank * sizeof(uint64_t), val, FLAGCX_COOP_THREAD,
+        (flagcxDevSignal_t)sig);
   }
-
 
   // WaitSignal (aligned with K7:622-623)
   if (nInterRanks > 0) {
-    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)1,
-                            s1 + (uint64_t)nInterRanks, kCompletionBits,
-                            flagcxDeviceMemoryOrderAcquire);
+    if (receives)
+      flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                              s1 + (uint64_t)nInterRanks, kCompletionBits,
+                              flagcxDeviceMemoryOrderAcquire);
   }
-
 
   // Final world barrier (aligned with K7:624)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
-void launchKernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+void launchKernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
                               size_t putValBase, flagcxStream_t stream) {
-  kernelNetPutValueS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, recvMemPtr,
-                                                  putValBase);
+  kernelNetPutValueS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, recvMemPtr, putValBase, flagcxTestHostSignalSkew());
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,20 +1377,21 @@ void launchKernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const
 // AlltoAll via one-sided get: each rank pulls from every inter peer.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                              const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer) {
+__global__ void kernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                              const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                              const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                              size_t countPerPeer) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
   int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
   int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
   int intraBase = myRank - intraRank;
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   size_t chunkBytes = countPerPeer * sizeof(float);
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
@@ -1294,46 +1402,45 @@ __global__ void kernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Get loop (aligned with K8:981-989)
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetGetS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
-                     sendMemPtr, (size_t)myRank * chunkBytes,
-                     recvMemPtr, (size_t)peer * chunkBytes,
-                     chunkBytes, FLAGCX_COOP_THREAD);
+    if (peer >= intraBase && peer < intraBase + intraSize)
+      continue;
+    flagcxDevNetGetS(net, devCommPtr, FLAGCX_TEAM_WORLD, peer, sendMemPtr,
+                     (size_t)myRank * chunkBytes, recvMemPtr,
+                     (size_t)peer * chunkBytes, chunkBytes, FLAGCX_COOP_THREAD);
   }
-
 
   // Flush (aligned with K8:990)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
-
   // Final world barrier (aligned with K8:991)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed, flagcxDevNetFenceLevel::Relaxed);
-
+                          flagcxDeviceMemoryOrderRelaxed,
+                          flagcxDevNetFenceLevel::Relaxed);
 }
 
-void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                         const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-                         flagcxStream_t stream) {
-  kernelNetGetS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr, sendMemPtr,
-                                              recvMemPtr, countPerPeer);
+void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                         const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                         const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                         size_t countPerPeer, flagcxStream_t stream) {
+  kernelNetGetS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
 }
 
 // ---------------------------------------------------------------------------
 // S15: Two-sided (COMMENTED)
 // ---------------------------------------------------------------------------
-// __global__ void kernelNetTwoSidedS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-//                                    const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-//                                    const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-//                                    size_t countPerPeer) {
+// __global__ void kernelNetTwoSidedS(const void FLAGCX_IR_GLOBAL_PTR
+// *devCommPtr,
+//                                    const void FLAGCX_IR_GLOBAL_PTR
+//                                    *sendMemPtr, const void
+//                                    FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t
+//                                    countPerPeer) {
 //   int myRank = flagcxDevCommGetRank(devCommPtr);
 //   int nRanks = flagcxDevCommGetSize(devCommPtr);
-//   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-//   if (!net) return;
-//   size_t chunkBytes = countPerPeer * sizeof(float);
+//   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr,
+//   0); if (!net) return; size_t chunkBytes = countPerPeer * sizeof(float);
 //   // Post receives from all peers
 //   for (int peer = 0; peer < nRanks; peer++) {
 //     if (peer == myRank) continue;
@@ -1352,9 +1459,10 @@ void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void
 //   flagcxDevNetWaitS(net, FLAGCX_COOP_BLOCK);
 // }
 //
-// void launchKernelNetTwoSidedS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-//                               const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-//                               flagcxStream_t stream) {
+// void launchKernelNetTwoSidedS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+// const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+//                               const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+//                               size_t countPerPeer, flagcxStream_t stream) {
 //   kernelNetTwoSidedS<<<1, 128, 0, stream->base>>>(devCommPtr, sendMemPtr,
 //                                                    recvMemPtr, countPerPeer);
 // }
@@ -1365,44 +1473,44 @@ void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void
 
 // ---------------------------------------------------------------------------
 // S13: WorldBarrierS — sync + arrive/wait split in one kernel
-// Tests world barrier synchronization in both sync and split (arrive/wait) modes.
+// Tests world barrier synchronization in both sync and split (arrive/wait)
+// modes.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+__global__ void
+kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
-
 
   // Test sync (aligned with K13:1496)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderAcqRel,
                           flagcxDevNetFenceLevel::Relaxed);
 
-
   // Test arrive + wait (split) (aligned with K13:1499-1500)
   flagcxWorldBarrierArriveS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                             flagcxDeviceMemoryOrderRelease,
                             flagcxDevNetFenceLevel::Relaxed);
 
-
   flagcxWorldBarrierWaitS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderAcquire,
                           flagcxDevNetFenceLevel::Relaxed);
-
 }
 
-void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxStream_t stream) {
-  kernelWorldBarrierS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr);
+void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                               flagcxStream_t stream) {
+  kernelWorldBarrierS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr);
 }
 
 // ---------------------------------------------------------------------------
-// S14: OneSidedAlltoAll (composite) — put + signal + wait + flush + world barrier
-// Each rank puts its chunk to every inter peer using PutS_RSigInc,
+// S14: OneSidedAlltoAll (composite) — put + signal + wait + flush + world
+// barrier Each rank puts its chunk to every inter peer using PutS_RSigInc,
 // waits for signals, flushes, then world barrier for completion.
 // ---------------------------------------------------------------------------
 
@@ -1411,32 +1519,37 @@ void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flag
 // One-sided alltoall pattern using put with signal increment.
 // ---------------------------------------------------------------------------
 
-__global__ void kernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                           size_t countPerPeer) {
+__global__ void
+kernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                           const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+                           const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
+                           size_t countPerPeer, unsigned skew) {
+  const int sig =
+      legacySignalId(FlagcxTestAlltoAll, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
   int myRank = flagcxDevCommGetRank(devCommPtr);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
 
-
-  const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
+  const void FLAGCX_IR_GLOBAL_PTR *net =
+      flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
     return;
   }
 
-
   size_t chunkBytes = countPerPeer * sizeof(float);
 
   // Read signal baseline (aligned with K14:210)
-  uint64_t s0 = flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)0, kCompletionBits,
-                                        flagcxDeviceMemoryOrderRelaxed);
-
+  flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+  uint64_t s0 =
+      flagcxDevNetReadSignalS(net, (flagcxDevSignal_t)sig, kCompletionBits,
+                              flagcxDeviceMemoryOrderRelaxed);
 
   // Pre-communication barrier (aligned with K14:213)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
-
 
   // Thread-parallelized put loop (aligned with K14:217-221)
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
@@ -1445,36 +1558,33 @@ __global__ void kernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devC
   for (int peer = tid; peer < nRanks; peer += nthreads) {
     flagcxDevNetPutS_RSigInc(net, devCommPtr, FLAGCX_TEAM_WORLD, peer,
                              recvMemPtr, (size_t)myRank * chunkBytes,
-                             sendMemPtr, (size_t)peer * chunkBytes,
-                             chunkBytes, FLAGCX_COOP_THREAD,
-                             (flagcxDevSignal_t)0);
+                             sendMemPtr, (size_t)peer * chunkBytes, chunkBytes,
+                             FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig);
   }
 
-
   // Wait for all incoming signals (aligned with K14:223)
-  flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)0,
-                          s0 + (uint64_t)nRanks, kCompletionBits,
-                          flagcxDeviceMemoryOrderAcquire);
-
+  if (receives)
+    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                            s0 + (uint64_t)nRanks, kCompletionBits,
+                            flagcxDeviceMemoryOrderAcquire);
 
   // Flush to ensure data visibility (aligned with K14:224)
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
-
 
   // Post-communication barrier (aligned with K14:227)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderRelaxed,
                           flagcxDevNetFenceLevel::Relaxed);
-
 }
 
-void launchKernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                      const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
-                                      const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
-                                      size_t countPerPeer,
-                                      flagcxStream_t stream) {
+void launchKernelNetOneSidedAlltoAllS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
+    flagcxStream_t stream) {
   kernelNetOneSidedAlltoAllS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
-      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
+      devCommPtr, sendMemPtr, recvMemPtr, countPerPeer,
+      flagcxTestHostSignalSkew());
 }
 
 FLAGCX_DEVICE_INLINE_DECORATOR bool
@@ -1503,10 +1613,11 @@ enum {
 //   [4*bytes, 5*bytes): BLOCK + INTRA    (idx 4)
 //   [5*bytes, 6*bytes): BLOCK + WORLD    (idx 5)
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                         const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                         const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                         int *result, size_t bytes) {
+__global__ void
+kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *result,
+                        size_t bytes) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -1565,12 +1676,13 @@ __global__ void kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 4 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset,
-                   srcMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_INTRA, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset, srcMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_INTRA, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderRelease);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -1581,23 +1693,21 @@ __global__ void kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 5 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset,
-                   srcMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_WORLD, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset, srcMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_WORLD, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderRelease);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
   // Flush to ensure all operations complete
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
   // Write result
   if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) {
@@ -1605,9 +1715,11 @@ __global__ void kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
   }
 }
 
-void launchKernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-                                    flagcxStream_t stream) {
+void launchKernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                   int *devResult, size_t bytes,
+                                   flagcxStream_t stream) {
   kernelDevPutIntraWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
 }
@@ -1619,9 +1731,10 @@ void launchKernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
 // Buffer layout: slot combo = coopIdx*2 + teamIdx, each holds 1 uint64_t.
 // Expected value at slot combo = (uint64_t)(proc * 100 + combo).
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                              int *result, size_t /*bytes*/) {
+__global__ void
+kernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                             int *result, size_t /*bytes*/) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -1692,22 +1805,20 @@ __global__ void kernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *de
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
-  if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) result[0] = 1;
+  if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult,
-                                        size_t bytes, flagcxStream_t stream) {
-  kernelDevPutValueIntraWorldS<<<4, 128, 0,
-                                 stream->base>>>(devCommPtr, dstMemPtr,
-                                                 devResult, bytes);
+void launchKernelDevPutValueIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream) {
+  kernelDevPutValueIntraWorldS<<<4, 128, 0, stream->base>>>(
+      devCommPtr, dstMemPtr, devResult, bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -1715,10 +1826,11 @@ void launchKernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
 // Tests 3 cooperation levels × 2 teams = 6 combinations
 // Buffer layout: 6× base size
 // ---------------------------------------------------------------------------
-__global__ void kernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                         const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
-                                         const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
-                                         int *result, size_t bytes) {
+__global__ void
+kernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
+                        int *result, size_t bytes) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -1777,12 +1889,13 @@ __global__ void kernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 4 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset,
-                   localMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_INTRA, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset, localMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_INTRA, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderAcquire);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -1793,30 +1906,31 @@ __global__ void kernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 5 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset,
-                   localMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_WORLD, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset, localMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_WORLD, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderAcquire);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
   // Flush to ensure all operations complete
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
-  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0) result[0] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
-                                    const void FLAGCX_IR_GLOBAL_PTR *localMemPtr, int *devResult, size_t bytes,
-                                    flagcxStream_t stream) {
+void launchKernelDevGetIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *localMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream) {
   kernelDevGetIntraWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
@@ -1826,10 +1940,13 @@ void launchKernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
 // 2 combos: BLOCK cooperation × 2 teams.
 // Barrier currently supports CTA-scoped cooperation only.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
+__global__ void
+kernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                            int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
+  flagcxDevContext_t contextId =
+      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
 
   flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTRA,
                        /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
@@ -1843,13 +1960,15 @@ __global__ void kernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
                        FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
                        flagcxDeviceScopeSystem);
 
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
-void launchKernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                        flagcxStream_t stream) {
-  kernelDevBarrierIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+void launchKernelDevBarrierIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream) {
+  kernelDevBarrierIntraWorldS<<<4, 128, 0, stream->base>>>(devCommPtr,
+                                                           devResult);
 }
 
 // ---------------------------------------------------------------------------
@@ -1857,8 +1976,8 @@ void launchKernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
 // 2 combos: BLOCK cooperation × 2 teams.
 // Barrier currently supports CTA-scoped cooperation only.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
+__global__ void kernelDevBarrierArriveWaitIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId =
@@ -1870,8 +1989,7 @@ __global__ void kernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);
   flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTRA, FLAGCX_BLOCK_IDX_X,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
 
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
@@ -1881,17 +1999,17 @@ __global__ void kernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);
   flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
 
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
-void launchKernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
-  kernelDevBarrierArriveWaitIntraWorldS<<<4, 128, 0,
-                                         stream->base>>>(devCommPtr, devResult);
+void launchKernelDevBarrierArriveWaitIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream) {
+  kernelDevBarrierArriveWaitIntraWorldS<<<4, 128, 0, stream->base>>>(devCommPtr,
+                                                                     devResult);
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,8 +2022,8 @@ void launchKernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
 //   SignalInc or SignalAdd(peer=next) → WaitSignal → assert ReadSignal
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
+__global__ void kernelDevSignalStandaloneIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -1916,9 +2034,10 @@ __global__ void kernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
-  uint64_t expectedInc = 1;  // leg A: 4 blocks, 4 contexts, 1 block per context
-  uint64_t expectedAdd = 5;  // leg B: 1 block per context does +5
+  uint64_t expectedInc = 1; // leg A: 4 blocks, 4 contexts, 1 block per context
+  uint64_t expectedAdd = 5; // leg B: 1 block per context does +5
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S20_INTRA_COMBO(slot, teamKind, peer, coopKind, signalVariant,         \
@@ -1928,37 +2047,45 @@ __global__ void kernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL
                             ? expectedInc                                      \
                             : expectedAdd;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTRA, myBlockIdx, contextId, \
+    flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId, coopKind,     \
-                           flagcxDeviceScopeSystem);                           \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, coopKind, flagcxDeviceScopeSystem);                     \
       else                                                                     \
-        flagcxDevSignalAdd(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), expected, contextId,     \
-                           coopKind, flagcxDeviceScopeSystem);                 \
+        flagcxDevSignalAdd(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            expected, contextId, coopKind, flagcxDeviceScopeSystem);           \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind, waitOrder);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind, waitOrder);          \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -2005,13 +2132,14 @@ __global__ void kernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL
 #undef S20_INTRA_COMBO
 
   if (FLAGCX_THREAD_IDX_X == 0)
-    atomicAnd(result, ok ? 1 : 0);
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                                 flagcxStream_t stream) {
+void launchKernelDevSignalStandaloneIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevSignalStandaloneIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+      devCommPtr, devResult, skew);
 }
 
 // ---------------------------------------------------------------------------
@@ -2021,10 +2149,11 @@ void launchKernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR 
 // Buffer layout: [i*maxRanks*sizeof(float), (i+1)*maxRanks*sizeof(float)) for
 // combo i. Within each region, rank writes at rankInTeam * sizeof(float).
 // ---------------------------------------------------------------------------
-__global__ void kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                    int *result) {
+__global__ void
+kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                   int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2038,7 +2167,8 @@ __global__ void kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_P
 
   // Determine max ranks for buffer sizing
   int maxRanks = intraSize;
-  if (nRanks > maxRanks) maxRanks = nRanks;
+  if (nRanks > maxRanks)
+    maxRanks = nRanks;
 
   // === Combination 0: THREAD + INTRA ===
   if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) {
@@ -2110,8 +2240,7 @@ __global__ void kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_P
   // Barrier to ensure all puts land before host reads
   flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTRA, /*index=*/myBlockIdx,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcqRel, flagcxDeviceScopeSystem);
 
   // Flush after barrier
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -2121,13 +2250,15 @@ __global__ void kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_P
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
-  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0) result[0] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                               const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                               const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                               flagcxStream_t stream) {
+void launchKernelDevTeamResolutionIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
+    flagcxStream_t stream) {
   kernelDevTeamResolutionIntraWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, dstMemPtr, srcMemPtr, devResult);
 }
@@ -2145,10 +2276,12 @@ void launchKernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *d
 //   Then verify payload.
 // result[0] = 1 iff all signal reads and payload checks pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                   int *result, size_t bytes) {
+__global__ void
+kernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                  const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                  int *result, size_t bytes, unsigned skew,
+                                  int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2159,43 +2292,55 @@ __global__ void kernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PT
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S21_INTRA_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
   do {                                                                         \
+    if (((slot) / 2) % 2 != selectedVariant)                                   \
+      break;                                                                   \
     uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
-      flagcxDevPut(devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes,          \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 2)) * bytes + slice.offset;       \
+      flagcxDevPut(devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes,    \
                    teamKind, peer, contextId, coopKind,                        \
                    flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);   \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC) {                   \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId, coopKind,     \
-                           flagcxDeviceScopeSystem);                           \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, coopKind, flagcxDeviceScopeSystem);                     \
       } else {                                                                 \
-        flagcxDevSignalAdd(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), (uint64_t)3, contextId,  \
-                           coopKind, flagcxDeviceScopeSystem);                 \
+        flagcxDevSignalAdd(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3, contextId, coopKind, flagcxDeviceScopeSystem);        \
       }                                                                        \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -2234,15 +2379,22 @@ __global__ void kernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PT
 
 #undef S21_INTRA_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                              size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutSignalWaitIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutSignalWaitIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -2256,10 +2408,12 @@ void launchKernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *de
 //   WaitSignal(slot, expected) → assert ReadSignal==expected
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                            const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                            const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                            int *result, size_t bytes) {
+__global__ void
+kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                            const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                            const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                            int *result, size_t bytes, unsigned skew,
+                            int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2270,20 +2424,27 @@ __global__ void kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S22_INTRA_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
   do {                                                                         \
+    if (((slot) / 2) % 2 != selectedVariant)                                   \
+      break;                                                                   \
     uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -2292,28 +2453,34 @@ __global__ void kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 2)) * bytes + slice.offset;       \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
         flagcxDevPut_RSigInc(                                                  \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
-            flagcxDeviceMemoryOrderRelease, (flagcxDevSignal_t)(slot));        \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
+            flagcxDeviceMemoryOrderRelease,                                    \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));       \
       else                                                                     \
-        flagcxDevPut_RSigAdd(devCommPtr, dstMemPtr, off, srcMemPtr, off,       \
-                             bytes, teamKind, peer, contextId, coopKind,       \
-                             flagcxDeviceScopeSystem,                          \
-                             flagcxDeviceMemoryOrderRelease,                   \
-                             (flagcxDevSignal_t)(slot), (uint64_t)3);          \
+        flagcxDevPut_RSigAdd(                                                  \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
+            flagcxDeviceMemoryOrderRelease,                                    \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3);                                                      \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -2352,15 +2519,22 @@ __global__ void kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
 
 #undef S22_INTRA_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                        size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutRSigIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutRSigIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -2375,7 +2549,8 @@ void launchKernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
 //   variant==1: Put_RSigInc_LCtrInc (signal+counter, sig expected=1)
 //   variant==2: Put_RSigAdd_LCtrInc (signal+counter, sig expected=3)
 //   WaitCounter(ctr=combo, 1) → assert ReadCounter==1
-//   If variant!=0: WaitSignal(sig=combo, expected) → assert ReadSignal==expected
+//   If variant!=0: WaitSignal(sig=combo, expected) → assert
+//   ReadSignal==expected
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
 enum {
@@ -2384,10 +2559,12 @@ enum {
   FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC = 2,
 };
 
-__global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                int *result, size_t bytes) {
+__global__ void
+kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                               const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                               const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                               int *result, size_t bytes, unsigned skew,
+                               int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2398,12 +2575,18 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S23_INTRA_COMBO(slot, teamKind, peer, coopKind, variant)               \
   do {                                                                         \
-    flagcxDevCounter_t ctr = (flagcxDevCounter_t)(slot);                       \
-    flagcxDevSignal_t sig = (flagcxDevSignal_t)(slot);                         \
+    if (((slot) / 2) % 3 != selectedVariant)                                   \
+      break;                                                                   \
+    flagcxDevCounter_t ctr =                                                   \
+        (flagcxDevCounter_t)unifiedCompletionId(myBlockIdx, (slot));           \
+    flagcxDevSignal_t sig =                                                    \
+        (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot));            \
     /* Reset counter and signal */                                             \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
       flagcxDevResetCounter(devCommPtr, contextId, ctr);                       \
@@ -2412,10 +2595,12 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Assert both are zero */                                                 \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t cv = flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,       \
-                                         flagcxDeviceMemoryOrderAcquire);      \
-      uint64_t sv = flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,        \
-                                        flagcxDeviceMemoryOrderAcquire);       \
+      uint64_t cv =                                                            \
+          flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,    \
+                               flagcxDeviceMemoryOrderAcquire);                \
+      uint64_t sv =                                                            \
+          flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,     \
+                              flagcxDeviceMemoryOrderAcquire);                 \
       if (cv != 0 || sv != 0)                                                  \
         ok = false;                                                            \
     }                                                                          \
@@ -2425,31 +2610,33 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
                          flagcxDeviceScopeSystem);                             \
     /* Put operation with counter (and optionally signal) */                   \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 3)) * bytes + slice.offset;       \
       if (variant == 0)                                                        \
         flagcxDevPut_LCtrInc(devCommPtr, dstMemPtr, off, srcMemPtr, off,       \
-                             bytes, teamKind, peer, contextId, coopKind,       \
+                             slice.bytes, teamKind, peer, contextId, coopKind, \
                              flagcxDeviceScopeSystem,                          \
                              flagcxDeviceMemoryOrderRelease, ctr);             \
       else if (variant == 1)                                                   \
         flagcxDevPut_RSigInc_LCtrInc(                                          \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
             flagcxDeviceMemoryOrderRelease, sig, ctr);                         \
       else                                                                     \
         flagcxDevPut_RSigAdd_LCtrInc(                                          \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
             flagcxDeviceMemoryOrderRelease, sig, (uint64_t)3, ctr);            \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Wait and verify counter */                                              \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitCounter(devCommPtr, ctr, 1, kCompletionBits, contextId, coopKind,        \
-                           flagcxDeviceMemoryOrderAcquire);                    \
+      flagcxDevWaitCounter(devCommPtr, ctr, 1, kCompletionBits, contextId,     \
+                           coopKind, flagcxDeviceMemoryOrderAcquire);          \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t cv = flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,       \
-                                         flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t cv =                                                            \
+          flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,    \
+                               flagcxDeviceMemoryOrderAcquire);                \
       if (cv != 1)                                                             \
         ok = false;                                                            \
     }                                                                          \
@@ -2458,11 +2645,13 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
     if (variant != 0) {                                                        \
       uint64_t expectedSig = (variant == 1) ? 1 : 3;                           \
       if (flagcxUnifiedIrTestCoopActive(coopKind))                             \
-        flagcxDevWaitSignal(devCommPtr, sig, expectedSig, kCompletionBits, contextId,       \
-                            coopKind, flagcxDeviceMemoryOrderAcquire);         \
+        flagcxDevWaitSignal(devCommPtr, sig, expectedSig, kCompletionBits,     \
+                            contextId, coopKind,                               \
+                            flagcxDeviceMemoryOrderAcquire);                   \
       if (FLAGCX_THREAD_IDX_X == 0) {                                          \
-        uint64_t sv = flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,      \
-                                          flagcxDeviceMemoryOrderAcquire);     \
+        uint64_t sv =                                                          \
+            flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,   \
+                                flagcxDeviceMemoryOrderAcquire);               \
         if (sv != expectedSig)                                                 \
           ok = false;                                                          \
       }                                                                        \
@@ -2476,17 +2665,13 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTRA_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTRA_COMBO(2, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(4, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTRA_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
   // WARP: three put variants × two teams (slots 6-11)
   S23_INTRA_COMBO(6, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
@@ -2494,17 +2679,13 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTRA_COMBO(7, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTRA_COMBO(8, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(9, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(10, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTRA_COMBO(11, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
   // BLOCK: three put variants × two teams (slots 12-17)
   S23_INTRA_COMBO(12, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
@@ -2512,29 +2693,32 @@ __global__ void kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTRA_COMBO(13, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTRA_COMBO(14, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(15, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTRA_COMBO(16, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTRA_COMBO(17, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
 #undef S23_INTRA_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                           size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutCounterIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutCounterIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -2549,9 +2733,10 @@ void launchKernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCo
 // result[0] = 1 iff all assertions pass.
 // Buffer layout: each combo writes 1 uint64_t at slot offset.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                  int *result, size_t /*bytes*/) {
+__global__ void
+kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                 const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                 int *result, size_t /*bytes*/, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2562,6 +2747,7 @@ __global__ void kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S24_INTRA_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
@@ -2570,12 +2756,15 @@ __global__ void kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -2584,28 +2773,32 @@ __global__ void kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot) * sizeof(uint64_t);                                  \
-      uint64_t val = (uint64_t)(worldRank * 100 + (slot));                     \
+      size_t off = (myBlockIdx * 12 + (slot)) * sizeof(uint64_t);              \
+      uint64_t val = (uint64_t)(worldRank * 100 + myBlockIdx * 12 + (slot));   \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
         flagcxDevPutValue_RSigInc(                                             \
             devCommPtr, dstMemPtr, off, val, teamKind, peer, contextId,        \
             coopKind, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease, \
-            (flagcxDevSignal_t)(slot));                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));       \
       else                                                                     \
         flagcxDevPutValue_RSigAdd(                                             \
             devCommPtr, dstMemPtr, off, val, teamKind, peer, contextId,        \
             coopKind, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease, \
-            (flagcxDevSignal_t)(slot), (uint64_t)3);                           \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3);                                                      \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -2644,15 +2837,16 @@ __global__ void kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
 
 #undef S24_INTRA_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                             int *devResult, size_t bytes,
-                                             flagcxStream_t stream) {
+void launchKernelDevPutValueRSigIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevPutValueRSigIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, devResult, bytes, skew);
 }
 
 // ---------------------------------------------------------------------------
@@ -2667,8 +2861,8 @@ void launchKernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
 //   Flush(contextId)
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                       int *result) {
+__global__ void kernelDevSignalShadowFlushIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2679,17 +2873,21 @@ __global__ void kernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBA
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S25_INTRA_COMBO(slot, teamKind, peer, coopKind)                        \
   do {                                                                         \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -2699,27 +2897,32 @@ __global__ void kernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);                             \
     /* Increase shadow by 5 */                                                 \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevIncreaseSignalShadow(devCommPtr, contextId,                     \
-                                    (flagcxDevSignal_t)(slot), (uint64_t)5);   \
+      flagcxDevIncreaseSignalShadow(                                           \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          (uint64_t)5);                                                        \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Signal 5 times to meet shadow */                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
       for (int i = 0; i < 5; i++)                                              \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId,               \
-                           FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);       \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);           \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Wait for shadow to be met */                                            \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      flagcxDevWaitSignalMeetShadow(devCommPtr, contextId,                     \
-                                    (flagcxDevSignal_t)(slot), kCompletionBits, coopKind,   \
-                                    flagcxDeviceMemoryOrderAcquire);           \
+      flagcxDevWaitSignalMeetShadow(                                           \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, coopKind, flagcxDeviceMemoryOrderAcquire);          \
     }                                                                          \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 5)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -2752,14 +2955,15 @@ __global__ void kernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBA
 
 #undef S25_INTRA_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                  int *devResult,
-                                                  flagcxStream_t stream) {
+void launchKernelDevSignalShadowFlushIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevSignalShadowFlushIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+      devCommPtr, devResult, skew);
 }
 
 // ===========================================================================
@@ -2779,10 +2983,11 @@ void launchKernelDevSignalShadowFlushIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR
 //   [4*bytes, 5*bytes): BLOCK + INTER    (idx 4)
 //   [5*bytes, 6*bytes): BLOCK + WORLD    (idx 5)
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                        int *result, size_t bytes) {
+__global__ void
+kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *result,
+                        size_t bytes) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2843,12 +3048,13 @@ __global__ void kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 4 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset,
-                   srcMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_INTER, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset, srcMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_INTER, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderRelease);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -2859,23 +3065,21 @@ __global__ void kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 5 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset,
-                   srcMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_WORLD, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+      flagcxDevPut(devCommPtr, dstMemPtr, baseOff + myOffset, srcMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_WORLD, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderRelease);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
   // Flush to ensure all operations complete
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
   // Write result
   if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) {
@@ -2883,8 +3087,10 @@ __global__ void kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
   }
 }
 
-void launchKernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+void launchKernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                   int *devResult, size_t bytes,
                                    flagcxStream_t stream) {
   kernelDevPutInterWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
@@ -2896,9 +3102,10 @@ void launchKernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
 // Uses 6 combinations: 3 coop kinds × 2 teams (INTER, WORLD).
 // Expected value at slot combo = (uint64_t)(proc * 100 + combo).
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                              int *result, size_t /*bytes*/) {
+__global__ void
+kernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                             int *result, size_t /*bytes*/) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -2970,22 +3177,20 @@ __global__ void kernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *de
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
-  if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) result[0] = 1;
+  if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult,
-                                        size_t bytes, flagcxStream_t stream) {
-  kernelDevPutValueInterWorldS<<<4, 128, 0,
-                                 stream->base>>>(devCommPtr, dstMemPtr,
-                                                 devResult, bytes);
+void launchKernelDevPutValueInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream) {
+  kernelDevPutValueInterWorldS<<<4, 128, 0, stream->base>>>(
+      devCommPtr, dstMemPtr, devResult, bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -2993,10 +3198,11 @@ void launchKernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
 // Tests 3 cooperation levels × 2 teams = 6 combinations
 // Buffer layout: 6× base size
 // ---------------------------------------------------------------------------
-__global__ void kernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
-                                        int *result, size_t bytes) {
+__global__ void
+kernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
+                        const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
+                        int *result, size_t bytes) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3056,12 +3262,13 @@ __global__ void kernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 4 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset,
-                   localMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_INTER, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset, localMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_INTER, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderAcquire);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -3072,30 +3279,31 @@ __global__ void kernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devComm
     size_t blockBytes = (bytes + nBlocks - 1) / nBlocks;
     size_t myOffset = myBlockIdx * blockBytes;
     size_t baseOff = 5 * bytes;
-    size_t copyBytes = (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
+    size_t copyBytes =
+        (myOffset + blockBytes > bytes) ? (bytes - myOffset) : blockBytes;
     if (myOffset < bytes) {
-      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset,
-                   localMemPtr, baseOff + myOffset, copyBytes,
-                   FLAGCX_TEAM_WORLD, peer, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+      flagcxDevGet(devCommPtr, remoteMemPtr, baseOff + myOffset, localMemPtr,
+                   baseOff + myOffset, copyBytes, FLAGCX_TEAM_WORLD, peer,
+                   contextId, FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem,
+                   flagcxDeviceMemoryOrderAcquire);
     }
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
   // Flush to ensure all operations complete
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
-                   flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
 
-  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0) result[0] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
-                                   const void FLAGCX_IR_GLOBAL_PTR *localMemPtr, int *devResult, size_t bytes,
-                                   flagcxStream_t stream) {
+void launchKernelDevGetInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *localMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream) {
   kernelDevGetInterWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
@@ -3105,10 +3313,13 @@ void launchKernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
 // 2 combos: BLOCK cooperation × 2 teams.
 // Barrier currently supports CTA-scoped cooperation only.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
+__global__ void
+kernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                            int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
+  flagcxDevContext_t contextId =
+      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
 
   flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTER,
                        /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
@@ -3122,13 +3333,15 @@ __global__ void kernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
                        FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
                        flagcxDeviceScopeSystem);
 
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
-void launchKernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                       flagcxStream_t stream) {
-  kernelDevBarrierInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+void launchKernelDevBarrierInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream) {
+  kernelDevBarrierInterWorldS<<<4, 128, 0, stream->base>>>(devCommPtr,
+                                                           devResult);
 }
 
 // ---------------------------------------------------------------------------
@@ -3136,8 +3349,8 @@ void launchKernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
 // 2 combos: BLOCK cooperation × 2 teams.
 // Barrier currently supports CTA-scoped cooperation only.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
+__global__ void kernelDevBarrierArriveWaitInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId =
@@ -3149,8 +3362,7 @@ __global__ void kernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);
   flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTER, FLAGCX_BLOCK_IDX_X,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
 
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
@@ -3160,17 +3372,17 @@ __global__ void kernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);
   flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
 
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
-void launchKernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
-  kernelDevBarrierArriveWaitInterWorldS<<<4, 128, 0,
-                                         stream->base>>>(devCommPtr, devResult);
+void launchKernelDevBarrierArriveWaitInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream) {
+  kernelDevBarrierArriveWaitInterWorldS<<<4, 128, 0, stream->base>>>(devCommPtr,
+                                                                     devResult);
 }
 
 // ---------------------------------------------------------------------------
@@ -3183,8 +3395,8 @@ void launchKernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR
 //   SignalInc or SignalAdd(peer=next) → WaitSignal → assert ReadSignal
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
+__global__ void kernelDevSignalStandaloneInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3196,9 +3408,10 @@ __global__ void kernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
-  uint64_t expectedInc = 1;  // leg A: 1 block per context does +1
-  uint64_t expectedAdd = 5;  // leg B: 1 block per context does +5
+  uint64_t expectedInc = 1; // leg A: 1 block per context does +1
+  uint64_t expectedAdd = 5; // leg B: 1 block per context does +5
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S20_INTER_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
@@ -3207,12 +3420,15 @@ __global__ void kernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL
                             ? expectedInc                                      \
                             : expectedAdd;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -3222,23 +3438,28 @@ __global__ void kernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId, coopKind,     \
-                           flagcxDeviceScopeSystem);                           \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, coopKind, flagcxDeviceScopeSystem);                     \
       else                                                                     \
-        flagcxDevSignalAdd(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), expected, contextId,     \
-                           coopKind, flagcxDeviceScopeSystem);                 \
+        flagcxDevSignalAdd(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            expected, contextId, coopKind, flagcxDeviceScopeSystem);           \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -3272,13 +3493,15 @@ __global__ void kernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL
 
 #undef S20_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                                 flagcxStream_t stream) {
+void launchKernelDevSignalStandaloneInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevSignalStandaloneInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+      devCommPtr, devResult, skew);
 }
 
 // ---------------------------------------------------------------------------
@@ -3290,10 +3513,11 @@ void launchKernelDevSignalStandaloneInterWorldS(const void FLAGCX_IR_GLOBAL_PTR 
 // Buffer layout: [i*maxRanks*sizeof(float), (i+1)*maxRanks*sizeof(float)) for
 // combo i. Within each region, rank writes at rankInTeam * sizeof(float).
 // ---------------------------------------------------------------------------
-__global__ void kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                    int *result) {
+__global__ void
+kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                   int *result) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3309,7 +3533,8 @@ __global__ void kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_P
 
   // Determine max ranks for buffer sizing
   int maxRanks = nRanks;
-  if (nNodes > maxRanks) maxRanks = nNodes;
+  if (nNodes > maxRanks)
+    maxRanks = nNodes;
 
   // === Combination 0: THREAD + INTER ===
   if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) {
@@ -3413,8 +3638,7 @@ __global__ void kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_P
   // Barrier to ensure all puts land before host reads
   flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTER, /*index=*/myBlockIdx,
                        contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
+                       flagcxDeviceMemoryOrderAcqRel, flagcxDeviceScopeSystem);
 
   // Flush after barrier
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
@@ -3424,13 +3648,15 @@ __global__ void kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_P
   }
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
-  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0) result[0] = 1;
+  if (FLAGCX_THREAD_IDX_X == 0 && myBlockIdx == 0)
+    result[0] = 1;
 }
 
-void launchKernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                               const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                               const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                               flagcxStream_t stream) {
+void launchKernelDevTeamResolutionInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
+    flagcxStream_t stream) {
   kernelDevTeamResolutionInterWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, dstMemPtr, srcMemPtr, devResult);
 }
@@ -3448,10 +3674,12 @@ void launchKernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *d
 //   Then verify payload.
 // result[0] = 1 iff all signal reads and payload checks pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                   int *result, size_t bytes) {
+__global__ void
+kernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                  const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                                  int *result, size_t bytes, unsigned skew,
+                                  int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3463,42 +3691,54 @@ __global__ void kernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PT
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S21_INTER_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
   do {                                                                         \
+    if (((slot) / 2) % 2 != selectedVariant)                                   \
+      break;                                                                   \
     uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
-      flagcxDevPut(devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes,          \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 2)) * bytes + slice.offset;       \
+      flagcxDevPut(devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes,    \
                    teamKind, peer, contextId, coopKind,                        \
                    flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);   \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId, coopKind,     \
-                           flagcxDeviceScopeSystem);                           \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, coopKind, flagcxDeviceScopeSystem);                     \
       else                                                                     \
-        flagcxDevSignalAdd(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), (uint64_t)3, contextId,  \
-                           coopKind, flagcxDeviceScopeSystem);                 \
+        flagcxDevSignalAdd(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3, contextId, coopKind, flagcxDeviceScopeSystem);        \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -3537,15 +3777,22 @@ __global__ void kernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PT
 
 #undef S21_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                              const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                              size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutSignalWaitInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutSignalWaitInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -3559,10 +3806,12 @@ void launchKernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *de
 //   WaitSignal(slot, expected) → assert ReadSignal==expected
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                            const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                            const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                            int *result, size_t bytes) {
+__global__ void
+kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                            const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                            const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                            int *result, size_t bytes, unsigned skew,
+                            int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3574,20 +3823,27 @@ __global__ void kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S22_INTER_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
   do {                                                                         \
+    if (((slot) / 2) % 2 != selectedVariant)                                   \
+      break;                                                                   \
     uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -3596,28 +3852,34 @@ __global__ void kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 2)) * bytes + slice.offset;       \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
         flagcxDevPut_RSigInc(                                                  \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
-            flagcxDeviceMemoryOrderRelease, (flagcxDevSignal_t)(slot));        \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
+            flagcxDeviceMemoryOrderRelease,                                    \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));       \
       else                                                                     \
-        flagcxDevPut_RSigAdd(devCommPtr, dstMemPtr, off, srcMemPtr, off,       \
-                             bytes, teamKind, peer, contextId, coopKind,       \
-                             flagcxDeviceScopeSystem,                          \
-                             flagcxDeviceMemoryOrderRelease,                   \
-                             (flagcxDevSignal_t)(slot), (uint64_t)3);          \
+        flagcxDevPut_RSigAdd(                                                  \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
+            flagcxDeviceMemoryOrderRelease,                                    \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3);                                                      \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -3656,15 +3918,22 @@ __global__ void kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
 
 #undef S22_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                        const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                        size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutRSigInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutRSigInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -3679,13 +3948,16 @@ void launchKernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommP
 //   variant==1: Put_RSigInc_LCtrInc (signal+counter, sig expected=1)
 //   variant==2: Put_RSigAdd_LCtrInc (signal+counter, sig expected=3)
 //   WaitCounter(ctr=combo, 1) → assert ReadCounter==1
-//   If variant!=0: WaitSignal(sig=combo, expected) → assert ReadSignal==expected
+//   If variant!=0: WaitSignal(sig=combo, expected) → assert
+//   ReadSignal==expected
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
-                                                int *result, size_t bytes) {
+__global__ void
+kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                               const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                               const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
+                               int *result, size_t bytes, unsigned skew,
+                               int selectedVariant) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3697,12 +3969,18 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  const auto slice = unifiedPayloadSlice(bytes, myBlockIdx);
   bool ok = true;
 
 #define S23_INTER_COMBO(slot, teamKind, peer, coopKind, variant)               \
   do {                                                                         \
-    flagcxDevCounter_t ctr = (flagcxDevCounter_t)(slot);                       \
-    flagcxDevSignal_t sig = (flagcxDevSignal_t)(slot);                         \
+    if (((slot) / 2) % 3 != selectedVariant)                                   \
+      break;                                                                   \
+    flagcxDevCounter_t ctr =                                                   \
+        (flagcxDevCounter_t)unifiedCompletionId(myBlockIdx, (slot));           \
+    flagcxDevSignal_t sig =                                                    \
+        (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot));            \
     /* Reset counter and signal */                                             \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
       flagcxDevResetCounter(devCommPtr, contextId, ctr);                       \
@@ -3711,10 +3989,12 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Assert both are zero */                                                 \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t cv = flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,       \
-                                         flagcxDeviceMemoryOrderAcquire);      \
-      uint64_t sv = flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,        \
-                                        flagcxDeviceMemoryOrderAcquire);       \
+      uint64_t cv =                                                            \
+          flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,    \
+                               flagcxDeviceMemoryOrderAcquire);                \
+      uint64_t sv =                                                            \
+          flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,     \
+                              flagcxDeviceMemoryOrderAcquire);                 \
       if (cv != 0 || sv != 0)                                                  \
         ok = false;                                                            \
     }                                                                          \
@@ -3724,31 +4004,33 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
                          flagcxDeviceScopeSystem);                             \
     /* Put operation with counter (and optionally signal) */                   \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot)*bytes;                                               \
+      size_t off =                                                             \
+          size_t(unifiedPayloadGroup((slot), 3)) * bytes + slice.offset;       \
       if (variant == 0)                                                        \
         flagcxDevPut_LCtrInc(devCommPtr, dstMemPtr, off, srcMemPtr, off,       \
-                             bytes, teamKind, peer, contextId, coopKind,       \
+                             slice.bytes, teamKind, peer, contextId, coopKind, \
                              flagcxDeviceScopeSystem,                          \
                              flagcxDeviceMemoryOrderRelease, ctr);             \
       else if (variant == 1)                                                   \
         flagcxDevPut_RSigInc_LCtrInc(                                          \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
             flagcxDeviceMemoryOrderRelease, sig, ctr);                         \
       else                                                                     \
         flagcxDevPut_RSigAdd_LCtrInc(                                          \
-            devCommPtr, dstMemPtr, off, srcMemPtr, off, bytes, teamKind, peer, \
-            contextId, coopKind, flagcxDeviceScopeSystem,                      \
+            devCommPtr, dstMemPtr, off, srcMemPtr, off, slice.bytes, teamKind, \
+            peer, contextId, coopKind, flagcxDeviceScopeSystem,                \
             flagcxDeviceMemoryOrderRelease, sig, (uint64_t)3, ctr);            \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Wait and verify counter */                                              \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitCounter(devCommPtr, ctr, 1, kCompletionBits, contextId, coopKind,        \
-                           flagcxDeviceMemoryOrderAcquire);                    \
+      flagcxDevWaitCounter(devCommPtr, ctr, 1, kCompletionBits, contextId,     \
+                           coopKind, flagcxDeviceMemoryOrderAcquire);          \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t cv = flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,       \
-                                         flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t cv =                                                            \
+          flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,    \
+                               flagcxDeviceMemoryOrderAcquire);                \
       if (cv != 1)                                                             \
         ok = false;                                                            \
     }                                                                          \
@@ -3757,11 +4039,13 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
     if (variant != 0) {                                                        \
       uint64_t expectedSig = (variant == 1) ? 1 : 3;                           \
       if (flagcxUnifiedIrTestCoopActive(coopKind))                             \
-        flagcxDevWaitSignal(devCommPtr, sig, expectedSig, kCompletionBits, contextId,       \
-                            coopKind, flagcxDeviceMemoryOrderAcquire);         \
+        flagcxDevWaitSignal(devCommPtr, sig, expectedSig, kCompletionBits,     \
+                            contextId, coopKind,                               \
+                            flagcxDeviceMemoryOrderAcquire);                   \
       if (FLAGCX_THREAD_IDX_X == 0) {                                          \
-        uint64_t sv = flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,      \
-                                          flagcxDeviceMemoryOrderAcquire);     \
+        uint64_t sv =                                                          \
+            flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,   \
+                                flagcxDeviceMemoryOrderAcquire);               \
         if (sv != expectedSig)                                                 \
           ok = false;                                                          \
       }                                                                        \
@@ -3775,17 +4059,13 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTER_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTER_COMBO(2, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(4, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTER_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
   // WARP: three put variants × two teams (slots 6-11)
   S23_INTER_COMBO(6, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
@@ -3793,17 +4073,13 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTER_COMBO(7, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTER_COMBO(8, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(9, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(10, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTER_COMBO(11, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
   // BLOCK: three put variants × two teams (slots 12-17)
   S23_INTER_COMBO(12, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
@@ -3811,29 +4087,32 @@ __global__ void kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *
   S23_INTER_COMBO(13, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
                   FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_LCTR_INC);
   S23_INTER_COMBO(14, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(15, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_INC_LCTR_INC);
   S23_INTER_COMBO(16, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
   S23_INTER_COMBO(17, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK,
-                  FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
+                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_PUT_RSIG_ADD_LCTR_INC);
 
 #undef S23_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  // Drain this CTA before the host validates and reuses the payload.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+                 flagcxDeviceMemoryOrderRelaxed);
+
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                           const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult,
-                                           size_t bytes, flagcxStream_t stream) {
+void launchKernelDevPutCounterInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   kernelDevPutCounterInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, srcMemPtr, devResult, bytes, skew,
+      selectedVariant);
 }
 
 // ---------------------------------------------------------------------------
@@ -3848,9 +4127,10 @@ void launchKernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCo
 // result[0] = 1 iff all assertions pass.
 // Buffer layout: each combo writes 1 uint64_t at slot offset.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                                  int *result, size_t /*bytes*/) {
+__global__ void
+kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                 const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
+                                 int *result, size_t /*bytes*/, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3862,6 +4142,7 @@ __global__ void kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S24_INTER_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
@@ -3870,12 +4151,15 @@ __global__ void kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR
                             ? (uint64_t)1                                      \
                             : (uint64_t)3;                                     \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -3884,28 +4168,32 @@ __global__ void kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      size_t off = (slot) * sizeof(uint64_t);                                  \
-      uint64_t val = (uint64_t)(worldRank * 100 + (slot));                     \
+      size_t off = (myBlockIdx * 12 + (slot)) * sizeof(uint64_t);              \
+      uint64_t val = (uint64_t)(worldRank * 100 + myBlockIdx * 12 + (slot));   \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
         flagcxDevPutValue_RSigInc(                                             \
             devCommPtr, dstMemPtr, off, val, teamKind, peer, contextId,        \
             coopKind, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease, \
-            (flagcxDevSignal_t)(slot));                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));       \
       else                                                                     \
         flagcxDevPutValue_RSigAdd(                                             \
             devCommPtr, dstMemPtr, off, val, teamKind, peer, contextId,        \
             coopKind, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease, \
-            (flagcxDevSignal_t)(slot), (uint64_t)3);                           \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            (uint64_t)3);                                                      \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(devCommPtr, (flagcxDevSignal_t)(slot), expected, kCompletionBits, \
-                          contextId, coopKind,                                 \
-                          flagcxDeviceMemoryOrderAcquire);                     \
+      flagcxDevWaitSignal(                                                     \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          expected, kCompletionBits, contextId, coopKind,                      \
+          flagcxDeviceMemoryOrderAcquire);                                     \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != expected)                                                       \
         ok = false;                                                            \
     }                                                                          \
@@ -3944,15 +4232,16 @@ __global__ void kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR
 
 #undef S24_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
-                                             int *devResult, size_t bytes,
-                                             flagcxStream_t stream) {
+void launchKernelDevPutValueRSigInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr, int *devResult, size_t bytes,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevPutValueRSigInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, dstMemPtr, devResult, bytes);
+      devCommPtr, dstMemPtr, devResult, bytes, skew);
 }
 
 // ---------------------------------------------------------------------------
@@ -3967,8 +4256,8 @@ void launchKernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *dev
 //   Flush(contextId)
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
-__global__ void kernelDevSignalShadowFlushInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                       int *result) {
+__global__ void kernelDevSignalShadowFlushInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3980,17 +4269,21 @@ __global__ void kernelDevSignalShadowFlushInterWorldS(const void FLAGCX_IR_GLOBA
   int nContexts = comm->getContextCount();
   flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
 
+  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
   bool ok = true;
 
 #define S25_INTER_COMBO(slot, teamKind, peer, coopKind)                        \
   do {                                                                         \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(devCommPtr, contextId, (flagcxDevSignal_t)(slot));  \
+      flagcxDevResetSignal(                                                    \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 0)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -4000,26 +4293,31 @@ __global__ void kernelDevSignalShadowFlushInterWorldS(const void FLAGCX_IR_GLOBA
                          flagcxDeviceScopeSystem);                             \
     /* Increase shadow by 5 */                                                 \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevIncreaseSignalShadow(devCommPtr, contextId,                     \
-                                    (flagcxDevSignal_t)(slot), (uint64_t)5);   \
+      flagcxDevIncreaseSignalShadow(                                           \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          (uint64_t)5);                                                        \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Signal 5 times to meet shadow */                                        \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
       for (int i = 0; i < 5; i++)                                              \
-        flagcxDevSignalInc(devCommPtr, teamKind, peer,                         \
-                           (flagcxDevSignal_t)(slot), contextId,               \
-                           FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);       \
+        flagcxDevSignalInc(                                                    \
+            devCommPtr, teamKind, peer,                                        \
+            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
+            contextId, FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);           \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
     /* Wait for shadow to be met */                                            \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignalMeetShadow(devCommPtr, contextId,                     \
-                                    (flagcxDevSignal_t)(slot), kCompletionBits, coopKind,   \
-                                    flagcxDeviceMemoryOrderAcquire);           \
+      flagcxDevWaitSignalMeetShadow(                                           \
+          devCommPtr, contextId,                                               \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, coopKind, flagcxDeviceMemoryOrderAcquire);          \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v =                                                             \
-          flagcxDevReadSignal(devCommPtr, (flagcxDevSignal_t)(slot), kCompletionBits,       \
-                              contextId, flagcxDeviceMemoryOrderAcquire);      \
+      uint64_t v = flagcxDevReadSignal(                                        \
+          devCommPtr,                                                          \
+          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
+          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
       if (v != 5)                                                              \
         ok = false;                                                            \
     }                                                                          \
@@ -4052,12 +4350,25 @@ __global__ void kernelDevSignalShadowFlushInterWorldS(const void FLAGCX_IR_GLOBA
 
 #undef S25_INTER_COMBO
 
-  if (FLAGCX_THREAD_IDX_X == 0) atomicAnd(result, ok ? 1 : 0);
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[myBlockIdx] = ok ? 1 : 0;
 }
 
-void launchKernelDevSignalShadowFlushInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                  int *devResult,
-                                                  flagcxStream_t stream) {
+void launchKernelDevSignalShadowFlushInterWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+    flagcxStream_t stream, unsigned skew) {
   kernelDevSignalShadowFlushInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
+      devCommPtr, devResult, skew);
+}
+
+__global__ void
+kernelSignalTestContextCountS(const void FLAGCX_IR_GLOBAL_PTR *ptr,
+                              int *result) {
+  if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0)
+    result[0] = ((const flagcxDevComm *)ptr)->getContextCount();
+}
+void launchKernelSignalTestContextCountS(const void FLAGCX_IR_GLOBAL_PTR *ptr,
+                                         int *result, flagcxStream_t stream) {
+  kernelSignalTestContextCountS<<<kFlagcxTestUnifiedCtas, 128, 0,
+                                  stream->base>>>(ptr, result);
 }

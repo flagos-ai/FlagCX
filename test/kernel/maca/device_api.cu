@@ -12,24 +12,20 @@
  *    a) One-sided (put): thread-stride loop, put + waitSignal + flush.
  *    b) Two-sided (send/recv): thread-0 block-stride loop, FIFO + term/wait.
  *    Both paths wrapped by bar.sync() pre/post barriers.
- * 
+ *
  * 3. Inter-node One-sided Device API Tests
  *    Eight focused kernels, each covering one Device API facet.
- *    Signal/counter slot assignments:
- *      slot 0: SignalAdd, CounterPipeline, FlushDecouple
- *      slot 1: PutValue, SignalOnly
- *      slot 2: FollowShadow, MeetShadow
- *      counter 0: CounterInc
- *    DevCommRequirements: interSignalCount=3, interCounterCount=1
+ *    Per-CTA signal/counter ownership: device_signal_test_layout.h.
  *    All kernels follow: pre-bar.sync / core logic / post-bar.sync.
  *
  * Host-side flagcxDevCommCreate/Destroy are in flagcx_device.cc.
  ************************************************************************/
 
 #include "device_api/flagcx_device.h"
-#include "metax_adaptor.h"
-#include "global_comm.h"
+#include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
+#include "global_comm.h"
+#include "metax_adaptor.h"
 #include <mcr/mc_runtime.h>
 
 // Datatype size helper (moved from flagcx/kernels/flagcx_kernel_device.cu)
@@ -61,8 +57,6 @@ getFlagcxDataTypeSizeDevice(flagcxDataType_t dtype) {
   }
 }
 
-
-
 // ==========================================================================
 // 1. Intra-node AllReduce
 // ==========================================================================
@@ -90,7 +84,8 @@ __global__ void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   const int rank = devComm.getIntraRank();
   const int nRanks = devComm.getIntraSize();
   const int globalTid =
-      FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_DIM_X * (rank + FLAGCX_BLOCK_IDX_X * nRanks);
+      FLAGCX_THREAD_IDX_X +
+      FLAGCX_BLOCK_DIM_X * (rank + FLAGCX_BLOCK_IDX_X * nRanks);
   const int globalNthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X * nRanks;
 
   // Phase 1: Reduce — sum data from all intra-node peers
@@ -109,13 +104,12 @@ __global__ void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
 // Host-side launcher
 template <typename T>
-static mcError_t launchFlagcxIntraAllReduce(flagcxDevComm devComm,
-                                              flagcxDevMem mem,
-                                              size_t offset, size_t count,
-                                              mcStream_t stream) {
+static mcError_t
+launchFlagcxIntraAllReduce(flagcxDevComm devComm, flagcxDevMem mem,
+                           size_t offset, size_t count, mcStream_t stream) {
   flagcxIntraAllReduceKernel<T>
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         stream>>>(devComm, mem, offset, count);
+      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0, stream>>>(
+          devComm, mem, offset, count);
   return mcGetLastError();
 }
 
@@ -130,14 +124,14 @@ template mcError_t launchFlagcxIntraAllReduce<double>(flagcxDevComm,
 // Host-side function — launches the kernel using caller-provided
 // registered buffer and device communicator.
 flagcxResult_t launchKernelIntraAllReduce(flagcxDevMem_t devMem, size_t count,
-                                        flagcxDataType_t datatype,
-                                        flagcxDevComm_t devComm,
-                                        flagcxStream_t stream) {
+                                          flagcxDataType_t datatype,
+                                          flagcxDevComm_t devComm,
+                                          flagcxStream_t stream) {
   if (devComm == nullptr || devMem == nullptr) {
     return flagcxInternalError;
   }
 
-  mcStream_t macaStream = *(mcStream_t *)stream;
+  mcStream_t mcStream = *(mcStream_t *)stream;
 
   // Unified constructors — work for both Vendor and Default
   flagcxDevComm devCommKernel(*devComm);
@@ -145,16 +139,16 @@ flagcxResult_t launchKernelIntraAllReduce(flagcxDevMem_t devMem, size_t count,
 
   mcError_t err;
   switch (datatype) {
-  case flagcxFloat32:
-    err = launchFlagcxIntraAllReduce<float>(devCommKernel, devMemKernel, 0,
-                                            count, macaStream);
-    break;
-  case flagcxFloat64:
-    err = launchFlagcxIntraAllReduce<double>(devCommKernel, devMemKernel, 0,
-                                             count, macaStream);
-    break;
-  default:
-    return flagcxInvalidArgument;
+    case flagcxFloat32:
+      err = launchFlagcxIntraAllReduce<float>(devCommKernel, devMemKernel, 0,
+                                              count, mcStream);
+      break;
+    case flagcxFloat64:
+      err = launchFlagcxIntraAllReduce<double>(devCommKernel, devMemKernel, 0,
+                                               count, mcStream);
+      break;
+    default:
+      return flagcxInvalidArgument;
   }
 
   return (err == mcSuccess) ? flagcxSuccess : flagcxUnhandledDeviceError;
@@ -169,17 +163,24 @@ flagcxResult_t launchKernelIntraAllReduce(flagcxDevMem_t devMem, size_t count,
 //
 // Buffer layout: [rank0_data][rank1_data]...[rankN_data], each of size `count`
 // sendMem: data at offset peerRank * count * elementSize is sent to peerRank
-// recvMem: data from peerRank is stored at offset peerRank * count * elementSize
+// recvMem: data from peerRank is stored at offset peerRank * count *
+// elementSize
 // ==========================================================================
 
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterOneSidedAlltoAllKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                      size_t count, flagcxDataType_t datatype,
-                                      flagcxDevComm devComm) {
+    flagcxInterOneSidedAlltoAllKernel(flagcxDevMem sendMem,
+                                      flagcxDevMem recvMem, size_t count,
+                                      flagcxDataType_t datatype,
+                                      flagcxDevComm devComm, unsigned skew) {
 
-  // contextIndex=0: all CTAs share signal slot 0. readSignal is taken before
-  // bar.sync so the baseline is captured before any signals from this round arrive.
+  // Context 0 is shared; every CTA owns its completion slot.
   flagcxDevNet net(devComm, 0);
+  flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+  const int sig =
+      legacySignalId(FlagcxTestAlltoAll, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+  const bool receives =
+      FLAGCX_BLOCK_IDX_X ==
+      signalOwnerCta(devComm.getRank(), FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
   // Unified barrier: intra (IPC) + inter (FIFO signal relay).
   // Single-node: intra sync only.  Multi-node: three-phase intra/inter/intra.
   flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
@@ -190,7 +191,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   size_t size = count * getFlagcxDataTypeSizeDevice(datatype);
 
   // Read signal baseline before pre-barrier so it reflects the pre-round state.
-  uint64_t signalValue = net.readSignal(0);
+  uint64_t signalValue = net.readSignal(sig);
 
   // Pre-communication barrier
   bar.sync(flagcxDeviceMemoryOrderRelaxed);
@@ -198,12 +199,13 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
   for (int peer = tid; peer < nRanks; peer += nthreads) {
-    net.put(flagcxTeamWorld(devComm), peer, recvMem, myRank * size,
-            sendMem, peer * size, size, flagcxDevNet_SignalInc{0},
+    net.put(flagcxTeamWorld(devComm), peer, recvMem, myRank * size, sendMem,
+            peer * size, size, flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
             flagcxDevNet_None{}, flagcxCoopThread{});
   }
 
-  net.waitSignal(flagcxCoopBlock{}, 0, signalValue + nRanks);
+  if (receives)
+    net.waitSignal(flagcxCoopBlock{}, sig, signalValue + nRanks);
   net.flush(flagcxCoopBlock{});
 
   // Post-communication barrier
@@ -220,8 +222,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // ==========================================================================
 
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTwoSidedAlltoAllKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                      size_t count, flagcxDataType_t datatype,
+    flagcxInterTwoSidedAlltoAllKernel(flagcxDevMem sendMem,
+                                      flagcxDevMem recvMem, size_t count,
+                                      flagcxDataType_t datatype,
                                       flagcxDevComm devComm) {
 
   flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
@@ -253,11 +256,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 // Host-side one-sided AlltoAll function.
-flagcxResult_t launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem,
-                                           flagcxDevMem_t recvMem, size_t count,
-                                           flagcxDataType_t datatype,
-                                           flagcxDevComm_t devComm,
-                                           flagcxStream_t stream) {
+flagcxResult_t launchKernelNetOneSidedAlltoAll(
+    flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream) {
   if (devComm == nullptr || sendMem == nullptr || recvMem == nullptr) {
     return flagcxInternalError;
   }
@@ -265,9 +266,10 @@ flagcxResult_t launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem,
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
 
-  flagcxInterOneSidedAlltoAllKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterOneSidedAlltoAllKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, flagcxTestHostSignalSkew());
 
   mcError_t err = mcGetLastError();
 
@@ -275,11 +277,9 @@ flagcxResult_t launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem,
 }
 
 // Host-side two-sided AlltoAll function.
-flagcxResult_t launchKernelNetTwoSidedAlltoAll(flagcxDevMem_t sendMem,
-                                            flagcxDevMem_t recvMem, size_t count,
-                                            flagcxDataType_t datatype,
-                                            flagcxDevComm_t devComm,
-                                            flagcxStream_t stream) {
+flagcxResult_t launchKernelNetTwoSidedAlltoAll(
+    flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream) {
   if (devComm == nullptr || sendMem == nullptr || recvMem == nullptr) {
     return flagcxInternalError;
   }
@@ -287,15 +287,15 @@ flagcxResult_t launchKernelNetTwoSidedAlltoAll(flagcxDevMem_t sendMem,
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
 
-  flagcxInterTwoSidedAlltoAllKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTwoSidedAlltoAllKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(sm, rm, count,
+                                                                 datatype, dc);
 
   mcError_t err = mcGetLastError();
 
   return (err == mcSuccess) ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
-
 
 // Shared IPC alltoall helper: each CTA copies its own partition of all intra
 // peers.  Work is partitioned by word range so that the per-CTA barrier
@@ -304,10 +304,11 @@ flagcxResult_t launchKernelNetTwoSidedAlltoAll(flagcxDevMem_t sendMem,
 // NOTE: assumes chunkSize is a multiple of 4 bytes (i.e., element type is
 // >= 4-byte aligned -- float, int32, etc.). Sub-4-byte types (half, int8)
 // with odd counts will lose tail bytes.
-FLAGCX_DEVICE_INLINE_DECORATOR void
-ipcAlltoAll(const flagcxDevMem &sendMem, const flagcxDevMem &recvMem,
-            flagcxTeam intra, int intraSize, int intraBase,
-            int myWorldRank, size_t chunkSize) {
+FLAGCX_DEVICE_INLINE_DECORATOR void ipcAlltoAll(const flagcxDevMem &sendMem,
+                                                const flagcxDevMem &recvMem,
+                                                flagcxTeam intra, int intraSize,
+                                                int intraBase, int myWorldRank,
+                                                size_t chunkSize) {
   size_t nWords = chunkSize / sizeof(uint32_t);
   size_t wordsPerCta =
       (nWords + (size_t)FLAGCX_GRID_DIM_X - 1) / (size_t)FLAGCX_GRID_DIM_X;
@@ -330,9 +331,10 @@ ipcAlltoAll(const flagcxDevMem &sendMem, const flagcxDevMem &recvMem,
 
 // put + SignalInc
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestPutSignalIncKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                   size_t count, flagcxDataType_t datatype,
-                                   flagcxDevComm devComm) {
+    flagcxInterTestPutSignalIncKernel(flagcxDevMem sendMem,
+                                      flagcxDevMem recvMem, size_t count,
+                                      flagcxDataType_t datatype,
+                                      flagcxDevComm devComm, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -344,10 +346,16 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   if (devComm._nInterPeers > 0) {
     // Hybrid: DevNet for inter + IPC for intra
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig =
+        legacySignalId(FlagcxTestPutInc, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
 
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s0 = net.readSignal(0);
+    uint64_t s0 = net.readSignal(sig);
 
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
@@ -356,15 +364,16 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
 
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
-      net.put(flagcxTeamWorld(devComm), peer,
-              recvMem, (size_t)myRank * size,
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
               sendMem, (size_t)peer * size, size,
-              flagcxDevNet_SignalInc{0}, flagcxDevNet_None{},
-              flagcxCoopThread{});
+              flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+              flagcxDevNet_None{}, flagcxCoopThread{});
     }
 
-    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+    if (receives)
+      net.waitSignal(flagcxCoopBlock{}, sig, s0 + (uint64_t)nInterRanks);
     net.flush(flagcxCoopBlock{});
 
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
@@ -384,9 +393,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // Default path: PrimPut + PrimSignal(value=2) (two FIFO entries, slot 0).
 // Contrast with K1 where both paths fuse into a single chained WR.
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestPutSignalAddDecoupledKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                   size_t count, flagcxDataType_t datatype,
-                                   flagcxDevComm devComm) {
+    flagcxInterTestPutSignalAddDecoupledKernel(
+        flagcxDevMem sendMem, flagcxDevMem recvMem, size_t count,
+        flagcxDataType_t datatype, flagcxDevComm devComm, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -397,24 +406,31 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig =
+        legacySignalId(FlagcxTestPutAdd, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s0 = net.readSignal(0);
+    uint64_t s0 = net.readSignal(sig);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
     int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
     int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
-      net.put(flagcxTeamWorld(devComm), peer,
-              recvMem, (size_t)myRank * size,
-              sendMem, (size_t)peer * size, size,
-              flagcxDevNet_None{}, flagcxDevNet_None{},
-              flagcxCoopThread{});
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+              sendMem, (size_t)peer * size, size, flagcxDevNet_None{},
+              flagcxDevNet_None{}, flagcxCoopThread{});
       net.signal(flagcxTeamWorld(devComm), peer,
-                 flagcxDevNet_SignalAdd{0, 2}, flagcxCoopThread{});
+                 flagcxDevNet_SignalAdd{(flagcxDevSignal_t)sig, 2},
+                 flagcxCoopThread{});
     }
-    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks * 2);
+    if (receives)
+      net.waitSignal(flagcxCoopBlock{}, sig, s0 + (uint64_t)nInterRanks * 2);
     net.flush(flagcxCoopBlock{});
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
@@ -432,9 +448,11 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // identical bytes; their purpose is to exercise independent ordering keys and
 // QPs while each context verifies data-before-release through its own signal.
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestMultiContextPutReleaseKernel(
-        flagcxDevMem sendMem, flagcxDevMem recvMem, size_t count,
-        flagcxDataType_t datatype, flagcxDevComm devComm) {
+    flagcxInterTestMultiContextPutReleaseKernel(flagcxDevMem sendMem,
+                                                flagcxDevMem recvMem,
+                                                size_t count,
+                                                flagcxDataType_t datatype,
+                                                flagcxDevComm devComm) {
   int contextId = FLAGCX_BLOCK_IDX_X;
   if (contextId >= devComm._contextCount || devComm._nInterPeers <= 0)
     return;
@@ -446,7 +464,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   int nInterRanks = nRanks - intraSize;
   size_t size = count * getFlagcxDataTypeSizeDevice(datatype);
   flagcxDevNet net(devComm, contextId);
-  uint64_t baseline = net.readSignal(2);
+  const flagcxDevSignal_t signalId =
+      static_cast<flagcxDevSignal_t>(dedicatedSignalId(FLAGCX_GRID_DIM_X));
+  uint64_t baseline = net.readSignal(signalId);
   flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> ready(
       flagcxCoopBlock(), flagcxTeamTagWorld{}, net, contextId);
 
@@ -462,22 +482,22 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
             sendMem, (size_t)peer * size, size, flagcxDevNet_None{},
             flagcxDevNet_None{}, flagcxCoopThread{});
-    net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{2},
+    net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{signalId},
                flagcxCoopThread{});
   }
-  net.waitSignal(flagcxCoopBlock{}, 2,
-                 baseline + (uint64_t)nInterRanks);
+  net.waitSignal(flagcxCoopBlock{}, signalId, baseline + (uint64_t)nInterRanks);
   net.flush(flagcxCoopBlock{});
 }
 
 // put + CounterInc two-round pipeline
-// Round 1: put with CounterInc; waitCounter; stamp sentinel; Round 2: put again.
+// Round 1: put with CounterInc; waitCounter; stamp sentinel; Round 2: put
+// again.
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestCounterPipelineKernel(flagcxDevMem sendMem,
                                          flagcxDevMem recvMem, size_t count,
                                          flagcxDataType_t datatype,
                                          flagcxDevComm devComm,
-                                         uint64_t *resultBuf) {
+                                         uint64_t *resultBuf, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -490,48 +510,78 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig = legacySignalId(FlagcxTestPipeline, FLAGCX_BLOCK_IDX_X,
+                                   FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s0 = net.readSignal(0);
-    uint64_t c0 = net.readCounter(0);
+    uint64_t s0 = net.readSignal(sig);
+    uint64_t c0 = net.readCounter(FLAGCX_BLOCK_IDX_X);
+    const uint64_t sent = countInterPeersAssignedTo(
+        FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X, nRanks,
+        intraBase, intraSize);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
     // Round 1: IPC for intra + DevNet for inter
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
-      net.put(flagcxTeamWorld(devComm), peer,
-              recvMem, (size_t)myRank * size,
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
               sendMem, (size_t)peer * size, size,
-              flagcxDevNet_SignalInc{0}, flagcxDevNet_CounterInc{0},
+              flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+              flagcxDevNet_CounterInc{(flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X},
               flagcxCoopThread{});
     }
-    net.waitCounter(flagcxCoopBlock{}, 0, c0 + (uint64_t)nInterRanks);
+    net.waitCounter(flagcxCoopBlock{}, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
+                    c0 + sent);
+
+    if (receives)
+      net.waitSignal(flagcxCoopBlock{}, sig, s0 + (uint64_t)nInterRanks);
+    flagcxCoopBlock{}.sync();
 
     // Stamp sentinel
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      float *slot = (float *)flagcxGetLocalPointer(sendMem, (size_t)peer * size);
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      float *slot =
+          (float *)flagcxGetLocalPointer(sendMem, (size_t)peer * size);
       *slot = 999.0f;
     }
+    if (FLAGCX_BLOCK_IDX_X == 0)
+      for (int lr = FLAGCX_THREAD_IDX_X; lr < intraSize;
+           lr += FLAGCX_BLOCK_DIM_X)
+        *(float *)flagcxGetLocalPointer(sendMem, (size_t)(intraBase + lr) *
+                                                     size) = 999.0f;
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
     // Round 2: same
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
-      net.put(flagcxTeamWorld(devComm), peer,
-              recvMem, (size_t)myRank * size,
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
               sendMem, (size_t)peer * size, size,
-              flagcxDevNet_SignalInc{0}, flagcxDevNet_CounterInc{0},
+              flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+              flagcxDevNet_CounterInc{(flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X},
               flagcxCoopThread{});
     }
-    net.waitCounter(flagcxCoopBlock{}, 0, c0 + 2 * (uint64_t)nInterRanks);
-    net.waitSignal(flagcxCoopBlock{}, 0, s0 + 2 * (uint64_t)nInterRanks);
+    net.waitCounter(flagcxCoopBlock{}, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
+                    c0 + 2 * sent);
+    if (receives)
+      net.waitSignal(flagcxCoopBlock{}, sig, s0 + 2 * (uint64_t)nInterRanks);
     net.flush(flagcxCoopBlock{});
 
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      resultBuf[0] = net.readCounter(0);
-      resultBuf[1] = (uint64_t)nInterRanks;
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      uint64_t *r =
+          resultBuf + FLAGCX_BLOCK_IDX_X * kFlagcxTestPipelineResultWords;
+      r[0] = net.readCounter(FLAGCX_BLOCK_IDX_X) - c0;
+      r[1] = sent + 1; // Nonzero also proves an idle CTA executed.
+      r[2] = net.readSignal(sig) - s0;
+      r[3] = receives ? 2 * (uint64_t)nInterRanks : 0;
     }
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
@@ -543,11 +593,21 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     // Round 1
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
 
+    flagcxCoopBlock{}.sync();
+
     // Stamp sentinel
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      float *slot = (float *)flagcxGetLocalPointer(sendMem, (size_t)peer * size);
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      float *slot =
+          (float *)flagcxGetLocalPointer(sendMem, (size_t)peer * size);
       *slot = 999.0f;
     }
+    if (FLAGCX_BLOCK_IDX_X == 0)
+      for (int lr = FLAGCX_THREAD_IDX_X; lr < intraSize;
+           lr += FLAGCX_BLOCK_DIM_X)
+        *(float *)flagcxGetLocalPointer(sendMem, (size_t)(intraBase + lr) *
+                                                     size) = 999.0f;
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
     // Round 2
@@ -562,10 +622,11 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 // putValue
-// Each rank writes value=myRank*1000+peer to peer's recvBuff[putValBase+myRank*8].
+// Each rank writes value=myRank*1000+peer to peer's
+// recvBuff[putValBase+myRank*8].
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestPutValueKernel(flagcxDevMem recvMem, flagcxDevComm devComm,
-                                  size_t putValBase) {
+                                  size_t putValBase, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -577,9 +638,15 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig = legacySignalId(FlagcxTestPutValue, FLAGCX_BLOCK_IDX_X,
+                                   FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s1 = net.readSignal(1);
+    uint64_t s1 = net.readSignal(sig);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
     for (int peer = tid; peer < nRanks; peer += nthreads) {
       uint64_t val = (uint64_t)myRank * 1000u + (uint64_t)peer;
@@ -590,13 +657,15 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
             recvMem, putValBase + (size_t)myRank * sizeof(uint64_t), intra, lr);
         *dst = val;
       } else {
-        net.putValue(flagcxTeamWorld(devComm), peer,
-                     recvMem, putValBase + (size_t)myRank * sizeof(uint64_t),
-                     val, flagcxDevNet_SignalInc{1}, flagcxCoopThread{});
+        net.putValue(flagcxTeamWorld(devComm), peer, recvMem,
+                     putValBase + (size_t)myRank * sizeof(uint64_t), val,
+                     flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+                     flagcxCoopThread{});
       }
     }
     if (nInterRanks > 0)
-      net.waitSignal(flagcxCoopBlock{}, 1, s1 + (uint64_t)nInterRanks);
+      if (receives)
+        net.waitSignal(flagcxCoopBlock{}, sig, s1 + (uint64_t)nInterRanks);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
@@ -617,7 +686,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // signal standalone
 // Each rank signals all other peers on slot 1; waits for nRanks-1 incoming.
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestSignalKernel(flagcxDevComm devComm) {
+    flagcxInterTestSignalKernel(flagcxDevComm devComm, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -626,18 +695,26 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig =
+        legacySignalId(FlagcxTestSignal, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s1 = net.readSignal(1);
+    uint64_t s1 = net.readSignal(sig);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
     int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
     int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
     for (int peer = tid; peer < nRanks; peer += nthreads)
       if (peer != myRank && (peer < intraBase || peer >= intraBase + intraSize))
         net.signal(flagcxTeamWorld(devComm), peer,
-                   flagcxDevNet_SignalInc{1}, flagcxCoopThread{});
+                   flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+                   flagcxCoopThread{});
     if (nInterRanks > 0)
-      net.waitSignal(flagcxCoopBlock{}, 1, s1 + (uint64_t)nInterRanks);
+      if (receives)
+        net.waitSignal(flagcxCoopBlock{}, sig, s1 + (uint64_t)nInterRanks);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
@@ -650,9 +727,10 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // put + flush decoupled
 // put(None,None) → flush (src drain) → signal → waitSignal → flush (dst).
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestFlushDecoupleKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                       size_t count, flagcxDataType_t datatype,
-                                       flagcxDevComm devComm) {
+    flagcxInterTestFlushDecoupleKernel(flagcxDevMem sendMem,
+                                       flagcxDevMem recvMem, size_t count,
+                                       flagcxDataType_t datatype,
+                                       flagcxDevComm devComm, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -663,9 +741,15 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
+    flagcxTestSignalDelay(devComm.getRank(), FLAGCX_BLOCK_IDX_X, skew);
+    const int sig =
+        legacySignalId(FlagcxTestFlush, FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+    const bool receives =
+        FLAGCX_BLOCK_IDX_X ==
+        signalOwnerCta(myRank, FLAGCX_GRID_DIM_X, FLAGCX_BLOCK_DIM_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
-    uint64_t s0 = net.readSignal(0);
+    uint64_t s0 = net.readSignal(sig);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
     // IPC for intra peers
@@ -675,22 +759,24 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
     int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
-      net.put(flagcxTeamWorld(devComm), peer,
-              recvMem, (size_t)myRank * size,
-              sendMem, (size_t)peer * size, size,
-              flagcxDevNet_None{}, flagcxDevNet_None{},
-              flagcxCoopThread{});
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+              sendMem, (size_t)peer * size, size, flagcxDevNet_None{},
+              flagcxDevNet_None{}, flagcxCoopThread{});
     }
     net.flush(flagcxCoopBlock{});
 
     // Signal inter peers only
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
       net.signal(flagcxTeamWorld(devComm), peer,
-                 flagcxDevNet_SignalInc{0}, flagcxCoopThread{});
+                 flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+                 flagcxCoopThread{});
     }
-    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+    if (receives)
+      net.waitSignal(flagcxCoopBlock{}, sig, s0 + (uint64_t)nInterRanks);
     net.flush(flagcxCoopBlock{});
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
@@ -716,11 +802,11 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
     for (int peer = tid; peer < nRanks; peer += nthreads)
-      net.signal(flagcxTeamWorld(devComm), peer,
-                 flagcxDevNet_SignalInc{2}, flagcxCoopThread{});
+      net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{2},
+                 flagcxCoopThread{});
     uint64_t before, delta;
     net.waitSignalFollowShadow(flagcxCoopBlock{}, (flagcxDevSignal_t)2,
-                                (uint64_t)nRanks, &before, &delta);
+                               (uint64_t)nRanks, &before, &delta);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
@@ -731,7 +817,8 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 // increaseSignalShadow + waitSignalMeetShadow
-// Block 0 thread 0 advances shadow; all blocks signal peers then waitMeetShadow.
+// Block 0 thread 0 advances shadow; all blocks signal peers then
+// waitMeetShadow.
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestMeetShadowKernel(flagcxDevComm devComm) {
   if (devComm._nInterPeers > 0) {
@@ -747,8 +834,8 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
       __threadfence();
     }
     for (int peer = tid; peer < nRanks; peer += nthreads)
-      net.signal(flagcxTeamWorld(devComm), peer,
-                 flagcxDevNet_SignalInc{2}, flagcxCoopThread{});
+      net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{2},
+                 flagcxCoopThread{});
     net.waitSignalMeetShadow(flagcxCoopBlock{}, (flagcxDevSignal_t)2);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
@@ -768,16 +855,19 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      net.resetSignal(0);
-      net.resetSignal(1);
-      net.resetSignal(2);
-      net.resetCounter(0);
-      (void)net.readSignal(0, 32);
-      resultBuf[0] = net.readSignal(0);
-      resultBuf[1] = net.readSignal(1);
-      resultBuf[2] = net.readSignal(2);
-      resultBuf[3] = net.readCounter(0);
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      uint64_t *r = resultBuf + FLAGCX_BLOCK_IDX_X * 4;
+      r[0] = r[1] = r[2] = r[3] = 0;
+      for (int kind = 0; kind < FlagcxTestSignalKinds; ++kind) {
+        const int sig = legacySignalId((FlagcxTestSignalKind)kind,
+                                       FLAGCX_BLOCK_IDX_X, FLAGCX_GRID_DIM_X);
+        net.resetSignal(sig);
+        r[0] |= net.readSignal(sig);
+        r[1] |= net.readSignal(sig, 32);
+        r[2] |= *net.getSignalShadowPtr(sig);
+      }
+      net.resetCounter(FLAGCX_BLOCK_IDX_X);
+      r[3] = net.readCounter(FLAGCX_BLOCK_IDX_X);
     }
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
@@ -800,17 +890,19 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // --------------------------------------------------------------------------
 
 flagcxResult_t launchKernelNetPutSignalInc(flagcxDevMem_t sendMem,
-                                        flagcxDevMem_t recvMem, size_t count,
-                                        flagcxDataType_t datatype,
-                                        flagcxDevComm_t devComm,
-                                        flagcxStream_t stream) {
-  if (!devComm || !sendMem || !recvMem) return flagcxInternalError;
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream) {
+  if (!devComm || !sendMem || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
 
-  flagcxInterTestPutSignalIncKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTestPutSignalIncKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   if (err != mcSuccess) {
     return flagcxUnhandledDeviceError;
@@ -819,48 +911,50 @@ flagcxResult_t launchKernelNetPutSignalInc(flagcxDevMem_t sendMem,
 }
 
 flagcxResult_t launchKernelNetPutSignalAdd(flagcxDevMem_t sendMem,
-                                        flagcxDevMem_t recvMem, size_t count,
-                                        flagcxDataType_t datatype,
-                                        flagcxDevComm_t devComm,
-                                        flagcxStream_t stream) {
-  if (!devComm || !sendMem || !recvMem) return flagcxInternalError;
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream) {
+  if (!devComm || !sendMem || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
-  flagcxInterTestPutSignalAddDecoupledKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTestPutSignalAddDecoupledKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                               FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                               *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
 flagcxResult_t launchKernelNetMultiContextPutRelease(
     flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
-    flagcxDataType_t datatype, flagcxDevComm_t devComm,
-    flagcxStream_t stream) {
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream) {
   if (!devComm || !sendMem || !recvMem)
     return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
-  flagcxInterTestMultiContextPutReleaseKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTestMultiContextPutReleaseKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                                FLAGCX_DEVICE_THREADS_PER_CTA,
+                                                0, *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
-flagcxResult_t launchKernelNetCounterPipeline(flagcxDevMem_t sendMem,
-                                              flagcxDevMem_t recvMem,
-                                              size_t count,
-                                              flagcxDataType_t datatype,
-                                              flagcxDevComm_t devComm,
-                                              flagcxStream_t stream,
-                                              uint64_t *resultBuf) {
-  if (!devComm || !sendMem || !recvMem) return flagcxInternalError;
+flagcxResult_t
+launchKernelNetCounterPipeline(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
+                               size_t count, flagcxDataType_t datatype,
+                               flagcxDevComm_t devComm, flagcxStream_t stream,
+                               uint64_t *resultBuf) {
+  if (!devComm || !sendMem || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
-  flagcxInterTestCounterPipelineKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc, resultBuf);
+  flagcxInterTestCounterPipelineKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                         FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                         *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, resultBuf, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -869,61 +963,67 @@ flagcxResult_t launchKernelNetPutValue(flagcxDevMem_t recvMem,
                                        flagcxDevComm_t devComm,
                                        flagcxStream_t stream,
                                        size_t putValBase) {
-  if (!devComm || !recvMem) return flagcxInternalError;
+  if (!devComm || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem rm(*recvMem);
-  flagcxInterTestPutValueKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(rm, dc, putValBase);
+  flagcxInterTestPutValueKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                  FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                  *(mcStream_t *)stream>>>(
+      rm, dc, putValBase, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
 flagcxResult_t launchKernelNetSignal(flagcxDevComm_t devComm,
-                                         flagcxStream_t stream) {
-  if (!devComm) return flagcxInternalError;
+                                     flagcxStream_t stream) {
+  if (!devComm)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestSignalKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc);
+  flagcxInterTestSignalKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                *(mcStream_t *)stream>>>(
+      dc, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
-flagcxResult_t launchKernelNetFlushDecouple(flagcxDevMem_t sendMem,
-                                            flagcxDevMem_t recvMem,
-                                            size_t count,
-                                            flagcxDataType_t datatype,
-                                            flagcxDevComm_t devComm,
-                                            flagcxStream_t stream) {
-  if (!devComm || !sendMem || !recvMem) return flagcxInternalError;
+flagcxResult_t
+launchKernelNetFlushDecouple(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
+                             size_t count, flagcxDataType_t datatype,
+                             flagcxDevComm_t devComm, flagcxStream_t stream) {
+  if (!devComm || !sendMem || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
-  flagcxInterTestFlushDecoupleKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTestFlushDecoupleKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                       FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                       *(mcStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, flagcxTestHostSignalSkew());
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
 flagcxResult_t launchKernelNetFollowShadow(flagcxDevComm_t devComm,
                                            flagcxStream_t stream) {
-  if (!devComm) return flagcxInternalError;
+  if (!devComm)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestFollowShadowKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc);
+  flagcxInterTestFollowShadowKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(dc);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
 flagcxResult_t launchKernelNetMeetShadow(flagcxDevComm_t devComm,
                                          flagcxStream_t stream) {
-  if (!devComm) return flagcxInternalError;
+  if (!devComm)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestMeetShadowKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc);
+  flagcxInterTestMeetShadowKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                    FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                    *(mcStream_t *)stream>>>(dc);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -931,11 +1031,12 @@ flagcxResult_t launchKernelNetMeetShadow(flagcxDevComm_t devComm,
 flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
                                     flagcxStream_t stream,
                                     uint64_t *resultBuf) {
-  if (!devComm) return flagcxInternalError;
+  if (!devComm)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestResetKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc, resultBuf);
+  flagcxInterTestResetKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                               FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                               *(mcStream_t *)stream>>>(dc, resultBuf);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -951,8 +1052,8 @@ flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
 
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestGetKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
-                                     size_t count, flagcxDataType_t datatype,
-                                     flagcxDevComm devComm) {
+                             size_t count, flagcxDataType_t datatype,
+                             flagcxDevComm devComm) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -973,13 +1074,12 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
     // RDMA READ for inter-node peers: pull from peer's sendMem into my recvMem
     for (int peer = tid; peer < nRanks; peer += nthreads) {
-      if (peer >= intraBase && peer < intraBase + intraSize) continue;
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
       // src: peer's sendBuff at offset myRank*size (peer's data for me)
       // dst: my recvBuff at offset peer*size (my slot for peer's data)
-      net.get(flagcxTeamWorld(devComm), peer,
-              sendMem, (size_t)myRank * size,
-              recvMem, (size_t)peer * size, size,
-              flagcxCoopThread{});
+      net.get(flagcxTeamWorld(devComm), peer, sendMem, (size_t)myRank * size,
+              recvMem, (size_t)peer * size, size, flagcxCoopThread{});
     }
     net.flush(flagcxCoopBlock{});
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
@@ -995,16 +1095,18 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelNetGet(flagcxDevMem_t sendMem,
-                                          flagcxDevMem_t recvMem, size_t count,
-                                          flagcxDataType_t datatype,
-                                          flagcxDevComm_t devComm,
-                                          flagcxStream_t stream) {
-  if (!devComm || !sendMem || !recvMem) return flagcxInternalError;
+                                  flagcxDevMem_t recvMem, size_t count,
+                                  flagcxDataType_t datatype,
+                                  flagcxDevComm_t devComm,
+                                  flagcxStream_t stream) {
+  if (!devComm || !sendMem || !recvMem)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
   flagcxDevMem sm(*sendMem), rm(*recvMem);
-  flagcxInterTestGetKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(sm, rm, count, datatype, dc);
+  flagcxInterTestGetKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                             FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                             *(mcStream_t *)stream>>>(sm, rm, count, datatype,
+                                                        dc);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1032,13 +1134,14 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   }
 }
 
-flagcxResult_t launchKernelLocalPointer(flagcxDevMem_t devMem,
-                                           void *rawPtr, int *results,
-                                           flagcxStream_t stream) {
-  if (!devMem || !results) return flagcxInternalError;
+flagcxResult_t launchKernelLocalPointer(flagcxDevMem_t devMem, void *rawPtr,
+                                        int *results, flagcxStream_t stream) {
+  if (!devMem || !results)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
-  flagcxIntraTestLocalPointerKernel
-      <<<1, FLAGCX_SIMT_WIDTH, 0, *(mcStream_t *)stream>>>(dm, rawPtr, results);
+  flagcxIntraTestLocalPointerKernel<<<1, FLAGCX_SIMT_WIDTH, 0,
+                                      *(mcStream_t *)stream>>>(dm, rawPtr,
+                                                                 results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1063,26 +1166,29 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
 
   // Check first pointer before any thread dereferences
-  float *firstPtr = (float *)flagcxGetIntraPointer(devMem, tid * sizeof(float), peer);
+  float *firstPtr =
+      (float *)flagcxGetIntraPointer(devMem, tid * sizeof(float), peer);
   if (firstPtr == nullptr)
     return;
 
   for (size_t i = tid; i < count; i += nthreads) {
-    float *peerPtr = (float *)flagcxGetIntraPointer(devMem, i * sizeof(float), peer);
+    float *peerPtr =
+        (float *)flagcxGetIntraPointer(devMem, i * sizeof(float), peer);
     output[i] = *peerPtr;
   }
 }
 
 flagcxResult_t launchKernelIntraPointer(flagcxDevMem_t devMem,
-                                           flagcxDevComm_t devComm,
-                                           float *output, size_t count,
-                                           flagcxStream_t stream) {
-  if (!devMem || !devComm || !output) return flagcxInternalError;
+                                        flagcxDevComm_t devComm, float *output,
+                                        size_t count, flagcxStream_t stream) {
+  if (!devMem || !devComm || !output)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestIntraPointerKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dm, dc, output, count);
+  flagcxIntraTestIntraPointerKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(dm, dc, output,
+                                                                 count);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1107,15 +1213,16 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
-                                          flagcxDevComm_t devComm,
-                                          float *output, size_t count,
-                                          flagcxStream_t stream) {
-  if (!devMem || !devComm || !output) return flagcxInternalError;
+                                       flagcxDevComm_t devComm, float *output,
+                                       size_t count, flagcxStream_t stream) {
+  if (!devMem || !devComm || !output)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestPeerPointerKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dm, dc, output, count);
+  flagcxIntraTestPeerPointerKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                     FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                     *(mcStream_t *)stream>>>(dm, dc, output,
+                                                                count);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1150,15 +1257,17 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
-                                          flagcxDevComm_t devComm,
-                                          float *output, size_t count,
-                                          flagcxStream_t stream) {
-  if (!devMem || !devComm || !output) return flagcxInternalError;
+                                            flagcxDevComm_t devComm,
+                                            float *output, size_t count,
+                                            flagcxStream_t stream) {
+  if (!devMem || !devComm || !output)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestBarrierSyncKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dm, dc, output, count);
+  flagcxIntraTestBarrierSyncKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                     FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                     *(mcStream_t *)stream>>>(dm, dc, output,
+                                                                count);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1196,15 +1305,17 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelIntraBarrierArriveWait(flagcxDevMem_t devMem,
-                                                flagcxDevComm_t devComm,
-                                                float *output, size_t count,
-                                                flagcxStream_t stream) {
-  if (!devMem || !devComm || !output) return flagcxInternalError;
+                                                  flagcxDevComm_t devComm,
+                                                  float *output, size_t count,
+                                                  flagcxStream_t stream) {
+  if (!devMem || !devComm || !output)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestBarrierArriveWaitKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dm, dc, output, count);
+  flagcxIntraTestBarrierArriveWaitKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                           FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                           *(mcStream_t *)stream>>>(
+      dm, dc, output, count);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1242,13 +1353,14 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelIntraSymPtr(flagcxDevMem_t devMem,
-                                     flagcxDevComm_t devComm, int *results,
-                                     flagcxStream_t stream) {
-  if (!devMem || !devComm || !results) return flagcxInternalError;
+                                       flagcxDevComm_t devComm, int *results,
+                                       flagcxStream_t stream) {
+  if (!devMem || !devComm || !results)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestSymPtrKernel
-      <<<1, FLAGCX_SIMT_WIDTH, 0, *(mcStream_t *)stream>>>(dm, dc, results);
+  flagcxIntraTestSymPtrKernel<<<1, FLAGCX_SIMT_WIDTH, 0,
+                                *(mcStream_t *)stream>>>(dm, dc, results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1274,14 +1386,15 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelCommQueries(flagcxDevMem_t devMem,
-                                          flagcxDevComm_t devComm,
-                                          int *results,
-                                          flagcxStream_t stream) {
-  if (!devMem || !devComm || !results) return flagcxInternalError;
+                                       flagcxDevComm_t devComm, int *results,
+                                       flagcxStream_t stream) {
+  if (!devMem || !devComm || !results)
+    return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestCommQueriesKernel
-      <<<1, FLAGCX_SIMT_WIDTH, 0, *(mcStream_t *)stream>>>(dm, dc, results);
+  flagcxIntraTestCommQueriesKernel<<<1, FLAGCX_SIMT_WIDTH, 0,
+                                     *(mcStream_t *)stream>>>(dm, dc,
+                                                                results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1311,11 +1424,10 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
     warp.sync();
     if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
       // Read the final lane after the warp synchronization.
-      results[1] =
-          (size == FLAGCX_SIMT_WIDTH && rank == 0 &&
-           warpValues[FLAGCX_SIMT_WIDTH - 1] == FLAGCX_SIMT_WIDTH)
-              ? 1
-              : 0;
+      results[1] = (size == FLAGCX_SIMT_WIDTH && rank == 0 &&
+                    warpValues[FLAGCX_SIMT_WIDTH - 1] == FLAGCX_SIMT_WIDTH)
+                       ? 1
+                       : 0;
     }
     warp.sync();
   }
@@ -1354,9 +1466,10 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
 }
 
 flagcxResult_t launchKernelCoopGroups(int *results, flagcxStream_t stream) {
-  if (!results) return flagcxInternalError;
-  flagcxIntraTestCoopGroupsKernel
-      <<<4, 256, 0, *(mcStream_t *)stream>>>(results);
+  if (!results)
+    return flagcxInternalError;
+  flagcxIntraTestCoopGroupsKernel<<<4, 256, 0, *(mcStream_t *)stream>>>(
+      results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1387,11 +1500,12 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 }
 
 flagcxResult_t launchKernelTeam(flagcxDevComm_t devComm, int *results,
-                                   flagcxStream_t stream) {
-  if (!devComm || !results) return flagcxInternalError;
+                                flagcxStream_t stream) {
+  if (!devComm || !results)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxIntraTestTeamKernel
-      <<<1, FLAGCX_SIMT_WIDTH, 0, *(mcStream_t *)stream>>>(dc, results);
+  flagcxIntraTestTeamKernel<<<1, FLAGCX_SIMT_WIDTH, 0,
+                              *(mcStream_t *)stream>>>(dc, results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1405,7 +1519,8 @@ flagcxResult_t launchKernelTeam(flagcxDevComm_t devComm, int *results,
 // Signal all inter peers, wait for signals from all inter peers, flush.
 // ---------------------------------------------------------------------------
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
-    flagcxInterTestWaitSignalFlushKernel(flagcxDevComm devComm) {
+    flagcxInterTestWaitSignalFlushKernel(flagcxDevComm devComm,
+                                         uint64_t *results, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -1417,42 +1532,74 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
 
-    // Reset signal slot 0
-    net.resetSignal(0);
-    uint64_t s0 = net.readSignal(0);
-    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    const int sig = legacySignalId(FlagcxTestWaitFlush, FLAGCX_BLOCK_IDX_X,
+                                   FLAGCX_GRID_DIM_X);
+    flagcxTestSignalDelay(myRank, FLAGCX_BLOCK_IDX_X, skew);
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      unsigned observed = 0;
+      for (int b = 0; b < FLAGCX_GRID_DIM_X; ++b)
+        if (b != FLAGCX_BLOCK_IDX_X)
+          observed +=
+              atomicAdd((unsigned int *)(results +
+                                         b * kFlagcxTestWaitResultWords + 2),
+                        0u) != 0;
+      results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 3] = observed;
+    }
+    // The matching remote CTA cannot send until this slot is initialized.
+    if (FLAGCX_THREAD_IDX_X == 0)
+      net.resetSignal(sig);
+    flagcxCoopBlock{}.sync();
+    if (FLAGCX_THREAD_IDX_X == 0)
+      results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords] =
+          net.readSignal(sig);
+    bar.sync(flagcxDeviceMemoryOrderAcqRel);
 
     // Signal all inter peers
-    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
-    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+    int tid = FLAGCX_THREAD_IDX_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X;
     for (int peer = tid; peer < nRanks; peer += nthreads)
       if (peer < intraBase || peer >= intraBase + intraSize)
         net.signal(flagcxTeamWorld(devComm), peer,
-                   flagcxDevNet_SignalInc{0}, flagcxCoopThread{});
+                   flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
+                   flagcxCoopThread{});
 
     // Wait for signals from all inter peers
     if (nInterRanks > 0)
-      net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+      net.waitSignal(flagcxCoopBlock{}, sig, (uint64_t)nInterRanks);
 
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 1] =
+          net.readSignal(sig);
+    }
     // Flush
     net.flush(flagcxCoopBlock{});
 
-    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    bar.sync(flagcxDeviceMemoryOrderAcqRel);
+    if (FLAGCX_THREAD_IDX_X == 0)
+      atomicAdd(
+          (unsigned int *)(results +
+                           FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 2),
+          1u);
+
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
-    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    bar.sync(flagcxDeviceMemoryOrderAcqRel);
   }
 }
 
 flagcxResult_t launchKernelNetWaitSignalFlush(flagcxDevComm_t devComm,
-                                              flagcxStream_t stream) {
-  if (!devComm) return flagcxInternalError;
+                                              flagcxStream_t stream,
+                                              uint64_t *results,
+                                              unsigned skew) {
+  if (!devComm || !results)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestWaitSignalFlushKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc);
+  flagcxInterTestWaitSignalFlushKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                         FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                         *(mcStream_t *)stream>>>(dc, results,
+                                                                    skew);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1481,14 +1628,15 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   }
 }
 
-flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm,
-                                           int *results, int nIters,
-                                           flagcxStream_t stream) {
-  if (!devComm || !results) return flagcxInternalError;
+flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm, int *results,
+                                        int nIters, flagcxStream_t stream) {
+  if (!devComm || !results)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestInterBarrierKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc, results, nIters);
+  flagcxInterTestInterBarrierKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(dc, results,
+                                                                 nIters);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1527,14 +1675,14 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   }
 }
 
-flagcxResult_t launchKernelWorldBarrier(flagcxDevComm_t devComm,
-                                           int *results,
-                                           flagcxStream_t stream) {
-  if (!devComm || !results) return flagcxInternalError;
+flagcxResult_t launchKernelWorldBarrier(flagcxDevComm_t devComm, int *results,
+                                        flagcxStream_t stream) {
+  if (!devComm || !results)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxInterTestWorldBarrierKernel
-      <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-         *(mcStream_t *)stream>>>(dc, results);
+  flagcxInterTestWorldBarrierKernel<<<FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                      *(mcStream_t *)stream>>>(dc, results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
@@ -1552,14 +1700,16 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(1)
   flagcxDevNet net(devComm, 0);
   results[0] = (devComm.getContextCount() > 0) ? 1 : 0;
   results[1] = devComm.getIntraSize();
+  results[2] = devComm.getContextCount();
 }
 
 flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
-                                       flagcxStream_t stream) {
-  if (!devComm || !results) return flagcxInternalError;
+                                          flagcxStream_t stream) {
+  if (!devComm || !results)
+    return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  flagcxDevNetGetFromCommKernel
-      <<<1, 1, 0, *(mcStream_t *)stream>>>(dc, results);
+  flagcxDevNetGetFromCommKernel<<<1, 1, 0, *(mcStream_t *)stream>>>(dc,
+                                                                      results);
   mcError_t err = mcGetLastError();
   return err == mcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
