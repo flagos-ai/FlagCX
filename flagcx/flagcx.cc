@@ -5210,8 +5210,22 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
   if (comm->initRollbackPending || comm->pluginRollbackOnly)
     return flagcxInvalidUsage;
-  if (!useHomoComm(comm) || comm->heteroComm != NULL)
-    return flagcxNotSupported;
+  bool gdaAborted = false;
+#if defined(FLAGCX_USE_GDA)
+  flagcxDevComm_t gda = comm->devNetCommHandle != nullptr
+                            ? comm->devNetCommHandle
+                            : comm->pendingDevCommCleanup;
+  if (gda != nullptr && gda->gdaHostOwner != nullptr) {
+    FLAGCXCHECK(flagcxDevNetGda.abortComm(gda));
+    gdaAborted = true;
+  }
+#endif
+  // GDA cancellation must reach device waits without consuming native owners.
+  // Other heterogeneous Abort paths retain their existing unsupported result.
+  if (!useHomoComm(comm) || comm->heteroComm != nullptr)
+    return gdaAborted ? flagcxSuccess : flagcxNotSupported;
+  if (gdaAborted && comm->homoComm == nullptr)
+    return flagcxSuccess;
   int expected = 0;
   if (!__atomic_compare_exchange_n(&comm->lifecycleRunning, &expected, 1, false,
                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -5359,6 +5373,23 @@ flagcxResult_t flagcxCommFifoBuffer(const flagcxComm_t comm, int contextId,
 static flagcxResult_t
 flagcxCommQueryActiveAsyncError(flagcxComm_t comm, flagcxResult_t *asyncError) {
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
+#if defined(FLAGCX_USE_GDA)
+  flagcxDevComm_t gda = comm->devNetCommHandle != nullptr
+                            ? comm->devNetCommHandle
+                            : comm->pendingDevCommCleanup;
+  if (gda != nullptr && gda->gdaHostOwner != nullptr) {
+    flagcxResult_t gdaError = flagcxDevNetGda.pollError(gda);
+    if (gdaError != flagcxSuccess) {
+      *asyncError = gdaError;
+      return flagcxSuccess;
+    }
+    // An exclusively GDA communicator can have no vendor/proxy state.
+    if (comm->homoComm == nullptr && comm->heteroComm == nullptr) {
+      *asyncError = flagcxSuccess;
+      return flagcxSuccess;
+    }
+  }
+#endif
 
   if (comm->heteroComm != nullptr && (!useHomoComm(comm) || useHeteroComm())) {
     flagcxResult_t result = flagcxSuccess;
