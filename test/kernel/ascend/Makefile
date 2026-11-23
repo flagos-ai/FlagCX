@@ -49,7 +49,7 @@ $(OBJDIR)/device_api.o: device_api.asc
 # the IPC pass). Same flags as the device_api
 # object: the bisheng pass links the device image inside -c, so an
 # undefined trap reference fails HERE, not at test link.
-$(OBJDIR)/device_ir.o: device_ir.asc
+$(OBJDIR)/device_ir.o: device_ir.asc ../include/device_signal_test_layout.h
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling device_ir.asc (Ascend/CANN)"
 	@$(DEVICE_COMPILER) $(ASCEND_TEST_FLAGS) -o $@ $< $(ALL_INCLUDES) \
