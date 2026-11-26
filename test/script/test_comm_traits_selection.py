@@ -14,6 +14,54 @@ CXX = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class CommTraitsSelectionTest(unittest.TestCase):
+    def test_aclshmem_net_accepts_legacy_and_shared_resource_constructors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "shmem.h").write_text("#pragma once\n")
+            sync_header = root / "host/data_plane/shmem_host_p2p_sync.h"
+            sync_header.parent.mkdir(parents=True)
+            sync_header.write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "inline uint64_t util_get_ffts_config() { return 0; }\n"
+            )
+            # Compile the real public wrapper and ACLSHMEM traits. Only the
+            # vendor host headers are shimmed; no transport calls are executed.
+            source = root / "test.cpp"
+            source.write_text("""
+#include "device_api/flagcx_device.h"
+#include <cassert>
+#include <initializer_list>
+#include <type_traits>
+static_assert(std::is_same<DeviceAPI, CommTraits<AclshmemBackend>>::value,
+              "incorrect ACLSHMEM backend selected");
+int main() {
+  flagcxDevComm comm;
+  flagcxDevNet legacy(comm, 0);
+  assert(legacy.getResourceSharingMode() == flagcxDevNetResourceSharingDevice);
+  for (auto mode : {flagcxDevNetResourceSharingDevice,
+                    flagcxDevNetResourceSharingBlock,
+                    flagcxDevNetResourceSharingThread}) {
+    DeviceAPI::Net native(comm._commBase, 3, mode);
+    flagcxDevNet wrapped(comm, 0, mode);
+    assert(native.getContextId() == 3);
+    assert(native.getResourceSharingMode() == mode);
+    assert(wrapped.getResourceSharingMode() == mode);
+  }
+}
+""")
+            repo = TRAITS.parents[3]
+            result = subprocess.run(
+                [CXX, "-std=c++17", "-DUSE_ASCEND_ADAPTOR",
+                 "-DFLAGCX_COMM_TRAITS_SHMEM", "-DFLAGCX_DEVICE_COMPILE",
+                 "-D__clang_llvm_bitcode_lib__", "-I" + str(root),
+                 "-I" + str(repo / "flagcx/include"),
+                 "-I" + str(repo / "flagcx/adaptor/include"),
+                 str(source), "-o", str(root / "test")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(root / "test")], check=True)
+
     def test_nccl_fallback_defines_complete_default_traits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
