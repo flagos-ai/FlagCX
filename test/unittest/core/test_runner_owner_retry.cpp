@@ -297,6 +297,8 @@ TEST_F(C2cScratchCompletion, MissingSubmissionQueryRetainsNativeOwner) {
 TEST_F(IpcLifecycleMock, UniRunnerScratchIsRetainedWhenFreeFails) {
   addTransport();
   comm->uniRunnerKernelSupported = true;
+  comm->uniRunnerCapabilitiesPrepared = true;
+  comm->uniRunnerDeviceControlSupported = true;
   device.deviceMalloc = [](void **p, size_t bytes, flagcxMemType_t,
                            flagcxStream_t) {
     *p = calloc(1, bytes);
@@ -319,6 +321,8 @@ TEST_F(IpcLifecycleMock, UniRunnerScratchIsRetainedWhenFreeFails) {
 TEST_F(IpcLifecycleMock, UniRunnerPartialStreamCreationRetainsFirstOwner) {
   addTransport();
   comm->uniRunnerKernelSupported = true;
+  comm->uniRunnerCapabilitiesPrepared = true;
+  comm->uniRunnerDeviceControlSupported = true;
   device.streamCreate = [](flagcxStream_t *stream) {
     if (++active->syncs == 2)
       return flagcxNotSupported;
@@ -337,6 +341,45 @@ TEST_F(IpcLifecycleMock, UniRunnerPartialStreamCreationRetainsFirstOwner) {
   failDevice = false;
   EXPECT_EQ(cleanupUniRunner(comm), flagcxSuccess);
   EXPECT_EQ(state.redStream, nullptr);
+}
+
+TEST_F(IpcLifecycleMock, UniRunnerMissingDeviceControlDoesNotStartInvocation) {
+  addTransport();
+  comm->uniRunnerKernelSupported = true;
+  comm->uniRunnerCapabilitiesPrepared = true;
+  comm->uniRunnerDeviceControlSupported = false;
+  EXPECT_EQ(initUniRunner(comm, nullptr), flagcxNotSupported);
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  EXPECT_EQ(state.fifo, nullptr);
+  EXPECT_EQ(state.ipcFifo, nullptr);
+  EXPECT_EQ(state.redStream, nullptr);
+  EXPECT_EQ(state.cpyStream, nullptr);
+}
+
+TEST_F(IpcLifecycleMock, UniRunnerFlagPoolCleanupRetainsPendingOwnerAndSize) {
+  addTransport();
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  auto &pool = state.streamFlagPool;
+  pool.buffer = calloc(1, sizeof(uint64_t));
+  pool.addresses = (void **)calloc(1, sizeof(void *));
+  ASSERT_NE(pool.buffer, nullptr);
+  ASSERT_NE(pool.addresses, nullptr);
+  pool.addresses[0] = pool.buffer;
+  pool.capacity = 1;
+  state.streamFlagsSize = 1;
+  void *original = pool.buffer;
+  failFree = true;
+  freeError = flagcxInProgress;
+  EXPECT_EQ(cleanupUniRunnerPersistentState(&state), flagcxInProgress);
+  EXPECT_EQ(pool.buffer, original);
+  EXPECT_EQ(pool.capacity, 1u);
+  EXPECT_EQ(state.streamFlagsSize, 1u);
+  failFree = false;
+  ASSERT_EQ(cleanupUniRunnerPersistentState(&state), flagcxSuccess);
+  EXPECT_EQ(pool.buffer, nullptr);
+  EXPECT_EQ(pool.addresses, nullptr);
+  EXPECT_EQ(state.streamFlagsSize, 0u);
+  EXPECT_EQ(frees.size(), 1u);
 }
 
 TEST_F(IpcLifecycleMock, UniRunnerCleanupDetachesCompletedBorrowedStream) {
