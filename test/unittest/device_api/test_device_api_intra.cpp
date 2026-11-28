@@ -471,8 +471,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   interOnlyReqs.interBarrierCount = 1;
   auto &interOnlyComm = resources.interOnlyComm;
   resources.check(flagcxDevCommCreate(comm, &interOnlyReqs, &interOnlyComm));
-  resources.check(flagcxDevCommDestroy(comm, interOnlyComm));
-  interOnlyComm = nullptr;
+  resources.check(resources.destroyDevComm(interOnlyComm));
 #endif
   resources.check(resources.finish());
   return globalPass ? 0 : 1;

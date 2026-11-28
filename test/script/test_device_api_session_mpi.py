@@ -51,6 +51,75 @@ double MPI_Wtime();
 @unittest.skipUnless(shutil.which("mpic++") and shutil.which("mpirun"),
                      "MPI compiler and launcher are required")
 class DeviceApiSessionMpiTest(unittest.TestCase):
+    def test_explicit_devcomm_destroy_saves_local_progress_before_agreement(self):
+        original = (ROOT / "test/unittest/device_api/test_device_api_intra.cpp").read_text()
+        start = original.index("  auto &interOnlyComm = resources.interOnlyComm;")
+        block = original[start:original.index("\n#endif", start)]
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            source = directory / "destroy.cpp"
+            source.write_text('''
+#include "device_api_test_session.hpp"
+static int rank, injected, destroys;
+static bool live;
+flagcxResult_t flagcxDevCommCreateSized(flagcxComm_t,
+    const flagcxDevCommRequirements *, size_t, flagcxDevComm_t *view) {
+  *view = reinterpret_cast<flagcxDevComm_t>(1);
+  live = true;
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxDevCommDestroy(flagcxComm_t, flagcxDevComm_t) {
+  ++destroys;
+  if (!live) return flagcxInvalidUsage;
+  if (rank == 1 && injected != flagcxSuccess) return (flagcxResult_t)injected;
+  live = false;
+  return flagcxSuccess;
+}
+int main(int argc, char **argv) {
+  MPI_Init(&argc, &argv);
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  injected = std::atoi(argv[1]);
+  const bool retained = rank == 1 && injected != flagcxSuccess;
+  flagcxComm_t comm = nullptr;
+  flagcxDevCommRequirements interOnlyReqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  DeviceApiTestSession resources;
+  int observed = 0;
+  try {
+''' + block + '''
+  } catch (const DeviceApiTestFailure &error) {
+    observed = error.status;
+  }
+  int bad = observed != injected || (resources.interOnlyComm != nullptr) != retained;
+  injected = flagcxSuccess;
+  resources.check(resources.destroyDevComm(resources.interOnlyComm));
+  bad |= resources.interOnlyComm != nullptr || live || destroys != (retained ? 2 : 1);
+  int common = 0;
+  MPI_Allreduce(&bad, &common, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Finalize();
+  return common;
+}
+''')
+            binary = directory / "destroy"
+            includes = [ROOT / "test/fixtures", ROOT / "flagcx/include",
+                        ROOT / "flagcx/adaptor/include"]
+            compiled = subprocess.run(
+                ["mpic++", "-std=c++17", "-O2", "-DFLAGCX_COMM_TRAITS_DEFAULT",
+                 "-DOMPI_SKIP_MPICXX", "-DMPICH_SKIP_MPICXX",
+                 *[f"-I{path}" for path in includes], str(source), "-o", str(binary)],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            env = {**os.environ, "OMPI_ALLOW_RUN_AS_ROOT": "1",
+                   "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+                   "OMPI_MCA_rmaps_base_oversubscribe": "1",
+                   "OMPI_MCA_pml": "ob1", "OMPI_MCA_btl": "self,tcp"}
+            for ranks in (2, 4):
+                for status in (0, 6, 7):
+                    with self.subTest(ranks=ranks, status=status):
+                        result = subprocess.run(
+                            ["mpirun", "-np", str(ranks), str(binary), str(status)],
+                            env=env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_rank_local_diagnostic_readback_converges_on_every_rank(self):
         original = (ROOT / "test/unittest/device_api/test_device_ir_unified_intra.cpp").read_text()
         start = original.index("      flagcxResult_t readbackStatus =")

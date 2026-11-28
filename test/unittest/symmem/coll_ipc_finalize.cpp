@@ -457,7 +457,101 @@ TEST_F(IpcFinalizeBootstrapTest,
   destroyAcrossRanks();
 }
 
-class DeviceApiSessionMpi : public IpcFinalizeBootstrapTest {};
+class DeviceApiSessionMpi : public IpcFinalizeBootstrapTest {
+public:
+  inline static DeviceApiSessionMpi *session;
+  int devCreates = 0, failCreateAt = 0, devDestroys[3] = {};
+  flagcxResult_t devDestroyResult = flagcxSuccess;
+
+  void configureDevComms(DeviceApiTestSession &resources) {
+    session = this;
+    addTransport();
+    // Exercise Default backend retirement on every rank, not only rank zero.
+    if (rank != 0) {
+      void *buffer = nullptr;
+      ASSERT_EQ(flagcxCommAllocInternalBuffer(comm, &buffer, 64,
+                                              flagcxInternalBufferDevice),
+                flagcxSuccess);
+    }
+    backend.kind = flagcxDevApiDefault;
+    backend.name = "default";
+    backend.devCommCreate = [](flagcxComm_t, const flagcxDevCommRequirements *,
+                               size_t, flagcxDevComm_t) {
+      return ++session->devCreates == session->failCreateAt ? flagcxRemoteError
+                                                            : flagcxSuccess;
+    };
+    backend.devCommDestroy = [](flagcxComm_t, flagcxDevComm_t view) {
+      ++session->devDestroys[view->devCommId];
+      return view->devCommId == 2 ? session->devDestroyResult : flagcxSuccess;
+    };
+    resources.comm = comm;
+    resources.initialized = true;
+  }
+
+  void partialDevCommDestroy(flagcxResult_t injected) {
+    DeviceApiTestSession resources;
+    configureDevComms(resources);
+    flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    ASSERT_EQ(flagcxDevCommCreate(comm, &reqs, &resources.devComm),
+              flagcxSuccess);
+    ASSERT_EQ(flagcxDevCommCreate(comm, &reqs, &resources.interOnlyComm),
+              flagcxSuccess);
+    auto retained = resources.interOnlyComm;
+    // Other ranks retire their handle; rank one reports a local failure.
+    comm->ipcClosingImports = rank == 1;
+    devDestroyResult = rank == 1 ? injected : flagcxSuccess;
+    flagcxResult_t observed = flagcxSuccess;
+    try {
+      resources.check(resources.destroyDevComm(resources.interOnlyComm));
+    } catch (const DeviceApiTestFailure &failure) {
+      observed = failure.status;
+    }
+    EXPECT_EQ(observed, injected);
+    EXPECT_EQ(resources.interOnlyComm, rank == 1 ? retained : nullptr);
+    EXPECT_NE(resources.devComm, nullptr);
+    comm->ipcClosingImports = false;
+    devDestroyResult = flagcxSuccess;
+    EXPECT_EQ(resources.finish(), flagcxSuccess);
+    comm = resources.comm;
+    EXPECT_EQ(comm, nullptr);
+    EXPECT_EQ(resources.interOnlyComm, nullptr);
+    EXPECT_EQ(resources.devComm, nullptr);
+    EXPECT_EQ(devDestroys[1], 1);
+    EXPECT_EQ(devDestroys[2], rank == 1 ? 2 : 1);
+  }
+};
+
+TEST_F(DeviceApiSessionMpi, PartialSecondCreationClosesOwnersInReverseOrder) {
+  DeviceApiTestSession resources;
+  configureDevComms(resources);
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  ASSERT_EQ(flagcxDevCommCreate(comm, &reqs, &resources.devComm),
+            flagcxSuccess);
+  failCreateAt = rank == 1 ? 2 : 0;
+  flagcxResult_t observed = flagcxSuccess;
+  try {
+    resources.check(flagcxDevCommCreate(comm, &reqs, &resources.interOnlyComm));
+  } catch (const DeviceApiTestFailure &failure) {
+    observed = failure.status;
+  }
+  EXPECT_EQ(observed, flagcxRemoteError);
+  EXPECT_EQ(resources.interOnlyComm == nullptr, rank == 1);
+  EXPECT_EQ(resources.finish(), flagcxSuccess);
+  comm = resources.comm;
+  EXPECT_EQ(comm, nullptr);
+  EXPECT_EQ(resources.devComm, nullptr);
+  EXPECT_EQ(resources.interOnlyComm, nullptr);
+  EXPECT_EQ(devDestroys[1], 1);
+  EXPECT_EQ(devDestroys[2], rank == 1 ? 0 : 1);
+}
+
+TEST_F(DeviceApiSessionMpi, PeerDestroyErrorDoesNotRetryConsumedHandles) {
+  partialDevCommDestroy(flagcxRemoteError);
+}
+
+TEST_F(DeviceApiSessionMpi, PeerDestroyProgressDoesNotRetryConsumedHandles) {
+  partialDevCommDestroy(flagcxInProgress);
+}
 
 TEST_F(DeviceApiSessionMpi, RankLocalCreationErrorClosesEveryComm) {
   addTransport();

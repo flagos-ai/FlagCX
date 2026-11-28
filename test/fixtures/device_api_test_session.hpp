@@ -69,6 +69,16 @@ struct DeviceApiTestSession {
     return result;
   }
 
+  flagcxResult_t destroyDevComm(flagcxDevComm_t &view) {
+    if (view == nullptr)
+      return flagcxSuccess;
+    flagcxResult_t result = flagcxDevCommDestroy(comm, view);
+    // Local success consumes the handle even if a peer later reports failure.
+    if (result == flagcxSuccess)
+      view = nullptr;
+    return result;
+  }
+
   flagcxResult_t closePhase() {
     switch (phase) {
       case 0:
@@ -120,13 +130,11 @@ struct DeviceApiTestSession {
         return result;
       }
       case 3:
-        for (auto *view : {&devComm, &interOnlyComm}) {
-          if (*view == nullptr)
-            continue;
-          flagcxResult_t result = flagcxDevCommDestroy(comm, *view);
+        // Active DevComm IDs form a stack: release the newest owner first.
+        for (auto *view : {&interOnlyComm, &devComm}) {
+          flagcxResult_t result = destroyDevComm(*view);
           if (result != flagcxSuccess)
             return result;
-          *view = nullptr;
         }
         return flagcxSuccess;
       case 4:
