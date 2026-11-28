@@ -79,6 +79,74 @@ TEST_F(IpcLifecycleMock,
   EXPECT_EQ(finalizeCalls, 2);
 }
 
+class UnsupportedAbortRetry : public IpcLifecycleMock {
+public:
+  void verifyPendingFinalize() {
+    comm->homoComm = (flagcxInnerComm_t)0x9000;
+    comm->homoInterComm = (flagcxInnerComm_t)0xa000;
+    sdk.commFinalize = [](flagcxInnerComm_t inner) {
+      ++active->finalizeCalls;
+      return inner == (flagcxInnerComm_t)0xa000 ? flagcxInProgress
+                                                : flagcxSuccess;
+    };
+    asyncResult = flagcxInProgress;
+    ASSERT_EQ(flagcxCommFinalize(comm), flagcxInProgress);
+    ASSERT_TRUE(comm->nativeCatalogReady);
+    ASSERT_EQ(comm->nativeOwnerCount, 2u);
+    ASSERT_EQ(comm->nativeFinalizeIndex, 1u);
+    ASSERT_EQ(comm->finalizePhase, 7);
+    auto *catalog = comm->nativeOwners;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      EXPECT_EQ(flagcxCommAbort(comm), flagcxNotSupported);
+      EXPECT_TRUE(comm->closing);
+      EXPECT_FALSE(comm->abortStarted);
+      EXPECT_TRUE(comm->nativeCatalogReady);
+      EXPECT_EQ(comm->nativeOwners, catalog);
+      EXPECT_EQ(comm->nativeOwnerCount, 2u);
+      EXPECT_EQ(comm->nativeFinalizeIndex, 1u);
+      EXPECT_EQ(comm->finalizePhase, 7);
+      EXPECT_EQ(comm->abortIndex, 0u);
+    }
+    asyncResult = flagcxSuccess;
+    EXPECT_EQ(flagcxCommFinalize(comm), flagcxSuccess);
+    EXPECT_EQ(finalizeCalls,
+              2); // Accepted native Finalize calls are not repeated.
+    destroySuccessfully();
+    EXPECT_EQ(destroyCalls, 2);
+  }
+};
+
+TEST_F(UnsupportedAbortRetry, MissingAbortPreservesPendingFinalizeCatalog) {
+  sdk.commAbort = nullptr;
+  verifyPendingFinalize();
+}
+
+TEST_F(UnsupportedAbortRetry, UnsupportedAbortPreservesPendingFinalizeCatalog) {
+  sdk.commAbort = [](flagcxInnerComm_t) { return flagcxNotSupported; };
+  verifyPendingFinalize();
+}
+
+TEST_F(IpcLifecycleMock, BatchPutRejectsParentClosedBeforeChildQuiescence) {
+  addTransport();
+  failDevice = true;
+  ASSERT_EQ(flagcxCommFinalize(comm), flagcxRemoteError);
+  EXPECT_TRUE(comm->closing);
+  EXPECT_EQ(comm->finalizePhase, 0);
+  EXPECT_FALSE(comm->heteroComm->closeStarted);
+  EXPECT_FALSE(comm->heteroComm->registrationsClosed);
+  EXPECT_FALSE(comm->heteroComm->importsClosedConfirmed);
+  EXPECT_EQ(
+      flagcxBatchPut(comm, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0),
+      flagcxInvalidUsage);
+  const size_t offsets[] = {0}, sizes[] = {8};
+  const int mrIndexes[] = {0};
+  EXPECT_EQ(
+      flagcxBatchPut(comm, 0, offsets, offsets, sizes, mrIndexes, mrIndexes, 1),
+      flagcxInvalidUsage);
+  failDevice = false;
+  EXPECT_EQ(flagcxCommFinalize(comm), flagcxSuccess);
+}
+
 TEST_F(IpcLifecycleMock, HeterogeneousAbortDoesNotConsumeNativeOwner) {
   addTransport();
   comm->homoComm = (flagcxInnerComm_t)0x9000;

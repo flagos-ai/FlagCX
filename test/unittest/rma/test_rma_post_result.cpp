@@ -993,6 +993,39 @@ TEST_F(RmaSharedTransportFixture, IpcGetCompletesWithoutSendComm) {
   EXPECT_EQ(proxy_.rmaError, 0);
 }
 
+TEST_F(RmaSharedTransportFixture,
+       PublicBatchPutRejectsClosedParentWhileInternalProducersDrain) {
+  flagcxComm parent = {};
+  parent.commType = flagcxCommunicatorHybrid;
+  parent.heteroComm = &comm_;
+  parent.closing = true;
+  comm_.ownerComm = &parent;
+  const size_t offsets[] = {0}, sizes[] = {8};
+  const int mrIndexes[] = {0};
+  EXPECT_EQ(flagcxBatchPut(&parent, 0, offsets, offsets, sizes, mrIndexes,
+                           mrIndexes, 1),
+            flagcxInvalidUsage);
+  EXPECT_EQ(pi_, 0u);
+  EXPECT_EQ(opSeq_, 0u);
+  EXPECT_EQ(ring_[0], nullptr);
+  // Work accepted before parent closure can still publish while draining.
+  EXPECT_EQ(flagcxHeteroBatchPut(&comm_, 0, offsets, offsets, sizes, mrIndexes,
+                                 mrIndexes, 1),
+            flagcxSuccess);
+  parent.closing = false;
+  EXPECT_EQ(flagcxBatchPut(&parent, 0, offsets, offsets, sizes, mrIndexes,
+                           mrIndexes, 1),
+            flagcxSuccess);
+  EXPECT_EQ(pi_, 2u);
+  Progress();
+  EXPECT_EQ(mockDataPosts, 2);
+  for (int i = 0; i < mockRequestCount; ++i)
+    mockRequests[i].done = 1;
+  Progress();
+  EXPECT_EQ(doneSeq_, 2u);
+  comm_.ownerComm = nullptr;
+}
+
 TEST_F(RmaSharedTransportFixture, PartialBatchDrainsPrefixThenRetriesSuffix) {
   net_.iputBatch = mockPutBatch;
   mockBatchPosted = 2;

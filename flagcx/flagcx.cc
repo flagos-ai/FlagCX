@@ -5099,6 +5099,8 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
     return flagcxInProgress;
   flagcxResult_t result = flagcxSuccess;
   bool wasClosing = comm->closing;
+  bool hadNativeCatalog = comm->nativeCatalogReady;
+  unsigned int wasAbortIndex = comm->abortIndex;
   comm->closing = true;
   FLAGCXCHECKGOTO(flagcxCommCatalogNativeOwners(comm), result, exit);
   while (comm->abortIndex < comm->nativeOwnerCount) {
@@ -5123,10 +5125,15 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
 exit:
   if (result == flagcxNotSupported && !comm->abortStarted) {
     comm->closing = wasClosing;
-    free(comm->nativeOwners);
-    comm->nativeOwners = NULL;
-    comm->nativeOwnerCount = comm->nativeFinalizeIndex = comm->abortIndex = 0;
-    comm->nativeCatalogReady = false;
+    // A pending Finalize owns its catalog and accepted SDK-close progress.
+    // Discard only a catalog created by this unsupported Abort attempt.
+    if (!hadNativeCatalog) {
+      free(comm->nativeOwners);
+      comm->nativeOwners = NULL;
+      comm->nativeOwnerCount = comm->nativeFinalizeIndex = 0;
+      comm->nativeCatalogReady = false;
+    }
+    comm->abortIndex = wasAbortIndex;
   }
   comm->lastResult = result;
   __atomic_store_n(&comm->lifecycleRunning, 0, __ATOMIC_RELEASE);
@@ -5733,6 +5740,7 @@ flagcxResult_t flagcxBatchPut(flagcxComm_t comm, int peer,
                               const size_t *dstOffsets, const size_t *sizes,
                               const int *srcMrIdxs, const int *dstMrIdxs,
                               size_t count) {
+  FLAGCXCHECK(flagcxCommCheckSubmission(comm));
   if (comm == NULL || comm->heteroComm == NULL)
     return flagcxInvalidArgument;
   return flagcxHeteroBatchPut(comm->heteroComm, peer, srcOffsets, dstOffsets,
