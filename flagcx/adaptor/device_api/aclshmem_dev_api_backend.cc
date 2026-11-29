@@ -17,6 +17,13 @@
 #include <new>
 #include <pthread.h>
 
+// Host-visible size query from device_api_host_helpers.asc.
+#ifdef COMPILE_KERNEL_HOST
+extern "C" size_t flagcxDevNetSizeOf();
+#else
+static size_t flagcxDevNetSizeOf() { return 0; }
+#endif
+
 // flagcx_device_core.h casts the adaptor handle straight onto the trait Comm;
 // the two layouts must agree byte for byte.
 static_assert(sizeof(flagcxShmemCommInternal) ==
@@ -149,18 +156,24 @@ static flagcxResult_t aclshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
                                   flagcxMemcpyHostToDevice, NULL, NULL),
       res, fail);
 
-  // The IR builds one flagcxDevNet per launch from this bytes-identical
-  // host image: { Comm _dc; int _contextId; int _nInterPeers;
-  //   unsigned int *_gridBarrierState; }
+  // Materialize the cached flagcxDevNet array from this host image, matching
+  // the Net base (including sharing mode) and the wrapper's trailing fields.
   if (hostCopy._contextCount > 0) {
     using Comm = CommTraits<AclshmemBackend>::Comm;
     struct HostNet {
       Comm _dc;
       int _contextId;
+      flagcxDevNetResourceSharingMode_t _sharingMode;
       int _nInterPeers;
       unsigned int *_gridBarrierState;
     };
-    size_t netSize = sizeof(HostNet);
+    size_t netSize = flagcxDevNetSizeOf();
+    if (netSize == 0)
+      netSize = sizeof(HostNet);
+    if (netSize != sizeof(HostNet)) {
+      res = flagcxInternalError;
+      goto fail;
+    }
     size_t netArraySize = (size_t)hostCopy._contextCount * netSize;
     FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&netDevPtr, netArraySize,
                                                 flagcxMemDevice, NULL),
@@ -173,6 +186,7 @@ static flagcxResult_t aclshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
       memset(&hn, 0, sizeof(hn));
       hn._dc = hostCopy._commBase;
       hn._contextId = i;
+      hn._sharingMode = flagcxDevNetResourceSharingDevice;
       hn._nInterPeers = hostCopy._nInterPeers;
       // Barriers use gridSyncState inside the trait Comm; the per-block
       // sense-reversing array is only used by the default backend.

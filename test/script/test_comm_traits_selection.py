@@ -26,16 +26,68 @@ class CommTraitsSelectionTest(unittest.TestCase):
             )
             # Compile the real public wrapper and ACLSHMEM traits. Only the
             # vendor host headers are shimmed; no transport calls are executed.
+            # Read the production host images too: matching total size alone
+            # cannot detect a misplaced sharing field or wrong array stride.
+            images = []
+            for backend in ("nvshmem", "aclshmem", "xshmem"):
+                path = (TRAITS.parents[1] / "device_api" /
+                        f"{backend}_dev_api_backend.cc")
+                body = path.read_text()
+                start = body.index("    struct HostNet {")
+                end = body.index("    };", start) + len("    };")
+                images.append(body[start:end].replace(
+                    "HostNet", backend + "HostNet").replace("XshmemComm", "Comm"))
             source = root / "test.cpp"
             source.write_text("""
 #include "device_api/flagcx_device.h"
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 #include <type_traits>
 static_assert(std::is_same<DeviceAPI, CommTraits<AclshmemBackend>>::value,
               "incorrect ACLSHMEM backend selected");
+using Comm = DeviceAPI::Comm;
+""" + "\n".join(images) + """
+template <typename HostNet>
+void checkHostNetLayout(const flagcxDevComm &comm) {
+  static_assert(sizeof(HostNet) == sizeof(flagcxDevNet), "Net size mismatch");
+  static_assert(alignof(HostNet) == alignof(flagcxDevNet), "Net alignment mismatch");
+  static_assert(std::is_trivially_copyable<flagcxDevNet>::value,
+                "cached Net must support byte copying");
+  HostNet host[2] = {};
+  flagcxDevNet device[2] = {flagcxDevNet(comm, 0), flagcxDevNet(comm, 1)};
+#define CHECK_OFFSET(member) \\
+  assert(reinterpret_cast<const char *>(&host[0].member) - \\
+             reinterpret_cast<const char *>(&host[0]) == \\
+         reinterpret_cast<const char *>(&device[0].member) - \\
+             reinterpret_cast<const char *>(&device[0]))
+  CHECK_OFFSET(_dc);
+  CHECK_OFFSET(_contextId);
+  CHECK_OFFSET(_sharingMode);
+  CHECK_OFFSET(_nInterPeers);
+  CHECK_OFFSET(_gridBarrierState);
+#undef CHECK_OFFSET
+  unsigned int grid = 0;
+  for (int i = 0; i != 2; ++i) {
+    host[i]._dc = comm._commBase;
+    host[i]._contextId = i;
+    host[i]._sharingMode = flagcxDevNetResourceSharingDevice;
+    host[i]._nInterPeers = 3 + i;
+    host[i]._gridBarrierState = &grid;
+  }
+  std::memcpy(device, host, sizeof(host));
+  for (int i = 0; i != 2; ++i) {
+    assert(device[i].getContextId() == i);
+    assert(device[i].getResourceSharingMode() == flagcxDevNetResourceSharingDevice);
+    assert(device[i]._nInterPeers == 3 + i);
+    assert(device[i]._gridBarrierState == &grid);
+  }
+}
 int main() {
   flagcxDevComm comm;
+  checkHostNetLayout<nvshmemHostNet>(comm);
+  checkHostNetLayout<aclshmemHostNet>(comm);
+  checkHostNetLayout<xshmemHostNet>(comm);
   flagcxDevNet legacy(comm, 0);
   assert(legacy.getResourceSharingMode() == flagcxDevNetResourceSharingDevice);
   for (auto mode : {flagcxDevNetResourceSharingDevice,

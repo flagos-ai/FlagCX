@@ -142,29 +142,43 @@ TEST_F(GdaHostControl, PublicAbortPublishesCancellationWithoutVendorComm) {
   EXPECT_TRUE(events.empty());
 }
 
-TEST_F(GdaHostControl, PeerSnapshotFailureDoesNotStartGdaRetirement) {
-  auto *d = heapComm();
-  failPeerAt = 1;
-  EXPECT_EQ(flagcxDevCommDestroy(&comm, d), flagcxRemoteError);
-  EXPECT_EQ(events, (std::vector<int>{Converge}));
-  EXPECT_EQ(comm.devNetCommHandle, d);
-  EXPECT_TRUE(d->cleanupStarted);
-  EXPECT_EQ(d->gdaQuiesced, 0);
-  EXPECT_EQ(flagcxDevCommDestroy(&comm, d), flagcxSuccess);
-}
-
 TEST_F(GdaHostControl,
        PeerDrainFailureRetainsAllRegistrationsForCollectiveRetry) {
   auto *d = heapComm();
-  failPeerAt = 2; // Snapshot agreement succeeds; the peer's GPU drain fails.
-  EXPECT_EQ(flagcxDevCommDestroy(&comm, d), flagcxRemoteError);
-  EXPECT_EQ(events, (std::vector<int>{Converge, Drain, Converge}));
+  void *gdaOwner = d->gdaHostOwner;
+  failPeerAt = 1; // The peer's GPU drain fails at the first agreement.
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, d), flagcxRemoteError);
+  EXPECT_EQ(events, (std::vector<int>{Drain, Converge}));
   EXPECT_EQ(comm.devNetCommHandle, nullptr);
   EXPECT_EQ(comm.pendingDevCommCleanup, d);
+  EXPECT_EQ(d->gdaHostOwner, gdaOwner);
+  EXPECT_TRUE(d->cleanupStarted);
   EXPECT_EQ(d->gdaQuiesced, 0);
-  peerStatus = flagcxSuccess;
-  EXPECT_EQ(flagcxDevCommDestroy(&comm, d), flagcxSuccess);
+  failPeerAt = 0;
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, d), flagcxSuccess);
   EXPECT_EQ(comm.pendingDevCommCleanup, nullptr);
+  EXPECT_EQ(std::count(events.begin(), events.end(), Qp), 1);
+  EXPECT_EQ(std::count(events.begin(), events.end(), Mr), 1);
+}
+
+TEST_F(GdaHostControl,
+       PeerQpRetirementFailureRetainsRegistrationsForCollectiveRetry) {
+  auto *d = heapComm();
+  void *gdaOwner = d->gdaHostOwner;
+  failPeerAt = 2; // GPU drain succeeds; the peer's QP retirement fails.
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, d), flagcxRemoteError);
+  EXPECT_EQ(events,
+            (std::vector<int>{Drain, Converge, Unpublish, Qp, Converge}));
+  EXPECT_EQ(comm.devNetCommHandle, nullptr);
+  EXPECT_EQ(comm.pendingDevCommCleanup, d);
+  EXPECT_EQ(d->gdaHostOwner, gdaOwner);
+  EXPECT_EQ(d->gdaQuiesced, 0);
+  failPeerAt = 0;
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, d), flagcxSuccess);
+  EXPECT_EQ(comm.pendingDevCommCleanup, nullptr);
+  EXPECT_EQ(std::count(events.begin(), events.end(), Unpublish), 1);
+  EXPECT_EQ(std::count(events.begin(), events.end(), Qp), 1);
+  EXPECT_EQ(std::count(events.begin(), events.end(), Mr), 1);
   auto qp = std::find(events.begin(), events.end(), Qp);
   auto mr = std::find(events.begin(), events.end(), Mr);
   ASSERT_NE(qp, events.end());
