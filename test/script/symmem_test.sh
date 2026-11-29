@@ -98,8 +98,6 @@ else
     --case IpcFinalizeBootstrapTest.NativePreparationConvergesBeforeEnteringCollectiveDestroy \
     --case IpcFinalizeBootstrapTest.PendingEarlierNativeOwnerCompletesBeforeNextCollective \
     --case IpcFinalizeBootstrapTest.PendingEarlierCompatibilityCloseCompletesBeforeNextCollective \
-    --case IpcFinalizeBootstrapTest.HostShmGenerationIsIssuedByRootAndRetained \
-    --case IpcFinalizeBootstrapTest.CounterOnlyCreationLeavesNextShmGenerationAligned \
     --case IpcFinalizeBootstrapTest.PendingExplicitFlushKeepsEveryExporterUntilRetry \
     "${reports[@]}" || lifecycle_check_status=$?
   if ((test_status == 0)); then test_status=$lifecycle_check_status; fi

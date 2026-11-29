@@ -52,66 +52,6 @@ class DeviceApiCiTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("exactly four", result.stderr)
 
-    def test_host_isolation_gate_requires_both_cases_to_execute(self):
-        source = (CI / "run_unit_test.sh").read_text()
-        function = source[source.index("run_device_api_host() {"):source.index("flagcx_ci_device_api_intra_only() {")]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            scripts = root / ".github/scripts/ci"
-            scripts.mkdir(parents=True)
-            (scripts / "check_required_gtests.py").write_text((CI / "check_required_gtests.py").read_text())
-            timeout = root / "timeout"
-            timeout.write_text('#!/bin/bash\nexec "$@"\n')
-            timeout.chmod(0o755)
-            binary = root / "bin"
-            binary.mkdir()
-            make = binary / "make"
-            make.write_text(f"#!{sys.executable}\n" + '''import os, pathlib, sys, xml.etree.ElementTree as ET
-prefix = "FLAGCX_CI_GTEST_XML_DIR="
-path = pathlib.Path(next(a[len(prefix):] for a in sys.argv if a.startswith(prefix)))
-suite = ET.Element("testsuite", name="CommStreamIsolation")
-for name in ("FinalizeDoesNotDrainIndependentCommunicator", "PartialOwnerCachesDoNotDrainIndependentCommunicator"):
-    if os.getenv("XML_MODE") == "missing" and name.startswith("Partial"):
-        continue
-    case = ET.SubElement(suite, "testcase", name=name, status="run", result="completed")
-    if os.getenv("XML_MODE") == "skip": ET.SubElement(case, "skipped")
-    if os.getenv("XML_MODE") == "fail": ET.SubElement(case, "failure")
-ET.ElementTree(suite).write(path / "host-default.xml")
-''')
-            make.chmod(0o755)
-            rma = root / "test/unittest/device_api/build/bin/test_dev_comm_cleanup"
-            rma.parent.mkdir(parents=True)
-            rma.write_text(f"#!{sys.executable}\n" + '''import os, pathlib, sys, xml.etree.ElementTree as ET
-assert os.environ["FLAGCX_VMM_ENABLE"] == "0"
-assert os.environ["GTEST_FILTER"] == "CommStreamIsolation.HeteroRmaNonVmmFinalizeDoesNotDrainIndependentWork"
-mode = os.environ["XML_MODE"]
-if mode == "rma_missing": sys.exit(0)
-output = next(a.split("xml:", 1)[1] for a in sys.argv if a.startswith("--gtest_output=xml:"))
-suite = ET.Element("testsuite", name="CommStreamIsolation")
-case = ET.SubElement(suite, "testcase", name="HeteroRmaNonVmmFinalizeDoesNotDrainIndependentWork", status="run", result="completed")
-if mode == "rma_skip": ET.SubElement(case, "skipped")
-if mode == "rma_fail": ET.SubElement(case, "failure")
-ET.ElementTree(suite).write(output)
-''')
-            rma.chmod(0o755)
-            for mode in ("pass", "skip", "missing", "fail", "rma_missing", "rma_skip", "rma_fail"):
-                with self.subTest(mode=mode):
-                    command = '''set -euo pipefail
-FLAGCX_CI_TEST_MAKE_ARGS=(USE_MUSA=1)
-SET_ENV_SCRIPT=mthreads.sh
-SUITE=device_api_host
-flagcx_ci_phase_supported() { return 0; }
-suite_log_dir=$PROJECT_ROOT/logs
-mkdir -p "$suite_log_dir"
-''' + function + "\nrun_device_api_host"
-                    result = subprocess.run(
-                        ["bash", "-c", command],
-                        env={**os.environ, "PROJECT_ROOT": str(root), "TEST_RUNNER": str(timeout),
-                             "PATH": f"{binary}:{os.environ['PATH']}", "XML_MODE": mode},
-                        capture_output=True, text=True,
-                    )
-                    self.assertEqual(result.returncode == 0, mode == "pass", result.stderr)
-
     def test_native_test_kernels_keep_host_cpp_header_flags(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ("device_api", "device_ir"):

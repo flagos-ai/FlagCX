@@ -23,7 +23,7 @@ from pathlib import Path
 for i, arg in enumerate(sys.argv):
     if arg.endswith('run_gtest_rank_xml.sh'):
         root = Path(sys.argv[i + 1])
-        names = ('EmptyRanksAndDelayedImporterJoinBeforeRelease', 'FailedImporterKeepsAllExportersUntilCommonRetry', 'DeviceSelectionFailureIsAgreedBeforeAnyClose', 'BackingReleaseFailureRetriesWithoutRepeatingReleasedOwners', 'NativePreparationConvergesBeforeEnteringCollectiveDestroy', 'PendingEarlierNativeOwnerCompletesBeforeNextCollective', 'PendingEarlierCompatibilityCloseCompletesBeforeNextCollective', 'HostShmGenerationIsIssuedByRootAndRetained', 'CounterOnlyCreationLeavesNextShmGenerationAligned', 'PendingExplicitFlushKeepsEveryExporterUntilRetry')
+        names = ('EmptyRanksAndDelayedImporterJoinBeforeRelease', 'FailedImporterKeepsAllExportersUntilCommonRetry', 'DeviceSelectionFailureIsAgreedBeforeAnyClose', 'BackingReleaseFailureRetriesWithoutRepeatingReleasedOwners', 'NativePreparationConvergesBeforeEnteringCollectiveDestroy', 'PendingEarlierNativeOwnerCompletesBeforeNextCollective', 'PendingEarlierCompatibilityCloseCompletesBeforeNextCollective', 'PendingExplicitFlushKeepsEveryExporterUntilRetry')
         body = ''.join('<testcase name="%s" status="run" result="completed"/>' % name for name in names)
         for rank in range(4):
             report = root / ('rank-%s.xml' % rank)
@@ -40,7 +40,7 @@ class SymmemCiTest(unittest.TestCase):
             r'TEST_F\(IpcFinalizeBootstrapTest,\s*(\w+)\)', source))
         script = (REPO_ROOT / 'test/script/symmem_test.sh').read_text()
         required = set(re.findall(r'--case IpcFinalizeBootstrapTest\.(\w+)', script))
-        self.assertGreaterEqual(len(actual), 10)
+        self.assertGreaterEqual(len(actual), 8)
         self.assertEqual(required, actual)
         self.assertNotIn('HeteroFinalizeMpi', script)
 

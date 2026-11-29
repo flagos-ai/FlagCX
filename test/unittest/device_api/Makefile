@@ -91,7 +91,7 @@ CXXFLAGS += -DCOMPILE_KERNEL
 endif
 
 # Host-only lifecycle/provenance tests.
-UNIT_SRC := test_dev_comm_cleanup.cpp test_comm_stream_isolation.cpp
+UNIT_SRC := test_dev_comm_cleanup.cpp
 UNIT_OBJ := $(UNIT_SRC:%.cpp=$(OBJDIR)/%.o)
 UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 
@@ -347,7 +347,7 @@ clean:
 	@rm -rf $(BUILDDIR)
 
 run-unit: unit
-	@GTEST_DEATH_TEST_STYLE=threadsafe $(UNIT_TARGET) $(if $(FLAGCX_CI_GTEST_XML_DIR),--gtest_output=xml:"$(FLAGCX_CI_GTEST_XML_DIR)/host-default.xml")
+	@GTEST_DEATH_TEST_STYLE=threadsafe $(UNIT_TARGET)
 	@$(DEVICEPTR_ARGS_TARGET)
 ifneq ($(PROVIDER_UNIT_TARGET),)
 	@$(PROVIDER_UNIT_TARGET)

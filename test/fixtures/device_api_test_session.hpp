@@ -230,8 +230,6 @@ static int deviceApiTestMain(int argc, char **argv,
     return status ? status : (int)cleanup;
   }
   if (mpi) {
-    if (resources.group != MPI_COMM_WORLD && resources.group != MPI_COMM_NULL)
-      MPI_Comm_free(&resources.group);
     MPI_Finalize();
   }
   return status;

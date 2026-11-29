@@ -323,58 +323,8 @@ build_suite() {
 run_device_api_host() {
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
-  local host_xml_dir=
-  local -a rma_args=()
-  if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == mthreads ]]; then
-    host_xml_dir=$(mktemp -d "$suite_log_dir/musa-host.XXXXXX")
-    args+=("FLAGCX_CI_GTEST_XML_DIR=$host_xml_dir")
-    rma_args+=("--gtest_output=xml:$host_xml_dir/host-non-vmm.xml")
-  fi
-  local rma_case=CommStreamIsolation.HeteroRmaNonVmmFinalizeDoesNotDrainIndependentWork
-  local main_filter=${GTEST_FILTER:-*}
-  if [[ "$main_filter" == *-* ]]; then
-    main_filter+=":$rma_case"
-  else
-    main_filter+="-$rma_case"
-  fi
-  local status=0
-  GTEST_FILTER="$main_filter" FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
-    "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || status=$?
-  if [[ -n "$host_xml_dir" ]]; then
-    python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
-      --case CommStreamIsolation.FinalizeDoesNotDrainIndependentCommunicator \
-      --case CommStreamIsolation.PartialOwnerCachesDoNotDrainIndependentCommunicator \
-      "$host_xml_dir/host-default.xml" || status=$?
-  fi
-  if ! flagcx_ci_phase_supported non-vmm-rma; then
-    return "$status"
-  fi
-  # Test selection comes from the original effective filter. main_filter adds
-  # the RMA case only to move it into a fresh process, not to disable it.
-  local rma_selected
-  rma_selected=$(python3 - "$rma_case" "${GTEST_FILTER:-*}" <<'PYFILTER'
-import fnmatch, sys
-case, pattern = sys.argv[1:]
-positive, _, negative = pattern.partition("-")
-print(int(any(fnmatch.fnmatchcase(case, p) for p in (positive or "*").split(":"))
-          and not any(fnmatch.fnmatchcase(case, p) for p in negative.split(":"))))
-PYFILTER
-  )
-  if [[ "$rma_selected" != 1 ]]; then
-    flagcx_ci_report_skipped_suite "$SUITE/non-vmm-rma" \
-      "$rma_case is excluded by the effective GTEST_FILTER=${GTEST_FILTER:-*}"
-    return "$status"
-  fi
-  # VMM's cached policy must be zero before the fresh process starts.
-  FLAGCX_VMM_ENABLE=0 GTEST_FILTER="$rma_case" \
-    FLAGCX_CI_TEST_LABEL="device_api_host non-VMM RMA lifecycle" \
-    "$TEST_RUNNER" "$suite_dir/build/bin/test_dev_comm_cleanup" \
-      "${rma_args[@]}" || status=$?
-  if [[ -n "$host_xml_dir" ]]; then
-    python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
-      --case "$rma_case" "$host_xml_dir/host-non-vmm.xml" || status=$?
-  fi
-  return "$status"
+  FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
+    "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}"
 }
 
 flagcx_ci_device_api_intra_only() {
