@@ -286,7 +286,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     uint32_t *errorFlag = nullptr;
     uint64_t maxChunkBytes = 0;
     resources.check(XpuNetioGda::queryComm(devComm, &capabilities, &errorFlag,
-                                       &maxChunkBytes, &requiredAlignment));
+                                           &maxChunkBytes, &requiredAlignment));
     if (errorFlag == nullptr || requiredAlignment == 0 ||
         requiredAlignment > (1u << 20) ||
         (requiredAlignment & (requiredAlignment - 1)) != 0 ||
@@ -365,11 +365,13 @@ static int runDeviceApiTest(int argc, char *argv[],
   // --- K1: DevNetGetFromComm ---
   bool allPass = true;
   resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
-                                      flagcxMemDevice, stream));
-  resources.check(launchKernelNetGetFromComm(devComm, (int *)dResultBuf, stream));
+                                          flagcxMemDevice, stream));
+  resources.check(
+      launchKernelNetGetFromComm(devComm, (int *)dResultBuf, stream));
   resources.check(synchronizeInterTest(devHandle, stream, devComm));
-  resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf, 2 * sizeof(int),
-                                      flagcxMemcpyDeviceToHost, stream));
+  resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                          2 * sizeof(int),
+                                          flagcxMemcpyDeviceToHost, stream));
   {
     int *k1Res = (int *)hResultBuf;
     bool k1Ok = (k1Res[0] == 1);
@@ -391,8 +393,8 @@ static int runDeviceApiTest(int argc, char *argv[],
         flagcxMemDevice, stream));
     for (int i = 0; i < numWarmupIters; i++) {
       if (supportsSignal) {
-        resources.check(launchKernelNetPutSignalInc(sendMem, recvMem, warmupCount,
-                                                DATATYPE, devComm, stream));
+        resources.check(launchKernelNetPutSignalInc(
+            sendMem, recvMem, warmupCount, DATATYPE, devComm, stream));
       } else {
         resources.check(launchKernelNetOneSidedAlltoAll(
             sendMem, recvMem, warmupCount, DATATYPE, devComm, stream));
@@ -427,9 +429,9 @@ static int runDeviceApiTest(int argc, char *argv[],
       // --- K2: Reset ---
       resources.check(launchKernelNetReset(devComm, stream, dResultBuf));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                          4 * sizeof(uint64_t),
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(
+          devHandle->deviceMemcpy(hResultBuf, dResultBuf, 4 * sizeof(uint64_t),
+                                  flagcxMemcpyDeviceToHost, stream));
       bool k2Ok = verifyReset(hResultBuf);
       printResult("K2 Reset", k2Ok, proc);
       allPass &= k2Ok;
@@ -443,12 +445,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                          flagcxMemDevice, stream));
-      resources.check(launchKernelNetPutSignalInc(sendMem, recvMem, countPerPeer,
-                                              DATATYPE, devComm, stream));
+                                              flagcxMemDevice, stream));
+      resources.check(launchKernelNetPutSignalInc(
+          sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
       bool k3Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                  totalProcs, proc);
       printResult("K3 PutSigInc", k3Ok, proc);
@@ -463,12 +465,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                          flagcxMemDevice, stream));
-      resources.check(launchKernelNetPutSignalAdd(sendMem, recvMem, countPerPeer,
-                                              DATATYPE, devComm, stream));
+                                              flagcxMemDevice, stream));
+      resources.check(launchKernelNetPutSignalAdd(
+          sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
       bool k4Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                  totalProcs, proc);
       printResult("K4 PutSigAdd", k4Ok, proc);
@@ -484,7 +486,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                          flagcxMemDevice, stream));
+                                              flagcxMemDevice, stream));
       // Make launch skew deterministic for the first size. Without the kernel's
       // pre-communication rendezvous, peers can signal rank 0 before it
       // captures its baseline and rank 0 waits forever for one extra signal.
@@ -493,8 +495,8 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(launchKernelNetMultiContextPutRelease(
           sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
       bool k4bOk = verifyInterAlltoAll((const float *)hostBuff, countPerPeer,
                                        totalProcs, proc, intraSize);
       printResult("K4b MultiContextPutRelease", k4bOk, proc);
@@ -511,16 +513,16 @@ static int runDeviceApiTest(int argc, char *argv[],
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                          flagcxMemDevice, stream));
-      resources.check(launchKernelNetCounterPipeline(sendMem, recvMem, countPerPeer,
-                                                 DATATYPE, devComm, stream,
-                                                 dResultBuf));
+                                              flagcxMemDevice, stream));
+      resources.check(launchKernelNetCounterPipeline(
+          sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream,
+          dResultBuf));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                          4 * sizeof(uint64_t),
-                                          flagcxMemcpyDeviceToHost, stream));
-      resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(
+          devHandle->deviceMemcpy(hResultBuf, dResultBuf, 4 * sizeof(uint64_t),
+                                  flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
       bool k5Ok = verifyCounterPipeline(hResultBuf, (const float *)hostBuff,
                                         countPerPeer, totalProcs);
       printResult("K5 CounterPipeline", k5Ok, proc);
@@ -536,12 +538,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                          flagcxMemDevice, stream));
-      resources.check(launchKernelNetFlushDecouple(sendMem, recvMem, countPerPeer,
-                                               DATATYPE, devComm, stream));
+                                              flagcxMemDevice, stream));
+      resources.check(launchKernelNetFlushDecouple(
+          sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
       bool k6Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                  totalProcs, proc);
       printResult("K6 FlushDecouple", k6Ok, proc);
@@ -554,16 +556,16 @@ static int runDeviceApiTest(int argc, char *argv[],
 
     if (supportsPutValue && supportsSignal) {
       // --- K7: PutValue ---
-      resources.check(devHandle->deviceMemset((char *)recvBuff + putValBase, 0,
-                                          (size_t)totalProcs * sizeof(uint64_t),
-                                          flagcxMemDevice, stream));
+      resources.check(devHandle->deviceMemset(
+          (char *)recvBuff + putValBase, 0,
+          (size_t)totalProcs * sizeof(uint64_t), flagcxMemDevice, stream));
       resources.check(
           launchKernelNetPutValue(recvMem, devComm, stream, putValBase));
       resources.check(synchronizeInterTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy((char *)hostBuff + putValBase,
-                                          (char *)recvBuff + putValBase,
-                                          (size_t)totalProcs * sizeof(uint64_t),
-                                          flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->deviceMemcpy(
+          (char *)hostBuff + putValBase, (char *)recvBuff + putValBase,
+          (size_t)totalProcs * sizeof(uint64_t), flagcxMemcpyDeviceToHost,
+          stream));
       bool k7Ok = verifyPutValue(hostBuff, putValBase, totalProcs, proc);
       printResult("K7 PutValue", k7Ok, proc);
       allPass &= k7Ok;
@@ -630,8 +632,8 @@ static int runDeviceApiTest(int argc, char *argv[],
         launchKernelInterBarrier(devComm, (int *)dResultBuf, 3, stream));
     resources.check(synchronizeInterTest(devHandle, stream, devComm));
     resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                        sizeof(uint64_t),
-                                        flagcxMemcpyDeviceToHost, stream));
+                                            sizeof(uint64_t),
+                                            flagcxMemcpyDeviceToHost, stream));
     {
       int barResult = (int)hResultBuf[0];
       bool k12Ok = (barResult == 1);
@@ -642,12 +644,13 @@ static int runDeviceApiTest(int argc, char *argv[],
 
     // --- K13: World Barrier ---
     resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
-                                        flagcxMemDevice, stream));
-    resources.check(launchKernelWorldBarrier(devComm, (int *)dResultBuf, stream));
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelWorldBarrier(devComm, (int *)dResultBuf, stream));
     resources.check(synchronizeInterTest(devHandle, stream, devComm));
     resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                        sizeof(uint64_t),
-                                        flagcxMemcpyDeviceToHost, stream));
+                                            sizeof(uint64_t),
+                                            flagcxMemcpyDeviceToHost, stream));
     {
       bool k13Ok = ((int)hResultBuf[0] == 1);
       printResult("K13 WorldBarrier", k13Ok, proc);
@@ -666,14 +669,14 @@ static int runDeviceApiTest(int argc, char *argv[],
         initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle,
                      stream, hostBuff, round);
         resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                            flagcxMemDevice, stream));
+                                                flagcxMemDevice, stream));
 #if defined(FLAGCX_USE_XPU_NETIO)
         if (useGda) {
           static_assert(sizeof(flagcxNetGdaVisibilityResult) ==
                             sizeof(hResultBuf),
                         "diagnostic buffer size");
-          resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
-                                              flagcxMemDevice, stream));
+          resources.check(devHandle->deviceMemset(
+              dResultBuf, 0, sizeof(hResultBuf), flagcxMemDevice, stream));
           resources.check(devHandle->deviceMemset(
               dResultBuf + 3, 0xff, sizeof(uint64_t), flagcxMemDevice, stream));
           // Small aligned chunks exercise multiple notifications and tails.
@@ -686,8 +689,8 @@ static int runDeviceApiTest(int argc, char *argv[],
           resources.check(launchKernelNetOneSidedAlltoAll(
               sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
         resources.check(synchronizeInterTest(devHandle, stream, devComm));
-        resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
-                                            flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->deviceMemcpy(
+            hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
         resources.check(synchronizeInterTest(devHandle, stream, devComm));
         bool k14Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                     totalProcs, proc, round);
@@ -712,12 +715,14 @@ static int runDeviceApiTest(int argc, char *argv[],
         }
 #endif
         printResult("K14 OneSidedAlltoAll", k14Ok, proc);
+        reporter.report("K14", size, k14Ok ? "PASS" : "FAIL");
         allPass &= k14Ok;
         ++alltoallRuns;
       }
     } else {
       printSkip("K14 OneSidedAlltoAll", "message violates provider alignment",
                 proc);
+      reporter.report("K14", size, "SKIP");
     }
     MPI_Barrier(splitComm);
 

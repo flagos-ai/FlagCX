@@ -331,18 +331,11 @@ int main() {
     def test_gda_finalize_retries_retire_qps_before_local_cleanup(self):
         lifecycle = (ROOT / "flagcx/adaptor/flagcx_device.cc").read_text()
         source = (ROOT / "flagcx/flagcx.cc").read_text()
-        finalize = function(source, "flagcxCommFinalize")
-        loop_start = finalize.index("  while (state->commonPhase <")
-        stages = finalize[loop_start:finalize.index(
-            "  __atomic_store_n(&state->lastResult", loop_start)]
         destroy = function(lifecycle[lifecycle.index(
             'extern "C" flagcxResult_t flagcxDevCommDestroy('):],
             "flagcxDevCommDestroy")
-        snapshot = destroy[destroy.index("  devComm->cleanupStarted = true;"):
-                           destroy.index("  // Stop the proxy")]
-        header = (ROOT / "flagcx/core/include/comm_lifecycle.h").read_text()
-        phases = header[header.index("enum flagcxFinalizePhase {"):
-                        header.index("enum flagcxNativeFinalizeScope {")]
+        admission = destroy[destroy.index("  devComm->cleanupStarted = true;"):
+                            destroy.index("  const bool internalOwner")]
         program = r"""
 #include <cassert>
 #include <chrono>
@@ -350,42 +343,40 @@ int main() {
 #include <mutex>
 #include <thread>
 #include <vector>
-enum flagcxResult_t { flagcxSuccess, flagcxRemoteError };
+enum flagcxResult_t {
+  flagcxSuccess, flagcxRemoteError, flagcxInvalidUsage, flagcxInProgress
+};
 struct DevComm {
   bool cleanupStarted;
-  int cleanupWork;
   void *gdaHostOwner;
   int gdaDraining, gdaQuiesced;
-  DevComm *previousActive;
+  DevComm *previousActive, *retiredNext;
 };
 typedef DevComm *flagcxDevComm_t;
-""" + phases + r"""
-struct FinalizeState {
-  flagcxFinalizePhase commonPhase;
-  unsigned localDoneMask, vendorCount;
-  void **vendorOwners;
-};
 struct Hetero {
-  struct { int importsClosedConfirmed, phase; } finalizeState;
+  bool importsClosedConfirmed;
+  DevComm *devCommHandle;
 };
 struct Comm {
-  int rank, deviceOrdinal;
-  bool deviceOrdinalValid;
-  FinalizeState finalizeState;
+  int rank, deviceOrdinal, finalizePhase;
+  bool deviceOrdinalValid, finalizeLocalDone, finalized, closing;
+  bool ipcClosingImports, internalImportsConfirmed, initRollbackNeedsAgreement;
   Hetero *heteroComm;
-  void *activeDevMems;
+  void *activeDevMems, *internalBuffers;
   DevComm *devNetCommHandle, *pendingDevCommCleanup, *activeDevComms;
+  DevComm *retiredDevComms;
 };
 typedef Comm *flagcxComm_t;
+// Match the production macro: InProgress needs an explicit return check.
 #define FLAGCXCHECK(call) do { flagcxResult_t r = (call); \
-  if (r != flagcxSuccess) return r; } while (0)
+  if (r != flagcxSuccess && r != flagcxInProgress) return r; } while (0)
 struct Rendezvous {
   std::mutex mutex;
   std::condition_variable changed;
   int arrived = 0;
   flagcxResult_t pending = flagcxSuccess;
   std::vector<flagcxResult_t> results;
-  flagcxResult_t converge(flagcxResult_t local, flagcxResult_t *common) {
+  flagcxResult_t converge(flagcxResult_t local) {
     std::unique_lock<std::mutex> lock(mutex);
     size_t round = results.size();
     if (local != flagcxSuccess) pending = local;
@@ -399,129 +390,103 @@ struct Rendezvous {
       });
       assert(ready && "ranks entered different destruction collectives");
     }
-    *common = results[round];
-    return flagcxSuccess;
+    return results[round];
   }
 };
 static Rendezvous *rendezvous;
-static bool localOnly;
-static int scenario, prepareCalls[2], retired[2], released[2];
+static int scenario, prepareCalls[2], nicRetired[2], released[2];
 static bool failed[2];
 static thread_local Comm *current;
-flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local,
-                                            flagcxResult_t *common) {
-  assert(!localOnly && "Finalize-complete cleanup must remain rank-local");
-  return rendezvous->converge(local, common);
-}
 flagcxResult_t prepare(DevComm *dev) {
   int rank = current->rank;
   ++prepareCalls[rank];
   dev->gdaDraining = 1;
-  flagcxResult_t local = flagcxSuccess, common;
+  flagcxResult_t local = flagcxSuccess;
   if (scenario == 1 && rank == 0 && !failed[rank]) {
     failed[rank] = true; local = flagcxRemoteError;
   }
-  FLAGCXCHECK(flagcxConvergeBootstrapStatus(current, local, &common));
+  flagcxResult_t common = rendezvous->converge(local);
   if (common != flagcxSuccess) return common;
   local = flagcxSuccess;
   if (scenario == 2 && rank == 0 && !failed[rank]) {
     failed[rank] = true; local = flagcxRemoteError;
-  } else if (!retired[rank]) {
-    ++retired[rank];
+  } else if (!nicRetired[rank]) {
+    ++nicRetired[rank];
   }
-  FLAGCXCHECK(flagcxConvergeBootstrapStatus(current, local, &common));
+  common = rendezvous->converge(local);
   if (common == flagcxSuccess) dev->gdaQuiesced = 1;
   return common;
 }
 struct Adaptor { flagcxResult_t (*prepareCommDestroy)(DevComm *); };
 static Adaptor devNetAdaptor = {prepare};
 """ + function(lifecycle, "flagcxCommPrepareGdaDestroy") + r"""
-flagcxResult_t flagcxCommPrepareFinalizeStage(Comm *comm, int stage) {
-  if (stage != 2) return flagcxSuccess;
+flagcxResult_t flagcxCommFinalizePhase(Comm *comm, int phase) {
+  if (phase != 2) return flagcxSuccess;
   int rank = comm->rank;
-  // A rank-local DevMem sync/free fails before DevComm destruction.
-  if (scenario == 0 && rank == 0 && !failed[rank]) {
-    failed[rank] = true; return flagcxRemoteError;
+  if ((scenario == 0 || scenario == 7) && rank == 0 && !failed[rank]) {
+    failed[rank] = true;
+    return scenario == 7 ? flagcxInProgress : flagcxRemoteError;
   }
-  // Simulate existing local destruction, including its fallback GDA drain.
-  // The real scheduling must ensure this cannot introduce a collective here.
-  for (DevComm *dev = comm->activeDevComms; dev != nullptr;
-       dev = comm->activeDevComms) {
+  // Local release must never enter a collective, even after a partial failure.
+  auto release = [&](DevComm *dev) {
     if (dev->gdaHostOwner != nullptr) {
-      assert(comm->pendingDevCommCleanup == nullptr || scenario == 4);
-      if (!dev->gdaQuiesced) FLAGCXCHECK(prepare(dev));
-      assert(retired[rank] == 1);
+      assert(dev->gdaQuiesced && nicRetired[rank] == 1);
       ++released[rank];
       dev->gdaHostOwner = nullptr;
     }
-    comm->activeDevComms = dev->previousActive;
-    if (comm->pendingDevCommCleanup == dev)
-      comm->pendingDevCommCleanup = nullptr;
-    if (comm->devNetCommHandle == dev) comm->devNetCommHandle = nullptr;
-  }
-  // One rank retains a later local failure after both GDA owners are gone.
+  };
+  for (DevComm *dev = comm->activeDevComms; dev; dev = dev->previousActive)
+    release(dev);
+  for (DevComm *dev = comm->retiredDevComms; dev; dev = dev->retiredNext)
+    release(dev);
+  comm->activeDevComms = comm->retiredDevComms = nullptr;
+  comm->devNetCommHandle = comm->pendingDevCommCleanup = nullptr;
   if (scenario == 3 && rank == 1 && !failed[rank]) {
     failed[rank] = true; return flagcxRemoteError;
   }
   return flagcxSuccess;
 }
-typedef void *flagcxInnerComm_t;
-struct RegPool {
-  flagcxResult_t releaseOwner(void *, void *) { return flagcxSuccess; }
-} globalRegPool;
 struct DeviceAdaptor { flagcxResult_t (*setDevice)(int); };
 static DeviceAdaptor *deviceAdaptor;
-static const int flagcxHeteroFinalizeComplete = 1;
-#define INFO(...) ((void)0)
-#define FLAGCX_INIT 0
-flagcxResult_t flagcxCommFinalizeStatus(Comm *comm, int, flagcxResult_t local) {
-  flagcxResult_t common;
-  FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, local, &common));
-  return common;
+bool flagcxGroupIsOpen() { return false; }
+flagcxResult_t flagcxCommAgreeIpcClose(Comm *, flagcxResult_t local) {
+  return rendezvous->converge(local);
 }
+flagcxResult_t flagcxHeteroCommRollbackInit(Hetero **) { return flagcxSuccess; }
 flagcxResult_t flagcxCommCatalogNativeOwners(Comm *) { return flagcxSuccess; }
-flagcxResult_t flagcxHeteroCommCloseRelayImports(Hetero *) { return flagcxSuccess; }
-flagcxResult_t flagcxHeteroCommPrepareDestroy(Hetero *) { return flagcxSuccess; }
-flagcxResult_t flagcxCommCleanupIpcTable(Comm *) { return flagcxSuccess; }
-flagcxResult_t flagcxCommFinalizeNativeOwners(Comm *) { return flagcxSuccess; }
-flagcxResult_t flagcxDevMemDestroy(Comm *, void *) { return flagcxSuccess; }
-flagcxResult_t finalize(Comm *comm) {
-  auto *state = &comm->finalizeState;
-  flagcxResult_t result = flagcxSuccess;
-""" + stages + r"""
-  return result;
-}
-static bool failSnapshot;
-flagcxResult_t flagcxCommDrainSnapshot(Comm *comm, int *) {
-  return failSnapshot && comm->rank == 0 ? flagcxRemoteError : flagcxSuccess;
-}
+""" + function(source, "flagcxCommFinalizeInternal") + "\n" + function(
+            source, "flagcxCommRollbackInit") + r"""
 flagcxResult_t drainBeforeDestroy(Comm *comm, DevComm *devComm) {
-""" + snapshot + r"""
+""" + admission + r"""
   return flagcxSuccess;
 }
 int main() {
-  const int firstScenario = 0;
-  for (scenario = firstScenario; scenario != 6; ++scenario) {
+  for (int rollback = 0; rollback != 2; ++rollback)
+  for (scenario = 0; scenario != 8; ++scenario) {
     Rendezvous exchange; rendezvous = &exchange;
     DevComm gda[2] = {}, proxy[2] = {};
     Comm comm[2] = {};
     for (int rank = 0; rank != 2; ++rank) {
-      prepareCalls[rank] = retired[rank] = released[rank] = 0;
+      prepareCalls[rank] = nicRetired[rank] = released[rank] = 0;
       failed[rank] = false;
       gda[rank].gdaHostOwner = &gda[rank];
       proxy[rank].previousActive = &gda[rank];
       comm[rank].rank = rank;
+      comm[rank].finalizePhase = 2;
+      comm[rank].initRollbackNeedsAgreement = true;
       comm[rank].activeDevComms = &proxy[rank];
       comm[rank].devNetCommHandle = &gda[rank];
       if (scenario == 4) {
-        // Retry a standalone GDA drain that already revoked publication.
         comm[rank].devNetCommHandle = nullptr;
         comm[rank].pendingDevCommCleanup = &gda[rank];
         gda[rank].gdaDraining = 1;
       } else if (scenario == 5) {
-        // A build with GDA support can still select only Proxy.
         comm[rank].devNetCommHandle = nullptr;
         proxy[rank].previousActive = nullptr;
+      } else if (scenario == 6) {
+        comm[rank].devNetCommHandle = nullptr;
+        comm[rank].activeDevComms = nullptr;
+        comm[rank].retiredDevComms = &gda[rank];
       }
     }
     auto run = [&](flagcxResult_t expected) {
@@ -529,58 +494,55 @@ int main() {
       for (int rank = 0; rank != 2; ++rank)
         ranks[rank] = std::thread([&, rank] {
           current = &comm[rank];
-          assert(finalize(current) == expected);
+          auto result = rollback ? flagcxCommRollbackInit(current)
+                                 : flagcxCommFinalizeInternal(current);
+          assert(result == expected);
         });
       for (auto &rank : ranks) rank.join();
     };
-    if (scenario < 4) {
-      run(flagcxRemoteError);
+    if (scenario < 4 || scenario == 7) {
+      run(scenario == 7 ? flagcxInProgress : flagcxRemoteError);
       for (int rank = 0; rank != 2; ++rank) {
         assert(prepareCalls[rank] == 1);
-        assert(released[rank] == (scenario == 0 ? rank : scenario == 3));
+        assert(released[rank] ==
+               ((scenario == 0 || scenario == 7) ? rank : scenario == 3));
       }
     }
     run(flagcxSuccess);
     for (int rank = 0; rank != 2; ++rank) {
-      assert(comm[rank].finalizeState.commonPhase == flagcxFinalizeComplete);
+      assert(comm[rank].finalizePhase == (rollback ? 6 : 8));
+      assert(comm[rank].internalImportsConfirmed);
       assert(comm[rank].devNetCommHandle == nullptr);
       assert(comm[rank].pendingDevCommCleanup == nullptr);
       assert(prepareCalls[rank] == (scenario == 5 ? 0 :
                                   scenario == 1 || scenario == 2 ? 2 : 1));
-      assert(retired[rank] == (scenario == 5 ? 0 : 1));
+      assert(nicRetired[rank] == (scenario == 5 ? 0 : 1));
       assert(released[rank] == (scenario == 5 ? 0 : 1));
     }
   }
-  // A snapshot failure must be agreed before either rank can retire GDA.
-  {
-    Rendezvous exchange; rendezvous = &exchange;
-    Comm comm[2]{};
-    DevComm dev[2]{};
-    failSnapshot = true;
-    std::thread ranks[2];
-    for (int rank = 0; rank != 2; ++rank) {
-      comm[rank].rank = rank;
-      comm[rank].devNetCommHandle = &dev[rank];
-      dev[rank].gdaHostOwner = &dev[rank];
-      ranks[rank] = std::thread([&, rank] {
-        assert(drainBeforeDestroy(&comm[rank], &dev[rank]) == flagcxRemoteError);
-      });
-    }
-    for (auto &rank : ranks) rank.join();
-    failSnapshot = false;
-    for (auto &view : dev) assert(view.cleanupStarted && !view.gdaQuiesced);
-  }
-  // Once QPs have retired collectively, destroy can proceed serially per rank.
-  // Exercise the real snapshot admission block without a peer rendezvous.
-  localOnly = true;
+  // Standalone destruction must retire before it can transfer IPC owners.
+  scenario = 4;
+  Rendezvous exchange; rendezvous = &exchange;
+  Comm comm[2]{};
+  DevComm dev[2]{};
+  std::thread ranks[2];
   for (int rank = 0; rank != 2; ++rank) {
-    Comm comm{};
-    DevComm dev{};
-    comm.devNetCommHandle = &dev;
-    dev.gdaHostOwner = &dev;
-    dev.gdaDraining = dev.gdaQuiesced = 1;
-    assert(drainBeforeDestroy(&comm, &dev) == flagcxSuccess);
-    assert(dev.cleanupStarted);
+    prepareCalls[rank] = nicRetired[rank] = 0;
+    comm[rank].rank = rank;
+    comm[rank].devNetCommHandle = &dev[rank];
+    dev[rank].gdaHostOwner = &dev[rank];
+    ranks[rank] = std::thread([&, rank] {
+      current = &comm[rank];
+      assert(drainBeforeDestroy(current, &dev[rank]) == flagcxSuccess);
+    });
+  }
+  for (auto &rank : ranks) rank.join();
+  // After collective retirement, a rank-local retry must not rendezvous again.
+  for (int rank = 0; rank != 2; ++rank) {
+    current = &comm[rank];
+    assert(dev[rank].cleanupStarted && dev[rank].gdaQuiesced);
+    assert(drainBeforeDestroy(current, &dev[rank]) == flagcxSuccess);
+    assert(prepareCalls[rank] == 1);
   }
 }
 """

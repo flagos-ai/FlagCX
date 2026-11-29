@@ -3262,7 +3262,7 @@ flagcxResult_t flagcxCommWindowDeregister(flagcxComm_t comm, flagcxWindow_t win,
       return cleanupStatus;
   }
   return flagcxCommWindowDeregisterTracked(comm, win, allocator,
-                                            flagcxSymCleanupLocal);
+                                           flagcxSymCleanupLocal);
 }
 
 flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo) {
@@ -4981,6 +4981,15 @@ static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
     }
+    // QP retirement contains cross-rank agreements. All ranks must join it
+    // before local owner cleanup, even on retries where a peer already
+    // completed this phase and will skip its rank-local work below.
+    if (comm->finalizePhase == 2) {
+      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     if (!comm->finalizeLocalDone) {
       local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
       if (local == flagcxSuccess)
@@ -5102,6 +5111,14 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
       local = deviceAdaptor->setDevice(comm->deviceOrdinal);
     {
       flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    // Match normal Finalize: retirement must precede rank-local cleanup and
+    // must not be skipped by a rank whose local phase already succeeded.
+    if (comm->finalizePhase == 2) {
+      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
       FLAGCXCHECK(cleanupStatus);
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
@@ -5349,7 +5366,6 @@ flagcxResult_t flagcxCommFifoBuffer(const flagcxComm_t comm, int contextId,
 static flagcxResult_t
 flagcxCommQueryActiveAsyncError(flagcxComm_t comm, flagcxResult_t *asyncError) {
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
-#if defined(FLAGCX_USE_GDA)
   flagcxDevComm_t gda = comm->devNetCommHandle != nullptr
                             ? comm->devNetCommHandle
                             : comm->pendingDevCommCleanup;
