@@ -462,11 +462,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         // production putValue into adjacent uint64_t destinations is correct
         // on 910C.
         constexpr size_t kPutValueStrideBytes =
-#ifdef FLAGCX_ASCEND_PUTVALUE_LINE_STRIDE
-            128;
-#else
-            sizeof(uint64_t);
-#endif
+            kFlagcxTestS18PutValueStrideBytes;
         constexpr size_t kPutValueStrideWords =
             kPutValueStrideBytes / sizeof(uint64_t);
         // 0xAA sentinel, not 0: an untouched slot must be distinguishable from

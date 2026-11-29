@@ -100,13 +100,20 @@ UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 
 # Completion ownership is testable without MPI, a device SDK or libflagcx.
 SIGNAL_LAYOUT_TARGET := $(BINDIR)/test_signal_layout
+SIGNAL_LAYOUT_ASCEND_TARGET := $(BINDIR)/test_signal_layout_ascend
 $(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp $(KERNEL_DIR)/include/device_signal_test_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -I$(KERNEL_DIR)/include -o $@ $<
 
+$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp $(KERNEL_DIR)/include/device_signal_test_layout.h
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
+		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<
+
 .PHONY: signal-layout-test signal-kernel-test fifo-completion-test
-signal-layout-test: $(SIGNAL_LAYOUT_TARGET)
+signal-layout-test: $(SIGNAL_LAYOUT_TARGET) $(SIGNAL_LAYOUT_ASCEND_TARGET)
 	@$(SIGNAL_LAYOUT_TARGET)
+	@$(SIGNAL_LAYOUT_ASCEND_TARGET)
 
 signal-kernel-test:
 	@python3 check_signal_kernels.py --cxx "$(HOST_CXX)"
@@ -277,7 +284,8 @@ MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
 
 all: require-compile-kernel unit mpi
 
-unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) fifo-completion-test
+unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
+      $(SIGNAL_LAYOUT_ASCEND_TARGET) fifo-completion-test
 
 require-compile-kernel:
 	$(REQUIRE_COMPILE_KERNEL)
@@ -416,6 +424,7 @@ clean:
 
 run-unit: unit
 	@$(SIGNAL_LAYOUT_TARGET)
+	@$(SIGNAL_LAYOUT_ASCEND_TARGET)
 	@GTEST_DEATH_TEST_STYLE=threadsafe $(UNIT_TARGET)
 	@$(DEVICEPTR_ARGS_TARGET)
 ifneq ($(PROVIDER_UNIT_TARGET),)

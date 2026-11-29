@@ -107,9 +107,17 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                'OREL=flagcxDeviceMemoryOrderRelease, '
                'ORD=flagcxDeviceMemoryOrderRelaxed, SCO=0;']
     for name in ['FlagcxAscendIrSignalArgs', 'FlagcxAscendIrPutSignalArgs',
-                 'FlagcxAscendIrPutValueRSigArgs']:
+                 'FlagcxAscendIrPutValueRSigArgs', 'FlagcxAscendIrPutValueArgs']:
         bodies.append(re.search(r'struct ' + name + r'\s*\{[^}]+\};', source)[0])
     bodies.append('bool ' + definition(source, 'flagcxAscendIrTestCoopActive'))
+    # S18B uses native 128-byte offsets. Extract both actual bodies/launchers
+    # so the capacity regression also checks their writes against the buffer.
+    for team in ['Intra', 'Inter']:
+        kernel = f'flagcxAscendDevPutValue{"Inter" if team == "Inter" else ""}Kernel'
+        bodies.append('void ' + definition(source, kernel))
+        launcher = f'launchKernelDevPutValue{team}WorldS'
+        body = re.sub(r'<<<.*?>>>', '', definition(source, launcher), flags=re.S)
+        bodies.append('namespace ascendLaunch { void ' + body + ' }')
     for team in ['Intra', 'Inter']:
         for variant in variants:
             kernel = f'flagcxAscendDev{variant}{"Inter" if team == "Inter" else ""}Kernel'
@@ -153,12 +161,61 @@ def check_ascend(root, temporary, reference, args, sanitizer):
         '  std::puts("actual Ascend S20-S25 POD launchers/kernels: PASS '
         '(single AI core, variant rounds, six groups, tails/guards)");\n}\n')
     model = temporary / 'ascend_signal_kernel_sim.cpp'
+    s18 = r'''
+  // Use the production capacity helper and actual native S18B launchers.
+  // The transport checks each 8-byte write; guards cover the host clear/copy.
+  for (bool inter : {false, true})
+    for (size_t requested : {size_t(1), size_t(16), size_t(64), size_t(128)}) {
+      size_t capacity = unifiedPayloadBufferBytes(requested, (inter ? 9 : 6) * ranks);
+      constexpr size_t guardWords = 8;
+      assert(capacity >= kFlagcxTestS18PutValueBytes);
+      assert(guardWords * sizeof(float) + capacity <= sizeof(recvData[0]));
+      flagcxDevMem boundedDst{recvData, guardWords, capacity / sizeof(float)};
+      int verdict[ranks] = {};
+      for (int r = 0; r < ranks; ++r) {
+        for (auto &word : recvData[r]) word = -919;
+        std::memset(recvData[r] + guardWords, 0xAA, kFlagcxTestS18PutValueBytes);
+      }
+      stage = "Ascend S18B strided capacity";
+      run([&] {
+        if (inter)
+          ascendLaunch::launchKernelDevPutValueInterWorldS(
+              comm, &boundedDst, &verdict[simRank], requested, nullptr);
+        else
+          ascendLaunch::launchKernelDevPutValueIntraWorldS(
+              comm, &boundedDst, &verdict[simRank], requested, nullptr);
+      });
+      for (int r = 0; r < ranks; ++r) {
+        assert(verdict[r] == 1);
+        unsigned char readback[kFlagcxTestS18PutValueBytes];
+        std::memcpy(readback, recvData[r] + guardWords, sizeof(readback));
+        for (int combo = 0; combo < 6; ++combo) {
+          int previous = combo % 2 ? (r + ranks - 1) % ranks
+                         : inter ? ((r / 2 + ranks / 2 - 1) % (ranks / 2)) * 2 + r % 2
+                                 : r - r % 2 + (r % 2 + 1) % 2;
+          size_t off = combo * kFlagcxTestS18PutValueStrideBytes;
+          uint64_t value;
+          std::memcpy(&value, readback + off, sizeof(value));
+          assert(value == uint64_t(previous * 100 + combo));
+          for (size_t i = sizeof(value); i < kFlagcxTestS18PutValueStrideBytes; ++i)
+            assert(readback[off + i] == 0xAA);
+        }
+        for (int i = 0; i < rowWords; ++i)
+          if (size_t(i) < guardWords ||
+              size_t(i) >= guardWords + capacity / sizeof(float))
+            assert(recvData[r][i] == -919);
+      }
+    }
+  std::puts("actual Ascend S18B POD launchers/kernels: PASS "
+            "(INTRA/INTER/WORLD, 1/16/64/128 bytes, strided slots/guards)");
+'''
     model.write_text(prefix + 'int main() {\n  flagcxDevComm dc;\n'
                      '  flagcxDevMem send{sendData}, recv{recvData};\n'
-                     '  const void *comm=&dc, *src=&send, *dst=&recv;\n' + unified)
+                     '  const void *comm=&dc, *src=&send, *dst=&recv;\n' + s18 + unified)
     binary = temporary / 'ascend_signal_kernel_sim'
     subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
-                    '-DUSE_ASCEND_ADAPTOR', '-I' + str(temporary),
+                    '-DUSE_ASCEND_ADAPTOR', '-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE',
+                    '-I' + str(temporary),
                     '-I' + str(root / 'test/kernel/include'),
                     '-I' + str(Path(__file__).parent), str(model),
                     '-o', str(binary)], check=True)

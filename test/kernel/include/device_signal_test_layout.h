@@ -22,7 +22,8 @@ enum FlagcxTestSignalKind {
   FlagcxTestSignalKinds
 };
 #if defined(USE_ASCEND_ADAPTOR)
-// The measured 910C launcher executes one AI core, without SIMT CTA concurrency.
+// The measured 910C launcher executes one AI core, without SIMT CTA
+// concurrency.
 constexpr int kFlagcxTestUnifiedCtas = 1;
 #else
 constexpr int kFlagcxTestUnifiedCtas = 4;
@@ -33,6 +34,15 @@ constexpr int kFlagcxTestUnifiedCompletionCount =
 // Payload groups are independent of completion slots. Variants reuse these
 // three coop kinds x two teams only after the host has checked the last round.
 constexpr int kFlagcxTestPayloadGroups = 6;
+// Host layout for S18B's six uint64_t values. Ascend isolates cache lines;
+// these byte ranges are independent of payload groups and completion slots.
+#ifdef FLAGCX_ASCEND_PUTVALUE_LINE_STRIDE
+constexpr size_t kFlagcxTestS18PutValueStrideBytes = 128;
+#else
+constexpr size_t kFlagcxTestS18PutValueStrideBytes = sizeof(uint64_t);
+#endif
+constexpr size_t kFlagcxTestS18PutValueBytes =
+    6 * kFlagcxTestS18PutValueStrideBytes;
 constexpr int kFlagcxTestPipelineResultWords = 4;
 constexpr int kFlagcxTestWaitResultWords = 4;
 
@@ -76,7 +86,8 @@ inline size_t unifiedPayloadBytes(size_t requested) {
     elements = kFlagcxTestUnifiedCtas;
   return elements * sizeof(float);
 }
-// The same registered buffers also serve S17's rank tags and S24's scalars.
+// The same registered buffers serve S17's rank tags, S18B's strided values
+// and S24's packed scalars.
 // Return zero on overflow so callers can reject unsafe payload allocations.
 inline size_t unifiedPayloadBufferBytes(size_t maximum, size_t resolutionTags) {
   size_t groupBytes = unifiedPayloadBytes(maximum);
@@ -90,6 +101,8 @@ inline size_t unifiedPayloadBufferBytes(size_t maximum, size_t resolutionTags) {
     capacity = tagBytes;
   if (capacity < scalarBytes)
     capacity = scalarBytes;
+  if (capacity < kFlagcxTestS18PutValueBytes)
+    capacity = kFlagcxTestS18PutValueBytes;
   return capacity;
 }
 struct FlagcxTestPayloadSlice {

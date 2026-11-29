@@ -125,6 +125,13 @@ void flagcxDevPut_RSigAdd_LCtrInc(PUT_ARGUMENTS, unsigned sig, uint64_t value,
 }
 #undef PUT_CALL
 #undef PUT_ARGUMENTS
+void flagcxDevPutValue(const void *, const void *dst, size_t off,
+                       uint64_t value, int team, int peer, int ctx, int, int,
+                       int) {
+  contextNet(ctx).putValue(flagcxTeam{false}, worldPeer(team, peer),
+                           *(const flagcxDevMem *)dst, off, value,
+                           flagcxDevNet_None{}, flagcxCoopThread{});
+}
 void flagcxDevPutValue_RSigInc(const void *, const void *dst, size_t off,
                                uint64_t value, int team, int peer, int ctx, int,
                                int, int, unsigned sig) {

@@ -8,14 +8,34 @@
 
 int main() {
   // Completion storage stays unchanged; payload storage has six shared groups.
-  static_assert(kFlagcxTestUnifiedCompletionCount == 72,
+#ifdef USE_ASCEND_ADAPTOR
+  static_assert(kFlagcxTestUnifiedCtas == 1 &&
+                    kFlagcxTestUnifiedCompletionCount == 18,
+#else
+  static_assert(kFlagcxTestUnifiedCtas == 4 &&
+                    kFlagcxTestUnifiedCompletionCount == 72,
+#endif
                 "keep independent completion slots");
   const size_t oneGiB = size_t(1) << 30;
   assert(2 * kFlagcxTestPayloadGroups * unifiedPayloadBytes(oneGiB) ==
          12 * oneGiB);
   assert(unifiedPayloadBufferBytes(oneGiB, 9 * 8) == 6 * oneGiB);
   assert(unifiedPayloadBufferBytes(1, 9 * 1024) == 9 * 1024 * sizeof(float));
-  assert(unifiedPayloadBufferBytes(1, 0) >= 4 * 12 * sizeof(uint64_t));
+  assert(unifiedPayloadBufferBytes(1, 0) >=
+         size_t(kFlagcxTestUnifiedCtas) * 12 * sizeof(uint64_t));
+  // Four-rank S18B clears/copies all six strided slots, even at tiny sizes.
+  // Cover both drivers' rank-tag storage and the real Ascend one-core grid.
+  for (size_t requested : {size_t(1), size_t(16), size_t(64)})
+    for (size_t tags : {size_t(6 * 4), size_t(9 * 4)}) {
+#ifdef FLAGCX_ASCEND_PUTVALUE_LINE_STRIDE
+      assert(unifiedPayloadBufferBytes(requested, tags) == 768);
+#else
+      assert(unifiedPayloadBufferBytes(requested, tags) == 384);
+#endif
+    }
+  assert(unifiedPayloadBufferBytes(128, 6 * 4) == 768);
+  assert(unifiedPayloadBufferBytes(size_t(16) << 20, 6 * 4) ==
+         (size_t(96) << 20));
   assert(unifiedPayloadBufferBytes(SIZE_MAX, 0) == 0);
   assert(unifiedPayloadBufferBytes(1, SIZE_MAX) == 0);
   for (size_t requested : {size_t(0), size_t(1), size_t(15), size_t(16),
@@ -73,7 +93,9 @@ int main() {
   // Enumerate all CTA arrival orders. Fast CTAs complete before slow CTAs
   // reset/read their slots, including with only one shared context.
   for (int contexts : {1, 2, 3, 4}) {
-    std::vector<int> order{0, 1, 2, 3};
+    std::vector<int> order(kFlagcxTestUnifiedCtas);
+    for (int b = 0; b < kFlagcxTestUnifiedCtas; ++b)
+      order[b] = b;
     do {
       std::set<std::pair<int, int>> owners;
       for (int b : order)
@@ -90,12 +112,13 @@ int main() {
             signal[id] += 3;
             assert(signal[id] == 3);
           }
-      for (int b = 0; b < 4; ++b)
+      for (int b = 0; b < kFlagcxTestUnifiedCtas; ++b)
         for (int combo = 0; combo < 18; ++combo)
           assert(signal[(b % contexts) * kFlagcxTestUnifiedCompletionCount +
                         unifiedCompletionId(b, combo)] == 3);
     } while (std::next_permutation(order.begin(), order.end()));
   }
-  std::puts(
-      "signal ownership: PASS (grid stride, 1-4 contexts, 24 CTA orders)");
+  std::printf("signal ownership/payload capacity: PASS "
+              "(grid stride, 1-4 contexts, all orders of %d CTA(s))\n",
+              kFlagcxTestUnifiedCtas);
 }
