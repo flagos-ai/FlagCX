@@ -54,7 +54,8 @@ if command[0] == 'bash':
     names = ['AllGatherGemm', 'AllGatherGemmConvergesRankLocalSizeFailure',
              'GemmReduceScatter', 'GemmReduceScatterConvergesRankLocalSizeFailure',
              'UniRunnerDagAlgorithmsRejectOuterGroup',
-             'UniRunnerIpcPreparationErrorConverges', 'AllGatherInsideGroup']
+             'UniRunnerIpcPreparationErrorConverges',
+             'UniRunnerUnsupportedReductionTypes', 'AllGatherInsideGroup']
     import fnmatch
     for rank in range(4 - int(os.environ.get('MISSING_RANK', '0'))):
         root = ET.Element('testsuites')

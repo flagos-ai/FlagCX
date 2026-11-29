@@ -84,6 +84,17 @@ ensureUniRunnerReduceTypeSupported(flagcxDataType_t datatype) {
 }
 
 static flagcxResult_t
+convergeUniRunnerReduceTypeSupport(flagcxComm_t comm,
+                                   flagcxDataType_t datatype) {
+  const flagcxResult_t local = ensureUniRunnerReduceTypeSupported(datatype);
+  if (comm->nranks == 1)
+    return local;
+  flagcxResult_t common = flagcxSuccess;
+  flagcxResult_t result = flagcxConvergeBootstrapStatus(comm, local, &common);
+  return result == flagcxSuccess ? common : result;
+}
+
+static flagcxResult_t
 finishUniRunnerScratch(flagcxComm_t comm, flagcxFusedInvocationBuffers *buffers,
                        bool initialized, flagcxResult_t result) {
   if (buffers == NULL)
@@ -125,7 +136,9 @@ flagcxResult_t uniRunnerReduce(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   bool initialized = false;
   size_t scratchBytes = 0;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   FLAGCXCHECK(validateUniRunnerReduceArgs(count, datatype, op));
   FLAGCXCHECK(validateUniRunnerLaunchConfig(flagcxCommOpReduce));
   FLAGCXCHECK(checkedUniRunnerTypeBytes(count, 2, datatype, &scratchBytes));
@@ -240,7 +253,9 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   size_t scratchBytes = 0;
   UniRunnerAlgorithm algorithm = uniRunnerAlgorithmRingAR;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   flagcxResult_t selectionResult = resolveUniRunnerAlgorithm(
       uniRunnerAlgorithmRingAR, uniRunnerAlgorithmRingAR,
       uniRunnerAlgorithmSlicedAR, &algorithm);
@@ -357,7 +372,9 @@ flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   bool initialized = false;
   size_t scratchBytes = 0;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   FLAGCXCHECK(validateUniRunnerReduceArgs(recvcount, datatype, op));
   FLAGCXCHECK(validateUniRunnerLaunchConfig(flagcxCommOpReduceScatter));
   FLAGCXCHECK(checkedUniRunnerTypeBytes(recvcount, comm->nranks, datatype,

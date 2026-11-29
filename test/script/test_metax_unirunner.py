@@ -109,6 +109,114 @@ class MetaxUniRunnerErrorTest(unittest.TestCase):
                                     text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_mixed_platform_reduction_type_rejection_converges(self):
+        source = (ROOT / "flagcx/runner/uni_runner.cc").read_text()
+        validator = production_function(source, "ensureUniRunnerReduceTypeSupported")
+        converge = production_function(source, "convergeUniRunnerReduceTypeSupport")
+        for name in ("uniRunnerReduce", "uniRunnerAllReduce", "uniRunnerReduceScatter"):
+            body = production_function(source, name)
+            self.assertLess(body.index("convergeUniRunnerReduceTypeSupport("),
+                            body.index("initUniRunner("))
+        self.compile_and_run(r"""
+struct flagcxComm { int nranks = 2; };
+static flagcxResult_t peerResult = flagcxSuccess, agreement = flagcxSuccess;
+static int exchanges = 0;
+flagcxResult_t flagcxConvergeBootstrapStatus(flagcxComm_t,
+    flagcxResult_t local, flagcxResult_t *common) {
+  ++exchanges;
+  *common = local == flagcxSuccess ? peerResult : local;
+  return agreement;
+}
+""" + validator + converge + r"""
+#undef USE_METAX_ADAPTOR
+#define USE_NVIDIA_ADAPTOR
+""" + validator.replace("ensureUniRunnerReduceTypeSupported", "cudaReduceTypeSupported")
+        + converge.replace("convergeUniRunnerReduceTypeSupport", "cudaConvergeReduceTypeSupport")
+                  .replace("ensureUniRunnerReduceTypeSupported", "cudaReduceTypeSupported") + r"""
+int main() {
+  flagcxComm comm;
+  for (auto type : {flagcxFloat16, flagcxBfloat16}) {
+    peerResult = flagcxSuccess;
+    assert(convergeUniRunnerReduceTypeSupport(&comm, type) == flagcxNotSupported);
+    peerResult = flagcxNotSupported;
+    assert(cudaConvergeReduceTypeSupport(&comm, type) == flagcxNotSupported);
+  }
+  peerResult = flagcxSuccess;
+  assert(convergeUniRunnerReduceTypeSupport(&comm, flagcxFloat32) == flagcxSuccess);
+  assert(cudaConvergeReduceTypeSupport(&comm, flagcxFloat32) == flagcxSuccess);
+  agreement = flagcxRemoteError;
+  assert(cudaConvergeReduceTypeSupport(&comm, flagcxFloat32) == flagcxRemoteError);
+  const int before = exchanges;
+  comm.nranks = 1;
+  assert(convergeUniRunnerReduceTypeSupport(&comm, flagcxFloat16) == flagcxNotSupported);
+  assert(exchanges == before);
+}
+""")
+
+    def test_capability_preparation_selects_device_and_preserves_pending_status(self):
+        source = (ROOT / "flagcx/flagcx.cc").read_text()
+        prepare = production_function(source, "flagcxPrepareUniRunnerCapabilities")
+        self.compile_and_run(r"""
+struct flagcxComm {
+  int nranks = 2, deviceOrdinal = 7;
+  bool uniRunnerKernelSupported = true;
+  bool uniRunnerCapabilitiesPrepared = false;
+  bool uniRunnerDeviceControlSupported = false;
+};
+static int currentDevice = 0, probes = 0;
+static flagcxResult_t selection = flagcxSuccess, peer = flagcxSuccess;
+static flagcxResult_t probe = flagcxSuccess, agreement = flagcxSuccess;
+flagcxResult_t selectDevice(int device) {
+  currentDevice = device;
+  return selection;
+}
+struct MockAdaptor { flagcxResult_t (*setDevice)(int); } adaptor{selectDevice};
+auto *deviceAdaptor = &adaptor;
+flagcxResult_t flagcxConvergeBootstrapStatus(flagcxComm_t,
+    flagcxResult_t local, flagcxResult_t *common) {
+  *common = local == flagcxSuccess ? peer : local;
+  return agreement;
+}
+flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm, bool control) {
+  assert(control && currentDevice == comm->deviceOrdinal);
+  ++probes;
+  if (probe == flagcxSuccess) {
+    comm->uniRunnerCapabilitiesPrepared = true;
+    comm->uniRunnerDeviceControlSupported = true;
+  }
+  return probe;
+}
+""" + prepare + r"""
+int main() {
+  flagcxComm comm;
+  probe = flagcxInProgress;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxInProgress);
+  assert(currentDevice == 7 && probes == 1);
+  assert(!comm.uniRunnerCapabilitiesPrepared);
+  probe = flagcxRemoteError;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxRemoteError);
+  assert(!comm.uniRunnerCapabilitiesPrepared && probes == 2);
+  peer = flagcxRemoteError;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxRemoteError);
+  assert(probes == 2);
+  peer = flagcxSuccess;
+  selection = flagcxInProgress;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxInProgress);
+  assert(probes == 2);
+  selection = flagcxSuccess;
+  agreement = flagcxRemoteError;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxRemoteError);
+  assert(probes == 2);
+  agreement = probe = flagcxSuccess;
+  currentDevice = 0;
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxSuccess);
+  assert(currentDevice == 7 && probes == 3);
+  assert(comm.uniRunnerCapabilitiesPrepared && comm.uniRunnerDeviceControlSupported);
+  assert(flagcxPrepareUniRunnerCapabilities(&comm) == flagcxSuccess);
+  assert(probes == 3);
+}
+""")
+
     def test_runtime_mapping_compiles_and_queries_residency(self):
         source = (ROOT / "flagcx/adaptor/kernel/common/flagcx_reduce_kernel_device_impl.h").read_text()
         start = source.index("#elif defined(USE_METAX_ADAPTOR)")

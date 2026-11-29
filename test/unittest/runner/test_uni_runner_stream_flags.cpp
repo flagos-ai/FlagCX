@@ -213,7 +213,8 @@ TEST_F(UniRunnerStreamFlagPoolTest, InProgressReleaseRetainsOwnershipForRetry) {
   EXPECT_TRUE(allocations.live.empty());
 }
 
-TEST_F(UniRunnerStreamFlagPoolTest, InProgressRollbackBlocksGrowthUntilRetired) {
+TEST_F(UniRunnerStreamFlagPoolTest,
+       InProgressRollbackBlocksGrowthUntilRetired) {
   ASSERT_EQ(flagcxUniRunnerReserveStreamFlags(&adaptor, &pool, 1),
             flagcxSuccess);
   void *original = pool.buffer;

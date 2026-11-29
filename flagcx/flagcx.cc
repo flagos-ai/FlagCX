@@ -3988,8 +3988,24 @@ flagcxResult_t flagcxPrepareUniRunnerCapabilities(flagcxComm_t comm) {
     return flagcxInvalidArgument;
   if (!comm->uniRunnerKernelSupported)
     return flagcxNotSupported;
-  if (!comm->uniRunnerCapabilitiesPrepared)
-    FLAGCXCHECK(initUniRunnerCapabilities(comm, true));
+  if (!comm->uniRunnerCapabilitiesPrepared) {
+    flagcxResult_t local =
+        deviceAdaptor != nullptr && deviceAdaptor->setDevice != nullptr
+            ? deviceAdaptor->setDevice(comm->deviceOrdinal)
+            : flagcxNotSupported;
+    flagcxResult_t common = local;
+    if (comm->nranks > 1) {
+      flagcxResult_t agreement =
+          flagcxConvergeBootstrapStatus(comm, local, &common);
+      if (agreement != flagcxSuccess)
+        return agreement;
+    }
+    if (common != flagcxSuccess)
+      return common;
+    flagcxResult_t result = initUniRunnerCapabilities(comm, true);
+    if (result != flagcxSuccess)
+      return result;
+  }
   return comm->uniRunnerDeviceControlSupported ? flagcxSuccess
                                                : flagcxNotSupported;
 }

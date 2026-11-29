@@ -148,8 +148,9 @@ run_case GemmReduceScatter run_runner_test GemmReduceScatter 11 \
   'FlagCXCollTest.GemmReduceScatter*' \
   FlagCXCollTest.GemmReduceScatter FlagCXCollTest.GemmReduceScatterConvergesRankLocalSizeFailure
 run_case group-and-ipc-errors run_runner_test group-and-ipc-errors default \
-  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges' \
-  FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup FlagCXCollTest.UniRunnerIpcPreparationErrorConverges
+  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges:FlagCXCollTest.UniRunnerUnsupportedReductionTypes' \
+  FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup FlagCXCollTest.UniRunnerIpcPreparationErrorConverges \
+  FlagCXCollTest.UniRunnerUnsupportedReductionTypes
 run_case P2pAG run_runner_test P2pAG 8 FlagCXCollTest.AllGatherInsideGroup \
   FlagCXCollTest.AllGatherInsideGroup
 run_case IpcRingAR run_perf_test 2 perf_allreduce -b 64K -e 4M -f 2 -w 2 -n 5
