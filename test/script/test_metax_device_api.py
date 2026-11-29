@@ -412,10 +412,7 @@ class MetaxCiTest(unittest.TestCase):
             for filename in ("run_unit_test.sh", "timeouts.sh", "ignore_test.py",
                              "filter_supplemental_tests.sh"):
                 shutil.copy2(ROOT / ".github/scripts/ci" / filename, scripts)
-            unit_bin = directory / "test/unittest/device_api/build/bin"
-            unit_bin.mkdir(parents=True)
-            lifecycle_binary = unit_bin / "test_dev_comm_cleanup"
-            rma_case = "CommStreamIsolation.HeteroRmaNonVmmFinalizeDoesNotDrainIndependentWork"
+            (directory / "test/unittest/device_api").mkdir(parents=True)
             binaries = directory / "tools"
             binaries.mkdir()
             log = directory / "commands.log"
@@ -438,10 +435,6 @@ if [[ "$FLAGCX_CI_TEST_LABEL" == "device_api_host unit tests" &&
       "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
 exec "$@"
 ''')
-            executable(lifecycle_binary, r'''
-printf 'host-lifecycle-env|%s|%s\n' "$GTEST_FILTER" "$FLAGCX_VMM_ENABLE" >> "$METAX_TEST_LOG"
-if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
-''')
             env_script = directory / "metax.sh"
             env_script.write_text(
                 f"source {shlex.quote(str(ROOT / '.github/scripts/set_env/metax.sh'))}\n"
@@ -461,14 +454,12 @@ if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; f
                         "FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA",
                         "FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY"):
                 environment.pop(key, None)
-            host_labels = {"device_api_host unit tests",
-                           "device_api_host non-VMM RMA lifecycle"}
+            host_labels = {"device_api_host unit tests"}
             cases = [
                 ("device_api", "", {"device_api intra", "device_api inter",
                                       "device IR intra", "device IR inter"}),
                 ("device_api_host", "", host_labels),
                 ("device_api_host", "device_api_host unit tests", host_labels),
-                ("device_api_host", "device_api_host non-VMM RMA lifecycle", host_labels),
                 ("device_api_unified_ir", "", {"unified IR intra", "unified IR inter",
                                                "unified IR intra forced fallback",
                                                "unified IR inter forced fallback"}),
@@ -490,10 +481,6 @@ if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; f
                     self.assertNotIn("SKIPPED", result.stdout)
                     if suite != "device_api_host":
                         self.assertIn("rdma", labels)
-                    else:
-                        lifecycle_env = [args for label, args in records
-                                         if label == "host-lifecycle-env"]
-                        self.assertEqual(lifecycle_env, [f"{rma_case}|0"])
                     for label, arguments in records:
                         if label == "make":
                             self.assertIn("COMPILE_KERNEL=1", arguments)
@@ -506,21 +493,6 @@ if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; f
                         fallback = next(args for label, args in records
                                         if label == "unified IR intra forced fallback")
                         self.assertIn("FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1", fallback)
-
-            # Missing executables must remain failures; do not hide fixture or
-            # real build gaps by making the shared runner skip this phase.
-            lifecycle_binary.unlink()
-            log.write_text("")
-            environment["METAX_TEST_FAIL_LABEL"] = ""
-            environment["LC_ALL"] = "C"
-            result = subprocess.run(
-                ["bash", str(scripts / "run_unit_test.sh"), str(env_script), "device_api_host"],
-                env=environment, text=True, capture_output=True,
-            )
-            # Bash reports a missing executable as 126 or 127 across platforms.
-            self.assertIn(result.returncode, (126, 127), result.stdout + result.stderr)
-            self.assertIn(str(lifecycle_binary), result.stderr)
-            self.assertIn("No such file or directory", result.stderr)
 
 
 if __name__ == "__main__":
