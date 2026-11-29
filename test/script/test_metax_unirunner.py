@@ -142,10 +142,12 @@ int main() {
     assert(cudaConvergeReduceTypeSupport(&comm, type) == flagcxNotSupported);
   }
   peerResult = flagcxSuccess;
+  const int beforeFloat = exchanges;
   assert(convergeUniRunnerReduceTypeSupport(&comm, flagcxFloat32) == flagcxSuccess);
   assert(cudaConvergeReduceTypeSupport(&comm, flagcxFloat32) == flagcxSuccess);
+  assert(exchanges == beforeFloat);
   agreement = flagcxRemoteError;
-  assert(cudaConvergeReduceTypeSupport(&comm, flagcxFloat32) == flagcxRemoteError);
+  assert(cudaConvergeReduceTypeSupport(&comm, flagcxFloat16) == flagcxRemoteError);
   const int before = exchanges;
   comm.nranks = 1;
   assert(convergeUniRunnerReduceTypeSupport(&comm, flagcxFloat16) == flagcxNotSupported);

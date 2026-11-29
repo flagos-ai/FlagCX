@@ -87,7 +87,9 @@ static flagcxResult_t
 convergeUniRunnerReduceTypeSupport(flagcxComm_t comm,
                                    flagcxDataType_t datatype) {
   const flagcxResult_t local = ensureUniRunnerReduceTypeSupported(datatype);
-  if (comm->nranks == 1)
+  // Only half and bfloat16 have platform-dependent executor support.
+  if (comm->nranks == 1 ||
+      (datatype != flagcxFloat16 && datatype != flagcxBfloat16))
     return local;
   flagcxResult_t common = flagcxSuccess;
   flagcxResult_t result = flagcxConvergeBootstrapStatus(comm, local, &common);
