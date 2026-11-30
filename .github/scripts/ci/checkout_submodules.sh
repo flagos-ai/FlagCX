@@ -30,9 +30,9 @@ recover_stale_submodule_locks() {
   local stale_lock modified now process_status
   [[ -d "$git_common_dir/modules" ]] || return 0
   while IFS= read -r -d '' stale_lock; do
-    # A previous cancellation can leave shallow.lock behind indefinitely.
-    # Only recover old shallow locks while holding our shared checkout lock;
-    # never touch recent locks or locks while Git may still be using them.
+    # A previous cancellation can leave lock files behind indefinitely. Only
+    # recover old locks while holding our shared checkout lock; never touch
+    # recent locks or locks while Git may still be using them.
     modified=$(stat -c %Y "$stale_lock") || return 1
     now=$(date +%s)
     if ((now - modified < 300)); then
@@ -53,9 +53,10 @@ recover_stale_submodule_locks() {
         return 1
       fi
     fi
-    echo "Recovering stale submodule shallow lock: $stale_lock"
+    echo "Recovering stale submodule lock: $stale_lock"
     rm -- "$stale_lock" || return 1
-  done < <(find "$git_common_dir/modules" -type f -name shallow.lock -print0)
+  done < <(find "$git_common_dir/modules" -type f \
+    \( -name shallow.lock -o -name HEAD.lock \) -print0)
 }
 
 recover_incomplete_checkouts() {

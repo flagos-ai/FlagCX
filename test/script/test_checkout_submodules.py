@@ -67,10 +67,11 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         command.write_text(f"#!/usr/bin/env bash\n{body}\n")
         command.chmod(0o755)
 
-    def create_lock(self, age=600):
-        self.lock.write_text("interrupted shallow update\n")
+    def create_lock(self, age=600, lock=None):
+        lock = lock or self.lock
+        lock.write_text("interrupted git update\n")
         timestamp = time.time() - age
-        os.utime(self.lock, (timestamp, timestamp))
+        os.utime(lock, (timestamp, timestamp))
 
     def checkout(self):
         return subprocess.run(
@@ -82,8 +83,20 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.create_lock()
         result = self.checkout()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Recovering stale submodule shallow lock", result.stdout)
+        self.assertIn("Recovering stale submodule lock", result.stdout)
         self.assertFalse(self.lock.exists())
+        self.assertEqual(
+            self.git("-C", str(self.workspace / "third-party/json"), "rev-parse", "HEAD").strip(),
+            self.target,
+        )
+
+    def test_old_orphan_head_lock_is_recovered(self):
+        head_lock = self.lock.with_name("HEAD.lock")
+        self.create_lock(lock=head_lock)
+        result = self.checkout()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Recovering stale submodule lock", result.stdout)
+        self.assertFalse(head_lock.exists())
         self.assertEqual(
             self.git("-C", str(self.workspace / "third-party/json"), "rev-parse", "HEAD").strip(),
             self.target,
@@ -95,6 +108,14 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lock is recent", result.stderr)
         self.assertTrue(self.lock.exists())
+
+    def test_recent_head_lock_is_preserved_and_checkout_fails(self):
+        head_lock = self.lock.with_name("HEAD.lock")
+        self.create_lock(age=0, lock=head_lock)
+        result = self.checkout()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lock is recent", result.stderr)
+        self.assertTrue(head_lock.exists())
 
     def test_lock_is_preserved_while_a_git_process_is_running(self):
         self.create_lock()
