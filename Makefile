@@ -47,6 +47,12 @@ ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
     endif
   endif
   override COMPILE_KERNEL := 1
+  # Device bitcode requires the ECCL Device API backend. Force it before the
+  # platform mk is evaluated so enflame.mk selects eccl_dev_api_backend.cc,
+  # the platform kernel sources, and -DFLAGCX_ENFLAME_DEVICE_API.
+  ifeq ($(USE_ENFLAME),1)
+    override ENFLAME_DEVICE_API := 1
+  endif
 else
   COMPILE_KERNEL ?= 0
 endif
@@ -474,6 +480,9 @@ else ifeq ($(USE_METAX),1)
 else ifeq ($(USE_ASCEND),1)
   DEVICE_BITCODE_DIR := ascend
   DEVICE_BITCODE_ARCH_ARG := ASCEND_SOC=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_ENFLAME),1)
+  DEVICE_BITCODE_DIR := enflame
+  DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
 endif
 
 ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
