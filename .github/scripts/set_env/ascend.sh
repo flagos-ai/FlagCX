@@ -74,11 +74,13 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     # (device_api_unified_ir) and its own runner path (MC952 review P1).
     UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
     export UNIFIED_IR_NP
+    # The device_api* suites hard-require this (flagcx_ci_configure_suite).
+    FLAGCX_CI_ASCEND_SHMEM_READY=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
   else
-    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; the IPC-gated build runs and the shmem cross-rank cases stay skipped" >&2
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and the device_api suites will fail" >&2
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
         >> "$GITHUB_STEP_SUMMARY"
@@ -89,6 +91,14 @@ fi
 flagcx_ci_configure_suite() {
   case "$1" in
     device_api|device_api_unified_ir)
+      # MC952 review P2: these suites exist to certify the cann-shmem backend.
+      # Without it the IPC-gated build grades only partial cases and the
+      # cross-rank certification silently disappears, so fail before the build
+      # instead of producing a green job with NO CASES GRADED.
+      if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
+        echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
+        return 1
+      fi
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
