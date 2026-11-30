@@ -75,12 +75,16 @@ recover_incomplete_checkouts() {
   done < <("${safe_git[@]}" ls-files --stage -z)
 }
 
+# A recent lock may belong to an active Git process. Fail before entering the
+# retry loop so we do not repeat the same unsafe condition without waiting.
+recover_stale_submodule_locks
+
 # Apply HTTP/1.1 to the update and its child fetches, including inside job
 # containers whose Git configuration is separate from the runner host.
 # Explicit depth also limits the fetch of a pinned commit outside remote HEAD.
 for attempt in 1 2 3; do
   echo "Checking out submodules (attempt $attempt/3, HTTP/1.1, depth=1)"
-  if recover_stale_submodule_locks && recover_incomplete_checkouts && \
+  if recover_incomplete_checkouts && \
       timeout --signal=TERM --kill-after=10s 5m \
       "${network_git[@]}" submodule update \
       --init --force --recursive --checkout --depth=1 --jobs=1; then

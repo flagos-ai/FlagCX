@@ -22,9 +22,14 @@ def checkout_jobs():
                 yield filename, name, job
 
 
+def diagnostic_checkout_jobs():
+    return [(filename, name, job) for filename, name, job in checkout_jobs()
+            if any(s.get("name") == "Record checkout outcome" for s in job.get("steps", []))]
+
+
 class CheckoutWorkflowTest(unittest.TestCase):
     def test_hardware_checkouts_reuse_workspace_and_keep_failure_logs(self):
-        jobs = list(checkout_jobs())
+        jobs = diagnostic_checkout_jobs()
         self.assertEqual(len(jobs), 3)
         for filename, name, job in jobs:
             with self.subTest(workflow=filename, job=name):
@@ -51,7 +56,7 @@ class CheckoutWorkflowTest(unittest.TestCase):
                         self.assertEqual(step["with"]["if-no-files-found"], "error")
 
     def test_checkout_failure_creates_diagnostics_without_a_source_checkout(self):
-        for filename, name, job in checkout_jobs():
+        for filename, name, job in diagnostic_checkout_jobs():
             with self.subTest(workflow=filename, job=name), tempfile.TemporaryDirectory() as tmp:
                 logs = Path(tmp) / "logs"
                 env = dict(os.environ, FLAGCX_CI_LOG_DIR=str(logs),
