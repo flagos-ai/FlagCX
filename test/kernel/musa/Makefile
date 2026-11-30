@@ -81,3 +81,4 @@ clean:
 -include $(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d)
 
 $(DEVICE_OBJECTS) $(KERNEL_OBJECTS): ../include/device_signal_test_layout.h
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: signal_debug.h

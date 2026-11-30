@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from check_musa_signal_debug import check as check_musa_debug
 
 
 def definitions(source, name):
@@ -26,6 +27,13 @@ def definitions(source, name):
 
 def definition(source, name):
     return definitions(source, name)[0]
+
+
+def protocol_body(body):
+    # MUSA diagnostics only publish progress; ignore those calls when checking
+    # that reset, signal, wait and barrier semantics match the other backends.
+    body = re.sub(r',\s*FlagcxMusaSignalDebugRecord\s*\*\s*debug', '', body)
+    return re.sub(r'\bflagcxMusaSignalDebugMark\s*\([^;]*\);', '', body)
 
 
 def check_iluvatar_bridges(root, cxx, temporary, sanitizer):
@@ -228,6 +236,8 @@ def main():
     parser.add_argument('--sanitize', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
+    sanitizer = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
+    check_musa_debug(root, args.cxx, sanitizer)
     names = ['ipcAlltoAll', 'flagcxInterTestResetKernel',
              'flagcxInterTestPutSignalIncKernel',
              'flagcxInterTestPutSignalAddDecoupledKernel',
@@ -243,7 +253,7 @@ def main():
                                  ('musa', 'mu'), ('maca', 'cu')]:
         source = (root / f'test/kernel/{platform}/device_api.{extension}').read_text()
         bodies = ['void ' + definition(source, name) for name in names]
-        normalized = [re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', body)) for body in bodies]
+        normalized = [re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', protocol_body(body))) for body in bodies]
         if normalized_reference is not None and normalized != normalized_reference:
             raise ValueError(f'{platform}: legacy protocol differs from NVIDIA')
         normalized_reference = normalized
@@ -277,7 +287,7 @@ def main():
 
         # Ignore historical blank-line/comment differences between platforms.
         def normalize(body):
-            text = re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', body)).replace('\\', '')
+            text = re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', protocol_body(body))).replace('\\', '')
             # PPU materializes macro arguments to work around its compiler.
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')

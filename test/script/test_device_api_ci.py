@@ -307,6 +307,7 @@ SET_ENV_SCRIPT=mthreads.sh
                         binaries = []
                         for call in calls:
                             binary, ranks, sizes = CHECK.invocation(call["args"])
+                            self.assertIn("FLAGCX_TEST_SIGNAL_DEBUG=1", call["args"])
                             binaries.append(binary)
                             self.assertEqual(ranks, count)
                             self.assertEqual(call["rounds"], "1")

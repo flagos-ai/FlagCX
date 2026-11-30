@@ -10,10 +10,10 @@
  * Compiled by the MUSA compiler into device_ir.o.
  ************************************************************************/
 
-#include "musa_adaptor.h"
 #include "flagcx.h"
 #include "flagcx_device_internal.h"
 #include "flagcx_kernel.h"
+#include "musa_adaptor.h"
 
 // IR wrapper declarations and inline implementations.
 #include "flagcx_device_wrapper.h"
@@ -21,6 +21,7 @@
 
 #include "device_ir.h"
 #include "device_signal_test_layout.h"
+#include "signal_debug.h"
 
 // Resolve the selected backend completion width without inspecting backend
 // storage.
@@ -3394,7 +3395,8 @@ void launchKernelDevBarrierArriveWaitInterWorldS(
 // result[0] = 1 iff all assertions pass.
 // ---------------------------------------------------------------------------
 __global__ void kernelDevSignalStandaloneInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew,
+    FlagcxMusaSignalDebugRecord *debug) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
   int worldRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -3417,6 +3419,9 @@ __global__ void kernelDevSignalStandaloneInterWorldS(
     uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
                             ? expectedInc                                      \
                             : expectedAdd;                                     \
+    flagcxMusaSignalDebugMark(debug, *comm, contextId,                         \
+                              unifiedCompletionId(myBlockIdx, (slot)),         \
+                              expected, 1);                                    \
     if (FLAGCX_THREAD_IDX_X == 0)                                              \
       flagcxDevResetSignal(                                                    \
           devCommPtr, contextId,                                               \
@@ -3431,9 +3436,15 @@ __global__ void kernelDevSignalStandaloneInterWorldS(
         ok = false;                                                            \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
+    flagcxMusaSignalDebugMark(debug, *comm, contextId,                         \
+                              unifiedCompletionId(myBlockIdx, (slot)),         \
+                              expected, 2);                                    \
     flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
                          flagcxDeviceScopeSystem);                             \
+    flagcxMusaSignalDebugMark(debug, *comm, contextId,                         \
+                              unifiedCompletionId(myBlockIdx, (slot)),         \
+                              expected, 3);                                    \
     if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
       if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
         flagcxDevSignalInc(                                                    \
@@ -3447,12 +3458,18 @@ __global__ void kernelDevSignalStandaloneInterWorldS(
             expected, contextId, coopKind, flagcxDeviceScopeSystem);           \
     }                                                                          \
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
+    flagcxMusaSignalDebugMark(debug, *comm, contextId,                         \
+                              unifiedCompletionId(myBlockIdx, (slot)),         \
+                              expected, 4);                                    \
     if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
       flagcxDevWaitSignal(                                                     \
           devCommPtr,                                                          \
           (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
           expected, kCompletionBits, contextId, coopKind,                      \
           flagcxDeviceMemoryOrderAcquire);                                     \
+    flagcxMusaSignalDebugMark(debug, *comm, contextId,                         \
+                              unifiedCompletionId(myBlockIdx, (slot)),         \
+                              expected, 5);                                    \
     if (FLAGCX_THREAD_IDX_X == 0) {                                            \
       uint64_t v = flagcxDevReadSignal(                                        \
           devCommPtr,                                                          \
@@ -3498,8 +3515,11 @@ __global__ void kernelDevSignalStandaloneInterWorldS(
 void launchKernelDevSignalStandaloneInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
     flagcxStream_t stream, unsigned skew) {
+  FlagcxMusaSignalDebugCapture debug("S20-inter", 4, stream->base);
   kernelDevSignalStandaloneInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult, skew);
+      devCommPtr, devResult, skew, debug.records());
+  if (debug.records() != nullptr)
+    debug.wait();
 }
 
 // ---------------------------------------------------------------------------

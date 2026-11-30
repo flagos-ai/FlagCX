@@ -85,15 +85,12 @@ Ascend backend limitations, required follow-up, and local verification results
 are tracked in [ASCEND_CI_ISSUES.md](ASCEND_CI_ISSUES.md). Ascend uses standard
 unit, perf, and Torch API jobs. Its runner launches collectives in separate MPI
 processes so one asynchronous failure cannot skip subsequent collectives.
-Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
-when its host headers, device headers and runtime are detected. Both the
-library and tests then build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and unified
-IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
-an installation inside the container. Without SHMEM, configuration continues
-with the original IPC capability gates and a warning in the log and CI
-summary. Unified IR then uses one rank and reports SKIP / NO CASES GRADED;
-this path does not validate SHMEM communication. `FLAGCX_CI_ASCEND_SHMEM=0`
-explicitly disables automatic SHMEM selection.
+Ascend's `device_api` and `device_api_unified_ir` suites require cann-shmem:
+both the library and tests build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and
+unified IR runs with four ranks. The image must provide the host headers,
+device headers and `libshmem.so`; `SHMEM_HOME` can select an installation
+inside the container. A missing or disabled SHMEM backend fails suite
+configuration instead of falling back to an all-SKIP Device API run.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;

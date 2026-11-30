@@ -63,10 +63,9 @@ done
         (sdk / "lib").mkdir()
         (sdk / "lib/libshmem.so").touch()
         return platform, {**os.environ, "BASH_ENV": "", "SHMEM_HOME": str(sdk),
-                          "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
                           "FLAGCX_CI_ASCEND_SHMEM": "1"}
 
-    def test_device_api_suites_enable_detected_shmem(self):
+    def test_device_api_suites_require_detected_shmem(self):
         with tempfile.TemporaryDirectory() as tmp:
             platform, env = self.ascend_environment(Path(tmp), shmem=True)
             for suite in ("device_api", "device_api_unified_ir"):
@@ -77,7 +76,8 @@ source "$1"
 flagcx_ci_configure_suite "$2"
 printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
 printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
-printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
+printf 'ranks:%s legacy-ir:%s stress:%s\\n' "$UNIFIED_IR_NP" \
+  "$FLAGCX_CI_DEVICE_API_IR" "$FLAGCX_CI_DEVICE_SIGNAL_REGRESSION"
 printf 'sdk:%s\\n' "$SHMEM_HOME"
 ''', "bash", str(platform), suite],
                         env=env, capture_output=True, text=True, timeout=10,
@@ -86,11 +86,11 @@ printf 'sdk:%s\\n' "$SHMEM_HOME"
                     for stage in ("project", "tests"):
                         self.assertIn(f"{stage}:USE_ASCEND=1 USE_SHMEM=1 COMPILE_KERNEL=1",
                                       result.stdout)
-                    self.assertIn("ranks:4 legacy-ir:0", result.stdout)
+                    self.assertIn("ranks:4 legacy-ir:0 stress:0", result.stdout)
                     self.assertIn(f"sdk:{env['SHMEM_HOME']}", result.stdout)
                     self.assertIn("cann-shmem backend enabled", result.stderr)
 
-    def test_device_api_suites_allow_missing_or_disabled_shmem(self):
+    def test_device_api_suites_reject_missing_or_disabled_shmem(self):
         for detected, enabled in ((False, "1"), (True, "0")):
             with self.subTest(detected=detected, enabled=enabled):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -101,27 +101,14 @@ printf 'sdk:%s\\n' "$SHMEM_HOME"
                             ["bash", "-eu", "-c", '''
 source "$1"
 flagcx_ci_configure_suite "$2"
-printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
-printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
-printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
+echo UNEXPECTED_BUILD
 ''', "bash", str(platform), suite],
                             env=env, capture_output=True, text=True, timeout=10,
                         )
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        for stage in ("project", "tests"):
-                            self.assertIn(f"{stage}:USE_ASCEND=1 COMPILE_KERNEL=1",
-                                          result.stdout)
-                        self.assertNotIn("USE_SHMEM=1", result.stdout)
-                        self.assertIn("ranks:1 legacy-ir:0", result.stdout)
-                        self.assertNotIn("::error", result.stderr)
-                        summary = Path(env["GITHUB_STEP_SUMMARY"])
-                        if enabled == "1":
-                            self.assertIn("::warning title=Ascend shmem backend not exercised",
-                                          result.stderr)
-                            self.assertIn("cann-shmem runtime not found", summary.read_text())
-                        else:
-                            self.assertNotIn("cann-shmem backend enabled", result.stderr)
-                            self.assertFalse(summary.exists())
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("Ascend Device API requires cann-shmem", result.stderr)
+                        self.assertIn("SHMEM_HOME", result.stderr)
+                        self.assertNotIn("UNEXPECTED_BUILD", result.stdout)
 
     def test_missing_shmem_does_not_block_metadata_or_unrelated_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
