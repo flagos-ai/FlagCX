@@ -287,8 +287,9 @@ TEST_F(GroupNotification,
   for (char entry : trace) {
     if (entry == 'H')
       notified = true;
-    if (notified)
+    if (notified) {
       EXPECT_NE(entry, 'R');
+    }
   }
 }
 
