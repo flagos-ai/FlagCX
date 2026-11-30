@@ -40,8 +40,8 @@ docker_options:
   - --env=PLATFORM=kunlunxin
   - --env=MPI_HOME=/usr/local/openmpi
   - --env=CCL_HOME=/usr/local/xccl_Linux_x86_64
-  - --env=DEVICE_HOME=/opt/flagcx-sdk/xre
-  - --env=LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/xccl_Linux_x86_64/so:/opt/flagcx-sdk/xre/so:/opt/flagcx-sdk/xre/lib:/usr/local/xcudart/lib
+  - --env=DEVICE_HOME=/opt/flagcx-sdk/xre-peermem
+  - --env=LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/xccl_Linux_x86_64/so:/opt/flagcx-sdk/xre-peermem/so:/opt/flagcx-sdk/xre-peermem/lib:/usr/local/xcudart/lib
   - --device=/dev/xpuctrl
   - --device=/dev/xpu0
   - --device=/dev/xpu1
