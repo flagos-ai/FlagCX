@@ -254,7 +254,7 @@ suite_filter_active ||= requested_suites.any?
 planned_groups = []
 planned_groups << "runner smoke (no tests)" if level == "L0.5"
 planned_groups << "unit suites" unless %w[L0 L0.5].include?(level)
-planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level)
+planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level) && !selected.empty?
 plan = {
   "schema_version" => 1,
   "source_sha" => context.fetch("ref", ""),

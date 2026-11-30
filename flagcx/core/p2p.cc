@@ -223,7 +223,7 @@ flagcxP2pProgressProxyOp(struct flagcxProxyConnection *connection,
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
       const uint64_t nowNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
       if (op->args.p2pTraceTimeNs == 0 ||
-          nowNs - op->args.p2pTraceTimeNs >= 1000000000ULL ||
+          nowNs - op->args.p2pTraceTimeNs >= 5000000000ULL ||
           oldPlan != op->args.p2pPlan || oldCopied != op->args.copied ||
           oldTransmitted != op->args.transmitted || oldDone != op->args.done ||
           (result != flagcxSuccess && result != flagcxInProgress)) {
@@ -239,6 +239,7 @@ flagcxP2pProgressProxyOp(struct flagcxProxyConnection *connection,
             FLAGCX_P2P,
             "P2P proxy rank=%d peer=%d direction=%s op_id=%d step=%d "
             "result=%d plan=%d copied=%d transmitted=%d chunks=%d done=%d "
+            "sem=%p "
             "own_hash=%llu expected_hash=%llu peer_hash=%llu "
             "expected_peer_hash=%llu own_done=%d own_peer_done=%d "
             "peer_done=%d peer_peer_done=%d offer=%d peer_offer=%d "
@@ -248,7 +249,7 @@ flagcxP2pProgressProxyOp(struct flagcxProxyConnection *connection,
             op->rank, op->root, connection->send ? "send" : "recv",
             op->args.opId, op->args.step, result, op->args.p2pPlan,
             op->args.copied, op->args.transmitted, op->args.chunkSteps,
-            op->args.done,
+            op->args.done, static_cast<void *>(op->args.semaphore.get()),
             (unsigned long long)__atomic_load_n(&own->opHash, __ATOMIC_ACQUIRE),
             (unsigned long long)op->args.p2pOpHash,
             (unsigned long long)__atomic_load_n(&peer->opHash,
@@ -1550,16 +1551,8 @@ flagcxP2pCloseImportedFifo(struct flagcxP2pResources *resources) {
   if (resources == NULL)
     return flagcxSuccess;
 
-  // A live imported mapping must always have a peer-visible acknowledgement
-  // channel. Without it, closing locally cannot make it safe for the exporter
-  // to release the backing allocation.
-  if (resources->importedRecvFifoBase != NULL &&
-      resources->proxyInfo.shm == NULL) {
-    WARN("P2P FIFO close: missing teardown SHM for imported base %p",
-         resources->importedRecvFifoBase);
-    return flagcxInternalError;
-  }
-
+  // Bootstrap agrees import closure during Finalize. The transport SHM word
+  // remains an optional data-path notification, never a release permission.
   // No device work may retain the imported mapping when the close ACK becomes
   // visible to the exporting peer.
   if (resources->proxyInfo.stream != NULL) {
@@ -1622,12 +1615,9 @@ flagcxResult_t flagcxP2pReleaseLocalFifo(struct flagcxP2pResources *resources,
     resources->localFifoUnpublished = false;
     return flagcxSuccess;
   }
-  if (resources->shm == NULL) {
-    WARN("P2P FIFO free: missing teardown SHM for local base %p; preserving "
-         "the allocation",
-         resources->localRecvFifo);
-    return flagcxInternalError;
-  }
+  (void)timeoutMs;
+  if (!resources->importsClosedConfirmed)
+    return flagcxInvalidUsage;
 
   if (resources->proxyInfo.stream != NULL) {
     if (deviceAdaptor == NULL || deviceAdaptor->streamSynchronize == NULL)
@@ -1636,28 +1626,6 @@ flagcxResult_t flagcxP2pReleaseLocalFifo(struct flagcxP2pResources *resources,
         deviceAdaptor->streamSynchronize(resources->proxyInfo.stream);
     if (result != flagcxSuccess)
       return result;
-  }
-
-  uint64_t startNs = 0;
-  FLAGCXCHECK(flagcxP2pMonotonicTimeNs(&startNs));
-  uint64_t timeoutNs = 0;
-  if (timeoutMs > 0) {
-    timeoutNs = (uint64_t)timeoutMs > UINT64_MAX / 1000000ULL
-                    ? UINT64_MAX
-                    : (uint64_t)timeoutMs * 1000000ULL;
-  }
-  while (__atomic_load_n(&resources->shm->fifoImportClosed, __ATOMIC_ACQUIRE) !=
-         flagcxP2pFifoImportClosed) {
-    uint64_t nowNs = 0;
-    FLAGCXCHECK(flagcxP2pMonotonicTimeNs(&nowNs));
-    if (timeoutNs == 0 || nowNs - startNs >= timeoutNs) {
-      WARN("P2P FIFO free: timed out waiting for peer to close the import of "
-           "local base %p; preserving the allocation",
-           resources->localRecvFifo);
-      return flagcxSystemError;
-    }
-    struct timespec pause = {0, 1000000}; // 1 ms
-    nanosleep(&pause, NULL);
   }
 
   if (deviceAdaptor == NULL || deviceAdaptor->setDevice == NULL ||

@@ -1,10 +1,8 @@
 import json
-import subprocess
-import unittest
-import json
 import os
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
 
 import yaml
@@ -40,6 +38,7 @@ TEST_RUNNER=$3
 MPI_RUNNER=/fake/mpi
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
 nproc() { echo 2; }
+flagcx_ci_run() { shift; "$@"; }
 make() { "$TEST_RUNNER" "$@"; }
 ''' + helpers + '''
 run_suite() {
@@ -86,7 +85,9 @@ import json, os, sys
 args = sys.argv[1:]
 label = os.environ.get("FLAGCX_CI_MPI_LABEL", os.environ.get("FLAGCX_CI_TEST_LABEL"))
 assert os.environ["PCCL_ENABLE_EXT_KERNEL"] == "0"
-assert os.environ["GTEST_FILTER"] == "*-CoverageSupplemental.*"
+positive, _, negative = os.environ["GTEST_FILTER"].partition("-")
+assert positive == "*"
+assert set(negative.split(":")) == {"CoverageSupplemental.*", "FlagCXCollTest.FinalizeThenRankLocalDestroy"}
 if args[0] != "make":
     exports = dict(arg.split("=", 1) for i, arg in enumerate(args)
                    if i > 0 and args[i - 1] == "-x")
@@ -452,7 +453,9 @@ if label == os.environ["FAIL_LABEL"]:
         ).read_text()
         ppu_config = (REPO_ROOT / ".github/configs/ppu.yml").read_text()
         self.assertIn("docker container run --rm", container_runner)
-        self.assertNotIn("docker run --rm", container_runner)
+        # The hardware container receives platform options; the separate log
+        # handoff container intentionally uses plain runc without those options.
+        self.assertIn('"${docker_args[@]}"', container_runner)
         self.assertNotIn("ruby ", container_runner)
         for variable in (
             "FLAGCX_CI_IMAGE",

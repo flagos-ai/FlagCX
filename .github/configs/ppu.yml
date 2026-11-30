@@ -14,6 +14,7 @@ paths_watch:
   - flagcx/adaptor/include/ppu_adaptor.h
   - flagcx/adaptor/include/device_api/ppu_*.h
   - flagcx/adaptor/kernel/ppu/**/*
+  - flagcx/adaptor/kernel/common/**/*
   - test/kernel/ppu/**/*
   - tools/probe_hggc_sdk.py
   - flagcx/adaptor/include/barex_runtime.h
@@ -79,6 +80,11 @@ unit_test_suites:
 # Platform exclusions; every entry must document its reason.
 ignore_test:
   gtest:
+  - suite: runner
+    tests:
+    - FlagCXCollTest.FinalizeThenRankLocalDestroy
+    reason: PCCL native Destroy can wait for peer Destroy after native Finalize; restore
+      when SDK local teardown is supported
   - suite: p2p
     tests:
     - P2pAdaptorStruct.*

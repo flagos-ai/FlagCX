@@ -8,11 +8,79 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def install_lifecycle_reports(ci):
+    shutil.copyfile(REPO_ROOT / '.github/scripts/ci/check_required_gtests.py',
+                    ci / 'check_required_gtests.py')
+    (ci / 'mock_lifecycle_xml.py').write_text("""import sys
+from pathlib import Path
+for i, arg in enumerate(sys.argv):
+    if arg.endswith('run_gtest_rank_xml.sh'):
+        root = Path(sys.argv[i + 1])
+        names = ('DelayedImportAndEmptyRanksConfirmBeforeLocalDestroy',
+                 'FailedImportRetainsExporterUntilCollectiveRetry',
+                 'DeviceSelectionFailureConvergesBeforeImportClosure',
+                 'SparseNodeClosureDoesNotWaitForAnotherNode',
+                 'InitializationDeclaresIpcAndNativeScopeOnEmptyRanks',
+                 'CollectiveCreationDeclaresClosureBeforePublication',
+                 'OuterFinalizeRetriesClosureThenEveryRankDestroysLocally',
+                 'CrossNodeRelayDrainFailureConvergesBeforeCleanup',
+                 'CrossNodeRelayDeviceFailureConvergesBeforeCleanup')
+        body = ''.join('<testcase name="%s" status="run" result="completed"/>' % name for name in names)
+        for rank in range(4):
+            report = root / ('rank-%s.xml' % rank)
+            report.write_text('<testsuites><testsuite name="HeteroFinalizeMpi">' + body + '</testsuite></testsuites>')
+            report.chmod(0o600)
+        break
+""")
+
+
 class SymmemCiTest(unittest.TestCase):
+    def test_lifecycle_artifacts_survive_strict_umask_and_failed_mpi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / 'test/script'
+            scripts.mkdir(parents=True)
+            shutil.copy(REPO_ROOT / 'test/script/symmem_test.sh', scripts)
+            ci = root / '.github/scripts/ci'
+            ci.mkdir(parents=True)
+            install_lifecycle_reports(ci)
+            shutil.copy(REPO_ROOT / '.github/scripts/ci/ignore_test.py', ci)
+            for name in ('run_with_timeout.sh', 'run_mpi_with_timeout.sh'):
+                wrapper = ci / name
+                wrapper.write_text('''#!/bin/bash
+python3 "$(dirname "$0")/mock_lifecycle_xml.py" "$@" || exit $?
+if [[ "$*" == *run_gtest_rank_xml.sh* ]]; then
+  exit "$CI_LIFECYCLE_STATUS"
+fi
+''')
+                wrapper.chmod(0o755)
+            for status in (0, 7):
+                with self.subTest(status=status):
+                    log_root = root / f'logs-{status}'
+                    result = subprocess.run(
+                        ['bash', '-c', 'umask 077; exec bash "$1"', 'bash',
+                         str(scripts / 'symmem_test.sh')],
+                        env={**os.environ, 'FLAGCX_ADAPTOR': 'enflame',
+                             'FLAGCX_CI_SYMMEM_VMM_SUPPORTED': '0',
+                             'FLAGCX_CI_REQUIRE_MULTICAST': '0',
+                             'FLAGCX_CI_IGNORE_TEST': '{}',
+                             'FLAGCX_CI_LOG_DIR': str(log_root),
+                             'CI_LIFECYCLE_STATUS': str(status)},
+                        text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    reports = list(log_root.glob('symmem-lifecycle/results.*/rank-*.xml'))
+                    self.assertEqual(len(reports), 4)
+                    for report in reports:
+                        self.assertEqual(report.stat().st_mode & 0o777, 0o644)
+                        for parent in (log_root, report.parent.parent, report.parent):
+                            self.assertEqual(parent.stat().st_mode & 0o777, 0o755)
+
     def test_iluvatar_matches_cuda_except_untracked_vmm_ipc_with_va_only_mr(self):
         source = (REPO_ROOT / '.github/scripts/ci/run_unit_test.sh').read_text()
         start = source.index('    symmem)\n')
@@ -24,12 +92,15 @@ class SymmemCiTest(unittest.TestCase):
             shutil.copy(REPO_ROOT / 'test/script/symmem_test.sh', scripts)
             ci = root / '.github/scripts/ci'
             ci.mkdir(parents=True)
+            install_lifecycle_reports(ci)
             shutil.copyfile(REPO_ROOT / '.github/scripts/ci/ignore_test.py',
                             ci / 'ignore_test.py')
             for name in ('run_with_timeout.sh', 'run_mpi_with_timeout.sh'):
                 wrapper = ci / name
                 wrapper.write_text('''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, subprocess
+from pathlib import Path
+subprocess.check_call([sys.executable, str(Path(__file__).with_name('mock_lifecycle_xml.py')), *sys.argv[1:]])
 with open(os.environ['CI_CAPTURE'], 'a') as output:
     output.write(json.dumps({'label': os.getenv('FLAGCX_CI_MPI_LABEL', os.getenv('FLAGCX_CI_TEST_LABEL')),
                              'args': sys.argv[1:]}) + '\\n')
@@ -91,12 +162,13 @@ run_suite
             shutil.copyfile(REPO_ROOT / "test/script/symmem_test.sh", script)
             ci_dir = root / ".github/scripts/ci"
             ci_dir.mkdir(parents=True)
+            install_lifecycle_reports(ci_dir)
             shutil.copyfile(REPO_ROOT / ".github/scripts/ci/ignore_test.py",
                             ci_dir / "ignore_test.py")
             for name in ("run_with_timeout.sh", "run_mpi_with_timeout.sh"):
                 runner = ci_dir / name
                 runner.write_text(
-                    '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CI_CAPTURE"\n'
+                    '#!/bin/bash\npython3 "$(dirname "$0")/mock_lifecycle_xml.py" "$@"\nprintf "%s\\n" "$*" >> "$CI_CAPTURE"\n'
                     'if [[ -n "${CI_FAIL_CASE:-}" && "$*" == *"$CI_FAIL_CASE"* ]]; '
                     'then exit 7; fi\n'
                 )
@@ -109,12 +181,18 @@ run_suite
                 ("metax", True),
                 ("klx", False),
                 ("iluvatar", True),
+                ("musa", False),
             ):
                 with self.subTest(adaptor=adaptor):
                     capture = root / f"{adaptor}.calls"
                     env = dict(
                         os.environ, FLAGCX_ADAPTOR=adaptor, CI_CAPTURE=str(capture)
                     )
+                    if adaptor == "musa":
+                        policy = yaml.safe_load(
+                            (REPO_ROOT / ".github/configs/mthreads.yml").read_text()
+                        )["ignore_test"]
+                        env["FLAGCX_CI_IGNORE_TEST"] = json.dumps(policy)
                     result = subprocess.run(
                         ["bash", str(script)], env=env, capture_output=True, text=True
                     )
@@ -124,7 +202,7 @@ run_suite
                         line for line in calls
                         if "--gtest_filter=SymMemTest." in line
                     ]
-                    untracked = adaptor != 'iluvatar'
+                    untracked = adaptor not in ('iluvatar', 'musa')
                     self.assertEqual(len(dedicated), (2 if multi_segment else 0) + int(untracked))
                     self.assertEqual(
                         sum(
@@ -147,6 +225,12 @@ run_suite
                         ),
                         2 if adaptor == "du" else 0,
                     )
+                    if adaptor == "musa":
+                        self.assertTrue(any("symmem_unit_tests" in line for line in calls))
+                        self.assertTrue(any("HeteroFinalizeMpi.*" in line for line in calls))
+                        self.assertTrue(any("FLAGCX_VMM_ENABLE=0" in line for line in calls))
+                        self.assertFalse(any("FLAGCX_VMM_ENABLE=1" in line for line in calls))
+                        self.assertIn("Skipping symmem VMM-local tests", result.stdout)
 
             generic_capture = root / "generic.calls"
             generic_env = os.environ.copy()
@@ -161,7 +245,7 @@ run_suite
             self.assertEqual(generic.returncode, 0, generic.stderr)
             generic_calls = generic_capture.read_text().splitlines()
             self.assertEqual(
-                sum("symmem_mpi_tests" in line for line in generic_calls), 2
+                sum("symmem_mpi_tests" in line for line in generic_calls), 3
             )
             self.assertFalse(any(
                 "--gtest_filter=SymMemTest." in line for line in generic_calls
@@ -187,7 +271,7 @@ run_suite
             unsupported_calls = unsupported_capture.read_text().splitlines()
             self.assertTrue(any("symmem_unit_tests" in line for line in unsupported_calls))
             self.assertEqual(
-                sum("symmem_mpi_tests" in line for line in unsupported_calls), 1
+                sum("symmem_mpi_tests" in line for line in unsupported_calls), 2
             )
             self.assertTrue(any("FLAGCX_VMM_ENABLE=0" in line for line in unsupported_calls))
             self.assertFalse(any("FLAGCX_VMM_ENABLE=1" in line for line in unsupported_calls))

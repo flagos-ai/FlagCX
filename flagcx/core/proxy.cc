@@ -456,12 +456,6 @@ static struct flagcxTransportComm *flagcxProxyTransportComm(int transport,
 #define FLAGCX_PROXY_CONN_POOL_SIZE (1 << (FLAGCX_PROXY_CONN_POOL_SIZE_POW2))
 #define FLAGCX_PROXY_CONN_POOL_MASK ((FLAGCX_PROXY_CONN_POOL_SIZE)-1)
 
-struct flagcxProxyConnectionPool {
-  struct flagcxProxyConnection **pools;
-  int banks;
-  int offset;
-};
-
 static flagcxResult_t
 flagcxProxyNewConnection(struct flagcxProxyConnectionPool *pool, int *id) {
   if (pool->offset == FLAGCX_PROXY_CONN_POOL_SIZE) {
@@ -526,10 +520,19 @@ proxyConnInit(struct flagcxProxyLocalPeer *peer,
 static flagcxResult_t
 proxyFreeConnection(struct flagcxProxyConnection *connection,
                     struct flagcxHeteroComm *comm, bool closeP2pImports) {
-  (void)comm;
   if (connection == NULL || connection->tcomm == NULL ||
       connection->tcomm->cleanupProxyConnection == NULL)
     return flagcxSuccess;
+  if (!closeP2pImports && connection->transport == TRANSPORT_P2P &&
+      connection->transportResources != NULL &&
+      connection->tcomm->cleanupProxyConnection ==
+          flagcxP2pCleanupProxyConnection) {
+    struct flagcxP2pResources *resources =
+        (struct flagcxP2pResources *)connection->transportResources;
+    resources->importsClosedConfirmed =
+        comm->finalizeState.importsClosedConfirmed ||
+        comm->finalizeState.rollbackPending;
+  }
   return connection->tcomm->cleanupProxyConnection(
       connection, closeP2pImports ? flagcxTransportCleanupCloseImports
                                   : flagcxTransportCleanupReleaseResources);
@@ -543,7 +546,7 @@ static void flagcxProxyCaptureCleanupResult(flagcxResult_t nextResult,
 
 static flagcxResult_t
 flagcxProxyFreeConnections(struct flagcxProxyConnectionPool *pool,
-                           struct flagcxHeteroComm *comm) {
+                           struct flagcxHeteroComm *comm, int phase) {
   flagcxResult_t result = flagcxSuccess;
 
   if (pool == NULL)
@@ -563,7 +566,7 @@ flagcxProxyFreeConnections(struct flagcxProxyConnectionPool *pool,
       flagcxProxyCaptureCleanupResult(current, &result);
     }
   }
-  if (result != flagcxSuccess)
+  if (result != flagcxSuccess || phase == flagcxTransportCleanupCloseImports)
     return result;
   for (int b = 0; b < pool->banks; ++b) {
     if (pool->pools[b] == NULL)
@@ -774,6 +777,35 @@ flagcxResult_t flagcxProxyFailProgressQueue(
   return result;
 }
 
+static bool proxyOpCompletionReady(flagcxProxyOp *op) {
+  if (op->args.done != 1)
+    return false;
+  // Reuse the one retirement query; diagnostics must not query the event again.
+  if (op->args.semaphore->pollEnd())
+    return true;
+  if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
+          FLAGCX_LOG_TRACE &&
+      (flagcxDebugMask & FLAGCX_PROXY) != 0) {
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (op->args.semaphoreTraceTimeNs == 0 ||
+        now - op->args.semaphoreTraceTimeNs >= 5000000000ULL) {
+      TRACE(FLAGCX_PROXY,
+            "proxy rank=%d peer=%d direction=%s op_id=%d step=%d "
+            "op_hash=%llu sem=%p stage=awaiting_semaphore counter=%d",
+            op->rank, op->root, op->connection->send ? "send" : "recv",
+            op->args.opId, op->args.step,
+            static_cast<unsigned long long>(op->args.p2pOpHash),
+            static_cast<void *>(op->args.semaphore.get()),
+            op->args.semaphore->getCounter());
+      op->args.semaphoreTraceTimeNs = now;
+    }
+  }
+  return false;
+}
+
 // process all the ProxyOps in the consumer queue
 // idle is set to 1 if no operations are pending
 // if idle is set to 0, it means there are pending operations
@@ -816,8 +848,7 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && op->args.done == 1 &&
-                  op->args.semaphore->pollEnd()) {
+              if (op != NULL && proxyOpCompletionReady(op)) {
                 flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
@@ -844,8 +875,7 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && op->args.done == 1 &&
-                  op->args.semaphore->pollEnd()) {
+              if (op != NULL && proxyOpCompletionReady(op)) {
                 flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
@@ -2120,7 +2150,8 @@ flagcxKernelWorkerReleaseLocal(struct flagcxKernelWorkerState *arg) {
   return flagcxSuccess;
 }
 
-static flagcxResult_t flagcxProxyRetireWorkers(struct flagcxHeteroComm *comm) {
+static flagcxResult_t flagcxProxyRetireWorkers(struct flagcxHeteroComm *comm,
+                                               bool releaseResources) {
   if (comm->proxyState->connectionPool == NULL &&
       comm->proxyState->progressState.worker == NULL &&
       comm->proxyState->kernelState.contextCount == 0)
@@ -2168,7 +2199,7 @@ static flagcxResult_t flagcxProxyRetireWorkers(struct flagcxHeteroComm *comm) {
   // Keep every FIFO alive until all workers have exited so terminal publication
   // cannot race another worker's teardown and GPU waiters have a stable word to
   // observe.
-  if (allWorkersRetired) {
+  if (allWorkersRetired && releaseResources) {
     for (int i = 0; i < comm->proxyState->kernelState.contextCount; i++) {
       if (comm->proxyState->kernelState.workerStates[i] != NULL) {
         flagcxResult_t result = flagcxKernelWorkerReleaseLocal(
@@ -2196,8 +2227,9 @@ static flagcxResult_t flagcxProxyRetireWorkers(struct flagcxHeteroComm *comm) {
   return flagcxSuccess;
 }
 
-static flagcxResult_t flagcxProxyCleanupLocal(struct flagcxHeteroComm *comm) {
-  flagcxResult_t result = flagcxProxyRetireWorkers(comm);
+static flagcxResult_t flagcxProxyCleanupLocal(struct flagcxHeteroComm *comm,
+                                              bool releaseResources) {
+  flagcxResult_t result = flagcxProxyRetireWorkers(comm, releaseResources);
   if (result != flagcxSuccess)
     return result;
   result = flagcxWorkDrain(&comm->proxyWork, comm);
@@ -2224,9 +2256,14 @@ static flagcxResult_t flagcxProxyCleanupLocal(struct flagcxHeteroComm *comm) {
       FLAGCXCHECK(flagcxSocketClose(&peer->sock));
     }
   }
-  result = flagcxProxyFreeConnections(state->connectionPool, comm);
+  result = flagcxProxyFreeConnections(
+      state->connectionPool, comm,
+      releaseResources ? flagcxTransportCleanupReleaseResources
+                       : flagcxTransportCleanupCloseImports);
   if (result != flagcxSuccess)
     return result;
+  if (!releaseResources)
+    return flagcxSuccess;
   free(state->connectionPool);
   state->connectionPool = NULL;
   free(state->servicePeers);
@@ -2460,7 +2497,7 @@ void *flagcxProxyService(void *args) {
       break;
   }
 out:
-  flagcxResult_t cleanupResult = flagcxProxyCleanupLocal(comm);
+  flagcxResult_t cleanupResult = flagcxProxyCleanupLocal(comm, false);
   __atomic_store_n(&comm->proxyState->cleanupResult, cleanupResult,
                    __ATOMIC_RELEASE);
   INFO(FLAGCX_PROXY, "[Service thread] Cleanup finished result=%d",
@@ -3469,10 +3506,38 @@ flagcxProxyAcknowledgeRelayRelease(flagcxHeteroComm *comm,
   return flagcxInProgress;
 }
 
-flagcxResult_t flagcxProxyStop(struct flagcxHeteroComm *comm) {
-  if (comm->proxyState->initialized != 1) {
-    return flagcxSuccess;
-  }
+flagcxResult_t flagcxProxyRelayImportsClosed(struct flagcxHeteroComm *comm) {
+  if (comm == NULL || comm->proxyState == NULL)
+    return flagcxInvalidArgument;
+  for (struct flagcxNetRelayImport *import = comm->proxyState->relayImports;
+       import != NULL; import = import->next)
+    if (!import->closed)
+      return flagcxInvalidUsage;
+  for (int peer = 0; peer < comm->nRanks; peer++)
+    for (int channel = 0; channel < MAXCHANNELS; channel++) {
+      if (comm->channels[channel].peers == NULL ||
+          comm->channels[channel].peers[peer] == NULL)
+        continue;
+      for (int index = 0; index < FLAGCX_MAX_CONNS; index++) {
+        struct flagcxProxyConnection *connection = comm->channels[channel]
+                                                       .peers[peer]
+                                                       ->send[index]
+                                                       .proxyConn.connection;
+        if (connection != NULL && connection->relayImport != NULL &&
+            !connection->relayReleaseAcked)
+          return flagcxInvalidUsage;
+      }
+    }
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxProxyCloseRelayImports(struct flagcxHeteroComm *comm) {
+  if (comm == NULL || comm->proxyState == NULL)
+    return flagcxInvalidArgument;
+  // A stopped service cannot repair a missing close/ACK. Do not hide a live
+  // import simply because normal RPC submission is no longer possible.
+  if (comm->proxyState->initialized != 1)
+    return flagcxProxyRelayImportsClosed(comm);
 
   // Importers close first, while relay service threads and their exported NET
   // buffers are still alive. The relay keeps its allocation if this ACK is
@@ -3525,9 +3590,9 @@ flagcxResult_t flagcxProxyStop(struct flagcxHeteroComm *comm) {
       }
       relayDeviceSet = true;
     }
-    INFO(FLAGCX_PROXY, "PXN closing shared relay import %llu from relay %d",
-         static_cast<unsigned long long>(import->poolId), import->proxyRank);
     if (!import->closed) {
+      INFO(FLAGCX_PROXY, "PXN closing shared relay import %llu from relay %d",
+           static_cast<unsigned long long>(import->poolId), import->proxyRank);
       flagcxResult_t closeResult =
           deviceAdaptor->ipcMemHandleClose(import->base);
       if (closeResult != flagcxSuccess) {
@@ -3546,32 +3611,30 @@ flagcxResult_t flagcxProxyStop(struct flagcxHeteroComm *comm) {
           auto *connector =
               &comm->channels[channel].peers[peer]->send[index].proxyConn;
           if (connector->connection == NULL ||
-              connector->connection->relayImport != import)
+              connector->connection->relayImport != import ||
+              connector->connection->relayReleaseAcked)
             continue;
           connector->connection->relayBufferImport = NULL;
           flagcxResult_t ackResult = flagcxProxyAcknowledgeRelayRelease(
               comm, connector, releaseDeadlineNs);
-          if (ackResult != flagcxSuccess && relayCleanupResult == flagcxSuccess)
+          if (ackResult == flagcxSuccess)
+            connector->connection->relayReleaseAcked = 1;
+          else if (relayCleanupResult == flagcxSuccess)
             relayCleanupResult = ackResult;
         }
       }
     }
   }
 
-  if (relayCleanupResult != flagcxSuccess)
-    return relayCleanupResult;
+  return relayCleanupResult;
+}
 
-  // Keep the existing service alive until its sources have acknowledged
-  // closing every exported relay mapping. No new peer message is introduced.
-  while (__atomic_load_n(&comm->proxyState->relayExportsPending,
-                         __ATOMIC_ACQUIRE) != 0) {
-    if (__atomic_load_n(&comm->proxyState->serviceExited, __ATOMIC_ACQUIRE))
-      return flagcxRemoteError;
-    if (releaseDeadlineNs == 0 || flagcxProxyMonotonicNs() >= releaseDeadlineNs)
-      return flagcxInProgress;
-    usleep(1000);
-  }
-
+flagcxResult_t flagcxProxyStop(struct flagcxHeteroComm *comm) {
+  if (comm->proxyState->initialized != 1)
+    return flagcxProxyRelayImportsClosed(comm);
+  flagcxResult_t result = flagcxProxyCloseRelayImports(comm);
+  if (result != flagcxSuccess)
+    return result;
   // Publish shutdown before waiting for rpcMutex. A writer waiting for socket
   // space checks rpcStopping and releases the mutex; response reads never wait
   // for a complete frame while holding it.
@@ -3607,17 +3670,32 @@ flagcxResult_t flagcxProxyStop(struct flagcxHeteroComm *comm) {
   pthread_mutex_unlock(&comm->proxyState->rpcMutex);
   __atomic_store_n(&comm->proxyState->kernelState.stop, 1, __ATOMIC_RELEASE);
   INFO(FLAGCX_PROXY, "flagcxProxyStop: done");
-  return relayCleanupResult;
+  return flagcxSuccess;
 }
 
-flagcxResult_t flagcxProxyDestroy(struct flagcxHeteroComm *comm) {
+flagcxResult_t flagcxProxyFinalize(struct flagcxHeteroComm *comm) {
   struct flagcxProxyState *state = comm->proxyState;
   if (state->initialized == 1 && !state->serviceJoined) {
     if (pthread_join(state->thread, NULL) != 0)
       return flagcxSystemError;
     state->serviceJoined = true;
   }
-  flagcxResult_t result = flagcxProxyCleanupLocal(comm);
+  return flagcxProxyCleanupLocal(comm, false);
+}
+
+flagcxResult_t flagcxProxyDestroy(struct flagcxHeteroComm *comm) {
+  if (comm == NULL || comm->proxyState == NULL)
+    return flagcxInvalidArgument;
+  if (!comm->finalizeState.importsClosedConfirmed &&
+      !comm->finalizeState.rollbackPending)
+    return flagcxInvalidUsage;
+  struct flagcxProxyState *state = comm->proxyState;
+  if (state->initialized == 1 && !state->serviceJoined) {
+    if (pthread_join(state->thread, NULL) != 0)
+      return flagcxSystemError;
+    state->serviceJoined = true;
+  }
+  flagcxResult_t result = flagcxProxyCleanupLocal(comm, true);
   if (result != flagcxSuccess)
     return result;
   result = flagcxProxyFree(comm);
@@ -3633,4 +3711,11 @@ flagcxResult_t flagcxProxyDestroy(struct flagcxHeteroComm *comm) {
   free(state->peerAddresses);
   state->peerAddresses = NULL;
   return flagcxSuccess;
+}
+
+flagcxResult_t flagcxProxyCloseImports(struct flagcxHeteroComm *comm) {
+  if (comm == NULL || comm->proxyState == NULL)
+    return flagcxInvalidArgument;
+  return flagcxProxyFreeConnections(comm->proxyState->connectionPool, comm,
+                                    flagcxTransportCleanupCloseImports);
 }

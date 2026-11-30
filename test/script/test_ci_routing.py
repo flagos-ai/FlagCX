@@ -66,6 +66,26 @@ class CiMatrixRoutingTest(unittest.TestCase):
             outputs["scheduling"] = json.loads(outputs["scheduling"])
             return outputs, result.stdout
 
+    def test_metax_full_coverage_includes_other_workloads(self):
+        config = yaml.safe_load((CONFIG_DIR / "metax.yml").read_text())
+        self.assertIn("symmem", config["unit_test_suites"])
+        self.assertIn("core", config["unit_test_suites"])
+        for context in (
+            {"event_name": "pull_request", "labels": ["platform:metax"]},
+            {"event_name": "workflow_dispatch", "selection": "metax", "level": "L2"},
+            {"event_name": "workflow_dispatch", "selection": "metax", "level": "L3"},
+            {"event_name": "pull_request", "labels": ["platform:cuda", "platform:metax"]},
+            {"event_name": "push", "files": [".github/scripts/set_env/metax.sh"]},
+        ):
+            with self.subTest(context=context):
+                outputs, _ = self.resolve(context)
+                self.assertIn("metax", outputs["platforms"])
+                self.assertIn("metax", [p["platform"] for p in outputs["matrix"]["include"]])
+        workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/unit-test.yml').read_text())
+        for job in ('performance_tests', 'torch_api_tests'):
+            self.assertEqual(workflow['jobs'][job]['with']['platforms'],
+                             '${{ needs.prepare.outputs.platforms }}')
+
     def test_push_routes_by_changed_paths_and_schedule_runs_full_matrix(self):
         self.assertEqual(
             ALL_ENABLED_PLATFORMS,
@@ -119,7 +139,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
             "files": ["new/unmapped/change.cc"],
         })
         self.assertEqual(outputs["matrix"]["include"][0]["suites"], [
-            "adaptor", "core", "p2p", "rma", "runner", "service", "symmem"
+            *yaml.safe_load((CONFIG_DIR / "metax.yml").read_text())["unit_test_suites"]
         ])
 
     def test_suite_dispatch_input_and_nightly_select_all_suites(self):
@@ -159,7 +179,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
             context_path.write_text(json.dumps({
                 "event_name": "workflow_dispatch",
                 "selection": "metax",
-                "suites": ["device_api"],
+                "suites": ["unknown_suite"],
             }))
             env = dict(os.environ, GITHUB_OUTPUT=str(output_path))
             result = subprocess.run(
@@ -242,12 +262,16 @@ class CiMatrixRoutingTest(unittest.TestCase):
             ),
             (
                 "flagcx/adaptor/kernel/common/nested/foo.h",
-                [p for p in ("cuda", "hygon") if p in ALL_ENABLED_PLATFORMS]
+                [p for p in ("cuda", "hygon", "mthreads", "ppu") if p in ALL_ENABLED_PLATFORMS]
                 or ALL_ENABLED_PLATFORMS,
             ),
             (
                 "test/kernel/nvidia/nested/foo.cu",
                 enabled_platform_or_matrix("cuda"),
+            ),
+            (
+                ".github/scripts/ci/run_iluvatar_workload.sh",
+                enabled_platform_or_matrix("iluvatar"),
             ),
             (
                 ".github/scripts/ci/run_cuda_workload.sh",
@@ -260,6 +284,22 @@ class CiMatrixRoutingTest(unittest.TestCase):
             (
                 ".github/scripts/ci/run_hygon_perf_experimental.sh",
                 enabled_platform_or_matrix("hygon"),
+            ),
+            (
+                ".github/scripts/ci/run_mthreads_perf_experimental.sh",
+                enabled_platform_or_matrix("mthreads"),
+            ),
+            (
+                ".github/scripts/ci/check_musa_runtime.py",
+                enabled_platform_or_matrix("mthreads"),
+            ),
+            (
+                "flagcx/adaptor/kernel/musa/flagcx_reduce_kernel_device.mu",
+                enabled_platform_or_matrix("mthreads"),
+            ),
+            (
+                "test/kernel/musa/device_api.mu",
+                enabled_platform_or_matrix("mthreads"),
             ),
             (
                 ".github/scripts/ci/run_metax_workload.sh",
@@ -426,10 +466,45 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 check=True, capture_output=True, text=True, env=env,
             )
             entries = json.loads(plan_path.read_text())["ignore_test"]
-            entry = next(item for item in entries if item["kind"] == "perf")
+            perf_entries = [
+                entry for entry in entries
+                if entry["platform"] == "metax" and entry["kind"] == "perf"
+            ]
+            self.assertEqual(len(perf_entries), 1)
+            entry = perf_entries[0]
             self.assertEqual(entry["modes"], ["homogeneous"])
             self.assertEqual(entry["operations"], ["allreduce", "reducescatter"])
-            self.assertIn('"modes":["homogeneous"]', summary_path.read_text())
+            summary = summary_path.read_text()
+            self.assertIn('"modes":["homogeneous"]', summary)
+
+            expected_gtest = yaml.safe_load(
+                (CONFIG_DIR / "metax.yml").read_text()
+            )["ignore_test"]["gtest"]
+            gtest_entries = [
+                entry for entry in entries
+                if entry["platform"] == "metax" and entry["kind"] == "gtest"
+            ]
+            self.assertCountEqual(
+                [entry["suite"] for entry in gtest_entries],
+                [entry["suite"] for entry in expected_gtest],
+            )
+            for expected in expected_gtest:
+                with self.subTest(suite=expected["suite"]):
+                    entry = next(
+                        entry for entry in gtest_entries
+                        if entry["suite"] == expected["suite"]
+                    )
+                    self.assertEqual(entry["tests"], expected["tests"])
+                    self.assertEqual(entry["reason"], expected["reason"])
+                    summary_line = next(
+                        line for line in summary.splitlines()
+                        if line.startswith(f'- **metax/gtest/{expected["suite"]}:**')
+                    )
+                    self.assertIn(expected["reason"], summary_line)
+                    self.assertIn(
+                        json.dumps(expected["tests"], separators=(",", ":")),
+                        summary_line,
+                    )
 
     def test_mixed_platform_and_unknown_changes_run_all_platforms(self):
         outputs, _ = self.resolve(
@@ -471,6 +546,9 @@ class CiMatrixRoutingTest(unittest.TestCase):
 
     def test_dispatch_selection_and_comment_commands(self):
         for event_name, extra, expected in (
+            ("workflow_dispatch", {"selection": "iluvatar"}, ["iluvatar"]),
+            ("issue_comment", {"comment": "/test iluvatar", "permission": "write",
+                               "is_pull_request": True}, ["iluvatar"]),
             ("workflow_dispatch", {"selection": "enflame"}, ["enflame"]),
             (
                 "issue_comment",
@@ -564,7 +642,7 @@ class CiRetryTest(unittest.TestCase):
             timeout=15,
         )
 
-    def test_transient_failure_retries_and_is_reported_as_flaky(self):
+    def test_explicit_retry_is_reported_as_flaky(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             marker = Path(temp_dir) / "first-attempt"
             summary = Path(temp_dir) / "summary.md"
@@ -575,6 +653,7 @@ class CiRetryTest(unittest.TestCase):
             env["FLAGCX_CI_LOG_DIR"] = str(Path(temp_dir) / "attempt-logs")
             env.update(
                 {
+                    "FLAGCX_CI_TEST_MAX_ATTEMPTS": "2",
                     "FLAGCX_CI_TEST_TIMEOUT": "5s",
                     "FLAGCX_CI_TEST_KILL_AFTER": "1s",
                     "FLAGCX_CI_TEST_LABEL": "retry-test",
@@ -611,7 +690,7 @@ class CiRetryTest(unittest.TestCase):
             self.assertTrue((attempt_dirs[0] / "attempt-1.log").exists())
             self.assertTrue((attempt_dirs[0] / "attempt-2.log").exists())
 
-    def test_persistent_failure_retries_once_then_fails(self):
+    def test_persistent_failure_runs_once_then_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             count_file = Path(temp_dir) / "count"
             command = 'n=$(cat "$COUNT_FILE" 2>/dev/null || echo 0); echo $((n + 1)) > "$COUNT_FILE"; exit 9'
@@ -633,9 +712,9 @@ class CiRetryTest(unittest.TestCase):
             )
             attempts = count_file.read_text().strip()
         self.assertEqual(result.returncode, 9)
-        self.assertEqual(attempts, "2")
+        self.assertEqual(attempts, "1")
 
-    def test_timeout_is_retried_and_can_recover(self):
+    def test_explicit_timeout_retry_can_recover(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             marker = Path(temp_dir) / "first-attempt"
             command = 'if [[ ! -e "$MARKER" ]]; then touch "$MARKER"; sleep 3; else exit 0; fi'
@@ -643,6 +722,7 @@ class CiRetryTest(unittest.TestCase):
             env["MARKER"] = str(marker)
             env.update(
                 {
+                    "FLAGCX_CI_TEST_MAX_ATTEMPTS": "2",
                     "FLAGCX_CI_TEST_TIMEOUT": "1s",
                     "FLAGCX_CI_TEST_KILL_AFTER": "1s",
                     "FLAGCX_CI_TEST_LABEL": "timeout-test",
@@ -657,12 +737,13 @@ class CiRetryTest(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("passed on retry 1", result.stdout)
-        self.assertIn("exceeded its 1s timeout on attempt 1", result.stderr)
+        self.assertIn("watchdog expired on attempt 1", result.stderr)
+        self.assertIn("limit-source=invocation", result.stderr)
 
-    def test_retry_policy_is_fixed_to_one_retry(self):
+    def test_default_policy_does_not_retry(self):
         result = self.run_wrapper("exit 8")
         self.assertEqual(result.returncode, 8)
-        self.assertEqual(result.stderr.count("retrying once"), 1)
+        self.assertEqual(result.stderr.count("retrying once"), 0)
 
     def test_identical_labels_keep_separate_invocation_logs(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -749,7 +830,7 @@ class CiWorkflowWiringTest(unittest.TestCase):
         ):
             source = path.read_text()
             self.assertIn("workflow_call:", source)
-            for platform in ("cuda", "hygon", "metax", "ppu", "kunlunxin"):
+            for platform in ("cuda", "hygon", "metax", "ppu", "kunlunxin", "iluvatar"):
                 self.assertIn(f"contains(fromJSON(inputs.platforms), '{platform}')", source)
             self.assertIn("if: always()", source)
             self.assertIn("check_platform_workflow.sh", source)
@@ -819,7 +900,7 @@ class CiWorkflowWiringTest(unittest.TestCase):
         caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
-        for platform in ("cuda", "hygon", "metax", "ppu"):
+        for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar"):
             with self.subTest(platform=platform):
                 job = workflow["jobs"][f"torch-api-test-{platform}"]
                 steps = {step.get("name"): step for step in job["steps"]}
@@ -981,6 +1062,31 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_iluvatar_requires_config_and_workload_success(self):
+        for config in ("success", "failure", "cancelled", "skipped"):
+            for result in (None, "", "success", "failure", "cancelled", "skipped"):
+                with self.subTest(config=config, result=result):
+                    env = os.environ.copy()
+                    env.pop("ILUVATAR_RESULT", None)
+                    if result is not None:
+                        env["ILUVATAR_RESULT"] = result
+                    checked = subprocess.run(
+                        ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"), '["iluvatar"]', config]
+                        + ["skipped"] * 6,
+                        env=env, text=True, capture_output=True)
+                    self.assertEqual(checked.returncode == 0,
+                                     config == "success" and result == "success",
+                                     checked.stdout + checked.stderr)
+
+    def test_unselected_iluvatar_does_not_change_existing_gate(self):
+        env = os.environ.copy()
+        env["ILUVATAR_RESULT"] = "failure"
+        checked = subprocess.run(
+            ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"), '["cuda"]', "success", "success",
+             "success", "skipped", "skipped", "skipped", "skipped"],
+            env=env, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_hygon_experimental_perf_is_required(self):
         script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")

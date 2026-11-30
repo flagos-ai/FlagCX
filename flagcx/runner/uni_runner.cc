@@ -74,7 +74,8 @@ static int resolveUniRunnerHierarchicalSlicedARGroupSize(flagcxComm_t comm) {
 
 static flagcxResult_t
 ensureUniRunnerReduceTypeSupported(flagcxDataType_t datatype) {
-#if defined(USE_DU_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+#if defined(USE_DU_ADAPTOR) || defined(USE_PPU_ADAPTOR) ||                     \
+    defined(USE_MUSA_ADAPTOR)
   // These static executors have no half or bfloat16 reduction specialization.
   if (datatype == flagcxFloat16 || datatype == flagcxBfloat16)
     return flagcxNotSupported;
@@ -555,7 +556,12 @@ flagcxResult_t uniRunnerGroupStart() {
   return flagcxSuccess;
 }
 
-flagcxResult_t uniRunnerGroupEnd() { return flagcxHeteroGroupEnd(); }
+flagcxResult_t uniRunnerGroupEnd() {
+  flagcxResult_t res = flagcxSuccess;
+  FLAGCXCHECKGOTO(flagcxHeteroGroupEnd(), res, exit);
+exit:
+  return res;
+}
 
 struct flagcxRunner uniRunner = {
     // Communication functions

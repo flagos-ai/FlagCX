@@ -25,6 +25,7 @@
  ************************************************************************/
 
 #include "check.h"
+#include "device_api_report.h"
 #include "device_ir.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <unistd.h>
 
 constexpr int kUnifiedIrSignalComboCount = 12;
 constexpr int kUnifiedIrS23ComboCount = 18;
@@ -128,6 +130,25 @@ int main(int argc, char *argv[]) {
   FLAGCXCHECK(flagcxDevMemGetDevicePtr(sendMem, &sendMemPtr));
   FLAGCXCHECK(flagcxDevMemGetDevicePtr(recvMem, &recvMemPtr));
 
+#ifdef FLAGCX_ASCEND_PUTVALUE_TAIL
+  // MC952 review P2: sub-word putValue destinations whose last byte is the
+  // last byte of their registered allocation.  14 % 4 != 0 keeps the window
+  // ending mid-word, so a 32-bit read-back at the tail crosses the
+  // allocation (and the byte at offset 13 is also unaligned).
+  constexpr size_t kSubwordTailBytes = 14;
+  void *tailBuff = nullptr;
+  FLAGCXCHECK(flagcxMemAlloc(&tailBuff, kSubwordTailBytes, flagcxMemSHMEM));
+  flagcxWindow_t tailWin = nullptr;
+  FLAGCXCHECK(flagcxCommWindowRegister(comm, tailBuff, kSubwordTailBytes,
+                                       &tailWin, flagcxTestWindowFlags(),
+                                       flagcxMemSHMEM));
+  flagcxDevMem_t tailMem = nullptr;
+  FLAGCXCHECK(
+      flagcxDevMemCreate(comm, tailBuff, kSubwordTailBytes, tailWin, &tailMem));
+  void *tailMemPtr = nullptr;
+  FLAGCXCHECK(flagcxDevMemGetDevicePtr(tailMem, &tailMemPtr));
+#endif
+
   // Allocate results buffer
   int *devResults = nullptr;
   FLAGCXCHECK(devHandle->deviceMalloc((void **)&devResults, 256 * sizeof(int),
@@ -172,6 +193,8 @@ int main(int argc, char *argv[]) {
   // S21-S25 atomically clear this value if any device context fails.
   int passResult = 1;
 
+  const DeviceApiReporter reporter("test_device_ir_unified_intra", proc);
+
   for (size_t size = minBytes; size <= maxBytes; size *= (size_t)stepFactor) {
     size_t count = size / sizeof(float);
     if (count == 0)
@@ -191,10 +214,12 @@ int main(int argc, char *argv[]) {
     // barrier's arrive/wait peer loop iterates over zero peers, so a PASS
     // here would certify nothing cross-rank - report SKIP instead.
     RPRINTF("S16 DevBarrier(INTRA+WORLD): SKIP (peer path not operable)\n");
+    reporter.report("S16", size, "SKIP");
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     const char *skipS16 = std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16");
     if (skipS16 != nullptr && skipS16[0] != '\0' && skipS16[0] != '0') {
+      reporter.report("S16", size, "SKIP");
       if (proc == 0) {
         const char *reason =
             std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON");
@@ -242,6 +267,7 @@ int main(int argc, char *argv[]) {
       }
 
       RPRINTF("S16 DevBarrier(INTRA+WORLD): %s\n", s16Pass ? "PASS" : "FAIL");
+      reporter.report("S16", size, s16Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s16Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -255,6 +281,7 @@ int main(int argc, char *argv[]) {
     // gate as S16 (no operable peer path on this backend).
     RPRINTF("S17 DevTeamResolution(INTRA+WORLD): SKIP (peer path not\n"
             "operable)\n");
+    reporter.report("S17", size, "SKIP");
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     {
@@ -310,6 +337,7 @@ int main(int argc, char *argv[]) {
 
       RPRINTF("S17 DevTeamResolution(INTRA+WORLD): %s\n",
               s17Pass ? "PASS" : "FAIL");
+      reporter.report("S17", size, s17Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s17Pass;
       delete[] s17Recv;
@@ -324,6 +352,7 @@ int main(int argc, char *argv[]) {
     // cross-rank one-sided path the case certifies (MC952 review P1).
     RPRINTF("S18 DevPut+PutValue(INTRA+WORLD): SKIP (peer path not\n"
             "operable)\n");
+    reporter.report("S18", size, "SKIP");
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     {
@@ -360,8 +389,11 @@ int main(int argc, char *argv[]) {
         int senderRank = (teamIdx == 0) ? prevIntra : prevWorld;
         for (size_t i = 0; i < count && s18Pass; i++) {
           float expected = (float)(senderRank * 1000 + off + i);
-          if (hostRecv[off + i] != expected)
+          if (hostRecv[off + i] != expected) {
+            RPRINTF("  S18A mismatch combo=%d i=%zu exp=%.1f got=%.1f\n", combo,
+                    i, (double)expected, (double)hostRecv[off + i]);
             s18Pass = false;
+          }
         }
       }
 
@@ -385,8 +417,10 @@ int main(int argc, char *argv[]) {
 #endif
       constexpr size_t kPutValueStrideWords =
           kPutValueStrideBytes / sizeof(uint64_t);
-      FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, 6 * kPutValueStrideBytes,
-                                          flagcxMemDevice, stream));
+      // 0xAA sentinel, not 0: an untouched slot must be distinguishable from
+      // a transfer that landed carrying a zero.
+      FLAGCXCHECK(devHandle->deviceMemset(
+          recvBuff, 0xAA, 6 * kPutValueStrideBytes, flagcxMemDevice, stream));
       FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, sizeof(int),
                                           flagcxMemDevice, stream));
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
@@ -403,18 +437,86 @@ int main(int argc, char *argv[]) {
       FLAGCXCHECK(devHandle->deviceMemcpy(hostRecvV, recvBuff,
                                           6 * kPutValueStrideBytes,
                                           flagcxMemcpyDeviceToHost, stream));
-      if (hostRes != 1)
+      if (hostRes != 1) {
+        RPRINTF("  S18 results[0]=%d (expected 1)\n", hostRes);
         s18Pass = false;
-      for (int combo = 0; combo < 6 && s18Pass; combo++) {
+      }
+      // Every slot is checked, not just up to the first mismatch: a loss
+      // confined to combo 0 and a scattered one are different faults.
+      bool s18bOk = true;
+      for (int combo = 0; combo < 6; combo++) {
         int teamIdx = combo % 2;
         int senderRank = (teamIdx == 0) ? prevIntra : prevWorld;
         uint64_t expected = (uint64_t)(senderRank * 100 + combo);
-        if (hostRecvV[combo * kPutValueStrideWords] != expected)
-          s18Pass = false;
+        if (hostRecvV[combo * kPutValueStrideWords] != expected) {
+          RPRINTF("  S18B mismatch bytes=%zu combo=%d exp=%llu got=0x%llx\n",
+                  bytes, combo, (unsigned long long)expected,
+                  (unsigned long long)hostRecvV[combo * kPutValueStrideWords]);
+          s18bOk = false;
+        }
       }
+      // A slot that is correct a moment later was late, not lost. The host
+      // copy that reads it is not ordered against the SDMA queue the put was
+      // posted on, so a transfer still in flight shows up as the sentinel.
+      if (!s18bOk) {
+        usleep(200000);
+        FLAGCXCHECK(devHandle->deviceMemcpy(hostRecvV, recvBuff,
+                                            6 * kPutValueStrideBytes,
+                                            flagcxMemcpyDeviceToHost, stream));
+        for (int combo = 0; combo < 6; combo++) {
+          int teamIdx = combo % 2;
+          int senderRank = (teamIdx == 0) ? prevIntra : prevWorld;
+          uint64_t expected = (uint64_t)(senderRank * 100 + combo);
+          if (hostRecvV[combo * kPutValueStrideWords] == expected) {
+            RPRINTF("  S18B late bytes=%zu combo=%d\n", bytes, combo);
+          }
+        }
+      }
+      s18Pass &= s18bOk;
+
+#ifdef FLAGCX_ASCEND_PUTVALUE_TAIL
+      // --- Sub-block C: sub-word values ending on the allocation tail ---
+      // MC952 review P2: a 1-byte and a 2-byte putValue whose last byte is
+      // the last byte of the registered window, so the read-back must never
+      // load a wider word.  bytes = 0 selects the kernel's tail mode.
+      {
+        FLAGCXCHECK(devHandle->deviceMemset(tailBuff, 0xAA, kSubwordTailBytes,
+                                            flagcxMemDevice, stream));
+        FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, sizeof(int),
+                                            flagcxMemDevice, stream));
+        FLAGCXCHECK(devHandle->streamSynchronize(stream));
+        MPI_Barrier(MPI_COMM_WORLD);
+        launchKernelDevPutValueIntraWorldS(devCommPtr, tailMemPtr, devResults,
+                                           0, stream);
+        FLAGCXCHECK(devHandle->streamSynchronize(stream));
+        MPI_Barrier(MPI_COMM_WORLD);
+        FLAGCXCHECK(devHandle->deviceMemcpy(&hostRes, devResults, sizeof(int),
+                                            flagcxMemcpyDeviceToHost, stream));
+        unsigned char tailHost[kSubwordTailBytes];
+        FLAGCXCHECK(devHandle->deviceMemcpy(tailHost, tailBuff,
+                                            kSubwordTailBytes,
+                                            flagcxMemcpyDeviceToHost, stream));
+        // The 2-byte value lands last: [12] = 0x10 + sender, [13] = 0x5A.
+        bool s18cOk = (hostRes == 1);
+        for (size_t i = 0; i < kSubwordTailBytes; i++) {
+          unsigned char want = 0xAA;
+          if (i + 2 == kSubwordTailBytes)
+            want = (unsigned char)(0x10 + prevIntra);
+          if (i + 1 == kSubwordTailBytes)
+            want = 0x5A;
+          if (tailHost[i] != want) {
+            RPRINTF("  S18C mismatch i=%zu exp=0x%02x got=0x%02x\n", i,
+                    (unsigned)want, (unsigned)tailHost[i]);
+            s18cOk = false;
+          }
+        }
+        s18Pass &= s18cOk;
+      }
+#endif
 
       RPRINTF("S18 DevPut+PutValue(INTRA+WORLD): %s\n",
               s18Pass ? "PASS" : "FAIL");
+      reporter.report("S18", size, s18Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s18Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -426,6 +528,7 @@ int main(int argc, char *argv[]) {
     // every remote-read path traps), so there is no implementation to check.
 #ifdef FLAGCX_TEST_NO_REMOTE_READ
     RPRINTF("S19 DevGet(INTRA+WORLD): SKIP (no remote read on this device)\n");
+    reporter.report("S19", size, "SKIP");
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     {
@@ -470,6 +573,7 @@ int main(int argc, char *argv[]) {
       }
 
       RPRINTF("S19 DevGet(INTRA+WORLD): %s\n", s19Pass ? "PASS" : "FAIL");
+      reporter.report("S19", size, s19Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s19Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -489,16 +593,22 @@ int main(int argc, char *argv[]) {
 #ifdef FLAGCX_TEST_NO_ATOMIC_COMPLETION
     RPRINTF("S20 DevSignalStandalone(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S20", size, "SKIP");
     RPRINTF("S21 DevPutSignalWait(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S21", size, "SKIP");
     RPRINTF("S22 DevPut_RSig(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S22", size, "SKIP");
     RPRINTF("S23 DevPutCounter(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S23", size, "SKIP");
     RPRINTF("S24 DevPutValue_RSig(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S24", size, "SKIP");
     RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): SKIP (no RMW "
             "completion atomic on this device)\n");
+    reporter.report("S25", size, "SKIP");
     MPI_Barrier(MPI_COMM_WORLD);
 #else
     // =======================================================================
@@ -523,6 +633,7 @@ int main(int argc, char *argv[]) {
       bool s20Pass = (hostRes == 1);
       RPRINTF("S20 DevSignalStandalone(INTRA+WORLD): %s\n",
               s20Pass ? "PASS" : "FAIL");
+      reporter.report("S20", size, s20Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s20Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -579,6 +690,7 @@ int main(int argc, char *argv[]) {
 
       RPRINTF("S21 DevPutSignalWait(INTRA+WORLD): %s\n",
               s21Pass ? "PASS" : "FAIL");
+      reporter.report("S21", size, s21Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s21Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -637,6 +749,7 @@ int main(int argc, char *argv[]) {
       }
 
       RPRINTF("S22 DevPut_RSig(INTRA+WORLD): %s\n", s22Pass ? "PASS" : "FAIL");
+      reporter.report("S22", size, s22Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s22Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -697,6 +810,7 @@ int main(int argc, char *argv[]) {
 
       RPRINTF("S23 DevPutCounter(INTRA+WORLD): %s\n",
               s23Pass ? "PASS" : "FAIL");
+      reporter.report("S23", size, s23Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s23Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -751,6 +865,7 @@ int main(int argc, char *argv[]) {
 
       RPRINTF("S24 DevPutValue_RSig(INTRA+WORLD): %s\n",
               s24Pass ? "PASS" : "FAIL");
+      reporter.report("S24", size, s24Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s24Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -780,6 +895,7 @@ int main(int argc, char *argv[]) {
       bool s25Pass = (hostRes == 1);
       RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): %s\n",
               s25Pass ? "PASS" : "FAIL");
+      reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
       gradedCases++;
       allPass &= s25Pass;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -800,12 +916,23 @@ int main(int argc, char *argv[]) {
   FLAGCXCHECK(devHandle->deviceFree(devResults, flagcxMemDevice, NULL));
   FLAGCXCHECK(flagcxDevMemDestroy(comm, sendMem));
   FLAGCXCHECK(flagcxDevMemDestroy(comm, recvMem));
+#ifdef FLAGCX_ASCEND_PUTVALUE_TAIL
+  FLAGCXCHECK(flagcxDevMemDestroy(comm, tailMem));
+#endif
   FLAGCXCHECK(flagcxCommWindowDeregister(comm, sendWin, memAllocator));
   FLAGCXCHECK(flagcxCommWindowDeregister(comm, recvWin, memAllocator));
+#ifdef FLAGCX_ASCEND_PUTVALUE_TAIL
+  FLAGCXCHECK(flagcxCommWindowDeregister(comm, tailWin, flagcxMemSHMEM));
+#endif
   FLAGCXCHECK(flagcxMemFree(sendBuff, memAllocator));
   FLAGCXCHECK(flagcxMemFree(recvBuff, memAllocator));
+#ifdef FLAGCX_ASCEND_PUTVALUE_TAIL
+  FLAGCXCHECK(flagcxMemFree(tailBuff, flagcxMemSHMEM));
+#endif
   FLAGCXCHECK(flagcxDevCommDestroy(comm, devComm));
   FLAGCXCHECK(devHandle->streamDestroy(stream));
+  FLAGCXCHECK(flagcxCommFinalize(comm));
+  FLAGCXCHECK(flagcxCommFinalize(comm));
   FLAGCXCHECK(flagcxCommDestroy(comm));
 
   if (proc == 0) {

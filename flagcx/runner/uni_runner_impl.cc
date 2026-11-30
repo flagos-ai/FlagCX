@@ -221,7 +221,9 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
       numChannels > std::numeric_limits<size_t>::max() /
                         sizeof(flagcxRingChannelProgress))
     return flagcxInvalidArgument;
-  comm->internalBuffersNeedPeerClose = true;
+  flagcxResult_t declaration = flagcxCommRequireIpcClose(comm, 1);
+  if (declaration != flagcxSuccess)
+    return declaration;
   if (runnerState->ipcRingCleanupPending) {
     flagcxResult_t local = closeUniRunnerIpcRingResources(runnerState, comm);
     flagcxResult_t common = flagcxSuccess;
@@ -5391,7 +5393,9 @@ closeUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
 flagcxResult_t ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
                                               flagcxComm_t comm,
                                               size_t requiredSlots) {
-  comm->internalBuffersNeedPeerClose = true;
+  flagcxResult_t declaration = flagcxCommRequireIpcClose(comm, 1);
+  if (declaration != flagcxSuccess)
+    return declaration;
   if (runnerState->ipcReadyCleanupPending) {
     bool allIgnoredReuse = false;
     flagcxResult_t local = closeUniRunnerIpcReadyStorage(runnerState, comm);
@@ -5961,6 +5965,14 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm, bool atSubmissionBoundary) {
   state->ipcCommStream = nullptr;
 
   if (state->fifo != nullptr) {
+    if (comm->finalizeState.lifecycle == flagcxCommFinalizing &&
+        state->fifo->buffer != NULL) {
+      flagcxResult_t transfer = flagcxCommReleaseBuffer(
+          comm, state->fifo->buffer, flagcxInternalBufferHost);
+      if (transfer != flagcxSuccess)
+        return transfer;
+      state->fifo->buffer = NULL;
+    }
     flagcxResult_t destroyResult = state->fifo->flagcxRedFifoDestroy();
     flagcxRunnerRecordFirstError(destroyResult, &result);
     if (destroyResult == flagcxSuccess) {
@@ -5970,6 +5982,14 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm, bool atSubmissionBoundary) {
   }
   hcomm->uniRunnerFifoBuffer = nullptr;
   if (state->ipcFifo != nullptr) {
+    if (comm->finalizeState.lifecycle == flagcxCommFinalizing &&
+        state->ipcFifo->buffer != NULL) {
+      flagcxResult_t transfer = flagcxCommReleaseBuffer(
+          comm, state->ipcFifo->buffer, flagcxInternalBufferHost);
+      if (transfer != flagcxSuccess)
+        return transfer;
+      state->ipcFifo->buffer = NULL;
+    }
     flagcxResult_t destroyResult = state->ipcFifo->flagcxIpcFifoDestroy();
     flagcxRunnerRecordFirstError(destroyResult, &result);
     if (destroyResult == flagcxSuccess) {
@@ -5979,8 +5999,8 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm, bool atSubmissionBoundary) {
   }
   state->ipcFifoDevicePtr = nullptr;
   if (state->ipcParentFlagsDevice != nullptr) {
-    flagcxResult_t freeResult = deviceAdaptor->deviceFree(
-        state->ipcParentFlagsDevice, flagcxMemDevice, nullptr);
+    flagcxResult_t freeResult = flagcxCommReleaseBuffer(
+        comm, state->ipcParentFlagsDevice, flagcxInternalBufferDevice);
     flagcxRunnerRecordFirstError(freeResult, &result);
     if (freeResult == flagcxSuccess) {
       state->ipcParentFlagsDevice = nullptr;
@@ -6117,7 +6137,7 @@ static flagcxResult_t prepareStaticCollectiveExecution(
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (result == flagcxSuccess) {
     result = flagcxGetStaticCollectiveKernelMaxExecutorBlocks(
         static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks);
@@ -6418,7 +6438,7 @@ prepareStaticRedExecution(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   FLAGCXCHECK(flagcxGetStaticReduceKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks));
   *maxExecutorBlocks = std::min(
@@ -6547,6 +6567,44 @@ enum uniRunnerStaticStreamIndex {
   uniRunnerStaticNoFailedStream = -1,
 };
 
+struct uniRunnerStaticStreamTrace {
+  int lastResult[uniRunnerStaticNumStreams] = {-1, -1, -1, -1};
+  std::chrono::steady_clock::time_point lastTime[uniRunnerStaticNumStreams]{};
+
+  void queryBegin(flagcxUniRunnerState *state, const char *phase, int index,
+                  flagcxStream_t stream) {
+    if (lastResult[index] == -1 &&
+        __atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
+            FLAGCX_LOG_TRACE &&
+        (flagcxDebugMask & FLAGCX_UNIRUNNER) != 0)
+      TRACE(FLAGCX_UNIRUNNER,
+            "static stream state=%p phase=%s stream_index=%d stream=%p "
+            "stage=query-enter",
+            static_cast<void *>(state), phase, index,
+            static_cast<void *>(stream));
+  }
+
+  void queryEnd(flagcxUniRunnerState *state, const char *phase, int index,
+                flagcxStream_t stream, flagcxResult_t result) {
+    if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) <
+            FLAGCX_LOG_TRACE ||
+        (flagcxDebugMask & FLAGCX_UNIRUNNER) == 0)
+      return;
+    const auto now = std::chrono::steady_clock::now();
+    if (lastResult[index] == static_cast<int>(result) &&
+        now - lastTime[index] < std::chrono::seconds(5))
+      return;
+    static const char *names[] = {"red", "copy", "ipc_comm", "net_comm"};
+    TRACE(FLAGCX_UNIRUNNER,
+          "static stream state=%p phase=%s stream_index=%d stream_name=%s "
+          "stream=%p stage=query-return result=%d",
+          static_cast<void *>(state), phase, index, names[index],
+          static_cast<void *>(stream), result);
+    lastResult[index] = result;
+    lastTime[index] = now;
+  }
+};
+
 static flagcxResult_t
 repairUniRunnerStaticFlags(flagcxUniRunnerState *runnerState,
                            flagcxStream_t stream) {
@@ -6574,6 +6632,7 @@ pollUniRunnerStaticStreams(flagcxUniRunnerState *runnerState,
       runnerState->ipcCommStream, runnerState->netCommStream};
   bool complete[uniRunnerStaticNumStreams] = {};
   size_t remaining = uniRunnerStaticNumStreams;
+  uniRunnerStaticStreamTrace trace;
   if (knownCompleteStream >= 0 &&
       knownCompleteStream < uniRunnerStaticNumStreams) {
     complete[knownCompleteStream] = true;
@@ -6587,11 +6646,14 @@ pollUniRunnerStaticStreams(flagcxUniRunnerState *runnerState,
       if (complete[streamIdx]) {
         continue;
       }
+      trace.queryBegin(runnerState, "drain", streamIdx, streams[streamIdx]);
       flagcxResult_t queryResult =
           streamIdx == uniRunnerStaticNetCommStream &&
                   streams[streamIdx] == NULL
               ? flagcxSuccess
               : deviceAdaptor->streamQuery(streams[streamIdx]);
+      trace.queryEnd(runnerState, "drain", streamIdx, streams[streamIdx],
+                     queryResult);
       if (queryResult == flagcxInProgress) {
         continue;
       }
@@ -6638,7 +6700,7 @@ recoverPoisonedUniRunnerRedStream(flagcxUniRunnerState *runnerState,
   flagcxResult_t recoveryResult = flagcxSuccess;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (ipcControl != NULL) {
     recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
         runnerState->ipcReadyMem, ipcControl, recoveryStream);
@@ -6692,6 +6754,7 @@ waitForStaticStreamCompletion(flagcxUniRunnerState *runnerState,
       runnerState->ipcCommStream, runnerState->netCommStream};
   bool complete[uniRunnerStaticNumStreams] = {};
   size_t remaining = uniRunnerStaticNumStreams;
+  uniRunnerStaticStreamTrace trace;
   while (remaining != 0) {
     bool madeProgress = false;
     for (int streamIdx = 0; streamIdx < uniRunnerStaticNumStreams;
@@ -6699,11 +6762,14 @@ waitForStaticStreamCompletion(flagcxUniRunnerState *runnerState,
       if (complete[streamIdx]) {
         continue;
       }
+      trace.queryBegin(runnerState, "wait", streamIdx, streams[streamIdx]);
       flagcxResult_t queryResult =
           streamIdx == uniRunnerStaticNetCommStream &&
                   streams[streamIdx] == NULL
               ? flagcxSuccess
               : deviceAdaptor->streamQuery(streams[streamIdx]);
+      trace.queryEnd(runnerState, "wait", streamIdx, streams[streamIdx],
+                     queryResult);
       if (queryResult == flagcxSuccess) {
         complete[streamIdx] = true;
         --remaining;
@@ -6853,7 +6919,7 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   if (prepareResult != flagcxSuccess) {
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
     // Capability/occupancy probing happens before the exact static FIFO is
     // allocated. Preserve the legacy executor on devices where the static
     // cooperative-progress contract is unavailable or cannot be queried.
@@ -6872,14 +6938,24 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (numTriggers != 0) {
+    TRACE(FLAGCX_UNIRUNNER,
+          "static RED rank=%d state=%p stage=kernel-launch-enter "
+          "stream=%p triggers=%zu blocks=%zu threads=%llu",
+          hcomm->rank, static_cast<void *>(runnerState),
+          static_cast<void *>(runnerState->redStream), numTriggers,
+          schedule.numRedBlocks,
+          static_cast<unsigned long long>(runnerState->uniRunnerNThreads));
     flagcxResult_t launchResult = flagcxLaunchStaticReduceKernel(
         hcomm->uniRunnerFifoBuffer, numTriggers,
         static_cast<size_t>(runnerState->uniRunnerNThreads),
         schedule.numRedBlocks, maxExecutorBlocks, runnerState->avgDivisor,
         runnerState->redStream, schedule.numNetRedTasks,
         schedule.numNetRedBlocks);
+    TRACE(FLAGCX_UNIRUNNER,
+          "static RED rank=%d state=%p stage=kernel-launch-return result=%d",
+          hcomm->rank, static_cast<void *>(runnerState), launchResult);
     if (launchResult != flagcxSuccess) {
       // A runtime launch API may report an earlier asynchronous error even if
       // this executor was accepted. Abort and queue flag repair behind it on
@@ -6893,7 +6969,13 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   }
 #endif
 
+  TRACE(FLAGCX_UNIRUNNER,
+        "static RED rank=%d state=%p stage=host-dag-submit-enter", hcomm->rank,
+        static_cast<void *>(runnerState));
   flagcxResult_t result = submitStaticHostDag(runnerState, hcomm);
+  TRACE(FLAGCX_UNIRUNNER,
+        "static RED rank=%d state=%p stage=host-dag-submit-return result=%d",
+        hcomm->rank, static_cast<void *>(runnerState), result);
   if (result != flagcxSuccess) {
     result = abortAndDrainStaticExecution(runnerState, NULL, result);
   } else if (numTriggers == 0) {
@@ -6904,6 +6986,9 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   } else {
     result = waitForStaticStreamCompletion(runnerState, NULL);
   }
+  TRACE(FLAGCX_UNIRUNNER,
+        "static RED rank=%d state=%p stage=stream-completion-return result=%d",
+        hcomm->rank, static_cast<void *>(runnerState), result);
   return result;
 }
 
@@ -6919,7 +7004,7 @@ static flagcxResult_t recoverFailedStaticCollectiveLaunch(
   requestUniRunnerStaticAbort(runnerState);
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   flagcxResult_t recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
       runnerState->ipcReadyMem, ipcControl, executorStream);
   preserveFirstUniRunnerError(recoveryResult, &launchResult);
@@ -6957,8 +7042,9 @@ static flagcxResult_t
 releaseUniRunnerIpcRingInvocation(flagcxUniRunnerState *runnerState) {
   flagcxResult_t result = flagcxSuccess;
   if (runnerState->ipcRingTriggersDevice != NULL) {
-    flagcxResult_t freeResult = deviceAdaptor->deviceFree(
-        runnerState->ipcRingTriggersDevice, flagcxMemDevice, NULL);
+    flagcxResult_t freeResult = flagcxCommReleaseBuffer(
+        runnerState->ipcOwner, runnerState->ipcRingTriggersDevice,
+        flagcxInternalBufferDevice);
     preserveFirstUniRunnerError(freeResult, &result);
     if (freeResult == flagcxSuccess) {
       runnerState->ipcRingTriggersDevice = NULL;
@@ -6966,8 +7052,9 @@ releaseUniRunnerIpcRingInvocation(flagcxUniRunnerState *runnerState) {
     }
   }
   if (runnerState->ipcRingLanesDevice != NULL) {
-    flagcxResult_t laneResult = deviceAdaptor->deviceFree(
-        runnerState->ipcRingLanesDevice, flagcxMemDevice, NULL);
+    flagcxResult_t laneResult = flagcxCommReleaseBuffer(
+        runnerState->ipcOwner, runnerState->ipcRingLanesDevice,
+        flagcxInternalBufferDevice);
     preserveFirstUniRunnerError(laneResult, &result);
     if (laneResult == flagcxSuccess) {
       runnerState->ipcRingLanesDevice = NULL;
@@ -6975,8 +7062,9 @@ releaseUniRunnerIpcRingInvocation(flagcxUniRunnerState *runnerState) {
     }
   }
   if (runnerState->ipcRingControlHost != NULL) {
-    flagcxResult_t controlResult = deviceAdaptor->deviceFree(
-        runnerState->ipcRingControlHost, flagcxMemHost, NULL);
+    flagcxResult_t controlResult = flagcxCommReleaseBuffer(
+        runnerState->ipcOwner, runnerState->ipcRingControlHost,
+        flagcxInternalBufferHost);
     preserveFirstUniRunnerError(controlResult, &result);
     if (controlResult == flagcxSuccess) {
       runnerState->ipcRingControlHost = NULL;
@@ -7129,7 +7217,7 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   runnerState->ipcEpoch = control.epoch;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   size_t maxExecutorBlocks = 0;
   result = flagcxGetStaticRingDagKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), &maxExecutorBlocks);
@@ -7151,7 +7239,7 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   }
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   uint64_t *controlDevice =
       static_cast<uint64_t *>(runnerState->ipcRingControlDevice);
   result = flagcxLaunchStaticRingDagKernel(
@@ -7196,7 +7284,7 @@ runStaticHostRedIpc(flagcxComm_t comm, flagcxResult_t localPreparationResult) {
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   flagcxResult_t launchResult = flagcxLaunchStaticCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, numRedTriggers, runnerState->ipcFifoDevicePtr,
       numIpcTriggers, runnerState->ipcInputMem, runnerState->ipcOutputMem,
@@ -7258,7 +7346,7 @@ static flagcxResult_t runDynamicDagFallback(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   FLAGCXCHECK(flagcxLaunchCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, NULL, NULL, NULL, NULL, NULL,
       runnerState->uniRunnerNThreads, runnerState->uniRunnerNRedBlocks, 0,
@@ -7377,6 +7465,20 @@ flagcxResult_t runUniRunner(flagcxComm_t comm, bool convergeHostPreparation) {
   return result == flagcxSuccess ? recorded : result;
 }
 
+// Close borrowed views during Finalize; private scratch remains for Destroy.
+flagcxResult_t cleanupUniRunnerIpcImports(flagcxUniRunnerState *state) {
+  if (state == NULL)
+    return flagcxSuccess;
+  flagcxComm_t comm = state->ipcOwner;
+  flagcxResult_t result = destroyUniRunnerIpcDataViews(state);
+  if (result != flagcxSuccess)
+    return result;
+  result = closeUniRunnerIpcReadyStorage(state, comm);
+  if (result != flagcxSuccess)
+    return result;
+  return closeUniRunnerIpcRingResources(state, comm);
+}
+
 flagcxResult_t
 cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
   if (runnerState == NULL)
@@ -7437,9 +7539,8 @@ cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
       return cleanupResult;
   } while (0);
   runnerState->ipcReadySlots = 0;
-  // Only close imports here; Comm frees exporters after peer acknowledgment.
-  // TODO: replace the temporary cross-rank shutdown rendezvous with a lifetime
-  // protocol supporting local communicator teardown.
+  // Close imports before releasing storage. Comm Finalize confirms peer
+  // closure; the subsequent local Destroy releases retained exporters.
   do {
     flagcxResult_t cleanupResult =
         closeUniRunnerIpcRingResources(runnerState, comm);
