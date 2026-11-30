@@ -1500,17 +1500,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}",
             experimental_perf_job,
         )
-        self.assertIn("timeout-minutes: 60", experimental_perf_job)
+        self.assertIn("timeout-minutes: 65", experimental_perf_job)
         hygon_experimental_job = perf_workflow.split(
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 60", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 65", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]
         self.assertIn("ppu perf-test-experimental", ppu_experimental_job)
-        self.assertIn("timeout-minutes: 60", ppu_experimental_job)
+        self.assertIn("timeout-minutes: 65", ppu_experimental_job)
         self.assertNotIn("\n  torch-api-test:\n", torch_workflow)
 
         for platform in ("cuda", "metax", "hygon", "ppu"):

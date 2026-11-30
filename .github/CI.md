@@ -85,6 +85,15 @@ Ascend backend limitations, required follow-up, and local verification results
 are tracked in [ASCEND_CI_ISSUES.md](ASCEND_CI_ISSUES.md). Ascend uses standard
 unit, perf, and Torch API jobs. Its runner launches collectives in separate MPI
 processes so one asynchronous failure cannot skip subsequent collectives.
+Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
+when its host headers, device headers and runtime are detected. Both the
+library and tests then build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and unified
+IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
+an installation inside the container. Without SHMEM, configuration continues
+with the original IPC capability gates and a warning in the log and CI
+summary. Unified IR then uses one rank and reports SKIP / NO CASES GRADED;
+this path does not validate SHMEM communication. `FLAGCX_CI_ASCEND_SHMEM=0`
+explicitly disables automatic SHMEM selection.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;
@@ -140,11 +149,34 @@ Other platforms retain their existing selection.
 Build its CI image with
 `docker build -f docker/mthreads-ci.Dockerfile .`.
 
+Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
+`doker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
+by that Dockerfile. Build the configured CI image with
+`docker build --platform linux/amd64 -f doker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
+and publish it before using the updated platform configuration. The container
+uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
+libraries are mounted. The image's documented host-driver version is 5.0.1;
+compatibility with a host running 5.0.0 must be confirmed before rollout.
+Workload logs include the full `ixsmi` report and resolved CoreX library paths.
+Iluvatar CI currently selects physical devices `0,2,4,6` to investigate the
+context-initialization stalls observed on device 1. Tests retain logical device
+indices `0..3`; simulated node groups select physical devices `0,2` and `4,6`.
+Perf, Torch and PXN use the same four-device selection.
+
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
-by the remaining suite, mode, and workload budgets. Normal unit jobs have a
-45-minute job limit (60 minutes with coverage); perf and Torch jobs have a
-60-minute limit. Workloads stop earlier to leave time for cleanup and artifacts.
+by the remaining suite, mode, and workload budgets. The default single MPI
+invocation limit is eight minutes across platforms, or fifteen minutes with C++
+coverage. Perf workloads use a fifteen-minute MPI limit.
+
+Unit-test suites have a 20-minute aggregate test budget (30 with coverage).
+Runner stages allow ten minutes (fifteen with coverage), perf modes allow
+25 minutes, and Torch modes and coverage collection allow 20 minutes each.
+The complete workload budget is 45 minutes for ordinary unit tests and
+60 minutes for coverage, perf and Torch. Unit jobs allow 50 minutes (65 with
+coverage); perf and Torch jobs, including MUSA Torch, allow 65 minutes. The
+workload deadline leaves time for cleanup and artifacts, and inherited deadlines
+cannot be extended by nested wrappers.
 Image pulls retain their existing three attempts.
 
 Invocation logs report the effective timeout and its limiting source:

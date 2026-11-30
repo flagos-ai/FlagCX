@@ -124,7 +124,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
-                "docker/iluvatar-ci/Dockerfile",
+                "doker/iluvatar-ci.Dockerfile",
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
@@ -636,6 +636,58 @@ class CiRetryTest(unittest.TestCase):
 
 
 class CiWorkflowWiringTest(unittest.TestCase):
+    def test_mpi_limits_preserve_overrides_and_aggregate_budgets(self):
+        limits = {"FLAGCX_CI_MPI_TIMEOUT", "FLAGCX_CI_SUITE_TEST_BUDGET",
+                  "FLAGCX_CI_RUNNER_STAGE_BUDGET", "FLAGCX_CI_PERF_TIMEOUT",
+                  "FLAGCX_CI_PERF_MODE_BUDGET", "FLAGCX_CI_TORCH_MODE_TIMEOUT",
+                  "FLAGCX_CI_TORCH_COVERAGE_TIMEOUT"}
+        for coverage, override, expected in (("0", None, "8m"), ("1", None, "15m"),
+                                              ("0", "2m", "2m"), ("1", "12m", "12m")):
+            with self.subTest(coverage=coverage, override=override):
+                env = {key: value for key, value in os.environ.items()
+                       if key not in limits}
+                env["FLAGCX_CI_COVERAGE"] = coverage
+                if override is not None:
+                    env["FLAGCX_CI_MPI_TIMEOUT"] = override
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", '''source "$1"
+flagcx_ci_now() { echo 1000; }
+export FLAGCX_CI_WORKLOAD_DEADLINE=2000 FLAGCX_CI_TEST_DEADLINE=1030 FLAGCX_CI_MODE_DEADLINE=1060
+printf '%s\\n' "$FLAGCX_CI_MPI_TIMEOUT" "$FLAGCX_CI_SUITE_TEST_BUDGET" \
+  "$FLAGCX_CI_RUNNER_STAGE_BUDGET" "$FLAGCX_CI_PERF_TIMEOUT" \
+  "$FLAGCX_CI_PERF_MODE_BUDGET" "$FLAGCX_CI_TORCH_MODE_TIMEOUT" \
+  "$FLAGCX_CI_TORCH_COVERAGE_TIMEOUT"
+flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"
+flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
+''', "bash", str(TIMEOUT_SCRIPT.parent / "timeouts.sh")],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [
+                    expected, "30m" if coverage == "1" else "20m",
+                    "900" if coverage == "1" else "600",
+                    "15m", "25m", "20m", "20m", "30.000000s suite"])
+
+        workflows = REPO_ROOT / ".github/workflows"
+        unit = yaml.safe_load((workflows / "unit_tests_common.yml").read_text())
+        for job in ("unit_test", "unit_test_enflame", "kunlunxin_unit_test"):
+            settings = unit["jobs"][job]
+            environment = settings.get("env") or next(
+                step["env"] for step in settings["steps"] if step.get("id") == "workload")
+            self.assertEqual(environment["FLAGCX_CI_MPI_TIMEOUT"],
+                             "${{ inputs.cpp_coverage && '15m' || '8m' }}")
+            self.assertEqual(settings["timeout-minutes"],
+                             "${{ inputs.cpp_coverage && 65 || 50 }}")
+        torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())
+        self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
+        for name, job in torch["jobs"].items():
+            if name.startswith("torch-api-test-"):
+                self.assertEqual(job["timeout-minutes"], 65)
+        perf = yaml.safe_load((workflows / "test.yml").read_text())
+        self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
+        for name, job in perf["jobs"].items():
+            if name.startswith("perf-test-"):
+                self.assertEqual(job["timeout-minutes"], 65)
+
     def test_single_gate_calls_all_platform_workflows(self):
         workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
         self.assertIn("name: FlagCX CI", workflow)

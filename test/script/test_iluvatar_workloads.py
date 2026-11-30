@@ -123,7 +123,7 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
         for call in builds:
             self.assertIn("USE_ILUVATAR=1", call["args"])
             self.assertIn("COMPILE_KERNEL=1", call["args"])
-            self.assertEqual(call["corex"], "0,1,2,3")
+            self.assertEqual(call["corex"], "0,2,4,6")
             self.assertEqual(call["cuda"], call["corex"])
         self.assertIn("host_api", builds[1]["args"])
         for call in calls:

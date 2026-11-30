@@ -1,4 +1,4 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0@sha256:4aa770618fa0e55058db69593242ffc284c8a47898b35fbc205b98865ea1b106
+FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1@sha256:fb0280be3f2b1c7feba3b1b933dce9e6ae85690c0b7edb615d7577c1c632777c
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV MPI_HOME=/usr/local/openmpi
@@ -37,7 +37,7 @@ RUN multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"; \
     ln -s "/usr/lib/$multiarch/openmpi/lib" "$MPI_HOME/lib"
 
 ENV PATH=/usr/local/openmpi/bin:/usr/local/corex/bin:$PATH
-ENV LD_LIBRARY_PATH=/usr/local/corex/lib64:/usr/local/openmpi/lib:$LD_LIBRARY_PATH
+ENV LD_LIBRARY_PATH=/usr/local/corex/lib:/usr/local/openmpi/lib:$LD_LIBRARY_PATH
 
 WORKDIR /workspace
 CMD ["bash", "-lc", "sleep infinity"]

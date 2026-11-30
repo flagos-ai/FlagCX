@@ -97,7 +97,8 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_DEVICE_API_MPI_ARGS=(
         -x FLAGCX_IB_HCA
         -x FLAGCX_IB_DISABLE=0 -x FLAGCX_DMABUF_ENABLE=0
-        -x FLAGCX_SIGNAL_HOST_ENABLE=1
+        # Match CUDA: GPU IPC barrier flags and GPU/GDR signal buffers.
+        -x FLAGCX_SIGNAL_HOST_ENABLE=0
         -x MCCL_IB_DISABLE=1 -x MCCL_TOPO_ENHANCE=0
       )
       FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(

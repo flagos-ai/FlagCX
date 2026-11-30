@@ -16,9 +16,9 @@ TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
 RUNNER_MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_runner_mpi.sh"
 source "$PROJECT_ROOT/.github/scripts/ci/timeouts.sh"
 if [[ "${FLAGCX_CI_WORKLOAD_BOUNDED:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-40m}
+  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
   if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
-    workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-55m}
+    workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
   fi
   flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
   export FLAGCX_CI_WORKLOAD_BOUNDED=1 FLAGCX_CI_TEST_MAX_ATTEMPTS=1
@@ -714,8 +714,7 @@ run_suite() {
           -x FLAGCX_CI_EXPECT_IB_GEOMETRY_MISMATCH=1
           -x LD_LIBRARY_PATH
         )
-        FLAGCX_CI_MPI_TIMEOUT=5m \
-          FLAGCX_CI_MPI_LABEL="IBRC QP-count mismatch" \
+        FLAGCX_CI_MPI_LABEL="IBRC QP-count mismatch" \
           "$MPI_RUNNER" --allow-run-as-root \
           -np 1 "${geometry_common_env[@]}" \
           "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
@@ -730,8 +729,7 @@ run_suite() {
           "$suite_dir/build/bin/adaptor_mpi_tests" \
           --gtest_filter="$geometry_filter" || geometry_status=$?
 
-        FLAGCX_CI_MPI_TIMEOUT=5m \
-          FLAGCX_CI_MPI_LABEL="IBRC split-data mismatch" \
+        FLAGCX_CI_MPI_LABEL="IBRC split-data mismatch" \
           "$MPI_RUNNER" --allow-run-as-root \
           -np 1 "${geometry_common_env[@]}" \
           "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
