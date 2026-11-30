@@ -454,6 +454,7 @@ protected:
     probe_.requestDone.store(1, std::memory_order_release);
     if (comm_.rmaProxy != nullptr) {
       EXPECT_EQ(flagcxSuccess, flagcxHeteroRmaProxyStop(&comm_));
+      comm_.importsClosedConfirmed = true;
       EXPECT_EQ(flagcxSuccess, flagcxHeteroRmaProxyRelease(&comm_));
     }
     delete comm_.workerPool;
@@ -539,9 +540,11 @@ TEST_F(RmaWorkerFixture, StopWaitsForAcceptedNativeRequest) {
                EXPECT_EQ(flagcxSuccess, stopping.get());
                ASSERT_NE(nullptr, comm_.rmaProxy);
                EXPECT_TRUE(comm_.rmaProxy->stopComplete);
-               EXPECT_EQ(flagcxSuccess, flagcxHeteroRmaProxyRelease(&comm_));
-               EXPECT_EQ(nullptr, comm_.rmaProxy);
+               EXPECT_EQ(nullptr, comm_.rmaProxy->worker);
                EXPECT_EQ(0u, comm_.workerPool->workerCount());
+               comm_.importsClosedConfirmed = true;
+               ASSERT_EQ(flagcxSuccess, flagcxHeteroRmaProxyRelease(&comm_));
+               EXPECT_EQ(nullptr, comm_.rmaProxy);
              },
              std::chrono::seconds(8)))
       << "RMA stop child failed: 2 means stop timeout; -1 means watchdog "
@@ -571,7 +574,6 @@ TEST_F(RmaWorkerFixture, QuiesceDrainsAcceptedRequestBeforeStoppingWorker) {
                EXPECT_EQ(flagcxInvalidUsage,
                          flagcxHeteroPut(&comm_, 0, 0, 0, 8, 0, 0));
                EXPECT_EQ(flagcxSuccess, flagcxHeteroRmaProxyStop(&comm_));
-               EXPECT_EQ(flagcxSuccess, flagcxHeteroRmaProxyRelease(&comm_));
                EXPECT_EQ(0u, comm_.workerPool->workerCount());
              },
              std::chrono::seconds(8)))
@@ -989,6 +991,39 @@ TEST_F(RmaSharedTransportFixture, IpcGetCompletesWithoutSendComm) {
   EXPECT_EQ(mockDataPosts, 0);
   EXPECT_EQ(proxy_.pendingError, 0);
   EXPECT_EQ(proxy_.rmaError, 0);
+}
+
+TEST_F(RmaSharedTransportFixture,
+       PublicBatchPutRejectsClosedParentWhileInternalProducersDrain) {
+  flagcxComm parent = {};
+  parent.commType = flagcxCommunicatorHybrid;
+  parent.heteroComm = &comm_;
+  parent.closing = true;
+  comm_.ownerComm = &parent;
+  const size_t offsets[] = {0}, sizes[] = {8};
+  const int mrIndexes[] = {0};
+  EXPECT_EQ(flagcxBatchPut(&parent, 0, offsets, offsets, sizes, mrIndexes,
+                           mrIndexes, 1),
+            flagcxInvalidUsage);
+  EXPECT_EQ(pi_, 0u);
+  EXPECT_EQ(opSeq_, 0u);
+  EXPECT_EQ(ring_[0], nullptr);
+  // Work accepted before parent closure can still publish while draining.
+  EXPECT_EQ(flagcxHeteroBatchPut(&comm_, 0, offsets, offsets, sizes, mrIndexes,
+                                 mrIndexes, 1),
+            flagcxSuccess);
+  parent.closing = false;
+  EXPECT_EQ(flagcxBatchPut(&parent, 0, offsets, offsets, sizes, mrIndexes,
+                           mrIndexes, 1),
+            flagcxSuccess);
+  EXPECT_EQ(pi_, 2u);
+  Progress();
+  EXPECT_EQ(mockDataPosts, 2);
+  for (int i = 0; i < mockRequestCount; ++i)
+    mockRequests[i].done = 1;
+  Progress();
+  EXPECT_EQ(doneSeq_, 2u);
+  comm_.ownerComm = nullptr;
 }
 
 TEST_F(RmaSharedTransportFixture, PartialBatchDrainsPrefixThenRetriesSuffix) {

@@ -18,12 +18,12 @@ echo "Waiting for shared submodule checkout lock: $lock_file"
 flock --exclusive --wait 900 9
 echo "Acquired shared submodule checkout lock"
 
-git config --global --add safe.directory "$project_root"
-git config --global --add safe.directory "$project_root/third-party/googletest"
-git config --global --add safe.directory "$project_root/third-party/json"
-git submodule sync --recursive
+safe_git=(git -c "safe.directory=$project_root"
+  -c "safe.directory=$project_root/third-party/googletest"
+  -c "safe.directory=$project_root/third-party/json")
+"${safe_git[@]}" submodule sync --recursive
 
-network_git=(git -c http.version=HTTP/1.1
+network_git=("${safe_git[@]}" -c http.version=HTTP/1.1
   -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60)
 
 recover_stale_submodule_locks() {
@@ -63,7 +63,7 @@ recover_incomplete_checkouts() {
   while IFS=$'\t' read -r -d '' entry path; do
     [[ "$entry" == "160000 "* ]] || continue
     [[ -e "$path/.git" ]] || continue
-    if git -C "$path" rev-parse --verify HEAD >/dev/null 2>&1; then
+    if "${safe_git[@]}" -C "$path" rev-parse --verify HEAD >/dev/null 2>&1; then
       continue
     fi
     commit=${entry#160000 }
@@ -71,8 +71,8 @@ recover_incomplete_checkouts() {
     echo "Recovering interrupted checkout of $path at $commit"
     timeout --signal=TERM --kill-after=10s 2m \
       "${network_git[@]}" -C "$path" fetch --depth=1 origin "$commit" || return $?
-    git -C "$path" checkout --detach "$commit" || return $?
-  done < <(git ls-files --stage -z)
+    "${safe_git[@]}" -C "$path" checkout --detach "$commit" || return $?
+  done < <("${safe_git[@]}" ls-files --stage -z)
 }
 
 # Apply HTTP/1.1 to the update and its child fetches, including inside job
@@ -84,12 +84,11 @@ for attempt in 1 2 3; do
       timeout --signal=TERM --kill-after=10s 5m \
       "${network_git[@]}" submodule update \
       --init --force --recursive --checkout --depth=1 --jobs=1; then
-    git submodule status --recursive
+    "${safe_git[@]}" submodule status --recursive
     exit 0
   else
     status=$?
   fi
-
   if [[ "$attempt" == 3 ]]; then
     echo "Submodule checkout failed after 3 attempts (exit=$status)." >&2
     exit "$status"

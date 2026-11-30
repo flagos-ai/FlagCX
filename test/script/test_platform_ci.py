@@ -105,7 +105,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     )
                 self.assertTrue(steps[checkout_index]["with"]["set-safe-directory"])
 
-    def test_submodule_checkouts_use_retry_script(self):
+    def test_platform_submodule_checkouts_use_retry_script(self):
         cases = (
             ("unit_tests_common.yml", "unit_test", "Checkout code"),
             ("test.yml", "perf-test-experimental-cuda", "Checkout Code"),
@@ -120,13 +120,17 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 steps = workflow["jobs"][job_name]["steps"]
                 checkout = next(i for i, step in enumerate(steps)
                                 if step.get("name") == checkout_name)
+                retry_name = ("Checkout submodules with retries" if job_name == "unit_test"
+                              else "Checkout CUDA submodules with retries")
                 retry = next(i for i, step in enumerate(steps)
-                             if step.get("run") == "bash .github/scripts/ci/checkout_submodules.sh")
+                             if step.get("name") == retry_name)
                 self.assertLess(checkout, retry)
-                self.assertEqual(
-                    steps[retry]["run"],
-                    "bash .github/scripts/ci/checkout_submodules.sh",
-                )
+                self.assertIn("bash .github/scripts/ci/checkout_submodules.sh", steps[retry]["run"])
+                self.assertNotIn("path", steps[checkout]["with"])
+                if job_name == "unit_test":
+                    self.assertIn("set -euo pipefail", steps[retry]["run"])
+                    self.assertFalse(steps[checkout]["with"]["submodules"])
+                    self.assertNotIn("if", steps[retry])
                 self.assertFalse(steps[checkout]["with"]["submodules"])
 
     def test_all_hardware_platforms_are_enabled(self):
@@ -3042,10 +3046,10 @@ run_suite
             immediate_completion.index("flagcxKernelProxyAdvanceCompleted("),
         )
         kernel_retire = proxy_source.index(
-            "// Retire all kernel workers before destroying any GPU-visible FIFO."
+            "static flagcxResult_t flagcxProxyRetireWorkers("
         )
         deferred_fifo_destroy = proxy_source.index(
-            "fifo->flagcxFifoDestroy()", kernel_retire
+            "->flagcxFifoDestroy()", kernel_retire
         )
         self.assertLess(
             proxy_source.index("comm->workerPool->retire(", kernel_retire),
