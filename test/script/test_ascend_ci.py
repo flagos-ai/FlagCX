@@ -285,6 +285,32 @@ flagcx_ci_validate_rdma() { return 0; }
             self.assertIn("run-mpi-net", log.read_text())
             self.assertIn("unit=7 IPC=8 network=0", result.stderr)
 
+    def test_check_shmem_finds_the_python_wheel_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            site = tmp / "site"
+            package = site / "shmem"
+            (package / "include" / "device").mkdir(parents=True)
+            (package / "include" / "shmem.h").write_text("")
+            (package / "libshmem.so").write_text("")
+            (package / "version.info").write_text(
+                "SHMEM Version : 1.6.0\nCANN Version : 9.0.0\n")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            # The wheel is found through site.getsitepackages(), so the fake
+            # python3 is what points the probe at the temporary tree.
+            self.script(bin_dir / "python3", f'printf "%s\\n" "{site.as_posix()}"\n')
+            env = {**os.environ, "BASH_ENV": "",
+                   "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("SHMEM_HOME", None)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()), package)
+            self.assertIn("CANN Version : 9.0.0", result.stderr)
+
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(

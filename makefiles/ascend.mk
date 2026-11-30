@@ -225,7 +225,9 @@ PLATFORM_EXTRA_SRCS  := flagcx/adaptor/device_api/default_dev_api_backend.cc
 # define devApiBackend, hence the replacement rather than an addition.
 ifeq ($(USE_SHMEM),1)
 ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
-DEVICE_LINK  += -L$(SHMEM_HOME)/lib -lshmem -Wl,-rpath,$(SHMEM_HOME)/lib
+# pip wheels keep libshmem.so at the package root, source/.run trees under lib/.
+DEVICE_LINK  += -L$(SHMEM_HOME)/lib -L$(SHMEM_HOME) -lshmem \
+    -Wl,-rpath,$(SHMEM_HOME)/lib:$(SHMEM_HOME)
 PLATFORM_EXTRA_SRCS := flagcx/adaptor/shmem/aclshmem_adaptor.cc \
     flagcx/adaptor/device_api/aclshmem_dev_api_backend.cc
 endif

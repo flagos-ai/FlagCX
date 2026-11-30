@@ -65,7 +65,7 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
     export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-$DEVICE_HOME}
-    export LD_LIBRARY_PATH="$SHMEM_HOME/lib:${LD_LIBRARY_PATH:-}"
+    export LD_LIBRARY_PATH="$SHMEM_HOME/lib:$SHMEM_HOME:${LD_LIBRARY_PATH:-}"
     FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
     FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
     # Do not flip FLAGCX_CI_DEVICE_API_IR here: that gate launches the legacy
