@@ -425,7 +425,8 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 ["ruby", str(MATRIX_SCRIPT), str(CONFIG_DIR), str(context_path)],
                 check=True, capture_output=True, text=True, env=env,
             )
-            entry = json.loads(plan_path.read_text())["ignore_test"][0]
+            entries = json.loads(plan_path.read_text())["ignore_test"]
+            entry = next(item for item in entries if item["kind"] == "perf")
             self.assertEqual(entry["modes"], ["homogeneous"])
             self.assertEqual(entry["operations"], ["allreduce", "reducescatter"])
             self.assertIn('"modes":["homogeneous"]', summary_path.read_text())
