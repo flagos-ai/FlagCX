@@ -474,7 +474,7 @@ int main(int argc, char *argv[]) {
       bool s12Ok = (hostRes[0] == 1);
       printf("[rank %d] S12 InterBarrier: %s\n", proc,
              hostRes[0] == 1 ? "PASS" : (hostRes[0] == -1 ? "SKIP" : "FAIL"));
-      if (hostRes[0] != -1) {  // SKIP does not affect verdict
+      if (hostRes[0] != -1) { // SKIP does not affect verdict
         allInterPass &= s12Ok;
       }
       fflush(stdout);

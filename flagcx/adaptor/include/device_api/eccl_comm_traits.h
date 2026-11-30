@@ -355,9 +355,7 @@ struct CommTraits<EcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return _impl.thread_rank();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return _impl.size();
-    }
+    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
