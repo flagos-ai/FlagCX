@@ -124,7 +124,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
-                "docker/iluvatar-ci/Dockerfile",
+                "doker/iluvatar-ci.Dockerfile",
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (

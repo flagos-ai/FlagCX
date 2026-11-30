@@ -10,7 +10,7 @@ export MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 export FLAGCX_ADAPTOR=iluvatar
 
 export PATH="$MPI_HOME/bin:/usr/local/corex/bin:$PATH"
-export LD_LIBRARY_PATH="/usr/local/corex/lib64:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/usr/local/corex/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
 
 
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_ILUVATAR=1)
@@ -76,7 +76,14 @@ flagcx_ci_prepare() {
   command -v clang
   command -v ixsmi
   mpirun --version
-  ixsmi -L
+  clang --version
+  timeout --signal=TERM --kill-after=5s 30s ixsmi
+  local library
+  for library in libcuda.so.1 libixml.so libcudart.so libnccl.so; do
+    if [[ -e "/usr/local/corex/lib/$library" ]]; then
+      echo "CoreX $library: $(readlink -f "/usr/local/corex/lib/$library")"
+    fi
+  done
 }
 
 flagcx_ci_validate_rdma() {

@@ -9,7 +9,7 @@ paths_watch:
   - .github/scripts/ci/run_iluvatar_workload.sh
   - .github/scripts/ci/check_required_gtests.py
   - .github/scripts/ci/run_gtest_rank_xml.sh
-  - docker/iluvatar-ci/**
+  - doker/iluvatar-ci.Dockerfile
   - flagcx/adaptor/device/ixcuda_adaptor.cc
   - flagcx/adaptor/ccl/ixnccl_adaptor.cc
   - flagcx/adaptor/include/iluvatar_adaptor.h
@@ -18,7 +18,7 @@ paths_watch:
   - makefiles/iluvatar.mk
   - test/kernel/iluvatar/*
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:Iluvatar-dev-fixed-20261019
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130@sha256:3dfc257d504182f7512808f47743bfa6892f25a07c5912f2651022557971cf53
 
 runner_labels:
   - ts-8g-cicd-flagcx
@@ -26,8 +26,6 @@ runner_labels:
 docker_volumes:
   - /dev:/dev
   - /lib/modules:/lib/modules
-  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1
-  - /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib64/libixml.so
   - /sys/class/infiniband:/sys/class/infiniband:ro
   - /sys/class/infiniband_verbs:/sys/class/infiniband_verbs:ro
 

@@ -149,6 +149,16 @@ Other platforms retain their existing selection.
 Build its CI image with
 `docker build -f docker/mthreads-ci.Dockerfile .`.
 
+Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
+`doker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
+by that Dockerfile. Build the configured CI image with
+`docker build --platform linux/amd64 -f doker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
+and publish it before using the updated platform configuration. The container
+uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
+libraries are mounted. The image's documented host-driver version is 5.0.1;
+compatibility with a host running 5.0.0 must be confirmed before rollout.
+Workload logs include the full `ixsmi` report and resolved CoreX library paths.
+
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
 by the remaining suite, mode, and workload budgets. The default single MPI
