@@ -131,6 +131,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     self.assertIn("set -euo pipefail", steps[retry]["run"])
                     self.assertFalse(steps[checkout]["with"]["submodules"])
                     self.assertNotIn("if", steps[retry])
+                self.assertFalse(steps[checkout]["with"]["submodules"])
 
     def test_all_hardware_platforms_are_enabled(self):
         self.assertEqual(
@@ -215,6 +216,37 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         capture_output=True, text=True, check=True,
                     )
                     self.assertEqual(bool(result.stdout.strip()), should_skip)
+
+    def test_metax_p2p_provider_registration_failures_are_visible_exclusions(self):
+        config = load_platform_ignore_config("metax")
+        expected = {
+            "FlagcxP2pEngineReadTest.ReadsWholeRegisteredGpuBufferAfterMetadataHandshake",
+            "FlagcxP2pEngineReadTest.TwoIndependent2KiBReadsCover4KiBBuffer",
+            "FlagcxP2pEngineReadTest.ReadsWholeRegisteredHostBuffer",
+            "FlagcxP2pEngineReadTest.ReadsHostBufferRegisteredAfterNonemptyMetadataHandshake",
+            "FlagcxP2pEngineReadTest.RejectsOutOfBoundsReadBeforeSubmission",
+            "FlagcxP2pEngineReadTest.SameProcessCopyValidatesBothRangesAndLocalMrIdentity",
+            "FlagcxP2pEngineReadTest.DescriptorExchangePublishesOnlyConnectionEngineRegistrations",
+            "FlagcxP2pEngineReadTest.DestroyingOneEnginePreservesOtherRegistrationsAndDuplicateRefs",
+            "FlagcxP2pEngineReadTest.RejectsOutOfBoundsWriteBeforeSubmission",
+            "FlagcxP2pEngineReadTest.ReadsRetargetedRemoteGpuSubrangeIntoLocalWindow",
+        }
+        gtest_exclusions = [entry for entry in config["gtest"] if entry["suite"] == "p2p"]
+        self.assertEqual(set(gtest_exclusions[0]["tests"]), expected)
+        self.assertIn("ibv_reg_mr_iova2", gtest_exclusions[0]["reason"])
+
+        phase = next(
+            entry for entry in config["phases"]
+            if entry["suite"] == "p2p" and entry["name"] == "p2p-write-mpi"
+        )
+        self.assertIn("ibv_reg_mr_iova2", phase["reason"])
+        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        result = subprocess.run(
+            ["python3", str(helper), "phase", "p2p", "p2p-write-mpi"],
+            env={**os.environ, "FLAGCX_CI_IGNORE_TEST": json.dumps(config)},
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), phase["reason"])
 
     def test_ignore_helper_resolves_platform_from_adaptor(self):
         helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
@@ -765,7 +797,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             )
             self.assertEqual(
                 self._run_platform_matrix(
-                    "push", configs_dir=configs_dir
+                    "push",
+                    "flagcx/adaptor/device/cuda_adaptor.cc",
+                    configs_dir,
                 ),
                 ["cuda"],
             )
@@ -798,6 +832,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "  unit_test_enflame:\n", 1
         )[0]
         checkout = unit_job[unit_job.index("      - name: Checkout code") :]
+        self.assertIn("submodules: false", checkout)
         self.assertIn("  unit_test_enflame:\n", workflow)
         self.assertIn("    container:\n      image:", workflow)
         submodules = checkout.index("      - name: Checkout submodules with retries")

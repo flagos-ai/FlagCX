@@ -67,6 +67,23 @@ ignore_test:
     tests:
     - RmaTest.IpcGetSameStreamCompletion
     reason: 'Temporary: the same-stream gate uses native stream memops, which reject finegrained allocations in the current MACA SDK'
+  - suite: p2p
+    tests:
+    - FlagcxP2pEngineReadTest.ReadsWholeRegisteredGpuBufferAfterMetadataHandshake
+    - FlagcxP2pEngineReadTest.TwoIndependent2KiBReadsCover4KiBBuffer
+    - FlagcxP2pEngineReadTest.ReadsWholeRegisteredHostBuffer
+    - FlagcxP2pEngineReadTest.ReadsHostBufferRegisteredAfterNonemptyMetadataHandshake
+    - FlagcxP2pEngineReadTest.RejectsOutOfBoundsReadBeforeSubmission
+    - FlagcxP2pEngineReadTest.SameProcessCopyValidatesBothRangesAndLocalMrIdentity
+    - FlagcxP2pEngineReadTest.DescriptorExchangePublishesOnlyConnectionEngineRegistrations
+    - FlagcxP2pEngineReadTest.DestroyingOneEnginePreservesOtherRegistrationsAndDuplicateRefs
+    - FlagcxP2pEngineReadTest.RejectsOutOfBoundsWriteBeforeSubmission
+    - FlagcxP2pEngineReadTest.ReadsRetargetedRemoteGpuSubrangeIntoLocalWindow
+    reason: MetaX ibv_reg_mr_iova2 rejects P2P Engine buffer registration with EINVAL; restore after the provider registration path is validated
+  phases:
+  - suite: p2p
+    name: p2p-write-mpi
+    reason: MetaX ibv_reg_mr_iova2 rejects GPU buffer registration and P2P Engine WRITE MPI aborts; restore after the provider registration path is validated
   perf:
     operations:
     - allreduce
