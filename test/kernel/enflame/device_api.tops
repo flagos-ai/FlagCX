@@ -912,6 +912,16 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
+    // Reset all 2*nRanks signal slots before the pipeline starts.
+    // Round 1 uses slots [0, nRanks), Round 2 uses slots [nRanks, 2*nRanks).
+    // Without this reset, stale signals from previous K5 invocations or from
+    // K3/K4 can satisfy the waitSignal calls without observing new completions.
+    for (int slot = tid; slot < 2 * nRanks; slot += nthreads) {
+      net.resetSignal(slot);
+    }
+
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+
     // Round 1: IPC for intra + DevNet for inter
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
 
