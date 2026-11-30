@@ -469,3 +469,6 @@ run-mpi: run-mpi-intra run-mpi-inter run-mpi-unified-intra \
          run-mpi-unified-inter
 
 run: require-compile-kernel run-unit run-mpi
+
+$(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
+    device_api_test_buffer.h

@@ -33,9 +33,9 @@ esac
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 project_root=$(cd "$script_dir/../../.." && pwd -P)
 source "$script_dir/timeouts.sh"
-workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-55m}
+workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
 if [[ "$workload" == unittest && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-40m}
+  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
 fi
 flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
 

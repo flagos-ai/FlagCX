@@ -26,6 +26,7 @@
 
 #include "check.h"
 #include "device_api_report.h"
+#include "device_api_test_buffer.h"
 #include "device_api_test_session.hpp"
 #include "device_ir.h"
 #include "flagcx.h"
@@ -106,8 +107,11 @@ static int runDeviceApiTest(int argc, char *argv[],
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
 
-  // Allocate send/recv buffers for S23, the largest combination matrix.
-  size_t bufSize = maxBytes * kUnifiedIrS23ComboCount;
+  size_t bufSize = deviceApiUnifiedBufferSize(maxBytes, size_t(totalProcs), 9);
+  if (bufSize == 0) {
+    std::fprintf(stderr, "Unified IR buffer size overflow\n");
+    resources.check(flagcxInvalidArgument);
+  }
   auto &sendBuff = resources.sendBuff;
   auto &recvBuff = resources.recvBuff;
 #ifdef FLAGCX_TEST_ALLOCATOR_SHMEM
@@ -228,6 +232,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(
           devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
                                   flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       for (int i = 0; i < 4; i++) {
         if (hostResults[i] != 1) {
           s16Pass = false;
@@ -246,6 +251,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(
           devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
                                   flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       for (int i = 0; i < 4; i++) {
         if (hostResults[i] != 1) {
           s16Pass = false;
@@ -288,11 +294,13 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       float *s17Recv =
           new float[kUnifiedIrInterTeamResolutionComboCount * maxRanks];
       resources.check(devHandle->deviceMemcpy(
           s17Recv, recvBuff, s17Size, flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s17Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -360,8 +368,10 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       resources.check(devHandle->deviceMemcpy(
           hostRecv, recvBuff, 6 * bytes, flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s18Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -407,10 +417,12 @@ static int runDeviceApiTest(int argc, char *argv[],
 
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       uint64_t hostRecvV[6 * kPutValueStrideWords];
       resources.check(
           devHandle->deviceMemcpy(hostRecvV, recvBuff, 6 * kPutValueStrideBytes,
                                   flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
       if (hostRes != 1)
         s18Pass = false;
       for (int combo = 0; combo < 6 && s18Pass; combo++) {
@@ -456,9 +468,11 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       resources.check(devHandle->deviceMemcpy(
           hostRecv, recvBuff, 6 * bytes, flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s19Pass = (hostRes == 1);
       int nextNode = (nodeIdx + 1) % nNodes;
@@ -504,6 +518,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s20Pass = (hostRes == 1);
       RPRINTF("S20 DevSignalStandalone(INTER+WORLD): %s\n",
@@ -540,10 +555,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       resources.check(devHandle->deviceMemcpy(
           hostRecv, recvBuff, kUnifiedIrSignalComboCount * bytes,
           flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s21Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -601,10 +618,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       resources.check(devHandle->deviceMemcpy(
           hostRecv, recvBuff, kUnifiedIrSignalComboCount * bytes,
           flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s22Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -663,10 +682,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       resources.check(devHandle->deviceMemcpy(
           hostRecv, recvBuff, kUnifiedIrS23ComboCount * bytes,
           flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s23Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -719,11 +740,13 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       uint64_t hostRecvV[kUnifiedIrSignalComboCount];
       resources.check(devHandle->deviceMemcpy(
           hostRecvV, recvBuff, kUnifiedIrSignalComboCount * sizeof(uint64_t),
           flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s24Pass = (hostRes == 1);
       int prevNode = (nodeIdx + nNodes - 1) % nNodes;
@@ -768,6 +791,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       int hostRes = 0;
       resources.check(devHandle->deviceMemcpy(
           &hostRes, devResults, sizeof(int), flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
       bool s25Pass = (hostRes == 1);
       RPRINTF("S25 DevSignalShadowFlush(INTER+WORLD): %s\n",

@@ -44,6 +44,99 @@ done
         path.chmod(0o755)
         return path
 
+    def ascend_environment(self, tmp, *, shmem):
+        scripts = tmp / "scripts"
+        (scripts / "set_env").mkdir(parents=True)
+        (scripts / "ci").mkdir()
+        platform = scripts / "set_env/ascend.sh"
+        shutil.copy2(ROOT / ".github/scripts/set_env/ascend.sh", platform)
+        shutil.copy2(CI / "rdma_static_preflight.sh",
+                     scripts / "ci/rdma_static_preflight.sh")
+        if shmem:
+            shutil.copy2(CI / "check_shmem.sh", scripts / "ci/check_shmem.sh")
+        else:
+            # Model the detector's failure even on runners with SHMEM installed.
+            self.script(scripts / "ci/check_shmem.sh", "exit 1\n")
+        sdk = tmp / "shmem"
+        (sdk / "include/device").mkdir(parents=True)
+        (sdk / "include/shmem.h").touch()
+        (sdk / "lib").mkdir()
+        (sdk / "lib/libshmem.so").touch()
+        return platform, {**os.environ, "BASH_ENV": "", "SHMEM_HOME": str(sdk),
+                          "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                          "FLAGCX_CI_ASCEND_SHMEM": "1"}
+
+    def test_device_api_suites_enable_detected_shmem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            platform, env = self.ascend_environment(Path(tmp), shmem=True)
+            for suite in ("device_api", "device_api_unified_ir"):
+                with self.subTest(suite=suite):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", '''
+source "$1"
+flagcx_ci_configure_suite "$2"
+printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
+printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
+printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
+printf 'sdk:%s\\n' "$SHMEM_HOME"
+''', "bash", str(platform), suite],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for stage in ("project", "tests"):
+                        self.assertIn(f"{stage}:USE_ASCEND=1 USE_SHMEM=1 COMPILE_KERNEL=1",
+                                      result.stdout)
+                    self.assertIn("ranks:4 legacy-ir:0", result.stdout)
+                    self.assertIn(f"sdk:{env['SHMEM_HOME']}", result.stdout)
+                    self.assertIn("cann-shmem backend enabled", result.stderr)
+
+    def test_device_api_suites_allow_missing_or_disabled_shmem(self):
+        for detected, enabled in ((False, "1"), (True, "0")):
+            with self.subTest(detected=detected, enabled=enabled):
+                with tempfile.TemporaryDirectory() as tmp:
+                    platform, env = self.ascend_environment(Path(tmp), shmem=detected)
+                    env["FLAGCX_CI_ASCEND_SHMEM"] = enabled
+                    for suite in ("device_api", "device_api_unified_ir"):
+                        result = subprocess.run(
+                            ["bash", "-eu", "-c", '''
+source "$1"
+flagcx_ci_configure_suite "$2"
+printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
+printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
+printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
+''', "bash", str(platform), suite],
+                            env=env, capture_output=True, text=True, timeout=10,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        for stage in ("project", "tests"):
+                            self.assertIn(f"{stage}:USE_ASCEND=1 COMPILE_KERNEL=1",
+                                          result.stdout)
+                        self.assertNotIn("USE_SHMEM=1", result.stdout)
+                        self.assertIn("ranks:1 legacy-ir:0", result.stdout)
+                        self.assertNotIn("::error", result.stderr)
+                        summary = Path(env["GITHUB_STEP_SUMMARY"])
+                        if enabled == "1":
+                            self.assertIn("::warning title=Ascend shmem backend not exercised",
+                                          result.stderr)
+                            self.assertIn("cann-shmem runtime not found", summary.read_text())
+                        else:
+                            self.assertNotIn("cann-shmem backend enabled", result.stderr)
+                            self.assertFalse(summary.exists())
+
+    def test_missing_shmem_does_not_block_metadata_or_unrelated_suites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            platform, env = self.ascend_environment(Path(tmp), shmem=False)
+            result = subprocess.run(
+                ["bash", "-eu", "-c", '''
+source "$1"
+flagcx_ci_configure_suite core
+printf '%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
+''', "bash", str(platform)],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "USE_ASCEND=1\n")
+
     def test_rma_runner_and_symmem_use_shared_suite_runner(self):
         result = subprocess.run(
             ["bash", "-c",

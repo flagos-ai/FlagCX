@@ -40,47 +40,27 @@ FLAGCX_CI_NODE2_MPI_ARGS=(
   -x NCCL_HOSTID=node1
 )
 
-# Ascend builds only test_device_api_intra for now (test/unittest/device_api
-# compiles the IR and inter cases out until the device peer-memory and atomic
-# layers land), so the device_api suite runs the intra step only.
+# The legacy standalone test_device_ir_intra target is not built on Ascend.
+# Keep the existing intra-only Device API CI matrix; unified IR has its own
+# suite entry and does not use the legacy IR gate.
 FLAGCX_CI_DEVICE_API_IR=0
 FLAGCX_CI_DEVICE_API_INTER=0
 
-# The unified IR suite runs INTRA only on Ascend.  The Device IR bindings
-# declare the NET transport arm absent (FLAGCX_DEVICE_HAS_NET_TRANSPORT=0 in
-# the shared impl), so the inter product is not built and neither the inter
-# step nor the FORCE_NET fallback runs have a transport to exercise here;
-# cross-node unified IR is deferred to the T2 inter stage.  Both gates default
-# to 1 elsewhere, so this only narrows Ascend.
+# Unified IR CI also keeps the existing INTRA matrix. USE_SHMEM=1 builds
+# the inter executables, but enabling those and the FORCE_NET matrix is a
+# separate coverage change.
 FLAGCX_CI_UNIFIED_IR_INTER=0
 FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
 
-# 910C hardware contract (measured 2026-11-17): AI-core scalar stores into
-# IPC-imported peer GM fault-free the kernel even with
-# ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS set (bounded-wait probe:
-# the wait never runs; AICore idle while the stream stays active; the
-# import itself returns no error), so device-side cross-rank rendezvous
-# is NOT a supported capability on this backend.  Support policy
-# (MC952 review P1): the cross-rank cases S16-S18 are capability-gated to
-# SKIP at compile time (FLAGCX_TEST_NO_CROSS_RANK_COMM in the ascend block
-# of test/unittest/device_api/Makefile) - a world-size-1 barrier iterates
-# over zero peers and a world-size-1 put resolves to self, so PASS there
-# would fake a certification this hardware cannot give.  UNIFIED_IR_NP=1
-# (now honored by BOTH the runner and the Makefile recipe) runs the suite
-# end-to-end as launch/init + skip-contract smoke: every cross-rank,
-# remote-read and atomic case reports SKIP, and the final verdict says
-# "NO CASES GRADED" instead of an empty ALL PASS.  The four-rank
-# communication certification target stays open and needs a working peer
-# transport (MTE/SSLL track), tracked as follow-up outside this PR.
+# The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep
+# the original capability-gated Device API smoke usable without cann-shmem.
+# Enable the SHMEM communication cases when the runtime is available.
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
 
-# cann-shmem (aclshmem) backend: when the runner carries the runtime the
-# Ascend suites build with USE_SHMEM=1 and the unified IR suite grades its
-# cross-rank cases at the same four-chip world the intra suite already runs
-# (UNIFIED_IR_NP follows FLAGCX_CI_INTRA_NP).  When it is absent the
-# IPC-gated build above stays and the lost shmem coverage is surfaced as a
-# warning - a missing runtime must never render as silently green coverage.
+# Probe the headers, device headers and runtime before selecting USE_SHMEM=1
+# for both the library and tests. Missing SHMEM retains the IPC-gated build;
+# the warning makes the unavailable communication coverage visible.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
@@ -114,7 +94,7 @@ flagcx_ci_configure_suite() {
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
-      ;&
+      ;;
     core|adaptor|device_api_host|p2p|rma|runner|service|symmem|perf|torch-api) ;;
     *) echo "Ascend CI does not enable suite: $1" >&2; return 1 ;;
   esac

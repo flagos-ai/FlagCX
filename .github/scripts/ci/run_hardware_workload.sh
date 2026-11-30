@@ -14,9 +14,9 @@ suite=$4
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 export FLAGCX_CI_PLATFORM="$platform"
 source "$project_root/.github/scripts/ci/timeouts.sh"
-workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-55m}
+workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
 if [[ "$workload" == unittest && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-40m}
+  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
 fi
 flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
 export FLAGCX_CI_WORKLOAD_BOUNDED=1

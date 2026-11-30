@@ -384,6 +384,8 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
                     self.assertEqual(args.count("FLAGCX_DMABUF_ENABLE=0"), 1)
                     self.assertNotIn("FLAGCX_DMABUF_ENABLE=1", args)
                     self.assertIn("FLAGCX_IB_DISABLE=0", args)
+                    self.assertEqual(args.count("FLAGCX_SIGNAL_HOST_ENABLE=0"), 1)
+                    self.assertNotIn("FLAGCX_SIGNAL_HOST_ENABLE=1", args)
 
     def run_experimental(self, directory, *, fail_label="", xml_mode="pass",
                          fail_project_build=False, fail_after_reports=False, umask="022"):
