@@ -323,6 +323,12 @@ INCLUDEDIR := \
 # Append NVSHMEM include path (must come after INCLUDEDIR := assignment)
 ifeq ($(USE_SHMEM), 1)
 INCLUDEDIR += $(SHMEM_HOME)/include
+ifeq ($(USE_ASCEND), 1)
+# cann-shmem's headers include each other from two source roots (see
+# test/make.inc); the installed tree keeps them under device/ and src/.
+INCLUDEDIR += $(SHMEM_HOME)/include/device $(SHMEM_HOME)/src/device \
+	$(SHMEM_HOME)/src
+endif
 endif
 
 LIBSRCFILES:= \
@@ -446,14 +452,14 @@ endif
 
 # Resolve the bitcode route from the same platform configuration that sets
 # ADAPTOR_FLAG for libflagcx.so. DEVICE_BITCODE_ARCH is the single public arch
-# input; the Iluvatar Makefile uses a different variable name internally.
+# input and is translated to each bitcode Makefile's internal variable.
 ifeq ($(USE_NVIDIA),1)
   DEVICE_BITCODE_DIR := nvidia
   DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
   DEVICE_BITCODE_EXTRA_ARG := BITCODE_CXX_STD=gnu++17
 else ifeq ($(USE_ILUVATAR),1)
   DEVICE_BITCODE_DIR := iluvatar
-  DEVICE_BITCODE_ARCH_ARG := ILUVATAR_ARCH=$(DEVICE_BITCODE_ARCH)
+  DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
 else ifeq ($(USE_DU),1)
   DEVICE_BITCODE_DIR := du
   DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
@@ -463,6 +469,12 @@ else ifeq ($(USE_MUSA),1)
 else ifeq ($(USE_PPU),1)
   DEVICE_BITCODE_DIR := ppu
   DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_METAX),1)
+  DEVICE_BITCODE_DIR := metax
+  DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_ASCEND),1)
+  DEVICE_BITCODE_DIR := ascend
+  DEVICE_BITCODE_ARCH_ARG := ASCEND_SOC=$(DEVICE_BITCODE_ARCH)
 endif
 
 ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
@@ -532,9 +544,18 @@ HOST_LINKER   ?= $(HOST_COMPILER)
 DEVICE_LINKER := $(DEVICE_COMPILER)
 LINKER        := $(HOST_LINKER)
 LINKER_FLAGS  :=
+LIB_LINK_INPUTS = $(LIBOBJ)
 ifeq ($(USE_DU),1)
   LINKER := $(DEVICE_LINKER)
   LINKER_FLAGS := $(DEVICE_LINK_FLAG)
+endif
+
+# Native MACA relocatable objects are finalized by mxcc. Mark ordinary C++
+# objects as host input so mxcc does not try to unbundle their device code.
+ifeq ($(USE_METAX)$(COMPILE_KERNEL),11)
+  LINKER := $(DEVICE_LINKER)
+  LINKER_FLAGS := $(DEVICE_LINK_FLAG)
+  LIB_LINK_INPUTS = $(foreach obj,$(LIBOBJ),-maca-host-input $(obj))
 endif
 
 # MUSA's generated image symbol is WEAK DEFAULT. Without local binding, a
@@ -560,7 +581,7 @@ $(LIBDIR)/$(TARGET): $(LIBOBJ) $(DEVOBJS) $(MUSA_FATBIN_EXPORT_MAP) p2p_engine_m
 	  if [ ! -f $@ ] || [ "$$mode" != "$(USE_SHARED_P2P_ENGINE)" ] || \
 	     [ -n "$(filter-out p2p_engine_mode_force,$?)" ]; then \
 	    echo "Linking   $@"; \
-	    $(LINKER) $(LINKER_FLAGS) $(COVERAGE_LINK_FLAG) $(LIBOBJ) $(DEVOBJS) -o $@ -L$(CCL_LIB) -L$(DEVICE_LIB) -L$(HOST_CCL_LIB) -L$(UCX_LIB) $(ACCL_BAREX_LINK_FLAG) $(SHCA_LINK_FLAG) -shared -fvisibility=default -Wl,--no-as-needed -Wl,-rpath,$(LIBDIR) -Wl,-rpath,$(CCL_LIB) -Wl,-rpath,$(HOST_CCL_LIB) -Wl,-rpath,$(UCX_LIB) -lpthread -lrt -ldl $(CCL_LINK) $(DEVICE_LINK) $(HOST_CCL_LINK) $(UCX_LINK) $(ACCL_BAREX_LINK) $(SHCA_LINK) -g && \
+	    $(LINKER) $(LINKER_FLAGS) $(COVERAGE_LINK_FLAG) $(LIB_LINK_INPUTS) $(DEVOBJS) -o $@ -L$(CCL_LIB) -L$(DEVICE_LIB) -L$(HOST_CCL_LIB) -L$(UCX_LIB) $(ACCL_BAREX_LINK_FLAG) $(SHCA_LINK_FLAG) -shared -fvisibility=default -Wl,--no-as-needed -Wl,-rpath,$(LIBDIR) -Wl,-rpath,$(CCL_LIB) -Wl,-rpath,$(HOST_CCL_LIB) -Wl,-rpath,$(UCX_LIB) -lpthread -lrt -ldl $(CCL_LINK) $(DEVICE_LINK) $(HOST_CCL_LINK) $(UCX_LINK) $(ACCL_BAREX_LINK) $(SHCA_LINK) -g && \
 	    printf '%s\n' '$(USE_SHARED_P2P_ENGINE)' > $(P2P_ENGINE_MODE_FILE); \
 	  fi
 

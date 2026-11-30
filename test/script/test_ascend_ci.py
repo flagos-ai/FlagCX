@@ -11,6 +11,34 @@ CI = ROOT / ".github/scripts/ci"
 
 
 class AscendCiTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("timeout"), "GNU timeout is required")
+    def test_inherited_gtest_policy_applies_only_to_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "BASH_ENV": "",
+                   "FLAGCX_CI_REQUIRE_GTEST_PASS": "1",
+                   "FLAGCX_CI_LOG_DIR": tmp,
+                   "FLAGCX_CI_TEST_TIMEOUT": "10s"}
+            build = subprocess.run(
+                ["bash", "-c", '''
+set -euo pipefail
+source "$1/timeouts.sh"
+for phase in build build-tests preflight import torch-build torch-coverage; do
+  flagcx_ci_run "$phase" /bin/true
+done
+[[ "$FLAGCX_CI_REQUIRE_GTEST_PASS" == 1 ]]
+''', "bash", str(CI)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            for output, expected in (("", 1),
+                                     ("[  SKIPPED ] one test", 1),
+                                     ("[  PASSED  ] 1 test.", 0)):
+                with self.subTest(output=output):
+                    runtime = subprocess.run(
+                        ["bash", str(CI / "run_with_timeout.sh"),
+                         "printf", "%s\\n", output], env=env,
+                        capture_output=True, text=True, timeout=20)
+                    self.assertEqual(runtime.returncode, expected,
+                                     runtime.stdout + runtime.stderr)
+
     def script(self, path, body):
         path.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
         path.chmod(0o755)
@@ -33,7 +61,11 @@ class AscendCiTest(unittest.TestCase):
             tmp = Path(tmp)
             binary = self.script(tmp / "runner_mpi_tests", '''
 [[ "$1" == --gtest_list_tests ]]
-printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\nOtherSuite.\n  OtherTest\n'
+if [[ "$2" == --gtest_filter=FlagCXCollTest.AllReduce ]]; then
+  printf 'FlagCXCollTest.\n  AllReduce\n'
+else
+  printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n'
+fi
 ''')
             launcher = self.script(tmp / "mpirun", '''
 printf '%s\n' "$*" >> "$COMMAND_LOG"
@@ -67,6 +99,8 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
             shutil.copy2(CI / "run_ascend_runner_mpi.sh",
                          ci / "run_ascend_runner_mpi.sh")
             shutil.copy2(CI / "ignore_test.py", ci / "ignore_test.py")
+            for shared in ("run_runner_mpi.sh", "timeouts.sh"):
+                shutil.copy2(CI / shared, ci / shared)
             self.script(ci / "run_mpi_with_timeout.sh",
                         'printf "%s\\n" "$*" >> "$COMMAND_LOG"\n')
             tools = tmp / "tools"
@@ -74,7 +108,7 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
             self.script(tools / "timeout", 'shift 2\nexec "$@"\n')
             binary = self.script(tmp / "runner_mpi_tests", '''
 [[ "$1" == --gtest_list_tests ]]
-printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n  AlltoAllvAsymmetric\n  Reduce\n  ReduceScatter\nOtherSuite.\n  OtherTest\n'
+printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n  AlltoAllvAsymmetric\n  Reduce\n  ReduceScatter\n'
 ''')
             log = tmp / "commands"
             env = {**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(log),
@@ -124,7 +158,8 @@ printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n  AlltoAllvAsymmetric\n  Redu
             tmp = Path(tmp)
             scripts = tmp / ".github/scripts/ci"
             scripts.mkdir(parents=True)
-            shutil.copyfile(CI / "ignore_test.py", scripts / "ignore_test.py")
+            for name in ("ignore_test.py", "timeouts.sh"):
+                shutil.copyfile(CI / name, scripts / name)
             self.script(scripts / "run_with_timeout.sh", 'exec "$@"\n')
             self.script(scripts / "run_ascend_diagnostics.sh", 'exit 0\n')
             self.script(
@@ -161,7 +196,7 @@ flagcx_ci_validate_rdma() { return 0; }
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
                 ["bash", str(CI / "run_ascend_diagnostics.sh"), "p2p"],
-                env={**os.environ, "BASH_ENV": "", "FLAGCX_CI_LOG_DIR": tmp},
+                env={**os.environ, "BASH_ENV": "", "FLAGCX_CI_LOG_DIR": tmp, "GITHUB_WORKSPACE": str(ROOT)},
                 capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)

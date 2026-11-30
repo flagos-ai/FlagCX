@@ -105,7 +105,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     )
                 self.assertTrue(steps[checkout_index]["with"]["set-safe-directory"])
 
-    def test_cuda_submodule_checkouts_use_retry_script(self):
+    def test_platform_submodule_checkouts_use_retry_script(self):
         cases = (
             ("unit_tests_common.yml", "unit_test", "Checkout code"),
             ("test.yml", "perf-test-experimental-cuda", "Checkout Code"),
@@ -120,18 +120,17 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 steps = workflow["jobs"][job_name]["steps"]
                 checkout = next(i for i, step in enumerate(steps)
                                 if step.get("name") == checkout_name)
+                retry_name = ("Checkout submodules with retries" if job_name == "unit_test"
+                              else "Checkout CUDA submodules with retries")
                 retry = next(i for i, step in enumerate(steps)
-                             if step.get("name") == "Checkout CUDA submodules with retries")
+                             if step.get("name") == retry_name)
                 self.assertLess(checkout, retry)
-                self.assertEqual(
-                    steps[retry]["run"],
-                    "bash .github/scripts/ci/checkout_submodules.sh",
-                )
+                self.assertIn("bash .github/scripts/ci/checkout_submodules.sh", steps[retry]["run"])
+                self.assertNotIn("path", steps[checkout]["with"])
                 if job_name == "unit_test":
-                    self.assertIn("inputs.platform != 'cuda'", steps[checkout]["with"]["submodules"])
-                    self.assertEqual(steps[retry]["if"], "inputs.platform == 'cuda'")
-                else:
+                    self.assertIn("set -euo pipefail", steps[retry]["run"])
                     self.assertFalse(steps[checkout]["with"]["submodules"])
+                    self.assertNotIn("if", steps[retry])
 
     def test_all_hardware_platforms_are_enabled(self):
         self.assertEqual(
@@ -362,7 +361,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("KunlunXin heterogeneous perf skipped", handler)
 
     def test_gpu_ci_world_uses_four_ranks(self):
-        for platform in ("cuda", "metax", "hygon", "ppu", "ascend"):
+        for platform in ("cuda", "metax", "hygon", "ppu", "ascend", "iluvatar"):
             with self.subTest(platform=platform):
                 source = (
                     REPO_ROOT / f".github/scripts/set_env/{platform}.sh"
@@ -381,7 +380,11 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("-n 8", device_makefile)
         self.assertNotIn("-n 4 $(INTER_ENV)", device_makefile)
         self.assertIn("--nproc_per_node 4", torch_script)
-        self.assertIn("-n 2 $(INTER_ENV)", device_makefile)
+        # Inter-node ranks default to 2 per logical node; the Ascend shmem
+        # delivery overrides INTER_NP to 4 for its 2x4 world, so the assert
+        # follows the variable instead of the old hard-coded count.
+        self.assertIn("INTER_NP ?= 2", device_makefile)
+        self.assertIn("-n $(INTER_NP) $(INTER_ENV)", device_makefile)
 
     def test_device_kernel_sources_use_the_selected_platform(self):
         for platform, adaptor in (
@@ -795,17 +798,26 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "  unit_test_enflame:\n", 1
         )[0]
         checkout = unit_job[unit_job.index("      - name: Checkout code") :]
-        self.assertIn("inputs.platform != 'cuda'", checkout)
         self.assertIn("  unit_test_enflame:\n", workflow)
         self.assertIn("    container:\n      image:", workflow)
-        submodules = checkout.index("      - name: Checkout CUDA submodules with retries")
+        submodules = checkout.index("      - name: Checkout submodules with retries")
         workload = checkout.index("      - name: Run unit-test suite in host-managed container")
         self.assertLess(submodules, workload)
-        self.assertIn("if: inputs.platform == 'cuda'", checkout)
         self.assertIn("bash .github/scripts/ci/checkout_submodules.sh", checkout)
         self.assertIn("FLAGCX_CI_DOCKER_ARGS:", workflow)
         self.assertIn("outputs.docker_args", workflow)
         self.assertIn("run_hardware_container.sh", workflow)
+        steps = yaml.safe_load(workflow)["jobs"]["unit_test"]["steps"]
+        uploads = [step for step in steps
+                   if step.get("uses", "").startswith("actions/upload-artifact@")]
+        names = [step["with"]["name"] for step in uploads]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(uploads), 2)
+        cleanup = next(i for i, step in enumerate(steps)
+                       if step.get("name") == "Cleanup unit-test container")
+        for upload in uploads:
+            self.assertGreater(steps.index(upload), cleanup)
+            self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
     def test_hygon_builds_ibrc_with_shca_abi(self):
         hygon_env = HYGON_ENV.read_text()
@@ -1233,6 +1245,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "metax": [
                 "adaptor",
                 "core",
+                "device_api",
+                "device_api_host",
+                "device_api_unified_ir",
                 "p2p",
                 "rma",
                 "runner",
@@ -1485,17 +1500,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}",
             experimental_perf_job,
         )
-        self.assertIn("timeout-minutes: 240", experimental_perf_job)
+        self.assertIn("timeout-minutes: 60", experimental_perf_job)
         hygon_experimental_job = perf_workflow.split(
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 240", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 60", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]
         self.assertIn("ppu perf-test-experimental", ppu_experimental_job)
-        self.assertIn("timeout-minutes: 240", ppu_experimental_job)
+        self.assertIn("timeout-minutes: 60", ppu_experimental_job)
         self.assertNotIn("\n  torch-api-test:\n", torch_workflow)
 
         for platform in ("cuda", "metax", "hygon", "ppu"):
@@ -1654,7 +1669,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
         ).read_text()
         self.assertIn('if [[ "$platform" == "ascend" ]]; then', hardware_launcher)
-        self.assertIn("flock --exclusive --wait 7200 9", hardware_launcher)
+        self.assertIn('flock --exclusive --wait "${lock_timeout%s}" 9', hardware_launcher)
         self.assertIn('docker container run --rm', hardware_launcher)
         config_loader = (
             REPO_ROOT / ".github/scripts/ci/load_platform_config.rb"
@@ -1693,7 +1708,8 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         ).read_text()
         self.assertIn("FLAGCX_CI_MUSA_DEVICES", mthreads_env)
         self.assertIn("musa::atomic_ref", mthreads_env)
-        self.assertIn("FLAGCX_CI_DEVICE_API_SUPPORTED=0", mthreads_env)
+        self.assertNotIn("FLAGCX_CI_DEVICE_API_SUPPORTED=0", mthreads_env)
+        self.assertIn("device_api|device_api_unified_ir|perf-test-experimental", mthreads_env)
         self.assertNotIn("StreamWaitEvent", mthreads_env)
         self.assertIn("mthreads-gmi", mthreads_env)
         self.assertNotIn("flagcx_ci_run_suite_override", mthreads_env)
@@ -1721,6 +1737,7 @@ MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
 run_test() { "$@"; }
 mktemp() { command mktemp -d "$TEST_FIXTURE_ROOT/build/${2##*/}"; }
 flagcx_ci_require_rdma() { return 0; }
+flagcx_ci_run() { shift; "$@"; }
 make() {
   if [[ "${FLAGCX_CI_MPI_LABEL:-}" == "rma GDR visibility ordinary" ]]; then
     "$MPI_RUNNER" bash -c 'printf "[  PASSED  ] 0 tests.\n"'
@@ -1761,6 +1778,7 @@ MPI_RUNNER=/unused
 run_test() { "$@"; }
 mktemp() { command mktemp -d "$TEST_FIXTURE_ROOT/build/${2##*/}"; }
 flagcx_ci_require_rdma() { return 0; }
+flagcx_ci_run() { shift; "$@"; }
 make() {
   local arg result_dir="" phase=""
   for arg in "$@"; do
@@ -1986,6 +2004,7 @@ flagcx_ci_require_rdma() { return 0; }
 # its own tests and cannot read reports from this simulated MPI runner.
 mktemp() { printf '/tmp/flagcx-rma-pr2-fixture\n'; }
 python3() { return 0; }
+flagcx_ci_run() { shift; "$@"; }
 make() {
   printf 'make %s\n' "$*"
   if [[ "${FLAGCX_CI_MPI_LABEL:-}" == "rma GDR visibility ordinary" ]]; then
@@ -2053,6 +2072,7 @@ mock_test_runner() { "$@"; }
 mock_mpi_runner() { :; }
 flagcx_ci_require_rdma() { return 0; }
 flagcx_ci_phase_supported() { return 0; }
+flagcx_ci_run() { shift; "$@"; }
 make() { printf '%s\n' "${FLAGCX_CI_MPI_LABEL:-unlabelled} $*"; }
 run_suite
 '''
@@ -2991,10 +3011,10 @@ run_suite
             immediate_completion.index("flagcxKernelProxyAdvanceCompleted("),
         )
         kernel_retire = proxy_source.index(
-            "// Retire all kernel workers before destroying any GPU-visible FIFO."
+            "static flagcxResult_t flagcxProxyRetireWorkers("
         )
         deferred_fifo_destroy = proxy_source.index(
-            "fifo->flagcxFifoDestroy()", kernel_retire
+            "->flagcxFifoDestroy()", kernel_retire
         )
         self.assertLess(
             proxy_source.index("comm->workerPool->retire(", kernel_retire),
@@ -3302,6 +3322,7 @@ mock_test_runner() { "$@"; }
 flagcx_ci_require_rdma() { return 0; }
 bash() { echo "EXEC symmem unit and IPC-local"; return "$TEST_UNIT_STATUS"; }
 mock_mpi_runner() { echo "EXEC $FLAGCX_CI_MPI_LABEL"; }
+flagcx_ci_run() { shift; "$@"; }
 make() {
   echo "EXEC $*"
   if [[ "$*" == *" run-unit "* ]]; then

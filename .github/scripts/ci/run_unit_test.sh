@@ -13,6 +13,19 @@ PROJECT_ROOT=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 export FLAGCX_CI_CONFIG_DIR="${FLAGCX_CI_CONFIG_DIR:-$PROJECT_ROOT/.github/configs}"
 MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_mpi_with_timeout.sh"
 TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
+RUNNER_MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_runner_mpi.sh"
+source "$PROJECT_ROOT/.github/scripts/ci/timeouts.sh"
+if [[ "${FLAGCX_CI_WORKLOAD_BOUNDED:-0}" != 1 ]]; then
+  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-40m}
+  if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
+    workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-55m}
+  fi
+  flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
+  export FLAGCX_CI_WORKLOAD_BOUNDED=1 FLAGCX_CI_TEST_MAX_ATTEMPTS=1
+  FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="unit suite $SUITE" \
+    exec bash "$TEST_RUNNER" env -u FLAGCX_CI_TEST_LABEL FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
+    bash "$0" "$@"
+fi
 
 if [[ ! -f "$SET_ENV_SCRIPT" ]]; then
   echo "Platform environment script not found: $SET_ENV_SCRIPT" >&2
@@ -263,9 +276,9 @@ build_googletest() {
   rm -rf -- "$PROJECT_ROOT/third-party/googletest/build"
   rm -rf -- "$PROJECT_ROOT/third-party/googletest/CMakeCache.txt" \
     "$PROJECT_ROOT/third-party/googletest/CMakeFiles"
-  cmake -S "$PROJECT_ROOT/third-party/googletest" \
+  flagcx_ci_run build-tests cmake -S "$PROJECT_ROOT/third-party/googletest" \
     -B "$PROJECT_ROOT/third-party/googletest/build"
-  cmake --build "$PROJECT_ROOT/third-party/googletest/build" --parallel "$(nproc)"
+  flagcx_ci_run build-tests cmake --build "$PROJECT_ROOT/third-party/googletest/build" --parallel "$(nproc)"
 }
 
 build_project() {
@@ -275,7 +288,7 @@ build_project() {
     rm -f "$PROJECT_ROOT/test/kernel/klx/build/obj/device_ir.o" \
       "$PROJECT_ROOT/build/obj/flagcx/adaptor/kernel/kunlunxin/device_api_host_helpers.o"
   fi
-  make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
+  flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
 build_suite() {
@@ -298,52 +311,20 @@ build_suite() {
   fi
 
   if [[ "$SUITE" == device_api_host ]]; then
-    make -C "$suite_dir" --jobs="$(nproc)" unit "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit "${args[@]}"
   elif [[ "$SUITE" == device_api ||
           "$SUITE" == device_api_unified_ir ]]; then
-    make -C "$suite_dir" --jobs="$(nproc)" mpi "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" mpi "${args[@]}"
   else
-    make -C "$suite_dir" --jobs="$(nproc)" "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${args[@]}"
   fi
 }
 
 run_device_api_host() {
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
-  local rma_case=CommStreamIsolation.HeteroRmaNonVmmFinalizeDoesNotDrainIndependentWork
-  local main_filter=${GTEST_FILTER:-*}
-  if [[ "$main_filter" == *-* ]]; then
-    main_filter+=":$rma_case"
-  else
-    main_filter+="-$rma_case"
-  fi
-  local status=0
-  GTEST_FILTER="$main_filter" FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
-    "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || status=$?
-  if ! flagcx_ci_phase_supported non-vmm-rma; then
-    return "$status"
-  fi
-  # Test selection comes from the original effective filter. main_filter adds
-  # the RMA case only to move it into a fresh process, not to disable it.
-  local rma_selected
-  rma_selected=$(python3 - "$rma_case" "${GTEST_FILTER:-*}" <<'PYFILTER'
-import fnmatch, sys
-case, pattern = sys.argv[1:]
-positive, _, negative = pattern.partition("-")
-print(int(any(fnmatch.fnmatchcase(case, p) for p in (positive or "*").split(":"))
-          and not any(fnmatch.fnmatchcase(case, p) for p in negative.split(":"))))
-PYFILTER
-  )
-  if [[ "$rma_selected" != 1 ]]; then
-    flagcx_ci_report_skipped_suite "$SUITE/non-vmm-rma" \
-      "$rma_case is excluded by the effective GTEST_FILTER=${GTEST_FILTER:-*}"
-    return "$status"
-  fi
-  # VMM's cached policy must be zero before the fresh process starts.
-  FLAGCX_VMM_ENABLE=0 GTEST_FILTER="$rma_case" \
-    FLAGCX_CI_TEST_LABEL="device_api_host non-VMM RMA lifecycle" \
-    "$TEST_RUNNER" "$suite_dir/build/bin/test_dev_comm_cleanup" || status=$?
-  return "$status"
+  FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
+    "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}"
 }
 
 flagcx_ci_device_api_intra_only() {
@@ -352,6 +333,7 @@ flagcx_ci_device_api_intra_only() {
 }
 
 run_device_api() {
+  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$MPI_RUNNER}
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local platform_name
   platform_name=$(basename "$SET_ENV_SCRIPT" .sh)
@@ -369,7 +351,7 @@ run_device_api() {
     -x FLAGCX_MEM_ENABLE=1
     -x FLAGCX_VMM_ENABLE=0
     -x FLAGCX_TEST_WIN_MODE=asymmetric
-    -x FLAGCX_P2P_DISABLE=1
+    -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
     -x LD_LIBRARY_PATH
@@ -378,6 +360,9 @@ run_device_api() {
     common_env+=("${FLAGCX_CI_DEVICE_API_MPI_ARGS[@]}")
   fi
   local -a flags=(-b 1M -e 4M -f 2 -R 2)
+  if declare -p FLAGCX_CI_DEVICE_API_FLAGS >/dev/null 2>&1; then
+    flags=("${FLAGCX_CI_DEVICE_API_FLAGS[@]}")
+  fi
 
   declare -p FLAGCX_CI_NODE1_MPI_ARGS >/dev/null 2>&1 || {
     echo "The platform set_env script must define FLAGCX_CI_NODE1_MPI_ARGS" >&2
@@ -425,6 +410,7 @@ run_device_api() {
 }
 
 run_device_api_unified_ir() {
+  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$MPI_RUNNER}
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local s16_skip_reason
   s16_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
@@ -655,10 +641,10 @@ run_suite() {
           BUILDDIR="$ibuc_test_build"
           FLAGCX_LIB="$ibuc_project_build/lib"
         )
-        make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
+        flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
           "${ibuc_project_args[@]}" || ibuc_status=$?
         if ((ibuc_status == 0)); then
-          make -C "$suite_dir" --jobs="$(nproc)" \
+          flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
             "${ibuc_test_args[@]}" || ibuc_status=$?
         fi
         if ((ibuc_status == 0)); then
@@ -818,10 +804,10 @@ run_suite() {
           FLAGCX_LIB="$shared_project_build/lib"
         )
 
-        make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
+        flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
           "${shared_project_args[@]}" || shared_status=$?
         if ((shared_status == 0)); then
-          make -C "$suite_dir" --jobs="$(nproc)" \
+          flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
             "${shared_test_args[@]}" || shared_status=$?
         fi
         if ((shared_status == 0)); then
@@ -871,11 +857,24 @@ run_suite() {
       # timeout. Collect both statuses so a failure in one path cannot prevent
       # the other path from running and producing a useful result.
       if flagcx_ci_phase_supported rma-ipc-mpi; then
+        # This invocation passes a CLI filter, which overrides GTEST_FILTER.
+        # Merge platform exclusions here as well as in the unit-test env.
+        local ipc_filter=${FLAGCX_CI_RMA_IPC_FILTER:-RmaTest.IpcResolvedPeerPointerSupportsDirectCopy:RmaTest.IpcPutWithoutNetworkMr:RmaTest.GetAsyncOffsets:RmaTest.IpcGetSameStreamCompletion:RmaTest.PutSignalSmall:RmaTest.PutSignalLarge:RmaTest.SignalOnlyNoData:RmaTest.MultipleSignals}
+        local ipc_exclude
+        ipc_exclude=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" gtest rma)
+        if [[ -n "$ipc_exclude" ]]; then
+          if [[ "$ipc_filter" == *-* ]]; then
+            ipc_filter+=":$ipc_exclude"
+          else
+            ipc_filter+="-$ipc_exclude"
+          fi
+          echo "Applying configured RMA IPC exclusions: $ipc_exclude"
+        fi
         FLAGCX_CI_MPI_LABEL="rma IPC MPI tests" \
           make -C "$suite_dir" run-mpi-ipc "${args[@]}" \
           MPIRUN="$MPI_RUNNER" \
           IPC_XML_DIR="$ipc_xml_dir" \
-          IPC_FILTER="${FLAGCX_CI_RMA_IPC_FILTER:-RmaTest.IpcResolvedPeerPointerSupportsDirectCopy:RmaTest.IpcPutWithoutNetworkMr:RmaTest.GetAsyncOffsets:RmaTest.IpcGetSameStreamCompletion:RmaTest.PutSignalSmall:RmaTest.PutSignalLarge:RmaTest.SignalOnlyNoData:RmaTest.MultipleSignals}" || ipc_status=$?
+          IPC_FILTER="$ipc_filter" || ipc_status=$?
       fi
       if ((ipc_status == 0)) && [[ "$rma_platform_name" == iluvatar ]]; then
         python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
@@ -1108,7 +1107,7 @@ run_suite() {
       local unit_status=0 default_status=0 hybrid_status=0 net_status=0 stripe_status=0 pxn_status=0
       local p2p_1m_status=0 net_1m_status=0
       local runner_platform_filter="${FLAGCX_CI_RUNNER_MPI_FILTER:-}"
-      local runner_mpi_runner="$MPI_RUNNER"
+      local runner_mpi_runner="${RUNNER_MPI_RUNNER:-$MPI_RUNNER}"
       local -a runner_net_platform_env=()
       local -a runner_filter_args=()
       platform_name=$(basename "$SET_ENV_SCRIPT" .sh)
@@ -1237,7 +1236,7 @@ run_suite() {
           -x FLAGCX_CI_RUNNER_BYTES=67108864 \
           "${runner_net_platform_env[@]}" \
           ./build/bin/runner_mpi_tests \
-          --gtest_filter=FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenRankLocalDestroy || stripe_status=$?
+          --gtest_filter=FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || stripe_status=$?
       else
         echo "Skipping runner forced NET multi-QP striping: FLAGCX_CI_HAS_RDMA=0 (no RDMA device available)"
       fi
@@ -1282,7 +1281,7 @@ run_suite() {
           "${pxn_platform_env[@]}" \
           "${runner_net_platform_env[@]}" \
           ./build/bin/runner_mpi_tests \
-          --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenRankLocalDestroy || pxn_status=$?
+          --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || pxn_status=$?
       elif [[ "${FLAGCX_CI_HAS_RDMA:-1}" != "1" && "${FLAGCX_CI_ENABLE_PXN:-1}" == "1" ]]; then
         echo "Skipping runner PXN: FLAGCX_CI_HAS_RDMA=0 (no RDMA device available)"
       fi
@@ -1344,7 +1343,7 @@ run_suite() {
         -x LD_LIBRARY_PATH
       )
       local symmem_bin="$PROJECT_ROOT/test/unittest/symmem/build/bin/symmem_mpi_tests"
-      local symmem_filter="--gtest_filter=SymMemTest.HybridLocalAndRemoteAccess:SymMemTest.RankLocalStatusFailureConvergesDeterministically:SymMemTest.FullMeshRoundFailureConvergesAndRetries:SymMemTest.RankLocalMrFailureDoesNotPublishPartialWindow:SymMemTest.MrRollbackFailureRetainsWindowLeaseUntilRetry:SymMemTest.AsymmetricLocalDeregisterUsesCommonPublishSlot:SymMemTest.PublicRegistrationUsesVmmMrRouting:SymMemTest.VmmLsaMapFailureDoesNotPublishNetworkOnlyWindow:SymMemTest.SegmentedMapFailureDoesNotPublishNetworkOnlyWindow:SymMemTest.DirectGdrVmmPreservesMrRoute:SymMemTest.VmmRollbackFailureConvergesBeforeMrMetadataExchange:SymMemTest.CrossNodeLocalCleanupFailureRetries:SymMemTest.CrossNodeMixedVmmRejectsSymmetricAndRetriesIpc:SymMemTest.CrossNodeMixedMultiSegmentVmmRejectsSymmetricAndRetriesVmm:SymMemTest.SignalRegistrationUsesAllocationProvenance:SymMemTest.RankLocalSignalMrFailurePreservesErrorAndRetries:SymMemTest.RepeatedRegisterDeregister:SymMemTest.LsaWindowsShareArenaAndReuseReleasedOffset:SymMemTest.DuplicateWindowsShareMrUntilLastDeregister:SymMemTest.CommDestroyReleasesLiveWindow:SymMemTest.FinalizeConfirmsImportsBeforeLocalExporterRelease"
+      local symmem_filter="--gtest_filter=SymMemTest.HybridLocalAndRemoteAccess:SymMemTest.RankLocalStatusFailureConvergesDeterministically:SymMemTest.FullMeshRoundFailureConvergesAndRetries:SymMemTest.RankLocalMrFailureDoesNotPublishPartialWindow:SymMemTest.MrRollbackFailureRetainsWindowLeaseUntilRetry:SymMemTest.AsymmetricLocalDeregisterUsesCommonPublishSlot:SymMemTest.PublicRegistrationUsesVmmMrRouting:SymMemTest.VmmLsaMapFailureDoesNotPublishNetworkOnlyWindow:SymMemTest.SegmentedMapFailureDoesNotPublishNetworkOnlyWindow:SymMemTest.DirectGdrVmmPreservesMrRoute:SymMemTest.VmmRollbackFailureConvergesBeforeMrMetadataExchange:SymMemTest.CrossNodeLocalCleanupFailureRetries:SymMemTest.CrossNodeMixedVmmRejectsSymmetricAndRetriesIpc:SymMemTest.CrossNodeMixedMultiSegmentVmmRejectsSymmetricAndRetriesVmm:SymMemTest.SignalRegistrationUsesAllocationProvenance:SymMemTest.RankLocalSignalMrFailurePreservesErrorAndRetries:SymMemTest.RepeatedRegisterDeregister:SymMemTest.LsaWindowsShareArenaAndReuseReleasedOffset:SymMemTest.DuplicateWindowsShareMrUntilLastDeregister:SymMemTest.CommDestroyReleasesLiveWindow:SymMemTest.FinalizeConfirmsImportsBeforeBackingRelease:IpcFinalizeBootstrapTest.*"
 
       if ((symmem_run_vmm_local != 0)); then
         FLAGCX_CI_MPI_LABEL="symmem remote without NET" \
@@ -1554,6 +1553,7 @@ esac
 
 build_project
 build_suite
+flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"
 set +e
 (
   set -e

@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -22,7 +23,7 @@ case "${FLAGCX_ADAPTOR:-}" in
   nvidia|metax|ppu|ascend|iluvatar)
     run_multi_segment=1
     ;;
-  enflame)
+  enflame|musa)
     ;;
   du)
     vmm_provider_env+=( -x FLAGCX_VMM_MULTI_SEGMENT_ENABLE=0 )
@@ -32,7 +33,7 @@ case "${FLAGCX_ADAPTOR:-}" in
   "")
     ;;
   *)
-    echo "Unsupported FLAGCX_ADAPTOR '${FLAGCX_ADAPTOR}'; expected nvidia, du, ppu, metax, ascend, klx, or iluvatar" >&2
+    echo "Unsupported FLAGCX_ADAPTOR '${FLAGCX_ADAPTOR}'; expected nvidia, du, ppu, metax, ascend, klx, iluvatar, enflame, or musa" >&2
     exit 2
     ;;
 esac
@@ -59,29 +60,47 @@ FLAGCX_CI_TEST_LABEL="symmem unit tests" \
 echo ""
 echo ""
 echo "=== Running bootstrap IPC lifetime fault tests (four independent processes) ==="
-lifecycle_root="${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flagcx-ci-attempts}/symmem-lifecycle"
+lifecycle_log_root="${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flagcx-ci-attempts}"
+lifecycle_root="$lifecycle_log_root/symmem-lifecycle"
 mkdir -p "$lifecycle_root"
 lifecycle_xml=$(mktemp -d "$lifecycle_root/results.XXXXXX")
+# Explicit modes are needed for the host artifact uploader: mktemp ignores
+# umask for directory permissions and the tests run in a root container.
+chmod 0755 "$lifecycle_log_root" "$lifecycle_root" "$lifecycle_xml"
+publish_lifecycle_xml() {
+  local original_status=$? permission_status=0 report
+  trap - EXIT
+  for report in "$lifecycle_xml"/rank-*.xml; do
+    [[ -f "$report" ]] || continue
+    chmod 0644 "$report" || permission_status=$?
+  done
+  if ((original_status != 0)); then
+    exit "$original_status"
+  fi
+  exit "$permission_status"
+}
+trap publish_lifecycle_xml EXIT
 FLAGCX_CI_MPI_LABEL="symmem bootstrap lifetime" \
   "$MPI_RUNNER" -np 4 --allow-run-as-root \
     bash "$PROJECT_ROOT/.github/scripts/ci/run_gtest_rank_xml.sh" "$lifecycle_xml" \
-    "$BUILD_BIN/symmem_mpi_tests" --gtest_filter=HeteroFinalizeMpi.* || test_status=$?
+    "$BUILD_BIN/symmem_mpi_tests" --gtest_filter=IpcFinalizeBootstrapTest.* || test_status=$?
 reports=("$lifecycle_xml"/rank-*.xml)
 if [[ ! -f "${reports[0]}" || ${#reports[@]} -ne 4 ]]; then
   echo "Missing per-rank IPC lifetime reports in $lifecycle_xml" >&2
-  test_status=1
+  if ((test_status == 0)); then test_status=1; fi
 else
+  lifecycle_check_status=0
   python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
-    --case HeteroFinalizeMpi.DelayedImportAndEmptyRanksConfirmBeforeLocalDestroy \
-    --case HeteroFinalizeMpi.FailedImportRetainsExporterUntilCollectiveRetry \
-    --case HeteroFinalizeMpi.DeviceSelectionFailureConvergesBeforeImportClosure \
-    --case HeteroFinalizeMpi.SparseNodeClosureDoesNotWaitForAnotherNode \
-    --case HeteroFinalizeMpi.InitializationDeclaresIpcAndNativeScopeOnEmptyRanks \
-    --case HeteroFinalizeMpi.CollectiveCreationDeclaresClosureBeforePublication \
-    --case HeteroFinalizeMpi.OuterFinalizeRetriesClosureThenEveryRankDestroysLocally \
-    --case HeteroFinalizeMpi.CrossNodeRelayDrainFailureConvergesBeforeCleanup \
-    --case HeteroFinalizeMpi.CrossNodeRelayDeviceFailureConvergesBeforeCleanup \
-    "${reports[@]}" || test_status=$?
+    --case IpcFinalizeBootstrapTest.EmptyRanksAndDelayedImporterJoinBeforeRelease \
+    --case IpcFinalizeBootstrapTest.FailedImporterKeepsAllExportersUntilCommonRetry \
+    --case IpcFinalizeBootstrapTest.DeviceSelectionFailureIsAgreedBeforeAnyClose \
+    --case IpcFinalizeBootstrapTest.BackingReleaseFailureRetriesWithoutRepeatingReleasedOwners \
+    --case IpcFinalizeBootstrapTest.NativePreparationConvergesBeforeEnteringCollectiveDestroy \
+    --case IpcFinalizeBootstrapTest.PendingEarlierNativeOwnerCompletesBeforeNextCollective \
+    --case IpcFinalizeBootstrapTest.PendingEarlierCompatibilityCloseCompletesBeforeNextCollective \
+    --case IpcFinalizeBootstrapTest.PendingExplicitFlushKeepsEveryExporterUntilRetry \
+    "${reports[@]}" || lifecycle_check_status=$?
+  if ((test_status == 0)); then test_status=$lifecycle_check_status; fi
 fi
 
 echo "=== Running symmem IPC-local MPI tests (np=$LOCAL_NP) ==="
@@ -93,7 +112,7 @@ FLAGCX_CI_MPI_LABEL="symmem IPC local" \
     -x FLAGCX_VMM_ENABLE=0 \
     -x FLAGCX_IB_DISABLE=1 \
     "$BUILD_BIN/symmem_mpi_tests" \
-    --gtest_filter=-SymMemTest.CrossGpuReadViaPeerPtr:SymMemTest.CrossGpuWriteViaPeerPtr:SymMemTest.HybridLocalAndRemoteAccess:HeteroFinalizeMpi.*:CoverageSupplemental.* || test_status=$?
+    --gtest_filter=-SymMemTest.CrossGpuReadViaPeerPtr:SymMemTest.CrossGpuWriteViaPeerPtr:SymMemTest.HybridLocalAndRemoteAccess:IpcFinalizeBootstrapTest.*:CoverageSupplemental.* || test_status=$?
 
 echo ""
 vmm_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
@@ -114,7 +133,7 @@ if [[ -z "$vmm_skip_reason" ]]; then
       -x FLAGCX_CI_REQUIRE_VMM=1 \
       "${vmm_provider_env[@]+"${vmm_provider_env[@]}"}" \
       "$BUILD_BIN/symmem_mpi_tests" \
-      --gtest_filter=-SymMemTest.CrossGpuReadViaIpcPeerPtr:SymMemTest.CrossGpuWriteViaIpcPeerPtr:SymMemTest.HybridLocalAndRemoteAccess:HeteroFinalizeMpi.*:CoverageSupplemental.* || test_status=$?
+      --gtest_filter=-SymMemTest.CrossGpuReadViaIpcPeerPtr:SymMemTest.CrossGpuWriteViaIpcPeerPtr:SymMemTest.HybridLocalAndRemoteAccess:IpcFinalizeBootstrapTest.*:CoverageSupplemental.* || test_status=$?
 else
   echo "Skipping symmem VMM-local tests: $vmm_skip_reason"
 fi
