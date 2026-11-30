@@ -64,8 +64,8 @@ struct KlxMemView {
 
   FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
   intraPointer(FLAGCX_IR_OFFSET_TYPE offset, int peer) const {
-    return flagcxXshmemDevice::peerPtr(symmetricAddress(offset),
-                                       worldPeer(peer));
+    return flagcxXshmemDevice::peerWritePtr(symmetricAddress(offset),
+                                            worldPeer(peer));
   }
 };
 
@@ -76,9 +76,7 @@ flagcxGetIntraPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                                  flagcxDevPeerAccess_t access) {
   if (access != flagcxDevPeerAccessWriteOnly)
     return nullptr;
-  KlxMemView mem{static_cast<KlxMemPtr>(opaque)};
-  return flagcxXshmemDevice::peerWritePtr(mem.symmetricAddress(offset),
-                                         mem.worldPeer(peer));
+  return KlxMemView{static_cast<KlxMemPtr>(opaque)}.intraPointer(offset, peer);
 }
 
 // flagcxMakeTeamFromKind, which lives in flagcx_device_scalar_ir_impl.h and is

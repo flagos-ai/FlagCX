@@ -143,7 +143,7 @@ flagcxGetPeerPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *mem,
 /** @brief Get pointer to local memory at offset. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetLocalPointerC(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset);
-/** @brief Get pointer to intra-node peer's memory. */
+/** @brief Get pointer to intra-node peer's memory (write-only on KunlunXin). */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerC(const void FLAGCX_IR_GLOBAL_PTR *mem,
                        FLAGCX_IR_OFFSET_TYPE offset, int peer);

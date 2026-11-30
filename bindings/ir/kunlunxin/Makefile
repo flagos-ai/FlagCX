@@ -156,8 +156,8 @@ check_public_symbols: $(LLVM_IR_FILE)
 			missing=1; \
 		fi; \
 	done; \
-	if ! grep -Eq "^[[:space:]]*define .*@flagcxGetIntraPointerC\\(.*i64.*i32" $(LLVM_IR_FILE); then \
-		echo "flagcxGetIntraPointerC offset must be i64"; \
+	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,)]*\\)" $(LLVM_IR_FILE); then \
+		echo "Invalid FlagCX Device IR ABI: flagcxGetIntraPointerC"; \
 		missing=1; \
 	fi; \
 	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerWithAccessC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,]*, i32[^)]*\\)" $(LLVM_IR_FILE); then \
