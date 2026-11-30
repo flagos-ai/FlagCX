@@ -38,8 +38,8 @@ docker_options:
   - --ulimit=memlock=-1
   - --ulimit=stack=67108864
   - --ulimit=nofile=65535:65535
-  - --env=COREX_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-  - --env=CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+  - --env=COREX_VISIBLE_DEVICES=0,2,4,6
+  - --env=CUDA_VISIBLE_DEVICES=0,2,4,6
 
 set_env: .github/scripts/set_env/iluvatar.sh
 
