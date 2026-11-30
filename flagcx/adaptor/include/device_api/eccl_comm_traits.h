@@ -344,9 +344,7 @@ struct CommTraits<EcclBackend> {
 
     FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopBlock b) : _impl(b._impl) {}
     template <int N>
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopTile<N> t) : _impl(t) {
-      __builtin_trap();
-    }
+    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopTile<N> t) : _impl(t) {}
     FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopTileSpan s) : _impl(s) {
       __builtin_trap();
     }
@@ -355,14 +353,12 @@ struct CommTraits<EcclBackend> {
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
-      __builtin_trap();
-      return 0;
+      return _impl.thread_rank();
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      __builtin_trap();
-      return 0;
+      return _impl.size();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { __builtin_trap(); }
+    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 

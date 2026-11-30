@@ -173,10 +173,8 @@ int main(int argc, char *argv[]) {
   int intraSize = hostS1[1] > 0 ? hostS1[1] : totalProcs;
   int intraBase = proc - (proc % intraSize);
   printf("[rank %d] S1  DevNetGetFromCommS: %s (intraSize=%d)\n", proc,
-         s1Skip ? "SKIP (no transport contexts)" : (s1Pass ? "PASS" : "FAIL"),
+         s1Skip ? "FAIL (no transport contexts)" : (s1Pass ? "PASS" : "FAIL"),
          intraSize);
-  if (s1Skip)
-    s1Pass = true;
 
   // =========================================================================
   // S2: Reset — run once before loop
@@ -194,9 +192,7 @@ int main(int argc, char *argv[]) {
   bool s2Pass = (hostS2[0] == 1) && (hostS2[1] == 1) && (hostS2[2] == 1);
   bool s2Skip = (hostS2[0] == 0) && (hostS2[1] == 0) && (hostS2[2] == 0);
   printf("[rank %d] S2  ResetS: %s\n", proc,
-         s2Skip ? "SKIP (no transport contexts)" : (s2Pass ? "PASS" : "FAIL"));
-  if (s2Skip)
-    s2Pass = true;
+         s2Skip ? "FAIL (no transport contexts)" : (s2Pass ? "PASS" : "FAIL"));
   MPI_Barrier(MPI_COMM_WORLD);
 
 #ifdef USE_NVIDIA_ADAPTOR
