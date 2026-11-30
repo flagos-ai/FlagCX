@@ -3,12 +3,16 @@
 GPU intrinsics and memory visibility are exercised by device_api_traits.cu on
 PPU CI. These host shims cannot validate HGGC lowering or device execution.
 """
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from collections import Counter
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -323,6 +327,200 @@ int main() {
 }
 """, native=True)
 
+    def test_vendor_barriers_preserve_coop_through_session_lifetime(self):
+        # Extract production groups and all three specializations. The PCCL
+        # shim records dispatch only; it does not simulate device barriers.
+        traits = (ROOT / "flagcx/adaptor/include/device_api/ppu_pccl_comm_traits.h").read_text()
+        groups = traits.split("  // ---- CoopBlock:", 1)[1].split(
+            "#endif // FLAGCX_CHECK_DEVICE_CC", 1)[0]
+        core = (ROOT / "flagcx/adaptor/include/device_api/flagcx_device_core.h").read_text()
+        public_groups = core.split("// ---- 6a.", 1)[1].split(
+            "// ---- 6h. Free functions ----", 1)[0]
+        barriers = traits.split("// PCCL 2.2.0 only supports Relaxed fences;", 1)[1].split(
+            "#define FLAGCX_DEVICE_API_VENDOR", 1)[0]
+        shim = r"""
+#include <new>
+#include <utility>
+#include <vector>
+#include <initializer_list>
+struct SyncState {
+  unsigned warp, block, named, mask;
+  int id, count;
+  bool operator==(SyncState const &s) const {
+    return warp == s.warp && block == s.block && named == s.named &&
+           mask == s.mask && id == s.id && count == s.count;
+  }
+};
+void resetSync() {
+  warpSyncCalls = blockSyncCalls = namedSyncCalls = lastWarpMask = 0;
+  lastBarrierId = lastBarrierCount = 0;
+}
+SyncState syncState() {
+  return {warpSyncCalls, blockSyncCalls, namedSyncCalls, lastWarpMask,
+          lastBarrierId, lastBarrierCount};
+}
+template <typename Base> struct NativeGroup {
+  Base group;
+  NativeGroup() = default;
+  template <typename... Args> explicit NativeGroup(Args... args): group(args...) {}
+  int thread_rank() const { return group.threadRank(); }
+  int size() const { return group.size(); }
+  uint32_t laneMask() const { return static_cast<uint32_t>(group.laneMask()); }
+  void sync() { group.sync(); }
+};
+using pcclCoopCta = NativeGroup<P::CoopBlock>;
+template <int N> using pcclCoopTile = NativeGroup<P::CoopTile<N>>;
+using pcclCoopWarpSpan = NativeGroup<P::CoopTileSpan>;
+struct pcclCoopLanes: NativeGroup<P::CoopLanes> {
+  uint32_t lmask;
+  explicit pcclCoopLanes(uint32_t mask): NativeGroup(mask), lmask(mask) {}
+};
+struct pcclCoopAny {
+  P::CoopAny group;
+  pcclCoopAny() = default;
+  template <typename G> pcclCoopAny(G g): group(g.group) {}
+  int thread_rank() const { return group.threadRank(); }
+  int size() const { return group.size(); }
+  void sync() { group.sync(); }
+};
+struct pcclTeam_t {};
+struct pcclDevComm { int lsaBarrier = 0, railGinBarrier = 0; };
+struct pcclGin { pcclDevComm comm; };
+struct pcclMultimemHandle_t {};
+struct pcclTeamTagWorld {};
+struct pcclTeamTagRail {};
+pcclTeam_t pcclTeamLsa(pcclDevComm const &) { return {}; }
+enum class pcclGinFenceLevel { Relaxed };
+enum class flagcxDevNetFenceLevel { Relaxed, Put, Get };
+struct flagcxTeamTagIntra {};
+struct flagcxTeamTagInter {};
+struct flagcxTeamTagWorld {};
+struct Event { int kind, op, size, rank; SyncState sync; };
+std::vector<Event> events;
+template <typename G> void record(int kind, int op, G group) {
+  resetSync(); group.sync();
+  events.push_back({kind, op, group.size(), group.thread_rank(), syncState()});
+}
+template <typename G, int Kind> struct alignas(alignof(G)) SessionShim {
+  G group;
+  // Make storage requirements depend on the actual native coop type.
+  char padding[48 + sizeof(G)];
+  template <typename... Args> SessionShim(G g, Args...): group(g) {
+    assert(reinterpret_cast<uintptr_t>(this) % alignof(SessionShim) == 0);
+    record(Kind, 0, group);
+  }
+  ~SessionShim() { record(Kind, 4, group); }
+  void arrive(G g, hggc::memory_order) { record(Kind, 1, g); }
+  void wait(G g, hggc::memory_order) { record(Kind, 2, g); }
+  void sync(G g, hggc::memory_order, pcclGinFenceLevel = pcclGinFenceLevel::Relaxed) {
+    record(Kind, 3, g);
+  }
+};
+template <typename G> struct pcclLsaBarrierSession: SessionShim<G, 0> {
+  using SessionShim<G, 0>::SessionShim;
+};
+template <typename G> struct pcclGinBarrierSession: SessionShim<G, 1> {
+  using SessionShim<G, 1>::SessionShim;
+};
+template <typename G> struct pcclBarrierSession: SessionShim<G, 2> {
+  using SessionShim<G, 2>::SessionShim;
+};
+struct PpuPcclBackend {};
+template <typename Backend> struct CommTraits;
+template <typename Backend, typename Tag, typename Coop> struct Barrier;
+template <> struct CommTraits<PpuPcclBackend> {
+  using Intrin = P::Intrin;
+  using Atomic = P::Atomic;
+  struct Comm { pcclDevComm _impl; };
+  struct Team { operator pcclTeam_t() const { return {}; } };
+  struct Net { pcclGin _gin; };
+  struct Multimem {};
+"""
+        checks = r"""
+void checkEvents(int kind, std::initializer_list<int> ops, int size, int rank,
+                 SyncState expected) {
+  assert(events.size() == ops.size());
+  unsigned i = 0;
+  for (int op : ops) {
+    Event const &e = events[i++];
+    assert(e.kind == kind && e.op == op && e.size == size && e.rank == rank);
+    assert(e.sync == expected);
+  }
+  events.clear();
+}
+template <typename G> void checkGroup(G group, int size, int rank) {
+  assert(group.size() == size && group.threadRank() == rank);
+  resetSync(); group.sync();
+  SyncState expected = syncState();
+  using API = CommTraits<PpuPcclBackend>;
+  API::Comm comm;
+  API::Net net;
+  API::Team team;
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagIntra, G> b(group, comm, team, 0);
+    b.arrive(); b.wait(); b.sync();
+  }
+  checkEvents(0, {0, 1, 2, 3, 4}, size, rank, expected);
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagInter, G> b(group, net, comm, team, 0, 3);
+    b.arrive(); b.wait(); b.sync();
+  }
+  checkEvents(1, {0, 3, 4}, size, rank, expected);
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
+        group, flagcxTeamTagWorld{}, net, comm, 0, false, 3);
+    b.arrive(); b.wait(); b.sync();
+  }
+  checkEvents(2, {0, 3, 4}, size, rank, expected);
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
+        group, flagcxTeamTagIntra{}, net, comm, 0, false, 0);
+    b.arrive(); b.wait(); b.sync();
+  }
+  checkEvents(0, {0, 1, 2, 3, 4}, size, rank, expected);
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
+        group, flagcxTeamTagInter{}, net, comm, 0, false, 3);
+    b.arrive(); b.wait(); b.sync();
+  }
+  checkEvents(2, {0, 3, 4}, size, rank, expected);
+}
+template <typename G> void checkTypedAndAny(G group, int size, int rank) {
+  checkGroup(group, size, rank);
+  checkGroup(flagcxCoopAny(group), size, rank);
+}
+int main() {
+  {
+    Barrier<PpuPcclBackend, flagcxTeamTagIntra, flagcxCoopAny> inactive;
+    Barrier<PpuPcclBackend, flagcxTeamTagInter, flagcxCoopAny> noPeers;
+  }
+  assert(events.empty());
+  for (unsigned tid : {32u, 47u}) {
+    threadIdx.x = tid;
+    checkTypedAndAny(flagcxCoopThread{}, 1, 0);
+    checkTypedAndAny(flagcxCoopWarp{}, 32, tid % 32);
+    checkTypedAndAny(flagcxCoopTile<8>{}, 8, tid % 8);
+    checkTypedAndAny(flagcxCoopBlock{}, 128, tid);
+  }
+  for (unsigned lane : {0u, 3u, 31u}) {
+    threadIdx.x = 32 + lane;
+    checkTypedAndAny(flagcxCoopLanes(0x80000009u), 3,
+                    __builtin_popcount(0x80000009u & ((1u << lane) - 1)));
+  }
+  for (unsigned tid : {32u, 65u}) {
+    threadIdx.x = tid;
+    checkTypedAndAny(flagcxCoopTileSpan(1, 2, 3), 64, tid - 32);
+  }
+}
+"""
+        self.compile_source(
+            shim + "  // ---- CoopBlock:" + groups + "\n};\n"
+            "using DeviceAPI = CommTraits<PpuPcclBackend>;\n"
+            "// ---- 6a." + public_groups +
+            "// PCCL 2.2.0 only supports Relaxed fences;" + barriers + checks,
+            native=True,
+        )
+
     def test_sdk_probe_and_default_backend_compile_with_native_api_shims(self):
         # Compile all device test bodies and the actual PPU default backend;
         # launch syntax/runtime execution still require the real PPU SDK.
@@ -373,6 +571,304 @@ int main() { checkRetry<uint32_t>(); checkRetry<uint64_t>(); }
         script = (ROOT / ".github/scripts/set_env/ppu.sh").read_text()
         self.assertIn('"$PROJECT_ROOT/test/kernel/ppu"', script)
         self.assertIn('device_traits "${args[@]}"', script)
+
+
+class PpuKernelBuildRegressionTest(unittest.TestCase):
+    """真实 Makefile 配合伪编译器验证增量构建，不依赖 PPU SDK。"""
+
+    launchers = (
+        "test_device_api_intra", "test_device_api_inter",
+        "test_device_ir_intra", "test_device_ir_inter",
+        "test_device_ir_unified_intra", "test_device_ir_unified_inter",
+    )
+
+    def setUp(self):
+        self.maxDiff = None
+        self.make = shutil.which("make")
+        if not self.make:
+            self.skipTest("需要 GNU Make")
+        version = subprocess.check_output([self.make, "--version"], universal_newlines=True)
+        if "GNU Make" not in version:
+            self.skipTest("需要 GNU Make")
+        # Make 3.81 使用秒级时间戳，普通源码更新需要隔开时间窗口。
+        self.clock_delay = 1.05 if "GNU Make 3.81" in version else 0
+        build = ROOT / "build"
+        build.mkdir(exist_ok=True)
+        self.sandbox = tempfile.TemporaryDirectory(
+            prefix="ppu-make-check-", dir=os.environ.get("PPU_MAKE_TEST_TMPDIR", str(build))
+        )
+        self.addCleanup(self.sandbox.cleanup)
+        self.root = Path(self.sandbox.name)
+        self.project = self.root / "project"
+        for name in (
+            "test/make.inc", "makefiles/ppu.mk", "test/kernel/Makefile",
+            "test/kernel/ppu/Makefile", "test/unittest/device_api/Makefile",
+        ):
+            target = self.project / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text((ROOT / name).read_text())
+        sources = [
+            "test/tools.cc", "test/kernel/ppu/device_api.cu",
+            "test/kernel/ppu/device_ir.cu", "test/kernel/ppu/device_api_traits.cu",
+            "test/kernel/ppu/gdr_visibility.cu",
+            "test/kernel/include/device_api.h", "test/kernel/include/device_ir.h",
+            "test/kernel/include/device_signal_test_layout.h",
+            "test/kernel/include/gdr_visibility_test.h",
+            "test/kernel/include/gdr_visibility_test_kernel.cuh",
+            "test/include/device_signal_test.h",
+            "test/unittest/device_api/device_api_report.h",
+            "test/unittest/device_api/device_api_test_buffer.h",
+            "flagcx/adaptor/include/device_utils.h",
+        ] + ["test/unittest/device_api/" + name + ".cpp" for name in self.launchers]
+        for name in sources:
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        include = self.root / "pccl/include"
+        include.mkdir(parents=True)
+        (include / "pccl_device.h").touch()
+        self.log = self.root / "compiler.jsonl"
+        self.compiler = self.root / "fake-compiler"
+        self.alternate_compiler = self.root / "fake-compiler-alt"
+        compiler_source = f"#!{sys.executable}\n" + '''\
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+output = Path(args[args.index("-o") + 1]).resolve()
+entry = {"output": str(output), "args": args}
+fd = os.open(os.environ["PPU_FAKE_COMPILER_LOG"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+os.write(fd, (json.dumps(entry) + "\\n").encode())
+os.close(fd)
+if os.environ.get("PPU_FAKE_COMPILER_FAIL") == output.name:
+    sys.exit(1)
+if "-c" in args:
+    assert any(Path(arg).suffix in (".cu", ".cpp", ".cc") for arg in args), args
+else:
+    for arg in args:
+        assert not arg.endswith(".config") and "config_force" not in arg, args
+        if arg.endswith(".o"):
+            assert Path(arg).is_file(), args
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_text(json.dumps(entry))
+'''
+        for compiler in (self.compiler, self.alternate_compiler):
+            compiler.write_text(compiler_source)
+            compiler.chmod(0o700)
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("USE_") and key not in (
+                "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "PPU_VENDOR_DEVICE_API",
+                "PPU_HGCC_ARCH", "DEVICE_BITCODE_ARCH", "FORCE_DEFAULT_PATH",
+            )
+        }
+        self.env["PPU_FAKE_COMPILER_LOG"] = str(self.log)
+
+    def _entries(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def _build(self, scope, config=None, targets=None, success=True, delay=True):
+        if delay:
+            time.sleep(self.clock_delay)
+        parent = scope == "parent"
+        directory = "test/unittest/device_api" if parent else "test/kernel/ppu"
+        # 父级自定义 BUILDDIR 不得泄漏到共享 kernel 的输出路径。
+        kernel_build = self.project / "test/kernel/ppu/build"
+        values = {
+            "USE_PPU": "1", "COMPILE_KERNEL": "1", "PPU_VENDOR_DEVICE_API": "0",
+            "PPU_HGCC_ARCH": "ppu_10", "HGGC_BIN": str(self.compiler),
+            "CXX": str(self.compiler), "PCCL_HOME": str(self.root / "pccl"),
+            "PPU_SDK_ROOT": str(self.root / "sdk"),
+            "MPI_HOME": str(self.root / "mpi"),
+            "BUILDDIR": str(self.root / "host" if parent else kernel_build),
+        }
+        values.update(config or {})
+        before = len(self._entries())
+        result = subprocess.run(
+            [self.make, "--no-print-directory", "-j4", "-C", str(self.project / directory)]
+            + [f"{key}={value}" for key, value in values.items()]
+            + (targets if targets is not None else ["mpi" if parent else "all"]),
+            env=self.env, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=60,
+        )
+        self.last_output = result.stdout
+        if success:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return self._entries()[before:]
+
+    def _assert_outputs(self, entries, names):
+        outputs = Counter(Path(entry["output"]).name for entry in entries)
+        self.assertEqual(outputs, Counter(names), f"实际输出：{dict(outputs)}\n{self.last_output}")
+
+    def _assert_backend(self, entries, vendor):
+        wanted = "-DFLAGCX_COMM_TRAITS_CCL" if vendor else "-DFLAGCX_COMM_TRAITS_DEFAULT"
+        unwanted = "-DFLAGCX_COMM_TRAITS_DEFAULT" if vendor else "-DFLAGCX_COMM_TRAITS_CCL"
+        for entry in entries:
+            if Path(entry["output"]).suffix == ".o" or "test_device_api_traits" in entry["output"]:
+                self.assertIn("-DUSE_PPU_ADAPTOR", entry["args"])
+                self.assertIn(wanted, entry["args"])
+                self.assertNotIn(unwanted, entry["args"])
+
+    def _traits_target(self):
+        return str(self.project / "test/kernel/ppu/build/bin/test_device_api_traits")
+
+    def _parent_outputs(self):
+        return ["device_api.o", "device_ir.o", "tools.o"] + [
+            name + ".o" for name in self.launchers
+        ] + list(self.launchers)
+
+    def test_leaf_backend_round_trip(self):
+        targets = ["all", "gdr_visibility.o", self._traits_target()]
+        for vendor in (0, 1, 0):
+            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            entries = self._build("leaf", config, targets)
+            self._assert_outputs(entries, ["device_api.o", "device_ir.o", "gdr_visibility.o",
+                                           "test_device_api_traits"])
+            self._assert_backend(entries, vendor)
+            self.assertEqual(self._build("leaf", config, targets), [])
+
+    def test_leaf_compiler_flags_architecture_and_includes(self):
+        self._build("leaf")
+        for key, value in (
+            ("PPU_HGCC_ARCH", "ppu_15"),
+            ("HGGC_BIN", str(self.alternate_compiler)),
+            ("HGGC_COMPILE_FLAGS", "-x hg -std=c++17 -c -O2"),
+            ("FLAGCX_INCLUDES", "-I/ppu-test-extra-include"),
+            ("DEVICE_COMPILER_GENCODE", "-arch=ppu_15"),
+            ("ADAPTOR_DEFINE", "-DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT -DTEST_CONFIG"),
+        ):
+            with self.subTest(variable=key):
+                self._assert_outputs(self._build("leaf", {key: value}),
+                                     ["device_api.o", "device_ir.o"])
+                self.assertEqual(self._build("leaf", {key: value}), [])
+                self._assert_outputs(self._build("leaf"), ["device_api.o", "device_ir.o"])
+
+    def test_standalone_traits_configuration_and_link_changes(self):
+        targets = [self._traits_target()]
+        self._build("leaf", targets=targets)
+        for config in (
+            {"PPU_VENDOR_DEVICE_API": "1"}, {"PPU_HGCC_ARCH": "ppu_15"},
+            {"HGGC_BIN": str(self.alternate_compiler)},
+            {"FLAGCX_INCLUDES": "-I/ppu-test-extra-include"},
+            {"DEVICE_COMPILER_GENCODE": "-arch=ppu_15"},
+            {"ADAPTOR_DEFINE": "-DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT -DTEST_CONFIG"},
+            {"DEVICE_LINK": "-L/ppu-test-lib -ltest-runtime"},
+        ):
+            with self.subTest(config=config):
+                self._assert_outputs(self._build("leaf", config, targets), ["test_device_api_traits"])
+                self.assertEqual(self._build("leaf", config, targets), [])
+                self._assert_outputs(self._build("leaf", targets=targets), ["test_device_api_traits"])
+
+    def test_link_only_changes_do_not_recompile_kernel_objects(self):
+        targets = ["all", self._traits_target()]
+        self._build("leaf", targets=targets)
+        config = {"DEVICE_LINK": "-ltest-runtime"}
+        self._assert_outputs(self._build("leaf", config, targets), ["test_device_api_traits"])
+        self.assertEqual(self._build("leaf", config, targets), [])
+
+    def test_partial_leaf_build_preserves_each_object_configuration(self):
+        self._build("leaf")
+        self._assert_outputs(self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}, ["device_api.o"]),
+                             ["device_api.o"])
+        self._assert_outputs(self._build("leaf"), ["device_api.o"])
+        self.assertEqual(self._build("leaf"), [])
+
+    def test_parent_backend_round_trip(self):
+        for vendor in (0, 1, 0):
+            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            entries = self._build("parent", config)
+            self._assert_outputs(entries, self._parent_outputs())
+            self._assert_backend(entries, vendor)
+            self.assertEqual(self._build("parent", config), [])
+
+    def test_parent_configuration_changes(self):
+        self._build("parent")
+        for config, device_changed in (
+            ({"PPU_HGCC_ARCH": "ppu_15"}, True),
+            ({"HGGC_BIN": str(self.alternate_compiler)}, True),
+            ({"CXXFLAGS": "-std=c++17 -O2 -DCOMPILE_KERNEL"}, False),
+            ({"CXX": str(self.alternate_compiler)}, False),
+            ({"FLAGCX_LINK": "-lflagcx-test-link"}, False),
+        ):
+            with self.subTest(config=config):
+                names = self._parent_outputs()
+                if not device_changed:
+                    names = [name for name in names if name not in ("device_api.o", "device_ir.o")]
+                self._assert_outputs(self._build("parent", config), names)
+                self.assertEqual(self._build("parent", config), [])
+                self._assert_outputs(self._build("parent"), names)
+
+    def test_parent_rechecks_standalone_kernel_configuration(self):
+        self._build("parent")
+        self._assert_outputs(self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}),
+                             ["device_api.o", "device_ir.o"])
+        entries = self._build("parent")
+        self._assert_outputs(entries, ["device_api.o", "device_ir.o"] + list(self.launchers))
+        self._assert_backend(entries, False)
+        self.assertEqual(self._build("parent"), [])
+
+    def test_parent_detects_kernel_source_change(self):
+        self._build("parent")
+        time.sleep(self.clock_delay)
+        (self.project / "test/kernel/ppu/device_api.cu").write_text("// 触发源码更新\n")
+        self._assert_outputs(self._build("parent"),
+                             ["device_api.o", "test_device_api_intra", "test_device_api_inter"])
+        self.assertEqual(self._build("parent"), [])
+
+    def test_failed_kernel_compilation_is_retried_without_delay(self):
+        self._build("leaf", delay=False)
+        config = {"PPU_VENDOR_DEVICE_API": "1"}
+        self.env["PPU_FAKE_COMPILER_FAIL"] = "device_api.o"
+        self._build("leaf", config, success=False, delay=False)
+        self.env.pop("PPU_FAKE_COMPILER_FAIL")
+        self._assert_outputs(self._build("leaf", config, delay=False), ["device_api.o"])
+        self.assertEqual(self._build("leaf", config, delay=False), [])
+
+    def test_failed_traits_build_is_retried_without_delay(self):
+        targets = [self._traits_target()]
+        self._build("leaf", targets=targets, delay=False)
+        config = {"PPU_VENDOR_DEVICE_API": "1"}
+        self.env["PPU_FAKE_COMPILER_FAIL"] = "test_device_api_traits"
+        self._build("leaf", config, targets, success=False, delay=False)
+        self.env.pop("PPU_FAKE_COMPILER_FAIL")
+        self._assert_outputs(self._build("leaf", config, targets, delay=False), ["test_device_api_traits"])
+        self.assertEqual(self._build("leaf", config, targets, delay=False), [])
+
+    def test_failed_configuration_switch_can_return_to_previous_backend(self):
+        for target, name in (("device_api.o", "device_api.o"),
+                             (self._traits_target(), "test_device_api_traits")):
+            with self.subTest(target=target):
+                self._build("leaf", targets=[target], delay=False)
+                self.env["PPU_FAKE_COMPILER_FAIL"] = name
+                self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}, [target],
+                            success=False, delay=False)
+                self.env.pop("PPU_FAKE_COMPILER_FAIL")
+                self._assert_outputs(self._build("leaf", targets=[target], delay=False), [name])
+                self.assertEqual(self._build("leaf", targets=[target], delay=False), [])
+
+    def test_makefile_changes_invalidate_outputs(self):
+        targets = ["all", self._traits_target()]
+        self._build("leaf", targets=targets)
+        time.sleep(self.clock_delay)
+        path = self.project / "test/kernel/ppu/Makefile"
+        path.write_text(path.read_text() + "\n# 模拟构建规则更新\n")
+        self._assert_outputs(self._build("leaf", targets=targets),
+                             ["device_api.o", "device_ir.o", "test_device_api_traits"])
+        self.assertEqual(self._build("leaf", targets=targets), [])
+
+    def test_parent_fast_backend_switch_relinks_without_config_inputs(self):
+        for vendor in (0, 1, 0):
+            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            entries = self._build("parent", config, delay=False)
+            self._assert_outputs(entries, self._parent_outputs())
+            self._assert_backend(entries, vendor)
+            self.assertEqual(self._build("parent", config, delay=False), [])
 
 
 if __name__ == "__main__":
