@@ -194,8 +194,10 @@ static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
       flagcxResult_t result = net->test(request, &done, &sizes);
       if (done)
         request = NULL;
+      if (result != flagcxSuccess)
+        return result;
       if (!done)
-        return result == flagcxSuccess ? flagcxInProgress : result;
+        return flagcxInProgress;
     }
   }
   *retired = 1;
@@ -750,6 +752,47 @@ flagcxResult_t flagcxProxyRecordAsyncError(struct flagcxProxyState *proxyState,
   return res;
 }
 
+static void proxyRecordRetirementError(struct flagcxProxyState *state,
+                                       flagcxResult_t result) {
+  if (result == flagcxSuccess || result == flagcxInProgress)
+    return;
+  flagcxProxyRecordAsyncError(state, result);
+  flagcxResult_t expected = flagcxSuccess;
+  __atomic_compare_exchange_n(&state->workerCleanupResult, &expected, result,
+                              false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+static void proxyCheckNotificationError(struct flagcxProxyState *state,
+                                        flagcxProxyOp *op) {
+  auto &semaphore = op->args.semaphore;
+  if (semaphore == nullptr)
+    return;
+  // Another communicator may have cancelled this shared semaphore. Its error
+  // must still reach this proxy before the deferred notification is released.
+  const flagcxResult_t result = semaphore->getNotificationError();
+  if (result != flagcxSuccess && result != flagcxInProgress) {
+    proxyRecordRetirementError(state, result);
+    if (!semaphore->isCancelled())
+      semaphore->cancelNotifications(result);
+  }
+}
+
+static void proxyTraceRetirement(flagcxProxyOp *op, const char *stage,
+                                 bool nativeDone, bool gpuDone,
+                                 flagcxResult_t result) {
+  TRACE(FLAGCX_PROXY,
+        "proxy rank=%d peer=%d direction=%s op_id=%d step=%d op_hash=%llu "
+        "sem=%p stage=%s native_done=%d notification_done=%d result=%d",
+        op->rank, op->root,
+        op->connection == nullptr ? "unknown"
+        : op->connection->send    ? "send"
+                                  : "recv",
+        op->args.opId, op->args.step,
+        static_cast<unsigned long long>(op->args.p2pOpHash),
+        static_cast<void *>(op->args.semaphore.get()), stage, nativeDone,
+        gpuDone, result);
+}
+
 static void flagcxProxyRetireOp(
     struct flagcxProxyState *proxyState,
     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,
@@ -765,10 +808,12 @@ static void flagcxProxyRetireOp(
   const bool gpuDone =
       notification == flagcxSuccess &&
       (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
+  proxyCheckNotificationError(proxyState, op);
   int retired = 0;
   flagcxResult_t cleanup =
       proxyRetireAccepted(op->connection, &op->args, &retired);
   flagcxIntruQueueDelete(queue, op);
+  proxyTraceRetirement(op, "transport-dequeued", retired, gpuDone, cleanup);
   if (gpuDone && retired)
     cleanup = flagcxNetCancelRelaySendOp(op);
   if (gpuDone && retired && cleanup == flagcxSuccess)
@@ -776,16 +821,13 @@ static void flagcxProxyRetireOp(
   if (notification != flagcxSuccess && notification != flagcxInProgress)
     cleanup = notification;
   if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-    if (cleanup != flagcxSuccess && cleanup != flagcxInProgress) {
-      flagcxResult_t expected = flagcxSuccess;
-      __atomic_compare_exchange_n(&proxyState->workerCleanupResult, &expected,
-                                  cleanup, false, __ATOMIC_RELEASE,
-                                  __ATOMIC_RELAXED);
-    }
+    proxyRecordRetirementError(proxyState, cleanup);
+    proxyTraceRetirement(op, "retirement-deferred", retired, gpuDone, cleanup);
     op->next = proxyState->deferredRelayOps;
     proxyState->deferredRelayOps = op;
     return;
   }
+  proxyTraceRetirement(op, "resources-retired", true, true, flagcxSuccess);
   proxyTransportRetired(proxyState, op);
   delete op;
 }
@@ -808,6 +850,11 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
   flagcxProxyOp **link = &state->deferredRelayOps;
   while (*link != NULL) {
     flagcxProxyOp *op = *link;
+    const flagcxResult_t asyncResult =
+        __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE);
+    if (asyncResult != flagcxSuccess && asyncResult != flagcxInProgress &&
+        op->args.semaphore != nullptr)
+      op->args.semaphore->cancelNotifications(asyncResult);
     flagcxResult_t notification =
         op->args.semaphore == nullptr
             ? flagcxSuccess
@@ -815,6 +862,7 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     const bool gpuDone =
         notification == flagcxSuccess &&
         (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
+    proxyCheckNotificationError(state, op);
     int retired = 0;
     flagcxResult_t cleanup =
         proxyRetireAccepted(op->connection, &op->args, &retired);
@@ -825,17 +873,13 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     if (notification != flagcxSuccess && notification != flagcxInProgress)
       cleanup = notification;
     if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-      if (cleanup != flagcxSuccess && cleanup != flagcxInProgress) {
-        flagcxResult_t expected = flagcxSuccess;
-        __atomic_compare_exchange_n(&state->workerCleanupResult, &expected,
-                                    cleanup, false, __ATOMIC_RELEASE,
-                                    __ATOMIC_RELAXED);
-      }
+      proxyRecordRetirementError(state, cleanup);
       *idle = 0;
       link = &op->next;
       continue;
     }
     *link = op->next;
+    proxyTraceRetirement(op, "resources-retired", true, true, flagcxSuccess);
     proxyTransportRetired(state, op);
     delete op;
   }
@@ -856,12 +900,22 @@ flagcxResult_t flagcxProxyFailProgressQueue(
   return result;
 }
 
-static bool proxyOpCompletionReady(flagcxProxyOp *op) {
+// Advancing a transport queue and reclaiming its notification resources have
+// different completion proofs. Waiting for the whole group's event here can
+// prevent later operations needed by that group from ever being progressed.
+static flagcxResult_t proxyOpTransportReady(flagcxProxyOp *op, bool *ready) {
+  *ready = false;
   if (op->args.done != 1)
-    return false;
-  // Reuse the one retirement query; diagnostics must not query the event again.
-  if (op->args.semaphore->pollEnd())
-    return true;
+    return flagcxSuccess;
+  int retired = 0;
+  const flagcxResult_t result =
+      proxyRetireAccepted(op->connection, &op->args, &retired);
+  if (result != flagcxSuccess && result != flagcxInProgress)
+    return result;
+  if (retired) {
+    *ready = true;
+    return flagcxSuccess;
+  }
   if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
           FLAGCX_LOG_TRACE &&
       (flagcxDebugMask & FLAGCX_PROXY) != 0) {
@@ -873,16 +927,15 @@ static bool proxyOpCompletionReady(flagcxProxyOp *op) {
         now - op->args.semaphoreTraceTimeNs >= 5000000000ULL) {
       TRACE(FLAGCX_PROXY,
             "proxy rank=%d peer=%d direction=%s op_id=%d step=%d "
-            "op_hash=%llu sem=%p stage=awaiting_semaphore counter=%d",
+            "op_hash=%llu sem=%p stage=awaiting_native_retirement result=%d",
             op->rank, op->root, op->connection->send ? "send" : "recv",
             op->args.opId, op->args.step,
             static_cast<unsigned long long>(op->args.p2pOpHash),
-            static_cast<void *>(op->args.semaphore.get()),
-            op->args.semaphore->getCounter());
+            static_cast<void *>(op->args.semaphore.get()), result);
       op->args.semaphoreTraceTimeNs = now;
     }
   }
-  return false;
+  return flagcxInProgress;
 }
 
 // process all the ProxyOps in the consumer queue
@@ -890,8 +943,8 @@ static bool proxyOpCompletionReady(flagcxProxyOp *op) {
 // if idle is set to 0, it means there are pending operations
 // For simplicity, if these are any pending operations in queue, we set idle to
 // 0
-static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
-                                  int *idle) {
+flagcxResult_t flagcxProxyProgressOps(struct flagcxProxyState *proxyState,
+                                      int *idle) {
   *idle = 1;
   flagcxProxyDrainDeferredRelayOps(proxyState, idle);
   if (!flagcxConsProgChannelListEmpty(proxyState->consProgChannelHead)) {
@@ -932,8 +985,13 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && proxyOpCompletionReady(op)) {
-                flagcxProxyRetireOp(proxyState, queue, op);
+              if (op != NULL) {
+                bool ready = false;
+                res = proxyOpTransportReady(op, &ready);
+                if (res != flagcxSuccess && res != flagcxInProgress)
+                  flagcxProxyFailProgressQueue(proxyState, queue, res);
+                else if (ready)
+                  flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
           }
@@ -964,8 +1022,13 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && proxyOpCompletionReady(op)) {
-                flagcxProxyRetireOp(proxyState, queue, op);
+              if (op != NULL) {
+                bool ready = false;
+                res = proxyOpTransportReady(op, &ready);
+                if (res != flagcxSuccess && res != flagcxInProgress)
+                  flagcxProxyFailProgressQueue(proxyState, queue, res);
+                else if (ready)
+                  flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
           }
@@ -1076,7 +1139,7 @@ static flagcxResult_t flagcxCollWorkerProgressOnce(void *state, bool stopping,
    * environment variable flagcxParamProgressAppendOpFreq(). If they are equal,
    * we will append proxy ops. This will decrease the frequency of calling
    * flagcxProxyGetPostedOps() and reduce the perf impact. */
-  progressOps(proxyState, &idle);
+  flagcxProxyProgressOps(proxyState, &idle);
   bool append =
       idle || (++progress->appendCounter == flagcxParamProgressAppendOpFreq());
   int added = 0;
