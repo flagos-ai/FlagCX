@@ -158,10 +158,14 @@ uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
 libraries are mounted. The image's documented host-driver version is 5.0.1;
 compatibility with a host running 5.0.0 must be confirmed before rollout.
 Workload logs include the full `ixsmi` report and resolved CoreX library paths.
-Iluvatar CI currently selects physical devices `0,2,4,6` to investigate the
-context-initialization stalls observed on device 1. Tests retain logical device
-indices `0..3`; simulated node groups select physical devices `0,2` and `4,6`.
-Perf, Torch and PXN use the same four-device selection.
+Iluvatar CI currently selects physical devices `12,13,14,15` to investigate the
+context-initialization stalls observed with the previous device selection.
+Tests retain logical device indices `0..3`; simulated node groups select physical
+devices `12,13` and `14,15`.
+Perf, Torch and PXN use the same four-device selection. Torch sets
+`COREX_VISIBLE_DEVICES=all`, `CUDA_DEVICE_MAX_CONNECTIONS=1` and
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
+`0..3`.
 
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped

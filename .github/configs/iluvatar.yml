@@ -38,8 +38,8 @@ docker_options:
   - --ulimit=memlock=-1
   - --ulimit=stack=67108864
   - --ulimit=nofile=65535:65535
-  - --env=COREX_VISIBLE_DEVICES=0,2,4,6
-  - --env=CUDA_VISIBLE_DEVICES=0,2,4,6
+  - --env=COREX_VISIBLE_DEVICES=12,13,14,15
+  - --env=CUDA_VISIBLE_DEVICES=12,13,14,15
 
 set_env: .github/scripts/set_env/iluvatar.sh
 
@@ -56,11 +56,4 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test:
-  perf:
-    modes:
-    - heterogeneous
-    operations:
-    - alltoall
-    - alltoallv
-    reason: 'Temporary: defer heterogeneous AlltoAll and AlltoAllv to exercise remaining perf operations while investigating the AlltoAll hang'
+ignore_test: {}
