@@ -427,6 +427,27 @@ static int runDeviceApiTest(int argc, char *argv[],
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
     printResult("K6 FlushDecouple", k6Ok, proc);
     allPass &= k6Ok;
+#if defined(USE_ASCEND_ADAPTOR)
+    // The Ascend kernel proves the public Flush with a scalar store no Net
+    // call transferred: the node peers read it back before either rank's
+    // barrier (aclshmem_ptr publishes the same-node read direction only), and
+    // each rank's verdict lands in this rank's own slack word.  A rank with no
+    // node peer has no legal direct observer, so the case is reported as a
+    // skip rather than a pass.
+    if (intraSize > 1) {
+      uint32_t k6FlushVerdict = 0;
+      resources.check(devHandle->deviceMemcpy(
+          &k6FlushVerdict,
+          (char *)recvBuff + floatSize + (size_t)proc * sizeof(uint32_t),
+          sizeof(uint32_t), flagcxMemcpyDeviceToHost, stream));
+      bool k6FlushOk = (k6FlushVerdict == 1);
+      printResult("K6 FlushVisibility", k6FlushOk, proc);
+      allPass &= k6FlushOk;
+    } else {
+      printf("[rank %d] %-30s SKIP (no same-node peer)\n", proc,
+             "K6 FlushVisibility");
+    }
+#endif
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K7: PutValue ---

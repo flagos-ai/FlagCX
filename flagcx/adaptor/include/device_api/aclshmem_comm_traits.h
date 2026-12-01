@@ -298,16 +298,36 @@ struct CommTraits<AclshmemBackend> {
     size_t allocSize;
     FLAGCX_ACLSHMEM_GM void *rawPtr;
     void *localPtr; // plain copy of rawPtr for the shared IR's local path
+    int rank;       // world rank, for team->PE translation
+    int intraRank;  // rank within the node
+    int intraSize;  // ranks per node
+
+    FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(const Team &team,
+                                                 int peer) const {
+      return rank - team.rank * team.stride + peer * team.stride;
+    }
 
     // Peer access is MTE-only: a peer address is never published, so the
-    // unified dispatch falls through to the Net path.
+    // unified dispatch falls through to the Net path.  The access-aware
+    // overloads publish the verified read direction only.
     FLAGCX_DEVICE_INLINE_DECORATOR void *getPeerPointer(size_t, const Team &,
                                                         int) const {
       return nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getPeerPointer(size_t offset, const Team &team, int peer,
-                   flagcxDevPeerAccess_t) const {
+                   flagcxDevPeerAccess_t access) const {
+#if defined(__CCE_IS_AICORE__)
+      // Reads are the lossless direction (see aclshmemPeerWord); write
+      // intents stay on the Net path until measured.
+      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
+          peer >= 0 && peer < team.nRanks) {
+        return (void *)aclshmemPeerWord(
+            (FLAGCX_ACLSHMEM_GM char *)symBase + offset, resolvePE(team, peer));
+      }
+#else
+      (void)access;
+#endif
       return getPeerPointer(offset, team, peer);
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
@@ -317,7 +337,18 @@ struct CommTraits<AclshmemBackend> {
       return nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
-    getIntraPointer(size_t offset, int peer, flagcxDevPeerAccess_t) const {
+    getIntraPointer(size_t offset, int peer,
+                    flagcxDevPeerAccess_t access) const {
+#if defined(__CCE_IS_AICORE__)
+      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
+          peer >= 0 && peer < intraSize) {
+        return (void *)aclshmemPeerWord(
+            (FLAGCX_ACLSHMEM_GM char *)symBase + offset,
+            rank - intraRank + peer);
+      }
+#else
+      (void)access;
+#endif
       return getIntraPointer(offset, peer);
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
@@ -611,15 +642,25 @@ struct CommTraits<AclshmemBackend> {
     }
 
     // ---- Ordering: flush ----
-    // Stronger than the caller may ask for: quiet() drains this PE's MTE
-    // queue, which is the only way a Relaxed flush can guarantee that the
-    // data written before it has left the core.
+    // The backend boundary owns both halves of the release: the dcci pair
+    // publishes this core's plain scalar stores (measured 2026-11-17, the
+    // same tail sweep as Intrin::coopCopyBytes; the public flagcxDevFlush
+    // applies the identical pair first, unified_ir_impl.h), and quiet()
+    // drains this PE's MTE queue.  Every Net transfer above is complete when
+    // it returns, so a flush issued right after one is legally a no-op;
+    // completion proof belongs to a caller that flushed genuinely
+    // outstanding work (test/kernel/ascend/device_api.asc K6).
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void flush(Coop coop,
                                               flagcxDeviceMemoryOrder_t) const {
       coop.sync();
-      if (coop.threadRank() == 0)
+      if (coop.threadRank() == 0) {
+#if defined(__CCE_IS_AICORE__)
+        asc_dcci_entire_out();
+        asc_dcci_entire_all();
+#endif
         aclshmemQuiet();
+      }
       coop.sync();
     }
 

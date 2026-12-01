@@ -124,6 +124,17 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
                                        size_t count, flagcxStream_t stream);
 #endif
 
+// K5r/K6r: access-aware read-only peer pointers.  The kernel reads the peer's
+// bytes through flagcxGetIntraPointerWithAccess and
+// flagcxGetPeerPointerWithAccess(team) with ReadOnly, and checks that the same
+// entry points reject WriteOnly/ReadWrite.
+// results[0] = intra read pass, results[1] = team read pass,
+// results[2] = WriteOnly/ReadWrite rejected.
+flagcxResult_t launchKernelPeerAccessReadOnly(flagcxDevMem_t devMem,
+                                              flagcxDevComm_t devComm,
+                                              int *results, size_t count,
+                                              flagcxStream_t stream);
+
 // K5: Intra Barrier Sync — write local, barrier, read peer
 #if defined(USE_ENFLAME_ADAPTOR)
 flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
