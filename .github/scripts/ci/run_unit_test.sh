@@ -403,6 +403,10 @@ run_device_api() {
       build/bin/test_device_api_inter "${flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
       build/bin/test_device_api_inter "${flags[@]}"
+  fi
+  # The legacy scalar-IR inter binary is a separate product, so a platform
+  # that builds the C++ inter suite without it opts out here alone.
+  if [[ "${FLAGCX_CI_DEVICE_IR_INTER:-1}" == 1 ]]; then
     FLAGCX_CI_MPI_LABEL="device IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \

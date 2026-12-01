@@ -373,7 +373,9 @@ flagcx_ci_validate_rdma() { return 0; }
              'set -euo pipefail; source "$1"; flagcx_ci_configure_suite "$2"; '
              'printf "P:%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; '
              'printf "T:%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; '
-             'echo "NP:${UNIFIED_IR_NP:-}"',
+             'echo "NP:${UNIFIED_IR_NP:-}"; '
+             'echo "API_INTER:${FLAGCX_CI_DEVICE_API_INTER:-}"; '
+             'echo "IR_INTER:${FLAGCX_CI_DEVICE_IR_INTER:-}"',
              "bash", str(env_script), suite],
             env=env, capture_output=True, text=True,
         )
@@ -422,6 +424,8 @@ flagcx_ci_validate_rdma() { return 0; }
                         self.assertIn(prefix + "USE_SHMEM=1", result.stdout)
                         self.assertIn(prefix + "COMPILE_KERNEL=1", result.stdout)
                     self.assertIn("NP:4", result.stdout)
+                    self.assertIn("API_INTER:1", result.stdout)
+                    self.assertIn("IR_INTER:0", result.stdout)
 
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:

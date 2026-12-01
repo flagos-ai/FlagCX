@@ -40,11 +40,14 @@ FLAGCX_CI_NODE2_MPI_ARGS=(
   -x NCCL_HOSTID=node1
 )
 
-# The legacy standalone test_device_ir_intra target is not built on Ascend.
-# Keep the existing intra-only Device API CI matrix; unified IR has its own
-# suite entry and does not use the legacy IR gate.
+# The C++ inter suite (test_device_api_inter, two logical nodes via MPMD) is
+# built with the cann-shmem backend and is part of the device_api matrix.  The
+# legacy scalar-IR binaries (test_device_ir_intra/test_device_ir_inter) are not
+# built on Ascend (SKIPPED_TARGETS); the unified IR suite has its own matrix
+# entry, so only the scalar-IR inter arm stays off (MC952 review P1).
 FLAGCX_CI_DEVICE_API_IR=0
-FLAGCX_CI_DEVICE_API_INTER=0
+FLAGCX_CI_DEVICE_API_INTER=1
+FLAGCX_CI_DEVICE_IR_INTER=0
 
 # Unified IR CI also keeps the existing INTRA matrix. USE_SHMEM=1 builds
 # the inter executables, but enabling those and the FORCE_NET matrix is a
