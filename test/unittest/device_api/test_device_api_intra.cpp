@@ -325,13 +325,13 @@ static int runDeviceApiTest(int argc, char *argv[],
 
 #ifdef FLAGCX_TEST_PEER_ACCESS_READONLY
     // -----------------------------------------------------------------------
-    // K5r/K6r: Read-only peer pointers (access-aware APIs)
+    // K5r/K6r: Read-only peer pointers (GM-typed accessors)
     // -----------------------------------------------------------------------
-    // flagcxGetIntraPointerWithAccess / flagcxGetPeerPointerWithAccess(team)
-    // with ReadOnly must return the peer's bytes (aclshmem_ptr translation),
-    // while WriteOnly/ReadWrite must still return null: the write direction
-    // is not implemented.  Sentinels at the first and last element pin the
-    // offset arithmetic; every other element carries the peer's rank.
+    // The Window's intra/team GM-typed accessors with ReadOnly must return
+    // the peer's bytes (aclshmem_ptr translation), while WriteOnly/ReadWrite
+    // must still return null: the write direction is not implemented.
+    // Sentinels at the first and last element pin the offset arithmetic;
+    // every other element carries the peer's rank.
     MPI_Barrier(MPI_COMM_WORLD);
     for (size_t i = 0; i < count; i++)
       hostBuf[i] = (float)proc;

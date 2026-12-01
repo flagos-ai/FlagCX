@@ -307,28 +307,38 @@ struct CommTraits<AclshmemBackend> {
       return rank - team.rank * team.stride + peer * team.stride;
     }
 
-    // Peer access is MTE-only: a peer address is never published, so the
-    // unified dispatch falls through to the Net path.  The access-aware
-    // overloads publish the verified read direction only.
+    // Peer access is MTE-only: the generic dispatch never publishes a peer
+    // address, so it falls through to the Net path.  aicore forbids casting a
+    // GM address to generic void*, which is what these overloads would have
+    // to hand their callers, so they stay null; kernels read through the
+    // GM-typed accessor below instead (see aclshmemPeerWord).
     FLAGCX_DEVICE_INLINE_DECORATOR void *getPeerPointer(size_t, const Team &,
                                                         int) const {
       return nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getPeerPointer(size_t offset, const Team &team, int peer,
-                   flagcxDevPeerAccess_t access) const {
+                   flagcxDevPeerAccess_t) const {
+      return getPeerPointer(offset, team, peer);
+    }
+    // Read-only peer address for device kernels; write intents are rejected
+    // until measured.
+    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    getPeerGmPointer(size_t offset, const Team &team, int peer,
+                     flagcxDevPeerAccess_t access) const {
 #if defined(__CCE_IS_AICORE__)
-      // Reads are the lossless direction (see aclshmemPeerWord); write
-      // intents stay on the Net path until measured.
       if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
           peer >= 0 && peer < team.nRanks) {
-        return (void *)aclshmemPeerWord(
+        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
             (FLAGCX_ACLSHMEM_GM char *)symBase + offset, resolvePE(team, peer));
       }
 #else
+      (void)offset;
+      (void)team;
+      (void)peer;
       (void)access;
 #endif
-      return getPeerPointer(offset, team, peer);
+      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
       return (char *)localPtr + offset;
@@ -337,19 +347,26 @@ struct CommTraits<AclshmemBackend> {
       return nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
-    getIntraPointer(size_t offset, int peer,
-                    flagcxDevPeerAccess_t access) const {
+    getIntraPointer(size_t offset, int peer, flagcxDevPeerAccess_t) const {
+      return getIntraPointer(offset, peer);
+    }
+    // GM-typed twin of getIntraPointer, same read-only contract.
+    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    getIntraGmPointer(size_t offset, int peer,
+                      flagcxDevPeerAccess_t access) const {
 #if defined(__CCE_IS_AICORE__)
       if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
           peer >= 0 && peer < intraSize) {
-        return (void *)aclshmemPeerWord(
+        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
             (FLAGCX_ACLSHMEM_GM char *)symBase + offset,
             rank - intraRank + peer);
       }
 #else
+      (void)offset;
+      (void)peer;
       (void)access;
 #endif
-      return getIntraPointer(offset, peer);
+      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getMulticastPointer(size_t, const Multimem &) const {

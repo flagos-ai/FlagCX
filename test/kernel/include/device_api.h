@@ -124,9 +124,8 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
                                        size_t count, flagcxStream_t stream);
 #endif
 
-// K5r/K6r: access-aware read-only peer pointers.  The kernel reads the peer's
-// bytes through flagcxGetIntraPointerWithAccess and
-// flagcxGetPeerPointerWithAccess(team) with ReadOnly, and checks that the same
+// K5r/K6r: read-only peer pointers.  The kernel reads the peer's bytes through
+// the Window's GM-typed accessors with ReadOnly, and checks that the same
 // entry points reject WriteOnly/ReadWrite.
 // results[0] = intra read pass, results[1] = team read pass,
 // results[2] = WriteOnly/ReadWrite rejected.

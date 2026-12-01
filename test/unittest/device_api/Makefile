@@ -270,9 +270,10 @@ ifeq ($(KERNEL_PLATFORM), ascend)
     # Everything else this platform lacks is unchanged.
     # PUTVALUE_TAIL adds S18 sub-block C: 1/2-byte putValue destinations
     # whose last byte is the last byte of their registered allocation
-    # (MC952 review P2).  PEER_ACCESS_READONLY adds the access-aware peer
-    # pointer cases: aclshmem_ptr publishes the read direction only, while
-    # WriteOnly/ReadWrite still return null (aclshmem_comm_traits.h).
+    # (MC952 review P2).  PEER_ACCESS_READONLY adds the read-only peer
+    # pointer cases: the GM-typed accessors publish the read direction via
+    # aclshmem_ptr, while WriteOnly/ReadWrite still return null
+    # (aclshmem_comm_traits.h).
     CXXFLAGS += -DFLAGCX_ASCEND_PUTVALUE_TAIL \
                 -DFLAGCX_TEST_PEER_ACCESS_READONLY
   else
