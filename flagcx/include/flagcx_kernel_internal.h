@@ -22,19 +22,6 @@
 #include "flagcx_device_api.h"
 #include "flagcx_kernel_core.h"
 
-// Word 11 is reserved by every compute-trigger constructor. Static MUSA
-// diagnostics use it for one atomic phase/observed-parent snapshot; the
-// 96-byte trigger layout and functional payload words remain unchanged.
-constexpr size_t flagcxStaticRedDiagnosticWord = 11;
-enum flagcxStaticRedDiagnosticStage : uint32_t {
-  flagcxStaticRedDiagnosticDisabled = 0,
-  flagcxStaticRedDiagnosticPrepared = 1,
-  flagcxStaticRedDiagnosticWaiting = 2,
-  flagcxStaticRedDiagnosticComputing = 3,
-  flagcxStaticRedDiagnosticComplete = 4,
-  flagcxStaticRedDiagnosticAborted = 5,
-};
-
 // The original public requirements layout ends immediately before the first
 // appended field. Keep compatibility metadata private to the library.
 #define FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE                               \

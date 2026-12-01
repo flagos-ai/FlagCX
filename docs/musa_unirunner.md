@@ -41,10 +41,8 @@ execution remain necessary to validate the installed SDK and driver.
 
 ## Device API CI
 
-Automatic MUSA unit-test jobs are temporarily disabled while validation focuses
-on the UniRunner experimental matrix. All ten suite definitions, including
-`device_api`, `device_api_host`, and `device_api_unified_ir`, remain available
-for manual execution. The commands and acceptance below describe those suites.
+MUSA unit-test CI enables all ten configured suites, including `device_api`,
+`device_api_host`, and `device_api_unified_ir`.
 
 Both `device_api` and `device_api_unified_ir` build the library and tests with
 `USE_MUSA=1 COMPILE_KERNEL=1` in the existing shared Mthreads image. The
@@ -94,13 +92,13 @@ when cleanup needs a retry.
 
 ## Experimental CI
 
-MUSA hardware CI temporarily runs only the `perf-test-experimental (musa)`
-matrix with two independent four-rank controls. GroupedAG, the full UniRunner
-suite, all ten ordinary unit suites, ordinary perf, and Torch are deferred.
-The previously observed AllGatherGemm stream-value
-completion stall remains under investigation; enabling the job does not establish
-that the workload passes. Existing DMA-BUF and SymMem VMM exclusions remain
-in effect.
+MUSA hardware CI enables all ten configured unit suites, including both native
+Device API suites and the ordinary runner suite, as well as ordinary perf and
+Torch. The `perf-test-experimental (musa)` job is enabled to validate the full
+four-rank UniRunner workload. The earlier four-rank RingAR and AllGatherGemm
+controls passed after separating transport queue progress from notification
+resource retirement. The complete workload and all restored suites must pass
+their own CI gates. Existing DMA-BUF and SymMem VMM exclusions remain in effect.
 
 The performance jobs are named `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both use the single platform configuration
@@ -130,108 +128,21 @@ bash .github/scripts/ci/run_hardware_workload.sh \
   mthreads perf-test-experimental "$FLAGCX_CI_SET_ENV" ''
 ```
 
-The workload builds the library and experimental test binaries, then runs
-the four-rank collective tests, including cross-process IPC imports and
-rebinding.
+The single job builds the library and experimental test binaries, then runs
+the complete four-rank collective suite, including cross-process IPC imports
+and rebinding. It uses the normal performance timeout and saves separate
+per-invocation logs and per-rank GoogleTest reports.
 
-The experimental job uses two matrix profiles, each in a separate container.
-`fail-fast: false` lets the remaining profiles run after a failure;
-`max-parallel: 1` keeps their use of the four-device group serial.
+Transport completion advances the proxy queue after all accepted native copies
+and requests retire. Notification owners remain deferred until the original
+completion event and resource cleanup finish. A shared semaphore's terminal
+error propagates to every participating communicator, including those already
+in deferred retirement. Group readiness records each ready event and avoids
+redundant waits on the exact same stream wrapper; distinct streams retain their
+event dependencies.
 
-| Profile | Workload | Execution path |
-| --- | --- | --- |
-| `ring-ar` | RingAR, algorithm 0 | Resident reduction executor without GEMM |
-| `allgather-gemm` | `FlagCXCollTest.AllGatherGemm`, algorithm 9 | Resident executor with GEMM |
-
-The two CI control profiles use four ranks, a three-minute MPI timeout and one
-attempt. RingAR verifies two 64 KiB iterations; AllGatherGemm
-requires a passing XML result from every rank. Container names and artifact
-names include the profile so each result remains independently available.
-Both matrix profiles must pass the experimental completion gate.
-
-The `grouped-ag` and `full` profiles are temporarily excluded from CI.
-GroupedAG remains available manually as the successful host-only baseline
-(algorithm 7, group size 1, four ranks, two verified 64 KiB iterations, three
-minutes, one attempt). The manual `full` profile retains its fifteen-minute
-MPI limit and all existing checks.
-
-For a single control, set `FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE=grouped-ag`,
-`ring-ar`, or `allgather-gemm` before the command above. The default is `full`.
-`FLAGCX_CI_MUSA_CONTROL_TIMEOUT` overrides the control timeout for manual
-reproduction; inherited workload deadlines still cap the effective timeout.
-
-The MUSA workload enables `FLAGCX_STREAM_VALUE_DIAGNOSTICS=1`. The actual
-stream-value semaphore enqueues a native `after_wait` write after its end wait,
-then records the original completion event, then enqueues an `after_event`
-write. Both markers use separate mapped storage reserved before the resident
-executor starts. A separate tail event protects this storage from reuse while
-the diagnostic writes are outstanding; `pollEnd()` still uses the original
-completion event, never the marker values. Allocation or submission failures
-fail the invocation rather than silently disabling diagnostics.
-
-TRACE snapshots include `diagnostic_id`, `stream`, `after_wait`, `after_event`,
-and the host/device marker addresses alongside the original semaphore state.
-Correlate them with the proxy's rank/semaphore and the DAG node's stream/flag
-logs. Snapshots remain limited to state changes or once every five seconds.
-
-| Observed state | What it establishes |
-| --- | --- |
-| `start_signal=1`, `after_wait=0` | The start write progressed; end-wait progress, subsequent execution and marker visibility still need separation |
-| `after_wait=1`, `after_event=0` | Execution crossed the end wait; inspect the event record and subsequent execution |
-| Both markers are 1, original event remains pending | Inspect event completion/query and context handling |
-| Original event completes, later DAG nodes stall | Inspect semaphore retirement and DAG DONE publication/observation |
-
-Positive markers show that execution reached their positions. Zero is not
-proof of a particular stalled instruction because marker visibility also
-matters. For a baseline comparison, pass `FLAGCX_STREAM_VALUE_DIAGNOSTICS=0`
-to the same workload; it submits the original sequence without diagnostic
-allocations, writes or events. No extra GPU kernel or host callback is used.
-If instrumentation changes whether the hang reproduces, retain both results
-as a timing-sensitive observation rather than treating it as a fix.
-
-The follow-up diagnostics independently query the recorded tail event in the
-rate-limited semaphore snapshots (`tail_event`, `tail_query`, `tail_result`).
-This observation does not set notification errors, mark the tail drained, or
-override the original completion event. Native MUSA object logs correlate
-wrapper/native event handles and streams with the current device/context and
-raw SDK results on create, record, query and destroy. Query logs are bounded
-and repeated unchanged results are limited to once every five seconds per
-thread/object; logging never changes the calling thread's device or context.
-Native `streamWaitEvent` enter/return logs identify the waited event and
-waiting stream; correlate the event handle with `event-record` logs to find
-its recording stream. The common group readiness path records each ready
-event but skips a wait when the operation and launch stream wrappers are
-identical, since their stream order already provides readiness. Distinct
-stream wrappers retain the existing event dependencies. This controlled
-change still requires four-GPU validation; it does not establish the cause
-of the previous stalls.
-
-Each host DAG node also submits a native mapped `after_done` marker after its
-actual device DONE flag write. Its separate storage is reserved before launch
-and follows the existing stream flags' drain-before-reuse lifetime. Periodic
-`DAG diagnostic` logs include rank/node/flag addresses and the observed marker.
-Static MUSA RED triggers publish their current phase and last observed parent
-state in reserved word 11, retaining the 96-byte trigger layout. Only thread 0
-publishes, on phase or observed-state changes, with no extra parent-flag loads
-inside the wait loop. `RED diagnostic` snapshots report the trigger ordinal,
-parent/output addresses, phase and observed value. Periodic logs emphasize
-waiting/computing/aborted triggers; initial/final logs include all enabled
-trigger phases. Diagnostic state does not participate in compute or abort
-decisions. This executor instrumentation applies to the RED-only static path
-used by RingAR and AllGatherGemm, not the combined RED/IPC executor.
-
-When `after_event=1` but the original event stays pending, correlate these
-additional observations:
-
-| Observation | Next area to inspect |
-| --- | --- |
-| `after_done=0` | Execution between the semaphore's after-event write and DAG DONE/marker publication |
-| `after_done=1`, RED remains waiting on that flag | Device flag visibility and executor observation |
-| RED advances/completes, original and tail events stay pending | Native event completion, captured dependencies and context identity |
-
-An unchanged RED snapshot records the last value that the executor observed;
-it is not a fresh host read of the device flag. No marker or diagnostic phase
-replaces the original completion proof.
+FlagCX and MCCL logging default to INFO with INIT, NET and ENV subsystems.
+Existing environment overrides can enable more detailed logging when needed.
 
 The four-rank suite forces UniRunner, disables custom operations, and asserts
 the expected kernel, stream-value and local P2P capabilities. It covers:
@@ -250,9 +161,9 @@ The SlicedAR sweep defaults to 64 KiB–64 MiB and can be adjusted through
 `FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES` when running the workload directly.
 Performance numbers establish a baseline; CI has no bandwidth threshold.
 
-When MUSA is selected, the experimental matrix must succeed and the deferred
-ordinary perf and Torch jobs must be skipped. The experimental completion
-gate rejects missing, skipped, failed, or cancelled results.
+Ordinary MUSA perf, experimental UniRunner, and Torch jobs must succeed when
+MUSA is selected. The experimental completion gate rejects missing, skipped,
+failed, or cancelled results.
 
 ## Local checks without the SDK
 

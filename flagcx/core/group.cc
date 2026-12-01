@@ -179,6 +179,7 @@ static flagcxResult_t groupReadyStream(flagcxSemaphore *semaphore,
     *launchStream = (*operationStream);
     *launchEvent = readyEvent;
   } else if (*launchStream != *operationStream) {
+    // Same-wrapper readiness is already ordered on the launch stream.
     {
       flagcxResult_t cleanupStatus =
           (deviceAdaptor->streamWaitEvent(*launchStream, readyEvent));
@@ -186,11 +187,6 @@ static flagcxResult_t groupReadyStream(flagcxSemaphore *semaphore,
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
     }
-  } else {
-    // The event was just recorded on this exact stream. Its existing stream
-    // order already provides readiness; do not enqueue a redundant self-wait.
-    TRACE(FLAGCX_PROXY, "group ready stream=%p event=%p skip same-stream wait",
-          static_cast<void *>(*launchStream), static_cast<void *>(readyEvent));
   }
   return flagcxSuccess;
 }

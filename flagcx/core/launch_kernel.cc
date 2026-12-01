@@ -403,12 +403,6 @@ flagcxResult_t flagcxStreamValueSemaphore::captureCancellationCompletion(
     if (cleanupStatus == flagcxInProgress)
       return cleanupStatus;
   }
-  if (__atomic_load_n(&diagnosticPending, __ATOMIC_ACQUIRE)) {
-    flagcxResult_t result =
-        deviceAdaptor->eventRecord(diagnosticTailEvent, stream);
-    if (result != flagcxSuccess)
-      return result;
-  }
   __atomic_store_n(&completionState, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&completionUnsafe, false, __ATOMIC_RELEASE);
   return flagcxSuccess;
@@ -456,19 +450,6 @@ flagcxResult_t flagcxStreamValueSemaphore::release() {
     }
     completionEvent = NULL;
   }
-  // The original completion event precedes after_event. It must not authorize
-  // freeing storage that a later diagnostic write can still access.
-  {
-    flagcxResult_t result = drainDiagnostics();
-    if (result != flagcxSuccess)
-      return result;
-  }
-  if (diagnosticTailEvent != nullptr) {
-    flagcxResult_t result = deviceAdaptor->eventDestroy(diagnosticTailEvent);
-    if (result != flagcxSuccess)
-      return result;
-    diagnosticTailEvent = nullptr;
-  }
   for (size_t i = 0; i < events.size(); ++i) {
     if (events[i] == NULL)
       continue;
@@ -488,9 +469,6 @@ flagcxResult_t flagcxStreamValueSemaphore::release() {
   }
   streamValueBufferPool.release(signals);
   signals = NULL;
-  diagnosticMarkers = nullptr;
-  dDiagnosticMarkers = nullptr;
-  __atomic_store_n(&diagnosticReady, false, __ATOMIC_RELEASE);
   notificationStreams.clear();
   return flagcxSuccess;
 }
@@ -513,15 +491,6 @@ flagcxResult_t flagcxStreamValueBufferPool::clear() {
   }
   while (!chunks.empty()) {
     Chunk &chunk = chunks.back();
-    if (chunk.diagnosticMarkers != nullptr) {
-      flagcxResult_t result = deviceAdaptor->deviceFree(chunk.diagnosticMarkers,
-                                                        flagcxMemHost, nullptr);
-      if (result != flagcxSuccess)
-        return result;
-      chunk.diagnosticMarkers = nullptr;
-      chunk.dDiagnosticMarkers = nullptr;
-      chunk.diagnosticAllocated = false;
-    }
     flagcxResult_t result =
         deviceAdaptor->deviceFree(chunk.signals, flagcxMemHost, nullptr);
     if (result != flagcxSuccess)
@@ -704,42 +673,6 @@ flagcxResult_t flagcxStreamValueBufferPool::grow() {
     return result;
   }
   chunks.push_back(chunk);
-  return prepareDiagnostics(chunks.back());
-}
-
-flagcxResult_t flagcxStreamValueBufferPool::prepareDiagnostics(Chunk &chunk) {
-  const char *enabled = flagcxGetEnv("FLAGCX_STREAM_VALUE_DIAGNOSTICS");
-  if (enabled == nullptr || strcmp(enabled, "1") != 0)
-    return flagcxSuccess;
-  // UniRunner reserves slots before starting the resident executor. Keep
-  // mapped allocations out of enqueueCompletion, where they could serialize
-  // with that kernel and introduce a new wait into the reproducer.
-  if (!chunk.diagnosticAllocated) {
-    if (chunk.diagnosticMarkers != nullptr) {
-      flagcxResult_t result = deviceAdaptor->deviceFree(chunk.diagnosticMarkers,
-                                                        flagcxMemHost, nullptr);
-      if (result != flagcxSuccess)
-        return result;
-      chunk.diagnosticMarkers = nullptr;
-    }
-    flagcxResult_t result = deviceAdaptor->deviceMalloc(
-        reinterpret_cast<void **>(&chunk.diagnosticMarkers),
-        static_cast<size_t>(chunk.capacity) * diagnosticSlotBytes,
-        flagcxMemHost, nullptr);
-    if (result != flagcxSuccess)
-      return result;
-    if (chunk.diagnosticMarkers == nullptr)
-      return flagcxSystemError;
-    chunk.diagnosticAllocated = true;
-  }
-  if (chunk.dDiagnosticMarkers == nullptr) {
-    flagcxResult_t result = deviceAdaptor->hostGetDevicePointer(
-        &chunk.dDiagnosticMarkers, chunk.diagnosticMarkers);
-    if (result != flagcxSuccess)
-      return result;
-    if (chunk.dDiagnosticMarkers == nullptr)
-      return flagcxSystemError;
-  }
   return flagcxSuccess;
 }
 
@@ -748,19 +681,14 @@ flagcxResult_t flagcxStreamValueBufferPool::reserve(size_t requiredFreeSlots) {
     return flagcxSuccess;
   std::lock_guard<std::mutex> lock(mutex);
   size_t missing = requiredFreeSlots;
-  for (auto &chunk : chunks) {
-    flagcxResult_t result = prepareDiagnostics(chunk);
-    if (result != flagcxSuccess)
-      return result;
+  for (const auto &chunk : chunks) {
     for (int slot = 0; slot < chunk.capacity; ++slot) {
       if (chunk.inUse[slot] == 0 && --missing == 0)
         return flagcxSuccess;
     }
   }
   while (missing != 0) {
-    flagcxResult_t result = grow();
-    if (result != flagcxSuccess)
-      return result;
+    FLAGCXCHECK(grow());
     const size_t added = static_cast<size_t>(chunks.back().capacity);
     if (added >= missing)
       return flagcxSuccess;
@@ -775,9 +703,6 @@ flagcxResult_t flagcxStreamValueBufferPool::acquire(uint64_t **signals,
   for (auto &chunk : chunks) {
     for (int slot = 0; slot < chunk.capacity; ++slot) {
       if (chunk.inUse[slot] == 0) {
-        flagcxResult_t result = prepareDiagnostics(chunk);
-        if (result != flagcxSuccess)
-          return result;
         chunk.inUse[slot] = 1;
         *signals = chunk.signals + 2 * slot;
         *dSignals = static_cast<char *>(chunk.dSignals) +
@@ -788,40 +713,13 @@ flagcxResult_t flagcxStreamValueBufferPool::acquire(uint64_t **signals,
     }
   }
 
-  flagcxResult_t result = grow();
-  if (result != flagcxSuccess)
-    return result;
+  FLAGCXCHECK(grow());
   Chunk &chunk = chunks.back();
   chunk.inUse[0] = 1;
   *signals = chunk.signals;
   *dSignals = chunk.dSignals;
   memset(*signals, 0, 2 * sizeof(uint64_t));
   return flagcxSuccess;
-}
-
-flagcxResult_t flagcxStreamValueBufferPool::getDiagnostics(uint64_t *signals,
-                                                           uint64_t **markers,
-                                                           void **dMarkers) {
-  std::lock_guard<std::mutex> lock(mutex);
-  const uintptr_t address = reinterpret_cast<uintptr_t>(signals);
-  for (auto &chunk : chunks) {
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(chunk.signals);
-    const size_t bytes =
-        static_cast<size_t>(chunk.capacity) * 2 * sizeof(uint64_t);
-    if (address < begin || address - begin >= bytes)
-      continue;
-    const size_t slot = (address - begin) / (2 * sizeof(uint64_t));
-    if (chunk.diagnosticMarkers == nullptr ||
-        chunk.dDiagnosticMarkers == nullptr || chunk.inUse[slot] == 0 ||
-        (address - begin) % (2 * sizeof(uint64_t)) != 0)
-      return flagcxInvalidUsage;
-    const size_t offset = slot * diagnosticSlotBytes;
-    *markers = reinterpret_cast<uint64_t *>(
-        reinterpret_cast<char *>(chunk.diagnosticMarkers) + offset);
-    *dMarkers = static_cast<char *>(chunk.dDiagnosticMarkers) + offset;
-    return flagcxSuccess;
-  }
-  return flagcxInvalidUsage;
 }
 
 void flagcxStreamValueBufferPool::release(uint64_t *signals) {
@@ -846,126 +744,25 @@ void flagcxStreamValueBufferPool::release(uint64_t *signals) {
 
 flagcxResult_t
 flagcxStreamValueSemaphore::enqueueCompletion(flagcxStream_t launchStream) {
-  {
-    flagcxResult_t result = prepareDiagnostics(launchStream);
-    if (result != flagcxSuccess)
-      return result;
-  }
-  // Log both sides of each existing call so a blocked enqueue is visible.
-  auto traceCall = [&](const char *stage, int result) {
-    TRACE(FLAGCX_PROXY,
-          "stream-value semaphore sem=%p stage=%s stream=%p signals=%p "
-          "device_signals=%p event=%p tail_event=%p result=%d",
-          static_cast<void *>(this), stage, static_cast<void *>(launchStream),
-          static_cast<void *>(signals), dSignals,
-          static_cast<void *>(completionEvent),
-          static_cast<void *>(diagnosticTailEvent), result);
-  };
-  traceCall("event-create-enter", -1);
   flagcxResult_t result =
       deviceAdaptor->eventCreate(&completionEvent, flagcxEventDisableTiming);
-  traceCall("event-create-return", result);
-  {
-    flagcxResult_t cleanupStatus = (result);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
+  if (result != flagcxSuccess)
+    return result;
   __atomic_store_n(&completionUnsafe, true, __ATOMIC_RELEASE);
-  traceCall("start-write-enter", -1);
   result = deviceAdaptor->streamWriteValue64(launchStream, dSignals, 1, 0);
-  traceCall("start-write-return", result);
-  {
-    flagcxResult_t cleanupStatus = (result);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
-  traceCall("end-wait-enter", -1);
+  if (result != flagcxSuccess)
+    return result;
   result = deviceAdaptor->streamWaitValue64(
       launchStream, static_cast<char *>(dSignals) + sizeof(uint64_t), 1, 0);
-  traceCall("end-wait-return", result);
-  {
-    flagcxResult_t cleanupStatus = (result);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
-  if (diagnosticReady) {
-    // Treat even a failed submission as potentially accepted until a tail
-    // event proves that no marker write can still touch this allocation.
-    __atomic_store_n(&diagnosticPending, true, __ATOMIC_RELEASE);
-    traceCall("after-wait-write-enter", -1);
-    result = deviceAdaptor->streamWriteValue64(launchStream, dDiagnosticMarkers,
-                                               1, 0);
-    traceCall("after-wait-write-return", result);
-    if (result != flagcxSuccess)
-      return result;
-  }
-  traceCall("event-record-enter", -1);
+  if (result != flagcxSuccess)
+    return result;
   result = deviceAdaptor->eventRecord(completionEvent, launchStream);
-  traceCall("event-record-return", result);
-  {
-    flagcxResult_t cleanupStatus = (result);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
-  if (diagnosticReady) {
-    traceCall("after-event-write-enter", -1);
-    result = deviceAdaptor->streamWriteValue64(
-        launchStream,
-        static_cast<char *>(dDiagnosticMarkers) + diagnosticMarkerStride, 1, 0);
-    traceCall("after-event-write-return", result);
-    if (result != flagcxSuccess)
-      return result;
-    traceCall("diagnostic-tail-record-enter", -1);
-    result = deviceAdaptor->eventRecord(diagnosticTailEvent, launchStream);
-    traceCall("diagnostic-tail-record-return", result);
-    if (result != flagcxSuccess)
-      return result;
-  }
+  if (result != flagcxSuccess)
+    return result;
   // Publish the event handle only after it has captured the stream work.
   __atomic_store_n(&completionState, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&completionUnsafe, false, __ATOMIC_RELEASE);
-  traceCall("event-published", flagcxSuccess);
   return flagcxSuccess;
-}
-
-flagcxResult_t
-flagcxStreamValueSemaphore::prepareDiagnostics(flagcxStream_t launchStream) {
-  const char *enabled = flagcxGetEnv("FLAGCX_STREAM_VALUE_DIAGNOSTICS");
-  if (enabled == nullptr || strcmp(enabled, "1") != 0)
-    return flagcxSuccess;
-  static uint64_t nextId = 0;
-  diagnosticId = __atomic_add_fetch(&nextId, uint64_t(1), __ATOMIC_RELAXED);
-  diagnosticStream = launchStream;
-  // Separate allocation and cache lines for each marker. Only native stream
-  // writes touch these words after initialization; CPU polling is read-only.
-  flagcxResult_t result = streamValueBufferPool.getDiagnostics(
-      signals, &diagnosticMarkers, &dDiagnosticMarkers);
-  if (result != flagcxSuccess)
-    return result;
-  memset(diagnosticMarkers, 0,
-         flagcxStreamValueBufferPool::diagnosticSlotBytes);
-  result = deviceAdaptor->eventCreate(&diagnosticTailEvent,
-                                      flagcxEventDisableTiming);
-  if (result != flagcxSuccess)
-    return result;
-  __atomic_store_n(&diagnosticReady, true, __ATOMIC_RELEASE);
-  return flagcxSuccess;
-}
-
-flagcxResult_t flagcxStreamValueSemaphore::drainDiagnostics() {
-  if (!__atomic_load_n(&diagnosticPending, __ATOMIC_ACQUIRE))
-    return flagcxSuccess;
-  if (__atomic_load_n(&completionUnsafe, __ATOMIC_ACQUIRE))
-    return flagcxInProgress;
-  flagcxResult_t result = deviceAdaptor->eventQuery(diagnosticTailEvent);
-  recordNotificationError(result);
-  if (result == flagcxSuccess)
-    __atomic_store_n(&diagnosticPending, false, __ATOMIC_RELEASE);
-  return result;
 }
 
 void flagcxStreamValueSemaphore::subCounter(int opId) {
@@ -975,98 +772,9 @@ void flagcxStreamValueSemaphore::subCounter(int opId) {
   const int completed =
       __atomic_fetch_add(&steps[idx].first, 1, __ATOMIC_ACQ_REL) + 1;
   const int required = __atomic_load_n(&steps[idx].second, __ATOMIC_ACQUIRE);
-  if (completed == required) {
-    if (__atomic_sub_fetch(&counter, 1, __ATOMIC_ACQ_REL) == 0) {
-      __atomic_store_n(signals + 1, uint64_t(1), __ATOMIC_RELEASE);
-      TRACE(FLAGCX_PROXY,
-            "stream-value semaphore sem=%p stage=end_signal_published "
-            "op_id=%d signals=%p end_signal=1",
-            static_cast<void *>(this), opId, static_cast<void *>(signals));
-    }
-  }
-  if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
-          FLAGCX_LOG_TRACE &&
-      (flagcxDebugMask & FLAGCX_PROXY) != 0) {
-    TRACE(FLAGCX_PROXY,
-          "stream-value semaphore sem=%p stage=sub-counter op_id=%d "
-          "completed_steps=%d required_steps=%d remaining_counter=%d",
-          static_cast<void *>(this), opId, completed, required, getCounter());
-  }
-}
-
-void flagcxStreamValueSemaphore::traceCompletion(const char *reason,
-                                                 int remaining, int state,
-                                                 bool queried,
-                                                 flagcxResult_t queryResult) {
-  if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) < FLAGCX_LOG_TRACE ||
-      (flagcxDebugMask & FLAGCX_PROXY) == 0)
-    return;
-  std::unique_lock<std::mutex> lock(traceMutex, std::try_to_lock);
-  if (!lock.owns_lock())
-    return;
-  const uint64_t start =
-      signals == nullptr ? 0 : __atomic_load_n(signals, __ATOMIC_ACQUIRE);
-  const uint64_t end =
-      signals == nullptr ? 0 : __atomic_load_n(signals + 1, __ATOMIC_ACQUIRE);
-  const bool diagnostics = __atomic_load_n(&diagnosticReady, __ATOMIC_ACQUIRE);
-  const uint64_t afterWait =
-      diagnostics ? __atomic_load_n(diagnosticMarkers, __ATOMIC_ACQUIRE) : 0;
-  const uint64_t afterEvent =
-      diagnostics
-          ? __atomic_load_n(reinterpret_cast<uint64_t *>(
-                                reinterpret_cast<char *>(diagnosticMarkers) +
-                                diagnosticMarkerStride),
-                            __ATOMIC_ACQUIRE)
-          : 0;
-  const std::array<uint64_t, 8> snapshot = {static_cast<uint64_t>(remaining),
-                                            static_cast<uint64_t>(state),
-                                            start,
-                                            end,
-                                            static_cast<uint64_t>(queried),
-                                            static_cast<uint64_t>(queryResult),
-                                            afterWait,
-                                            afterEvent};
-  const auto now = std::chrono::steady_clock::now();
-  if (traceSeen && snapshot == traceSnapshot &&
-      now - traceTime < std::chrono::seconds(5))
-    return;
-  traceSeen = true;
-  traceSnapshot = snapshot;
-  traceTime = now;
-  // An independent, bounded observation: never use the tail query to override
-  // original completion or mutate the storage-retirement proof here.
-  const bool queryTail =
-      diagnostics && state != 0 &&
-      !__atomic_load_n(&completionUnsafe, __ATOMIC_ACQUIRE) &&
-      diagnosticTailEvent != nullptr &&
-      __atomic_load_n(&diagnosticPending, __ATOMIC_ACQUIRE);
-  if (queryTail)
-    diagnosticTailQueryResult = deviceAdaptor->eventQuery(diagnosticTailEvent);
-  // completionEvent is written by the submitting thread. Read it only after
-  // the acquire load of completionState has observed its publication.
-  TRACE(FLAGCX_PROXY,
-        "stream-value semaphore sem=%p reason=%s counter=%d "
-        "signals=%p device_signals=%p start_signal=%llu end_signal=%llu "
-        "completion_state=%d event=%p event_query=%s event_result=%d "
-        "diagnostics=%d diagnostic_id=%llu stream=%p after_wait=%llu "
-        "after_event=%llu markers=%p device_markers=%p "
-        "tail_event=%p tail_query=%s tail_result=%d",
-        static_cast<void *>(this), reason, remaining,
-        static_cast<void *>(signals), dSignals,
-        static_cast<unsigned long long>(start),
-        static_cast<unsigned long long>(end), state,
-        state == 0 ? nullptr : static_cast<void *>(completionEvent),
-        queried ? "queried" : "not_queried", queried ? int(queryResult) : -1,
-        diagnostics,
-        diagnostics ? static_cast<unsigned long long>(diagnosticId) : 0,
-        diagnostics ? static_cast<void *>(diagnosticStream) : nullptr,
-        static_cast<unsigned long long>(afterWait),
-        static_cast<unsigned long long>(afterEvent),
-        diagnostics ? static_cast<void *>(diagnosticMarkers) : nullptr,
-        diagnostics ? dDiagnosticMarkers : nullptr,
-        diagnostics ? static_cast<void *>(diagnosticTailEvent) : nullptr,
-        queryTail ? "queried" : "not_queried",
-        queryTail ? static_cast<int>(diagnosticTailQueryResult) : -1);
+  if (completed == required &&
+      __atomic_sub_fetch(&counter, 1, __ATOMIC_ACQ_REL) == 0)
+    __atomic_store_n(signals + 1, uint64_t(1), __ATOMIC_RELEASE);
 }
 
 int flagcxStreamValueSemaphore::pollEnd() {
@@ -1074,32 +782,15 @@ int flagcxStreamValueSemaphore::pollEnd() {
     return 0;
   const int remaining = __atomic_load_n(&counter, __ATOMIC_ACQUIRE);
   const int state = __atomic_load_n(&completionState, __ATOMIC_ACQUIRE);
-  // Cancellation can include operations that were never published to a proxy.
-  // Their counters cannot retire, but a successful stream drain proves that
-  // no notification still uses the semaphore.
-  if (isCancelled() && state == 2) {
-    traceCompletion("cancelled_drained", remaining, state, false,
-                    flagcxSuccess);
+  // Cancellation may include unpublished operations. A successful stream drain
+  // proves no notification uses the semaphore even if their counters remain.
+  if (isCancelled() && state == 2)
     return 1;
-  }
-  if (remaining != 0) {
-    traceCompletion("counter_pending", remaining, state, false, flagcxSuccess);
+  if (remaining != 0 || state == 0)
     return 0;
-  }
-  if (state == 0) {
-    traceCompletion("event_unpublished", remaining, state, false,
-                    flagcxSuccess);
-    return 0;
-  }
-  if (state == 2) {
-    traceCompletion("complete_drained", remaining, state, false, flagcxSuccess);
+  if (state == 2)
     return 1;
-  }
   const flagcxResult_t result = deviceAdaptor->eventQuery(completionEvent);
   recordNotificationError(result);
-  traceCompletion(result == flagcxSuccess      ? "complete"
-                  : result == flagcxInProgress ? "event_pending"
-                                               : "event_error",
-                  remaining, state, true, result);
   return result == flagcxSuccess;
 }

@@ -845,18 +845,6 @@ publishStaticReduceAbort(flagcxReduceTrigger *triggers, uint64_t firstOrdinal,
 }
 
 FLAGCX_DEVICE_INLINE_DECORATOR void
-publishStaticRedDiagnostic(flagcxReduceTrigger *trigger, bool enabled,
-                           flagcxStaticRedDiagnosticStage stage,
-                           uint32_t observed) {
-#if defined(USE_MUSA_ADAPTOR)
-  if (enabled)
-    DeviceAPI::Atomic::store(trigger->value + flagcxStaticRedDiagnosticWord,
-                             (uint64_t(stage) << 32) | observed,
-                             flagcxDeviceMemoryOrderRelease);
-#endif
-}
-
-FLAGCX_DEVICE_INLINE_DECORATOR void
 runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
                         const uint64_t *abortFlag, uint64_t avgDivisor,
                         uint64_t firstOrdinal, uint64_t stride, uint64_t *shm) {
@@ -868,13 +856,7 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
 
   for (uint64_t ordinal = firstOrdinal; ordinal < numTriggers;
        ordinal += stride) {
-    bool diagnostic = false;
     if (tid == 0) {
-#if defined(USE_MUSA_ADAPTOR)
-      diagnostic = DeviceAPI::Atomic::load(triggers[ordinal].value +
-                                               flagcxStaticRedDiagnosticWord,
-                                           flagcxDeviceMemoryOrderRelaxed) != 0;
-#endif
       shm[STATIC_ABORT_IDX] = isStaticAbortRequested(abortFlag) ? 1 : 0;
       if (shm[STATIC_ABORT_IDX] == 0) {
         flagcxReduceTrigger *trigger = &triggers[ordinal];
@@ -892,10 +874,6 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
     }
     FLAGCX_DEVICE_SYNC_THREADS();
     if (shm[STATIC_ABORT_IDX] != 0) {
-      if (tid == 0)
-        publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                   flagcxStaticRedDiagnosticAborted,
-                                   UINT32_MAX);
       publishStaticReduceAbort(triggers, ordinal, numTriggers, stride);
       return;
     }
@@ -905,12 +883,8 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
       const uint64_t flagIn = shm[FLAG_IN_IDX];
       int backoff = 0;
       uint32_t abortPollIterations = 0;
-      flagcxStreamFlagState observed =
-          flagIn == 0 ? flagcxStreamFlagDone : loadStreamFlagState(flagIn);
-      publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                 flagcxStaticRedDiagnosticWaiting,
-                                 static_cast<uint32_t>(observed));
-      while (flagIn != 0 && !isStreamFlagStateDone(observed)) {
+      while (flagIn != 0 &&
+             !isStreamFlagStateDone(loadStreamFlagState(flagIn))) {
         ++abortPollIterations;
         if ((abortPollIterations & (kStaticReduceAbortPollInterval - 1)) == 0 &&
             isStaticAbortRequested(abortFlag)) {
@@ -918,29 +892,14 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
           break;
         }
         DeviceAPI::Intrin::spinBackoff(backoff++);
-        const flagcxStreamFlagState next = loadStreamFlagState(flagIn);
-        if (next != observed) {
-          observed = next;
-          publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                     flagcxStaticRedDiagnosticWaiting,
-                                     static_cast<uint32_t>(observed));
-        }
       }
     }
     FLAGCX_DEVICE_SYNC_THREADS();
     if (shm[STATIC_ABORT_IDX] != 0) {
-      if (tid == 0)
-        publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                   flagcxStaticRedDiagnosticAborted,
-                                   UINT32_MAX);
       publishStaticReduceAbort(triggers, ordinal, numTriggers, stride);
       return;
     }
 
-    if (tid == 0)
-      publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                 flagcxStaticRedDiagnosticComputing,
-                                 flagcxStreamFlagDone);
     executeComputeTrigger(shm, avgDivisor, sharedA, sharedB);
     FLAGCX_DEVICE_SYNC_THREADS();
     FLAGCX_DEVICE_THREAD_FENCE();
@@ -951,9 +910,6 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
     FLAGCX_DEVICE_SYNC_THREADS();
     if (tid == 0) {
       completeComputeTrigger(shm);
-      publishStaticRedDiagnostic(&triggers[ordinal], diagnostic,
-                                 flagcxStaticRedDiagnosticComplete,
-                                 flagcxStreamFlagDone);
     }
   }
 }

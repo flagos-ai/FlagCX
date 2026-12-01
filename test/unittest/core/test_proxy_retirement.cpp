@@ -9,7 +9,7 @@ namespace {
 struct CompletionState {
   bool start = true;
   bool original = false;
-  bool tail = false;
+  bool cleanupReady = false;
   int counter = 1;
   int subtractions = 0;
   int progress = 0;
@@ -37,7 +37,7 @@ struct PendingNotification final : flagcxSemaphore {
   }
   void wait() override {}
   flagcxResult_t release() override {
-    if (!pollEnd() || !state.tail)
+    if (!pollEnd() || !state.cleanupReady)
       return flagcxInProgress;
     ++state.releases;
     return flagcxSuccess;
@@ -165,9 +165,10 @@ protected:
     EXPECT_EQ(first.releases, 0);
     EXPECT_EQ(state->pendingTransportOps, 2u);
 
-    // Draining A can drop its reference, but B still guards the shared tail.
+    // Draining A drops its reference; B retains the shared notification until
+    // its resource cleanup succeeds.
     first.original = true;
-    second.original = second.tail = true;
+    second.original = second.cleanupReady = true;
     int idle = 1;
     EXPECT_EQ(flagcxProxyProgressOps(failed.get(), &idle), flagcxSuccess);
     EXPECT_EQ(failed->pendingTransportOps, 0u);
@@ -176,7 +177,7 @@ protected:
     EXPECT_FALSE(owner.expired());
     EXPECT_EQ(first.releases, 0);
     EXPECT_EQ(state->pendingTransportOps, 1u);
-    first.tail = true;
+    first.cleanupReady = true;
     progress();
     progress();
     EXPECT_TRUE(owner.expired());
@@ -194,8 +195,8 @@ protected:
     request.done = 1;
     request.result = flagcxSuccess;
     first.eventResult = second.eventResult = flagcxSuccess;
-    first.start = first.original = first.tail = true;
-    second.start = second.original = second.tail = true;
+    first.start = first.original = first.cleanupReady = true;
+    second.start = second.original = second.cleanupReady = true;
     flagcxProxyFailProgressQueue(state.get(), &queue(), flagcxRemoteError);
     progress();
     EXPECT_EQ(state->deferredRelayOps, nullptr);
@@ -230,13 +231,13 @@ TEST_P(ProxyRetirement, PendingNotificationDoesNotBlockStartedSuccessor) {
   progress();
   EXPECT_FALSE(owner.expired());
   EXPECT_EQ(first.releases, 0);
-  first.tail = true;
+  first.cleanupReady = true;
   progress();
   EXPECT_TRUE(owner.expired());
   EXPECT_EQ(first.releases, 1);
   EXPECT_EQ(first.subtractions, 1);
   EXPECT_EQ(state->pendingTransportOps, 1u);
-  second.original = second.tail = true;
+  second.original = second.cleanupReady = true;
   progress();
   EXPECT_EQ(state->pendingTransportOps, 0u);
   EXPECT_EQ(second.releases, 1);
@@ -262,7 +263,7 @@ TEST_P(ProxyRetirement, NativeCopyMustRetireBeforeItsPooledEventIsReused) {
   progress();
   EXPECT_EQ(second.progress, 1);
   EXPECT_EQ(state->asyncResult, flagcxSuccess);
-  first.original = first.tail = true;
+  first.original = first.cleanupReady = true;
   progress();
   EXPECT_EQ(first.releases, 1);
 }
@@ -381,7 +382,7 @@ TEST_P(ProxyRetirement, SharedCancellationPreservesExistingErrors) {
   checkSharedCancellation(true);
 }
 
-TEST_P(ProxyRetirement, SharedSemaphoreLivesUntilLastOwnerAndTailComplete) {
+TEST_P(ProxyRetirement, SharedSemaphoreLivesUntilLastOwnerAndCleanupComplete) {
   auto *old = enqueue(first);
   auto *next = enqueue(second);
   next->args.semaphore = old->args.semaphore;
@@ -398,7 +399,7 @@ TEST_P(ProxyRetirement, SharedSemaphoreLivesUntilLastOwnerAndTailComplete) {
   EXPECT_FALSE(owner.expired());
   EXPECT_EQ(first.releases, 0);
   EXPECT_EQ(state->pendingTransportOps, 1u);
-  first.tail = true;
+  first.cleanupReady = true;
   progress();
   EXPECT_TRUE(owner.expired());
   EXPECT_EQ(first.releases, 1);
@@ -417,7 +418,7 @@ TEST_P(ProxyRetirement, DeferredOwnersPreventPrematureTransportReadiness) {
   first.original = true;
   progress();
   EXPECT_EQ(flagcxProxyTransportReady(&comm), flagcxInProgress);
-  first.tail = true;
+  first.cleanupReady = true;
   progress();
   EXPECT_EQ(flagcxProxyTransportReady(&comm), flagcxSuccess);
 }

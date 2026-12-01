@@ -26,9 +26,9 @@ def copy_timeout_scripts(directory):
 class MusaCiTest(unittest.TestCase):
     def test_native_mccl_logging_is_exported_and_can_be_overridden(self):
         environment = ROOT / ".github/scripts/set_env/mthreads.sh"
-        for overrides, expected in (({}, ["TRACE", "ALL"]),
-                                    ({"MCCL_DEBUG": "INFO", "MCCL_DEBUG_SUBSYS": "INIT"},
-                                     ["INFO", "INIT"])):
+        for overrides, expected in (({}, ["INFO", "INIT,NET,ENV"]),
+                                    ({"MCCL_DEBUG": "TRACE", "MCCL_DEBUG_SUBSYS": "ALL"},
+                                     ["TRACE", "ALL"])):
             with self.subTest(overrides=overrides):
                 env = {k: v for k, v in os.environ.items()
                        if k not in ("MCCL_DEBUG", "MCCL_DEBUG_SUBSYS")}
@@ -219,7 +219,7 @@ sys.exit(29)
                           "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
-                         "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin' && inputs.platform != 'mthreads'")
+                         "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
         self.assertEqual(unit_jobs["unit_test_enflame"]["if"], "inputs.platform == 'enflame'")
         self.assertEqual(unit_jobs["kunlunxin_unit_test"]["if"], "inputs.platform == 'kunlunxin'")
         for filename, prefix, workloads, completion in (
@@ -234,20 +234,10 @@ sys.exit(29)
                 key = "perf-test-experimental-mthreads" if workload == "perf-test-experimental" else f"{prefix}-mthreads"
                 job = jobs[key]
                 self.assertIn("'mthreads'", job["if"])
-                expected_condition = ("contains(fromJSON(inputs.platforms), 'mthreads')"
-                                      if workload == "perf-test-experimental"
-                                      else "${{ false && contains(fromJSON(inputs.platforms), 'mthreads') }}")
-                self.assertEqual(job["if"], expected_condition)
+                self.assertEqual(job["if"], "contains(fromJSON(inputs.platforms), 'mthreads')")
                 self.assertIn("mthreads_runs_on", job["runs-on"])
                 display = "perf-test-experimental" if workload == "perf-test-experimental" else prefix
-                expected_name = f"{display} (musa)"
-                if workload == "perf-test-experimental":
-                    expected_name += " / ${{ matrix.profile }}"
-                    self.assertFalse(job["strategy"]["fail-fast"])
-                    self.assertEqual(job["strategy"]["max-parallel"], 1)
-                    self.assertEqual(job["strategy"]["matrix"]["profile"],
-                                     ["ring-ar", "allgather-gemm"])
-                self.assertEqual(job["name"], expected_name)
+                self.assertEqual(job["name"], f"{display} (musa)")
                 self.assertIn(key, jobs[completion]["needs"])
                 commands = "\n".join(step.get("run", "") for step in job["steps"])
                 self.assertIn(f"mthreads {workload}", commands)
@@ -256,18 +246,6 @@ sys.exit(29)
                 self.assertEqual(
                     run_step["env"]["FLAGCX_CI_IGNORE_TEST"],
                     "${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}")
-                if workload == "perf-test-experimental":
-                    self.assertEqual(run_step["env"]["FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE"],
-                                     "${{ matrix.profile }}")
-                    containers = [step["env"]["FLAGCX_CI_CONTAINER_NAME"]
-                                  for step in job["steps"]
-                                  if "FLAGCX_CI_CONTAINER_NAME" in step.get("env", {})]
-                    self.assertEqual(len(containers), 2)
-                    self.assertEqual(containers[0], containers[1])
-                    self.assertIn("${{ matrix.profile }}", containers[0])
-                    upload = next(step for step in job["steps"]
-                                  if "upload-artifact" in step.get("uses", ""))
-                    self.assertIn("${{ matrix.profile }}", upload["with"]["name"])
                 self.assertTrue(any(step.get("if") == "always()" and "upload-artifact" in step.get("uses", "") for step in job["steps"]))
             self.assertIn("MTHREADS_RESULT", jobs[completion]["env"])
 
@@ -290,9 +268,6 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                            if key not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
                     env.update(PATH=f"{root}:{os.environ['PATH']}",
                                MUSA_DOCKER_CAPTURE=str(capture),
-                               FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE="ring-ar",
-                               FLAGCX_CI_MUSA_CONTROL_TIMEOUT="45s",
-                               FLAGCX_STREAM_VALUE_DIAGNOSTICS="0",
                                FLAGCX_CI_IMAGE=config["ci_image"],
                                FLAGCX_CI_DOCKER_ARGS=config["docker_args"],
                                FLAGCX_CI_SET_ENV=config["set_env"],
@@ -307,9 +282,6 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                     options = run[:run.index(config["ci_image"])]
                     self.assertIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
                     self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
-                    self.assertIn("FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE", options)
-                    self.assertIn("FLAGCX_CI_MUSA_CONTROL_TIMEOUT", options)
-                    self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS", options)
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
         policy = json.loads(config["ignore_test"])
@@ -352,7 +324,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
             capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), policy)
 
-    def test_completion_gates_require_experimental_success_and_standard_skipped(self):
+    def test_completion_gates_require_musa_standard_and_experimental_success(self):
         for experimental in (False, True):
             filename = "test.yml" if experimental else "torch-api-test.yml"
             completion = "perf_complete" if experimental else "torch_api_complete"
@@ -369,7 +341,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                             ["bash", "-eu", "-c", gate],
                             env=env, capture_output=True, text=True,
                         )
-                        expected = config == "success" and regular == "skipped" and (not experimental or extra == "success")
+                        expected = config == "success" and regular == "success" and (not experimental or extra == "success")
                         self.assertEqual(result.returncode == 0, expected, result.stderr)
         # A missing result must fail closed; unselected MUSA is irrelevant.
         env = {k: v for k, v in os.environ.items() if not k.startswith("MTHREADS_")}
@@ -413,9 +385,7 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
                     self.assertNotIn("FLAGCX_SIGNAL_HOST_ENABLE=1", args)
 
     def run_experimental(self, directory, *, fail_label="", xml_mode="pass",
-                         fail_project_build=False, fail_after_reports=False, umask="022",
-                         profile="full", control_timeout="3m", max_attempts="1",
-                         diagnostics="1"):
+                         fail_project_build=False, fail_after_reports=False, umask="022"):
         root = Path(directory)
         scripts = root / ".github/scripts/ci"
         scripts.mkdir(parents=True, exist_ok=True)
@@ -433,9 +403,7 @@ import json, os, pathlib, sys, xml.etree.ElementTree as ET
 args = sys.argv[1:]
 label = os.environ["FLAGCX_CI_MPI_LABEL"]
 with open(os.environ["CAPTURE"], "a") as out:
-    out.write(json.dumps({"label": label, "args": args,
-                          "timeout": os.environ["FLAGCX_CI_MPI_TIMEOUT"],
-                          "attempts": os.environ["FLAGCX_CI_TEST_MAX_ATTEMPTS"]}) + "\n")
+    out.write(json.dumps({"label": label, "args": args}) + "\n")
 if label == os.getenv("FAIL_LABEL") and os.getenv("FAIL_AFTER_REPORTS") != "1":
     sys.exit(19)
 filter_arg = next((a for a in args if a.startswith("--gtest_filter=")), None)
@@ -486,78 +454,11 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
                  "FAIL_PROJECT_BUILD": "1" if fail_project_build else "0",
                  "FAIL_AFTER_REPORTS": "1" if fail_after_reports else "0",
                  "MUSA_TEST_UMASK": umask,
-                 "FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE": profile,
-                 "FLAGCX_CI_MUSA_CONTROL_TIMEOUT": control_timeout,
-                 "FLAGCX_CI_TEST_MAX_ATTEMPTS": max_attempts,
-                 "FLAGCX_STREAM_VALUE_DIAGNOSTICS": diagnostics,
                  "FLAGCX_CI_LOG_DIR": str(root / "logs")},
             capture_output=True, text=True, timeout=30,
         )
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         return result, calls
-
-    def test_control_profiles_select_independent_paths(self):
-        for profile, algorithm, binary in (("grouped-ag", "7", "perf_allgather"),
-                                            ("ring-ar", "0", "perf_allreduce"),
-                                            ("allgather-gemm", "9", "runner_unirunner_experimental_mpi_tests")):
-            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
-                result, calls = self.run_experimental(directory, profile=profile, max_attempts="2")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(calls), 1)
-                call = calls[0]
-                self.assertEqual(call["timeout"], "3m")
-                self.assertEqual(call["attempts"], "1")
-                args = call["args"]
-                self.assertEqual(args[:3], ["-np", "4", "--allow-run-as-root"])
-                self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=1", args)
-                self.assertIn(f"FLAGCX_UNIRUNNER_ALGO={algorithm}", args)
-                self.assertTrue(any(arg.endswith("/" + binary) for arg in args))
-                if profile == "allgather-gemm":
-                    self.assertIn("--gtest_filter=FlagCXCollTest.AllGatherGemm", args)
-                    self.assertEqual(len(list((Path(directory) / "logs").glob("musa-*/rank-*.xml"))), 4)
-                else:
-                    self.assertEqual(args[args.index("-v") + 1], "1")
-                    self.assertEqual(args[args.index("-b") + 1], "64K")
-                    self.assertEqual(args[args.index("-e") + 1], "64K")
-                if profile == "grouped-ag":
-                    self.assertIn("FLAGCX_UNIRUNNER_GROUPSIZE=1", args)
-
-    def test_control_can_disable_native_markers_for_baseline(self):
-        with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.run_experimental(
-                directory, profile="ring-ar", diagnostics="0")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(calls), 1)
-            self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=0", calls[0]["args"])
-            self.assertNotIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=1", calls[0]["args"])
-            self.assertEqual(calls[0]["timeout"], "3m")
-            self.assertEqual(calls[0]["attempts"], "1")
-        with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.run_experimental(
-                directory, profile="ring-ar", diagnostics="invalid")
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertEqual(calls, [])
-
-    def test_control_profiles_preserve_failures_and_reject_bad_results(self):
-        for profile, label in (("grouped-ag", "GroupedAG"), ("ring-ar", "RingAR"),
-                                ("allgather-gemm", "AllGatherGemm")):
-            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
-                result, calls = self.run_experimental(
-                    directory, profile=profile, fail_label="MUSA experimental control " + label)
-                self.assertEqual(result.returncode, 19, result.stderr)
-                self.assertEqual(len(calls), 1)
-        for mode in ("missing", "skip"):
-            with self.subTest(xml=mode), tempfile.TemporaryDirectory() as directory:
-                result, _ = self.run_experimental(directory, profile="allgather-gemm", xml_mode=mode)
-                self.assertNotEqual(result.returncode, 0)
-        with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.run_experimental(directory, profile="ring-ar", control_timeout="45s")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(calls[0]["timeout"], "45s")
-        with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.run_experimental(directory, profile="unknown", fail_project_build=True)
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertEqual(calls, [])
 
     def test_experimental_runs_real_algorithms_and_checks_results(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -567,7 +468,6 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             lifecycle = next(call for call in calls if call["label"] == "MUSA experimental IPC lifecycle")
             self.assertIn("--gtest_filter=FlagCXCollTest.UniRunnerIpcFinalizeThenDestroy:FlagCXCollTest.GroupedCommunicatorsFinalizeTheNonLaunchStreamFirst", lifecycle["args"])
             for call in calls:
-                self.assertEqual(call["timeout"], "15m")
                 args = call["args"]
                 self.assertEqual(args[:3], ["-np", "4", "--allow-run-as-root"])
                 self.assertIn("FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL=1", args)

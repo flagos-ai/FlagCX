@@ -777,22 +777,6 @@ static void proxyCheckNotificationError(struct flagcxProxyState *state,
   }
 }
 
-static void proxyTraceRetirement(flagcxProxyOp *op, const char *stage,
-                                 bool nativeDone, bool gpuDone,
-                                 flagcxResult_t result) {
-  TRACE(FLAGCX_PROXY,
-        "proxy rank=%d peer=%d direction=%s op_id=%d step=%d op_hash=%llu "
-        "sem=%p stage=%s native_done=%d notification_done=%d result=%d",
-        op->rank, op->root,
-        op->connection == nullptr ? "unknown"
-        : op->connection->send    ? "send"
-                                  : "recv",
-        op->args.opId, op->args.step,
-        static_cast<unsigned long long>(op->args.p2pOpHash),
-        static_cast<void *>(op->args.semaphore.get()), stage, nativeDone,
-        gpuDone, result);
-}
-
 static void flagcxProxyRetireOp(
     struct flagcxProxyState *proxyState,
     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,
@@ -813,7 +797,7 @@ static void flagcxProxyRetireOp(
   flagcxResult_t cleanup =
       proxyRetireAccepted(op->connection, &op->args, &retired);
   flagcxIntruQueueDelete(queue, op);
-  proxyTraceRetirement(op, "transport-dequeued", retired, gpuDone, cleanup);
+
   if (gpuDone && retired)
     cleanup = flagcxNetCancelRelaySendOp(op);
   if (gpuDone && retired && cleanup == flagcxSuccess)
@@ -822,12 +806,12 @@ static void flagcxProxyRetireOp(
     cleanup = notification;
   if (!gpuDone || !retired || cleanup != flagcxSuccess) {
     proxyRecordRetirementError(proxyState, cleanup);
-    proxyTraceRetirement(op, "retirement-deferred", retired, gpuDone, cleanup);
+
     op->next = proxyState->deferredRelayOps;
     proxyState->deferredRelayOps = op;
     return;
   }
-  proxyTraceRetirement(op, "resources-retired", true, true, flagcxSuccess);
+
   proxyTransportRetired(proxyState, op);
   delete op;
 }
@@ -879,7 +863,7 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
       continue;
     }
     *link = op->next;
-    proxyTraceRetirement(op, "resources-retired", true, true, flagcxSuccess);
+
     proxyTransportRetired(state, op);
     delete op;
   }
@@ -915,25 +899,6 @@ static flagcxResult_t proxyOpTransportReady(flagcxProxyOp *op, bool *ready) {
   if (retired) {
     *ready = true;
     return flagcxSuccess;
-  }
-  if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
-          FLAGCX_LOG_TRACE &&
-      (flagcxDebugMask & FLAGCX_PROXY) != 0) {
-    const uint64_t now = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-    if (op->args.semaphoreTraceTimeNs == 0 ||
-        now - op->args.semaphoreTraceTimeNs >= 5000000000ULL) {
-      TRACE(FLAGCX_PROXY,
-            "proxy rank=%d peer=%d direction=%s op_id=%d step=%d "
-            "op_hash=%llu sem=%p stage=awaiting_native_retirement result=%d",
-            op->rank, op->root, op->connection->send ? "send" : "recv",
-            op->args.opId, op->args.step,
-            static_cast<unsigned long long>(op->args.p2pOpHash),
-            static_cast<void *>(op->args.semaphore.get()), result);
-      op->args.semaphoreTraceTimeNs = now;
-    }
   }
   return flagcxInProgress;
 }

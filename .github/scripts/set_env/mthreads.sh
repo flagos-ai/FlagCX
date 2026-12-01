@@ -36,8 +36,8 @@ export LD_LIBRARY_PATH="$CCL_HOME/lib:$DEVICE_HOME/lib:$DEVICE_HOME/lib64:$MPI_H
 export FLAGCX_SOCKET_IFNAME="${FLAGCX_SOCKET_IFNAME:-^lo,docker,br-,veth}"
 # Capture native MCCL initialization/transport failures in every MUSA suite.
 # FLAGCX_DEBUG configures FlagCX only, not the underlying native collective.
-export MCCL_DEBUG="${MCCL_DEBUG:-TRACE}"
-export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-ALL}"
+export MCCL_DEBUG="${MCCL_DEBUG:-INFO}"
+export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET,ENV}"
 
 FLAGCX_CI_MUSA_DEVICES=${FLAGCX_CI_MUSA_DEVICES:-0,1,2,3}
 IFS=, read -r -a FLAGCX_CI_MUSA_DEVICE_IDS <<< "$FLAGCX_CI_MUSA_DEVICES"
@@ -49,10 +49,6 @@ export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES
 # Require GPU MR now that RDMA support is being revalidated. Unsupported
 # registration must fail the check rather than pass as a capability skip.
 export FLAGCX_CI_GPU_MR_POLICY=gpu-mr-required
-# Every wrapped unit/MPI invocation retains a delayed process-stack snapshot;
-# the suite transcript also captures direct runner invocations.
-export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=120
-export FLAGCX_CI_MPI_DIAGNOSTICS_AFTER=120
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 DEVICE_HOME="$DEVICE_HOME" CCL_HOME="$CCL_HOME" MPI_HOME="$MPI_HOME")
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
 FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1

@@ -1455,11 +1455,6 @@ destroyStreamFlagQueue(flagcxUniRunnerState *runnerState) {
   if (runnerState == NULL) {
     return flagcxSuccess;
   }
-  {
-    flagcxResult_t result = releaseUniRunnerDagDiagnostics(runnerState);
-    if (result != flagcxSuccess)
-      return result;
-  }
 
   if (runnerState->streamFlagsPool != NULL) {
     {
@@ -5012,98 +5007,6 @@ flagcxResult_t initUniRunnerStateTreeRed(flagcxUniRunnerState *runnerState,
   });
 }
 
-static constexpr size_t kUniRunnerDagDiagnosticStride = 128;
-
-flagcxResult_t releaseUniRunnerDagDiagnostics(flagcxUniRunnerState *state) {
-  if (state == nullptr)
-    return flagcxSuccess;
-  if (state->dagDiagnosticHost != nullptr) {
-    flagcxResult_t result = deviceAdaptor->deviceFree(state->dagDiagnosticHost,
-                                                      flagcxMemHost, nullptr);
-    if (result != flagcxSuccess)
-      return result;
-  }
-  state->dagDiagnosticHost = state->dagDiagnosticDevice = nullptr;
-  state->dagDiagnosticCapacity = 0;
-  state->dagDiagnosticAllocated = state->dagDiagnosticsEnabled = false;
-  return flagcxSuccess;
-}
-
-flagcxResult_t prepareUniRunnerDagDiagnostics(flagcxUniRunnerState *state,
-                                              int rank) {
-  if (state == nullptr)
-    return flagcxInvalidArgument;
-  state->dagDiagnosticsEnabled = false;
-  const char *enabled = flagcxGetEnv("FLAGCX_STREAM_VALUE_DIAGNOSTICS");
-  if (enabled == nullptr || strcmp(enabled, "1") != 0)
-    return flagcxSuccess;
-  if (state->numDagNodes < 0)
-    return flagcxInvalidArgument;
-  if (state->numDagNodes == 0)
-    return flagcxSuccess;
-  const size_t count = static_cast<size_t>(state->numDagNodes);
-  if (count >
-      std::numeric_limits<size_t>::max() / kUniRunnerDagDiagnosticStride)
-    return flagcxInvalidArgument;
-  if (state->dagDiagnosticHost != nullptr &&
-      (!state->dagDiagnosticAllocated ||
-       state->dagDiagnosticCapacity < count)) {
-    flagcxResult_t result = releaseUniRunnerDagDiagnostics(state);
-    if (result != flagcxSuccess)
-      return result;
-  }
-  if (state->dagDiagnosticHost == nullptr) {
-    flagcxResult_t result = deviceAdaptor->deviceMalloc(
-        &state->dagDiagnosticHost, count * kUniRunnerDagDiagnosticStride,
-        flagcxMemHost, nullptr);
-    if (result != flagcxSuccess)
-      return result;
-    if (state->dagDiagnosticHost == nullptr)
-      return flagcxSystemError;
-    state->dagDiagnosticAllocated = true;
-    state->dagDiagnosticCapacity = count;
-  }
-  if (state->dagDiagnosticDevice == nullptr) {
-    flagcxResult_t result = deviceAdaptor->hostGetDevicePointer(
-        &state->dagDiagnosticDevice, state->dagDiagnosticHost);
-    if (result != flagcxSuccess)
-      return result;
-    if (state->dagDiagnosticDevice == nullptr)
-      return flagcxSystemError;
-  }
-  memset(state->dagDiagnosticHost, 0, count * kUniRunnerDagDiagnosticStride);
-  state->dagDiagnosticRank = rank;
-  state->dagDiagnosticsEnabled = true;
-  return flagcxSuccess;
-}
-
-flagcxResult_t publishUniRunnerDagDone(flagcxUniRunnerState *state, int nodeIdx,
-                                       flagcxStream_t stream) {
-  if (state == nullptr || nodeIdx < 0 || nodeIdx >= state->numDagNodes ||
-      static_cast<size_t>(nodeIdx) >= state->streamFlagsSize ||
-      state->streamFlags == nullptr || state->streamFlags[nodeIdx] == nullptr)
-    return flagcxInvalidArgument;
-  // Validate diagnostics before publishing any work. Their storage belongs to
-  // the state and follows the same drain-before-reuse rule as streamFlags.
-  if (state->dagDiagnosticsEnabled &&
-      (state->dagDiagnosticDevice == nullptr ||
-       state->dagDiagnosticCapacity <= static_cast<size_t>(nodeIdx)))
-    return flagcxInvalidUsage;
-  flagcxResult_t result = deviceAdaptor->streamWriteValue64(
-      stream, state->streamFlags[nodeIdx], flagcxStreamFlagDone, 0);
-  if (result != flagcxSuccess || !state->dagDiagnosticsEnabled)
-    return result;
-  void *marker = static_cast<char *>(state->dagDiagnosticDevice) +
-                 static_cast<size_t>(nodeIdx) * kUniRunnerDagDiagnosticStride;
-  result = deviceAdaptor->streamWriteValue64(stream, marker, 1, 0);
-  TRACE(FLAGCX_UNIRUNNER,
-        "DAG diagnostic rank=%d node=%d stage=after-done-submit stream=%p "
-        "flag=%p device_marker=%p result=%d",
-        state->dagDiagnosticRank, nodeIdx, static_cast<void *>(stream),
-        state->streamFlags[nodeIdx], marker, result);
-  return result;
-}
-
 static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
                                         flagcxHeteroComm_t comm,
                                         uniRunnerDagNode *current) {
@@ -5117,10 +5020,8 @@ static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
 
   if (current->nodeType == uniRunnerDagNodeTypeP2p) {
     // Mark the node as submitted before wiring its completion dependency.
-    TRACE(FLAGCX_UNIRUNNER,
-          "rank %d p2p op %d streamWrite flag %d: PEND stream=%p flag=%p",
-          comm->rank, current->nodeIdx, current->nodeIdx,
-          static_cast<void *>(currentStream), flag);
+    TRACE(FLAGCX_UNIRUNNER, "rank %d p2p op %d streamWrite flag %d: PEND",
+          comm->rank, current->nodeIdx, current->nodeIdx);
     FLAGCXCHECK(deviceAdaptor->streamWriteValue64(currentStream, flag,
                                                   flagcxStreamFlagPend, 0));
     for (int i = 0; i < current->numParents; i++) {
@@ -5177,14 +5078,10 @@ static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
       return result;
     }
 
-    TRACE(FLAGCX_UNIRUNNER,
-          "rank %d p2p op %d streamWrite flag %d: DONE stream=%p flag=%p",
-          comm->rank, current->nodeIdx, current->nodeIdx,
-          static_cast<void *>(currentStream), flag);
-    flagcxResult_t doneResult =
-        publishUniRunnerDagDone(runnerState, current->nodeIdx, currentStream);
-    if (doneResult != flagcxSuccess)
-      return doneResult;
+    TRACE(FLAGCX_UNIRUNNER, "rank %d p2p op %d streamWrite flag %d: DONE",
+          comm->rank, current->nodeIdx, current->nodeIdx);
+    FLAGCXCHECK(deviceAdaptor->streamWriteValue64(currentStream, flag,
+                                                  flagcxStreamFlagDone, 0));
   } else if (current->nodeType == uniRunnerDagNodeTypeCpy) {
     TRACE(FLAGCX_UNIRUNNER, "rank %d cpy op %d streamWrite flag %d: PEND",
           comm->rank, current->nodeIdx, current->nodeIdx);
@@ -5218,10 +5115,8 @@ static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
     // Write flag to stream
     TRACE(FLAGCX_UNIRUNNER, "rank %d cpy op %d streamWrite flag %d: DONE",
           comm->rank, current->nodeIdx, current->nodeIdx);
-    flagcxResult_t doneResult = publishUniRunnerDagDone(
-        runnerState, current->nodeIdx, runnerState->cpyStream);
-    if (doneResult != flagcxSuccess)
-      return doneResult;
+    FLAGCXCHECK(deviceAdaptor->streamWriteValue64(runnerState->cpyStream, flag,
+                                                  flagcxStreamFlagDone, 0));
   } else {
     return flagcxSystemError;
   }
@@ -6547,13 +6442,6 @@ prepareStaticRedExecution(flagcxHeteroComm_t hcomm,
     result = flagcxInternalError;
     goto fail;
   }
-  if (runnerState->dagDiagnosticsEnabled) {
-#if defined(USE_MUSA_ADAPTOR)
-    for (size_t i = 0; i < redTasks; ++i)
-      triggers[i].value[flagcxStaticRedDiagnosticWord] =
-          uint64_t(flagcxStaticRedDiagnosticPrepared) << 32 | UINT32_MAX;
-#endif
-  }
 
   if (schedule->numNetRedTasks != 0 && schedule->numNetRedTasks < redTasks) {
     const size_t localTasks = redTasks - schedule->numNetRedTasks;
@@ -6632,107 +6520,6 @@ enum uniRunnerStaticStreamIndex {
   uniRunnerStaticNoFailedStream = -1,
 };
 
-struct uniRunnerStaticStreamTrace {
-  int lastResult[uniRunnerStaticNumStreams] = {-1, -1, -1, -1};
-  std::chrono::steady_clock::time_point lastTime[uniRunnerStaticNumStreams]{};
-
-  void queryBegin(flagcxUniRunnerState *state, const char *phase, int index,
-                  flagcxStream_t stream) {
-    if (lastResult[index] == -1 &&
-        __atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
-            FLAGCX_LOG_TRACE &&
-        (flagcxDebugMask & FLAGCX_UNIRUNNER) != 0)
-      TRACE(FLAGCX_UNIRUNNER,
-            "static stream state=%p phase=%s stream_index=%d stream=%p "
-            "stage=query-enter",
-            static_cast<void *>(state), phase, index,
-            static_cast<void *>(stream));
-  }
-
-  void queryEnd(flagcxUniRunnerState *state, const char *phase, int index,
-                flagcxStream_t stream, flagcxResult_t result) {
-    if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) <
-            FLAGCX_LOG_TRACE ||
-        (flagcxDebugMask & FLAGCX_UNIRUNNER) == 0)
-      return;
-    const auto now = std::chrono::steady_clock::now();
-    if (lastResult[index] == static_cast<int>(result) &&
-        now - lastTime[index] < std::chrono::seconds(5))
-      return;
-    static const char *names[] = {"red", "copy", "ipc_comm", "net_comm"};
-    TRACE(FLAGCX_UNIRUNNER,
-          "static stream state=%p phase=%s stream_index=%d stream_name=%s "
-          "stream=%p stage=query-return result=%d",
-          static_cast<void *>(state), phase, index, names[index],
-          static_cast<void *>(stream), result);
-    lastResult[index] = result;
-    lastTime[index] = now;
-  }
-};
-
-struct uniRunnerDagDiagnosticTrace {
-  bool first = true;
-  std::chrono::steady_clock::time_point last{};
-
-  void sample(flagcxUniRunnerState *state, bool final = false) {
-    if (!state->dagDiagnosticsEnabled ||
-        __atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) <
-            FLAGCX_LOG_TRACE ||
-        (flagcxDebugMask & FLAGCX_UNIRUNNER) == 0)
-      return;
-    const auto now = std::chrono::steady_clock::now();
-    if (!first && !final && now - last < std::chrono::seconds(5))
-      return;
-    for (int i = 0; i < state->numDagNodes; ++i) {
-      const auto &node = state->dagNodes[i];
-      if (node.nodeType != uniRunnerDagNodeTypeP2p &&
-          node.nodeType != uniRunnerDagNodeTypeCpy)
-        continue;
-      auto *marker = reinterpret_cast<uint64_t *>(
-          static_cast<char *>(state->dagDiagnosticHost) +
-          static_cast<size_t>(i) * kUniRunnerDagDiagnosticStride);
-      TRACE(FLAGCX_UNIRUNNER,
-            "DAG diagnostic rank=%d node=%d flag=%p after_done=%llu "
-            "host_marker=%p final=%d",
-            state->dagDiagnosticRank, i, state->streamFlags[i],
-            static_cast<unsigned long long>(
-                __atomic_load_n(marker, __ATOMIC_ACQUIRE)),
-            static_cast<void *>(marker), final);
-    }
-    if (state->fifo != nullptr && state->fifo->buffer != nullptr) {
-      auto *triggers = reinterpret_cast<flagcxReduceTrigger *>(
-          state->fifo->buffer + flagcxFifoIdxData);
-      const size_t count = std::min(
-          state->dagPlan.numRedTasks,
-          static_cast<size_t>(state->fifo->buffer[flagcxFifoIdxCapacity]));
-      static const char *stages[] = {"disabled",  "prepared", "waiting",
-                                     "computing", "complete", "aborted"};
-      for (size_t i = 0; i < count; ++i) {
-        const uint64_t word =
-            __atomic_load_n(triggers[i].value + flagcxStaticRedDiagnosticWord,
-                            __ATOMIC_ACQUIRE);
-        const uint32_t stage = static_cast<uint32_t>(word >> 32);
-        if (stage == flagcxStaticRedDiagnosticDisabled ||
-            (!first && !final &&
-             (stage == flagcxStaticRedDiagnosticPrepared ||
-              stage == flagcxStaticRedDiagnosticComplete)))
-          continue;
-        TRACE(FLAGCX_UNIRUNNER,
-              "RED diagnostic rank=%d trigger=%zu phase=%s phase_id=%u "
-              "parent_flag=0x%llx observed=%u output_flag=0x%llx final=%d",
-              state->dagDiagnosticRank, i,
-              stage <= flagcxStaticRedDiagnosticAborted ? stages[stage]
-                                                        : "unknown",
-              stage, static_cast<unsigned long long>(triggers[i].value[4]),
-              static_cast<uint32_t>(word),
-              static_cast<unsigned long long>(triggers[i].value[5]), final);
-      }
-    }
-    first = false;
-    last = now;
-  }
-};
-
 static flagcxResult_t
 repairUniRunnerStaticFlags(flagcxUniRunnerState *runnerState,
                            flagcxStream_t stream) {
@@ -6760,7 +6547,6 @@ pollUniRunnerStaticStreams(flagcxUniRunnerState *runnerState,
       runnerState->ipcCommStream, runnerState->netCommStream};
   bool complete[uniRunnerStaticNumStreams] = {};
   size_t remaining = uniRunnerStaticNumStreams;
-  uniRunnerStaticStreamTrace trace;
   if (knownCompleteStream >= 0 &&
       knownCompleteStream < uniRunnerStaticNumStreams) {
     complete[knownCompleteStream] = true;
@@ -6774,14 +6560,11 @@ pollUniRunnerStaticStreams(flagcxUniRunnerState *runnerState,
       if (complete[streamIdx]) {
         continue;
       }
-      trace.queryBegin(runnerState, "drain", streamIdx, streams[streamIdx]);
       flagcxResult_t queryResult =
           streamIdx == uniRunnerStaticNetCommStream &&
                   streams[streamIdx] == NULL
               ? flagcxSuccess
               : deviceAdaptor->streamQuery(streams[streamIdx]);
-      trace.queryEnd(runnerState, "drain", streamIdx, streams[streamIdx],
-                     queryResult);
       if (queryResult == flagcxInProgress) {
         continue;
       }
@@ -6882,24 +6665,18 @@ waitForStaticStreamCompletion(flagcxUniRunnerState *runnerState,
       runnerState->ipcCommStream, runnerState->netCommStream};
   bool complete[uniRunnerStaticNumStreams] = {};
   size_t remaining = uniRunnerStaticNumStreams;
-  uniRunnerStaticStreamTrace trace;
-  uniRunnerDagDiagnosticTrace dagTrace;
   while (remaining != 0) {
-    dagTrace.sample(runnerState);
     bool madeProgress = false;
     for (int streamIdx = 0; streamIdx < uniRunnerStaticNumStreams;
          ++streamIdx) {
       if (complete[streamIdx]) {
         continue;
       }
-      trace.queryBegin(runnerState, "wait", streamIdx, streams[streamIdx]);
       flagcxResult_t queryResult =
           streamIdx == uniRunnerStaticNetCommStream &&
                   streams[streamIdx] == NULL
               ? flagcxSuccess
               : deviceAdaptor->streamQuery(streams[streamIdx]);
-      trace.queryEnd(runnerState, "wait", streamIdx, streams[streamIdx],
-                     queryResult);
       if (queryResult == flagcxSuccess) {
         complete[streamIdx] = true;
         --remaining;
@@ -6917,7 +6694,6 @@ waitForStaticStreamCompletion(flagcxUniRunnerState *runnerState,
       sched_yield();
     }
   }
-  dagTrace.sample(runnerState, true);
   return flagcxSuccess;
 }
 
@@ -6946,8 +6722,6 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
     if (initResult == flagcxSuccess && streamValueSupported)
       initResult = streamValueBufferPool.reserve(p2pNodes);
   }
-  if (initResult == flagcxSuccess)
-    initResult = prepareUniRunnerDagDiagnostics(&state, comm->rank);
   if (consensusComm != nullptr) {
     flagcxResult_t common = flagcxSuccess;
     FLAGCXCHECK(
@@ -7075,22 +6849,14 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
      defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (numTriggers != 0) {
-    TRACE(FLAGCX_UNIRUNNER,
-          "static RED rank=%d state=%p stage=kernel-launch-enter "
-          "stream=%p triggers=%zu blocks=%zu threads=%llu",
-          hcomm->rank, static_cast<void *>(runnerState),
-          static_cast<void *>(runnerState->redStream), numTriggers,
-          schedule.numRedBlocks,
-          static_cast<unsigned long long>(runnerState->uniRunnerNThreads));
+
     flagcxResult_t launchResult = flagcxLaunchStaticReduceKernel(
         hcomm->uniRunnerFifoBuffer, numTriggers,
         static_cast<size_t>(runnerState->uniRunnerNThreads),
         schedule.numRedBlocks, maxExecutorBlocks, runnerState->avgDivisor,
         runnerState->redStream, schedule.numNetRedTasks,
         schedule.numNetRedBlocks);
-    TRACE(FLAGCX_UNIRUNNER,
-          "static RED rank=%d state=%p stage=kernel-launch-return result=%d",
-          hcomm->rank, static_cast<void *>(runnerState), launchResult);
+
     if (launchResult != flagcxSuccess) {
       // A runtime launch API may report an earlier asynchronous error even if
       // this executor was accepted. Abort and queue flag repair behind it on
@@ -7104,29 +6870,19 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   }
 #endif
 
-  TRACE(FLAGCX_UNIRUNNER,
-        "static RED rank=%d state=%p stage=host-dag-submit-enter", hcomm->rank,
-        static_cast<void *>(runnerState));
   flagcxResult_t result = submitStaticHostDag(runnerState, hcomm);
-  TRACE(FLAGCX_UNIRUNNER,
-        "static RED rank=%d state=%p stage=host-dag-submit-return result=%d",
-        hcomm->rank, static_cast<void *>(runnerState), result);
+
   if (result != flagcxSuccess) {
     result = abortAndDrainStaticExecution(runnerState, NULL, result);
   } else if (numTriggers == 0) {
     // Host-only DAGs have no persistent executor that can fail while waiting
     // for another stream. Avoid the multi-stream query loop on this latency-
     // sensitive path; every dependency-producing operation is already queued.
-    uniRunnerDagDiagnosticTrace dagTrace;
-    dagTrace.sample(runnerState);
     result = drainUniRunnerStreams(runnerState, flagcxSuccess);
-    dagTrace.sample(runnerState, true);
   } else {
     result = waitForStaticStreamCompletion(runnerState, NULL);
   }
-  TRACE(FLAGCX_UNIRUNNER,
-        "static RED rank=%d state=%p stage=stream-completion-return result=%d",
-        hcomm->rank, static_cast<void *>(runnerState), result);
+
   return result;
 }
 

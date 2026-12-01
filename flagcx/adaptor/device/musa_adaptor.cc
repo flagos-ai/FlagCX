@@ -50,55 +50,6 @@ static void traceMusaQueryError(const char *api, const void *wrapper,
         wrapper, native, static_cast<int>(error), musaGetErrorString(error));
 }
 
-// Diagnostics must not switch the calling thread's context, initialize a new
-// device, or turn logging/getter failures into operation failures.
-static void traceMusaObject(const char *api, const void *wrapper,
-                            const void *native, flagcxStream_t stream,
-                            musaError_t result, unsigned int flags = 0) {
-  const char *enabled = flagcxGetEnv("FLAGCX_STREAM_VALUE_DIAGNOSTICS");
-  if (enabled == nullptr || strcmp(enabled, "1") != 0 ||
-      __atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) < FLAGCX_LOG_TRACE ||
-      flagcxDebugMask == 0)
-    return;
-  const bool query = strcmp(api, "event-query") == 0;
-  if (query) {
-    struct Entry {
-      const void *wrapper = nullptr;
-      const void *native = nullptr;
-      musaError_t result = musaSuccess;
-      std::chrono::steady_clock::time_point time{};
-    };
-    static thread_local Entry entries[64];
-    static thread_local unsigned int next = 0;
-    const auto now = std::chrono::steady_clock::now();
-    Entry *slot = nullptr;
-    for (auto &entry : entries) {
-      if (entry.wrapper == wrapper && entry.native == native) {
-        slot = &entry;
-        break;
-      }
-    }
-    if (slot == nullptr)
-      slot = &entries[next++ % 64];
-    if (slot->wrapper == wrapper && slot->native == native &&
-        slot->result == result && now - slot->time < std::chrono::seconds(5))
-      return;
-    *slot = {wrapper, native, result, now};
-  }
-  int device = -1;
-  MUcontext context = nullptr;
-  const musaError_t deviceResult = musaGetDevice(&device);
-  const MUresult contextResult = muCtxGetCurrent(&context);
-  TRACE(FLAGCX_ALL,
-        "MUSA object api=%s wrapper=%p native_handle=%p stream=%p "
-        "native_stream=%p device=%d device_result=%d context=%p "
-        "context_result=%d native_result=%d flags=%u",
-        api, wrapper, native, static_cast<void *>(stream),
-        stream == nullptr ? nullptr : static_cast<void *>(stream->base), device,
-        static_cast<int>(deviceResult), static_cast<void *>(context),
-        static_cast<int>(contextResult), static_cast<int>(result), flags);
-}
-
 flagcxResult_t musaAdaptorDeviceSynchronize() {
   DEVCHECK(musaDeviceSynchronize());
   return flagcxSuccess;
@@ -287,17 +238,12 @@ flagcxResult_t musaAdaptorStreamCreate(flagcxStream_t *stream) {
   flagcxCalloc(stream, 1);
   DEVCHECK(musaStreamCreateWithFlags((musaStream_t *)(*stream),
                                      musaStreamNonBlocking));
-  traceMusaObject("stream-create", *stream, (*stream)->base, *stream,
-                  musaSuccess, musaStreamNonBlocking);
   return flagcxSuccess;
 }
 
 flagcxResult_t musaAdaptorStreamDestroy(flagcxStream_t stream) {
   if (stream != NULL) {
-    const musaError_t result = musaStreamDestroy(stream->base);
-    traceMusaObject("stream-destroy", stream, stream->base, stream, result);
-    if (result != musaSuccess)
-      return flagcxUnhandledDeviceError;
+    DEVCHECK(musaStreamDestroy(stream->base));
     free(stream);
     stream = NULL;
   }
@@ -351,14 +297,8 @@ flagcxResult_t musaAdaptorStreamQuery(flagcxStream_t stream) {
 flagcxResult_t musaAdaptorStreamWaitEvent(flagcxStream_t stream,
                                           flagcxEvent_t event) {
   if (stream != NULL && event != NULL) {
-    traceMusaObject("stream-wait-event-enter", event, event->base, stream,
-                    static_cast<musaError_t>(-1), musaEventWaitDefault);
-    const musaError_t result =
-        musaStreamWaitEvent(stream->base, event->base, musaEventWaitDefault);
-    traceMusaObject("stream-wait-event-return", event, event->base, stream,
-                    result, musaEventWaitDefault);
-    if (result != musaSuccess)
-      return flagcxUnhandledDeviceError;
+    DEVCHECK(
+        musaStreamWaitEvent(stream->base, event->base, musaEventWaitDefault));
   }
   return flagcxSuccess;
 }
@@ -374,10 +314,7 @@ flagcxResult_t musaAdaptorEventCreate(flagcxEvent_t *event,
   const unsigned int flags = (eventType == flagcxEventDefault)
                                  ? musaEventDefault
                                  : musaEventDisableTiming;
-  const musaError_t result = musaEventCreateWithFlags(&wrapper->base, flags);
-  traceMusaObject("event-create", wrapper, wrapper->base, nullptr, result,
-                  flags);
-  if (result != musaSuccess) {
+  if (musaEventCreateWithFlags(&wrapper->base, flags) != musaSuccess) {
     free(wrapper);
     return flagcxUnhandledDeviceError;
   }
@@ -387,10 +324,7 @@ flagcxResult_t musaAdaptorEventCreate(flagcxEvent_t *event,
 
 flagcxResult_t musaAdaptorEventDestroy(flagcxEvent_t event) {
   if (event != NULL) {
-    const musaError_t result = musaEventDestroy(event->base);
-    traceMusaObject("event-destroy", event, event->base, nullptr, result);
-    if (result != musaSuccess)
-      return flagcxUnhandledDeviceError;
+    DEVCHECK(musaEventDestroy(event->base));
     free(event);
     event = NULL;
   }
@@ -400,14 +334,12 @@ flagcxResult_t musaAdaptorEventDestroy(flagcxEvent_t event) {
 flagcxResult_t musaAdaptorEventRecord(flagcxEvent_t event,
                                       flagcxStream_t stream) {
   if (event != NULL) {
-    const musaError_t result =
-        stream != nullptr ? musaEventRecordWithFlags(event->base, stream->base,
-                                                     musaEventRecordDefault)
-                          : musaEventRecordWithFlags(event->base);
-    traceMusaObject("event-record", event, event->base, stream, result,
-                    musaEventRecordDefault);
-    if (result != musaSuccess)
-      return flagcxUnhandledDeviceError;
+    if (stream != NULL) {
+      DEVCHECK(musaEventRecordWithFlags(event->base, stream->base,
+                                        musaEventRecordDefault));
+    } else {
+      DEVCHECK(musaEventRecordWithFlags(event->base));
+    }
   }
   return flagcxSuccess;
 }
@@ -423,7 +355,6 @@ flagcxResult_t musaAdaptorEventQuery(flagcxEvent_t event) {
   flagcxResult_t res = flagcxSuccess;
   if (event != NULL) {
     musaError error = musaEventQuery(event->base);
-    traceMusaObject("event-query", event, event->base, nullptr, error);
     if (error == musaSuccess) {
       res = flagcxSuccess;
     } else if (error == musaErrorNotReady) {

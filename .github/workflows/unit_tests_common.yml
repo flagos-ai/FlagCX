@@ -57,8 +57,7 @@ jobs:
   unit_test:
     name: ${{ needs.load_config.outputs.display_name }} / ${{ matrix.suite }}
     needs: load_config
-    # Focus MUSA hardware validation on the UniRunner experimental matrix.
-    if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin' && inputs.platform != 'mthreads'
+    if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'
     timeout-minutes: ${{ inputs.cpp_coverage && 65 || 50 }}
     strategy:
       fail-fast: false
