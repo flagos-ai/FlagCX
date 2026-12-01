@@ -4,9 +4,10 @@
 #
 # Prints the usable SHMEM_HOME on stdout and exits 0, or prints the paths it
 # checked to stderr and exits 1.  A candidate must carry <shmem.h> (what the
-# adaptor and the test kernels compile against) and libshmem (the link + rpath
-# target).  The version file, when present, goes to stderr so a CI log pins
-# what actually ran without polluting the stdout contract.
+# adaptor and the test kernels compile against), libshmem (the link + rpath
+# target), and must compile a device translation unit: the 1.6.0 pip wheel
+# carries shmem.h/include/device/libshmem.so yet cannot compile <shmem.h> as
+# device code, so the file checks alone are not a usable signal.
 #
 # The flagos runtime images install cann-shmem as a Python wheel: the headers
 # and libshmem.so sit in site-packages/shmem, and libshmem.so is at the package
@@ -14,6 +15,14 @@
 # instead of pinning one layout.
 
 set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd "$script_dir/../../.." && pwd)
+# The wheel ships include/ and src/device only, but the shipped
+# src/device/gm2gm/engine/shmem_device_udma.hpp includes
+# "../host_device/shmemi_host_device_constant.h". The compat tree supplies that
+# one header; its root goes LAST so a source install's own copy still wins.
+shmem_compat_root=$repo_root/flagcx/adaptor/shmem/shmem_compat/src/device
 
 candidates=("${SHMEM_HOME:-}" /usr/local/Ascend/shmem/latest /data/shmem/install/shmem
             /flagos/lib/python3.12/site-packages/shmem)
@@ -33,6 +42,56 @@ for site_dir in /opt/flagos-runtime/*/lib/python3.*/site-packages; do
   fi
 done
 
+# Device-compilation probe on the vendor tree the build will use. bisheng is
+# resolved the way makefiles/ascend.mk resolves it, so this runs wherever the
+# device build runs; with no device compiler there is nothing to prove, and the
+# build itself fails later if one is really missing.
+shmem_device_probe() {
+  local dir=$1 bisheng= c
+  if [[ -n "${DEVICE_HOME:-}" ]]; then
+    for c in "$DEVICE_HOME"/aarch64-linux/bin/bisheng \
+             "$DEVICE_HOME"/x86_64-linux/bin/bisheng \
+             "$DEVICE_HOME"/compiler/bin/bisheng; do
+      if [[ -x "$c" ]]; then bisheng=$c; break; fi
+    done
+  fi
+  if [[ -z "$bisheng" ]]; then
+    bisheng=$(command -v bisheng || true)
+  fi
+  if [[ -z "$bisheng" ]]; then
+    echo "no bisheng found; skipping the shmem device compile probe" >&2
+    return 0
+  fi
+
+  local probe_dir probe_rc=0
+  probe_dir=$(mktemp -d) || return 1
+  cat > "$probe_dir/probe.asc" <<'EOF'
+#include <shmem.h>
+#include "gm2gm/engine/shmem_device_mte.hpp"
+#include "gm2gm/shmem_device_cc.h"
+EOF
+  local -a includes=(-I"$dir/include" -I"$dir/include/device"
+                     -I"$dir/src/device" -I"$dir/src")
+  if [[ -d "$shmem_compat_root" ]]; then
+    includes+=(-I"$shmem_compat_root")
+  fi
+  if [[ -d "${DEVICE_HOME:-}/include" ]]; then
+    includes+=(-I"$DEVICE_HOME/include")
+  fi
+  # Ascend C headers, same candidates makefiles/ascend.mk adds.
+  for c in "${DEVICE_HOME:-}/aarch64-linux/include/ascendc" \
+           "${DEVICE_HOME:-}/include/ascendc" \
+           "${DEVICE_HOME:-}/compiler/include/ascendc"; do
+    if [[ -d "$c" ]]; then includes+=(-I"$c"); fi
+  done
+  local soc=${ASCEND_SOC:-${DEVICE_BITCODE_ARCH:-Ascend910_9382}}
+  "$bisheng" -x asc --npu-soc="$soc" --cce-auto-infer-kernel-type=false \
+    -std=c++17 -O2 -c "${includes[@]}" "$probe_dir/probe.asc" \
+    -o "$probe_dir/probe.o" || probe_rc=$?
+  rm -rf "$probe_dir"
+  return "$probe_rc"
+}
+
 for dir in "${candidates[@]}"; do
   [[ -n "$dir" && -d "$dir" ]] || continue
   [[ -r "$dir/include/shmem.h" ]] || continue
@@ -40,10 +99,20 @@ for dir in "${candidates[@]}"; do
   # against; a host-only tree cannot build the shmem leg.
   [[ -d "$dir/include/device" ]] || continue
   if [[ -e "$dir/lib/libshmem.so" || -e "$dir/libshmem.so" ]]; then
+    if ! shmem_device_probe "$dir"; then
+      echo "cann-shmem candidate $dir cannot compile a device translation unit" >&2
+      continue
+    fi
     if [[ -r "$dir/VERSION" ]]; then
       echo "cann-shmem VERSION: $(head -n 1 "$dir/VERSION")" >&2
     elif [[ -r "$dir/version.info" ]]; then
       grep -E '^(SHMEM Version|CANN Version)' "$dir/version.info" >&2 || true
+    fi
+    header=$(find "$dir" -name shmemi_host_device_constant.h -print -quit 2>/dev/null || true)
+    if [[ -n "$header" ]]; then
+      echo "shmemi_host_device_constant.h: $header" >&2
+    elif [[ -d "$shmem_compat_root" ]]; then
+      echo "shmemi_host_device_constant.h: absent under $dir; compiled through the FlagCX shmem_compat fallback" >&2
     fi
     echo "$dir"
     exit 0

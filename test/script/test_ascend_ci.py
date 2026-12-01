@@ -298,11 +298,14 @@ flagcx_ci_validate_rdma() { return 0; }
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             # The wheel is found through site.getsitepackages(), so the fake
-            # python3 is what points the probe at the temporary tree.
+            # python3 is what points the probe at the temporary tree. The fake
+            # bisheng keeps the device-compile gate out of this layout test.
             self.script(bin_dir / "python3", f'printf "%s\\n" "{site.as_posix()}"\n')
+            self.script(bin_dir / "bisheng", 'exit 0\n')
             env = {**os.environ, "BASH_ENV": "",
                    "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
-            env.pop("SHMEM_HOME", None)
+            for name in ("SHMEM_HOME", "DEVICE_HOME"):
+                env.pop(name, None)
             result = subprocess.run(
                 ["bash", str(CI / "check_shmem.sh")],
                 env=env, capture_output=True, text=True,
@@ -310,6 +313,49 @@ flagcx_ci_validate_rdma() { return 0; }
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(Path(result.stdout.strip()), package)
             self.assertIn("CANN Version : 9.0.0", result.stderr)
+
+    def test_check_shmem_requires_a_device_compilable_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            site = tmp / "site"
+            package = site / "shmem"
+            (package / "include" / "device").mkdir(parents=True)
+            (package / "include" / "shmem.h").write_text("")
+            (package / "libshmem.so").write_text("")
+            (package / "version.info").write_text("SHMEM Version : 1.6.0\n")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            self.script(bin_dir / "python3", f'printf "%s\\n" "{site.as_posix()}"\n')
+            log = tmp / "bisheng.log"
+            log.write_text("")
+            # The probe compiles through the vendor roots and then the
+            # shmem_compat fallback, so its argv is the contract under test.
+            self.script(bin_dir / "bisheng",
+                        'printf "%s\\n" "$*" >> "$BISHENG_LOG"\n'
+                        'exit "${FAKE_BISHENG_RC:-0}"\n')
+            env = {**os.environ, "BASH_ENV": "",
+                   "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                   "BISHENG_LOG": str(log)}
+            for name in ("SHMEM_HOME", "DEVICE_HOME"):
+                env.pop(name, None)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = log.read_text()
+            self.assertIn(f"-I{package}/src/device", argv)
+            self.assertIn(
+                f"-I{ROOT}/flagcx/adaptor/shmem/shmem_compat/src/device", argv)
+            self.assertIn("shmem_compat fallback", result.stderr)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env={**env, "FAKE_BISHENG_RC": "1"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot compile a device translation unit",
+                          result.stderr)
 
     def shmem_harness(self, tmp):
         scripts = tmp / ".github/scripts"
@@ -346,6 +392,7 @@ flagcx_ci_validate_rdma() { return 0; }
             found_bin.mkdir()
             self.script(found_bin / "python3",
                         f'printf "%s\\n" "{site.as_posix()}"\n')
+            self.script(found_bin / "bisheng", 'exit 0\n')
             missing_bin = tmp / "missing-bin"
             missing_bin.mkdir()
             self.script(missing_bin / "python3",
