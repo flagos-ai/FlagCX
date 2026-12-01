@@ -178,7 +178,8 @@ static flagcxResult_t groupReadyStream(flagcxSemaphore *semaphore,
   if (*launchEvent == NULL) {
     *launchStream = (*operationStream);
     *launchEvent = readyEvent;
-  } else {
+  } else if (*launchStream != *operationStream) {
+    // Same-wrapper readiness is already ordered on the launch stream.
     {
       flagcxResult_t cleanupStatus =
           (deviceAdaptor->streamWaitEvent(*launchStream, readyEvent));

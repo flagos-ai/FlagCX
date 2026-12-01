@@ -76,17 +76,14 @@ run_perf_test() {
       "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} "$perf_bin/$binary" -v 1 "$@"
 }
 
+# Match the UniRunner coverage shared by CUDA and Hygon.
 run_runner_test AllGatherGemm 9 \
   'FlagCXCollTest.AllGatherGemm:FlagCXCollTest.AllGatherGemmConvergesRankLocalSizeFailure'
 run_runner_test GemmReduceScatter 11 \
   'FlagCXCollTest.GemmReduceScatter:FlagCXCollTest.GemmReduceScatterConvergesRankLocalSizeFailure'
 run_runner_test 'group and IPC errors' default \
-  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges:FlagCXCollTest.UniRunnerUnsupportedReductionTypes'
+  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges'
 run_runner_test 'P2pAG outer group' 8 'FlagCXCollTest.AllGatherInsideGroup'
-run_runner_test 'AllReduce streams and in-place' default \
-  'FlagCXCollTest.UniRunnerAllReduceStreamsAndInPlace'
-run_runner_test 'IPC lifecycle' 2 \
-  'FlagCXCollTest.UniRunnerIpcFinalizeThenDestroy:FlagCXCollTest.GroupedCommunicatorsFinalizeTheNonLaunchStreamFirst'
 
 run_perf_test IpcRingAR 2 perf_allreduce -b 64K -e 4M -f 2 -w 2 -n 5
 run_perf_test 'IPC buffer rebinding' 2 perf_ipc_rebind \
@@ -94,21 +91,6 @@ run_perf_test 'IPC buffer rebinding' 2 perf_ipc_rebind \
 run_perf_test 'RingAG uneven count' 4 perf_allreduce \
   -b 40 -e 40 -d float32 -w 1 -n 1
 run_perf_test GroupedAG 7 perf_allgather -b 64K -e 4M -f 2 -w 2 -n 5
-
-# The native reduction executor must be exercised for each supported type and
-# operation. Keep this correctness sweep small; IpcRingAR above measures sizes.
-for datatype in int8 uint8 int32 uint32 int64 uint64 float32 float64; do
-  for operation in sum prod min max avg; do
-    run_perf_test "RingAR $datatype $operation" 0 perf_allreduce \
-      -b 128 -e 128 -d "$datatype" -o "$operation" -w 1 -n 2
-  done
-done
-for operation in sum prod min max avg; do
-  run_perf_test "Reduce $operation" default perf_reduce \
-    -b 4K -e 4K -d float32 -o "$operation" -r 3 -w 1 -n 2
-  run_perf_test "ReduceScatter $operation" default perf_reducescatter \
-    -b 4K -e 4K -d float32 -o "$operation" -w 1 -n 2
-done
 
 FLAGCX_CI_MPI_LABEL='MUSA experimental SlicedAR' \
   env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \

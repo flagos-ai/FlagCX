@@ -354,13 +354,6 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   std::map<int, int> stepInfo;
   std::vector<std::pair<int, int>> steps;
   std::vector<flagcxEvent_t> events;
-  // A group can be polled by several proxy threads. Contention only drops a
-  // diagnostic snapshot; it must never delay progress or semaphore retirement.
-  std::mutex traceMutex;
-  bool traceSeen = false;
-  std::array<uint64_t, 6> traceSnapshot{};
-  std::chrono::steady_clock::time_point traceTime{};
-
   flagcxStreamValueSemaphore()
       : counter(0), signals(nullptr), dSignals(nullptr),
         completionEvent(nullptr), completionState(0), completionUnsafe(false) {
@@ -373,8 +366,6 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   flagcxResult_t captureCancellationCompletion(flagcxStream_t stream) override;
 
   flagcxResult_t enqueueCompletion(flagcxStream_t launchStream);
-  void traceCompletion(const char *reason, int remaining, int state,
-                       bool queried, flagcxResult_t queryResult);
   void markCompletionDrained() {
     __atomic_store_n(&completionUnsafe, false, __ATOMIC_RELEASE);
     __atomic_store_n(&completionState, 2, __ATOMIC_RELEASE);

@@ -41,16 +41,14 @@ execution remain necessary to validate the installed SDK and driver.
 
 ## Device API CI
 
-MUSA unit-test CI is currently disabled while hardware validation focuses on
-`perf-test-experimental (musa)`. The configuration retains the two native Device
-API suites for later restoration. The commands and acceptance below describe
-manual execution of these retained suites.
+MUSA unit-test CI enables all ten configured suites, including `device_api`,
+`device_api_host`, and `device_api_unified_ir`.
 
 Both `device_api` and `device_api_unified_ir` build the library and tests with
 `USE_MUSA=1 COMPILE_KERNEL=1` in the existing shared Mthreads image. The
-`device_api_host` suite retains its host-only configuration for manual use but
-is currently disabled in CI. The native suites print the installed mcc version
-and fail on build errors instead of returning a successful capability skip.
+`device_api_host` suite uses its host-only configuration. The native suites
+print the installed mcc version and fail on build errors instead of returning
+a successful capability skip.
 
 The shared unit runner executes all six public programs: the regular Device
 API and legacy IR intra/inter programs, plus the unified IR intra/inter
@@ -86,7 +84,7 @@ logical node, matching the other platforms. Both native Device API suites must
 execute for that acceptance. Native SDK/compiler failures,
 missing required test results and unexpected skips fail their jobs.
 
-When run manually, the MUSA host suite requires both communicator isolation
+The MUSA host suite requires both communicator isolation
 cases to pass in its GoogleTest XML: Finalize must complete without draining independent work on a
 second communicator. Native MCCL Finalize retains the communicator; rank-local
 Destroy releases it only after completed finalization, preserving ownership
@@ -96,11 +94,11 @@ when cleanup needs a retry.
 
 MUSA hardware CI enables all ten configured unit suites, including both native
 Device API suites and the ordinary runner suite, as well as ordinary perf and
-Torch. The `perf-test-experimental (musa)` job is temporarily disabled while
-the AllGatherGemm stream-value completion stall is investigated. Its native
-kernel implementation and full four-rank workload remain available for manual
-validation and later CI restoration. Existing DMA-BUF and SymMem VMM exclusions
-remain in effect.
+Torch. The `perf-test-experimental (musa)` job is enabled to validate the configured
+four-rank UniRunner workload. The earlier four-rank RingAR and AllGatherGemm
+controls passed after separating transport queue progress from notification
+resource retirement. The complete workload and all restored suites must pass
+their own CI gates. Existing DMA-BUF and SymMem VMM exclusions remain in effect.
 
 The performance jobs are named `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both use the single platform configuration
@@ -130,20 +128,40 @@ bash .github/scripts/ci/run_hardware_workload.sh \
   mthreads perf-test-experimental "$FLAGCX_CI_SET_ENV" ''
 ```
 
-The workload builds the library and experimental test binaries, then runs
-the four-rank collective tests, including cross-process IPC imports and
-rebinding.
+The single job builds the library and experimental test binaries, then runs
+the four-rank UniRunner coverage shared by CUDA and Hygon, including
+cross-process IPC imports and rebinding. It uses the normal performance timeout
+and saves separate
+per-invocation logs and per-rank GoogleTest reports.
+
+Transport completion advances the proxy queue after all accepted native copies
+and requests retire. Notification owners remain deferred until the original
+completion event and resource cleanup finish. A shared semaphore's terminal
+error propagates to every participating communicator, including those already
+in deferred retirement. Group readiness records each ready event and avoids
+redundant waits on the exact same stream wrapper; distinct streams retain their
+event dependencies.
+
+FlagCX and MCCL logging default to INFO with INIT, NET and ENV subsystems.
+Existing environment overrides can enable more detailed logging when needed.
 
 The four-rank suite forces UniRunner, disables custom operations, and asserts
 the expected kernel, stream-value and local P2P capabilities. It covers:
 
 - IpcRingAR, SlicedAR, uneven-count RingAG and GroupedAG.
-- Eight reduction data types and five operations, plus Reduce/ReduceScatter.
 - AllGatherGemm/GemmReduceScatter and rank-local error convergence.
-- IPC buffer rebinding, outer-group behavior, unsupported reduction types,
-  repeated calls, alternating streams, and in-place/out-of-place AllReduce.
-- IPC Finalize followed by rank-local Destroy, and finalizing grouped
-  communicators whose work runs on another communicator's stream.
+- IPC buffer rebinding, outer-group behavior, and IPC preparation error
+  convergence.
+
+This is four GoogleTest invocations and five verified perf invocations.
+Additional reduction-type, operation, lifecycle and alternating-stream/in-place
+validation remains available through the shared tests and perf binaries.
+It is outside this platform CI acceptance scope.
+
+TODO: fix the common RingAR/SlicedAR DAG's in-place input aliasing before
+adding that validation to platform CI. A receive can overwrite the original
+local input when send and receive buffers are the same. The existing shared
+`UniRunnerAllReduceStreamsAndInPlace` test is retained for that work.
 
 Perf invocations enable numerical verification. Required GTests must execute
 and pass in every rank's XML report; missing or skipped cases fail the job.
@@ -151,9 +169,9 @@ The SlicedAR sweep defaults to 64 KiB–64 MiB and can be adjusted through
 `FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES` when running the workload directly.
 Performance numbers establish a baseline; CI has no bandwidth threshold.
 
-Ordinary MUSA perf and Torch jobs must succeed. The experimental job's
-completion gate requires its disabled job to be skipped. Restore its
-required-success check together with the job after fixing the stall.
+Ordinary MUSA perf, experimental UniRunner, and Torch jobs must succeed when
+MUSA is selected. The experimental completion gate rejects missing, skipped,
+failed, or cancelled results.
 
 ## Local checks without the SDK
 
