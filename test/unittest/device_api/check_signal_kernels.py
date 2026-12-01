@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from check_musa_signal_debug import check as check_musa_debug
 
 
 def definitions(source, name):
@@ -27,13 +26,6 @@ def definitions(source, name):
 
 def definition(source, name):
     return definitions(source, name)[0]
-
-
-def protocol_body(body):
-    # MUSA diagnostics only publish progress; ignore those calls when checking
-    # that reset, signal, wait and barrier semantics match the other backends.
-    body = re.sub(r',\s*FlagcxMusaSignalDebugRecord\s*\*\s*debug', '', body)
-    return re.sub(r'\bflagcxMusaSignalDebugMark\s*\([^;]*\);', '', body)
 
 
 def check_iluvatar_bridges(root, cxx, temporary, sanitizer):
@@ -90,6 +82,75 @@ def check_iluvatar_bridges(root, cxx, temporary, sanitizer):
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
     print('actual Iluvatar bridges: PASS (six overload pairs, all variants)', flush=True)
+
+
+def check_enflame_inter_launchers(root, cxx, temporary, sanitizer):
+    """Check main's real inter launchers against their dedicated host callers."""
+    declarations, launchers, calls = [], [], []
+    cases = [('device_api', 'launchKernelNetWaitSignalFlush', 'flagcxResult_t'),
+             ('device_ir', 'launchKernelNetWaitSignalFlushS', 'void'),
+             ('device_ir', 'launchKernelNetCounterPipelineS', 'void')]
+    for index, (unit, name, result) in enumerate(cases):
+        header = (root / f'test/kernel/include/{unit}.h').read_text()
+        declarations.append(re.search(
+            r'\b' + result + r'\s+' + name + r'\s*\([^;{}]*\);', header)[0])
+        source = (root / f'test/kernel/enflame/{unit}.tops').read_text()
+        launchers.append(result + ' ' + definition(source, name))
+        host = (root / f'test/unittest/device_api/enflame/test_{unit}_inter.cpp').read_text()
+        match = re.search(r'\b' + name + r'\s*\(', host)
+        end, depth = match.end(), 1
+        while depth:
+            depth += (host[end] == '(') - (host[end] == ')')
+            end += 1
+        call = host[match.start():end]
+        calls.append((f'  assert({call} == flagcxSuccess);' if result != 'void'
+                      else f'  {call};') + f'\n  assert(target == {index});')
+    code = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#define FLAGCX_IR_GLOBAL_PTR
+#define ECCL_INTER_GRID_DIM 1
+#define ECCL_INTER_BLOCK_DIM 1
+#define ECCL_INTER_THREAD_DIM 8
+using flagcxResult_t = int;
+using flagcxStream_t = void *;
+constexpr int flagcxSuccess = 0, flagcxInternalError = 1;
+struct flagcxDevComm { int rank; };
+using flagcxDevComm_t = flagcxDevComm *;
+int target = -1, launches = 0;
+void flagcxInterTestWaitSignalFlushKernel(flagcxDevComm dc) {
+  assert(dc.rank == 7); target = 0;
+}
+void kernelNetWaitSignalFlushS(const void *dc) {
+  assert(static_cast<const flagcxDevComm *>(dc)->rank == 7); target = 1;
+}
+void kernelNetCounterPipelineS(const void *dc, const void *src,
+                               const void *dst, size_t count) {
+  assert(static_cast<const flagcxDevComm *>(dc)->rank == 7);
+  assert(src != dst && src && dst && count == 19); target = 2;
+}
+template <int Grid, int Blocks, int Threads, class Kernel, class... Args>
+flagcxResult_t launchKernelExC(Kernel kernel, flagcxStream_t stream, Args... args) {
+  static_assert(Grid == 1 && Blocks == 1 && Threads == 8, "retain native launch");
+  assert(stream); ++launches; kernel(args...); return flagcxSuccess;
+}
+'''
+    code += '\n'.join(declarations + launchers) + r'''
+int main() {
+  flagcxDevComm dc{7}; flagcxDevComm_t devComm = &dc;
+  flagcxStream_t stream = &target;
+  const void *devCommPtr = &dc, *sendMemPtr = &target, *recvMemPtr = &launches;
+  size_t countPerPeer = 19;
+''' + '\n'.join(calls) + '\n  assert(launches == 3);\n}\n'
+    probe = temporary / 'enflame_inter_launchers.cpp'
+    binary = temporary / 'enflame_inter_launchers'
+    probe.write_text(code)
+    subprocess.run([cxx, '-std=c++11', '-O1', *sanitizer, str(probe),
+                    '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+    print('actual Enflame inter launchers: PASS '
+          '(public ABI, dedicated host calls, native 1x1x8 launch)', flush=True)
 
 
 def check_ascend(root, temporary, reference, args, sanitizer):
@@ -174,7 +235,8 @@ def check_ascend(root, temporary, reference, args, sanitizer):
   // The transport checks each 8-byte write; guards cover the host clear/copy.
   for (bool inter : {false, true})
     for (size_t requested : {size_t(1), size_t(16), size_t(64), size_t(128)}) {
-      size_t capacity = unifiedPayloadBufferBytes(requested, (inter ? 9 : 6) * ranks);
+      size_t capacity = deviceApiUnifiedBufferSize(requested, ranks, inter ? 9 : 6,
+                                                     kFlagcxTestPayloadGroups, kFlagcxTestUnifiedCtas);
       constexpr size_t guardWords = 8;
       assert(capacity >= kFlagcxTestS18PutValueBytes);
       assert(guardWords * sizeof(float) + capacity <= sizeof(recvData[0]));
@@ -236,8 +298,6 @@ def main():
     parser.add_argument('--sanitize', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
-    sanitizer = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
-    check_musa_debug(root, args.cxx, sanitizer)
     names = ['ipcAlltoAll', 'flagcxInterTestResetKernel',
              'flagcxInterTestPutSignalIncKernel',
              'flagcxInterTestPutSignalAddDecoupledKernel',
@@ -253,7 +313,7 @@ def main():
                                  ('musa', 'mu'), ('maca', 'cu')]:
         source = (root / f'test/kernel/{platform}/device_api.{extension}').read_text()
         bodies = ['void ' + definition(source, name) for name in names]
-        normalized = [re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', protocol_body(body))) for body in bodies]
+        normalized = [re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', body)) for body in bodies]
         if normalized_reference is not None and normalized != normalized_reference:
             raise ValueError(f'{platform}: legacy protocol differs from NVIDIA')
         normalized_reference = normalized
@@ -287,7 +347,7 @@ def main():
 
         # Ignore historical blank-line/comment differences between platforms.
         def normalize(body):
-            text = re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', protocol_body(body))).replace('\\', '')
+            text = re.sub(r'\s+', '', re.sub(r'//[^\n]*', '', body)).replace('\\', '')
             # PPU materializes macro arguments to work around its compiler.
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')
@@ -330,6 +390,7 @@ def main():
         binary = temporary / 'signal_kernel_sim'
         sanitizer = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
         check_iluvatar_bridges(root, args.cxx, temporary, sanitizer)
+        check_enflame_inter_launchers(root, args.cxx, temporary, sanitizer)
         subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
                         '-I' + str(temporary),
                         '-I' + str(root / 'test/kernel/include'),

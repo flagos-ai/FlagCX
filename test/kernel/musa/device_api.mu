@@ -21,12 +21,11 @@
  * Host-side flagcxDevCommCreate/Destroy are in flagcx_device.cc.
  ************************************************************************/
 
+#include "musa_adaptor.h"
 #include "device_api/flagcx_device.h"
 #include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
-#include "musa_adaptor.h"
-#include "signal_debug.h"
 #include <musa_runtime.h>
 
 // Datatype size helper (moved from flagcx/kernels/flagcx_kernel_device.cu)
@@ -1549,8 +1548,7 @@ flagcxResult_t launchKernelTeam(flagcxDevComm_t devComm, int *results,
 // ---------------------------------------------------------------------------
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestWaitSignalFlushKernel(flagcxDevComm devComm,
-                                         uint64_t *results, unsigned skew,
-                                         FlagcxMusaSignalDebugRecord *debug) {
+                                         uint64_t *results, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -1575,7 +1573,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
                         0u) != 0;
       results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 3] = observed;
     }
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 1);
     // The matching remote CTA cannot send until this slot is initialized.
     if (FLAGCX_THREAD_IDX_X == 0)
       net.resetSignal(sig);
@@ -1583,9 +1580,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     if (FLAGCX_THREAD_IDX_X == 0)
       results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords] =
           net.readSignal(sig);
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 2);
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 3);
 
     // Signal all inter peers
     int tid = FLAGCX_THREAD_IDX_X;
@@ -1596,7 +1591,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
                    flagcxDevNet_SignalInc{(flagcxDevSignal_t)sig},
                    flagcxCoopThread{});
 
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 4);
     // Wait for signals from all inter peers
     if (nInterRanks > 0)
       net.waitSignal(flagcxCoopBlock{}, sig, (uint64_t)nInterRanks);
@@ -1605,10 +1599,8 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
       results[FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 1] =
           net.readSignal(sig);
     }
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 5);
     // Flush
     net.flush(flagcxCoopBlock{});
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 6);
 
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
     if (FLAGCX_THREAD_IDX_X == 0)
@@ -1617,7 +1609,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
                            FLAGCX_BLOCK_IDX_X * kFlagcxTestWaitResultWords + 2),
           1u);
 
-    flagcxMusaSignalDebugMark(debug, devComm, 0, sig, nInterRanks, 7);
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
@@ -1633,15 +1624,11 @@ flagcxResult_t launchKernelNetWaitSignalFlush(flagcxDevComm_t devComm,
   if (!devComm || !results)
     return flagcxInternalError;
   flagcxDevComm dc(*devComm);
-  FlagcxMusaSignalDebugCapture debug("K11", FLAGCX_DEVICE_CTA_COUNT,
-                                     *(musaStream_t *)stream);
   flagcxInterTestWaitSignalFlushKernel<<<FLAGCX_DEVICE_CTA_COUNT,
                                          FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-                                         *(musaStream_t *)stream>>>(
-      dc, results, skew, debug.records());
+                                         *(musaStream_t *)stream>>>(dc, results,
+                                                                    skew);
   musaError_t err = musaGetLastError();
-  if (err == musaSuccess)
-    err = debug.wait();
   return err == musaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 

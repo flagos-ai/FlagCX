@@ -91,7 +91,6 @@ flagcx_ci_configure_suite() {
       # Temporarily use ordinary GPU MR: DMA-BUF import fails with ENOMEM
       # on the MUSA runner (PR #738, run 45783547817). Keep NET coverage.
       FLAGCX_CI_DEVICE_API_MPI_ARGS=(
-        -x FLAGCX_TEST_SIGNAL_DEBUG="${FLAGCX_TEST_SIGNAL_DEBUG:-1}"
         -x FLAGCX_IB_HCA
         -x FLAGCX_IB_DISABLE=0 -x FLAGCX_DMABUF_ENABLE=0
         # Match CUDA: GPU IPC barrier flags and GPU/GDR signal buffers.

@@ -1,3 +1,4 @@
+#include "device_api_test_buffer.h"
 #include "device_signal_test_layout.h"
 #include <algorithm>
 #include <cassert>
@@ -7,6 +8,11 @@
 #include <vector>
 
 int main() {
+  const auto bufferBytes = [](size_t maximum, size_t resolutionTags) {
+    return deviceApiUnifiedBufferSize(maximum, resolutionTags, 1,
+                                      kFlagcxTestPayloadGroups,
+                                      kFlagcxTestUnifiedCtas);
+  };
   // Completion storage stays unchanged; payload storage has six shared groups.
 #ifdef USE_ASCEND_ADAPTOR
   static_assert(kFlagcxTestUnifiedCtas == 1 &&
@@ -19,25 +25,24 @@ int main() {
   const size_t oneGiB = size_t(1) << 30;
   assert(2 * kFlagcxTestPayloadGroups * unifiedPayloadBytes(oneGiB) ==
          12 * oneGiB);
-  assert(unifiedPayloadBufferBytes(oneGiB, 9 * 8) == 6 * oneGiB);
-  assert(unifiedPayloadBufferBytes(1, 9 * 1024) == 9 * 1024 * sizeof(float));
-  assert(unifiedPayloadBufferBytes(1, 0) >=
+  assert(bufferBytes(oneGiB, 9 * 8) == 6 * oneGiB);
+  assert(bufferBytes(1, 9 * 1024) == 9 * 1024 * sizeof(float));
+  assert(bufferBytes(1, 1) >=
          size_t(kFlagcxTestUnifiedCtas) * 12 * sizeof(uint64_t));
   // Four-rank S18B clears/copies all six strided slots, even at tiny sizes.
   // Cover both drivers' rank-tag storage and the real Ascend one-core grid.
   for (size_t requested : {size_t(1), size_t(16), size_t(64)})
     for (size_t tags : {size_t(6 * 4), size_t(9 * 4)}) {
 #ifdef FLAGCX_ASCEND_PUTVALUE_LINE_STRIDE
-      assert(unifiedPayloadBufferBytes(requested, tags) == 768);
+      assert(bufferBytes(requested, tags) == 768);
 #else
-      assert(unifiedPayloadBufferBytes(requested, tags) == 384);
+      assert(bufferBytes(requested, tags) == 384);
 #endif
     }
-  assert(unifiedPayloadBufferBytes(128, 6 * 4) == 768);
-  assert(unifiedPayloadBufferBytes(size_t(16) << 20, 6 * 4) ==
-         (size_t(96) << 20));
-  assert(unifiedPayloadBufferBytes(SIZE_MAX, 0) == 0);
-  assert(unifiedPayloadBufferBytes(1, SIZE_MAX) == 0);
+  assert(bufferBytes(128, 6 * 4) == 768);
+  assert(bufferBytes(size_t(16) << 20, 6 * 4) == (size_t(96) << 20));
+  assert(bufferBytes(SIZE_MAX, 1) == 0);
+  assert(bufferBytes(1, SIZE_MAX) == 0);
   for (size_t requested : {size_t(0), size_t(1), size_t(15), size_t(16),
                            size_t(20), size_t(28), size_t(60), oneGiB}) {
     size_t bytes = unifiedPayloadBytes(requested), end = 0;

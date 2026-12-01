@@ -1,3 +1,4 @@
+#include "device_api_test_buffer.h"
 // Host protocol simulation of the actual test kernels extracted by
 // check_signal_kernels.py. This does not emulate GPU memory ordering or NICs.
 #include "device_signal_test_layout.h"

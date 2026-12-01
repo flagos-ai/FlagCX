@@ -299,30 +299,26 @@ SET_ENV_SCRIPT=mthreads.sh
                         result = subprocess.run(["bash", "-c", command], env=env, text=True, capture_output=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         calls = [json.loads(line) for line in capture.read_text().splitlines()]
-                        self.assertEqual(len(calls), 16 if suite == "device_api_unified_ir" else 4)
-                        ordinary = [call for call in calls
-                                    if not any(arg.startswith("FLAGCX_TEST_CONTEXTS=")
-                                               for arg in call["args"])]
-                        self.assertEqual(len(ordinary), 4)
+                        self.assertEqual(len(calls), 4)
                         binaries = []
                         for call in calls:
                             binary, ranks, sizes = CHECK.invocation(call["args"])
-                            self.assertIn("FLAGCX_TEST_SIGNAL_DEBUG=1", call["args"])
+                            for name in ("FLAGCX_TEST_SIGNAL_DEBUG", "FLAGCX_TEST_CONTEXTS",
+                                         "FLAGCX_TEST_SIGNAL_REPEATS", "FLAGCX_TEST_SIGNAL_SKEW"):
+                                self.assertFalse(any(arg.startswith(name + "=")
+                                                     for arg in call["args"]))
                             binaries.append(binary)
                             self.assertEqual(ranks, count)
                             self.assertEqual(call["rounds"], "1")
                             self.assertIn("FLAGCX_VMM_ENABLE=0", call["args"])
-                            stress = any(arg.startswith("FLAGCX_TEST_CONTEXTS=")
-                                         for arg in call["args"])
-                            self.assertEqual(len(sizes), 1 if stress else 2 if
+                            self.assertEqual(call["args"].count("FLAGCX_SIGNAL_HOST_ENABLE=0"),
+                                             call["args"].count(":") + 1)
+                            self.assertEqual(len(sizes), 2 if
                                              "FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1" in call["args"] else 15)
-                            if stress:
-                                self.assertIn("FLAGCX_TEST_SIGNAL_REPEATS=100", call["args"])
-                                self.assertIn("FLAGCX_TEST_SIGNAL_SKEW=10000", call["args"])
                         if suite == "device_api":
                             self.assertEqual(set(binaries), set(CHECK.REQUIRED) - {b for b in CHECK.REQUIRED if "unified" in b})
                             self.assertIn("FLAGCX_P2P_DISABLE=0", calls[0]["args"])
                         else:
                             self.assertEqual(set(binaries), {b for b in CHECK.REQUIRED if "unified" in b})
-                            for call in ordinary[2:]:
+                            for call in calls[2:]:
                                 self.assertIn("FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1", call["args"])

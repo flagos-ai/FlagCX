@@ -818,6 +818,7 @@ kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
 void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                      flagcxStream_t stream,
                                      uint64_t *results, unsigned skew) {
+  // Dedicated Enflame tests use the main-branch single-CTA protocol.
   (void)results;
   (void)skew;
   if (!devCommPtr) return;

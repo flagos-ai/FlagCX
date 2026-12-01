@@ -101,11 +101,11 @@ UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 # Completion ownership is testable without MPI, a device SDK or libflagcx.
 SIGNAL_LAYOUT_TARGET := $(BINDIR)/test_signal_layout
 SIGNAL_LAYOUT_ASCEND_TARGET := $(BINDIR)/test_signal_layout_ascend
-$(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp $(KERNEL_DIR)/include/device_signal_test_layout.h
+$(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -I$(KERNEL_DIR)/include -o $@ $<
 
-$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp $(KERNEL_DIR)/include/device_signal_test_layout.h
+$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
 		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<

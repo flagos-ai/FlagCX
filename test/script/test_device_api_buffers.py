@@ -46,29 +46,40 @@ int main() {
 #endif
   for (size_t ranks : {size_t(4), size_t(128)})
     for (size_t tagCombos : {size_t(6), size_t(9)})
-      for (size_t maximum : {size_t(1), size_t(2), size_t(3), size_t(4),
-                             size_t(5), size_t(16), size_t(32), size_t(64),
-                             size_t(128), size_t(1024), size_t(1) << 30}) {
-        const size_t capacity =
-            deviceApiUnifiedBufferSize(maximum, ranks, tagCombos);
-        assert(capacity >= 18 * maximum && capacity >= 18 * sizeof(float));
-        assert(capacity >= ranks * tagCombos * sizeof(float));
-        assert(capacity >= 12 * sizeof(uint64_t) && capacity >= 6 * stride);
-        assert(capacity % sizeof(float) == 0);
-        if (maximum <= 1024) {
-          std::vector<unsigned char> memory(capacity + 32, 0xAB);
-          // Existing S18B clears/copies six strided slots, including padding.
-          std::memset(memory.data() + 16, 0xAA, 6 * stride);
-          for (size_t i = 0; i < 16; ++i)
-            assert(memory[i] == 0xAB && memory[16 + capacity + i] == 0xAB);
-        }
-      }
+      for (size_t groups : {size_t(6), size_t(18)})
+        for (size_t ctas : {size_t(1), size_t(4)})
+          for (size_t maximum : {size_t(1), size_t(2), size_t(3), size_t(4),
+                                 size_t(5), size_t(16), size_t(32), size_t(64),
+                                 size_t(128), size_t(1024), size_t(1) << 30}) {
+            const size_t capacity =
+                deviceApiUnifiedBufferSize(maximum, ranks, tagCombos, groups, ctas);
+            assert(capacity >= groups * maximum);
+            assert(capacity >= groups * ctas * sizeof(float));
+            assert(capacity >= ranks * tagCombos * sizeof(float));
+            assert(capacity >= ctas * 12 * sizeof(uint64_t) && capacity >= 6 * stride);
+            assert(capacity % sizeof(float) == 0);
+            if (maximum <= 1024) {
+              std::vector<unsigned char> memory(capacity + 32, 0xAB);
+              // Existing S18B clears/copies six strided slots, including padding.
+              std::memset(memory.data() + 16, 0xAA, 6 * stride);
+              for (size_t i = 0; i < 16; ++i)
+                assert(memory[i] == 0xAB && memory[16 + capacity + i] == 0xAB);
+            }
+          }
   assert(deviceApiUnifiedBufferSize(size_t(16) << 20, 4, 9) ==
          18 * (size_t(16) << 20));
   assert(deviceApiUnifiedBufferSize(limit / 18 + 1, 4, 9) == 0);
   assert(deviceApiUnifiedBufferSize(16, limit, 9) == 0);
   assert(deviceApiUnifiedBufferSize(16, 4, limit) == 0);
   assert(deviceApiUnifiedBufferSize(16, 0, 9) == 0);
+  assert(deviceApiUnifiedBufferSize(16, 4, 9, 0, 4) == 0);
+  assert(deviceApiUnifiedBufferSize(16, 4, 9, 6, 0) == 0);
+  assert(deviceApiUnifiedBufferSize(16, 4, 9, 6, limit) == 0);
+  assert(deviceApiUnifiedBufferSize(limit / 6 + 1, 4, 9, 6, 4) == 0);
+  assert(deviceApiUnifiedBufferSize(size_t(16) << 20, 4, 9, 6, 4) ==
+         (size_t(96) << 20));
+  assert(deviceApiUnifiedBufferSize(size_t(1) << 30, 4, 9, 6, 4) ==
+         (size_t(6) << 30));
 }
 '''
         for flags in ((), ("-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE",)):
@@ -121,6 +132,62 @@ int main() {
   bool s16Pass = true;
 ''' + block + r'''
   return s16Pass ? 0 : 1;
+}
+''')
+
+    def test_actual_ascend_late_and_tail_readbacks_wait_for_async_copies(self):
+        source = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
+        late = source.index("flagcxResult_t readbackStatus = flagcxSuccess;")
+        checked = source.index("resources.check(readbackStatus);", late)
+        late_end = source.index("if (!s18bOk)", checked)
+        tail = source.index("unsigned char tailHost[kSubwordTailBytes];")
+        tail_end = source.index("// The 2-byte value", tail)
+        model = r'''
+#include <cstring>
+#include <functional>
+#include <vector>
+#include <cassert>
+#include <cstdint>
+enum { flagcxMemcpyDeviceToHost, flagcxSuccess = 0 };
+using flagcxResult_t = int;
+void usleep(unsigned) {}
+struct Handle {
+  std::vector<std::function<void()>> pending;
+  int deviceMemcpy(void *dst, void *src, size_t size, int, void *) {
+    pending.push_back([=] { std::memcpy(dst, src, size); }); return 0;
+  }
+  int streamSynchronize(void *) {
+    for (auto &copy : pending) {
+      copy();
+    }
+    pending.clear();
+    return 0;
+  }
+};
+struct Resources { void check(int result) { assert(result == 0); } };
+int main() {
+  Handle handle; Handle *devHandle = &handle; Resources resources;
+  void *stream = nullptr;
+'''
+        with self.subTest(readback="late"):
+            self.compile_and_run(model + r'''
+  constexpr size_t kPutValueStrideBytes = 128;
+  uint64_t device[96], hostRecvV[96] = {};
+  std::memset(device, 0x5A, sizeof(device));
+  void *recvBuff = device; bool s18bOk = false;
+''' + source[late:late_end] + r'''
+  assert(handle.pending.empty());
+  assert(std::memcmp(hostRecvV, device, sizeof(device)) == 0);
+}
+''')
+        with self.subTest(readback="tail"):
+            self.compile_and_run(model + r'''
+  constexpr size_t kSubwordTailBytes = 14;
+  unsigned char device[kSubwordTailBytes];
+  std::memset(device, 0x5A, sizeof(device)); void *tailBuff = device;
+''' + source[tail:tail_end] + r'''
+  assert(handle.pending.empty());
+  assert(std::memcmp(tailHost, device, sizeof(device)) == 0);
 }
 ''')
 

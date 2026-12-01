@@ -112,8 +112,9 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // Six payload groups (coop x team), partitioned across CTAs. Completion
   // slots stay independent; variants reuse payload only after host validation.
-  size_t bufSize =
-      unifiedPayloadBufferBytes(maxBytes, size_t(9) * size_t(totalProcs));
+  size_t bufSize = deviceApiUnifiedBufferSize(maxBytes, size_t(totalProcs), 9,
+                                              kFlagcxTestPayloadGroups,
+                                              kFlagcxTestUnifiedCtas);
   if (bufSize == 0) {
     std::fprintf(stderr, "Unified payload allocation size overflow\n");
     MPI_Abort(MPI_COMM_WORLD, 1);

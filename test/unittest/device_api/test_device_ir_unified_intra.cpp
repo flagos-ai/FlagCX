@@ -109,8 +109,9 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // Six payload groups (coop x team), partitioned across CTAs. Completion
   // slots stay independent; variants reuse payload only after host validation.
-  size_t bufSize =
-      unifiedPayloadBufferBytes(maxBytes, size_t(6) * size_t(totalProcs));
+  size_t bufSize = deviceApiUnifiedBufferSize(maxBytes, size_t(totalProcs), 6,
+                                              kFlagcxTestPayloadGroups,
+                                              kFlagcxTestUnifiedCtas);
   if (bufSize == 0) {
     std::fprintf(stderr, "Unified payload allocation size overflow\n");
     MPI_Abort(MPI_COMM_WORLD, 1);
@@ -518,7 +519,7 @@ static int runDeviceApiTest(int argc, char *argv[],
               flagcxMemcpyDeviceToHost, stream);
         }
         resources.check(readbackStatus);
-      resources.check(devHandle->streamSynchronize(stream));
+        resources.check(devHandle->streamSynchronize(stream));
         if (!s18bOk) {
           for (int combo = 0; combo < 6; combo++) {
             int teamIdx = combo % 2;
@@ -551,12 +552,12 @@ static int runDeviceApiTest(int argc, char *argv[],
               devHandle->deviceMemcpy(&hostRes, devResults, sizeof(int),
                                       flagcxMemcpyDeviceToHost, stream));
           resources.check(devHandle->streamSynchronize(stream));
-        unsigned char tailHost[kSubwordTailBytes];
+          unsigned char tailHost[kSubwordTailBytes];
           resources.check(
               devHandle->deviceMemcpy(tailHost, tailBuff, kSubwordTailBytes,
                                       flagcxMemcpyDeviceToHost, stream));
           resources.check(devHandle->streamSynchronize(stream));
-        // The 2-byte value lands last: [12] = 0x10 + sender, [13] = 0x5A.
+          // The 2-byte value lands last: [12] = 0x10 + sender, [13] = 0x5A.
           bool s18cOk = (hostRes == 1);
           for (size_t i = 0; i < kSubwordTailBytes; i++) {
             unsigned char want = 0xAA;

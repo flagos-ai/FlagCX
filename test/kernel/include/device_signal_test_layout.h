@@ -86,25 +86,6 @@ inline size_t unifiedPayloadBytes(size_t requested) {
     elements = kFlagcxTestUnifiedCtas;
   return elements * sizeof(float);
 }
-// The same registered buffers serve S17's rank tags, S18B's strided values
-// and S24's packed scalars.
-// Return zero on overflow so callers can reject unsafe payload allocations.
-inline size_t unifiedPayloadBufferBytes(size_t maximum, size_t resolutionTags) {
-  size_t groupBytes = unifiedPayloadBytes(maximum);
-  if (groupBytes > SIZE_MAX / kFlagcxTestPayloadGroups ||
-      resolutionTags > SIZE_MAX / sizeof(float))
-    return 0;
-  size_t capacity = kFlagcxTestPayloadGroups * groupBytes;
-  size_t tagBytes = resolutionTags * sizeof(float);
-  size_t scalarBytes = size_t(kFlagcxTestUnifiedCtas) * 12 * sizeof(uint64_t);
-  if (capacity < tagBytes)
-    capacity = tagBytes;
-  if (capacity < scalarBytes)
-    capacity = scalarBytes;
-  if (capacity < kFlagcxTestS18PutValueBytes)
-    capacity = kFlagcxTestS18PutValueBytes;
-  return capacity;
-}
 struct FlagcxTestPayloadSlice {
   size_t offset;
   size_t bytes;
