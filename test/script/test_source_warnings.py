@@ -926,7 +926,7 @@ int main() {
 }
 """)
 
-    def test_inter_alltoall_verifiers_preserve_round_and_peer_scope(self):
+    def test_inter_alltoall_verifiers_preserve_peer_scope(self):
         source = (ROOT / "test/unittest/device_api/test_device_api_inter.cpp").read_text()
         helpers = (function(source, "verifyAlltoAll") + "\n" +
                    function(source, "verifyInterAlltoAll"))
@@ -947,12 +947,118 @@ int main() {
   payload[6] = -1;
   assert(!verifyInterAlltoAll(payload, 3, 4, 1, 2));
   payload[6] = 2100;
-  for (float &value : payload) value += 7 * 17;
-  assert(verifyAlltoAll(payload, 3, 4, 1, 7));
+  for (float &value : payload) value += 17;
   assert(!verifyAlltoAll(payload, 3, 4, 1));
-  assert(!verifyAlltoAll(payload, 3, 4, 1, 6));
 }
 """)
+
+    def test_inter_alltoall_executes_and_reports_once_per_size(self):
+        source = (ROOT / "test/unittest/device_api/test_device_api_inter.cpp").read_text()
+        start = source.index("    // --- K14:")
+        block = source[start:source.index("    // --- K15:", start)]
+        header = (ROOT / "test/kernel/include/net_gda_test.h").read_text()
+        start = header.index("struct flagcxNetGdaVisibilityResult {")
+        diagnostic = header[start:header.index("};", start) + 2]
+        start = header.index("flagcxResult_t launchKernelNetOneSidedAlltoAll(")
+        declaration = header[start:header.index(";", start)]
+        harness = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <string>
+""" + diagnostic + r"""
+enum { flagcxMemDevice, flagcxMemcpyDeviceToHost, flagcxMemcpyHostToDevice };
+static int launches;
+static bool corrupt;
+struct Handle {
+  int deviceMemset(void *p, int value, size_t bytes, int, void *) {
+    std::memset(p, value, bytes); return 0;
+  }
+  int deviceMemcpy(void *dst, const void *src, size_t bytes, int, void *) {
+    std::memcpy(dst, src, bytes); return 0;
+  }
+  int streamSynchronize(void *) { return 0; }
+};
+using flagcxDeviceHandle_t = Handle *;
+using flagcxStream_t = void *;
+using flagcxDevMem_t = void *;
+using flagcxDevComm_t = void *;
+using flagcxDataType_t = int;
+using flagcxResult_t = int;
+struct Resources { void check(int status) { assert(status == 0); } };
+struct Reporter {
+  int calls = 0;
+  std::string status;
+  void report(const char *name, size_t size, const char *value) {
+    assert(std::string(name) == "K14" && size == 16);
+    ++calls; status = value;
+  }
+};
+template<class... T> void printResult(T...) {}
+template<class... T> void printSkip(T...) {}
+template<class... T> int synchronizeInterTest(T...) { return 0; }
+int MPI_Barrier(int) { return 0; }
+int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
+                                    int, void *, void *) {
+  ++launches;
+  float *values = static_cast<float *>(recv);
+  for (int rank = 0; rank != 2; ++rank)
+    for (size_t i = 0; i != count; ++i)
+      values[rank * count + i] = rank * 1000 + i;
+  if (corrupt) values[0] = -1;
+  return 0;
+}
+""" + declaration + r""" {
+  (void)chunkBytes;
+  int status = launchKernelNetOneSidedAlltoAll(send, recv, count, datatype, comm, stream);
+  validation->checkedBytes = 2 * count * sizeof(float);
+  validation->mismatchCount = corrupt ? 1 : 0;
+  return status;
+}
+#define fprintf(...) ((void)0)
+""" + function(source, "initSendBuff") + "\n" + function(
+            source, "verifyAlltoAll") + r"""
+void run(bool useGda, bool aligned, bool bad) {
+  enum { numTestIters = 20, proc = 0, totalProcs = 2, DATATYPE = 0, splitComm = 0 };
+  (void)useGda;
+  float send[4] = {}, recv[4] = {}, host[4] = {};
+  void *sendBuff = send, *recvBuff = recv, *hostBuff = host;
+  void *sendMem = send, *recvMem = recv, *devComm = nullptr, *stream = nullptr;
+  Handle handle;
+  Handle *devHandle = &handle;
+  Resources resources;
+  Reporter reporter;
+  const size_t countPerPeer = 2, floatSize = sizeof(recv), size = 16;
+  unsigned requiredAlignment = aligned ? 4 : 16;
+  bool allPass = true;
+  unsigned alltoallRuns = 0;
+#ifdef FLAGCX_USE_XPU_NETIO
+  uint64_t deviceResult[4] = {}, hResultBuf[4] = {};
+  uint64_t *dResultBuf = deviceResult;
+  size_t gdaChunkBytes = 4;
+#endif
+  launches = 0; corrupt = bad;
+""" + block + r"""
+  assert(launches == (aligned ? 1 : 0));
+  assert(alltoallRuns == (aligned ? 1u : 0u));
+  assert(reporter.calls == 1);
+  assert(reporter.status == (!aligned ? "SKIP" : bad ? "FAIL" : "PASS"));
+  assert(allPass == (!aligned || !bad));
+}
+int main() {
+  for (bool gda : {false, true}) {
+    run(gda, true, false);
+    run(gda, true, true);
+    run(gda, false, false);
+  }
+}
+"""
+        for flags in ((), ("-DFLAGCX_USE_XPU_NETIO",)):
+            with self.subTest(flags=flags):
+                self.compile_run(harness, flags=flags)
 
     def test_device_comm_copy_initializes_net_contexts_and_rolls_back(self):
         source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()

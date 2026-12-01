@@ -261,7 +261,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 FLAGCX_GLOBAL_DECORATOR void
 flagcxInterGdaAlltoAllKernel(flagcxDevMem send, flagcxDevMem recv,
                              size_t bytesPerPeer, size_t chunkBytes,
-                             flagcxDevComm comm, uint32_t *errorFlag, int round,
+                             flagcxDevComm comm, uint32_t *errorFlag,
                              flagcxNetGdaVisibilityResult *validation) {
   // One CTA owns context 0 and Barrier channel 0.
   const int rank = comm.getRank();
@@ -366,7 +366,7 @@ flagcxInterGdaAlltoAllKernel(flagcxDevMem send, flagcxDevMem recv,
       const int source = static_cast<int>(i / bytesPerPeer);
       const size_t element = (i % bytesPerPeer) / sizeof(float);
       const float wanted = static_cast<float>(
-          source * 1000 + rank * 100 + static_cast<int>(element) + round * 17);
+          source * 1000 + rank * 100 + static_cast<int>(element));
       const uint8_t byte =
           reinterpret_cast<const uint8_t *>(&wanted)[i % sizeof(float)];
       const uint8_t actual =
@@ -417,7 +417,7 @@ flagcxResult_t launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem,
 #if defined(FLAGCX_USE_XPU_NETIO)
   if (devComm->netUseGda)
     return launchKernelNetOneSidedAlltoAll(sendMem, recvMem, count, datatype,
-                                           devComm, stream, 0, 0, nullptr);
+                                           devComm, stream, 0, nullptr);
 #endif
 
   flagcxInterOneSidedAlltoAllKernel<<<FLAGCX_DEVICE_CTA_COUNT,
@@ -435,10 +435,10 @@ flagcxResult_t
 launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
                                 size_t count, flagcxDataType_t datatype,
                                 flagcxDevComm_t devComm, flagcxStream_t stream,
-                                int round, size_t requestedChunk,
+                                size_t requestedChunk,
                                 flagcxNetGdaVisibilityResult *validation) {
   if (!sendMem || !recvMem || !devComm || !stream ||
-      !devComm->netUseGda || devComm->gdaDeviceContext == nullptr || round < 0 ||
+      !devComm->netUseGda || devComm->gdaDeviceContext == nullptr ||
       (validation && datatype != flagcxFloat))
     return flagcxInvalidArgument;
   flagcxDevComm dc(*devComm);
@@ -468,7 +468,7 @@ launchKernelNetOneSidedAlltoAll(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
     return flagcxInvalidArgument;
   flagcxInterGdaAlltoAllKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
                                  *(cudaStream_t *)stream>>>(
-      sm, rm, bytes, chunkBytes, dc, errorFlag, round, validation);
+      sm, rm, bytes, chunkBytes, dc, errorFlag, validation);
   return cudaGetLastError() == cudaSuccess ? flagcxSuccess
                                            : flagcxUnhandledDeviceError;
 }

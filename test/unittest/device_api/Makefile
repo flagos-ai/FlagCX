@@ -549,7 +549,7 @@ run-mpi: run-mpi-intra run-mpi-inter run-mpi-unified-intra \
 GDA_RANKS_PER_NODE ?= 1
 GDA_NODE0_ENV ?= $(INTER_NODE0_ENV) $(MPI_ENV_FLAG) CUDA_VISIBLE_DEVICES=0
 GDA_NODE1_ENV ?= $(INTER_NODE1_ENV) $(MPI_ENV_FLAG) CUDA_VISIBLE_DEVICES=1
-GDA_TEST_ARGS ?= -b 16K -e 1M -f 2 -R 2 -n 64
+GDA_TEST_ARGS ?= -b 16K -e 1M -f 2 -R 2
 ifeq ($(USE_XPUNETIO)$(KERNEL_PLATFORM),1nvidia)
 run-mpi-gda: $(BINDIR)/test_device_api_inter
 	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) \

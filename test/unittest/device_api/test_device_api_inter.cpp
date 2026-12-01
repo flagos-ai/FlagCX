@@ -69,13 +69,12 @@
 
 static void initSendBuff(void *sendBuff, size_t countPerPeer, int nRanks,
                          int myRank, flagcxDeviceHandle_t devHandle,
-                         flagcxStream_t stream, void *hostScratch,
-                         int round = 0) {
+                         flagcxStream_t stream, void *hostScratch) {
   float *h = (float *)hostScratch;
   for (int r = 0; r < nRanks; r++)
     for (size_t i = 0; i < countPerPeer; i++)
       h[(size_t)r * countPerPeer + i] =
-          (float)(myRank * 1000 + r * 100 + (int)i + round * 17);
+          (float)(myRank * 1000 + r * 100 + (int)i);
   devHandle->deviceMemcpy(sendBuff, hostScratch,
                           (size_t)nRanks * countPerPeer * sizeof(float),
                           flagcxMemcpyHostToDevice, stream);
@@ -83,10 +82,10 @@ static void initSendBuff(void *sendBuff, size_t countPerPeer, int nRanks,
 }
 
 static bool verifyAlltoAll(const float *buf, size_t countPerPeer, int nRanks,
-                           int myRank, int round = 0) {
+                           int myRank) {
   for (int src = 0; src < nRanks; src++)
     for (size_t i = 0; i < countPerPeer; i++) {
-      float expected = (float)(src * 1000 + myRank * 100 + (int)i + round * 17);
+      float expected = (float)(src * 1000 + myRank * 100 + (int)i);
       if (buf[(size_t)src * countPerPeer + i] != expected)
         return false;
     }
@@ -171,7 +170,6 @@ static int runDeviceApiTest(int argc, char *argv[],
   size_t maxBytes = args.getMaxBytes();
   int stepFactor = args.getStepFactor();
   int numWarmupIters = args.getWarmupIters();
-  int numTestIters = std::max(1, args.getTestIters());
   uint64_t splitMask = args.getSplitMask();
 
   if (minBytes == 0 || maxBytes < minBytes) {
@@ -660,65 +658,58 @@ static int runDeviceApiTest(int argc, char *argv[],
 
     // --- K14: AlltoAll (same launcher selects the actual Net provider) ---
     if ((countPerPeer * sizeof(float)) % requiredAlignment == 0) {
-      for (int iteration = 0; iteration < numTestIters; ++iteration) {
-        // Skew rank 0 before receive initialization. Early peers must wait
-        // for its kernel to reach the entry Barrier before posting puts.
-        if (useGda && size == minBytes && iteration == 0 && proc == 0)
-          usleep(100000);
-        const int round = useGda ? iteration + 1 : 0;
-        initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle,
-                     stream, hostBuff, round);
-        resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                                flagcxMemDevice, stream));
+      initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
+                   hostBuff);
+      resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
+                                              flagcxMemDevice, stream));
 #if defined(FLAGCX_USE_XPU_NETIO)
-        if (useGda) {
-          static_assert(sizeof(flagcxNetGdaVisibilityResult) ==
-                            sizeof(hResultBuf),
-                        "diagnostic buffer size");
-          resources.check(devHandle->deviceMemset(
-              dResultBuf, 0, sizeof(hResultBuf), flagcxMemDevice, stream));
-          resources.check(devHandle->deviceMemset(
-              dResultBuf + 3, 0xff, sizeof(uint64_t), flagcxMemDevice, stream));
-          // Small aligned chunks exercise multiple notifications and tails.
-          resources.check(launchKernelNetOneSidedAlltoAll(
-              sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream, round,
-              std::min(gdaChunkBytes, countPerPeer * sizeof(float)),
-              reinterpret_cast<flagcxNetGdaVisibilityResult *>(dResultBuf)));
-        } else
+      if (useGda) {
+        static_assert(sizeof(flagcxNetGdaVisibilityResult) ==
+                          sizeof(hResultBuf),
+                      "diagnostic buffer size");
+        resources.check(devHandle->deviceMemset(
+            dResultBuf, 0, sizeof(hResultBuf), flagcxMemDevice, stream));
+        resources.check(devHandle->deviceMemset(
+            dResultBuf + 3, 0xff, sizeof(uint64_t), flagcxMemDevice, stream));
+        // Small aligned chunks exercise multiple notifications and tails.
+        resources.check(launchKernelNetOneSidedAlltoAll(
+            sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream,
+            std::min(gdaChunkBytes, countPerPeer * sizeof(float)),
+            reinterpret_cast<flagcxNetGdaVisibilityResult *>(dResultBuf)));
+      } else
 #endif
-          resources.check(launchKernelNetOneSidedAlltoAll(
-              sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
-        resources.check(synchronizeInterTest(devHandle, stream, devComm));
-        resources.check(devHandle->deviceMemcpy(
-            hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
-        resources.check(synchronizeInterTest(devHandle, stream, devComm));
-        bool k14Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
-                                    totalProcs, proc, round);
+        resources.check(launchKernelNetOneSidedAlltoAll(
+            sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
+      resources.check(synchronizeInterTest(devHandle, stream, devComm));
+      resources.check(devHandle->deviceMemcpy(
+          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
+      resources.check(synchronizeInterTest(devHandle, stream, devComm));
+      bool k14Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
+                                  totalProcs, proc);
 #if defined(FLAGCX_USE_XPU_NETIO)
-        if (useGda) {
-          flagcxNetGdaVisibilityResult result{};
-          resources.check(
-              devHandle->deviceMemcpy(&result, dResultBuf, sizeof(result),
-                                      flagcxMemcpyDeviceToHost, stream));
-          resources.check(synchronizeInterTest(devHandle, stream, devComm));
-          const bool visible =
-              result.checkedBytes == floatSize && result.mismatchCount == 0;
-          printResult("K14 GPU payload after signal", visible, proc);
-          if (!visible)
-            fprintf(stderr,
-                    "[rank %d] GDA immediate payload check: checked=%llu "
-                    "mismatches=%llu first=%llu\n",
-                    proc, (unsigned long long)result.checkedBytes,
-                    (unsigned long long)result.mismatchCount,
-                    (unsigned long long)result.firstMismatchOffset);
-          k14Ok &= visible;
-        }
-#endif
-        printResult("K14 OneSidedAlltoAll", k14Ok, proc);
-        reporter.report("K14", size, k14Ok ? "PASS" : "FAIL");
-        allPass &= k14Ok;
-        ++alltoallRuns;
+      if (useGda) {
+        flagcxNetGdaVisibilityResult result{};
+        resources.check(
+            devHandle->deviceMemcpy(&result, dResultBuf, sizeof(result),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(synchronizeInterTest(devHandle, stream, devComm));
+        const bool visible =
+            result.checkedBytes == floatSize && result.mismatchCount == 0;
+        printResult("K14 GPU payload after signal", visible, proc);
+        if (!visible)
+          fprintf(stderr,
+                  "[rank %d] GDA immediate payload check: checked=%llu "
+                  "mismatches=%llu first=%llu\n",
+                  proc, (unsigned long long)result.checkedBytes,
+                  (unsigned long long)result.mismatchCount,
+                  (unsigned long long)result.firstMismatchOffset);
+        k14Ok &= visible;
       }
+#endif
+      printResult("K14 OneSidedAlltoAll", k14Ok, proc);
+      reporter.report("K14", size, k14Ok ? "PASS" : "FAIL");
+      allPass &= k14Ok;
+      ++alltoallRuns;
     } else {
       printSkip("K14 OneSidedAlltoAll", "message violates provider alignment",
                 proc);

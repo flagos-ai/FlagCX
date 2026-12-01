@@ -30,8 +30,9 @@ through the MPI node environment as required by the local launcher.
 
 `run-mpi-gda` runs the complete `test_device_api_inter` program. Its default
 configuration uses GPU 0 and GPU 1 as two logical nodes, one MPI rank per node,
-and 64 AlltoAll iterations. Override `GDA_NODE0_ENV`, `GDA_NODE1_ENV`,
-`GDA_RANKS_PER_NODE` and `GDA_TEST_ARGS` for another topology or message range.
+and one AlltoAll execution per message size. Override `GDA_NODE0_ENV`,
+`GDA_NODE1_ENV`, `GDA_RANKS_PER_NODE` and `GDA_TEST_ARGS` for another topology
+or message range.
 Logical nodes on one host do not constitute a physical multi-node test.
 
 The build supplies XPUNetIO as its sole GDA candidate. DevComm creation may
@@ -43,9 +44,9 @@ selected, so a fallback cannot count as a successful GDA test. K14 invokes the e
 standalone GDA AlltoAll program is required. Each remote chunk uses
 `put(SignalInc)`, then the receiver waits for its cumulative indexed signal.
 Before flush and the final World Barrier, ordinary GPU loads check the payload
-against a pattern that changes each round. The host checks the final payload
-as well. The test fails on a transport error, mismatch, or no aligned AlltoAll
-execution.
+against the same payload pattern used by the ordinary inter test. The host
+checks the final payload as well. The test fails on a transport error,
+mismatch, or no aligned AlltoAll execution.
 
 Indexed SignalInc/Add, Put/PutValue notifications and 64-bit signal reads/waits
 are exercised by the supported inter cases. These signal examples and K14 use
@@ -70,5 +71,4 @@ release its DevMem views before all ranks deregister the Window. After a
 transport timeout, abort or provider error, all ranks must destroy the GDA
 DevComm and retire its QPs before releasing MRs or backing allocations. A
 failed teardown retains its handle for cleanup-only retries; it cannot publish
-new device views. The ordinary `device_api` and `device_api_unified_ir` CI
-configurations do not enable `USE_XPUNETIO` and keep their existing paths.
+new device views. GDA tests are run manually; the existing CI suites are unchanged.

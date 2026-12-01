@@ -19,6 +19,6 @@ struct flagcxNetGdaVisibilityResult {
 flagcxResult_t launchKernelNetOneSidedAlltoAll(
     flagcxDevMem_t send, flagcxDevMem_t recv, size_t count,
     flagcxDataType_t datatype, flagcxDevComm_t comm, flagcxStream_t stream,
-    int round, size_t chunkBytes, flagcxNetGdaVisibilityResult *validation);
+    size_t chunkBytes, flagcxNetGdaVisibilityResult *validation);
 
 #endif
