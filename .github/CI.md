@@ -140,11 +140,11 @@ network still needs runner-side network provisioning. This check establishes
 visibility only; the adaptor Host MR and SendRecv tests verify connectivity.
 
 Mthreads CI uses `mt-8g-cicd-flagcx` and the image configured in
-`.github/configs/mthreads.yml`. MUSA hardware CI runs all ten configured unit
-suites, `perf-test (musa)`, `perf-test-experimental (musa)` and Torch on four GPUs
-with a logical 2+2 split where applicable. The UniRunner workload runs while
-its stream-value completion stall is investigated. Existing DMA-BUF and SymMem
-VMM exclusions remain in the platform configuration.
+`.github/configs/mthreads.yml`. MUSA hardware CI temporarily runs only the
+four-GPU UniRunner `perf-test-experimental (musa)` matrix while its stream-value
+completion stall is investigated. All ten ordinary unit suites, ordinary perf,
+and Torch are disabled; their definitions remain available for manual runs.
+Existing DMA-BUF and SymMem VMM exclusions remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
 `docker build -f docker/mthreads-ci.Dockerfile .`.
@@ -249,7 +249,13 @@ The Mthreads performance jobs display as `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both select the same `mthreads` configuration
 and runner; the experimental workload adds `COMPILE_KERNEL=1` and runs the
 four-rank UniRunner correctness suite on the pinned MUSA 5.2.0 image.
-Ordinary MUSA perf, experimental UniRunner, and Torch are enabled and required
-to succeed. The experimental completion gate rejects missing, skipped, failed,
-or cancelled results.
+The MUSA experimental matrix runs `grouped-ag`, `ring-ar`, `allgather-gemm`,
+and `full` as independent container jobs. A failed profile does not cancel
+its siblings; profiles run serially on the four-device group and upload
+separate artifacts. The three controls have a three-minute MPI timeout and
+one attempt, while `full` retains the complete suite and its fifteen-minute
+MPI limit. All four results are required by the experimental completion gate.
+The experimental matrix is required to succeed, while deferred ordinary MUSA
+perf and Torch jobs must be skipped. The experimental completion gate rejects
+missing, skipped, failed, or cancelled results.
 See [MUSA UniRunner kernels](../docs/musa_unirunner.md) for validation details.

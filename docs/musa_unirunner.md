@@ -41,8 +41,10 @@ execution remain necessary to validate the installed SDK and driver.
 
 ## Device API CI
 
-MUSA unit-test CI enables all ten configured suites, including `device_api`,
-`device_api_host`, and `device_api_unified_ir`.
+Automatic MUSA unit-test jobs are temporarily disabled while validation focuses
+on the UniRunner experimental matrix. All ten suite definitions, including
+`device_api`, `device_api_host`, and `device_api_unified_ir`, remain available
+for manual execution. The commands and acceptance below describe those suites.
 
 Both `device_api` and `device_api_unified_ir` build the library and tests with
 `USE_MUSA=1 COMPILE_KERNEL=1` in the existing shared Mthreads image. The
@@ -92,10 +94,10 @@ when cleanup needs a retry.
 
 ## Experimental CI
 
-MUSA hardware CI enables all ten configured unit suites, including both native
-Device API suites and the ordinary runner suite, as well as ordinary perf and
-Torch. The `perf-test-experimental (musa)` job is enabled to validate the full
-four-rank UniRunner workload. The previously observed AllGatherGemm stream-value
+MUSA hardware CI temporarily runs only the `perf-test-experimental (musa)`
+matrix, including the three independent controls and the full four-rank
+UniRunner workload. All ten ordinary unit suites, ordinary perf, and Torch
+are deferred. The previously observed AllGatherGemm stream-value
 completion stall remains under investigation; enabling the job does not establish
 that the workload passes. Existing DMA-BUF and SymMem VMM exclusions remain
 in effect.
@@ -132,6 +134,29 @@ The workload builds the library and experimental test binaries, then runs
 the four-rank collective tests, including cross-process IPC imports and
 rebinding.
 
+The experimental job uses four matrix profiles, each in a separate container.
+`fail-fast: false` lets the remaining profiles run after a failure;
+`max-parallel: 1` keeps their use of the four-device group serial.
+
+| Profile | Workload | Execution path |
+| --- | --- | --- |
+| `grouped-ag` | GroupedAG, algorithm 7, group size 1 | Host communication without a resident executor |
+| `ring-ar` | RingAR, algorithm 0 | Resident reduction executor without GEMM |
+| `allgather-gemm` | `FlagCXCollTest.AllGatherGemm`, algorithm 9 | Resident executor with GEMM |
+| `full` | Complete experimental suite | Full correctness coverage |
+
+The three control profiles use four ranks, a three-minute MPI timeout and one
+attempt. GroupedAG and RingAR verify two 64 KiB iterations; AllGatherGemm
+requires a passing XML result from every rank. The full profile retains its
+fifteen-minute MPI limit and all existing checks. Container names and artifact
+names include the profile so each result remains independently available.
+All four matrix profiles must pass the experimental completion gate.
+
+For a single control, set `FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE=grouped-ag`,
+`ring-ar`, or `allgather-gemm` before the command above. The default is `full`.
+`FLAGCX_CI_MUSA_CONTROL_TIMEOUT` overrides the control timeout for manual
+reproduction; inherited workload deadlines still cap the effective timeout.
+
 The four-rank suite forces UniRunner, disables custom operations, and asserts
 the expected kernel, stream-value and local P2P capabilities. It covers:
 
@@ -149,9 +174,9 @@ The SlicedAR sweep defaults to 64 KiB–64 MiB and can be adjusted through
 `FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES` when running the workload directly.
 Performance numbers establish a baseline; CI has no bandwidth threshold.
 
-Ordinary MUSA perf, experimental UniRunner, and Torch jobs must succeed when
-MUSA is selected. The experimental completion gate rejects missing, skipped,
-failed, or cancelled results.
+When MUSA is selected, the experimental matrix must succeed and the deferred
+ordinary perf and Torch jobs must be skipped. The experimental completion
+gate rejects missing, skipped, failed, or cancelled results.
 
 ## Local checks without the SDK
 

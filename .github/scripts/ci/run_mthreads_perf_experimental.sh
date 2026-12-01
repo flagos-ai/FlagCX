@@ -3,7 +3,17 @@ set -euo pipefail
 
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
+musa_profile=${FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE:-full}
+case "$musa_profile" in
+  full|grouped-ag|ring-ar|allgather-gemm) ;;
+  *) echo "Unknown MUSA experimental profile: $musa_profile" >&2; exit 2 ;;
+esac
 export FLAGCX_CI_MPI_TIMEOUT=$FLAGCX_CI_PERF_TIMEOUT
+if [[ "$musa_profile" != full ]]; then
+  export FLAGCX_CI_MPI_TIMEOUT=${FLAGCX_CI_MUSA_CONTROL_TIMEOUT:-3m}
+  export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
+fi
+echo "MUSA experimental profile=$musa_profile ranks=4 mpi-timeout=$FLAGCX_CI_MPI_TIMEOUT"
 perf_bin="$project_root/test/perf/host_api/build/bin"
 runner_bin="$project_root/test/unittest/runner/build/bin/runner_unirunner_experimental_mpi_tests"
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
@@ -75,6 +85,25 @@ run_perf_test() {
     env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
       "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} "$perf_bin/$binary" -v 1 "$@"
 }
+
+# Keep controls in separate invocations so a stalled executor cannot prevent
+# the other paths from running. The CI matrix also retains the full suite.
+case "$musa_profile" in
+  grouped-ag)
+    run_perf_test 'control GroupedAG' 7 perf_allgather \
+      -b 64K -e 64K -d float32 -w 0 -n 2
+    exit 0
+    ;;
+  ring-ar)
+    run_perf_test 'control RingAR' 0 perf_allreduce \
+      -b 64K -e 64K -d float32 -o sum -w 0 -n 2
+    exit 0
+    ;;
+  allgather-gemm)
+    run_runner_test 'control AllGatherGemm' 9 'FlagCXCollTest.AllGatherGemm'
+    exit 0
+    ;;
+esac
 
 run_runner_test AllGatherGemm 9 \
   'FlagCXCollTest.AllGatherGemm:FlagCXCollTest.AllGatherGemmConvergesRankLocalSizeFailure'

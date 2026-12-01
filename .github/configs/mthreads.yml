@@ -40,6 +40,8 @@ docker_options:
 
 set_env: .github/scripts/set_env/mthreads.sh
 
+# Retain suite definitions for manual runs; automatic MUSA unit jobs are
+# deferred while the UniRunner experimental matrix is validated.
 unit_test_suites:
   - adaptor
   - core
