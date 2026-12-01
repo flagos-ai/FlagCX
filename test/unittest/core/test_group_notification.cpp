@@ -3,12 +3,14 @@
 #include "launch_kernel.h"
 #include "proxy.h"
 #include "transport.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <future>
 #include <gtest/gtest.h>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -39,6 +41,8 @@ public:
   };
   std::vector<Callback> callbacks;
   std::vector<char> trace;
+  std::map<flagcxEvent_t, flagcxStream_t> recordedStreams;
+  std::vector<std::pair<flagcxStream_t, flagcxEvent_t>> readinessWaits;
   int launchCalls = 0, failLaunch = 0, wrapperFrees = 0, eventFrees = 0;
   int memoryAllocations = 0, memoryFrees = 0;
   bool failAlias = false, failMemoryFree = false;
@@ -82,8 +86,9 @@ public:
       active->destroyedEvents.erase(*event);
       return *event ? flagcxSuccess : flagcxSystemError;
     };
-    fake.eventRecord = [](flagcxEvent_t, flagcxStream_t stream) {
+    fake.eventRecord = [](flagcxEvent_t event, flagcxStream_t stream) {
       EXPECT_NE(stream, nullptr);
+      active->recordedStreams[event] = stream;
       active->trace.push_back('R');
       return flagcxSuccess;
     };
@@ -107,8 +112,9 @@ public:
       free(stream);
       return flagcxSuccess;
     };
-    fake.streamWaitEvent = [](flagcxStream_t stream, flagcxEvent_t) {
+    fake.streamWaitEvent = [](flagcxStream_t stream, flagcxEvent_t event) {
       EXPECT_NE(stream, nullptr);
+      active->readinessWaits.emplace_back(stream, event);
       active->trace.push_back('W');
       return flagcxSuccess;
     };
@@ -194,6 +200,25 @@ public:
         op->args.semaphore->subCounter(op->args.opId);
         op->args.done = 1;
       }
+  }
+  void
+  completeStartedCallbacks(const std::shared_ptr<flagcxSemaphore> &semaphore) {
+    ASSERT_FALSE(callbacks.empty());
+    auto first = std::async(std::launch::async, [&] { runCallback(0); });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!semaphore->pollStart(0, 0) &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    const bool started = semaphore->pollStart(0, 0);
+    EXPECT_TRUE(started);
+    if (started)
+      completeCopies();
+    if (first.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+      semaphore->cancelNotifications();
+    first.get();
+    for (size_t i = 1; i < callbacks.size(); ++i)
+      runCallback(i);
   }
   void TearDown() override {
     failEventDestroy = false;
@@ -291,6 +316,54 @@ TEST_F(GroupNotification,
       EXPECT_NE(entry, 'R');
     }
   }
+}
+
+TEST_F(GroupNotification,
+       RepeatedSameStreamOperationsDoNotWaitOnTheirOwnEvents) {
+  auto stream = reinterpret_cast<flagcxStream_t>(&streamTokens[0]);
+  pair(0, stream, stream);
+  pair(0, stream, stream);
+  flagcxGroupCommHead = &comms[0];
+  ASSERT_EQ(flagcxGroupEndInternal(), flagcxSuccess);
+  EXPECT_TRUE(readinessWaits.empty());
+  EXPECT_EQ(std::count(trace.begin(), trace.end(), 'R'), 3);
+  ASSERT_EQ(callbacks.size(), 1u);
+  auto semaphore = flagcxIntruQueueHead(&queue(0))->args.semaphore;
+  completeStartedCallbacks(semaphore);
+  EXPECT_EQ(output[0], input[0]);
+  EXPECT_TRUE(semaphore->pollEnd());
+}
+
+TEST_F(GroupNotification, DistinctStreamsRetainBothReadinessDependencies) {
+  auto a = reinterpret_cast<flagcxStream_t>(&streamTokens[0]);
+  auto b = reinterpret_cast<flagcxStream_t>(&streamTokens[1]);
+  pair(0, a, b);
+  flagcxGroupCommHead = &comms[0];
+  ASSERT_EQ(flagcxGroupEndInternal(), flagcxSuccess);
+  ASSERT_EQ(readinessWaits.size(), 2u);
+  EXPECT_EQ(readinessWaits[0].first, a);
+  EXPECT_EQ(recordedStreams[readinessWaits[0].second], b);
+  EXPECT_EQ(readinessWaits[1].first, b);
+  EXPECT_EQ(recordedStreams[readinessWaits[1].second], a);
+  ASSERT_EQ(callbacks.size(), 2u);
+  auto semaphore = flagcxIntruQueueHead(&queue(0))->args.semaphore;
+  completeStartedCallbacks(semaphore);
+  EXPECT_EQ(output[0], input[0]);
+  EXPECT_TRUE(semaphore->pollEnd());
+}
+
+TEST_F(GroupNotification, DistinctStreamWaitFailureStillRejectsTheGroup) {
+  pair(0, reinterpret_cast<flagcxStream_t>(&streamTokens[0]),
+       reinterpret_cast<flagcxStream_t>(&streamTokens[1]));
+  flagcxGroupCommHead = &comms[0];
+  fake.streamWaitEvent = [](flagcxStream_t stream, flagcxEvent_t event) {
+    EXPECT_NE(stream, active->recordedStreams[event]);
+    active->readinessWaits.emplace_back(stream, event);
+    return flagcxRemoteError;
+  };
+  EXPECT_EQ(flagcxGroupEndInternal(), flagcxRemoteError);
+  EXPECT_EQ(readinessWaits.size(), 1u);
+  EXPECT_TRUE(callbacks.empty());
 }
 
 TEST_F(GroupNotification, OneCallbackCanStartAllCommsBeforeOtherCallbacksRun) {

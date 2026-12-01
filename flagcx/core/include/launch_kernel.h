@@ -205,11 +205,15 @@ private:
 extern flagcxDeviceSemaphoreBufferPool deviceSemaphoreBufferPool;
 
 struct flagcxStreamValueBufferPool {
+  static constexpr size_t diagnosticSlotBytes = 4096;
   struct Chunk {
     int capacity;
     uint64_t *signals;
     void *dSignals;
     int *inUse;
+    uint64_t *diagnosticMarkers;
+    void *dDiagnosticMarkers;
+    bool diagnosticAllocated;
   };
 
   std::mutex mutex;
@@ -218,11 +222,14 @@ struct flagcxStreamValueBufferPool {
   ~flagcxStreamValueBufferPool();
   flagcxResult_t reserve(size_t requiredFreeSlots);
   flagcxResult_t acquire(uint64_t **signals, void **dSignals);
+  flagcxResult_t getDiagnostics(uint64_t *signals, uint64_t **markers,
+                                void **dMarkers);
   void release(uint64_t *signals);
   flagcxResult_t clear();
 
 private:
   flagcxResult_t grow();
+  flagcxResult_t prepareDiagnostics(Chunk &chunk);
 };
 extern flagcxStreamValueBufferPool streamValueBufferPool;
 
@@ -358,8 +365,18 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   // diagnostic snapshot; it must never delay progress or semaphore retirement.
   std::mutex traceMutex;
   bool traceSeen = false;
-  std::array<uint64_t, 6> traceSnapshot{};
+  std::array<uint64_t, 8> traceSnapshot{};
   std::chrono::steady_clock::time_point traceTime{};
+  // Optional native stream markers use a separate host-mapped allocation;
+  // never change the layout of the start/end signals under investigation.
+  static constexpr size_t diagnosticMarkerStride = 128;
+  uint64_t *diagnosticMarkers = nullptr;
+  void *dDiagnosticMarkers = nullptr;
+  flagcxEvent_t diagnosticTailEvent = nullptr;
+  flagcxStream_t diagnosticStream = nullptr; // identity only, never queried
+  uint64_t diagnosticId = 0;
+  bool diagnosticReady = false, diagnosticPending = false;
+  flagcxResult_t diagnosticTailQueryResult = flagcxInProgress;
 
   flagcxStreamValueSemaphore()
       : counter(0), signals(nullptr), dSignals(nullptr),
@@ -373,6 +390,8 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   flagcxResult_t captureCancellationCompletion(flagcxStream_t stream) override;
 
   flagcxResult_t enqueueCompletion(flagcxStream_t launchStream);
+  flagcxResult_t prepareDiagnostics(flagcxStream_t launchStream);
+  flagcxResult_t drainDiagnostics();
   void traceCompletion(const char *reason, int remaining, int state,
                        bool queried, flagcxResult_t queryResult);
   void markCompletionDrained() {

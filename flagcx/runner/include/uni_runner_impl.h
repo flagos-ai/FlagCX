@@ -321,6 +321,13 @@ typedef struct {
   void **streamFlags;
   size_t streamFlagsSize;
   size_t streamFlagsCapacity;
+  // Mapped markers after DAG DONE, reserved before launch and retained until
+  // the persistent stream flags can be released after stream draining.
+  void *dagDiagnosticHost = nullptr;
+  void *dagDiagnosticDevice = nullptr;
+  size_t dagDiagnosticCapacity = 0;
+  bool dagDiagnosticAllocated = false, dagDiagnosticsEnabled = false;
+  int dagDiagnosticRank = -1;
 
   // Reused receive workspace for hierarchical AllReduce. At most one local
   // chunk slice is live; cleanupUniRunner drains it before the next call.
@@ -507,6 +514,11 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm);
 flagcxResult_t cleanupUniRunnerIpcImports(flagcxUniRunnerState *state);
 flagcxResult_t
 cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState);
+flagcxResult_t prepareUniRunnerDagDiagnostics(flagcxUniRunnerState *state,
+                                              int rank);
+flagcxResult_t releaseUniRunnerDagDiagnostics(flagcxUniRunnerState *state);
+flagcxResult_t publishUniRunnerDagDone(flagcxUniRunnerState *state, int nodeIdx,
+                                       flagcxStream_t stream);
 flagcxResult_t runUniRunner(flagcxComm_t comm,
                             bool convergeHostPreparation = false);
 #endif // FLAGCX_UNIRUNNER_IMPL_H_

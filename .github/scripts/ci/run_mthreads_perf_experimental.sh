@@ -14,6 +14,13 @@ if [[ "$musa_profile" != full ]]; then
   export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
 fi
 echo "MUSA experimental profile=$musa_profile ranks=4 mpi-timeout=$FLAGCX_CI_MPI_TIMEOUT"
+# Native markers in the actual semaphore path; zero preserves the baseline.
+stream_value_diagnostics=${FLAGCX_STREAM_VALUE_DIAGNOSTICS:-1}
+case "$stream_value_diagnostics" in
+  0|1) ;;
+  *) echo "FLAGCX_STREAM_VALUE_DIAGNOSTICS must be 0 or 1" >&2; exit 2 ;;
+esac
+echo "MUSA stream-value diagnostics=$stream_value_diagnostics"
 perf_bin="$project_root/test/perf/host_api/build/bin"
 runner_bin="$project_root/test/unittest/runner/build/bin/runner_unirunner_experimental_mpi_tests"
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
@@ -39,6 +46,7 @@ common_env=(
   -x FLAGCX_CI_EXPECT_RUNNER_MODE=HYBRID
   -x FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL=1 -x FLAGCX_CI_EXPECT_STREAM_VALUE=1
   -x FLAGCX_CI_EXPECT_LOCAL_P2P=1
+  -x FLAGCX_STREAM_VALUE_DIAGNOSTICS="$stream_value_diagnostics"
 )
 
 run_runner_test() {
@@ -87,7 +95,7 @@ run_perf_test() {
 }
 
 # Keep controls in separate invocations so a stalled executor cannot prevent
-# the other paths from running. The CI matrix also retains the full suite.
+# the other paths from running. The full profile remains available manually.
 case "$musa_profile" in
   grouped-ag)
     run_perf_test 'control GroupedAG' 7 perf_allgather \

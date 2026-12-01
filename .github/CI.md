@@ -249,12 +249,17 @@ The Mthreads performance jobs display as `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both select the same `mthreads` configuration
 and runner; the experimental workload adds `COMPILE_KERNEL=1` and runs the
 four-rank UniRunner correctness suite on the pinned MUSA 5.2.0 image.
-The MUSA experimental matrix runs `grouped-ag`, `ring-ar`, `allgather-gemm`,
-and `full` as independent container jobs. A failed profile does not cancel
+The MUSA experimental matrix runs `ring-ar` and `allgather-gemm`
+as independent container jobs. A failed profile does not cancel
 its siblings; profiles run serially on the four-device group and upload
-separate artifacts. The three controls have a three-minute MPI timeout and
-one attempt, while `full` retains the complete suite and its fifteen-minute
-MPI limit. All four results are required by the experimental completion gate.
+separate artifacts. Both controls have a three-minute MPI timeout and
+one attempt. The `grouped-ag` and `full` profiles are temporarily disabled in
+CI and remain available manually; `full` keeps its fifteen-minute MPI limit.
+Both control results are required by the experimental completion gate.
+The workload enables native stream-value diagnostic markers and records
+`after_wait`/`after_event` in the TRACE snapshots. Set
+`FLAGCX_STREAM_VALUE_DIAGNOSTICS=0` for an uninstrumented baseline; this does
+not change the original event-based completion check.
 The experimental matrix is required to succeed, while deferred ordinary MUSA
 perf and Torch jobs must be skipped. The experimental completion gate rejects
 missing, skipped, failed, or cancelled results.

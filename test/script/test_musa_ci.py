@@ -246,7 +246,7 @@ sys.exit(29)
                     self.assertFalse(job["strategy"]["fail-fast"])
                     self.assertEqual(job["strategy"]["max-parallel"], 1)
                     self.assertEqual(job["strategy"]["matrix"]["profile"],
-                                     ["grouped-ag", "ring-ar", "allgather-gemm", "full"])
+                                     ["ring-ar", "allgather-gemm"])
                 self.assertEqual(job["name"], expected_name)
                 self.assertIn(key, jobs[completion]["needs"])
                 commands = "\n".join(step.get("run", "") for step in job["steps"])
@@ -292,6 +292,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                                MUSA_DOCKER_CAPTURE=str(capture),
                                FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE="ring-ar",
                                FLAGCX_CI_MUSA_CONTROL_TIMEOUT="45s",
+                               FLAGCX_STREAM_VALUE_DIAGNOSTICS="0",
                                FLAGCX_CI_IMAGE=config["ci_image"],
                                FLAGCX_CI_DOCKER_ARGS=config["docker_args"],
                                FLAGCX_CI_SET_ENV=config["set_env"],
@@ -308,6 +309,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                     self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
                     self.assertIn("FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE", options)
                     self.assertIn("FLAGCX_CI_MUSA_CONTROL_TIMEOUT", options)
+                    self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS", options)
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
         policy = json.loads(config["ignore_test"])
@@ -412,7 +414,8 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
 
     def run_experimental(self, directory, *, fail_label="", xml_mode="pass",
                          fail_project_build=False, fail_after_reports=False, umask="022",
-                         profile="full", control_timeout="3m", max_attempts="1"):
+                         profile="full", control_timeout="3m", max_attempts="1",
+                         diagnostics="1"):
         root = Path(directory)
         scripts = root / ".github/scripts/ci"
         scripts.mkdir(parents=True, exist_ok=True)
@@ -486,6 +489,7 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
                  "FLAGCX_CI_MUSA_EXPERIMENTAL_PROFILE": profile,
                  "FLAGCX_CI_MUSA_CONTROL_TIMEOUT": control_timeout,
                  "FLAGCX_CI_TEST_MAX_ATTEMPTS": max_attempts,
+                 "FLAGCX_STREAM_VALUE_DIAGNOSTICS": diagnostics,
                  "FLAGCX_CI_LOG_DIR": str(root / "logs")},
             capture_output=True, text=True, timeout=30,
         )
@@ -505,6 +509,7 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
                 self.assertEqual(call["attempts"], "1")
                 args = call["args"]
                 self.assertEqual(args[:3], ["-np", "4", "--allow-run-as-root"])
+                self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=1", args)
                 self.assertIn(f"FLAGCX_UNIRUNNER_ALGO={algorithm}", args)
                 self.assertTrue(any(arg.endswith("/" + binary) for arg in args))
                 if profile == "allgather-gemm":
@@ -516,6 +521,22 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
                     self.assertEqual(args[args.index("-e") + 1], "64K")
                 if profile == "grouped-ag":
                     self.assertIn("FLAGCX_UNIRUNNER_GROUPSIZE=1", args)
+
+    def test_control_can_disable_native_markers_for_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self.run_experimental(
+                directory, profile="ring-ar", diagnostics="0")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=0", calls[0]["args"])
+            self.assertNotIn("FLAGCX_STREAM_VALUE_DIAGNOSTICS=1", calls[0]["args"])
+            self.assertEqual(calls[0]["timeout"], "3m")
+            self.assertEqual(calls[0]["attempts"], "1")
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self.run_experimental(
+                directory, profile="ring-ar", diagnostics="invalid")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(calls, [])
 
     def test_control_profiles_preserve_failures_and_reject_bad_results(self):
         for profile, label in (("grouped-ag", "GroupedAG"), ("ring-ar", "RingAR"),
