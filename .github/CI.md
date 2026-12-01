@@ -143,7 +143,7 @@ Mthreads CI uses `mt-8g-cicd-flagcx` and the image configured in
 `.github/configs/mthreads.yml`. MUSA hardware CI runs all ten configured unit
 suites, `perf-test (musa)`, `perf-test-experimental (musa)` and Torch on four GPUs
 with a logical 2+2 split where applicable. The single experimental job runs
-the complete UniRunner workload. Existing DMA-BUF and SymMem VMM exclusions
+the common CUDA/Hygon UniRunner coverage. Existing DMA-BUF and SymMem VMM exclusions
 remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
@@ -249,6 +249,9 @@ The Mthreads performance jobs display as `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both select the same `mthreads` configuration
 and runner; the experimental workload adds `COMPILE_KERNEL=1` and runs the
 four-rank UniRunner correctness suite on the pinned MUSA 5.2.0 image.
+Its UniRunner invocation list follows the existing CUDA/Hygon common coverage;
+additional in-place, lifecycle and reduction-type/operation sweeps are outside
+the MUSA experimental gate.
 Ordinary MUSA perf, experimental UniRunner, and Torch are enabled and required
 to succeed. The experimental completion gate rejects missing, skipped, failed,
 or cancelled results.

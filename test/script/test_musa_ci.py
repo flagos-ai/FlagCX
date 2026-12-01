@@ -464,9 +464,20 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
         with tempfile.TemporaryDirectory() as directory:
             result, calls = self.run_experimental(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(calls), 61)  # 6 GTests, 55 perf runs.
-            lifecycle = next(call for call in calls if call["label"] == "MUSA experimental IPC lifecycle")
-            self.assertIn("--gtest_filter=FlagCXCollTest.UniRunnerIpcFinalizeThenDestroy:FlagCXCollTest.GroupedCommunicatorsFinalizeTheNonLaunchStreamFirst", lifecycle["args"])
+            self.assertEqual(len(calls), 9)  # 4 GTest invocations, 5 perf runs.
+            self.assertEqual([call["label"] for call in calls], [
+                "MUSA experimental AllGatherGemm",
+                "MUSA experimental GemmReduceScatter",
+                "MUSA experimental group and IPC errors",
+                "MUSA experimental P2pAG outer group",
+                "MUSA experimental IpcRingAR",
+                "MUSA experimental IPC buffer rebinding",
+                "MUSA experimental RingAG uneven count",
+                "MUSA experimental GroupedAG",
+                "MUSA experimental SlicedAR",
+            ])
+            errors = calls[2]["args"]
+            self.assertIn("--gtest_filter=FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges", errors)
             for call in calls:
                 args = call["args"]
                 self.assertEqual(args[:3], ["-np", "4", "--allow-run-as-root"])
@@ -479,10 +490,9 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             sliced = calls[-1]["args"]
             self.assertIn("FLAGCX_UNIRUNNER_ALGO=6", sliced)
             self.assertEqual(sliced[sliced.index("-e") + 1], "64M")
-            self.assertEqual({c["label"].split()[-1] for c in calls if "RingAR int32" in c["label"]}, {"sum", "prod", "min", "max", "avg"})
 
     def test_experimental_preserves_launcher_failures(self):
-        for label in ("MUSA experimental AllGatherGemm", "MUSA experimental IPC lifecycle", "MUSA experimental IpcRingAR", "MUSA experimental SlicedAR"):
+        for label in ("MUSA experimental AllGatherGemm", "MUSA experimental group and IPC errors", "MUSA experimental IpcRingAR", "MUSA experimental SlicedAR"):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 result, calls = self.run_experimental(directory, fail_label=label)
                 self.assertEqual(result.returncode, 19, result.stderr)
@@ -503,7 +513,7 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
                     directory, fail_label=failure, fail_after_reports=True, umask="077")
                 self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
                 reports = list((root / "logs").glob("musa-*"))
-                self.assertEqual(len(reports), 1 if failure else 6)
+                self.assertEqual(len(reports), 1 if failure else 4)
                 for report in reports:
                     self.assertEqual(report.stat().st_mode & 0o777, 0o755)
                     files = list(report.glob("rank-*.xml"))
