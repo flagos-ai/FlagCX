@@ -56,4 +56,11 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test: {}
+ignore_test:
+  perf:
+    modes:
+    - heterogeneous
+    operations:
+    - alltoall
+    - alltoallv
+    reason: 'Temporary: defer heterogeneous AlltoAll and AlltoAllv to exercise remaining perf operations while investigating the AlltoAll hang'

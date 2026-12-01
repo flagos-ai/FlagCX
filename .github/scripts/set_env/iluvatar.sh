@@ -72,6 +72,12 @@ flagcx_ci_configure_suite() {
 flagcx_ci_prepare() {
   local suite=$1
   echo "Preparing Iluvatar CoreX environment for CI workload: $suite"
+  echo "Iluvatar $suite runner IP addresses:"
+  if command -v ip >/dev/null 2>&1; then
+    ip -o -4 addr show scope global || true
+  else
+    hostname -I || true
+  fi
   echo "COREX_VISIBLE_DEVICES=${COREX_VISIBLE_DEVICES:-<unset>}"
   echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>}"
   command -v mpirun

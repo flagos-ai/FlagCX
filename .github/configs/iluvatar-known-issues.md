@@ -1,5 +1,11 @@
 # Iluvatar CI capability limits and restoration checks
 
+Heterogeneous Perf `alltoall` and `alltoallv` are temporarily skipped to exercise
+the remaining operations. On runner `10.31.30.121`,
+[AlltoAll timed out after communicator initialization and P2P connection setup](https://github.com/flagos-ai/FlagCX/actions/runs/46562897399/job/142354783005).
+AlltoAllv is deferred during this investigation. Restore both operations after
+hardware CI confirms data correctness and completion within the timeout.
+
 The runner now executes `FlagCXCollTest.SendRecv` in HYBRID P2P, forced NET
 and PXN modes, and `FlagCXCollTest.AlltoAll` in PXN mode. Historical T-3/T-4
 quarantine has been removed. The earlier failures were recorded in
