@@ -127,7 +127,7 @@ int main() {
 }
 """)
 
-    def test_devnet_enable_and_build_binding_agreement(self):
+    def test_gda_enable_and_build_binding_agreement(self):
         utils = (ROOT / "flagcx/service/utils.cc").read_text()
         common = (ROOT / "flagcx/adaptor/device_api/devnet/dev_net.cc").read_text()
         config = common[common.index("struct flagcxDevNetConfig {"):
@@ -156,8 +156,8 @@ flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local,
 flagcxResult_t bootstrapCollAllGather(void *, void *, size_t);
 #define FLAGCXCHECK(call) do { flagcxResult_t r = (call); \
   if (r != flagcxSuccess) return r; } while (0)
-""" + function(utils, "flagcxReadDevNetInteger") + "\n" +
-            function(utils, "flagcxReadDevNetConfig") + "\n" + config + r"""
+""" + function(utils, "flagcxReadGdaInteger") + "\n" +
+            function(utils, "flagcxReadGdaConfig") + "\n" + config + r"""
 flagcxResult_t bootstrapCollAllGather(void *, void *data, size_t bytes) {
   assert(bytes == sizeof(flagcxDevNetConfig)); ++gathers;
   flagcxDevNetConfig *all = static_cast<flagcxDevNetConfig *>(data);
@@ -173,24 +173,39 @@ flagcxResult_t bootstrapCollAllGather(void *, void *data, size_t bytes) {
   return flagcxSuccess;
 }
 int main() {
+  assert(flagcxReadGdaConfig(nullptr) == flagcxInvalidArgument);
+  // The old name is ignored, even when it conflicts with the new setting.
+  for (const char *old : {"0", "1", "garbage"}) {
+    setenv("FLAGCX_DEVNET_ENABLE", old, 1);
+    int value = -1;
+    unsetenv("FLAGCX_GDA_ENABLE");
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+    setenv("FLAGCX_GDA_ENABLE", "", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+    setenv("FLAGCX_GDA_ENABLE", "0", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 0);
+    setenv("FLAGCX_GDA_ENABLE", "1", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+  }
+  unsetenv("FLAGCX_DEVNET_ENABLE");
   Comm comm = {1, 0, nullptr};
   bool enabled = false;
   for (int binding = 0; binding != 2; ++binding) {
     devNetAdaptor.isGda = binding != 0;
-    unsetenv("FLAGCX_DEVNET_ENABLE");
+    unsetenv("FLAGCX_GDA_ENABLE");
     assert(flagcxDevNetConfigure(&comm, true, true, &enabled) == flagcxSuccess);
     assert(enabled == (binding != 0) && gathers == 0);
-    setenv("FLAGCX_DEVNET_ENABLE", "0", 1);
+    setenv("FLAGCX_GDA_ENABLE", "0", 1);
     assert(flagcxDevNetConfigure(&comm, false, false, &enabled) == flagcxSuccess);
     assert(!enabled);
     assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxSuccess);
     assert(!enabled);
-    for (const char *text : {"-1", "2", "garbage", "1x"}) {
-      setenv("FLAGCX_DEVNET_ENABLE", text, 1);
+    for (const char *text : {"-1", "2", "garbage", "1x", "999999999999999999999999"}) {
+      setenv("FLAGCX_GDA_ENABLE", text, 1);
       assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxInvalidArgument);
     }
   }
-  setenv("FLAGCX_DEVNET_ENABLE", "1", 1);
+  setenv("FLAGCX_GDA_ENABLE", "1", 1);
   comm.nranks = 2;
   for (mismatch = 0; mismatch != 7; ++mismatch) {
     flagcxResult_t expected = mismatch == 0 || mismatch == 2 || mismatch == 6
@@ -953,13 +968,21 @@ int main() {
 """)
 
     def test_inter_alltoall_executes_and_reports_once_per_size(self):
-        source = (ROOT / "test/unittest/device_api/test_device_api_inter.cpp").read_text()
+        self.check_alltoall_host_block(gda=False)
+
+    def test_gda_alltoall_checks_immediate_visibility_and_reports_once(self):
+        self.check_alltoall_host_block(gda=True)
+
+    def check_alltoall_host_block(self, gda):
+        filename = "test_device_api_gda.cpp" if gda else "test_device_api_inter.cpp"
+        source = (ROOT / "test/unittest/device_api" / filename).read_text()
         start = source.index("    // --- K14:")
-        block = source[start:source.index("    // --- K15:", start)]
+        end = source.index("    if (proc == 0 && color == 0)", start) if gda else source.index("    // --- K15:", start)
+        block = source[start:end]
         header = (ROOT / "test/kernel/include/net_gda_test.h").read_text()
         start = header.index("struct flagcxNetGdaVisibilityResult {")
         diagnostic = header[start:header.index("};", start) + 2]
-        start = header.index("flagcxResult_t launchKernelNetOneSidedAlltoAll(")
+        start = header.index("flagcxResult_t launchKernelGdaAlltoAll(")
         declaration = header[start:header.index(";", start)]
         harness = r"""
 #include <algorithm>
@@ -999,7 +1022,7 @@ struct Reporter {
 };
 template<class... T> void printResult(T...) {}
 template<class... T> void printSkip(T...) {}
-template<class... T> int synchronizeInterTest(T...) { return 0; }
+template<class... T> int synchronizeGdaTest(T...) { return 0; }
 int MPI_Barrier(int) { return 0; }
 int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
                                     int, void *, void *) {
@@ -1012,8 +1035,8 @@ int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
   return 0;
 }
 """ + declaration + r""" {
-  (void)chunkBytes;
-  int status = launchKernelNetOneSidedAlltoAll(send, recv, count, datatype, comm, stream);
+  (void)requestedChunk;
+  int status = launchKernelNetOneSidedAlltoAll(sendMem, recvMem, count, datatype, devComm, stream);
   validation->checkedBytes = 2 * count * sizeof(float);
   validation->mismatchCount = corrupt ? 1 : 0;
   return status;
@@ -1021,9 +1044,8 @@ int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
 #define fprintf(...) ((void)0)
 """ + function(source, "initSendBuff") + "\n" + function(
             source, "verifyAlltoAll") + r"""
-void run(bool useGda, bool aligned, bool bad) {
-  enum { numTestIters = 20, proc = 0, totalProcs = 2, DATATYPE = 0, splitComm = 0 };
-  (void)useGda;
+void run(bool aligned, bool bad) {
+  enum { proc = 0, totalProcs = 2, DATATYPE = 0, splitComm = 0, MPI_COMM_WORLD = 0 };
   float send[4] = {}, recv[4] = {}, host[4] = {};
   void *sendBuff = send, *recvBuff = recv, *hostBuff = host;
   void *sendMem = send, *recvMem = recv, *devComm = nullptr, *stream = nullptr;
@@ -1032,33 +1054,43 @@ void run(bool useGda, bool aligned, bool bad) {
   Resources resources;
   Reporter reporter;
   const size_t countPerPeer = 2, floatSize = sizeof(recv), size = 16;
-  unsigned requiredAlignment = aligned ? 4 : 16;
   bool allPass = true;
+"""
+        if gda:
+            harness += r"""
+  const bool supportsSignal = true;
+  unsigned requiredAlignment = aligned ? 4 : 16;
   unsigned alltoallRuns = 0;
-#ifdef FLAGCX_USE_XPU_NETIO
   uint64_t deviceResult[4] = {}, hResultBuf[4] = {};
   uint64_t *dResultBuf = deviceResult;
   size_t gdaChunkBytes = 4;
-#endif
-  launches = 0; corrupt = bad;
-""" + block + r"""
+"""
+        else:
+            harness += "  (void)aligned;\n"
+        harness += "  launches = 0; corrupt = bad;\n" + block
+        if gda:
+            harness += r"""
   assert(launches == (aligned ? 1 : 0));
   assert(alltoallRuns == (aligned ? 1u : 0u));
-  assert(reporter.calls == 1);
   assert(reporter.status == (!aligned ? "SKIP" : bad ? "FAIL" : "PASS"));
   assert(allPass == (!aligned || !bad));
+"""
+        else:
+            harness += r"""
+  assert(launches == 1);
+  assert(reporter.status == (bad ? "FAIL" : "PASS"));
+  assert(allPass == !bad);
+"""
+        harness += r"""
+  assert(reporter.calls == 1);
 }
 int main() {
-  for (bool gda : {false, true}) {
-    run(gda, true, false);
-    run(gda, true, true);
-    run(gda, false, false);
-  }
+  run(true, false);
+  run(true, true);
+  run(false, false);
 }
 """
-        for flags in ((), ("-DFLAGCX_USE_XPU_NETIO",)):
-            with self.subTest(flags=flags):
-                self.compile_run(harness, flags=flags)
+        self.compile_run(harness)
 
     def test_device_comm_copy_initializes_net_contexts_and_rolls_back(self):
         source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()

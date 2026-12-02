@@ -440,7 +440,7 @@ int main(int argc, char *argv[]) {
     // MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K11: WaitSignal + Flush (standalone) ---
-    FLAGCXCHECK(launchKernelNetWaitSignalFlush(devComm, stream));
+    FLAGCXCHECK(launchKernelNetWaitSignalFlush(devComm, stream, nullptr, 0));
     FLAGCXCHECK(devHandle->streamSynchronize(stream));
     printResult("K11 WaitSignal+Flush", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);

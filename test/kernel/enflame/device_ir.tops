@@ -816,7 +816,11 @@ kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
 }
 
 void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                     flagcxStream_t stream) {
+                                     flagcxStream_t stream,
+                                     uint64_t *results, unsigned skew) {
+  // Dedicated Enflame tests use the main-branch single-CTA protocol.
+  (void)results;
+  (void)skew;
   if (!devCommPtr) return;
   launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelNetWaitSignalFlushS, stream, devCommPtr);
 }
@@ -1231,7 +1235,8 @@ void launchKernelNetCounterPipelineS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr, size_t countPerPeer,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, uint64_t *results) {
+  (void)results;
   if (!devCommPtr || !sendMemPtr || !recvMemPtr) return;
   launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelNetCounterPipelineS, stream, devCommPtr, sendMemPtr, recvMemPtr, countPerPeer);
 }
@@ -1746,7 +1751,7 @@ void launchKernelDevPutSignalWaitIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -1754,6 +1759,8 @@ void launchKernelDevPutSignalWaitIntraWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,7 +1788,7 @@ void launchKernelDevPutRSigIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -1789,6 +1796,8 @@ void launchKernelDevPutRSigIntraWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // Completion-variant selector used by the S23 bodies. nvidia:2306.
@@ -1824,7 +1833,7 @@ void launchKernelDevPutCounterIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -1832,6 +1841,8 @@ void launchKernelDevPutCounterIntraWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,7 +2100,7 @@ void launchKernelDevPutSignalWaitInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -2097,6 +2108,8 @@ void launchKernelDevPutSignalWaitInterWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // ---------------------------------------------------------------------------
@@ -2119,7 +2132,7 @@ void launchKernelDevPutRSigInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -2127,6 +2140,8 @@ void launchKernelDevPutRSigInterWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // ---------------------------------------------------------------------------
@@ -2150,7 +2165,7 @@ void launchKernelDevPutCounterInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
     const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
-    flagcxStream_t stream) {
+    flagcxStream_t stream, unsigned skew, int selectedVariant) {
   // TODO, gin not support now
   (void)devCommPtr;
   (void)dstMemPtr;
@@ -2158,6 +2173,8 @@ void launchKernelDevPutCounterInterWorldS(
   (void)devResult;
   (void)bytes;
   (void)stream;
+  (void)skew;
+  (void)selectedVariant;
 }
 
 // ---------------------------------------------------------------------------

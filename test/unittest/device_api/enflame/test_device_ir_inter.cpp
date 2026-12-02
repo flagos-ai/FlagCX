@@ -342,7 +342,7 @@ int main(int argc, char *argv[]) {
       MPI_Barrier(MPI_COMM_WORLD);
 
       launchKernelNetCounterPipelineS(devCommPtr, sendMemPtr, recvMemPtr,
-                                      countPerPeer, stream);
+                                      countPerPeer, stream, nullptr);
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
 
       // Custom verification: round 2 sends stamped data (999.0f at offset 0)
@@ -453,7 +453,7 @@ int main(int argc, char *argv[]) {
     // --- S11: WaitSignal + Flush (standalone) ---
     if (!s1Skip) {
       MPI_Barrier(MPI_COMM_WORLD);
-      launchKernelNetWaitSignalFlushS(devCommPtr, stream);
+      launchKernelNetWaitSignalFlushS(devCommPtr, stream, nullptr, 0);
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
       printf("[rank %d] S11 WaitSignal+Flush: PASS\n", proc);
       fflush(stdout);

@@ -160,8 +160,8 @@ FLAGCX_PARAM(TopoDetectionDisable, "TOPO_DETECTION_DISABLE", 0);
 FLAGCX_PARAM(SignalHostEnable, "SIGNAL_HOST_ENABLE", 0);
 FLAGCX_PARAM(DeviceOneSidedForceNet, "DEVICE_ONE_SIDED_FORCE_NET", 0);
 
-static bool flagcxReadDevNetInteger(const char *name, int fallback, int low,
-                                    int high, int *value) {
+static bool flagcxReadGdaInteger(const char *name, int fallback, int low,
+                                 int high, int *value) {
   const char *setting = flagcxGetEnv(name);
   if (setting == nullptr || setting[0] == '\0') {
     *value = fallback;
@@ -177,10 +177,10 @@ static bool flagcxReadDevNetInteger(const char *name, int fallback, int low,
   return true;
 }
 
-flagcxResult_t flagcxReadDevNetConfig(int *enabled) {
+flagcxResult_t flagcxReadGdaConfig(int *enabled) {
   if (enabled == nullptr)
     return flagcxInvalidArgument;
-  if (!flagcxReadDevNetInteger("FLAGCX_DEVNET_ENABLE", 1, 0, 1, enabled))
+  if (!flagcxReadGdaInteger("FLAGCX_GDA_ENABLE", 1, 0, 1, enabled))
     return flagcxInvalidArgument;
   return flagcxSuccess;
 }

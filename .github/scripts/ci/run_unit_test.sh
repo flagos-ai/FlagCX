@@ -325,6 +325,8 @@ run_device_api_host() {
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
   FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
     "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}"
+  FLAGCX_CI_TEST_MAX_ATTEMPTS=1 FLAGCX_CI_TEST_LABEL="device signal protocol model" \
+    "$TEST_RUNNER" make -C "$suite_dir" signal-kernel-test "${args[@]}"
 }
 
 flagcx_ci_device_api_intra_only() {
@@ -347,6 +349,7 @@ run_device_api() {
     return
   fi
   local -a common_env=(
+    -x FLAGCX_GDA_ENABLE=0
     -x FLAGCX_USE_HETERO_COMM=1
     -x FLAGCX_MEM_ENABLE=1
     -x FLAGCX_VMM_ENABLE=0
@@ -428,6 +431,7 @@ run_device_api_unified_ir() {
     unified_ir_vmm_enable=1
   fi
   local -a common_env=(
+    -x FLAGCX_GDA_ENABLE=0
     -x FLAGCX_USE_HETERO_COMM="$unified_ir_use_hetero"
     -x FLAGCX_VMM_ENABLE="$unified_ir_vmm_enable"
     -x LD_LIBRARY_PATH

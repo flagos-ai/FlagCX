@@ -1,0 +1,1117 @@
+/*************************************************************************
+ * Copyright (c) 2026 BAAI. All rights reserved.
+ * Independent NVIDIA GDA GPU tests: synthetic SQ/CQ, wait/abort primitives,
+ * and real MPI/NIC Device API integration. No generic test object is linked.
+ ************************************************************************/
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "device_api/flagcx_device.h"
+#include "device_api/devnet/xpu_netio_gda_host.h"
+#include "flagcx_kernel.h"
+#include "global_comm.h"
+#include "net_gda_test.h"
+#include "nvidia_adaptor.h"
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <initializer_list>
+#include <thread>
+#include <type_traits>
+
+namespace GdaSyntheticPutSignal {
+using NativeQp = xpu_netio_mlx5_doca_gpu_dev_verbs_qp;
+using NativeWqe = xpu_netio_mlx5_doca_gpu_dev_verbs_wqe;
+using NativeCqe = xpu_netio_mlx5_doca_gpunetio_ib_mlx5_cqe64;
+constexpr int capacity = 8;
+
+__global__ void exercise(flagcxXpuNetioDeviceContext *state,
+                         flagcxXpuNetioDeviceWindow *window, int phase,
+                         uint64_t *observed) {
+  DeviceAPI::Comm comm{};
+  comm.rank = 0;
+  comm.nRanks = 2;
+  comm.intraSize = 1;
+  comm.contextCount = 1;
+  comm.signalCount = 3;
+  comm.barrierSignalBase = 1;
+  comm.signalBuffer = state->signalBuffer;
+
+  comm.netUseGda = true;
+  comm.gdaDeviceContext = state;
+  DeviceAPI::Net net(comm, 0);
+  DeviceAPI::Window win{};
+  win.netDeviceHandle = window;
+  DeviceAPI::Team team{2, 0, 1};
+  if (phase < 2) {
+    // A valid data chunk emits Write followed by FAA; invalid/failing Writes
+    // must not publish a data-completion signal.
+    net.put(team, 1, win, 0, win, 0, 16, flagcxDevNet_SignalInc{0},
+            flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+    if (phase == 0)
+      net.put(team, 1, win, 16, win, 16, 16, flagcxDevNet_SignalInc{0},
+              flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+              flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  } else if (phase == 2 || phase == 3) {
+    *observed = net.readSignal(0, 64, flagcxDeviceMemoryOrderAcquire);
+    net.waitSignal(DeviceAPI::CoopThread{}, 0, phase == 2 ? 2 : 3, 64,
+                   flagcxDeviceMemoryOrderAcquire);
+  } else if (phase == 4) {
+    net.put(team, 1, win, 0, win, 0, 16, flagcxDevNet_SignalInc{1},
+            flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  } else if (phase == 5) {
+    net.signal(team, 1, flagcxDevNet_SignalAdd{0, 2}, DeviceAPI::CoopThread{},
+               flagcxDevNet_None{}, flagcxDeviceScopeThread,
+               flagcxDeviceScopeDevice);
+  } else if (phase >= 8) {
+    // Each peer has its own Window length. The destination is bounded by
+    // peer 1's region, while the source is bounded by this rank's Window.
+    if (phase == 10 || phase == 11 || phase == 15 || phase == 17) {
+      const size_t dstOff = phase == 10   ? 64
+                            : phase == 11 ? 28
+                            : phase == 15 ? SIZE_MAX
+                                          : 0;
+      net.putValue(team, 1, win, dstOff, uint64_t{42},
+                   flagcxDevNet_SignalInc{0}, DeviceAPI::CoopThread{},
+                   flagcxDevNet_None{}, flagcxDeviceScopeThread,
+                   flagcxDeviceScopeDevice);
+    } else {
+      const size_t dstOff = phase == 8    ? 64
+                            : phase == 9  ? 24
+                            : phase == 13 ? 120
+                            : phase == 14 ? SIZE_MAX
+                                          : 0;
+      const size_t srcOff = phase == 12 ? 24 : 0;
+      net.put(team, 1, win, dstOff, win, srcOff, 16, flagcxDevNet_SignalInc{0},
+              flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+              flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+    }
+  } else {
+    net.putValue(team, 1, win, 0, uint64_t{42}, flagcxDevNet_SignalInc{0},
+                 DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+                 flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  }
+}
+
+void run() {
+  xpu_netio_device_context_t *ctx;
+  xpu_netio_device_qp_t *qps;
+  NativeQp *qp;
+  NativeWqe *sq;
+  NativeCqe *cq;
+  uint32_t *fatal, *error, *dbr;
+  uint64_t *db, *signals, *observed;
+  flagcxXpuNetioDeviceContext *state;
+  flagcxXpuNetioDeviceWindow *window;
+  xpu_netio_remote_region_t *remote;
+  auto alloc = [](void **p, size_t bytes) {
+    assert(cudaMallocManaged(p, bytes) == cudaSuccess);
+    std::memset(*p, 0, bytes);
+  };
+#define ALLOC(p, bytes) alloc(reinterpret_cast<void **>(&p), bytes)
+  ALLOC(ctx, sizeof(*ctx));
+  ALLOC(qps, 2 * sizeof(*qps));
+  ALLOC(qp, sizeof(*qp));
+  ALLOC(sq, capacity * sizeof(*sq));
+  ALLOC(cq, capacity * sizeof(*cq));
+  ALLOC(fatal, 4);
+  ALLOC(error, 4);
+  ALLOC(dbr, 4);
+  ALLOC(db, 8);
+  ALLOC(signals, 3 * sizeof(*signals));
+  ALLOC(observed, 8);
+  ALLOC(state, sizeof(*state));
+  ALLOC(window, sizeof(*window));
+  ALLOC(remote, 2 * sizeof(*remote));
+#undef ALLOC
+  xpu_netio_device_struct_header_init(&ctx->hdr, sizeof(*ctx));
+  ctx->provider_id = XPU_NETIO_PROVIDER_MLX5;
+  ctx->queue_pairs = qps;
+  ctx->queue_pair_count = 2;
+  ctx->operation_bits = XPU_NETIO_OP_WRITE | XPU_NETIO_OP_WRITE_ASYNC |
+                        XPU_NETIO_OP_INLINE | XPU_NETIO_OP_ATOMIC;
+  ctx->atomic_bits = XPU_NETIO_ATOMIC_FETCH_ADD_64;
+  ctx->memory_bits =
+      XPU_NETIO_MEMORY_REMOTE_WRITE | XPU_NETIO_MEMORY_REMOTE_ATOMIC;
+  ctx->ordering_bits =
+      XPU_NETIO_ORDERED_TRANSPORT | XPU_NETIO_ORDER_SYSTEM_FENCE;
+  ctx->sharing_bits = XPU_NETIO_SHARING_GPU;
+  ctx->posting_bits = XPU_NETIO_POST_WAIT_CONTROL;
+  ctx->completion_bits = XPU_NETIO_COMPLETION_ASYNC_REQUEST |
+                         XPU_NETIO_COMPLETION_ATOMIC_FETCH_RESULT |
+                         XPU_NETIO_COMPLETION_TIMEOUT_WAIT;
+  ctx->routing_bits = XPU_NETIO_ROUTING_LOGICAL_PEER;
+  ctx->required_alignment = 1;
+  ctx->max_transfer_bytes = 128;
+  ctx->max_inline_bytes = 16;
+  for (int i = 0; i < 2; ++i) {
+    xpu_netio_device_struct_header_init(&qps[i].hdr, sizeof(qps[i]));
+    qps[i].native_queue_pair = qp;
+    qps[i].fatal_error = fatal;
+    qps[i].send_queue_depth = qps[i].send_queue_capacity =
+        qps[i].completion_queue_depth = capacity;
+    remote[i].address = 0x200000000ULL;
+    remote[i].length = 128;
+    remote[i].provider_key[0] = __builtin_bswap32(0x55667788);
+  }
+  window->local.address = 0x100000000ULL;
+  window->local.length = 128;
+  window->local.provider_key[0] = __builtin_bswap32(0x11223344);
+  window->remote = remote;
+  window->bytes = 128;
+  state->contexts = ctx;
+  state->signalRemote = remote;
+  state->signalBuffer = signals;
+  state->atomicResults = window->local;
+  state->errorFlag = error;
+  state->timeoutNs = 5000000;
+  state->nranks = 2;
+  state->signalCount = 3;
+  state->userSignalCount = 1;
+  for (int phase = 0; phase < 18; ++phase) {
+    *fatal = *error = 0;
+    *observed = 0;
+    signals[0] = 2;
+    window->bytes = (phase == 8 || phase == 10 || phase == 12) ? 32 : 128;
+    remote[1].length = (phase == 9 || phase == 11) ? 32 : 128;
+    window->remote = phase >= 16 ? nullptr : remote;
+    std::memset(qp, 0, sizeof(*qp));
+    std::memset(sq, 0, capacity * sizeof(*sq));
+    std::memset(cq, 0, capacity * sizeof(*cq));
+    qp->sq_num_shift8_be_3ds = __builtin_bswap32((0x12345 << 8) | 3);
+    qp->sq_num_shift8_be_4ds = __builtin_bswap32((0x12345 << 8) | 4);
+    qp->sq_wqe_num = capacity;
+    qp->sq_wqe_mask = capacity - 1;
+    qp->sq_wqe_daddr = reinterpret_cast<uint8_t *>(sq);
+    qp->sq_dbrec = dbr;
+    qp->sq_db = db;
+    qp->nic_handler =
+        XPU_NETIO_MLX5_DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_NO_DBR;
+    qp->cq_sq.cqe_daddr = reinterpret_cast<uint8_t *>(cq);
+    qp->cq_sq.cqe_num = capacity;
+    qp->cq_sq.cqe_mask = capacity - 1;
+    qp->cq_sq.cqe_size = 64;
+    for (int i = 0; i < capacity; ++i)
+      cq[i].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4;
+    if (phase == 1 || phase == 7)
+      cq[0].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ_ERR << 4;
+    exercise<<<1, 1>>>(state, window, phase, observed);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    if (phase == 0) {
+      assert(*error == 0 && qp->sq_rsvd_index == 4);
+      for (int i = 0; i < 4; ++i)
+        assert((__builtin_bswap32(sq[i].rw_cseg.opmod_idx_opcode) & 0xff) ==
+               (i % 2 ? 0x12 : 0x08));
+      assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
+      assert(__builtin_bswap64(sq[3].at_seg.swap_add) == 1);
+      assert(__builtin_bswap64(sq[1].at_dseg.addr) ==
+             window->local.address + 8);
+    } else if (phase == 1) {
+      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 1);
+    } else if (phase == 2) {
+      assert(*observed == 2 && *error == 0);
+    } else if (phase == 3) {
+      assert(*observed == 2 && *error == XPU_NETIO_TIMEOUT);
+    } else if (phase == 4) {
+      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0);
+    } else if (phase == 6) {
+      assert(*error == 0 && qp->sq_rsvd_index == 2);
+      assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) ==
+             0x12);
+      assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
+    } else if (phase == 7) {
+      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 1);
+    } else if (phase == 8 || phase == 10) {
+      assert(*error == 0 && qp->sq_rsvd_index == 2);
+      assert(__builtin_bswap64(sq[0].rw_rseg.raddr) == remote[1].address + 64);
+      assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) ==
+             0x12);
+    } else if (phase >= 9) {
+      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0);
+    } else {
+      assert(*error == 0 && qp->sq_rsvd_index == 1);
+      assert(__builtin_bswap64(sq[0].at_seg.swap_add) == 2);
+    }
+  }
+  for (void *p : std::initializer_list<void *>{ctx, qps, qp, sq, cq, fatal,
+                                               error, dbr, db, signals,
+                                               observed, state, window, remote})
+    assert(cudaFree(p) == cudaSuccess);
+  std::puts("MOCK PASS: GDA Put(SignalInc), same-QP Write/FAA, write failure "
+            "without signal, Read/WaitSignal, timeout, reserved slot, "
+            "SignalAdd, PutValue(SignalInc), unequal Window lengths and "
+            "source/peer bounds; no NIC DMA");
+}
+
+} // namespace GdaSyntheticPutSignal
+
+void runGdaPutSignalTests() { GdaSyntheticPutSignal::run(); }
+
+namespace GdaSyntheticWaitControl {
+using PT = PlatformTraits<NvidiaPlatform>;
+using Bridge = flagcxXpuNetioNvidiaPlatform;
+static_assert(std::is_same<xpu_netio_device_platform, Bridge>::value,
+              "SDK must use the FlagCX primitive bridge");
+
+__global__ void waitKernel(flagcxXpuNetioDeviceContext *state, uint64_t **peers,
+                           uint64_t *epoch, uint32_t *control, int phase) {
+  DeviceAPI::Comm comm{};
+  comm.rank = comm.intraRank = 0;
+  comm.nRanks = comm.intraSize = 2;
+  comm.contextCount = 1;
+  comm.signalCount = 1;
+  comm.barrierSignalBase = 1;
+  comm.signalBuffer = state->signalBuffer;
+  comm.barrierPeers = peers;
+  comm.epochBuffer = epoch;
+  comm.nBarriers = 1;
+
+  comm.netUseGda = true;
+  comm.gdaDeviceContext = state;
+  PT::CoopBlock block;
+  if (block.threadRank() == 0)
+    PT::Atomic::store(control + 2, 1u, flagcxDeviceMemoryOrderRelease);
+  if (phase == 0) {
+    DeviceAPI::Net net(comm, 0);
+    net.waitSignal(block, 0, 1, 64, flagcxDeviceMemoryOrderAcquire);
+  } else {
+    Barrier<DefaultBackend<NvidiaPlatform>, flagcxTeamTagIntra, PT::CoopBlock>
+        barrier(block, comm, DeviceAPI::Team{2, 0, 1}, 0);
+    barrier.wait(); // Peer 1 never arrives; all 32 threads must still exit.
+  }
+  if (block.threadRank() == 0)
+    PT::Atomic::store(control + 3, 1u, flagcxDeviceMemoryOrderRelease);
+}
+
+__global__ void primitiveKernel(uint32_t *a, uint64_t *queue, uint8_t *copy,
+                                uint32_t *results) {
+  __shared__ uint8_t source[64];
+  const unsigned lane = threadIdx.x;
+  source[lane] = lane;
+  source[lane + 32] = lane + 32;
+  __syncthreads();
+  constexpr uint32_t mask = 0x15; // Physical lanes 0, 2, 4.
+  if (mask & (uint32_t{1} << lane)) {
+    const auto broadcast = Bridge::warpBroadcast(lane, 4, mask);
+    const auto maximum = Bridge::warpMax(lane, mask);
+    results[lane] = broadcast == 4 && maximum == 4;
+  }
+  if (lane == 0) {
+    *a = 1;
+    assert(Bridge::casScoped<1>(a, 1u, 9u) == 1);
+    assert(Bridge::casScoped<1>(a, 1u, 2u) == 9);
+    assert(Bridge::maxScoped<1>(a, 12u) == 9);
+    assert(Bridge::addScoped<1>(a, 2u) == 12);
+    const uint64_t values[2] = {0x123456789abcdef0ULL, 0x9876543210abcdefULL};
+    Bridge::storeQueue128(queue, values);
+    Bridge::releaseSystem();
+    assert(Bridge::loadDma64(queue) == values[0]);
+    assert(Bridge::loadDma32(a) == 14);
+    assert(Bridge::loadDma8(reinterpret_cast<uint8_t *>(a)) == 14);
+    Bridge::copySharedToGlobal64(copy, source);
+    Bridge::bulkCopyCommit();
+    Bridge::bulkCopyWait();
+    results[32] = Bridge::clockNs() != 0;
+  }
+}
+
+void run() {
+  uint32_t *host, *control;
+  assert(cudaHostAlloc(&host, 4 * sizeof(uint32_t), cudaHostAllocMapped) ==
+         cudaSuccess);
+  assert(cudaHostGetDevicePointer(&control, host, 0) == cudaSuccess);
+  flagcxXpuNetioDeviceContext *state;
+  uint64_t **peers, *inboxes, *epoch, *signal;
+#define ALLOC(p, n) assert(cudaMallocManaged(&(p), (n)) == cudaSuccess)
+  ALLOC(state, sizeof(*state));
+  ALLOC(peers, 2 * sizeof(*peers));
+  ALLOC(inboxes, 4 * sizeof(*inboxes));
+  ALLOC(epoch, sizeof(*epoch));
+  ALLOC(signal, sizeof(*signal));
+  std::memset(state, 0, sizeof(*state));
+  state->contexts = reinterpret_cast<const xpu_netio_device_context_t *>(1);
+  state->signalRemote = reinterpret_cast<const xpu_netio_remote_region_t *>(1);
+  state->atomicResults.address = 1;
+  state->errorFlag = control;
+  state->abortFlag = control + 1;
+  state->nranks = 2;
+  state->signalCount = state->userSignalCount = 1;
+  state->signalBuffer = signal;
+  peers[0] = inboxes;
+  peers[1] = inboxes + 2;
+  cudaStream_t stream;
+  cudaEvent_t done;
+  assert(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+         cudaSuccess);
+  assert(cudaEventCreateWithFlags(&done, cudaEventDisableTiming) ==
+         cudaSuccess);
+  for (int phase = 0; phase < 3; ++phase) {
+    std::memset(host, 0, 4 * sizeof(*host));
+    std::memset(inboxes, 0, 4 * sizeof(*inboxes));
+    *epoch = *signal = 0;
+    state->timeoutNs = phase == 2 ? 5000000000ULL : 2000000ULL;
+    waitKernel<<<1, 32, 0, stream>>>(state, peers, epoch, control, phase);
+    assert(cudaGetLastError() == cudaSuccess);
+    assert(cudaEventRecord(done, stream) == cudaSuccess);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (__atomic_load_n(host + 2, __ATOMIC_ACQUIRE) == 0) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    if (phase == 2)
+      __atomic_store_n(host + 1, 1u, __ATOMIC_RELEASE);
+    cudaError_t status;
+    while ((status = cudaEventQuery(done)) == cudaErrorNotReady) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    assert(status == cudaSuccess && host[3] == 1);
+    assert(host[0] == (phase == 2 ? XPU_NETIO_ABORTED : XPU_NETIO_TIMEOUT));
+    assert(*epoch == 0); // A failed IPC barrier must not commit its epoch.
+  }
+  uint32_t *atomic, *results;
+  uint64_t *queue;
+  uint8_t *copy;
+  ALLOC(atomic, 4);
+  ALLOC(results, 33 * sizeof(*results));
+  ALLOC(queue, 16);
+  ALLOC(copy, 64);
+#undef ALLOC
+  std::memset(results, 0, 33 * sizeof(*results));
+  primitiveKernel<<<1, 32>>>(atomic, queue, copy, results);
+  assert(cudaDeviceSynchronize() == cudaSuccess);
+  assert(results[0] && results[2] && results[4] && results[32]);
+  for (unsigned i = 0; i < 64; ++i)
+    assert(copy[i] == i);
+  for (void *p : {static_cast<void *>(state), static_cast<void *>(peers),
+                  static_cast<void *>(inboxes), static_cast<void *>(epoch),
+                  static_cast<void *>(signal), static_cast<void *>(atomic),
+                  static_cast<void *>(results), static_cast<void *>(queue),
+                  static_cast<void *>(copy)})
+    assert(cudaFree(p) == cudaSuccess);
+  assert(cudaFreeHost(host) == cudaSuccess);
+  assert(cudaEventDestroy(done) == cudaSuccess);
+  assert(cudaStreamDestroy(stream) == cudaSuccess);
+  std::puts(
+      "PASS: GDA/IPC timeout, live Host abort, 32-thread exit, CAS old-value, "
+      "masked warp, DMA loads, queue store, bulk copy; no NIC DMA");
+}
+
+} // namespace GdaSyntheticWaitControl
+
+void runGdaWaitControlTests() { GdaSyntheticWaitControl::run(); }
+
+namespace {
+
+FLAGCX_DEVICE_DECORATOR size_t
+getFlagcxDataTypeSizeDevice(flagcxDataType_t dtype) {
+  switch (dtype) {
+    case flagcxChar:
+      return sizeof(char);
+    case flagcxUint8:
+      return sizeof(unsigned char);
+    case flagcxInt:
+      return sizeof(int);
+    case flagcxUint32:
+      return sizeof(unsigned int);
+    case flagcxInt64:
+      return sizeof(long long);
+    case flagcxUint64:
+      return sizeof(unsigned long long);
+    case flagcxHalf:
+      return 2;
+    case flagcxFloat:
+      return sizeof(float);
+    case flagcxDouble:
+      return sizeof(double);
+    case flagcxBfloat16:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+FLAGCX_DEVICE_INLINE_DECORATOR void ipcAlltoAll(const flagcxDevMem &sendMem,
+                                                const flagcxDevMem &recvMem,
+                                                flagcxTeam intra, int intraSize,
+                                                int intraBase, int myWorldRank,
+                                                size_t chunkSize) {
+  size_t nWords = chunkSize / sizeof(uint32_t);
+  size_t wordsPerCta =
+      (nWords + (size_t)FLAGCX_GRID_DIM_X - 1) / (size_t)FLAGCX_GRID_DIM_X;
+  size_t wStart = (size_t)FLAGCX_BLOCK_IDX_X * wordsPerCta;
+  size_t wEnd = wStart + wordsPerCta;
+  if (wEnd > nWords)
+    wEnd = nWords;
+  int ctaTid = FLAGCX_THREAD_IDX_X;
+  int ctaThreads = FLAGCX_BLOCK_DIM_X;
+  for (int lr = 0; lr < intraSize; lr++) {
+    int worldPeer = intraBase + lr;
+    uint32_t *src = (uint32_t *)flagcxGetLocalPointer(
+        sendMem, (size_t)worldPeer * chunkSize);
+    uint32_t *dst = (uint32_t *)flagcxGetPeerPointer(
+        recvMem, (size_t)myWorldRank * chunkSize, intra, lr);
+    for (size_t w = wStart + (size_t)ctaTid; w < wEnd; w += (size_t)ctaThreads)
+      dst[w] = src[w];
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestPutSignalIncKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
+                                    size_t count, flagcxDataType_t datatype,
+                                    flagcxDevComm devComm) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  flagcxTeam intra = flagcxTeamIntra(devComm);
+  int nInterRanks = nRanks - intraSize;
+  size_t size = count * getFlagcxDataTypeSizeDevice(datatype);
+
+  if (devComm._nInterPeers > 0) {
+    // Hybrid: DevNet for inter + IPC for intra
+    flagcxDevNet net(devComm, 0);
+
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+    uint64_t s0 = net.readSignal(0);
+
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+              sendMem, (size_t)peer * size, size, flagcxDevNet_SignalInc{0},
+              flagcxDevNet_None{}, flagcxCoopThread{});
+    }
+
+    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+    net.flush(flagcxCoopBlock{});
+
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    // Single-node: IPC only, no DevNet
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestPutSignalAddDecoupledKernel(flagcxDevMem sendMem,
+                                             flagcxDevMem recvMem, size_t count,
+                                             flagcxDataType_t datatype,
+                                             flagcxDevComm devComm) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  flagcxTeam intra = flagcxTeamIntra(devComm);
+  int nInterRanks = nRanks - intraSize;
+  size_t size = count * getFlagcxDataTypeSizeDevice(datatype);
+
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+    uint64_t s0 = net.readSignal(0);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+              sendMem, (size_t)peer * size, size, flagcxDevNet_None{},
+              flagcxDevNet_None{}, flagcxCoopThread{});
+      net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalAdd{0, 2},
+                 flagcxCoopThread{});
+    }
+    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks * 2);
+    net.flush(flagcxCoopBlock{});
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestFlushDecoupleKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
+                                     size_t count, flagcxDataType_t datatype,
+                                     flagcxDevComm devComm) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  flagcxTeam intra = flagcxTeamIntra(devComm);
+  int nInterRanks = nRanks - intraSize;
+  size_t size = count * getFlagcxDataTypeSizeDevice(datatype);
+
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+    uint64_t s0 = net.readSignal(0);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+
+    // IPC for intra peers
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+
+    // DevNet puts (None,None) for inter peers only
+    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+              sendMem, (size_t)peer * size, size, flagcxDevNet_None{},
+              flagcxDevNet_None{}, flagcxCoopThread{});
+    }
+    net.flush(flagcxCoopBlock{});
+
+    // Signal inter peers only
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{0},
+                 flagcxCoopThread{});
+    }
+    net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+    net.flush(flagcxCoopBlock{});
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestPutValueKernel(flagcxDevMem recvMem, flagcxDevComm devComm,
+                                size_t putValBase) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  flagcxTeam intra = flagcxTeamIntra(devComm);
+  int nInterRanks = nRanks - intraSize;
+  int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+  int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+    uint64_t s1 = net.readSignal(1);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      uint64_t val = (uint64_t)myRank * 1000u + (uint64_t)peer;
+      if (peer >= intraBase && peer < intraBase + intraSize) {
+        // IPC: direct write to peer's recvBuff
+        int lr = peer - intraBase;
+        uint64_t *dst = (uint64_t *)flagcxGetPeerPointer(
+            recvMem, putValBase + (size_t)myRank * sizeof(uint64_t), intra, lr);
+        *dst = val;
+      } else {
+        net.putValue(flagcxTeamWorld(devComm), peer, recvMem,
+                     putValBase + (size_t)myRank * sizeof(uint64_t), val,
+                     flagcxDevNet_SignalInc{1}, flagcxCoopThread{});
+      }
+    }
+    if (nInterRanks > 0)
+      net.waitSignal(flagcxCoopBlock{}, 1, s1 + (uint64_t)nInterRanks);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      uint64_t val = (uint64_t)myRank * 1000u + (uint64_t)peer;
+      int lr = peer - intraBase;
+      uint64_t *dst = (uint64_t *)flagcxGetPeerPointer(
+          recvMem, putValBase + (size_t)myRank * sizeof(uint64_t), intra, lr);
+      *dst = val;
+    }
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestSignalKernel(flagcxDevComm devComm) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  int nInterRanks = nRanks - intraSize;
+
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+    uint64_t s1 = net.readSignal(1);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+    for (int peer = tid; peer < nRanks; peer += nthreads)
+      if (peer != myRank &&
+          (peer < intraBase || peer >= intraBase + intraSize)) {
+        net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{1},
+                   flagcxCoopThread{});
+        net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalAdd{1, 2},
+                   flagcxCoopThread{});
+      }
+    if (nInterRanks > 0)
+      net.waitSignal(flagcxCoopBlock{}, 1, s1 + 3 * (uint64_t)nInterRanks);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestWaitSignalFlushKernel(flagcxDevComm devComm) {
+  int nRanks = devComm.getSize();
+  int myRank = devComm.getRank();
+  int intraSize = devComm.getIntraSize();
+  int intraBase = myRank - devComm.getIntraRank();
+  int nInterRanks = nRanks - intraSize;
+
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+
+    // Signals accumulate across launches; reset is unsupported by GDA.
+    uint64_t s0 = net.readSignal(0);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+
+    // Signal all inter peers
+    int tid = FLAGCX_THREAD_IDX_X + FLAGCX_BLOCK_IDX_X * FLAGCX_BLOCK_DIM_X;
+    int nthreads = FLAGCX_BLOCK_DIM_X * FLAGCX_GRID_DIM_X;
+    for (int peer = tid; peer < nRanks; peer += nthreads)
+      if (peer < intraBase || peer >= intraBase + intraSize)
+        net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{0},
+                   flagcxCoopThread{});
+
+    // Wait for signals from all inter peers
+    if (nInterRanks > 0)
+      net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
+
+    // Flush
+    net.flush(flagcxCoopBlock{});
+
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  } else {
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+    bar.sync(flagcxDeviceMemoryOrderRelaxed);
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestInterBarrierKernel(flagcxDevComm devComm, int *results,
+                                    int nIters) {
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxTeam team = flagcxTeamInter(devComm);
+    flagcxDevBarrier<flagcxTeamTagInter, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), net, team, FLAGCX_BLOCK_IDX_X);
+
+    for (int i = 0; i < nIters; i++) {
+      bar.sync(flagcxDeviceMemoryOrderAcqRel);
+    }
+
+    if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
+      results[0] = 1; // success
+  } else {
+    if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
+      results[0] = -1; // no inter peers, skip
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+    flagcxGdaTestWorldBarrierKernel(flagcxDevComm devComm, int *results) {
+  if (devComm._nInterPeers > 0) {
+    flagcxDevNet net(devComm, 0);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
+
+    // Test sync
+    bar.sync(flagcxDeviceMemoryOrderAcqRel);
+
+    // Test arrive + wait (split)
+    bar.arrive(flagcxDeviceMemoryOrderRelease);
+    bar.wait(flagcxDeviceMemoryOrderAcquire);
+
+    if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
+      results[0] = 1; // success
+  } else {
+    // Single-node: use intra barrier as world barrier
+    flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
+    flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
+        flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
+
+    bar.sync(flagcxDeviceMemoryOrderAcqRel);
+    bar.arrive(flagcxDeviceMemoryOrderRelease);
+    bar.wait(flagcxDeviceMemoryOrderAcquire);
+
+    if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
+      results[0] = 1;
+  }
+}
+
+FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(1)
+    flagcxGdaGetFromCommKernel(flagcxDevComm devComm, int *results) {
+  flagcxDevNet net(devComm, 0);
+  results[0] = (devComm.getContextCount() > 0 && net.isValid()) ? 1 : 0;
+  results[1] = devComm.getIntraSize();
+}
+
+FLAGCX_GLOBAL_DECORATOR void
+flagcxInterGdaAlltoAllKernel(flagcxDevMem send, flagcxDevMem recv,
+                             size_t bytesPerPeer, size_t chunkBytes,
+                             flagcxDevComm comm, uint32_t *errorFlag,
+                             flagcxNetGdaVisibilityResult *validation) {
+  // One CTA owns context 0 and Barrier channel 0.
+  const int rank = comm.getRank();
+  const int nranks = comm.getSize();
+  if (nranks <= 0 || rank < 0 || rank >= nranks ||
+      comm.getContextCount() <= 0 || comm.interBarrierCount <= 0 ||
+      comm._commBase.barrierSignalBase <= 0 ||
+      bytesPerPeer > SIZE_MAX / static_cast<size_t>(nranks) ||
+      errorFlag == nullptr || chunkBytes == 0) {
+    FLAGCX_DEVICE_TRAP();
+    return;
+  }
+
+  flagcxCoopBlock block;
+  flagcxDevNet net(comm, 0);
+  if (!net.isValid() || !net.context().useGda) {
+    FLAGCX_DEVICE_TRAP();
+    return;
+  }
+
+  const flagcxTeam team = flagcxTeamWorld(comm);
+  const size_t rankOffset = static_cast<size_t>(rank) * bytesPerPeer;
+  const uint64_t before = net.readSignal(0);
+  const uint64_t chunks =
+      bytesPerPeer == 0 ? 0 : (bytesPerPeer - 1) / chunkBytes + 1;
+  if (chunks &&
+      static_cast<uint64_t>(nranks - 1) > (UINT64_MAX - before) / chunks) {
+    FLAGCX_DEVICE_TRAP();
+    return;
+  }
+  const uint64_t expected = before + chunks * static_cast<uint64_t>(nranks - 1);
+  const size_t totalBytes = bytesPerPeer * static_cast<size_t>(nranks);
+  if (validation != nullptr) {
+    uint64_t sum = 0;
+    const uint8_t *recvBytes = static_cast<const uint8_t *>(recv.getRawPtr());
+    for (size_t i = block.threadRank(); i < totalBytes; i += block.size())
+      sum += DeviceAPI::CoopOps::load<uint8_t, Scalar, flagcxDeviceMemoryGlobal,
+                                      flagcxDeviceMemoryOrderWeak>(
+          DeviceAPI::CoopThread{}, recvBytes + i);
+    DeviceAPI::Atomic::fetchAdd(&validation->preReadChecksum, sum,
+                                flagcxDeviceMemoryOrderRelaxed);
+    block.sync();
+  }
+
+  if (bytesPerPeer != 0) {
+    uint8_t *dst = static_cast<uint8_t *>(recv.getRawPtr());
+    const uint8_t *src = static_cast<const uint8_t *>(send.getRawPtr());
+    if (dst == nullptr || src == nullptr) {
+      FLAGCX_DEVICE_TRAP();
+      return;
+    }
+    DeviceAPI::CoopOps::copy(block._base, dst + rankOffset, src + rankOffset,
+                             bytesPerPeer);
+  }
+  block.sync();
+
+  flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> barrier(
+      block, flagcxTeamTagWorld{}, net, 0);
+  // All ranks must finish stream-ordered buffer initialization before a peer
+  // can post a write. Reuse this channel for the completion rendezvous below.
+  barrier.sync(flagcxDeviceMemoryOrderAcqRel, flagcxDevNetFenceLevel::Relaxed);
+
+  if (DeviceAPI::Atomic::load(errorFlag, flagcxDeviceMemoryOrderAcquire) != 0)
+    return;
+
+  // The first thread submits each peer's chunks in order. The GDA adapter
+  // maps each Net::put to the peer's QP and reports posting failures.
+  if (block.threadRank() == 0 && bytesPerPeer != 0) {
+    for (int peer = 0; peer < nranks; ++peer) {
+      if (peer == rank)
+        continue;
+      const size_t peerOffset = static_cast<size_t>(peer) * bytesPerPeer;
+      for (size_t done = 0; done < bytesPerPeer;) {
+        const size_t remaining = bytesPerPeer - done;
+        const size_t bytes = remaining < chunkBytes ? remaining : chunkBytes;
+        net.put(team, peer, recv, rankOffset + done, send, peerOffset + done,
+                bytes, flagcxDevNet_SignalInc{0}, flagcxDevNet_None{},
+                flagcxCoopThread{});
+        if (DeviceAPI::Atomic::load(errorFlag,
+                                    flagcxDeviceMemoryOrderAcquire) != 0)
+          break;
+        done += bytes;
+      }
+      if (DeviceAPI::Atomic::load(errorFlag, flagcxDeviceMemoryOrderAcquire) !=
+          0)
+        break;
+    }
+  }
+  block.sync();
+  if (DeviceAPI::Atomic::load(errorFlag, flagcxDeviceMemoryOrderAcquire) != 0)
+    return;
+
+  net.waitSignal(block, 0, expected);
+  if (DeviceAPI::Atomic::load(errorFlag, flagcxDeviceMemoryOrderAcquire) != 0)
+    return;
+  // Ordinary cached loads immediately after the data notification, before
+  // flush or the final Barrier, detect stale data and stale cache lines.
+  if (validation != nullptr) {
+    uint64_t checked = 0, mismatches = 0;
+    const uint8_t *recvBytes = static_cast<const uint8_t *>(recv.getRawPtr());
+    for (size_t i = block.threadRank(); i < totalBytes; i += block.size()) {
+      const int source = static_cast<int>(i / bytesPerPeer);
+      const size_t element = (i % bytesPerPeer) / sizeof(float);
+      const float wanted = static_cast<float>(source * 1000 + rank * 100 +
+                                              static_cast<int>(element));
+      const uint8_t byte =
+          reinterpret_cast<const uint8_t *>(&wanted)[i % sizeof(float)];
+      const uint8_t actual =
+          DeviceAPI::CoopOps::load<uint8_t, Scalar, flagcxDeviceMemoryGlobal,
+                                   flagcxDeviceMemoryOrderWeak>(
+              DeviceAPI::CoopThread{}, recvBytes + i);
+      ++checked;
+      if (actual != byte) {
+        ++mismatches;
+        uint64_t empty = UINT64_MAX;
+        DeviceAPI::Atomic::compareExchange(&validation->firstMismatchOffset,
+                                           empty, static_cast<uint64_t>(i),
+                                           flagcxDeviceMemoryOrderRelaxed);
+      }
+    }
+    DeviceAPI::Atomic::fetchAdd(&validation->checkedBytes, checked,
+                                flagcxDeviceMemoryOrderRelaxed);
+    DeviceAPI::Atomic::fetchAdd(&validation->mismatchCount, mismatches,
+                                flagcxDeviceMemoryOrderRelaxed);
+    block.sync();
+  }
+  net.flush(block);
+  barrier.sync(flagcxDeviceMemoryOrderAcqRel, flagcxDevNetFenceLevel::Relaxed);
+}
+
+} // namespace
+
+flagcxResult_t launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem,
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!sendMem || !recvMem)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxDevMem sm(*sendMem), rm(*recvMem);
+
+  flagcxGdaTestPutSignalIncKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                    *(cudaStream_t *)stream>>>(sm, rm, count,
+                                                               datatype, dc);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return flagcxUnhandledDeviceError;
+  }
+  return flagcxSuccess;
+}
+
+flagcxResult_t launchKernelGdaPutSignalAdd(flagcxDevMem_t sendMem,
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!sendMem || !recvMem)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxDevMem sm(*sendMem), rm(*recvMem);
+  flagcxGdaTestPutSignalAddDecoupledKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA,
+                                             0, *(cudaStream_t *)stream>>>(
+      sm, rm, count, datatype, dc);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t
+launchKernelGdaFlushDecouple(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
+                             size_t count, flagcxDataType_t datatype,
+                             flagcxDevComm_t devComm, flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!sendMem || !recvMem)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxDevMem sm(*sendMem), rm(*recvMem);
+  flagcxGdaTestFlushDecoupleKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                     *(cudaStream_t *)stream>>>(sm, rm, count,
+                                                                datatype, dc);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaPutValue(flagcxDevMem_t recvMem,
+                                       flagcxDevComm_t devComm,
+                                       flagcxStream_t stream,
+                                       size_t putValBase) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!recvMem)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxDevMem rm(*recvMem);
+  flagcxGdaTestPutValueKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                *(cudaStream_t *)stream>>>(rm, dc, putValBase);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaSignal(flagcxDevComm_t devComm,
+                                     flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxGdaTestSignalKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                              *(cudaStream_t *)stream>>>(dc);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaWaitSignalFlush(flagcxDevComm_t devComm,
+                                              flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxGdaTestWaitSignalFlushKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                       *(cudaStream_t *)stream>>>(dc);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaInterBarrier(flagcxDevComm_t devComm,
+                                           int *results, int nIters,
+                                           flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!results)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxGdaTestInterBarrierKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                    *(cudaStream_t *)stream>>>(dc, results,
+                                                               nIters);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaWorldBarrier(flagcxDevComm_t devComm,
+                                           int *results,
+                                           flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!results)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxGdaTestWorldBarrierKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                    *(cudaStream_t *)stream>>>(dc, results);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaGetFromComm(flagcxDevComm_t devComm, int *results,
+                                          flagcxStream_t stream) {
+  if (!devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || !devComm->gdaDeviceContext)
+    return flagcxInvalidArgument;
+  if (!results)
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxGdaGetFromCommKernel<<<1, 1, 0, *(cudaStream_t *)stream>>>(dc, results);
+  cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
+}
+
+flagcxResult_t launchKernelGdaAlltoAll(
+    flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream,
+    size_t requestedChunk, flagcxNetGdaVisibilityResult *validation) {
+  if (!sendMem || !recvMem || !devComm || !stream || !devComm->netUseGda ||
+      devComm->contextCount != 1 || devComm->gdaDeviceContext == nullptr ||
+      (validation && datatype != flagcxFloat))
+    return flagcxInvalidArgument;
+  flagcxDevComm dc(*devComm);
+  flagcxDevMem sm(*sendMem), rm(*recvMem);
+  const size_t elementSize = getFlagcxDataTypeSize(datatype);
+  if (elementSize == 0 || count > SIZE_MAX / elementSize ||
+      devComm->interBarrierCount <= 0 || devComm->barrierSignalBase <= 0)
+    return flagcxInvalidArgument;
+  const size_t bytes = count * elementSize;
+  unsigned capabilities = 0, alignment = 0;
+  uint64_t maxChunkBytes = 0;
+  uint32_t *errorFlag = nullptr;
+  FLAGCXCHECK(XpuNetioGda::queryComm(devComm, &capabilities, &errorFlag,
+                                     &maxChunkBytes, &alignment));
+  const unsigned required = DefaultNetGdaPut | DefaultNetGdaSignal |
+                            DefaultNetGdaSignalCompletion | DefaultNetGdaFlush |
+                            DefaultNetGdaBarrier;
+  if ((capabilities & required) != required)
+    return flagcxNotSupported;
+  if (alignment == 0 || maxChunkBytes < alignment || bytes % alignment != 0 ||
+      errorFlag == nullptr)
+    return flagcxNotSupported;
+  const size_t maxChunk = static_cast<size_t>(
+      (std::min<uint64_t>(maxChunkBytes, bytes) / alignment) * alignment);
+  const size_t chunkBytes = requestedChunk == 0 ? maxChunk : requestedChunk;
+  if (chunkBytes == 0 || chunkBytes > maxChunk || chunkBytes % alignment != 0)
+    return flagcxInvalidArgument;
+  flagcxInterGdaAlltoAllKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
+                                 *(cudaStream_t *)stream>>>(
+      sm, rm, bytes, chunkBytes, dc, errorFlag, validation);
+  return cudaGetLastError() == cudaSuccess ? flagcxSuccess
+                                           : flagcxUnhandledDeviceError;
+}

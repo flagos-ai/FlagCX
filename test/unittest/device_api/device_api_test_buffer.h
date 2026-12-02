@@ -6,13 +6,19 @@
 #include <cstdint>
 #include <limits>
 
-// Keep the existing 18-combination payload layout. Small sweeps must also
-// accommodate rank tags, packed S24 scalars and the strided S18B readback.
+// Payload groups are independent of completion slots. The default preserves
+// the 18-combination layout; variant rounds use six groups split across CTAs.
+// Small sweeps also accommodate rank tags, per-CTA S24 scalars and S18B.
 inline size_t deviceApiUnifiedBufferSize(size_t maximum, size_t ranks,
-                                         size_t rankTagCombos) {
+                                         size_t rankTagCombos,
+                                         size_t payloadGroups = 18,
+                                         size_t payloadCtas = 1) {
   const size_t limit = std::numeric_limits<size_t>::max();
-  maximum = std::max(maximum, sizeof(float));
-  if (maximum > limit / 18 || ranks == 0 || rankTagCombos == 0 ||
+  if (payloadGroups == 0 || payloadCtas == 0 ||
+      payloadCtas > limit / (12 * sizeof(uint64_t)))
+    return 0;
+  maximum = std::max(maximum, payloadCtas * sizeof(float));
+  if (maximum > limit / payloadGroups || ranks == 0 || rankTagCombos == 0 ||
       ranks > limit / rankTagCombos ||
       ranks * rankTagCombos > limit / sizeof(float))
     return 0;
@@ -22,8 +28,8 @@ inline size_t deviceApiUnifiedBufferSize(size_t maximum, size_t ranks,
   const size_t putValueStride = sizeof(uint64_t);
 #endif
   size_t capacity =
-      std::max({18 * maximum, ranks * rankTagCombos * sizeof(float),
-                12 * sizeof(uint64_t), 6 * putValueStride});
+      std::max({payloadGroups * maximum, ranks * rankTagCombos * sizeof(float),
+                payloadCtas * 12 * sizeof(uint64_t), 6 * putValueStride});
   // Host scratch uses float[]. Round the allocation up so it has the same
   // capacity as the registered device buffer, including for odd byte limits.
   const size_t tail = capacity % sizeof(float);

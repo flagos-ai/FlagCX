@@ -45,18 +45,19 @@ $(BINDIR)/test_device_api_traits: device_api_traits.cu
 device_traits: $(BINDIR)/test_device_api_traits
 	@$(BINDIR)/test_device_api_traits
 
-# SDK-backed synthetic SQ/CQ and wait/abort tests; these use a GPU, not NIC DMA.
+# The independent GDA program owns both synthetic GPU and MPI/NIC tests.
 ifeq ($(USE_XPUNETIO),1)
-$(BINDIR)/test_net_gda_%: net_gda_%.cu
-	@mkdir -p $(BINDIR)
-	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -o $@ $< \
+.PHONY: device_api_gda.o gda_device_tests
+device_api_gda.o: $(OBJDIR)/device_api_gda.o
+$(OBJDIR)/device_api_gda.o: device_api_gda.cu ../include/net_gda_test.h
+	@mkdir -p $(OBJDIR)
+	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $< \
 	    -MMD -MP -MF $@.d -MT $@ \
-	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL $(DEVICE_LINK)
+	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
 
-.PHONY: gda_device_tests
-gda_device_tests: $(BINDIR)/test_net_gda_put_signal $(BINDIR)/test_net_gda_wait_control
-	@$(BINDIR)/test_net_gda_put_signal
-	@$(BINDIR)/test_net_gda_wait_control
+# Keep the existing entry point, delegating to the single GDA executable.
+gda_device_tests:
+	@$(MAKE) -C ../../unittest/device_api gda-device-tests
 endif
 
 $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
@@ -133,6 +134,8 @@ clean:
 	@rm -rf $(BUILDDIR)
 
 ifeq ($(USE_XPUNETIO),1)
-$(BINDIR)/test_net_gda_put_signal $(BINDIR)/test_net_gda_wait_control: $(DEVICE_CONFIG_STAMP)
--include $(wildcard $(BINDIR)/test_net_gda_*.d)
+$(OBJDIR)/device_api_gda.o: $(DEVICE_CONFIG_STAMP)
+-include $(OBJDIR)/device_api_gda.o.d
 endif
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
+    ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
