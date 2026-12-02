@@ -353,8 +353,8 @@ static int runDeviceApiTest(int argc, char *argv[],
                                             3 * sizeof(int),
                                             flagcxMemcpyDeviceToHost, stream));
 
-    bool k5rOk = (hostResults[0] == 1) && (hostResults[1] == 1) &&
-                 (hostResults[2] == 1);
+    bool k5rOk =
+        (hostResults[0] == 1) && (hostResults[1] == 1) && (hostResults[2] == 1);
     printResult("K5r/K6r PeerReadOnly", k5rOk, proc);
     allPass &= k5rOk;
 #endif

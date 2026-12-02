@@ -1,5 +1,6 @@
 /**
- * Compatibility copy of cann-shmem's src/host_device/shmemi_host_device_constant.h.
+ * Compatibility copy of cann-shmem's
+ * src/host_device/shmemi_host_device_constant.h.
  *
  * The cann-shmem 1.6.0 pip wheel ships only include/ and src/device (setup.py
  * copies those two trees), but the shipped
@@ -28,7 +29,8 @@ constexpr uint32_t UDMA_CQ_DEPTH_DEFAULT = 32768;
 constexpr uint32_t UDMA_SQ_DEPTH_DEFAULT = 8192;
 constexpr uint32_t UDMA_RQ_DEPTH_DEFAULT = 256;
 constexpr uint32_t UDMA_MAX_SQE_BB_NUM = 4;
-constexpr uint32_t UDMA_SQ_BASKBLK_CNT = UDMA_SQ_DEPTH_DEFAULT * UDMA_MAX_SQE_BB_NUM;
+constexpr uint32_t UDMA_SQ_BASKBLK_CNT =
+    UDMA_SQ_DEPTH_DEFAULT * UDMA_MAX_SQE_BB_NUM;
 
 } // namespace shm
 
