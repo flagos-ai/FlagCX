@@ -125,8 +125,8 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
         for call in builds:
             self.assertIn("USE_ILUVATAR=1", call["args"])
             self.assertIn("COMPILE_KERNEL=1", call["args"])
-            self.assertEqual(call["corex"], "12,13,14,15")
-            self.assertEqual(call["cuda"], call["corex"])
+            self.assertEqual(call["corex"], "all")
+            self.assertEqual(call["cuda"], "4,5,14,15")
         self.assertIn("host_api", builds[1]["args"])
         for call in calls:
             if call["kind"] == "perf":
@@ -154,7 +154,7 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for call in calls:
             if call["kind"] in ("make", "python"):
-                self.assertEqual(call["cuda"], "12,13,14,15")
+                self.assertEqual(call["cuda"], "4,5,14,15")
                 self.assertEqual(call["corex"], "all")
                 self.assertEqual(call["connections"], "1")
                 self.assertEqual(call["autoload"], "0")

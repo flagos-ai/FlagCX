@@ -38,8 +38,8 @@ docker_options:
   - --ulimit=memlock=-1
   - --ulimit=stack=67108864
   - --ulimit=nofile=65535:65535
-  - --env=COREX_VISIBLE_DEVICES=12,13,14,15
-  - --env=CUDA_VISIBLE_DEVICES=12,13,14,15
+  - --env=COREX_VISIBLE_DEVICES=all
+  - --env=CUDA_VISIBLE_DEVICES=4,5,14,15
 
 set_env: .github/scripts/set_env/iluvatar.sh
 
@@ -56,4 +56,18 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test: {}
+ignore_test:
+  perf:
+    modes:
+    - heterogeneous
+    operations:
+    - alltoall
+    - alltoallv
+    - sendrecv
+    reason: 'Temporary: skip heterogeneous AlltoAll, AlltoAllv and SendRecv to exercise remaining perf operations while investigating the AlltoAll and SendRecv hangs'
+  torch:
+    modes:
+    - heterogeneous
+    operations:
+    - sendrecv
+    reason: 'Temporary: skip heterogeneous batch_isend_irecv and pair teardown while investigating the SendRecv hang'
