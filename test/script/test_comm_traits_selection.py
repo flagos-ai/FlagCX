@@ -14,6 +14,156 @@ CXX = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class CommTraitsSelectionTest(unittest.TestCase):
+    def test_aclshmem_net_accepts_legacy_and_shared_resource_constructors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "shmem.h").write_text("#pragma once\n")
+            sync_header = root / "host/data_plane/shmem_host_p2p_sync.h"
+            sync_header.parent.mkdir(parents=True)
+            sync_header.write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "inline uint64_t util_get_ffts_config() { return 0; }\n"
+            )
+            # Compile the real public wrapper and ACLSHMEM traits. Only the
+            # vendor host headers are shimmed; no transport calls are executed.
+            # Read the production host images too: matching total size alone
+            # cannot detect a misplaced sharing field or wrong array stride.
+            images = []
+            for backend in ("nvshmem", "aclshmem", "xshmem"):
+                path = (TRAITS.parents[1] / "device_api" /
+                        f"{backend}_dev_api_backend.cc")
+                body = path.read_text()
+                start = body.index("    struct HostNet {")
+                end = body.index("    };", start) + len("    };")
+                images.append(body[start:end].replace(
+                    "HostNet", backend + "HostNet").replace("XshmemComm", "Comm"))
+            source = root / "test.cpp"
+            source.write_text("""
+#include "device_api/flagcx_device.h"
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+#include <type_traits>
+static_assert(std::is_same<DeviceAPI, CommTraits<AclshmemBackend>>::value,
+              "incorrect ACLSHMEM backend selected");
+using Comm = DeviceAPI::Comm;
+""" + "\n".join(images) + """
+template <typename HostNet>
+void checkHostNetLayout(const flagcxDevComm &comm) {
+  static_assert(sizeof(HostNet) == sizeof(flagcxDevNet), "Net size mismatch");
+  static_assert(alignof(HostNet) == alignof(flagcxDevNet), "Net alignment mismatch");
+  static_assert(std::is_trivially_copyable<flagcxDevNet>::value,
+                "cached Net must support byte copying");
+  HostNet host[2] = {};
+  flagcxDevNet device[2] = {flagcxDevNet(comm, 0), flagcxDevNet(comm, 1)};
+#define CHECK_OFFSET(member) \\
+  assert(reinterpret_cast<const char *>(&host[0].member) - \\
+             reinterpret_cast<const char *>(&host[0]) == \\
+         reinterpret_cast<const char *>(&device[0].member) - \\
+             reinterpret_cast<const char *>(&device[0]))
+  CHECK_OFFSET(_dc);
+  CHECK_OFFSET(_contextId);
+  CHECK_OFFSET(_sharingMode);
+  CHECK_OFFSET(_nInterPeers);
+  CHECK_OFFSET(_gridBarrierState);
+#undef CHECK_OFFSET
+  unsigned int grid = 0;
+  for (int i = 0; i != 2; ++i) {
+    host[i]._dc = comm._commBase;
+    host[i]._contextId = i;
+    host[i]._sharingMode = flagcxDevNetResourceSharingDevice;
+    host[i]._nInterPeers = 3 + i;
+    host[i]._gridBarrierState = &grid;
+  }
+  std::memcpy(device, host, sizeof(host));
+  for (int i = 0; i != 2; ++i) {
+    assert(device[i].getContextId() == i);
+    assert(device[i].getResourceSharingMode() == flagcxDevNetResourceSharingDevice);
+    assert(device[i]._nInterPeers == 3 + i);
+    assert(device[i]._gridBarrierState == &grid);
+  }
+}
+int main() {
+  flagcxDevComm comm;
+  checkHostNetLayout<nvshmemHostNet>(comm);
+  checkHostNetLayout<aclshmemHostNet>(comm);
+  checkHostNetLayout<xshmemHostNet>(comm);
+  flagcxDevNet legacy(comm, 0);
+  assert(legacy.getResourceSharingMode() == flagcxDevNetResourceSharingDevice);
+  for (auto mode : {flagcxDevNetResourceSharingDevice,
+                    flagcxDevNetResourceSharingBlock,
+                    flagcxDevNetResourceSharingThread}) {
+    DeviceAPI::Net native(comm._commBase, 3, mode);
+    flagcxDevNet wrapped(comm, 0, mode);
+    assert(native.getContextId() == 3);
+    assert(native.getResourceSharingMode() == mode);
+    assert(wrapped.getResourceSharingMode() == mode);
+  }
+}
+""")
+            repo = TRAITS.parents[3]
+            result = subprocess.run(
+                [CXX, "-std=c++17", "-DUSE_ASCEND_ADAPTOR",
+                 "-DFLAGCX_COMM_TRAITS_SHMEM", "-DFLAGCX_DEVICE_COMPILE",
+                 "-D__clang_llvm_bitcode_lib__", "-I" + str(root),
+                 "-I" + str(repo / "flagcx/include"),
+                 "-I" + str(repo / "flagcx/adaptor/include"),
+                 str(source), "-o", str(root / "test")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(root / "test")], check=True)
+
+    def test_nccl_fallback_defines_complete_default_traits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("comm_traits.h", "flagcx_device_enums.h",
+                         "nvidia_comm_traits.h", "nccl_comm_traits.h"):
+                shutil.copyfile(TRAITS / name, root / name)
+            (root / "devnet").mkdir()
+            shutil.copyfile(TRAITS / "devnet/nvidia_net_provider.h",
+                            root / "devnet/nvidia_net_provider.h")
+            # Exercise the real selectors without a CUDA or NCCL SDK. The
+            # complete type below is available only if fallback includes it.
+            (root / "platform_traits.h").write_text("""
+#define FLAGCX_HOST_DEVICE_INLINE inline
+struct NvidiaPlatform {};
+""")
+            (root / "default_comm_traits.h").write_text("""
+#pragma once
+template <typename P> struct CommTraits<DefaultBackend<P>> {
+  struct Comm { int rank; };
+};
+""")
+            (root / "nccl.h").write_text("""
+#define NCCL_VERSION_CODE FLAGCX_TEST_NCCL_VERSION
+#define NCCL_VERSION(major, minor, patch) ((major)*10000+(minor)*100+(patch))
+""")
+            for name in ("flagcx.h", "nvidia_adaptor.h", "sym_heap.h"):
+                (root / name).write_text("#pragma once\n")
+            source = root / "test.cpp"
+            source.write_text("""
+#define FLAGCX_DEVICE_API_VENDOR 1
+#include "comm_traits.h"
+#include <type_traits>
+#ifdef FLAGCX_DEVICE_API_VENDOR
+#error "NCCL fallback must clear the vendor selection"
+#endif
+static_assert(std::is_same<DeviceAPI,
+    CommTraits<DefaultBackend<NvidiaPlatform>>>::value, "incorrect fallback");
+static_assert(sizeof(DeviceAPI::Comm) > 0, "fallback traits must be complete");
+""")
+            for version, force in ((22800, False), (22900, True)):
+                with self.subTest(version=version, force_default=force):
+                    command = [CXX, "-std=c++17", "-fsyntax-only", str(source),
+                               "-DUSE_NVIDIA_ADAPTOR", "-DFLAGCX_COMM_TRAITS_CCL",
+                               f"-DFLAGCX_TEST_NCCL_VERSION={version}"]
+                    if force:
+                        command.append("-DFLAGCX_FORCE_DEFAULT_PATH")
+                    result = subprocess.run(command, capture_output=True,
+                                            text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_backend_selection_preserves_enflame_host_and_device_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

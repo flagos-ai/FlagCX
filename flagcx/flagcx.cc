@@ -8,6 +8,7 @@
 #include "comm.h"
 #include "cost_model.h"
 #include "dev_api_backend.h"
+#include "device_api/devnet/flagcx_dev_net_adaptor.h"
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
 #include "flagcx_net.h"
@@ -2867,6 +2868,11 @@ flagcxCommWindowRegisterFresh(flagcxComm_t comm, void *buff, size_t size,
   return flagcxNotSupported;
 }
 
+static flagcxResult_t
+flagcxCommWindowDeregisterTracked(flagcxComm_t comm, flagcxWindow_t win,
+                                  flagcxMemAllocator_t allocator,
+                                  flagcxSymCleanupMode cleanupMode);
+
 // Validate the complete transaction before mode-dependent provider collectives.
 static flagcxResult_t
 flagcxValidateWindowRegistration(flagcxComm_t comm, int mode,
@@ -2933,9 +2939,11 @@ flagcxResult_t flagcxCommWindowRegister(flagcxComm_t comm, void *buff,
       (reusable->ownerComm != comm || reusable->vendorBase != nullptr ||
        reusable->defaultBase != nullptr))
     local = flagcxInvalidUsage;
+  if (local == flagcxSuccess && comm != nullptr &&
+      comm->nextDevNetWindowId == std::numeric_limits<uint64_t>::max())
+    local = flagcxInvalidUsage;
   FLAGCXCHECK(
       flagcxValidateWindowRegistration(comm, winFlags, allocator, local));
-
   flagcxWindow_t created = nullptr;
   flagcxResult_t result = flagcxCommWindowRegisterFresh(
       comm, buff, size, &created, winFlags, allocator);
@@ -2957,6 +2965,24 @@ flagcxResult_t flagcxCommWindowRegister(flagcxComm_t comm, void *buff,
     created->nextOwned = comm->publicWindows;
     comm->publicWindows = created;
     *win = created;
+  }
+  if (result == flagcxSuccess) {
+    flagcxWindow_t window = *win;
+    window->devNetRegistrationId = ++comm->nextDevNetWindowId;
+    window->userBase = buff;
+    window->userSize = size;
+    window->devNetNext = comm->devNetWindows;
+    comm->devNetWindows = window;
+
+    flagcxDevComm_t devComm = comm->devNetCommHandle;
+    if (devComm != nullptr && devComm->gdaDeviceContext != nullptr) {
+      result = devNetAdaptor.registerWindow(comm, devComm, window);
+      if (result != flagcxSuccess) {
+        flagcxResult_t cleanup = flagcxCommWindowDeregisterTracked(
+            comm, window, allocator, flagcxSymCleanupLocal);
+        return cleanup == flagcxSuccess ? result : cleanup;
+      }
+    }
   }
   return result;
 }
@@ -3139,6 +3165,77 @@ flagcxCommWindowDeregisterInternal(flagcxComm_t comm, flagcxWindow_t win,
   return flagcxSuccess;
 }
 
+static flagcxResult_t
+flagcxCommWindowDeregisterTracked(flagcxComm_t comm, flagcxWindow_t win,
+                                  flagcxMemAllocator_t allocator,
+                                  flagcxSymCleanupMode cleanupMode) {
+  if (comm == nullptr && win != nullptr)
+    return flagcxInvalidArgument;
+  if (win != nullptr) {
+    if (win->ownerComm != nullptr && win->ownerComm != comm)
+      return flagcxInvalidArgument;
+    if (win->devMemRefs != 0)
+      return flagcxInvalidUsage;
+    if (win->defaultBase != nullptr && win->defaultBase->ipcSlot >= 0 &&
+        comm->ipcTable[win->defaultBase->ipcSlot].refCount != 0)
+      return flagcxInvalidUsage;
+  }
+  flagcxWindow_t *link = comm != nullptr ? &comm->devNetWindows : nullptr;
+  while (link != nullptr && *link != nullptr && *link != win)
+    link = &(*link)->devNetNext;
+  flagcxWindow_t next = win != nullptr ? win->devNetNext : nullptr;
+  flagcxDevMem_t views = win != nullptr ? win->devMemViews : nullptr;
+  const bool publicHandle = win != nullptr && win->ownerComm != nullptr;
+  if (win != nullptr && win->gdaRegistrationActive) {
+    // Reject live views and quiesce device work before releasing this rank's
+    // MR. Public Window deregistration is local and remains retryable.
+    flagcxSymWindow_t sym = win->defaultBase;
+    if (sym != nullptr) {
+      __atomic_store_n(&sym->state, flagcxSymWindowCleanupRequired,
+                       __ATOMIC_RELEASE);
+      while (__atomic_load_n(&sym->inSubmit, __ATOMIC_ACQUIRE) != 0)
+        sched_yield();
+    }
+    flagcxResult_t localReady = devNetAdaptor.prepareWindowDeregister(win);
+    flagcxResult_t commonReady = localReady;
+    if (cleanupMode == flagcxSymCleanupCollective) {
+      FLAGCXCHECK(
+          flagcxConvergeBootstrapStatus(comm, localReady, &commonReady));
+    }
+    if (commonReady != flagcxSuccess)
+      return commonReady;
+
+    flagcxResult_t local = devNetAdaptor.deregisterWindow(win);
+    flagcxResult_t common = local;
+    if (cleanupMode == flagcxSymCleanupCollective) {
+      FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, local, &common));
+    }
+    if (common != flagcxSuccess)
+      return common;
+    win->gdaRegistrationActive = false;
+  }
+  flagcxResult_t result =
+      flagcxCommWindowDeregisterInternal(comm, win, allocator, cleanupMode);
+  if (result == flagcxSuccess) {
+    for (flagcxDevMem_t view = views; view != nullptr;) {
+      flagcxDevMem_t following = view->gdaWindowNext;
+      view->winHandle = nullptr;
+      view->gdaWindowNext = nullptr;
+      view = following;
+    }
+    if (link != nullptr && *link == win)
+      *link = next;
+    if (publicHandle) {
+      win->devNetRegistrationId = 0;
+      win->userBase = nullptr;
+      win->userSize = 0;
+      win->devNetNext = nullptr;
+      win->devMemViews = nullptr;
+    }
+  }
+  return result;
+}
+
 flagcxResult_t flagcxCommWindowDeregister(flagcxComm_t comm, flagcxWindow_t win,
                                           flagcxMemAllocator_t allocator) {
   if (win == nullptr || allocator == flagcxMemSHMEM)
@@ -3164,8 +3261,8 @@ flagcxResult_t flagcxCommWindowDeregister(flagcxComm_t comm, flagcxWindow_t win,
     if (cleanupStatus == flagcxInProgress)
       return cleanupStatus;
   }
-  return flagcxCommWindowDeregisterInternal(comm, win, allocator,
-                                            flagcxSymCleanupLocal);
+  return flagcxCommWindowDeregisterTracked(comm, win, allocator,
+                                           flagcxSymCleanupLocal);
 }
 
 flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo) {
@@ -4423,7 +4520,7 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
        win = win->nextOwned) {
     if (win->vendorBase != nullptr) {
       {
-        flagcxResult_t cleanupStatus = (flagcxCommWindowDeregisterInternal(
+        flagcxResult_t cleanupStatus = (flagcxCommWindowDeregisterTracked(
             comm, win, flagcxMemCCL, flagcxSymCleanupLocal));
         FLAGCXCHECK(cleanupStatus);
         if (cleanupStatus == flagcxInProgress)
@@ -4463,7 +4560,7 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
       if (liveWindow == NULL)
         return flagcxInternalError;
       {
-        flagcxResult_t cleanupStatus = (flagcxCommWindowDeregisterInternal(
+        flagcxResult_t cleanupStatus = (flagcxCommWindowDeregisterTracked(
             comm, liveWindow, flagcxMemCCL, flagcxSymCleanupLocal));
         FLAGCXCHECK(cleanupStatus);
         if (cleanupStatus == flagcxInProgress)
@@ -4884,6 +4981,15 @@ static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
     }
+    // QP retirement contains cross-rank agreements. All ranks must join it
+    // before local owner cleanup, even on retries where a peer already
+    // completed this phase and will skip its rank-local work below.
+    if (comm->finalizePhase == 2) {
+      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     if (!comm->finalizeLocalDone) {
       local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
       if (local == flagcxSuccess)
@@ -5009,6 +5115,14 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
     }
+    // Match normal Finalize: retirement must precede rank-local cleanup and
+    // must not be skipped by a rank whose local phase already succeeded.
+    if (comm->finalizePhase == 2) {
+      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     if (!comm->finalizeLocalDone) {
       local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
       if (local == flagcxSuccess)
@@ -5091,8 +5205,20 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
   if (comm->initRollbackPending || comm->pluginRollbackOnly)
     return flagcxInvalidUsage;
-  if (!useHomoComm(comm) || comm->heteroComm != NULL)
-    return flagcxNotSupported;
+  bool gdaAborted = false;
+  flagcxDevComm_t gda = comm->devNetCommHandle != nullptr
+                            ? comm->devNetCommHandle
+                            : comm->pendingDevCommCleanup;
+  if (gda != nullptr && gda->gdaHostOwner != nullptr) {
+    FLAGCXCHECK(devNetAdaptor.abortComm(gda));
+    gdaAborted = true;
+  }
+  // GDA cancellation must reach device waits without consuming native owners.
+  // Other heterogeneous Abort paths retain their existing unsupported result.
+  if (!useHomoComm(comm) || comm->heteroComm != nullptr)
+    return gdaAborted ? flagcxSuccess : flagcxNotSupported;
+  if (gdaAborted && comm->homoComm == nullptr)
+    return flagcxSuccess;
   int expected = 0;
   if (!__atomic_compare_exchange_n(&comm->lifecycleRunning, &expected, 1, false,
                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -5240,6 +5366,21 @@ flagcxResult_t flagcxCommFifoBuffer(const flagcxComm_t comm, int contextId,
 static flagcxResult_t
 flagcxCommQueryActiveAsyncError(flagcxComm_t comm, flagcxResult_t *asyncError) {
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
+  flagcxDevComm_t gda = comm->devNetCommHandle != nullptr
+                            ? comm->devNetCommHandle
+                            : comm->pendingDevCommCleanup;
+  if (gda != nullptr && gda->gdaHostOwner != nullptr) {
+    flagcxResult_t gdaError = devNetAdaptor.pollError(gda);
+    if (gdaError != flagcxSuccess) {
+      *asyncError = gdaError;
+      return flagcxSuccess;
+    }
+    // An exclusively GDA communicator can have no vendor/proxy state.
+    if (comm->homoComm == nullptr && comm->heteroComm == nullptr) {
+      *asyncError = flagcxSuccess;
+      return flagcxSuccess;
+    }
+  }
 
   if (comm->heteroComm != nullptr && (!useHomoComm(comm) || useHeteroComm())) {
     flagcxResult_t result = flagcxSuccess;

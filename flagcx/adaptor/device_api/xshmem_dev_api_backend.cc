@@ -220,6 +220,7 @@ static flagcxResult_t xshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
     struct HostNet {
       XshmemComm _dc;
       int _contextId;
+      flagcxDevNetResourceSharingMode_t _sharingMode;
       int _nInterPeers;
       unsigned int *_gridBarrierState;
     };
@@ -242,6 +243,7 @@ static flagcxResult_t xshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
       memset(&net, 0, sizeof(net));
       net._dc = hostCopy._commBase;
       net._contextId = i;
+      net._sharingMode = flagcxDevNetResourceSharingDevice;
       net._nInterPeers = hostCopy._nInterPeers;
       FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(
                           (char *)netContexts + (size_t)i * netSize, &net,
