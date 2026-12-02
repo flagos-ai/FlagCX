@@ -3400,6 +3400,43 @@ class MetaXEnvironmentTest(unittest.TestCase):
         self.assertIn("/sys/class/infiniband/bnxt_re_bond*", selector)
         self.assertIn("export FLAGCX_IB_HCA", selector)
 
+    def test_experimental_keeps_network_policy_and_kernel_build_flags(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for command in ("mpirun", "mxcc"):
+                executable = fake_bin / command
+                executable.write_text("#!/usr/bin/env bash\nexit 0\n")
+                executable.chmod(0o755)
+
+            result = self.run_metax_shell(
+                'flagcx_ci_configure_suite perf-test-experimental; '
+                'flagcx_ci_prepare perf-test-experimental; '
+                'printf "PROJECT_ARGS=%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"; '
+                'printf "TEST_ARGS=%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"',
+                extra_env={
+                    "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                    "MPI_HOME": str(root / "mpi"),
+                    "FLAGCX_SOCKET_IFNAME": "bond0",
+                    "OMPI_MCA_pml": "ucx",
+                    "OMPI_MCA_osc": "ucx",
+                    "OMPI_MCA_btl": "openib",
+                },
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("MetaX network diagnostics:", result.stdout)
+        self.assertIn("FLAGCX_SOCKET_IFNAME=inbond1", result.stdout)
+        self.assertIn("OMPI_MCA_pml=^ucx", result.stdout)
+        self.assertIn("OMPI_MCA_osc=^ucx", result.stdout)
+        self.assertIn("OMPI_MCA_btl=^openib", result.stdout)
+        for name in ("PROJECT_ARGS", "TEST_ARGS"):
+            self.assertIn(
+                f"{name}=USE_METAX=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1",
+                result.stdout,
+            )
+
     def test_prepare_does_not_select_rdma_hca(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
