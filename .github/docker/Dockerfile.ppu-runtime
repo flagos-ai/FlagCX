@@ -1,15 +1,24 @@
 ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0@sha256:ae1efdf687406f859ced6828662e5105f8ce4423283acb7d57000831130d1ff5
 # BAREX is absent from PPU 2.2.1. Import only its SDK from a pinned donor.
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0@sha256:35fcbd0c3777f0af1f936fc725a91be76279ea77849d192ea11d6f90c12172bc AS barex-sdk
+FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0@sha256:35fcbd0c3777f0af1f936fc725a91be76279ea77849d192ea11d6f90c12172bc AS barex-donor
+
+# Keep the legacy UNICM ABI private to BAREX; do not shadow runtime UNICM.
+FROM $BASE_IMAGE AS barex-sdk
+RUN python3 -m pip install --no-cache-dir lief==0.17.6
+COPY --from=barex-donor /usr/lib/libaccl_barex.so.1.5.2 /tmp/libaccl_barex.so.1.5.2
+COPY --from=barex-donor /usr/lib64/libunicm.so /tmp/libunicm.so
+COPY .github/docker/isolate_ppu_barex.py /tmp/isolate_ppu_barex.py
+RUN python3 /tmp/isolate_ppu_barex.py --barex /tmp/libaccl_barex.so.1.5.2 --unicm /tmp/libunicm.so --output /opt/flagcx-barex
+
 FROM $BASE_IMAGE
 ARG FLAGCX_REVISION=unknown
 ARG FLAGCX_VERSION=0.0.0+ppu2.2.1
 ARG BUILD_JOBS=16
 LABEL org.opencontainers.image.source="https://github.com/BrianPei/FlagCX" org.opencontainers.image.revision="$FLAGCX_REVISION" org.opencontainers.image.description="FlagCX on PPU 2.2.1 / FlagOS runtime 2.3.0"
-COPY --from=barex-sdk /usr/include/accl/ /usr/include/accl/
-COPY --from=barex-sdk /usr/lib/libaccl_barex.so.1.5.2 /usr/lib/libaccl_barex.so.1.5.2
-# BAREX 1.5.2 uses the matching UNICM ABI from its SDK donor.
-COPY --from=barex-sdk /usr/lib64/libunicm.so /usr/local/lib/libunicm.so
+COPY --from=barex-donor /usr/include/accl/ /usr/include/accl/
+COPY --from=barex-sdk /opt/flagcx-barex/libaccl_barex.so.1.5.2 /usr/lib/libaccl_barex.so.1.5.2
+COPY --from=barex-sdk /opt/flagcx-barex/libflagcx_barex_unicm.so /usr/local/lib/libflagcx_barex_unicm.so
+COPY --from=barex-sdk /opt/flagcx-barex/manifest.json /opt/flagcx-barex/manifest.json
 ENV DEVICE_HOME=/usr/local/PPU_SDK CCL_HOME=/usr/local/pccl MPI_HOME=/usr/local/mpi FLAGCX_ADAPTOR=ppu FLAGCX_P2P_TRANSPORT=accl FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0
 ENV PATH=/usr/local/mpi/bin:$PATH
 ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/mpi/lib:$LD_LIBRARY_PATH
