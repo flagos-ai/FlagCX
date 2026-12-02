@@ -80,6 +80,17 @@ flagcxResult_t launchKernelNetFollowShadow(flagcxDevComm_t devComm,
 flagcxResult_t launchKernelNetMeetShadow(flagcxDevComm_t devComm,
                                          flagcxStream_t stream);
 
+// Ascend-only checked variants: the kernel reports the post-reset slot value
+// and the wait outputs to `results` so the host oracle can reject a wait that
+// a stale completion satisfied.
+flagcxResult_t launchKernelNetFollowShadowChecked(flagcxDevComm_t devComm,
+                                                  flagcxStream_t stream,
+                                                  uint64_t *results);
+
+flagcxResult_t launchKernelNetMeetShadowChecked(flagcxDevComm_t devComm,
+                                                flagcxStream_t stream,
+                                                uint64_t *results);
+
 flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
                                     flagcxStream_t stream, uint64_t *resultBuf);
 

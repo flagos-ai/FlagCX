@@ -428,12 +428,13 @@ static int runDeviceApiTest(int argc, char *argv[],
     printResult("K6 FlushDecouple", k6Ok, proc);
     allPass &= k6Ok;
 #if defined(USE_ASCEND_ADAPTOR)
-    // The Ascend kernel proves the public Flush with a scalar store no Net
-    // call transferred: the node peers read it back before either rank's
-    // barrier (aclshmem_ptr publishes the same-node read direction only), and
-    // each rank's verdict lands in this rank's own slack word.  A rank with no
-    // node peer has no legal direct observer, so the case is reported as a
-    // skip rather than a pass.
+    // The Ascend kernel checks a composite path: the scalar token is read
+    // back by node peers (aclshmem_ptr publishes the same-node read direction
+    // only), but the standalone SignalInc that doors it also flushes the
+    // sender cache, so the verdict covers put+flush+signal, not Flush in
+    // isolation.  Each rank's verdict lands in this rank's own slack word.  A
+    // rank with no node peer has no legal direct observer, so the case is
+    // reported as a skip rather than a pass.
     if (intraSize > 1) {
       uint32_t k6FlushVerdict = 0;
       resources.check(devHandle->deviceMemcpy(
@@ -441,11 +442,11 @@ static int runDeviceApiTest(int argc, char *argv[],
           (char *)recvBuff + floatSize + (size_t)proc * sizeof(uint32_t),
           sizeof(uint32_t), flagcxMemcpyDeviceToHost, stream));
       bool k6FlushOk = (k6FlushVerdict == 1);
-      printResult("K6 FlushVisibility", k6FlushOk, proc);
+      printResult("K6 FlushComposite", k6FlushOk, proc);
       allPass &= k6FlushOk;
     } else {
       printf("[rank %d] %-30s SKIP (no same-node peer)\n", proc,
-             "K6 FlushVisibility");
+             "K6 FlushComposite");
     }
 #endif
     MPI_Barrier(MPI_COMM_WORLD);
@@ -513,14 +514,38 @@ static int runDeviceApiTest(int argc, char *argv[],
 
 #if defined(USE_ASCEND_ADAPTOR)
     // --- K10: Shadow (FollowShadow + MeetShadow) ---
-    resources.check(launchKernelNetFollowShadow(devComm, stream));
+    // Both kernels reset slot 2 behind the entry barrier and report the
+    // post-reset value, the FollowShadow outputs and the post-wait value; the
+    // oracle rejects a wait satisfied by a stale completion (MC952 review P2).
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetFollowShadowChecked(devComm, stream, dResultBuf));
     resources.check(devHandle->streamSynchronize(stream));
-    printResult("K10a FollowShadow", true, proc);
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10aOk = hResultBuf[0] == 0 && hResultBuf[1] == 0 &&
+                  hResultBuf[2] == uint64_t(totalProcs - 1) &&
+                  hResultBuf[3] == uint64_t(totalProcs - 1);
+    printResult("K10a FollowShadow", k10aOk, proc);
+    allPass &= k10aOk;
     MPI_Barrier(MPI_COMM_WORLD);
 
-    resources.check(launchKernelNetMeetShadow(devComm, stream));
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetMeetShadowChecked(devComm, stream, dResultBuf));
     resources.check(devHandle->streamSynchronize(stream));
-    printResult("K10b MeetShadow", true, proc);
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10bOk =
+        hResultBuf[0] == 0 && hResultBuf[1] == uint64_t(totalProcs - 1);
+    printResult("K10b MeetShadow", k10bOk, proc);
+    allPass &= k10bOk;
     MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
