@@ -37,7 +37,7 @@ static flagcxResult_t readFlagcxDevNetConfig(flagcxComm_t comm, bool wantsNet,
   local.wantsNet = wantsNet ? 1 : 0;
   local.forceOneSidedNet = forceOneSidedNet ? 1 : 0;
   std::strncpy(local.binding, devNetAdaptor.name, sizeof(local.binding) - 1);
-  local.valid = flagcxReadDevNetConfig(&local.enabled) == flagcxSuccess;
+  local.valid = flagcxReadGdaConfig(&local.enabled) == flagcxSuccess;
   // A single rank has no peer configuration to compare and needs no
   // bootstrap transport (also used by host-only cleanup tests).
   if (comm->nranks == 1) {

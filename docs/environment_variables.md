@@ -89,12 +89,14 @@ The default Device API backend always includes the existing Proxy FIFO path. The
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `FLAGCX_DEVNET_ENABLE` | 1 | `0` skips GDA initialization and uses Proxy. `1` attempts the compiled GDA when Net resources are requested; an unavailable candidate falls back to Proxy only after all ranks confirm successful cleanup. All ranks must agree. |
+| `FLAGCX_GDA_ENABLE` | 1 | `0` skips GDA initialization and uses Proxy. `1` attempts the compiled GDA when Net resources are requested; an unavailable candidate falls back to Proxy only after all ranks confirm successful cleanup. All ranks must agree. |
 | `FLAGCX_XPU_NETIO_PROVIDER` | `mlx5` | Internal XPU NetIO SDK provider passed to `xpu_netio_load_provider`. It does not select another FlagCX GDA implementation. |
+
+`FLAGCX_GDA_ENABLE` replaces `FLAGCX_DEVNET_ENABLE`; the old name is no longer read and has no compatibility alias. Replace existing `FLAGCX_DEVNET_ENABLE=0` settings with `FLAGCX_GDA_ENABLE=0` to keep GDA disabled. An unset or empty new variable retains the default `1`.
 
 `FLAGCX_DEVNET_TYPE` has been removed. The GDA implementation is fixed at build time. Missing or incompatible compiled GDA candidates across ranks select Proxy before GDA initialization. Configuration/argument errors and incomplete cleanup remain errors. A DevComm never switches paths after publication or retries an already submitted request through Proxy. An XPUNetIO build still requires its linked SDK shared libraries at process startup; runtime fallback cannot recover a dynamic-loader failure.
 
-The current XPUNetIO MLX5 adapter supports Put, PutValue, Flush, indexed SignalInc/Add and Relaxed Barrier operations. Get, counters, VA signals and multiple contexts remain unsupported. GDA does not offer two-sided `send`/`recv`/`term`/`wait`; unsupported requests do not use Proxy FIFOs. The inter suite runs its supported cases, including one K14 AlltoAll execution per message size.
+The current XPUNetIO MLX5 adapter supports Put, PutValue, Flush, indexed SignalInc/Add and Relaxed Barrier operations. Get, counters, VA signals and multiple contexts remain unsupported. GDA does not offer two-sided `send`/`recv`/`term`/`wait`; unsupported requests do not use Proxy FIFOs. The independent `test_device_api_gda` suite runs its supported cases, including one K14 AlltoAll execution per message size. Ordinary Device API and unified IR test launchers explicitly set `FLAGCX_GDA_ENABLE=0`; `run-mpi-gda` sets it to `1`.
 
 ---
 

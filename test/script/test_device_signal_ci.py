@@ -12,6 +12,16 @@ class DeviceSignalCiTest(unittest.TestCase):
         calls = [(label, shlex.split(args))
                  for label, args in (line.split('|', 1) for line in log.splitlines())
                  if label.startswith('unified IR ')]
+        for _, args in calls:
+            apps = [[]]
+            for arg in args:
+                if arg == ':':
+                    apps.append([])
+                else:
+                    apps[-1].append(arg)
+            for app in apps:
+                self.assertEqual(app.count('FLAGCX_GDA_ENABLE=0'), 1)
+            self.assertFalse(any(arg.startswith('FLAGCX_DEVNET_ENABLE') for arg in args))
         return result, calls
 
     def test_cuda_retains_the_four_original_invocations(self):

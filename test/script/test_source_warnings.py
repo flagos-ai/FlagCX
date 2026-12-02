@@ -127,7 +127,7 @@ int main() {
 }
 """)
 
-    def test_devnet_enable_and_build_binding_agreement(self):
+    def test_gda_enable_and_build_binding_agreement(self):
         utils = (ROOT / "flagcx/service/utils.cc").read_text()
         common = (ROOT / "flagcx/adaptor/device_api/devnet/dev_net.cc").read_text()
         config = common[common.index("struct flagcxDevNetConfig {"):
@@ -156,8 +156,8 @@ flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local,
 flagcxResult_t bootstrapCollAllGather(void *, void *, size_t);
 #define FLAGCXCHECK(call) do { flagcxResult_t r = (call); \
   if (r != flagcxSuccess) return r; } while (0)
-""" + function(utils, "flagcxReadDevNetInteger") + "\n" +
-            function(utils, "flagcxReadDevNetConfig") + "\n" + config + r"""
+""" + function(utils, "flagcxReadGdaInteger") + "\n" +
+            function(utils, "flagcxReadGdaConfig") + "\n" + config + r"""
 flagcxResult_t bootstrapCollAllGather(void *, void *data, size_t bytes) {
   assert(bytes == sizeof(flagcxDevNetConfig)); ++gathers;
   flagcxDevNetConfig *all = static_cast<flagcxDevNetConfig *>(data);
@@ -173,24 +173,39 @@ flagcxResult_t bootstrapCollAllGather(void *, void *data, size_t bytes) {
   return flagcxSuccess;
 }
 int main() {
+  assert(flagcxReadGdaConfig(nullptr) == flagcxInvalidArgument);
+  // The old name is ignored, even when it conflicts with the new setting.
+  for (const char *old : {"0", "1", "garbage"}) {
+    setenv("FLAGCX_DEVNET_ENABLE", old, 1);
+    int value = -1;
+    unsetenv("FLAGCX_GDA_ENABLE");
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+    setenv("FLAGCX_GDA_ENABLE", "", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+    setenv("FLAGCX_GDA_ENABLE", "0", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 0);
+    setenv("FLAGCX_GDA_ENABLE", "1", 1);
+    assert(flagcxReadGdaConfig(&value) == flagcxSuccess && value == 1);
+  }
+  unsetenv("FLAGCX_DEVNET_ENABLE");
   Comm comm = {1, 0, nullptr};
   bool enabled = false;
   for (int binding = 0; binding != 2; ++binding) {
     devNetAdaptor.isGda = binding != 0;
-    unsetenv("FLAGCX_DEVNET_ENABLE");
+    unsetenv("FLAGCX_GDA_ENABLE");
     assert(flagcxDevNetConfigure(&comm, true, true, &enabled) == flagcxSuccess);
     assert(enabled == (binding != 0) && gathers == 0);
-    setenv("FLAGCX_DEVNET_ENABLE", "0", 1);
+    setenv("FLAGCX_GDA_ENABLE", "0", 1);
     assert(flagcxDevNetConfigure(&comm, false, false, &enabled) == flagcxSuccess);
     assert(!enabled);
     assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxSuccess);
     assert(!enabled);
-    for (const char *text : {"-1", "2", "garbage", "1x"}) {
-      setenv("FLAGCX_DEVNET_ENABLE", text, 1);
+    for (const char *text : {"-1", "2", "garbage", "1x", "999999999999999999999999"}) {
+      setenv("FLAGCX_GDA_ENABLE", text, 1);
       assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxInvalidArgument);
     }
   }
-  setenv("FLAGCX_DEVNET_ENABLE", "1", 1);
+  setenv("FLAGCX_GDA_ENABLE", "1", 1);
   comm.nranks = 2;
   for (mismatch = 0; mismatch != 7; ++mismatch) {
     flagcxResult_t expected = mismatch == 0 || mismatch == 2 || mismatch == 6

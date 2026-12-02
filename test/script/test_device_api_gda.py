@@ -30,8 +30,9 @@ class GdaTestIsolation(unittest.TestCase):
         self.assertNotIn("/device_ir.o", output)
         self.assertNotIn("test_device_api_inter", output)
         launch = output[output.index("mpirun --allow-run-as-root"):]
-        self.assertEqual(launch.count("FLAGCX_DEVNET_ENABLE=1"), 2)
-        self.assertNotIn("FLAGCX_DEVNET_ENABLE=0", launch)
+        self.assertNotIn("FLAGCX_DEVNET_ENABLE", launch)
+        self.assertEqual(launch.count("FLAGCX_GDA_ENABLE=1"), 2)
+        self.assertNotIn("FLAGCX_GDA_ENABLE=0", launch)
         self.assertEqual(launch.count("/test_device_api_gda "), 2)
 
     def test_synthetic_and_host_control_share_only_the_test_target(self):
@@ -48,8 +49,9 @@ class GdaTestIsolation(unittest.TestCase):
             with self.subTest(target=target):
                 output = self.make_preview(target)
                 launch = output[output.index("mpirun --allow-run-as-root"):]
-                self.assertIn("FLAGCX_DEVNET_ENABLE=0", launch)
-                self.assertNotIn("FLAGCX_DEVNET_ENABLE=1", launch)
+                self.assertNotIn("FLAGCX_DEVNET_ENABLE", launch)
+                self.assertIn("FLAGCX_GDA_ENABLE=0", launch)
+                self.assertNotIn("FLAGCX_GDA_ENABLE=1", launch)
                 self.assertNotIn("device_api_gda", output)
 
     @unittest.skipUnless(CXX, "C++ compiler required")

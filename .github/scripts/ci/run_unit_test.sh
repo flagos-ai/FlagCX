@@ -349,7 +349,7 @@ run_device_api() {
     return
   fi
   local -a common_env=(
-    -x FLAGCX_DEVNET_ENABLE=0
+    -x FLAGCX_GDA_ENABLE=0
     -x FLAGCX_USE_HETERO_COMM=1
     -x FLAGCX_MEM_ENABLE=1
     -x FLAGCX_VMM_ENABLE=0
@@ -431,7 +431,7 @@ run_device_api_unified_ir() {
     unified_ir_vmm_enable=1
   fi
   local -a common_env=(
-    -x FLAGCX_DEVNET_ENABLE=0
+    -x FLAGCX_GDA_ENABLE=0
     -x FLAGCX_USE_HETERO_COMM="$unified_ir_use_hetero"
     -x FLAGCX_VMM_ENABLE="$unified_ir_vmm_enable"
     -x LD_LIBRARY_PATH

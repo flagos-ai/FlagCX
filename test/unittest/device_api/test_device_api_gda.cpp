@@ -170,10 +170,10 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interSignalCount = 3;
   reqs.interCounterCount = 0;
   reqs.interForceEnable = true;
-  int netEnabled = 0;
-  resources.check(flagcxReadDevNetConfig(&netEnabled));
+  int gdaEnabled = 0;
+  resources.check(flagcxReadGdaConfig(&gdaEnabled));
   // Agree explicit selection before any rank enters collective creation.
-  resources.check(netEnabled ? flagcxSuccess : flagcxInvalidArgument);
+  resources.check(gdaEnabled ? flagcxSuccess : flagcxInvalidArgument);
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
 
