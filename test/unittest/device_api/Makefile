@@ -451,15 +451,16 @@ DEVICE_TEST_ENV := $(DEVICE_TEST_PATH_ENV) $(DEVICE_TEST_ALLOC_ENV) \
                    $(MPI_ENV_FLAG) FLAGCX_TEST_WIN_MODE=$(FLAGCX_TEST_WIN_MODE) \
                    $(MPI_ENV_FLAG) FLAGCX_MEM_ENABLE=1 \
                    $(MPI_ENV_FLAG) LD_LIBRARY_PATH=$(LD_LIBRARY_PATH)
-INTRA_ENV := $(DEVICE_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=0
-INTER_ENV := $(DEVICE_TEST_ENV) \
+PROXY_TEST_ENV := $(DEVICE_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_DEVNET_ENABLE=0
+INTRA_ENV := $(PROXY_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=0
+INTER_ENV := $(PROXY_TEST_ENV) \
              $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=1 \
              $(MPI_ENV_FLAG) FLAGCX_DEBUG=TRACE \
              $(MPI_ENV_FLAG) FLAGCX_DEBUG_SUBSYS=ALL
 
 # Unified IR keeps P2P enabled. Inter-node runs create two logical nodes with
 # MPI MPMD app contexts and distinct host IDs.
-UNIFIED_COMMON_ENV := $(DEVICE_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=0
+UNIFIED_COMMON_ENV := $(PROXY_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=0
 INTER_NODE0_ENV := $(MPI_ENV_FLAG) FLAGCX_HOSTID=node0 \
                    $(MPI_ENV_FLAG) NCCL_HOSTID=node0
 INTER_NODE1_ENV := $(MPI_ENV_FLAG) FLAGCX_HOSTID=node1 \
@@ -569,24 +570,45 @@ endif
 run-mpi: run-mpi-intra run-mpi-inter run-mpi-unified-intra \
          run-mpi-unified-inter
 
-# Run the same inter API suite with the compiled GDA provider. Unsupported
-# operations are explicit SKIPs until their public Net contracts are implemented.
-.PHONY: run-mpi-gda
+# GDA integration is separate from ordinary Device API and unified IR tests.
+.PHONY: gda gda-device-tests run-mpi-gda
 GDA_RANKS_PER_NODE ?= 1
 GDA_NODE0_ENV ?= $(INTER_NODE0_ENV) $(MPI_ENV_FLAG) CUDA_VISIBLE_DEVICES=0
 GDA_NODE1_ENV ?= $(INTER_NODE1_ENV) $(MPI_ENV_FLAG) CUDA_VISIBLE_DEVICES=1
 GDA_TEST_ARGS ?= -b 16K -e 1M -f 2 -R 2
 ifeq ($(USE_XPUNETIO)$(KERNEL_PLATFORM),1nvidia)
-run-mpi-gda: $(BINDIR)/test_device_api_inter
+GDA_DEVICE_OBJ := $(KERNEL_OBJ_DIR)/device_api_gda.o
+GDA_TARGET := $(BINDIR)/test_device_api_gda
+$(GDA_DEVICE_OBJ): $(KERNEL_DIR)/nvidia/device_api_gda.cu \
+    $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR)/nvidia device_api_gda.o
+
+$(OBJDIR)/test_device_api_gda.o: test_device_api_gda.cpp \
+    $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@mkdir -p $(OBJDIR)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< \
+	    -MMD -MP -MF $@.d -MT $@ $(ALL_INCLUDES)
+-include $(OBJDIR)/test_device_api_gda.o.d
+$(GDA_TARGET): $(OBJDIR)/test_device_api_gda.o $(GDA_DEVICE_OBJ) $(TOOLS_OBJ)
+	@mkdir -p $(BINDIR)
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+
+gda: require-compile-kernel $(GDA_TARGET) $(GDA_HOST_TARGET)
+gda-device-tests: gda
+	@$(GDA_TARGET) --synthetic
+	@$(GDA_HOST_TARGET)
+
+# GDA_ENV uses the common settings directly: it must not inherit Proxy=0.
+GDA_ENV := $(DEVICE_TEST_ENV) $(MPI_ENV_FLAG) FLAGCX_P2P_DISABLE=1 \
+           $(MPI_ENV_FLAG) FLAGCX_DEVNET_ENABLE=1
+run-mpi-gda: $(GDA_TARGET)
 	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) \
-		-n $(GDA_RANKS_PER_NODE) $(INTER_ENV) $(GDA_NODE0_ENV) \
-		$(MPI_ENV_FLAG) FLAGCX_DEVNET_ENABLE=1 \
-		$(BINDIR)/test_device_api_inter $(GDA_TEST_ARGS) \
-		: -n $(GDA_RANKS_PER_NODE) $(INTER_ENV) $(GDA_NODE1_ENV) \
-		$(MPI_ENV_FLAG) FLAGCX_DEVNET_ENABLE=1 \
-		$(BINDIR)/test_device_api_inter $(GDA_TEST_ARGS)
+		-n $(GDA_RANKS_PER_NODE) $(GDA_ENV) $(GDA_NODE0_ENV) \
+		$(GDA_TARGET) $(GDA_TEST_ARGS) \
+		: -n $(GDA_RANKS_PER_NODE) $(GDA_ENV) $(GDA_NODE1_ENV) \
+		$(GDA_TARGET) $(GDA_TEST_ARGS)
 else
-run-mpi-gda:
+gda gda-device-tests run-mpi-gda:
 	@echo "Net GDA test requires USE_NVIDIA=1 USE_XPUNETIO=1"
 endif
 

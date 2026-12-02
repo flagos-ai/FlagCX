@@ -953,13 +953,21 @@ int main() {
 """)
 
     def test_inter_alltoall_executes_and_reports_once_per_size(self):
-        source = (ROOT / "test/unittest/device_api/test_device_api_inter.cpp").read_text()
+        self.check_alltoall_host_block(gda=False)
+
+    def test_gda_alltoall_checks_immediate_visibility_and_reports_once(self):
+        self.check_alltoall_host_block(gda=True)
+
+    def check_alltoall_host_block(self, gda):
+        filename = "test_device_api_gda.cpp" if gda else "test_device_api_inter.cpp"
+        source = (ROOT / "test/unittest/device_api" / filename).read_text()
         start = source.index("    // --- K14:")
-        block = source[start:source.index("    // --- K15:", start)]
+        end = source.index("    if (proc == 0 && color == 0)", start) if gda else source.index("    // --- K15:", start)
+        block = source[start:end]
         header = (ROOT / "test/kernel/include/net_gda_test.h").read_text()
         start = header.index("struct flagcxNetGdaVisibilityResult {")
         diagnostic = header[start:header.index("};", start) + 2]
-        start = header.index("flagcxResult_t launchKernelNetOneSidedAlltoAll(")
+        start = header.index("flagcxResult_t launchKernelGdaAlltoAll(")
         declaration = header[start:header.index(";", start)]
         harness = r"""
 #include <algorithm>
@@ -999,7 +1007,7 @@ struct Reporter {
 };
 template<class... T> void printResult(T...) {}
 template<class... T> void printSkip(T...) {}
-template<class... T> int synchronizeInterTest(T...) { return 0; }
+template<class... T> int synchronizeGdaTest(T...) { return 0; }
 int MPI_Barrier(int) { return 0; }
 int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
                                     int, void *, void *) {
@@ -1012,8 +1020,8 @@ int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
   return 0;
 }
 """ + declaration + r""" {
-  (void)chunkBytes;
-  int status = launchKernelNetOneSidedAlltoAll(send, recv, count, datatype, comm, stream);
+  (void)requestedChunk;
+  int status = launchKernelNetOneSidedAlltoAll(sendMem, recvMem, count, datatype, devComm, stream);
   validation->checkedBytes = 2 * count * sizeof(float);
   validation->mismatchCount = corrupt ? 1 : 0;
   return status;
@@ -1021,9 +1029,8 @@ int launchKernelNetOneSidedAlltoAll(void *, void *recv, size_t count,
 #define fprintf(...) ((void)0)
 """ + function(source, "initSendBuff") + "\n" + function(
             source, "verifyAlltoAll") + r"""
-void run(bool useGda, bool aligned, bool bad) {
-  enum { numTestIters = 20, proc = 0, totalProcs = 2, DATATYPE = 0, splitComm = 0 };
-  (void)useGda;
+void run(bool aligned, bool bad) {
+  enum { proc = 0, totalProcs = 2, DATATYPE = 0, splitComm = 0, MPI_COMM_WORLD = 0 };
   float send[4] = {}, recv[4] = {}, host[4] = {};
   void *sendBuff = send, *recvBuff = recv, *hostBuff = host;
   void *sendMem = send, *recvMem = recv, *devComm = nullptr, *stream = nullptr;
@@ -1032,33 +1039,43 @@ void run(bool useGda, bool aligned, bool bad) {
   Resources resources;
   Reporter reporter;
   const size_t countPerPeer = 2, floatSize = sizeof(recv), size = 16;
-  unsigned requiredAlignment = aligned ? 4 : 16;
   bool allPass = true;
+"""
+        if gda:
+            harness += r"""
+  const bool supportsSignal = true;
+  unsigned requiredAlignment = aligned ? 4 : 16;
   unsigned alltoallRuns = 0;
-#ifdef FLAGCX_USE_XPU_NETIO
   uint64_t deviceResult[4] = {}, hResultBuf[4] = {};
   uint64_t *dResultBuf = deviceResult;
   size_t gdaChunkBytes = 4;
-#endif
-  launches = 0; corrupt = bad;
-""" + block + r"""
+"""
+        else:
+            harness += "  (void)aligned;\n"
+        harness += "  launches = 0; corrupt = bad;\n" + block
+        if gda:
+            harness += r"""
   assert(launches == (aligned ? 1 : 0));
   assert(alltoallRuns == (aligned ? 1u : 0u));
-  assert(reporter.calls == 1);
   assert(reporter.status == (!aligned ? "SKIP" : bad ? "FAIL" : "PASS"));
   assert(allPass == (!aligned || !bad));
+"""
+        else:
+            harness += r"""
+  assert(launches == 1);
+  assert(reporter.status == (bad ? "FAIL" : "PASS"));
+  assert(allPass == !bad);
+"""
+        harness += r"""
+  assert(reporter.calls == 1);
 }
 int main() {
-  for (bool gda : {false, true}) {
-    run(gda, true, false);
-    run(gda, true, true);
-    run(gda, false, false);
-  }
+  run(true, false);
+  run(true, true);
+  run(false, false);
 }
 """
-        for flags in ((), ("-DFLAGCX_USE_XPU_NETIO",)):
-            with self.subTest(flags=flags):
-                self.compile_run(harness, flags=flags)
+        self.compile_run(harness)
 
     def test_device_comm_copy_initializes_net_contexts_and_rolls_back(self):
         source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()

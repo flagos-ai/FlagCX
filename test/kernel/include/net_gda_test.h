@@ -1,12 +1,14 @@
 /*************************************************************************
  * Copyright (c) 2026 BAAI. All rights reserved.
- * Diagnostics for the existing inter AlltoAll test's GDA execution path.
+ * Entry points for the independent NVIDIA GDA test program.
  ************************************************************************/
 #ifndef FLAGCX_NET_GDA_TEST_H_
 #define FLAGCX_NET_GDA_TEST_H_
-
 #include "flagcx_kernel.h"
 #include <stdint.h>
+
+void runGdaPutSignalTests();
+void runGdaWaitControlTests();
 
 struct flagcxNetGdaVisibilityResult {
   uint64_t preReadChecksum;
@@ -15,10 +17,47 @@ struct flagcxNetGdaVisibilityResult {
   uint64_t firstMismatchOffset;
 };
 
-// Same K14 launcher and kernel, with optional Float32 payload diagnostics.
-flagcxResult_t launchKernelNetOneSidedAlltoAll(
-    flagcxDevMem_t send, flagcxDevMem_t recv, size_t count,
-    flagcxDataType_t datatype, flagcxDevComm_t comm, flagcxStream_t stream,
-    size_t chunkBytes, flagcxNetGdaVisibilityResult *validation);
+flagcxResult_t launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem,
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaPutSignalAdd(flagcxDevMem_t sendMem,
+                                           flagcxDevMem_t recvMem, size_t count,
+                                           flagcxDataType_t datatype,
+                                           flagcxDevComm_t devComm,
+                                           flagcxStream_t stream);
+
+flagcxResult_t
+launchKernelGdaFlushDecouple(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
+                             size_t count, flagcxDataType_t datatype,
+                             flagcxDevComm_t devComm, flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaPutValue(flagcxDevMem_t recvMem,
+                                       flagcxDevComm_t devComm,
+                                       flagcxStream_t stream,
+                                       size_t putValBase);
+
+flagcxResult_t launchKernelGdaSignal(flagcxDevComm_t devComm,
+                                     flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaWaitSignalFlush(flagcxDevComm_t devComm,
+                                              flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaInterBarrier(flagcxDevComm_t devComm,
+                                           int *results, int nIters,
+                                           flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaWorldBarrier(flagcxDevComm_t devComm,
+                                           int *results, flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaGetFromComm(flagcxDevComm_t devComm, int *results,
+                                          flagcxStream_t stream);
+
+flagcxResult_t launchKernelGdaAlltoAll(
+    flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream,
+    size_t requestedChunk, flagcxNetGdaVisibilityResult *validation);
 
 #endif

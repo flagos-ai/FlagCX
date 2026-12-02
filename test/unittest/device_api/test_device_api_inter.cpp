@@ -52,6 +52,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <unistd.h>
 
 #define DATATYPE flagcxFloat
@@ -137,6 +138,10 @@ static int runDeviceApiTest(int argc, char *argv[],
   int numWarmupIters = args.getWarmupIters();
   uint64_t splitMask = args.getSplitMask();
 
+  if (minBytes == 0 || maxBytes < minBytes) {
+    fprintf(stderr, "Error: invalid message-size range\n");
+    return 1;
+  }
   if (stepFactor <= 1) {
     printf("Error: stepFactor must be > 1, got %d\n", stepFactor);
     return 1;
@@ -157,6 +162,7 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   int nGpu;
   resources.check(devHandle->getDeviceCount(&nGpu));
+  resources.check(nGpu > 0 ? flagcxSuccess : flagcxInvalidArgument);
   resources.check(devHandle->setDevice(worldRank % nGpu));
 
   flagcxResult_t uniqueStatus = flagcxSuccess;
@@ -181,6 +187,12 @@ static int runDeviceApiTest(int argc, char *argv[],
     return 1;
   }
 
+  if (maxBytes < static_cast<size_t>(totalProcs) * sizeof(float) ||
+      maxBytes > std::numeric_limits<size_t>::max() -
+                     static_cast<size_t>(totalProcs) * sizeof(uint64_t)) {
+    fprintf(stderr, "Message buffers must hold at least one float per rank\n");
+    return 1;
+  }
   size_t recvBuffSize = maxBytes + (size_t)totalProcs * sizeof(uint64_t);
   const size_t putValBase = maxBytes;
 
@@ -194,6 +206,7 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   auto &hostBuff = resources.hostBuff;
   hostBuff = malloc(recvBuffSize);
+  resources.check(hostBuff ? flagcxSuccess : flagcxSystemError);
   memset(hostBuff, 0, recvBuffSize);
 
   auto &dResultBuf = resources.dResultBuf;
@@ -568,6 +581,8 @@ static int runDeviceApiTest(int argc, char *argv[],
       printf("#\n");
 
     MPI_Barrier(MPI_COMM_WORLD);
+    if (size > maxBytes / static_cast<size_t>(stepFactor))
+      break;
   }
 
   // Summary
