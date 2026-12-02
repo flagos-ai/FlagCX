@@ -455,6 +455,9 @@ struct flagcxDeviceAdaptor_latest {
 
   // Latest-only allocation policy, implemented by all built-in adaptors.
   // The loader installs a deviceMalloc-compatible callback for v1 plugins.
+  // TODO: Revisit this API and its allocation-policy semantics for broader
+  // buffer use cases, including internal and external allocations. The
+  // extension design is not settled; current purposes are an initial scope.
   flagcxResult_t (*deviceMallocWithFlags)(void **ptr, size_t size,
                                           flagcxMemType_t type,
                                           flagcxStream_t stream,
