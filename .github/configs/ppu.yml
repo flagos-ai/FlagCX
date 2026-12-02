@@ -21,7 +21,7 @@ paths_watch:
   - flagcx/adaptor/net/barex_adaptor.cc
   - makefiles/ppu.mk
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:manual-20260827-ppu-dev
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-thead-ppu2.2.1:2.3.0-20261202-44c8d78@sha256:0e8f3b0c9a3184394c56a418a9fd187ac9b0796541ff4fc6c7c6b873836693c9
 
 runner_labels:
   - flagcicd-810e

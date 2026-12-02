@@ -70,6 +70,9 @@ pcclSend pcclRecv pcclGroupStart pcclGroupEnd'''.split()
 # Bare `auto symbol = &name` cannot resolve an overload set.
 REQUIRED_CALLS = {
     'hggcMalloc': 'hggcMalloc(&ptr, 1)',
+    'hggcMemcpyAsync':
+        'hggcMemcpyAsync(ptr, static_cast<const void *>(nullptr), 1, '
+        'hggcMemcpyHostToDevice, hggcStream_t{})',
     'hggcHostAlloc': 'hggcHostAlloc(&ptr, 1, hggcHostAllocMapped)',
     'hggcHostGetDevicePointer':
         'hggcHostGetDevicePointer(&ptr, static_cast<void *>(nullptr), 0)',
