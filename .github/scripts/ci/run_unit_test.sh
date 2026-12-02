@@ -348,12 +348,22 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
+  # The default backend pairs a hetero comm with asymmetric windows and no
+  # VMM. A build with the shmem backend registers symmetric windows over the
+  # homo comm, matching the device_api Makefile's COMM_TRAITS env; VMM_ENABLE
+  # permits that window mode.
+  local api_hetero=1 api_vmm=0 api_win_mode=asymmetric
+  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
+    api_hetero=0
+    api_vmm=1
+    api_win_mode=symmetric
+  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM=1
+    -x FLAGCX_USE_HETERO_COMM="$api_hetero"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE=0
-    -x FLAGCX_TEST_WIN_MODE=asymmetric
+    -x FLAGCX_VMM_ENABLE="$api_vmm"
+    -x FLAGCX_TEST_WIN_MODE="$api_win_mode"
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -428,9 +438,11 @@ run_device_api_unified_ir() {
   fi
   local unified_ir_use_hetero=1
   local unified_ir_vmm_enable=0
-  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ]]; then
-    # XSHMEM uses the homo backend and symmetric windows. VMM_ENABLE permits
-    # that window mode; the buffers still come from the SHMEM allocator.
+  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ||
+        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
+    # Shmem backends use the homo comm and symmetric windows. VMM_ENABLE
+    # permits that window mode; the buffers still come from the SHMEM
+    # allocator. XSHMEM is intra-node only; Ascend keeps the full matrix.
     unified_ir_use_hetero=0
     unified_ir_vmm_enable=1
   fi

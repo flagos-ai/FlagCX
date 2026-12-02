@@ -79,6 +79,11 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     export UNIFIED_IR_NP
     # The device_api* suites hard-require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
+    # The suites are built with FLAGCX_COMM_TRAITS_SHMEM, so the runner must
+    # apply the device_api Makefile's COMM_TRAITS contract (homo comm,
+    # symmetric windows, VMM enabled); flagcxCommWindowRegister otherwise
+    # rejects the shmem backend with NotSupported.
+    export FLAGCX_CI_DEVICE_API_SHMEM_BACKEND=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2

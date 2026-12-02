@@ -381,7 +381,8 @@ flagcx_ci_validate_rdma() { return 0; }
              'printf "T:%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; '
              'echo "NP:${UNIFIED_IR_NP:-}"; '
              'echo "API_INTER:${FLAGCX_CI_DEVICE_API_INTER:-}"; '
-             'echo "IR_INTER:${FLAGCX_CI_DEVICE_IR_INTER:-}"',
+             'echo "IR_INTER:${FLAGCX_CI_DEVICE_IR_INTER:-}"; '
+             'echo "SHMEM_BACKEND:${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-}"',
              "bash", str(env_script), suite],
             env=env, capture_output=True, text=True,
         )
@@ -415,12 +416,14 @@ flagcx_ci_validate_rdma() { return 0; }
                     result = self.run_configure_suite(env_script, suite, missing)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn("requires cann-shmem", result.stderr)
+                    self.assertNotIn("SHMEM_BACKEND:1", result.stdout)
                 with self.subTest(suite=suite, case="disabled"):
                     result = self.run_configure_suite(
                         env_script, suite,
                         {**missing, "FLAGCX_CI_ASCEND_SHMEM": "0"})
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn("requires cann-shmem", result.stderr)
+                    self.assertNotIn("SHMEM_BACKEND:1", result.stdout)
             found = {**base, "PATH": f"{found_bin}:{os.environ['PATH']}"}
             for suite in ("device_api", "device_api_unified_ir"):
                 with self.subTest(suite=suite, case="found"):
@@ -432,6 +435,7 @@ flagcx_ci_validate_rdma() { return 0; }
                     self.assertIn("NP:4", result.stdout)
                     self.assertIn("API_INTER:1", result.stdout)
                     self.assertIn("IR_INTER:0", result.stdout)
+                    self.assertIn("SHMEM_BACKEND:1", result.stdout)
 
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:
