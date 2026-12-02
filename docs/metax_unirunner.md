@@ -16,13 +16,16 @@ existing native, Scalar IR, Unified IR and bitcode tests remain required.
 
 ## Allocation purposes
 
-The internal latest adaptor appends an optional `deviceMallocWithFlags` callback.
+The internal latest adaptor appends a `deviceMallocWithFlags` callback,
+implemented by all built-in adaptors.
 The frozen v1 plugin ABI, public device handle and plugin version are unchanged.
-Callers use `flagcxDeviceAllocWithFlags`, which validates purpose bits and routes
-`DEFAULT` to the original allocator. `UNIRUNNER` invokes the optional policy;
-when no callback exists, including upgraded v1 plugins, it uses the original
-allocator with the same arguments. An error from an implemented policy is
-returned without retrying a different allocator.
+The DAG pool and device-control probe call the adaptor callback directly;
+host semaphore allocation uses the original `deviceMalloc`. Each adaptor
+validates purpose bits and delegates `DEFAULT` to its original allocator.
+Before publishing an upgraded v1 plugin, the loader installs a compatibility
+callback that validates purpose bits and delegates to that plugin's original
+allocator with the same arguments. An allocation error is returned without
+retrying a different allocator.
 
 | Adaptor | Synchronous device allocation for `UNIRUNNER` |
 |---|---|

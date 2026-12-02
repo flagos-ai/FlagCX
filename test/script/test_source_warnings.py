@@ -47,6 +47,158 @@ class SourceWarningTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(tmp / "test")], check=True)
 
+    def test_v1_device_plugin_installs_its_own_allocation_policy(self):
+        headers = {
+            "adaptor.h": '#include "flagcx_device_adaptor.h"\n',
+            "alloc.h": r"""
+#include <cstdlib>
+template <class T> flagcxResult_t flagcxCalloc(T **out, size_t count) {
+  *out = static_cast<T *>(std::calloc(count, sizeof(T)));
+  return *out ? flagcxSuccess : flagcxSystemError;
+}
+""",
+            "core.h": r"""
+#define WARN(...) ((void)0)
+#define INFO(...) ((void)0)
+#define FLAGCXCHECK(call) do { auto r = (call); \
+  if (r != flagcxSuccess) return r; } while (0)
+""",
+            "launch_kernel.h": r"""
+struct FakePool { flagcxResult_t clear() { return flagcxSuccess; } };
+static FakePool streamValueBufferPool, deviceSemaphoreBufferPool;
+inline flagcxResult_t flagcxStreamValueProbeCleanup() { return flagcxSuccess; }
+inline void flagcxClearStreamValueProbeCache() {}
+""",
+            "dlfcn.h": r"""
+void *dlsym(void *, const char *);
+const char *dlerror();
+""",
+        }
+        self.compile_run(r"""
+#include "flagcx_device_adaptor.h"
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+static flagcxDeviceAdaptor builtin{};
+flagcxDeviceAdaptor *deviceAdaptor = &builtin;
+static flagcxDeviceAdaptor_v1 legacy{};
+static int opens, closes, rebuilds, allocations, builtinAllocations;
+static size_t lastSize;
+static flagcxMemType_t lastType;
+static flagcxStream_t lastStream;
+static flagcxResult_t allocationResult = flagcxSuccess;
+template <class... Args> flagcxResult_t noop(Args...) { return flagcxSuccess; }
+static flagcxResult_t allocate(void **ptr, size_t size, flagcxMemType_t type,
+                                flagcxStream_t stream) {
+  ++allocations;
+  lastSize = size; lastType = type; lastStream = stream;
+  if (allocationResult != flagcxSuccess) return allocationResult;
+  *ptr = std::malloc(size);
+  return *ptr ? flagcxSuccess : flagcxSystemError;
+}
+void *flagcxAdaptorOpenPluginLib(const char *) { ++opens; return &legacy; }
+flagcxResult_t flagcxAdaptorClosePluginLib(void *) {
+  ++closes; return flagcxSuccess;
+}
+void *dlsym(void *handle, const char *name) {
+  assert(handle == &legacy);
+  assert(std::strcmp(name, "flagcxDeviceAdaptorPlugin_v1") == 0);
+  return &legacy;
+}
+const char *dlerror() { return ""; }
+void flagcxRebuildGlobalDeviceHandle() {
+  ++rebuilds;
+  if (deviceAdaptor != &builtin)
+    assert(deviceAdaptor->deviceMallocWithFlags != nullptr);
+}
+#include "device_plugin_load.cc"
+int main() {
+  builtin.deviceMalloc = [](void **, size_t, flagcxMemType_t, flagcxStream_t) {
+    ++builtinAllocations; return flagcxInternalError;
+  };
+  setenv("FLAGCX_DEVICE_ADAPTOR_PLUGIN", "fixture", 1);
+  // An invalid plugin must leave the current adaptor untouched.
+  assert(flagcxDeviceAdaptorPluginLoad() == flagcxSuccess);
+  assert(deviceAdaptor == &builtin && opens == 1 && closes == 1);
+  std::strcpy(legacy.name, "allocation-fixture");
+  legacy.deviceSynchronize = noop;
+  legacy.deviceMemcpy = noop;
+  legacy.deviceMemset = noop;
+  legacy.deviceMalloc = allocate;
+  legacy.deviceFree = noop;
+  legacy.setDevice = noop;
+  legacy.getDevice = noop;
+  legacy.getDeviceCount = noop;
+  legacy.getVendor = noop;
+  legacy.gdrMemAlloc = noop;
+  legacy.gdrMemFree = noop;
+  legacy.streamCreate = noop;
+  legacy.streamDestroy = noop;
+  legacy.streamCopy = noop;
+  legacy.streamFree = noop;
+  legacy.streamSynchronize = noop;
+  legacy.streamQuery = noop;
+  legacy.streamWaitEvent = noop;
+  legacy.streamWaitValue64 = noop;
+  legacy.streamWriteValue64 = noop;
+  legacy.eventCreate = noop;
+  legacy.eventDestroy = noop;
+  legacy.eventRecord = noop;
+  legacy.eventSynchronize = noop;
+  legacy.eventQuery = noop;
+  legacy.eventElapsedTime = noop;
+  legacy.ipcMemHandleCreate = noop;
+  legacy.ipcMemHandleGet = noop;
+  legacy.ipcMemHandleOpen = noop;
+  legacy.ipcMemHandleClose = noop;
+  legacy.ipcMemHandleFree = noop;
+  legacy.launchHostFunc = noop;
+  assert(flagcxDeviceAdaptorPluginInit() == flagcxSuccess);
+  auto *loaded = deviceAdaptor;
+  assert(loaded != &builtin && loaded->deviceMallocWithFlags != nullptr);
+  void *ptr = nullptr;
+  auto stream = reinterpret_cast<flagcxStream_t>(&legacy);
+  // Routing stays bound to the loaded plugin during adaptor transitions.
+  deviceAdaptor = &builtin;
+  assert(loaded->deviceMallocWithFlags(&ptr, 19, flagcxMemManaged, stream,
+      FLAGCX_DEVICE_ALLOC_UNIRUNNER) == flagcxSuccess);
+  assert(allocations == 1 && builtinAllocations == 0 && lastSize == 19);
+  assert(lastType == flagcxMemManaged && lastStream == stream);
+  std::free(ptr); ptr = nullptr;
+  deviceAdaptor = loaded;
+  assert(loaded->deviceMallocWithFlags(&ptr, 8, flagcxMemHost, nullptr,
+      FLAGCX_DEVICE_ALLOC_DEFAULT) == flagcxSuccess);
+  assert(allocations == 2 && lastType == flagcxMemHost && !lastStream);
+  std::free(ptr); ptr = nullptr;
+  assert(loaded->deviceMallocWithFlags(nullptr, 8, flagcxMemDevice, nullptr,
+      FLAGCX_DEVICE_ALLOC_UNIRUNNER) == flagcxInvalidArgument);
+  assert(loaded->deviceMallocWithFlags(&ptr, 8, flagcxMemDevice, nullptr,
+      2u) == flagcxInvalidArgument);
+  assert(allocations == 2);
+  for (auto error : {flagcxUnhandledDeviceError, flagcxInProgress}) {
+    allocationResult = error;
+    assert(loaded->deviceMallocWithFlags(&ptr, 23, flagcxMemDevice, stream,
+        FLAGCX_DEVICE_ALLOC_UNIRUNNER) == error);
+    assert(!ptr && lastSize == 23 && lastStream == stream);
+  }
+  assert(allocations == 4 && builtinAllocations == 0);
+  assert(flagcxDeviceAdaptorPluginFinalize() == flagcxSuccess);
+  assert(deviceAdaptor == &builtin && closes == 2 && rebuilds == 2);
+  // A second load binds the newly upgraded adaptor as well.
+  allocationResult = flagcxSuccess;
+  assert(flagcxDeviceAdaptorPluginInit() == flagcxSuccess);
+  assert(deviceAdaptor->deviceMallocWithFlags(&ptr, 11, flagcxMemDevice,
+      nullptr, FLAGCX_DEVICE_ALLOC_UNIRUNNER) == flagcxSuccess);
+  std::free(ptr);
+  assert(flagcxDeviceAdaptorPluginFinalize() == flagcxSuccess);
+  assert(deviceAdaptor == &builtin && closes == 3 && rebuilds == 4);
+  assert(allocations == 5 && builtinAllocations == 0);
+}
+""", headers=headers, flags=(
+            "-I" + str(ROOT / "flagcx/include"),
+            "-I" + str(ROOT / "flagcx/adaptor/include"),
+        ))
+
     def test_failed_barrier_attachment_retains_partial_owner_outputs(self):
         source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
         body = function(source, "setupIpcBarriers")

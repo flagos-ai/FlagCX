@@ -453,8 +453,8 @@ struct flagcxDeviceAdaptor_latest {
   flagcxResult_t (*symLsaMulticastUnbind)(void *mcHandle, size_t offset,
                                           size_t size);
 
-  // Optional latest-only allocation policy. Missing callbacks retain the
-  // original deviceMalloc behavior through flagcxDeviceAllocWithFlags.
+  // Latest-only allocation policy, implemented by all built-in adaptors.
+  // The loader installs a deviceMalloc-compatible callback for v1 plugins.
   flagcxResult_t (*deviceMallocWithFlags)(void **ptr, size_t size,
                                           flagcxMemType_t type,
                                           flagcxStream_t stream,
@@ -462,21 +462,6 @@ struct flagcxDeviceAdaptor_latest {
 };
 
 #define flagcxDeviceAdaptor flagcxDeviceAdaptor_latest
-
-static inline flagcxResult_t
-flagcxDeviceAllocWithFlags(const struct flagcxDeviceAdaptor_latest *adaptor,
-                           void **ptr, size_t size, flagcxMemType_t type,
-                           flagcxStream_t stream, unsigned int flags) {
-  if (adaptor == NULL || ptr == NULL ||
-      (flags & ~((unsigned int)FLAGCX_DEVICE_ALLOC_UNIRUNNER)) != 0)
-    return flagcxInvalidArgument;
-  if (flags != FLAGCX_DEVICE_ALLOC_DEFAULT &&
-      adaptor->deviceMallocWithFlags != NULL)
-    return adaptor->deviceMallocWithFlags(ptr, size, type, stream, flags);
-  if (adaptor->deviceMalloc == NULL)
-    return flagcxNotSupported;
-  return adaptor->deviceMalloc(ptr, size, type, stream);
-}
 
 static inline bool flagcxDeviceAdaptorNativeAllocIsVmm(
     const struct flagcxDeviceAdaptor_latest *adaptor, bool vmmEnabled) {

@@ -166,14 +166,13 @@ TEST_F(StreamValueProbeTest, DeviceInvalidArgumentIsNotClassifiedUnsupported) {
   EXPECT_EQ(state.policyAllocations, 2);
 }
 
-TEST_F(StreamValueProbeTest, LegacyDeviceControlDoesNotRequireHostAlias) {
-  fakeAdaptor.deviceMallocWithFlags = nullptr;
+TEST_F(StreamValueProbeTest, DeviceControlDoesNotRequireHostAlias) {
   fakeAdaptor.hostGetDevicePointer = nullptr;
   bool supported = false;
   ASSERT_EQ(flagcxUniRunnerDeviceControlSupported(&supported), flagcxSuccess);
   EXPECT_TRUE(supported);
   EXPECT_EQ(state.hostAliases, 0);
-  EXPECT_EQ(state.policyAllocations, 0);
+  EXPECT_EQ(state.policyAllocations, 1);
   EXPECT_EQ(state.allocations, state.frees);
 }
 

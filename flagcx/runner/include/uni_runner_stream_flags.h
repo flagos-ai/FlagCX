@@ -50,9 +50,9 @@ flagcxUniRunnerReserveStreamFlags(const flagcxDeviceAdaptor *adaptor,
   if (addresses == nullptr)
     return flagcxSystemError;
   void *buffer = nullptr;
-  result = flagcxDeviceAllocWithFlags(
-      adaptor, &buffer, capacity * sizeof(uint64_t), flagcxMemDevice, nullptr,
-      FLAGCX_DEVICE_ALLOC_UNIRUNNER);
+  result = adaptor->deviceMallocWithFlags(&buffer, capacity * sizeof(uint64_t),
+                                          flagcxMemDevice, nullptr,
+                                          FLAGCX_DEVICE_ALLOC_UNIRUNNER);
   if (result == flagcxSuccess && buffer == nullptr)
     result = flagcxSystemError;
   if (result == flagcxSuccess)

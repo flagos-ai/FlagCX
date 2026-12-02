@@ -79,41 +79,12 @@ protected:
   }
 };
 
-TEST_F(UniRunnerStreamFlagPoolTest, LegacyPluginKeepsAllocationArguments) {
-  flagcxDeviceAdaptor_v1 legacy{};
-  legacy.deviceMalloc = allocate;
-  flagcxDeviceAdaptorUpgradeV1(&legacy, &adaptor);
-  ASSERT_EQ(adaptor.deviceMallocWithFlags, nullptr);
-  auto stream = reinterpret_cast<flagcxStream_t>(&allocations);
-  void *ptr = nullptr;
-  ASSERT_EQ(flagcxDeviceAllocWithFlags(&adaptor, &ptr, 16, flagcxMemManaged,
-                                       stream, FLAGCX_DEVICE_ALLOC_UNIRUNNER),
-            flagcxSuccess);
-  EXPECT_EQ(allocations.type, flagcxMemManaged);
-  EXPECT_EQ(allocations.stream, stream);
-  EXPECT_EQ(allocations.policyCalls, 0);
-  allocations.live.erase(ptr);
-  std::free(ptr);
-}
-
-TEST_F(UniRunnerStreamFlagPoolTest, DefaultBypassesPolicyAndUnknownFlagsFail) {
-  void *ptr = nullptr;
-  ASSERT_EQ(flagcxDeviceAllocWithFlags(&adaptor, &ptr, 8, flagcxMemDevice,
-                                       nullptr, FLAGCX_DEVICE_ALLOC_DEFAULT),
-            flagcxSuccess);
-  EXPECT_EQ(allocations.policyCalls, 0);
-  EXPECT_EQ(flagcxDeviceAllocWithFlags(&adaptor, &ptr, 8, flagcxMemDevice,
-                                       nullptr, 2u),
-            flagcxInvalidArgument);
-  EXPECT_EQ(allocations.originalCalls, 1);
-  EXPECT_EQ(release(ptr, flagcxMemDevice, nullptr), flagcxSuccess);
-}
-
 TEST_F(UniRunnerStreamFlagPoolTest, ReusesAndGrowsDeviceControlStorage) {
   ASSERT_EQ(flagcxUniRunnerReserveStreamFlags(&adaptor, &pool, 3),
             flagcxSuccess);
   EXPECT_EQ(pool.capacity, 4u);
   EXPECT_EQ(allocations.flags, FLAGCX_DEVICE_ALLOC_UNIRUNNER);
+  EXPECT_EQ(allocations.policyCalls, 1);
   EXPECT_EQ(allocations.type, flagcxMemDevice);
   EXPECT_EQ(allocations.stream, nullptr);
   void *original = pool.buffer;

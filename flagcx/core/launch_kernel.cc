@@ -578,12 +578,15 @@ flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device,
   result = adaptor->streamCreate(&probe->stream);
   if (result == flagcxSuccess && probe->stream == NULL)
     result = flagcxSystemError;
-  if (result == flagcxSuccess)
-    result =
-        flagcxDeviceAllocWithFlags(adaptor, (void **)&probe->value,
-                                   sizeof(uint64_t), probe->memoryType, NULL,
-                                   deviceControl ? FLAGCX_DEVICE_ALLOC_UNIRUNNER
-                                                 : FLAGCX_DEVICE_ALLOC_DEFAULT);
+  if (result == flagcxSuccess) {
+    if (deviceControl)
+      result = adaptor->deviceMallocWithFlags(
+          (void **)&probe->value, sizeof(uint64_t), probe->memoryType, NULL,
+          FLAGCX_DEVICE_ALLOC_UNIRUNNER);
+    else
+      result = adaptor->deviceMalloc((void **)&probe->value, sizeof(uint64_t),
+                                     probe->memoryType, NULL);
+  }
   if (result == flagcxSuccess && probe->value == NULL)
     result = flagcxSystemError;
   void *deviceValue = probe->value;
