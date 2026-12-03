@@ -56,18 +56,4 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test:
-  perf:
-    modes:
-    - heterogeneous
-    operations:
-    - alltoall
-    - alltoallv
-    - sendrecv
-    reason: 'Temporary: skip heterogeneous AlltoAll, AlltoAllv and SendRecv to exercise remaining perf operations while investigating the AlltoAll and SendRecv hangs'
-  torch:
-    modes:
-    - heterogeneous
-    operations:
-    - sendrecv
-    reason: 'Temporary: skip heterogeneous batch_isend_irecv and pair teardown while investigating the SendRecv hang'
+ignore_test: {}
