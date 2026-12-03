@@ -31,6 +31,7 @@
 
 #include "cleanup_flagcx.hpp"
 #include "event_flagcx.hpp"
+#include "flagcx_submission_internal.h"
 #include "stream_guard_flagcx.hpp"
 #include "utils_flagcx.hpp"
 
@@ -115,6 +116,7 @@ private:
   flagcxStream_t stream_;
   flagcxDeviceHandle_t devHandle_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
+  std::shared_ptr<std::atomic<flagcxResult_t>> groupResult_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::vector<at::Tensor> stashedTensors_;
   int deviceId_;
@@ -362,8 +364,10 @@ protected:
   // participate in communicator initialization.
   bool usePairComm_ = true;
   flagcxPairComms pairComms_;
+  void stopTensorReaper() noexcept;
   void retainFailedShutdown();
   struct ShutdownState;
+  struct PendingGroupState;
   std::shared_ptr<ShutdownState> shutdownState_;
   std::shared_ptr<flagcxWorkCompletion> workCompletion_ =
       std::make_shared<flagcxWorkCompletion>();
@@ -386,6 +390,7 @@ protected:
     bool completed = false;
     bool completionUncertain = false;
     bool ownsStreamWrapper = false;
+    std::shared_ptr<std::atomic<flagcxResult_t>> groupResult;
     // Storage keeps queued buffers alive without retaining Python Tensor
     // wrappers that would need the GIL when released by the reaper.
     std::vector<c10::Storage> storages;
@@ -398,6 +403,7 @@ protected:
   bool stopTensorReaper_ = false;
   std::atomic<bool> submissionUnsafe_{false};
   using inflightTensorIter = std::list<inflightTensorBatch>::iterator;
+  std::atomic<unsigned> pendingGroupWorks_{0};
   struct heteroCoalesceCtx {
     bool active = false;
     bool groupOpen = false;
@@ -410,7 +416,7 @@ protected:
   void checkSubmissionHealthy();
   void runTensorReaper() noexcept;
   void discardTensorBatch(inflightTensorIter batch) noexcept;
-  void finishTensorBatch(inflightTensorIter batch);
+  void finishTensorBatch(inflightTensorIter batch, bool streamOrdered = false);
   void finishTensorBatchOnError(inflightTensorIter batch,
                                 bool mayHaveSubmitted) noexcept;
   class retainedTensorBatch {
@@ -424,6 +430,9 @@ protected:
     void add(const std::vector<at::Tensor> &tensors);
     void markSubmitted() noexcept { mayHaveSubmitted_ = true; }
     void finish();
+    void finishBaseCollective(const flagcxBaseSubmission &receipt,
+                              c10::intrusive_ptr<flagcxWork> work,
+                              const at::Tensor &output);
 
   private:
     flagcxBackend &backend_;

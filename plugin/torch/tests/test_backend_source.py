@@ -148,7 +148,7 @@ class WorkShutdownContractTest(unittest.TestCase):
         shutdown = function_body(
             SOURCE, "struct flagcxBackend::ShutdownState", "void flagcxBackend::shutdown")
         methods = function_body(
-            SOURCE, "bool flagcxWork::isCompleted", "c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture")
+            SOURCE, "bool flagcxWork::isCompleted", "// If necessary, pass store/rank/size")
         prelude = r"""
 #include "flagcx.h"
 #include "cleanup_flagcx.hpp"
@@ -159,10 +159,20 @@ class WorkShutdownContractTest(unittest.TestCase):
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <atomic>
+#define TORCH_CHECK(ok, msg) do { if (!(ok)) throw std::runtime_error(msg); } while (0)
 struct FakeFuture {
-  bool completed() { return true; }
-  bool hasValue() { return true; }
+  bool done = true;
+  bool error = false;
+  bool hasError() { return error; }
+  void value() { if (error) throw std::runtime_error("future error"); }
+  bool completed() { return done; }
+  bool hasValue() { return done && !error; }
 };
+namespace c10 {
+template <typename T> using intrusive_ptr = std::shared_ptr<T>;
+namespace ivalue { using Future = FakeFuture; }
+}
 static bool released;
 static int waits, blocks, queries, destroys;
 static flagcxResult_t destroyResult = flagcxSuccess;
@@ -194,6 +204,7 @@ flagcxResult_t flagcxDeviceHandleFree(flagcxDeviceHandle_t) {
 """
         classes = r"""
 struct flagcxWork {
+  std::shared_ptr<std::atomic<flagcxResult_t>> groupResult_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   flagcxDeviceHandle_t devHandle_;
   flagcxStream_t stream_;
@@ -204,6 +215,7 @@ struct flagcxWork {
   bool isCompleted();
   bool isSuccess() const;
   bool wait(std::chrono::milliseconds = std::chrono::milliseconds(0));
+  c10::intrusive_ptr<c10::ivalue::Future> getFuture();
 };
 struct flagcxBackend {
   struct ShutdownState;
@@ -212,6 +224,7 @@ struct flagcxBackend {
     flagcxStream_t stream;
     int deviceId;
     bool completionUncertain, completed, recorded, ownsStreamWrapper;
+    std::shared_ptr<std::atomic<flagcxResult_t>> groupResult;
   };
 };
 """
@@ -224,6 +237,8 @@ int main() {
     assert(!released); ++waits; return streamSyncResult;
   };
   handle.streamDestroy = [](flagcxStream_t) { return streamResult; };
+  handle.eventSynchronize = [](flagcxEvent_t) { assert(!released); return flagcxSuccess; };
+  handle.eventDestroy = [](flagcxEvent_t) { assert(!released); return flagcxSuccess; };
   auto completion = std::make_shared<flagcxWorkCompletion>();
   flagcxWork work;
   work.completion_ = completion;
@@ -240,22 +255,58 @@ int main() {
   assert(owner.release() == flagcxInProgress);
   assert(owner.comm != nullptr && destroys == 0 && !released);
   streamSyncResult = flagcxSuccess;
+  auto groupedResult = std::make_shared<std::atomic<flagcxResult_t>>(flagcxInProgress);
+  flagcxWork groupedWork;
+  groupedWork.completion_ = completion;
+  groupedWork.devHandle_ = &handle;
+  groupedWork.stream_ = work.stream_;
+  groupedWork.groupResult_ = groupedResult;
+  owner.batches.push_back(flagcxBackend::inflightTensorBatch{
+      (flagcxEvent_t)1, work.stream_, 0, false, false, true, false, groupedResult});
+  assert(!groupedWork.isCompleted() && !groupedWork.isSuccess());
+  // Verify grouped getFuture() directly (without Work.wait() first):
+  // unclosed group throws; failed/abandoned returns errored Future without wait;
+  // closed successful group runs FlagOS streamSynchronize after releasing lock.
+  const int waitsBeforeFuture = waits;
+  groupedWork.future_->done = false;
+  bool rejectedOpen = false;
+  try {
+    (void)groupedWork.getFuture();
+  } catch (const std::runtime_error &) {
+    rejectedOpen = true;
+  }
+  assert(rejectedOpen && waits == waitsBeforeFuture);
+  groupedWork.future_->done = true;
+  groupedWork.future_->error = true;
+  assert(groupedWork.getFuture() == groupedWork.future_ &&
+         waits == waitsBeforeFuture);
+  groupedWork.future_->error = false;
+  assert(groupedWork.getFuture() == groupedWork.future_);
+#if defined(FLAGCX_TORCH_BACKEND_FLAGOS) && \
+    (defined(USE_ENFLAME_ADAPTOR) || defined(USE_ASCEND_ADAPTOR))
+  assert(waits == waitsBeforeFuture + 1);
+#else
+  assert(waits == waitsBeforeFuture);
+#endif
+  const int expectedWaits = 4 + (waits - waitsBeforeFuture);
   destroyResult = flagcxRemoteError;
   assert(owner.release() == flagcxRemoteError);
   assert(!completion->completed && !released);
-  assert(work.wait() && waits == 4);
+  assert(groupedWork.isCompleted() && groupedWork.isSuccess());
+  assert(work.wait() && waits == expectedWaits);
   destroyResult = flagcxSuccess;
   streamResult = flagcxRemoteError;
   assert(owner.release() == flagcxRemoteError);
   assert(completion->completed && !released);
   const int savedBlocks = blocks, savedQueries = queries;
   assert(work.wait() && work.isCompleted() && work.isSuccess());
-  assert(waits == 4 && blocks == savedBlocks && queries == savedQueries);
+  assert(groupedWork.getFuture() == groupedWork.future_);
+  assert(waits == expectedWaits && blocks == savedBlocks && queries == savedQueries);
   streamResult = flagcxSuccess;
   assert(owner.release() == flagcxSuccess && released);
   assert(work.wait() && work.isCompleted());
   assert(owner.release() == flagcxSuccess);
-  assert(waits == 4 && destroys == 2);
+  assert(waits == expectedWaits && destroys == 2);
   // A concurrent wait must finish without SDK access once shutdown completes.
   released = false;
   completion->completed = false;
@@ -281,7 +332,7 @@ int main() {
   }
   rendezvous.notify_all();
   assert(shutdown.get() == flagcxSuccess && wait.get());
-  assert(released && waits == 4);
+  assert(released && waits == expectedWaits);
 }
 """
         source = prelude + completion + classes + shutdown + methods + main

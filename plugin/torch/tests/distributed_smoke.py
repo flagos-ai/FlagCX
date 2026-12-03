@@ -5,11 +5,13 @@ and backend. It intentionally uses the same collective workflow in both modes.
 """
 
 import argparse
+import ctypes
 import gc
 import importlib
 import os
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -27,6 +29,7 @@ VENDOR_PACKAGES = {
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--grouped-base", action="store_true")
     parser.add_argument("--adaptor", choices=VENDOR_PACKAGES, required=True)
     parser.add_argument(
         "--p2p-retention",
@@ -66,6 +69,72 @@ def resolve_device_type(adaptor):
 
 def assert_tensor_equal(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+def check_grouped_base(rank, device, device_module):
+    # A native caller owns the outer group; the Torch backend counter is zero.
+    import flagcx
+
+    lib = ctypes.CDLL(str(Path(flagcx.__file__).parent / "lib" / "libflagcx.so"))
+    for function in (lib.flagcxGroupStart, lib.flagcxGroupEnd):
+        function.argtypes = [ctypes.c_void_p]
+        function.restype = ctypes.c_int
+    size = dist.get_world_size()
+    x = torch.full((8,), rank + 1, device=device, dtype=torch.float32)
+    ag = torch.empty(size * x.numel(), device=device)
+    rs = torch.empty_like(x)
+    rs_input = x.repeat(size)
+    assert lib.flagcxGroupStart(None) == 0
+    try:
+        assert lib.flagcxGroupStart(None) == 0
+        try:
+            works = [
+                dist.all_gather_into_tensor(ag, x, async_op=True),
+                dist.reduce_scatter_tensor(rs, rs_input, async_op=True),
+            ]
+        finally:
+            assert lib.flagcxGroupEnd(None) == 0
+        assert all(not w.is_completed() for w in works)
+        backend = dist.distributed_c10d._get_default_group()._get_backend(device)
+        try:
+            flagcx.shutdown_backend(backend)
+        except RuntimeError as exc:
+            assert "outer FlagCX group" in str(exc), exc
+        else:
+            raise AssertionError("Shutdown accepted an open group")
+        for label, call in (
+            ("Work.wait()", works[0].wait),
+            ("Work.get_future()", works[0].get_future),
+        ):
+            try:
+                call()
+            except RuntimeError as exc:
+                assert "outer FlagCX group" in str(exc), exc
+            else:
+                raise AssertionError(
+                    f"{label} accepted an unsubmitted operation"
+                )
+    finally:
+        assert lib.flagcxGroupEnd(None) == 0
+    futures = [work.get_future() for work in works]
+    assert all(f.done() for f in futures)
+    with device_module.stream(device_module.Stream(device=device)):
+        for work in works:
+            work.wait()
+        expected = torch.arange(1, size + 1).repeat_interleave(8).float()
+        assert_tensor_equal(ag.clone(), expected)
+        assert_tensor_equal(rs.clone(), torch.full((8,), size * (size + 1) / 2))
+    assert_tensor_equal(futures[0].wait(), ag)
+    assert_tensor_equal(futures[1].wait(), rs)
+    # A rejected shutdown must leave the backend usable for new submissions.
+    dist.all_reduce(x)
+    assert_tensor_equal(x, torch.full((8,), size * (size + 1) / 2))
+    deadline = time.monotonic() + 5
+    while not all(w.is_completed() for w in works):
+        if time.monotonic() > deadline:
+            raise AssertionError("Completed grouped Work was not retired")
+        time.sleep(0.01)
+    flagcx.shutdown_backend(backend)  # Retry after the outer group closed.
 
 
 def churn_allocator(device, numel):
@@ -343,6 +412,8 @@ def main():
             check_p2p_retention(rank, device, device_module)
         if args.tensor_retention:
             check_collective_retention(rank, device, device_module, world_size)
+        if args.grouped_base:
+            check_grouped_base(rank, device, device_module)
         if rank == 0:
             print(
                 f"PASS: adaptor={args.adaptor} "
