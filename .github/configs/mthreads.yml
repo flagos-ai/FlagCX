@@ -11,6 +11,10 @@ paths_watch:
   - .github/scripts/set_env/mthreads.sh
   - .github/docker/Dockerfile.mthreads-ci
   - docker/vendor/mtml/usr/lib/libmtml.so
+<<<<<<< HEAD
+=======
+  - flagcx/adaptor/include/device_api/comm_traits.h
+>>>>>>> 8f38022 ([CI] Add MUSA 5.2 wheel image)
   - flagcx/adaptor/device/musa_adaptor.cc
   - flagcx/adaptor/ccl/musa_mccl_adaptor.cc
   - flagcx/adaptor/include/musa_adaptor.h
@@ -20,7 +24,11 @@ paths_watch:
   - test/kernel/musa/**/*
   - makefiles/musa.mk
 
+<<<<<<< HEAD
 ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80
+=======
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0
+>>>>>>> 8f38022 ([CI] Add MUSA 5.2 wheel image)
 
 runner_labels:
   - mt-8g-cicd-flagcx
