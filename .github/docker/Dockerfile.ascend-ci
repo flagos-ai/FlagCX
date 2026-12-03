@@ -1,14 +1,18 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
+FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.2.1-910c:2.3.0
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    MPI_HOME=/usr
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ibverbs-providers \
+        ibverbs-utils \
         gdb \
         libc6-dbg \
         libibverbs-dev \
         libibverbs1 \
         libopenmpi-dev \
-        openmpi-bin && \
+        openmpi-bin \
+        iproute2 \
+        python3-yaml && \
     rm -rf /var/lib/apt/lists/*
