@@ -5,9 +5,11 @@
 # Prints the usable SHMEM_HOME on stdout and exits 0, or prints the paths it
 # checked to stderr and exits 1.  A candidate must carry <shmem.h> (what the
 # adaptor and the test kernels compile against), libshmem (the link + rpath
-# target), and must compile a device translation unit: the 1.6.0 pip wheel
-# carries shmem.h/include/device/libshmem.so yet cannot compile <shmem.h> as
-# device code, so the file checks alone are not a usable signal.
+# target), must compile a device translation unit, and must link an executable
+# consumer: the 1.6.0 pip wheel carries shmem.h/include/device/libshmem.so yet
+# cannot compile <shmem.h> as device code, so the file checks alone are not a
+# usable signal, and a device compile alone cannot see the wheel's second-level
+# libshmem_utils.so, which only an executable link exercises.
 #
 # The flagos runtime images install cann-shmem as a Python wheel: the headers
 # and libshmem.so sit in site-packages/shmem, and libshmem.so is at the package
@@ -92,6 +94,54 @@ EOF
   return "$probe_rc"
 }
 
+# Executable-link probe on the same tree.  The ordinary unit suites link only
+# FLAGCX_LINK (-L build/lib -lflagcx); libflagcx's DT_NEEDED libshmem.so is
+# found through libflagcx's own DT_RPATH, but ld must also resolve libshmem.so's
+# undefined symbols, which the wheel answers from libshmem_utils.so -- only
+# reachable through the rpath/rpath-link pair FLAGCX_LINK carries.  libflagcx
+# does not exist yet when detection runs, so this probe links libshmem directly
+# with exactly the SHMEM flags FLAGCX_LINK contributes; the second-level
+# resolution being proven is the same one the suites need.
+shmem_link_probe() {
+  local dir=$1 lib= sym= probe_dir rc=0
+  if [[ -e "$dir/lib/libshmem.so" ]]; then
+    lib=$dir/lib/libshmem.so
+  else
+    lib=$dir/libshmem.so
+  fi
+  sym=$(nm -D --defined-only "$lib" 2>/dev/null |
+        awk '$2 ~ /^[TW]$/ && $3 ~ /^aclshmem/ {
+               name = $3; sub(/@.*/, "", name); print name; exit }') || true
+  if [[ -z "$sym" ]]; then
+    echo "no host aclshmem symbol in $lib; skipping the executable-link probe" >&2
+    return 0
+  fi
+  if ! command -v g++ >/dev/null || ! command -v ldd >/dev/null; then
+    echo "g++/ldd missing; skipping the executable-link probe" >&2
+    return 0
+  fi
+  probe_dir=$(mktemp -d) || return 1
+  printf 'extern "C" void %s(void);\nint main(void) { %s(); return 0; }\n' \
+    "$sym" "$sym" > "$probe_dir/probe.cc"
+  g++ -o "$probe_dir/probe" "$probe_dir/probe.cc" \
+    -L"$dir/lib" -L"$dir" -lshmem \
+    -Wl,--no-as-needed -Wl,--disable-new-dtags \
+    -Wl,-rpath-link,"$dir/lib" -Wl,-rpath-link,"$dir" \
+    -Wl,-rpath,"$dir/lib:$dir" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    local ldd_out
+    ldd_out=$(env -u LD_LIBRARY_PATH ldd "$probe_dir/probe" 2>&1) || rc=1
+    if [[ -n "$ldd_out" ]] && grep -q 'not found' <<<"$ldd_out"; then
+      rc=1
+    fi
+    if [[ $rc -ne 0 ]]; then
+      grep 'not found' <<<"$ldd_out" >&2 || true
+    fi
+  fi
+  rm -rf "$probe_dir"
+  return "$rc"
+}
+
 for dir in "${candidates[@]}"; do
   [[ -n "$dir" && -d "$dir" ]] || continue
   [[ -r "$dir/include/shmem.h" ]] || continue
@@ -101,6 +151,11 @@ for dir in "${candidates[@]}"; do
   if [[ -e "$dir/lib/libshmem.so" || -e "$dir/libshmem.so" ]]; then
     if ! shmem_device_probe "$dir"; then
       echo "cann-shmem candidate $dir cannot compile a device translation unit" >&2
+      continue
+    fi
+    if ! shmem_link_probe "$dir"; then
+      echo "cann-shmem candidate $dir cannot link an executable consumer" \
+        "(FLAGCX_LINK rpath contract)" >&2
       continue
     fi
     if [[ -r "$dir/VERSION" ]]; then
