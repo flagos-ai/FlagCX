@@ -189,10 +189,18 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     }
     int interSize = (sc->intraSize > 0) ? sc->nRanks / sc->intraSize : 1;
 
-    // Grid sync state for multi-block barrier coordination
-    // 3 barriers x (arrive[CTA_COUNT] + release[CTA_COUNT]) = 6*CTA_COUNT
-    size_t gridSyncSize = 6 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t);
-    if (hipMalloc(&sc->gridSyncState, gridSyncSize) != hipSuccess) {
+    // Per-channel CTA barrier state for intra/inter/world barriers.
+    // This buffer must live on the DUSHMEM symmetric heap because the
+    // implementation publishes arrivals with remote dushmemx_signal_op().
+    // Layout per barrier kind:
+    //   counter[nRanks][CTA_COUNT] + epoch[CTA_COUNT]
+    // Keep the epoch row in the same allocation so group stride stays
+    // (nRanks + 1) * CTA_COUNT on both host and device sides.
+    size_t gridSyncEntries =
+        3 * (size_t)(sc->nRanks + 1) * (size_t)FLAGCX_DEVICE_CTA_COUNT;
+    size_t gridSyncSize = gridSyncEntries * sizeof(uint64_t);
+    sc->gridSyncState = (uint64_t *)dushmem_malloc(gridSyncSize);
+    if (!sc->gridSyncState) {
       goto fail;
     }
     hipMemset(sc->gridSyncState, 0, gridSyncSize);
@@ -240,14 +248,14 @@ dushmemAdaptorDevCommDestroy(flagcxShmemComm_t shmemComm) {
   // Free symmetric heap allocations
   if (shmemComm->signalBuffer)
     dushmem_free(shmemComm->signalBuffer);
+  if (shmemComm->gridSyncState)
+    dushmem_free(shmemComm->gridSyncState);
 
   // Free local device allocations
   if (shmemComm->counterBuffer)
     hipFree(shmemComm->counterBuffer);
   if (shmemComm->shadowBuffer)
     hipFree(shmemComm->shadowBuffer);
-  if (shmemComm->gridSyncState)
-    hipFree(shmemComm->gridSyncState);
 
   // Destroy teams
   if (shmemComm->intraTeam != DUSHMEM_TEAM_INVALID)
