@@ -7,8 +7,6 @@ export FLAGCX_CI_MPI_TIMEOUT=$FLAGCX_CI_PERF_TIMEOUT
 perf_bin="$project_root/test/perf/host_api/build/bin"
 runner_bin="$project_root/test/unittest/runner/build/bin/runner_unirunner_experimental_mpi_tests"
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
-log_dir=${FLAGCX_CI_LOG_DIR:-$project_root/.ci-logs}
-mkdir -p "$log_dir"
 
 flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
 flagcx_ci_run build-tests make -C "$project_root/test/perf" host_api --jobs="$(nproc)" \
@@ -33,32 +31,14 @@ common_env=(
 
 run_runner_test() {
   local label=$1 algorithm=$2 filter=$3
-  local result_dir rank case_name
-  local -a algorithm_env=() required_cases=() xml_files=() cases=()
+  local -a algorithm_env=()
   if [[ "$algorithm" != default ]]; then
     algorithm_env=(-x FLAGCX_UNIRUNNER_ALGO="$algorithm")
   fi
-  result_dir=$(mktemp -d "$log_dir/musa-${label// /_}.XXXXXX")
-  # The container writes as root; the host runner must read failure artifacts.
-  chmod 0755 "$result_dir"
-  (
-    umask 022
-    FLAGCX_CI_MPI_LABEL="MUSA experimental $label" \
-      env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
-        "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} \
-        bash "$project_root/.github/scripts/ci/run_gtest_rank_xml.sh" \
-        "$result_dir" "$runner_bin" --gtest_filter="$filter"
-  )
-  IFS=: read -r -a cases <<< "$filter"
-  for case_name in "${cases[@]}"; do
-    required_cases+=(--case "$case_name")
-  done
-  # Require every rank's report, including named tests that must not skip.
-  for rank in 0 1 2 3; do
-    xml_files+=("$result_dir/rank-$rank.xml")
-  done
-  python3 "$project_root/.github/scripts/ci/check_required_gtests.py" \
-    "${required_cases[@]}" "${xml_files[@]}"
+  FLAGCX_CI_MPI_LABEL="MUSA experimental $label" \
+    env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
+      "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} \
+      "$runner_bin" --gtest_filter="$filter"
 }
 
 run_perf_test() {

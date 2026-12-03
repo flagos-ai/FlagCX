@@ -3832,11 +3832,9 @@ struct flagcxUniRunnerRankCapability {
   int result;
   int supported;
   int kernelSupported;
-  int deviceControlSupported;
 };
 
-static flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm,
-                                                bool prepareControl = false) {
+static flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm) {
   flagcxUniRunnerRankCapability *capabilities = nullptr;
   flagcxResult_t allocationResult =
       flagcxCalloc(&capabilities, static_cast<size_t>(comm->nranks));
@@ -3849,7 +3847,6 @@ static flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm,
   }
 
   bool localSupported = false;
-  bool deviceControlSupported = false;
   int kernelSupported = 0;
   flagcxResult_t probeResult = flagcxSuccess;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
@@ -3857,29 +3854,15 @@ static flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm,
      defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
      defined(USE_METAX_ADAPTOR))
   kernelSupported = 1;
-  if (prepareControl) {
-    probeResult =
-        flagcxUniRunnerDeviceControlSupported(&deviceControlSupported);
-    if (probeResult == flagcxSuccess)
-      probeResult = flagcxStreamValueSupported(&localSupported);
-  }
-#if !defined(USE_METAX_ADAPTOR)
-  else {
-    // Preserve existing platform initialization. MetaX's optional probes run
-    // only when UniRunner is selected, never during ordinary CommInit.
-    probeResult = flagcxStreamValueSupported(&localSupported);
-  }
-#endif
+  probeResult = flagcxStreamValueSupported(&localSupported);
 #endif
   capabilities[comm->rank] = {static_cast<int>(probeResult),
-                              localSupported ? 1 : 0, kernelSupported,
-                              deviceControlSupported ? 1 : 0};
+                              localSupported ? 1 : 0, kernelSupported};
   result = bootstrapCollAllGather(comm->bootstrap, capabilities,
                                   sizeof(flagcxUniRunnerRankCapability));
   if (result == flagcxSuccess) {
     bool allSupported = true;
     bool allKernelsSupported = true;
-    bool allDeviceControlSupported = true;
     for (int rank = 0; rank < comm->nranks; ++rank) {
       if (capabilities[rank].result != static_cast<int>(flagcxSuccess)) {
         result = static_cast<flagcxResult_t>(capabilities[rank].result);
@@ -3888,17 +3871,10 @@ static flagcxResult_t initUniRunnerCapabilities(flagcxComm_t comm,
       allSupported = allSupported && capabilities[rank].supported != 0;
       allKernelsSupported =
           allKernelsSupported && capabilities[rank].kernelSupported != 0;
-      allDeviceControlSupported =
-          allDeviceControlSupported &&
-          capabilities[rank].deviceControlSupported != 0;
     }
     if (result == flagcxSuccess) {
       comm->streamValueSupported = allSupported;
       comm->uniRunnerKernelSupported = allKernelsSupported;
-      if (prepareControl) {
-        comm->uniRunnerDeviceControlSupported = allDeviceControlSupported;
-        comm->uniRunnerCapabilitiesPrepared = true;
-      }
     }
   }
   free(capabilities);
@@ -3981,33 +3957,6 @@ static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
   }
   free(required);
   return result;
-}
-
-flagcxResult_t flagcxPrepareUniRunnerCapabilities(flagcxComm_t comm) {
-  if (comm == nullptr)
-    return flagcxInvalidArgument;
-  if (!comm->uniRunnerKernelSupported)
-    return flagcxNotSupported;
-  if (!comm->uniRunnerCapabilitiesPrepared) {
-    flagcxResult_t local =
-        deviceAdaptor != nullptr && deviceAdaptor->setDevice != nullptr
-            ? deviceAdaptor->setDevice(comm->deviceOrdinal)
-            : flagcxNotSupported;
-    flagcxResult_t common = local;
-    if (comm->nranks > 1) {
-      flagcxResult_t agreement =
-          flagcxConvergeBootstrapStatus(comm, local, &common);
-      if (agreement != flagcxSuccess)
-        return agreement;
-    }
-    if (common != flagcxSuccess)
-      return common;
-    flagcxResult_t result = initUniRunnerCapabilities(comm, true);
-    if (result != flagcxSuccess)
-      return result;
-  }
-  return comm->uniRunnerDeviceControlSupported ? flagcxSuccess
-                                               : flagcxNotSupported;
 }
 
 static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,

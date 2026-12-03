@@ -452,26 +452,26 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
     localResult = checkedUniRunnerTypeBytes(
         sendcount, static_cast<size_t>(comm->nranks), datatype, &totalSize);
 
+  const bool groupedAgSupported =
+      comm->uniRunnerKernelSupported && comm->streamValueSupported;
   if (algorithm == uniRunnerAlgorithmGroupedAG) {
-    flagcxResult_t common = flagcxSuccess;
-    FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, localResult, &common));
-    FLAGCXCHECK(common);
-    const flagcxResult_t capability = flagcxPrepareUniRunnerCapabilities(comm);
-    if (capability != flagcxSuccess) {
+    if (localResult == flagcxSuccess && !groupedAgSupported) {
       int64_t configured = -1;
-      FLAGCXCHECK(flagcxReadUniRunnerAlgorithm(&configured));
-      // Explicit GroupedAG must not pass by silently executing P2pAG.
-      const bool unavailable = !comm->uniRunnerKernelSupported ||
-                               (comm->uniRunnerCapabilitiesPrepared &&
-                                !comm->uniRunnerDeviceControlSupported);
-      if (capability != flagcxNotSupported || configured != -1 || !unavailable)
-        return capability;
+      localResult = flagcxReadUniRunnerAlgorithm(&configured);
+      if (localResult == flagcxSuccess && configured != -1)
+        localResult = flagcxNotSupported;
     }
+    flagcxResult_t common = flagcxSuccess;
+    flagcxResult_t agreement =
+        flagcxConvergeBootstrapStatus(comm, localResult, &common);
+    if (agreement != flagcxSuccess)
+      return agreement;
+    if (common != flagcxSuccess)
+      return common;
   }
 
-  const bool useGroupedAg = algorithm == uniRunnerAlgorithmGroupedAG &&
-                            comm->uniRunnerKernelSupported &&
-                            comm->uniRunnerDeviceControlSupported;
+  const bool useGroupedAg =
+      algorithm == uniRunnerAlgorithmGroupedAG && groupedAgSupported;
   if (localResult == flagcxSuccess && useGroupedAg)
     localResult = validateUniRunnerLaunchConfig(flagcxCommOpAllGather);
   FLAGCXCHECK(localResult);

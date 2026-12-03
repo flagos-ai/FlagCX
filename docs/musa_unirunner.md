@@ -163,15 +163,16 @@ adding that validation to platform CI. A receive can overwrite the original
 local input when send and receive buffers are the same. The existing shared
 `UniRunnerAllReduceStreamsAndInPlace` test is retained for that work.
 
-Perf invocations enable numerical verification. Required GTests must execute
-and pass in every rank's XML report; missing or skipped cases fail the job.
+Perf invocations enable numerical verification. Runner GTests use the MPI/GTest
+exit status, matching CUDA, Hygon, PPU and MetaX. No per-rank XML or required-case
+validation is added.
 The SlicedAR sweep defaults to 64 KiB–64 MiB and can be adjusted through
 `FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES` when running the workload directly.
 Performance numbers establish a baseline; CI has no bandwidth threshold.
 
 Ordinary MUSA perf, experimental UniRunner, and Torch jobs must succeed when
 MUSA is selected. The experimental completion gate rejects missing, skipped,
-failed, or cancelled results.
+failed, or cancelled job results.
 
 ## Local checks without the SDK
 

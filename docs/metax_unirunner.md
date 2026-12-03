@@ -19,7 +19,7 @@ existing native, Scalar IR, Unified IR and bitcode tests remain required.
 The internal latest adaptor appends a `deviceMallocWithFlags` callback,
 implemented by all built-in adaptors.
 The frozen v1 plugin ABI, public device handle and plugin version are unchanged.
-The DAG pool and device-control probe call the adaptor callback directly;
+The DAG pool calls the adaptor callback directly;
 host semaphore allocation uses the original `deviceMalloc`. Each adaptor
 validates purpose bits and delegates `DEFAULT` to its original allocator.
 Before publishing an upgraded v1 plugin, the loader installs a compatibility
@@ -44,27 +44,25 @@ extended-allocation addresses, including finegrained and Default. This is the
 reason for the MetaX policy; it does not establish a permanent restriction for
 every finegrained address alias or SDK version.
 
-Pool growth is transactional. It initializes replacement storage before
-releasing the old allocation, retains failed rollback allocations, and retries
-cleanup before another growth. Existing execution and recovery drains remain
-required before reset, replacement or destruction.
+The pool retains its original fields, geometric growth and host-side address
+array resizing. Growth does not initialize the replacement device allocation;
+each invocation clears its active node words before execution. A single pending
+pointer retains a failed rollback allocation and must be retired before another
+growth. Existing execution and recovery drains remain required before reset,
+replacement or destruction.
 
-## Capabilities and execution
+## Execution and errors
 
-Compiled kernel availability, device-control memops, host-mapped semaphore
-memops and remote-write flush are separate capabilities. A lazy check uses the
-actual `UNIRUNNER` device allocator on a private stream, writes and waits for a
-64-bit value including high bits, synchronizes and checks readback. Its result
-is cached separately from the existing host semaphore check. No allocation
-matrix or RDMA probe is added. Real algorithms verify stream/kernel interaction.
-`InvalidValue` and other unexpected errors remain errors; only an explicit
-`NotSupported` operation result is classified as unavailable.
-
-MetaX performs optional checks only when UniRunner is selected. Preparation
-results converge across ranks before dependent execution. Explicit GroupedAG
-(algorithm 7) fails if required capabilities are absent; automatic selection
-can retain the existing P2pAG fallback. Logs identify actual AllReduce/AllGather
-selection, device allocation policy, residency budget and native launchers.
+No new device-control runtime self-test or first-use capability preparation is
+performed. MetaX joins the existing CUDA, Hygon/DU, PPU and MUSA initialization
+path, including its host-mapped stream-value check. GroupedAG uses the same
+compiled-kernel and stream-value conditions on all these platforms. Device
+control words are validated through actual algorithm execution. These conditions
+do not imply remote-write flush support. SDK allocation, memops, launch and
+synchronization errors remain errors, with the existing preparation/error
+convergence across ranks. Explicit GroupedAG (algorithm 7) never silently passes
+by executing P2pAG instead. Logs identify actual selection, residency budget and
+native launchers.
 
 ## Experimental CI
 
@@ -85,18 +83,18 @@ selection and PXN's GPU/HCA override remain unchanged.
 | Error paths | Outer-group rejection and rank-local IPC preparation failure |
 
 `FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES` overrides the SlicedAR upper bound.
-GTest cases require passing XML from every rank. Kernel, device-control and
-local-P2P expectations are explicit. Successful runs must also contain the
-actual algorithm and `mcMalloc` policy logs; algorithms 2, 6, 9 and 11 require
-native-launcher evidence. The job uses existing stage/workload
-deadlines and MPI cleanup, records each result and stops after the first failed
-invocation; remaining cases are `BLOCKED`, never passes. The performance gate
-requires both ordinary and experimental MetaX jobs when MetaX is selected.
+Runner GTests use the MPI/GTest exit status, matching CUDA, Hygon, PPU and MUSA;
+there is no per-rank XML, required-case or execution-log gate. Kernel,
+stream-value and local-P2P expectations remain in the runner fixture. Perf
+invocations retain numerical verification and actual-algorithm log checks;
+algorithms 2 and 6 also require native-launcher evidence. The job uses existing
+stage/workload deadlines and MPI cleanup, records each result and stops after
+the first failed invocation; remaining cases are `BLOCKED`. Both ordinary and
+experimental MetaX jobs are required when MetaX is selected.
 
 Always-uploaded artifacts contain build/invocation logs, runtime/driver and
-GPU PCI information, HCA selection, per-rank XML and
-`metax-experimental/results.tsv`. Directories are traversable and reports are
-readable by the host uploader.
+GPU PCI information, HCA selection and `metax-experimental/results.tsv`.
+Directories are traversable and reports are readable by the host uploader.
 
 The existing exclusions remain:
 

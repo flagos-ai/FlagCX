@@ -13,7 +13,6 @@
 #include "net.h"
 #include "reg_pool.h"
 #include "socket.h"
-#include "uni_runner_stream_flags.h"
 #include "utils.h"
 #include <memory>
 #include <pthread.h>
@@ -318,8 +317,12 @@ typedef struct {
 
   // Stream completion flags backed by a reusable contiguous device pool. The
   // host-side queue stores per-node addresses within that pool.
-  flagcxUniRunnerStreamFlagPool streamFlagPool{};
+  void *streamFlagsPool;
+  void **streamFlags;
   size_t streamFlagsSize;
+  size_t streamFlagsCapacity;
+  // At most one failed rollback is retained; retire it before another growth.
+  void *streamFlagsPendingFree = nullptr;
 
   // Reused receive workspace for hierarchical AllReduce. At most one local
   // chunk slice is live; cleanupUniRunner drains it before the next call.
@@ -426,7 +429,6 @@ uint64_t getUniRunnerDagAlgorithmHash(
     uniRunnerDagAlgoType algoType,
     const uniRunnerDagAlgorithmConfig &algorithmConfig);
 // Collective and lazy: called before submitting any UniRunner dependencies.
-flagcxResult_t flagcxPrepareUniRunnerCapabilities(flagcxComm_t comm);
 
 flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream);
 

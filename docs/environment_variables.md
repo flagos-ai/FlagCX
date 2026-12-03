@@ -160,8 +160,9 @@ select algorithms. `FLAGCX_UNIRUNNER_ALGO_PATH` still specifies the DSL cache
 directory independently of the numeric selector.
 
 UniRunner DAG execution, including the fused collectives and DSL algorithms,
-currently requires `USE_NVIDIA=1 COMPILE_KERNEL=1` on every rank. Other platforms
-return `flagcxNotSupported` for these execution paths. AllGather retains its
+requires a supported native executor built with `COMPILE_KERNEL=1` on every
+rank (CUDA, Hygon/DU, PPU, MUSA or MetaX). Other platforms return
+`flagcxNotSupported` for these execution paths. AllGather retains its
 ordinary P2P fallback when the GroupedAG execution requirements are unavailable;
 ordinary P2P operations and the other runners remain available.
 
@@ -170,16 +171,17 @@ between `flagcxGroupStart` and `flagcxGroupEnd` with `flagcxInvalidUsage`.
 Use `FLAGCX_UNIRUNNER_ALGO=8` for AllGather inside a user group; the default
 GroupedAG algorithm (7) does not switch to P2P automatically in that case.
 UniRunner exchanges compiled kernel availability during communicator
-initialization. Before its first use it collectively prepares device-control
-and host-mapped semaphore capabilities, cached separately for each adaptor and
-device. MetaX defers both optional memory-operation checks until UniRunner is
-selected, so ordinary communicator initialization does not depend on them.
-Device-control allocation uses the internal `UNIRUNNER` purpose; MetaX maps
-synchronous device controls to `mcMalloc`, while ordinary IPC allocations keep
+initialization. No new device-control self-test or first-use capability
+preparation is performed. MetaX shares the existing CUDA, Hygon/DU, PPU and MUSA
+initialization and host-semaphore stream-value check, as well as the same
+GroupedAG selection conditions.
+DAG-control allocation uses the internal `UNIRUNNER` purpose; MetaX maps
+synchronous device controls to `mcMalloc`, while ordinary device allocations keep
 their finegrained policy. Other platforms retain their existing allocator.
-These capabilities do not imply remote-write flush support. Explicit algorithm
-7 returns an error if its required capabilities are absent, rather than passing
-through algorithm 8. Stream-value group synchronization remains limited to
+Actual SDK errors propagate, and these allocation policies do not imply
+remote-write flush support. Explicit algorithm 7 returns an error if its
+execution requirements are absent, rather than passing through algorithm 8.
+Stream-value group synchronization remains limited to
 DAG-owned groups. Configure the same algorithm and group size on all ranks.
 See [MetaX UniRunner](metax_unirunner.md) for CI coverage and validation.
 

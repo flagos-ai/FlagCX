@@ -1427,10 +1427,6 @@ static flagcxResult_t macaAdaptorDeviceMallocWithFlags(void **ptr, size_t size,
       stream == NULL) {
     // Local stream/kernel control words. IPC allocations keep finegrained.
     DEVCHECK(mcMalloc(ptr, size));
-    INFO(FLAGCX_UNIRUNNER,
-         "MACA allocation: purpose=UNIRUNNER allocator=mcMalloc ptr=%p "
-         "bytes=%zu",
-         *ptr, size);
     return flagcxSuccess;
   }
   return macaAdaptorDeviceMalloc(ptr, size, type, stream);

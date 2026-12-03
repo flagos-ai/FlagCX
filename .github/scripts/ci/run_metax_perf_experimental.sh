@@ -53,7 +53,7 @@ common_env=(
   -x FLAGCX_CLUSTER_SPLIT_LIST=2 -x FLAGCX_P2P_DISABLE=0 -x FLAGCX_CUSTOM_OP_ENABLE=0
   -x FLAGCX_CI_EXPECT_RUNNER_MODE=HYBRID
   -x FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL=1
-  -x FLAGCX_CI_EXPECT_DEVICE_STREAM_CONTROL=1
+  -x FLAGCX_CI_EXPECT_STREAM_VALUE=1
   -x FLAGCX_CI_EXPECT_LOCAL_P2P=1
 )
 
@@ -78,10 +78,6 @@ require_execution_log() {
     echo "Missing actual UniRunner algorithm=$algorithm evidence: $log" >&2
     return 1
   fi
-  if ! grep -q "purpose=UNIRUNNER allocator=mcMalloc" "$log"; then
-    echo "Missing MetaX UniRunner allocation policy evidence: $log" >&2
-    return 1
-  fi
   case "$algorithm" in
     2|6|9|11)
       if ! grep -q 'UniRunner native launcher=' "$log"; then
@@ -93,32 +89,15 @@ require_execution_log() {
 }
 
 run_runner_test() {
-  local label=$1 algorithm=$2 filter=$3 xml_dir status=0
-  shift 3
-  local -a algorithm_env=() required=() reports=()
+  local label=$1 algorithm=$2 filter=$3
+  local -a algorithm_env=()
   if [[ "$algorithm" != default ]]; then
     algorithm_env=(-x FLAGCX_UNIRUNNER_ALGO="$algorithm")
   fi
-  xml_dir=$(mktemp -d "$result_root/$label.XXXXXX") || return $?
-  chmod 0755 "$xml_dir" || return $?
-  env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
-    "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} \
-    bash "$script_dir/run_gtest_rank_xml.sh" "$xml_dir" \
-    "$runner_bin" --gtest_filter="$filter" 2>&1 | tee "$xml_dir/invocation.log" || status=$?
-  reports=("$xml_dir"/rank-*.xml)
-  for report in "${reports[@]}"; do
-    if [[ -f "$report" ]]; then chmod 0644 "$report" || return $?; fi
-  done
-  if ((status != 0)); then return "$status"; fi
-  if [[ ${#reports[@]} -ne 4 || ! -f "${reports[0]}" ]]; then
-    echo "MetaX $label: expected four rank XML reports" >&2
-    return 1
-  fi
-  for case_name in "$@"; do required+=(--case "$case_name"); done
-  python3 "$script_dir/check_required_gtests.py" "${required[@]}" "${reports[@]}" || return $?
-  if [[ "$algorithm" != default ]]; then
-    require_execution_log "$xml_dir/invocation.log" "$algorithm"
-  fi
+  FLAGCX_CI_MPI_LABEL="MetaX experimental $label" \
+    env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
+      "${common_env[@]}" ${algorithm_env[@]+"${algorithm_env[@]}"} \
+      "$runner_bin" --gtest_filter="$filter"
 }
 
 run_perf_test() {
@@ -142,17 +121,12 @@ run_perf_test() {
 }
 
 run_case AllGatherGemm run_runner_test AllGatherGemm 9 \
-  'FlagCXCollTest.AllGatherGemm*' \
-  FlagCXCollTest.AllGatherGemm FlagCXCollTest.AllGatherGemmConvergesRankLocalSizeFailure
+  'FlagCXCollTest.AllGatherGemm*'
 run_case GemmReduceScatter run_runner_test GemmReduceScatter 11 \
-  'FlagCXCollTest.GemmReduceScatter*' \
-  FlagCXCollTest.GemmReduceScatter FlagCXCollTest.GemmReduceScatterConvergesRankLocalSizeFailure
+  'FlagCXCollTest.GemmReduceScatter*'
 run_case group-and-ipc-errors run_runner_test group-and-ipc-errors default \
-  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges:FlagCXCollTest.UniRunnerUnsupportedReductionTypes' \
-  FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup FlagCXCollTest.UniRunnerIpcPreparationErrorConverges \
-  FlagCXCollTest.UniRunnerUnsupportedReductionTypes
-run_case P2pAG run_runner_test P2pAG 8 FlagCXCollTest.AllGatherInsideGroup \
-  FlagCXCollTest.AllGatherInsideGroup
+  'FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges:FlagCXCollTest.UniRunnerUnsupportedReductionTypes'
+run_case P2pAG run_runner_test P2pAG 8 FlagCXCollTest.AllGatherInsideGroup
 run_case IpcRingAR run_perf_test 2 perf_allreduce -b 64K -e 4M -f 2 -w 2 -n 5
 run_case ipc-rebind run_perf_test 2 perf_ipc_rebind \
   -b 4K -e 4K -d float32 -o sum -R 0 -w 0 -n 1

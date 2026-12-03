@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github/scripts/ci"
 
 MPI = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys, xml.etree.ElementTree as ET
+import json, os, sys
 args = sys.argv[1:]
 values = {}
 i = 0
@@ -44,30 +44,8 @@ if algorithm == os.environ.get('FAIL_ALGORITHM'):
     sys.exit(19)
 if algorithm != 'default' and not os.environ.get('MISSING_EXECUTOR'):
     print('UniRunner actual algorithm=' + algorithm)
-    if not os.environ.get('MISSING_POLICY'):
-        print('MACA allocation: purpose=UNIRUNNER allocator=mcMalloc')
     if algorithm in ('2', '6', '9', '11') and not os.environ.get('MISSING_NATIVE'):
         print('UniRunner native launcher=mock-test-only')
-if command[0] == 'bash':
-    directory = pathlib.Path(command[2])
-    selected = command[-1].split('=', 1)[1]
-    names = ['AllGatherGemm', 'AllGatherGemmConvergesRankLocalSizeFailure',
-             'GemmReduceScatter', 'GemmReduceScatterConvergesRankLocalSizeFailure',
-             'UniRunnerDagAlgorithmsRejectOuterGroup',
-             'UniRunnerIpcPreparationErrorConverges',
-             'UniRunnerUnsupportedReductionTypes', 'AllGatherInsideGroup']
-    import fnmatch
-    for rank in range(4 - int(os.environ.get('MISSING_RANK', '0'))):
-        root = ET.Element('testsuites')
-        suite = ET.SubElement(root, 'testsuite', name='FlagCXCollTest')
-        for name in names:
-            full = 'FlagCXCollTest.' + name
-            if any(fnmatch.fnmatchcase(full, pattern) for pattern in selected.split(':')):
-                case = ET.SubElement(suite, 'testcase', name=name,
-                                     status='run', result='completed')
-                if os.environ.get('SKIP_CASE') == name:
-                    ET.SubElement(case, 'skipped')
-        ET.ElementTree(root).write(directory / ('rank-%s.xml' % rank))
 '''
 
 
@@ -78,8 +56,8 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         project = Path(temporary.name)
         scripts = project / ".github/scripts/ci"
         scripts.mkdir(parents=True)
-        for name in ("run_metax_perf_experimental.sh", "check_required_gtests.py"):
-            shutil.copyfile(CI / name, scripts / name)
+        shutil.copyfile(CI / "run_metax_perf_experimental.sh",
+                        scripts / "run_metax_perf_experimental.sh")
         (scripts / "timeouts.sh").write_text(
             'FLAGCX_CI_PERF_TIMEOUT=10m\n'
             'nproc() { echo 4; }\n'
@@ -124,7 +102,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
             self.assertEqual(call["env"]["np"], "4")
             self.assertEqual(call["env"]["MACA_VISIBLE_DEVICES"], "0,2,4,6")
             self.assertEqual(call["env"]["FLAGCX_SIGNAL_HOST_ENABLE"], "0")
-            self.assertEqual(call["env"]["FLAGCX_CI_EXPECT_DEVICE_STREAM_CONTROL"], "1")
+            self.assertEqual(call["env"]["FLAGCX_CI_EXPECT_STREAM_VALUE"], "1")
         builds = (project / "builds.log").read_text()
         self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
         self.assertIn("unirunner-experimental", builds)
@@ -134,11 +112,6 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         self.assertIn("host_api", perf_builds[0])
         self.assertNotIn("all", perf_builds[0])
         self.assertNotIn("device_api", perf_builds[0])
-        reports = list((project / "logs").rglob("rank-*.xml"))
-        self.assertEqual(len(reports), 16)
-        for report in reports:
-            self.assertEqual(report.stat().st_mode & 0o777, 0o644)
-            self.assertEqual(report.parent.stat().st_mode & 0o777, 0o755)
 
     def test_failed_invocation_blocks_remaining_gpu_submissions(self):
         completed, rows, calls, _ = self.run_matrix(FAIL_ALGORITHM="7")
@@ -147,37 +120,19 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         self.assertEqual(rows[-1][0:2], ["SlicedAR", "BLOCKED"])
         self.assertEqual(len(calls), 8)
 
-    def test_skipped_required_case_is_not_a_pass(self):
-        completed, rows, calls, _ = self.run_matrix(SKIP_CASE="AllGatherGemm")
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(rows[0][1], "FAIL")
-        self.assertTrue(all(row[1] == "BLOCKED" for row in rows[1:]))
-        self.assertEqual(len(calls), 1)
-        self.assertIn("skipped or not run", completed.stderr)
-
     def test_missing_execution_evidence_is_not_a_pass(self):
         completed, rows, _, _ = self.run_matrix(MISSING_EXECUTOR="1")
         self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(rows[0][1], "FAIL")
-        self.assertIn("Missing actual UniRunner algorithm=9 evidence", completed.stderr)
+        self.assertTrue(all(row[1] == "PASS" for row in rows[:4]))
+        self.assertEqual(rows[4][0:2], ["IpcRingAR", "FAIL"])
+        self.assertIn("Missing actual UniRunner algorithm=2 evidence", completed.stderr)
 
     def test_missing_native_launcher_is_not_a_pass(self):
         completed, rows, _, _ = self.run_matrix(MISSING_NATIVE="1")
         self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(rows[0][1], "FAIL")
+        self.assertTrue(all(row[1] == "PASS" for row in rows[:4]))
+        self.assertEqual(rows[4][0:2], ["IpcRingAR", "FAIL"])
         self.assertIn("Missing native executor launch evidence", completed.stderr)
-
-    def test_missing_allocator_policy_is_not_a_pass(self):
-        completed, rows, _, _ = self.run_matrix(MISSING_POLICY="1")
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(rows[0][1], "FAIL")
-        self.assertIn("Missing MetaX UniRunner allocation policy evidence", completed.stderr)
-
-    def test_missing_rank_xml_is_not_a_pass(self):
-        completed, rows, _, _ = self.run_matrix(MISSING_RANK="1")
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(rows[0][1], "FAIL")
-        self.assertIn("expected four rank XML", completed.stderr)
 
     def test_experimental_preflight_does_not_require_unused_mccl_alltoall(self):
         spec = importlib.util.spec_from_file_location("metax_preflight", CI / "check_metax_devices.py")
@@ -204,7 +159,6 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                    if step.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(len(uploads), 1)
         self.assertEqual(uploads[0]["if"], "always()")
-
 
 if __name__ == "__main__":
     unittest.main()

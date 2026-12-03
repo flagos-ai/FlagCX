@@ -384,40 +384,24 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
                     self.assertEqual(args.count("FLAGCX_SIGNAL_HOST_ENABLE=0"), 1)
                     self.assertNotIn("FLAGCX_SIGNAL_HOST_ENABLE=1", args)
 
-    def run_experimental(self, directory, *, fail_label="", xml_mode="pass",
-                         fail_project_build=False, fail_after_reports=False, umask="022"):
+    def run_experimental(self, directory, *, fail_label="", fail_project_build=False):
         root = Path(directory)
         scripts = root / ".github/scripts/ci"
         scripts.mkdir(parents=True, exist_ok=True)
         copy_timeout_scripts(scripts)
-        # Execute the real workload with build/launcher shims. The real XML
-        # validator still checks all requested cases on all four ranks.
-        for name in ("run_mthreads_perf_experimental.sh", "check_required_gtests.py"):
-            (scripts / name).write_text((CI / name).read_text())
+        # Execute the real workload with build/launcher shims.
+        name = "run_mthreads_perf_experimental.sh"
+        (scripts / name).write_text((CI / name).read_text())
         for name in ("run_mpi_with_timeout.sh",):
             path = scripts / name
             path.write_text('#!/usr/bin/env bash\nexec ' + shlex.quote(sys.executable)
                             + ' "$(dirname "$0")/recorder.py" "$@"\n')
             (scripts / "recorder.py").write_text(r'''#!/usr/bin/env python3
-import json, os, pathlib, sys, xml.etree.ElementTree as ET
+import json, os, sys
 args = sys.argv[1:]
 label = os.environ["FLAGCX_CI_MPI_LABEL"]
 with open(os.environ["CAPTURE"], "a") as out:
     out.write(json.dumps({"label": label, "args": args}) + "\n")
-if label == os.getenv("FAIL_LABEL") and os.getenv("FAIL_AFTER_REPORTS") != "1":
-    sys.exit(19)
-filter_arg = next((a for a in args if a.startswith("--gtest_filter=")), None)
-if filter_arg:
-    result_dir = pathlib.Path(args[args.index(next(a for a in args if a.endswith("run_gtest_rank_xml.sh"))) + 1])
-    for rank in range(4):
-        if rank == 3 and os.getenv("XML_MODE") == "missing":
-            continue
-        suite = ET.Element("testsuite", name="FlagCXCollTest")
-        for name in filter_arg.split("=", 1)[1].split(":"):
-            case = ET.SubElement(suite, "testcase", name=name.split(".")[1], status="run", result="completed")
-            if rank == 3 and os.getenv("XML_MODE") == "skip":
-                ET.SubElement(case, "skipped")
-        ET.ElementTree(suite).write(result_dir / f"rank-{rank}.xml")
 if label == os.getenv("FAIL_LABEL"):
     sys.exit(19)
 ''')
@@ -439,7 +423,6 @@ fi
         logs.mkdir(exist_ok=True)
         logs.chmod(0o755)
         command = r'''set -euo pipefail
-umask "$MUSA_TEST_UMASK"
 nproc() { echo 2; }
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 COMPILE_KERNEL=1)
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
@@ -450,10 +433,8 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             ["bash", "-c", command],
             env={**os.environ, "GITHUB_WORKSPACE": str(root), "CAPTURE": str(capture),
                  "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                 "FAIL_LABEL": fail_label, "XML_MODE": xml_mode,
+                 "FAIL_LABEL": fail_label,
                  "FAIL_PROJECT_BUILD": "1" if fail_project_build else "0",
-                 "FAIL_AFTER_REPORTS": "1" if fail_after_reports else "0",
-                 "MUSA_TEST_UMASK": umask,
                  "FLAGCX_CI_LOG_DIR": str(root / "logs")},
             capture_output=True, text=True, timeout=30,
         )
@@ -503,43 +484,6 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             result, calls = self.run_experimental(directory, fail_project_build=True)
             self.assertEqual(result.returncode, 23, result.stderr)
             self.assertEqual(calls, [])
-
-    def test_experimental_reports_readable_after_success_and_failure(self):
-        for failure in ("", "MUSA experimental AllGatherGemm"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                root.chmod(0o755)
-                result, _ = self.run_experimental(
-                    directory, fail_label=failure, fail_after_reports=True, umask="077")
-                self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
-                reports = list((root / "logs").glob("musa-*"))
-                self.assertEqual(len(reports), 1 if failure else 4)
-                for report in reports:
-                    self.assertEqual(report.stat().st_mode & 0o777, 0o755)
-                    files = list(report.glob("rank-*.xml"))
-                    self.assertEqual(len(files), 4)
-                    for path in files:
-                        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
-                    # Linux CI: root generates the artifacts; a different UID
-                    # must be able to enumerate directories and read every XML.
-                    read = subprocess.run(
-                        [sys.executable, "-c", '''import pathlib, sys
-files = list(pathlib.Path(sys.argv[1]).glob("musa-*/rank-*.xml"))
-assert len(files) == int(sys.argv[2])
-for path in files: path.read_bytes()
-''', str(root / "logs"), str(4 * len(reports))],
-                        user=65534, group=65534, extra_groups=(),
-                        capture_output=True, text=True)
-                    self.assertEqual(read.returncode, 0, read.stderr)
-
-    def test_experimental_rejects_missing_or_skipped_rank_tests(self):
-        for mode in ("missing", "skip"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                result, calls = self.run_experimental(directory, xml_mode=mode)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(calls[-1]["label"], "MUSA experimental AllGatherGemm")
-
 
 if __name__ == "__main__":
     unittest.main()

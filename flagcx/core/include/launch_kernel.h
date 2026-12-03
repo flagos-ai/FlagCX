@@ -230,8 +230,6 @@ extern flagcxStreamValueBufferPool streamValueBufferPool;
 // cached for the current adaptor and device until the adaptor is unloaded.
 // This probe covers host-mapped semaphore memory only.
 flagcxResult_t flagcxStreamValueSupported(bool *supported);
-// Lazy, independent probe of UNIRUNNER device allocations, including readback.
-flagcxResult_t flagcxUniRunnerDeviceControlSupported(bool *supported);
 flagcxResult_t flagcxStreamValueProbeCleanup();
 void flagcxClearStreamValueProbeCache();
 

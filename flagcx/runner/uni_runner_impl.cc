@@ -1202,23 +1202,120 @@ static inline void *getDagNodeFlag(flagcxUniRunnerState *runnerState,
                                    int nodeIdx) {
   assert(nodeIdx >= 0 &&
          static_cast<size_t>(nodeIdx) < runnerState->streamFlagsSize);
-  return runnerState->streamFlagPool.addresses[nodeIdx];
+  return runnerState->streamFlags[nodeIdx];
+}
+
+static void refreshStreamFlagAddressQueue(flagcxUniRunnerState *runnerState) {
+  if (runnerState->streamFlagsPool == NULL ||
+      runnerState->streamFlags == NULL) {
+    return;
+  }
+
+  char *base = static_cast<char *>(runnerState->streamFlagsPool);
+  for (size_t i = 0; i < runnerState->streamFlagsCapacity; ++i) {
+    runnerState->streamFlags[i] =
+        static_cast<void *>(base + i * sizeof(uint64_t));
+  }
+}
+
+static flagcxResult_t
+resizeStreamFlagAddressQueue(flagcxUniRunnerState *runnerState,
+                             size_t newCapacity) {
+  if (newCapacity <= runnerState->streamFlagsCapacity) {
+    return flagcxSuccess;
+  }
+  if (newCapacity >
+      std::numeric_limits<size_t>::max() / sizeof(*runnerState->streamFlags)) {
+    return flagcxInvalidArgument;
+  }
+
+  if (runnerState->streamFlagsCapacity == 0) {
+    if (runnerState->streamFlags != NULL) {
+      free(runnerState->streamFlags);
+      runnerState->streamFlags = NULL;
+    }
+    FLAGCXCHECK(flagcxCalloc(&runnerState->streamFlags, newCapacity));
+  } else {
+    FLAGCXCHECK(flagcxRealloc(&runnerState->streamFlags,
+                              runnerState->streamFlagsCapacity, newCapacity));
+  }
+
+  return flagcxSuccess;
+}
+
+static flagcxResult_t
+releasePendingStreamFlags(flagcxUniRunnerState *runnerState) {
+  if (runnerState->streamFlagsPendingFree == NULL)
+    return flagcxSuccess;
+  flagcxResult_t result = deviceAdaptor->deviceFree(
+      runnerState->streamFlagsPendingFree, flagcxMemDevice, NULL);
+  if (result == flagcxSuccess)
+    runnerState->streamFlagsPendingFree = NULL;
+  return result;
+}
+
+static flagcxResult_t
+rollbackStreamFlagAllocation(flagcxUniRunnerState *runnerState,
+                             void *allocation, flagcxResult_t originalError) {
+  runnerState->streamFlagsPendingFree = allocation;
+  flagcxResult_t cleanup = releasePendingStreamFlags(runnerState);
+  if (cleanup != flagcxSuccess)
+    WARN("DAG flag rollback retained allocation %p: cleanup=%d original=%d",
+         allocation, cleanup, originalError);
+  return originalError;
 }
 
 static flagcxResult_t
 ensureStreamFlagQueueCapacity(flagcxUniRunnerState *runnerState,
                               size_t requiredFlags) {
-  const size_t previousCapacity = runnerState->streamFlagPool.capacity;
-  flagcxResult_t result = flagcxUniRunnerReserveStreamFlags(
-      deviceAdaptor, &runnerState->streamFlagPool, requiredFlags);
-  if (result == flagcxSuccess &&
-      previousCapacity != runnerState->streamFlagPool.capacity) {
-    INFO(FLAGCX_UNIRUNNER,
-         "DAG flags: purpose=UNIRUNNER adaptor=%s ptr=%p capacity=%zu",
-         deviceAdaptor->name, runnerState->streamFlagPool.buffer,
-         runnerState->streamFlagPool.capacity);
+  flagcxResult_t pending = releasePendingStreamFlags(runnerState);
+  if (pending != flagcxSuccess)
+    return pending;
+  if (requiredFlags > runnerState->streamFlagsCapacity) {
+    const size_t maxSize = std::numeric_limits<size_t>::max();
+    const size_t maxCapacity =
+        std::min(maxSize / sizeof(*runnerState->streamFlags),
+                 maxSize / sizeof(uint64_t));
+    if (requiredFlags > maxCapacity) {
+      return flagcxInvalidArgument;
+    }
+    size_t newCapacity = runnerState->streamFlagsCapacity == 0
+                             ? 1
+                             : runnerState->streamFlagsCapacity;
+    while (newCapacity < requiredFlags) {
+      if (newCapacity > maxCapacity / 2) {
+        newCapacity = requiredFlags;
+        break;
+      }
+      newCapacity *= 2;
+    }
+
+    void *newPool = NULL;
+    flagcxResult_t res = deviceAdaptor->deviceMallocWithFlags(
+        &newPool, newCapacity * sizeof(uint64_t), flagcxMemDevice, NULL,
+        FLAGCX_DEVICE_ALLOC_UNIRUNNER);
+    if (res == flagcxSuccess && newPool == NULL)
+      res = flagcxSystemError;
+    if (res != flagcxSuccess)
+      return rollbackStreamFlagAllocation(runnerState, newPool, res);
+    res = resizeStreamFlagAddressQueue(runnerState, newCapacity);
+    if (res != flagcxSuccess) {
+      return rollbackStreamFlagAllocation(runnerState, newPool, res);
+    }
+    if (runnerState->streamFlagsPool != NULL) {
+      res = deviceAdaptor->deviceFree(runnerState->streamFlagsPool,
+                                      flagcxMemDevice, NULL);
+      if (res != flagcxSuccess) {
+        return rollbackStreamFlagAllocation(runnerState, newPool, res);
+      }
+    }
+
+    runnerState->streamFlagsPool = newPool;
+    runnerState->streamFlagsCapacity = newCapacity;
+    refreshStreamFlagAddressQueue(runnerState);
   }
-  return result;
+
+  return flagcxSuccess;
 }
 
 static flagcxResult_t prepareDagStreamFlags(flagcxUniRunnerState *runnerState) {
@@ -1232,10 +1329,10 @@ static flagcxResult_t prepareDagStreamFlags(flagcxUniRunnerState *runnerState) {
   runnerState->streamFlagsSize = activeFlags;
 
   if (runnerState->streamFlagsSize != 0) {
-    FLAGCXCHECK(deviceAdaptor->deviceMemset(
-        runnerState->streamFlagPool.buffer, 0,
-        runnerState->streamFlagsSize * sizeof(uint64_t), flagcxMemDevice,
-        NULL));
+    FLAGCXCHECK(deviceAdaptor->deviceMemset(runnerState->streamFlagsPool, 0,
+                                            runnerState->streamFlagsSize *
+                                                sizeof(uint64_t),
+                                            flagcxMemDevice, NULL));
   }
 
   return flagcxSuccess;
@@ -1385,10 +1482,19 @@ static flagcxResult_t
 destroyStreamFlagQueue(flagcxUniRunnerState *runnerState) {
   if (runnerState == NULL)
     return flagcxSuccess;
-  flagcxResult_t result = flagcxUniRunnerReleaseStreamFlags(
-      deviceAdaptor, &runnerState->streamFlagPool);
+  flagcxResult_t result = releasePendingStreamFlags(runnerState);
   if (result != flagcxSuccess)
     return result;
+  if (runnerState->streamFlagsPool != NULL) {
+    result = deviceAdaptor->deviceFree(runnerState->streamFlagsPool,
+                                       flagcxMemDevice, NULL);
+    if (result != flagcxSuccess)
+      return result;
+    runnerState->streamFlagsPool = NULL;
+  }
+  free(runnerState->streamFlags);
+  runnerState->streamFlags = NULL;
+  runnerState->streamFlagsCapacity = 0;
   runnerState->streamFlagsSize = 0;
   return flagcxSuccess;
 }
@@ -5723,9 +5829,6 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
   if (comm == NULL || comm->heteroComm == NULL ||
       comm->heteroComm->proxyState == NULL)
     return flagcxInvalidArgument;
-  flagcxResult_t capability = flagcxPrepareUniRunnerCapabilities(comm);
-  if (capability != flagcxSuccess)
-    return capability;
   bool started = false;
   flagcxResult_t result = initUniRunnerImpl(comm, stream, &started);
   if (started && result != flagcxSuccess) {
@@ -6180,7 +6283,7 @@ static flagcxResult_t prepareStaticCollectiveExecution(
         runnerState->fifo->buffer + flagcxFifoIdxData);
     result = populateUniRunnerStaticRedTriggers(
         runnerState->dagNodes, static_cast<size_t>(runnerState->numDagNodes),
-        &runnerState->dagPlan, runnerState->streamFlagPool.addresses,
+        &runnerState->dagPlan, runnerState->streamFlags,
         runnerState->streamFlagsSize, redTriggers, redTasks, numRedTriggers);
   }
 
@@ -6197,7 +6300,7 @@ static flagcxResult_t prepareStaticCollectiveExecution(
     size_t materializedMaxChunks = 0;
     result = populateUniRunnerStaticIpcTriggers(
         runnerState->dagNodes, static_cast<size_t>(runnerState->numDagNodes),
-        &runnerState->dagPlan, runnerState->streamFlagPool.addresses,
+        &runnerState->dagPlan, runnerState->streamFlags,
         runnerState->streamFlagsSize, &config, ipcTriggers, ipcTasks,
         numIpcTriggers, &materializedMaxChunks);
     if (result == flagcxSuccess && materializedMaxChunks != maxIpcParallelism) {
@@ -6356,7 +6459,7 @@ prepareStaticRedExecution(flagcxHeteroComm_t hcomm,
                                                      flagcxFifoIdxData);
   result = populateUniRunnerStaticRedTriggers(
       runnerState->dagNodes, static_cast<size_t>(runnerState->numDagNodes),
-      &runnerState->dagPlan, runnerState->streamFlagPool.addresses,
+      &runnerState->dagPlan, runnerState->streamFlags,
       runnerState->streamFlagsSize, triggers, redTasks, numTriggers,
       schedule->numRedBlocks > 1 ? &schedule->numNetRedTasks : NULL);
   if (result != flagcxSuccess) {
@@ -6452,8 +6555,7 @@ repairUniRunnerStaticFlags(flagcxUniRunnerState *runnerState,
   for (size_t flagIdx = 0; flagIdx < runnerState->streamFlagsSize; ++flagIdx) {
     preserveFirstUniRunnerError(
         deviceAdaptor->streamWriteValue64(
-            stream, runnerState->streamFlagPool.addresses[flagIdx],
-            flagcxStreamFlagDone, 0),
+            stream, runnerState->streamFlags[flagIdx], flagcxStreamFlagDone, 0),
         &result);
   }
   return result;
@@ -6956,8 +7058,7 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   if (result == flagcxSuccess)
     result = populateUniRunnerStaticRingDag(
         runnerState->dagNodes, static_cast<size_t>(runnerState->numDagNodes),
-        &plan, runnerState->streamFlagPool.addresses,
-        runnerState->streamFlagsSize, hcomm,
+        &plan, runnerState->streamFlags, runnerState->streamFlagsSize, hcomm,
         runnerState->ipcRingSimpleBufferBytes, hostTriggers.data(),
         hostTriggers.size(), hostLanes.data(), hostLanes.size());
   if (result == flagcxSuccess)

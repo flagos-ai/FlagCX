@@ -3,7 +3,6 @@
 #include <climits>
 #include <map>
 #include <stdio.h>
-#include <utility>
 
 flagcxLaunchFunc_t deviceAsyncKernel = NULL;
 flagcxDeviceSemaphoreBufferPool deviceSemaphoreBufferPool;
@@ -505,7 +504,7 @@ flagcxResult_t flagcxStreamValueBufferPool::clear() {
 namespace {
 
 std::mutex streamValueProbeMutex;
-std::map<const flagcxDeviceAdaptor *, std::map<std::pair<int, bool>, bool>>
+std::map<const flagcxDeviceAdaptor *, std::map<int, bool>>
     streamValueProbeCache;
 
 struct flagcxStreamValueProbeResources {
@@ -513,8 +512,7 @@ struct flagcxStreamValueProbeResources {
   flagcxDeviceAdaptor *adaptor;
   int device;
   flagcxStream_t stream;
-  uint64_t *value;
-  flagcxMemType_t memoryType;
+  uint64_t *hostValue;
   bool writeQueued;
 };
 flagcxStreamValueProbeResources *pendingProbes;
@@ -526,12 +524,12 @@ static flagcxResult_t releaseProbe(flagcxStreamValueProbeResources *probe) {
       return result;
     probe->writeQueued = false;
   }
-  if (probe->value != NULL) {
+  if (probe->hostValue != NULL) {
     flagcxResult_t result =
-        probe->adaptor->deviceFree(probe->value, probe->memoryType, NULL);
+        probe->adaptor->deviceFree(probe->hostValue, flagcxMemHost, NULL);
     if (result != flagcxSuccess)
       return result;
-    probe->value = NULL;
+    probe->hostValue = NULL;
   }
   if (probe->stream != NULL) {
     flagcxResult_t result = probe->adaptor->streamDestroy(probe->stream);
@@ -561,7 +559,7 @@ static flagcxResult_t retryProbes(flagcxDeviceAdaptor *adaptor, int device) {
 // The stream is private to this probe. A failed drain retains its owner and
 // prevents plugin unload; no device-wide fallback can wait for unrelated work.
 flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device,
-                                   bool deviceControl, bool *unavailable) {
+                                   bool *unavailable) {
   *unavailable = false;
   flagcxResult_t result = retryProbes(adaptor, device);
   if (result != flagcxSuccess)
@@ -572,50 +570,29 @@ flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device,
     return flagcxSystemError;
   probe->adaptor = adaptor;
   probe->device = device;
-  probe->memoryType = deviceControl ? flagcxMemDevice : flagcxMemHost;
   probe->next = pendingProbes;
   pendingProbes = probe;
   result = adaptor->streamCreate(&probe->stream);
   if (result == flagcxSuccess && probe->stream == NULL)
     result = flagcxSystemError;
-  if (result == flagcxSuccess) {
-    if (deviceControl)
-      result = adaptor->deviceMallocWithFlags(
-          (void **)&probe->value, sizeof(uint64_t), probe->memoryType, NULL,
-          FLAGCX_DEVICE_ALLOC_UNIRUNNER);
-    else
-      result = adaptor->deviceMalloc((void **)&probe->value, sizeof(uint64_t),
-                                     probe->memoryType, NULL);
-  }
-  if (result == flagcxSuccess && probe->value == NULL)
+  if (result == flagcxSuccess)
+    result = adaptor->deviceMalloc((void **)&probe->hostValue, sizeof(uint64_t),
+                                   flagcxMemHost, NULL);
+  if (result == flagcxSuccess && probe->hostValue == NULL)
     result = flagcxSystemError;
-  void *deviceValue = probe->value;
-  if (result == flagcxSuccess && !deviceControl) {
-    *probe->value = 0;
-    result = adaptor->hostGetDevicePointer(&deviceValue, probe->value);
+  void *deviceValue = NULL;
+  if (result == flagcxSuccess) {
+    *probe->hostValue = 0;
+    result = adaptor->hostGetDevicePointer(&deviceValue, probe->hostValue);
     if (result == flagcxSuccess && deviceValue == NULL)
       result = flagcxSystemError;
   }
-  const uint64_t expected = deviceControl ? UINT64_C(0xfedcba9876543210) : 1;
   if (result == flagcxSuccess) {
-    result =
-        adaptor->streamWriteValue64(probe->stream, deviceValue, expected, 0);
+    result = adaptor->streamWriteValue64(probe->stream, deviceValue, 1, 0);
     probe->writeQueued = result == flagcxSuccess;
   }
   if (result == flagcxSuccess)
-    result =
-        adaptor->streamWaitValue64(probe->stream, deviceValue, expected, 0);
-  if (result == flagcxSuccess && deviceControl) {
-    result = adaptor->streamSynchronize(probe->stream);
-    if (result == flagcxSuccess) {
-      probe->writeQueued = false;
-      uint64_t observed = 0;
-      result = adaptor->deviceMemcpy(&observed, deviceValue, sizeof(observed),
-                                     flagcxMemcpyDeviceToHost, NULL, NULL);
-      if (result == flagcxSuccess && observed != expected)
-        result = flagcxInternalError;
-    }
-  }
+    result = adaptor->streamWaitValue64(probe->stream, deviceValue, 1, 0);
   flagcxResult_t cleanup = retryProbes(adaptor, device);
   *unavailable = cleanup == flagcxSuccess && result == flagcxNotSupported;
   return cleanup == flagcxSuccess ? result : cleanup;
@@ -623,52 +600,37 @@ flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device,
 
 } // namespace
 
-static flagcxResult_t streamValueSupported(bool *supported,
-                                           bool deviceControl) {
+flagcxResult_t flagcxStreamValueSupported(bool *supported) {
   if (supported == nullptr)
     return flagcxInvalidArgument;
   *supported = false;
   flagcxDeviceAdaptor *adaptor = deviceAdaptor;
   if (adaptor == nullptr || adaptor->streamWaitValue64 == nullptr ||
-      adaptor->streamWriteValue64 == nullptr || adaptor->getDevice == nullptr ||
-      adaptor->streamCreate == nullptr ||
-      adaptor->streamSynchronize == nullptr ||
-      adaptor->streamDestroy == nullptr || adaptor->deviceFree == nullptr ||
-      (!deviceControl && adaptor->hostGetDevicePointer == nullptr) ||
-      (deviceControl && adaptor->deviceMemcpy == nullptr))
+      adaptor->streamWriteValue64 == nullptr ||
+      adaptor->hostGetDevicePointer == nullptr)
     return flagcxSuccess;
 
   int device = -1;
   FLAGCXCHECK(adaptor->getDevice(&device));
   std::lock_guard<std::mutex> lock(streamValueProbeMutex);
   auto &devices = streamValueProbeCache[adaptor];
-  const auto key = std::make_pair(device, deviceControl);
-  auto found = devices.find(key);
+  auto found = devices.find(device);
   if (found != devices.end()) {
     *supported = found->second;
     return flagcxSuccess;
   }
 
   bool unavailable = false;
-  flagcxResult_t result =
-      probeStreamValueOps(adaptor, device, deviceControl, &unavailable);
+  flagcxResult_t result = probeStreamValueOps(adaptor, device, &unavailable);
   if (unavailable) {
-    devices[key] = false;
+    devices[device] = false;
     return flagcxSuccess;
   }
   if (result != flagcxSuccess)
     return result;
-  devices[key] = true;
+  devices[device] = true;
   *supported = true;
   return flagcxSuccess;
-}
-
-flagcxResult_t flagcxStreamValueSupported(bool *supported) {
-  return streamValueSupported(supported, false);
-}
-
-flagcxResult_t flagcxUniRunnerDeviceControlSupported(bool *supported) {
-  return streamValueSupported(supported, true);
 }
 
 flagcxResult_t flagcxStreamValueProbeCleanup() {

@@ -111,15 +111,6 @@ void FlagCXCollTest::SetUp() {
         << static_cast<int>(comm->commType);
   }
 
-  const char *expectedDeviceControl =
-      std::getenv("FLAGCX_CI_EXPECT_DEVICE_STREAM_CONTROL");
-  if (expectedDeviceControl != nullptr) {
-    ASSERT_TRUE(std::strcmp(expectedDeviceControl, "0") == 0 ||
-                std::strcmp(expectedDeviceControl, "1") == 0);
-    const flagcxResult_t capability = flagcxPrepareUniRunnerCapabilities(comm);
-    ASSERT_TRUE(capability == flagcxSuccess ||
-                capability == flagcxNotSupported);
-  }
   const auto matchesCapability = [&](const char *name, bool actual) {
     const char *expected = std::getenv(name);
     if (expected == nullptr)
@@ -141,8 +132,6 @@ void FlagCXCollTest::SetUp() {
                                     comm->uniRunnerKernelSupported));
   ASSERT_TRUE(matchesCapability("FLAGCX_CI_EXPECT_STREAM_VALUE",
                                 comm->streamValueSupported));
-  ASSERT_TRUE(matchesCapability("FLAGCX_CI_EXPECT_DEVICE_STREAM_CONTROL",
-                                comm->uniRunnerDeviceControlSupported));
   if (std::getenv("FLAGCX_CI_EXPECT_LOCAL_P2P") != nullptr) {
     int localMatches =
         comm->heteroComm != nullptr && comm->heteroComm->peerInfo != nullptr;

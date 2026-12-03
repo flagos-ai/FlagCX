@@ -129,8 +129,6 @@ struct flagcxComm {
   struct bootstrapState *bootstrap;
   bool streamValueSupported; // host-mapped semaphore operations
   bool uniRunnerKernelSupported;
-  bool uniRunnerDeviceControlSupported;
-  bool uniRunnerCapabilitiesPrepared;
   int localRank;        // intra-node rank index (computed from hostHash)
   int localRanks;       // number of ranks on this node
   int *localRankToRank; // mapping: local index -> global rank
