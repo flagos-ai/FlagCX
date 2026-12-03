@@ -5,6 +5,7 @@ display_name: CUDA Tests
 # Only platform-specific files belong here; shared/unmatched changes run all.
 paths_watch:
   - .github/configs/cuda.yml
+  - docker/Dockerfile.cuda13.0.3-runtime
   - .github/scripts/set_env/cuda.sh
   - .github/scripts/ci/run_cuda_workload.sh
   - .github/scripts/ci/run_cuda_perf_experimental.sh
@@ -24,7 +25,7 @@ paths_watch:
   - flagcx/adaptor/tuner/param/nccl_param.cc
   - test/kernel/include/nvshmem_adaptor_kernel.h
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:55c5c6f-cuda-dev
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-nvidia-cuda13.0.3:0.14.1-runtime-20261203
 
 runner_labels:
   - nv-8g-cicd-flagcx
