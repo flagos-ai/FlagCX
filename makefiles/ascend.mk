@@ -231,6 +231,14 @@ ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
 # do not inherit the CI shell's LD_LIBRARY_PATH.
 DEVICE_LINK  += -L$(SHMEM_HOME)/lib -L$(SHMEM_HOME) -lshmem \
     -Wl,--disable-new-dtags -Wl,-rpath,$(SHMEM_HOME)/lib:$(SHMEM_HOME)
+# Host-only suites (core, p2p, rma, runner, service, symmem, adaptor) link
+# -lflagcx without DEVICE_LINK.  libflagcx's DT_NEEDED libshmem.so is found
+# via libflagcx's own DT_RPATH, but its second-level dependency
+# (libshmem_utils.so) is not covered by DT_RPATH chaining: ld needs
+# -rpath-link to resolve it, and the executable needs DT_RPATH for runtime.
+FLAGCX_LINK  += -Wl,--disable-new-dtags \
+    -Wl,-rpath-link,$(SHMEM_HOME)/lib -Wl,-rpath-link,$(SHMEM_HOME) \
+    -Wl,-rpath,$(SHMEM_HOME)/lib:$(SHMEM_HOME)
 PLATFORM_EXTRA_SRCS := flagcx/adaptor/shmem/aclshmem_adaptor.cc \
     flagcx/adaptor/device_api/aclshmem_dev_api_backend.cc
 endif
