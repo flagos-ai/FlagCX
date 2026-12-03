@@ -207,6 +207,7 @@ sys.exit(29)
         config = self.load_mthreads_config()
         self.assertEqual(config["set_env"], ".github/scripts/set_env/mthreads.sh")
         self.assertEqual(config["ci_image"],
+<<<<<<< HEAD
                          "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80")
         dockerfile = (ROOT / ".github/docker/Dockerfile.mthreads-ci").read_text()
         self.assertEqual(dockerfile.splitlines()[0],
@@ -216,6 +217,9 @@ sys.exit(29)
         self.assertIn("'flagcx==0.14.1+musa5.2.0'", dockerfile)
         self.assertIn("COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so",
                       dockerfile)
+=======
+                         "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0")
+>>>>>>> 74e6389 ([CI] Update MUSA image expectation in script tests)
         self.assertEqual(json.loads(config["runs_on"]), ["mt-8g-cicd-flagcx"])
         registry = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())["platforms"]
         self.assertIn("mthreads", registry)
