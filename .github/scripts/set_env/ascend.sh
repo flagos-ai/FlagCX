@@ -61,16 +61,18 @@ FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
 
-# Probe the headers, device headers and runtime before selecting USE_SHMEM=1
-# for both the library and tests. Missing SHMEM retains the IPC-gated build;
+# Probe the headers, device headers and runtime once per job.  The device_api
+# suites select USE_SHMEM=1 from this result in flagcx_ci_configure_suite;
+# every other suite keeps the default backend.  USE_SHMEM=1 replaces
+# default_dev_api_backend.cc, and those suites grade default-backend contracts
+# (CANN-tracked interior IPC, asymmetric VMM=0 windows, default DevComm
+# rollback, the symmem VMM cases).  Missing SHMEM retains the IPC-gated build;
 # the warning makes the unavailable communication coverage visible.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
     export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-$DEVICE_HOME}
     export LD_LIBRARY_PATH="$SHMEM_HOME/lib:$SHMEM_HOME:${LD_LIBRARY_PATH:-}"
-    FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-    FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
     # Do not flip FLAGCX_CI_DEVICE_API_IR here: that gate launches the legacy
     # build/bin/test_device_ir_intra, which the Ascend Makefile never builds
     # (SKIPPED_TARGETS).  The unified IR suite has its own matrix entry
@@ -79,9 +81,9 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     export UNIFIED_IR_NP
     # The device_api* suites hard-require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
-    # The suites are built with FLAGCX_COMM_TRAITS_SHMEM, so the runner must
-    # apply the device_api Makefile's COMM_TRAITS contract (homo comm,
-    # symmetric windows, VMM enabled); flagcxCommWindowRegister otherwise
+    # The device_api suites are built with FLAGCX_COMM_TRAITS_SHMEM, so their
+    # runner must apply the device_api Makefile's COMM_TRAITS contract (homo
+    # comm, symmetric windows, VMM enabled); flagcxCommWindowRegister otherwise
     # rejects the shmem backend with NotSupported.
     export FLAGCX_CI_DEVICE_API_SHMEM_BACKEND=1
     # Informational only: keep stdout clean, consumers capture it as the
@@ -107,6 +109,12 @@ flagcx_ci_configure_suite() {
         echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
         return 1
       fi
+      # The shmem backend replaces the default device_api backend
+      # (makefiles/ascend.mk), so the library and this suite's tests both build
+      # with USE_SHMEM=1. No other suite may: the default-backend contracts
+      # they grade do not exist behind the shmem backend.
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.

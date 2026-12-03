@@ -90,6 +90,27 @@ printf 'sdk:%s\\n' "$SHMEM_HOME"
                     self.assertIn(f"sdk:{env['SHMEM_HOME']}", result.stdout)
                     self.assertIn("cann-shmem backend enabled", result.stderr)
 
+    def test_detected_shmem_is_scoped_to_device_api_suites(self):
+        # A detected wheel must not flip the whole matrix to the shmem
+        # backend: the other suites grade default-backend contracts, and the
+        # symmem VMM cases skip themselves under FLAGCX_TEST_ALLOCATOR_SHMEM.
+        with tempfile.TemporaryDirectory() as tmp:
+            platform, env = self.ascend_environment(Path(tmp), shmem=True)
+            for suite in ("core", "rma", "symmem", "p2p", "device_api_host"):
+                with self.subTest(suite=suite):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", '''
+source "$1"
+flagcx_ci_configure_suite "$2"
+printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
+printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
+''', "bash", str(platform), suite],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("project:USE_ASCEND=1\n", result.stdout)
+                    self.assertNotIn("USE_SHMEM=1", result.stdout)
+
     def test_device_api_suites_require_detected_shmem(self):
         # MC952 review P2: these suites certify the cann-shmem backend, so a
         # missing or disabled runtime fails before the build instead of
