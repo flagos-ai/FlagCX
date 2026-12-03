@@ -5,7 +5,8 @@
  * (Sugon/HIP, DTK). Provides CommTraits<DushmemBackend> specialization:
  *   - Comm, Team, Window, Multimem (data types)
  *   - Net (one-sided: put, putValue, signal, flush, wait)
- *   - Barrier specializations (intra/inter/world via dushmemx_barrier_block)
+ *   - Barrier specializations (intra/inter/world via per-channel remote
+ *     signal counters on the DUSHMEM symmetric heap)
  *
  * The Comm layout must stay identical to flagcxShmemCommInternal in
  * shmem/dushmem_adaptor.h — verified by static_asserts in the backend.
@@ -142,8 +143,10 @@ struct CommTraits<DushmemBackend> {
     int counterCount;
     uint64_t *shadowBuffer;
 
-    uint64_t *gridSyncState; // per-block flags: arrive[CTA_COUNT] +
-                             // release[CTA_COUNT], x3 barriers
+    // Per-channel barrier state on the DUSHMEM symmetric heap. Each barrier
+    // kind owns (nRanks + 1) * CTA_COUNT entries: counter[nRanks][CTA_COUNT]
+    // followed by epoch[CTA_COUNT].
+    uint64_t *gridSyncState;
 
     FLAGCX_DEVICE_INLINE_DECORATOR int getIntraRank() const {
       return intraRank;
@@ -602,246 +605,241 @@ struct CommTraits<DushmemBackend> {
 // ============================================================
 // Barrier specializations for DushmemBackend
 // ============================================================
-// Grid-wide synchronization helpers for DUSHMEM barriers.
-// Block 0 collects arrive flags from all blocks, performs the
-// team-level (PE) barrier, then releases the other blocks.
+// `index` is an independent barrier channel: only the CTA using that channel
+// on each participating PE rendezvous. There is no grid-wide rendezvous and no
+// dependence on blockIdx, so a kernel in which only a subset of CTAs enter a
+// barrier (or where CTAs use different barrier kinds) can complete.
+//
+// gridSyncState lives on the DUSHMEM symmetric heap so a PE can atomically
+// increment a remote slot (dushmemx_signal_op). Layout, per barrier kind
+// (intra=0, inter=1, world=2):
+//   counter[nRanks][CTA_COUNT]   arrival counters, remote atomic-add
+//   epoch[CTA_COUNT]             local generation counter per channel
+// Wait is level-triggered on counter >= epoch+1: a peer that published before
+// this CTA samples the counter is never missed (no missed-edge race), and the
+// monotonically increasing counter needs no reset between rounds.
 // ============================================================
 
+// Base of one barrier kind's region inside the symmetric gridSyncState.
+FLAGCX_HOST_DEVICE_INLINE uint64_t *
+dushmemBarrierGroup(uint64_t *gridSyncState, int nRanks, int group) {
+  return gridSyncState +
+         (size_t)group * (size_t)(nRanks + 1) * FLAGCX_DEVICE_CTA_COUNT;
+}
+
+// Arrive: publish this PE's arrival into every participating PE's
+// counter[myPE][channel] slot using a remote atomic add.
 template <typename Coop>
 FLAGCX_DEVICE_INLINE_DECORATOR void
-dushmemGridArrive(Coop &coop, dushmem_team_t team, volatile uint64_t *arrive,
-                  volatile uint64_t *release) {
+dushmemChannelArrive(Coop &coop, uint64_t *counter, uint32_t channel,
+                     int myPE, int base, int stride, int nPes) {
 #ifdef __HIPCC__
-  int numBlocks = FLAGCX_GRID_DIM_X;
   coop.sync();
   if (coop.threadRank() == 0) {
-    arrive[FLAGCX_BLOCK_IDX_X]++;
-  }
-  if (FLAGCX_BLOCK_IDX_X == 0) {
-    coop.sync();
-    uint64_t expected = arrive[0];
-    for (int i = coop.threadRank(); i < numBlocks; i += FLAGCX_BLOCK_DIM_X) {
-      if (i == 0)
-        continue;
-      while (arrive[i] < expected) {
-      }
+    uint64_t *slot = &counter[(size_t)myPE * FLAGCX_DEVICE_CTA_COUNT + channel];
+    for (int i = 0; i < nPes; ++i) {
+      int pe = base + i * stride;
+      dushmemx_signal_op(slot, 1, DUSHMEM_SIGNAL_ADD, pe);
     }
-    coop.sync();
-  }
-#endif
-}
-
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR void
-dushmemGridWait(Coop &coop, dushmem_team_t team, volatile uint64_t *arrive,
-                volatile uint64_t *release) {
-#ifdef __HIPCC__
-  int numBlocks = FLAGCX_GRID_DIM_X;
-  if (FLAGCX_BLOCK_IDX_X == 0) {
-    coop.sync();
-    // PE-level barrier, executed by block 0 only.
-    //
-    // DUSHMEM's non-ABI block/warp-scoped collectives -- the family
-    // nvshmemx_barrier_block() corresponds to -- are declared in
-    // dushmemx_coll_api.h but never implemented and never reachable, so calling
-    // dushmemx_barrier_block() leaves an unresolved device symbol and the GPU
-    // jumps to address 0 (VMFault FaultAddress 0). Use the internal
-    // threadgroup-scoped barrier the ABI wrappers build on
-    // (dushmem_barrier_all() -> dushmemi_barrier_threadgroup<thread>): with
-    // SCOPE = BLOCK only thread 0 of the block advances the team counter and
-    // the block's threads cover the team members, which is exactly the
-    // one-block-per-PE contract this grid barrier needs.
-    // The device-pass guard is required because dushmemi_barrier_threadgroup is
-    // only declared under __HIP_DEVICE_COMPILE__ (non-ABI headers).
-#if defined(__HIP_DEVICE_COMPILE__)
-    if (team != DUSHMEM_TEAM_INVALID)
-      dushmemi_barrier_threadgroup<DUSHMEMI_THREADGROUP_BLOCK>(team);
-#endif
-    coop.sync();
-    // Publish the current arrival generation rather than incrementing.
-    // Combined with the level-triggered wait below this avoids the
-    // missed-edge race where a fast block samples release[] after block 0
-    // has already advanced it and then waits forever for the next edge.
-    uint64_t expected = arrive[0];
-    for (int i = coop.threadRank(); i < numBlocks; i += FLAGCX_BLOCK_DIM_X) {
-      release[i] = expected;
-    }
-  } else {
-    if (coop.threadRank() == 0) {
-      // Level-triggered: wait until release reaches this block's own
-      // arrival generation. Safe even if block 0 published it before we
-      // got here (release is monotonically set to each round's generation).
-      uint64_t expected = arrive[FLAGCX_BLOCK_IDX_X];
-      while (release[FLAGCX_BLOCK_IDX_X] < expected) {
-      }
-    }
+    // Push the signal ops out so remote counter slots observe the arrival.
+    dushmem_quiet();
   }
   coop.sync();
 #endif
 }
 
-// ============================================================
-// Signal-based split-phase barriers using dushmemx_signal_op.
-// ============================================================
+// Wait: level-triggered spin until every participating PE has published an
+// arrival for this generation, then advance this channel's local epoch.
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_DECORATOR void
+dushmemChannelWait(Coop &coop, uint64_t *counter, uint64_t *epoch,
+                   uint32_t channel, int base, int stride, int nPes) {
+#ifdef __HIPCC__
+  coop.sync();
+  uint64_t gen = epoch[channel] + 1;
+  for (int i = coop.threadRank(); i < nPes; i += coop.size()) {
+    int pe = base + i * stride;
+    volatile uint64_t *slot =
+        &counter[(size_t)pe * FLAGCX_DEVICE_CTA_COUNT + channel];
+    while (*slot < gen) {
+    }
+  }
+  coop.sync();
+  if (coop.threadRank() == 0)
+    epoch[channel] = gen;
+  coop.sync();
+#endif
+}
 
 // ---- Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> ----
 template <typename Coop>
 struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
-  using Intrin = PlatformTraits<DuPlatform>::Intrin;
-  using Atomic = PlatformTraits<DuPlatform>::Atomic;
   using Comm = CommTraits<DushmemBackend>::Comm;
   using Team = CommTraits<DushmemBackend>::Team;
   using Multimem = CommTraits<DushmemBackend>::Multimem;
 
   Coop _coop;
-  dushmem_team_t _team;
-  int _teamSize, _teamRank;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_counter;
+  uint64_t *_epoch;
+  uint32_t _channel;
+  int _myPE, _base, _stride, _nPes;
 
   FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
-      : _coop(), _team(DUSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
-        _gridSyncState(nullptr) {}
+      : _coop(), _counter(nullptr), _epoch(nullptr), _channel(0), _myPE(0),
+        _base(0), _stride(1), _nPes(1) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index, bool = false,
           const Multimem & = {})
-      : _coop(coop), _team(dc.intraTeam), _teamSize(dc.intraSize),
-        _teamRank(dc.intraRank),
-        _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
+      : _coop(coop),
+        _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 0)),
+        _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
+        _channel(index), _myPE(dc.rank),
+        _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
+                         _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
+                       _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    arrive(order);
+    wait(order);
   }
 };
 
 // ---- Barrier<DushmemBackend, flagcxTeamTagInter, Coop> ----
 template <typename Coop>
 struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
-  using Intrin = PlatformTraits<DuPlatform>::Intrin;
-  using Atomic = PlatformTraits<DuPlatform>::Atomic;
   using Comm = CommTraits<DushmemBackend>::Comm;
   using Team = CommTraits<DushmemBackend>::Team;
   using Net = CommTraits<DushmemBackend>::Net;
   using Multimem = CommTraits<DushmemBackend>::Multimem;
 
   Coop _coop;
-  dushmem_team_t _team;
-  int _teamSize, _teamRank;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_counter;
+  uint64_t *_epoch;
+  uint32_t _channel;
+  int _myPE, _base, _stride, _nPes;
 
   FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
-      : _coop(), _team(DUSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
-        _gridSyncState(nullptr) {}
+      : _coop(), _counter(nullptr), _epoch(nullptr), _channel(0), _myPE(0),
+        _base(0), _stride(1), _nPes(1) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   Barrier(Coop coop, const Net &, const Comm &dc, Team, uint32_t index, int = 0)
-      : _coop(coop), _team(dc.interTeam),
-        _teamSize((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1),
-        _teamRank((dc.intraSize > 0) ? dc.rank / dc.intraSize : 0),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             2 * FLAGCX_DEVICE_CTA_COUNT)) {}
+      : _coop(coop),
+        _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 1)),
+        _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
+        _channel(index), _myPE(dc.rank), _base(dc.intraRank),
+        _stride(dc.intraSize),
+        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
          flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
+                         _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
+                       _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    arrive(order);
+    wait(order);
   }
 };
 
 // ---- Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> ----
 template <typename Coop>
 struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
-  using Intrin = PlatformTraits<DuPlatform>::Intrin;
-  using Atomic = PlatformTraits<DuPlatform>::Atomic;
   using Comm = CommTraits<DushmemBackend>::Comm;
   using Team = CommTraits<DushmemBackend>::Team;
   using Net = CommTraits<DushmemBackend>::Net;
   using Multimem = CommTraits<DushmemBackend>::Multimem;
 
   Coop _coop;
-  dushmem_team_t _team;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_counter;
+  uint64_t *_epoch;
+  uint32_t _channel;
+  int _myPE, _base, _stride, _nPes;
 
   FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
-      : _coop(), _team(DUSHMEM_TEAM_INVALID), _gridSyncState(nullptr) {}
+      : _coop(), _counter(nullptr), _epoch(nullptr), _channel(0), _myPE(0),
+        _base(0), _stride(1), _nPes(1) {}
 
-  // World barrier (intra + inter)
   FLAGCX_DEVICE_INLINE_DECORATOR
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int nInterPeers)
-      : _coop(coop), _team(dc.worldTeam),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             4 * FLAGCX_DEVICE_CTA_COUNT)) {}
+      : _coop(coop),
+        _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 2)),
+        _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
+        _channel(index), _myPE(dc.rank), _base(0), _stride(1),
+        _nPes(dc.nRanks) {
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+  }
 
-  // Intra-only barrier
   FLAGCX_DEVICE_INLINE_DECORATOR
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool, int)
-      : _coop(coop), _team(dc.intraTeam),
-        _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
+      : _coop(coop),
+        _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 0)),
+        _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
+        _channel(index), _myPE(dc.rank),
+        _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+  }
 
-  // Inter-only barrier
   FLAGCX_DEVICE_INLINE_DECORATOR
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &dc,
           uint32_t index, bool, int nInterPeers)
-      : _coop(coop), _team(dc.interTeam),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             2 * FLAGCX_DEVICE_CTA_COUNT)) {}
+      : _coop(coop),
+        _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 1)),
+        _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
+        _channel(index), _myPE(dc.rank), _base(dc.intraRank),
+        _stride(dc.intraSize),
+        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
          flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
+                         _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
+                       _nPes);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    dushmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    dushmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    arrive(order);
+    wait(order);
   }
 };
 

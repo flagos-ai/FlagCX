@@ -28,8 +28,8 @@ struct flagcxShmemCommInternal {
   int counterCount;
   uint64_t *shadowBuffer;
 
-  // Grid sync state for multi-block barrier coordination:
-  // 3 barriers x (arrive[CTA_COUNT] + release[CTA_COUNT]) = 6*CTA_COUNT
+  // DUSHMEM symmetric heap buffer for per-channel CTA barriers:
+  // 3 barrier kinds x (counter[nRanks][CTA_COUNT] + epoch[CTA_COUNT]).
   uint64_t *gridSyncState;
 };
 
