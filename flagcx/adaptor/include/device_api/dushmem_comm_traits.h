@@ -472,32 +472,36 @@ struct CommTraits<DushmemBackend> {
       return Atomic::load(getCounterPtr(counterId), order);
     }
 
-    // ---- Two-sided: send/recv/term/wait (DUSHMEM uses one-sided, these are
-    //      no-op stubs to satisfy the DeviceAPI interface) ----
+    // ---- Two-sided: send/recv/term/wait ----
+    // DUSHMEM backend is one-sided only. These entry points are reachable
+    // through flagcxDevNet and the public scalar-IR send/receive path, so a
+    // silent flagcxSuccess would let callers consume unchanged buffers while
+    // believing a transfer completed. Report flagcxNotSupported instead
+    // (two-sided communication is intentionally out of backend scope).
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t
     send(Coop coop, Window, size_t, size_t, flagcxDataType_t, int) const {
       (void)coop;
-      return flagcxSuccess;
+      return flagcxNotSupported;
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t
     recv(Coop coop, Window, size_t, size_t, flagcxDataType_t, int) const {
       (void)coop;
-      return flagcxSuccess;
+      return flagcxNotSupported;
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t term(Coop coop) const {
       (void)coop;
-      return flagcxSuccess;
+      return flagcxNotSupported;
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t wait(Coop coop) const {
       (void)coop;
-      return flagcxSuccess;
+      return flagcxNotSupported;
     }
 
     // ---- One-sided: get ----
