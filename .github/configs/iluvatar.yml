@@ -9,6 +9,7 @@ paths_watch:
   - .github/scripts/ci/run_iluvatar_workload.sh
   - .github/scripts/ci/check_required_gtests.py
   - .github/scripts/ci/run_gtest_rank_xml.sh
+  - .github/docker/Dockerfile.iluvatar-corex5.0.1-runtime
   - docker/iluvatar-ci.Dockerfile
   - flagcx/adaptor/device/ixcuda_adaptor.cc
   - flagcx/adaptor/ccl/ixnccl_adaptor.cc
@@ -18,7 +19,7 @@ paths_watch:
   - makefiles/iluvatar.mk
   - test/kernel/iluvatar/*
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130@sha256:3dfc257d504182f7512808f47743bfa6892f25a07c5912f2651022557971cf53
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-iluvatar-corex5.0.1:0.14.1-runtime-20261203@sha256:2feec7eb06d0122f50de51fff0052a88c1c1057f8778ac9535373db93936ef5d
 
 runner_labels:
   - ts-8g-cicd-flagcx
