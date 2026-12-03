@@ -38,6 +38,10 @@ export FLAGCX_SOCKET_IFNAME="${FLAGCX_SOCKET_IFNAME:-^lo,docker,br-,veth}"
 # FLAGCX_DEBUG configures FlagCX only, not the underlying native collective.
 export MCCL_DEBUG="${MCCL_DEBUG:-INFO}"
 export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET,ENV}"
+# The runner's mlx5 DMA-BUF import path fails with ENOMEM in
+# ibv_reg_dmabuf_mr. Keep RDMA/GPU-MR coverage on the working ordinary MR
+# route until the host driver stack supports importing MUSA DMA-BUFs.
+export FLAGCX_DMABUF_ENABLE=0
 
 FLAGCX_CI_MUSA_DEVICES=${FLAGCX_CI_MUSA_DEVICES:-0,1,2,3}
 IFS=, read -r -a FLAGCX_CI_MUSA_DEVICE_IDS <<< "$FLAGCX_CI_MUSA_DEVICES"
