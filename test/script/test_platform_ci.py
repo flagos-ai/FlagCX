@@ -2777,8 +2777,12 @@ run_suite
         cuda_experimental = (
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
         ).read_text()
-        self.assertIn("UniRunnerDagAlgorithmsRejectOuterGroup", cuda_experimental)
-        self.assertIn("FLAGCX_UNIRUNNER_ALGO=8", cuda_experimental)
+        self.assertIn('source "$project_root/.github/scripts/ci/run_unirunner_perf_experimental.sh"', cuda_experimental)
+        common_experimental = (
+            REPO_ROOT / ".github/scripts/ci/run_unirunner_perf_experimental.sh"
+        ).read_text()
+        self.assertIn("UniRunnerDagAlgorithmsRejectOuterGroup", common_experimental)
+        self.assertIn("FlagCXCollTest.AllGatherInsideGroup", common_experimental)
         self.assertIn('"${FLAGCX_CI_ENABLE_PXN:-1}" == "1"', runner_case)
         self.assertIn('FLAGCX_CI_EXPECT_PXN=1', runner_case)
         self.assertIn('FLAGCX_PXN_DISABLE=1', runner_case)

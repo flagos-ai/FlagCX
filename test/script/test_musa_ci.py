@@ -390,8 +390,8 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
         scripts.mkdir(parents=True, exist_ok=True)
         copy_timeout_scripts(scripts)
         # Execute the real workload with build/launcher shims.
-        name = "run_mthreads_perf_experimental.sh"
-        (scripts / name).write_text((CI / name).read_text())
+        for name in ("run_mthreads_perf_experimental.sh", "run_unirunner_perf_experimental.sh"):
+            (scripts / name).write_text((CI / name).read_text())
         for name in ("run_mpi_with_timeout.sh",):
             path = scripts / name
             path.write_text('#!/usr/bin/env bash\nexec ' + shlex.quote(sys.executable)

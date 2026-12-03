@@ -63,6 +63,18 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
   fi
 done
 
+# These controls affect the shared UniRunner sweep inside the managed container.
+if [[ "$workload" == perf-test-experimental ]]; then
+  for sweep_var in FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES \
+      FLAGCX_CI_CUDA_SLICED_AR_MAX_BYTES FLAGCX_CI_HYGON_SLICED_AR_MAX_BYTES \
+      FLAGCX_CI_PPU_SLICED_AR_MAX_BYTES FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES \
+      FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES; do
+    if [[ -n "${!sweep_var:-}" ]]; then
+      docker_args+=(--env "$sweep_var")
+    fi
+  done
+fi
+
 cleanup() {
   local remaining
   if docker container rm --force "$container_name" >/dev/null 2>&1; then

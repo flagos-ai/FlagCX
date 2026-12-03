@@ -152,6 +152,7 @@ The current XPUNetIO MLX5 adapter supports Put, PutValue, Flush, indexed SignalI
 | `FLAGCX_UNIRUNNER_NIPCBLOCKS` | 0 | Legacy IPC block setting; DAG-derived static IPC launches override it |
 | `FLAGCX_UNIRUNNER_IPCCHUNKSIZE` | 262144 | IPC transfer chunk size in bytes; static IPC blocks own chunks by chunk index modulo the derived IPC block count |
 | `FLAGCX_UNIRUNNER_ALGO` | unset | Selects the algorithm for the benchmark collective. AllReduce: 0 RingAR, 1 GroupedAR, 2 IPC Ring AR, 3 LocRed, 4 RingAG, 5 hierarchical SlicedAR, 6 SlicedAR. AllGather: 7 GroupedAG, 8 P2P. AllGatherGemm: 9 built-in, 10 DSL. GemmReduceScatter: 11 built-in, 12 DSL. Unset preserves each operation's previous default (RingAR, GroupedAG, or built-in). A value for another operation is an error. |
+| `FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES` | 64M | Common CUDA/Hygon/PPU/MUSA/MetaX experimental SlicedAR upper bound; takes precedence over platform-specific CI overrides |
 | `FLAGCX_UNIRUNNER_NREDSLICES` | 0 | Number of reduction slices for uniRunner (0 = auto) |
 | `FLAGCX_UNIRUNNER_REDSLICESIZE` | 65536 | Reduction slice size in bytes for uniRunner |
 
@@ -183,7 +184,8 @@ remote-write flush support. Explicit algorithm 7 returns an error if its
 execution requirements are absent, rather than passing through algorithm 8.
 Stream-value group synchronization remains limited to
 DAG-owned groups. Configure the same algorithm and group size on all ranks.
-See [MetaX UniRunner](metax_unirunner.md) for CI coverage and validation.
+See [common UniRunner CI](unirunner_ci.md) for the shared FP32 acceptance list
+and [MetaX UniRunner](metax_unirunner.md) for platform build details.
 
 ---
 

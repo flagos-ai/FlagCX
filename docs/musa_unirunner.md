@@ -129,10 +129,9 @@ bash .github/scripts/ci/run_hardware_workload.sh \
 ```
 
 The single job builds the library and experimental test binaries, then runs
-the four-rank UniRunner coverage shared by CUDA and Hygon, including
-cross-process IPC imports and rebinding. It uses the normal performance timeout
-and saves separate
-per-invocation logs and per-rank GoogleTest reports.
+the common four-rank UniRunner coverage, including cross-process IPC imports
+and rebinding. It uses the normal performance timeout and saves separate
+per-invocation logs.
 
 Transport completion advances the proxy queue after all accepted native copies
 and requests retire. Notification owners remain deferred until the original
@@ -145,15 +144,12 @@ event dependencies.
 FlagCX and MCCL logging default to INFO with INIT, NET and ENV subsystems.
 Existing environment overrides can enable more detailed logging when needed.
 
-The four-rank suite forces UniRunner, disables custom operations, and asserts
-the expected kernel, stream-value and local P2P capabilities. It covers:
+The platform script prepares the MUSA build and runtime environment, then
+sources the [common UniRunner acceptance list](unirunner_ci.md). The same nine
+invocations run on CUDA, Hygon, PPU, MUSA and MetaX: four GTest invocations
+select seven FP32 cases and five perf invocations verify FP32 results. HYBRID,
+kernel, stream-value and local-P2P assertions remain enabled.
 
-- IpcRingAR, SlicedAR, uneven-count RingAG and GroupedAG.
-- AllGatherGemm/GemmReduceScatter and rank-local error convergence.
-- IPC buffer rebinding, outer-group behavior, and IPC preparation error
-  convergence.
-
-This is four GoogleTest invocations and five verified perf invocations.
 Additional reduction-type, operation, lifecycle and alternating-stream/in-place
 validation remains available through the shared tests and perf binaries.
 It is outside this platform CI acceptance scope.
@@ -167,7 +163,9 @@ Perf invocations enable numerical verification. Runner GTests use the MPI/GTest
 exit status, matching CUDA, Hygon, PPU and MetaX. No per-rank XML or required-case
 validation is added.
 The SlicedAR sweep defaults to 64 KiB–64 MiB and can be adjusted through
-`FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES` when running the workload directly.
+`FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES`, then the compatible
+`FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES`, then the `64M` default. Both overrides are
+forwarded to managed containers.
 Performance numbers establish a baseline; CI has no bandwidth threshold.
 
 Ordinary MUSA perf, experimental UniRunner, and Torch jobs must succeed when

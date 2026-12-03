@@ -71,30 +71,19 @@ routing. It uses four MPI ranks, `MACA_VISIBLE_DEVICES=0,2,4,6`, the selected
 MetaX HCAs and `COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1`. Symmem's separate GPU
 selection and PXN's GPU/HCA override remain unchanged.
 
-| Algorithm | Required coverage |
-|---|---|
-| 2 | IPC Ring AllReduce, 64K–4M; IPC buffer rebinding |
-| 4 | RingAG AllReduce with an uneven 40-byte count |
-| 6 | SlicedAR, 64K–64M, multiple slices and repeated invocations |
-| 7 | GroupedAG, group size 1, 64K–4M, no silent fallback |
-| 8 | P2pAG inside a user group; not native-kernel evidence |
-| 9 | FP32 AllGatherGemm and rank-local size failure convergence |
-| 11 | FP32 GemmReduceScatter and rank-local size failure convergence |
-| Error paths | Outer-group rejection and rank-local IPC preparation failure |
+The platform script prepares the MACA build, device selection and network
+environment, then sources the [common UniRunner acceptance list](unirunner_ci.md).
+It runs the same seven FP32 GTest cases and five verified FP32 perf invocations
+as CUDA, Hygon, PPU and MUSA, all with four MPI ranks. The shared list excludes
+half-precision rejection tests and does not impose algorithm/launcher-log gates,
+per-rank XML validation or a custom invocation result table.
 
-`FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES` overrides the SlicedAR upper bound.
-Runner GTests use the MPI/GTest exit status, matching CUDA, Hygon, PPU and MUSA;
-there is no per-rank XML, required-case or execution-log gate. Kernel,
-stream-value and local-P2P expectations remain in the runner fixture. Perf
-invocations retain numerical verification and actual-algorithm log checks;
-algorithms 2 and 6 also require native-launcher evidence. The job uses existing
-stage/workload deadlines and MPI cleanup, records each result and stops after
-the first failed invocation; remaining cases are `BLOCKED`. Both ordinary and
-experimental MetaX jobs are required when MetaX is selected.
-
-Always-uploaded artifacts contain build/invocation logs, runtime/driver and
-GPU PCI information, HCA selection and `metax-experimental/results.tsv`.
-Directories are traversable and reports are readable by the host uploader.
+SlicedAR uses 64 KiB–64 MiB, warmup 20 and iterations 200. The common
+`FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES` takes precedence over the compatible
+`FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES` override, then the `64M` default. Both
+controls reach the managed test container. Existing deadlines, cleanup, build
+and invocation log artifacts, and the platform completion gate remain in use.
+Both ordinary and experimental MetaX jobs are required when MetaX is selected.
 
 The existing exclusions remain:
 
