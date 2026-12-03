@@ -12,6 +12,7 @@
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
 #include "flagcx_net.h"
+#include "flagcx_submission_internal.h"
 #include "gdr_visibility.h"
 #include "launch_kernel.h"
 #include "mem_alloc_registry.h"
@@ -3273,6 +3274,40 @@ flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo) {
     *isHomo = 0;
   }
   return flagcxSuccess;
+}
+
+flagcxResult_t flagcxCommGetNameForAdaptor(flagcxComm_t comm,
+                                           const char *required, char *name,
+                                           size_t capacity) {
+  if (!comm || !name || !capacity)
+    return flagcxInvalidArgument;
+  name[0] = '\0';
+  FLAGCXCHECK(flagcxCommCheckSubmission(comm));
+  FLAGCXCHECK(flagcxEnsureCommReady(comm));
+  if (useHeteroComm() || !useHomoComm(comm) || comm->tuner)
+    return flagcxNotSupported;
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  if (!adaptor || !adaptor->commGetName ||
+      (required && (!adaptor->name || strcmp(required, adaptor->name) != 0)))
+    return flagcxNotSupported;
+  if (!comm->homoComm)
+    return flagcxInternalError;
+  int rank, size;
+  FLAGCXCHECK(adaptor->commUserRank(comm->homoComm, &rank));
+  FLAGCXCHECK(adaptor->commCount(comm->homoComm, &size));
+  if (rank != comm->rank || size != comm->nranks)
+    return flagcxNotSupported;
+  auto result = adaptor->commGetName(comm->homoComm, name, capacity);
+  if (result == flagcxSuccess && (!name[0] || !memchr(name, '\0', capacity)))
+    result = flagcxInternalError;
+  if (result != flagcxSuccess)
+    name[0] = '\0';
+  return result;
+}
+
+flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
+                                 size_t capacity) {
+  return flagcxCommGetNameForAdaptor(comm, nullptr, name, capacity);
 }
 
 flagcxResult_t flagcxGetVersion(int *version) {
