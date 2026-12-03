@@ -225,6 +225,8 @@ struct flagcxCCLAdaptor_latest {
   // Optional native communicator-name query; NULL when unsupported.
   flagcxResult_t (*commGetName)(flagcxInnerComm_t comm, char *name,
                                 size_t capacity);
+  // Direct allGather/reduceScatter cover all user buffer accesses on stream.
+  int baseCollectivesOnStream;
 };
 
 #define flagcxCCLAdaptor flagcxCCLAdaptor_latest

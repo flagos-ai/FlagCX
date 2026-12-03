@@ -469,6 +469,8 @@ struct flagcxCCLAdaptor hcclAdaptor = {
     // Device API
     hcclAdaptorDevCommReqsInit, hcclAdaptorDevCommCreate,
     hcclAdaptorDevCommDestroy,
-    nullptr}; // Native communicator name (optional).
+    nullptr, // Native communicator name (optional).
+    // Direct base collective completion on the supplied stream (opt-in).
+    false};
 
 #endif // USE_ASCEND_ADAPTOR
