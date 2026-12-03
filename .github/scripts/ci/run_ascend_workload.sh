@@ -17,6 +17,12 @@ flagcx_ci_configure_suite "$workload"
 flagcx_ci_prepare "$workload"
 flagcx_ci_validate_rdma "$workload"
 
+if [[ "$workload" == torch-api ]]; then
+  # MPI_HOME=/usr must not shadow the Runtime's Python and vendor torch.
+  export PYTHON_BIN
+  PYTHON_BIN=$(command -v "${PYTHON_BIN:-python3}")
+fi
+
 export PATH="$MPI_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$project_root/build/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
 export FLAGCX_DEBUG=${FLAGCX_DEBUG:-INFO}
@@ -46,7 +52,9 @@ case "$workload" in
   torch-api)
     export FLAGCX_ADAPTOR=ascend
     export FLAGCX_TORCH_BACKEND=vendor
-    export PYTHON_BIN=${PYTHON_BIN:-python3}
+    # PyTorch's broadcast path requires a CUDA-compatible capability tuple;
+    # torch_npu returns None unless its compatibility capability is configured.
+    export TORCH_NPU_DEVICE_CAPABILITY=${TORCH_NPU_DEVICE_CAPABILITY:-9.0}
     # Use the plugin built from this checkout, not the CI image's wheel.
     "$PYTHON_BIN" -m pip uninstall --yes flagcx
     export TORCH_DEVICE_BACKEND_AUTOLOAD=0
