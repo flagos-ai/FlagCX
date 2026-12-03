@@ -11,9 +11,11 @@ fi
 export DEVICE_HOME=${DEVICE_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
 export CCL_HOME=${CCL_HOME:-$DEVICE_HOME}
 export FLAGCX_ADAPTOR=ascend
+export FLAGCX_CI_RMA_GDR_VISIBILITY_CONSUMER_SUPPORTED=0
 export MPI_HOME=${MPI_HOME:-/usr/local/mpi}
 export PATH="$DEVICE_HOME/bin:${PATH:-}"
 export LD_LIBRARY_PATH="$DEVICE_HOME/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/driver:${LD_LIBRARY_PATH:-}"
+
 
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_ASCEND=1)
 FLAGCX_CI_TEST_MAKE_ARGS=(USE_ASCEND=1)
@@ -38,8 +40,61 @@ FLAGCX_CI_NODE2_MPI_ARGS=(
   -x NCCL_HOSTID=node1
 )
 
+# The legacy standalone test_device_ir_intra target is not built on Ascend.
+# Keep the existing intra-only Device API CI matrix; unified IR has its own
+# suite entry and does not use the legacy IR gate.
+FLAGCX_CI_DEVICE_API_IR=0
+FLAGCX_CI_DEVICE_API_INTER=0
+
+# Unified IR CI also keeps the existing INTRA matrix. USE_SHMEM=1 builds
+# the inter executables, but enabling those and the FORCE_NET matrix is a
+# separate coverage change.
+FLAGCX_CI_UNIFIED_IR_INTER=0
+FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
+
+# The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep
+# the original capability-gated Device API smoke usable without cann-shmem.
+# Enable the SHMEM communication cases when the runtime is available.
+UNIFIED_IR_NP=1
+export UNIFIED_IR_NP
+
+# Probe the headers, device headers and runtime before selecting USE_SHMEM=1
+# for both the library and tests. Missing SHMEM retains the IPC-gated build;
+# the warning makes the unavailable communication coverage visible.
+if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
+  if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
+    export SHMEM_HOME=$ASCEND_SHMEM_HOME
+    export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-$DEVICE_HOME}
+    export LD_LIBRARY_PATH="$SHMEM_HOME/lib:${LD_LIBRARY_PATH:-}"
+    FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
+    FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+    # Do not flip FLAGCX_CI_DEVICE_API_IR here: that gate launches the legacy
+    # build/bin/test_device_ir_intra, which the Ascend Makefile never builds
+    # (SKIPPED_TARGETS).  The unified IR suite has its own matrix entry
+    # (device_api_unified_ir) and its own runner path (MC952 review P1).
+    UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
+    export UNIFIED_IR_NP
+    # Informational only: keep stdout clean, consumers capture it as the
+    # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
+    echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
+  else
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; the IPC-gated build runs and the shmem cross-rank cases stay skipped" >&2
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+      printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
+        >> "$GITHUB_STEP_SUMMARY"
+    fi
+  fi
+fi
+
 flagcx_ci_configure_suite() {
   case "$1" in
+    device_api|device_api_unified_ir)
+      # The intra device kernels live in test/kernel/ascend and the library's
+      # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
+      # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      ;;
     core|adaptor|device_api_host|p2p|rma|runner|service|symmem|perf|torch-api) ;;
     *) echo "Ascend CI does not enable suite: $1" >&2; return 1 ;;
   esac
@@ -62,6 +117,12 @@ flagcx_ci_prepare() {
   ls -l /dev/davinci* /dev/infiniband
   command -v g++
   command -v python3
+  # Device-toolchain inventory (reviewer ask of 2026-11-18): the qualifier
+  # selection in device_utils.h keys on the makefile macro now, but the
+  # exact bisheng a job ran belongs in the log so a future build failure
+  # can be attributed without a re-run.
+  command -v bisheng || true
+  bisheng --version 2>&1 | sed -n '1,3p' || true
   python3 "$FLAGCX_CI_ENV_DIR/../ci/check_ascend_pci_runtime.py"
   if [[ "$suite" == core ]]; then
     flagcx_ci_validate_rdma core

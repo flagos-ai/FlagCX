@@ -3,12 +3,13 @@
  *
  * Symmetric memory helpers for the default (non-vendor) path.
  * Called from flagcx.cc when flagcxCommWindowRegister/Deregister/Grow
- * is invoked on the non-homo path with FLAGCX_WIN_COLL_SYMMETRIC.
+ * prepares symmetric or IPC-backed Windows on the hetero Default path.
  ************************************************************************/
 
 #ifndef FLAGCX_SYM_HEAP_H_
 #define FLAGCX_SYM_HEAP_H_
 
+#include "buffer_owner.h"
 #include "comm.h"
 #include "flagcx.h"
 #include "flagcx_device_adaptor.h"
@@ -21,6 +22,23 @@ struct flagcxWindow {
       defaultBase;        // default symmetric-heap state (NULL on vendor path)
   int isSymmetricDefault; // 1 if using default path, 0 if using vendor path
   int winFlags;           // flags passed at registration time
+  // Public handles stay allocated until communicator destruction so an empty
+  // handle can be filled by a later collective registration.
+  flagcxComm_t ownerComm;
+  flagcxWindow_t nextOwned;
+  uint32_t devMemRefs;
+  flagcxBufferOwnership ownership;
+  bool cleanupStarted;
+  uint64_t devNetRegistrationId; // collective registration identity, not handle
+                                 // identity
+  void *userBase; // canonical Window allocation, not a DevMem subrange
+  size_t userSize;
+  void *gdaWindowOwner; // build-selected GDA provider's MR owner
+  const void *gdaDeviceView;
+  bool gdaRegistrationActive; // kept until local release succeeds
+  unsigned gdaDevMemRefs;     // local DevMem views borrowing this registration
+  struct flagcxDevMemInternal *devMemViews; // local views of this Window
+  struct flagcxWindow *devNetNext;
 };
 
 enum flagcxSymWindowState {
@@ -92,15 +110,15 @@ struct flagcxSymWindow {
   flagcxSymResourcePath resourcePath;
   bool hasFlatMapping; // true while a VMM flat mapping is active
   bool published;      // linked into comm->symWindows only after full commit
+  volatile uint32_t inSubmit; // local callers still enqueueing this window
   flagcxSymWindowState state;
   struct flagcxSymWindow *next; // intrusive link in comm->symWindows
   struct flagcxSymWindow
       *cleanupNext; // unpublished rollback retained for retry
 };
 
-// Public window deregistration is collective so every rank reports the same
-// MR/cleanup result. Communicator destruction is deliberately rank-local and
-// must not enter bootstrap rendezvous while another rank is still live.
+// Registration rollback may converge across ranks. Published public windows
+// are destroyed locally; communicator destruction also uses local cleanup.
 enum flagcxSymCleanupMode {
   flagcxSymCleanupCollective = 0,
   flagcxSymCleanupLocal = 1,
@@ -127,9 +145,32 @@ flagcxSymWindowCanUseLegacyIpc(const struct flagcxSymWindow *window) {
          !window->hasFlatMapping;
 }
 
+// Shared local/collective teardown; collective mode is used only by rollback.
+flagcxResult_t
+flagcxCommWindowDeregisterInternal(flagcxComm_t comm, flagcxWindow_t win,
+                                   flagcxMemAllocator_t allocator,
+                                   flagcxSymCleanupMode cleanupMode);
+
 flagcxResult_t flagcxSymWindowDeregister(
     flagcxHeteroComm_t comm, flagcxWindow_t win,
     flagcxSymCleanupMode mode = flagcxSymCleanupCollective);
+
+// Hold a published window while its local caller validates and enqueues work.
+static inline bool flagcxSymWindowBeginSubmit(flagcxSymWindow_t window) {
+  if (window == nullptr)
+    return false;
+  __atomic_add_fetch(&window->inSubmit, 1, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&window->state, __ATOMIC_ACQUIRE) ==
+      flagcxSymWindowPublished)
+    return true;
+  __atomic_sub_fetch(&window->inSubmit, 1, __ATOMIC_ACQ_REL);
+  return false;
+}
+
+static inline void flagcxSymWindowEndSubmit(flagcxSymWindow_t window) {
+  if (window != nullptr)
+    __atomic_sub_fetch(&window->inSubmit, 1, __ATOMIC_ACQ_REL);
+}
 
 // Publish only after every collective setup phase, including IPC fallback,
 // has converged successfully on all ranks.

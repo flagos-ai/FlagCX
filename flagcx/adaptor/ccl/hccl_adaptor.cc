@@ -113,11 +113,23 @@ flagcxResult_t hcclAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
 
 // TODO: unsupported
 flagcxResult_t hcclAdaptorCommFinalize(flagcxInnerComm_t comm) {
-  return flagcxUnhandledDeviceError;
+  (void)comm;
+  return flagcxNotSupported;
 }
 
 flagcxResult_t hcclAdaptorCommDestroy(flagcxInnerComm_t comm) {
-  return (flagcxResult_t)h2f_ret_map[HcclCommDestroy(comm->base)];
+  if (comm == NULL)
+    return flagcxInvalidArgument;
+  if (comm->base == NULL) {
+    free(comm);
+    return flagcxSuccess;
+  }
+  flagcxResult_t result =
+      (flagcxResult_t)h2f_ret_map[HcclCommDestroy(comm->base)];
+  if (result != flagcxSuccess)
+    return result;
+  free(comm);
+  return flagcxSuccess;
 }
 
 // TODO: unsupported
@@ -186,13 +198,27 @@ flagcxResult_t hcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
   return flagcxSuccess;
 }
 
-// TODO: unsupported
 flagcxResult_t hcclAdaptorMemAlloc(void **ptr, size_t size) {
-  return flagcxNotSupported;
+  // This HCCL stack exposes no ncclMemAlloc-style allocator, and the
+  // symmetric-window buffers handed back here are later exported through
+  // the CANN device adaptor's IPC bookkeeping, which only knows about
+  // allocations that went through cannAdaptorDeviceMalloc. Route the CCL
+  // allocation through the active device adaptor so both requirements are
+  // satisfied.
+  if (deviceAdaptor == nullptr || deviceAdaptor->deviceMalloc == nullptr) {
+    WARN("hcclAdaptorMemAlloc: device allocator is not available");
+    return flagcxInternalError;
+  }
+  return deviceAdaptor->deviceMalloc(ptr, size, flagcxMemDevice, nullptr);
 }
 
-// TODO: unsupported
-flagcxResult_t hcclAdaptorMemFree(void *ptr) { return flagcxNotSupported; }
+flagcxResult_t hcclAdaptorMemFree(void *ptr) {
+  if (deviceAdaptor == nullptr || deviceAdaptor->deviceFree == nullptr) {
+    WARN("hcclAdaptorMemFree: device deallocator is not available");
+    return flagcxInternalError;
+  }
+  return deviceAdaptor->deviceFree(ptr, flagcxMemDevice, nullptr);
+}
 
 // TODO: unsupported
 flagcxResult_t hcclAdaptorCommRegister(flagcxInnerComm_t comm, void *buff,

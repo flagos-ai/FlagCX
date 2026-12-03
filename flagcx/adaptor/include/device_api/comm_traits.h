@@ -29,12 +29,21 @@
 #include <cstddef>
 #include <cstdint>
 
+FLAGCX_HOST_DEVICE_INLINE constexpr bool
+flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
+  return mode == flagcxDevNetResourceSharingDevice ||
+         mode == flagcxDevNetResourceSharingBlock ||
+         mode == flagcxDevNetResourceSharingThread;
+}
+
 // Primary template — each backend provides a specialization.  Unified IR uses
 // only this backend-neutral contract:
 //   Comm: getRank(), getIntraRank(), getIntraSize(),
 //         isOneSidedTransportReady(), supportsDirectCounterAccess().
 //   Net:  signal/wait/read/reset completion semantics plus the transport
-//         operations. Internal completion word width belongs to the backend.
+//         operations, an optional resource sharing constructor argument and
+//         getResourceSharingMode(). Internal completion word width belongs
+//         to the backend.
 // The IR layer must not inspect backend storage fields or derive slot offsets.
 template <typename Impl>
 struct CommTraits;
@@ -152,6 +161,8 @@ struct Barrier;
 // Vendor specializations + DeviceAPI selection
 #if defined(USE_NVIDIA_ADAPTOR)
 #include "nvidia_comm_traits.h"
+#elif defined(USE_PPU_ADAPTOR)
+#include "ppu_comm_traits.h"
 #elif defined(USE_DU_ADAPTOR)
 #include "du_comm_traits.h"
 #elif defined(USE_SUNRISE_ADAPTOR)
@@ -161,7 +172,18 @@ struct Barrier;
 #elif defined(USE_ILUVATAR_ADAPTOR)
 #include "iluvatar_comm_traits.h"
 #elif defined(USE_ENFLAME_ADAPTOR)
+#ifdef FLAGCX_ENFLAME_DEVICE_API
 #include "enflame_comm_traits.h"
+#else
+#include "default_comm_traits.h"
+using DeviceAPI = CommTraits<DefaultBackend<EnflamePlatform>>;
+#endif
+#elif defined(USE_MUSA_ADAPTOR)
+#include "musa_comm_traits.h"
+#elif defined(USE_METAX_ADAPTOR)
+#include "metax_comm_traits.h"
+#elif defined(USE_ASCEND_ADAPTOR)
+#include "ascend_comm_traits.h"
 #else
 #include "default_comm_traits.h"
 using DeviceAPI = CommTraits<DefaultBackend<DefaultPlatform>>;

@@ -187,12 +187,20 @@ flagcxResult_t topsAdaptorStreamWaitEvent(flagcxStream_t stream,
 
 flagcxResult_t topsAdaptorEventCreate(flagcxEvent_t *event,
                                       flagcxEventType_t eventType) {
-  (*event) = NULL;
-  flagcxCalloc(event, 1);
+  if (event == NULL)
+    return flagcxInvalidArgument;
+  *event = NULL;
+  flagcxEvent_t wrapper = (flagcxEvent_t)calloc(1, sizeof(struct flagcxEvent));
+  if (wrapper == NULL)
+    return flagcxSystemError;
   const unsigned int flags = (eventType == flagcxEventDefault)
                                  ? topsEventDefault
                                  : topsEventDisableTiming;
-  DEVCHECK(topsEventCreateWithFlags(&((*event)->base), flags));
+  if (topsEventCreateWithFlags(&wrapper->base, flags) != topsSuccess) {
+    free(wrapper);
+    return flagcxUnhandledDeviceError;
+  }
+  *event = wrapper;
   return flagcxSuccess;
 }
 
@@ -304,7 +312,7 @@ flagcxResult_t topsAdaptorGetDeviceProperties(struct flagcxDevProps *props,
     return flagcxInvalidArgument;
   }
 
-  topsDeviceProp devProp;
+  topsDevicePropCompat_t devProp;
   DEVCHECK(topsGetDeviceProperties(&devProp, dev));
   strncpy(props->name, devProp.name, sizeof(props->name) - 1);
   props->name[sizeof(props->name) - 1] = '\0';
@@ -320,7 +328,7 @@ flagcxResult_t topsAdaptorGetDevicePciBusId(char *pciBusId, int len, int dev) {
     return flagcxInvalidArgument;
   }
   // TOPS uses topsGetDeviceProperties to get PCI bus ID
-  topsDeviceProp devProp;
+  topsDevicePropCompat_t devProp;
   DEVCHECK(topsGetDeviceProperties(&devProp, dev));
   snprintf(pciBusId, len, "%04x:%02x:%02x.%01x", devProp.pciDomainID,
            devProp.pciBusID, devProp.pciDeviceID, devProp.pciFunctionID);

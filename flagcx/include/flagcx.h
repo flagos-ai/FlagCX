@@ -7,7 +7,7 @@
 /* FlagCX API version — compile-time checks for consumers.
  * Bump MAJOR for breaking changes, MINOR for new APIs, PATCH for fixes. */
 #define FLAGCX_VERSION_MAJOR 0
-#define FLAGCX_VERSION_MINOR 13
+#define FLAGCX_VERSION_MINOR 14
 #define FLAGCX_VERSION_PATCH 0
 #define FLAGCX_VERSION_CODE                                                    \
   (FLAGCX_VERSION_MAJOR * 10000 + FLAGCX_VERSION_MINOR * 100 +                 \
@@ -258,10 +258,30 @@ flagcxResult_t flagcxCommDeregister(const flagcxComm_t comm, void *handle,
 #endif
 
 /* Window registration flags */
-#define FLAGCX_WIN_DEFAULT 0x00
-#define FLAGCX_WIN_COLL_SYMMETRIC 0x01
+#define FLAGCX_WIN_ASYMMETRIC 0x00
+#define FLAGCX_WIN_SYMMETRIC 0x01
+// Compatibility name for the symmetric mode.
+#define FLAGCX_WIN_COLL_SYMMETRIC FLAGCX_WIN_SYMMETRIC
 
-/* Register/Deregister user buffer for symmetric operation */
+/* Window modes are mutually exclusive values, not independent capability bits.
+ * ASYMMETRIC uses node-local IPC peer pointers on the hetero Default backend;
+ * SYMMETRIC requires node-local symmetric mappings. Both prepare NET for remote
+ * nodes. Homo vendor backends support only SYMMETRIC. No automatic downgrade
+ * between modes is performed. FLAGCX_VMM_ENABLE=0 disables SYMMETRIC requests
+ * for every backend; enabling VMM does not select a mode or make an arbitrary
+ * backing allocation IPC-compatible. Registration is
+ * collective. Deregistration releases this rank's Window resources locally;
+ * callers must finish local device work and ensure remote accesses to this
+ * rank's buffer have completed before deregistration. Deregistration does not
+ * close IPC mappings held by other ranks. The caller must keep the backing
+ * allocation alive until every rank that imported it has closed its mapping.
+ * Participating ranks can deregister locally, then use an application-level
+ * barrier before releasing their backing allocations.
+ * Deregistration never frees the user backing allocation. Destroy all DevMem
+ * views of this Window first. A close/free failure or InProgress retains the
+ * Window and completed cleanup progress for retry; it cannot create new views.
+ * A successfully deregistered Window handle is empty and may be passed to a
+ * later register call on the same communicator. */
 #ifdef __cplusplus
 flagcxResult_t
 flagcxCommWindowRegister(flagcxComm_t comm, void *buff, size_t size,
@@ -307,15 +327,25 @@ flagcxResult_t flagcxGetUniqueId(flagcxUniqueId_t uniqueId);
 flagcxResult_t flagcxCommInitRank(flagcxComm_t *comm, int nranks,
                                   flagcxUniqueId_t commId, int rank);
 
-/* Finalize a communicator. flagcxCommFinalize flushes all issued
- * communications, and marks communicator state as flagcxInProgress. The state
- * will change to flagcxSuccess when the communicator is globally quiescent and
- * related resources are freed; then, calling flagcxCommDestroy can locally free
- * the rest of the resources (e.g. communicator itself) without blocking. */
+/* Before lifecycle calls, complete all user streams, Device API kernels and
+ * graph replays that access this communicator or its buffers. Do not submit
+ * concurrently with Finalize/Destroy or invoke them inside an open group.
+ * Finalize rejects new submissions, drains internal producers, closes imports,
+ * and collectively confirms internal IPC closure before native SDK Finalize.
+ * Internal backing stays owned until Destroy; external backing stays
+ * user-owned. There is no per-operation work tracker or device-wide
+ * synchronization. All ranks in a FlagCX IPC domain must enter/retry unfinished
+ * Finalize in the same order, including ranks with no local allocation. On
+ * Success, repeated Finalize is a local no-op. On error/InProgress the handle
+ * and saved cleanup progress remain available for retry; the communicator stays
+ * closed. Native SDK Finalize support and its asynchronous progress rules still
+ * apply. */
 flagcxResult_t flagcxCommFinalize(flagcxComm_t comm);
 
-/* Frees local resources associated with communicator object.
-   The comm pointer is invalidated and must not be accessed after this call. */
+/* Calls Finalize if necessary, then releases local backing and other owners.
+ * After successful Finalize, FlagCX adds no cross-rank shutdown exchanges;
+ * native SDK Destroy retains its own platform restrictions. Only Success
+ * consumes comm. On error/InProgress, retain the pointer and retry Destroy. */
 flagcxResult_t flagcxCommDestroy(flagcxComm_t comm);
 
 /* Frees resources associated with communicator object and aborts any operations
@@ -554,7 +584,10 @@ flagcxResult_t flagcxRecv(void *recvbuff, size_t count,
  *
  * These operations require prior registration via flagcxOneSideRegister or
  * flagcxCommWindowRegister. They are only supported on heterogeneous
- * communicators backed by an RDMA-capable net adaptor.
+ * communicators backed by an RDMA-capable net adaptor. For raw MR-index APIs,
+ * callers must stop submitting work that references a Window before that
+ * Window is deregistered. Direct device access to its peer mapping must also
+ * be complete before local Window deregistration.
  */
 
 /* Register a signal buffer for one-sided RDMA operations.
@@ -590,9 +623,9 @@ flagcxResult_t flagcxGet(flagcxComm_t comm, int peer, size_t srcOffset,
  * makes the destination device-visible. A successful operation also advances
  * the RMA completion counter once, after data movement has completed.
  * localbuff must belong to a live symmetric window. flags is reserved (0).
- * Keep both windows registered until stream completion (or the corresponding
- * completion-counter advance); the peer must likewise keep its source window
- * valid until the read has finished. */
+ * The local and peer backing allocations must remain valid until the read
+ * finishes. All such operations must complete before either rank deregisters
+ * its Window. */
 flagcxResult_t flagcxGetAsync(void *localbuff, size_t count,
                               flagcxDataType_t datatype, int peer,
                               flagcxWindow_t peerWin, size_t peerWinOffset,

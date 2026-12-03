@@ -193,6 +193,43 @@ def test_sendrecv():
         handle.wait()
         print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
 
+def test_pair_teardown():
+    # Only P2P initializes this backend in homogeneous mode. The main native
+    # communicator remains absent, and each rank inserts pairs in a different
+    # local order before the common numeric shutdown order is exercised.
+    device = torch.device(dev_name, int(os.environ["LOCAL_RANK"]))
+    control = dist.new_group(backend="gloo")
+    group = dist.new_group(backend=f"cpu:gloo,{dev_name}:flagcx")
+    edges = [(a, b) for a in range(WORLD_SIZE) for b in range(a + 1, WORLD_SIZE)]
+    edges = edges[1::2] + edges[::2]
+    for low, high in edges:
+        if MY_RANK in (low, high):
+            peer = high if MY_RANK == low else low
+            send = torch.full((8,), MY_RANK, device=device, dtype=torch.int32)
+            recv = torch.empty_like(send)
+            operations = [dist.P2POp(dist.isend, send, peer, group=group),
+                          dist.P2POp(dist.irecv, recv, peer, group=group)]
+            for work in dist.batch_isend_irecv(operations):
+                work.wait()
+            torch.testing.assert_close(recv.cpu(), torch.full((8,), peer, dtype=torch.int32))
+        dist.barrier(group=control)
+    backend = group._get_backend(device)
+    closed_input = torch.empty(8, device=device)
+    flagcx.shutdown_backend(backend)
+    for submit in (backend.barrier,
+                   lambda: backend.allreduce_coalesced([closed_input])):
+        try:
+            submit()
+        except RuntimeError as error:
+            assert "has been shut down" in str(error), str(error)
+        else:
+            raise AssertionError("Closed FlagCX backend accepted new work")
+    # Repeated shutdown must not consume any native owner twice.
+    flagcx.shutdown_backend(backend)
+    dist.destroy_process_group(group)
+    dist.destroy_process_group(control)
+
+
 def test_allgather():
     if torch.cuda.is_available():
         # Create tensors
@@ -202,9 +239,9 @@ def test_allgather():
         z[0] = MY_RANK
 
         # Perform allgather with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before _all_gather_base with FLAGCX_GROUP1: z = {z}, y = {y}")
-        dist._all_gather_base(y, z, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after _all_gather_base with FLAGCX_GROUP1: z = {z}, y = {y}")
+        print(f"rank {MY_RANK} before all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
+        dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
+        print(f"rank {MY_RANK} after all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
         z_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
         print(f"rank {MY_RANK} before all_gather with FLAGCX_GROUP1: z = {z}, z_list = {z_list}")
         dist.all_gather(z_list, z, group=FLAGCX_GROUP1)
@@ -260,9 +297,9 @@ def test_reducescatter():
         print(f"rank {MY_RANK} after reduce_scatter with FLAGCX_GROUP1: x_list = {x_list}, z = {z}")
         for i in range(WORLD_SIZE):
             x[i] = MY_RANK
-        print(f"rank {MY_RANK} before _reduce_scatter_base with FLAGCX_GROUP1: x = {x}, z = {z}")
-        dist._reduce_scatter_base(z, x, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after _reduce_scatter_base with FLAGCX_GROUP1: x = {x}, z = {z}")
+        print(f"rank {MY_RANK} before reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
+        dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
+        print(f"rank {MY_RANK} after reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
 
         # Perform reduce_scatter_coalesced with FLAGCX_GROUP1
         x = torch.rand(WORLD_SIZE).cuda()
@@ -285,6 +322,9 @@ def test_reducescatter():
 
 
 def test_gather():
+    if os.environ.get("FLAGCX_TORCH_SKIP_GATHER") == "1":
+        print("SKIP gather: backend does not support this collective")
+        return
     if torch.cuda.is_available():
         # Create tensors
         x = torch.rand(WORLD_SIZE).cuda()
@@ -380,6 +420,8 @@ def test_all():
             print(f"[SKIP] PyTorch API operation {name} is excluded for this run", flush=True)
             continue
         operation()
+    if "sendrecv" not in skipped:
+        test_pair_teardown()
 
 dict_op_to_test = {
     "broadcast": test_broadcast,
