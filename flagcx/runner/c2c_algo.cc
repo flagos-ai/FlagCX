@@ -1,10 +1,140 @@
 #include "c2c_algo.h"
 #include "c2c_ir.h"
 #include "coll_proxy_transport.h"
+#include "proxy.h"
+#include "runner.h"
 #include "runner_result.h"
 #include <cstdint>
 #include <cstdlib>
+#include <sched.h>
 #include <stdlib.h>
+
+static flagcxResult_t pollC2cNativeSubmission(struct flagcxC2cResources *owner,
+                                              flagcxComm_t comm) {
+  if (!owner->nativePending)
+    return flagcxSuccess;
+  struct flagcxCCLAdaptor *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  if (adaptor->commGetAsyncError == NULL)
+    return flagcxNotSupported;
+  flagcxInnerComm_t handles[2] = {comm->homoComm, comm->homoInterComm};
+  bool pending = false, queried = false;
+  for (int i = 0; i < 2; ++i) {
+    if (handles[i] == NULL || (i == 1 && handles[i] == handles[0]))
+      continue;
+    queried = true;
+    flagcxResult_t async = flagcxInProgress;
+    flagcxResult_t result = adaptor->commGetAsyncError(handles[i], &async);
+    FLAGCXCHECK(result);
+    if (result == flagcxInProgress)
+      return result;
+    FLAGCXCHECK(async);
+    if (async == flagcxInProgress)
+      pending = true;
+  }
+  if (!queried)
+    return flagcxNotSupported;
+  if (pending)
+    return flagcxInProgress;
+  owner->nativePending = false;
+  return flagcxSuccess;
+}
+
+static flagcxResult_t finishC2cNativeGroup(struct flagcxC2cResources *owner,
+                                           flagcxComm_t comm) {
+  flagcxResult_t result = cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd();
+  owner->nativePending = result == flagcxInProgress;
+  FLAGCXCHECK(result);
+  // A stream drain is meaningful only after the SDK has enqueued the group.
+  // Leave pending ownership intact if querying submission completion fails.
+  while (owner->nativePending) {
+    result = pollC2cNativeSubmission(owner, comm);
+    FLAGCXCHECK(result);
+    if (result == flagcxInProgress)
+      sched_yield();
+  }
+  return flagcxSuccess;
+}
+
+// Private scratch must outlive its users even when native submission succeeds:
+// deviceFree is not stream ordered on every backend. Failed cleanup retains
+// this concrete owner without completion events or work tracker records.
+static flagcxResult_t releaseC2cResources(struct flagcxC2cResources *owner,
+                                          flagcxComm_t comm) {
+  {
+    flagcxResult_t result = pollC2cNativeSubmission(owner, comm);
+    FLAGCXCHECK(result);
+    if (result == flagcxInProgress)
+      return result;
+  }
+  if (owner->needDrain && !owner->userDrained) {
+    {
+      flagcxResult_t cleanupStatus =
+          (deviceAdaptor->streamSynchronize(owner->userStream));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    owner->userDrained = true;
+    owner->userStream = NULL;
+  }
+  if (owner->needDrain && !owner->privateDrained &&
+      owner->privateStream != NULL) {
+    {
+      flagcxResult_t cleanupStatus =
+          (deviceAdaptor->streamSynchronize(owner->privateStream));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    owner->privateDrained = true;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxProxyScratchReady(comm->heteroComm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (owner->scratch != NULL) {
+    // The caller may have destroyed its completed stream before this retry.
+    // Keep any stream-ordered free on the private stream owned by this record.
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
+          owner->scratch, flagcxMemDevice, owner->privateStream));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    owner->scratch = NULL;
+  }
+  if (owner->privateStream != NULL) {
+    {
+      flagcxResult_t cleanupStatus =
+          (deviceAdaptor->streamDestroy(owner->privateStream));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    owner->privateStream = NULL;
+  }
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxC2cDrainPendingResources(flagcxComm_t comm) {
+  if (comm == NULL)
+    return flagcxInvalidArgument;
+  while (comm->pendingC2cResources != NULL) {
+    struct flagcxC2cResources *owner = comm->pendingC2cResources;
+    {
+      flagcxResult_t cleanupStatus = (releaseC2cResources(owner, comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    comm->pendingC2cResources = owner->next;
+    free(owner);
+  }
+  return flagcxSuccess;
+}
 
 // GCD using Euclidean algorithm
 inline int gcd(int a, int b) {
@@ -2331,7 +2461,9 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
                                          size_t *recvCounts, size_t *rDispls) {
   // Planner stages synchronize before continuing, but an outer group defers
   // their Hetero work until after execute returns.
-  if (flagcxGetGroupDepth() > 0)
+  // C2C planners do not support an outer group. A native group opened with
+  // NULL or another Comm also postpones the SDK's nested submissions.
+  if (flagcxGroupIsOpen())
     return flagcxInvalidUsage;
 
   // redOp validation
@@ -2408,6 +2540,15 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
     strategyFound_ = 1;
   }
 
+  {
+    flagcxResult_t cleanupStatus = (flagcxC2cDrainPendingResources(comm_));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  struct flagcxC2cResources *owner = NULL;
+  FLAGCXCHECK(flagcxCalloc(&owner, 1));
+  owner->userStream = stream;
   scratchBuffer_ = nullptr;
   flagcxStream_t hetStream = nullptr;
   const int homoRoot = root >= 0 ? comm_->globalRank2HomoRank[root] : -1;
@@ -2447,9 +2588,7 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
             ? const_cast<void *>(sendbuff)
             : recvTmpBuff;
 
-    flagcxStream_t createdStream = nullptr;
-    FLAGCXCHECK(deviceAdaptor->streamCreate(&createdStream));
-    hetStream = createdStream;
+    FLAGCXCHECK(deviceAdaptor->streamCreate(&hetStream));
 
     // execute sequential preHomoFunc steps
     FLAGCXCHECK(flagcxRunnerRunGroup(
@@ -2467,7 +2606,7 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
           }
           return flagcxSuccess;
         },
-        [&]() { return cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd(); }));
+        [&]() { return finishC2cNativeGroup(owner, comm_); }));
     FLAGCXCHECK(deviceAdaptor->streamSynchronize(stream));
 
     if (refreshFunc_.bufftype_ == -1) {
@@ -2498,7 +2637,7 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
             }
             return flagcxSuccess;
           },
-          [&]() { return cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd(); }));
+          [&]() { return finishC2cNativeGroup(owner, comm_); }));
 
       FLAGCXCHECK(flagcxRunnerRunGroup(
           []() { return flagcxHeteroGroupStart(); },
@@ -2572,7 +2711,7 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
             }
             return flagcxSuccess;
           },
-          [&]() { return cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd(); }));
+          [&]() { return finishC2cNativeGroup(owner, comm_); }));
 
       const int step = nPipePreSteps_ + nSeqInterSteps_ + s;
       FLAGCXCHECK(flagcxRunnerRunGroup(
@@ -2626,28 +2765,23 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
           }
           return flagcxSuccess;
         },
-        [&]() { return cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd(); }));
+        [&]() { return finishC2cNativeGroup(owner, comm_); }));
 
     return flagcxSuccess;
   }();
 
-  if (result != flagcxSuccess) {
-    flagcxRunnerRecordFirstError(deviceAdaptor->streamSynchronize(stream),
-                                 &result);
-    if (hetStream != nullptr) {
-      flagcxRunnerRecordFirstError(deviceAdaptor->streamSynchronize(hetStream),
-                                   &result);
-    }
+  owner->scratch = scratchBuffer_;
+  owner->privateStream = hetStream;
+  owner->needDrain = result != flagcxSuccess || owner->scratch != NULL;
+  flagcxResult_t cleanup = releaseC2cResources(owner, comm_);
+  scratchBuffer_ = NULL;
+  if (cleanup != flagcxSuccess) {
+    owner->next = comm_->pendingC2cResources;
+    comm_->pendingC2cResources = owner;
+  } else {
+    free(owner);
   }
-  if (scratchBuffer_ != nullptr) {
-    flagcxRunnerRecordFirstError(
-        deviceAdaptor->deviceFree(scratchBuffer_, flagcxMemDevice, stream),
-        &result);
-    scratchBuffer_ = nullptr;
-  }
-  if (hetStream != nullptr) {
-    flagcxRunnerRecordFirstError(deviceAdaptor->streamDestroy(hetStream),
-                                 &result);
-  }
+  if (result == flagcxSuccess)
+    result = cleanup;
   return result;
 }

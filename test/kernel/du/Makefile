@@ -58,5 +58,10 @@ $(OBJDIR)/dlink.o $(OBJDIR)/dlink_api.o $(OBJDIR)/dlink_ir.o:
 clean:
 	@rm -rf $(BUILDDIR)
 
+
 # Absolute source paths let consumer Makefiles include these dependencies too.
 -include $(OBJDIR)/device_api.d $(OBJDIR)/device_ir.d
+
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
+    ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
+

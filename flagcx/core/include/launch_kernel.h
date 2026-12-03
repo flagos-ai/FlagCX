@@ -8,6 +8,7 @@
 #include "param.h"
 #include "topo.h"
 #include "utils.h"
+#include <array>
 #include <dlfcn.h>
 #include <getopt.h>
 #include <iomanip>
@@ -15,13 +16,63 @@
 #include <math.h>
 #include <memory.h>
 #include <mutex>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
+struct flagcxHostSemaphore;
+struct flagcxGroupCallback {
+  struct flagcxGroupCallback *next;
+  struct flagcxHostSemaphore *semaphore;
+  int submitted, finished;
+};
+
 struct flagcxSemaphore {
+  flagcxResult_t initResult = flagcxSuccess;
+  bool notificationSealed = true, notificationCancelled = false;
+  flagcxResult_t notificationError = flagcxSuccess;
+  pthread_mutex_t notificationMutex = PTHREAD_MUTEX_INITIALIZER;
+  flagcxStream_t ownedDefaultStream = NULL;
+  // Borrowed only by the builder; retirement never dereferences these wrappers.
+  std::vector<flagcxStream_t> notificationStreams;
+  void prepareNotifications() { notificationSealed = false; }
+  void sealNotifications() {
+    __atomic_store_n(&notificationSealed, true, __ATOMIC_RELEASE);
+  }
+  bool isCancelled() {
+    return __atomic_load_n(&notificationCancelled, __ATOMIC_ACQUIRE);
+  }
+  bool isSealed() {
+    return __atomic_load_n(&notificationSealed, __ATOMIC_ACQUIRE);
+  }
+  virtual void cancelNotifications(flagcxResult_t error = flagcxRemoteError);
+  virtual flagcxResult_t drainNotifications();
+  virtual flagcxResult_t captureCancellationCompletion(flagcxStream_t) {
+    return flagcxSuccess;
+  }
+  virtual flagcxResult_t release() {
+    {
+      flagcxResult_t cleanupStatus = (drainNotifications());
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    return releaseDefaultStream();
+  }
+  flagcxResult_t releaseDefaultStream();
+  void recordNotificationError(flagcxResult_t error) {
+    if (error == flagcxSuccess || error == flagcxInProgress)
+      return;
+    flagcxResult_t expected = flagcxSuccess;
+    __atomic_compare_exchange_n(&notificationError, &expected, error, false,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  }
+  flagcxResult_t getNotificationError() {
+    return __atomic_load_n(&notificationError, __ATOMIC_ACQUIRE);
+  }
   flagcxSemaphore() = default;
-  virtual ~flagcxSemaphore() = default;
+  virtual ~flagcxSemaphore() { pthread_mutex_destroy(&notificationMutex); }
 
   virtual flagcxEvent_t getEvent() = 0;
   virtual void signalStart() = 0;
@@ -42,6 +93,8 @@ struct flagcxSemaphore {
 
 // Host semaphore derived class
 struct flagcxHostSemaphore : public flagcxSemaphore {
+  int callbacks = 0, callbackStarted = 0;
+  struct flagcxGroupCallback *callbackContexts = NULL;
   int counter;                              // total ops
   std::unordered_map<int, int> stepInfo;    // opId -> sigalId
   std::vector<std::pair<int, int>> signals; // [curStep, nSteps]
@@ -55,15 +108,16 @@ struct flagcxHostSemaphore : public flagcxSemaphore {
     signals.reserve(FLAGCX_SIGNALS_PER_SEMAPHORE);
     events.reserve(FLAGCX_SIGNALS_PER_SEMAPHORE);
   }
-  ~flagcxHostSemaphore() override {
-    for (auto event : events) {
-      deviceAdaptor->eventDestroy(event);
-    }
-  }
+  ~flagcxHostSemaphore() override { (void)release(); }
+  flagcxResult_t release() override;
+  flagcxResult_t drainNotifications() override;
+  void runCallback();
   flagcxEvent_t getEvent() override {
     events.push_back(nullptr);
     auto &event = events.back();
-    deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
+    initResult = deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
+    if (initResult != flagcxSuccess)
+      return NULL;
     return event;
   }
   void signalStart() override {
@@ -101,12 +155,15 @@ struct flagcxHostSemaphore : public flagcxSemaphore {
     return (signals[it->second].first >= step);
   }
   int pollEnd() override {
-    return (__atomic_load_n(&counter, __ATOMIC_ACQUIRE) == 0);
+    return isSealed() &&
+           (isCancelled() ||
+            __atomic_load_n(&counter, __ATOMIC_ACQUIRE) == 0) &&
+           __atomic_load_n(&callbacks, __ATOMIC_ACQUIRE) == 0;
   }
   void wait() override {
     int nDone = 0;
     int nOps = __atomic_load_n(&counter, __ATOMIC_ACQUIRE);
-    while (nDone < nOps) {
+    while (nDone < nOps && !isCancelled()) {
       for (auto it = stepInfo.begin(); it != stepInfo.end(); ++it) {
         if (__atomic_load_n(&signals[it->second].first, __ATOMIC_ACQUIRE) ==
             __atomic_load_n(&signals[it->second].second, __ATOMIC_ACQUIRE)) {
@@ -116,28 +173,36 @@ struct flagcxHostSemaphore : public flagcxSemaphore {
       }
       sched_yield();
     }
+    frozen = false; // Last publication follows every access to semaphore state.
     __atomic_store_n(&counter, 0, __ATOMIC_RELEASE);
-    frozen = false; // unfreeze: allow addCounter for next round
   }
 };
 
 // Used for flagcxDeviceSemaphore to manage a buffer pool
 struct flagcxDeviceSemaphoreBufferPool {
-  int capacity;          // total slots
-  int slotId;            // slot index in the pool
-  int *signalsPool;      // Host-mapped memory region
-  void *dSignalsPool;    // Device alias
-  flagcxEvent_t *events; // store first event of each semaphore
+  struct Chunk {
+    Chunk *next;
+    int first, capacity, allocated;
+    int *signals, *inUse;
+    void *dSignals;
+  };
+  int capacity;
+  Chunk *chunks, *pending;
+  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
   flagcxDeviceSemaphoreBufferPool();
   ~flagcxDeviceSemaphoreBufferPool();
-  int getSlotId();
-  void initialize();
-  void setEvent(int id, flagcxEvent_t event);
+  flagcxResult_t getSlotId(int *id);
+  flagcxResult_t releaseSlot(int id);
+  flagcxResult_t clear();
   int *getHostPtr(int id);
   void *getDevicePtr(int id);
+
+private:
+  flagcxResult_t grow();
+  Chunk *findChunk(int id);
 };
-static flagcxDeviceSemaphoreBufferPool deviceSemaphoreBufferPool;
+extern flagcxDeviceSemaphoreBufferPool deviceSemaphoreBufferPool;
 
 struct flagcxStreamValueBufferPool {
   struct Chunk {
@@ -164,6 +229,7 @@ extern flagcxStreamValueBufferPool streamValueBufferPool;
 // Probe on a private stream before group operations are submitted. Results are
 // cached for the current adaptor and device until the adaptor is unloaded.
 flagcxResult_t flagcxStreamValueSupported(bool *supported);
+flagcxResult_t flagcxStreamValueProbeCleanup();
 void flagcxClearStreamValueProbeCache();
 
 // Device semaphore derived class
@@ -177,32 +243,39 @@ struct flagcxDeviceSemaphore : public flagcxSemaphore {
   std::map<int, int> nSteps;  // total steps of each op
   std::vector<flagcxEvent_t> events;
 
+  bool completionArmed = false, completionDrained = false;
+  bool notificationAttempted = false;
+  pthread_mutex_t signalMutex = PTHREAD_MUTEX_INITIALIZER;
   flagcxDeviceSemaphore() {
-    if (deviceSemaphoreBufferPool.capacity == -1) {
-      deviceSemaphoreBufferPool.initialize();
-    }
+    slotId = -1;
     opOffset = 0;
-    slotId = deviceSemaphoreBufferPool.getSlotId();
-    signals = deviceSemaphoreBufferPool.getHostPtr(slotId);
-    dSignals = deviceSemaphoreBufferPool.getDevicePtr(slotId);
-    headEvent = nullptr;
+    initResult = deviceSemaphoreBufferPool.getSlotId(&slotId);
+    signals = initResult == flagcxSuccess
+                  ? deviceSemaphoreBufferPool.getHostPtr(slotId)
+                  : NULL;
+    dSignals = initResult == flagcxSuccess
+                   ? deviceSemaphoreBufferPool.getDevicePtr(slotId)
+                   : NULL;
+    headEvent = NULL;
+    if (initResult == flagcxSuccess && (signals == NULL || dSignals == NULL))
+      initResult = flagcxSystemError;
   }
   ~flagcxDeviceSemaphore() override {
-    // Clear event in the pool
-    deviceSemaphoreBufferPool.setEvent(slotId, nullptr);
-    for (auto event : events) {
-      deviceAdaptor->eventDestroy(event);
-    }
+    (void)release();
+    pthread_mutex_destroy(&signalMutex);
   }
+  flagcxResult_t release() override;
+  void cancelNotifications(flagcxResult_t error = flagcxRemoteError) override;
+  flagcxResult_t drainNotifications() override;
+  flagcxResult_t captureCancellationCompletion(flagcxStream_t stream) override;
   flagcxEvent_t getEvent() override {
-    events.push_back(nullptr);
-    auto &event = events.back();
-    deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
-    // Set the first event to the pool
-    if (events.size() == 1) {
+    events.push_back(NULL);
+    flagcxEvent_t &event = events.back();
+    initResult = deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
+    if (initResult != flagcxSuccess)
+      return NULL;
+    if (events.size() == 1)
       headEvent = event;
-      deviceSemaphoreBufferPool.setEvent(slotId, event);
-    }
     return event;
   }
   // Since the device kernel handles the signaling,
@@ -210,6 +283,11 @@ struct flagcxDeviceSemaphore : public flagcxSemaphore {
   void signalStart() override {}
   void *getSignals() override { return dSignals; }
   void subCounter(int opId = 0) override {
+    pthread_mutex_lock(&signalMutex);
+    if (isCancelled()) {
+      pthread_mutex_unlock(&signalMutex);
+      return;
+    }
     assert(curStep.find(opId) != curStep.end());
     assert(nSteps.find(opId) != nSteps.end());
     if (signals[curStep[opId]] + 1 == signals[nSteps[opId]]) {
@@ -218,6 +296,7 @@ struct flagcxDeviceSemaphore : public flagcxSemaphore {
     } else {
       __atomic_fetch_add(signals + curStep[opId], 1, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&signalMutex);
   }
   void addCounter(int opId = 0) override {
     if (nSteps.find(opId) != nSteps.end()) {
@@ -243,8 +322,21 @@ struct flagcxDeviceSemaphore : public flagcxSemaphore {
     return (__atomic_load_n(signals + curStep[opId], __ATOMIC_ACQUIRE) >= step);
   }
   int pollEnd() override {
-    return (__atomic_load_n(signals + FLAGCX_SIGNAL_COUNTER_OFFSET,
-                            __ATOMIC_ACQUIRE) == 0);
+    if (!isSealed())
+      return 0;
+    if (__atomic_load_n(&completionDrained, __ATOMIC_ACQUIRE))
+      return 1;
+    if (isCancelled())
+      return 0;
+    if (notificationStreams.empty())
+      return 1;
+    if (!__atomic_load_n(&completionArmed, __ATOMIC_ACQUIRE))
+      return 0;
+    if (getCounter() != 0)
+      return 0;
+    flagcxResult_t result = deviceAdaptor->eventQuery(headEvent);
+    recordNotificationError(result);
+    return result == flagcxSuccess;
   }
   // Since the device kernel handles the signaling,
   // host-side wait is intentionally no-op and not needed
@@ -252,7 +344,6 @@ struct flagcxDeviceSemaphore : public flagcxSemaphore {
 };
 
 struct flagcxStreamValueSemaphore : public flagcxSemaphore {
-  flagcxResult_t initResult;
   int counter;
   uint64_t *signals;
   void *dSignals;
@@ -263,29 +354,20 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   std::map<int, int> stepInfo;
   std::vector<std::pair<int, int>> steps;
   std::vector<flagcxEvent_t> events;
-
   flagcxStreamValueSemaphore()
-      : initResult(flagcxSuccess), counter(0), signals(nullptr),
-        dSignals(nullptr), completionEvent(nullptr), completionState(0),
-        completionUnsafe(false) {
+      : counter(0), signals(nullptr), dSignals(nullptr),
+        completionEvent(nullptr), completionState(0), completionUnsafe(false) {
     initResult = streamValueBufferPool.acquire(&signals, &dSignals);
   }
-  ~flagcxStreamValueSemaphore() override {
-    // A failed synchronization may leave GPU work using the event or slot.
-    // Keep both allocated so the pool cannot hand the slot out again.
-    if (completionUnsafe)
-      return;
-    if (completionEvent != nullptr) {
-      deviceAdaptor->eventDestroy(completionEvent);
-    }
-    for (auto event : events) {
-      deviceAdaptor->eventDestroy(event);
-    }
-    streamValueBufferPool.release(signals);
-  }
+  ~flagcxStreamValueSemaphore() override { (void)release(); }
+  flagcxResult_t release() override;
+  flagcxResult_t drainNotifications() override;
+  void cancelNotifications(flagcxResult_t error = flagcxRemoteError) override;
+  flagcxResult_t captureCancellationCompletion(flagcxStream_t stream) override;
 
   flagcxResult_t enqueueCompletion(flagcxStream_t launchStream);
   void markCompletionDrained() {
+    __atomic_store_n(&completionUnsafe, false, __ATOMIC_RELEASE);
     __atomic_store_n(&completionState, 2, __ATOMIC_RELEASE);
   }
   void markCompletionUnsafe() { completionUnsafe = true; }
@@ -293,23 +375,14 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   flagcxEvent_t getEvent() override {
     events.push_back(nullptr);
     auto &event = events.back();
-    deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
+    initResult = deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
+    if (initResult != flagcxSuccess)
+      return NULL;
     return event;
   }
   void signalStart() override {}
   void *getSignals() override { return dSignals; }
-  void subCounter(int opId = 0) override {
-    auto it = stepInfo.find(opId);
-    assert(it != stepInfo.end());
-    const int idx = it->second;
-    const int previous =
-        __atomic_fetch_add(&steps[idx].first, 1, __ATOMIC_ACQ_REL);
-    if (previous + 1 == __atomic_load_n(&steps[idx].second, __ATOMIC_ACQUIRE)) {
-      if (__atomic_sub_fetch(&counter, 1, __ATOMIC_ACQ_REL) == 0) {
-        __atomic_store_n(signals + 1, uint64_t(1), __ATOMIC_RELEASE);
-      }
-    }
-  }
+  void subCounter(int opId = 0) override;
   void addCounter(int opId = 0) override {
     auto it = stepInfo.find(opId);
     if (it != stepInfo.end()) {
@@ -333,6 +406,7 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   void wait() override {}
 };
 
+flagcxResult_t flagcxReleaseSemaphore(std::shared_ptr<flagcxSemaphore> *owner);
 void cpuAsyncKernel(void *args);
 extern flagcxLaunchFunc_t deviceAsyncKernel;
 

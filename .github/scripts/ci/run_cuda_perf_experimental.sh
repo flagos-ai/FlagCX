@@ -3,6 +3,8 @@
 set -euo pipefail
 
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
+source "$project_root/.github/scripts/ci/timeouts.sh"
+export FLAGCX_CI_MPI_TIMEOUT=$FLAGCX_CI_PERF_TIMEOUT
 export PATH="$MPI_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$project_root/build/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
 perf_bin="$project_root/test/perf/host_api/build/bin"
@@ -10,14 +12,14 @@ device_api_bin="$project_root/test/perf/device_api/build/bin"
 cuda_experimental_runner="$project_root/test/unittest/runner/build/bin/runner_unirunner_experimental_mpi_tests"
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
 
-make -C "$project_root" --jobs="$(nproc)" \
+flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
-make -C "$project_root/test/perf" --jobs="$(nproc)" \
+flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
-cmake -S "$project_root/third-party/googletest" \
+flagcx_ci_run build-tests cmake -S "$project_root/third-party/googletest" \
   -B "$project_root/third-party/googletest/build"
-cmake --build "$project_root/third-party/googletest/build" --parallel "$(nproc)"
-make -C "$project_root/test/unittest/runner" --jobs="$(nproc)" \
+flagcx_ci_run build-tests cmake --build "$project_root/third-party/googletest/build" --parallel "$(nproc)"
+flagcx_ci_run build-tests make -C "$project_root/test/unittest/runner" --jobs="$(nproc)" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 unirunner-experimental
 
 source "$project_root/test/script/_gpu_check.sh"
@@ -149,21 +151,23 @@ done
 "$mpi_runner" -np 4 --allow-run-as-root \
   -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 \
   -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
+  -x FLAGCX_TEST_WIN_MODE=asymmetric \
   -x FLAGCX_DEBUG=INFO -x FLAGCX_DEBUG_SUBSYS=ALL -x LD_LIBRARY_PATH \
-  "$device_api_bin/perf_allreduce_intranode" -b 1M -e 64M -f 2 -R 1
+  "$device_api_bin/perf_allreduce_intranode" -b 1M -e 64M -f 2 -R 2
 
 common_env=(
   -x FLAGCX_USE_HETERO_COMM=1
   -x FLAGCX_MEM_ENABLE=1
   -x FLAGCX_VMM_ENABLE=0
+  -x FLAGCX_TEST_WIN_MODE=asymmetric
   -x FLAGCX_P2P_DISABLE=1
   -x LD_LIBRARY_PATH
 )
 "$mpi_runner" --allow-run-as-root \
   -np 2 "${common_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-  "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 1 \
+  "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 2 \
   : -np 2 "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-  "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 1
+  "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 2
 
 FLAGCX_P2P_PERF_OP=write \
   "$mpi_runner" -np 2 --allow-run-as-root "$perf_bin/perf_p2p_engine" \
@@ -171,10 +175,10 @@ FLAGCX_P2P_PERF_OP=write \
 
 shared_project_build="$project_root/build-p2p-shared"
 shared_test_build="$project_root/test/perf/host_api/build-p2p-shared"
-make -C "$project_root" --jobs="$(nproc)" \
+flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 \
   USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_project_build"
-make -C "$project_root/test/perf/host_api" \
+flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 \
   USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_test_build" \
   FLAGCX_LIB="$shared_project_build/lib" \

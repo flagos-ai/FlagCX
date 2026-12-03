@@ -45,6 +45,21 @@ $(BINDIR)/test_device_api_traits: device_api_traits.cu
 device_traits: $(BINDIR)/test_device_api_traits
 	@$(BINDIR)/test_device_api_traits
 
+# The independent GDA program owns both synthetic GPU and MPI/NIC tests.
+ifeq ($(USE_XPUNETIO),1)
+.PHONY: device_api_gda.o gda_device_tests
+device_api_gda.o: $(OBJDIR)/device_api_gda.o
+$(OBJDIR)/device_api_gda.o: device_api_gda.cu ../include/net_gda_test.h
+	@mkdir -p $(OBJDIR)
+	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $< \
+	    -MMD -MP -MF $@.d -MT $@ \
+	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
+
+# Keep the existing entry point, delegating to the single GDA executable.
+gda_device_tests:
+	@$(MAKE) -C ../../unittest/device_api gda-device-tests
+endif
+
 $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 	../include/gdr_visibility_test.h \
 	../include/gdr_visibility_test_kernel.cuh
@@ -64,6 +79,17 @@ $(OBJDIR)/device_ir.o: device_ir.cu
 	@echo "Compiling device_ir.cu (CUDA)"
 	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+
+# The same objects serve Proxy, NCCL and GDA builds. Invalidate them when
+# compiler flags, SDK paths or the selected backend change.
+DEVICE_CONFIG_STAMP := $(OBJDIR)/.device_config
+.PHONY: device_config_force
+$(DEVICE_CONFIG_STAMP): device_config_force
+	@mkdir -p $(OBJDIR)
+	@printf '%s\n' '$(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) $(ALL_INCLUDES) $(ADAPTOR_DEFINE)' | cmp -s - $@ || \
+	  printf '%s\n' '$(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) $(ALL_INCLUDES) $(ADAPTOR_DEFINE)' > $@
+
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: $(DEVICE_CONFIG_STAMP)
 
 $(OBJDIR)/nvshmem_adaptor_kernel.o: nvshmem_adaptor_kernel.cu
 	@mkdir -p $(OBJDIR)
@@ -106,3 +132,10 @@ endif
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+ifeq ($(USE_XPUNETIO),1)
+$(OBJDIR)/device_api_gda.o: $(DEVICE_CONFIG_STAMP)
+-include $(OBJDIR)/device_api_gda.o.d
+endif
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
+    ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h

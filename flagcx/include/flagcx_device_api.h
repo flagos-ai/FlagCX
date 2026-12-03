@@ -67,6 +67,9 @@ typedef struct flagcxDevCommRequirements {
 extern "C" {
 #endif
 
+// Requirements are evaluated when this DevComm is created. Each successful
+// create receives the next communicator-local ID; destroy active DevComms in
+// reverse creation order so IDs can be reused without collision.
 // Binary-compatible entry point retained for existing applications.
 flagcxResult_t flagcxDevCommCreate(flagcxComm_t comm,
                                    const struct flagcxDevCommRequirements *reqs,
@@ -80,10 +83,26 @@ flagcxDevCommCreateSized(flagcxComm_t comm,
                          const struct flagcxDevCommRequirements *reqs,
                          size_t reqsSize, flagcxDevComm_t *devComm);
 
+// Complete kernels/graph replays using this view before destruction. Normal
+// local teardown inserts no device-wide synchronization; collective GDA
+// retirement additionally drains device work and QPs. Internal IPC owners may
+// be retired to Comm for import closure in Finalize and backing release in
+// Destroy. Only Success consumes a non-null handle; retry with the same handle
+// otherwise.
+// A published GDA DevComm is destroyed collectively: callers stop submissions
+// and all ranks retire their QPs before any GDA MR is released. A failed
+// teardown retains the handle for cleanup-only retries.
 flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm, flagcxDevComm_t devComm);
 
+// Local view construction; cross-rank Window resources must already have
+// been registered by flagcxCommWindowRegister or an internal preparation step.
+// A GDA Window whose teardown has started cannot be bound again.
 flagcxResult_t flagcxDevMemCreate(flagcxComm_t comm, void *buff, size_t size,
                                   flagcxWindow_t win, flagcxDevMem_t *devMem);
+// A non-null view must be destroyed with the communicator that created it.
+// A null view remains a successful no-op, including when comm is null.
+// Complete all accesses first. Success consumes the view, without freeing user
+// backing or Window-owned imports. Errors/InProgress retain it for retry.
 flagcxResult_t flagcxDevMemDestroy(flagcxComm_t comm, flagcxDevMem_t devMem);
 
 flagcxResult_t flagcxDevCommGetDevicePtr(flagcxDevComm_t devComm,
@@ -92,7 +111,7 @@ flagcxResult_t flagcxDevCommFreeDevicePtr(flagcxDevComm_t devComm);
 flagcxResult_t flagcxDevMemGetDevicePtr(flagcxDevMem_t devMem, void **devPtr);
 flagcxResult_t flagcxDevMemFreeDevicePtr(flagcxDevMem_t devMem);
 
-// Comm-level cleanup called by flagcxCommDestroy.
+// Internal backend cleanup called during communicator Finalize.
 flagcxResult_t flagcxCommCleanup(flagcxComm_t comm);
 
 #ifdef __cplusplus

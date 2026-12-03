@@ -14,9 +14,11 @@
 #include "bootstrap.h"
 #include "dev_api_backend.h"
 #include "device_api/completion_word.h"
+#include "device_api/devnet/flagcx_dev_net_adaptor.h"
 #include "device_api/flagcx_device.h"
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
+#include "kernel_proxy_completion.h"
 #include "net.h"
 #include "onesided.h"
 #include "p2p.h"
@@ -33,6 +35,7 @@
 #include <new>
 #include <sched.h>
 #include <unistd.h>
+#include <vector>
 
 using DefaultCompletionWord = typename DeviceAPI::CompletionWord;
 
@@ -58,9 +61,9 @@ static flagcxResult_t shmHostRegister(void *ptr, size_t bytes) {
   return deviceAdaptor->hostRegister(ptr, bytes);
 }
 
-static void shmHostUnregister(void *ptr) {
-  if (deviceAdaptor->hostUnregister)
-    deviceAdaptor->hostUnregister(ptr);
+static flagcxResult_t shmHostUnregister(void *ptr) {
+  return deviceAdaptor->hostUnregister ? deviceAdaptor->hostUnregister(ptr)
+                                       : flagcxNotSupported;
 }
 
 static bool
@@ -172,6 +175,35 @@ relay_fail:
 // IPC Barrier setup
 // ==========================================================================
 
+static flagcxResult_t reserveShmGeneration(flagcxComm_t comm,
+                                           flagcxDevComm_t devComm) {
+  flagcxResult_t result = flagcxSuccess;
+  uint64_t generation = 0;
+  // DevComm creation is collective and serialized. Root issues a fresh epoch
+  // even when an earlier creation failed or its owner remains retired.
+  if (comm->rank == 0 && comm->shmGeneration != UINT64_MAX)
+    generation = ++comm->shmGeneration;
+  if (comm->nranks > 1) {
+    if (comm->bootstrap == NULL) {
+      result = flagcxInvalidUsage;
+      goto exit;
+    }
+    FLAGCXCHECKGOTO(bootstrapCollBroadcast(comm->bootstrap, comm->rank,
+                                           comm->nranks, 0, &generation,
+                                           sizeof(generation)),
+                    result, exit);
+    if (result == flagcxInProgress)
+      goto exit;
+  }
+  if (generation == 0) {
+    result = flagcxInvalidUsage;
+    goto exit;
+  }
+  devComm->shmGeneration = generation;
+exit:
+  return result;
+}
+
 static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
                                        flagcxDevComm_t devComm) {
   int localRanks = comm->localRanks;
@@ -189,24 +221,24 @@ static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
 
   if (flagcxParamSignalHostEnable() == 0) {
     // ── IPC device memory path (default) ─────────────────────────────────
-    flagcxResult_t res =
-        deviceAdaptor->deviceMalloc((void **)&devComm->localBarrierFlags,
-                                    barrierSize, flagcxMemDevice, NULL);
-    if (res != flagcxSuccess)
-      return res;
-    devComm->localBarrierFlagsDeviceAllocated = true;
-    res = deviceAdaptor->deviceMemset(devComm->localBarrierFlags, 0,
-                                      barrierSize, flagcxMemDevice, NULL);
-    if (res != flagcxSuccess)
-      return res;
+    flagcxResult_t res = flagcxCommAllocInternalBuffer(
+        comm, (void **)&devComm->localBarrierFlags, barrierSize,
+        flagcxInternalBufferDevice);
+    if (res == flagcxSuccess) {
+      devComm->localBarrierFlagsDeviceAllocated = true;
+      res = deviceAdaptor->deviceMemset(devComm->localBarrierFlags, 0,
+                                        barrierSize, flagcxMemDevice, NULL);
+    }
+    flagcxResult_t common = flagcxSuccess;
+    FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, res, &common));
+    if (common != flagcxSuccess)
+      return common;
 
-    int slot =
-        buildIpcPeerPointers(comm, devComm->localBarrierFlags, barrierSize);
-    if (slot < 0)
-      return flagcxSystemError;
-
-    devComm->barrierPeers = (uint64_t **)comm->ipcTable[slot].devPeerPtrs;
-    devComm->barrierIpcIndex = slot;
+    auto ipc = flagcxCommWindowRegisterIpcInternal(
+        comm, devComm->localBarrierFlags, barrierSize, false);
+    devComm->barrierIpcIndex = ipc.slot;
+    FLAGCXCHECK(ipc.result());
+    devComm->barrierPeers = (uint64_t **)comm->ipcTable[ipc.slot].devPeerPtrs;
     devComm->localBarrierShmPtr = nullptr;
     devComm->peerBarrierShmPtrs = nullptr;
     devComm->barrierShmSize = 0;
@@ -216,7 +248,7 @@ static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
     INFO(FLAGCX_INIT,
          "setupIpcBarriers(IPC): rank %d slot %d localBarrierFlags=%p "
          "barrierPeers=%p nBarriers=%d",
-         myRank, slot, (void *)devComm->localBarrierFlags,
+         myRank, ipc.slot, (void *)devComm->localBarrierFlags,
          (void *)devComm->barrierPeers, devComm->nBarriers);
 
   } else {
@@ -230,8 +262,10 @@ static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
     int registeredPeerCount = 0;
 
     char myShmPath[SHM_PATH_MAX];
-    snprintf(myShmPath, sizeof(myShmPath), "/dev/shm/flagcx_barrier_%016llx_%d",
-             (unsigned long long)comm->magic, myRank);
+    snprintf(myShmPath, sizeof(myShmPath),
+             "/dev/shm/flagcx_barrier_%016llx_%016llx_%d",
+             (unsigned long long)comm->magic,
+             (unsigned long long)devComm->shmGeneration, myRank);
 
     // Step 1: Create and map own shm segment.
     flagcxShmHandle_t myShmHandle = nullptr;
@@ -262,15 +296,13 @@ static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
       } else {
         char peerPath[SHM_PATH_MAX];
         snprintf(peerPath, sizeof(peerPath),
-                 "/dev/shm/flagcx_barrier_%016llx_%d",
-                 (unsigned long long)comm->magic, globalR);
-        void *peerPtr = nullptr;
-        flagcxShmHandle_t peerHandle = nullptr;
+                 "/dev/shm/flagcx_barrier_%016llx_%016llx_%d",
+                 (unsigned long long)comm->magic,
+                 (unsigned long long)devComm->shmGeneration, globalR);
         FLAGCXCHECKGOTO(flagcxShmOpen(peerPath, sizeof(peerPath), barrierSize,
-                                      &peerPtr, nullptr, -1, &peerHandle),
+                                      &peerCpuPtrs[lr], NULL, -1,
+                                      &peerShmHandles[lr]),
                         res, fail_peer_shm);
-        peerCpuPtrs[lr] = peerPtr;
-        peerShmHandles[lr] = peerHandle;
       }
     }
 
@@ -324,21 +356,16 @@ static flagcxResult_t setupIpcBarriers(flagcxComm_t comm,
     return flagcxSuccess;
 
   fail_peer_shm:
-    for (int lr = 0; lr < registeredPeerCount; lr++)
-      shmHostUnregister(peerCpuPtrs[lr]);
-    free(hostDevPtrs);
-    if (devPeerPtrs)
-      deviceAdaptor->deviceFree(devPeerPtrs, flagcxMemDevice, NULL);
-    if (peerShmHandles) {
-      for (int lr = 0; lr < localRanks; lr++)
-        if (peerShmHandles[lr] && peerShmHandles[lr] != myShmHandle)
-          flagcxShmClose(peerShmHandles[lr]);
-      free(peerShmHandles);
-    }
-    free(peerCpuPtrs);
   fail_own_shm:
-    if (myShmHandle)
-      flagcxShmClose(myShmHandle);
+    // Creation rollback uses the same persistent owner as normal destroy.
+    devComm->nLocalRanks = localRanks;
+    devComm->myShmHandle = myShmHandle;
+    devComm->localBarrierShmPtr = myCpuPtr;
+    devComm->peerShmHandles = peerShmHandles;
+    devComm->peerBarrierShmPtrs = peerCpuPtrs;
+    devComm->registeredBarrierShmCount = registeredPeerCount;
+    devComm->barrierDevPeerPtrsRaw = (uint64_t **)devPeerPtrs;
+    free(hostDevPtrs);
     return res;
   }
 
@@ -379,8 +406,9 @@ static flagcxResult_t setupHostSignals(flagcxComm_t comm,
   void **hostDevicePtrs = nullptr;
   void *myCpuPtr = nullptr;
   char myPath[SHM_PATH_MAX];
-  snprintf(myPath, sizeof(myPath), "/dev/shm/flagcx_signal_%016llx_%d",
-           (unsigned long long)comm->magic, comm->rank);
+  snprintf(myPath, sizeof(myPath), "/dev/shm/flagcx_signal_%016llx_%016llx_%d",
+           (unsigned long long)comm->magic,
+           (unsigned long long)devComm->shmGeneration, comm->rank);
 
   FLAGCXCHECKGOTO(flagcxShmOpen(myPath, sizeof(myPath), shmBytes, &myCpuPtr,
                                 nullptr, localRanks,
@@ -408,8 +436,10 @@ static flagcxResult_t setupHostSignals(flagcxComm_t comm,
       devComm->peerSignalShmHandles[lr] = devComm->mySignalShmHandle;
     } else {
       char peerPath[SHM_PATH_MAX];
-      snprintf(peerPath, sizeof(peerPath), "/dev/shm/flagcx_signal_%016llx_%d",
-               (unsigned long long)comm->magic, rank);
+      snprintf(peerPath, sizeof(peerPath),
+               "/dev/shm/flagcx_signal_%016llx_%016llx_%d",
+               (unsigned long long)comm->magic,
+               (unsigned long long)devComm->shmGeneration, rank);
       FLAGCXCHECKGOTO(flagcxShmOpen(peerPath, sizeof(peerPath), shmBytes,
                                     &devComm->peerSignalShmPtrs[lr], nullptr,
                                     -1, &devComm->peerSignalShmHandles[lr]),
@@ -502,17 +532,40 @@ static flagcxResult_t
 defaultDevApiCommCreate(flagcxComm_t comm,
                         const struct flagcxDevCommRequirements *reqs,
                         size_t reqsSize, flagcxDevComm_t devComm) {
-  // The default backend consumes only fields in the frozen prefix.
-  (void)reqsSize;
-  if (reqs->interBarrierCount < 0)
+  flagcxResult_t result = flagcxSuccess;
+  (void)reqsSize; // Older callers may pass a larger requirements tail.
+  const bool forceOneSidedNet = flagcxParamDeviceOneSidedForceNet() != 0;
+  const bool oneSidedRequested =
+      reqs->interSignalCount > 0 || reqs->interCounterCount > 0;
+  const bool needsCompletionResources =
+      oneSidedRequested || reqs->interBarrierCount > 0;
+  const bool hasRemoteNodes =
+      comm->heteroComm != nullptr && comm->heteroComm->nNodes > 1;
+  // Forced local fallback is Net traffic too: it participates in the same
+  // GDA eligibility check as communication across nodes.
+  const bool needsNet =
+      reqs->interForceEnable || reqs->interBarrierCount > 0 ||
+      ((hasRemoteNodes || forceOneSidedNet) && needsCompletionResources);
+  bool attemptGda = false;
+  FLAGCXCHECK(
+      flagcxDevNetConfigure(comm, needsNet, forceOneSidedNet, &attemptGda));
+  if (reqs->interBarrierCount < 0 || reqs->interSignalCount < 0 ||
+      reqs->interCounterCount < 0 ||
+      uint64_t(reqs->interSignalCount) >
+          flagcxDeviceTriggerCompletionCapacity ||
+      uint64_t(reqs->interCounterCount) > flagcxDeviceTriggerCompletionCapacity)
     return flagcxInvalidArgument;
   devComm->interBarrierCount = reqs->interBarrierCount;
-  const bool forceOneSidedNet = flagcxParamDeviceOneSidedForceNet() != 0;
   const bool hostMappedSignals =
       flagcxParamSignalHostEnable() != 0 &&
       sizeof(DefaultCompletionWord) == sizeof(uint64_t);
-  const bool oneSidedRequested =
-      reqs->interSignalCount > 0 || reqs->interCounterCount > 0;
+  if (flagcxParamSignalHostEnable() != 0 &&
+      (reqs->intraBarrierCount > 0 || reqs->interBarrierCount > 0 ||
+       reqs->interSignalCount > 0)) {
+    FLAGCXCHECKGOTO(reserveShmGeneration(comm, devComm), result, exit);
+    if (result == flagcxInProgress)
+      goto exit;
+  }
   // IPC barrier layer
   if (reqs->intraBarrierCount > 0 || reqs->interBarrierCount > 0) {
     flagcxResult_t res = setupIpcBarriers(comm, devComm);
@@ -565,8 +618,7 @@ defaultDevApiCommCreate(flagcxComm_t comm,
        "defaultDevApiCommCreate: nInterPeers=%d interSignalCount=%d "
        "interCounterCount=%d",
        devComm->nInterPeers, reqs->interSignalCount, reqs->interCounterCount);
-  if (reqs->interSignalCount > 0 || reqs->interCounterCount > 0 ||
-      reqs->interBarrierCount > 0) {
+  if (needsCompletionResources) {
     int bufCtxCount =
         (comm->heteroComm != nullptr && comm->heteroComm->proxyState != nullptr)
             ? comm->heteroComm->proxyState->kernelState.contextCount
@@ -576,6 +628,20 @@ defaultDevApiCommCreate(flagcxComm_t comm,
     INFO(FLAGCX_INIT, "defaultDevApiCommCreate: bufCtxCount=%d contextCount=%d",
          bufCtxCount, devComm->contextCount);
 
+    int expandedSignals = 0;
+    size_t signalBytes = 0, counterBytes = 0;
+    if (!flagcxKernelCompletionLayout(
+            reqs->interSignalCount, reqs->interBarrierCount,
+            devComm->nTeamRanks, reqs->interCounterCount, bufCtxCount,
+            &expandedSignals, &signalBytes, &counterBytes)) {
+      WARN("defaultDevApiCommCreate: invalid completion layout "
+           "signals=%d barriers=%d team=%d counters=%d contexts=%d; "
+           "per-context capacity=%llu",
+           reqs->interSignalCount, reqs->interBarrierCount, devComm->nTeamRanks,
+           reqs->interCounterCount, bufCtxCount,
+           (unsigned long long)flagcxDeviceTriggerCompletionCapacity);
+      return flagcxInvalidArgument;
+    }
     flagcxResult_t res;
 
     // Signal buffer (host-pinned or GDR device memory)
@@ -583,27 +649,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       // Expand signalCount to include barrier slots:
       // Each barrier channel reserves one signal slot per Inter team rank.
       int userSignals = reqs->interSignalCount;
-      if (devComm->nTeamRanks < 0 || reqs->interBarrierCount < 0 ||
-          (reqs->interBarrierCount > 0 &&
-           devComm->nTeamRanks >
-               std::numeric_limits<int>::max() / reqs->interBarrierCount)) {
-        WARN("barrierSignalBase overflow: nTeamRanks=%d interBarrierCount=%d",
-             devComm->nTeamRanks, reqs->interBarrierCount);
-        return flagcxInternalError;
-      }
-      int barrierSlots = devComm->nTeamRanks * reqs->interBarrierCount;
-      if (userSignals < 0 || barrierSlots < 0 ||
-          userSignals > std::numeric_limits<int>::max() - barrierSlots ||
-          bufCtxCount <= 0 ||
-          (size_t)(userSignals + barrierSlots) >
-              SIZE_MAX / (size_t)bufCtxCount / sizeof(uint64_t)) {
-        WARN("defaultDevApiCommCreate: signal buffer size overflow");
-        return flagcxInvalidArgument;
-      }
-      devComm->signalCount = userSignals + barrierSlots;
+      devComm->signalCount = expandedSignals;
       devComm->barrierSignalBase = userSignals;
-      size_t sigSize =
-          (size_t)devComm->signalCount * bufCtxCount * sizeof(uint64_t);
+      size_t sigSize = signalBytes;
       devComm->signalBufferIsVmm = false;
       INFO(
           FLAGCX_INIT,
@@ -617,8 +665,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
           return res;
         }
       } else if (flagcxParamSignalHostEnable()) {
-        res = deviceAdaptor->deviceMalloc((void **)&devComm->signalBuffer,
-                                          sigSize, flagcxMemHost, NULL);
+        res =
+            flagcxCommAllocInternalBuffer(comm, (void **)&devComm->signalBuffer,
+                                          sigSize, flagcxInternalBufferHost);
         if (res != flagcxSuccess) {
           WARN("defaultDevApiCommCreate: signalBuffer host malloc failed (%d)",
                res);
@@ -626,8 +675,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
         }
         memset(devComm->signalBuffer, 0, sigSize);
       } else {
-        res = deviceAdaptor->gdrMemAlloc((void **)&devComm->signalBuffer,
-                                         sigSize, NULL);
+        res =
+            flagcxCommAllocInternalBuffer(comm, (void **)&devComm->signalBuffer,
+                                          sigSize, flagcxInternalBufferGdr);
         if (res != flagcxSuccess) {
           WARN("defaultDevApiCommCreate: signalBuffer gdrMemAlloc failed (%d)",
                res);
@@ -661,8 +711,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       if (sizeof(DefaultCompletionWord) == sizeof(uint32_t)) {
         size_t directSigSize = (size_t)devComm->signalCount * bufCtxCount *
                                sizeof(DefaultCompletionWord);
-        res = deviceAdaptor->deviceMalloc(&devComm->completionSignalBuffer,
-                                          directSigSize, flagcxMemDevice, NULL);
+        res = flagcxCommAllocInternalBuffer(
+            comm, &devComm->completionSignalBuffer, directSigSize,
+            flagcxInternalBufferDevice);
         if (res != flagcxSuccess) {
           WARN("defaultDevApiCommCreate: 32-bit completion signal allocation "
                "failed (%d)",
@@ -681,8 +732,7 @@ defaultDevApiCommCreate(flagcxComm_t comm,
     // Counter buffer (host-pinned)
     if (reqs->interCounterCount > 0) {
       devComm->counterCount = reqs->interCounterCount;
-      size_t cntSize =
-          (size_t)devComm->counterCount * bufCtxCount * sizeof(uint64_t);
+      size_t cntSize = counterBytes;
       INFO(FLAGCX_INIT, "defaultDevApiCommCreate: counterBuffer cntSize=%zu",
            cntSize);
       res = deviceAdaptor->deviceMalloc((void **)&devComm->counterBuffer,
@@ -723,10 +773,15 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       }
     }
 
-    // Prepare the Net fallback even on a single node.  IPC setup can fail for
-    // an otherwise valid local allocation, and PutValue then needs this
-    // registered staging source to make the fallback complete.
-    if (comm->heteroComm != nullptr) {
+    // Select the DevComm's one Net backend before preparing Proxy-only MRs.
+    // An unavailable GDA candidate may fall back here after cleanup, before
+    // the device view or a request is published.
+    if (attemptGda)
+      FLAGCXCHECK(flagcxDevNetCreateComm(comm, devComm, reqs));
+
+    // Proxy PutValue needs a registered staging source when IPC is unavailable.
+    // GDA owns its own Window and signal registrations.
+    if (comm->heteroComm != nullptr && !devComm->netUseGda) {
       devComm->putValueStagingSlotCount = FLAGCX_KERNEL_PROXY_PUT_VALUE_SLOTS;
       devComm->putValueStagingContextCount = bufCtxCount;
       size_t stagingSize = 0;
@@ -743,9 +798,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       }
       INFO(FLAGCX_INIT, "defaultDevApiCommCreate: stagingBuffer size=%zu",
            stagingSize);
-      res =
-          deviceAdaptor->deviceMalloc((void **)&devComm->putValueStagingBuffer,
-                                      stagingSize, flagcxMemHost, NULL);
+      res = flagcxCommAllocInternalBuffer(
+          comm, (void **)&devComm->putValueStagingBuffer, stagingSize,
+          flagcxInternalBufferHost);
       if (res != flagcxSuccess) {
         WARN("defaultDevApiCommCreate: stagingBuffer malloc failed (%d)", res);
         devComm->putValueStagingBuffer = nullptr;
@@ -767,10 +822,16 @@ defaultDevApiCommCreate(flagcxComm_t comm,
         INFO(FLAGCX_INIT,
              "defaultDevApiCommCreate: registering signalBuffer (ptrType=%d)",
              sigPtrType);
+        flagcxResult_t ipcCleanup = flagcxSuccess;
         res = flagcxOneSideSignalRegisterInternal(
             comm, signalRegistrationBuffer,
             (size_t)devComm->signalCount * bufCtxCount * sizeof(uint64_t),
-            sigPtrType, devComm->signalBufferIsVmm);
+            sigPtrType, devComm->signalBufferIsVmm, &ipcCleanup);
+        if (previousSignalBase == nullptr &&
+            comm->heteroComm->rmaSignalBase == signalRegistrationBuffer)
+          devComm->ownedSignalBuffer = (uint64_t *)signalRegistrationBuffer;
+        if (ipcCleanup != flagcxSuccess)
+          return ipcCleanup;
         struct flagcxOneSideHandleInfo *registration =
             comm->heteroComm->signalHandle;
         bool signalRegistered =
@@ -783,8 +844,6 @@ defaultDevApiCommCreate(flagcxComm_t comm,
                "or retained another buffer (%d, handle=%p, buffer=%p)",
                res, (void *)registration, signalRegistrationBuffer);
         } else {
-          if (previousSignalBase == nullptr)
-            devComm->ownedSignalBuffer = (uint64_t *)signalRegistrationBuffer;
           if (networkSignalRegistered && previousRegistration == nullptr)
             devComm->ownedSignalRegistration = registration;
           devComm->netSignalReady = networkSignalRegistered ? 1 : 0;
@@ -828,6 +887,11 @@ defaultDevApiCommCreate(flagcxComm_t comm,
          devComm->signalCount, devComm->counterCount, devComm->contextCount);
   }
 
+  // A Net request without completion storage still validates the candidate
+  // before choosing the final path.
+  if (attemptGda && !needsCompletionResources)
+    FLAGCXCHECK(flagcxDevNetCreateComm(comm, devComm, reqs));
+
   // ==========================================================================
   // P2P signal/counter IPC setup (intra-node direct atomic fast path)
   // The direct completion plane is ordinary device memory so it can be
@@ -838,9 +902,13 @@ defaultDevApiCommCreate(flagcxComm_t comm,
        !flagcxParamSignalHostEnable())) {
     size_t sigSize = (size_t)devComm->signalCount * devComm->contextCount *
                      sizeof(DefaultCompletionWord);
-    int slot =
-        buildIpcPeerPointers(comm, devComm->completionSignalBuffer, sigSize);
-    if (slot >= 0) {
+    auto ipc = flagcxCommWindowRegisterIpcInternal(
+        comm, devComm->completionSignalBuffer, sigSize, false);
+    const int slot = ipc.slot;
+    devComm->signalIpcSlot = slot;
+    if (ipc.cleanupStatus != flagcxSuccess)
+      return ipc.cleanupStatus;
+    if (ipc.buildStatus == flagcxSuccess) {
       devComm->completionSignalPeerPtrs = comm->ipcTable[slot].devPeerPtrs;
       devComm->signalIpcSlot = slot;
       if (sizeof(DefaultCompletionWord) == sizeof(uint64_t))
@@ -870,7 +938,7 @@ defaultDevApiCommCreate(flagcxComm_t comm,
             : (devComm->nInterPeers == 0 && devComm->signalIpcSlot >= 0);
   }
 
-  if (devComm->signalBuffer &&
+  if (devComm->signalBuffer && !devComm->netUseGda &&
       (devComm->nInterPeers > 0 || !devComm->useP2pSignals ||
        forceOneSidedNet) &&
       !devComm->netSignalReady) {
@@ -878,23 +946,32 @@ defaultDevApiCommCreate(flagcxComm_t comm,
          "available");
     return flagcxNotSupported;
   }
-  if (oneSidedRequested && forceOneSidedNet && !devComm->netPutValueReady) {
+  if (oneSidedRequested && forceOneSidedNet && !devComm->netUseGda &&
+      !devComm->netPutValueReady) {
     WARN("defaultDevApiCommCreate: forced Net fallback requested but "
          "PutValue staging is not registered");
     return flagcxNotSupported;
   }
 
-  // Pre-establish full-mesh connections from main thread
-  INFO(FLAGCX_INIT, "defaultDevApiCommCreate: calling preconnectFullMesh");
-  {
+  // The Proxy backend needs the host transport mesh. GDA creates its own
+  // connections and never sends two-sided requests through this FIFO.
+  if (!devComm->netUseGda) {
+    INFO(FLAGCX_INIT, "defaultDevApiCommCreate: calling preconnectFullMesh");
     flagcxResult_t res = preconnectFullMesh(comm);
     if (res != flagcxSuccess) {
       WARN("defaultDevApiCommCreate: preconnectFullMesh failed (%d)", res);
       return res;
     }
+    INFO(FLAGCX_INIT, "defaultDevApiCommCreate: preconnectFullMesh OK");
   }
-  INFO(FLAGCX_INIT, "defaultDevApiCommCreate: preconnectFullMesh OK");
-  if (comm->heteroComm != nullptr && comm->heteroComm->oneSideHandleCount > 0 &&
+  // GDA readiness comes from its published device context, not Proxy FIFOs.
+  if (devComm->netUseGda) {
+    if (devComm->gdaDeviceContext == nullptr || devComm->contextCount <= 0)
+      return flagcxInternalError;
+    devComm->netOneSidedReady = 1;
+  }
+  if (!devComm->netUseGda && comm->heteroComm != nullptr &&
+      comm->heteroComm->oneSideHandleCount > 0 &&
       comm->heteroComm->oneSideHandles[0] != nullptr &&
       comm->heteroComm->oneSideHandles[0]->fullSendComms != nullptr) {
     devComm->netOneSidedReady = 1;
@@ -905,12 +982,13 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       }
     }
   }
-  if (oneSidedRequested && forceOneSidedNet && !devComm->netOneSidedReady) {
+  if (!devComm->netUseGda && oneSidedRequested && forceOneSidedNet &&
+      !devComm->netOneSidedReady) {
     WARN("defaultDevApiCommCreate: Net one-sided full mesh/FIFO is not ready");
     return flagcxNotSupported;
   }
-  if (reqs->interBarrierCount > 0 && devComm->nInterPeers > 0 &&
-      !devComm->netOneSidedReady) {
+  if (reqs->interBarrierCount > 0 && !devComm->netUseGda &&
+      devComm->nInterPeers > 0 && !devComm->netOneSidedReady) {
     WARN("defaultDevApiCommCreate: Inter barrier Proxy FIFO is not ready");
     return flagcxNotSupported;
   }
@@ -922,16 +1000,17 @@ defaultDevApiCommCreate(flagcxComm_t comm,
        devComm->netSignalReady, devComm->netPutValueReady,
        forceOneSidedNet ? 1 : 0);
 
-  return flagcxSuccess;
+exit:
+  return result;
 }
 
 // ==========================================================================
-// DevComm Destroy — immediate cleanup, no deferral
+// DevComm Destroy — close local imports; Comm owns exporter allocations
 // ==========================================================================
 
 static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
                                                flagcxDevComm_t devComm) {
-  const bool hostSignalShm = devComm->signalHostBuffer != nullptr;
+  FLAGCXCHECK(devNetAdaptor.destroyComm(devComm));
   // Deregister communicator-level MRs before freeing their backing buffers.
   // Check handle identity so rollback cannot remove a registration owned by
   // another DevComm.
@@ -956,182 +1035,163 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
   }
 
   // ── IPC slot: immediate full cleanup ──────────────────────────────────
-  if (comm != nullptr && devComm->barrierIpcIndex >= 0 &&
-      devComm->barrierIpcIndex < FLAGCX_MAX_IPC_ENTRIES) {
-    struct flagcxIpcTableEntry *e = &comm->ipcTable[devComm->barrierIpcIndex];
-    if (e->hostPeerBasePtrs) {
-      for (int i = 0; i < e->nPeers; i++) {
-        if (e->hostPeerBasePtrs[i])
-          deviceAdaptor->ipcMemHandleClose(e->hostPeerBasePtrs[i]);
-      }
-      free(e->hostPeerBasePtrs);
-      e->hostPeerBasePtrs = nullptr;
-    }
-    if (e->hostPeerPtrs) {
-      free(e->hostPeerPtrs);
-      e->hostPeerPtrs = nullptr;
-    }
-    if (e->devPeerPtrs) {
-      deviceAdaptor->deviceFree(e->devPeerPtrs, flagcxMemDevice, NULL);
-      e->devPeerPtrs = nullptr;
-    }
-    e->inUse = false;
-  }
+  if (comm != nullptr && devComm->barrierIpcIndex >= 0)
+    do {
+      flagcxResult_t result =
+          releaseIpcTableSlot(comm, devComm->barrierIpcIndex);
+      if (result != flagcxSuccess)
+        return result;
+    } while (0);
   devComm->barrierIpcIndex = -1;
 
   // ── P2P signal/counter IPC slot cleanup ─────────────────────────────────
-  auto cleanupIpcSlot = [&](int slot) {
-    if (comm == nullptr || slot < 0 || slot >= FLAGCX_MAX_IPC_ENTRIES)
-      return;
-    struct flagcxIpcTableEntry *e = &comm->ipcTable[slot];
-    if (e->hostPeerBasePtrs) {
-      for (int i = 0; i < e->nPeers; i++) {
-        if (e->hostPeerBasePtrs[i])
-          deviceAdaptor->ipcMemHandleClose(e->hostPeerBasePtrs[i]);
-      }
-      free(e->hostPeerBasePtrs);
-      e->hostPeerBasePtrs = nullptr;
-    }
-    if (e->hostPeerPtrs) {
-      free(e->hostPeerPtrs);
-      e->hostPeerPtrs = nullptr;
-    }
-    if (e->devPeerPtrs) {
-      deviceAdaptor->deviceFree(e->devPeerPtrs, flagcxMemDevice, NULL);
-      e->devPeerPtrs = nullptr;
-    }
-    e->inUse = false;
-  };
-  cleanupIpcSlot(devComm->signalIpcSlot);
+  if (comm != nullptr && devComm->signalIpcSlot >= 0)
+    do {
+      flagcxResult_t result = releaseIpcTableSlot(comm, devComm->signalIpcSlot);
+      if (result != flagcxSuccess)
+        return result;
+    } while (0);
   devComm->signalIpcSlot = -1;
   devComm->completionSignalPeerPtrs = nullptr;
   devComm->signalPeerPtrs = nullptr;
 
-  // ── Shm barrier path cleanup ──────────────────────────────────────────
-  if (devComm->peerBarrierShmPtrs) {
-    for (int lr = 0; lr < devComm->registeredBarrierShmCount; lr++) {
-      if (devComm->peerBarrierShmPtrs[lr])
-        shmHostUnregister(devComm->peerBarrierShmPtrs[lr]);
-    }
-    free(devComm->peerBarrierShmPtrs);
-    devComm->peerBarrierShmPtrs = nullptr;
-  }
-  devComm->registeredBarrierShmCount = 0;
-  // Close peer shm handles (skip own slot which aliases myShmHandle).
-  if (devComm->peerShmHandles) {
-    for (int lr = 0; lr < devComm->nLocalRanks; lr++) {
-      if (devComm->peerShmHandles[lr] &&
-          devComm->peerShmHandles[lr] != devComm->myShmHandle) {
-        flagcxShmClose(devComm->peerShmHandles[lr]);
-      }
-    }
-    free(devComm->peerShmHandles);
-    devComm->peerShmHandles = nullptr;
-  }
-  if (devComm->myShmHandle) {
-    flagcxShmClose(devComm->myShmHandle);
-    devComm->myShmHandle = nullptr;
-  }
-  devComm->localBarrierShmPtr = nullptr;
-  devComm->barrierShmSize = 0;
-  if (devComm->barrierDevPeerPtrsRaw) {
-    deviceAdaptor->deviceFree(devComm->barrierDevPeerPtrsRaw, flagcxMemDevice,
-                              NULL);
-    devComm->barrierDevPeerPtrsRaw = nullptr;
-  }
-  devComm->barrierPeers = nullptr;
-
-  // Host signal SHM owns CPU mappings and registrations. The GPU pointers in
-  // signalBuffer and signalPeerPtrs are aliases, never allocations to free.
-  if (devComm->peerSignalShmPtrs) {
-    for (int lr = 0; lr < devComm->registeredSignalShmCount; lr++) {
-      if (devComm->peerSignalShmPtrs[lr])
-        shmHostUnregister(devComm->peerSignalShmPtrs[lr]);
-    }
-    free(devComm->peerSignalShmPtrs);
-    devComm->peerSignalShmPtrs = nullptr;
-  }
-  devComm->registeredSignalShmCount = 0;
-  if (devComm->peerSignalShmHandles) {
-    for (int lr = 0; lr < devComm->nLocalRanks; lr++) {
-      if (devComm->peerSignalShmHandles[lr] &&
-          devComm->peerSignalShmHandles[lr] != devComm->mySignalShmHandle)
-        flagcxShmClose(devComm->peerSignalShmHandles[lr]);
-    }
-    free(devComm->peerSignalShmHandles);
-    devComm->peerSignalShmHandles = nullptr;
-  }
-  if (devComm->mySignalShmHandle) {
-    flagcxShmClose(devComm->mySignalShmHandle);
-    devComm->mySignalShmHandle = nullptr;
-  }
-  devComm->signalHostBuffer = nullptr;
-  devComm->signalMrHostPtr = nullptr;
-  devComm->localSignalBuffer = nullptr;
-  if (devComm->signalDevPeerPtrsRaw) {
-    deviceAdaptor->deviceFree(devComm->signalDevPeerPtrsRaw, flagcxMemDevice,
-                              NULL);
-    devComm->signalDevPeerPtrsRaw = nullptr;
-  }
-
-  // ── Free one-sided buffers immediately ────────────────────────────────
-  if (devComm->localBarrierFlags) {
-    if (devComm->localBarrierFlagsDeviceAllocated) {
-      deviceAdaptor->deviceFree(devComm->localBarrierFlags, flagcxMemDevice,
-                                NULL);
-    }
-    devComm->localBarrierFlags = nullptr;
-  }
-  devComm->localBarrierFlagsDeviceAllocated = false;
-  if (devComm->epochBuffer) {
-    deviceAdaptor->deviceFree(devComm->epochBuffer, flagcxMemDevice, NULL);
-    devComm->epochBuffer = nullptr;
-  }
-  if (devComm->signalBuffer && !hostSignalShm) {
-    flagcxResult_t result = flagcxSuccess;
-    if (flagcxParamSignalHostEnable())
-      result =
-          deviceAdaptor->deviceFree(devComm->signalBuffer, flagcxMemHost, NULL);
-    else
-      result = deviceAdaptor->gdrMemFree(devComm->signalBuffer, NULL);
-    // Preserve the buffer ownership record when provider teardown fails so a
-    // subsequent communicator-destroy attempt can retry it.
+  // Unregister CPU mappings before unmapping; successful prefixes are kept.
+  while (devComm->registeredBarrierShmCount > 0) {
+    int lr = devComm->registeredBarrierShmCount - 1;
+    flagcxResult_t result = shmHostUnregister(devComm->peerBarrierShmPtrs[lr]);
     if (result != flagcxSuccess)
       return result;
+    --devComm->registeredBarrierShmCount;
+  }
+  free(devComm->peerBarrierShmPtrs);
+  devComm->peerBarrierShmPtrs = NULL;
+  if (devComm->peerShmHandles != NULL) {
+    for (int lr = 0; lr < devComm->nLocalRanks; ++lr) {
+      if (devComm->peerShmHandles[lr] == devComm->myShmHandle)
+        devComm->peerShmHandles[lr] = NULL;
+      if (devComm->peerShmHandles[lr] == NULL)
+        continue;
+      {
+        flagcxResult_t cleanupStatus =
+            (flagcxShmClose(devComm->peerShmHandles[lr]));
+        FLAGCXCHECK(cleanupStatus);
+        if (cleanupStatus == flagcxInProgress)
+          return cleanupStatus;
+      }
+      devComm->peerShmHandles[lr] = NULL;
+    }
+    free(devComm->peerShmHandles);
+    devComm->peerShmHandles = NULL;
+  }
+  if (devComm->myShmHandle != NULL) {
+    {
+      flagcxResult_t cleanupStatus = (flagcxCommReleaseBuffer(
+          comm, devComm->myShmHandle, flagcxInternalBufferShm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    devComm->myShmHandle = NULL;
+  }
+  devComm->localBarrierShmPtr = NULL;
+  devComm->barrierShmSize = 0;
+  if (devComm->barrierDevPeerPtrsRaw != NULL) {
+    flagcxResult_t result = flagcxCommReleaseBuffer(
+        comm, devComm->barrierDevPeerPtrsRaw, flagcxInternalBufferDevice);
+    if (result != flagcxSuccess)
+      return result;
+    devComm->barrierDevPeerPtrsRaw = NULL;
+  }
+  devComm->barrierPeers = NULL;
+  while (devComm->registeredSignalShmCount > 0) {
+    int lr = devComm->registeredSignalShmCount - 1;
+    flagcxResult_t result = shmHostUnregister(devComm->peerSignalShmPtrs[lr]);
+    if (result != flagcxSuccess)
+      return result;
+    --devComm->registeredSignalShmCount;
+  }
+  free(devComm->peerSignalShmPtrs);
+  devComm->peerSignalShmPtrs = NULL;
+  if (devComm->peerSignalShmHandles != NULL) {
+    for (int lr = 0; lr < devComm->nLocalRanks; ++lr) {
+      if (devComm->peerSignalShmHandles[lr] == devComm->mySignalShmHandle)
+        devComm->peerSignalShmHandles[lr] = NULL;
+      if (devComm->peerSignalShmHandles[lr] == NULL)
+        continue;
+      {
+        flagcxResult_t cleanupStatus =
+            (flagcxShmClose(devComm->peerSignalShmHandles[lr]));
+        FLAGCXCHECK(cleanupStatus);
+        if (cleanupStatus == flagcxInProgress)
+          return cleanupStatus;
+      }
+      devComm->peerSignalShmHandles[lr] = NULL;
+    }
+    free(devComm->peerSignalShmHandles);
+    devComm->peerSignalShmHandles = NULL;
+  }
+  if (devComm->mySignalShmHandle != NULL) {
+    {
+      flagcxResult_t cleanupStatus = (flagcxCommReleaseBuffer(
+          comm, devComm->mySignalShmHandle, flagcxInternalBufferShm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    devComm->mySignalShmHandle = NULL;
+  }
+  devComm->signalHostBuffer = NULL;
+  devComm->signalMrHostPtr = NULL;
+  devComm->localSignalBuffer = NULL;
+  if (devComm->signalDevPeerPtrsRaw != NULL) {
+    flagcxResult_t result = flagcxCommReleaseBuffer(
+        comm, devComm->signalDevPeerPtrsRaw, flagcxInternalBufferDevice);
+    if (result != flagcxSuccess)
+      return result;
+    devComm->signalDevPeerPtrsRaw = NULL;
+  }
+
+  // Exported storage belongs to Comm, including partial-create allocations.
+  // Peers may still hold IPC imports after this local DevCommDestroy.
+  devComm->localBarrierFlags = nullptr;
+  devComm->localBarrierFlagsDeviceAllocated = false;
+  if (devComm->epochBuffer) {
+    flagcxResult_t result = flagcxCommReleaseBuffer(comm, devComm->epochBuffer,
+                                                    flagcxInternalBufferDevice);
+    if (result != flagcxSuccess)
+      return result;
+    devComm->epochBuffer = nullptr;
   }
   devComm->signalBuffer = nullptr;
   devComm->signalBufferIsVmm = false;
-  if (sizeof(DefaultCompletionWord) == sizeof(uint32_t)) {
-    if (devComm->completionSignalBuffer) {
-      deviceAdaptor->deviceFree(devComm->completionSignalBuffer,
-                                flagcxMemDevice, NULL);
-      devComm->completionSignalBuffer = nullptr;
-    }
-  } else {
-    devComm->completionSignalBuffer = nullptr;
-  }
+  // In the 64-bit path this aliases signalBuffer; Comm records it only once.
+  devComm->completionSignalBuffer = nullptr;
   if (devComm->shadowBuffer) {
-    deviceAdaptor->deviceFree(devComm->shadowBuffer, flagcxMemDevice, NULL);
+    flagcxResult_t result = flagcxCommReleaseBuffer(comm, devComm->shadowBuffer,
+                                                    flagcxInternalBufferDevice);
+    if (result != flagcxSuccess)
+      return result;
     devComm->shadowBuffer = nullptr;
   }
   if (devComm->counterBuffer) {
-    deviceAdaptor->deviceFree(devComm->counterBuffer, flagcxMemHost, NULL);
+    flagcxResult_t result = flagcxCommReleaseBuffer(
+        comm, devComm->counterBuffer, flagcxInternalBufferHost);
+    if (result != flagcxSuccess)
+      return result;
     devComm->counterBuffer = nullptr;
   }
   if (sizeof(DefaultCompletionWord) == sizeof(uint32_t)) {
     if (devComm->completionCounterBuffer) {
-      deviceAdaptor->deviceFree(devComm->completionCounterBuffer,
-                                flagcxMemDevice, NULL);
+      flagcxResult_t result = flagcxCommReleaseBuffer(
+          comm, devComm->completionCounterBuffer, flagcxInternalBufferDevice);
+      if (result != flagcxSuccess)
+        return result;
       devComm->completionCounterBuffer = nullptr;
     }
   } else {
     devComm->completionCounterBuffer = nullptr;
   }
-  if (devComm->putValueStagingBuffer) {
-    deviceAdaptor->deviceFree(devComm->putValueStagingBuffer, flagcxMemHost,
-                              NULL);
-    devComm->putValueStagingBuffer = nullptr;
-  }
+  devComm->putValueStagingBuffer = nullptr;
   devComm->putValueStagingSlotCount = 0;
   devComm->putValueStagingContextCount = 0;
   devComm->putValueStagingKernelBaseSlot = 0;
@@ -1139,8 +1199,7 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
   free(devComm->localRankToRank);
   devComm->localRankToRank = nullptr;
 
-  // Cached device state remains owned by the outer DevComm until the
-  // communicator's deferred-free drain.
+  // The outer DevComm frees its cached device state after backend teardown.
   return flagcxSuccess;
 }
 
@@ -1148,52 +1207,13 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
 // DevMem Create
 // ==========================================================================
 
-struct uniRunnerIpcReuseChoice {
-  int canReuse;
-  int canBuild;
-};
-
-static flagcxResult_t agreeUniRunnerIpcReuse(flagcxComm_t comm,
-                                             bool localCanReuse,
-                                             bool localCanBuild,
-                                             bool *allCanReuse,
-                                             bool *allCanBuild) {
-  if (comm == nullptr || comm->bootstrap == nullptr || allCanReuse == nullptr ||
-      allCanBuild == nullptr || comm->nranks <= 0 || comm->rank < 0 ||
-      comm->rank >= comm->nranks)
-    return flagcxInvalidArgument;
-  *allCanReuse = false;
-  *allCanBuild = false;
-  uniRunnerIpcReuseChoice *choices = nullptr;
-  flagcxResult_t allocationResult =
-      flagcxCalloc(&choices, static_cast<size_t>(comm->nranks));
-  flagcxResult_t commonPrepare = flagcxSuccess;
-  flagcxResult_t result =
-      flagcxConvergeBootstrapStatus(comm, allocationResult, &commonPrepare);
-  if (result != flagcxSuccess || commonPrepare != flagcxSuccess) {
-    free(choices);
-    return result != flagcxSuccess ? result : commonPrepare;
-  }
-  choices[comm->rank] = {localCanReuse ? 1 : 0, localCanBuild ? 1 : 0};
-  result = bootstrapCollAllGather(comm->bootstrap, choices,
-                                  sizeof(uniRunnerIpcReuseChoice));
-  if (result == flagcxSuccess) {
-    *allCanReuse = true;
-    *allCanBuild = true;
-    for (int rank = 0; rank < comm->nranks; ++rank) {
-      if (choices[rank].canReuse == 0)
-        *allCanReuse = false;
-      if (choices[rank].canBuild == 0)
-        *allCanBuild = false;
-    }
-  }
-  free(choices);
-  return result;
-}
-
 static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
                                              size_t size, flagcxWindow_t win,
                                              flagcxDevMem_t devMem) {
+  if (win != nullptr && win->gdaRegistrationActive &&
+      win->gdaDeviceView == nullptr)
+    return flagcxInvalidUsage;
+
   // ---- Per-comm MR layer: lookup buff in heteroComm->oneSideHandles ----
   devMem->mrIndex = -1;
   devMem->mrBase = 0;
@@ -1223,7 +1243,7 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     if (win != nullptr && win->isSymmetricDefault) {
       flagcxSymWindow_t d = win->defaultBase;
       devMem->hasWindow = true;
-      devMem->isSymmetric = true;
+      devMem->isSymmetric = win->winFlags == FLAGCX_WIN_SYMMETRIC;
       devMem->winHandle = (void *)win;
       if (d != nullptr && d->mrIndex >= 0) {
         devMem->mrIndex = d->mrIndex;
@@ -1231,13 +1251,19 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       }
       if ((d == nullptr || flagcxSymWindowCanUseLegacyIpc(d)) &&
           !flagcxParamDeviceOneSidedForceNet()) {
-        // Priority 2: Symmetric IPC fallback (VMM not available)
-        int idx = buildIpcPeerPointers(comm, buff, size);
-        if (idx >= 0) {
-          devMem->ipcIndex = idx;
-        } else {
-          WARN("flagcxDevMemCreate: symmetric window VMM failed and IPC "
-               "fallback also failed — no peer access");
+        // Window registration already exchanged the IPC handles. Borrow its
+        // mapping without another cross-rank operation.
+        if (d != nullptr && d->ipcSlot >= 0) {
+          auto &entry = comm->ipcTable[d->ipcSlot];
+          const uintptr_t base = reinterpret_cast<uintptr_t>(entry.basePtr);
+          const uintptr_t view = reinterpret_cast<uintptr_t>(buff);
+          if (!entry.inUse || !entry.ownerHeld ||
+              entry.basePtr != d->localBase || entry.refCount == SIZE_MAX ||
+              view < base || view - base > entry.size ||
+              size > entry.size - (view - base))
+            return flagcxInvalidUsage;
+          ++entry.refCount;
+          devMem->ipcIndex = d->ipcSlot;
         }
       }
       devMem->window = nullptr;
@@ -1245,81 +1271,28 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     // ---- Priority 3: Vendor native window ----
     else if (win != nullptr && !win->isSymmetricDefault) {
       devMem->hasWindow = true;
-      devMem->isSymmetric = (win->winFlags & FLAGCX_WIN_COLL_SYMMETRIC);
+      devMem->isSymmetric = (win->winFlags & FLAGCX_WIN_SYMMETRIC);
       devMem->winHandle = (void *)win;
     }
-    // ---- Priority 4 & 5: No window — uniRunner IPC Ring AR ----
-    else if (win == nullptr && devMem->uniRunnerIpc != nullptr) {
+    // A prepared IPC slot already owns one reference. Otherwise, attach only
+    // to a previously registered owned IPC mapping.
+    else if (win == nullptr && devMem->ipcIndex < 0 &&
+             !flagcxParamDeviceOneSidedForceNet()) {
       int existingIdx = -1;
-      uint64_t newestGeneration = 0;
-      const bool localCanBuild = !flagcxParamDeviceOneSidedForceNet();
-      if (localCanBuild) {
-        for (int i = 0; i < FLAGCX_MAX_IPC_ENTRIES; ++i) {
-          const struct flagcxIpcTableEntry &entry = comm->ipcTable[i];
-          if (entry.inUse && entry.basePtr == buff && entry.size >= size &&
-              entry.hostPeerPtrs != nullptr && entry.devPeerPtrs != nullptr &&
-              entry.refCount > 0 &&
-              entry.refCount < std::numeric_limits<size_t>::max() &&
-              entry.bindingGeneration > newestGeneration) {
-            existingIdx = i;
-            newestGeneration = entry.bindingGeneration;
-          }
-        }
-      }
-      bool allCanReuse = false;
-      bool allCanBuild = false;
-      FLAGCXCHECK(agreeUniRunnerIpcReuse(comm, existingIdx >= 0, localCanBuild,
-                                         &allCanReuse, &allCanBuild));
-      if (allCanReuse) {
-        struct flagcxIpcTableEntry &entry = comm->ipcTable[existingIdx];
-        ++entry.refCount;
-        devMem->ipcIndex = existingIdx;
-      } else if (allCanBuild) {
-        int idx = buildIpcPeerPointers(comm, buff, size);
-        if (idx >= 0) {
-          struct flagcxIpcTableEntry &entry = comm->ipcTable[idx];
-          entry.size = size;
-          entry.refCount = 1;
-          entry.bindingGeneration = ++comm->ipcTableGeneration;
-          if (entry.bindingGeneration == 0)
-            entry.bindingGeneration = ++comm->ipcTableGeneration;
-          devMem->ipcIndex = idx;
-        } else {
-          WARN("flagcxDevMemCreate: uniRunner IPC peer setup failed");
-        }
-      }
-      if (devMem->ipcIndex >= 0) {
-        const struct flagcxIpcTableEntry &entry =
-            comm->ipcTable[devMem->ipcIndex];
-        devMem->uniRunnerIpc->slot = devMem->ipcIndex;
-        devMem->uniRunnerIpc->generation = entry.bindingGeneration;
-        devMem->uniRunnerIpc->boundSize = entry.size;
-        devMem->uniRunnerIpc->ownsTableReference = true;
-      }
-    }
-    // ---- Priority 4 & 5: No window — ordinary Device API IPC ----
-    else if (win == nullptr && !flagcxParamDeviceOneSidedForceNet()) {
-      int existingIdx = -1;
-      for (int i = 0; i < FLAGCX_MAX_IPC_ENTRIES; i++) {
+      for (int i = 0; i < comm->ipcTableCapacity; i++) {
         if (comm->ipcTable[i].inUse && comm->ipcTable[i].basePtr == buff &&
-            comm->ipcTable[i].bindingGeneration == 0) {
+            comm->ipcTable[i].size >= size && comm->ipcTable[i].ownerHeld &&
+            comm->ipcTable[i].hostPeerPtrs != nullptr &&
+            comm->ipcTable[i].devPeerPtrs != nullptr) {
           existingIdx = i;
           break;
         }
       }
       if (existingIdx >= 0) {
+        if (comm->ipcTable[existingIdx].refCount == SIZE_MAX)
+          return flagcxInvalidUsage;
+        ++comm->ipcTable[existingIdx].refCount;
         devMem->ipcIndex = existingIdx;
-      } else {
-        // IPC capability is a collective property of the local group. Let
-        // buildIpcPeerPointers exchange per-rank export status instead of
-        // making an independent capability decision on each rank.
-        int idx = buildIpcPeerPointers(comm, buff, size);
-        if (idx >= 0) {
-          devMem->ipcIndex = idx;
-        } else {
-          WARN("flagcxDevMemCreate: IPC peer pointer setup failed, "
-               "IPC layer not available");
-        }
       }
     }
   }
@@ -1349,12 +1322,24 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     flagcxDevComm_t dc = (comm != nullptr && comm->heteroComm != nullptr)
                              ? comm->heteroComm->devCommHandle
                              : nullptr;
+    if (comm != nullptr && comm->devNetCommHandle != nullptr)
+      dc = comm->devNetCommHandle;
+    if (flagcxParamDeviceOneSidedForceNet() && dc != nullptr &&
+        dc->gdaDeviceContext != nullptr && win == nullptr) {
+      WARN("flagcxDevMemCreate: forced GDA Net requires a registered Window "
+           "for buff %p",
+           buff);
+      delete kWin;
+      return flagcxInvalidUsage;
+    }
     bool hasRemotePeers = comm != nullptr && comm->heteroComm != nullptr &&
                           comm->heteroComm->nNodes > 1;
     bool needsNetFallback = !hasP2pAccess || hasRemotePeers;
     if (win != nullptr && win->isSymmetricDefault && needsNetFallback) {
-      bool netFallbackReady = dc != nullptr && dc->netOneSidedReady &&
-                              dc->netPutValueReady && devMem->mrIndex >= 0;
+      bool netFallbackReady =
+          dc != nullptr && (dc->gdaDeviceContext != nullptr ||
+                            (dc->netOneSidedReady && dc->netPutValueReady &&
+                             devMem->mrIndex >= 0));
       if (!netFallbackReady) {
         WARN("flagcxDevMemCreate: Net fallback is required but incomplete "
              "(mrIndex=%d, net=%d, putValue=%d)",
@@ -1366,6 +1351,9 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
     devMem->window = kWin;
     devMem->hasWindow = kWin->hasAccess();
+    if (dc != nullptr && dc->gdaDeviceContext != nullptr && win != nullptr &&
+        win->gdaWindowOwner != nullptr)
+      devMem->hasWindow = true;
 
     if (!devMem->hasWindow && win != nullptr && win->isSymmetricDefault) {
       flagcxSymWindow_t d = win->defaultBase;
@@ -1383,8 +1371,9 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
 
     if (flagcxParamDeviceOneSidedForceNet()) {
-      if (devMem->mrIndex < 0 || dc == nullptr || !dc->netOneSidedReady ||
-          !dc->netPutValueReady) {
+      if (dc == nullptr || (dc->gdaDeviceContext == nullptr &&
+                            (devMem->mrIndex < 0 || !dc->netOneSidedReady ||
+                             !dc->netPutValueReady))) {
         WARN("flagcxDevMemCreate: forced Net fallback is incomplete for buff "
              "%p (mrIndex=%d, net=%d, putValue=%d)",
              buff, devMem->mrIndex, dc ? dc->netOneSidedReady : 0,
@@ -1438,6 +1427,21 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       kWin->symPeerLayouts = (typename DeviceAPI::SymPeerLayout *)deviceLayouts;
       devMem->segmentedPeerLayouts = deviceLayouts;
     }
+    if (dc != nullptr && dc->gdaDeviceContext != nullptr && win != nullptr) {
+      flagcxResult_t gdaResult =
+          devNetAdaptor.bindDevMem(win, devMem, size, kWin);
+      if (gdaResult != flagcxSuccess) {
+        if (devMem->segmentedPeerLayouts != nullptr) {
+          deviceAdaptor->deviceFree(devMem->segmentedPeerLayouts,
+                                    flagcxMemDevice, nullptr);
+          devMem->segmentedPeerLayouts = nullptr;
+        }
+        delete kWin;
+        devMem->window = nullptr;
+        return gdaResult;
+      }
+      devMem->hasWindow = kWin->hasAccess();
+    }
   }
 
   return flagcxSuccess;
@@ -1449,20 +1453,15 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
 
 static flagcxResult_t defaultDevApiMemDestroy(flagcxComm_t comm,
                                               flagcxDevMem_t devMem) {
-  // Mark IPC table entry as no longer in use
-  if (comm != nullptr && devMem->uniRunnerIpc == nullptr &&
-      devMem->ipcIndex >= 0 && devMem->ipcIndex < FLAGCX_MAX_IPC_ENTRIES) {
-    comm->ipcTable[devMem->ipcIndex].inUse = false;
-  }
-
+  FLAGCXCHECK(devNetAdaptor.unbindDevMem(devMem));
   // Free window allocation if present
   if (devMem->window != nullptr) {
     delete static_cast<typename DeviceAPI::Window *>(devMem->window);
     devMem->window = nullptr;
   }
 
-  // The outer DevMem lifecycle defers cached device state and segmented peer
-  // layouts together, so a queued kernel cannot outlive either allocation.
+  // The outer DevMem lifecycle waits for local device work and frees cached
+  // device state and segmented layouts before returning.
 
   return flagcxSuccess;
 }
@@ -1475,6 +1474,9 @@ static flagcxResult_t defaultDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
                                                     void **devPtr) {
   if (!devComm || !devPtr)
     return flagcxInvalidArgument;
+  *devPtr = nullptr;
+  if (devComm->gdaDraining)
+    return flagcxInvalidUsage;
 
   pthread_mutex_lock(&devComm->cachedPtrMutex);
 
@@ -1504,7 +1506,17 @@ static flagcxResult_t defaultDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
   }
   hostCopy._gridBarrierState = (unsigned int *)gridSyncPtr;
 
-  // Step 2: Copy flagcxDevComm to device
+  // Allocate the net array before copying the communicator so its pointer is
+  // initialized without computing an offset into a non-standard-layout type.
+  if (hostCopy._contextCount > 0 && flagcxDevNetSizeOf() > 0) {
+    size_t netArraySize = hostCopy._contextCount * flagcxDevNetSizeOf();
+    FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&netDevPtr, netArraySize,
+                                                flagcxMemDevice, NULL),
+                    res, fail);
+    hostCopy._netContexts = netDevPtr;
+  }
+
+  // Step 2: Copy the fully initialized flagcxDevComm to device.
   FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&dPtr, sizeof(flagcxDevComm),
                                               flagcxMemDevice, NULL),
                   res, fail);
@@ -1513,19 +1525,10 @@ static flagcxResult_t defaultDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
                                   flagcxMemcpyHostToDevice, NULL, NULL),
       res, fail);
 
-  // Step 3: Allocate + construct net array on device
-  if (hostCopy._contextCount > 0 && flagcxDevNetSizeOf() > 0) {
-    size_t netArraySize = hostCopy._contextCount * flagcxDevNetSizeOf();
-    FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&netDevPtr, netArraySize,
-                                                flagcxMemDevice, NULL),
-                    res, fail);
+  // Step 3: Construct net contexts using the initialized device communicator.
+  if (netDevPtr != nullptr) {
     flagcxDevNetLaunchConstruct(netDevPtr, dPtr, hostCopy._contextCount,
                                 nullptr);
-    void *netCtxField = (char *)dPtr + offsetof(flagcxDevComm, _netContexts);
-    FLAGCXCHECKGOTO(
-        deviceAdaptor->deviceMemcpy(netCtxField, &netDevPtr, sizeof(void *),
-                                    flagcxMemcpyHostToDevice, NULL, NULL),
-        res, fail);
     FLAGCXCHECKGOTO(deviceAdaptor->deviceSynchronize(), res, fail);
   }
 
@@ -1579,6 +1582,11 @@ static flagcxResult_t defaultDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
                                                    void **devPtr) {
   if (!devMem || !devPtr)
     return flagcxInvalidArgument;
+  *devPtr = nullptr;
+  flagcxWindow_t window = static_cast<flagcxWindow_t>(devMem->winHandle);
+  if (window != nullptr && window->gdaRegistrationActive &&
+      window->gdaDeviceView == nullptr)
+    return flagcxInvalidUsage;
 
   pthread_mutex_lock(&devMem->cachedPtrMutex);
 

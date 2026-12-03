@@ -5,6 +5,12 @@
 
 #include <gtest/gtest.h>
 
+#include "adaptor.h"
+#include "alloc.h"
+#include "dev_api_backend.h"
+#include "device_api/flagcx_device.h"
+#include "global_comm.h"
+#include "onesided.h"
 #include "uni_runner_impl.h"
 
 namespace {
@@ -780,3 +786,277 @@ TEST(UniRunnerStaticIpcTrigger, ValidatesConfigAndStorageBoundaries) {
                   nullptr));
   }
 }
+
+// Exercise retained failed bindings through the real lifecycle and IPC table.
+
+namespace {
+flagcxDevApiBackend *readySavedBackend = nullptr;
+bool failReadyCreate = false;
+bool failReadyFree = false;
+int readyViewCreates = 0;
+bool failRingInitialization = false;
+bool failReadyCopy = false;
+bool failOnlyProgressFree = false;
+void *blockedPeerArray = nullptr;
+void *lastPeerArray = nullptr;
+flagcxResult_t readyMalloc(void **pointer, size_t bytes, flagcxMemType_t,
+                           flagcxStream_t) {
+  *pointer = calloc(1, bytes);
+  return *pointer != nullptr ? flagcxSuccess : flagcxSystemError;
+}
+flagcxResult_t readyFree(void *pointer, flagcxMemType_t, flagcxStream_t) {
+  if (failReadyFree &&
+      (blockedPeerArray == nullptr || pointer == blockedPeerArray))
+    return flagcxRemoteError;
+  free(pointer);
+  return flagcxSuccess;
+}
+flagcxResult_t readyCopy(void *dst, void *src, size_t bytes, flagcxMemcpyType_t,
+                         flagcxStream_t, void *) {
+  if (failReadyCopy)
+    return flagcxSystemError;
+  memcpy(dst, src, bytes);
+  return flagcxSuccess;
+}
+flagcxResult_t readyMemset(void *pointer, int value, size_t bytes,
+                           flagcxMemType_t, flagcxStream_t) {
+  if (failRingInitialization && readyViewCreates == 2) {
+    failRingInitialization = false;
+    failReadyFree = true;
+    blockedPeerArray = failOnlyProgressFree ? lastPeerArray : nullptr;
+    return flagcxSystemError;
+  }
+  memset(pointer, value, bytes);
+  return flagcxSuccess;
+}
+flagcxResult_t readySync() { return flagcxSuccess; }
+flagcxResult_t readyCreateHandle(flagcxIpcMemHandle_t *handle, size_t *bytes) {
+  *bytes = sizeof(void *);
+  *handle = reinterpret_cast<flagcxIpcMemHandle_t>(calloc(1, *bytes));
+  return *handle != nullptr ? flagcxSuccess : flagcxSystemError;
+}
+flagcxResult_t readyGetHandle(flagcxIpcMemHandle_t handle, void *pointer) {
+  memcpy(handle, &pointer, sizeof(pointer));
+  return flagcxSuccess;
+}
+flagcxResult_t readyFreeHandle(flagcxIpcMemHandle_t handle) {
+  free(handle);
+  return flagcxSuccess;
+}
+flagcxResult_t failReadyViewCreate(flagcxComm_t comm, void *pointer,
+                                   size_t bytes, flagcxWindow_t window,
+                                   flagcxDevMem_t view) {
+  ++readyViewCreates;
+  flagcxResult_t result =
+      readySavedBackend->devMemCreate(comm, pointer, bytes, window, view);
+  if (result == flagcxSuccess && view->ipcIndex >= 0)
+    lastPeerArray = comm->ipcTable[view->ipcIndex].devPeerPtrs;
+  if (result == flagcxSuccess && failReadyCreate) {
+    failReadyCreate = false;
+    failReadyFree = true;
+    return flagcxSystemError;
+  }
+  return result;
+}
+
+class UniRunnerIpcRetryTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    if (strcmp(devApiBackend->name, "default") != 0)
+      GTEST_SKIP() << "requires the default backend";
+    savedDevice = deviceAdaptor;
+    device = *deviceAdaptor;
+    device.deviceMalloc = readyMalloc;
+    device.deviceFree = readyFree;
+    device.deviceMemcpy = readyCopy;
+    device.deviceMemset = readyMemset;
+    device.deviceSynchronize = readySync;
+    device.getAddressRange = nullptr;
+    device.ipcMemHandleCreate = readyCreateHandle;
+    device.ipcMemHandleGet = readyGetHandle;
+    device.ipcMemHandleFree = readyFreeHandle;
+    deviceAdaptor = &device;
+    readySavedBackend = devApiBackend;
+    backend = *devApiBackend;
+    backend.devMemCreate = failReadyViewCreate;
+    devApiBackend = &backend;
+    failReadyCreate = true;
+    failReadyFree = false;
+    readyViewCreates = 0;
+    failRingInitialization = failReadyCopy = false;
+    failOnlyProgressFree = false;
+    blockedPeerArray = lastPeerArray = nullptr;
+    coll.nranks = 1;
+    bootstrap.mode = FLAGCX_BOOTSTRAP_COLL;
+    bootstrap.coll = &coll;
+    comm.bootstrap = &bootstrap;
+    comm.nranks = comm.localRanks = 1;
+    comm.localRankToRank = &localRank;
+    runner.ipcOwner = &comm;
+  }
+  void TearDown() override {
+    if (savedDevice == nullptr)
+      return;
+    failReadyFree = failReadyCopy = false;
+    comm.ipcClosingImports = true;
+    EXPECT_EQ(flagcxDevCommRetryPendingCleanup(&comm), flagcxSuccess);
+    EXPECT_EQ(flagcxCommCloseRetiredDevComms(&comm), flagcxSuccess);
+    EXPECT_EQ(cleanupUniRunnerPersistentState(&runner), flagcxSuccess);
+    EXPECT_EQ(flagcxCommCleanupIpcTable(&comm), flagcxSuccess);
+    comm.internalImportsConfirmed = true;
+    EXPECT_EQ(flagcxCommFreeInternalBuffers(&comm), flagcxSuccess);
+    devApiBackend = readySavedBackend;
+    deviceAdaptor = savedDevice;
+  }
+  void checkRingRecovery(bool partialCleanup) {
+    failReadyCreate = false;
+    failRingInitialization = true;
+    failOnlyProgressFree = partialCleanup;
+    runner.ipcRingChannels = 1;
+    runner.ipcRingSimpleBufferBytes = 64;
+    EXPECT_EQ(ensureUniRunnerIpcRingResources(&runner, &comm, 1, 64),
+              flagcxSystemError);
+    EXPECT_FALSE(runner.ipcRingCleanupPending);
+    EXPECT_EQ(runner.ipcRingScratchMem, nullptr);
+    EXPECT_EQ(runner.ipcRingProgressMem, nullptr);
+    EXPECT_TRUE(comm.ipcTable[0].ownerHeld);
+    EXPECT_TRUE(comm.ipcTable[1].ownerHeld);
+    EXPECT_FALSE(comm.ipcTable[0].inUse);
+    EXPECT_FALSE(comm.ipcTable[1].inUse);
+    void *oldScratch = comm.ipcTable[0].basePtr;
+    void *oldProgress = comm.ipcTable[1].basePtr;
+    // Failed physical frees do not prevent a new generation: old imports and
+    // exporters stay with Comm until Finalize/Destroy.
+    ASSERT_EQ(ensureUniRunnerIpcRingResources(&runner, &comm, 1, 64),
+              flagcxSuccess);
+    EXPECT_NE(runner.ipcRingScratchBuffer, oldScratch);
+    EXPECT_NE(runner.ipcRingProgressBuffer, oldProgress);
+    EXPECT_EQ(comm.ipcTable[0].basePtr, oldScratch);
+    EXPECT_EQ(comm.ipcTable[1].basePtr, oldProgress);
+    EXPECT_EQ(readyViewCreates, 4);
+    size_t exporters = 0;
+    for (auto *record = comm.internalBuffers; record; record = record->next)
+      ++exporters;
+    EXPECT_EQ(exporters, 4u);
+    ASSERT_EQ(ensureUniRunnerIpcRingResources(&runner, &comm, 1, 64),
+              flagcxSuccess);
+    EXPECT_EQ(readyViewCreates, 4);
+  }
+  flagcxDeviceAdaptor *savedDevice = nullptr;
+  flagcxDeviceAdaptor device = {};
+  flagcxDevApiBackend backend = {};
+  bootstrapCollState coll = {};
+  bootstrapState bootstrap = {};
+  flagcxComm comm = {};
+  flagcxUniRunnerState runner = {};
+  int localRank = 0;
+};
+
+TEST_F(UniRunnerIpcRetryTest,
+       FailedReadyViewRetiresImportsBeforeNewGeneration) {
+  EXPECT_EQ(ensureUniRunnerIpcReadyStorage(&runner, &comm, 4),
+            flagcxRemoteError);
+  EXPECT_FALSE(runner.ipcReadyCleanupPending);
+  EXPECT_EQ(runner.ipcReadyMem, nullptr);
+  ASSERT_NE(comm.ipcTable[0].basePtr, nullptr);
+  void *oldBuffer = comm.ipcTable[0].basePtr;
+  EXPECT_TRUE(comm.ipcTable[0].ownerHeld);
+  ASSERT_EQ(ensureUniRunnerIpcReadyStorage(&runner, &comm, 4), flagcxSuccess);
+  EXPECT_NE(runner.ipcReadyBuffer, oldBuffer);
+  EXPECT_EQ(comm.ipcTable[0].basePtr, oldBuffer);
+  EXPECT_EQ(readyViewCreates, 2);
+}
+TEST_F(UniRunnerIpcRetryTest, RingRetriesBothPartiallyDestroyedBindings) {
+  checkRingRecovery(false);
+}
+
+TEST_F(UniRunnerIpcRetryTest, RingRetriesAfterOnlyOneBindingClosed) {
+  checkRingRecovery(true);
+}
+
+TEST_F(UniRunnerIpcRetryTest, PartialReadyBuildRetainsOrphanWithoutDeviceView) {
+  failReadyCreate = false;
+  failReadyCopy = failReadyFree = true;
+  EXPECT_EQ(ensureUniRunnerIpcReadyStorage(&runner, &comm, 4),
+            flagcxRemoteError);
+  EXPECT_FALSE(runner.ipcReadyCleanupPending);
+  ASSERT_NE(comm.ipcTable[0].basePtr, nullptr);
+  EXPECT_FALSE(comm.ipcTable[0].inUse);
+  EXPECT_TRUE(comm.ipcTable[0].ownerHeld);
+  void *orphan = comm.ipcTable[0].basePtr;
+  failReadyCopy = false;
+  // Keep free failures enabled: no old import/backing may be freed here.
+  ASSERT_EQ(ensureUniRunnerIpcReadyStorage(&runner, &comm, 4), flagcxSuccess);
+  EXPECT_EQ(comm.ipcTable[0].basePtr, orphan);
+  EXPECT_EQ(readyViewCreates, 1);
+}
+
+TEST_F(UniRunnerIpcRetryTest, PartialRingBuildRetainsOrphanWithoutDeviceView) {
+  failReadyCreate = false;
+  failReadyCopy = failReadyFree = true;
+  EXPECT_EQ(ensureUniRunnerIpcRingResources(&runner, &comm, 1, 64),
+            flagcxRemoteError);
+  EXPECT_FALSE(runner.ipcRingCleanupPending);
+  ASSERT_NE(comm.ipcTable[0].basePtr, nullptr);
+  EXPECT_FALSE(comm.ipcTable[0].inUse);
+  EXPECT_TRUE(comm.ipcTable[0].ownerHeld);
+  void *orphan = comm.ipcTable[0].basePtr;
+  failReadyCopy = false;
+  // Keep free failures enabled: no old import/backing may be freed here.
+  ASSERT_EQ(ensureUniRunnerIpcRingResources(&runner, &comm, 1, 64),
+            flagcxSuccess);
+  EXPECT_EQ(comm.ipcTable[0].basePtr, orphan);
+  EXPECT_EQ(readyViewCreates, 2);
+}
+
+TEST_F(UniRunnerIpcRetryTest, PartialBarrierBuildTransfersToRetiredCommOwner) {
+  failReadyCopy = failReadyFree = true;
+  flagcxDevCommRequirements reqs = {};
+  reqs.intraBarrierCount = 1;
+  flagcxDevComm_t view = nullptr;
+  EXPECT_EQ(flagcxDevCommCreate(&comm, &reqs, &view), flagcxRemoteError);
+  EXPECT_EQ(view, nullptr);
+  ASSERT_NE(comm.pendingDevCommCleanup, nullptr);
+  int slot = comm.pendingDevCommCleanup->barrierIpcIndex;
+  ASSERT_GE(slot, 0);
+  void *backing = comm.ipcTable[slot].basePtr;
+  ASSERT_EQ(flagcxDevCommRetryPendingCleanup(&comm), flagcxSuccess);
+  EXPECT_EQ(comm.pendingDevCommCleanup, nullptr);
+  EXPECT_NE(comm.retiredDevComms, nullptr);
+  EXPECT_EQ(comm.ipcTable[slot].basePtr, backing);
+  failReadyCopy = failReadyFree = false;
+  comm.ipcClosingImports = true;
+  ASSERT_EQ(flagcxCommCloseRetiredDevComms(&comm), flagcxSuccess);
+  EXPECT_EQ(comm.retiredDevComms, nullptr);
+  EXPECT_EQ(comm.ipcTable[slot].basePtr, nullptr);
+  EXPECT_NE(comm.internalBuffers, nullptr);
+}
+
+TEST_F(UniRunnerIpcRetryTest, CommDestroyRetriesPartialSlotBeforeExporterFree) {
+  flagcxComm_t owned = nullptr;
+  ASSERT_EQ(flagcxCalloc(&owned, 1), flagcxSuccess);
+  owned->commType = flagcxCommunicatorHomo;
+  owned->ipcTable = owned->ipcTableInline;
+  owned->ipcTableCapacity = FLAGCX_MAX_IPC_ENTRIES;
+  owned->bootstrap = &bootstrap;
+  owned->nranks = owned->localRanks = 1;
+  owned->localRankToRank = &localRank;
+  void *buffer = nullptr;
+  ASSERT_EQ(flagcxCommAllocInternalBuffer(owned, &buffer, 64,
+                                          flagcxInternalBufferDevice),
+            flagcxSuccess);
+  failReadyCopy = failReadyFree = true;
+  auto failed = buildIpcPeerPointers(owned, buffer, 64);
+  ASSERT_EQ(failed.cleanupStatus, flagcxRemoteError);
+  ASSERT_GE(failed.slot, 0);
+  // Bootstrap/local-rank storage belongs to the fixture, not this heap Comm.
+  owned->bootstrap = nullptr;
+  owned->localRankToRank = nullptr;
+  EXPECT_EQ(flagcxCommDestroy(owned), flagcxRemoteError);
+  EXPECT_EQ(owned->internalBuffers->pointer, buffer);
+  EXPECT_NE(owned->ipcTable[failed.slot].devPeerPtrs, nullptr);
+  failReadyCopy = failReadyFree = false;
+  EXPECT_EQ(flagcxCommDestroy(owned), flagcxSuccess);
+}
+
+} // namespace

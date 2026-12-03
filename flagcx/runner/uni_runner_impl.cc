@@ -166,7 +166,57 @@ static flagcxResult_t
 agreeUniRunnerResourceState(flagcxComm_t comm, bool localCanReuse,
                             flagcxResult_t localResult, bool *allCanReuse,
                             flagcxResult_t *collectiveResult);
+static flagcxResult_t releaseOrphanUniRunnerIpcWindow(flagcxComm_t comm,
+                                                      void *buffer) {
+  if (comm == NULL || buffer == NULL)
+    return flagcxSuccess;
+  for (int slot = 0; slot < comm->ipcTableCapacity; ++slot) {
+    const auto &entry = comm->ipcTable[slot];
+    if (entry.basePtr == buffer && !entry.ownerHeld) {
+      if (entry.refCount != 0)
+        return flagcxInvalidUsage;
+      {
+        flagcxResult_t cleanupStatus = (flagcxCommRetireIpcSlot(comm, slot));
+        FLAGCXCHECK(cleanupStatus);
+        if (cleanupStatus == flagcxInProgress)
+          return cleanupStatus;
+      }
+    }
+  }
+  return flagcxSuccess;
+}
+// Close both bindings even if one fails. Exporter allocations remain in Comm.
 static flagcxResult_t
+closeUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
+                               flagcxComm_t comm) {
+  flagcxResult_t result = flagcxSuccess;
+  for (flagcxDevMem_t *view :
+       {&runnerState->ipcRingProgressMem, &runnerState->ipcRingScratchMem}) {
+    if (*view != NULL) {
+      flagcxResult_t cleanup = flagcxDevMemDestroy(comm, *view);
+      if (cleanup == flagcxSuccess)
+        *view = NULL;
+      else if (result == flagcxSuccess)
+        result = cleanup;
+    }
+  }
+  for (void *buffer : {runnerState->ipcRingProgressBuffer,
+                       runnerState->ipcRingScratchBuffer}) {
+    flagcxResult_t cleanup = releaseOrphanUniRunnerIpcWindow(comm, buffer);
+    if (result == flagcxSuccess)
+      result = cleanup;
+  }
+  if (result != flagcxSuccess)
+    return result;
+  runnerState->ipcRingScratchBuffer = NULL;
+  runnerState->ipcRingProgressBuffer = NULL;
+  runnerState->ipcRingScratchBytes = 0;
+  runnerState->ipcRingProgressBytes = 0;
+  runnerState->ipcRingCleanupPending = false;
+  return flagcxSuccess;
+}
+
+flagcxResult_t
 ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
                                 flagcxComm_t comm, size_t numChannels,
                                 size_t simpleBufferBytes) {
@@ -176,6 +226,18 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
       numChannels > std::numeric_limits<size_t>::max() /
                         sizeof(flagcxRingChannelProgress))
     return flagcxInvalidArgument;
+  comm->internalBuffersNeedPeerClose = true;
+  if (runnerState->ipcRingCleanupPending) {
+    flagcxResult_t local = closeUniRunnerIpcRingResources(runnerState, comm);
+    flagcxResult_t common = flagcxSuccess;
+    bool ignoredReuse = false;
+    flagcxResult_t agreement =
+        agreeUniRunnerResourceState(comm, false, local, &ignoredReuse, &common);
+    if (agreement != flagcxSuccess || common != flagcxSuccess) {
+      runnerState->ipcRingCleanupPending = true;
+      return agreement != flagcxSuccess ? agreement : common;
+    }
+  }
   const size_t scratchBytes = numChannels * simpleBufferBytes;
   const size_t progressBytes = numChannels * sizeof(flagcxRingChannelProgress);
   const bool completeMatch =
@@ -213,19 +275,8 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
   void *progress = NULL;
   flagcxDevMem_t scratchMem = NULL;
   flagcxDevMem_t progressMem = NULL;
-  bool scratchCreateEntered = false;
-  bool progressCreateEntered = false;
-  flagcxDeferredFree *scratchDeferred = NULL;
-  flagcxDeferredFree *progressDeferred = NULL;
-
-  // Reserve metadata before a collective create can expose either buffer to
-  // peers. The failure path must never need an allocation to retain ownership.
-  result = flagcxCalloc(&scratchDeferred, 1);
-  if (result == flagcxSuccess)
-    result = flagcxCalloc(&progressDeferred, 1);
-  if (result == flagcxSuccess)
-    result = deviceAdaptor->deviceMalloc(&scratch, scratchBytes,
-                                         flagcxMemDevice, NULL);
+  result = flagcxCommAllocInternalBuffer(comm, &scratch, scratchBytes,
+                                         flagcxInternalBufferDevice);
   if (result == flagcxSuccess && scratch == NULL)
     result = flagcxSystemError;
   FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, result,
@@ -235,21 +286,13 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
     result = collectiveResult;
     goto fail;
   }
-  scratchCreateEntered = true;
-  result =
-      flagcxUniRunnerIpcDevMemCreate(comm, scratch, scratchBytes, &scratchMem);
-  if (result == flagcxSuccess && scratchMem == NULL)
-    result = flagcxSystemError;
-  FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, result,
-                                              &ignoredReuse, &collectiveResult),
-                  result, fail);
-  if (collectiveResult != flagcxSuccess) {
-    result = collectiveResult;
+  result = flagcxIpcWindowRegisterAndDevMemCreate(comm, scratch, scratchBytes,
+                                                  &scratchMem);
+  if (result != flagcxSuccess)
     goto fail;
-  }
 
-  result = deviceAdaptor->deviceMalloc(&progress, progressBytes,
-                                       flagcxMemDevice, NULL);
+  result = flagcxCommAllocInternalBuffer(comm, &progress, progressBytes,
+                                         flagcxInternalBufferDevice);
   if (result == flagcxSuccess && progress == NULL)
     result = flagcxSystemError;
   FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, result,
@@ -259,27 +302,10 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
     result = collectiveResult;
     goto fail;
   }
-  progressCreateEntered = true;
-  result = flagcxUniRunnerIpcDevMemCreate(comm, progress, progressBytes,
-                                          &progressMem);
-  if (result == flagcxSuccess && progressMem == NULL)
-    result = flagcxSystemError;
-  FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, result,
-                                              &ignoredReuse, &collectiveResult),
-                  result, fail);
-  if (collectiveResult != flagcxSuccess) {
-    result = collectiveResult;
+  result = flagcxIpcWindowRegisterAndDevMemCreate(comm, progress, progressBytes,
+                                                  &progressMem);
+  if (result != flagcxSuccess)
     goto fail;
-  }
-  result = scratchMem->hasWindow && progressMem->hasWindow ? flagcxSuccess
-                                                           : flagcxNotSupported;
-  FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, result,
-                                              &ignoredReuse, &collectiveResult),
-                  result, fail);
-  if (collectiveResult != flagcxSuccess) {
-    result = collectiveResult;
-    goto fail;
-  }
   result = deviceAdaptor->deviceMemset(scratch, 0, scratchBytes,
                                        flagcxMemDevice, NULL);
   if (result == flagcxSuccess)
@@ -302,41 +328,25 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
   runnerState->ipcRingChannels = numChannels;
   runnerState->ipcRingSimpleBufferBytes = simpleBufferBytes;
   runnerState->ipcRingResourcesDirty = false;
-  free(scratchDeferred);
-  free(progressDeferred);
   return flagcxSuccess;
 
-fail:
-  if (progressMem != NULL)
-    (void)flagcxDevMemDestroy(comm, progressMem);
-  if (scratchMem != NULL)
-    (void)flagcxDevMemDestroy(comm, scratchMem);
-  if (progress != NULL) {
-    if (progressCreateEntered) {
-      flagcxCommDeferFreeReserved(comm, progressDeferred, progress,
-                                  flagcxMemDevice);
-      progressDeferred = NULL;
-    } else if (deviceAdaptor->deviceFree(progress, flagcxMemDevice, NULL) !=
-               flagcxSuccess) {
-      flagcxCommDeferFreeReserved(comm, progressDeferred, progress,
-                                  flagcxMemDevice);
-      progressDeferred = NULL;
-    }
+fail : {
+  runnerState->ipcOwner = comm;
+  runnerState->ipcRingScratchMem = scratchMem;
+  runnerState->ipcRingProgressMem = progressMem;
+  runnerState->ipcRingScratchBuffer = scratch;
+  runnerState->ipcRingProgressBuffer = progress;
+  flagcxResult_t cleanup = closeUniRunnerIpcRingResources(runnerState, comm);
+  bool ignored = false;
+  flagcxResult_t commonCleanup = flagcxSuccess;
+  flagcxResult_t agreement = agreeUniRunnerResourceState(
+      comm, false, cleanup, &ignored, &commonCleanup);
+  if (agreement != flagcxSuccess || commonCleanup != flagcxSuccess) {
+    runnerState->ipcRingCleanupPending = true;
+    return agreement != flagcxSuccess ? agreement : commonCleanup;
   }
-  if (scratch != NULL) {
-    if (scratchCreateEntered) {
-      flagcxCommDeferFreeReserved(comm, scratchDeferred, scratch,
-                                  flagcxMemDevice);
-      scratchDeferred = NULL;
-    } else if (deviceAdaptor->deviceFree(scratch, flagcxMemDevice, NULL) !=
-               flagcxSuccess) {
-      flagcxCommDeferFreeReserved(comm, scratchDeferred, scratch,
-                                  flagcxMemDevice);
-      scratchDeferred = NULL;
-    }
-  }
-  free(scratchDeferred);
-  free(progressDeferred);
+}
+  // Comm retains both allocations even after a successful rollback.
   return result;
 }
 
@@ -368,9 +378,9 @@ resetDirtyUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
   return flagcxSuccess;
 }
 
-static flagcxResult_t
-ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
-                               flagcxComm_t comm, size_t requiredSlots);
+flagcxResult_t ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
+                                              flagcxComm_t comm,
+                                              size_t requiredSlots);
 static flagcxResult_t
 agreeUniRunnerInvocationState(flagcxComm_t comm, uint64_t localSignature,
                               flagcxResult_t localResult,
@@ -1381,8 +1391,13 @@ destroyRedCompletionCounterPool(flagcxUniRunnerState *runnerState) {
     return flagcxSuccess;
   }
   if (runnerState->redCompletionCountersPool != NULL) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(
-        runnerState->redCompletionCountersPool, flagcxMemDevice, NULL));
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
+          runnerState->redCompletionCountersPool, flagcxMemDevice, NULL));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     runnerState->redCompletionCountersPool = NULL;
   }
   runnerState->redCompletionCountersCapacity = 0;
@@ -1442,8 +1457,13 @@ destroyStreamFlagQueue(flagcxUniRunnerState *runnerState) {
   }
 
   if (runnerState->streamFlagsPool != NULL) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(runnerState->streamFlagsPool,
-                                          flagcxMemDevice, NULL));
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
+          runnerState->streamFlagsPool, flagcxMemDevice, NULL));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     runnerState->streamFlagsPool = NULL;
   }
 
@@ -4880,12 +4900,14 @@ flagcxResult_t initUniRunnerStateIpcRingAR(flagcxUniRunnerState *runnerState,
   const size_t resourceChannels =
       comm->nranks > 1 ? static_cast<size_t>(comm->heteroComm->collChannels)
                        : 0;
-  if (result == flagcxSuccess && runnerState->ipcRingScratchMem != NULL &&
+  if (result == flagcxSuccess && !runnerState->ipcRingCleanupPending &&
+      runnerState->ipcRingScratchMem != NULL &&
       (runnerState->ipcRingChannels != resourceChannels ||
        runnerState->ipcRingSimpleBufferBytes != simpleBufferBytes)) {
     result = flagcxInvalidUsage;
   }
-  if (runnerState->ipcRingScratchMem == NULL) {
+  if (runnerState->ipcRingCleanupPending ||
+      runnerState->ipcRingScratchMem == NULL) {
     runnerState->ipcRingChannels = resourceChannels;
     runnerState->ipcRingSimpleBufferBytes = simpleBufferBytes;
   }
@@ -5178,16 +5200,6 @@ static flagcxResult_t notifyChildrenScheduled(flagcxUniRunnerState *runnerState,
   return flagcxSuccess;
 }
 
-static flagcxResult_t allocUniRunnerIpcReadyBuffer(void **ptr, size_t bytes) {
-  return deviceAdaptor->deviceMalloc(ptr, bytes, flagcxMemDevice, NULL);
-}
-
-static flagcxResult_t freeUniRunnerIpcReadyBuffer(void *ptr) {
-  if (ptr == NULL)
-    return flagcxSuccess;
-  return deviceAdaptor->deviceFree(ptr, flagcxMemDevice, NULL);
-}
-
 struct uniRunnerResourceAgreement {
   uint64_t canReuse;
   int result;
@@ -5358,20 +5370,55 @@ destroyUniRunnerIpcDataViews(flagcxUniRunnerState *runnerState) {
   return result;
 }
 
+// Local, retryable import cleanup. Comm retains the exporter allocation.
 static flagcxResult_t
-ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
-                               flagcxComm_t comm, size_t requiredSlots) {
+closeUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
+                              flagcxComm_t comm) {
+  if (runnerState->ipcReadyMem != NULL) {
+    {
+      flagcxResult_t cleanupStatus =
+          (flagcxDevMemDestroy(comm, runnerState->ipcReadyMem));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    runnerState->ipcReadyMem = NULL;
+  }
+  {
+    flagcxResult_t cleanupStatus =
+        (releaseOrphanUniRunnerIpcWindow(comm, runnerState->ipcReadyBuffer));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  runnerState->ipcReadyBuffer = NULL;
+  runnerState->ipcReadyCapacity = 0;
+  runnerState->ipcReadyCleanupPending = false;
+  return flagcxSuccess;
+}
+
+flagcxResult_t ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
+                                              flagcxComm_t comm,
+                                              size_t requiredSlots) {
+  comm->internalBuffersNeedPeerClose = true;
+  if (runnerState->ipcReadyCleanupPending) {
+    bool allIgnoredReuse = false;
+    flagcxResult_t local = closeUniRunnerIpcReadyStorage(runnerState, comm);
+    flagcxResult_t common = flagcxSuccess;
+    flagcxResult_t agreement = agreeUniRunnerResourceState(
+        comm, false, local, &allIgnoredReuse, &common);
+    if (agreement != flagcxSuccess || common != flagcxSuccess) {
+      runnerState->ipcReadyCleanupPending = true;
+      return agreement != flagcxSuccess ? agreement : common;
+    }
+  }
   if (requiredSlots == 0)
     return flagcxSuccess;
   if (requiredSlots > std::numeric_limits<size_t>::max() / sizeof(uint64_t)) {
     return flagcxInvalidArgument;
   }
   // requiredSlots is derived solely from the collective DAG and local-rank
-  // topology and is stable for the cached IPCAR configuration. Keep this
-  // runner-owned export for the communicator lifetime: flagcxDevMemDestroy
-  // releases a table reference but imported CUDA IPC mappings are closed only
-  // when the table is rebound or the communicator is destroyed, so an online
-  // resize must not free the old exporter allocation.
+  // topology and is stable for the cached IPCAR configuration.
   if (runnerState->ipcReadyMem != NULL && runnerState->ipcReadyBuffer != NULL &&
       runnerState->ipcReadyCapacity >= requiredSlots) {
     return flagcxSuccess;
@@ -5389,11 +5436,8 @@ ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
   flagcxResult_t collectiveResult = flagcxSuccess;
   void *newBuffer = NULL;
   flagcxDevMem_t newMem = NULL;
-  bool devMemCreateEntered = false;
-  flagcxDeferredFree *newBufferDeferred = NULL;
-  res = flagcxCalloc(&newBufferDeferred, 1);
-  if (res == flagcxSuccess)
-    res = allocUniRunnerIpcReadyBuffer(&newBuffer, bytes);
+  res = flagcxCommAllocInternalBuffer(comm, &newBuffer, bytes,
+                                      flagcxInternalBufferDevice);
   if (res == flagcxSuccess) {
     res =
         deviceAdaptor->deviceMemset(newBuffer, 0, bytes, flagcxMemDevice, NULL);
@@ -5405,56 +5449,40 @@ ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
     res = collectiveResult;
     goto fail;
   }
-  // Creating a DevMem binding exchanges the backing allocation across all
-  // ranks. The allocation remains bound until communicator teardown.
-  devMemCreateEntered = true;
-  res = flagcxUniRunnerIpcDevMemCreate(comm, newBuffer, bytes, &newMem);
-  if (res == flagcxSuccess && newMem == NULL) {
-    res = flagcxSystemError;
-  }
-  FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, res, &allCanReuse,
-                                              &collectiveResult),
-                  res, fail);
-  if (collectiveResult != flagcxSuccess) {
-    res = collectiveResult;
+  // The internal Window registration exchanges IPC handles before the local
+  // DevMem view is constructed.
+  res = flagcxIpcWindowRegisterAndDevMemCreate(comm, newBuffer, bytes, &newMem);
+  if (res != flagcxSuccess)
     goto fail;
-  }
-  res = newMem->hasWindow ? flagcxSuccess : flagcxNotSupported;
-  FLAGCXCHECKGOTO(agreeUniRunnerResourceState(comm, false, res, &allCanReuse,
-                                              &collectiveResult),
-                  res, fail);
-  if (collectiveResult != flagcxSuccess) {
-    res = collectiveResult;
-    goto fail;
-  }
 
   runnerState->ipcReadyMem = newMem;
   runnerState->ipcReadyBuffer = newBuffer;
   runnerState->ipcReadyCapacity = requiredSlots;
   newMem = NULL;
   newBuffer = NULL;
-  free(newBufferDeferred);
   return flagcxSuccess;
 
-fail:
-  if (newMem != NULL) {
-    (void)flagcxDevMemDestroy(comm, newMem);
+fail : {
+  flagcxResult_t cleanup =
+      newMem != NULL ? flagcxDevMemDestroy(comm, newMem) : flagcxSuccess;
+  if (cleanup == flagcxSuccess)
+    newMem = NULL;
+  if (cleanup == flagcxSuccess)
+    cleanup = releaseOrphanUniRunnerIpcWindow(comm, newBuffer);
+  bool ignored = false;
+  flagcxResult_t commonCleanup = flagcxSuccess;
+  flagcxResult_t agreement = agreeUniRunnerResourceState(
+      comm, false, cleanup, &ignored, &commonCleanup);
+  if (agreement != flagcxSuccess || commonCleanup != flagcxSuccess) {
+    runnerState->ipcOwner = comm;
+    runnerState->ipcReadyMem = newMem;
+    runnerState->ipcReadyBuffer = newBuffer;
+    runnerState->ipcReadyCapacity = requiredSlots;
+    runnerState->ipcReadyCleanupPending = true;
+    return agreement != flagcxSuccess ? agreement : commonCleanup;
   }
-  if (newBuffer != NULL) {
-    if (devMemCreateEntered) {
-      // Once DevMemCreate is entered, a peer may have imported this exporter
-      // even when the local call eventually reports an error or never returns
-      // a handle. Never infer mapping absence from newMem == NULL.
-      flagcxCommDeferFreeReserved(comm, newBufferDeferred, newBuffer,
-                                  flagcxMemDevice);
-      newBufferDeferred = NULL;
-    } else if (freeUniRunnerIpcReadyBuffer(newBuffer) != flagcxSuccess) {
-      flagcxCommDeferFreeReserved(comm, newBufferDeferred, newBuffer,
-                                  flagcxMemDevice);
-      newBufferDeferred = NULL;
-    }
-  }
-  free(newBufferDeferred);
+}
+  // The allocation remains in Comm's ownership list until final teardown.
   return res;
 }
 
@@ -5643,7 +5671,9 @@ static flagcxResult_t processReadyQueue(flagcxUniRunnerState *runnerState,
   return flagcxSuccess;
 }
 
-flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
+static flagcxResult_t initUniRunnerImpl(flagcxComm_t comm,
+                                        flagcxStream_t stream, bool *started) {
+  *started = false;
   if (!comm->uniRunnerKernelSupported)
     return flagcxNotSupported;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
@@ -5681,6 +5711,7 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
     WARN("UniRunner invocation-local state was not fully cleaned before init");
     return flagcxInvalidUsage;
   }
+  *started = true;
   runnerState->dagNodes = NULL;
   runnerState->numDagNodes = 0;
   runnerState->dagPlan.topoOrder = NULL;
@@ -5751,8 +5782,7 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
   runnerState->numPendingNodes = 0;
 
   // Create dedicated reduce and copy streams
-  flagcxStream_t redStream = NULL;
-  flagcxResult_t result = deviceAdaptor->streamCreate(&redStream);
+  flagcxResult_t result = deviceAdaptor->streamCreate(&runnerState->redStream);
   if (result != flagcxSuccess) {
     delete runnerState->ipcFifo;
     runnerState->ipcFifo = NULL;
@@ -5760,20 +5790,29 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
     runnerState->fifo = NULL;
     return result;
   }
-  flagcxStream_t cpyStream = NULL;
-  result = deviceAdaptor->streamCreate(&cpyStream);
+  result = deviceAdaptor->streamCreate(&runnerState->cpyStream);
   if (result != flagcxSuccess) {
-    (void)deviceAdaptor->streamDestroy(redStream);
     delete runnerState->ipcFifo;
     runnerState->ipcFifo = NULL;
     delete runnerState->fifo;
     runnerState->fifo = NULL;
     return result;
   }
-  runnerState->redStream = redStream;
-  runnerState->cpyStream = cpyStream;
   runnerState->ipcCommStream = stream;
   return flagcxSuccess;
+}
+
+flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
+  bool started = false;
+  flagcxResult_t result = initUniRunnerImpl(comm, stream, &started);
+  if (started && result != flagcxSuccess) {
+    // No stream work has been submitted by init. Retryable cleanup retains
+    // each successful allocation until the corresponding release succeeds.
+    flagcxResult_t cleanup = cleanupUniRunner(comm);
+    if (cleanup != flagcxSuccess)
+      return cleanup;
+  }
+  return result;
 }
 
 flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
@@ -5789,20 +5828,42 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
 
   // Stream work may still reference completion flags and invocation buffers.
   // If a stream cannot be drained, retain all resources for a later retry.
-  if (state->redStream != nullptr)
-    flagcxRunnerRecordFirstError(
-        deviceAdaptor->streamSynchronize(state->redStream), &result);
-  if (state->cpyStream != nullptr)
-    flagcxRunnerRecordFirstError(
-        deviceAdaptor->streamSynchronize(state->cpyStream), &result);
-  if (state->ipcCommStream != nullptr)
-    flagcxRunnerRecordFirstError(
-        deviceAdaptor->streamSynchronize(state->ipcCommStream), &result);
-  if (state->netCommStream != nullptr)
-    flagcxRunnerRecordFirstError(
-        deviceAdaptor->streamSynchronize(state->netCommStream), &result);
-  if (result != flagcxSuccess)
-    return result;
+  if (state->redStream != NULL) {
+    flagcxResult_t cleanupStatus =
+        (deviceAdaptor->streamSynchronize(state->redStream));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (state->cpyStream != NULL) {
+    flagcxResult_t cleanupStatus =
+        (deviceAdaptor->streamSynchronize(state->cpyStream));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (state->ipcCommStream != NULL) {
+    flagcxResult_t cleanupStatus =
+        (deviceAdaptor->streamSynchronize(state->ipcCommStream));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+    state->ipcCommStream = NULL;
+  }
+  if (state->netCommStream != NULL) {
+    flagcxResult_t cleanupStatus =
+        (deviceAdaptor->streamSynchronize(state->netCommStream));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+
+  {
+    flagcxResult_t cleanupStatus = (flagcxProxyScratchReady(hcomm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
 
   if (state->groupedAgInputReadyEvent != nullptr) {
     flagcxResult_t destroyResult =
@@ -5812,14 +5873,20 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
     state->groupedAgInputReadyEvent = nullptr;
   }
 
-  flagcxRunnerRecordFirstError(cleanupDagScheduler(state), &result);
+  {
+    flagcxResult_t cleanupStatus = (cleanupDagScheduler(state));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
   state->ipcReadySlots = 0;
 
   for (size_t i = 0; i < state->numDagCompletionEvents; ++i) {
     if (state->dagCompletionEvents[i] != nullptr) {
       flagcxResult_t destroyResult =
           deviceAdaptor->eventDestroy(state->dagCompletionEvents[i]);
-      flagcxRunnerRecordFirstError(destroyResult, &result);
+      if (result == flagcxSuccess)
+        result = destroyResult;
       if (destroyResult == flagcxSuccess)
         state->dagCompletionEvents[i] = nullptr;
     }
@@ -5829,8 +5896,12 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   free(state->dagCompletionEvents);
   state->dagCompletionEvents = nullptr;
   state->numDagCompletionEvents = 0;
-  flagcxRunnerRecordFirstError(releaseUniRunnerIpcRingInvocation(state),
-                               &result);
+  {
+    flagcxResult_t cleanupStatus = (releaseUniRunnerIpcRingInvocation(state));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
   if (result != flagcxSuccess)
     return result;
   state->streamFlagsSize = 0;
@@ -5838,21 +5909,24 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   if (state->redStream != nullptr) {
     flagcxResult_t destroyResult =
         deviceAdaptor->streamDestroy(state->redStream);
-    flagcxRunnerRecordFirstError(destroyResult, &result);
+    if (result == flagcxSuccess)
+      result = destroyResult;
     if (destroyResult == flagcxSuccess)
       state->redStream = nullptr;
   }
   if (state->cpyStream != nullptr) {
     flagcxResult_t destroyResult =
         deviceAdaptor->streamDestroy(state->cpyStream);
-    flagcxRunnerRecordFirstError(destroyResult, &result);
+    if (result == flagcxSuccess)
+      result = destroyResult;
     if (destroyResult == flagcxSuccess)
       state->cpyStream = nullptr;
   }
   if (state->netCommStream != nullptr) {
     flagcxResult_t destroyResult =
         deviceAdaptor->streamDestroy(state->netCommStream);
-    flagcxRunnerRecordFirstError(destroyResult, &result);
+    if (result == flagcxSuccess)
+      result = destroyResult;
     if (destroyResult == flagcxSuccess)
       state->netCommStream = nullptr;
   }
@@ -5860,7 +5934,8 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
 
   if (state->fifo != nullptr) {
     flagcxResult_t destroyResult = state->fifo->flagcxRedFifoDestroy();
-    flagcxRunnerRecordFirstError(destroyResult, &result);
+    if (result == flagcxSuccess)
+      result = destroyResult;
     if (destroyResult == flagcxSuccess) {
       delete state->fifo;
       state->fifo = nullptr;
@@ -5869,7 +5944,8 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   hcomm->uniRunnerFifoBuffer = nullptr;
   if (state->ipcFifo != nullptr) {
     flagcxResult_t destroyResult = state->ipcFifo->flagcxIpcFifoDestroy();
-    flagcxRunnerRecordFirstError(destroyResult, &result);
+    if (result == flagcxSuccess)
+      result = destroyResult;
     if (destroyResult == flagcxSuccess) {
       delete state->ipcFifo;
       state->ipcFifo = nullptr;
@@ -5879,7 +5955,8 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   if (state->ipcParentFlagsDevice != nullptr) {
     flagcxResult_t freeResult = deviceAdaptor->deviceFree(
         state->ipcParentFlagsDevice, flagcxMemDevice, nullptr);
-    flagcxRunnerRecordFirstError(freeResult, &result);
+    if (result == flagcxSuccess)
+      result = freeResult;
     if (freeResult == flagcxSuccess) {
       state->ipcParentFlagsDevice = nullptr;
       state->ipcParentFlagsCount = 0;
@@ -6012,7 +6089,8 @@ static flagcxResult_t prepareStaticCollectiveExecution(
   }
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (result == flagcxSuccess) {
     result = flagcxGetStaticCollectiveKernelMaxExecutorBlocks(
         static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks);
@@ -6099,7 +6177,10 @@ static flagcxResult_t prepareStaticCollectiveExecution(
 
   const bool hasReadyMem = runnerState->ipcReadyMem != NULL;
   const bool hasReadyBuffer = runnerState->ipcReadyBuffer != NULL;
-  if (!hasReadyMem && !hasReadyBuffer && runnerState->ipcReadyCapacity == 0) {
+  if (runnerState->ipcReadyCleanupPending) {
+    readyState = 4; // All ranks retry cleanup before creating a new binding.
+  } else if (!hasReadyMem && !hasReadyBuffer &&
+             runnerState->ipcReadyCapacity == 0) {
     readyState = 0; // Empty: every rank must enter initial creation.
   } else if (hasReadyMem && hasReadyBuffer) {
     readyState = runnerState->ipcReadyCapacity >= requiredReadySlots ? 1 : 2;
@@ -6112,7 +6193,10 @@ static flagcxResult_t prepareStaticCollectiveExecution(
   preflightSignature =
       mixUniRunnerInvocationSignature(preflightSignature, readyState);
   preflightSignature = mixUniRunnerInvocationSignature(
-      preflightSignature, static_cast<uint64_t>(runnerState->ipcReadyCapacity));
+      preflightSignature,
+      runnerState->ipcReadyCleanupPending
+          ? uint64_t{0}
+          : static_cast<uint64_t>(runnerState->ipcReadyCapacity));
 
   // Everything above is rank-local, while ready DevMem creation below is a
   // bootstrap collective. Agree once before entering it so an occupancy,
@@ -6306,7 +6390,8 @@ prepareStaticRedExecution(flagcxHeteroComm_t hcomm,
   }
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   FLAGCXCHECK(flagcxGetStaticReduceKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks));
   *maxExecutorBlocks = std::min(
@@ -6525,7 +6610,8 @@ recoverPoisonedUniRunnerRedStream(flagcxUniRunnerState *runnerState,
 
   flagcxResult_t recoveryResult = flagcxSuccess;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (ipcControl != NULL) {
     recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
         runnerState->ipcReadyMem, ipcControl, recoveryStream);
@@ -6643,7 +6729,8 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
     if (common != flagcxSuccess)
       return common;
   }
-  FLAGCXCHECK(initResult);
+  if (initResult != flagcxSuccess)
+    return initResult;
   if (!needsConnections)
     return flagcxSuccess;
   bool pending = false;
@@ -6702,7 +6789,8 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
     if (common != flagcxSuccess)
       return common;
   }
-  FLAGCXCHECK(prepareResult);
+  if (prepareResult != flagcxSuccess)
+    return prepareResult;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
   uniRunnerStaticExecutorSchedule schedule;
   size_t numTriggers = 0;
@@ -6739,7 +6827,8 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   }
   if (prepareResult != flagcxSuccess) {
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
     // Capability/occupancy probing happens before the exact static FIFO is
     // allocated. Preserve the legacy executor on devices where the static
     // cooperative-progress contract is unavailable or cannot be queried.
@@ -6757,14 +6846,17 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   }
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   if (numTriggers != 0) {
+
     flagcxResult_t launchResult = flagcxLaunchStaticReduceKernel(
         hcomm->uniRunnerFifoBuffer, numTriggers,
         static_cast<size_t>(runnerState->uniRunnerNThreads),
         schedule.numRedBlocks, maxExecutorBlocks, runnerState->avgDivisor,
         runnerState->redStream, schedule.numNetRedTasks,
         schedule.numNetRedBlocks);
+
     if (launchResult != flagcxSuccess) {
       // A runtime launch API may report an earlier asynchronous error even if
       // this executor was accepted. Abort and queue flag repair behind it on
@@ -6779,6 +6871,7 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
 #endif
 
   flagcxResult_t result = submitStaticHostDag(runnerState, hcomm);
+
   if (result != flagcxSuccess) {
     result = abortAndDrainStaticExecution(runnerState, NULL, result);
   } else if (numTriggers == 0) {
@@ -6789,6 +6882,7 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   } else {
     result = waitForStaticStreamCompletion(runnerState, NULL);
   }
+
   return result;
 }
 
@@ -6803,7 +6897,8 @@ static flagcxResult_t recoverFailedStaticCollectiveLaunch(
   // for the attempted executor launch.
   requestUniRunnerStaticAbort(runnerState);
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   flagcxResult_t recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
       runnerState->ipcReadyMem, ipcControl, executorStream);
   preserveFirstUniRunnerError(recoveryResult, &launchResult);
@@ -7011,9 +7106,10 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   runnerState->ipcRingControlHost = newControlHost;
   runnerState->ipcRingControlDevice = newControlDevice;
   runnerState->ipcEpoch = control.epoch;
-  size_t maxExecutorBlocks = 0;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+  size_t maxExecutorBlocks = 0;
   result = flagcxGetStaticRingDagKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), &maxExecutorBlocks);
   if (result == flagcxSuccess && plan.numRingLanes > maxExecutorBlocks)
@@ -7033,7 +7129,8 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
                                             : collectiveResult;
   }
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   uint64_t *controlDevice =
       static_cast<uint64_t *>(runnerState->ipcRingControlDevice);
   result = flagcxLaunchStaticRingDagKernel(
@@ -7077,7 +7174,8 @@ runStaticHostRedIpc(flagcxComm_t comm, flagcxResult_t localPreparationResult) {
       &ipcControl, localPreparationResult));
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   flagcxResult_t launchResult = flagcxLaunchStaticCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, numRedTriggers, runnerState->ipcFifoDevicePtr,
       numIpcTriggers, runnerState->ipcInputMem, runnerState->ipcOutputMem,
@@ -7138,7 +7236,8 @@ static flagcxResult_t runDynamicDagFallback(flagcxHeteroComm_t hcomm,
   FLAGCXCHECK(initResult);
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
   FLAGCXCHECK(flagcxLaunchCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, NULL, NULL, NULL, NULL, NULL,
       runnerState->uniRunnerNThreads, runnerState->uniRunnerNRedBlocks, 0,
@@ -7250,18 +7349,64 @@ flagcxResult_t runUniRunner(flagcxComm_t comm, bool convergeHostPreparation) {
   return runStaticHostRed(hcomm, convergeHostPreparation ? comm : nullptr);
 }
 
+flagcxResult_t cleanupUniRunnerIpcImports(flagcxUniRunnerState *state) {
+  if (!state)
+    return flagcxSuccess;
+  {
+    flagcxResult_t cleanupStatus = (destroyUniRunnerIpcDataViews(state));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus =
+        (closeUniRunnerIpcReadyStorage(state, state->ipcOwner));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  return closeUniRunnerIpcRingResources(state, state->ipcOwner);
+}
+
 flagcxResult_t
 cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
-  FLAGCXCHECK(cleanupDagScheduler(runnerState));
-  FLAGCXCHECK(destroyStreamFlagQueue(runnerState));
-  FLAGCXCHECK(destroyRedCompletionCounterPool(runnerState));
+  {
+    flagcxResult_t cleanupStatus = (cleanupDagScheduler(runnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (destroyStreamFlagQueue(runnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus =
+        (destroyRedCompletionCounterPool(runnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
   if (runnerState == NULL)
     return flagcxSuccess;
-  FLAGCXCHECK(releaseUniRunnerIpcRingInvocation(runnerState));
+  {
+    flagcxResult_t cleanupStatus =
+        (releaseUniRunnerIpcRingInvocation(runnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
 
   if (runnerState->groupedArScratch != NULL) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(runnerState->groupedArScratch,
-                                          flagcxMemDevice, NULL));
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
+          runnerState->groupedArScratch, flagcxMemDevice, NULL));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     runnerState->groupedArScratch = NULL;
     runnerState->groupedArScratchCapacity = 0;
   }
@@ -7275,54 +7420,28 @@ cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
        runnerState->ipcRingScratchBuffer != NULL ||
        runnerState->ipcRingProgressBuffer != NULL))
     return flagcxInternalError;
-  FLAGCXCHECK(destroyUniRunnerIpcDataViews(runnerState));
-  if (comm != NULL && runnerState->ipcReadyMem != NULL) {
-    FLAGCXCHECK(flagcxDevMemDestroy(comm, runnerState->ipcReadyMem));
+  {
+    flagcxResult_t cleanupStatus = (destroyUniRunnerIpcDataViews(runnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
-  runnerState->ipcReadyMem = NULL;
-  if (runnerState->ipcReadyBuffer != NULL) {
-    if (comm == NULL) {
-      return flagcxInternalError;
-    }
-    // Peer CUDA IPC mappings are closed later by
-    // flagcxCommCleanupIpcTable(). Defer the exporter allocation until the
-    // communicator subsequently drains deferred frees. On queue allocation
-    // failure the pointer stays in runnerState for the next destroy attempt.
-    FLAGCXCHECK(flagcxCommDeferFree(comm, runnerState->ipcReadyBuffer,
-                                    flagcxMemDevice));
+  {
+    flagcxResult_t cleanupStatus =
+        (closeUniRunnerIpcReadyStorage(runnerState, comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
-  runnerState->ipcReadyBuffer = NULL;
-  runnerState->ipcReadyCapacity = 0;
   runnerState->ipcReadySlots = 0;
-  if (runnerState->ipcRingScratchMem != NULL) {
-    if (comm == NULL)
-      return flagcxInternalError;
-    FLAGCXCHECK(flagcxDevMemDestroy(comm, runnerState->ipcRingScratchMem));
-    runnerState->ipcRingScratchMem = NULL;
+  // Only close imports here; Comm frees exporters after peer acknowledgment.
+  {
+    flagcxResult_t cleanupStatus =
+        (closeUniRunnerIpcRingResources(runnerState, comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
-  if (runnerState->ipcRingProgressMem != NULL) {
-    if (comm == NULL)
-      return flagcxInternalError;
-    FLAGCXCHECK(flagcxDevMemDestroy(comm, runnerState->ipcRingProgressMem));
-    runnerState->ipcRingProgressMem = NULL;
-  }
-  if ((runnerState->ipcRingScratchBuffer != NULL ||
-       runnerState->ipcRingProgressBuffer != NULL) &&
-      comm == NULL) {
-    return flagcxInternalError;
-  }
-  if (runnerState->ipcRingScratchBuffer != NULL) {
-    FLAGCXCHECK(flagcxCommDeferFree(comm, runnerState->ipcRingScratchBuffer,
-                                    flagcxMemDevice));
-    runnerState->ipcRingScratchBuffer = NULL;
-  }
-  if (runnerState->ipcRingProgressBuffer != NULL) {
-    FLAGCXCHECK(flagcxCommDeferFree(comm, runnerState->ipcRingProgressBuffer,
-                                    flagcxMemDevice));
-    runnerState->ipcRingProgressBuffer = NULL;
-  }
-  runnerState->ipcRingScratchBytes = 0;
-  runnerState->ipcRingProgressBytes = 0;
   runnerState->ipcRingChannels = 0;
   runnerState->ipcRingSimpleBufferBytes = 0;
   runnerState->ipcRingDatatype = flagcxInt8;
@@ -7330,8 +7449,13 @@ cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
   runnerState->ipcRingResourcesDirty = false;
   runnerState->ipcOwner = NULL;
   if (runnerState->ipcParentFlagsDevice != NULL) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(runnerState->ipcParentFlagsDevice,
-                                          flagcxMemDevice, NULL));
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
+          runnerState->ipcParentFlagsDevice, flagcxMemDevice, NULL));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
   }
   runnerState->ipcParentFlagsDevice = NULL;
   runnerState->ipcParentFlagsCount = 0;

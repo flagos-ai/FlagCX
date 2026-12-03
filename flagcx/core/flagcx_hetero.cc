@@ -12,6 +12,7 @@
 #include "type.h"
 
 #include <climits>
+#include <errno.h>
 #include <new>
 #include <pthread.h>
 #include <sched.h>
@@ -89,6 +90,7 @@ static void flagcxRmaDescSetReleaseGroup(struct flagcxRmaDesc *desc,
 // Context for launchHostFunc callbacks (HOST_FUNC path).
 // Allocated per-op, freed inside the callback.
 struct flagcxRmaReadyCtx {
+  struct flagcxRmaProxyState *proxy;
   volatile uint64_t *readySeqsCpu; // pointer to proxy's readySeqsCpu[peer]
   uint64_t opSeq;                  // the sequence number to signal
 };
@@ -98,11 +100,13 @@ struct flagcxRmaReadyCtx {
 static void flagcxRmaReadyHostFunc(void *arg) {
   struct flagcxRmaReadyCtx *ctx = (struct flagcxRmaReadyCtx *)arg;
   __atomic_store_n(ctx->readySeqsCpu, ctx->opSeq, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(&ctx->proxy->callbacks, 1, __ATOMIC_RELEASE);
   free(ctx);
 }
 
 // Context for launchHostFunc done-wait callbacks (HOST_FUNC path).
 struct flagcxRmaDoneWaitCtx {
+  struct flagcxRmaProxyState *proxy;
   volatile uint64_t *doneSeqsCpu; // pointer to proxy's doneSeqsCpu[peer]
   uint64_t opSeq;                 // sequence to wait for
   volatile int *rmaError;         // proxy error flag
@@ -129,6 +133,7 @@ static void flagcxRmaDoneWaitHostFunc(void *arg) {
     pthread_cond_timedwait(ctx->doneCond, ctx->doneMutex, &ts);
   }
   pthread_mutex_unlock(ctx->doneMutex);
+  __atomic_sub_fetch(&ctx->proxy->callbacks, 1, __ATOMIC_RELEASE);
   free(ctx);
 }
 
@@ -139,17 +144,30 @@ static flagcxResult_t flagcxRmaSignalReady(struct flagcxRmaProxyState *proxy,
                                            flagcxStream_t stream) {
   if (proxy->useStreamOps) {
     // STREAM_OPS: GPU writes readySeqsDev directly (zero-overhead hardware op)
-    return deviceAdaptor->streamWriteValue64(stream, &proxy->readySeqsDev[peer],
-                                             opSeq, 0);
+    flagcxResult_t result = deviceAdaptor->streamWriteValue64(
+        stream, &proxy->readySeqsDev[peer], opSeq, 0);
+    if (result != flagcxSuccess)
+      __atomic_store_n(&proxy->pendingError, 1, __ATOMIC_RELEASE);
+    return result;
   } else {
     // HOST_FUNC: launch callback on stream that writes readySeqsCpu
     struct flagcxRmaReadyCtx *ctx =
         (struct flagcxRmaReadyCtx *)malloc(sizeof(*ctx));
     if (ctx == NULL)
       return flagcxSystemError;
+    ctx->proxy = proxy;
     ctx->readySeqsCpu = &proxy->readySeqsCpu[peer];
     ctx->opSeq = opSeq;
-    return deviceAdaptor->launchHostFunc(stream, flagcxRmaReadyHostFunc, ctx);
+    __atomic_add_fetch(&proxy->callbacks, 1, __ATOMIC_RELAXED);
+    flagcxResult_t result =
+        deviceAdaptor->launchHostFunc(stream, flagcxRmaReadyHostFunc, ctx);
+    if (result != flagcxSuccess) {
+      __atomic_sub_fetch(&proxy->callbacks, 1, __ATOMIC_RELEASE);
+      free(ctx);
+      // An accepted descriptor must not wait forever for rejected readiness.
+      __atomic_store_n(&proxy->pendingError, 1, __ATOMIC_RELEASE);
+    }
+    return result;
   }
 }
 
@@ -170,13 +188,20 @@ static flagcxResult_t flagcxRmaWaitDone(struct flagcxRmaProxyState *proxy,
         (struct flagcxRmaDoneWaitCtx *)malloc(sizeof(*ctx));
     if (ctx == NULL)
       return flagcxSystemError;
+    ctx->proxy = proxy;
     ctx->doneSeqsCpu = &proxy->doneSeqsCpu[peer];
     ctx->opSeq = opSeq;
     ctx->rmaError = &proxy->rmaError;
     ctx->doneMutex = &proxy->doneMutex;
     ctx->doneCond = &proxy->doneCond;
-    return deviceAdaptor->launchHostFunc(stream, flagcxRmaDoneWaitHostFunc,
-                                         ctx);
+    __atomic_add_fetch(&proxy->callbacks, 1, __ATOMIC_RELAXED);
+    flagcxResult_t result =
+        deviceAdaptor->launchHostFunc(stream, flagcxRmaDoneWaitHostFunc, ctx);
+    if (result != flagcxSuccess) {
+      __atomic_sub_fetch(&proxy->callbacks, 1, __ATOMIC_RELEASE);
+      free(ctx);
+    }
+    return result;
   }
 }
 
@@ -224,13 +249,41 @@ static flagcxResult_t flagcxRmaProxyTrackDesc(struct flagcxRmaProxyState *proxy,
                               group);
 }
 
-static void flagcxRmaDescDestroy(struct flagcxRmaDesc *desc) {
+static void flagcxRmaDescDestroy(struct flagcxRmaProxyState *proxy,
+                                 struct flagcxRmaDesc *desc) {
   if (desc == NULL)
     return;
-  if (desc->streamEvent != NULL)
-    deviceAdaptor->eventDestroy(desc->streamEvent);
+  if (desc->streamEvent != NULL) {
+    flagcxResult_t result = deviceAdaptor->eventDestroy(desc->streamEvent);
+    if (result != flagcxSuccess) {
+      // The descriptor has retired, but still owns its failed event cleanup.
+      struct flagcxRmaDesc *head =
+          __atomic_load_n(&proxy->cleanupDescs, __ATOMIC_ACQUIRE);
+      do {
+        desc->next = head;
+      } while (!__atomic_compare_exchange_n(&proxy->cleanupDescs, &head, desc,
+                                            false, __ATOMIC_RELEASE,
+                                            __ATOMIC_ACQUIRE));
+      return;
+    }
+    desc->streamEvent = NULL;
+  }
   flagcxRmaReleaseGroupRelease(desc->releaseGroup);
   free(desc);
+}
+static flagcxResult_t flagcxRmaCleanupDescs(struct flagcxRmaProxyState *proxy) {
+  // Called only after the producer gate is closed and the worker has retired.
+  while (proxy->cleanupDescs != NULL) {
+    struct flagcxRmaDesc *desc = proxy->cleanupDescs;
+    flagcxResult_t result = deviceAdaptor->eventDestroy(desc->streamEvent);
+    if (result != flagcxSuccess)
+      return result;
+    desc->streamEvent = NULL;
+    proxy->cleanupDescs = desc->next;
+    flagcxRmaReleaseGroupRelease(desc->releaseGroup);
+    free(desc);
+  }
+  return flagcxSuccess;
 }
 
 static flagcxResult_t
@@ -1047,7 +1100,7 @@ flagcxRmaProxyPollNonPersistCompletion(struct flagcxRmaProxyState *proxy,
       pthread_cond_broadcast(&proxy->doneCond);
       pthread_mutex_unlock(&proxy->doneMutex);
     }
-    flagcxRmaDescDestroy(desc);
+    flagcxRmaDescDestroy(proxy, desc);
     did = true;
     desc = next;
   }
@@ -1085,7 +1138,7 @@ flagcxRmaProxyPollNonPersistCompletion(struct flagcxRmaProxyState *proxy,
       pthread_cond_broadcast(&proxy->doneCond);
       pthread_mutex_unlock(&proxy->doneMutex);
     }
-    flagcxRmaDescDestroy(desc);
+    flagcxRmaDescDestroy(proxy, desc);
     did = true;
     desc = next;
   }
@@ -1156,7 +1209,7 @@ static bool flagcxRmaProxyPollNonPersistDesc(struct flagcxRmaProxyState *proxy,
           pthread_cond_broadcast(&proxy->doneCond);
           pthread_mutex_unlock(&proxy->doneMutex);
         }
-        flagcxRmaDescDestroy(desc);
+        flagcxRmaDescDestroy(proxy, desc);
         did = true;
         if (eventResult != flagcxSuccess)
           break;
@@ -1165,7 +1218,7 @@ static bool flagcxRmaProxyPollNonPersistDesc(struct flagcxRmaProxyState *proxy,
       if (eventResult != flagcxSuccess) {
         __atomic_store_n(&proxy->cis[peer], ci + 1, __ATOMIC_RELEASE);
         flagcxRmaProxyCompleteDesc(proxy, peer, desc, eventResult);
-        flagcxRmaDescDestroy(desc);
+        flagcxRmaDescDestroy(proxy, desc);
         did = true;
         break;
       }
@@ -1322,7 +1375,7 @@ static bool flagcxRmaProxyDrainRing(struct flagcxRmaProxyState *proxy,
         proxy->circularBuffers[(size_t)peer * proxy->queueSize + idx];
     __atomic_store_n(&proxy->cis[peer], ci + 1, __ATOMIC_RELEASE);
     flagcxRmaProxyCompleteDesc(proxy, peer, desc, flagcxRemoteError);
-    flagcxRmaDescDestroy(desc);
+    flagcxRmaDescDestroy(proxy, desc);
     drained = true;
   }
   return drained;
@@ -1605,6 +1658,9 @@ flagcxResult_t flagcxHeteroRmaProxyStart(flagcxHeteroComm_t comm) {
     }
   }
 
+  proxy->doneSeqsMapped = mmapDone;
+  proxy->readySeqsMapped = mmapReady;
+
   // If no CPU mapping available, allocate separate host memory for HOST_FUNC.
   if (proxy->doneSeqsCpu == NULL)
     proxy->doneSeqsCpu = (volatile uint64_t *)calloc(nRanks, sizeof(uint64_t));
@@ -1644,52 +1700,14 @@ flagcxResult_t flagcxHeteroRmaProxyStart(flagcxHeteroComm_t comm) {
   if (workerResult != flagcxSuccess) {
     WARN("flagcxHeteroRmaProxyStart: RMA worker start failed res=%d",
          (int)workerResult);
-    // If initialization failed after pthread_create, start() normally joins
-    // the worker itself. Retain the proxy if a failed join left it running.
-    if (proxy->worker != NULL) {
-      flagcxResult_t retireResult = comm->workerPool->retire(&proxy->worker);
-      if (proxy->worker != NULL)
-        return retireResult;
-    }
-    if (createdWorkerPool) {
+    flagcxResult_t cleanup = flagcxHeteroRmaProxyStop(comm);
+    if (cleanup != flagcxSuccess)
+      return cleanup;
+    if (createdWorkerPool && comm->workerPool != NULL &&
+        comm->workerPool->workerCount() == 0) {
       delete comm->workerPool;
       comm->workerPool = NULL;
     }
-    if (proxy->useStreamOps && deviceAdaptor->gdrPtrMunmap != NULL) {
-      if (proxy->doneSeqsCpu != NULL)
-        deviceAdaptor->gdrPtrMunmap((void *)proxy->doneSeqsCpu,
-                                    nRanks * sizeof(uint64_t));
-      if (proxy->readySeqsCpu != NULL)
-        deviceAdaptor->gdrPtrMunmap((void *)proxy->readySeqsCpu,
-                                    nRanks * sizeof(uint64_t));
-    } else {
-      free((void *)proxy->doneSeqsCpu);
-      free((void *)proxy->readySeqsCpu);
-    }
-    if (proxy->doneSeqsDev != NULL)
-      deviceAdaptor->gdrMemFree(proxy->doneSeqsDev, NULL);
-    if (proxy->readySeqsDev != NULL)
-      deviceAdaptor->gdrMemFree(proxy->readySeqsDev, NULL);
-    for (int p = 0; p < nRanks; p++)
-      pthread_mutex_destroy(&proxy->peerProducerMutexes[p]);
-    pthread_cond_destroy(&proxy->doneCond);
-    pthread_mutex_destroy(&proxy->doneMutex);
-    free(proxy->circularBuffers);
-    free((void *)proxy->pis);
-    free((void *)proxy->cis);
-    free(proxy->inProgressQueues);
-    free(proxy->peerProducerMutexes);
-    free((void *)proxy->opSeqs);
-    free((void *)proxy->doneSeqs);
-    free((void *)proxy->inFlights);
-    free(proxy->completionScoreboards);
-    free(proxy->completionEntries);
-    free(proxy->getVisibilityDomains);
-    free(proxy->activeGetVisibilityDomains);
-    free(proxy->activeGetVisibilityCounts);
-    free((void *)proxy->groupSeqs);
-    free(proxy);
-    comm->rmaProxy = NULL;
     return workerResult;
   }
 
@@ -1698,44 +1716,116 @@ flagcxResult_t flagcxHeteroRmaProxyStart(flagcxHeteroComm_t comm) {
 }
 
 flagcxResult_t flagcxHeteroRmaProxyStop(flagcxHeteroComm_t comm) {
+  if (!comm)
+    return flagcxInvalidArgument;
   struct flagcxRmaProxyState *proxy = comm->rmaProxy;
-  if (proxy == NULL)
+  if (!proxy || proxy->stopComplete)
     return flagcxSuccess;
-
-  if (comm->workerPool == NULL || proxy->worker == NULL)
-    return flagcxInternalError;
-  flagcxResult_t workerResult = comm->workerPool->retire(&proxy->worker);
-  if (proxy->worker != NULL)
-    return workerResult;
-
-  // Free IPC state (D2D bypass peer pointers)
-  flagcxHeteroRmaIpcDestroy(comm);
-
-  for (int p = 0; p < proxy->nRanks; p++)
-    pthread_mutex_destroy(&proxy->peerProducerMutexes[p]);
-
-  pthread_cond_destroy(&proxy->doneCond);
-  pthread_mutex_destroy(&proxy->doneMutex);
-
-  // Free CPU mappings / host memory
-  if (proxy->useStreamOps && deviceAdaptor->gdrPtrMunmap != NULL) {
-    if (proxy->doneSeqsCpu != NULL)
-      deviceAdaptor->gdrPtrMunmap((void *)proxy->doneSeqsCpu,
-                                  proxy->nRanks * sizeof(uint64_t));
-    if (proxy->readySeqsCpu != NULL)
-      deviceAdaptor->gdrPtrMunmap((void *)proxy->readySeqsCpu,
-                                  proxy->nRanks * sizeof(uint64_t));
-  } else {
-    free((void *)proxy->doneSeqsCpu);
-    free((void *)proxy->readySeqsCpu);
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroRmaProxyQuiesce(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
+  if (proxy->worker) {
+    if (!comm->workerPool)
+      return flagcxInternalError;
+    flagcxResult_t result = comm->workerPool->retire(&proxy->worker);
+    if (proxy->worker)
+      return result != flagcxSuccess ? result : flagcxInProgress;
+    if (result != flagcxSuccess)
+      return result;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroRmaIpcDestroy(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (__atomic_load_n(&proxy->callbacks, __ATOMIC_ACQUIRE) != 0)
+    return flagcxInProgress;
+  {
+    flagcxResult_t cleanupStatus = (flagcxRmaCleanupDescs(proxy));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (proxy->doneSeqsMapped) {
+    if (!deviceAdaptor->gdrPtrMunmap)
+      return flagcxNotSupported;
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->gdrPtrMunmap(
+          (void *)proxy->doneSeqsCpu, proxy->nRanks * sizeof(uint64_t)));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    proxy->doneSeqsCpu = nullptr;
+    proxy->doneSeqsMapped = false;
+  }
+  if (proxy->readySeqsMapped) {
+    if (!deviceAdaptor->gdrPtrMunmap)
+      return flagcxNotSupported;
+    {
+      flagcxResult_t cleanupStatus = (deviceAdaptor->gdrPtrMunmap(
+          (void *)proxy->readySeqsCpu, proxy->nRanks * sizeof(uint64_t)));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    proxy->readySeqsCpu = nullptr;
+    proxy->readySeqsMapped = false;
+  }
+  proxy->stopComplete = true;
+  return flagcxSuccess;
+}
 
-  // Free device memory
-  if (proxy->doneSeqsDev != NULL)
-    deviceAdaptor->gdrMemFree(proxy->doneSeqsDev, NULL);
-  if (proxy->readySeqsDev != NULL)
-    deviceAdaptor->gdrMemFree(proxy->readySeqsDev, NULL);
-
+flagcxResult_t flagcxHeteroRmaProxyRelease(flagcxHeteroComm_t comm) {
+  if (!comm)
+    return flagcxInvalidArgument;
+  struct flagcxRmaProxyState *proxy = comm->rmaProxy;
+  if (!proxy)
+    return flagcxSuccess;
+  if (!comm->importsClosedConfirmed || !proxy->stopComplete || proxy->worker)
+    return flagcxInvalidUsage;
+  if (proxy->doneSeqsDev) {
+    {
+      flagcxResult_t cleanupStatus =
+          (deviceAdaptor->gdrMemFree(proxy->doneSeqsDev, nullptr));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    proxy->doneSeqsDev = nullptr;
+  }
+  if (proxy->readySeqsDev) {
+    {
+      flagcxResult_t cleanupStatus =
+          (deviceAdaptor->gdrMemFree(proxy->readySeqsDev, nullptr));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    proxy->readySeqsDev = nullptr;
+  }
+  while (proxy->destroyedPeerMutexes < proxy->nRanks) {
+    if (pthread_mutex_destroy(
+            &proxy->peerProducerMutexes[proxy->destroyedPeerMutexes]) != 0)
+      return flagcxSystemError;
+    ++proxy->destroyedPeerMutexes;
+  }
+  if (!proxy->doneCondDestroyed) {
+    if (pthread_cond_destroy(&proxy->doneCond) != 0)
+      return flagcxSystemError;
+    proxy->doneCondDestroyed = true;
+  }
+  if (!proxy->doneMutexDestroyed) {
+    if (pthread_mutex_destroy(&proxy->doneMutex) != 0)
+      return flagcxSystemError;
+    proxy->doneMutexDestroyed = true;
+  }
+  free((void *)proxy->doneSeqsCpu);
+  free((void *)proxy->readySeqsCpu);
   free(proxy->circularBuffers);
   free((void *)proxy->pis);
   free((void *)proxy->cis);
@@ -1752,7 +1842,7 @@ flagcxResult_t flagcxHeteroRmaProxyStop(flagcxHeteroComm_t comm) {
   free((void *)proxy->groupSeqs);
   free(proxy);
   comm->rmaProxy = NULL;
-  return workerResult;
+  return flagcxSuccess;
 }
 
 flagcxResult_t flagcxHeteroRmaProxyQuiesce(flagcxHeteroComm_t comm) {
@@ -1784,6 +1874,9 @@ flagcxResult_t flagcxHeteroRmaProxyQuiesce(flagcxHeteroComm_t comm) {
     }
     if (!outstanding)
       return flagcxSuccess;
+    if (__atomic_load_n(&proxy->pendingError, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&proxy->rmaError, __ATOMIC_ACQUIRE))
+      return flagcxRemoteError;
     sched_yield();
   }
 }
@@ -1852,8 +1945,8 @@ flagcxResult_t flagcxHeteroFlushAllRma(flagcxHeteroComm_t comm) {
   struct flagcxRmaProxyState *proxy = comm->rmaProxy;
   if (proxy == NULL)
     return flagcxSuccess;
-  if (proxy->flushAllEnterForTest != NULL)
-    proxy->flushAllEnterForTest(proxy->flushAllEnterContextForTest);
+  if (proxy->drainEnterForTest != NULL)
+    proxy->drainEnterForTest(proxy->drainEnterContextForTest);
   for (int p = 0; p < proxy->nRanks; p++) {
     uint64_t target = __atomic_load_n(&proxy->opSeqs[p], __ATOMIC_RELAXED);
     if (target == 0)
@@ -1906,6 +1999,18 @@ flagcxResult_t flagcxHeteroWaitCounter(flagcxHeteroComm_t comm,
              : flagcxSuccess;
 }
 
+static flagcxResult_t flagcxHeteroCheckSubmission(flagcxHeteroComm_t comm) {
+  if (comm == NULL)
+    return flagcxInvalidArgument;
+  // Parent-owned admission is enforced by the outer public API. Its accepted
+  // internal producers can still drain before the parent closes registrations.
+  if (comm->importsClosedConfirmed || comm->registrationsClosed ||
+      comm->initRollbackPending ||
+      __atomic_load_n(&comm->closeStarted, __ATOMIC_ACQUIRE))
+    return flagcxInvalidUsage;
+  return flagcxSuccess;
+}
+
 flagcxResult_t flagcxHeteroSend(const void *sendbuff, size_t count,
                                 flagcxDataType_t datatype, int peer,
                                 flagcxHeteroComm_t comm, flagcxStream_t stream,
@@ -1919,6 +2024,7 @@ flagcxResult_t flagcxHeteroSendOnChannel(const void *sendbuff, size_t count,
                                          flagcxHeteroComm_t comm,
                                          flagcxStream_t stream, int channelId,
                                          int opId, int step) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || peer < 0 || peer >= comm->nRanks || channelId < 0 ||
       channelId >= MAXCHANNELS)
     return flagcxInvalidArgument;
@@ -1945,8 +2051,7 @@ flagcxResult_t flagcxHeteroSendOnChannel(const void *sendbuff, size_t count,
   flagcxIntruQueueEnqueue(&tasks->peers[peer].sendQueue, p2p);
 
   flagcxGroupCommJoin(comm);
-  flagcxHeteroGroupEnd();
-  return flagcxSuccess;
+  return flagcxHeteroGroupEnd();
 }
 
 flagcxResult_t flagcxHeteroRecv(void *recvbuff, size_t count,
@@ -1962,6 +2067,7 @@ flagcxResult_t flagcxHeteroRecvOnChannel(void *recvbuff, size_t count,
                                          flagcxHeteroComm_t comm,
                                          flagcxStream_t stream, int channelId,
                                          int opId, int step) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || peer < 0 || peer >= comm->nRanks || channelId < 0 ||
       channelId >= MAXCHANNELS)
     return flagcxInvalidArgument;
@@ -1988,8 +2094,7 @@ flagcxResult_t flagcxHeteroRecvOnChannel(void *recvbuff, size_t count,
   flagcxIntruQueueEnqueue(&tasks->peers[peer].recvQueue, p2p);
 
   flagcxGroupCommJoin(comm);
-  flagcxHeteroGroupEnd();
-  return flagcxSuccess;
+  return flagcxHeteroGroupEnd();
 }
 
 static inline bool flagcxRmaMrIndexIsValid(flagcxHeteroComm_t comm,
@@ -2003,6 +2108,7 @@ flagcxResult_t flagcxHeteroPut(flagcxHeteroComm_t comm, int peer,
                                int srcMrIdx, int dstMrIdx, bool streamSyncReady,
                                uint64_t *assignedSeq, uint64_t orderingKey,
                                bool independent) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->netAdaptor == NULL || comm->netAdaptor->iput == NULL)
@@ -2045,6 +2151,7 @@ flagcxResult_t flagcxHeteroBatchPut(flagcxHeteroComm_t comm, int peer,
                                     const int *dstMrIdxs, size_t count) {
   if (count == 0)
     return flagcxSuccess;
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || srcOffsets == NULL || dstOffsets == NULL ||
       sizes == NULL || srcMrIdxs == NULL || dstMrIdxs == NULL)
     return flagcxInvalidArgument;
@@ -2121,6 +2228,7 @@ flagcxResult_t flagcxHeteroBatchPutSignal(
     const uint8_t *independent, size_t count, size_t signalOffset,
     uint64_t signalValue, uint64_t releaseOrderingKey, bool releaseIndependent,
     uint64_t *assignedSeq) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || count == 0 || srcOffsets == NULL || dstOffsets == NULL ||
       sizes == NULL || srcMrIdxs == NULL || dstMrIdxs == NULL ||
       orderingKeys == NULL || independent == NULL)
@@ -2195,44 +2303,62 @@ flagcxResult_t flagcxHeteroBatchPutSignal(
 
   if (result != flagcxSuccess) {
     for (size_t i = 0; i < count; i++)
-      flagcxRmaDescDestroy(data[i]);
-    flagcxRmaDescDestroy(release);
+      flagcxRmaDescDestroy(comm->rmaProxy, data[i]);
+    flagcxRmaDescDestroy(comm->rmaProxy, release);
   }
   flagcxRmaReleaseGroupRelease(group); // creator reference
   free(data);
   return result;
 }
 
-flagcxResult_t flagcxHeteroGet(flagcxHeteroComm_t comm, int peer,
-                               size_t srcOffset, size_t dstOffset, size_t size,
-                               int srcMrIdx, int dstMrIdx, uint64_t orderingKey,
-                               bool independent, flagcxEvent_t streamEvent,
-                               uint64_t *assignedSeq) {
+static flagcxResult_t flagcxHeteroRejectGet(flagcxHeteroComm_t comm,
+                                            flagcxEvent_t event,
+                                            struct flagcxRmaDesc *desc,
+                                            flagcxResult_t result) {
+  if (desc != NULL)
+    flagcxRmaDescDestroy(comm->rmaProxy, desc);
+  else if (event != NULL)
+    deviceAdaptor->eventDestroy(event);
+  return result;
+}
+
+static flagcxResult_t
+flagcxHeteroGetImpl(flagcxHeteroComm_t comm, int peer, size_t srcOffset,
+                    size_t dstOffset, size_t size, int srcMrIdx, int dstMrIdx,
+                    uint64_t orderingKey, bool independent,
+                    flagcxEvent_t streamEvent, uint64_t *assignedSeq,
+                    struct flagcxRmaDesc *preparedDesc = NULL) {
   // Ownership of a non-null event transfers here, including on failure.
-  auto reject = [streamEvent](flagcxResult_t result) {
-    if (streamEvent != NULL)
-      deviceAdaptor->eventDestroy(streamEvent);
-    return result;
-  };
+  flagcxResult_t admission = flagcxHeteroCheckSubmission(comm);
+  if (admission != flagcxSuccess)
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc, admission);
   if (comm == NULL)
-    return reject(flagcxInvalidArgument);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxInvalidArgument);
   if (comm->netAdaptor == NULL || comm->netAdaptor->iget == NULL)
-    return reject(flagcxNotSupported);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxNotSupported);
   if (peer < 0 || peer >= comm->nRanks) {
     WARN("flagcxHeteroGet: peer %d out of range (nRanks=%d)", peer,
          comm->nRanks);
-    return reject(flagcxInvalidArgument);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxInvalidArgument);
   }
   if (!flagcxRmaMrIndexIsValid(comm, srcMrIdx) ||
       !flagcxRmaMrIndexIsValid(comm, dstMrIdx))
-    return reject(flagcxNotSupported);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxNotSupported);
   if (comm->rmaProxy == NULL) {
     WARN("flagcxHeteroGet: rmaProxy not initialized");
-    return reject(flagcxInternalError);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxInternalError);
   }
-  struct flagcxRmaDesc *desc = (struct flagcxRmaDesc *)calloc(1, sizeof(*desc));
+  struct flagcxRmaDesc *desc =
+      preparedDesc != NULL ? preparedDesc
+                           : (struct flagcxRmaDesc *)calloc(1, sizeof(*desc));
   if (desc == NULL)
-    return reject(flagcxSystemError);
+    return flagcxHeteroRejectGet(comm, streamEvent, preparedDesc,
+                                 flagcxSystemError);
   desc->type = FLAGCX_RMA_GET;
   desc->streamEvent = streamEvent;
   desc->eventArmed = streamEvent != NULL;
@@ -2247,8 +2373,18 @@ flagcxResult_t flagcxHeteroGet(flagcxHeteroComm_t comm, int peer,
   flagcxResult_t res = flagcxRmaProxyEnqueueDesc(
       comm->rmaProxy, peer, desc, streamEvent != NULL, assignedSeq);
   if (res != flagcxSuccess)
-    flagcxRmaDescDestroy(desc);
+    flagcxRmaDescDestroy(comm->rmaProxy, desc);
   return res;
+}
+
+flagcxResult_t flagcxHeteroGet(flagcxHeteroComm_t comm, int peer,
+                               size_t srcOffset, size_t dstOffset, size_t size,
+                               int srcMrIdx, int dstMrIdx, uint64_t orderingKey,
+                               bool independent, flagcxEvent_t streamEvent,
+                               uint64_t *assignedSeq) {
+  return flagcxHeteroGetImpl(comm, peer, srcOffset, dstOffset, size, srcMrIdx,
+                             dstMrIdx, orderingKey, independent, streamEvent,
+                             assignedSeq);
 }
 
 flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
@@ -2257,6 +2393,7 @@ flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
                                      flagcxSymWindow_t srcWindow,
                                      flagcxSymWindow_t dstWindow,
                                      flagcxStream_t stream) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || stream == NULL || peer < 0 || peer >= comm->nRanks)
     return flagcxInvalidArgument;
   struct flagcxRmaProxyState *proxy = comm->rmaProxy;
@@ -2275,17 +2412,17 @@ flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
         comm, srcWindow, peer, srcOffset, size, &srcBuf);
     if (mapResult == flagcxSuccess && srcBuf != NULL) {
       void *dstBuf = (void *)((uintptr_t)dstWindow->localBase + dstOffset);
-      flagcxEvent_t doneEvent = NULL;
-      flagcxResult_t result =
-          deviceAdaptor->eventCreate(&doneEvent, flagcxEventDisableTiming);
-      if (result != flagcxSuccess)
-        return result;
       struct flagcxRmaDesc *desc =
           (struct flagcxRmaDesc *)calloc(1, sizeof(*desc));
-      if (desc == NULL) {
-        deviceAdaptor->eventDestroy(doneEvent);
+      if (desc == NULL)
         return flagcxSystemError;
+      flagcxResult_t result = deviceAdaptor->eventCreate(
+          &desc->streamEvent, flagcxEventDisableTiming);
+      if (result != flagcxSuccess) {
+        flagcxRmaDescDestroy(proxy, desc);
+        return result;
       }
+      flagcxEvent_t doneEvent = desc->streamEvent;
       desc->type = FLAGCX_RMA_IPC_GET;
       desc->streamEvent = doneEvent;
       desc->ipcStatus = flagcxSuccess;
@@ -2299,7 +2436,7 @@ flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
             __atomic_load_n(&proxy->pendingError, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&proxy->rmaError, __ATOMIC_ACQUIRE)) {
           pthread_mutex_unlock(&proxy->peerProducerMutexes[peer]);
-          flagcxRmaDescDestroy(desc);
+          flagcxRmaDescDestroy(comm->rmaProxy, desc);
           return flagcxInvalidUsage;
         }
         result = flagcxInProgress;
@@ -2309,7 +2446,7 @@ flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
           break;
         if (result != flagcxInProgress) {
           pthread_mutex_unlock(&proxy->peerProducerMutexes[peer]);
-          flagcxRmaDescDestroy(desc);
+          flagcxRmaDescDestroy(comm->rmaProxy, desc);
           return result;
         }
         pthread_mutex_unlock(&proxy->peerProducerMutexes[peer]);
@@ -2341,18 +2478,20 @@ flagcxResult_t flagcxHeteroGetStream(flagcxHeteroComm_t comm, int peer,
   if (deviceAdaptor == NULL || deviceAdaptor->eventCreate == NULL ||
       deviceAdaptor->eventRecord == NULL || deviceAdaptor->eventQuery == NULL)
     return flagcxNotSupported;
-  flagcxEvent_t readyEvent = NULL;
+  struct flagcxRmaDesc *desc = (struct flagcxRmaDesc *)calloc(1, sizeof(*desc));
+  if (desc == NULL)
+    return flagcxSystemError;
   flagcxResult_t res =
-      deviceAdaptor->eventCreate(&readyEvent, flagcxEventDisableTiming);
-  if (res != flagcxSuccess)
-    return res;
-  res = deviceAdaptor->eventRecord(readyEvent, stream);
+      deviceAdaptor->eventCreate(&desc->streamEvent, flagcxEventDisableTiming);
+  if (res == flagcxSuccess)
+    res = deviceAdaptor->eventRecord(desc->streamEvent, stream);
   if (res != flagcxSuccess) {
-    deviceAdaptor->eventDestroy(readyEvent);
+    flagcxRmaDescDestroy(proxy, desc);
     return res;
   }
-  res = flagcxHeteroGet(comm, peer, srcOffset, dstOffset, size, srcMrIdx,
-                        dstMrIdx, 0, false, readyEvent, &assignedSeq);
+  res = flagcxHeteroGetImpl(comm, peer, srcOffset, dstOffset, size, srcMrIdx,
+                            dstMrIdx, 0, false, desc->streamEvent, &assignedSeq,
+                            desc);
   if (res != flagcxSuccess)
     return res;
   return flagcxRmaWaitDone(proxy, peer, assignedSeq, stream);
@@ -2365,6 +2504,7 @@ flagcxResult_t flagcxHeteroPutSignal(flagcxHeteroComm_t comm, int peer,
                                      uint64_t signalValue, bool streamSyncReady,
                                      uint64_t *assignedSeq,
                                      uint64_t orderingKey, bool independent) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->netAdaptor == NULL || comm->netAdaptor->iputSignal == NULL ||
@@ -2403,7 +2543,7 @@ flagcxResult_t flagcxHeteroPutSignal(flagcxHeteroComm_t comm, int peer,
                                 comm->rmaProxy->generation);
   if (res != flagcxSuccess) {
     free(data);
-    flagcxRmaDescDestroy(release);
+    flagcxRmaDescDestroy(comm->rmaProxy, release);
     flagcxRmaReleaseGroupRelease(group);
     return res;
   }
@@ -2436,15 +2576,108 @@ flagcxResult_t flagcxHeteroPutSignal(flagcxHeteroComm_t comm, int peer,
                                           data == NULL ? 0u : 1u, release,
                                           streamSyncReady, assignedSeq);
   if (res != flagcxSuccess) {
-    flagcxRmaDescDestroy(data);
-    flagcxRmaDescDestroy(release);
+    flagcxRmaDescDestroy(comm->rmaProxy, data);
+    flagcxRmaDescDestroy(comm->rmaProxy, release);
   }
   flagcxRmaReleaseGroupRelease(group); // creator reference
   return res;
 }
 
+struct flagcxFlushRequest {
+  struct flagcxFlushRequest *next;
+  struct flagcxNetAdaptor *adaptor;
+  void *request;
+};
+
+struct flagcxFlushState {
+  pthread_mutex_t mutex;
+  struct flagcxFlushRequest *requests;
+};
+
+static flagcxResult_t
+flagcxHeteroGetFlushState(flagcxHeteroComm_t comm,
+                          struct flagcxFlushState **output) {
+  struct flagcxFlushState *state =
+      __atomic_load_n(&comm->flushState, __ATOMIC_ACQUIRE);
+  if (state == NULL) {
+    struct flagcxFlushState *candidate = NULL;
+    FLAGCXCHECK(flagcxCalloc(&candidate, 1));
+    if (pthread_mutex_init(&candidate->mutex, NULL) != 0) {
+      free(candidate);
+      return flagcxSystemError;
+    }
+    if (__atomic_compare_exchange_n(&comm->flushState, &state, candidate, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      state = candidate;
+    } else {
+      pthread_mutex_destroy(&candidate->mutex);
+      free(candidate);
+    }
+  }
+  *output = state;
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxHeteroDrainFlushRequests(flagcxHeteroComm_t comm) {
+  if (comm == NULL)
+    return flagcxSuccess;
+  struct flagcxFlushState *state =
+      __atomic_load_n(&comm->flushState, __ATOMIC_ACQUIRE);
+  if (state == NULL)
+    return flagcxSuccess;
+  int locked = pthread_mutex_trylock(&state->mutex);
+  if (locked != 0)
+    return locked == EBUSY ? flagcxInProgress : flagcxSystemError;
+  flagcxResult_t result = flagcxSuccess;
+  while (state->requests != NULL) {
+    struct flagcxFlushRequest *owner = state->requests;
+    int done = 0;
+    if (owner->adaptor->test == NULL) {
+      result = flagcxNotSupported;
+      goto exit;
+    }
+    result = owner->adaptor->test(owner->request, &done, NULL);
+    if (done) {
+      // A completion flag retires the request even when completion reports
+      // an error. Never poll a pointer the provider may already have freed.
+      state->requests = owner->next;
+      free(owner);
+    }
+    FLAGCXCHECKGOTO(result, result, exit);
+    if (!done || result == flagcxInProgress) {
+      result = flagcxInProgress;
+      goto exit;
+    }
+  }
+exit:
+  pthread_mutex_unlock(&state->mutex);
+  return result;
+}
+
+flagcxResult_t flagcxHeteroReleaseFlushState(flagcxHeteroComm_t comm) {
+  flagcxResult_t result = flagcxSuccess;
+  struct flagcxFlushState *state = NULL;
+  FLAGCXCHECKGOTO(flagcxHeteroDrainFlushRequests(comm), result, exit);
+  if (result == flagcxInProgress || comm == NULL)
+    goto exit;
+  state = __atomic_load_n(&comm->flushState, __ATOMIC_ACQUIRE);
+  if (state == NULL)
+    goto exit;
+  // Communicator destruction has stopped submission and joined its workers.
+  if (pthread_mutex_destroy(&state->mutex) != 0) {
+    result = flagcxInProgress;
+    goto exit;
+  }
+  __atomic_store_n(&comm->flushState, NULL, __ATOMIC_RELEASE);
+  free(state);
+exit:
+  return result;
+}
+
 flagcxResult_t flagcxHeteroFlush(flagcxHeteroComm_t comm, void *gpuAddr,
                                  size_t size, void *gHandleInfo) {
+  if (comm == NULL)
+    return flagcxInvalidArgument;
   struct flagcxOneSideHandleInfo *info =
       (struct flagcxOneSideHandleInfo *)gHandleInfo;
   if (info == NULL || info->localRecvComm == NULL ||
@@ -2453,23 +2686,66 @@ flagcxResult_t flagcxHeteroFlush(flagcxHeteroComm_t comm, void *gpuAddr,
   if (comm->netAdaptor == NULL || comm->netAdaptor->iflush == NULL)
     return flagcxNotSupported;
 
+  flagcxResult_t result = flagcxSuccess;
+  struct flagcxFlushState *state = NULL;
+  struct flagcxFlushRequest *owner = NULL;
+  bool locked = false, retained = false;
+  FLAGCXCHECKGOTO(flagcxHeteroCheckSubmission(comm), result, exit);
+  FLAGCXCHECKGOTO(flagcxHeteroDrainFlushRequests(comm), result, exit);
+  if (result == flagcxInProgress)
+    goto exit;
+  FLAGCXCHECKGOTO(flagcxHeteroGetFlushState(comm, &state), result, exit);
+  FLAGCXCHECKGOTO(flagcxCalloc(&owner, 1), result, exit);
+  if (pthread_mutex_lock(&state->mutex) != 0) {
+    result = flagcxSystemError;
+    goto exit;
+  }
+  locked = true;
+  owner->adaptor = comm->netAdaptor;
   // Preserve the explicit flush API's legacy behavior, including BAREX's
   // transitional no-op. Correctness-sensitive automatic paths separately
   // validate gdrFlushCaps before treating a callback as a visibility boundary.
 
-  void *data_arr[1] = {gpuAddr};
-  int sizes_arr[1] = {flagcxRmaVisibilityFlushSize(size)};
-  void *mh_arr[1] = {info->localMrHandle};
-  void *request = NULL;
-  FLAGCXCHECK(comm->netAdaptor->iflush(info->localRecvComm, 1, data_arr,
-                                       sizes_arr, mh_arr, &request));
-  if (request != NULL) {
-    int done = 0;
-    while (!done) {
-      FLAGCXCHECK(comm->netAdaptor->test(request, &done, NULL));
+  {
+    void *data_arr[1] = {gpuAddr};
+    int sizes_arr[1] = {flagcxRmaVisibilityFlushSize(size)};
+    void *mh_arr[1] = {info->localMrHandle};
+    result = comm->netAdaptor->iflush(info->localRecvComm, 1, data_arr,
+                                      sizes_arr, mh_arr, &owner->request);
+    if (owner->request != NULL) {
+      owner->next = state->requests;
+      state->requests = owner;
+      retained = true;
+    }
+    FLAGCXCHECKGOTO(result, result, exit);
+    while (retained) {
+      int done = 0;
+      if (owner->adaptor->test == NULL) {
+        result = flagcxNotSupported;
+        goto exit;
+      }
+      result = owner->adaptor->test(owner->request, &done, NULL);
+      if (done) {
+        state->requests = owner->next;
+        retained = false;
+      }
+      FLAGCXCHECKGOTO(result, result, exit);
+      if (!done) {
+        if (comm->proxyState != NULL) {
+          flagcxResult_t async =
+              __atomic_load_n(&comm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
+          FLAGCXCHECKGOTO(async, result, exit);
+        }
+        sched_yield();
+      }
     }
   }
-  return flagcxSuccess;
+exit:
+  if (locked)
+    pthread_mutex_unlock(&state->mutex);
+  if (!retained)
+    free(owner);
+  return result;
 }
 
 static inline bool flagcxIsIntraNode(flagcxHeteroComm_t comm, int peer);
@@ -2480,6 +2756,7 @@ flagcxResult_t flagcxHeteroWaitSignal(flagcxHeteroComm_t comm, int peer,
   (void)peer;
   if (comm == NULL || comm->rmaSignalBase == NULL)
     return flagcxNotSupported;
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (signalOffset > comm->rmaSignalSize ||
       sizeof(uint64_t) > comm->rmaSignalSize - signalOffset)
     return flagcxInvalidArgument;
@@ -2524,6 +2801,7 @@ flagcxResult_t flagcxHeteroWaitSignal(flagcxHeteroComm_t comm, int peer,
 flagcxResult_t flagcxHeteroPutValue(flagcxHeteroComm_t comm, int peer,
                                     uint64_t value, size_t dstOffset,
                                     int dstMrIdx) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm->netAdaptor == NULL || comm->netAdaptor->iput == NULL)
     return flagcxNotSupported;
   if (peer < 0 || peer >= comm->nRanks) {
@@ -2653,6 +2931,7 @@ flagcxResult_t flagcxHeteroPutStream(flagcxHeteroComm_t comm, int peer,
                                      flagcxSymWindow_t srcWindow,
                                      flagcxSymWindow_t dstWindow,
                                      flagcxStream_t stream, uint64_t *opSeq) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || peer < 0 || peer >= comm->nRanks)
     return flagcxInvalidArgument;
   struct flagcxRmaProxyState *proxy = comm->rmaProxy;
@@ -2730,6 +3009,7 @@ flagcxResult_t flagcxHeteroPutSignalStream(
     size_t size, size_t signalOffset, int srcMrIdx, int dstMrIdx,
     uint64_t signalValue, flagcxSymWindow_t srcWindow,
     flagcxSymWindow_t dstWindow, flagcxStream_t stream, uint64_t *opSeq) {
+  FLAGCXCHECK(flagcxHeteroCheckSubmission(comm));
   if (comm == NULL || peer < 0 || peer >= comm->nRanks)
     return flagcxInvalidArgument;
   if (comm->rmaSignalBase == NULL)
@@ -2843,4 +3123,17 @@ flagcxResult_t flagcxHeteroPutSignalStream(
       *opSeq = assignedSeq;
     return res;
   }
+}
+
+flagcxResult_t flagcxHeteroProxySend(const void *buffer, size_t count,
+                                     flagcxDataType_t type, int peer,
+                                     flagcxHeteroComm_t comm,
+                                     flagcxStream_t stream) {
+  return flagcxHeteroSend(buffer, count, type, peer, comm, stream);
+}
+flagcxResult_t flagcxHeteroProxyRecv(void *buffer, size_t count,
+                                     flagcxDataType_t type, int peer,
+                                     flagcxHeteroComm_t comm,
+                                     flagcxStream_t stream) {
+  return flagcxHeteroRecv(buffer, count, type, peer, comm, stream);
 }

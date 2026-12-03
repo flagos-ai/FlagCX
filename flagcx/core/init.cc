@@ -5,6 +5,7 @@
  ************************************************************************/
 
 #include "adaptor.h"
+#include "adaptor_plugin_load.h"
 #include "bootstrap.h"
 #include "check.h"
 #include "flagcx.h"
@@ -13,6 +14,7 @@
 #include "net.h"
 #include "p2p.h"
 #include "reg_pool.h"
+#include "sym_heap.h"
 #include "topo.h"
 #include "transport.h"
 #include "type.h"
@@ -512,23 +514,26 @@ flagcxResult_t flagcxHeteroCommInitRank(flagcxHeteroComm_t *newcomm, int nranks,
                                         flagcxUniqueId commId, int myrank) {
   FLAGCXCHECK(flagcxInit());
   int cudaDev = 0;
-  flagcxConfig_t config;
+  flagcxConfig_t config = {};
   // flagcxGetDevice(&cudaDev);
-  deviceAdaptor->getDevice(&cudaDev);
-  FLAGCXCHECK(
-      flagcxCommInitRankDev(newcomm, nranks, commId, myrank, cudaDev, &config));
-  flagcxResult_t proxyRes = flagcxHeteroRmaProxyStart(*newcomm);
-  if (proxyRes != flagcxSuccess) {
-    // Preserve the owner if device cleanup fails; the caller can retry
-    // destruction instead of losing the remaining persistent allocations.
-    flagcxResult_t cleanupRes = flagcxHeteroCommPrepareDestroy(*newcomm);
-    if (cleanupRes != flagcxSuccess)
-      return cleanupRes;
-    (void)flagcxHeteroCommDestroy(*newcomm);
-    *newcomm = NULL;
-    return proxyRes;
-  }
-  return flagcxSuccess;
+  flagcxResult_t deviceResult = deviceAdaptor->getDevice(&cudaDev);
+  if (deviceResult != flagcxSuccess)
+    return deviceResult;
+  flagcxResult_t initResult =
+      flagcxCommInitRankDev(newcomm, nranks, commId, myrank, cudaDev, &config);
+  if (initResult != flagcxSuccess)
+    return initResult;
+  return flagcxHeteroCommStartRma(newcomm);
+}
+
+flagcxResult_t flagcxHeteroCommStartRma(flagcxHeteroComm_t *owner) {
+  if (owner == NULL || *owner == NULL)
+    return flagcxInvalidArgument;
+  flagcxResult_t result = flagcxHeteroRmaProxyStart(*owner);
+  if (result == flagcxSuccess)
+    return result;
+  flagcxResult_t cleanup = flagcxHeteroCommRollbackInit(owner);
+  return cleanup != flagcxSuccess ? cleanup : result;
 }
 
 flagcxResult_t flagcxHeteroCommCount(const flagcxHeteroComm_t comm,
@@ -543,51 +548,296 @@ flagcxResult_t flagcxHeteroCommUserRank(const flagcxHeteroComm_t comm,
   return flagcxSuccess;
 }
 
-flagcxResult_t flagcxHeteroCommPrepareDestroy(flagcxHeteroComm_t comm) {
-  if (!comm->destroyProxyComplete) {
-    FLAGCXCHECK(flagcxHeteroRmaProxyStop(comm));
-    // Clean up P2P/Net handles while proxy is still alive and peerSocks valid.
-    FLAGCXCHECK(globalRegPool.removeAllP2pHandles(comm));
-    FLAGCXCHECK(globalRegPool.removeAllNetHandles(comm));
-    flagcxResult_t proxyStopResult = flagcxProxyStop(comm);
-    flagcxResult_t proxyDestroyResult = flagcxProxyDestroy(comm);
-    comm->destroyProxyResult =
-        proxyStopResult != flagcxSuccess ? proxyStopResult : proxyDestroyResult;
-    comm->destroyProxyComplete = true;
+flagcxResult_t flagcxHeteroCommCloseRegistrations(flagcxHeteroComm_t comm) {
+  if (!comm || !comm->proxyState)
+    return flagcxInvalidArgument;
+  if (comm->registrationsClosed)
+    return flagcxSuccess;
+  {
+    flagcxResult_t cleanupStatus = (flagcxProxyTransportReady(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
-  if (comm->proxyState->uniRunnerState.streamFlagsPool != NULL ||
-      comm->proxyState->uniRunnerState.streamFlags != NULL ||
-      comm->proxyState->uniRunnerState.streamFlagsCapacity != 0 ||
-      comm->proxyState->uniRunnerState.redCompletionCountersPool != NULL ||
-      comm->proxyState->uniRunnerState.groupedArScratch != NULL ||
-      comm->proxyState->uniRunnerState.ipcOwner != NULL ||
-      comm->proxyState->uniRunnerState.ipcInputMem != NULL ||
-      comm->proxyState->uniRunnerState.ipcOutputMem != NULL ||
-      comm->proxyState->uniRunnerState.ipcReadyMem != NULL ||
-      comm->proxyState->uniRunnerState.ipcReadyBuffer != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingScratchMem != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingProgressMem != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingScratchBuffer != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingProgressBuffer != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingTriggersDevice != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingLanesDevice != NULL ||
-      comm->proxyState->uniRunnerState.ipcRingControlHost != NULL ||
-      comm->proxyState->uniRunnerState.ipcParentFlagsDevice != NULL) {
-    FLAGCXCHECK(deviceAdaptor->setDevice(comm->cudaDev));
-    FLAGCXCHECK(
-        cleanupUniRunnerPersistentState(&comm->proxyState->uniRunnerState));
+  {
+    flagcxResult_t cleanupStatus =
+        (flagcxSymRetryPendingCleanup(comm, flagcxSymCleanupLocal));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
   }
+  while (comm->symWindows != NULL) {
+    if (comm->symWindows->owner == NULL)
+      return flagcxInvalidUsage;
+    {
+      flagcxResult_t cleanupStatus = (flagcxSymWindowDeregister(
+          comm, comm->symWindows->owner, flagcxSymCleanupLocal));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxSymLsaDestroy(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxGroupDrainRejected(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroRmaProxyStop(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxGroupDrainRejected(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (globalRegPool.releaseOwner(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (globalRegPool.removeAllP2pHandles(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (globalRegPool.removeAllNetHandles(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxProxyCloseRelayImports(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  comm->registrationsClosed = true;
   return flagcxSuccess;
 }
 
+flagcxResult_t flagcxHeteroCommPrepareDestroy(flagcxHeteroComm_t comm) {
+  if (!comm || !comm->proxyState)
+    return flagcxInvalidArgument;
+  {
+    flagcxResult_t cleanupStatus = (deviceAdaptor->setDevice(comm->cudaDev));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroCommCloseRegistrations(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  if (!comm->destroyProxyComplete) {
+    {
+      flagcxResult_t cleanupStatus = (flagcxProxyStop(comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    {
+      flagcxResult_t cleanupStatus = (flagcxProxyFinalize(comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+#ifdef USE_IBUC
+    {
+      flagcxResult_t cleanupStatus = (flagcxIbucDrainDeferredCleanup());
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+#endif
+    comm->destroyProxyComplete = true;
+    // Retirement can complete safely while reporting an earlier worker error.
+    // Report it once with the owner retained; a retry resumes import cleanup.
+    comm->destroyProxyResult = comm->proxyState->workerCleanupResult;
+    if (comm->destroyProxyResult != flagcxSuccess)
+      return comm->destroyProxyResult;
+  }
+  return cleanupUniRunnerIpcImports(&comm->proxyState->uniRunnerState);
+}
+
+static flagcxResult_t flagcxHeteroCommAgreeIpcClose(flagcxHeteroComm_t comm,
+                                                    flagcxResult_t local) {
+  if (comm->nRanks <= 1)
+    return local;
+  if (!comm->bootstrap)
+    return flagcxInvalidUsage;
+  flagcxComm domain = {};
+  domain.rank = comm->rank;
+  domain.nranks = comm->nRanks;
+  domain.bootstrap = comm->bootstrap;
+  flagcxResult_t common = local;
+  {
+    flagcxResult_t cleanupStatus =
+        (flagcxConvergeBootstrapStatus(&domain, local, &common));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  return common;
+}
+
+static flagcxResult_t
+flagcxHeteroCommFinalizeInternal(flagcxHeteroComm_t comm) {
+  if (flagcxGetGroupDepth() != 0)
+    return flagcxInvalidUsage;
+  __atomic_store_n(&comm->closeStarted, true, __ATOMIC_RELEASE);
+  while (comm->closePhase < 4) {
+    flagcxResult_t local = deviceAdaptor->setDevice(comm->cudaDev);
+    {
+      flagcxResult_t cleanupStatus =
+          (flagcxHeteroCommAgreeIpcClose(comm, local));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    if (!comm->closeLocalDone) {
+      if (comm->closePhase == 0) {
+        local = flagcxGroupDrainRejected(comm);
+        if (local == flagcxSuccess)
+          local = flagcxHeteroRmaProxyQuiesce(comm);
+        if (local == flagcxSuccess)
+          local = flagcxProxyTransportReady(comm);
+      } else if (comm->closePhase == 1)
+        local = flagcxHeteroCommCloseRegistrations(comm);
+      else if (comm->closePhase == 2)
+        local = flagcxHeteroCommPrepareDestroy(comm);
+      else {
+        for (int i = 0; local == flagcxSuccess && i < comm->ipcTableSize; ++i)
+          local = releaseIpcTableEntry(&comm->ipcTable[i]);
+      }
+      if (local == flagcxSuccess)
+        comm->closeLocalDone = true;
+    }
+    {
+      flagcxResult_t cleanupStatus =
+          (flagcxHeteroCommAgreeIpcClose(comm, local));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    ++comm->closePhase;
+    comm->closeLocalDone = false;
+  }
+  comm->importsClosedConfirmed = true;
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxHeteroCommFinalize(flagcxHeteroComm_t comm) {
+  if (!comm)
+    return flagcxInvalidArgument;
+  if (comm->importsClosedConfirmed)
+    return flagcxSuccess;
+  if (comm->ownerComm)
+    return flagcxCommFinalize(comm->ownerComm);
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&comm->closeRunning, &expected, 1, false,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return flagcxInProgress;
+  flagcxResult_t result = flagcxHeteroCommFinalizeInternal(comm);
+  __atomic_store_n(&comm->closeRunning, 0, __ATOMIC_RELEASE);
+  return result;
+}
+
 flagcxResult_t flagcxHeteroCommDestroy(flagcxHeteroComm_t comm) {
-  FLAGCXCHECK(flagcxHeteroCommPrepareDestroy(comm));
-  flagcxResult_t proxyResult = comm->destroyProxyResult;
+  if (comm == NULL)
+    return flagcxSuccess;
+  flagcxResult_t deviceResult = deviceAdaptor->setDevice(comm->cudaDev);
+  FLAGCXCHECK(deviceResult);
+  if (deviceResult == flagcxInProgress)
+    return deviceResult;
+  if (comm->initRollbackPending) {
+    {
+      flagcxResult_t cleanupStatus = (flagcxHeteroRmaProxyQuiesce(comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    {
+      flagcxResult_t cleanupStatus = (flagcxHeteroCommPrepareDestroy(comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    // Initializers have not admitted application operations or published a
+    // Device API exporter. Local rollback may release these private owners.
+    comm->importsClosedConfirmed = true;
+  } else {
+    {
+      flagcxResult_t cleanupStatus = (flagcxHeteroCommFinalize(comm));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxProxyDestroy(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus =
+        (cleanupUniRunnerPersistentState(&comm->proxyState->uniRunnerState));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroRmaProxyRelease(comm));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  {
+    flagcxResult_t pending = flagcxHeteroReleaseFlushState(comm);
+    FLAGCXCHECK(pending);
+    if (pending == flagcxInProgress)
+      return pending;
+  }
+  if (comm->bootstrap) {
+    {
+      flagcxResult_t cleanupStatus = (bootstrapClose(comm->bootstrap));
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    comm->bootstrap = nullptr;
+  }
+  if (comm->netPluginHeld) {
+    {
+      flagcxResult_t cleanupStatus = (flagcxNetAdaptorPluginFinalize());
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
+    comm->netPluginHeld = false;
+  }
   delete comm->workerPool;
   comm->workerPool = NULL;
   for (int i = 0; i < MAXCHANNELS; i++) {
     free(comm->channels[i].ring.userRanks);
-    for (int r = 0; r < comm->nRanks; r++) {
+    for (int r = 0; comm->channels[i].peers != nullptr && r < comm->nRanks;
+         r++) {
       free(comm->channels[i].peers[r]);
     }
     free(comm->channels[i].peers);
@@ -620,8 +870,34 @@ flagcxResult_t flagcxHeteroCommDestroy(flagcxHeteroComm_t comm) {
   if (comm->interServerTopo) {
     flagcxInterServerTopoFree(comm->interServerTopo);
   }
+  if (comm->nodeRanks != NULL) {
+    // Flat scheduling may change nNodes; rankToNode retains the allocation's
+    // original node domain.
+    int allocatedNodes = 0;
+    for (int rank = 0; rank < comm->nRanks; ++rank)
+      allocatedNodes = std::max(allocatedNodes, comm->rankToNode[rank] + 1);
+    for (int node = 0; node < allocatedNodes; ++node)
+      free(comm->nodeRanks[node].localRankToRank);
+    free(comm->nodeRanks);
+  }
+  free(comm->rankToNode);
+  free(comm->rankToLocalRank);
   free(comm->peerInfo);
   free(comm);
 
-  return proxyResult;
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxHeteroCommRollbackInit(flagcxHeteroComm_t *owner) {
+  if (owner == NULL || *owner == NULL)
+    return flagcxSuccess;
+  (*owner)->initRollbackPending = true;
+  {
+    flagcxResult_t cleanupStatus = (flagcxHeteroCommDestroy(*owner));
+    FLAGCXCHECK(cleanupStatus);
+    if (cleanupStatus == flagcxInProgress)
+      return cleanupStatus;
+  }
+  *owner = NULL;
+  return flagcxSuccess;
 }
