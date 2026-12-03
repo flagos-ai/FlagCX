@@ -46,10 +46,16 @@ case "$workload" in
     export FLAGCX_DEBUG_SUBSYS=ALL
 
     flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" USE_NVIDIA=1
-    export PATH="/root/miniconda3/bin:$PATH"
-    eval "$(/root/miniconda3/bin/conda shell.bash hook)"
-    conda activate flagscale-train
-    export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
+    if [[ -n "${PYTHON_BIN:-}" ]]; then
+      export PYTHON_BIN
+    elif [[ -x /flagos/bin/python ]]; then
+      export PYTHON_BIN=/flagos/bin/python
+    else
+      export PATH="/root/miniconda3/bin:$PATH"
+      eval "$(/root/miniconda3/bin/conda shell.bash hook)"
+      conda activate flagscale-train
+      export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
+    fi
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (
       cd "$project_root"
