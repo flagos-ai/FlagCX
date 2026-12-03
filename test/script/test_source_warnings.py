@@ -79,6 +79,7 @@ const char *dlerror();
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 static flagcxDeviceAdaptor builtin{};
 flagcxDeviceAdaptor *deviceAdaptor = &builtin;
 static flagcxDeviceAdaptor_v1 legacy{};

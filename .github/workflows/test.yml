@@ -422,7 +422,7 @@ jobs:
     name: perf-test-experimental (metax)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
-    timeout-minutes: 60
+    timeout-minutes: 65
 
     steps:
       - name: Checkout Code
