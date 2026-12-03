@@ -80,6 +80,17 @@ flagcxResult_t launchKernelNetFollowShadow(flagcxDevComm_t devComm,
 flagcxResult_t launchKernelNetMeetShadow(flagcxDevComm_t devComm,
                                          flagcxStream_t stream);
 
+// Ascend-only checked variants: the kernel reports the post-reset slot value
+// and the wait outputs to `results` so the host oracle can reject a wait that
+// a stale completion satisfied.
+flagcxResult_t launchKernelNetFollowShadowChecked(flagcxDevComm_t devComm,
+                                                  flagcxStream_t stream,
+                                                  uint64_t *results);
+
+flagcxResult_t launchKernelNetMeetShadowChecked(flagcxDevComm_t devComm,
+                                                flagcxStream_t stream,
+                                                uint64_t *results);
+
 flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
                                     flagcxStream_t stream, uint64_t *resultBuf);
 
@@ -123,6 +134,16 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
                                        flagcxDevComm_t devComm, float *output,
                                        size_t count, flagcxStream_t stream);
 #endif
+
+// K5r/K6r: read-only peer pointers.  The kernel reads the peer's bytes through
+// the Window's GM-typed accessors with ReadOnly, and checks that the same
+// entry points reject WriteOnly/ReadWrite.
+// results[0] = intra read pass, results[1] = team read pass,
+// results[2] = WriteOnly/ReadWrite rejected.
+flagcxResult_t launchKernelPeerAccessReadOnly(flagcxDevMem_t devMem,
+                                              flagcxDevComm_t devComm,
+                                              int *results, size_t count,
+                                              flagcxStream_t stream);
 
 // K5: Intra Barrier Sync — write local, barrier, read peer
 #if defined(USE_ENFLAME_ADAPTOR)

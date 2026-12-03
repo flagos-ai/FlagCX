@@ -184,6 +184,9 @@ ifeq ($(USE_SHMEM), 1)
 # src), so both source roots go on the search path on the installed tree.
 SHMEM_INCLUDE := -I$(SHMEM_HOME)/include -I$(SHMEM_HOME)/include/device \
 	-I$(SHMEM_HOME)/src/device -I$(SHMEM_HOME)/src
+# Wheel fallback for the host-device constants, after the vendor roots (see
+# flagcx/adaptor/shmem/shmem_compat). Source installs keep their own copy.
+SHMEM_INCLUDE += -I$(PROJECT_ROOT)/flagcx/adaptor/shmem/shmem_compat/src/device
 CXXFLAGS += -DFLAGCX_TEST_ALLOCATOR_SHMEM
 else
 SHMEM_INCLUDE :=

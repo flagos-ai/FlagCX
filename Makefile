@@ -333,6 +333,10 @@ ifeq ($(USE_ASCEND), 1)
 # test/make.inc); the installed tree keeps them under device/ and src/.
 INCLUDEDIR += $(SHMEM_HOME)/include/device $(SHMEM_HOME)/src/device \
 	$(SHMEM_HOME)/src
+# The 1.6.0 pip wheel omits src/host_device, which the shipped udma .hpp
+# includes through ../host_device/; the compat tree supplies that one header.
+# After the vendor roots, so a source install's own copy still wins.
+INCLUDEDIR += $(abspath flagcx/adaptor/shmem/shmem_compat/src/device)
 endif
 endif
 
