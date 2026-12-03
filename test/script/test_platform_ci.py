@@ -42,7 +42,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 shell = (REPO_ROOT / f".github/scripts/set_env/{platform}.sh").read_text()
                 self.assertNotIn("FLAGCX_CI_IGNORE_TEST=", shell)
                 ignore_config = load_platform_ignore_config(platform)
-                if platform in ("iluvatar", "cuda"):
+                if platform in ("cuda", "iluvatar"):
                     self.assertEqual(ignore_config, {})
                 else:
                     self.assertTrue(ignore_config)
