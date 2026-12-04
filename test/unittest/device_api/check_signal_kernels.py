@@ -166,7 +166,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                   for body in bodies]
     bodies += ['#define FLAGCX_IR_SET_FFTS(x) ((void)(x))',
                '#define FLAGCX_IR_HOST_FFTS() 0ULL',
-               '#define FLAGCX_IR_DRAIN_BARRIER() ((void)0)',
+               '#define FLAGCX_IR_DRAIN_BARRIER(contextId) ((void)(contextId))',
                '#define FLAGCX_SIMT_WIDTH 1',
                'constexpr int CT=FLAGCX_COOP_THREAD, CW=FLAGCX_COOP_WARP, '
                'CB=FLAGCX_COOP_BLOCK, TI=FLAGCX_TEAM_INTRA, '
