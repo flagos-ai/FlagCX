@@ -62,7 +62,9 @@ BISHENG ?= $(firstword $(wildcard \
 	$(DEVICE_HOME)/compiler/bin/bisheng) \
 	$(shell command -v bisheng 2>/dev/null))
 ifeq ($(strip $(BISHENG)),)
+ifneq ($(filter-out headers clean,$(or $(MAKECMDGOALS),all)),)
 $(error bisheng not found: set BISHENG=/path/to/bisheng or put it on PATH)
+endif
 endif
 
 # Absolute on purpose: the compile runs with CWD in the staging directory.
@@ -118,12 +120,10 @@ $(COMPILE_STAMP): Makefile $(LLVM_SRC) $(SYMBOLS_FILE) \
 		$(wildcard $(FLAGCX_ROOT)/flagcx/include/*.h) \
 		$(wildcard $(FLAGCX_ROOT)/flagcx/core/include/*.h) \
 		$(wildcard ../*.h)
-	@mkdir -p $(STAGE_DIR) $(LIBDIR)
-	@rm -rf $(STAGE_DIR)
-	@mkdir -p $(STAGE_DIR)
+	@mkdir -p $(OBJDIR) $(LIBDIR)
 	@echo "Generating LLVM bitcode (bisheng, $(ASCEND_SOC))..."
-	cd $(STAGE_DIR) && $(BISHENG) $(CLANG_FLAGS) $(abspath $(LLVM_SRC))
-	@touch $@
+	$(IR_STATE) ascend --output $@ --stage $(STAGE_DIR) -- \
+	  $(BISHENG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(abspath $(LLVM_SRC))
 
 # Each output carries its own recipe. A stamp-only prerequisite would leave a
 # deleted .bc target "up to date" (the stamp is still newer than nothing) with
@@ -131,16 +131,18 @@ $(COMPILE_STAMP): Makefile $(LLVM_SRC) $(SYMBOLS_FILE) \
 # missing file. Both rules depend on the single stamp, so parallel builds
 # still run the compiler once.
 $(FINAL_BC): $(COMPILE_STAMP)
-	cp $(STAGE_DIR)/*-vec.bc $@
+	cp $(STAGE_DIR)/device-vec.bc $@.tmp
+	mv -f $@.tmp $@
 
 $(FINAL_CUBE_BC): $(COMPILE_STAMP)
-	cp $(STAGE_DIR)/*-cube.bc $@
+	cp $(STAGE_DIR)/device-cube.bc $@.tmp
+	mv -f $@.tmp $@
 
 $(FINAL_LL): $(FINAL_BC)
-	$(BISHENG) -S -emit-llvm $< -o $@
+	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
 $(FINAL_CUBE_LL): $(FINAL_CUBE_BC)
-	$(BISHENG) -S -emit-llvm $< -o $@
+	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
 check_public_symbols: $(FINAL_LL) $(FINAL_CUBE_LL)
 	@echo "Checking public Device IR symbols..."
@@ -176,6 +178,19 @@ llvm_ir: $(FINAL_BC) $(FINAL_CUBE_BC) headers check_public_symbols check_ir
 	@echo "  Final BC (AIV):    $(FINAL_BC)"
 	@echo "  Final BC (AIC):    $(FINAL_CUBE_BC)"
 	@echo "  Public Headers:    $(INCLUDEDIR)"
+
+IR_PLATFORM := ascend
+IR_ARCH := $(ASCEND_SOC)
+IR_COMPILER := $(BISHENG)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_INPUT_BC := $(COMPILE_STAMP)
+IR_CHECK_TARGETS := check_ir
+include ../device_ir_dependencies.mk
+
+# A retained stamp alone cannot restore modules removed from staging.
+ifneq ($(words $(wildcard $(STAGE_DIR)/device-vec.bc $(STAGE_DIR)/device-cube.bc)),2)
+$(COMPILE_STAMP): ir_config_force
+endif
 
 else
 llvm_ir:

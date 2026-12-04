@@ -54,9 +54,9 @@ LLVM_AS ?= $(MUSA_LLVM_BIN)/llvm-as
 
 # Match native kernel compilation: some mcc installations do not discover
 # the host C++ headers. Device wrappers must precede those host headers.
-MUSA_HOST_CXX_INCLUDES ?= $(shell $(CXX) -E -x c++ -v /dev/null 2>&1 >/dev/null | \
-	sed -n 's|^ \(/[^ ]*include/[^ ]*c++[^ ]*\)$$|-isystem \1|p')
-MUSA_CXX_WRAPPER_DIR ?= $(shell $(MCC) -print-resource-dir 2>/dev/null)/include/cuda_wrappers
+MUSA_HOST_CXX_INCLUDES ?= $(if $(IR_HEADERS_ONLY),,$(shell $(CXX) -E -x c++ -v /dev/null 2>&1 >/dev/null | \
+	sed -n 's|^ \(/[^ ]*include/[^ ]*c++[^ ]*\)$$|-isystem \1|p'))
+MUSA_CXX_WRAPPER_DIR ?= $(if $(IR_HEADERS_ONLY),,$(shell $(MCC) -print-resource-dir 2>/dev/null)/include/cuda_wrappers)
 
 # Absolute include roots: mcc runs inside OBJDIR so that its generated file
 # names stay out of the source tree.
@@ -98,26 +98,27 @@ all: llvm_ir
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
 	@echo "[FlagCX][MUSA] Generating unoptimized Device IR"
-	cd $(OBJDIR) && $(MCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(MUSA_SRC_ABS)
-	@mv -f $(MUSA_RAW_BC) $@
+	$(IR_STATE) musa --output $@ --raw-name $(notdir $(MUSA_RAW_BC)) -- \
+	  $(MCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(MUSA_SRC_ABS)
 
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(LLVM_DIS) $< -o $@
+	$(IR_RUN) $(LLVM_DIS) $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@missing=0; \
@@ -141,6 +142,11 @@ check_ir: $(FINAL_BC) $(LLVM_IR_FILE)
 llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir
 	@echo "[FlagCX][MUSA] Device IR ready: $(FINAL_BC)"
 
+IR_PLATFORM := musa
+IR_ARCH := $(MUSA_ARCH)
+IR_COMPILER := $(MCC)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk
 
 else

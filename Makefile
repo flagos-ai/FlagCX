@@ -3,6 +3,7 @@
 # Modified by 2025 DU. All Rights Reserved.
 BUILDDIR ?= $(abspath ./build)
 .DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
 
 # USE_ILUVATAR_COREX is the pre-0.13 spelling of USE_ILUVATAR. It is honored
 # only when it comes from the command line or the environment, so the defaults
@@ -396,7 +397,21 @@ build_config_force:
 # Object filenames are shared by ordinary and bitcode-enabled builds. Compare
 # the current configuration before make checks object timestamps; a changed
 # configuration adds a phony prerequisite to force those objects to rebuild.
+build_state_quote = '$(subst ','"'"',$(1))'
+ifneq ($(filter-out clean print_var,$(or $(MAKECMDGOALS),all)),)
+NATIVE_TOOLCHAIN_SIGNATURE := $(shell sh tools/device_ir_build_state.sh signature \
+  --tool $(call build_state_quote,host=$(HOST_COMPILER)) \
+  --tool $(call build_state_quote,device=$(DEVICE_COMPILER)) \
+  --sdk $(call build_state_quote,device=$(DEVICE_HOME)) \
+  --sdk $(call build_state_quote,ccl=$(CCL_HOME)) \
+  --sdk $(call build_state_quote,shmem=$(SHMEM_HOME)) \
+  --field $(call build_state_quote,sdk_revision=$(DEVICE_IR_SDK_REVISION)))
+ifeq ($(strip $(NATIVE_TOOLCHAIN_SIGNATURE)),)
+$(error Failed to fingerprint the native toolchain)
+endif
+endif
 BUILD_CONFIG_SIGNATURE = \
+  TOOLCHAIN_SIGNATURE=$(NATIVE_TOOLCHAIN_SIGNATURE) \
   USE_SHMEM=$(USE_SHMEM) \
   SHMEM_HOME=$(SHMEM_HOME) \
   PLATFORM_EXTRA_SRCS=$(PLATFORM_EXTRA_SRCS) \
@@ -513,7 +528,7 @@ endif
 
 .PHONY: device_bitcode
 device_bitcode: all
-	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
+	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
 
 print_var:
 	@echo "USE_KUNLUNXIN : $(USE_KUNLUNXIN)"

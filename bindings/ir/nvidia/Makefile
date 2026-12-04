@@ -45,7 +45,7 @@ DEVICE_HOME ?= /usr/local/cuda
 CCL_HOME    ?= /usr/local/nccl/build
 
 # Detect CUDA version for arch selection
-CUDA_MAJOR ?= $(shell $(DEVICE_HOME)/bin/nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p' | head -1)
+CUDA_MAJOR ?= $(if $(IR_HEADERS_ONLY),12,$(shell $(DEVICE_HOME)/bin/nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p' | head -1))
 ifeq ($(CUDA_MAJOR),)
   CUDA_MAJOR := 12
 endif
@@ -124,21 +124,22 @@ all: llvm_ir
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
 	@echo "Generating unoptimized LLVM bitcode..."
-	$(CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Strip @llvm.used/@llvm.compiler.used so internalize can remove internal symbols
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	@echo "Stripping @llvm.used metadata..."
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	@rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
 	@echo "Optimizing LLVM bitcode..."
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
 	@echo "Generating LLVM IR..."
@@ -146,16 +147,17 @@ $(LLVM_IR_FILE): $(OPTIMIZED_BC)
 	@echo "Cleaning LLVM IR (removing nvvm-reflect-ftz)..."
 	@myVar="$$(cat $@.tmp | grep -E '!([0-9]+) = !\{[^"]*"nvvm-reflect-ftz"' | cut -d ' ' -f 1)"; \
 	if [ -n "$$myVar" ]; then \
-	  awk '!/nvvm-reflect-ftz/' $@.tmp | sed "/^!llvm\.module\.flags = /s/$$myVar, //" > $@; \
+	  awk '!/nvvm-reflect-ftz/' $@.tmp | sed "/^!llvm\.module\.flags = /s/$$myVar, //" > $@.new; \
 	else \
-	  cp $@.tmp $@; \
+	  cp $@.tmp $@.new; \
 	fi
+	mv -f $@.new $@
 	@rm -f $@.tmp
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	@echo "Generating final bitcode from cleaned LLVM IR..."
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@echo "Checking public Device IR symbols..."
@@ -186,6 +188,11 @@ llvm_ir: $(FINAL_BC) $(OPTIMIZED_BC) headers check_public_symbols check_ir
 	@echo "  Final BC:          $(FINAL_BC)"
 	@echo "  Public Headers:    $(INCLUDEDIR)"
 
+IR_PLATFORM := nvidia
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(CLANG)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk
 
 else

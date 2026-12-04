@@ -215,7 +215,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
   };
 
   // ---- Window: Symmetric (VMM) or Asymmetric (IPC) ----
-  enum WindowMode { SYMMETRIC = 0, ASYMMETRIC = 1 };
+  enum WindowMode { ASYMMETRIC = 0, SYMMETRIC = 1 };
   struct SymPeerLayout {
     size_t userOffset;
     size_t userSize;
