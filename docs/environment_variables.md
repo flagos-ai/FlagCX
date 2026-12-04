@@ -152,6 +152,7 @@ The current XPUNetIO MLX5 adapter supports Put, PutValue, Flush, indexed SignalI
 | `FLAGCX_UNIRUNNER_NIPCBLOCKS` | 0 | Legacy IPC block setting; DAG-derived static IPC launches override it |
 | `FLAGCX_UNIRUNNER_IPCCHUNKSIZE` | 262144 | IPC transfer chunk size in bytes; static IPC blocks own chunks by chunk index modulo the derived IPC block count |
 | `FLAGCX_UNIRUNNER_ALGO` | unset | Selects the algorithm for the benchmark collective. AllReduce: 0 RingAR, 1 GroupedAR, 2 IPC Ring AR, 3 LocRed, 4 RingAG, 5 hierarchical SlicedAR, 6 SlicedAR. AllGather: 7 GroupedAG, 8 P2P. AllGatherGemm: 9 built-in, 10 DSL. GemmReduceScatter: 11 built-in, 12 DSL. Unset preserves each operation's previous default (RingAR, GroupedAG, or built-in). A value for another operation is an error. |
+| `FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES` | 64M | Common CUDA/Hygon/PPU/MUSA/MetaX experimental SlicedAR upper bound; takes precedence over platform-specific CI overrides |
 | `FLAGCX_UNIRUNNER_NREDSLICES` | 0 | Number of reduction slices for uniRunner (0 = auto) |
 | `FLAGCX_UNIRUNNER_REDSLICESIZE` | 65536 | Reduction slice size in bytes for uniRunner |
 
@@ -160,8 +161,9 @@ select algorithms. `FLAGCX_UNIRUNNER_ALGO_PATH` still specifies the DSL cache
 directory independently of the numeric selector.
 
 UniRunner DAG execution, including the fused collectives and DSL algorithms,
-currently requires `USE_NVIDIA=1 COMPILE_KERNEL=1` on every rank. Other platforms
-return `flagcxNotSupported` for these execution paths. AllGather retains its
+requires a supported native executor built with `COMPILE_KERNEL=1` on every
+rank (CUDA, Hygon/DU, PPU, MUSA or MetaX). Other platforms return
+`flagcxNotSupported` for these execution paths. AllGather retains its
 ordinary P2P fallback when the GroupedAG execution requirements are unavailable;
 ordinary P2P operations and the other runners remain available.
 
@@ -169,12 +171,21 @@ When `FLAGCX_USE_HETERO_COMM=1`, UniRunner DAG algorithms reject calls made
 between `flagcxGroupStart` and `flagcxGroupEnd` with `flagcxInvalidUsage`.
 Use `FLAGCX_UNIRUNNER_ALGO=8` for AllGather inside a user group; the default
 GroupedAG algorithm (7) does not switch to P2P automatically in that case.
-UniRunner exchanges kernel and stream-value capabilities once during
-communicator initialization and uses the saved all-rank results when selecting
-an execution path. Stream-value group synchronization is limited to DAG-owned
-groups; ordinary groups retain their host/device semaphore selection. Algorithm
-settings and group depth are checked locally during collective calls; configure
-the same algorithm and group size on all ranks.
+UniRunner exchanges compiled kernel availability during communicator
+initialization. No new device-control self-test or first-use capability
+preparation is performed. MetaX shares the existing CUDA, Hygon/DU, PPU and MUSA
+initialization and host-semaphore stream-value check, as well as the same
+GroupedAG selection conditions.
+DAG-control allocation uses the internal `UNIRUNNER` purpose; MetaX maps
+synchronous device controls to `mcMalloc`, while ordinary device allocations keep
+their finegrained policy. Other platforms retain their existing allocator.
+Actual SDK errors propagate, and these allocation policies do not imply
+remote-write flush support. Explicit algorithm 7 returns an error if its
+execution requirements are absent, rather than passing through algorithm 8.
+Stream-value group synchronization remains limited to
+DAG-owned groups. Configure the same algorithm and group size on all ranks.
+See [common UniRunner CI](unirunner_ci.md) for the shared FP32 acceptance list
+and [MetaX UniRunner](metax_unirunner.md) for platform build details.
 
 ---
 

@@ -1244,8 +1244,33 @@ resizeStreamFlagAddressQueue(flagcxUniRunnerState *runnerState,
 }
 
 static flagcxResult_t
+releasePendingStreamFlags(flagcxUniRunnerState *runnerState) {
+  if (runnerState->streamFlagsPendingFree == NULL)
+    return flagcxSuccess;
+  flagcxResult_t result = deviceAdaptor->deviceFree(
+      runnerState->streamFlagsPendingFree, flagcxMemDevice, NULL);
+  if (result == flagcxSuccess)
+    runnerState->streamFlagsPendingFree = NULL;
+  return result;
+}
+
+static flagcxResult_t
+rollbackStreamFlagAllocation(flagcxUniRunnerState *runnerState,
+                             void *allocation, flagcxResult_t originalError) {
+  runnerState->streamFlagsPendingFree = allocation;
+  flagcxResult_t cleanup = releasePendingStreamFlags(runnerState);
+  if (cleanup != flagcxSuccess)
+    WARN("DAG flag rollback retained allocation %p: cleanup=%d original=%d",
+         allocation, cleanup, originalError);
+  return originalError;
+}
+
+static flagcxResult_t
 ensureStreamFlagQueueCapacity(flagcxUniRunnerState *runnerState,
                               size_t requiredFlags) {
+  flagcxResult_t pending = releasePendingStreamFlags(runnerState);
+  if (pending != flagcxSuccess)
+    return pending;
   if (requiredFlags > runnerState->streamFlagsCapacity) {
     const size_t maxSize = std::numeric_limits<size_t>::max();
     const size_t maxCapacity =
@@ -1266,22 +1291,22 @@ ensureStreamFlagQueueCapacity(flagcxUniRunnerState *runnerState,
     }
 
     void *newPool = NULL;
-    flagcxResult_t res = deviceAdaptor->deviceMalloc(
-        &newPool, newCapacity * sizeof(uint64_t), flagcxMemDevice, NULL);
-    if (res != flagcxSuccess) {
-      return res;
-    }
+    flagcxResult_t res = deviceAdaptor->deviceMallocWithFlags(
+        &newPool, newCapacity * sizeof(uint64_t), flagcxMemDevice, NULL,
+        FLAGCX_DEVICE_ALLOC_UNIRUNNER);
+    if (res == flagcxSuccess && newPool == NULL)
+      res = flagcxSystemError;
+    if (res != flagcxSuccess)
+      return rollbackStreamFlagAllocation(runnerState, newPool, res);
     res = resizeStreamFlagAddressQueue(runnerState, newCapacity);
     if (res != flagcxSuccess) {
-      (void)deviceAdaptor->deviceFree(newPool, flagcxMemDevice, NULL);
-      return res;
+      return rollbackStreamFlagAllocation(runnerState, newPool, res);
     }
     if (runnerState->streamFlagsPool != NULL) {
       res = deviceAdaptor->deviceFree(runnerState->streamFlagsPool,
                                       flagcxMemDevice, NULL);
       if (res != flagcxSuccess) {
-        (void)deviceAdaptor->deviceFree(newPool, flagcxMemDevice, NULL);
-        return res;
+        return rollbackStreamFlagAllocation(runnerState, newPool, res);
       }
     }
 
@@ -1297,7 +1322,10 @@ static flagcxResult_t prepareDagStreamFlags(flagcxUniRunnerState *runnerState) {
   size_t activeFlags = runnerState->numDagNodes > 0
                            ? static_cast<size_t>(runnerState->numDagNodes)
                            : 0;
-  FLAGCXCHECK(ensureStreamFlagQueueCapacity(runnerState, activeFlags));
+  flagcxResult_t result =
+      ensureStreamFlagQueueCapacity(runnerState, activeFlags);
+  if (result != flagcxSuccess)
+    return result;
   runnerState->streamFlagsSize = activeFlags;
 
   if (runnerState->streamFlagsSize != 0) {
@@ -1452,27 +1480,22 @@ prepareRedWorkerRuntimeState(flagcxUniRunnerState *runnerState) {
 
 static flagcxResult_t
 destroyStreamFlagQueue(flagcxUniRunnerState *runnerState) {
-  if (runnerState == NULL) {
+  if (runnerState == NULL)
     return flagcxSuccess;
-  }
-
+  flagcxResult_t result = releasePendingStreamFlags(runnerState);
+  if (result != flagcxSuccess)
+    return result;
   if (runnerState->streamFlagsPool != NULL) {
-    {
-      flagcxResult_t cleanupStatus = (deviceAdaptor->deviceFree(
-          runnerState->streamFlagsPool, flagcxMemDevice, NULL));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
+    result = deviceAdaptor->deviceFree(runnerState->streamFlagsPool,
+                                       flagcxMemDevice, NULL);
+    if (result != flagcxSuccess)
+      return result;
     runnerState->streamFlagsPool = NULL;
   }
-
-  if (runnerState->streamFlags != NULL) {
-    free(runnerState->streamFlags);
-    runnerState->streamFlags = NULL;
-  }
-  runnerState->streamFlagsSize = 0;
+  free(runnerState->streamFlags);
+  runnerState->streamFlags = NULL;
   runnerState->streamFlagsCapacity = 0;
+  runnerState->streamFlagsSize = 0;
   return flagcxSuccess;
 }
 
@@ -5803,6 +5826,9 @@ static flagcxResult_t initUniRunnerImpl(flagcxComm_t comm,
 }
 
 flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream) {
+  if (comm == NULL || comm->heteroComm == NULL ||
+      comm->heteroComm->proxyState == NULL)
+    return flagcxInvalidArgument;
   bool started = false;
   flagcxResult_t result = initUniRunnerImpl(comm, stream, &started);
   if (started && result != flagcxSuccess) {
@@ -6090,7 +6116,8 @@ static flagcxResult_t prepareStaticCollectiveExecution(
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   if (result == flagcxSuccess) {
     result = flagcxGetStaticCollectiveKernelMaxExecutorBlocks(
         static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks);
@@ -6391,7 +6418,8 @@ prepareStaticRedExecution(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   FLAGCXCHECK(flagcxGetStaticReduceKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), maxExecutorBlocks));
   *maxExecutorBlocks = std::min(
@@ -6611,7 +6639,8 @@ recoverPoisonedUniRunnerRedStream(flagcxUniRunnerState *runnerState,
   flagcxResult_t recoveryResult = flagcxSuccess;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   if (ipcControl != NULL) {
     recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
         runnerState->ipcReadyMem, ipcControl, recoveryStream);
@@ -6828,7 +6857,8 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
   if (prepareResult != flagcxSuccess) {
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
     // Capability/occupancy probing happens before the exact static FIFO is
     // allocated. Preserve the legacy executor on devices where the static
     // cooperative-progress contract is unavailable or cannot be queried.
@@ -6847,7 +6877,8 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   if (numTriggers != 0) {
 
     flagcxResult_t launchResult = flagcxLaunchStaticReduceKernel(
@@ -6898,7 +6929,8 @@ static flagcxResult_t recoverFailedStaticCollectiveLaunch(
   requestUniRunnerStaticAbort(runnerState);
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   flagcxResult_t recoveryResult = flagcxLaunchStaticIpcRecoveryKernel(
       runnerState->ipcReadyMem, ipcControl, executorStream);
   preserveFirstUniRunnerError(recoveryResult, &launchResult);
@@ -7108,7 +7140,8 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   runnerState->ipcEpoch = control.epoch;
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   size_t maxExecutorBlocks = 0;
   result = flagcxGetStaticRingDagKernelMaxExecutorBlocks(
       static_cast<size_t>(runnerState->uniRunnerNThreads), &maxExecutorBlocks);
@@ -7130,7 +7163,8 @@ static flagcxResult_t runStaticRingDag(flagcxComm_t comm,
   }
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   uint64_t *controlDevice =
       static_cast<uint64_t *>(runnerState->ipcRingControlDevice);
   result = flagcxLaunchStaticRingDagKernel(
@@ -7175,7 +7209,8 @@ runStaticHostRedIpc(flagcxComm_t comm, flagcxResult_t localPreparationResult) {
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   flagcxResult_t launchResult = flagcxLaunchStaticCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, numRedTriggers, runnerState->ipcFifoDevicePtr,
       numIpcTriggers, runnerState->ipcInputMem, runnerState->ipcOutputMem,
@@ -7237,7 +7272,8 @@ static flagcxResult_t runDynamicDagFallback(flagcxHeteroComm_t hcomm,
 
 #if defined(COMPILE_KERNEL_HOST) &&                                            \
     (defined(USE_NVIDIA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                 \
-     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR))
+     defined(USE_PPU_ADAPTOR) || defined(USE_MUSA_ADAPTOR) ||                  \
+     defined(USE_METAX_ADAPTOR))
   FLAGCXCHECK(flagcxLaunchCollectiveKernel(
       hcomm->uniRunnerFifoBuffer, NULL, NULL, NULL, NULL, NULL,
       runnerState->uniRunnerNThreads, runnerState->uniRunnerNRedBlocks, 0,

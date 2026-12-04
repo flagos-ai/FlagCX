@@ -66,7 +66,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             ["klx", "8589934592", "-x", "XPU_VISIBLE_DEVICES=0,1,2,3"],
         )
 
-    def run_mock_suite(self, suite, failed_label, *, unified_ir_platform=None):
+    def run_mock_suite(self, suite, failed_label, *, unified_ir_platform=None,
+                       extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ci = root / ".github/scripts/ci"
@@ -120,7 +121,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     'flagcx_ci_build_suite_override() { FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=0; }\n'
                     'flagcx_ci_run_suite_override() { FLAGCX_CI_RUN_SUITE_OVERRIDE_HANDLED=0; }\n'
                 )
-                (root / 'test/unittest/device_api').mkdir(parents=True)
+                (root / 'test/unittest/device_api').mkdir(parents=True, exist_ok=True)
             config = load_kunlunxin_ignore_config()
             log = root / "calls"
             env = {**os.environ, "GITHUB_WORKSPACE": str(root),
@@ -139,6 +140,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     FLAGCX_CI_KUNLUNXIN_DEVICES='0,1,2,3',
                     XSHMEM_SYMMETRIC_SIZE='8589934592',
                 )
+            env.pop('FLAGCX_CI_DEVICE_API_SHMEM_BACKEND', None)
+            env.update(extra_env or {})
             result = subprocess.run(
                 ["bash", str(ci / "run_unit_test.sh"), str(platform), suite],
                 cwd=root, env=env, capture_output=True, text=True, timeout=15,
@@ -174,6 +177,53 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         self.assertEqual(args[-8:], ['-b', '1M', '-e', '4M', '-f', '2', '-R', '1'])
                     self.assertEqual('FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1' in args,
                                      'forced fallback' in label)
+
+    def test_unified_ir_shmem_backend_uses_homo_windows(self):
+        # ascend.sh exports this marker when the suites are built with the
+        # cann-shmem backend; the runner must use the homo/symmetric/VMM
+        # contract even though the platform is not XSHMEM intra-only.
+        result, calls = self.run_mock_suite(
+            'device_api_unified_ir', '', unified_ir_platform='cuda',
+            extra_env={'FLAGCX_CI_DEVICE_API_SHMEM_BACKEND': '1'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        mpi_calls = [(label, shlex.split(args))
+                     for label, args in (line.split('|', 1) for line in calls.splitlines())
+                     if label.startswith('unified IR ')]
+        self.assertEqual([label for label, _ in mpi_calls],
+                         ['unified IR intra', 'unified IR inter',
+                          'unified IR intra forced fallback',
+                          'unified IR inter forced fallback'])
+        for label, args in mpi_calls:
+            contexts = args.count(':') + 1
+            for name, value in (('FLAGCX_USE_HETERO_COMM', '0'),
+                                ('FLAGCX_VMM_ENABLE', '1')):
+                settings = [arg for arg in args if arg.startswith(name + '=')]
+                self.assertEqual(settings, [f'{name}={value}'] * contexts)
+
+    def test_device_api_shmem_backend_uses_homo_symmetric_windows(self):
+        # Same contract for the legacy device_api launchers: a shmem build
+        # requires the homo comm, symmetric windows and VMM; the default
+        # backend keeps hetero + asymmetric + no VMM.
+        for extra, hetero, vmm, win_mode in (
+            (None, '1', '0', 'asymmetric'),
+            ({'FLAGCX_CI_DEVICE_API_SHMEM_BACKEND': '1'}, '0', '1', 'symmetric'),
+        ):
+            with self.subTest(shmem_backend=extra is not None):
+                result, calls = self.run_mock_suite(
+                    'device_api', '', unified_ir_platform='cuda', extra_env=extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                mpi_calls = [(label, shlex.split(args))
+                             for label, args in (line.split('|', 1) for line in calls.splitlines())
+                             if label.startswith('device_api ')]
+                self.assertEqual([label for label, _ in mpi_calls],
+                                 ['device_api intra', 'device_api inter'])
+                for label, args in mpi_calls:
+                    contexts = args.count(':') + 1
+                    for name, value in (('FLAGCX_USE_HETERO_COMM', hetero),
+                                        ('FLAGCX_VMM_ENABLE', vmm),
+                                        ('FLAGCX_TEST_WIN_MODE', win_mode)):
+                        settings = [arg for arg in args if arg.startswith(name + '=')]
+                        self.assertEqual(settings, [f'{name}={value}'] * contexts)
 
     def test_unified_ir_failure_reaches_ci(self):
         for platform in ('kunlunxin', 'cuda'):

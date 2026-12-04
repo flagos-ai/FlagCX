@@ -14,7 +14,7 @@
  *   K7:  PutValue
  *   K8:  Get
  *   K9:  Signal (SigInc + SigAdd, standalone)
- *   K10: Shadow (commented — FollowShadow + MeetShadow)
+ *   K10: Shadow (Ascend — FollowShadow + MeetShadow)
  *   K11: WaitSignal + Flush (standalone)
  *   K12: Inter Barrier
  *   K13: World Barrier
@@ -91,7 +91,7 @@ static bool verifyAlltoAll(const float *buf, size_t countPerPeer, int nRanks,
   return true;
 }
 
-#ifdef USE_NVIDIA_ADAPTOR
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_ASCEND_ADAPTOR)
 static bool verifyInterAlltoAll(const float *buf, size_t countPerPeer,
                                 int nRanks, int myRank, int intraSize) {
   int myNode = myRank / intraSize;
@@ -261,7 +261,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     reportStatus = deviceApiReportWindowMode(comm, winFlags);
     printf("# K1=DevNetGetFromComm  K2=Reset  K3=PutSigInc  K4=PutSigAdd\n");
     printf("# K5=CounterPipeline  K6=FlushDecouple  K7=PutValue  K8=Get\n");
-    printf("# K9=Signal  K10=Shadow(commented)  K11=WaitSignal+Flush\n");
+    printf("# K9=Signal  K10=Shadow(Ascend)  K11=WaitSignal+Flush\n");
     printf("# K12=InterBarrier  K13=WorldBarrier  K14=OneSidedAlltoAll\n");
     printf("# K15=TwoSidedAlltoAll(commented)\n#\n");
   }
@@ -366,7 +366,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     allPass &= k4Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
-#ifdef USE_NVIDIA_ADAPTOR
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_ASCEND_ADAPTOR)
     // --- K4b: multi-context data + standalone release ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
@@ -435,6 +435,28 @@ static int runDeviceApiTest(int argc, char *argv[],
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
     printResult("K6 FlushDecouple", k6Ok, proc);
     allPass &= k6Ok;
+#if defined(USE_ASCEND_ADAPTOR)
+    // The Ascend kernel checks a composite path: the scalar token is read
+    // back by node peers (aclshmem_ptr publishes the same-node read direction
+    // only), but the standalone SignalInc that doors it also flushes the
+    // sender cache, so the verdict covers put+flush+signal, not Flush in
+    // isolation.  Each rank's verdict lands in this rank's own slack word.  A
+    // rank with no node peer has no legal direct observer, so the case is
+    // reported as a skip rather than a pass.
+    if (intraSize > 1) {
+      uint32_t k6FlushVerdict = 0;
+      resources.check(devHandle->deviceMemcpy(
+          &k6FlushVerdict,
+          (char *)recvBuff + floatSize + (size_t)proc * sizeof(uint32_t),
+          sizeof(uint32_t), flagcxMemcpyDeviceToHost, stream));
+      bool k6FlushOk = (k6FlushVerdict == 1);
+      printResult("K6 FlushComposite", k6FlushOk, proc);
+      allPass &= k6FlushOk;
+    } else {
+      printf("[rank %d] %-30s SKIP (no same-node peer)\n", proc,
+             "K6 FlushComposite");
+    }
+#endif
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K7: PutValue ---
@@ -454,6 +476,23 @@ static int runDeviceApiTest(int argc, char *argv[],
     allPass &= k7Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
+#if defined(USE_ASCEND_ADAPTOR)
+    // --- K8: Get (net read; the direction cann-shmem translates) ---
+    initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
+                 hostBuff);
+    resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
+                                            flagcxMemDevice, stream));
+    resources.check(launchKernelNetGet(sendMem, recvMem, countPerPeer, DATATYPE,
+                                       devComm, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
+                                            flagcxMemcpyDeviceToHost, stream));
+    bool k8Ok =
+        verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
+    printResult("K8 Get", k8Ok, proc);
+    allPass &= k8Ok;
+    MPI_Barrier(MPI_COMM_WORLD);
+#else
     // --- K8: Get --- SKIPPED (get unsupported on vendor path)
     // initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
     //              hostBuff);
@@ -473,6 +512,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     // printResult("K8 Get", k8Ok, proc);
     printResult("K8 Get (SKIP)", true, proc);
     MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
     // --- K9: Signal (standalone SigInc + SigAdd) ---
     resources.check(launchKernelNetSignal(devComm, stream));
@@ -480,16 +520,42 @@ static int runDeviceApiTest(int argc, char *argv[],
     printResult("K9 Signal", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K10: Shadow (commented — FollowShadow + MeetShadow) ---
-    // resources.check(launchKernelNetFollowShadow(devComm, stream));
-    // resources.check(devHandle->streamSynchronize(stream));
-    // printResult("K10a FollowShadow", true, proc);
-    // MPI_Barrier(MPI_COMM_WORLD);
-    //
-    // resources.check(launchKernelNetMeetShadow(devComm, stream));
-    // resources.check(devHandle->streamSynchronize(stream));
-    // printResult("K10b MeetShadow", true, proc);
-    // MPI_Barrier(MPI_COMM_WORLD);
+#if defined(USE_ASCEND_ADAPTOR)
+    // --- K10: Shadow (FollowShadow + MeetShadow) ---
+    // Both kernels reset slot 2 behind the entry barrier and report the
+    // post-reset value, the FollowShadow outputs and the post-wait value; the
+    // oracle rejects a wait satisfied by a stale completion (MC952 review P2).
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetFollowShadowChecked(devComm, stream, dResultBuf));
+    resources.check(devHandle->streamSynchronize(stream));
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10aOk = hResultBuf[0] == 0 && hResultBuf[1] == 0 &&
+                  hResultBuf[2] == uint64_t(totalProcs - 1) &&
+                  hResultBuf[3] == uint64_t(totalProcs - 1);
+    printResult("K10a FollowShadow", k10aOk, proc);
+    allPass &= k10aOk;
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetMeetShadowChecked(devComm, stream, dResultBuf));
+    resources.check(devHandle->streamSynchronize(stream));
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10bOk =
+        hResultBuf[0] == 0 && hResultBuf[1] == uint64_t(totalProcs - 1);
+    printResult("K10b MeetShadow", k10bOk, proc);
+    allPass &= k10bOk;
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
     // --- K11: WaitSignal + Flush (standalone) ---
     bool k11Ok = true, sawOverlap = false;

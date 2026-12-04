@@ -23,6 +23,21 @@ extern struct flagcxDeviceAdaptor *deviceAdaptor;
 // Defined in flagcx.cc — rebuilds globalDeviceHandle from current deviceAdaptor
 extern void flagcxRebuildGlobalDeviceHandle();
 
+// The loader owns one upgraded plugin until all users and cached resources
+// are drained. Bind compatibility allocation to that plugin, not the current
+// global adaptor, which may still refer to a built-in during a transition.
+static flagcxResult_t devicePluginMallocWithFlags(void **ptr, size_t size,
+                                                  flagcxMemType_t type,
+                                                  flagcxStream_t stream,
+                                                  unsigned int flags) {
+  if (ptr == NULL || (flags & ~FLAGCX_DEVICE_ALLOC_UNIRUNNER) != 0)
+    return flagcxInvalidArgument;
+  if (upgradedPluginAdaptor == NULL ||
+      upgradedPluginAdaptor->deviceMalloc == NULL)
+    return flagcxNotSupported;
+  return upgradedPluginAdaptor->deviceMalloc(ptr, size, type, stream);
+}
+
 flagcxResult_t flagcxDeviceAdaptorPluginLoad() {
   // Already loaded — nothing to do.
   if (devicePluginDlHandle != NULL) {
@@ -96,6 +111,8 @@ flagcxResult_t flagcxDeviceAdaptorPluginLoad() {
     devicePluginDlHandle = NULL;
     return flagcxSuccess;
   }
+
+  plugin->deviceMallocWithFlags = devicePluginMallocWithFlags;
 
   // A built-in adaptor may have been used before this valid plugin was
   // requested. Release its cached signals before switching adaptors.
