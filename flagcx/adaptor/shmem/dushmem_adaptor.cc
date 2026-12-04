@@ -216,6 +216,10 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     size_t gridSyncSize = gridSyncEntries * sizeof(uint64_t);
     sc->gridSyncState = (uint64_t *)dushmem_malloc(gridSyncSize);
     if (!sc->gridSyncState) {
+      WARN("dushmem devCommCreate: cannot allocate %zu bytes of symmetric "
+           "heap for barrier state (nRanks=%d, CTA_COUNT=%d); consider "
+           "increasing the DUSHMEM symmetric heap size",
+           gridSyncSize, sc->nRanks, FLAGCX_DEVICE_CTA_COUNT);
       goto fail;
     }
     hipMemset(sc->gridSyncState, 0, gridSyncSize);
