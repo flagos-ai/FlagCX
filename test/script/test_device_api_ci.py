@@ -113,6 +113,46 @@ int main(int argc, char **argv) {
                     self.assertIn("--cuda-device-only", result.stdout)
                     self.assertIn("-DCOMPILE_KERNEL", result.stdout)
 
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_parent_build_rechecks_kernel_header_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kernels = root / "kernels"
+            objects = kernels / "musa/build/obj"
+            objects.mkdir(parents=True)
+            (kernels / "musa/Makefile").touch()
+            header = kernels / "traits.h"
+            header.write_text("before")
+            rules = []
+            for name in ("device_api", "device_ir"):
+                source = kernels / "musa" / (name + ".mu")
+                source.touch()
+                os.utime(source, (1, 1))
+                target = objects / (name + ".o")
+                rules += [f".PHONY: {name}.o", f"{name}.o: {target}",
+                          f"{target}: traits.h",
+                          chr(9) + "@cp $< $@"]
+            (kernels / "Makefile").write_text(chr(10).join(rules) + chr(10))
+            common = ["make", "--no-print-directory", "-C",
+                      str(ROOT / "test/unittest/device_api"),
+                      "USE_MUSA=1", "COMPILE_KERNEL=1",
+                      f"BUILDDIR={root / 'parent'}",
+                      f"KERNEL_DIR={kernels}", f"KERNEL_OBJ_DIR={objects}"]
+            for version in ("before", "after"):
+                header.write_text(version)
+                os.utime(header, (3, 3))
+                stamp = root / "parent/obj/.device_test_config"
+                if stamp.exists():
+                    os.utime(stamp, (1, 1))
+                for name in ("device_api", "device_ir"):
+                    target = objects / (name + ".o")
+                    if target.exists():
+                        os.utime(target, (2, 2))
+                    result = subprocess.run(common + [str(target)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(target.read_text(), version)
+
     def test_missing_musa_compiler_fails_instead_of_skipping(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
