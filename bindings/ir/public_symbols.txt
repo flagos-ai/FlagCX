@@ -23,7 +23,6 @@ flagcxDevCommGetSize
 flagcxDevFlush
 flagcxDevGet
 flagcxDevIncreaseSignalShadow
-flagcxDevInit
 flagcxDevNetFlush
 flagcxDevNetFlushS
 flagcxDevNetGet

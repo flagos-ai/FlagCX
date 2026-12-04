@@ -31,7 +31,8 @@ ifneq ($(EMIT_LLVM_IR), 0)
 
 # Source (one level up — shared wrapper)
 LLVM_SRC := ../flagcx_device_wrapper_impl.h
-SYMBOLS_FILE := $(abspath ../public_symbols.txt)
+SHARED_SYMBOLS_FILE := $(abspath ../public_symbols.txt)
+SPECIAL_SYMBOLS_FILE := $(abspath special_symbols.txt)
 KLX_PUBLIC_SYMBOLS := \
 	flagcxDevInit \
 	flagcxDevCommGetIntraRank \
@@ -68,6 +69,7 @@ LIBDIR := $(BUILDDIR)/lib
 INCLUDEDIR := $(BUILDDIR)/include
 
 # Output files
+MERGED_SYMBOLS_FILE := $(OBJDIR)/public_symbols.txt
 BUNDLE_BC       := $(OBJDIR)/libflagcx_device.bundle.bc
 UNOPTIMIZED_BC  := $(OBJDIR)/libflagcx_device.bc.unoptimized
 OPTIMIZED_BC    := $(OBJDIR)/libflagcx_device.bc.optimized
@@ -109,7 +111,7 @@ CLANG_FLAGS := -c -emit-llvm --xpu-device-only -O1 $(COMMON_CLANG_FLAGS)
 
 # Optimization passes — keep only the public Device IR symbols.
 OPT_PASSES := --passes=internalize,inline,globaldce \
-	-internalize-public-api-file=$(SYMBOLS_FILE)
+	-internalize-public-api-file=$(MERGED_SYMBOLS_FILE)
 IR_INPUT_BC := $(BUNDLE_BC)
 
 # ---- Build rules ----
@@ -131,7 +133,12 @@ $(UNOPTIMIZED_BC): $(BUNDLE_BC)
 	@echo "Copying xpu-device-only bitcode..."
 	cp -f $< $@
 
-$(OPTIMIZED_BC): $(UNOPTIMIZED_BC) $(SYMBOLS_FILE)
+$(MERGED_SYMBOLS_FILE): $(SHARED_SYMBOLS_FILE) $(SPECIAL_SYMBOLS_FILE)
+	@mkdir -p $(OBJDIR)
+	cat $^ > $@.tmp
+	mv -f $@.tmp $@
+
+$(OPTIMIZED_BC): $(UNOPTIMIZED_BC) $(MERGED_SYMBOLS_FILE)
 	@echo "Optimizing KunlunXin Device IR..."
 	$(OPT) $(OPT_PASSES) $< -o $@
 
