@@ -137,9 +137,8 @@ struct KlxNetView {
     uint64_t total = 0;
     for (int src = 0; src < n; ++src)
       total += *(XshmemGMWord *)signalSlot(signal, src);
-    total -=
-        *(XshmemGMWord *)signalSlot(signal,
-                                    FLAGCX_XSHMEM_RESET_BASELINE_INDEX(n));
+    total -= *(XshmemGMWord *)signalSlot(signal,
+                                         FLAGCX_XSHMEM_RESET_BASELINE_INDEX(n));
     return total + *(XshmemGMWord *)signalSlot(signal, 2 * n);
   }
 
@@ -149,9 +148,8 @@ struct KlxNetView {
     uint64_t total = 0;
     for (int src = 0; src < n; ++src)
       total += *(XshmemGMWord *)counterSlot(counter, src);
-    total -=
-        *(XshmemGMWord *)counterSlot(counter,
-                                     FLAGCX_XSHMEM_RESET_BASELINE_INDEX(n));
+    total -= *(XshmemGMWord *)counterSlot(
+        counter, FLAGCX_XSHMEM_RESET_BASELINE_INDEX(n));
     return total + *(XshmemGMWord *)counterSlot(counter, 2 * n);
   }
 
@@ -168,9 +166,9 @@ struct KlxNetView {
   // SET is the only signal op P800 has, so publish the running total this PE
   // owes `pe`. That ticket slot has a single writer, hence the plain
   // read-add-write.
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sendTicket(XSHMEM_FGP uint64_t *sentSlot, XSHMEM_FGP uint64_t *ownSlot,
-             uint64_t delta, int pe) const {
+  FLAGCX_DEVICE_INLINE_DECORATOR void sendTicket(XSHMEM_FGP uint64_t *sentSlot,
+                                                 XSHMEM_FGP uint64_t *ownSlot,
+                                                 uint64_t delta, int pe) const {
     XshmemGMWord *sent = (XshmemGMWord *)sentSlot;
     uint64_t ticket = *sent + delta;
     *sent = ticket;
@@ -197,9 +195,9 @@ struct KlxNetView {
       DeviceAPI::Intrin::spinBackoff(iter++);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  waitSignal(flagcxCoopAny &coop, flagcxDevSignal_t slot,
-             uint64_t least) const {
+  FLAGCX_DEVICE_INLINE_DECORATOR void waitSignal(flagcxCoopAny &coop,
+                                                 flagcxDevSignal_t slot,
+                                                 uint64_t least) const {
     coop.sync();
     if (coop.threadRank() == 0)
       spinSignal(slot, least);
@@ -211,16 +209,16 @@ struct KlxNetView {
     coop.sync();
     if (coop.threadRank() == 0) {
       XSHMEM_FGP uint64_t *shadow =
-          &p->_commBase.shadowBuffer[contextId * p->_commBase.signalCount +
-                                     (int)slot];
+          &p->_commBase
+               .shadowBuffer[contextId * p->_commBase.signalCount + (int)slot];
       spinSignal(slot, *(XshmemGMWord *)shadow);
     }
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  waitCounter(flagcxCoopAny &coop, flagcxDevCounter_t counter,
-              uint64_t least) const {
+  FLAGCX_DEVICE_INLINE_DECORATOR void waitCounter(flagcxCoopAny &coop,
+                                                  flagcxDevCounter_t counter,
+                                                  uint64_t least) const {
     coop.sync();
     if (coop.threadRank() == 0) {
       int iter = 0;
@@ -243,8 +241,7 @@ flagcxDevSignalInc(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   (void)scope;
   KlxNetView net(opaque, (int)contextId);
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  net.signal(coop, klxTeamFromKind(net.p, teamKind), peer, signal,
-             (uint64_t)1);
+  net.signal(coop, klxTeamFromKind(net.p, teamKind), peer, signal, (uint64_t)1);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void

@@ -14,10 +14,10 @@
 #include "device_api/fifo_producer_gate.h"
 #include "flagcx_kernel_core.h"
 
+#include "check.h"
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
-#include "check.h"
 
 static void
 flagcxKernelProxyRequestReset(struct flagcxKernelProxyRequest *request) {
