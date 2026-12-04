@@ -69,27 +69,28 @@ ifneq ($(EMIT_LLVM_IR),0)
 
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
-	$(MXCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(MXCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Match the other platforms: release compiler retention lists before
 # internalizing, while preserving every entry in the common public API list.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(LLVM_DIS) $< -o $@
+	$(IR_RUN) $(LLVM_DIS) $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@missing=0; \
@@ -131,4 +132,9 @@ clean:
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 
 .PHONY: all build llvm_ir check_public_symbols check_ir clean
+IR_PLATFORM := metax
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(MXCC)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk

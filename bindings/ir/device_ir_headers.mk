@@ -2,6 +2,11 @@
 # public headers the wheel already exports. Keep the source tree out of the
 # consumer compile path so missing exports fail during consumer builds.
 .DEFAULT_GOAL := all
+ifeq ($(filter-out headers clean,$(MAKECMDGOALS)),)
+ifneq ($(strip $(MAKECMDGOALS)),)
+IR_HEADERS_ONLY := 1
+endif
+endif
 
 IR_COMMON_HEADERS := \
 	flagcx_device_wrapper.h \

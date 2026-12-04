@@ -167,6 +167,12 @@ if BuildExtension is not None:
                         "device_bitcode exited 0 but produced no "
                         f"{bitcode_bc}"
                     )
+                import sys
+                subprocess.check_call([
+                    sys.executable, os.path.join(ROOT_DIR, "tools", "device_ir_build_state.py"),
+                    "verify", f"--build-dir={build_dir}",
+                    f"--platform={adaptor}", f"--arch={bitcode_arch}",
+                ])
 
             # -- Step 2: Update library_dirs and rpath for the extension --
             for ext in self.extensions:
@@ -205,6 +211,7 @@ if BuildExtension is not None:
             headers = []
             if bitcode_bc:
                 payload.append(bitcode_bc)
+                payload.append(os.path.join(lib_dir, ".flagcx_device_build.json"))
                 header_dir = os.path.join(build_dir, "include")
                 manifest = os.path.join(header_dir, ".flagcx_device_headers")
                 if not os.path.isfile(manifest):
@@ -231,9 +238,10 @@ if BuildExtension is not None:
                 dst_lib = os.path.join(base, "flagcx", "lib")
                 os.makedirs(dst_lib, exist_ok=True)
                 if not bitcode_bc:
-                    stale_bc = os.path.join(dst_lib, "libflagcx_device.bc")
-                    if os.path.isfile(stale_bc):
-                        os.remove(stale_bc)
+                    for name in ("libflagcx_device.bc", ".flagcx_device_build.json"):
+                        stale_bc = os.path.join(dst_lib, name)
+                        if os.path.isfile(stale_bc):
+                            os.remove(stale_bc)
                 # Editable installs keep _C.so in-tree and reach the library
                 # through its $ORIGIN/lib rpath, so the source tree is not a
                 # convenience here — it is where the loader looks.
@@ -309,7 +317,7 @@ setup(
     description="FlagCX: A unified collective communication library",
     package_dir={"": "src"},
     packages=["flagcx"],
-    package_data={"flagcx": ["lib/*.so", "lib/*.bc", "include/*.h"]},
+    package_data={"flagcx": ["lib/*.so", "lib/*.bc", "lib/.flagcx_device_build.json", "include/*.h"]},
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     entry_points={"torch.backends": ["flagcx = flagcx:init"]},

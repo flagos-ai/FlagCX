@@ -390,7 +390,7 @@ class MetaxBuildTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             (build / "lib").mkdir()
-            for filename in ("libflagcx.so", "libflagcx_device.bc"):
+            for filename in ("libflagcx.so", "libflagcx_device.bc", ".flagcx_device_build.json"):
                 (build / "lib" / filename).write_bytes(b"test payload")
             json_dir = directory / "json"
             (json_dir / "nlohmann").mkdir(parents=True)
@@ -413,6 +413,7 @@ class MetaxBuildTest(unittest.TestCase):
             self.assertIn("USE_METAX=1", calls[0])
             self.assertIn("DEVICE_BITCODE_ARCH=xcore1000", calls[0])
             self.assertEqual(calls[0][-1], "device_bitcode")
+            self.assertIn("verify", calls[1])
             manifest = (build / "include/.flagcx_device_headers").read_text().splitlines()
             self.assertIn("metax_platform_traits.h", manifest)
             for base in (directory / "wheel", directory / "src"):
@@ -503,7 +504,8 @@ exec "$@"
                         self.assertIn("rdma", labels)
                     for label, arguments in records:
                         if label == "make":
-                            self.assertIn("COMPILE_KERNEL=1", arguments)
+                            self.assertIn("COMPILE_KERNEL=" + (
+                                "0" if suite == "device_api_host" else "1"), arguments)
                             self.assertIn("FORCE_DEFAULT_PATH=1", arguments)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records
