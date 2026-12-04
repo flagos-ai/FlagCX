@@ -126,6 +126,12 @@ flagcx_ci_configure_suite() {
   esac
 }
 
+flagcx_ci_configure_device_library_build() {
+  # Compile the default backend independently of the SHMEM device test suites.
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=0 COMPILE_KERNEL=1)
+  FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
+}
+
 flagcx_ci_prepare() {
   local suite=$1
   if [[ "$suite" == rma || "$suite" == symmem ]]; then

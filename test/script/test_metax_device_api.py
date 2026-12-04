@@ -504,7 +504,8 @@ exec "$@"
                         self.assertIn("rdma", labels)
                     for label, arguments in records:
                         if label == "make":
-                            self.assertIn("COMPILE_KERNEL=1", arguments)
+                            self.assertIn("COMPILE_KERNEL=" + (
+                                "0" if suite == "device_api_host" else "1"), arguments)
                             self.assertIn("FORCE_DEFAULT_PATH=1", arguments)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records

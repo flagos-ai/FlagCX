@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -ne 4 ]]; then
-  echo "Usage: $0 <platform> <unittest|torch-api|perf|perf-test-experimental> <set-env-script> <suite>" >&2
+  echo "Usage: $0 <platform> <unittest|device-library-build|torch-api|perf|perf-test-experimental> <set-env-script> <suite>" >&2
   exit 2
 fi
 
@@ -23,6 +23,13 @@ export FLAGCX_CI_WORKLOAD_BOUNDED=1
 export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
 
 case "$workload" in
+  device-library-build)
+    FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform $workload" \
+      exec bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
+      env -u FLAGCX_CI_TEST_LABEL -u FLAGCX_CI_REQUIRE_GTEST_PASS \
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
+      bash "$project_root/.github/scripts/ci/run_device_library_build.sh" "$set_env"
+    ;;
   unittest)
     FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform $workload" \
       exec bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
