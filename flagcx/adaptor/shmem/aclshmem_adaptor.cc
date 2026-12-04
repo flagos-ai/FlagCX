@@ -228,11 +228,20 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   }
 
   // putValue staging: MTE sources sit in GM, never on the stack, and the
-  // engine translates a symmetric address, so one line-padded slot per
-  // context in the symmetric heap.
+  // engine translates a symmetric address, so every calling block gets its
+  // own line-padded slot in the symmetric heap. A peer core's writeback can
+  // drop a neighbouring core's words in a shared line (bip3/bip4), so blocks
+  // sharing a context must not share a staging line (MC952 review P1). The
+  // pool is the wider of the barrier channels and the requested contexts -
+  // the two caller dimensions granted at creation - and the device traps
+  // beyond it instead of aliasing another block's in-flight value.
   {
-    size_t scratchBytes =
-        (size_t)contextCount * FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
+    int stagingChannels = barrierChannels;
+    if (contextCount > stagingChannels)
+      stagingChannels = contextCount;
+    sc->stagingCapacity = stagingChannels;
+    size_t scratchBytes = (size_t)sc->stagingCapacity *
+                          FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
     sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
     if (sc->scratchBuffer == nullptr)
       goto fail;

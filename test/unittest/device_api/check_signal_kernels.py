@@ -156,6 +156,14 @@ int main() {
 def check_ascend(root, temporary, reference, args, sanitizer):
     """Exercise native POD launchers and bodies on the four-block grid."""
     source = (root / 'test/kernel/ascend/device_ir.asc').read_text()
+    # Both arguments are ints, so the fake macro below cannot tell them apart:
+    # pin the call shape that keeps blocks sharing a context on their own
+    # barrier channel (MC952 review P1).
+    drain_calls = re.findall(r'FLAGCX_IR_DRAIN_BARRIER\(([^)]*)\);', source)
+    if not drain_calls or any(call.strip() != 'b, contextId'
+                              for call in drain_calls):
+        raise ValueError('Ascend drain barrier must pass the block index as '
+                         'its channel: FLAGCX_IR_DRAIN_BARRIER(b, contextId)')
     variants = ['SignalStandalone', 'PutSignalWait', 'PutRSig',
                 'PutCounter', 'PutValueRSig', 'SignalShadowFlush']
     names = {f'kernelDev{variant}{team}WorldS'
@@ -166,7 +174,8 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                   for body in bodies]
     bodies += ['#define FLAGCX_IR_SET_FFTS(x) ((void)(x))',
                '#define FLAGCX_IR_HOST_FFTS() 0ULL',
-               '#define FLAGCX_IR_DRAIN_BARRIER(contextId) ((void)(contextId))',
+               '#define FLAGCX_IR_DRAIN_BARRIER(blockId, contextId) '
+               '((void)(blockId), (void)(contextId))',
                'static unsigned get_block_idx() { return (unsigned)simCta; }',
                '#define FLAGCX_SIMT_WIDTH 1',
                'constexpr int CT=FLAGCX_COOP_THREAD, CW=FLAGCX_COOP_WARP, '
