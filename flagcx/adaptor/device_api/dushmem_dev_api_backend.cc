@@ -216,13 +216,16 @@ static flagcxResult_t dushmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
   // Allocate + construct net context array on device.
   // flagcxDevNet is device-only (#ifdef FLAGCX_DEVICE_COMPILE), so we build
   // the equivalent bytes on the host. DUSHMEM flagcxDevNet layout:
-  //   struct { Comm _dc; int _contextId; } (base: DeviceAPI::Net)
+  //   struct { Comm _dc; int _contextId;
+  //            flagcxDevNetResourceSharingMode_t _sharingMode;
+  //          } (base: DeviceAPI::Net)
   //   int _nInterPeers;
   //   unsigned int* _gridBarrierState;
   if (hostCopy._contextCount > 0) {
     struct HostNet {
       DushmemComm _dc;
       int _contextId;
+      flagcxDevNetResourceSharingMode_t _sharingMode;
       int _nInterPeers;
       unsigned int *_gridBarrierState;
     };
@@ -246,6 +249,7 @@ static flagcxResult_t dushmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
       memset(&hn, 0, sizeof(hn));
       hn._dc = hostCopy._commBase;
       hn._contextId = i;
+      hn._sharingMode = flagcxDevNetResourceSharingDevice;
       hn._nInterPeers = hostCopy._nInterPeers;
       hn._gridBarrierState = nullptr;
       FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(
@@ -360,6 +364,7 @@ static struct flagcxDevApiBackend dushmemBackend = {
     .devMemFreeDevicePtr = dushmemDevApiMemFreeDevicePtr,
     .commQuiesce = dushmemDevApiCommCleanup,
     .commCleanup = dushmemDevApiCommCleanup,
+    .kind = flagcxDevApiShmem,
 };
 
 struct flagcxDevApiBackend *devApiBackend = &dushmemBackend;
