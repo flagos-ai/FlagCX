@@ -73,15 +73,23 @@ ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
 DEVICE_TEST_CONFIG_STAMP := $(OBJDIR)/.device_test_config
 DEVICE_TEST_CONFIG = $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(ALL_LINK) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE)
 
+# TEST_LINK_DEPS (Makefiles + the SHMEM archive) are rebuild prerequisites
+# only. Keep them out of the linker input list: Makefiles are text, not ELF,
+# and the SHMEM archive is already carried by DEVICE_LINK below. This mirrors
+# the filter-out used by the unit-test link recipe.
 DEVICE_TEST_LINKER = $(CXX)
 DEVICE_TEST_LINK_FLAGS = $(CXXFLAGS)
-DEVICE_TEST_LINK_INPUTS = $^
+# $^ = rebuild prerequisites + link inputs; strip the rebuild-only deps.
+DEVICE_TEST_LINK_PREREQS = $^
 ifeq ($(USE_METAX),1)
 # Keep host translation units on the host compiler. Only mxcc's final link
 # consumes the relocatable MACA kernels; all other objects are host inputs.
 DEVICE_TEST_LINKER = $(DEVICE_COMPILER)
 DEVICE_TEST_LINK_FLAGS = $(DEVICE_LINK_FLAG)
-DEVICE_TEST_LINK_INPUTS = $(foreach obj,$^,$(if $(filter $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ),$(obj)),$(obj),-maca-host-input $(obj)))
+endif
+DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS),$(DEVICE_TEST_LINK_PREREQS))
+ifeq ($(USE_METAX),1)
+DEVICE_TEST_LINK_INPUTS = $(foreach obj,$(DEVICE_TEST_LINK_PREREQS),$(if $(filter $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ),$(obj)),$(obj),-maca-host-input $(obj)))
 endif
 
 # DUSHMEM device code is embedded in the executable at the final HIP link.
