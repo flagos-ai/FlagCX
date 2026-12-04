@@ -717,7 +717,10 @@ struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
       _stride = team.stride;
       _nPes = team.nRanks;
     }
-    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+    // DevComm allocates CTA_COUNT channels; a larger index would alias
+    // channel 0. Trap instead of reusing another channel's counters.
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
+      FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -765,7 +768,10 @@ struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
         _channel(index), _myPE(dc.rank), _base(dc.intraRank),
         _stride(dc.intraSize),
         _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
-    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+    // DevComm allocates CTA_COUNT channels; a larger index would alias
+    // channel 0. Trap instead of reusing another channel's counters.
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
+      FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -816,7 +822,10 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
         _channel(index), _myPE(dc.rank), _base(0), _stride(1),
         _nPes(dc.nRanks) {
-    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+    // DevComm allocates CTA_COUNT channels; a larger index would alias
+    // channel 0. Trap instead of reusing another channel's counters.
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
+      FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR
@@ -827,7 +836,10 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
         _channel(index), _myPE(dc.rank),
         _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
-    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+    // DevComm allocates CTA_COUNT channels; a larger index would alias
+    // channel 0. Trap instead of reusing another channel's counters.
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
+      FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR
@@ -839,7 +851,10 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
         _channel(index), _myPE(dc.rank), _base(dc.intraRank),
         _stride(dc.intraSize),
         _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
-    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
+    // DevComm allocates CTA_COUNT channels; a larger index would alias
+    // channel 0. Trap instead of reusing another channel's counters.
+    if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
+      FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
