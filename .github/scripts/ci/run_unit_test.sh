@@ -92,6 +92,34 @@ fi
 if declare -F flagcx_ci_configure_suite >/dev/null; then
   flagcx_ci_configure_suite "$SUITE"
 fi
+
+if [[ "$SUITE" == device_api_host ]]; then
+  # The linked library and every test make invocation must agree on host mode.
+  # Reject platform conflicts instead of relying on make's last argument wins.
+  flagcx_ci_host_build_args() {
+    local argument
+    FLAGCX_CI_HOST_BUILD_ARGS=()
+    for argument in "$@"; do
+      case "$argument" in
+        COMPILE_KERNEL=0) ;;
+        COMPILE_KERNEL=*)
+          echo "device_api_host requires COMPILE_KERNEL=0; conflicting argument: $argument" >&2
+          return 1
+          ;;
+        *) FLAGCX_CI_HOST_BUILD_ARGS+=("$argument") ;;
+      esac
+    done
+    FLAGCX_CI_HOST_BUILD_ARGS+=(COMPILE_KERNEL=0)
+  }
+  flagcx_ci_host_build_args "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
+  FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  flagcx_ci_host_build_args "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+  FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  unset FLAGCX_CI_HOST_BUILD_ARGS
+  unset -f flagcx_ci_host_build_args
+  export COMPILE_KERNEL=0
+fi
+
 ignore_filter=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
   gtest "$SUITE")
 if [[ -n "$ignore_filter" ]]; then

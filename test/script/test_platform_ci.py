@@ -1037,7 +1037,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         suites = cuda_config[cuda_config.index("unit_test_suites:") :]
         self.assertIn("  - device_traits", suites)
         self.assertIn(
-            "device_api|device_api_host|device_api_unified_ir|device_traits)",
+            "device_api|device_api_unified_ir|device_traits)",
             cuda_env,
         )
         self.assertIn('"$SUITE" == device_traits', unit_runner)

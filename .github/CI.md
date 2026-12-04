@@ -89,11 +89,9 @@ Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
 when its host headers, device headers and runtime are detected. Both the
 library and tests then build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and unified
 IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
-an installation inside the container. Without SHMEM, configuration continues
-with the original IPC capability gates and a warning in the log and CI
-summary. Unified IR then uses one rank and reports SKIP / NO CASES GRADED;
-this path does not validate SHMEM communication. `FLAGCX_CI_ASCEND_SHMEM=0`
-explicitly disables automatic SHMEM selection.
+an installation inside the container. Without SHMEM, these two device suites
+fail before building; other suites retain their default backend.
+`FLAGCX_CI_ASCEND_SHMEM=0` explicitly disables automatic SHMEM detection.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;
@@ -117,6 +115,25 @@ unit/IPC-local tests, and runner default tests remain enabled. P2P, RMA and SymM
 phase exclusions emit workflow warnings and summary entries. With an active
 RDMA HCA these tests run normally. Other platforms retain their required RDMA
 preflight.
+
+## Device API Build Modes
+
+On all nine platforms, `device_api_host` explicitly passes `COMPILE_KERNEL=0`
+to both the library and test Makefiles, including test execution through make.
+The common runner rejects conflicting platform arguments and overrides an
+inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
+`FORCE_DEFAULT_PATH=1`. Existing device suites continue to use
+`COMPILE_KERNEL=1` with their platform backend settings.
+
+Ascend also has an independent `device library build` job in the ordinary unit
+workflow. It builds only the library with
+`USE_ASCEND=1 USE_SHMEM=0 COMPILE_KERNEL=1` in a fresh output directory and
+requires `device_api_host_helpers.asc`, its compiled object, and the linked
+library. It does not build or run test kernels, MPI tests, or GoogleTest, and
+does not require runtime hardware/RDMA preflight. Build logs use the existing
+container timeout and artifact handling. Enflame's device-source compilation
+gate is deferred to a later PR that supplies the complete ECCL device SDK;
+its host suite still uses `0`, with its existing lifecycle-test exclusion.
 
 ## Retry Logs
 
