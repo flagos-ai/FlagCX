@@ -173,8 +173,9 @@ by that Dockerfile. Build the configured CI image with
 `docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
 and publish it before using the updated platform configuration. The container
 uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
-libraries are mounted. The image's documented host-driver version is 5.0.1;
-compatibility with a host running 5.0.0 must be confirmed before rollout.
+libraries are mounted. The image requires host driver 5.0.1 or newer. Iluvatar preparation checks the
+loaded driver reported by ixsmi and fails before launching GPU workloads on
+older drivers. Container rebuilds do not update the host kernel driver.
 Workload logs include the full `ixsmi` report and resolved CoreX library paths.
 Iluvatar CI currently selects physical devices `4,5,14,15` to investigate the
 context-initialization stalls observed with the previous device selection.

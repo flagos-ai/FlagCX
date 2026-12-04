@@ -97,7 +97,10 @@ flagcx_ci_prepare() {
   command -v ixsmi
   mpirun --version
   clang --version
-  timeout --signal=TERM --kill-after=5s 30s ixsmi
+  local ixsmi_output
+  ixsmi_output=$(timeout --signal=TERM --kill-after=5s 30s ixsmi) || return $?
+  echo "$ixsmi_output"
+  python3 "$FLAGCX_CI_ENV_DIR/../ci/check_iluvatar_driver.py" <<< "$ixsmi_output" || return $?
   local library
   for library in libcuda.so.1 libixml.so libcudart.so libnccl.so; do
     if [[ -e "/usr/local/corex/lib/$library" ]]; then
