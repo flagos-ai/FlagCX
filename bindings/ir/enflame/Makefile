@@ -102,31 +102,32 @@ all: llvm_ir
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
 	@echo "[FlagCX][Enflame] Generating unoptimized Device IR"
-	$(TOPSCC) $(TOPSCC_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(TOPSCC) $(TOPSCC_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Strip @llvm.used/@llvm.compiler.used so internalize can remove internal
 # symbols. topscc has no llvm-dis, so `opt -S` produces the text form.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	@echo "[FlagCX][Enflame] Stripping @llvm.used metadata"
 	$(OPT) -S $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	@rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(OPT) $< -o $@
+	$(IR_RUN) $(OPT) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
 	@echo "[FlagCX][Enflame] Optimizing LLVM bitcode"
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 # No nvvm-reflect-ftz (NVPTX-only) cleanup is needed on GCU.
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(OPT) -S $< -o $@
+	$(IR_RUN) $(OPT) -S $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	@echo "[FlagCX][Enflame] Generating final bitcode"
-	$(OPT) $< -o $@
+	$(IR_RUN) $(OPT) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@echo "[FlagCX][Enflame] Checking public Device IR symbols"
@@ -157,6 +158,11 @@ llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir
 	@echo "  Final BC:        $(FINAL_BC)"
 	@echo "  Public Headers:  $(INCLUDEDIR)"
 
+IR_PLATFORM := enflame
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(TOPSCC)
+IR_COMPILE_FLAGS := $(TOPSCC_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk
 
 else

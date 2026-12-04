@@ -77,6 +77,10 @@ LLVM_IR_FILE    := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC        := $(LIBDIR)/libflagcx_device.bc
 WRAPPER_HEADER  := $(INCLUDEDIR)/flagcx_device_wrapper.h
 
+IR_PLATFORM_HEADERS := kunlunxin_platform_traits.h kunlunxin_comm_traits.h \
+	xshmem_comm_traits.h xshmem_state_layout.h
+include ../device_ir_headers.mk
+
 # Offload bundle triples emitted by the XTDK clang for this target.
 XPU_TRIPLE  := xpu-$(XPU_ARCH)-baidu-none-gnu
 HOST_TRIPLE := host-x86_64-unknown-linux-gnu
@@ -118,14 +122,10 @@ IR_INPUT_BC := $(BUNDLE_BC)
 
 all: llvm_ir
 
-$(WRAPPER_HEADER): ../flagcx_device_wrapper.h
-	@mkdir -p $(INCLUDEDIR)
-	cp -f $< $@
-
 $(BUNDLE_BC): $(LLVM_SRC) ir_views.h
 	@mkdir -p $(OBJDIR)
 	@echo "Generating KunlunXin Device IR bundle..."
-	$(XPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(XPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # LLVM 19 emits a plain xpu-device-only bitcode (not an offload bundle), so the
 # unbundle step is a no-op copy that keeps the rule graph intact.
@@ -139,15 +139,15 @@ $(MERGED_SYMBOLS_FILE): $(SHARED_SYMBOLS_FILE) $(SPECIAL_SYMBOLS_FILE)
 
 $(OPTIMIZED_BC): $(UNOPTIMIZED_BC) $(MERGED_SYMBOLS_FILE)
 	@echo "Optimizing KunlunXin Device IR..."
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(OPT) -S $< -o $@
+	$(IR_RUN) $(OPT) -S $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	@echo "Generating final bitcode..."
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@echo "Checking public Device IR symbols and ABI..."
@@ -181,6 +181,10 @@ llvm_ir: $(FINAL_BC) $(OPTIMIZED_BC) $(WRAPPER_HEADER) check_public_symbols
 	@echo "  Final BC:         $(FINAL_BC)"
 	@echo "  Wrapper Header:   $(WRAPPER_HEADER)"
 
+IR_PLATFORM := kunlunxin
+IR_ARCH := $(XPU_ARCH)
+IR_COMPILER := $(XPU_CLANG)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
 include ../device_ir_dependencies.mk
 
 else

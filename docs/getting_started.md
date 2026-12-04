@@ -26,8 +26,7 @@ the flag and pip installs it for you.
 
 A wheel that will be an input to a Device API kernel build also carries the device bitcode and the
 headers a consumer compiles against. Both are opt-in because building bitcode needs a
-compiler and LLVM tools for the target GPU. CUDA, Iluvatar, Hygon, and PPU are supported; see
-[Device API bitcode](device_api_bitcode.md) for build commands. For CUDA:
+compiler and LLVM tools for the target platform. For CUDA:
 
 ```shell
 FLAGCX_ADAPTOR=nvidia FLAGCX_BITCODE_ARCH=sm_90 \
@@ -39,6 +38,37 @@ The root Makefile passes its selected adaptor and CommTraits flags to the BC bui
 Without this variable, the wheel contains only the ordinary library.
 
 The files land in the package as `flagcx/lib/libflagcx_device.bc` and `flagcx/include/*.h`.
+
+**Device bitcode cache and packaging:**
+
+The root `device_bitcode` target builds the native library and bitcode with the same
+backend and an explicit architecture. For example:
+
+```shell
+make USE_NVIDIA=1 DEVICE_BITCODE_ARCH=sm_90 device_bitcode
+```
+
+A shared configuration signature tracks the platform, architecture, backend, compiler
+flags, SDK roots and versions, and compiler/LLVM tool identities. Unchanged configurations
+reuse their bitcode; switching configurations in the same build directory, including
+A -> B -> A, rebuilds the IR pipeline. Use separate `BUILDDIR` directories for concurrent
+builds of different configurations. These Make/POSIX shell cache rules require no Python
+interpreter. Native-library configuration also tracks SDK and compiler identity.
+
+Missing final bitcode is restored from retained intermediates. Ascend regenerates both
+core modules if either required staging module is missing. Compiler/LLVM outputs and
+success records are published only after successful generation and validation, so failed
+pipelines retry on the next build. Included headers remain tracked by compiler dependency
+files. SDK symlinks are resolved to their actual paths; for an unversioned SDK replaced
+in place, change `DEVICE_IR_SDK_REVISION` or use a clean build.
+
+Successful `llvm_ir` builds publish `lib/.flagcx_device_build`, recording configuration
+identity and bitcode/header checksums. Root builds bind it to the native `.build-config`.
+Wheel packaging uses its existing Python interpreter to verify the requested platform,
+architecture, native configuration, consumer headers, and payload checksums, then packages
+`flagcx/lib/.flagcx_device_build.json` with SHA-256 checksums alongside the bitcode.
+Headers-only builds do not certify a wheel payload. This does not add wheel support for
+platforms that `setup.py` does not already support.
 
 **Option B — C++ library (make):**
 

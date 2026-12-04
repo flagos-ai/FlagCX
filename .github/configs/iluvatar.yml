@@ -9,7 +9,7 @@ paths_watch:
   - .github/scripts/ci/run_iluvatar_workload.sh
   - .github/scripts/ci/check_required_gtests.py
   - .github/scripts/ci/run_gtest_rank_xml.sh
-  - doker/iluvatar-ci.Dockerfile
+  - docker/iluvatar-ci.Dockerfile
   - flagcx/adaptor/device/ixcuda_adaptor.cc
   - flagcx/adaptor/ccl/ixnccl_adaptor.cc
   - flagcx/adaptor/include/iluvatar_adaptor.h
