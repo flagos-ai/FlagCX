@@ -135,8 +135,7 @@ $(UNOPTIMIZED_BC): $(BUNDLE_BC)
 
 $(MERGED_SYMBOLS_FILE): $(SHARED_SYMBOLS_FILE) $(SPECIAL_SYMBOLS_FILE)
 	@mkdir -p $(OBJDIR)
-	cat $^ > $@.tmp
-	mv -f $@.tmp $@
+	cat $^ > $@
 
 $(OPTIMIZED_BC): $(UNOPTIMIZED_BC) $(MERGED_SYMBOLS_FILE)
 	@echo "Optimizing KunlunXin Device IR..."
