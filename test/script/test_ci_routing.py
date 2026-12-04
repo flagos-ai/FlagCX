@@ -103,6 +103,12 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve({"event_name": event_name})
                 self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
+    def test_shared_comm_traits_header_runs_full_matrix(self):
+        outputs, _ = self.resolve(
+            {"event_name": "pull_request", "files": ["flagcx/adaptor/include/device_api/comm_traits.h"]}
+        )
+        self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
+
     def test_common_changes_select_all_platforms(self):
         outputs, _ = self.resolve(
             {"event_name": "pull_request", "files": ["flagcx/core/group.cc"]}
