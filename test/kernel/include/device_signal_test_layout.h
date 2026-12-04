@@ -22,8 +22,9 @@ enum FlagcxTestSignalKind {
   FlagcxTestSignalKinds
 };
 #if defined(USE_ASCEND_ADAPTOR)
-// The measured 910C launcher executes one AI core, without SIMT CTA
-// concurrency.
+// Ascend dispatches one block per context (four by default) but the kernels
+// collapse their per-block verdict into results[0], so the host checks one
+// slot.
 constexpr int kFlagcxTestUnifiedCtas = 1;
 #else
 constexpr int kFlagcxTestUnifiedCtas = 4;

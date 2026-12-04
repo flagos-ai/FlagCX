@@ -154,7 +154,7 @@ int main() {
 
 
 def check_ascend(root, temporary, reference, args, sanitizer):
-    """Exercise native POD launchers and bodies with the measured one-core grid."""
+    """Exercise native POD launchers and bodies with block 0 of the grid."""
     source = (root / 'test/kernel/ascend/device_ir.asc').read_text()
     variants = ['SignalStandalone', 'PutSignalWait', 'PutRSig',
                 'PutCounter', 'PutValueRSig', 'SignalShadowFlush']
@@ -167,6 +167,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
     bodies += ['#define FLAGCX_IR_SET_FFTS(x) ((void)(x))',
                '#define FLAGCX_IR_HOST_FFTS() 0ULL',
                '#define FLAGCX_IR_DRAIN_BARRIER(contextId) ((void)(contextId))',
+               'static unsigned get_block_idx() { return (unsigned)simCta; }',
                '#define FLAGCX_SIMT_WIDTH 1',
                'constexpr int CT=FLAGCX_COOP_THREAD, CW=FLAGCX_COOP_WARP, '
                'CB=FLAGCX_COOP_BLOCK, TI=FLAGCX_TEAM_INTRA, '
@@ -228,7 +229,8 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                               'for (bool klx : {false})')
     unified = unified[:unified.index('  std::puts(')] + (
         '  std::puts("actual Ascend S20-S25 POD launchers/kernels: PASS '
-        '(single AI core, variant rounds, six groups, tails/guards)");\n}\n')
+        '(four-block grid, block 0 modeled, variant rounds, six groups, '
+        'tails/guards)");\n}\n')
     model = temporary / 'ascend_signal_kernel_sim.cpp'
     s18 = r'''
   // Use the production capacity helper and actual native S18B launchers.

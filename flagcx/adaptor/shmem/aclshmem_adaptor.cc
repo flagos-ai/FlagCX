@@ -188,8 +188,9 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
         ACL_SUCCESS)
       goto fail;
 
-    size_t shadowBytes =
-        (size_t)contextCount * (size_t)sc->signalCount * sizeof(uint32_t);
+    size_t shadowBytes = (size_t)contextCount *
+                         (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->signalCount) *
+                         sizeof(uint32_t);
     void *shadow = nullptr;
     if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
         ACL_SUCCESS)
@@ -200,8 +201,9 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   }
 
   if (sc->counterCount > 0) {
-    size_t counterBytes =
-        (size_t)contextCount * (size_t)sc->counterCount * sizeof(uint32_t);
+    size_t counterBytes = (size_t)contextCount *
+                          (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->counterCount) *
+                          sizeof(uint32_t);
     void *counter = nullptr;
     if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
         ACL_SUCCESS)
@@ -226,10 +228,11 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   }
 
   // putValue staging: MTE sources sit in GM, never on the stack, and the
-  // engine translates a symmetric address, so one 8-byte word per context
-  // in the symmetric heap.
+  // engine translates a symmetric address, so one line-padded slot per
+  // context in the symmetric heap.
   {
-    size_t scratchBytes = (size_t)contextCount * 2 * sizeof(uint32_t);
+    size_t scratchBytes =
+        (size_t)contextCount * FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
     sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
     if (sc->scratchBuffer == nullptr)
       goto fail;

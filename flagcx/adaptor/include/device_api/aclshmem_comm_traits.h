@@ -580,7 +580,7 @@ struct CommTraits<AclshmemBackend> {
         // MTE sources must be GM; the value arrives in a register.
         FLAGCX_ACLSHMEM_GM volatile uint32_t *scratch =
             (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.scratchBuffer +
-            2 * _contextId;
+            (size_t)_contextId * FLAGCX_ACLSHMEM_LINE_WORDS;
         aclshmemGmStore32(scratch, (uint32_t)bits);
         aclshmemGmStore32(scratch + 1, (uint32_t)(bits >> 32));
         FLAGCX_ACLSHMEM_GM char *dstPtr =
@@ -827,14 +827,19 @@ struct CommTraits<AclshmemBackend> {
     }
     FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
     shadowWord(flagcxDevSignal_t signalId) const {
-      size_t idx =
-          (size_t)_contextId * (size_t)_dc.signalCount + (size_t)signalId;
+      // Line-padded per-context stride: blocks on different AI cores must
+      // not write one 64B line (bip3/bip4).
+      size_t idx = (size_t)_contextId *
+                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.signalCount) +
+                   (size_t)signalId;
       return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.shadowBuffer + idx;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
-      size_t idx =
-          (size_t)_contextId * (size_t)_dc.counterCount + (size_t)counterId;
+      // Same line-padded stride as shadowWord.
+      size_t idx = (size_t)_contextId *
+                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.counterCount) +
+                   (size_t)counterId;
       return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.counterBuffer + idx;
     }
 

@@ -21,7 +21,7 @@ struct flagcxShmemCommInternal {
   uint64_t *shadowBuffer; // local device memory, one word per signal
 
   uint64_t *gridSyncState; // symmetric heap; 3 barrier kinds x slots
-  uint64_t *scratchBuffer; // symmetric heap; putValue staging, 8B per ctx
+  uint64_t *scratchBuffer; // symmetric heap; putValue staging, 64B per ctx
   int barrierCapacity;     // granted (kind, index) channels per barrier kind
 };
 
