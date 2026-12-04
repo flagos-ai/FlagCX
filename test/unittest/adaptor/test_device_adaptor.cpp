@@ -14,6 +14,9 @@
 
 #include "adaptor.h"
 #include "flagcx.h"
+#include "flagcx_submission_internal.h"
+#include "flagcx_tuner.h"
+#include "global_comm.h"
 #include "topo.h"
 
 TEST(DeviceAdaptorCompatibilityTest, V1UpgradePreservesSignalAcquire) {
@@ -1145,6 +1148,168 @@ TEST_F(DeviceAdaptorTest, IpcMemHandleClose) {
     GTEST_SKIP() << "IPC memory handles are not supported";
   }
   EXPECT_EQ(result, flagcxInvalidArgument);
+}
+
+TEST(CCLAdaptorCompatibilityTest, V1UpgradeDisablesNameQuery) {
+  static_assert(sizeof(flagcxCCLAdaptor_v1) == 35 * sizeof(void *),
+                "flagcxCCLAdaptor_v1 ABI changed");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, devCommReqsInit) ==
+                    sizeof(flagcxCCLAdaptor_v1),
+                "latest adaptor no longer preserves the v1 prefix");
+  flagcxCCLAdaptor_v1 v1{};
+  v1.name = "legacy";
+  flagcxCCLAdaptor latest{};
+  latest.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  latest.baseCollectivesOnStream = 1;
+  flagcxCCLAdaptorUpgradeV1(&v1, &latest);
+  EXPECT_EQ(std::memcmp(&v1, &latest, sizeof(v1)), 0);
+  EXPECT_EQ(latest.commGetName, nullptr);
+  EXPECT_EQ(latest.baseCollectivesOnStream, 0);
+}
+
+TEST(CCLAdaptorCompatibilityTest, V2PreservesOptionalNameOnly) {
+  flagcxCCLAdaptor_v2 v2{};
+  v2.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  flagcxCCLAdaptor latest{};
+  flagcxCCLAdaptorUpgradeV2(&v2, &latest);
+  EXPECT_EQ(latest.commGetName, v2.commGetName);
+  EXPECT_EQ(latest.baseCollectivesOnStream, 0);
+}
+
+TEST(CommNameTest, RejectsInvalidArguments) {
+  flagcxComm comm{};
+  char name[128];
+  EXPECT_EQ(flagcxCommGetName(nullptr, name, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, nullptr, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, name, 0), flagcxInvalidArgument);
+}
+
+TEST(CommNameTest, RejectsHybridCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHybrid;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsTunedCommunicator) {
+  flagcxComm comm{};
+  flagcxTuner_t tuner{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.tuner = &tuner;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsClosingCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.closing = true;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxInvalidUsage);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(BaseGroupTest, DrainsEveryFenceAfterOutermostSubmit) {
+  // Model an SDK that enqueues AG only on its outermost groupEnd.
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  struct Restore {
+    flagcxCCLAdaptor *target;
+    flagcxCCLAdaptor saved;
+    ~Restore() { *target = saved; }
+  } restore{adaptor, *adaptor};
+  static int depth, queued, submitted;
+  depth = queued = submitted = 0;
+  adaptor->groupStart = [] {
+    ++depth;
+    return flagcxSuccess;
+  };
+  adaptor->groupEnd = [] {
+    if (--depth == 0)
+      submitted = queued;
+    return flagcxSuccess;
+  };
+  adaptor->allGather = [](const void *, void *, size_t, flagcxDataType_t,
+                          flagcxInnerComm_t, flagcxStream_t) {
+    ++queued;
+    return flagcxSuccess;
+  };
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  ASSERT_EQ(flagcxGroupStart(nullptr), flagcxSuccess);
+  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
+  int finished = 0;
+  for (int i = 0; i < 2; ++i) {
+    flagcxBaseSubmission receipt;
+    ASSERT_EQ(flagcxSubmitAllGather(nullptr, nullptr, 0, flagcxInt, &comm,
+                                    nullptr, &receipt),
+              flagcxSuccess);
+    EXPECT_TRUE(receipt.grouped);
+    EXPECT_FALSE(receipt.streamOrdered);
+    flagcxAfterGroup([&, i](flagcxResult_t result) {
+      EXPECT_EQ(result, flagcxSuccess);
+      EXPECT_EQ(submitted, 2);
+      ++finished;
+      return i == 0 ? flagcxUnhandledDeviceError : flagcxSuccess;
+    });
+  }
+  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxSuccess);
+  EXPECT_EQ(submitted, 0);
+  EXPECT_EQ(finished, 0);
+  EXPECT_EQ(flagcxGroupEnd(nullptr), flagcxUnhandledDeviceError);
+  EXPECT_EQ(finished, 2);
+}
+
+TEST(BaseGroupTest, PropagatesInnerGroupFailureToOutermost) {
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  struct Restore {
+    flagcxCCLAdaptor *target;
+    flagcxCCLAdaptor saved;
+    ~Restore() { *target = saved; }
+  } restore{adaptor, *adaptor};
+  static int depth;
+  depth = 0;
+  adaptor->groupStart = [] {
+    ++depth;
+    return flagcxSuccess;
+  };
+  adaptor->groupEnd = [] {
+    return --depth == 1 ? flagcxUnhandledCCLError : flagcxSuccess;
+  };
+  adaptor->allGather = [](const void *, void *, size_t, flagcxDataType_t,
+                          flagcxInnerComm_t, flagcxStream_t) {
+    return flagcxSuccess;
+  };
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  ASSERT_EQ(flagcxGroupStart(nullptr), flagcxSuccess);
+  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
+  flagcxBaseSubmission receipt;
+  ASSERT_EQ(flagcxSubmitAllGather(nullptr, nullptr, 0, flagcxInt, &comm,
+                                  nullptr, &receipt),
+            flagcxSuccess);
+  EXPECT_TRUE(receipt.grouped);
+  int finished = 0;
+  flagcxResult_t observed = flagcxSuccess;
+  flagcxAfterGroup([&](flagcxResult_t result) {
+    ++finished;
+    observed = result;
+    return result;
+  });
+  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxUnhandledCCLError);
+  EXPECT_EQ(finished, 0);
+  EXPECT_EQ(flagcxGroupEnd(nullptr), flagcxUnhandledCCLError);
+  EXPECT_EQ(finished, 1);
+  EXPECT_EQ(observed, flagcxUnhandledCCLError);
 }
 
 int main(int argc, char **argv) {

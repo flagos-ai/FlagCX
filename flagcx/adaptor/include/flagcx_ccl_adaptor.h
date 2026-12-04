@@ -38,7 +38,7 @@ typedef flagcxInnerUniqueId *flagcxInnerUniqueId_t;
 //         allReduce, reduceScatter, allGather, alltoAll, alltoAllv,
 //         send, recv, groupStart, groupEnd
 //   latest — v1 + devCommReqsInit, devCommCreate, devCommDestroy
-//            (Device API host-side management)
+//            (Device API host-side management), optional commGetName
 struct flagcxCCLAdaptor_v1 {
   const char *name;
   // Basic functions
@@ -123,7 +123,13 @@ struct flagcxCCLAdaptor_v1 {
   flagcxResult_t (*groupEnd)();
 };
 
-// Latest version — extends v1 with Device API host-side management pointers.
+// External v2 is frozen independently of the internal latest structure.
+struct flagcxCCLAdaptor_v2 {
+  struct flagcxCCLAdaptor_v1 v1;
+  flagcxResult_t (*commGetName)(flagcxInnerComm_t, char *, size_t);
+};
+
+// Latest version — extends v1 with Device API management and optional queries.
 // All v1 fields must stay layout-compatible (same order, same offsets).
 struct flagcxCCLAdaptor_latest {
   const char *name;
@@ -215,13 +221,18 @@ struct flagcxCCLAdaptor_latest {
                                   flagcxInnerDevComm_t *devComm);
   flagcxResult_t (*devCommDestroy)(flagcxInnerComm_t comm,
                                    flagcxInnerDevComm_t devComm);
+
+  // Optional native communicator-name query; NULL when unsupported.
+  flagcxResult_t (*commGetName)(flagcxInnerComm_t comm, char *name,
+                                size_t capacity);
+  // Direct allGather/reduceScatter cover all user buffer accesses on stream.
+  int baseCollectivesOnStream;
 };
 
 #define flagcxCCLAdaptor flagcxCCLAdaptor_latest
 
 // Upgrade a v1 plugin struct to latest in-place into dst.
-// Fields added beyond v1 (devCommReqsInit, devCommCreate, devCommDestroy) are
-// zeroed (NULL).
+// All fields added beyond v1 are zeroed (NULL).
 static inline void
 flagcxCCLAdaptorUpgradeV1(const struct flagcxCCLAdaptor_v1 *src,
                           struct flagcxCCLAdaptor_latest *dst) {
@@ -229,7 +240,15 @@ flagcxCCLAdaptorUpgradeV1(const struct flagcxCCLAdaptor_v1 *src,
   memcpy(dst, src, sizeof(struct flagcxCCLAdaptor_v1));
 }
 
+static inline void
+flagcxCCLAdaptorUpgradeV2(const struct flagcxCCLAdaptor_v2 *src,
+                          struct flagcxCCLAdaptor_latest *dst) {
+  flagcxCCLAdaptorUpgradeV1(&src->v1, dst);
+  dst->commGetName = src->commGetName;
+}
+
 // Versioned export symbol names
+#define FLAGCX_CCL_ADAPTOR_PLUGIN_SYMBOL_V2 flagcxCCLAdaptorPlugin_v2
 #define FLAGCX_CCL_ADAPTOR_PLUGIN_SYMBOL_V1 flagcxCCLAdaptorPlugin_v1
 
 #ifdef __cplusplus
