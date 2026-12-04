@@ -53,3 +53,21 @@ An initial attempt using a different device selection stalled during GPU 0 initi
 its container was isolated and later removed. A subsequent adaptor container-name conflict
 (exit 125) was rerun successfully. Neither attempt is counted as a passing run above.
 The final ten results all use the branch default topology.
+
+## Follow-up: host-driver prerequisite (2026-12-04)
+
+The initial ten-suite result above does not establish compatibility with host
+driver 5.0.0. Subsequent CI and extended validation exposed hangs in GPU
+initialization and heterogeneous communication. On u121 (10.31.30.121), a
+standalone Python program reported four devices but timed out allocating its
+first torch.ones tensor, before loading a source FlagCX extension. The loaded
+kernel module reports 5.0.0, whereas the image ships CoreX 5.0.1 userspace.
+Host dmesg repeatedly reports unsupported ioctl 0x80188169 and a possible
+UMD/KMD incompatibility. Host driver maintenance and a complete rerun are
+required; the earlier unit-only success must not be treated as full rollout
+validation. A version preflight now rejects the known older driver before
+starting tests. The published image digest is unchanged.
+
+On ub39, extended validation passed the Torch device preflight and homogeneous
+Torch/perf modes, but heterogeneous communication hung. This remains unverified
+on a compatible driver and is not claimed fixed by the version check.
