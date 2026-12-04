@@ -20,7 +20,7 @@ paths_watch:
   - test/kernel/musa/**/*
   - makefiles/musa.mk
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80
 
 runner_labels:
   - mt-8g-cicd-flagcx
