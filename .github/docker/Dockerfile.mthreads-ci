@@ -4,6 +4,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH=/usr/local/musa/bin:/usr/local/mpi/bin:${PATH}
 ENV LD_LIBRARY_PATH=/usr/local/musa/lib:/usr/local/musa/lib64:/usr/local/mpi/lib:/usr/local/lib:${LD_LIBRARY_PATH}
 
+COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
@@ -30,5 +32,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     ruby \
     && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir gcovr==8.2
+
+RUN python3 -m pip install --no-cache-dir \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-mthreads/simple/ \
+    'flagcx==0.14.1+musa5.2.0'
+
+RUN ldconfig
 
 WORKDIR /workspace
