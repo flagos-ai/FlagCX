@@ -89,6 +89,9 @@ SHMEM_INCLUDES :=
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 SHMEM_INCLUDES += -I$(SHMEM_HOME)/include -I$(SHMEM_HOME)/include/device \
 	-I$(SHMEM_HOME)/src/device -I$(SHMEM_HOME)/src
+# Wheel fallback for the host-device constants, after the vendor roots (see
+# flagcx/adaptor/shmem/shmem_compat). Source installs keep their own copy.
+SHMEM_INCLUDES += -I$(FLAGCX_ROOT)/flagcx/adaptor/shmem/shmem_compat/src/device
 endif
 
 # -O2 matches the native Ascend device build (makefiles/ascend.mk). -NDEBUG is

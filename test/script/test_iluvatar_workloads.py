@@ -43,6 +43,8 @@ with open(os.environ["CALLS"], "a") as output:
     output.write(json.dumps({{"kind": kind, "args": args,
         "corex": os.environ.get("COREX_VISIBLE_DEVICES"),
         "cuda": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "connections": os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS"),
+        "autoload": os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD"),
         "kernel": os.environ.get("COMPILE_KERNEL"),
         "adaptor": os.environ.get("FLAGCX_ADAPTOR")}}) + "\\n")
 failure = os.environ.get("FAILURE", "")
@@ -123,8 +125,8 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
         for call in builds:
             self.assertIn("USE_ILUVATAR=1", call["args"])
             self.assertIn("COMPILE_KERNEL=1", call["args"])
-            self.assertEqual(call["corex"], "0,2,4,6")
-            self.assertEqual(call["cuda"], call["corex"])
+            self.assertEqual(call["corex"], "all")
+            self.assertEqual(call["cuda"], "4,5,14,15")
         self.assertIn("host_api", builds[1]["args"])
         for call in calls:
             if call["kind"] == "perf":
@@ -150,6 +152,12 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
     def test_torch_builds_current_extension_and_runs_api_and_coverage(self):
         result, calls, _ = self.run_workload("torch-api")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for call in calls:
+            if call["kind"] in ("make", "python"):
+                self.assertEqual(call["cuda"], "4,5,14,15")
+                self.assertEqual(call["corex"], "all")
+                self.assertEqual(call["connections"], "1")
+                self.assertEqual(call["autoload"], "0")
         self.assertTrue(any(call["args"] == ["setup.py", "build_ext", "--inplace"]
                             and call["adaptor"] == "iluvatar" and call["kernel"] == "1"
                             for call in calls))

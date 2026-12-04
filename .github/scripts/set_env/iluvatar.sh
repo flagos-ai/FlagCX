@@ -8,6 +8,8 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 export FLAGCX_ADAPTOR=iluvatar
+export COREX_VISIBLE_DEVICES=all
+export CUDA_VISIBLE_DEVICES=4,5,14,15
 
 export PATH="$MPI_HOME/bin:/usr/local/corex/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/corex/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
@@ -19,18 +21,18 @@ FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
 FLAGCX_CI_RUNNER_NP=4
-FLAGCX_CI_PXN_VISIBLE_DEVICES=0,2,4,6
+FLAGCX_CI_PXN_VISIBLE_DEVICES=4,5,14,15
 export NP=4
 
 FLAGCX_CI_NODE1_MPI_ARGS=(
-  -x COREX_VISIBLE_DEVICES=0,2
-  -x CUDA_VISIBLE_DEVICES=0,2
+  -x COREX_VISIBLE_DEVICES=all
+  -x CUDA_VISIBLE_DEVICES=4,5
   -x FLAGCX_HOSTID=node0
   -x NCCL_HOSTID=node0
 )
 FLAGCX_CI_NODE2_MPI_ARGS=(
-  -x COREX_VISIBLE_DEVICES=4,6
-  -x CUDA_VISIBLE_DEVICES=4,6
+  -x COREX_VISIBLE_DEVICES=all
+  -x CUDA_VISIBLE_DEVICES=14,15
   -x FLAGCX_HOSTID=node1
   -x NCCL_HOSTID=node1
 )
@@ -54,8 +56,10 @@ flagcx_ci_configure_suite() {
       export FLAGCX_CI_SENDRECV_SYNC_BEFORE_D2H=1
       ;;
     perf|torch-api)
-      export COREX_VISIBLE_DEVICES=0,2,4,6
-      export CUDA_VISIBLE_DEVICES="$COREX_VISIBLE_DEVICES"
+      if [[ "$suite" == torch-api ]]; then
+        export CUDA_DEVICE_MAX_CONNECTIONS=1
+        export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+      fi
       export COMPILE_KERNEL=1
       export FORCE_DEFAULT_PATH=1
       export FLAGCX_VMM_ENABLE=0
@@ -72,8 +76,18 @@ flagcx_ci_configure_suite() {
 flagcx_ci_prepare() {
   local suite=$1
   echo "Preparing Iluvatar CoreX environment for CI workload: $suite"
+  echo "Iluvatar $suite runner IP addresses:"
+  if command -v ip >/dev/null 2>&1; then
+    ip -o -4 addr show scope global || true
+  else
+    hostname -I || true
+  fi
   echo "COREX_VISIBLE_DEVICES=${COREX_VISIBLE_DEVICES:-<unset>}"
   echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>}"
+  if [[ "$suite" == torch-api ]]; then
+    echo "CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-<unset>}"
+    echo "TORCH_DEVICE_BACKEND_AUTOLOAD=${TORCH_DEVICE_BACKEND_AUTOLOAD:-<unset>}"
+  fi
   command -v mpirun
   command -v clang
   command -v ixsmi
