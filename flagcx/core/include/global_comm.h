@@ -127,7 +127,7 @@ struct flagcxComm {
   int *globalRank2HomoRank;
   int *clusterInterRanks;
   struct bootstrapState *bootstrap;
-  bool streamValueSupported;
+  bool streamValueSupported; // host-mapped semaphore operations
   bool uniRunnerKernelSupported;
   int localRank;        // intra-node rank index (computed from hostHash)
   int localRanks;       // number of ranks on this node

@@ -96,7 +96,6 @@ static flagcxResult_t aclshmemDevApiCommDestroy(flagcxComm_t comm,
 static flagcxResult_t aclshmemDevApiMemCreate(flagcxComm_t comm, void *buff,
                                               size_t size, flagcxWindow_t win,
                                               flagcxDevMem_t devMem) {
-  (void)comm;
   (void)win;
   if (!devMem->allocationTracked || devMem->allocator != flagcxMemSHMEM ||
       devMem->allocBackend != flagcxMemAllocBackendShmem) {
@@ -114,6 +113,11 @@ static flagcxResult_t aclshmemDevApiMemCreate(flagcxComm_t comm, void *buff,
   w->allocSize = size;
   w->rawPtr = buff;
   w->localPtr = buff;
+  if (comm != nullptr) {
+    w->rank = comm->rank;
+    w->intraRank = comm->localRank;
+    w->intraSize = comm->localRanks;
+  }
   devMem->window = (void *)w;
   devMem->hasWindow = true;
   devMem->isSymmetric = true;

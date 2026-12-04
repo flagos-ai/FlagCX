@@ -52,7 +52,8 @@ elif sys.argv[1:3] == ['container', 'ls'] and os.environ['CONTAINER_PRESENT'] ==
 class HardwareContainerPullTest(unittest.TestCase):
     def run_container(self, errors=(), workload_status=0, *, restore_status=0,
                       cleanup_status=0, container_present=True, owner=None,
-                      workload_signal="", log_directory=None):
+                      workload_signal="", log_directory=None, workload="unittest",
+                      environment_overrides=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"
@@ -79,9 +80,11 @@ class HardwareContainerPullTest(unittest.TestCase):
                 FLAGCX_CI_LOG_DIR=str(log_directory or root / "logs"),
                 GITHUB_STEP_SUMMARY=str(root / "summary.md"),
             )
+            environment.update(environment_overrides or {})
+            workload_args = [workload, "device_api"] if workload == "unittest" else [workload]
             result = subprocess.run(
                 ["bash", "-c", 'export TEST_CONTAINER_LAUNCHER_PID=$$; exec bash "$@"',
-                 "container-launcher", str(SCRIPT), "cuda", "unittest", "device_api"],
+                 "container-launcher", str(SCRIPT), "cuda", *workload_args],
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -99,13 +102,22 @@ class HardwareContainerPullTest(unittest.TestCase):
             return result, calls, logs, summary
 
     def test_successful_pull_starts_the_workload_once(self):
-        result, calls, logs, summary = self.run_container()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sum(call[:2] == ["docker", "pull"] for call in calls), 1)
-        self.assertEqual(sum(call[:3] == ["docker", "container", "run"] for call in calls), 1)
-        self.assertFalse(any(call[0] == "sleep" for call in calls))
-        self.assertEqual(len(logs), 1)
-        self.assertIn("succeeded on attempt 1/3", summary)
+        controls = {"FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES": "128M"}
+        controls.update({f"FLAGCX_CI_{name}_SLICED_AR_MAX_BYTES": "32M"
+                         for name in ("CUDA", "HYGON", "PPU", "MUSA", "METAX")})
+        for workload in ("unittest", "perf", "perf-test-experimental"):
+            with self.subTest(workload=workload):
+                result, calls, logs, summary = self.run_container(
+                    workload=workload, environment_overrides=controls)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sum(call[:2] == ["docker", "pull"] for call in calls), 1)
+                runs = [call for call in calls if call[:3] == ["docker", "container", "run"]]
+                self.assertEqual(len(runs), 1)
+                for name in controls:
+                    self.assertEqual(name in runs[0], workload == "perf-test-experimental")
+                self.assertFalse(any(call[0] == "sleep" for call in calls))
+                self.assertEqual(len(logs), 1)
+                self.assertIn("succeeded on attempt 1/3", summary)
 
     def test_observed_harbor_timeout_retries_and_preserves_the_failure_log(self):
         result, calls, logs, summary = self.run_container([REGISTRY_TIMEOUT])

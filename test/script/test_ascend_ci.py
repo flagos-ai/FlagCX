@@ -90,7 +90,31 @@ printf 'sdk:%s\\n' "$SHMEM_HOME"
                     self.assertIn(f"sdk:{env['SHMEM_HOME']}", result.stdout)
                     self.assertIn("cann-shmem backend enabled", result.stderr)
 
-    def test_device_api_suites_allow_missing_or_disabled_shmem(self):
+    def test_detected_shmem_is_scoped_to_device_api_suites(self):
+        # A detected wheel must not flip the whole matrix to the shmem
+        # backend: the other suites grade default-backend contracts, and the
+        # symmem VMM cases skip themselves under FLAGCX_TEST_ALLOCATOR_SHMEM.
+        with tempfile.TemporaryDirectory() as tmp:
+            platform, env = self.ascend_environment(Path(tmp), shmem=True)
+            for suite in ("core", "rma", "symmem", "p2p", "device_api_host"):
+                with self.subTest(suite=suite):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", '''
+source "$1"
+flagcx_ci_configure_suite "$2"
+printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
+printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
+''', "bash", str(platform), suite],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("project:USE_ASCEND=1\n", result.stdout)
+                    self.assertNotIn("USE_SHMEM=1", result.stdout)
+
+    def test_device_api_suites_require_detected_shmem(self):
+        # MC952 review P2: these suites certify the cann-shmem backend, so a
+        # missing or disabled runtime fails before the build instead of
+        # producing a green job that grades only the IPC-gated cases.
         for detected, enabled in ((False, "1"), (True, "0")):
             with self.subTest(detected=detected, enabled=enabled):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +124,9 @@ printf 'sdk:%s\\n' "$SHMEM_HOME"
                         result = subprocess.run(
                             ["bash", "-eu", "-c", '''
 source "$1"
-flagcx_ci_configure_suite "$2"
+rc=0
+flagcx_ci_configure_suite "$2" || rc=$?
+printf 'rc:%s\\n' "$rc"
 printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
 printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
 printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
@@ -108,12 +134,13 @@ printf 'ranks:%s legacy-ir:%s\\n' "$UNIFIED_IR_NP" "$FLAGCX_CI_DEVICE_API_IR"
                             env=env, capture_output=True, text=True, timeout=10,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("rc:1", result.stdout)
                         for stage in ("project", "tests"):
-                            self.assertIn(f"{stage}:USE_ASCEND=1 COMPILE_KERNEL=1",
-                                          result.stdout)
+                            self.assertIn(f"{stage}:USE_ASCEND=1\n", result.stdout)
                         self.assertNotIn("USE_SHMEM=1", result.stdout)
+                        self.assertNotIn("COMPILE_KERNEL=1", result.stdout)
                         self.assertIn("ranks:1 legacy-ir:0", result.stdout)
-                        self.assertNotIn("::error", result.stderr)
+                        self.assertIn("requires cann-shmem", result.stderr)
                         summary = Path(env["GITHUB_STEP_SUMMARY"])
                         if enabled == "1":
                             self.assertIn("::warning title=Ascend shmem backend not exercised",
@@ -284,6 +311,152 @@ flagcx_ci_validate_rdma() { return 0; }
             self.assertIn("run-mpi-ipc", log.read_text())
             self.assertIn("run-mpi-net", log.read_text())
             self.assertIn("unit=7 IPC=8 network=0", result.stderr)
+
+    def test_check_shmem_finds_the_python_wheel_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            site = tmp / "site"
+            package = site / "shmem"
+            (package / "include" / "device").mkdir(parents=True)
+            (package / "include" / "shmem.h").write_text("")
+            (package / "libshmem.so").write_text("")
+            (package / "version.info").write_text(
+                "SHMEM Version : 1.6.0\nCANN Version : 9.0.0\n")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            # The wheel is found through site.getsitepackages(), so the fake
+            # python3 is what points the probe at the temporary tree. The fake
+            # bisheng keeps the device-compile gate out of this layout test.
+            self.script(bin_dir / "python3", f'printf "%s\\n" "{site.as_posix()}"\n')
+            self.script(bin_dir / "bisheng", 'exit 0\n')
+            env = {**os.environ, "BASH_ENV": "",
+                   "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            for name in ("SHMEM_HOME", "DEVICE_HOME"):
+                env.pop(name, None)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()), package)
+            self.assertIn("CANN Version : 9.0.0", result.stderr)
+
+    def test_check_shmem_requires_a_device_compilable_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            site = tmp / "site"
+            package = site / "shmem"
+            (package / "include" / "device").mkdir(parents=True)
+            (package / "include" / "shmem.h").write_text("")
+            (package / "libshmem.so").write_text("")
+            (package / "version.info").write_text("SHMEM Version : 1.6.0\n")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            self.script(bin_dir / "python3", f'printf "%s\\n" "{site.as_posix()}"\n')
+            log = tmp / "bisheng.log"
+            log.write_text("")
+            # The probe compiles through the vendor roots and then the
+            # shmem_compat fallback, so its argv is the contract under test.
+            self.script(bin_dir / "bisheng",
+                        'printf "%s\\n" "$*" >> "$BISHENG_LOG"\n'
+                        'exit "${FAKE_BISHENG_RC:-0}"\n')
+            env = {**os.environ, "BASH_ENV": "",
+                   "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                   "BISHENG_LOG": str(log)}
+            for name in ("SHMEM_HOME", "DEVICE_HOME"):
+                env.pop(name, None)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = log.read_text()
+            self.assertIn(f"-I{package}/src/device", argv)
+            self.assertIn(
+                f"-I{ROOT}/flagcx/adaptor/shmem/shmem_compat/src/device", argv)
+            self.assertIn("shmem_compat fallback", result.stderr)
+            result = subprocess.run(
+                ["bash", str(CI / "check_shmem.sh")],
+                env={**env, "FAKE_BISHENG_RC": "1"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot compile a device translation unit",
+                          result.stderr)
+
+    def shmem_harness(self, tmp):
+        scripts = tmp / ".github/scripts"
+        (scripts / "set_env").mkdir(parents=True)
+        (scripts / "ci").mkdir()
+        for name in ("check_shmem.sh", "rdma_static_preflight.sh"):
+            shutil.copy2(CI / name, scripts / "ci" / name)
+        shutil.copyfile(ROOT / ".github/scripts/set_env/ascend.sh",
+                        scripts / "set_env/ascend.sh")
+        return scripts / "set_env/ascend.sh"
+
+    def run_configure_suite(self, env_script, suite, env):
+        return subprocess.run(
+            ["bash", "-c",
+             'set -euo pipefail; source "$1"; flagcx_ci_configure_suite "$2"; '
+             'printf "P:%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; '
+             'printf "T:%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; '
+             'echo "NP:${UNIFIED_IR_NP:-}"; '
+             'echo "API_INTER:${FLAGCX_CI_DEVICE_API_INTER:-}"; '
+             'echo "IR_INTER:${FLAGCX_CI_DEVICE_IR_INTER:-}"; '
+             'echo "SHMEM_BACKEND:${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-}"',
+             "bash", str(env_script), suite],
+            env=env, capture_output=True, text=True,
+        )
+
+    def test_device_api_suites_require_cann_shmem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env_script = self.shmem_harness(tmp)
+            site = tmp / "site"
+            package = site / "shmem"
+            (package / "include" / "device").mkdir(parents=True)
+            (package / "include" / "shmem.h").write_text("")
+            (package / "libshmem.so").write_text("")
+            (package / "version.info").write_text("CANN Version : 9.0.0\n")
+            found_bin = tmp / "found-bin"
+            found_bin.mkdir()
+            self.script(found_bin / "python3",
+                        f'printf "%s\\n" "{site.as_posix()}"\n')
+            self.script(found_bin / "bisheng", 'exit 0\n')
+            missing_bin = tmp / "missing-bin"
+            missing_bin.mkdir()
+            self.script(missing_bin / "python3",
+                        'printf "%s\\n" "/nonexistent-site"\n')
+            base = {k: v for k, v in os.environ.items()
+                    if k not in ("SHMEM_HOME", "FLAGCX_CI_ASCEND_SHMEM",
+                                 "FLAGCX_CI_ASCEND_SHMEM_READY")}
+            base.update(BASH_ENV="", DEVICE_HOME=str(tmp), CCL_HOME=str(tmp))
+            missing = {**base, "PATH": f"{missing_bin}:{os.environ['PATH']}"}
+            for suite in ("device_api", "device_api_unified_ir"):
+                with self.subTest(suite=suite, case="missing"):
+                    result = self.run_configure_suite(env_script, suite, missing)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("requires cann-shmem", result.stderr)
+                    self.assertNotIn("SHMEM_BACKEND:1", result.stdout)
+                with self.subTest(suite=suite, case="disabled"):
+                    result = self.run_configure_suite(
+                        env_script, suite,
+                        {**missing, "FLAGCX_CI_ASCEND_SHMEM": "0"})
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("requires cann-shmem", result.stderr)
+                    self.assertNotIn("SHMEM_BACKEND:1", result.stdout)
+            found = {**base, "PATH": f"{found_bin}:{os.environ['PATH']}"}
+            for suite in ("device_api", "device_api_unified_ir"):
+                with self.subTest(suite=suite, case="found"):
+                    result = self.run_configure_suite(env_script, suite, found)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for prefix in ("P:", "T:"):
+                        self.assertIn(prefix + "USE_SHMEM=1", result.stdout)
+                        self.assertIn(prefix + "COMPILE_KERNEL=1", result.stdout)
+                    self.assertIn("NP:4", result.stdout)
+                    self.assertIn("API_INTER:1", result.stdout)
+                    self.assertIn("IR_INTER:0", result.stdout)
+                    self.assertIn("SHMEM_BACKEND:1", result.stdout)
 
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:

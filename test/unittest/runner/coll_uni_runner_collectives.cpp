@@ -34,7 +34,7 @@ private:
 
 TEST_F(FlagCXCollTest, UniRunnerUnsupportedReductionTypes) {
 #if defined(USE_MUSA_ADAPTOR) || defined(USE_DU_ADAPTOR) ||                    \
-    defined(USE_PPU_ADAPTOR)
+    defined(USE_PPU_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   ASSERT_TRUE(comm->uniRunnerKernelSupported);
   ScopedAlgorithm algorithm;
   for (const auto datatype : {flagcxFloat16, flagcxBfloat16}) {

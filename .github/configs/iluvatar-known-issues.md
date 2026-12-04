@@ -1,5 +1,14 @@
 # Iluvatar CI capability limits and restoration checks
 
+Heterogeneous Perf `alltoall`, `alltoallv` and `sendrecv`, plus heterogeneous
+Torch `sendrecv` and pair teardown, are enabled again for hardware revalidation.
+The earlier
+[AlltoAll timeout on runner 10.31.30.121](https://github.com/flagos-ai/FlagCX/actions/runs/46810522625/job/143219517507),
+[SendRecv warmup timeout on runner 10.31.30.32](https://github.com/flagos-ai/FlagCX/actions/runs/46849175894/job/143349369541)
+and [Torch batch_isend_irecv timeout on runner 10.31.30.32](https://github.com/flagos-ai/FlagCX/actions/runs/46810522625/job/143219533829)
+remain references for checking correctness and completion within the timeout.
+The AlltoAll timeout run did not reach heterogeneous AlltoAllv.
+
 The runner now executes `FlagCXCollTest.SendRecv` in HYBRID P2P, forced NET
 and PXN modes, and `FlagCXCollTest.AlltoAll` in PXN mode. Historical T-3/T-4
 quarantine has been removed. The earlier failures were recorded in

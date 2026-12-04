@@ -231,9 +231,12 @@ endif
 
 # Ascend/CANN.  Two suites build.  test_device_api_intra keeps its launchers
 # in test/kernel/ascend/device_api.asc and the switches that compile out the
-# cases the selected backend cannot satisfy (peer memory and coop groups on
-# both; the intra barrier only on the IPC build, since cann-shmem has the
-# transport for it).  test_device_ir_unified_intra is the Device IR suite: its
+# cases the selected backend cannot satisfy: the legacy peer pointers on both
+# passes (their Window overloads stay null; the access-aware read-only cases
+# are compiled in only under USE_SHMEM), the intra barrier only on the IPC
+# build (cann-shmem has the transport for it).  K2 runs on both passes as the
+# platform's one-lane contract (device_api.asc).
+# test_device_ir_unified_intra is the Device IR suite: its
 # launchers live in test/kernel/ascend/device_ir.asc (S16-S25; the net half
 # only under USE_SHMEM=1), which is
 # build-gated by the in--c device link - an undefined trap reference fails
@@ -272,7 +275,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
                        $(IR_TARGETS) $(API_TARGETS)))
   IR_TARGETS      := $(ASCEND_IR_TARGETS)
   API_TARGETS     := $(ASCEND_API_TARGETS)
-  CXXFLAGS += -DFLAGCX_TEST_NO_COOP_GROUPS -DFLAGCX_TEST_NO_PEER_POINTER \
+  CXXFLAGS += -DFLAGCX_TEST_NO_PEER_POINTER \
               -DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE
   # NO_CROSS_RANK_COMM skips S16-S18 outright: the measured peer-store
   # fault freeze (ascend.sh) makes cross-rank rendezvous inoperable, and
@@ -289,8 +292,12 @@ ifeq ($(KERNEL_PLATFORM), ascend)
     # Everything else this platform lacks is unchanged.
     # PUTVALUE_TAIL adds S18 sub-block C: 1/2-byte putValue destinations
     # whose last byte is the last byte of their registered allocation
-    # (MC952 review P2).
-    CXXFLAGS += -DFLAGCX_ASCEND_PUTVALUE_TAIL
+    # (MC952 review P2).  PEER_ACCESS_READONLY adds the read-only peer
+    # pointer cases: the GM-typed accessors publish the read direction via
+    # aclshmem_ptr, while WriteOnly/ReadWrite still return null
+    # (aclshmem_comm_traits.h).
+    CXXFLAGS += -DFLAGCX_ASCEND_PUTVALUE_TAIL \
+                -DFLAGCX_TEST_PEER_ACCESS_READONLY
   else
     CXXFLAGS += -DFLAGCX_TEST_NO_CROSS_RANK_COMM \
                 -DFLAGCX_TEST_NO_REMOTE_READ \

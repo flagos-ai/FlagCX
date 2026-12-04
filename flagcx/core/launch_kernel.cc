@@ -558,7 +558,9 @@ static flagcxResult_t retryProbes(flagcxDeviceAdaptor *adaptor, int device) {
 
 // The stream is private to this probe. A failed drain retains its owner and
 // prevents plugin unload; no device-wide fallback can wait for unrelated work.
-flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device) {
+flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device,
+                                   bool *unavailable) {
+  *unavailable = false;
   flagcxResult_t result = retryProbes(adaptor, device);
   if (result != flagcxSuccess)
     return result;
@@ -592,6 +594,7 @@ flagcxResult_t probeStreamValueOps(flagcxDeviceAdaptor *adaptor, int device) {
   if (result == flagcxSuccess)
     result = adaptor->streamWaitValue64(probe->stream, deviceValue, 1, 0);
   flagcxResult_t cleanup = retryProbes(adaptor, device);
+  *unavailable = cleanup == flagcxSuccess && result == flagcxNotSupported;
   return cleanup == flagcxSuccess ? result : cleanup;
 }
 
@@ -617,8 +620,9 @@ flagcxResult_t flagcxStreamValueSupported(bool *supported) {
     return flagcxSuccess;
   }
 
-  flagcxResult_t result = probeStreamValueOps(adaptor, device);
-  if (result == flagcxNotSupported) {
+  bool unavailable = false;
+  flagcxResult_t result = probeStreamValueOps(adaptor, device, &unavailable);
+  if (unavailable) {
     devices[device] = false;
     return flagcxSuccess;
   }

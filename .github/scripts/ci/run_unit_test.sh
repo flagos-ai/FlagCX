@@ -352,24 +352,30 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
-  # DUSHMEM is a symmetric-heap, one-sided SHMEM backend: it requires a
-  # homogeneous communicator, symmetric windows and VMM enabled, otherwise
+  # The default backend pairs a hetero comm with asymmetric windows and no
+  # VMM. A build with the shmem backend registers symmetric windows over the
+  # homo comm, matching the device_api Makefile's COMM_TRAITS env; VMM_ENABLE
+  # permits that window mode. DUSHMEM is such a symmetric-heap, one-sided
+  # SHMEM backend: it requires homo comm + symmetric windows + VMM, otherwise
   # flagcxValidateWindowRegistration returns flagcxNotSupported (flagcx.cc).
   # The plain `device_api` suite exercises the Default/CCL backend with
-  # asymmetric windows, so keep its historical settings there and only
-  # override for the `device_api_shmem` suite.
-  local hetero=1 vmm=0 win_mode=asymmetric
-  if [[ "$SUITE" == device_api_shmem ]]; then
-    hetero=0
-    vmm=1
-    win_mode=symmetric
+  # asymmetric windows, so keep its historical settings there.
+  # Two ways select the SHMEM path:
+  #   - the dedicated DUSHMEM suite added by the DU platform (by SUITE name);
+  #   - the generic flag used by other SHMEM backends (Ascend/KunlunXin).
+  local api_hetero=1 api_vmm=0 api_win_mode=asymmetric
+  if [[ "$SUITE" == device_api_shmem ||
+        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
+    api_hetero=0
+    api_vmm=1
+    api_win_mode=symmetric
   fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM="$hetero"
+    -x FLAGCX_USE_HETERO_COMM="$api_hetero"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE="$vmm"
-    -x FLAGCX_TEST_WIN_MODE="$win_mode"
+    -x FLAGCX_VMM_ENABLE="$api_vmm"
+    -x FLAGCX_TEST_WIN_MODE="$api_win_mode"
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -419,6 +425,10 @@ run_device_api() {
       build/bin/test_device_api_inter "${flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
       build/bin/test_device_api_inter "${flags[@]}"
+  fi
+  # The legacy scalar-IR inter binary is a separate product, so a platform
+  # that builds the C++ inter suite without it opts out here alone.
+  if [[ "${FLAGCX_CI_DEVICE_IR_INTER:-1}" == 1 ]]; then
     FLAGCX_CI_MPI_LABEL="device IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
@@ -440,9 +450,11 @@ run_device_api_unified_ir() {
   fi
   local unified_ir_use_hetero=1
   local unified_ir_vmm_enable=0
-  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ]]; then
-    # XSHMEM uses the homo backend and symmetric windows. VMM_ENABLE permits
-    # that window mode; the buffers still come from the SHMEM allocator.
+  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ||
+        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
+    # Shmem backends use the homo comm and symmetric windows. VMM_ENABLE
+    # permits that window mode; the buffers still come from the SHMEM
+    # allocator. XSHMEM is intra-node only; Ascend keeps the full matrix.
     unified_ir_use_hetero=0
     unified_ir_vmm_enable=1
   fi
