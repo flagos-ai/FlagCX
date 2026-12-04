@@ -128,6 +128,21 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *shmemComm = nullptr;
 
+  // Barrier state is allocated for FLAGCX_DEVICE_CTA_COUNT channels per kind.
+  // Reject counts above that capacity instead of silently aliasing channels;
+  // device-side barrier constructors trap on an out-of-range channel index.
+  if (reqs->barrierCount < 0 || reqs->intraBarrierCount < 0 ||
+      reqs->interBarrierCount < 0 ||
+      reqs->barrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+      reqs->intraBarrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+      reqs->interBarrierCount > FLAGCX_DEVICE_CTA_COUNT) {
+    WARN("dushmem devCommCreate: barrier channel counts (%d/%d/%d) outside "
+         "[0, %d]",
+         reqs->barrierCount, reqs->intraBarrierCount,
+         reqs->interBarrierCount, FLAGCX_DEVICE_CTA_COUNT);
+    return flagcxInvalidArgument;
+  }
+
   auto *sc = new flagcxShmemCommInternal();
   memset(sc, 0, sizeof(*sc));
   sc->intraTeam = DUSHMEM_TEAM_INVALID;
