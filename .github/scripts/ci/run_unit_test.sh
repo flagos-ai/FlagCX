@@ -352,12 +352,24 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
+  # DUSHMEM is a symmetric-heap, one-sided SHMEM backend: it requires a
+  # homogeneous communicator, symmetric windows and VMM enabled, otherwise
+  # flagcxValidateWindowRegistration returns flagcxNotSupported (flagcx.cc).
+  # The plain `device_api` suite exercises the Default/CCL backend with
+  # asymmetric windows, so keep its historical settings there and only
+  # override for the `device_api_shmem` suite.
+  local hetero=1 vmm=0 win_mode=asymmetric
+  if [[ "$SUITE" == device_api_shmem ]]; then
+    hetero=0
+    vmm=1
+    win_mode=symmetric
+  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM=1
+    -x FLAGCX_USE_HETERO_COMM="$hetero"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE=0
-    -x FLAGCX_TEST_WIN_MODE=asymmetric
+    -x FLAGCX_VMM_ENABLE="$vmm"
+    -x FLAGCX_TEST_WIN_MODE="$win_mode"
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -558,9 +570,14 @@ run_device_api_unified_ir() {
 
 run_device_api_unified_ir_shmem() {
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
+  # Same DUSHMEM requirement as run_device_api(): homo + symmetric + VMM.
+  # Note the Unified IR tests derive the window mode from
+  # flagcxTestWindowFlags(), which returns SYMMETRIC for the SHMEM allocator,
+  # so an explicit hetero/VMM=0 setting here would still yield result=9.
   local -a common_env=(
-    -x FLAGCX_USE_HETERO_COMM=1
-    -x FLAGCX_VMM_ENABLE=0
+    -x FLAGCX_USE_HETERO_COMM=0
+    -x FLAGCX_VMM_ENABLE=1
+    -x FLAGCX_TEST_WIN_MODE=symmetric
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
