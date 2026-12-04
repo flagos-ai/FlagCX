@@ -308,16 +308,25 @@ KERNEL_API_TARGETS += dlink_api.o
 KERNEL_IR_TARGETS  += dlink_ir.o
 endif
 
-# Always enter the kernel submake so its generated header dependencies are
-# evaluated even when the top-level .mu source has not changed.
-.PHONY: kernel-dependency-check
-kernel-dependency-check:
+# Always enter the kernel submake so generated header dependencies are
+# evaluated even when the top-level .mu source has not changed. One coordinator
+# per API/IR pair prevents parallel parent makes from launching duplicate
+# recursive builds for the kernel and its optional device-link object.
+.PHONY: kernel-api-check kernel-ir-check
+kernel-api-check: $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_api.o
+ifneq ($(DLINK_API_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_api.o
+endif
 
-$(DEVICE_API_OBJ) $(DLINK_API_OBJ): $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP) kernel-dependency-check
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_API_TARGETS)
+kernel-ir-check: $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_ir.o
+ifneq ($(DLINK_IR_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_ir.o
+endif
 
-$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP) kernel-dependency-check
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_IR_TARGETS)
+$(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
+$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
 
 $(TOOLS_OBJ): $(TOOLS_SRC) $(DEVICE_TEST_CONFIG_STAMP)
 	@mkdir -p $(OBJDIR)
