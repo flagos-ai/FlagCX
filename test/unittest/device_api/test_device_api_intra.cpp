@@ -49,6 +49,11 @@
 
 #define DATATYPE flagcxFloat
 
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+extern "C" void flagcxDushmemSyncDeviceState();
+extern "C" void flagcxDushmemFinalizeDeviceState();
+#endif
+
 static void printResult(const char *name, bool ok, int rank) {
   printf("[rank %d] %-35s %s\n", rank, name, ok ? "PASS" : "FAIL");
 }
@@ -107,6 +112,9 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = 0;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemSyncDeviceState();
+#endif
 
   // Buffer sized to maxBytes, symmetric window registered
   size_t bufSize = maxBytes;
@@ -510,6 +518,9 @@ static int runDeviceApiTest(int argc, char *argv[],
   resources.check(resources.destroyDevComm(interOnlyComm));
 #endif
   resources.check(resources.finish());
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemFinalizeDeviceState();
+#endif
   return globalPass ? 0 : 1;
 }
 
