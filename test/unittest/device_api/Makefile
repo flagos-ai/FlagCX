@@ -87,9 +87,12 @@ ifeq ($(USE_METAX),1)
 DEVICE_TEST_LINKER = $(DEVICE_COMPILER)
 DEVICE_TEST_LINK_FLAGS = $(DEVICE_LINK_FLAG)
 endif
-DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS),$(DEVICE_TEST_LINK_PREREQS))
+DEVICE_TEST_LINK_INPUTS_BASE = $(filter-out $(TEST_LINK_DEPS),$(DEVICE_TEST_LINK_PREREQS))
+DEVICE_TEST_LINK_INPUTS = $(DEVICE_TEST_LINK_INPUTS_BASE)
 ifeq ($(USE_METAX),1)
-DEVICE_TEST_LINK_INPUTS = $(foreach obj,$(DEVICE_TEST_LINK_PREREQS),$(if $(filter $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ),$(obj)),$(obj),-maca-host-input $(obj)))
+# Iterate the same filtered list so rebuild-only deps never reach mxcc;
+# the device/host object classification below is otherwise unchanged.
+DEVICE_TEST_LINK_INPUTS = $(foreach obj,$(DEVICE_TEST_LINK_INPUTS_BASE),$(if $(filter $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ),$(obj)),$(obj),-maca-host-input $(obj)))
 endif
 
 # DUSHMEM device code is embedded in the executable at the final HIP link.
