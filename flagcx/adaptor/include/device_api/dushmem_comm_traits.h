@@ -708,6 +708,15 @@ struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
         _channel(index), _myPE(dc.rank),
         _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
+    // The supplied team may be a subset of the node (e.g. flagcxTeam(1, 0, 1)
+    // while another PE does unrelated work). Derive the participating world
+    // PEs from the team instead of always waiting for the whole node.
+    // Defaults/invalid teams fall back to the full intra-node team.
+    if (team.nRanks > 0 && team.stride > 0) {
+      _base = dc.rank - team.rank * team.stride;
+      _stride = team.stride;
+      _nPes = team.nRanks;
+    }
     if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT) _channel = 0;
   }
 
