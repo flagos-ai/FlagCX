@@ -14,13 +14,8 @@ int main() {
                                       kFlagcxTestUnifiedCtas);
   };
   // Completion storage stays unchanged; payload storage has six shared groups.
-#ifdef USE_ASCEND_ADAPTOR
-  static_assert(kFlagcxTestUnifiedCtas == 1 &&
-                    kFlagcxTestUnifiedCompletionCount == 18,
-#else
   static_assert(kFlagcxTestUnifiedCtas == 4 &&
                     kFlagcxTestUnifiedCompletionCount == 72,
-#endif
                 "keep independent completion slots");
   const size_t oneGiB = size_t(1) << 30;
   assert(2 * kFlagcxTestPayloadGroups * unifiedPayloadBytes(oneGiB) ==
@@ -30,7 +25,7 @@ int main() {
   assert(bufferBytes(1, 1) >=
          size_t(kFlagcxTestUnifiedCtas) * 12 * sizeof(uint64_t));
   // Four-rank S18B clears/copies all six strided slots, even at tiny sizes.
-  // Cover both drivers' rank-tag storage and the real Ascend one-core grid.
+  // Cover both drivers' rank-tag storage and the real Ascend four-block grid.
   for (size_t requested : {size_t(1), size_t(16), size_t(64)})
     for (size_t tags : {size_t(6 * 4), size_t(9 * 4)}) {
 #ifdef FLAGCX_ASCEND_PUTVALUE_LINE_STRIDE

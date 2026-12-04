@@ -21,14 +21,9 @@ enum FlagcxTestSignalKind {
   FlagcxTestAlltoAll,
   FlagcxTestSignalKinds
 };
-#if defined(USE_ASCEND_ADAPTOR)
-// Ascend dispatches one block per context (four by default) but the kernels
-// collapse their per-block verdict into results[0], so the host checks one
-// slot.
-constexpr int kFlagcxTestUnifiedCtas = 1;
-#else
+// Every backend runs four blocks, one per context; each block owns its
+// verdict slot and its payload slice.
 constexpr int kFlagcxTestUnifiedCtas = 4;
-#endif
 constexpr int kFlagcxTestUnifiedSlots = 18;
 constexpr int kFlagcxTestUnifiedCompletionCount =
     kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedSlots;
