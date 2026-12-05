@@ -190,6 +190,7 @@ flagcxResult_t flagcxTopoRemoveNode(struct flagcxTopoServer *topoServer,
           memmove(node->links + l, node->links + l + 1,
                   (node->nlinks - l - 1) * sizeof(struct flagcxTopoLink));
           node->nlinks--;
+          node->links[node->nlinks] = {};
         }
         if (l < node->nlinks && node->links[l].remNode->type == type &&
             node->links[l].remNode >= delNode) {
@@ -239,6 +240,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
     // Flatten Gen4 PEX switches in base mode
     if (gen) {
       // Find sub switches with the same device ID.
+      const int64_t parentId = pciSwitch->id;
       int64_t *subSwIds;
       FLAGCXCHECK(flagcxCalloc(&subSwIds, pciSwitch->nlinks));
       int subs = 0;
@@ -253,6 +255,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
         memmove(pciSwitch->links + l, pciSwitch->links + l + 1,
                 (pciSwitch->nlinks - l - 1) * (sizeof(struct flagcxTopoLink)));
         pciSwitch->nlinks--;
+        pciSwitch->links[pciSwitch->nlinks] = {};
         // Don't increase l for the next iteration as we just shifted all links
         // by one.
         l--;
@@ -290,12 +293,19 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
         }
         FLAGCXCHECKGOTO(flagcxTopoRemoveNode(topoServer, PCI, index), ret,
                         fail);
+        // Removing an earlier PCI node compacts the array and may move the
+        // parent. Resolve its stable ID before processing the next child.
+        int parentIndex;
+        FLAGCXCHECKGOTO(
+            flagcxTopoIdToIndex(topoServer, PCI, parentId, &parentIndex), ret,
+            fail);
+        pciSwitch = topoServer->nodes[PCI].nodes + parentIndex;
       }
       // Set subdevice to 0xffff to make sure we don't merge this switch again.
       pciSwitch->pci.device |= 0xffff;
       free(subSwIds);
       // Restart, as topoServer->nodes[PCI].nodes has changed.
-      s = 0;
+      s = -1; // The loop increment restarts at index zero.
       continue;
     fail:
       free(subSwIds);
