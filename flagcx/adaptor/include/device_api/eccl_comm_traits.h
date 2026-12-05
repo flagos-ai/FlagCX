@@ -383,16 +383,17 @@ struct CommTraits<EcclBackend> {
     return {};
   }
   // GCU400 does not support cross-NIC RDMA atomics (AMO_SIGNAL_ADD).
-  // Map SignalInc to SignalSet (write-value) for hardware compatibility.
-  // The signal slot will be set to 1 instead of atomically incremented.
-  // Callers must use per-sender slots and wait on each slot individually.
+  // Map both SignalInc and SignalAdd to SignalSet (write-value) for hardware
+  // compatibility. The signal slot will be overwritten with the value instead
+  // of atomically accumulated. This is correct only when each signal slot has
+  // a single sender (per-sender slots, reset between rounds).
   FLAGCX_DEVICE_INLINE_DECORATOR static ecclGin_SignalSet
   toEccl(flagcxDevNet_SignalInc a) {
     return {a.signal, 1}; // write value 1 to the slot
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ecclGin_SignalAdd
+  FLAGCX_DEVICE_INLINE_DECORATOR static ecclGin_SignalSet
   toEccl(flagcxDevNet_SignalAdd a) {
-    return {a.signal, a.value};
+    return {a.signal, a.value}; // write value to the slot
   }
   FLAGCX_DEVICE_INLINE_DECORATOR static ecclGin_CounterInc
   toEccl(flagcxDevNet_CounterInc a) {
