@@ -73,23 +73,54 @@ physical PCI IDs. UniRunner checks actual initialized data connectors against
 the peer host hashes after warmup. Network runs require both local and NET
 connectors. IpcRingAR uses its own intra-node IPC ring. The native intra result
 reports the scope `node_mapping`; it does not claim per-edge transport inspection.
-For native simulated nodes, a dedicated collective probe after warmup samples
-standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units), restricted
-to the configured `FLAGCX_IB_HCA` devices/ports. Each platform declares the
-`sysfs_ib_port_data` provider in its configuration. At least 64 MiB of collective
-payload is probed, between two 100 ms idle control windows, outside timing.
-The result stores the paths, four raw snapshots, units, iterations and durations.
-The checker recomputes the byte delta: it must exceed 1 MiB and 1/16 of probe
-payload, with estimated idle traffic at most 10% of the active delta. Missing,
-reset, saturated or noisy counters, including providers that do not count
-same-host loopback data, produce `NOT_VERIFIED` and fail both profiles.
+For simulated nodes, the suite builds `perf_topology` and queries the native
+GPU SDK for the eight visible ordinals and physical PCI IDs without MPI or a
+collective communicator. It resolves PCI paths and ACTIVE HCA ports from sysfs.
+Hygon keeps its explicit `shca_0` / `shca_3` pairing; the other platforms choose
+a pair of distinct active HCAs that minimizes the summed PCI tree distance to
+each four-GPU group. Ties are deterministic. This establishes a locality-based
+candidate; the subsequent native preflight must verify that it works. An
+`explicit` strategy with two `node_environment` HCA selections can override the
+choice for fabrics with a known connected pair.
 
-This is aggregate port data activity evidence, not per-edge native route proof.
-Platform SDK log defaults, counter availability, and loopback accounting still
-need hardware qualification; the checked-in capability status remains
-`candidate`. A provider without usable IB counters requires an explicit data
-counter adapter before its simulated-node results can qualify. Bootstrap,
-HOSTID configuration, or an empty log never substitute for data evidence.
+Each app context receives its own `FLAGCX_IB_HCA` and native CCL HCA filters,
+including the port. PPU also exports `ACCL_USE_NICS`, matching the existing
+BAREX selector. The native libraries still need to honor their configured
+filters; aggregate traffic evidence does not claim per-edge SDK introspection.
+There is no fallback to exposing every HCA to both groups. Missing GPU PCI
+topology or fewer than two usable NICs fails before measurement.
+
+`gpu-inventory.json` and `network-binding.json` retain the physical identities,
+per-group selections, candidate distances, counter paths and read failures.
+The manifest and every network case retain the resolved mapping; the checker
+matches the measured rank PCI IDs against it. MetaX simulated nodes use
+`OMPI_MCA_pml=ob1` and `OMPI_MCA_btl=self,tcp` at the launcher and both app
+contexts. These settings affect MPI control communication; the collective data
+path is checked independently.
+
+A bounded 60-second MPI hello/barrier preflight checks all eight ranks and both
+logical hostnames. Two separate native preflights then check 64 KiB AllReduce
+and AllGather with a two-minute invocation bound. Their logs and structured
+verdicts are separate from the full benchmark results; failure stops before
+submitting the full scan. These preflights do not change the default full
+profile or its expected measurements.
+
+For native simulated nodes, a dedicated collective probe after warmup samples
+standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units). Rank zero
+samples the union of both bound HCA ports through `FLAGCX_PERF_PROBE_HCAS`,
+independently of its own data-path HCA. The checker requires both selected
+ports in the evidence. At least 64 MiB of collective payload is probed between
+two 100 ms idle windows, outside timing. Raw snapshots, units, iterations and
+durations are saved; byte deltas and noise thresholds are recomputed offline.
+Missing, reset or noisy counters produce `NOT_VERIFIED` and fail qualification.
+
+The checked-in capability status remains `candidate` until hardware validation.
+In particular, the observed PPU vsolar devices expose no usable standard port
+data counters in the current logs. The inventory now records available
+`counters` / `hw_counters` paths and read errors, but a documented native PCCL
+counter/query interface is still required to implement a different evidence
+provider. Device visibility or an ACCL selector alone does not substitute for
+that evidence. The suite continues to fail explicitly when it is unavailable.
 
 Native AllReduce/AllGather runs use a homogeneous communicator spanning all
 eight ranks, with UniRunner selectors, cluster splitting, tuner and custom
@@ -160,8 +191,10 @@ threshold.
 ## Running the suite
 
 The `UniRunner Performance` workflow supports manual platform, profile and
-topology selection. Main CI runs smoke at L2 and full at L3, including the
-existing nightly L3 route. Only the five supported platforms are selected.
+topology selection. Main CI runs full at both L2 and L3, including PRs and the
+existing nightly L3 route. Manual workflows and CLI entry points also default
+to full. Smoke runs require an explicit profile selection for diagnostics.
+Only the five supported platforms are selected.
 The required CI completion check includes this workload. Each topology has a
 90-minute workload deadline and a 100-minute job limit, with a 15-minute bound
 on an individual MPI invocation and no automatic test retries.

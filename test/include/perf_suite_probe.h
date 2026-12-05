@@ -39,7 +39,11 @@ inline bool perfSuiteReadCounters(std::vector<PerfSuiteCounter> &counters,
 }
 
 inline bool perfSuiteCounterSelected(const std::string &path) {
-  const char *selection = getenv("FLAGCX_IB_HCA");
+  // A single physical host simulates both nodes. Sample the union of their
+  // selected ports, rather than only rank zero's collective HCA.
+  const char *selection = getenv("FLAGCX_PERF_PROBE_HCAS");
+  if (selection == nullptr)
+    selection = getenv("FLAGCX_IB_HCA");
   if (selection == nullptr || *selection == '\0')
     return true;
   std::string spec(selection);

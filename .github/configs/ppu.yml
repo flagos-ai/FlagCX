@@ -99,6 +99,9 @@ ignore_test:
 
 # Five-algorithm performance suite; candidate is not a hardware qualification.
 unirunner_perf:
+  network_binding:
+    strategy: pci_distance
+    hca_pattern: 'vsolar_[0-9]+'
   # Standard IB data counters use 4-octet units. Runtime probe must establish
   # measurable loopback traffic above the two idle control windows; otherwise
   # the native simulated-node result is NOT_VERIFIED and fails qualification.

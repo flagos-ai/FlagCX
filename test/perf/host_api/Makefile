@@ -40,5 +40,10 @@ $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS) $(PROJECT_ROOT)/test/include/perf_su
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $< $(COMMON_SRCS) $(ALL_INCLUDES) $(ALL_LINK)
 
+# CI preflight helper is deliberately excluded from the legacy perf sweep.
+$(BINDIR)/perf_topology: unirunner_perf_topology.cpp
+	@mkdir -p $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(ALL_INCLUDES) $(ALL_LINK)
+
 clean:
 	@rm -rf $(BUILDDIR)

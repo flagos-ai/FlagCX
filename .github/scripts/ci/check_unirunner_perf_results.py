@@ -52,6 +52,14 @@ def validate_native_probe(probe, run):
         a, b, c, d = values
         idle += (b - a + d - c) * 4
         active += (c - b) * 4
+    if run.get("network_binding"):
+        expected_ports = {(n["hca"], n["port"]) for n in run["network_binding"]}
+        actual_ports = set()
+        for counter in counters:
+            parts = counter["path"].split("/")
+            actual_ports.add((parts[4], int(parts[6])))
+        if actual_ports != expected_ports:
+            raise ValueError("Native probe does not cover exactly both bound HCA ports")
     if active < max(1 << 20, iterations * run["comm_bytes"] // 16) or idle * seconds / idle_seconds > active * 0.1:
         raise ValueError("Native data activity is insufficient or indistinguishable from idle traffic")
 
@@ -83,6 +91,12 @@ def validate_measurement(run, text):
         for b in range(8):
             if (ranks[a][3] == ranks[b][3]) != (intra or a // 4 == b // 4):
                 raise ValueError("Logical host mapping differs from the requested topology")
+    if run.get("network_binding"):
+        nodes = run["network_binding"]
+        if (intra or len(nodes) != 2 or [n.get("node") for n in nodes] != [0, 1]
+                or nodes[0]["hca"] == nodes[1]["hca"]
+                or [r[1].lower() for r in ranks] != [pci for n in nodes for pci in n["gpu_pcis"]]):
+            raise ValueError("Measured GPU identities differ from the resolved GPU/NIC mapping")
     times = value.get("rank_times", [])
     if len(times) != 8 or any(not isinstance(t, (float, int)) or not math.isfinite(t) or t <= 0 for t in times):
         raise ValueError("Invalid per-rank timing")

@@ -1,0 +1,219 @@
+"""Hardware-free verification of runtime GPU/NIC binding and MPI bootstrap."""
+from copy import deepcopy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+CI = ROOT / '.github/scripts/ci'
+sys.path.insert(0, str(CI))
+from unirunner_perf_network import resolve_bindings, prepare_network_config
+from unirunner_perf_matrix import make_manifest, command_for, launch_environment
+from run_unirunner_perf import bootstrap_network, verify_native_network
+
+
+def fixture(root, config):
+    sysroot = root / 'sys'
+    inventory = {'devices': []}
+    names = ['shca_0', 'shca_3'] if config['network_binding']['strategy'] == 'explicit' else ['mlx5_0', 'mlx5_1']
+    if config['visible_env'] == 'MACA_VISIBLE_DEVICES': names = ['bnxt_roce0', 'bnxt_roce1']
+    if config['environment'].get('FLAGCX_CI_EXPECT_NET_ADAPTOR') == 'BAREX': names = ['vsolar_0', 'vsolar_1']
+    for node in range(2):
+        branch = sysroot / 'devices/pci0000:00' / f'0000:0{node+1}:00.0'
+        branch.mkdir(parents=True)
+        hca_device = branch / f'0000:1{node}:00.0'
+        hca_device.mkdir()
+        hca = sysroot / 'class/infiniband' / names[node]
+        (hca / 'ports/1/counters').mkdir(parents=True)
+        (hca / 'device').symlink_to(hca_device)
+        (hca / 'ports/1/state').write_text('4: ACTIVE')
+        (hca / 'ports/1/link_layer').write_text('Ethernet')
+        for direction in ('xmit', 'rcv'):
+            (hca / f'ports/1/counters/port_{direction}_data').write_text('100')
+        for index in range(4):
+            ordinal = node * 4 + index
+            pci = f'0000:{ordinal+32:02x}:00.0'
+            gpu = branch / pci
+            gpu.mkdir()
+            link = sysroot / 'bus/pci/devices' / pci
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(gpu)
+            inventory['devices'].append(dict(ordinal=ordinal, pci=pci))
+    return sysroot, inventory, names
+
+
+class UniRunnerPerfNetworkTest(unittest.TestCase):
+    def config(self, platform='cuda'):
+        return yaml.safe_load((ROOT / f'.github/configs/{platform}.yml').read_text())['unirunner_perf']
+
+    def test_each_platform_resolves_two_local_disjoint_hcas(self):
+        for platform in ('cuda', 'hygon', 'metax', 'mthreads', 'ppu'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                config = self.config(platform)
+                sysroot, inventory, names = fixture(Path(tmp), config)
+                resolved = resolve_bindings(config, inventory, sysroot)
+                nodes = resolved['resolved_network_binding']['nodes']
+                self.assertEqual([n['hca'] for n in nodes], names)
+                self.assertEqual([n['devices'] for n in nodes], [list(range(4)), list(range(4, 8))])
+                plan = make_manifest(platform, resolved, 'smoke', 'simulated-2x4')
+                for run in plan['runs']:
+                    self.assertEqual(run['network_binding'], nodes)
+                    command = command_for(run, plan, Path(tmp))
+                    contexts = [command[:command.index(':')], command[command.index(':')+1:]]
+                    for index, context in enumerate(contexts):
+                        for prefix in ('FLAGCX', 'NCCL', 'MCCL', 'PCCL'):
+                            self.assertIn(f'{prefix}_IB_HCA=={names[index]}:1', context)
+                        self.assertIn(f"FLAGCX_PERF_PROBE_HCAS=={names[0]}:1,{names[1]}:1", context)
+                        if platform == 'ppu':
+                            self.assertIn(f'ACCL_USE_NICS={names[index]}', context)
+                    env = launch_environment(run, plan, {'OMPI_MCA_btl': '^openib', 'ACCL_USE_NICS': 'stale'})
+                    self.assertNotIn('ACCL_USE_NICS', env)
+                    if platform == 'metax':
+                        self.assertEqual(env['OMPI_MCA_btl'], 'self,tcp')
+                        self.assertEqual(env['OMPI_MCA_pml'], 'ob1')
+                        self.assertEqual(command.count('OMPI_MCA_btl=self,tcp'), 2)
+                    else:
+                        self.assertEqual(env['OMPI_MCA_btl'], '^openib')
+                intra = make_manifest(platform, resolved, 'smoke', 'intra')
+                self.assertNotIn('network_binding', intra['runs'][0])
+                self.assertNotIn('OMPI_MCA_btl=self,tcp', command_for(intra['runs'][0], intra, Path(tmp)))
+
+    def test_missing_pci_inactive_or_shared_nic_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config()
+            sysroot, inventory, names = fixture(Path(tmp), config)
+            duplicate = deepcopy(inventory)
+            duplicate['devices'][7]['pci'] = duplicate['devices'][0]['pci']
+            with self.assertRaisesRegex(ValueError, 'distinct SDK'):
+                resolve_bindings(config, duplicate, sysroot)
+            (sysroot / f'class/infiniband/{names[1]}/ports/1/state').write_text('1: DOWN')
+            with self.assertRaisesRegex(ValueError, 'two distinct active'):
+                resolve_bindings(config, inventory, sysroot)
+            (sysroot / f'class/infiniband/{names[1]}/ports/1/state').write_text('4: ACTIVE')
+            (sysroot / 'bus/pci/devices' / inventory['devices'][0]['pci']).unlink()
+            with self.assertRaisesRegex(ValueError, 'PCI topology is unavailable'):
+                resolve_bindings(config, inventory, sysroot)
+
+    def test_missing_counter_capability_is_recorded_not_faked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config('ppu')
+            sysroot, inventory, names = fixture(Path(tmp), config)
+            for name in names:
+                for counter in (sysroot / f'class/infiniband/{name}/ports/1/counters').iterdir():
+                    counter.unlink()
+            resolved = resolve_bindings(config, inventory, sysroot)
+            for node in resolved['resolved_network_binding']['nodes']:
+                self.assertTrue(all(not c['readable'] and 'reason' in c for c in node['counters']))
+
+    def test_inventory_command_is_bounded_and_saves_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output'
+            config = self.config()
+            sysroot, inventory, _ = fixture(Path(tmp), config)
+            def invoke(command, **kwargs):
+                self.assertEqual(kwargs['timeout'], 60)
+                self.assertEqual(kwargs['env']['CUDA_VISIBLE_DEVICES'], '0,1,2,3,4,5,6,7')
+                self.assertEqual(kwargs['env']['FLAGCX_DEBUG'], 'NONE')
+                return subprocess.CompletedProcess(command, 0, 'FLAGCX_PERF_DEVICES ' + json.dumps(inventory) + '\n', '')
+            prepare_network_config(config, output, ROOT, {}, invoke=invoke, sys_root=sysroot)
+            self.assertTrue((output / 'network-binding.json').is_file())
+            inventory['devices'].pop()
+            with self.assertRaises(ValueError):
+                prepare_network_config(config, output, ROOT, {}, invoke=invoke, sys_root=sysroot)
+            self.assertIn('eight distinct', (output / 'network-binding-error.json').read_text())
+
+    def test_mpi_bootstrap_fails_before_collective_or_accepts_correct_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config('metax')
+            sysroot, inventory, _ = fixture(Path(tmp), config)
+            plan = make_manifest('metax', resolve_bindings(config, inventory, sysroot), 'full', 'simulated-2x4')
+            def invoke(command, **kwargs):
+                self.assertEqual(kwargs['env']['FLAGCX_CI_MPI_TIMEOUT'], '60s')
+                self.assertEqual(kwargs['env']['OMPI_MCA_btl'], 'self,tcp')
+                self.assertEqual(command.count('--mpi'), 2)
+                for rank in range(8):
+                    kwargs['stdout'].write('FLAGCX_PERF_BOOTSTRAP ' + json.dumps(dict(rank=rank,ranks=8,hostname=f'flagcx-perf-node{rank//4}')) + '\n')
+                return subprocess.CompletedProcess(command, 0)
+            bootstrap_network(plan, Path(tmp), invoke)
+            def timeout(command, **kwargs):
+                return subprocess.CompletedProcess(command, 124)
+            with self.assertRaisesRegex(ValueError, 'bootstrap failed before benchmarking'):
+                bootstrap_network(plan, Path(tmp), timeout)
+            def empty(command, **kwargs):
+                return subprocess.CompletedProcess(command, 0)
+            with self.assertRaisesRegex(ValueError, 'two-host mapping'):
+                bootstrap_network(plan, Path(tmp), empty)
+
+    def test_native_preflight_checks_both_operations_and_stops_on_failure(self):
+        spec = importlib.util.spec_from_file_location('perf_contract', ROOT / 'test/script/test_unirunner_perf_ci.py')
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config()
+            sysroot, inventory, names = fixture(Path(tmp), config)
+            plan = make_manifest('cuda', resolve_bindings(config, inventory, sysroot), 'full', 'simulated-2x4')
+            calls = []
+            def invoke(command, **kwargs):
+                operation = 'allreduce' if any(str(arg).endswith('/perf_allreduce') for arg in command) else 'allgather'
+                calls.append(operation)
+                self.assertEqual(kwargs['env']['FLAGCX_CI_MPI_TIMEOUT'], '2m')
+                run = next(r for r in plan['runs'] if r['runner']=='homo' and r['collective']==operation)
+                text = contract.measurement_log(run)
+                for rank in range(8):
+                    text = text.replace(f'pci=0000:{rank:02x}:00.0', 'pci=' + inventory['devices'][rank]['pci'])
+                prefix, raw = text.split('FLAGCX_PERF_RESULT ')
+                value = json.loads(raw)
+                counter = value['native_probe']['counters'][0]
+                value['native_probe']['counters'] = [dict(counter, path=f'/sys/class/infiniband/{name}/ports/1/counters/port_xmit_data') for name in names]
+                kwargs['stdout'].write(prefix + 'FLAGCX_PERF_RESULT ' + json.dumps(value) + '\n')
+                return subprocess.CompletedProcess(command, 0)
+            verify_native_network(plan, Path(tmp), invoke)
+            self.assertEqual(calls, ['allreduce','allgather'])
+            self.assertTrue((Path(tmp)/'network-preflight-allgather.json').is_file())
+            calls.clear()
+            def timeout(command, **kwargs):
+                calls.append(command)
+                return subprocess.CompletedProcess(command, 124)
+            with self.assertRaisesRegex(ValueError, 'Bound network preflight failed'):
+                verify_native_network(plan, Path(tmp), timeout)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads((Path(tmp)/'network-preflight-failure.json').read_text())['status'], 'FAIL')
+
+    def test_checker_matches_gpu_and_both_bound_counter_ports(self):
+        spec = importlib.util.spec_from_file_location('perf_contract', ROOT / 'test/script/test_unirunner_perf_ci.py')
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config()
+            sysroot, inventory, names = fixture(Path(tmp), config)
+            plan = make_manifest('cuda', resolve_bindings(config, inventory, sysroot), 'smoke', 'simulated-2x4')
+            run = plan['runs'][0]
+            text = contract.measurement_log(run)
+            for rank in range(8):
+                text = text.replace(f'pci=0000:{rank:02x}:00.0', 'pci=' + inventory['devices'][rank]['pci'])
+            def patch(text, modify):
+                prefix, raw = text.split('FLAGCX_PERF_RESULT ')
+                value = json.loads(raw)
+                modify(value)
+                return prefix + 'FLAGCX_PERF_RESULT ' + json.dumps(value) + '\n'
+            def both(value):
+                counter = value['native_probe']['counters'][0]
+                value['native_probe']['counters'] = [dict(counter, path=f'/sys/class/infiniband/{name}/ports/1/counters/port_{direction}_data')
+                                                     for name in names for direction in ('xmit', 'rcv')]
+            text = patch(text, both)
+            contract.checker.validate_measurement(run, text)
+            with self.assertRaisesRegex(ValueError, 'both bound HCA'):
+                contract.checker.validate_measurement(run, patch(text, lambda value: value['native_probe'].update(counters=value['native_probe']['counters'][:2])))
+            with self.assertRaisesRegex(ValueError, 'GPU identities'):
+                contract.checker.validate_measurement(run, text.replace('pci=0000:20:00.0','pci=0000:ff:00.0'))
+
+
+if __name__ == '__main__':
+    unittest.main()

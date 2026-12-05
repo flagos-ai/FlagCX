@@ -139,6 +139,32 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         self.assertEqual(smoke["profile"], "smoke")
         self.assertEqual(smoke["repeats"], 1)
 
+    def test_workflow_and_cli_default_to_full(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/unirunner-perf.yml").read_text())
+        triggers = workflow.get("on", workflow.get(True))
+        for trigger in ("workflow_call", "workflow_dispatch"):
+            self.assertEqual(triggers[trigger]["inputs"]["profile"]["default"], "full")
+        result = subprocess.run([sys.executable, "-B", str(CI / "unirunner_perf_matrix.py"),
+                                 "--platform", "cuda"],
+                                env={**os.environ, "FLAGCX_CI_UNIRUNNER_CONFIG": json.dumps(self.config())},
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(result.stdout)
+        self.assertEqual(manifest["profile"], "full")
+        self.assertEqual(manifest["sizes"], [1 << exponent for exponent in range(16, 33)])
+        self.assertEqual(manifest["repeats"], 3)
+        for event in ("pull_request", "push", "schedule"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                context, output = Path(tmp) / "context.json", Path(tmp) / "output"
+                context.write_text(json.dumps(dict(event_name=event, labels=["platform:hygon"])))
+                resolved = subprocess.run(["ruby", str(CI / "resolve_ci_matrix.rb"),
+                                           str(ROOT / ".github/configs"), str(context)],
+                                          env={**os.environ, "GITHUB_OUTPUT": str(output)},
+                                          capture_output=True, text=True)
+                self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(values["unirunner_perf_profile"], "full")
+
     def test_native_probe_rejects_missing_noisy_or_insufficient_evidence(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
         run = next(r for r in plan["runs"] if r["runner"] == "homo")
@@ -279,7 +305,11 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                     self.assertEqual(new, [p for p in selected if policy.allowed(p, "unirunner-perf")])
                     plan = json.loads(plan_file.read_text())
                     self.assertEqual(set(plan["unit_suites"]), set(legacy))
+                    self.assertEqual(values["unirunner_perf_profile"], "full")
+                    self.assertEqual(plan["unirunner_perf"]["profile"], "full")
                     required = bool(new) and level in ("L2", "L3")
+                    if required:
+                        self.assertIn("UniRunner performance (full)", plan["planned_groups"])
                     old_results = ["success" if legacy and level != "L0" else "skipped"]
                     old_results += ["success" if legacy and level in ("L2", "L3") else "skipped"] * 2
                     args = ["bash", str(CI / "check_ci_results.sh"), "true", str(bool(legacy)).lower(),

@@ -106,6 +106,12 @@ int main() {
   assert(!perfSuiteCounterSelected("/sys/class/infiniband/mlx5_0/ports/2/counters/port_xmit_data"));
   setenv("FLAGCX_IB_HCA","^shca",1);
   assert(!perfSuiteCounterSelected("/sys/class/infiniband/shca_0/ports/1/counters/port_rcv_data"));
+  setenv("FLAGCX_IB_HCA","shca_0",1);
+  setenv("FLAGCX_PERF_PROBE_HCAS","=shca_0:1,shca_3:1",1);
+  assert(perfSuiteCounterSelected("/sys/class/infiniband/shca_3/ports/1/counters/port_rcv_data"));
+  assert(!perfSuiteCounterSelected("/sys/class/infiniband/shca_2/ports/1/counters/port_rcv_data"));
+  assert(!perfSuiteCounterSelected("/sys/class/infiniband/shca_3/ports/2/counters/port_rcv_data"));
+  unsetenv("FLAGCX_PERF_PROBE_HCAS");
   unsetenv("FLAGCX_IB_HCA");
   setenv("FLAGCX_PERF_SUITE","1",1);
   setenv("FLAGCX_PERF_RUNNER","homo",1);
@@ -176,6 +182,52 @@ int main() {
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class UniRunnerPerfMeasurementTest(unittest.TestCase):
+    def test_actual_topology_helper_with_cpu_sdk_and_mpi_stubs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "flagcx.h").write_text(r'''#pragma once
+#include <cstdio>
+#include <cstdlib>
+constexpr int flagcxSuccess=0;
+inline int count(int* n){*n=getenv("MOCK_GPU_COUNT")?atoi(getenv("MOCK_GPU_COUNT")):8;return 0;}
+inline int setDevice(int){return 0;}
+struct Handle{int(*getDeviceCount)(int*)=count;int(*setDevice)(int)=::setDevice;};
+using flagcxDeviceHandle_t=Handle*;
+inline int flagcxDeviceHandleInit(Handle** h){*h=new Handle;return 0;}
+inline int flagcxDeviceHandleFree(Handle* h){delete h;return 0;}
+''')
+            (directory / "adaptor.h").write_text(r'''#pragma once
+#include "flagcx.h"
+inline int pci(char* output,int size,int device){snprintf(output,size,"0000:%02x:00.0",device);return 0;}
+struct Adaptor{int(*getDevicePciBusId)(char*,int,int)=pci;} adaptor;
+Adaptor* deviceAdaptor=&adaptor;
+''')
+            (directory / "mpi.h").write_text(r'''#pragma once
+constexpr int MPI_SUCCESS=0,MPI_COMM_WORLD=0;
+inline int MPI_Init(int*,char***){return 0;}
+inline int MPI_Comm_rank(int,int* rank){*rank=0;return 0;}
+inline int MPI_Comm_size(int,int* size){*size=8;return 0;}
+inline int MPI_Barrier(int){return 0;}
+inline int MPI_Abort(int,int){return 1;}
+inline int MPI_Finalize(){return 0;}
+''')
+            binary = directory / "topology"
+            result = subprocess.run([CXX, "-std=c++11", "-I", str(directory),
+                                     str(ROOT / "test/perf/host_api/unirunner_perf_topology.cpp"), "-o", str(binary)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            inventory = json.loads(result.stdout.split(" ", 1)[1])
+            self.assertEqual([d["ordinal"] for d in inventory["devices"]], list(range(8)))
+            self.assertEqual(len({d["pci"] for d in inventory["devices"]}), 8)
+            result = subprocess.run([str(binary), "--mpi"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout.split(" ", 1)[1])["ranks"], 8)
+            import os
+            result = subprocess.run([str(binary)], env={**os.environ, "MOCK_GPU_COUNT": "7"}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_none_debug_level_is_cached_and_emits_no_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

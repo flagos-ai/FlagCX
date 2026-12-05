@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from check_unirunner_perf_results import summarize, validate_measurement
-from unirunner_perf_matrix import ROOT, clean_environment, command_for, make_manifest
+from unirunner_perf_matrix import ROOT, clean_environment, command_for, make_manifest, launch_environment
 
 
 def execute(manifest, output, invoke=subprocess.run):
@@ -25,7 +25,7 @@ def execute(manifest, output, invoke=subprocess.run):
             log = directory / "mpi.log"
             command = command_for(run, manifest, directory)
             (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
-            env = clean_environment(os.environ)
+            env = launch_environment(run, manifest, os.environ)
             env.update(FLAGCX_CI_TEST_MAX_ATTEMPTS="1", FLAGCX_CI_MPI_TIMEOUT="15m",
                        FLAGCX_CI_MPI_LABEL=f"unirunner-perf {run['case_id']}")
             record = dict(run, platform=manifest["platform"], commit=manifest["commit"],
@@ -64,6 +64,57 @@ def execute(manifest, output, invoke=subprocess.run):
     return int(bool(errors))
 
 
+def bootstrap_network(manifest, output, invoke=subprocess.run):
+    run = next((run for run in manifest["runs"] if run["topology"] == "simulated-2x4"), None)
+    if run is None:
+        return
+    env = launch_environment(run, manifest, os.environ)
+    env.update(FLAGCX_CI_MPI_TIMEOUT="60s", FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
+               FLAGCX_CI_MPI_LABEL="unirunner-perf MPI bootstrap")
+    command = command_for(run, manifest, output, bootstrap=True)
+    (output / "mpi-bootstrap.command.json").write_text(json.dumps(dict(
+        command=command, launcher_overrides=manifest["config"]["network_binding"].get("mpi_environment", {})), indent=2) + "\n")
+    with (output / "mpi-bootstrap.log").open("w") as handle:
+        completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
+    if completed.returncode:
+        raise ValueError(f"MPI bootstrap failed before benchmarking: exit {completed.returncode}; see mpi-bootstrap.log")
+    import re
+    text = (output / "mpi-bootstrap.log").read_text(errors="replace")
+    ranks = [json.loads(record) for record in re.findall(r"FLAGCX_PERF_BOOTSTRAP (\{[^\n]+\})", text)]
+    if (len(ranks) != 8 or {r.get("rank") for r in ranks} != set(range(8))
+            or any(r.get("ranks") != 8 or r.get("hostname") != f"flagcx-perf-node{r['rank'] // 4}" for r in ranks)):
+        raise ValueError("MPI bootstrap did not establish the requested eight-rank/two-host mapping")
+
+
+def verify_native_network(manifest, output, invoke=subprocess.run):
+    """Check both public native operations on the bound pair before a full scan."""
+    for operation in ("allreduce", "allgather"):
+        template = next((r for r in manifest["runs"] if r["runner"] == "homo"
+                         and r["topology"] == "simulated-2x4" and r["collective"] == operation), None)
+        if template is None:
+            continue
+        run = dict(template, comm_bytes=65536, warmup=2, iterations=1)
+        command = command_for(run, manifest, output)
+        env = launch_environment(run, manifest, os.environ)
+        env.update(FLAGCX_CI_MPI_TIMEOUT="2m", FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
+                   FLAGCX_CI_MPI_LABEL=f"unirunner-perf bound native {operation} preflight")
+        (output / f"network-preflight-{operation}.command.json").write_text(json.dumps(dict(
+            command=command, launcher_overrides=manifest["config"]["network_binding"].get("mpi_environment", {})), indent=2) + "\n")
+        log = output / f"network-preflight-{operation}.log"
+        try:
+            with log.open("w") as handle:
+                completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
+            if completed.returncode:
+                raise ValueError(f"Native {operation} preflight exited {completed.returncode}")
+            measured = validate_measurement(run, log.read_text(errors="replace"))
+            (output / f"network-preflight-{operation}.json").write_text(json.dumps(
+                dict(status="PASS", log=log.name, measurement=measured), indent=2, allow_nan=False) + "\n")
+        except (OSError, ValueError) as error:
+            (output / "network-preflight-failure.json").write_text(json.dumps(
+                dict(status="FAIL", collective=operation, reason=str(error), log=log.name), indent=2) + "\n")
+            raise ValueError(f"Bound network preflight failed: {error}; see {log.name}") from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", required=True)
@@ -78,7 +129,17 @@ def main():
     if args.dry_run:
         print(json.dumps(manifest, indent=2))
         return 0
-    return execute(manifest, args.output.resolve())
+    output = args.output.resolve()
+    if any((output / name).exists() for name in ("manifest.json", "results.jsonl", "gpu-inventory.log", "mpi-bootstrap.log")):
+        raise FileExistsError("Use a fresh performance results directory; existing measurement/preflight data found")
+    if any(run["topology"] == "simulated-2x4" for run in manifest["runs"]):
+        from unirunner_perf_network import prepare_network_config
+        config = prepare_network_config(config, output, ROOT, clean_environment(os.environ))
+        manifest = make_manifest(args.platform, config, args.profile, args.topology, commit)
+        (output / "planned-network.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        bootstrap_network(manifest, output)
+        verify_native_network(manifest, output)
+    return execute(manifest, output)
 
 
 if __name__ == "__main__":

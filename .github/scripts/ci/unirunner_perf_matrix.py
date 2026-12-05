@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 
@@ -47,6 +48,14 @@ def validate_config(platform, config):
                 # EXPECT_NET_ADAPTOR is the one platform-level assertion.
                 if key != "FLAGCX_CI_EXPECT_NET_ADAPTOR":
                     raise ValueError(f"Platform environment cannot override case identity: {key}")
+    binding = config.get("network_binding", {})
+    if binding.get("strategy") not in {"explicit", "pci_distance"} or not binding.get("hca_pattern"):
+        raise ValueError("Explicit network binding policy is required")
+    re.compile(binding["hca_pattern"])
+    mpi_env = binding.get("mpi_environment", {})
+    if (not isinstance(mpi_env, dict) or set(mpi_env) - {"OMPI_MCA_pml", "OMPI_MCA_btl", "OMPI_MCA_osc"}
+            or any(not isinstance(v, str) or any(c in v for c in "\r\n\0") for v in mpi_env.values())):
+        raise ValueError("Invalid MPI control-transport configuration")
     if len(config.get("node_environment", [{}, {}])) != 2:
         raise ValueError("node_environment needs exactly two maps")
 
@@ -96,6 +105,11 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
                                      **algorithm))
     if not runs:
         raise ValueError(f"{platform} has no runnable algorithms for the requested topology")
+    resolved = config.get("resolved_network_binding")
+    if resolved:
+        for run in runs:
+            if run["topology"] == "simulated-2x4":
+                run["network_binding"] = resolved["nodes"]
     return dict(schema_version=2, platform=platform, commit=commit, profile=profile,
                 config=config, sizes=sizes, repeats=repeats, runs=runs, exclusions=exclusions)
 
@@ -109,17 +123,27 @@ def clean_environment(environ):
                 or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
                            "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
                            "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID", "FLAGCX_USE_TUNER",
-                           "FLAGCX_CUSTOM_OP_ENABLE")):
+                           "FLAGCX_CUSTOM_OP_ENABLE", "ACCL_USE_NICS")):
             result.pop(key)
     return result
 
 
-def command_for(run, manifest, output_dir, root=ROOT):
+def launch_environment(run, manifest, environ):
+    env = clean_environment(environ)
+    if run["topology"] == "simulated-2x4":
+        env.update(manifest["config"]["network_binding"].get("mpi_environment", {}))
+    return env
+
+
+def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
     config = manifest["config"]
     binary = root / "test/perf/host_api/build/bin" / run["binary"]
     args = ["-b", str(run["comm_bytes"]), "-e", str(run["comm_bytes"]), "-f", "2",
             "-d", "float32", "-o", "sum", "-R", "0", "-p", "0", "-v", "1",
             "-w", str(run["warmup"]), "-n", str(run["iterations"])]
+    if bootstrap:
+        binary = root / "test/perf/host_api/build/bin/perf_topology"
+        args = ["--mpi"]
     command = ["bash", str(root / ".github/scripts/ci/run_mpi_with_timeout.sh"), "--allow-run-as-root", "--bind-to", "none"]
     groups = [config["devices"]] if run["topology"] == "intra" else [config["devices"][:4], config["devices"][4:]]
     for node, devices in enumerate(groups):
@@ -147,6 +171,19 @@ def command_for(run, manifest, output_dir, root=ROOT):
                 env.setdefault(prefix + "_IB_HCA", hca)
         probe = config.get("native_network_probe", {})
         env["FLAGCX_PERF_NATIVE_PROBE"] = probe.get("provider", "unavailable")
+        binding = config.get("resolved_network_binding") if run["topology"] == "simulated-2x4" else None
+        if binding:
+            selected = binding["nodes"][node]
+            hca = f"={selected['hca']}:{selected['port']}"
+            env["FLAGCX_IB_HCA"] = hca
+            for prefix in ("NCCL", "MCCL", "PCCL"):
+                env[prefix + "_IB_HCA"] = hca
+            if manifest["platform"] == "ppu":
+                env["ACCL_USE_NICS"] = selected["hca"]
+            env["FLAGCX_PERF_PROBE_HCAS"] = "=" + ",".join(
+                f"{entry['hca']}:{entry['port']}" for entry in binding["nodes"])
+        if run["topology"] == "simulated-2x4":
+            env.update(config["network_binding"].get("mpi_environment", {}))
         if run["runner"] == "uni":
             env.update({"FLAGCX_USE_HETERO_COMM": "1", "FLAGCX_CLUSTER_SPLIT_LIST": "2",
                         "FLAGCX_UNIRUNNER_ALGO": str(run["selector"]),

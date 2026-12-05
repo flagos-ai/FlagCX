@@ -176,7 +176,7 @@ end
 legacy = selected.select { |entry| HardwarePolicy.allowed?(entry.fetch("platform"), "unittest") }
 unit_suites.select! { |name, _| HardwarePolicy.allowed?(name, "unittest") }
 unirunner_platforms = selected.map { |entry| entry.fetch("platform") }.select { |name| HardwarePolicy.allowed?(name, "unirunner-perf") }
-unirunner_profile = level == "L3" ? "full" : "smoke"
+unirunner_profile = "full"
 planned_groups = []
 planned_groups << "unit suites" unless level == "L0" || legacy.empty?
 planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level) && !legacy.empty?
