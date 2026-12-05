@@ -161,6 +161,9 @@ struct flagcxDevCommInternal {
   void *cachedDevicePtr;      // Lazily allocated by flagcxDevCommGetDevicePtr
   void *cachedNetContextsPtr; // Device memory for pre-allocated flagcxDevNet[]
   void *cachedGridBarrierPtr; // Device memory for grid sync state (2 x uint32)
+  // Publish the vendor cache only after construction; retain failed owners
+  // for cleanup retries.
+  bool cachedDevicePtrReady;
   pthread_mutex_t cachedPtrMutex; // Protects lazy init of cachedDevicePtr and
                                   // cachedNetContextsPtr
   bool cleanupStarted, retired;
@@ -273,6 +276,8 @@ struct flagcxDevMemInternal {
 
   // ---- Device pointer cache (for Triton integration) ----
   void *cachedDevicePtr; // Lazily allocated by flagcxDevMemGetDevicePtr
+  // A non-null vendor cache pointer does not imply copy completion.
+  bool cachedDevicePtrReady;
   pthread_mutex_t cachedPtrMutex; // Protects lazy init of cachedDevicePtr
   bool cleanupStarted;
   bool backendDestroyed; // Retry cached frees without calling backend twice

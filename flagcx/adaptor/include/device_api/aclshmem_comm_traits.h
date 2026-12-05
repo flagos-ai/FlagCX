@@ -50,7 +50,7 @@ struct AclshmemBackend {};
 // ---- FFTS base address ----
 // A2/A3 kernels must install the FFTS base address before their first
 // aclshmem call: the vendor docs list a missing util_set_ffts_config as the
-// A2/A3 "barrier 异常" cause (docs/principles/init_finalize.md), and every
+// A2/A3 "barrier failure" cause (docs/principles/init_finalize.md), and every
 // vendor example does it at kernel entry.  The value is host state
 // (rtGetC2cCtrlAddr, cached by aclshmem init), so the launcher reads it and
 // the kernel installs it - the same two-step util_get/util_set the vendor's

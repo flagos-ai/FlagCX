@@ -1,14 +1,17 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 #
-# LLVM bitcode for the complete PPU Device API DefaultBackend.
+# LLVM bitcode build pipeline shared by the PPU Default and vendor Device APIs.
 
 EMIT_LLVM_IR ?= 1
 
 FLAGCX_ROOT := $(abspath ../../..)
 BUILDDIR ?= $(FLAGCX_ROOT)/build
-DEVICE_HOME ?= /usr/local/PPU_SDK
-CCL_HOME ?= $(DEVICE_HOME)
+PPU_SDK_ROOT ?= /usr/local/PPU_SDK
+DEVICE_HOME ?= $(PPU_SDK_ROOT)
+PCCL_HOME ?= /usr/local/pccl
+CCL_HOME ?= $(PCCL_HOME)
 BITCODE_LIB_ARCH ?= ppu001
+PPU_BITCODE_ARCH := $(if $(filter ppu_10,$(BITCODE_LIB_ARCH)),ppu001,$(if $(filter ppu_15,$(BITCODE_LIB_ARCH)),ppu0015,$(BITCODE_LIB_ARCH)))
 BITCODE_CXX_STD ?= c++17
 
 OBJDIR := $(BUILDDIR)/obj/llvm_ir
@@ -27,16 +30,18 @@ OPTIMIZED_BC := $(OBJDIR)/libflagcx_device.bc.optimized
 LLVM_IR_FILE := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC := $(LIBDIR)/libflagcx_device.bc
 
-IR_PLATFORM_HEADERS := ppu_platform_traits.h ppu_comm_traits.h
+IR_PLATFORM_HEADERS := ppu_platform_traits.h ppu_comm_traits.h ppu_pccl_comm_traits.h
 include ../device_ir_headers.mk
 
 # Use the SDK's HGGC Clang frontend and matching LLVM tools. Override the
 # directory or individual tools when the SDK installs them elsewhere.
 PPU_LLVM_BIN ?= $(DEVICE_HOME)/bin
 PPU_CLANG ?= $(PPU_LLVM_BIN)/clang
-OPT ?= $(PPU_LLVM_BIN)/opt
-LLVM_DIS ?= $(PPU_LLVM_BIN)/llvm-dis
-LLVM_AS ?= $(PPU_LLVM_BIN)/llvm-as
+# Some SDKs mix LLVM 13/18 in unversioned tools; prefer the frontend's version.
+PPU_LLVM_MAJOR := $(shell $(PPU_CLANG) --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
+OPT ?= $(if $(wildcard $(PPU_LLVM_BIN)/opt-$(PPU_LLVM_MAJOR)),$(PPU_LLVM_BIN)/opt-$(PPU_LLVM_MAJOR),$(PPU_LLVM_BIN)/opt)
+LLVM_DIS ?= $(if $(wildcard $(PPU_LLVM_BIN)/llvm-dis-$(PPU_LLVM_MAJOR)),$(PPU_LLVM_BIN)/llvm-dis-$(PPU_LLVM_MAJOR),$(PPU_LLVM_BIN)/llvm-dis)
+LLVM_AS ?= $(if $(wildcard $(PPU_LLVM_BIN)/llvm-as-$(PPU_LLVM_MAJOR)),$(PPU_LLVM_BIN)/llvm-as-$(PPU_LLVM_MAJOR),$(PPU_LLVM_BIN)/llvm-as)
 
 FLAGCX_INCLUDES := \
 	-I.. \
@@ -46,15 +51,23 @@ FLAGCX_INCLUDES := \
 	-I$(FLAGCX_ROOT)/flagcx/adaptor/include/device_api \
 	-I$(FLAGCX_ROOT)/flagcx/core/include \
 	-I$(FLAGCX_ROOT)/flagcx/runner/include
+HGGC_INCLUDE ?= $(if $(wildcard $(DEVICE_HOME)/targets/x86_64-linux/include/hggc.h),$(DEVICE_HOME)/targets/x86_64-linux/include,$(DEVICE_HOME)/include)
 PPU_SDK_INCLUDES := \
-	-I$(DEVICE_HOME)/include \
-	-I$(DEVICE_HOME)/include/cccl \
+	-I$(HGGC_INCLUDE) \
+	-I$(HGGC_INCLUDE)/cccl \
 	-I$(CCL_HOME)/include
 
+PPU_VENDOR_DEVICE_API ?= 0
+ifeq ($(PPU_VENDOR_DEVICE_API),1)
+ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_CCL
+else ifeq ($(PPU_VENDOR_DEVICE_API),0)
 ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+else
+$(error PPU_VENDOR_DEVICE_API must be 0 or 1)
+endif
 COMMON_CLANG_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x hggc --hggc-device-only \
-	--ppu-arch=$(BITCODE_LIB_ARCH) -fgpu-rdc \
+	--ppu-arch=$(PPU_BITCODE_ARCH) -fgpu-rdc \
 	-D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG)
 CLANG_FLAGS := -c -emit-llvm -O1 $(COMMON_CLANG_FLAGS) \
 	$(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES)
@@ -66,7 +79,33 @@ all: llvm_ir
 
 ifneq ($(EMIT_LLVM_IR),0)
 
-$(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
+PPU_IR_CONFIG_FILE := $(OBJDIR)/.ppu-ir-config
+PPU_IR_CONFIG_SIGNATURE = \
+	PPU_VENDOR_DEVICE_API=$(PPU_VENDOR_DEVICE_API) \
+	PPU_BITCODE_ARCH=$(PPU_BITCODE_ARCH) \
+	PPU_CLANG=$(PPU_CLANG) \
+	CLANG_FLAGS=$(CLANG_FLAGS) \
+	OPT=$(OPT) \
+	OPT_PASSES=$(OPT_PASSES) \
+	LLVM_DIS=$(LLVM_DIS) \
+	LLVM_AS=$(LLVM_AS)
+
+.PHONY: ppu_ir_config_force
+ppu_ir_config_force:
+
+$(PPU_IR_CONFIG_FILE):
+	@mkdir -p $(OBJDIR)
+	@printf '%s\n' '$(PPU_IR_CONFIG_SIGNATURE)' > $@
+
+# Compare configuration before checking shared output timestamps. A changed
+# backend or toolchain must rebuild the compilation target, not only llvm_ir.
+PPU_IR_CONFIG_CHANGED := $(shell printf '%s\n' '$(PPU_IR_CONFIG_SIGNATURE)' | cmp -s - '$(PPU_IR_CONFIG_FILE)' || echo 1)
+ifneq ($(PPU_IR_CONFIG_CHANGED),)
+$(PPU_IR_CONFIG_FILE): ppu_ir_config_force
+$(UNOPTIMIZED_BC): ppu_ir_config_force
+endif
+
+$(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL) $(PPU_IR_CONFIG_FILE)
 	@mkdir -p $(OBJDIR)
 	$(PPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
@@ -102,8 +141,11 @@ check_public_symbols: $(LLVM_IR_FILE)
 
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "alippu' $(LLVM_IR_FILE) || { \
-		echo "PPU Device IR does not target ALIPPU"; exit 1; \
+	@grep -Eq '^target triple = "(alippu[^\"]*|ppu)"$$' $(LLVM_IR_FILE) || { \
+		echo "PPU Device IR does not target ALIPPU/PPU"; exit 1; \
+	}
+	@grep -Fq '"target-cpu"="$(PPU_BITCODE_ARCH)"' $(LLVM_IR_FILE) || { \
+		echo "PPU Device IR architecture mismatch: $(PPU_BITCODE_ARCH)"; exit 1; \
 	}
 
 llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir

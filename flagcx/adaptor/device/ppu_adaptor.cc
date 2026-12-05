@@ -9,14 +9,14 @@
 #include <stdio.h>
 #include <unistd.h>
 
-flagcxResult_t hggcAdaptorDeviceSynchronize() {
+flagcxResult_t ppuAdaptorDeviceSynchronize() {
   HGGCCHECK(hggcDeviceSynchronize());
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorDeviceMemcpy(void *dst, void *src, size_t size,
-                                       flagcxMemcpyType_t type,
-                                       flagcxStream_t stream, void *args) {
+flagcxResult_t ppuAdaptorDeviceMemcpy(void *dst, void *src, size_t size,
+                                      flagcxMemcpyType_t type,
+                                      flagcxStream_t stream, void *args) {
   enum hggcMemcpyKind kind;
   switch (type) {
     case flagcxMemcpyHostToDevice:
@@ -39,9 +39,9 @@ flagcxResult_t hggcAdaptorDeviceMemcpy(void *dst, void *src, size_t size,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorDeviceMemset(void *ptr, int value, size_t size,
-                                       flagcxMemType_t type,
-                                       flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorDeviceMemset(void *ptr, int value, size_t size,
+                                      flagcxMemType_t type,
+                                      flagcxStream_t stream) {
   if (type == flagcxMemHost) {
     memset(ptr, value, size);
   } else {
@@ -54,9 +54,9 @@ flagcxResult_t hggcAdaptorDeviceMemset(void *ptr, int value, size_t size,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorDeviceMalloc(void **ptr, size_t size,
-                                       flagcxMemType_t type,
-                                       flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorDeviceMalloc(void **ptr, size_t size,
+                                      flagcxMemType_t type,
+                                      flagcxStream_t stream) {
   if (type == flagcxMemHost) {
     HGGCCHECK(hggcHostAlloc(ptr, size, hggcHostAllocMapped));
   } else if (type == flagcxMemManaged) {
@@ -75,8 +75,8 @@ flagcxResult_t hggcAdaptorDeviceMalloc(void **ptr, size_t size,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorDeviceFree(void *ptr, flagcxMemType_t type,
-                                     flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorDeviceFree(void *ptr, flagcxMemType_t type,
+                                    flagcxStream_t stream) {
   if (type == flagcxMemHost) {
     HGGCCHECK(hggcFreeHost(ptr));
   } else if (type == flagcxMemManaged) {
@@ -91,35 +91,34 @@ flagcxResult_t hggcAdaptorDeviceFree(void *ptr, flagcxMemType_t type,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSetDevice(int dev) {
+flagcxResult_t ppuAdaptorSetDevice(int dev) {
   HGGCCHECK(hggcSetDevice(dev));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetDevice(int *dev) {
+flagcxResult_t ppuAdaptorGetDevice(int *dev) {
   HGGCCHECK(hggcGetDevice(dev));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetDeviceCount(int *count) {
+flagcxResult_t ppuAdaptorGetDeviceCount(int *count) {
   HGGCCHECK(hggcGetDeviceCount(count));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetVendor(char *vendor) {
+flagcxResult_t ppuAdaptorGetVendor(char *vendor) {
   strcpy(vendor, "PPU");
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorCanAccessPeer(int srcDev, int dstDev,
-                                        int *canAccess) {
+flagcxResult_t ppuAdaptorCanAccessPeer(int srcDev, int dstDev, int *canAccess) {
   if (canAccess == NULL)
     return flagcxInvalidArgument;
   HGGCCHECK(hggcDeviceCanAccessPeer(canAccess, srcDev, dstDev));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorHostGetDevicePointer(void **pDevice, void *pHost) {
+flagcxResult_t ppuAdaptorHostGetDevicePointer(void **pDevice, void *pHost) {
   if (pDevice == NULL || pHost == NULL) {
     return flagcxInvalidArgument;
   }
@@ -127,8 +126,7 @@ flagcxResult_t hggcAdaptorHostGetDevicePointer(void **pDevice, void *pHost) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGdrMemAlloc(void **ptr, size_t size,
-                                      void *memHandle) {
+flagcxResult_t ppuAdaptorGdrMemAlloc(void **ptr, size_t size, void *memHandle) {
   if (ptr == NULL) {
     return flagcxInvalidArgument;
   }
@@ -182,7 +180,7 @@ flagcxResult_t hggcAdaptorGdrMemAlloc(void **ptr, size_t size,
                          hggcDev);
 }
 
-flagcxResult_t hggcAdaptorGdrMemFree(void *ptr, void *memHandle) {
+flagcxResult_t ppuAdaptorGdrMemFree(void *ptr, void *memHandle) {
   int found = 0;
   if (ptr == NULL)
     return flagcxSuccess;
@@ -192,7 +190,7 @@ flagcxResult_t hggcAdaptorGdrMemFree(void *ptr, void *memHandle) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamCreate(flagcxStream_t *stream) {
+flagcxResult_t ppuAdaptorStreamCreate(flagcxStream_t *stream) {
   (*stream) = NULL;
   *stream = (flagcxStream_t)calloc(1, sizeof(**stream));
   if (*stream == NULL)
@@ -207,7 +205,7 @@ flagcxResult_t hggcAdaptorStreamCreate(flagcxStream_t *stream) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamDestroy(flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorStreamDestroy(flagcxStream_t stream) {
   if (stream != NULL) {
     HGGCCHECK(hggcStreamDestroy(stream->base));
     free(stream);
@@ -216,8 +214,8 @@ flagcxResult_t hggcAdaptorStreamDestroy(flagcxStream_t stream) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamCopy(flagcxStream_t *newStream,
-                                     void *oldStream) {
+flagcxResult_t ppuAdaptorStreamCopy(flagcxStream_t *newStream,
+                                    void *oldStream) {
   (*newStream) = NULL;
   *newStream = (flagcxStream_t)calloc(1, sizeof(**newStream));
   if (*newStream == NULL)
@@ -226,7 +224,7 @@ flagcxResult_t hggcAdaptorStreamCopy(flagcxStream_t *newStream,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamFree(flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorStreamFree(flagcxStream_t stream) {
   if (stream != NULL) {
     free(stream);
     stream = NULL;
@@ -234,14 +232,14 @@ flagcxResult_t hggcAdaptorStreamFree(flagcxStream_t stream) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamSynchronize(flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorStreamSynchronize(flagcxStream_t stream) {
   if (stream != NULL) {
     HGGCCHECK(hggcStreamSynchronize(stream->base));
   }
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamQuery(flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorStreamQuery(flagcxStream_t stream) {
   flagcxResult_t res = flagcxSuccess;
   if (stream != NULL) {
     hggcError_t error = hggcStreamQuery(stream->base);
@@ -256,16 +254,16 @@ flagcxResult_t hggcAdaptorStreamQuery(flagcxStream_t stream) {
   return res;
 }
 
-flagcxResult_t hggcAdaptorStreamWaitEvent(flagcxStream_t stream,
-                                          flagcxEvent_t event) {
+flagcxResult_t ppuAdaptorStreamWaitEvent(flagcxStream_t stream,
+                                         flagcxEvent_t event) {
   if (stream != NULL && event != NULL) {
     HGGCCHECK(hggcStreamWaitEvent(stream->base, event->base, 0));
   }
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorStreamWaitValue64(flagcxStream_t stream, void *addr,
-                                            uint64_t value, int flags) {
+flagcxResult_t ppuAdaptorStreamWaitValue64(flagcxStream_t stream, void *addr,
+                                           uint64_t value, int flags) {
   if (stream == NULL || addr == NULL)
     return flagcxInvalidArgument;
   if (flags & ~FLAGCX_STREAM_WAIT_VALUE_FLUSH_REMOTE_WRITES)
@@ -287,8 +285,8 @@ flagcxResult_t hggcAdaptorStreamWaitValue64(flagcxStream_t stream, void *addr,
 #endif
 }
 
-flagcxResult_t hggcAdaptorStreamWriteValue64(flagcxStream_t stream, void *addr,
-                                             uint64_t value, int flags) {
+flagcxResult_t ppuAdaptorStreamWriteValue64(flagcxStream_t stream, void *addr,
+                                            uint64_t value, int flags) {
   (void)flags;
   if (stream == NULL || addr == NULL)
     return flagcxInvalidArgument;
@@ -301,8 +299,8 @@ flagcxResult_t hggcAdaptorStreamWriteValue64(flagcxStream_t stream, void *addr,
 #endif
 }
 
-flagcxResult_t hggcAdaptorEventCreate(flagcxEvent_t *event,
-                                      flagcxEventType_t eventType) {
+flagcxResult_t ppuAdaptorEventCreate(flagcxEvent_t *event,
+                                     flagcxEventType_t eventType) {
   if (event == NULL)
     return flagcxInvalidArgument;
   if (event == NULL)
@@ -323,7 +321,7 @@ flagcxResult_t hggcAdaptorEventCreate(flagcxEvent_t *event,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorEventDestroy(flagcxEvent_t event) {
+flagcxResult_t ppuAdaptorEventDestroy(flagcxEvent_t event) {
   if (event != NULL) {
     HGGCCHECK(hggcEventDestroy(event->base));
     free(event);
@@ -332,8 +330,8 @@ flagcxResult_t hggcAdaptorEventDestroy(flagcxEvent_t event) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorEventRecord(flagcxEvent_t event,
-                                      flagcxStream_t stream) {
+flagcxResult_t ppuAdaptorEventRecord(flagcxEvent_t event,
+                                     flagcxStream_t stream) {
   if (event != NULL) {
     if (stream != NULL) {
       HGGCCHECK(hggcEventRecord(event->base, stream->base));
@@ -344,14 +342,14 @@ flagcxResult_t hggcAdaptorEventRecord(flagcxEvent_t event,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorEventSynchronize(flagcxEvent_t event) {
+flagcxResult_t ppuAdaptorEventSynchronize(flagcxEvent_t event) {
   if (event != NULL) {
     HGGCCHECK(hggcEventSynchronize(event->base));
   }
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorEventQuery(flagcxEvent_t event) {
+flagcxResult_t ppuAdaptorEventQuery(flagcxEvent_t event) {
   flagcxResult_t res = flagcxSuccess;
   if (event != NULL) {
     hggcError_t error = hggcEventQuery(event->base);
@@ -366,8 +364,8 @@ flagcxResult_t hggcAdaptorEventQuery(flagcxEvent_t event) {
   return res;
 }
 
-flagcxResult_t hggcAdaptorEventElapsedTime(float *ms, flagcxEvent_t start,
-                                           flagcxEvent_t end) {
+flagcxResult_t ppuAdaptorEventElapsedTime(float *ms, flagcxEvent_t start,
+                                          flagcxEvent_t end) {
   if (ms == NULL || start == NULL || end == NULL) {
     return flagcxInvalidArgument;
   }
@@ -381,8 +379,8 @@ flagcxResult_t hggcAdaptorEventElapsedTime(float *ms, flagcxEvent_t start,
   }
 }
 
-flagcxResult_t hggcAdaptorIpcMemHandleCreate(flagcxIpcMemHandle_t *handle,
-                                             size_t *size) {
+flagcxResult_t ppuAdaptorIpcMemHandleCreate(flagcxIpcMemHandle_t *handle,
+                                            size_t *size) {
   *handle = (flagcxIpcMemHandle_t)calloc(1, sizeof(**handle));
   if (*handle == NULL)
     return flagcxSystemError;
@@ -392,8 +390,8 @@ flagcxResult_t hggcAdaptorIpcMemHandleCreate(flagcxIpcMemHandle_t *handle,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
-                                          void *devPtr) {
+flagcxResult_t ppuAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
+                                         void *devPtr) {
   if (handle == NULL || devPtr == NULL) {
     return flagcxInvalidArgument;
   }
@@ -401,8 +399,8 @@ flagcxResult_t hggcAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
-                                           void **devPtr) {
+flagcxResult_t ppuAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
+                                          void **devPtr) {
   if (handle == NULL || devPtr == NULL || *devPtr != NULL) {
     return flagcxInvalidArgument;
   }
@@ -411,7 +409,7 @@ flagcxResult_t hggcAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorIpcMemHandleClose(void *devPtr) {
+flagcxResult_t ppuAdaptorIpcMemHandleClose(void *devPtr) {
   if (devPtr == NULL) {
     return flagcxInvalidArgument;
   }
@@ -419,22 +417,22 @@ flagcxResult_t hggcAdaptorIpcMemHandleClose(void *devPtr) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorIpcMemHandleFree(flagcxIpcMemHandle_t handle) {
+flagcxResult_t ppuAdaptorIpcMemHandleFree(flagcxIpcMemHandle_t handle) {
   if (handle != NULL) {
     free(handle);
   }
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorLaunchHostFunc(flagcxStream_t stream,
-                                         void (*fn)(void *), void *args) {
+flagcxResult_t ppuAdaptorLaunchHostFunc(flagcxStream_t stream,
+                                        void (*fn)(void *), void *args) {
   if (stream != NULL) {
     HGGCCHECK(hggcLaunchHostFunc(stream->base, fn, args));
   }
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorDmaSupport(bool *dmaBufferSupport) {
+flagcxResult_t ppuAdaptorDmaSupport(bool *dmaBufferSupport) {
   if (dmaBufferSupport == NULL)
     return flagcxInvalidArgument;
 
@@ -453,9 +451,9 @@ flagcxResult_t hggcAdaptorDmaSupport(bool *dmaBufferSupport) {
   return flagcxSuccess;
 }
 
-flagcxResult_t
-hggcAdaptorMemGetHandleForAddressRange(void *handleOut, void *buffer,
-                                       size_t size, unsigned long long flags) {
+flagcxResult_t ppuAdaptorMemGetHandleForAddressRange(void *handleOut,
+                                                     void *buffer, size_t size,
+                                                     unsigned long long flags) {
   if (handleOut == NULL || buffer == NULL || size == 0)
     return flagcxInvalidArgument;
 #if FLAGCX_HGGC_HAS_DMA_BUF
@@ -470,8 +468,8 @@ hggcAdaptorMemGetHandleForAddressRange(void *handleOut, void *buffer,
 #endif
 }
 
-flagcxResult_t hggcAdaptorGetDeviceProperties(struct flagcxDevProps *props,
-                                              int dev) {
+flagcxResult_t ppuAdaptorGetDeviceProperties(struct flagcxDevProps *props,
+                                             int dev) {
   if (props == NULL) {
     return flagcxInvalidArgument;
   }
@@ -492,7 +490,7 @@ flagcxResult_t hggcAdaptorGetDeviceProperties(struct flagcxDevProps *props,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetDevicePciBusId(char *pciBusId, int len, int dev) {
+flagcxResult_t ppuAdaptorGetDevicePciBusId(char *pciBusId, int len, int dev) {
   if (pciBusId == NULL) {
     return flagcxInvalidArgument;
   }
@@ -500,7 +498,7 @@ flagcxResult_t hggcAdaptorGetDevicePciBusId(char *pciBusId, int len, int dev) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetDeviceByPciBusId(int *dev, const char *pciBusId) {
+flagcxResult_t ppuAdaptorGetDeviceByPciBusId(int *dev, const char *pciBusId) {
   if (dev == NULL || pciBusId == NULL) {
     return flagcxInvalidArgument;
   }
@@ -508,7 +506,7 @@ flagcxResult_t hggcAdaptorGetDeviceByPciBusId(int *dev, const char *pciBusId) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorHostRegister(void *ptr, size_t size) {
+flagcxResult_t ppuAdaptorHostRegister(void *ptr, size_t size) {
   if (ptr == NULL || size == 0) {
     return flagcxInvalidArgument;
   }
@@ -516,7 +514,7 @@ flagcxResult_t hggcAdaptorHostRegister(void *ptr, size_t size) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorHostUnregister(void *ptr) {
+flagcxResult_t ppuAdaptorHostUnregister(void *ptr) {
   if (ptr == NULL) {
     return flagcxInvalidArgument;
   }
@@ -525,9 +523,9 @@ flagcxResult_t hggcAdaptorHostUnregister(void *ptr) {
 }
 
 // Symmetric memory VMM — handle export/import and flat mapping
-flagcxResult_t hggcAdaptorSymPhysAlloc(void *ptr, size_t size,
-                                       void **physHandle, void *shareableHandle,
-                                       size_t *handleSize, size_t *allocSize) {
+flagcxResult_t ppuAdaptorSymPhysAlloc(void *ptr, size_t size, void **physHandle,
+                                      void *shareableHandle, size_t *handleSize,
+                                      size_t *allocSize) {
   if (ptr == NULL || physHandle == NULL || shareableHandle == NULL ||
       handleSize == NULL || allocSize == NULL)
     return flagcxInvalidArgument;
@@ -583,7 +581,7 @@ flagcxResult_t hggcAdaptorSymPhysAlloc(void *ptr, size_t size,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymPhysFree(void *physHandle) {
+flagcxResult_t ppuAdaptorSymPhysFree(void *physHandle) {
   if (physHandle == NULL)
     return flagcxSuccess;
   HGmemGenericAllocationHandle *hgHandle =
@@ -594,11 +592,11 @@ flagcxResult_t hggcAdaptorSymPhysFree(void *physHandle) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymPhysDescribe(void *ptr, size_t size,
-                                          void **segmentBundle,
-                                          const flagcxSymSegmentMeta **segments,
-                                          int *segmentCount, size_t *userOffset,
-                                          size_t *slotAlignment) {
+flagcxResult_t ppuAdaptorSymPhysDescribe(void *ptr, size_t size,
+                                         void **segmentBundle,
+                                         const flagcxSymSegmentMeta **segments,
+                                         int *segmentCount, size_t *userOffset,
+                                         size_t *slotAlignment) {
   if (ptr == NULL || size == 0 || segmentBundle == NULL || segments == NULL ||
       segmentCount == NULL || userOffset == NULL || slotAlignment == NULL)
     return flagcxInvalidArgument;
@@ -670,44 +668,44 @@ flagcxResult_t hggcAdaptorSymPhysDescribe(void *ptr, size_t size,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymPhysExportSegment(void *bundle, int index,
-                                               int *fd) {
+flagcxResult_t ppuAdaptorSymPhysExportSegment(void *bundle, int index,
+                                              int *fd) {
   return hggcVmmExportSegment(bundle, index, fd);
 }
-flagcxResult_t hggcAdaptorSymPhysFreeSegments(void *bundle) {
+flagcxResult_t ppuAdaptorSymPhysFreeSegments(void *bundle) {
   return hggcVmmFreeBundle(bundle);
 }
-flagcxResult_t hggcAdaptorSymPhysSegmentCount(const void *ptr, size_t size,
-                                              int *count) {
+flagcxResult_t ppuAdaptorSymPhysSegmentCount(const void *ptr, size_t size,
+                                             int *count) {
   return hggcVmmSegmentCount(ptr, size, count);
 }
-flagcxResult_t hggcAdaptorSymFlatMapSegments(
+flagcxResult_t ppuAdaptorSymFlatMapSegments(
     const int *fds, int nPeers, int self, void *bundle,
     const flagcxSymRankLayout *layouts, const flagcxSymSegmentMeta *segments,
     int totalSegments, size_t stride, size_t alignment, void **flatBase) {
   return hggcVmmFlatMap(fds, nPeers, self, bundle, layouts, segments,
                         totalSegments, stride, alignment, flatBase);
 }
-flagcxResult_t hggcAdaptorSymFlatMapSegmentsBegin(
+flagcxResult_t ppuAdaptorSymFlatMapSegmentsBegin(
     int nPeers, int self, void *bundle, const flagcxSymRankLayout *layouts,
     const flagcxSymSegmentMeta *segments, int totalSegments, size_t stride,
     size_t alignment, void **flatBase) {
   return hggcVmmFlatBegin(NULL, 1, nPeers, self, bundle, layouts, segments,
                           totalSegments, stride, alignment, flatBase);
 }
-flagcxResult_t hggcAdaptorSymFlatMapSegmentOne(void *flatBase, int index,
-                                               int fd) {
+flagcxResult_t ppuAdaptorSymFlatMapSegmentOne(void *flatBase, int index,
+                                              int fd) {
   return hggcVmmFlatMapOne(flatBase, index, fd);
 }
-flagcxResult_t hggcAdaptorSymFlatMappingUnmapSegments(void *flatBase) {
+flagcxResult_t ppuAdaptorSymFlatMappingUnmapSegments(void *flatBase) {
   return hggcVmmFlatUnmap(flatBase);
 }
-flagcxResult_t hggcAdaptorSymFlatVaFreeSegments(void *flatBase) {
+flagcxResult_t ppuAdaptorSymFlatVaFreeSegments(void *flatBase) {
   return hggcVmmFlatFreeVa(flatBase);
 }
 
-flagcxResult_t hggcAdaptorSymLsaGetCapacity(size_t *totalBytes,
-                                            size_t *alignment) {
+flagcxResult_t ppuAdaptorSymLsaGetCapacity(size_t *totalBytes,
+                                           size_t *alignment) {
   if (totalBytes == NULL || alignment == NULL)
     return flagcxInvalidArgument;
   size_t freeBytes = 0;
@@ -717,8 +715,8 @@ flagcxResult_t hggcAdaptorSymLsaGetCapacity(size_t *totalBytes,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymLsaVaReserve(size_t size, size_t alignment,
-                                          void **base) {
+flagcxResult_t ppuAdaptorSymLsaVaReserve(size_t size, size_t alignment,
+                                         void **base) {
   if (base == NULL)
     return flagcxInvalidArgument;
   uintptr_t address = 0;
@@ -727,11 +725,11 @@ flagcxResult_t hggcAdaptorSymLsaVaReserve(size_t size, size_t alignment,
   return result;
 }
 
-flagcxResult_t hggcAdaptorSymLsaVaFree(void *base, size_t size) {
+flagcxResult_t ppuAdaptorSymLsaVaFree(void *base, size_t size) {
   return hggcVmmFreeAddress((uintptr_t)(base), size);
 }
 
-flagcxResult_t hggcAdaptorSymLsaMapBeginAt(
+flagcxResult_t ppuAdaptorSymLsaMapBeginAt(
     void *windowBase, int nPeers, int self, void *bundle,
     const flagcxSymRankLayout *layouts, const flagcxSymSegmentMeta *segments,
     int totalSegments, size_t stride, size_t alignment, void **mappingBase) {
@@ -740,9 +738,9 @@ flagcxResult_t hggcAdaptorSymLsaMapBeginAt(
                           mappingBase);
 }
 
-flagcxResult_t hggcAdaptorSymFlatMap(void *peerHandles[], int nPeers,
-                                     int selfIndex, void *selfPhysHandle,
-                                     size_t allocSize, void **flatBase) {
+flagcxResult_t ppuAdaptorSymFlatMap(void *peerHandles[], int nPeers,
+                                    int selfIndex, void *selfPhysHandle,
+                                    size_t allocSize, void **flatBase) {
   if (peerHandles == NULL || selfPhysHandle == NULL || flatBase == NULL ||
       nPeers <= 0 || allocSize == 0)
     return flagcxInvalidArgument;
@@ -807,8 +805,8 @@ rollback:
   return flagcxUnhandledDeviceError;
 }
 
-flagcxResult_t hggcAdaptorSymFlatUnmap(void *flatBase, size_t allocSize,
-                                       int nPeers) {
+flagcxResult_t ppuAdaptorSymFlatUnmap(void *flatBase, size_t allocSize,
+                                      int nPeers) {
   if (flatBase == NULL)
     return flagcxSuccess;
   HGdeviceptr base = (HGdeviceptr)flatBase;
@@ -818,23 +816,23 @@ flagcxResult_t hggcAdaptorSymFlatUnmap(void *flatBase, size_t allocSize,
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymFlatMappingUnmap(void *flatBase, size_t allocSize,
-                                              int nPeers) {
+flagcxResult_t ppuAdaptorSymFlatMappingUnmap(void *flatBase, size_t allocSize,
+                                             int nPeers) {
   if (flatBase == NULL)
     return flagcxSuccess;
   HGDRVCHECK(hgMemUnmap((HGdeviceptr)flatBase, allocSize * nPeers));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymFlatVaFree(void *flatBase, size_t allocSize,
-                                        int nPeers) {
+flagcxResult_t ppuAdaptorSymFlatVaFree(void *flatBase, size_t allocSize,
+                                       int nPeers) {
   if (flatBase == NULL)
     return flagcxSuccess;
   HGDRVCHECK(hgMemAddressFree((HGdeviceptr)flatBase, allocSize * nPeers));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastSupported(int *supported) {
+flagcxResult_t ppuAdaptorSymMulticastSupported(int *supported) {
   if (supported == NULL)
     return flagcxInvalidArgument;
 
@@ -842,11 +840,9 @@ flagcxResult_t hggcAdaptorSymMulticastSupported(int *supported) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastCreate(size_t allocSize,
-                                             int nLocalDevices,
-                                             const int *localDeviceOrdinals,
-                                             void **mcHandle,
-                                             int *shareableFd) {
+flagcxResult_t ppuAdaptorSymMulticastCreate(size_t allocSize, int nLocalDevices,
+                                            const int *localDeviceOrdinals,
+                                            void **mcHandle, int *shareableFd) {
   if (mcHandle)
     *mcHandle = NULL;
   if (shareableFd)
@@ -854,10 +850,10 @@ flagcxResult_t hggcAdaptorSymMulticastCreate(size_t allocSize,
   return flagcxNotSupported;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastBind(void *mcHandle, int importFd,
-                                           void *physHandle, size_t allocSize,
-                                           int localRank, int nLocalDevices,
-                                           void **mcBase, size_t *mcMapSize) {
+flagcxResult_t ppuAdaptorSymMulticastBind(void *mcHandle, int importFd,
+                                          void *physHandle, size_t allocSize,
+                                          int localRank, int nLocalDevices,
+                                          void **mcBase, size_t *mcMapSize) {
   if (mcBase)
     *mcBase = NULL;
   if (mcMapSize)
@@ -865,34 +861,34 @@ flagcxResult_t hggcAdaptorSymMulticastBind(void *mcHandle, int importFd,
   return flagcxNotSupported;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastTeardown(void *mcBase, size_t mcMapSize) {
+flagcxResult_t ppuAdaptorSymMulticastTeardown(void *mcBase, size_t mcMapSize) {
   return flagcxSuccess;
 }
-flagcxResult_t hggcAdaptorSymMulticastMappingUnmap(void *mcBase,
-                                                   size_t mcMapSize) {
+flagcxResult_t ppuAdaptorSymMulticastMappingUnmap(void *mcBase,
+                                                  size_t mcMapSize) {
   if (mcBase == NULL)
     return flagcxSuccess;
   HGDRVCHECK(hgMemUnmap((HGdeviceptr)mcBase, mcMapSize));
   return flagcxSuccess;
 }
-flagcxResult_t hggcAdaptorSymMulticastVaFree(void *mcBase, size_t mcMapSize) {
+flagcxResult_t ppuAdaptorSymMulticastVaFree(void *mcBase, size_t mcMapSize) {
   if (mcBase == NULL)
     return flagcxSuccess;
   HGDRVCHECK(hgMemAddressFree((HGdeviceptr)mcBase, mcMapSize));
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastFree(void *mcHandle) {
+flagcxResult_t ppuAdaptorSymMulticastFree(void *mcHandle) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorSymMulticastImport(int, void **mcHandle) {
+flagcxResult_t ppuAdaptorSymMulticastImport(int, void **mcHandle) {
   if (mcHandle != NULL)
     *mcHandle = NULL;
   return flagcxNotSupported;
 }
 
-flagcxResult_t hggcAdaptorGetPointerType(const void *ptr, int *ptrType) {
+flagcxResult_t ppuAdaptorGetPointerType(const void *ptr, int *ptrType) {
   if (ptr == NULL || ptrType == NULL)
     return flagcxInvalidArgument;
 
@@ -921,8 +917,8 @@ flagcxResult_t hggcAdaptorGetPointerType(const void *ptr, int *ptrType) {
   return flagcxSuccess;
 }
 
-flagcxResult_t hggcAdaptorGetAddressRange(const void *ptr, void **base,
-                                          size_t *size) {
+flagcxResult_t ppuAdaptorGetAddressRange(const void *ptr, void **base,
+                                         size_t *size) {
   if (ptr == NULL || base == NULL || size == NULL)
     return flagcxInvalidArgument;
 
@@ -935,78 +931,78 @@ flagcxResult_t hggcAdaptorGetAddressRange(const void *ptr, void **base,
   return flagcxSuccess;
 }
 
-static flagcxResult_t hggcAdaptorDeviceMallocWithFlags(void **ptr, size_t size,
-                                                       flagcxMemType_t type,
-                                                       flagcxStream_t stream,
-                                                       unsigned int flags) {
+static flagcxResult_t ppuAdaptorDeviceMallocWithFlags(void **ptr, size_t size,
+                                                      flagcxMemType_t type,
+                                                      flagcxStream_t stream,
+                                                      unsigned int flags) {
   if (ptr == NULL || (flags & ~FLAGCX_DEVICE_ALLOC_UNIRUNNER) != 0)
     return flagcxInvalidArgument;
-  return hggcAdaptorDeviceMalloc(ptr, size, type, stream);
+  return ppuAdaptorDeviceMalloc(ptr, size, type, stream);
 }
 
-struct flagcxDeviceAdaptor hggcAdaptor {
+struct flagcxDeviceAdaptor ppuAdaptor {
   "HGGC",
       // Basic functions
-      hggcAdaptorDeviceSynchronize, hggcAdaptorDeviceMemcpy,
-      hggcAdaptorDeviceMemset, hggcAdaptorDeviceMalloc, hggcAdaptorDeviceFree,
-      hggcAdaptorSetDevice, hggcAdaptorGetDevice, hggcAdaptorGetDeviceCount,
-      hggcAdaptorGetVendor, hggcAdaptorHostGetDevicePointer,
+      ppuAdaptorDeviceSynchronize, ppuAdaptorDeviceMemcpy,
+      ppuAdaptorDeviceMemset, ppuAdaptorDeviceMalloc, ppuAdaptorDeviceFree,
+      ppuAdaptorSetDevice, ppuAdaptorGetDevice, ppuAdaptorGetDeviceCount,
+      ppuAdaptorGetVendor, ppuAdaptorHostGetDevicePointer,
       // GDR functions
       NULL, // memHandleInit
       NULL, // memHandleDestroy
-      hggcAdaptorGdrMemAlloc, hggcAdaptorGdrMemFree,
+      ppuAdaptorGdrMemAlloc, ppuAdaptorGdrMemFree,
       NULL, // hostShareMemAlloc
       NULL, // hostShareMemFree
       NULL, // gdrPtrMmap
       NULL, // gdrPtrMunmap
       // Stream functions
-      hggcAdaptorStreamCreate, hggcAdaptorStreamDestroy, hggcAdaptorStreamCopy,
-      hggcAdaptorStreamFree, hggcAdaptorStreamSynchronize,
-      hggcAdaptorStreamQuery, hggcAdaptorStreamWaitEvent,
-      hggcAdaptorStreamWaitValue64, hggcAdaptorStreamWriteValue64,
+      ppuAdaptorStreamCreate, ppuAdaptorStreamDestroy, ppuAdaptorStreamCopy,
+      ppuAdaptorStreamFree, ppuAdaptorStreamSynchronize, ppuAdaptorStreamQuery,
+      ppuAdaptorStreamWaitEvent, ppuAdaptorStreamWaitValue64,
+      ppuAdaptorStreamWriteValue64,
       // Event functions
-      hggcAdaptorEventCreate, hggcAdaptorEventDestroy, hggcAdaptorEventRecord,
-      hggcAdaptorEventSynchronize, hggcAdaptorEventQuery,
-      hggcAdaptorEventElapsedTime,
+      ppuAdaptorEventCreate, ppuAdaptorEventDestroy, ppuAdaptorEventRecord,
+      ppuAdaptorEventSynchronize, ppuAdaptorEventQuery,
+      ppuAdaptorEventElapsedTime,
       // IpcMemHandle functions
-      hggcAdaptorIpcMemHandleCreate, hggcAdaptorIpcMemHandleGet,
-      hggcAdaptorIpcMemHandleOpen, hggcAdaptorIpcMemHandleClose,
-      hggcAdaptorIpcMemHandleFree,
+      ppuAdaptorIpcMemHandleCreate, ppuAdaptorIpcMemHandleGet,
+      ppuAdaptorIpcMemHandleOpen, ppuAdaptorIpcMemHandleClose,
+      ppuAdaptorIpcMemHandleFree,
       // Kernel launch
       NULL, // launchKernel
       NULL, // copyArgsInit
       NULL, // copyArgsFree
       NULL, // launchDeviceFunc
       // Others
-      hggcAdaptorGetDeviceProperties, hggcAdaptorGetDevicePciBusId,
-      hggcAdaptorGetDeviceByPciBusId, hggcAdaptorLaunchHostFunc,
+      ppuAdaptorGetDeviceProperties, ppuAdaptorGetDevicePciBusId,
+      ppuAdaptorGetDeviceByPciBusId, ppuAdaptorLaunchHostFunc,
       // DMA buffer
-      hggcAdaptorDmaSupport, hggcAdaptorMemGetHandleForAddressRange,
-      hggcAdaptorHostRegister, hggcAdaptorHostUnregister,
+      ppuAdaptorDmaSupport, ppuAdaptorMemGetHandleForAddressRange,
+      ppuAdaptorHostRegister, ppuAdaptorHostUnregister,
       // Symmetric memory VMM functions
-      hggcAdaptorSymPhysAlloc, hggcAdaptorSymPhysFree, hggcAdaptorSymFlatMap,
-      hggcAdaptorSymFlatUnmap, hggcAdaptorSymMulticastSupported,
-      hggcAdaptorSymMulticastCreate, hggcAdaptorSymMulticastBind,
-      hggcAdaptorSymMulticastTeardown, hggcAdaptorSymMulticastFree,
+      ppuAdaptorSymPhysAlloc, ppuAdaptorSymPhysFree, ppuAdaptorSymFlatMap,
+      ppuAdaptorSymFlatUnmap, ppuAdaptorSymMulticastSupported,
+      ppuAdaptorSymMulticastCreate, ppuAdaptorSymMulticastBind,
+      ppuAdaptorSymMulticastTeardown, ppuAdaptorSymMulticastFree,
       NULL, // flagcxResult_t (*getLastError)();
-      hggcAdaptorGetPointerType, hggcAdaptorGetAddressRange,
+      ppuAdaptorGetPointerType, ppuAdaptorGetAddressRange,
       FLAGCX_VMM_MR_CAP_DMABUF | FLAGCX_VMM_MR_CAP_VA,
-      FLAGCX_DEVICE_ADAPTOR_INTERNAL_NONE, hggcAdaptorSymMulticastImport,
-      hggcAdaptorSymFlatMappingUnmap, hggcAdaptorSymFlatVaFree,
-      hggcAdaptorSymMulticastMappingUnmap, hggcAdaptorSymMulticastVaFree,
+      FLAGCX_DEVICE_ADAPTOR_INTERNAL_NONE, ppuAdaptorSymMulticastImport,
+      ppuAdaptorSymFlatMappingUnmap, ppuAdaptorSymFlatVaFree,
+      ppuAdaptorSymMulticastMappingUnmap, ppuAdaptorSymMulticastVaFree,
       // Transitional BAREX compatibility policy: NONE preserves the existing
       // PPU CI behavior while ACCL has no GPU-visibility flush API. This is not
       // a documented coherence guarantee. Do not enable READ/WRITE requirements
       // until BAREX advertises a real capability backed by a hardware test.
       FLAGCX_GDR_FLUSH_NONE, FLAGCX_GDR_DEVICE_PPU, NULL,
-      hggcAdaptorCanAccessPeer, hggcAdaptorSymPhysDescribe,
-      hggcAdaptorSymPhysExportSegment, hggcAdaptorSymPhysFreeSegments,
-      hggcAdaptorSymFlatMapSegments, hggcAdaptorSymFlatMappingUnmapSegments,
-      hggcAdaptorSymFlatVaFreeSegments, hggcAdaptorSymPhysSegmentCount,
-      hggcAdaptorSymFlatMapSegmentsBegin, hggcAdaptorSymFlatMapSegmentOne,
-      hggcAdaptorSymLsaGetCapacity, hggcAdaptorSymLsaVaReserve,
-      hggcAdaptorSymLsaVaFree, hggcAdaptorSymLsaMapBeginAt, NULL, NULL, NULL,
-      NULL, hggcAdaptorDeviceMallocWithFlags,
+      ppuAdaptorCanAccessPeer, ppuAdaptorSymPhysDescribe,
+      ppuAdaptorSymPhysExportSegment, ppuAdaptorSymPhysFreeSegments,
+      ppuAdaptorSymFlatMapSegments, ppuAdaptorSymFlatMappingUnmapSegments,
+      ppuAdaptorSymFlatVaFreeSegments, ppuAdaptorSymPhysSegmentCount,
+      ppuAdaptorSymFlatMapSegmentsBegin, ppuAdaptorSymFlatMapSegmentOne,
+      ppuAdaptorSymLsaGetCapacity, ppuAdaptorSymLsaVaReserve,
+      ppuAdaptorSymLsaVaFree, ppuAdaptorSymLsaMapBeginAt, NULL, NULL, NULL,
+      NULL, ppuAdaptorDeviceMallocWithFlags,
 };
 
 #endif // USE_PPU_ADAPTOR
