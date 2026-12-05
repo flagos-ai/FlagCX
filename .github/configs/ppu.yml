@@ -96,3 +96,69 @@ ignore_test:
   - suite: symmem
     name: vmm-net-data
     reason: PPU BAREX has no validated VMM-capable MR route
+
+# Five-algorithm performance suite; candidate is not a hardware qualification.
+unirunner_perf:
+  info_diagnostics: true
+  network_binding:
+    strategy: topology
+    hca_prefix: vsolar
+    hca_pattern: 'vsolar_[0-9]+'
+  # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
+  # inconclusive counters are reported separately and do not fail benchmarks.
+  native_network_probe:
+    provider: sysfs_ib_port_data
+  visible_env: CUDA_VISIBLE_DEVICES
+  devices:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 8
+  - 9
+  - 10
+  - 11
+  environment:
+    FLAGCX_P2P_TRANSPORT: accl
+    PCCL_ENABLE_EXT_KERNEL: '0'
+    FLAGCX_CI_EXPECT_NET_ADAPTOR: BAREX
+  perf_cases:
+    '2':
+      intra:
+        status: unsupported
+        reason: Temporarily disabled to focus CI on simulated 4+4
+      simulated-2x4:
+        status: not_applicable
+        reason: IpcRingAR requires localRanks == nranks
+    '4':
+      intra:
+        status: unsupported
+        reason: Temporarily disabled to focus CI on simulated 4+4
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '6':
+      intra:
+        status: unsupported
+        reason: Temporarily disabled to focus CI on simulated 4+4
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '7':
+      intra:
+        status: unsupported
+        reason: Temporarily disabled to focus CI on simulated 4+4
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '8':
+      intra:
+        status: unsupported
+        reason: Temporarily disabled to focus CI on simulated 4+4
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite

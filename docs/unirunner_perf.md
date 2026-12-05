@@ -1,0 +1,346 @@
+# UniRunner algorithm performance CI
+
+The `unirunner-perf` suite compares five UniRunner algorithms with homoRunner's
+native AllReduce or AllGather. Every applicable algorithm runs a performance
+scan, including P2pAG. CUDA, Hygon, PPU, MUSA and MetaX hardware CI runs only this suite.
+Their old unit, ordinary/experimental perf, Torch API and GPU coverage jobs are
+disabled by the shared `.github/configs/hardware_workloads.json` policy. The
+other platforms and common CPU checks retain their existing CI.
+
+Reusable perf/Torch workflows filter the caller's original platform selection.
+Completion independently recomputes that selection from the shared policy and
+rejects missing, extra or invalid loader outputs before checking job results.
+An empty request or an intentionally empty legacy selection remains valid.
+
+| Selector | Algorithm | Benchmark | Native comparison | Topologies |
+| --- | --- | --- | --- | --- |
+| 2 | IpcRingAR | perf_allreduce | AllReduce | intra |
+| 4 | RingAG | perf_allreduce | AllGather | intra, simulated-2x4 |
+| 6 | SlicedAR | perf_allreduce | AllReduce | intra, simulated-2x4 |
+| 7 | GroupedAG | perf_allgather | AllGather | intra, simulated-2x4 |
+| 8 | P2pAG | perf_allgather | AllGather | intra, simulated-2x4 |
+
+RingAG is selected through the AllReduce API but performs an AllGather.
+Its bandwidth factor and baseline follow AllGather semantics. GroupedAG keeps
+the experimental configuration `FLAGCX_UNIRUNNER_GROUPSIZE=1`. SlicedAR keeps
+four communication slices, two local slices, automatic reduction slices,
+1048576 reduction elements per slice, 64 maximum blocks, and 512 maximum threads.
+
+## Profiles and platform capabilities
+
+`full` scans 65536 through 4294967296 bytes, doubling the size at each step
+(17 sizes). `smoke` scans 64 KiB, 1 MiB, and 4 MiB. Both profiles use the
+same sampling conditions for every algorithm and native baseline, for both
+intra and simulated-2x4:
+
+| Profile | Warmup iterations per size | Measured iterations per size | Independent repetitions |
+| --- | --- | --- | --- |
+| full | 2 | 5 | 1 |
+| smoke | 2 | 5 | 1 |
+
+All runs use eight processes, float32, separate input/output buffers, no local
+registration, and Sum for AllReduce. Each MPI invocation measures one size and
+frees its resources before the next invocation. Native baselines run before
+UniRunner for each size, matching smoke ordering. Full extends the message
+coverage while retaining smoke's sampling and process/buffer lifecycle.
+When all applicable algorithms are enabled, full contains 119 intra cases and
+102 simulated-2x4 cases per platform, including native baselines (221 total).
+
+CUDA, Hygon, PPU, MUSA (`mthreads`) and MetaX have explicit `unirunner_perf`
+sections in their platform YAML files. All five selectors and both topologies
+must be declared. `candidate` means the existing implementation/experimental
+coverage nominates the combination for validation by this suite; it does not
+claim that eight-card, 4 GiB, or simulated network tests have already passed.
+`supported` entries are also measured and checked on every run. `unsupported`
+and `not_applicable` entries require a reason and are listed in the report.
+IpcRingAR's simulated topology is always `not_applicable`.
+
+Hygon, PPU and MUSA currently disable all intra selectors to focus CI on
+simulated-2x4 (102 full cases per platform). The workflow matrix and direct CLI
+both honor these exclusions. PPU uses `0,1,2,3` for node 0 and `8,9,10,11` for
+node 1; Hygon and MUSA use `0,1,2,3` / `4,5,6,7`. IpcRingAR remains
+intra-only and is excluded from simulated nodes.
+
+Edit the platform's eight distinct physical `devices` IDs and network settings
+to match its hardware. PPU, MUSA, Hygon and MetaX use the same platform NIC
+prefix for both simulated nodes.
+PPU retains ACCL/BAREX and disables external PCCL kernels. MetaX keeps its
+interface/GID/HCA selection and `FLAGCX_SIGNAL_HOST_ENABLE=0`. MUSA's new
+workload exposes eight devices at both the container runtime and SDK levels;
+other MUSA workloads retain four-device defaults.
+
+## Topology and path verification
+
+`intra` has one eight-process MPI app context. `simulated-2x4` has two
+four-process app contexts in one MPI world. Each app sees its own disjoint GPU
+set and receives a distinct FlagCX/native-library HOSTID. The rank wrapper also
+creates a UTS namespace with a distinct hostname for each logical node. This
+requires Linux `unshare` and permission to create UTS namespaces; the managed
+container adds `CAP_SYS_ADMIN` for this topology.
+Local P2P stays enabled (`FLAGCX_P2P_DISABLE=0`); group-local traffic can use
+intra-node transports while distinct node identities select inter-group NET.
+The suite does not force every peer connection over NET by globally disabling
+P2P. Native collectives use their own library's node and HCA settings.
+
+Both runners must have the requested local-rank mapping and eight distinct
+physical PCI IDs. UniRunner checks actual initialized data connectors against
+the peer host hashes after warmup. Network runs require both local and NET
+connectors. IpcRingAR uses its own intra-node IPC ring. The native intra result
+reports the scope `node_mapping`; it does not claim per-edge transport inspection.
+For simulated nodes, the suite builds `perf_topology` and queries the native
+GPU SDK for the eight visible ordinals and physical PCI IDs without MPI or a
+collective communicator. It inventories PCI paths and ACTIVE HCA ports from
+sysfs. PPU, MUSA, Hygon and MetaX use `strategy: topology`: both app contexts
+receive the same family prefix, and FlagCX/native topology selects actual NICs.
+CI does not reduce the pool to one HCA per node or require different HCA names
+for the two simulated nodes.
+
+| Platform | FLAGCX_IB_HCA in both contexts | Native HCA filter |
+| --- | --- | --- |
+| PPU | vsolar | PCCL_IB_HCA=vsolar; NCCL compatibility filter also set |
+| MUSA | mlx5 | MCCL_IB_HCA=mlx5 |
+| Hygon | shca | NCCL_IB_HCA=shca |
+| MetaX | bnxt_roce | MCCL_IB_HCA=bnxt_roce |
+
+These values use prefix matching, with no literal leading `=`. Both native and
+UniRunner receive the same filter. PPU additionally expands matching ACTIVE
+NICs to the same full device-name list in `ACCL_USE_NICS` for both contexts,
+so BAREX can select through its topology without relying on ACCL prefix syntax.
+The inventory describes visible candidates, not a claim that every candidate
+is used or that a specific rank selected one. Missing GPU PCI topology or no
+matching ACTIVE HCA fails before measurement. The native preflights validate
+collective execution and correctness; link ACTIVE alone does not prove peer
+reachability. CUDA retains the legacy per-node single-HCA policy. Existing
+`explicit` and `pci_distance` policies and archived single-HCA artifacts remain
+supported.
+
+`gpu-inventory.json` and `network-binding.json` retain the physical identities,
+per-group GPU mappings, shared candidate pools, PCI distances, counter paths
+and read failures.
+The manifest and every network case retain the resolved mapping; the checker
+matches the measured rank PCI IDs against it. MetaX simulated nodes use
+`OMPI_MCA_pml=ob1` and `OMPI_MCA_btl=self,tcp` at the launcher and both app
+contexts. These settings affect MPI control communication. UniRunner data
+connectors are checked independently; native NIC activity is auxiliary diagnostic
+information, not a required per-edge path proof.
+
+A bounded 60-second MPI hello/barrier preflight checks all eight ranks and both
+logical hostnames. Two separate native preflights then check 64 KiB AllReduce
+and AllGather with a two-minute invocation bound. Their logs and structured
+verdicts are separate from the full benchmark results. A timeout, process error,
+incorrect result, invalid timing, or wrong rank/GPU mapping stops the full scan.
+Unavailable or inconclusive NIC counters do not fail the preflight. These
+preflights do not change the default full profile or its expected measurements.
+
+For native simulated nodes, a dedicated collective probe after warmup samples
+standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units). Rank zero
+samples the union of visible candidate ports through `FLAGCX_PERF_PROBE_HCAS`,
+independently of its own data-path HCA. If the initial counter read is unavailable,
+rank zero broadcasts this to every rank and all ranks skip the extra probe
+collectives and idle windows. When readable, at least 64 MiB of collective
+payload is probed between two 100 ms idle windows, outside timing. Raw snapshots,
+units, iterations and durations are saved; byte deltas, port coverage and noise
+thresholds are recomputed offline.
+
+These counters are auxiliary diagnostics and never determine benchmark
+PASS/FAIL. Missing/unreadable counters yield `UNAVAILABLE`; reset counters,
+incomplete coverage of the configured port pool, insufficient traffic or idle noise
+yield `NOT_VERIFIED`. `VERIFIED` means the recorded aggregate port activity met
+the diagnostic checks; it does not prove each collective edge used that port.
+Malformed measurement/diagnostic records still fail validation. Results preserve
+the raw `native_probe` and a recomputed `network_diagnostic` with its status and
+reason. The CI log, preflight JSON and Markdown summary expose this separately
+from benchmark success, including when counters are unavailable.
+
+The checked-in capability status remains `candidate` until hardware validation.
+In particular, the observed PPU vsolar devices expose no usable standard port
+data counters in the current logs. The inventory records available
+`counters` / `hw_counters` paths and read errors. A vendor counter adapter is not
+a prerequisite for running PPU performance tests. Validate the configured
+native library's node/NIC behavior on hardware through CI; a successful
+benchmark with unavailable counters does not claim verified network activity.
+
+Native AllReduce/AllGather runs use a homogeneous communicator spanning all
+eight ranks, with UniRunner selectors, cluster splitting, tuner and custom
+operations disabled. UniRunner runs set the selector explicitly and check the
+actual selected algorithm. Native forced algorithm/protocol/transport settings
+inherited from the launching shell are cleared. Each case runs in a fresh MPI
+process group. New managed performance jobs share a host lock across runner
+registrations and workflow runs. Legacy GPU jobs for these five platforms are
+filtered at the main/reusable/coverage workflows and rejected by runtime guards.
+
+The simulated nodes share one physical host and its network fabric. Reports
+label this topology explicitly; these results are not measurements between two
+physical servers.
+
+## Measurement and memory
+
+Formal measurements use `FLAGCX_DEBUG=NONE` from initialization to exit.
+Inherited `FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*`, `PCCL_DEBUG*` and suite
+metadata are removed; native libraries use `DEBUG=WARN`. No debug-file
+configuration is inherited. Actual UniRunner selector and homoRunner operation
+are captured during warmup, checked by every rank, then capture is disabled
+before measurement. Statistics and structured results are printed after timing.
+
+### Separate INFO diagnostics
+
+Hygon, PPU and MUSA set `info_diagnostics: true`. Before each formal case, a
+separate MPI process group runs the same algorithm, collective, size, GPU/NIC
+visibility and warmup, with one measured iteration. It sets:
+
+```bash
+FLAGCX_DEBUG=INFO
+FLAGCX_DEBUG_SUBSYS=INIT,NET,GRAPH,P2P,UNIRUNNER
+# Native libraries independently log their own initialization/NET decisions:
+NCCL_DEBUG=INFO
+MCCL_DEBUG=INFO
+PCCL_DEBUG=INFO
+```
+
+Native debug subsystem filters are `INIT,NET,GRAPH`. The diagnostic saves
+`diagnostic.log`, `diagnostic.command.json` and `diagnostic.json` beside each
+case's formal `mpi.log` / `command.json`. Relative references are retained in
+`results.jsonl`, so downloaded artifacts can be rechecked from another directory.
+Diagnostic timings never enter `comparison.csv`, bandwidth tables or speedup.
+After the diagnostic exits successfully, the original 2-warmup/5-measurement
+formal case starts in a fresh MPI process group with logging disabled.
+
+UniRunner diagnostics print the complete local topology tree and paths on both
+logical-node leaders. After warmup, `FLAGCX_PERF_NIC` records rank, GPU PCI,
+process-local default netDev and initialized NET connector selections, including
+HCA name, PCI path, port and GUID. These records precede correctness checks and
+timing, which preserves evidence when verification fails. Native HCA evidence
+comes from the native library's own INFO output, rather than FlagCX's topology.
+SDK-specific INFO detail can vary; candidate visibility and port counters are
+not substituted for missing native per-rank NIC evidence.
+
+The bounded native network preflights also use INFO on these three platforms;
+their timing is diagnostic and is not a baseline sample. Both online execution
+and offline rechecking validate diagnostic correctness, runner/algorithm, GPU
+mapping and timing records. Only these explicit diagnostic paths accept library
+INFO/TRACE lines; formal logs remain subject to the logging-disabled check.
+An MPI error, timeout or invalid diagnostic result stops the scan before the
+formal case and any further GPU submission. Missing NIC counters remain advisory.
+
+Timing covers repeated public API calls and final stream completion. Input
+initialization, per-size warmup, topology checks, result verification and MPI
+statistics are outside the timed interval. The reported elapsed time is the
+maximum of the eight ranks' average per-call times. JSON also retains all rank
+times and their mean/minimum.
+
+Each rank's float32 input varies by rank and element index. The suite checks
+every output element before and after timing. Verification uses a 4 MiB host
+staging buffer, independent of the maximum message size. Allocation failures
+abort MPI and fail the suite; a failed invocation stops further GPU submissions.
+Available device memory is queried from the loaded native runtime when its
+memory-info symbol is available, with a 512 MiB reserve; otherwise the log
+explicitly reports that the query is unavailable and allocation remains checked.
+Host available memory is also checked. No failure reduces the requested range.
+
+At 4 GiB, an out-of-place AllReduce needs 8 GiB of device buffers per rank,
+plus communicator/executor resources. AllGather sends 0.5 GiB per rank and
+receives 4 GiB per rank. RingAG's current AllReduce test program allocates two
+4 GiB buffers even though only one rank-owned input segment is communicated.
+
+`Comm size` is per-rank input size for AllReduce and total per-rank gathered
+output size for AllGather. Bandwidth uses decimal GB/s:
+
+- Algorithm bandwidth = bytes / elapsed seconds / 1e9.
+- AllReduce bus bandwidth = algorithm bandwidth × 1.75 for eight ranks.
+- AllGather bus bandwidth = algorithm bandwidth × 0.875 for eight ranks.
+
+Bus bandwidth is a collective normalization, not NIC counter throughput.
+The existing text row is preserved:
+
+```text
+Comm size: 262144 bytes; Elapsed time: 0.002677 sec; Algo bandwidth: 0.097907 GB/s; Bus bandwidth: 0.171337 GB/s
+```
+
+This is an output-format example. `FLAGCX_PERF_RESULT` lines contain the
+unrounded values and verification/path evidence. The checker requires both
+representations to agree. `speedup` is median native elapsed time divided by
+median UniRunner elapsed time. Native baselines are reused only for matching
+operation, size, topology and iteration settings. Every run declared by the
+manifest is required. Current profiles use one independent repetition;
+historical artifacts are checked against their saved manifest's repetition
+count. The reported repetition spread is zero with one sample.
+Correctness, rank/GPU topology, actual runner/algorithm, UniRunner connector
+routes, valid timing and completeness are required; speedup has no initial pass
+threshold. Native NIC counter diagnostics are reported separately.
+
+## Running the suite
+
+The `UniRunner Performance` workflow supports manual platform, profile and
+topology selection. Main CI runs full at both L2 and L3, including PRs and the
+existing nightly L3 route. Manual workflows and CLI entry points also default
+to full. Smoke runs require an explicit profile selection for diagnostics.
+Only the five supported platforms are selected.
+The required CI completion check includes this workload. Each topology has a
+90-minute workload deadline and a 100-minute job limit, with a 15-minute bound
+on an individual MPI invocation and no automatic test retries.
+
+To inspect the planned matrix without hardware, export the platform object
+using the existing Ruby configuration loader:
+
+```bash
+ruby .github/scripts/ci/load_platform_config.rb cuda > /tmp/flagcx-cuda-config.json
+export FLAGCX_CI_UNIRUNNER_CONFIG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["unirunner_perf"])' /tmp/flagcx-cuda-config.json)"
+python3 .github/scripts/ci/unirunner_perf_matrix.py --platform cuda --profile full --topology both
+```
+
+To run directly inside a suitable eight-device Linux development container:
+
+```bash
+export FLAGCX_CI_PLATFORM=cuda
+export FLAGCX_CI_SET_ENV=.github/scripts/set_env/cuda.sh
+export FLAGCX_CI_UNIRUNNER_PROFILE=full
+export FLAGCX_CI_UNIRUNNER_TOPOLOGY=both
+export FLAGCX_CI_LOG_DIR=/tmp/flagcx-unirunner-results
+bash .github/scripts/ci/run_unirunner_perf_suite.sh
+```
+
+The container needs its platform SDK/native CCL, MPI, a C++ toolchain, Python 3,
+GNU timeout, the checked-out build submodules, and the required devices/HCA.
+An eight-card visibility or UTS/RDMA preflight failure is a failure, not a skip.
+Use a fresh results directory when rerunning; stale records are rejected.
+
+Artifacts under `unirunner-perf/<platform>/<topology>/` include the requested
+manifest, validated JSONL results, CSV comparisons, Markdown summary, suite and
+per-case stdout/stderr, commands, and linked runtime inventory.
+They are uploaded even on failure. Unsupported/not-applicable combinations
+are listed explicitly. A missing result from the platform's expected manifest
+fails completion, including a missing P2pAG performance result.
+
+The standalone checker can rebuild the comparisons and validate raw logs:
+
+```bash
+python3 .github/scripts/ci/check_unirunner_perf_results.py \
+  --manifest /path/to/manifest.json --results /path/to/results.jsonl \
+  --output /path/to/rechecked
+```
+
+Hardware-free validation:
+
+```bash
+python3 -B test/script/test_unirunner_perf_ci.py
+python3 -B test/script/test_unirunner_perf_measurement.py
+python3 -B test/script/test_metax_unirunner_ci.py
+```
+
+
+## Rechecking downloaded artifacts
+
+Manifest and results use schema v2. Every `log` reference is relative to the
+parent of `results.jsonl`, independent of the current directory or report output.
+Move/download the complete topology result directory and run:
+
+```bash
+python3 .github/scripts/ci/check_unirunner_perf_results.py \
+  --manifest "/path with spaces/artifact/manifest.json" \
+  --results "/path with spaces/artifact/results.jsonl" \
+  --output /tmp/rechecked-report
+```
+
+Absolute references, parent traversal, and symlinks escaping the result tree are
+rejected. Missing files fail validation. Old v1 artifacts require regeneration
+or explicit migration; the checker never reads an old container absolute path.

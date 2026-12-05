@@ -790,7 +790,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
 
         pipeline = unit_workflow[unit_workflow.index("\n  unit_tests:") :]
         self.assertIn("needs: prepare", pipeline)
-        self.assertIn("needs.prepare.outputs.has_platforms == 'true'", pipeline)
+        self.assertIn("needs.prepare.outputs.has_legacy_platforms == 'true'", pipeline)
 
     def test_unit_tests_use_host_docker_launcher_after_submodule_checkout(self):
         workflow = (REPO_ROOT / ".github/workflows/unit_tests_common.yml").read_text()

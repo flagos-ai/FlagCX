@@ -75,3 +75,75 @@ ignore_test:
     modes:
     - homogeneous
     reason: MetaX AllReduce and ReduceScatter fail FP32 SUM data verification at 128 MiB; pending diagnosis
+
+# Five-algorithm performance suite; candidate is not a hardware qualification.
+unirunner_perf:
+  debug_level: NONE
+  network_binding:
+    strategy: topology
+    hca_prefix: bnxt_roce
+    hca_pattern: 'bnxt_roce[0-9]+'
+    mpi_environment:
+      OMPI_MCA_pml: ob1
+      OMPI_MCA_btl: self,tcp
+  # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
+  # inconclusive counters are reported separately and do not fail benchmarks.
+  native_network_probe:
+    provider: sysfs_ib_port_data
+  visible_env: MACA_VISIBLE_DEVICES
+  devices:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  environment:
+    FLAGCX_SIGNAL_HOST_ENABLE: '0'
+  perf_cases:
+    '2':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: not_applicable
+        reason: IpcRingAR requires localRanks == nranks
+    '4':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '6':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '7':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '8':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite

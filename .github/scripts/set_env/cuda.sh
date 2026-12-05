@@ -76,6 +76,10 @@ flagcx_ci_configure_suite() {
       # matrix, whose POSIX-FD allocations do not require CUDA IMEX/FABRIC.
       export FLAGCX_VMM_ENABLE=0
       ;;
+    unirunner-perf)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+      ;;
     runner)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;

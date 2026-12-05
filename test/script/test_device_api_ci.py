@@ -90,10 +90,11 @@ int main(int argc, char **argv) {
             result = subprocess.run(
                 ["bash", "-eu", "-c", 'source "$ENV_SCRIPT"'],
                 env={**os.environ, "ENV_SCRIPT": str(ROOT / ".github/scripts/set_env/mthreads.sh"),
-                     "FLAGCX_CI_MUSA_DEVICES": devices}, capture_output=True, text=True,
+                     "FLAGCX_CI_MUSA_DEVICES": devices, "FLAGCX_CI_WORKLOAD": "unittest"},
+                capture_output=True, text=True,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("exactly four", result.stderr)
+            self.assertIn("exactly 4 device IDs", result.stderr)
 
     def test_native_test_kernels_keep_host_cpp_header_flags(self):
         with tempfile.TemporaryDirectory() as directory:

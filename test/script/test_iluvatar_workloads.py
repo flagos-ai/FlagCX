@@ -19,6 +19,8 @@ class IluvatarWorkloadTest(unittest.TestCase):
             root = Path(directory)
             for relative in (
                 ".github/scripts/ci/run_hardware_workload.sh",
+                ".github/scripts/ci/hardware_policy.py",
+                ".github/configs/hardware_workloads.json",
                 ".github/scripts/ci/run_iluvatar_workload.sh",
                 ".github/scripts/ci/run_with_timeout.sh",
                 ".github/scripts/ci/timeouts.sh",

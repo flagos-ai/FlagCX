@@ -206,6 +206,7 @@ sys.exit(29)
     def test_config_and_public_workflows_consume_musa(self):
         config = self.load_mthreads_config()
         self.assertEqual(config["set_env"], ".github/scripts/set_env/mthreads.sh")
+        self.assertEqual(config["legacy_allowed"], "false")
         self.assertEqual(config["ci_image"],
                          "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80")
         dockerfile = (ROOT / ".github/docker/Dockerfile.mthreads-ci").read_text()
@@ -228,6 +229,7 @@ sys.exit(29)
                           "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
+                         "needs.load_config.outputs.legacy_allowed == 'true' && "
                          "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
         self.assertEqual(unit_jobs["unit_test_enflame"]["if"], "inputs.platform == 'enflame'")
         self.assertEqual(unit_jobs["kunlunxin_unit_test"]["if"], "inputs.platform == 'kunlunxin'")
@@ -243,7 +245,7 @@ sys.exit(29)
                 key = "perf-test-experimental-mthreads" if workload == "perf-test-experimental" else f"{prefix}-mthreads"
                 job = jobs[key]
                 self.assertIn("'mthreads'", job["if"])
-                self.assertEqual(job["if"], "contains(fromJSON(inputs.platforms), 'mthreads')")
+                self.assertEqual(job["if"], "contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'mthreads')")
                 self.assertIn("mthreads_runs_on", job["runs-on"])
                 display = "perf-test-experimental" if workload == "perf-test-experimental" else prefix
                 self.assertEqual(job["name"], f"{display} (musa)")
@@ -258,7 +260,7 @@ sys.exit(29)
                 self.assertTrue(any(step.get("if") == "always()" and "upload-artifact" in step.get("uses", "") for step in job["steps"]))
             self.assertIn("MTHREADS_RESULT", jobs[completion]["env"])
 
-    def test_mtml_injection_arguments_reach_docker_creation(self):
+    def test_disabled_musa_legacy_jobs_never_reach_docker_creation(self):
         config = self.load_mthreads_config()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -285,12 +287,9 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                         ["bash", str(CI / "run_hardware_container.sh"),
                          "mthreads", workload, suite],
                         env=env, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    calls = [json.loads(line) for line in capture.read_text().splitlines()]
-                    run = next(args for args in calls if args[:2] == ["container", "run"])
-                    options = run[:run.index(config["ci_image"])]
-                    self.assertIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
-                    self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("disabled for mthreads", result.stderr)
+                    self.assertEqual(capture.read_text(), "")
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
         policy = json.loads(config["ignore_test"])

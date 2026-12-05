@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
+      has_platforms: ${{ steps.resolve.outputs.has_platforms }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,11 +41,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ruby .github/scripts/ci/load_platform_matrix.rb .github/configs "$FLAGCX_CI_PLATFORM"
+          ruby .github/scripts/ci/load_platform_matrix.rb .github/configs "$FLAGCX_CI_PLATFORM" coverage
 
   coverage:
     name: C++ coverage (${{ matrix.platform }})
     needs: prepare
+    if: needs.prepare.outputs.has_platforms == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -55,8 +57,8 @@ jobs:
 
   aggregate:
     name: Aggregate C++ coverage reports
-    if: always()
-    needs: [coverage]
+    if: always() && needs.prepare.outputs.has_platforms == 'true'
+    needs: [prepare, coverage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

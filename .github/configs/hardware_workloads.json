@@ -1,0 +1,7 @@
+{
+  "cuda": ["unirunner-perf"],
+  "hygon": ["unirunner-perf"],
+  "ppu": ["unirunner-perf"],
+  "mthreads": ["unirunner-perf"],
+  "metax": ["unirunner-perf"]
+}

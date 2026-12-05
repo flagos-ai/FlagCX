@@ -58,3 +58,73 @@ unit_test_suites:
 
 # Platform exclusions; every entry must document its reason.
 ignore_test: {}
+
+# Five-algorithm performance suite; candidate is not a hardware qualification.
+unirunner_perf:
+  network_binding:
+    strategy: pci_distance
+    hca_pattern: 'mlx5_[0-9]+'
+  # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
+  # inconclusive counters are reported separately and do not fail benchmarks.
+  native_network_probe:
+    provider: sysfs_ib_port_data
+  visible_env: CUDA_VISIBLE_DEVICES
+  devices:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  environment:
+    FLAGCX_IB_HCA: mlx5
+    NCCL_IB_HCA: mlx5
+    NCCL_NVLS_ENABLE: '0'
+    FLAGCX_ENABLE_TOPO_DETECT: 'TRUE'
+  perf_cases:
+    '2':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: not_applicable
+        reason: IpcRingAR requires localRanks == nranks
+    '4':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '6':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '7':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite
+    '8':
+      intra:
+        status: candidate
+        reason: Existing four-rank experimental coverage; eight-rank size range requires
+          this suite
+      simulated-2x4:
+        status: candidate
+        reason: Validate simulated nodes, NET route, correctness and full size range
+          in this suite

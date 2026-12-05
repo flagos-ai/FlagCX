@@ -22,6 +22,10 @@ platforms:
   enflame:
     enabled: true
 shared_paths_watch:
+  - .github/configs/hardware_workloads.json
+  - .github/scripts/ci/hardware_policy.*
+  - .github/configs/unirunner_perf_cases.yml
+  - .github/scripts/ci/*unirunner_perf*
   - .github/workflows/**
   - .github/configs/platforms.yml
   - .github/scripts/ci/check_adaptor_gpu_tests.py

@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "json"
+require_relative "hardware_policy"
 require "yaml"
 
 config_dir = ARGV.fetch(0, ".github/configs")
@@ -80,6 +81,9 @@ platforms = config_files.map do |path|
   }
 end
 
+workload = ARGV[2]
+platforms.select! { |entry| HardwarePolicy.allowed?(entry.fetch("platform"), workload) } if workload
+
 duplicates = platforms.group_by { |platform| platform.fetch("platform") }
                       .select { |_name, entries| entries.length > 1 }
 abort "Duplicate platform configs: #{duplicates.keys.join(', ')}" unless duplicates.empty?
@@ -90,5 +94,6 @@ puts matrix
 if ENV["GITHUB_OUTPUT"] && !ENV["GITHUB_OUTPUT"].empty?
   File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |output|
     output.puts "matrix=#{matrix}"
+    output.puts "has_platforms=#{!platforms.empty?}"
   end
 end

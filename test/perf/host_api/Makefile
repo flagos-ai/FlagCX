@@ -16,7 +16,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) $(PERF_INCLUDE) $(MPI_INCLUDE) \
     -I$(PROJECT_ROOT)/flagcx/core -I$(PROJECT_ROOT)/flagcx/service \
     -I$(PROJECT_ROOT)
 
-ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
+ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK) -ldl
 
 ifeq ($(USE_KUNLUNXIN), 1)
 ALL_LINK += -L$(CCL_LIB) -Wl,-rpath,$(CCL_LIB) $(CCL_LINK) \
@@ -35,10 +35,15 @@ PERF_REDUCE_CHECK_BINS := $(addprefix $(BINDIR)/perf_,\
     allreduce reduce reducescatter)
 $(PERF_REDUCE_CHECK_BINS): perf_reduce_check.h
 
-$(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS)
+$(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS) $(PROJECT_ROOT)/test/include/perf_suite.h $(PROJECT_ROOT)/test/include/perf_suite_stats.h $(PROJECT_ROOT)/test/include/perf_suite_probe.h
 	@mkdir -p $(BINDIR)
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $< $(COMMON_SRCS) $(ALL_INCLUDES) $(ALL_LINK)
+
+# CI preflight helper is deliberately excluded from the legacy perf sweep.
+$(BINDIR)/perf_topology: unirunner_perf_topology.cpp
+	@mkdir -p $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(ALL_INCLUDES) $(ALL_LINK)
 
 clean:
 	@rm -rf $(BUILDDIR)

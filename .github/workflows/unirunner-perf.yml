@@ -1,0 +1,122 @@
+name: UniRunner Performance
+
+on:
+  workflow_call:
+    inputs:
+      platforms:
+        required: true
+        type: string
+      repository:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      profile:
+        default: full
+        type: string
+      topology:
+        default: both
+        type: string
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "all or comma-separated cuda,hygon,ppu,mthreads,metax"
+        default: all
+        type: string
+      profile:
+        description: "Full 64 KiB to 4 GiB scan or an explicitly smaller smoke run"
+        default: full
+        type: choice
+        options: [full, smoke]
+      topology:
+        default: both
+        type: choice
+        options: [both, intra, simulated-2x4]
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_platforms: ${{ steps.plan.outputs.has_platforms }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+      - id: plan
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          TOPOLOGY: ${{ inputs.topology }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          case "$PROFILE" in full|smoke) ;; *) exit 2 ;; esac
+          ruby .github/scripts/ci/prepare_unirunner_perf.rb "$PLATFORMS" "$TOPOLOGY"
+
+  benchmark:
+    needs: prepare
+    if: needs.prepare.outputs.has_platforms == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Checkout submodules
+        run: bash .github/scripts/ci/checkout_submodules.sh
+      - name: Run five-algorithm performance suite
+        env:
+          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_DOCKER_ARGS: ${{ matrix.docker_args }}
+          FLAGCX_CI_SET_ENV: ${{ matrix.set_env }}
+          FLAGCX_CI_UNIRUNNER_CONFIG: ${{ matrix.config }}
+          FLAGCX_CI_UNIRUNNER_PROFILE: ${{ inputs.profile }}
+          FLAGCX_CI_UNIRUNNER_TOPOLOGY: ${{ matrix.topology }}
+          FLAGCX_CI_WORKLOAD_TIMEOUT: 90m
+          FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
+          FLAGCX_CI_CONTAINER_NAME: flagcx-unirunner-perf-${{ matrix.platform }}-${{ matrix.topology }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          bash .github/scripts/ci/run_hardware_container.sh "${{ matrix.platform }}" unirunner-perf
+      - name: Cleanup
+        if: always()
+        env:
+          CONTAINER: flagcx-unirunner-perf-${{ matrix.platform }}-${{ matrix.topology }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: unirunner-perf-${{ matrix.platform }}-${{ matrix.topology }}-${{ inputs.profile }}-${{ github.run_attempt }}
+          path: .ci-logs/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  complete:
+    if: always()
+    needs: [prepare, benchmark]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PREPARE: ${{ needs.prepare.result }}
+          REQUIRED: ${{ needs.prepare.outputs.has_platforms }}
+          BENCHMARK: ${{ needs.benchmark.result }}
+        run: |
+          [[ "$PREPARE" == success ]]
+          if [[ "$REQUIRED" == true ]]; then
+            [[ "$BENCHMARK" == success ]]
+          else
+            [[ "$BENCHMARK" == skipped ]]
+          fi

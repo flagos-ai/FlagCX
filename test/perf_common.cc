@@ -1,6 +1,7 @@
 #include "perf_common.h"
 #include "comm.h"
 #include "global_comm.h"
+#include "perf_suite.h"
 #include "transport.h"
 #include <algorithm>
 #include <cmath>
@@ -503,6 +504,9 @@ void perfSetup(PerfContext &ctx, int argc, char **argv,
     }
   }
 
+  if (perfSuiteEnabled())
+    perfSuiteSetup(ctx);
+
   // Create stream
   PERF_CHECK(ctx.devHandle->streamCreate(&ctx.stream));
 
@@ -515,6 +519,10 @@ void perfSetup(PerfContext &ctx, int argc, char **argv,
     bufSizeFn(ctx, sBufSize, rBufSize);
   }
   size_t hBufSize = ctx.maxBytes; // host buffer always maxBytes
+  if (perfSuiteEnabled()) {
+    hBufSize = std::min<size_t>(ctx.maxBytes, size_t{4} << 20);
+    perfSuiteMemoryCheck(ctx, sBufSize, rBufSize, hBufSize);
+  }
 
   // Allocate buffers
   ctx.sendbuff = nullptr;
@@ -563,6 +571,8 @@ void perfTeardown(PerfContext &ctx) {
 }
 
 void perfWarmup(PerfContext &ctx, PerfCollFn fn) {
+  if (perfSuiteEnabled())
+    return; // The suite initializes and warms each single-size invocation.
   const size_t elementSize = ctx.typeSize;
   // Warmup for large size
   size_t largeCount = ctx.maxBytes / elementSize;
@@ -616,6 +626,10 @@ static void perfForEachCase(PerfContext &ctx, bool iterateOps, Fn runCase) {
 void perfBenchmarkLoop(PerfContext &ctx, PerfCollFn collFn,
                        PerfBwFactorFn bwFactorFn, PerfDataInitFn dataInitFn,
                        PerfPostIterFn postIterFn, bool iterateOps) {
+  if (perfSuiteEnabled()) {
+    perfSuiteBenchmark(ctx, collFn);
+    return;
+  }
   if (ctx.stepFactor <= 1) {
     perfAbort("stepFactor must be greater than 1", __FILE__, __LINE__);
   }

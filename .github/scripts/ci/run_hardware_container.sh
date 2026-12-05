@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: $0 <platform> <unittest|torch-api|perf|perf-test-experimental> [unit-test-suite]" >&2
+  echo "Usage: $0 <platform> <unittest|torch-api|perf|perf-test-experimental|unirunner-perf> [unit-test-suite]" >&2
   exit 2
 fi
 
@@ -18,7 +18,7 @@ case "$workload" in
       exit 2
     fi
     ;;
-  torch-api|perf|perf-test-experimental)
+  torch-api|perf|perf-test-experimental|unirunner-perf)
     if [[ -n "$suite" ]]; then
       echo "The $workload workload does not accept a unit-test suite." >&2
       exit 2
@@ -32,8 +32,13 @@ esac
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 project_root=$(cd "$script_dir/../../.." && pwd -P)
+python3 "$project_root/.github/scripts/ci/hardware_policy.py" check "$workload" "$platform"
 source "$script_dir/timeouts.sh"
-workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
+default_workload_timeout=60m
+if [[ "$workload" == unirunner-perf ]]; then
+  default_workload_timeout=90m
+fi
+workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-$default_workload_timeout}
 if [[ "$workload" == unittest && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
   workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
 fi
@@ -62,6 +67,25 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
     docker_args+=(--env "$proxy_var")
   fi
 done
+
+
+# The performance suite needs all eight runtime devices and, for 4+4,
+# permission to isolate UTS hostnames. Existing workloads keep their settings.
+if [[ "$workload" == unirunner-perf ]]; then
+  : "${FLAGCX_CI_UNIRUNNER_CONFIG:?Export the platform suite configuration}"
+  for suite_var in FLAGCX_CI_UNIRUNNER_CONFIG FLAGCX_CI_UNIRUNNER_PROFILE FLAGCX_CI_UNIRUNNER_TOPOLOGY; do
+    if [[ -n "${!suite_var:-}" ]]; then
+      docker_args+=(--env "$suite_var")
+    fi
+  done
+  if [[ "${FLAGCX_CI_UNIRUNNER_TOPOLOGY:-both}" != intra ]]; then
+    docker_args+=(--cap-add=SYS_ADMIN)
+  fi
+  if [[ "$platform" == mthreads ]]; then
+    suite_devices=$(python3 -c 'import json,os; print(",".join(map(str,json.loads(os.environ["FLAGCX_CI_UNIRUNNER_CONFIG"])["devices"])))')
+    docker_args+=(--env "MTHREADS_VISIBLE_DEVICES=$suite_devices")
+  fi
+fi
 
 # These controls affect the shared UniRunner sweep inside the managed container.
 if [[ "$workload" == perf-test-experimental ]]; then
@@ -191,6 +215,14 @@ if [[ "$platform" == "ascend" ]]; then
   fi
 fi
 
+# Performance jobs on multiple runner registrations of the same physical host
+# must not measure each other. The lock also covers legacy perf workloads.
+if [[ "$workload" == perf || "$workload" == perf-test-experimental || "$workload" == unirunner-perf ]]; then
+  exec 8>/var/lock/flagcx-performance.lock
+  lock_timeout=$(flagcx_ci_limit_timeout "$workload_timeout")
+  flock --exclusive --wait "${lock_timeout%s}" 8
+fi
+
 workload_attempted=1
 FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform container" \
   bash "$script_dir/run_with_timeout.sh" docker container run --rm \
@@ -207,6 +239,7 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
   --env FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_MPI_TIMEOUT" \
   --env FLAGCX_CI_LOG_DIR=/ci-logs \
+  --env FLAGCX_CI_WORKLOAD_TIMEOUT="$workload_timeout" \
   --env FLAGCX_CI_WORKLOAD_DEADLINE="$FLAGCX_CI_WORKLOAD_DEADLINE" \
   --env FLAGCX_CI_TEST_MAX_ATTEMPTS=1 \
   --env FLAGCX_CI_TORCH_COVERAGE="${FLAGCX_CI_TORCH_COVERAGE:-0}" \
