@@ -83,4 +83,55 @@ TEST(TopoUnknownNuma, SameHostCanReachNicWithoutConnectingOtherHost) {
   EXPECT_EQ(netDev, 3);
 }
 
+
+// A parent can be moved when an earlier child is removed from the PCI array.
+// The flattening pass must re-resolve the parent before processing another
+// child, and the first PCI node must not be skipped on restart.
+TEST(TopoSplitPciSwitch, CompactionAndRestartPreserveLinks) {
+  flagcxXml *rawXml = nullptr;
+  ASSERT_EQ(xmlAlloc(&rawXml, 2), flagcxSuccess);
+  std::unique_ptr<flagcxXml, decltype(&std::free)> xml(rawXml, &std::free);
+  flagcxXmlNode *system = nullptr;
+  ASSERT_EQ(xmlAddNode(xml.get(), nullptr, "system", &system), flagcxSuccess);
+  ASSERT_EQ(addCpuXml(xml.get(), system, "11", "0"), flagcxSuccess);
+
+  flagcxTopoServer *rawTopo = nullptr;
+  ASSERT_EQ(flagcxTopoGetServerTopoFromXml(xml.get(), &rawTopo, 0x11),
+            flagcxSuccess);
+  std::unique_ptr<flagcxTopoServer, decltype(&flagcxTopoFree)> topo(
+      rawTopo, &flagcxTopoFree);
+  flagcxTopoNode *first = nullptr, *child1 = nullptr, *parent = nullptr;
+  flagcxTopoNode *child2 = nullptr, *apu1 = nullptr, *apu2 = nullptr;
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &first, PCI, 1), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &child1, PCI, 2), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &parent, PCI, 3), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &child2, PCI, 4), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu1, APU, 5), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu2, APU, 6), flagcxSuccess);
+
+  // Gen5 encodes the base and subordinate switch levels separately.
+  parent->pci.device = 0x1000c03010000000ULL;
+  child1->pci.device = 0x1000c03010001000ULL;
+  child2->pci.device = 0x1000c03010001000ULL;
+  ASSERT_EQ(connectBothWays(parent, child1), flagcxSuccess);
+  ASSERT_EQ(connectBothWays(parent, child2), flagcxSuccess);
+  ASSERT_EQ(connectBothWays(child1, apu1), flagcxSuccess);
+  ASSERT_EQ(connectBothWays(child2, apu2), flagcxSuccess);
+
+  ASSERT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
+  ASSERT_EQ(topo->nodes[PCI].count, 2);
+  flagcxTopoNode *flattened = nullptr;
+  ASSERT_EQ(flagcxTopoGetNode(topo.get(), &flattened, PCI, 3), flagcxSuccess);
+  ASSERT_NE(flattened, nullptr);
+  EXPECT_EQ(flattened->nlinks, 2);
+  EXPECT_EQ(apu1->nlinks, 1);
+  EXPECT_EQ(apu2->nlinks, 1);
+  EXPECT_EQ(apu1->links[0].remNode, flattened);
+  EXPECT_EQ(apu2->links[0].remNode, flattened);
+  EXPECT_FLOAT_EQ(apu1->links[0].bw, PCI_BW);
+  EXPECT_FLOAT_EQ(apu2->links[0].bw, PCI_BW);
+  EXPECT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
+  EXPECT_EQ(topo->nodes[PCI].count, 2);
+}
+
 } // namespace
