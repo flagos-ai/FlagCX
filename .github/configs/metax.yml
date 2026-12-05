@@ -78,11 +78,11 @@ ignore_test:
 
 # Five-algorithm performance suite; candidate is not a hardware qualification.
 unirunner_perf:
-  # Temporary diagnostics for RingAG and native communicator initialization.
-  debug_level: TRACE
+  debug_level: NONE
   network_binding:
-    strategy: pci_distance
-    hca_pattern: 'bnxt_roce[0-9]+|bnxt_re_bond[0-9]+'
+    strategy: topology
+    hca_prefix: bnxt_roce
+    hca_pattern: 'bnxt_roce[0-9]+'
     mpi_environment:
       OMPI_MCA_pml: ob1
       OMPI_MCA_btl: self,tcp

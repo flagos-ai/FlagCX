@@ -100,7 +100,8 @@ ignore_test:
 # Five-algorithm performance suite; candidate is not a hardware qualification.
 unirunner_perf:
   network_binding:
-    strategy: pci_distance
+    strategy: topology
+    hca_prefix: vsolar
     hca_pattern: 'vsolar_[0-9]+'
   # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
   # inconclusive counters are reported separately and do not fail benchmarks.

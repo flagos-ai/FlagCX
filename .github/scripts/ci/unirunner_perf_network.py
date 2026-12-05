@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve two explicit GPU/NIC bindings from the running host's PCI topology."""
+"""Inventory GPU/NIC topology and resolve the configured NIC visibility policy."""
 
 from copy import deepcopy
 import json
@@ -36,7 +36,9 @@ def resolve_bindings(config, inventory, sys_root=Path('/sys')):
         gpu_paths.append(path.resolve())
     candidates = []
     for hca in sorted((sys_root / 'class/infiniband').glob('*')):
-        if not re.fullmatch(policy['hca_pattern'], hca.name) or not (hca / 'device').is_dir():
+        matches = (hca.name.startswith(policy['hca_prefix']) if policy['strategy'] == 'topology'
+                   else re.fullmatch(policy['hca_pattern'], hca.name))
+        if not matches or not (hca / 'device').is_dir():
             continue
         for port in sorted((hca / 'ports').glob('*')):
             try:
@@ -68,6 +70,18 @@ def resolve_bindings(config, inventory, sys_root=Path('/sys')):
                                    available_counter_files=available,
                                    costs=[sum(pci_distance(p, pci_path) for p in gpu_paths[n:n+4]) for n in (0, 4)],
                                    counters=counters))
+    if policy['strategy'] == 'topology':
+        if not candidates:
+            raise ValueError('Topology selection requires an active matching HCA with PCI topology')
+        # Both logical nodes see the same pool. FlagCX/native topology picks
+        # the actual NIC; this inventory must not claim a particular choice.
+        ports = [dict(hca=c['hca'], port=c['port']) for c in candidates]
+        nodes = [dict(node=node, devices=config['devices'][node*4:node*4+4],
+                      gpu_pcis=[d['pci'].lower() for d in devices[node*4:node*4+4]],
+                      hcas=deepcopy(ports)) for node in range(2)]
+        config['resolved_network_binding'] = dict(
+            strategy='topology', hca_prefix=policy['hca_prefix'], nodes=nodes, candidates=candidates)
+        return config
     if policy['strategy'] == 'explicit':
         selected = []
         for node in config['node_environment']:

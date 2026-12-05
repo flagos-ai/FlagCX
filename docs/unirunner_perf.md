@@ -58,11 +58,12 @@ IpcRingAR's simulated topology is always `not_applicable`.
 PPU intra is temporarily disabled by CI policy for all five selectors and is
 listed in the exclusions. Its full scan runs 102 simulated-2x4 cases using
 devices `0,1,2,3` for node 0 and `8,9,10,11` for node 1. Both the workflow
-matrix and direct manifest generation honor these exclusions. NIC selection
-uses the PCI identities of these selected devices.
+matrix and direct manifest generation honor these exclusions. Runtime NIC
+topology discovery uses the PCI identities of these selected devices.
 
 Edit the platform's eight distinct physical `devices` IDs and network settings
-to match its hardware. Hygon uses its connected `shca_0` / `shca_3` rails.
+to match its hardware. PPU, MUSA, Hygon and MetaX use the same platform NIC
+prefix for both simulated nodes.
 PPU retains ACCL/BAREX and disables external PCCL kernels. MetaX keeps its
 interface/GID/HCA selection and `FLAGCX_SIGNAL_HOST_ENABLE=0`. MUSA's new
 workload exposes eight devices at both the container runtime and SDK levels;
@@ -88,24 +89,34 @@ connectors. IpcRingAR uses its own intra-node IPC ring. The native intra result
 reports the scope `node_mapping`; it does not claim per-edge transport inspection.
 For simulated nodes, the suite builds `perf_topology` and queries the native
 GPU SDK for the eight visible ordinals and physical PCI IDs without MPI or a
-collective communicator. It resolves PCI paths and ACTIVE HCA ports from sysfs.
-Hygon keeps its explicit `shca_0` / `shca_3` pairing; the other platforms choose
-a pair of distinct active HCAs that minimizes the summed PCI tree distance to
-each four-GPU group. Ties are deterministic. This establishes a locality-based
-candidate; the subsequent native preflight checks collective execution and
-correctness with this configuration. An
-`explicit` strategy with two `node_environment` HCA selections can override the
-choice for fabrics with a known connected pair.
+collective communicator. It inventories PCI paths and ACTIVE HCA ports from
+sysfs. PPU, MUSA, Hygon and MetaX use `strategy: topology`: both app contexts
+receive the same family prefix, and FlagCX/native topology selects actual NICs.
+CI does not reduce the pool to one HCA per node or require different HCA names
+for the two simulated nodes.
 
-Each app context receives its own `FLAGCX_IB_HCA` and native CCL HCA filters,
-including the port. PPU also exports `ACCL_USE_NICS`, matching the existing
-BAREX selector. The native libraries still need to honor their configured
-filters; aggregate traffic evidence does not claim per-edge SDK introspection.
-There is no fallback to exposing every HCA to both groups. Missing GPU PCI
-topology or fewer than two usable NICs fails before measurement.
+| Platform | FLAGCX_IB_HCA in both contexts | Native HCA filter |
+| --- | --- | --- |
+| PPU | vsolar | PCCL_IB_HCA=vsolar; NCCL compatibility filter also set |
+| MUSA | mlx5 | MCCL_IB_HCA=mlx5 |
+| Hygon | shca | NCCL_IB_HCA=shca |
+| MetaX | bnxt_roce | MCCL_IB_HCA=bnxt_roce |
+
+These values use prefix matching, with no literal leading `=`. Both native and
+UniRunner receive the same filter. PPU additionally expands matching ACTIVE
+NICs to the same full device-name list in `ACCL_USE_NICS` for both contexts,
+so BAREX can select through its topology without relying on ACCL prefix syntax.
+The inventory describes visible candidates, not a claim that every candidate
+is used or that a specific rank selected one. Missing GPU PCI topology or no
+matching ACTIVE HCA fails before measurement. The native preflights validate
+collective execution and correctness; link ACTIVE alone does not prove peer
+reachability. CUDA retains the legacy per-node single-HCA policy. Existing
+`explicit` and `pci_distance` policies and archived single-HCA artifacts remain
+supported.
 
 `gpu-inventory.json` and `network-binding.json` retain the physical identities,
-per-group selections, candidate distances, counter paths and read failures.
+per-group GPU mappings, shared candidate pools, PCI distances, counter paths
+and read failures.
 The manifest and every network case retain the resolved mapping; the checker
 matches the measured rank PCI IDs against it. MetaX simulated nodes use
 `OMPI_MCA_pml=ob1` and `OMPI_MCA_btl=self,tcp` at the launcher and both app
@@ -123,7 +134,7 @@ preflights do not change the default full profile or its expected measurements.
 
 For native simulated nodes, a dedicated collective probe after warmup samples
 standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units). Rank zero
-samples the union of both bound HCA ports through `FLAGCX_PERF_PROBE_HCAS`,
+samples the union of visible candidate ports through `FLAGCX_PERF_PROBE_HCAS`,
 independently of its own data-path HCA. If the initial counter read is unavailable,
 rank zero broadcasts this to every rank and all ranks skip the extra probe
 collectives and idle windows. When readable, at least 64 MiB of collective
@@ -133,7 +144,7 @@ thresholds are recomputed offline.
 
 These counters are auxiliary diagnostics and never determine benchmark
 PASS/FAIL. Missing/unreadable counters yield `UNAVAILABLE`; reset counters,
-incomplete coverage of the two bound ports, insufficient traffic or idle noise
+incomplete coverage of the configured port pool, insufficient traffic or idle noise
 yield `NOT_VERIFIED`. `VERIFIED` means the recorded aggregate port activity met
 the diagnostic checks; it does not prove each collective edge used that port.
 Malformed measurement/diagnostic records still fail validation. Results preserve
@@ -167,13 +178,9 @@ physical servers.
 FlagCX defaults to `FLAGCX_DEBUG=NONE` from initialization to exit. Inherited
 `FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*` and `PCCL_DEBUG*` settings are removed;
 native libraries use `DEBUG=WARN` for error reporting, overriding any INFO
-default from SDK configuration files. MetaX currently sets the explicit platform
-option `debug_level: TRACE`, which enables `FLAGCX_DEBUG=TRACE` and
-`FLAGCX_DEBUG_SUBSYS=ALL` for native preflights and all benchmark app contexts.
-These diagnostic runs include trace logging during timing; their summaries
-identify the resulting logging overhead. Remove the option or set it to `NONE`
-to restore performance measurements with logging disabled. Other platforms
-retain logging disabled. No debug-file configuration is enabled.
+default from SDK configuration files. All five platforms, including MetaX,
+keep FlagCX logging disabled for native preflights and benchmark app contexts.
+No debug-file configuration is enabled.
 Actual uniRunner selector and homoRunner operation
 are captured inside the dispatch functions during warmup. Every rank checks
 the evidence, then capture is disabled before measurement. Statistics and

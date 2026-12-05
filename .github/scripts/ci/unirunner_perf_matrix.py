@@ -51,9 +51,17 @@ def validate_config(platform, config):
                 if key != "FLAGCX_CI_EXPECT_NET_ADAPTOR":
                     raise ValueError(f"Platform environment cannot override case identity: {key}")
     binding = config.get("network_binding", {})
-    if binding.get("strategy") not in {"explicit", "pci_distance"} or not binding.get("hca_pattern"):
+    if binding.get("strategy") not in {"explicit", "pci_distance", "topology"} or not binding.get("hca_pattern"):
         raise ValueError("Explicit network binding policy is required")
     re.compile(binding["hca_pattern"])
+    if binding["strategy"] == "topology":
+        if (not isinstance(binding.get("hca_prefix"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_]+", binding["hca_prefix"])):
+            raise ValueError("Topology selection requires a plain HCA prefix")
+        overrides = [config.get("environment", {}), *config.get("node_environment", [{}, {}])]
+        if any(key in values for values in overrides for key in
+               ("FLAGCX_IB_HCA", "NCCL_IB_HCA", "MCCL_IB_HCA", "PCCL_IB_HCA", "ACCL_USE_NICS")):
+            raise ValueError("Topology HCA prefix cannot be overridden by platform/node environment")
     mpi_env = binding.get("mpi_environment", {})
     if (not isinstance(mpi_env, dict) or set(mpi_env) - {"OMPI_MCA_pml", "OMPI_MCA_btl", "OMPI_MCA_osc"}
             or any(not isinstance(v, str) or any(c in v for c in "\r\n\0") for v in mpi_env.values())):
@@ -116,10 +124,10 @@ def clean_environment(environ):
     result = dict(environ)
     for key in list(result):
         native_override = any(key == prefix + suffix for prefix in ("NCCL", "MCCL", "PCCL")
-                              for suffix in ("_ALGO", "_PROTO", "_NET", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
+                              for suffix in ("_ALGO", "_PROTO", "_NET", "_IB_HCA", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
         if (native_override or key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_CI_EXPECT_", "FLAGCX_PERF_"))
                 or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
-                           "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
+                           "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_IB_HCA", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
                            "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID", "FLAGCX_USE_TUNER",
                            "FLAGCX_CUSTOM_OP_ENABLE", "ACCL_USE_NICS")):
             result.pop(key)
@@ -171,17 +179,31 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
                 env.setdefault(prefix + "_IB_HCA", hca)
         probe = config.get("native_network_probe", {})
         env["FLAGCX_PERF_NATIVE_PROBE"] = probe.get("provider", "unavailable")
+        policy = config["network_binding"]
+        if policy["strategy"] == "topology":
+            # No exact-match marker or per-node NIC pin: each library selects
+            # from the same device-family prefix using its own GPU topology.
+            for prefix in ("FLAGCX", "NCCL", "MCCL", "PCCL"):
+                env[prefix + "_IB_HCA"] = policy["hca_prefix"]
         binding = config.get("resolved_network_binding") if run["topology"] == "simulated-2x4" else None
         if binding:
             selected = binding["nodes"][node]
-            hca = f"={selected['hca']}:{selected['port']}"
-            env["FLAGCX_IB_HCA"] = hca
-            for prefix in ("NCCL", "MCCL", "PCCL"):
-                env[prefix + "_IB_HCA"] = hca
-            if manifest["platform"] == "ppu":
-                env["ACCL_USE_NICS"] = selected["hca"]
+            if policy["strategy"] == "topology":
+                ports = selected["hcas"]
+                if manifest["platform"] == "ppu":
+                    # ACCL consumes device names, so expand the common prefix
+                    # into the same full pool for both nodes, without pinning.
+                    env["ACCL_USE_NICS"] = ",".join(dict.fromkeys(p["hca"] for p in ports))
+            else:
+                hca = f"={selected['hca']}:{selected['port']}"
+                env["FLAGCX_IB_HCA"] = hca
+                for prefix in ("NCCL", "MCCL", "PCCL"):
+                    env[prefix + "_IB_HCA"] = hca
+                if manifest["platform"] == "ppu":
+                    env["ACCL_USE_NICS"] = selected["hca"]
+                ports = binding["nodes"]
             env["FLAGCX_PERF_PROBE_HCAS"] = "=" + ",".join(
-                f"{entry['hca']}:{entry['port']}" for entry in binding["nodes"])
+                dict.fromkeys(f"{p['hca']}:{p['port']}" for p in ports))
         if run["topology"] == "simulated-2x4":
             env.update(config["network_binding"].get("mpi_environment", {}))
         if run["runner"] == "uni":

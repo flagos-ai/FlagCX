@@ -14,6 +14,24 @@ import sys
 RANK = re.compile(r"FLAGCX_PERF_RANK rank=(\d+) pci=(\S+) local_ranks=(\d+) host_hash=(\d+)")
 
 
+def node_ports(node):
+    """Read a shared candidate pool or an archived single-HCA binding."""
+    entries = node.get("hcas", [node])
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Invalid network port pool")
+    ports = set()
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("hca"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", entry["hca"])
+                or type(entry.get("port")) is not int or entry["port"] <= 0):
+            raise ValueError("Invalid network port identity")
+        identity = (entry["hca"], entry["port"])
+        if identity in ports:
+            raise ValueError("Duplicate network port identity")
+        ports.add(identity)
+    return ports
+
+
 def artifact_path(artifact_root, reference):
     """Only portable relative references inside the downloaded result tree."""
     path = Path(reference)
@@ -96,13 +114,13 @@ def validate_native_probe(probe, run):
     if reset:
         return diagnostic("NOT_VERIFIED", "Native data counter reset or wrapped")
     if run.get("network_binding"):
-        expected_ports = {(n["hca"], n["port"]) for n in run["network_binding"]}
+        expected_ports = set().union(*(node_ports(n) for n in run["network_binding"]))
         actual_ports = set()
         for counter in counters:
             parts = counter["path"].split("/")
             actual_ports.add((parts[4], int(parts[6])))
         if actual_ports != expected_ports:
-            return diagnostic("NOT_VERIFIED", "Native probe does not cover exactly both bound HCA ports")
+            return diagnostic("NOT_VERIFIED", "Native probe does not cover the configured HCA port pool")
     if active < max(1 << 20, iterations * run["comm_bytes"] // 16):
         return diagnostic("NOT_VERIFIED", "Native data activity is insufficient")
     if idle * seconds / idle_seconds > active * 0.1:
@@ -142,9 +160,12 @@ def validate_measurement(run, text):
     if run.get("network_binding"):
         nodes = run["network_binding"]
         if (intra or len(nodes) != 2 or [n.get("node") for n in nodes] != [0, 1]
-                or nodes[0]["hca"] == nodes[1]["hca"]
                 or [r[1].lower() for r in ranks] != [pci for n in nodes for pci in n["gpu_pcis"]]):
             raise ValueError("Measured GPU identities differ from the resolved GPU/NIC mapping")
+        for node in nodes:
+            node_ports(node)
+        if all("hcas" not in n for n in nodes) and nodes[0]["hca"] == nodes[1]["hca"]:
+            raise ValueError("Archived node bindings must use distinct HCA devices")
     times = value.get("rank_times", [])
     if len(times) != 8 or any(not isinstance(t, (float, int)) or not math.isfinite(t) or t <= 0 for t in times):
         raise ValueError("Invalid per-rank timing")

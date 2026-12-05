@@ -72,7 +72,8 @@ ignore_test:
 # Five-algorithm performance suite; candidate is not a hardware qualification.
 unirunner_perf:
   network_binding:
-    strategy: explicit
+    strategy: topology
+    hca_prefix: shca
     hca_pattern: 'shca_[0-9]+'
   # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
   # inconclusive counters are reported separately and do not fail benchmarks.
@@ -90,8 +91,6 @@ unirunner_perf:
   - 7
   environment:
     HSA_FORCE_FINE_GRAIN_PCIE: '1'
-    FLAGCX_IB_HCA: shca_0,shca_3
-    NCCL_IB_HCA: shca_0,shca_3
   perf_cases:
     '2':
       intra:
@@ -137,8 +136,3 @@ unirunner_perf:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
-  node_environment:
-  - FLAGCX_IB_HCA: shca_0
-    NCCL_IB_HCA: shca_0
-  - FLAGCX_IB_HCA: shca_3
-    NCCL_IB_HCA: shca_3

@@ -100,6 +100,17 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 matrix.make_manifest("cuda", config)
 
+    def test_topology_prefix_rejects_exact_matching_and_node_pins(self):
+        for mutate in (lambda c: c['network_binding'].update(hca_prefix='=mlx5'),
+                       lambda c: c['network_binding'].update(hca_prefix='mlx5_0,mlx5_1'),
+                       lambda c: c['network_binding'].update(hca_prefix=''),
+                       lambda c: c['environment'].update(FLAGCX_IB_HCA='shca_0'),
+                       lambda c: c.update(node_environment=[{'MCCL_IB_HCA': 'bnxt_roce0'}, {}])):
+            config = self.config('metax')
+            mutate(config)
+            with self.assertRaises(ValueError):
+                matrix.make_manifest('metax', config)
+
     def test_platform_specific_exclusion_does_not_affect_other_platforms(self):
         config = self.config("metax")
         config["perf_cases"]["8"]["simulated-2x4"] = dict(status="unsupported", reason="test transport limitation")
@@ -132,18 +143,15 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
 
-    def test_metax_trace_is_explicit_and_reported(self):
+    def test_all_platforms_disable_trace(self):
         for platform in sorted(matrix.PLATFORMS):
             plan = matrix.make_manifest(platform, self.config(platform), "smoke")
             for run in plan["runs"]:
                 command = matrix.command_for(run, plan, Path("/ci-logs/case"))
-                if platform == "metax":
-                    contexts = 1 if run["topology"] == "intra" else 2
-                    self.assertEqual(command.count("FLAGCX_DEBUG=TRACE"), contexts)
-                    self.assertEqual(command.count("FLAGCX_DEBUG_SUBSYS=ALL"), contexts)
-                else:
-                    self.assertIn("FLAGCX_DEBUG=NONE", command)
-                    self.assertNotIn("FLAGCX_DEBUG=TRACE", command)
+                contexts = 1 if run["topology"] == "intra" else 2
+                self.assertEqual(command.count("FLAGCX_DEBUG=NONE"), contexts)
+                self.assertNotIn("FLAGCX_DEBUG=TRACE", command)
+                self.assertNotIn("FLAGCX_DEBUG_SUBSYS=ALL", command)
                 self.assertIn("MCCL_DEBUG=WARN", command)
         plan = matrix.make_manifest("metax", self.config("metax"), "smoke", "intra")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -152,7 +160,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 kwargs["stdout"].write(measurement_log(next(runs)))
                 return subprocess.CompletedProcess(command, 0)
             self.assertEqual(executor.execute(plan, Path(tmp), invoke), 0)
-            self.assertIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
+            self.assertNotIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
 
     def test_mpmd_native_environment_and_p2pag(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke")
