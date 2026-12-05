@@ -160,6 +160,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
             sysroot, inventory, names = fixture(Path(tmp), config)
             plan = make_manifest('cuda', resolve_bindings(config, inventory, sysroot), 'full', 'simulated-2x4')
             calls = []
+            mode = 'verified'
             def invoke(command, **kwargs):
                 operation = 'allreduce' if any(str(arg).endswith('/perf_allreduce') for arg in command) else 'allgather'
                 calls.append(operation)
@@ -172,11 +173,29 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                 value = json.loads(raw)
                 counter = value['native_probe']['counters'][0]
                 value['native_probe']['counters'] = [dict(counter, path=f'/sys/class/infiniband/{name}/ports/1/counters/port_xmit_data') for name in names]
+                if mode != 'verified':
+                    value['native_probe'].update(status='UNAVAILABLE', readable=False,
+                                                 reason='No readable native port data counters', counters=[])
+                if mode == 'bad_correctness':
+                    value['verified'] = False
                 kwargs['stdout'].write(prefix + 'FLAGCX_PERF_RESULT ' + json.dumps(value) + '\n')
                 return subprocess.CompletedProcess(command, 0)
             verify_native_network(plan, Path(tmp), invoke)
             self.assertEqual(calls, ['allreduce','allgather'])
             self.assertTrue((Path(tmp)/'network-preflight-allgather.json').is_file())
+            mode = 'unavailable'
+            calls.clear()
+            verify_native_network(plan, Path(tmp), invoke)
+            self.assertEqual(calls, ['allreduce','allgather'])
+            for operation in calls:
+                preflight = json.loads((Path(tmp)/f'network-preflight-{operation}.json').read_text())
+                self.assertEqual(preflight['status'], 'PASS')
+                self.assertEqual(preflight['measurement']['network_diagnostic']['status'], 'UNAVAILABLE')
+            mode = 'bad_correctness'
+            calls.clear()
+            with self.assertRaisesRegex(ValueError, 'correctness agreement'):
+                verify_native_network(plan, Path(tmp), invoke)
+            self.assertEqual(calls, ['allreduce'])
             calls.clear()
             def timeout(command, **kwargs):
                 calls.append(command)
@@ -209,8 +228,9 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                                                      for name in names for direction in ('xmit', 'rcv')]
             text = patch(text, both)
             contract.checker.validate_measurement(run, text)
-            with self.assertRaisesRegex(ValueError, 'both bound HCA'):
-                contract.checker.validate_measurement(run, patch(text, lambda value: value['native_probe'].update(counters=value['native_probe']['counters'][:2])))
+            diagnostic = contract.checker.validate_measurement(run, patch(text, lambda value: value['native_probe'].update(counters=value['native_probe']['counters'][:2])))['network_diagnostic']
+            self.assertEqual(diagnostic['status'], 'NOT_VERIFIED')
+            self.assertIn('both bound HCA', diagnostic['reason'])
             with self.assertRaisesRegex(ValueError, 'GPU identities'):
                 contract.checker.validate_measurement(run, text.replace('pci=0000:20:00.0','pci=0000:ff:00.0'))
 

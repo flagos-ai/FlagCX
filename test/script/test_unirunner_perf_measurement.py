@@ -35,6 +35,8 @@ void MPI_Allgather(const void* src, int n, int type, void* dst, int, int, int) {
   }
 }
 void MPI_Barrier(int) {}
+int broadcasts=0;
+void MPI_Bcast(void*,int,int,int,int) { ++broadcasts; }
 [[noreturn]] void perfAbort(const char* reason,const char*,int) { throw std::runtime_error(reason); }
 #define PERF_CHECK(expr) do { if ((expr)!=0) throw std::runtime_error("device failure"); } while(0)
 constexpr int flagcxFloat32=7, flagcxSum=0, flagcxCommunicatorHomo=1;
@@ -71,7 +73,9 @@ using PerfCollFn=void(*)(PerfContext&,size_t);
 #include "perf_suite.h"
 
 bool corrupt=false;
+int collectiveCalls=0;
 void collective(PerfContext& ctx,size_t count) {
+  ++collectiveCalls;
   auto* output=static_cast<float*>(ctx.recvbuff);
   const bool ar=strcmp(getenv("FLAGCX_PERF_COLLECTIVE"),"allreduce")==0;
   if(ctx.comm->perfEvidence.enabled) {
@@ -135,8 +139,21 @@ int main() {
   }
   setenv("FLAGCX_PERF_TOPOLOGY","simulated-2x4",1);
   setenv("FLAGCX_PERF_NATIVE_PROBE","unavailable",1);
+  const int callsBefore=collectiveCalls;
   const std::string missingProbe=perfSuiteNativeProbe(ctx,collective);
-  assert(missingProbe.find("NOT_VERIFIED")!=std::string::npos);
+  printf("FLAGCX_PERF_TEST_PROBE %s\n",missingProbe.c_str());
+  assert(missingProbe.find("UNAVAILABLE")!=std::string::npos);
+  assert(missingProbe.find("No readable native port data counters")!=std::string::npos);
+  assert(collectiveCalls==callsBefore && broadcasts==1);
+  // A nonexistent selection makes this deterministic even on IB-equipped hosts.
+  setenv("FLAGCX_PERF_NATIVE_PROBE","sysfs_ib_port_data",1);
+  setenv("FLAGCX_PERF_PROBE_HCAS","=flagcx_nonexistent_test_hca:1",1);
+  assert(perfSuiteNativeProbe(ctx,collective).find("UNAVAILABLE")!=std::string::npos);
+  ctx.proc=1;
+  assert(perfSuiteNativeProbe(ctx,collective)=="{}");
+  assert(collectiveCalls==callsBefore && broadcasts==3);
+  ctx.proc=0;
+  unsetenv("FLAGCX_PERF_PROBE_HCAS");
   setenv("FLAGCX_PERF_TOPOLOGY","intra",1);
   // Exercise the rank-owned input chunk used by RingAG's AllReduce API.
   setenv("FLAGCX_PERF_SELECTOR","4",1);
@@ -267,6 +284,12 @@ inline int MPI_Finalize(){return 0;}
             self.assertIn('"bus_factor":1.75', result.stdout)
             self.assertIn('"bus_factor":0.875', result.stdout)
             self.assertEqual(result.stdout.count("Comm size:"), 2)
+            probe = json.loads(next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
+                                    if line.startswith("FLAGCX_PERF_TEST_PROBE ")))
+            self.assertEqual(probe["status"], "UNAVAILABLE")
+            self.assertEqual(probe["comm_bytes"], 65536)
+            self.assertIs(probe["readable"], False)
+            self.assertEqual(probe["counters"], [])
             records = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines() if line.startswith("FLAGCX_PERF_RESULT ")]
             for record in records:
                 self.assertEqual(record["schema_version"], 2)

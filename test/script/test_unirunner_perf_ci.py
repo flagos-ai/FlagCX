@@ -165,17 +165,73 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 self.assertEqual(values["unirunner_perf_profile"], "full")
 
-    def test_native_probe_rejects_missing_noisy_or_insufficient_evidence(self):
+    def test_native_counters_are_auxiliary_and_recomputed(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
         run = next(r for r in plan["runs"] if r["runner"] == "homo")
         good = measurement_log(run)
-        checker.validate_measurement(run, good)
-        for bad in (good.replace('"status": "VERIFIED"', '"status": "NOT_VERIFIED"'),
-                    good.replace('"before": 100', '"before": 1000000000'),
-                    good.replace('"after": 16777316', '"after": 100'),
-                    good.replace('"actual_runner": "homo"', '"actual_runner": "uni"')):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
+        self.assertEqual(checker.validate_measurement(run, good)["network_diagnostic"]["status"], "VERIFIED")
+        def changed(modify):
+            prefix, raw = good.split("FLAGCX_PERF_RESULT ")
+            value = json.loads(raw)
+            modify(value["native_probe"])
+            return prefix + "FLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
+        def unavailable(probe):
+            probe.clear()
+            probe.update(status="UNAVAILABLE", readable=False, reason="Port counters missing", counters=[],
+                         scope="aggregate_port_data_activity", provider="sysfs_ib_port_data",
+                         unit_bytes=4, comm_bytes=run["comm_bytes"])
+        cases = [
+            (unavailable, "UNAVAILABLE", "missing"),
+            (lambda p: p.update(status="NOT_VERIFIED", counters=[]), "UNAVAILABLE", "readable"),
+            (lambda p: p.update(readable=False), "UNAVAILABLE", "readable"),
+            (lambda p: p["counters"][0].update(before=1000000000), "NOT_VERIFIED", "reset"),
+            (lambda p: p["counters"][0].update(after=100), "NOT_VERIFIED", "insufficient"),
+            (lambda p: p["counters"][0].update(idle_before=0, before=100000000, after=200000000, idle_after=300000000), "NOT_VERIFIED", "idle"),
+            (lambda p: p.update(status="NOT_VERIFIED"), "NOT_VERIFIED", "Runtime probe"),
+        ]
+        for modify, status, reason in cases:
+            with self.subTest(status=status, reason=reason):
+                value = checker.validate_measurement(run, changed(modify))
+                self.assertEqual(value["network_diagnostic"]["status"], status)
+                self.assertIn(reason, value["network_diagnostic"]["reason"])
+        for bad in (good.replace('"actual_runner": "homo"', '"actual_runner": "uni"'),
+                    good.replace('"verified": true', '"verified": false'),
+                    good.replace('local_ranks=4', 'local_ranks=8'),
+                    changed(lambda p: p.update(status="UNAVAILABLE", readable=False, reason="")),
+                    changed(lambda p: p.update(unit_bytes=1)),
+                    changed(lambda p: p.update(status={})),
+                    changed(lambda p: p.update(reason={})),
+                    changed(lambda p: p["counters"][0].update(path=[])),
+                    changed(lambda p: p.update(iterations=0)),
+                    changed(lambda p: p.update(counters=[p["counters"][0]] * 2))):
+            with self.subTest(bad=bad[-200:]), self.assertRaises(ValueError):
                 checker.validate_measurement(run, bad)
+
+    def test_performance_scan_continues_without_counters_and_reports_diagnostics(self):
+        plan = matrix.make_manifest("ppu", self.config("ppu"), "smoke", "simulated-2x4")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            output = Path(tmp)
+            runs = iter(plan["runs"])
+            def invoke(command, **kwargs):
+                run = next(runs)
+                text = measurement_log(run)
+                if run["runner"] == "homo":
+                    prefix, raw = text.split("FLAGCX_PERF_RESULT ")
+                    value = json.loads(raw)
+                    value["native_probe"].update(status="NOT_VERIFIED", readable=False, counters=[])
+                    text = prefix + "FLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
+                kwargs["stdout"].write(text)
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(executor.execute(plan, output, invoke), 0)
+            records = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
+            self.assertEqual(len(records), len(plan["runs"]))
+            native = [r for r in records if r["runner"] == "homo"]
+            self.assertTrue(all(r["status"] == "PASS" and r["network_diagnostic"]["status"] == "UNAVAILABLE" for r in native))
+            summary = (output / "summary.md").read_text()
+            self.assertIn("**PASS**", summary)
+            self.assertIn("| UNAVAILABLE | No readable native port data counters", summary)
+            # Offline rechecking must derive diagnostics from the raw logs too.
+            self.assertEqual(checker.summarize(plan, records, output / "recheck", artifact_root=output), [])
 
     def test_measurement_rejects_missing_or_inconsistent_evidence(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")

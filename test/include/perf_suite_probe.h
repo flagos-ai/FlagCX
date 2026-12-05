@@ -101,11 +101,27 @@ inline std::string perfSuiteNativeProbe(PerfContext &ctx, PerfCollFn collFn) {
   // Counters are host-wide; read once, with all ranks idle in the controls.
   // Initialization, registration and first-use channel creation are completed.
   bool readable = true;
+  int available = 0;
   MPI_Barrier(MPI_COMM_WORLD);
+  if (ctx.proc == 0)
+    available = perfSuiteReadCounters(counters, 0) ? 1 : 0;
+  // Every rank must take the same branch before any probe collectives.
+  MPI_Bcast(&available, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  if (!available) {
+    if (ctx.proc != 0)
+      return "{}";
+    return "{\"status\":\"UNAVAILABLE\",\"scope\":\"aggregate_port_data_"
+           "activity\","
+           "\"provider\":\"sysfs_ib_port_data\",\"unit_bytes\":4,\"comm_"
+           "bytes\":" +
+           std::to_string(ctx.maxBytes) +
+           ",\"readable\":false,\"reason\":\"No readable native port data "
+           "counters\","
+           "\"counters\":[]}";
+  }
   if (ctx.proc == 0) {
-    readable = perfSuiteReadCounters(counters, 0);
     usleep(100000);
-    readable = perfSuiteReadCounters(counters, 1) && readable;
+    readable = perfSuiteReadCounters(counters, 1);
   }
   MPI_Barrier(MPI_COMM_WORLD);
   const uint64_t target = uint64_t{64} << 20;
@@ -128,10 +144,11 @@ inline std::string perfSuiteNativeProbe(PerfContext &ctx, PerfCollFn collFn) {
   if (ctx.proc != 0)
     return "{}";
   uint64_t idle = 0, active = 0;
+  bool monotonic = true;
   for (auto &c : counters) {
-    readable = readable && c.idleBefore <= c.before && c.before <= c.after &&
-               c.after <= c.idleAfter;
-    if (readable) {
+    monotonic = monotonic && c.idleBefore <= c.before && c.before <= c.after &&
+                c.after <= c.idleAfter;
+    if (readable && monotonic) {
       idle += (c.before - c.idleBefore + c.idleAfter - c.after) * 4;
       active += (c.after - c.before) * 4;
     }
@@ -139,11 +156,21 @@ inline std::string perfSuiteNativeProbe(PerfContext &ctx, PerfCollFn collFn) {
   const uint64_t minimum =
       static_cast<uint64_t>(iterations) * ctx.maxBytes / 16;
   const double idleEstimate = idle * seconds / 0.2;
-  bool verified = readable && active >= minimum &&
+  bool verified = readable && monotonic && active >= minimum &&
                   active >= (uint64_t{1} << 20) && idleEstimate <= active * 0.1;
+  const char *status =
+      !readable ? "UNAVAILABLE" : (verified ? "VERIFIED" : "NOT_VERIFIED");
+  const char *reason =
+      !readable    ? "Native port data counters became unreadable"
+      : !monotonic ? "Native data counter reset or wrapped"
+      : active < minimum || active < (uint64_t{1} << 20)
+          ? "Native data activity is insufficient"
+      : !verified
+          ? "Native data activity is indistinguishable from idle traffic"
+          : "Aggregate port data activity observed";
   std::ostringstream result;
   result.precision(17);
-  result << "{\"status\":\"" << (verified ? "VERIFIED" : "NOT_VERIFIED")
+  result << "{\"status\":\"" << status << "\",\"reason\":\"" << reason
          << "\",\"scope\":\"aggregate_port_data_activity\",\"provider\":"
             "\"sysfs_ib_port_data\",\"unit_bytes\":4"
          << ",\"comm_bytes\":" << ctx.maxBytes

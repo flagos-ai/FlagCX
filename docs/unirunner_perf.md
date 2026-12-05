@@ -67,6 +67,10 @@ set and receives a distinct FlagCX/native-library HOSTID. The rank wrapper also
 creates a UTS namespace with a distinct hostname for each logical node. This
 requires Linux `unshare` and permission to create UTS namespaces; the managed
 container adds `CAP_SYS_ADMIN` for this topology.
+Local P2P stays enabled (`FLAGCX_P2P_DISABLE=0`); group-local traffic can use
+intra-node transports while distinct node identities select inter-group NET.
+The suite does not force every peer connection over NET by globally disabling
+P2P. Native collectives use their own library's node and HCA settings.
 
 Both runners must have the requested local-rank mapping and eight distinct
 physical PCI IDs. UniRunner checks actual initialized data connectors against
@@ -79,7 +83,8 @@ collective communicator. It resolves PCI paths and ACTIVE HCA ports from sysfs.
 Hygon keeps its explicit `shca_0` / `shca_3` pairing; the other platforms choose
 a pair of distinct active HCAs that minimizes the summed PCI tree distance to
 each four-GPU group. Ties are deterministic. This establishes a locality-based
-candidate; the subsequent native preflight must verify that it works. An
+candidate; the subsequent native preflight checks collective execution and
+correctness with this configuration. An
 `explicit` strategy with two `node_environment` HCA selections can override the
 choice for fabrics with a known connected pair.
 
@@ -95,32 +100,45 @@ per-group selections, candidate distances, counter paths and read failures.
 The manifest and every network case retain the resolved mapping; the checker
 matches the measured rank PCI IDs against it. MetaX simulated nodes use
 `OMPI_MCA_pml=ob1` and `OMPI_MCA_btl=self,tcp` at the launcher and both app
-contexts. These settings affect MPI control communication; the collective data
-path is checked independently.
+contexts. These settings affect MPI control communication. UniRunner data
+connectors are checked independently; native NIC activity is auxiliary diagnostic
+information, not a required per-edge path proof.
 
 A bounded 60-second MPI hello/barrier preflight checks all eight ranks and both
 logical hostnames. Two separate native preflights then check 64 KiB AllReduce
 and AllGather with a two-minute invocation bound. Their logs and structured
-verdicts are separate from the full benchmark results; failure stops before
-submitting the full scan. These preflights do not change the default full
-profile or its expected measurements.
+verdicts are separate from the full benchmark results. A timeout, process error,
+incorrect result, invalid timing, or wrong rank/GPU mapping stops the full scan.
+Unavailable or inconclusive NIC counters do not fail the preflight. These
+preflights do not change the default full profile or its expected measurements.
 
 For native simulated nodes, a dedicated collective probe after warmup samples
 standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units). Rank zero
 samples the union of both bound HCA ports through `FLAGCX_PERF_PROBE_HCAS`,
-independently of its own data-path HCA. The checker requires both selected
-ports in the evidence. At least 64 MiB of collective payload is probed between
-two 100 ms idle windows, outside timing. Raw snapshots, units, iterations and
-durations are saved; byte deltas and noise thresholds are recomputed offline.
-Missing, reset or noisy counters produce `NOT_VERIFIED` and fail qualification.
+independently of its own data-path HCA. If the initial counter read is unavailable,
+rank zero broadcasts this to every rank and all ranks skip the extra probe
+collectives and idle windows. When readable, at least 64 MiB of collective
+payload is probed between two 100 ms idle windows, outside timing. Raw snapshots,
+units, iterations and durations are saved; byte deltas, port coverage and noise
+thresholds are recomputed offline.
+
+These counters are auxiliary diagnostics and never determine benchmark
+PASS/FAIL. Missing/unreadable counters yield `UNAVAILABLE`; reset counters,
+incomplete coverage of the two bound ports, insufficient traffic or idle noise
+yield `NOT_VERIFIED`. `VERIFIED` means the recorded aggregate port activity met
+the diagnostic checks; it does not prove each collective edge used that port.
+Malformed measurement/diagnostic records still fail validation. Results preserve
+the raw `native_probe` and a recomputed `network_diagnostic` with its status and
+reason. The CI log, preflight JSON and Markdown summary expose this separately
+from benchmark success, including when counters are unavailable.
 
 The checked-in capability status remains `candidate` until hardware validation.
 In particular, the observed PPU vsolar devices expose no usable standard port
-data counters in the current logs. The inventory now records available
-`counters` / `hw_counters` paths and read errors, but a documented native PCCL
-counter/query interface is still required to implement a different evidence
-provider. Device visibility or an ACCL selector alone does not substitute for
-that evidence. The suite continues to fail explicitly when it is unavailable.
+data counters in the current logs. The inventory records available
+`counters` / `hw_counters` paths and read errors. A vendor counter adapter is not
+a prerequisite for running PPU performance tests. Validate the configured
+native library's node/NIC behavior on hardware through CI; a successful
+benchmark with unavailable counters does not claim verified network activity.
 
 Native AllReduce/AllGather runs use a homogeneous communicator spanning all
 eight ranks, with UniRunner selectors, cluster splitting, tuner and custom
@@ -185,8 +203,9 @@ representations to agree. `speedup` is median native elapsed time divided by
 median UniRunner elapsed time. Native baselines are reused only for matching
 operation, size, topology and iteration settings. Full runs need all three
 repetitions. The report includes the relative latency spread across repetitions.
-Correctness, path and completeness are required; speedup has no initial pass
-threshold.
+Correctness, rank/GPU topology, actual runner/algorithm, UniRunner connector
+routes, valid timing and completeness are required; speedup has no initial pass
+threshold. Native NIC counter diagnostics are reported separately.
 
 ## Running the suite
 

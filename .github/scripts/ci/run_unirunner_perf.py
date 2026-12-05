@@ -45,6 +45,9 @@ def execute(manifest, output, invoke=subprocess.run):
                 measured = validate_measurement(run, text)
                 record.update(measured, selector=run["selector"], status="PASS",
                               qualification="validated_by_this_run")
+                if run["topology"] == "simulated-2x4" and "network_diagnostic" in measured:
+                    diagnostic = measured["network_diagnostic"]
+                    print(f"[UNIRUNNER PERF] {run['case_id']}: network counters {diagnostic['status']}: {diagnostic['reason']}", flush=True)
             except (OSError, ValueError) as error:
                 record["reason"] = str(error)
             records.append(record)
@@ -87,7 +90,7 @@ def bootstrap_network(manifest, output, invoke=subprocess.run):
 
 
 def verify_native_network(manifest, output, invoke=subprocess.run):
-    """Check both public native operations on the bound pair before a full scan."""
+    """Check native operations before a full scan; NIC counters are diagnostic."""
     for operation in ("allreduce", "allgather"):
         template = next((r for r in manifest["runs"] if r["runner"] == "homo"
                          and r["topology"] == "simulated-2x4" and r["collective"] == operation), None)
@@ -107,6 +110,8 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
             if completed.returncode:
                 raise ValueError(f"Native {operation} preflight exited {completed.returncode}")
             measured = validate_measurement(run, log.read_text(errors="replace"))
+            diagnostic = measured["network_diagnostic"]
+            print(f"[UNIRUNNER PERF] Native {operation} preflight PASS; network counters {diagnostic['status']}: {diagnostic['reason']}", flush=True)
             (output / f"network-preflight-{operation}.json").write_text(json.dumps(
                 dict(status="PASS", log=log.name, measurement=measured), indent=2, allow_nan=False) + "\n")
         except (OSError, ValueError) as error:

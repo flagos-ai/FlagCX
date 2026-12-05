@@ -26,29 +26,48 @@ def artifact_path(artifact_root, reference):
 
 
 def validate_native_probe(probe, run):
+    """Recompute auxiliary NIC diagnostics without gating benchmark success."""
     if run["topology"] == "intra":
         if probe != {"status": "NOT_REQUIRED", "scope": "node_mapping"}:
             raise ValueError("Invalid native intra-node evidence scope")
-        return
-    if (probe.get("status") != "VERIFIED" or probe.get("scope") != "aggregate_port_data_activity"
+        return dict(probe)
+    if (not isinstance(probe, dict) or probe.get("status") not in ("VERIFIED", "NOT_VERIFIED", "UNAVAILABLE")
+            or probe.get("scope") != "aggregate_port_data_activity"
             or probe.get("provider") != "sysfs_ib_port_data" or probe.get("unit_bytes") != 4
-            or probe.get("readable") is not True or probe.get("comm_bytes") != run["comm_bytes"]):
-        raise ValueError("Native network data activity NOT_VERIFIED")
+            or probe.get("comm_bytes") != run["comm_bytes"] or type(probe.get("readable")) is not bool
+            or ("reason" in probe and not isinstance(probe["reason"], str))):
+        raise ValueError("Invalid native network diagnostic record")
+
+    def diagnostic(status, reason):
+        return dict(status=status, reason=reason, scope=probe["scope"], provider=probe["provider"])
+
+    if probe["status"] == "UNAVAILABLE":
+        if probe["readable"] or not isinstance(probe.get("reason"), str) or not probe["reason"]:
+            raise ValueError("Invalid unavailable native network diagnostic")
+        return diagnostic("UNAVAILABLE", probe["reason"])
     iterations, seconds, idle_seconds = (probe.get(k) for k in ("iterations", "probe_seconds", "idle_seconds"))
     if (type(iterations) is not int or iterations != max(1, ((64 << 20) + run["comm_bytes"] - 1) // run["comm_bytes"])
             or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
             or idle_seconds != 0.2):
         raise ValueError("Invalid native probe dimensions")
     counters = probe.get("counters", [])
-    if not counters or len({c.get("path") for c in counters}) != len(counters):
-        raise ValueError("Missing or duplicate native data counters")
+    if not isinstance(counters, list) or any(not isinstance(c, dict) for c in counters):
+        raise ValueError("Invalid native data counters")
+    if not counters or probe["readable"] is False:
+        return diagnostic("UNAVAILABLE", "No readable native port data counters")
+    if any(not isinstance(c.get("path"), str) for c in counters):
+        raise ValueError("Invalid native data counter paths")
+    if len({c["path"] for c in counters}) != len(counters):
+        raise ValueError("Duplicate native data counters")
     idle = active = 0
     for counter in counters:
         if not re.fullmatch(r"/sys/class/infiniband/[^/]+/ports/\d+/counters/port_(xmit|rcv)_data", counter.get("path", "")):
             raise ValueError("Not an IB port data counter")
         values = [counter.get(k) for k in ("idle_before", "before", "after", "idle_after")]
-        if any(type(v) is not int or v < 0 for v in values) or values != sorted(values):
-            raise ValueError("Unreadable, reset or wrapped native data counter")
+        if any(type(v) is not int or v < 0 for v in values):
+            raise ValueError("Invalid native data counter values")
+        if values != sorted(values):
+            return diagnostic("NOT_VERIFIED", "Native data counter reset or wrapped")
         a, b, c, d = values
         idle += (b - a + d - c) * 4
         active += (c - b) * 4
@@ -59,9 +78,14 @@ def validate_native_probe(probe, run):
             parts = counter["path"].split("/")
             actual_ports.add((parts[4], int(parts[6])))
         if actual_ports != expected_ports:
-            raise ValueError("Native probe does not cover exactly both bound HCA ports")
-    if active < max(1 << 20, iterations * run["comm_bytes"] // 16) or idle * seconds / idle_seconds > active * 0.1:
-        raise ValueError("Native data activity is insufficient or indistinguishable from idle traffic")
+            return diagnostic("NOT_VERIFIED", "Native probe does not cover exactly both bound HCA ports")
+    if active < max(1 << 20, iterations * run["comm_bytes"] // 16):
+        return diagnostic("NOT_VERIFIED", "Native data activity is insufficient")
+    if idle * seconds / idle_seconds > active * 0.1:
+        return diagnostic("NOT_VERIFIED", "Native data activity is indistinguishable from idle traffic")
+    if probe["status"] != "VERIFIED":
+        return diagnostic("NOT_VERIFIED", probe.get("reason") or "Runtime probe did not verify native data activity")
+    return diagnostic("VERIFIED", "Aggregate port data activity observed; not a per-edge route proof")
 
 
 def validate_measurement(run, text):
@@ -134,7 +158,7 @@ def validate_measurement(run, text):
         elif local <= 0 or network <= 0:
             raise ValueError("Missing UniRunner local/NET data routes")
     else:
-        validate_native_probe(value.get("native_probe", {}), run)
+        value["network_diagnostic"] = validate_native_probe(value.get("native_probe", {}), run)
     value["rank_mapping"] = [dict(rank=int(r), pci=pci, local_ranks=int(local), host_hash=host)
                               for r, pci, local, host in ranks]
     return value
@@ -145,7 +169,7 @@ def summarize(manifest, records, output, *, artifact_root):
     if manifest.get("schema_version") != 2:
         raise ValueError("Artifact schema v2 required; regenerate or explicitly migrate v1 artifacts")
     expected = {r["case_id"]: r for r in manifest["runs"]}
-    seen, errors, groups = set(), [], {}
+    seen, errors, groups, diagnostics = set(), [], {}, {}
     for record in records:
         case_id = record.get("case_id")
         if case_id not in expected or case_id in seen:
@@ -165,6 +189,10 @@ def summarize(manifest, records, output, *, artifact_root):
             continue
         key = run["topology"], run["runner"], run["collective"], run["selector"], run["comm_bytes"]
         groups.setdefault(key, []).append(measured)
+        diagnostic = measured.get("network_diagnostic", {})
+        if run["topology"] == "simulated-2x4" and diagnostic:
+            key = diagnostic["status"], diagnostic["reason"]
+            diagnostics[key] = diagnostics.get(key, 0) + 1
     errors.extend(f"Missing result: {case_id}" for case_id in sorted(set(expected) - seen))
     comparisons = []
     ordered = sorted(groups.items(), key=lambda item: (item[0][0], -1 if item[0][3] is None else item[0][3], item[0][4]))
@@ -195,6 +223,12 @@ def summarize(manifest, records, output, *, artifact_root):
              "| --- | --- | --- | --- | --- | --- |"]
     lines += [f"| {c['topology']} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]
     lines += ["", "Exclusions:", ""] + [f"- {e['topology']} / {e['selector']}: {e['status']} — {e['reason']}" for e in manifest["exclusions"]]
+    if diagnostics:
+        lines += ["", "Native network counter diagnostics (auxiliary):", "",
+                  "Counter availability/activity does not determine benchmark PASS/FAIL or prove per-edge network routing.", "",
+                  "| Counter status | Reason | Native cases |", "| --- | --- | --- |"]
+        lines += [f"| {status} | {reason.replace('|', '/').replace(chr(10), ' ')} | {count} |"
+                  for (status, reason), count in sorted(diagnostics.items())]
     if errors:
         lines += ["", "Failures:", ""] + [f"- {error}" for error in errors]
     (output / "summary.md").write_text("\n".join(lines) + "\n")
