@@ -67,6 +67,17 @@ else
     esac
   done
 fi
+if [[ "${UNIRUNNER_PERF_REQUIRED:-false}" == true &&
+      "${UNIRUNNER_PERF_RESULT:-skipped}" != success ]]; then
+  echo "Required UniRunner performance suite ended with result: ${UNIRUNNER_PERF_RESULT:-skipped}" >&2
+  exit 1
+fi
+if [[ "${UNIRUNNER_PERF_REQUIRED:-false}" != true ]]; then
+  case "${UNIRUNNER_PERF_RESULT:-skipped}" in
+    success|skipped) ;;
+    *) echo "UniRunner performance ended unexpectedly: $UNIRUNNER_PERF_RESULT" >&2; exit 1 ;;
+  esac
+fi
 if [[ "$format_result" != success ]]; then
   echo "Common checks ended with result: $format_result" >&2
   exit 1

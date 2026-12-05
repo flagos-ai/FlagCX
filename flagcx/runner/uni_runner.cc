@@ -281,6 +281,11 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
   FLAGCXCHECK(selectionResult);
   INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=%d",
        static_cast<int>(algorithm));
+  if (comm->perfEvidence.enabled) {
+    comm->perfEvidence.runner = 1;
+    comm->perfEvidence.algorithm = static_cast<int>(algorithm);
+    comm->perfEvidence.operation = static_cast<int>(algorithm) == 4 ? 2 : 1;
+  }
   res = initUniRunner(comm, stream);
   if (res != flagcxSuccess)
     return res;
@@ -476,9 +481,19 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
     localResult = validateUniRunnerLaunchConfig(flagcxCommOpAllGather);
   FLAGCXCHECK(localResult);
   if (!useGroupedAg) {
+    if (comm->perfEvidence.enabled) {
+      comm->perfEvidence.runner = 1;
+      comm->perfEvidence.algorithm = 8;
+      comm->perfEvidence.operation = 2;
+    }
     INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=8 (P2pAG)");
     return submitUniRunnerP2pAllGather(sendbuff, recvbuff, sendcount, datatype,
                                        comm, stream, size);
+  }
+  if (comm->perfEvidence.enabled) {
+    comm->perfEvidence.runner = 1;
+    comm->perfEvidence.algorithm = 7;
+    comm->perfEvidence.operation = 2;
   }
   INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=7 (GroupedAG)");
 

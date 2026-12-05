@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Validate measured suite records against their manifest and write comparisons."""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+
+
+RANK = re.compile(r"FLAGCX_PERF_RANK rank=(\d+) pci=(\S+) local_ranks=(\d+) host_hash=(\d+)")
+
+
+def artifact_path(artifact_root, reference):
+    """Only portable relative references inside the downloaded result tree."""
+    path = Path(reference)
+    if not reference or path.is_absolute() or ".." in path.parts or "\\" in reference:
+        raise ValueError("Artifact references must be relative paths without parent traversal (v2 required)")
+    root = artifact_root.resolve()
+    resolved = (root / path).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("Artifact reference escapes the result directory")
+    return resolved
+
+
+def validate_native_probe(probe, run):
+    if run["topology"] == "intra":
+        if probe != {"status": "NOT_REQUIRED", "scope": "node_mapping"}:
+            raise ValueError("Invalid native intra-node evidence scope")
+        return
+    if (probe.get("status") != "VERIFIED" or probe.get("scope") != "aggregate_port_data_activity"
+            or probe.get("provider") != "sysfs_ib_port_data" or probe.get("unit_bytes") != 4
+            or probe.get("readable") is not True or probe.get("comm_bytes") != run["comm_bytes"]):
+        raise ValueError("Native network data activity NOT_VERIFIED")
+    iterations, seconds, idle_seconds = (probe.get(k) for k in ("iterations", "probe_seconds", "idle_seconds"))
+    if (type(iterations) is not int or iterations != max(1, ((64 << 20) + run["comm_bytes"] - 1) // run["comm_bytes"])
+            or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
+            or idle_seconds != 0.2):
+        raise ValueError("Invalid native probe dimensions")
+    counters = probe.get("counters", [])
+    if not counters or len({c.get("path") for c in counters}) != len(counters):
+        raise ValueError("Missing or duplicate native data counters")
+    idle = active = 0
+    for counter in counters:
+        if not re.fullmatch(r"/sys/class/infiniband/[^/]+/ports/\d+/counters/port_(xmit|rcv)_data", counter.get("path", "")):
+            raise ValueError("Not an IB port data counter")
+        values = [counter.get(k) for k in ("idle_before", "before", "after", "idle_after")]
+        if any(type(v) is not int or v < 0 for v in values) or values != sorted(values):
+            raise ValueError("Unreadable, reset or wrapped native data counter")
+        a, b, c, d = values
+        idle += (b - a + d - c) * 4
+        active += (c - b) * 4
+    if active < max(1 << 20, iterations * run["comm_bytes"] // 16) or idle * seconds / idle_seconds > active * 0.1:
+        raise ValueError("Native data activity is insufficient or indistinguishable from idle traffic")
+
+
+def validate_measurement(run, text):
+    if re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=", text):
+        raise ValueError("Library debug output must be disabled for performance measurements")
+    records = re.findall(r"FLAGCX_PERF_RESULT (\{[^\n]+\})", text)
+    if len(records) != 1:
+        raise ValueError(f"Expected one verified performance record, got {len(records)}")
+    value = json.loads(records[0])
+    if value.get("schema_version") != 2:
+        raise ValueError("Measurement schema v2 required; regenerate v1 artifacts")
+    for key in ("comm_bytes", "runner", "collective", "topology"):
+        if value.get(key) != run[key]:
+            raise ValueError(f"Measurement {key} differs from the manifest")
+    if value.get("selector") != (run["selector"] if run["selector"] is not None else -1):
+        raise ValueError("Wrong algorithm selector")
+    if value.get("ranks") != 8 or value.get("verified") is not True:
+        raise ValueError("Missing eight-rank correctness agreement")
+    ranks = RANK.findall(text)
+    if len(ranks) != 8 or {int(r[0]) for r in ranks} != set(range(8)) or len({r[1] for r in ranks}) != 8:
+        raise ValueError("Missing, duplicate or aliased physical rank mapping")
+    ranks = sorted(ranks, key=lambda r: int(r[0]))
+    intra = run["topology"] == "intra"
+    if any(int(r[2]) != (8 if intra else 4) for r in ranks):
+        raise ValueError("Wrong local rank count")
+    for a in range(8):
+        for b in range(8):
+            if (ranks[a][3] == ranks[b][3]) != (intra or a // 4 == b // 4):
+                raise ValueError("Logical host mapping differs from the requested topology")
+    times = value.get("rank_times", [])
+    if len(times) != 8 or any(not isinstance(t, (float, int)) or not math.isfinite(t) or t <= 0 for t in times):
+        raise ValueError("Invalid per-rank timing")
+    factor = 1.75 if run["collective"] == "allreduce" else 0.875
+    expected = dict(elapsed_sec=max(times), elapsed_min_sec=min(times),
+                    elapsed_mean_sec=statistics.mean(times), bus_factor=factor,
+                    algo_bw_gbs=run["comm_bytes"] / max(times) / 1e9,
+                    bus_bw_gbs=run["comm_bytes"] / max(times) / 1e9 * factor)
+    for key, number in expected.items():
+        actual = value.get(key)
+        if not isinstance(actual, (float, int)) or not math.isfinite(actual) or not math.isclose(actual, number, rel_tol=1e-10, abs_tol=1e-14):
+            raise ValueError(f"Invalid/inconsistent {key}")
+    rows = re.findall(r"Comm size: (\d+) bytes; Elapsed time: ([\d.eE+-]+) sec; Algo bandwidth: ([\d.eE+-]+) GB/s; Bus bandwidth: ([\d.eE+-]+) GB/s", text)
+    if len(rows) != 1:
+        raise ValueError("Missing or duplicate human-readable performance row")
+    row = rows[0]
+    if int(row[0]) != run["comm_bytes"] or any(
+            not math.isclose(float(actual), value[key], rel_tol=1e-12, abs_tol=0.00000051)
+            for actual, key in zip(row[1:], ("elapsed_sec", "algo_bw_gbs", "bus_bw_gbs"))):
+        raise ValueError("Human-readable performance row differs from JSON measurement")
+    expected_selector = run["selector"] if run["selector"] is not None else -1
+    if (value.get("requested_algorithm") != expected_selector
+            or value.get("actual_algorithm") != expected_selector
+            or value.get("actual_runner") != run["runner"]
+            or value.get("evidence_phase") != "warmup" or value.get("evidence_ranks") != 8
+            or value.get("evidence_agreed") is not True):
+        raise ValueError("Actual runner/algorithm evidence differs from the manifest")
+    if run["runner"] == "uni":
+        local, network = value.get("local_connections", -1), value.get("net_connections", -1)
+        if not isinstance(local, int) or not isinstance(network, int) or min(local, network) < 0:
+            raise ValueError("Invalid connection evidence")
+        if intra:
+            if network != 0 or (run["selector"] != 2 and local == 0):
+                raise ValueError("Incorrect UniRunner local route")
+        elif local <= 0 or network <= 0:
+            raise ValueError("Missing UniRunner local/NET data routes")
+    else:
+        validate_native_probe(value.get("native_probe", {}), run)
+    value["rank_mapping"] = [dict(rank=int(r), pci=pci, local_ranks=int(local), host_hash=host)
+                              for r, pci, local, host in ranks]
+    return value
+
+
+def summarize(manifest, records, output, *, artifact_root):
+    output.mkdir(parents=True, exist_ok=True)
+    if manifest.get("schema_version") != 2:
+        raise ValueError("Artifact schema v2 required; regenerate or explicitly migrate v1 artifacts")
+    expected = {r["case_id"]: r for r in manifest["runs"]}
+    seen, errors, groups = set(), [], {}
+    for record in records:
+        case_id = record.get("case_id")
+        if case_id not in expected or case_id in seen:
+            errors.append(f"Unknown/duplicate result: {case_id}")
+            continue
+        seen.add(case_id)
+        run = expected[case_id]
+        if record.get("status") != "PASS":
+            errors.append(f"{case_id}: {record.get('reason', 'did not pass')}")
+            continue
+        try:
+            if record.get("schema_version") != 2:
+                raise ValueError("Result schema v2 required")
+            measured = validate_measurement(run, artifact_path(artifact_root, record["log"]).read_text(errors="replace"))
+        except (ValueError, KeyError, OSError) as error:
+            errors.append(f"{case_id}: {error}")
+            continue
+        key = run["topology"], run["runner"], run["collective"], run["selector"], run["comm_bytes"]
+        groups.setdefault(key, []).append(measured)
+    errors.extend(f"Missing result: {case_id}" for case_id in sorted(set(expected) - seen))
+    comparisons = []
+    ordered = sorted(groups.items(), key=lambda item: (item[0][0], -1 if item[0][3] is None else item[0][3], item[0][4]))
+    for (topo, runner, collective, selector, size), values in ordered:
+        if runner != "uni":
+            continue
+        native = groups.get((topo, "homo", collective, None, size), [])
+        if len(values) != manifest["repeats"] or len(native) != manifest["repeats"]:
+            errors.append(f"Incomplete repetitions/native baseline: {topo}/{selector}/{size}")
+            continue
+        latency = statistics.median(v["elapsed_sec"] for v in values)
+        baseline = statistics.median(v["elapsed_sec"] for v in native)
+        comparisons.append(dict(platform=manifest["platform"], topology=topo, selector=selector,
+                                collective=collective, comm_bytes=size, elapsed_sec=latency,
+                                homo_elapsed_sec=baseline, speedup=baseline / latency,
+                                algo_bw_gbs=size / latency / 1e9,
+                                bus_bw_gbs=size / latency / 1e9 * values[0]["bus_factor"],
+                                relative_spread=(max(v["elapsed_sec"] for v in values) - min(v["elapsed_sec"] for v in values)) / latency))
+    fields = list(comparisons[0]) if comparisons else ["platform", "topology", "selector", "comm_bytes", "speedup"]
+    with (output / "comparison.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(comparisons)
+    lines = [f"# UniRunner performance {manifest['platform']} {manifest['profile']}", "",
+             f"Commit: `{manifest['commit']}`. Simulated nodes share one physical host.", "",
+             f"Status: **{'FAIL' if errors else 'PASS'}**. Results: {len(seen)}/{len(expected)}; comparisons: {len(comparisons)}.", "",
+             "| Topology | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {c['topology']} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]
+    lines += ["", "Exclusions:", ""] + [f"- {e['topology']} / {e['selector']}: {e['status']} — {e['reason']}" for e in manifest["exclusions"]]
+    if errors:
+        lines += ["", "Failures:", ""] + [f"- {error}" for error in errors]
+    (output / "summary.md").write_text("\n".join(lines) + "\n")
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    records = [json.loads(line) for line in args.results.read_text().splitlines() if line.strip()]
+    errors = summarize(json.loads(args.manifest.read_text()), records, args.output, artifact_root=args.results.resolve().parent)
+    for error in errors:
+        print(error)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

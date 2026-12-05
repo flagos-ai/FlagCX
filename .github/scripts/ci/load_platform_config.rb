@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "json"
+require_relative "hardware_policy"
 require "yaml"
 
 platform = ARGV.fetch(0) { abort "Usage: #{$PROGRAM_NAME} <platform>" }
@@ -83,6 +84,8 @@ outputs = {
   "container_volumes" => JSON.generate(job_container_volumes),
   "set_env" => set_env,
   "unit_test_suites" => JSON.generate(suites),
+  "legacy_allowed" => HardwarePolicy.allowed?(platform, "unittest").to_s,
+  "unirunner_perf" => JSON.generate(config.fetch("unirunner_perf", {})),
   "ignore_test" => JSON.generate(ignore_test)
 }
 if ENV["GITHUB_OUTPUT"] && !ENV["GITHUB_OUTPUT"].empty?

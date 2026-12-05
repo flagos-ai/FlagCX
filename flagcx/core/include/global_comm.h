@@ -92,7 +92,16 @@ struct flagcxBarrierResources {
 
 flagcxResult_t flagcxCommCheckSubmission(flagcxComm_t comm);
 
+// Enabled only during the opt-in performance suite's warmup.
+struct flagcxPerfEvidence {
+  bool enabled;
+  int runner; // 1: uniRunner, 2: homoRunner; zero means not observed.
+  int algorithm;
+  int operation; // 1: AllReduce, 2: AllGather (including RingAG).
+};
+
 struct flagcxComm {
+  flagcxPerfEvidence perfEvidence;
   bool closing, finalized, finalizeLocalDone, deviceOrdinalValid;
   int finalizePhase, lifecycleRunning, deviceOrdinal;
   unsigned int pluginDoneMask;

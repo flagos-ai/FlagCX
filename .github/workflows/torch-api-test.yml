@@ -28,6 +28,7 @@ jobs:
     name: Load platform container configurations
     runs-on: ubuntu-latest
     outputs:
+      platforms: ${{ steps.policy.outputs.platforms }}
       cuda_ci_image: ${{ steps.cuda.outputs.ci_image }}
       cuda_docker_args: ${{ steps.cuda.outputs.docker_args }}
       cuda_set_env: ${{ steps.cuda.outputs.set_env }}
@@ -78,6 +79,12 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      - name: Apply hardware workload policy
+        id: policy
+        env:
+          REQUESTED_PLATFORMS: ${{ inputs.platforms }}
+        run: python3 .github/scripts/ci/hardware_policy.py filter torch-api "$REQUESTED_PLATFORMS" >> "$GITHUB_OUTPUT"
+
       - name: Load CUDA configuration
         id: cuda
         run: ruby .github/scripts/ci/load_platform_config.rb cuda
@@ -111,7 +118,7 @@ jobs:
         run: ruby .github/scripts/ci/load_platform_config.rb kunlunxin
 
   torch-api-test-iluvatar:
-    if: contains(fromJSON(inputs.platforms), 'iluvatar')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'iluvatar')
     name: torch-api-test (iluvatar)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_runs_on) }}
@@ -192,7 +199,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-hygon:
-    if: contains(fromJSON(inputs.platforms), 'hygon')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'hygon')
     name: torch-api-test (hygon)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
@@ -271,7 +278,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-cuda:
-    if: contains(fromJSON(inputs.platforms), 'cuda')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'cuda')
     name: torch-api-test (cuda)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}
@@ -354,7 +361,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-metax:
-    if: contains(fromJSON(inputs.platforms), 'metax')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'metax')
     name: torch-api-test (metax)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
@@ -433,7 +440,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-ppu:
-    if: contains(fromJSON(inputs.platforms), 'ppu')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'ppu')
     name: torch-api-test (ppu)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_runs_on) }}
@@ -512,7 +519,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-mthreads:
-    if: contains(fromJSON(inputs.platforms), 'mthreads')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'mthreads')
     name: torch-api-test (musa)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_runs_on) }}
@@ -591,7 +598,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-ascend:
-    if: contains(fromJSON(inputs.platforms), 'ascend')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'ascend')
     name: torch-api-test (ascend)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_runs_on) }}
@@ -641,7 +648,7 @@ jobs:
           retention-days: 7
 
   torch-api-test-kunlunxin:
-    if: contains(fromJSON(inputs.platforms), 'kunlunxin')
+    if: contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'kunlunxin')
     name: torch-api-test (kunlunxin)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
@@ -707,7 +714,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ILUVATAR_RESULT: ${{ needs['torch-api-test-iluvatar'].result }}
-      PLATFORMS: ${{ inputs.platforms }}
+      PLATFORMS: ${{ needs.load-hardware-container-configs.outputs.platforms || '[]' }}
       CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
       CUDA_BASE_RESULT: ${{ needs['torch-api-test-cuda'].result }}
       CUDA_RESULT: ${{ needs['torch-api-test-cuda'].result }}
@@ -725,6 +732,20 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      - name: Validate configuration and workload policy
+        env:
+          REQUESTED_PLATFORMS: ${{ inputs.platforms }}
+          FILTERED_PLATFORMS: ${{ needs.load-hardware-container-configs.outputs.platforms }}
+          CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ci/hardware_policy.py verify torch-api "$REQUESTED_PLATFORMS" "$FILTERED_PLATFORMS"
+          if [[ "$REQUESTED_PLATFORMS" != '[]' ]]; then
+            [[ "$CONFIG_RESULT" == success ]]
+          else
+            [[ "$CONFIG_RESULT" == success || "$CONFIG_RESULT" == skipped ]]
+          fi
+
       - name: Validate selected Torch API jobs
         run: >-
           bash .github/scripts/ci/check_platform_workflow.sh
@@ -733,7 +754,7 @@ jobs:
 
       - name: Validate selected KunlunXin Torch API job
         env:
-          PLATFORMS: ${{ inputs.platforms }}
+          PLATFORMS: ${{ needs.load-hardware-container-configs.outputs.platforms || '[]' }}
           CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
           KUNLUNXIN_RESULT: ${{ needs['torch-api-test-kunlunxin'].result }}
         shell: bash
@@ -745,7 +766,7 @@ jobs:
 
       - name: Validate selected Mthreads Torch API job
         env:
-          PLATFORMS: ${{ inputs.platforms }}
+          PLATFORMS: ${{ needs.load-hardware-container-configs.outputs.platforms || '[]' }}
           CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
           MTHREADS_RESULT: ${{ needs['torch-api-test-mthreads'].result }}
         shell: bash

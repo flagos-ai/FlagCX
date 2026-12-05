@@ -30,6 +30,7 @@ jobs:
     name: Load platform configuration
     runs-on: ubuntu-latest
     outputs:
+      legacy_allowed: ${{ steps.config.outputs.legacy_allowed }}
       display_name: ${{ steps.config.outputs.display_name }}
       ci_image: ${{ steps.config.outputs.ci_image }}
       runs_on: ${{ steps.config.outputs.runs_on }}
@@ -57,7 +58,7 @@ jobs:
   unit_test:
     name: ${{ needs.load_config.outputs.display_name }} / ${{ matrix.suite }}
     needs: load_config
-    if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'
+    if: needs.load_config.outputs.legacy_allowed == 'true' && inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'
     timeout-minutes: ${{ inputs.cpp_coverage && 65 || 50 }}
     strategy:
       fail-fast: false

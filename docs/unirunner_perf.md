@@ -1,0 +1,233 @@
+# UniRunner algorithm performance CI
+
+The `unirunner-perf` suite compares five UniRunner algorithms with homoRunner's
+native AllReduce or AllGather. Every applicable algorithm runs a performance
+scan, including P2pAG. CUDA, Hygon, PPU, MUSA and MetaX hardware CI runs only this suite.
+Their old unit, ordinary/experimental perf, Torch API and GPU coverage jobs are
+disabled by the shared `.github/configs/hardware_workloads.json` policy. The
+other platforms and common CPU checks retain their existing CI.
+
+Reusable perf/Torch workflows filter the caller's original platform selection.
+Completion independently recomputes that selection from the shared policy and
+rejects missing, extra or invalid loader outputs before checking job results.
+An empty request or an intentionally empty legacy selection remains valid.
+
+| Selector | Algorithm | Benchmark | Native comparison | Topologies |
+| --- | --- | --- | --- | --- |
+| 2 | IpcRingAR | perf_allreduce | AllReduce | intra |
+| 4 | RingAG | perf_allreduce | AllGather | intra, simulated-2x4 |
+| 6 | SlicedAR | perf_allreduce | AllReduce | intra, simulated-2x4 |
+| 7 | GroupedAG | perf_allgather | AllGather | intra, simulated-2x4 |
+| 8 | P2pAG | perf_allgather | AllGather | intra, simulated-2x4 |
+
+RingAG is selected through the AllReduce API but performs an AllGather.
+Its bandwidth factor and baseline follow AllGather semantics. GroupedAG keeps
+the experimental configuration `FLAGCX_UNIRUNNER_GROUPSIZE=1`. SlicedAR keeps
+four communication slices, two local slices, automatic reduction slices,
+1048576 reduction elements per slice, 64 maximum blocks, and 512 maximum threads.
+
+## Profiles and platform capabilities
+
+`full` scans 65536 through 4294967296 bytes, doubling the size at each step
+(17 sizes), with three independent repetitions. `smoke` scans 64 KiB, 1 MiB,
+and 4 MiB with one repetition. All runs use eight processes, float32, separate
+input/output buffers, no local registration, and Sum for AllReduce. Each MPI
+invocation measures one size and frees its resources before the next invocation.
+
+| Full message size | Warmup iterations | Measured iterations |
+| --- | --- | --- |
+| 64 KiB through 1 MiB | 20 | 100 |
+| 2 MiB through 64 MiB | 10 | 50 |
+| 128 MiB through 4 GiB | 3 | 10 |
+
+Smoke uses two warmup and five measured iterations. Measurements alternate the
+ordering of native and UniRunner runs between repetitions.
+
+CUDA, Hygon, PPU, MUSA (`mthreads`) and MetaX have explicit `unirunner_perf`
+sections in their platform YAML files. All five selectors and both topologies
+must be declared. `candidate` means the existing implementation/experimental
+coverage nominates the combination for validation by this suite; it does not
+claim that eight-card, 4 GiB, or simulated network tests have already passed.
+`supported` entries are also measured and checked on every run. `unsupported`
+and `not_applicable` entries require a reason and are listed in the report.
+IpcRingAR's simulated topology is always `not_applicable`.
+
+Edit the platform's eight distinct physical `devices` IDs and network settings
+to match its hardware. Hygon uses its connected `shca_0` / `shca_3` rails.
+PPU retains ACCL/BAREX and disables external PCCL kernels. MetaX keeps its
+interface/GID/HCA selection and `FLAGCX_SIGNAL_HOST_ENABLE=0`. MUSA's new
+workload exposes eight devices at both the container runtime and SDK levels;
+other MUSA workloads retain four-device defaults.
+
+## Topology and path verification
+
+`intra` has one eight-process MPI app context. `simulated-2x4` has two
+four-process app contexts in one MPI world. Each app sees its own disjoint GPU
+set and receives a distinct FlagCX/native-library HOSTID. The rank wrapper also
+creates a UTS namespace with a distinct hostname for each logical node. This
+requires Linux `unshare` and permission to create UTS namespaces; the managed
+container adds `CAP_SYS_ADMIN` for this topology.
+
+Both runners must have the requested local-rank mapping and eight distinct
+physical PCI IDs. UniRunner checks actual initialized data connectors against
+the peer host hashes after warmup. Network runs require both local and NET
+connectors. IpcRingAR uses its own intra-node IPC ring. The native intra result
+reports the scope `node_mapping`; it does not claim per-edge transport inspection.
+For native simulated nodes, a dedicated collective probe after warmup samples
+standard IB `port_xmit_data` / `port_rcv_data` counters (4-octet units), restricted
+to the configured `FLAGCX_IB_HCA` devices/ports. Each platform declares the
+`sysfs_ib_port_data` provider in its configuration. At least 64 MiB of collective
+payload is probed, between two 100 ms idle control windows, outside timing.
+The result stores the paths, four raw snapshots, units, iterations and durations.
+The checker recomputes the byte delta: it must exceed 1 MiB and 1/16 of probe
+payload, with estimated idle traffic at most 10% of the active delta. Missing,
+reset, saturated or noisy counters, including providers that do not count
+same-host loopback data, produce `NOT_VERIFIED` and fail both profiles.
+
+This is aggregate port data activity evidence, not per-edge native route proof.
+Platform SDK log defaults, counter availability, and loopback accounting still
+need hardware qualification; the checked-in capability status remains
+`candidate`. A provider without usable IB counters requires an explicit data
+counter adapter before its simulated-node results can qualify. Bootstrap,
+HOSTID configuration, or an empty log never substitute for data evidence.
+
+Native AllReduce/AllGather runs use a homogeneous communicator spanning all
+eight ranks, with UniRunner selectors, cluster splitting, tuner and custom
+operations disabled. UniRunner runs set the selector explicitly and check the
+actual selected algorithm. Native forced algorithm/protocol/transport settings
+inherited from the launching shell are cleared. Each case runs in a fresh MPI
+process group. New managed performance jobs share a host lock across runner
+registrations and workflow runs. Legacy GPU jobs for these five platforms are
+filtered at the main/reusable/coverage workflows and rejected by runtime guards.
+
+The simulated nodes share one physical host and its network fabric. Reports
+label this topology explicitly; these results are not measurements between two
+physical servers.
+
+## Measurement and memory
+
+FlagCX uses `FLAGCX_DEBUG=NONE` from initialization to exit. Inherited
+`FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*` and `PCCL_DEBUG*` settings are removed;
+native libraries use `DEBUG=WARN` for error reporting, overriding any INFO
+default from SDK configuration files. No INFO/debug-file configuration is enabled. Actual uniRunner selector and homoRunner operation
+are captured inside the dispatch functions during warmup. Every rank checks
+the evidence, then capture is disabled before measurement. Statistics and
+structured results are printed after timing.
+
+Timing covers repeated public API calls and final stream completion. Input
+initialization, per-size warmup, topology checks, result verification and MPI
+statistics are outside the timed interval. The reported elapsed time is the
+maximum of the eight ranks' average per-call times. JSON also retains all rank
+times and their mean/minimum.
+
+Each rank's float32 input varies by rank and element index. The suite checks
+every output element before and after timing. Verification uses a 4 MiB host
+staging buffer, independent of the maximum message size. Allocation failures
+abort MPI and fail the suite; a failed invocation stops further GPU submissions.
+Available device memory is queried from the loaded native runtime when its
+memory-info symbol is available, with a 512 MiB reserve; otherwise the log
+explicitly reports that the query is unavailable and allocation remains checked.
+Host available memory is also checked. No failure reduces the requested range.
+
+At 4 GiB, an out-of-place AllReduce needs 8 GiB of device buffers per rank,
+plus communicator/executor resources. AllGather sends 0.5 GiB per rank and
+receives 4 GiB per rank. RingAG's current AllReduce test program allocates two
+4 GiB buffers even though only one rank-owned input segment is communicated.
+
+`Comm size` is per-rank input size for AllReduce and total per-rank gathered
+output size for AllGather. Bandwidth uses decimal GB/s:
+
+- Algorithm bandwidth = bytes / elapsed seconds / 1e9.
+- AllReduce bus bandwidth = algorithm bandwidth × 1.75 for eight ranks.
+- AllGather bus bandwidth = algorithm bandwidth × 0.875 for eight ranks.
+
+Bus bandwidth is a collective normalization, not NIC counter throughput.
+The existing text row is preserved:
+
+```text
+Comm size: 262144 bytes; Elapsed time: 0.002677 sec; Algo bandwidth: 0.097907 GB/s; Bus bandwidth: 0.171337 GB/s
+```
+
+This is an output-format example. `FLAGCX_PERF_RESULT` lines contain the
+unrounded values and verification/path evidence. The checker requires both
+representations to agree. `speedup` is median native elapsed time divided by
+median UniRunner elapsed time. Native baselines are reused only for matching
+operation, size, topology and iteration settings. Full runs need all three
+repetitions. The report includes the relative latency spread across repetitions.
+Correctness, path and completeness are required; speedup has no initial pass
+threshold.
+
+## Running the suite
+
+The `UniRunner Performance` workflow supports manual platform, profile and
+topology selection. Main CI runs smoke at L2 and full at L3, including the
+existing nightly L3 route. Only the five supported platforms are selected.
+The required CI completion check includes this workload. Each topology has a
+90-minute workload deadline and a 100-minute job limit, with a 15-minute bound
+on an individual MPI invocation and no automatic test retries.
+
+To inspect the planned matrix without hardware, export the platform object
+using the existing Ruby configuration loader:
+
+```bash
+ruby .github/scripts/ci/load_platform_config.rb cuda > /tmp/flagcx-cuda-config.json
+export FLAGCX_CI_UNIRUNNER_CONFIG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["unirunner_perf"])' /tmp/flagcx-cuda-config.json)"
+python3 .github/scripts/ci/unirunner_perf_matrix.py --platform cuda --profile full --topology both
+```
+
+To run directly inside a suitable eight-device Linux development container:
+
+```bash
+export FLAGCX_CI_PLATFORM=cuda
+export FLAGCX_CI_SET_ENV=.github/scripts/set_env/cuda.sh
+export FLAGCX_CI_UNIRUNNER_PROFILE=full
+export FLAGCX_CI_UNIRUNNER_TOPOLOGY=both
+export FLAGCX_CI_LOG_DIR=/tmp/flagcx-unirunner-results
+bash .github/scripts/ci/run_unirunner_perf_suite.sh
+```
+
+The container needs its platform SDK/native CCL, MPI, a C++ toolchain, Python 3,
+GNU timeout, the checked-out build submodules, and the required devices/HCA.
+An eight-card visibility or UTS/RDMA preflight failure is a failure, not a skip.
+Use a fresh results directory when rerunning; stale records are rejected.
+
+Artifacts under `unirunner-perf/<platform>/<topology>/` include the requested
+manifest, validated JSONL results, CSV comparisons, Markdown summary, suite and
+per-case stdout/stderr, commands, and linked runtime inventory.
+They are uploaded even on failure. Unsupported/not-applicable combinations
+are listed explicitly. A missing result from the platform's expected manifest
+fails completion, including a missing P2pAG performance result.
+
+The standalone checker can rebuild the comparisons and validate raw logs:
+
+```bash
+python3 .github/scripts/ci/check_unirunner_perf_results.py \
+  --manifest /path/to/manifest.json --results /path/to/results.jsonl \
+  --output /path/to/rechecked
+```
+
+Hardware-free validation:
+
+```bash
+python3 -B test/script/test_unirunner_perf_ci.py
+python3 -B test/script/test_unirunner_perf_measurement.py
+python3 -B test/script/test_metax_unirunner_ci.py
+```
+
+
+## Rechecking downloaded artifacts
+
+Manifest and results use schema v2. Every `log` reference is relative to the
+parent of `results.jsonl`, independent of the current directory or report output.
+Move/download the complete topology result directory and run:
+
+```bash
+python3 .github/scripts/ci/check_unirunner_perf_results.py \
+  --manifest "/path with spaces/artifact/manifest.json" \
+  --results "/path with spaces/artifact/results.jsonl" \
+  --output /tmp/rechecked-report
+```
+
+Absolute references, parent traversal, and symlinks escaping the result tree are
+rejected. Missing files fail validation. Old v1 artifacts require regeneration
+or explicit migration; the checker never reads an old container absolute path.

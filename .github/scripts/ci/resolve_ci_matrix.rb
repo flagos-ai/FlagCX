@@ -4,6 +4,7 @@
 # planning never blocks executable work.
 
 require "json"
+require_relative "hardware_policy"
 require "yaml"
 require "digest"
 
@@ -78,9 +79,9 @@ select_paths = lambda do
   end
   selected_names = []
   files.each do |path|
-    affected = platforms.filter_map do |entry|
+    affected = platforms.map do |entry|
       entry.fetch("platform") if match_paths.call(entry.fetch("patterns"), [path])
-    end
+    end.compact
     if affected.empty?
       routing_reason << "Unmapped path #{path} selected the full platform matrix"
       selected_names = platform_names
@@ -100,7 +101,7 @@ parse_selection = lambda do |value|
 end
 
 level = normalise_level.call(context.fetch("level", "L2"))
-level_labels = labels.filter_map { |label| label.delete_prefix("level:") if label.start_with?("level:") }
+level_labels = labels.map { |label| label.delete_prefix("level:") if label.start_with?("level:") }.compact
 level = normalise_level.call(level_labels.max_by { |value| level_number.call(value) }) unless level_labels.empty?
 
 case event_name
@@ -157,14 +158,14 @@ end
 selected = platforms.select { |entry| selection.include?(entry.fetch("platform")) }
 ignore_entries = selected.flat_map do |entry|
   entry.fetch("ignore_test").flat_map do |section, value|
-    (value.is_a?(Array) ? value : [value]).filter_map do |item|
+    (value.is_a?(Array) ? value : [value]).map do |item|
       next unless item.is_a?(Hash)
       name = item["name"] || item["test"] || item["phase"] || item["suite"] || section
       {"platform" => entry.fetch("platform"), "kind" => section}.merge(item).merge(
         "name" => name,
         "reason" => item["reason"] || "configured platform exclusion"
       )
-    end
+    end.compact
   end
 end
 plan_status = ignore_entries.empty? ? "ready" : "partial"
@@ -172,9 +173,14 @@ unit_suites = selected.to_h do |entry|
   config = load_yaml.call(File.join(config_dir, "#{entry.fetch("platform")}.yml"))
   [entry.fetch("platform"), config.fetch("unit_test_suites", [])]
 end
+legacy = selected.select { |entry| HardwarePolicy.allowed?(entry.fetch("platform"), "unittest") }
+unit_suites.select! { |name, _| HardwarePolicy.allowed?(name, "unittest") }
+unirunner_platforms = selected.map { |entry| entry.fetch("platform") }.select { |name| HardwarePolicy.allowed?(name, "unirunner-perf") }
+unirunner_profile = level == "L3" ? "full" : "smoke"
 planned_groups = []
-planned_groups << "unit suites" unless level == "L0"
-planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level) && !selected.empty?
+planned_groups << "unit suites" unless level == "L0" || legacy.empty?
+planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level) && !legacy.empty?
+planned_groups << "UniRunner performance (#{unirunner_profile})" if %w[L2 L3].include?(level) && !unirunner_platforms.empty?
 plan = {
   "schema_version" => 1,
   "source_sha" => context.fetch("ref", ""),
@@ -184,6 +190,10 @@ plan = {
   "blocked" => [],
   "platforms" => selected.map { |entry| entry.fetch("platform") },
   "unit_suites" => unit_suites,
+  "legacy_platforms" => legacy.map { |entry| entry.fetch("platform") },
+  "hardware_policy" => HardwarePolicy::POLICY,
+  "intentional_skips" => (selected - legacy).map { |entry| "#{entry.fetch('platform')}: legacy hardware workloads disabled by hardware_workloads.json" },
+  "unirunner_perf" => {"platforms" => unirunner_platforms, "profile" => unirunner_profile, "enabled" => %w[L2 L3].include?(level)},
   "planned_groups" => planned_groups,
   "routing_reason" => routing_reason,
   "changed_files" => files,
@@ -216,6 +226,7 @@ if summary_path && !summary_path.empty?
     summary.puts "- Gate policy: configured exclusions stay visible; blocked work does not cancel executable jobs"
     summary.puts "- Changed files: **#{files.length}**"
     summary.puts "- Planned groups: **#{planned_groups.empty? ? "common checks only" : planned_groups.join(", ")}**"
+    plan["intentional_skips"].each { |reason| summary.puts "- Intentional skip: #{reason}" }
     summary.puts "- Unit suites: **#{unit_suites.values.flatten.uniq.length} configured**"
     unit_suites.each { |platform, suites| summary.puts "- #{platform} suites: #{suites.join(", ")}" }
     summary.puts
@@ -244,6 +255,11 @@ outputs = {
   "platforms" => JSON.generate(selected.map { |entry| entry.fetch("platform") }),
   "platform_csv" => selected.map { |entry| entry.fetch("platform") }.join(","),
   "has_platforms" => (!selected.empty?).to_s,
+  "legacy_platforms" => JSON.generate(legacy.map { |entry| entry.fetch("platform") }),
+  "legacy_unit_matrix" => JSON.generate({"include" => legacy.map { |entry| entry.slice("platform", "display_name")}}),
+  "has_legacy_platforms" => (!legacy.empty?).to_s,
+  "unirunner_perf_platforms" => JSON.generate(unirunner_platforms),
+  "unirunner_perf_profile" => unirunner_profile,
   "repository" => context.fetch("repository", ""),
   "ref" => context.fetch("ref", ""),
   "level" => level,

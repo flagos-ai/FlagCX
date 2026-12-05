@@ -66,7 +66,7 @@ flagcx_ci_configure_suite() {
   local suite=$1
 
   case "$suite" in
-    perf-test-experimental)
+    perf-test-experimental|unirunner-perf)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"

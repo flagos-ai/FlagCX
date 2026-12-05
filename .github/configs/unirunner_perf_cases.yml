@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "algorithms": [
+    {
+      "selector": 2,
+      "name": "IpcRingAR",
+      "binary": "perf_allreduce",
+      "collective": "allreduce",
+      "environment": {}
+    },
+    {
+      "selector": 4,
+      "name": "RingAG",
+      "binary": "perf_allreduce",
+      "collective": "allgather",
+      "environment": {}
+    },
+    {
+      "selector": 6,
+      "name": "SlicedAR",
+      "binary": "perf_allreduce",
+      "collective": "allreduce",
+      "environment": {
+        "FLAGCX_UNIRUNNER_GROUPSIZE": "4",
+        "FLAGCX_UNIRUNNER_NSLICES": "4",
+        "FLAGCX_UNIRUNNER_LOCAL_NSLICES": "2",
+        "FLAGCX_UNIRUNNER_NREDSLICES": "0",
+        "FLAGCX_UNIRUNNER_REDSLICESIZE": "1048576",
+        "FLAGCX_UNIRUNNER_MAX_BLOCKS": "64",
+        "FLAGCX_UNIRUNNER_MAX_THREADS": "512"
+      }
+    },
+    {
+      "selector": 7,
+      "name": "GroupedAG",
+      "binary": "perf_allgather",
+      "collective": "allgather",
+      "environment": {
+        "FLAGCX_UNIRUNNER_GROUPSIZE": "1"
+      }
+    },
+    {
+      "selector": 8,
+      "name": "P2pAG",
+      "binary": "perf_allgather",
+      "collective": "allgather",
+      "environment": {}
+    }
+  ]
+}

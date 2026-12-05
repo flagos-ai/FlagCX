@@ -1,0 +1,485 @@
+"""Hardware-free tests for the five-algorithm performance suite."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CI = ROOT / ".github/scripts/ci"
+sys.path.insert(0, str(CI))
+
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, CI / f"{name}.py")
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+matrix = module("unirunner_perf_matrix")
+checker = module("check_unirunner_perf_results")
+executor = module("run_unirunner_perf")
+
+
+def measurement_log(run):
+    times = [0.001 * (rank + 1) for rank in range(8)]
+    factor = 1.75 if run["collective"] == "allreduce" else 0.875
+    value = dict(schema_version=2, comm_bytes=run["comm_bytes"], ranks=8, selector=run["selector"] if run["selector"] is not None else -1,
+                 runner=run["runner"], collective=run["collective"], topology=run["topology"], verified=True,
+                 rank_times=times, elapsed_sec=max(times), elapsed_mean_sec=sum(times) / 8,
+                 elapsed_min_sec=min(times), bus_factor=factor,
+                 algo_bw_gbs=run["comm_bytes"] / max(times) / 1e9,
+                 bus_bw_gbs=run["comm_bytes"] / max(times) / 1e9 * factor,
+                 local_connections=16, net_connections=0 if run["topology"] == "intra" else 8)
+    ranks = "\n".join(f"FLAGCX_PERF_RANK rank={rank} pci=0000:{rank:02x}:00.0 local_ranks={8 if run['topology'] == 'intra' else 4} host_hash={42 if run['topology'] == 'intra' else 42 + rank // 4}" for rank in range(8))
+    value.update(requested_algorithm=value["selector"], actual_algorithm=value["selector"],
+                 actual_runner=run["runner"], evidence_phase="warmup", evidence_ranks=8, evidence_agreed=True)
+    probe = dict(status="NOT_REQUIRED", scope="node_mapping")
+    if run["runner"] == "homo" and run["topology"] != "intra":
+        iterations = max(1, ((64 << 20) + run["comm_bytes"] - 1) // run["comm_bytes"])
+        probe = dict(status="VERIFIED", scope="aggregate_port_data_activity", provider="sysfs_ib_port_data",
+                     readable=True, unit_bytes=4, comm_bytes=run["comm_bytes"], iterations=iterations,
+                     probe_seconds=0.1, idle_seconds=0.2,
+                     counters=[dict(path="/sys/class/infiniband/mock0/ports/1/counters/port_xmit_data",
+                                    idle_before=100, before=100, after=100 + iterations * run["comm_bytes"] // 4, idle_after=100 + iterations * run["comm_bytes"] // 4)])
+    value["native_probe"] = probe
+    row = f"Comm size: {run['comm_bytes']} bytes; Elapsed time: {value['elapsed_sec']:.6f} sec; Algo bandwidth: {value['algo_bw_gbs']:.6f} GB/s; Bus bandwidth: {value['bus_bw_gbs']:.6f} GB/s"
+    return ranks + "\n" + row + "\nFLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
+
+
+class UniRunnerPerfMatrixTest(unittest.TestCase):
+    def config(self, platform="cuda"):
+        return yaml.safe_load((ROOT / f".github/configs/{platform}.yml").read_text())["unirunner_perf"]
+
+    def test_all_platform_full_matrix(self):
+        for platform in sorted(matrix.PLATFORMS):
+            with self.subTest(platform=platform):
+                plan = matrix.make_manifest(platform, self.config(platform))
+                self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
+                self.assertEqual(len(plan["runs"]), 663)
+                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), 663)
+                self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"}, matrix.SELECTORS)
+                self.assertEqual(plan["exclusions"][0]["selector"], 2)
+                for topology, count in (("intra", 85), ("simulated-2x4", 68)):
+                    runs = [r for r in plan["runs"] if r["runner"] == "uni" and r["topology"] == topology and r["repeat"] == 0]
+                    self.assertEqual(len(runs), count)
+                    p2p = [r for r in runs if r["selector"] == 8]
+                    self.assertEqual(len(p2p), 17)
+                    self.assertTrue(all(r["binary"] == "perf_allgather" for r in p2p))
+                self.assertTrue(all(r["collective"] == "allgather" for r in plan["runs"] if r["selector"] == 4))
+
+    def test_missing_unknown_empty_capabilities_rejected(self):
+        for mutate in (lambda c: c["perf_cases"].pop("8"),
+                       lambda c: c["perf_cases"].update({"9": c["perf_cases"]["8"]}),
+                       lambda c: c["perf_cases"]["8"]["intra"].update(reason=""),
+                       lambda c: c.update(devices=[0] * 8),
+                       lambda c: c["environment"].update(FLAGCX_USE_HETERO_COMM="1"),
+                       lambda c: c["perf_cases"]["2"]["simulated-2x4"].update(status="supported")):
+            config = self.config()
+            mutate(config)
+            with self.assertRaises(ValueError):
+                matrix.make_manifest("cuda", config)
+
+    def test_platform_specific_exclusion_does_not_affect_other_platforms(self):
+        config = self.config("metax")
+        config["perf_cases"]["8"]["simulated-2x4"] = dict(status="unsupported", reason="test transport limitation")
+        plan = matrix.make_manifest("metax", config)
+        self.assertFalse(any(r["selector"] == 8 and r["topology"] == "simulated-2x4" for r in plan["runs"]))
+        self.assertTrue(any(r["selector"] == 8 for r in matrix.make_manifest("cuda", self.config())["runs"]))
+
+    def test_unsupported_network_topology_keeps_supported_local_work(self):
+        config = self.config("ppu")
+        for selector in ("4", "6", "7", "8"):
+            config["perf_cases"][selector]["simulated-2x4"] = dict(status="unsupported", reason="test-only missing network capability")
+        plan = matrix.make_manifest("ppu", config)
+        self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra"})
+        self.assertEqual(len(plan["runs"]), 357)
+        self.assertEqual(len(plan["exclusions"]), 5)
+        with self.assertRaises(ValueError):
+            matrix.make_manifest("ppu", config, topology="simulated-2x4")
+
+    def test_mpmd_native_environment_and_p2pag(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke")
+        for run in plan["runs"]:
+            command = matrix.command_for(run, plan, Path("/ci-logs/case"))
+            self.assertEqual(command.count(":"), int(run["topology"] != "intra"))
+            counts = [command[i + 1] for i, arg in enumerate(command) if arg == "-np"]
+            self.assertEqual(counts, ["8"] if run["topology"] == "intra" else ["4", "4"])
+            exports = [command[i + 1] for i, arg in enumerate(command) if arg == "-x"]
+            if run["topology"] != "intra":
+                self.assertIn("CUDA_VISIBLE_DEVICES=0,1,2,3", exports)
+                self.assertIn("CUDA_VISIBLE_DEVICES=4,5,6,7", exports)
+            self.assertIn("FLAGCX_DEBUG=NONE", exports)
+            self.assertFalse(any("DEBUG" in e and e not in {"FLAGCX_DEBUG=NONE", "NCCL_DEBUG=WARN", "MCCL_DEBUG=WARN", "PCCL_DEBUG=WARN"} for e in exports))
+            if run["runner"] == "homo":
+                self.assertFalse(any(e.startswith(("FLAGCX_USE_HETERO_COMM=", "FLAGCX_CLUSTER_SPLIT_LIST=", "FLAGCX_UNIRUNNER_")) for e in exports))
+            if run["selector"] == 7:
+                self.assertIn("FLAGCX_UNIRUNNER_GROUPSIZE=1", exports)
+
+    def test_clean_inherited_modes(self):
+        dirty = {"PATH": "/bin", "FLAGCX_UNIRUNNER_ALGO": "9", "FLAGCX_USE_HETERO_COMM": "1",
+                 "FLAGCX_CI_EXPECT_STREAM_VALUE": "1", "FLAGCX_HOSTID": "old", "MUSA_VISIBLE_DEVICES": "0,1", **{prefix + suffix: "INFO" for prefix in ("FLAGCX", "NCCL", "MCCL", "PCCL") for suffix in ("_DEBUG", "_DEBUG_SUBSYS", "_DEBUG_FILE")}}
+        self.assertEqual(matrix.clean_environment(dirty), {"PATH": "/bin"})
+
+    def test_smoke_is_explicit_and_full_not_truncated(self):
+        full = matrix.make_manifest("cuda", self.config(), "full", "intra")
+        smoke = matrix.make_manifest("cuda", self.config(), "smoke", "intra")
+        self.assertEqual(full["sizes"][-1], 4294967296)
+        self.assertEqual(smoke["profile"], "smoke")
+        self.assertEqual(smoke["repeats"], 1)
+
+    def test_native_probe_rejects_missing_noisy_or_insufficient_evidence(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
+        run = next(r for r in plan["runs"] if r["runner"] == "homo")
+        good = measurement_log(run)
+        checker.validate_measurement(run, good)
+        for bad in (good.replace('"status": "VERIFIED"', '"status": "NOT_VERIFIED"'),
+                    good.replace('"before": 100', '"before": 1000000000'),
+                    good.replace('"after": 16777316', '"after": 100'),
+                    good.replace('"actual_runner": "homo"', '"actual_runner": "uni"')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                checker.validate_measurement(run, bad)
+
+    def test_measurement_rejects_missing_or_inconsistent_evidence(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
+        run = next(r for r in plan["runs"] if r["selector"] == 8)
+        good = measurement_log(run)
+        checker.validate_measurement(run, good)
+        for bad in ("FLAGCX INFO unintended logging\n" + good,
+                    good.replace('"verified": true', '"verified": false'),
+                    good.replace('"schema_version": 2', '"schema_version": 1'),
+                    good.replace('"evidence_agreed": true', '"evidence_agreed": false'),
+                    good.replace('"evidence_phase": "warmup"', '"evidence_phase": "timed"'),
+                    good.replace('"elapsed_sec": 0.008', '"elapsed_sec": 0.001'),
+                    good.replace('"comm_bytes": 65536', '"comm_bytes": 4294967296'),
+                    good.replace('"actual_algorithm": 8', '"actual_algorithm": 7'),
+                    good.replace('pci=0000:07:00.0', 'pci=0000:00:00.0'),
+                    good.replace('"net_connections": 8', '"net_connections": 0'),
+                    good.replace('"elapsed_sec": 0.008', '"elapsed_sec": NaN')):
+            with self.subTest(bad=bad[-150:]), self.assertRaises(ValueError):
+                checker.validate_measurement(run, bad)
+
+    def test_end_to_end_mock_performance_and_report(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            output = Path(tmp)
+            by_size = iter(plan["runs"])
+
+            def invoke(command, **kwargs):
+                run = next(by_size)
+                kwargs["stdout"].write(measurement_log(run))
+                self.assertNotIn("FLAGCX_UNIRUNNER_ALGO", kwargs["env"])
+                return subprocess.CompletedProcess(command, 0)
+
+            self.assertEqual(executor.execute(plan, output, invoke), 0)
+            records = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
+            self.assertEqual(len(records), 39)
+            self.assertEqual(len((output / "comparison.csv").read_text().splitlines()), 28)
+            self.assertIn("**PASS**", (output / "summary.md").read_text())
+            # Reuse of stale logs/results must never manufacture a successful run.
+            with self.assertRaises(FileExistsError):
+                executor.execute(plan, output, invoke)
+
+    def test_artifact_relocation_from_different_cwd_and_report_output(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            original = Path(tmp) / "original"
+            runs = iter(plan["runs"])
+            def invoke(command, **kwargs):
+                kwargs["stdout"].write(measurement_log(next(runs)))
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(executor.execute(plan, original, invoke), 0)
+            expected = (original / "comparison.csv").read_bytes()
+            moved = Path(tmp) / "moved artifact with spaces"
+            original.rename(moved)
+            output = Path(tmp) / "separate report"
+            result = subprocess.run([sys.executable, str(CI / "check_unirunner_perf_results.py"),
+                                     "--manifest", str(moved / "manifest.json"),
+                                     "--results", str(moved / "results.jsonl"), "--output", str(output)],
+                                    cwd="/", text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((output / "comparison.csv").read_bytes(), expected)
+            for record in map(json.loads, (moved / "results.jsonl").read_text().splitlines()):
+                self.assertFalse(Path(record["log"]).is_absolute())
+                self.assertNotIn("native_log", record)
+
+    def test_artifact_reference_boundaries_and_old_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifact"
+            root.mkdir()
+            outside = Path(tmp) / "outside.log"
+            outside.write_text("must not be read")
+            (root / "escape.log").symlink_to(outside)
+            for reference in (str(outside), "../outside.log", "escape.log", "x/../../outside.log"):
+                with self.subTest(reference=reference), self.assertRaises(ValueError):
+                    checker.artifact_path(root, reference)
+            with self.assertRaises(FileNotFoundError):
+                checker.artifact_path(root, "missing/mpi.log").read_text()
+            with self.assertRaisesRegex(ValueError, "v2 required"):
+                checker.summarize({"schema_version": 1}, [], root, artifact_root=root)
+
+    def test_disabled_workloads_rejected_before_hardware_access(self):
+        for platform in matrix.PLATFORMS:
+            for workload in ("unittest", "perf", "perf-test-experimental", "torch-api"):
+                args = [platform, workload] + (["core"] if workload == "unittest" else [])
+                result = subprocess.run(["bash", str(CI / "run_hardware_container.sh"), *args],
+                                        cwd=ROOT, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("disabled for " + platform, result.stderr)
+                result = subprocess.run(["bash", str(CI / "run_hardware_workload.sh"), platform, workload, "unused.sh", "core"],
+                                        cwd=ROOT, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("disabled for " + platform, result.stderr)
+
+    def test_failure_stops_gpu_work_and_reports_missing_results(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "intra")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            calls = []
+
+            def invoke(command, **kwargs):
+                calls.append(command)
+                kwargs["stdout"].write("injected MPI failure\n")
+                return subprocess.CompletedProcess(command, 124)
+
+            self.assertEqual(executor.execute(plan, Path(tmp), invoke), 1)
+            self.assertEqual(len(calls), 1)
+            summary = (Path(tmp) / "summary.md").read_text()
+            self.assertIn("**FAIL**", summary)
+            self.assertIn("Missing result", summary)
+
+    def test_routing_groups_levels_and_completion(self):
+        policy = module("hardware_policy")
+        for selection in ("cuda", "cuda,metax", "cuda,ascend", "all"):
+            for level in ("L0", "L1", "L2", "L3"):
+                with self.subTest(selection=selection, level=level), tempfile.TemporaryDirectory() as tmp:
+                    context = Path(tmp) / "context.json"
+                    output = Path(tmp) / "output"
+                    plan_file = Path(tmp) / "plan.json"
+                    context.write_text(json.dumps(dict(event_name="workflow_dispatch", selection=selection, level=level)))
+                    result = subprocess.run(["ruby", str(CI / "resolve_ci_matrix.rb"), str(ROOT / ".github/configs"), str(context)],
+                                            env={**os.environ, "GITHUB_OUTPUT": str(output), "FLAGCX_CI_PLAN_PATH": str(plan_file)},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    selected = json.loads(values["platforms"])
+                    legacy = json.loads(values["legacy_platforms"])
+                    new = json.loads(values["unirunner_perf_platforms"])
+                    self.assertEqual(legacy, [p for p in selected if policy.allowed(p, "unittest")])
+                    self.assertEqual(new, [p for p in selected if policy.allowed(p, "unirunner-perf")])
+                    plan = json.loads(plan_file.read_text())
+                    self.assertEqual(set(plan["unit_suites"]), set(legacy))
+                    required = bool(new) and level in ("L2", "L3")
+                    old_results = ["success" if legacy and level != "L0" else "skipped"]
+                    old_results += ["success" if legacy and level in ("L2", "L3") else "skipped"] * 2
+                    args = ["bash", str(CI / "check_ci_results.sh"), "true", str(bool(legacy)).lower(),
+                            "success", *old_results, "success", level]
+                    env = {**os.environ, "UNIRUNNER_PERF_REQUIRED": str(required).lower(),
+                           "UNIRUNNER_PERF_RESULT": "success" if required else "skipped"}
+                    self.assertEqual(subprocess.run(args, env=env, capture_output=True).returncode, 0)
+                    if required:
+                        for outcome in ("skipped", "failure", "cancelled"):
+                            self.assertNotEqual(subprocess.run(args, env={**env, "UNIRUNNER_PERF_RESULT": outcome}, capture_output=True).returncode, 0)
+
+    def test_reusable_and_coverage_entry_points_share_policy(self):
+        for workflow in ("test.yml", "torch-api-test.yml"):
+            jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+            for name, job in jobs.items():
+                if "runs_on" in str(job.get("runs-on", "")):
+                    self.assertIn("needs.load-hardware-container-configs.outputs.platforms", job["if"])
+            self.assertTrue(any("hardware_policy.py filter" in step.get("run", "") for step in jobs["load-hardware-container-configs"]["steps"]))
+        common = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())
+        self.assertIn("legacy_allowed == 'true'", common["jobs"]["unit_test"]["if"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(["ruby", str(CI / "load_platform_matrix.rb"), str(ROOT / ".github/configs"), "cuda,metax", "coverage"],
+                                    cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["include"], [])
+        wrapper = (CI / "run_hardware_container.sh").read_text()
+        self.assertIn("flock --exclusive", wrapper)
+        self.assertIn("/var/lock/flagcx-performance.lock", wrapper)
+
+    def test_workflow_and_required_gate(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/unirunner-perf.yml").read_text())
+        self.assertEqual(workflow["jobs"]["benchmark"]["strategy"]["fail-fast"], False)
+        self.assertTrue(any(step.get("if") == "always()" and "upload-artifact" in step.get("uses", "") for step in workflow["jobs"]["benchmark"]["steps"]))
+        result = subprocess.run(["bash", str(CI / "check_ci_results.sh"), "true", "true", "success", "success", "success", "success", "success", "L3"],
+                                env={**__import__("os").environ, "UNIRUNNER_PERF_REQUIRED": "true", "UNIRUNNER_PERF_RESULT": "skipped"}, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_suite_build_dispatch_and_eight_device_visibility(self):
+        for platform in sorted(matrix.PLATFORMS):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scripts = root / ".github/scripts/ci"
+                scripts.mkdir(parents=True)
+                for name in ("run_unirunner_perf_suite.sh", "unirunner_perf_matrix.py"):
+                    shutil.copyfile(CI / name, scripts / name)
+                definitions = root / ".github/configs"
+                definitions.mkdir()
+                shutil.copyfile(ROOT / ".github/configs/unirunner_perf_cases.yml", definitions / "unirunner_perf_cases.yml")
+                (scripts / "timeouts.sh").write_text('''nproc() { echo 2; }
+flagcx_ci_start_budget() { :; }
+flagcx_ci_run() { printf '%s\\n' "$*" >> "$BUILD_LOG"; }
+''')
+                environment = root / "platform.sh"
+                environment.write_text('''FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_TEST=1)
+FLAGCX_CI_TEST_MAKE_ARGS=(USE_TEST=1)
+MPI_HOME=/fake/mpi
+flagcx_ci_configure_suite() { echo "configure:$1" >> "$BUILD_LOG"; }
+flagcx_ci_prepare() { echo "prepare:$1" >> "$BUILD_LOG"; }
+flagcx_ci_validate_rdma() { echo "rdma:$1" >> "$BUILD_LOG"; }
+''')
+                (scripts / "run_unirunner_perf.py").write_text('''import json,os,sys
+from pathlib import Path
+config=json.loads(os.environ['FLAGCX_CI_UNIRUNNER_CONFIG'])
+assert os.environ[config['visible_env']]==','.join(map(str,config['devices']))
+assert os.environ['FLAGCX_CI_WORKLOAD']=='unirunner-perf'
+assert os.environ['NP']=='8'
+Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
+''')
+                tools = root / "bin"
+                tools.mkdir()
+                (tools / "ldd").write_text('#!/bin/sh\nexit 0\n')
+                (tools / "ldd").chmod(0o755)
+                result = subprocess.run(["bash", str(scripts / "run_unirunner_perf_suite.sh")],
+                                        env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
+                                             "GITHUB_WORKSPACE": str(root), "FLAGCX_CI_PLATFORM": platform,
+                                             "FLAGCX_CI_SET_ENV": "platform.sh", "FLAGCX_CI_LOG_DIR": str(root / "logs"),
+                                             "FLAGCX_CI_UNIRUNNER_CONFIG": json.dumps(self.config(platform)),
+                                             "FLAGCX_CI_UNIRUNNER_PROFILE": "smoke", "FLAGCX_CI_UNIRUNNER_TOPOLOGY": "simulated-2x4",
+                                             "BUILD_LOG": str(root / "builds"), "REACHED": str(root / "reached")},
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                builds = (root / "builds").read_text()
+                self.assertIn("configure:unirunner-perf", builds)
+                self.assertIn("rdma:unirunner-perf", builds)
+                self.assertIn("unshare --uts", builds)
+                self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
+                self.assertIn("perf_allreduce", builds)
+                self.assertIn("perf_allgather", builds)
+                self.assertTrue((root / "reached").exists())
+
+    def test_musa_old_and_new_device_counts(self):
+        for workload, devices, success in (("perf", "0,1,2,3", True),
+                                           ("perf", "0,1,2,3,4,5,6,7", False),
+                                           ("unirunner-perf", "0,1,2,3,4,5,6,7", True),
+                                           ("unirunner-perf", "0,1,2,3", False)):
+            result = subprocess.run(["bash", "-eu", "-c", 'source "$1"; printf "%s" "$MUSA_VISIBLE_DEVICES"', "bash",
+                                     str(ROOT / ".github/scripts/set_env/mthreads.sh")],
+                                    env={**os.environ, "FLAGCX_CI_WORKLOAD": workload, "FLAGCX_CI_MUSA_DEVICES": devices},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if success:
+                self.assertEqual(result.stdout, devices)
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby required")
+    def test_workflow_matrix_filters_and_topologies(self):
+        def prepare(selection, topology):
+            return subprocess.run(["ruby", str(CI / "prepare_unirunner_perf.rb"), selection, topology], cwd=ROOT, text=True, capture_output=True)
+        value = prepare('["cuda","metax","ascend"]', "both")
+        self.assertEqual(value.returncode, 0, value.stderr)
+        self.assertEqual(len(json.loads(json.loads(value.stdout)["matrix"])["include"]), 4)
+        self.assertEqual(json.loads(prepare('["ascend"]', "both").stdout)["has_platforms"], "false")
+        self.assertNotEqual(prepare("unknown", "both").returncode, 0)
+
+
+class HardwareWorkflowPolicyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = []
+        for filename, workload, complete in (("test.yml", "perf", "perf_complete"),
+                                             ("torch-api-test.yml", "torch-api", "torch_api_complete")):
+            jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
+            policy = next(step for step in jobs["load-hardware-container-configs"]["steps"]
+                          if step.get("id") == "policy")
+            cls.workflows.append((filename, workload, policy, jobs[complete]))
+
+    def run_script(self, script, env):
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT,
+                              env={**os.environ, **env}, capture_output=True, text=True)
+
+    def run_completion(self, complete, requested, actual, *, config="success", outcomes=None):
+        env = {name: "skipped" for name in complete["env"] if name.endswith("_RESULT")}
+        env.update(REQUESTED_PLATFORMS=json.dumps(requested), FILTERED_PLATFORMS=actual,
+                   PLATFORMS=actual or "[]", CONFIG_RESULT=config)
+        env.update(outcomes or {})
+        result = None
+        for step in complete["steps"]:
+            if "run" in step:
+                result = self.run_script(step["run"], env)
+                if result.returncode:
+                    break
+        return result
+
+    def test_policy_input_comes_from_caller_and_completion_checks_raw_output(self):
+        for filename, workload, policy, complete in self.workflows:
+            with self.subTest(workflow=filename):
+                self.assertEqual(policy["env"]["REQUESTED_PLATFORMS"], "${{ inputs.platforms }}")
+                gate = next(s for s in complete["steps"] if s.get("name") == "Validate configuration and workload policy")
+                self.assertEqual(gate["env"]["REQUESTED_PLATFORMS"], "${{ inputs.platforms }}")
+                self.assertEqual(gate["env"]["FILTERED_PLATFORMS"],
+                                 "${{ needs.load-hardware-container-configs.outputs.platforms }}")
+                self.assertIn(f"hardware_policy.py verify {workload} ", gate["run"])
+
+    def test_filter_preserves_legacy_platforms_and_allows_intentional_empty_selection(self):
+        all_platforms = list(yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())["platforms"])
+        cases = [(["cuda", "metax"], []), (["ascend"], ["ascend"]),
+                 (["cuda", "ascend"], ["ascend"]),
+                 (["iluvatar", "kunlunxin"], ["iluvatar", "kunlunxin"]), ([], []),
+                 (all_platforms, ["iluvatar", "kunlunxin", "ascend", "enflame"])]
+        outcomes = {"ASCEND_RESULT": "success", "ILUVATAR_RESULT": "success", "KUNLUNXIN_RESULT": "success"}
+        for filename, _, policy, complete in self.workflows:
+            for requested, expected in cases:
+                with self.subTest(workflow=filename, requested=requested), tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "github-output"
+                    result = self.run_script(policy["run"], {"REQUESTED_PLATFORMS": json.dumps(requested),
+                                                             "GITHUB_OUTPUT": str(output)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    actual = dict(line.split("=", 1) for line in output.read_text().splitlines())["platforms"]
+                    self.assertEqual(json.loads(actual), expected)
+                    checked = self.run_completion(complete, requested, actual, outcomes=outcomes)
+                    self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            # Empty caller input skips the loader, yielding a missing output.
+            checked = self.run_completion(complete, [], "", config="skipped")
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+    def test_completion_rejects_missing_extra_invalid_platforms_and_loader_failure(self):
+        cases = [(["cuda", "ascend"], "[]"), (["ascend"], '["ascend","iluvatar"]'),
+                 (["cuda", "metax"], '["cuda"]'), (["ascend"], ""),
+                 (["ascend"], "not-json"), (["ascend"], "null"), (["ascend"], "[1]")]
+        for filename, _, _, complete in self.workflows:
+            for requested, actual in cases:
+                with self.subTest(workflow=filename, requested=requested, actual=actual):
+                    checked = self.run_completion(complete, requested, actual,
+                                                  outcomes={"ASCEND_RESULT": "success", "ILUVATAR_RESULT": "success"})
+                    self.assertNotEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            for status in ("skipped", "failure", "cancelled"):
+                checked = self.run_completion(complete, ["ascend"], '["ascend"]', config=status,
+                                              outcomes={"ASCEND_RESULT": "success"})
+                self.assertNotEqual(checked.returncode, 0)
+            checked = self.run_completion(complete, [], "", config="failure")
+            self.assertNotEqual(checked.returncode, 0)
+
+    def test_completion_requires_each_selected_legacy_job_to_succeed(self):
+        for filename, _, _, complete in self.workflows:
+            for platform in ("ascend", "iluvatar", "kunlunxin"):
+                for status in ("skipped", "failure", "cancelled"):
+                    with self.subTest(workflow=filename, platform=platform, status=status):
+                        checked = self.run_completion(complete, ["cuda", platform], json.dumps([platform]),
+                                                      outcomes={platform.upper() + "_RESULT": status})
+                        self.assertNotEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

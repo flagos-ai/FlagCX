@@ -48,6 +48,11 @@ jobs:
       ref: ${{ steps.resolve.outputs.ref }}
       level: ${{ steps.resolve.outputs.level }}
       plan_status: ${{ steps.resolve.outputs.plan_status }}
+      legacy_platforms: ${{ steps.resolve.outputs.legacy_platforms }}
+      legacy_unit_matrix: ${{ steps.resolve.outputs.legacy_unit_matrix }}
+      has_legacy_platforms: ${{ steps.resolve.outputs.has_legacy_platforms }}
+      unirunner_perf_platforms: ${{ steps.resolve.outputs.unirunner_perf_platforms }}
+      unirunner_perf_profile: ${{ steps.resolve.outputs.unirunner_perf_profile }}
     steps:
       - uses: ruby/setup-ruby@v1
         with:
@@ -149,10 +154,10 @@ jobs:
   unit_tests:
     name: Platform unit tests
     needs: prepare
-    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_platforms == 'true' && needs.prepare.outputs.level != 'L0'
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_legacy_platforms == 'true' && needs.prepare.outputs.level != 'L0'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.legacy_unit_matrix) }}
     uses: ./.github/workflows/unit_tests_common.yml
     with:
       platform: ${{ matrix.platform }}
@@ -162,20 +167,32 @@ jobs:
   performance_tests:
     name: Platform performance tests
     needs: prepare
-    if: needs.prepare.outputs.active == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_legacy_platforms == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
     uses: ./.github/workflows/test.yml
     with:
-      platforms: ${{ needs.prepare.outputs.platforms }}
+      platforms: ${{ needs.prepare.outputs.legacy_platforms }}
       repository: ${{ needs.prepare.outputs.repository }}
       ref: ${{ needs.prepare.outputs.ref }}
+
+  unirunner_performance:
+    name: UniRunner algorithm performance
+    needs: prepare
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.unirunner_perf_platforms != '[]' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
+    uses: ./.github/workflows/unirunner-perf.yml
+    with:
+      platforms: ${{ needs.prepare.outputs.unirunner_perf_platforms }}
+      repository: ${{ needs.prepare.outputs.repository }}
+      ref: ${{ needs.prepare.outputs.ref }}
+      profile: ${{ needs.prepare.outputs.unirunner_perf_profile }}
+      topology: both
 
   torch_api_tests:
     name: Platform Torch API tests
     needs: prepare
-    if: needs.prepare.outputs.active == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_legacy_platforms == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
     uses: ./.github/workflows/torch-api-test.yml
     with:
-      platforms: ${{ needs.prepare.outputs.platforms }}
+      platforms: ${{ needs.prepare.outputs.legacy_platforms }}
       repository: ${{ needs.prepare.outputs.repository }}
       ref: ${{ needs.prepare.outputs.ref }}
     secrets:
@@ -193,7 +210,7 @@ jobs:
   ci_complete:
     name: ci-complete
     if: always() && (github.event_name != 'issue_comment' || needs.prepare.outputs.active == 'true')
-    needs: [prepare, unit_tests, performance_tests, torch_api_tests, format-check]
+    needs: [prepare, unit_tests, performance_tests, unirunner_performance, torch_api_tests, format-check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -202,13 +219,15 @@ jobs:
       - name: Verify required CI results
         env:
           ACTIVE: ${{ needs.prepare.outputs.active }}
-          HAS_PLATFORMS: ${{ needs.prepare.outputs.has_platforms }}
+          HAS_PLATFORMS: ${{ needs.prepare.outputs.has_legacy_platforms }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           UNIT_RESULT: ${{ needs.unit_tests.result }}
           PERF_RESULT: ${{ needs.performance_tests.result }}
           TORCH_RESULT: ${{ needs.torch_api_tests.result }}
           FORMAT_RESULT: ${{ needs.format-check.result }}
           LEVEL: ${{ needs.prepare.outputs.level }}
+          UNIRUNNER_PERF_REQUIRED: ${{ needs.prepare.outputs.unirunner_perf_platforms != '[]' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3') }}
+          UNIRUNNER_PERF_RESULT: ${{ needs.unirunner_performance.result }}
         shell: bash
         run: |
           bash .github/scripts/ci/check_ci_results.sh \

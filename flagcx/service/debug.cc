@@ -33,7 +33,7 @@ void flagcxDebugInit() {
   }
   const char *flagcx_debug = flagcxGetEnv("FLAGCX_DEBUG");
   int tempNcclDebugLevel = -1;
-  if (flagcx_debug == NULL) {
+  if (flagcx_debug == NULL || strcasecmp(flagcx_debug, "NONE") == 0) {
     tempNcclDebugLevel = FLAGCX_LOG_NONE;
   } else if (strcasecmp(flagcx_debug, "VERSION") == 0) {
     tempNcclDebugLevel = FLAGCX_LOG_VERSION;

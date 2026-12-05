@@ -45,8 +45,12 @@ export FLAGCX_DMABUF_ENABLE=0
 
 FLAGCX_CI_MUSA_DEVICES=${FLAGCX_CI_MUSA_DEVICES:-0,1,2,3}
 IFS=, read -r -a FLAGCX_CI_MUSA_DEVICE_IDS <<< "$FLAGCX_CI_MUSA_DEVICES"
-if [[ ${#FLAGCX_CI_MUSA_DEVICE_IDS[@]} -ne 4 ]]; then
-  echo "FLAGCX_CI_MUSA_DEVICES must list exactly four device IDs" >&2
+FLAGCX_CI_MUSA_DEVICE_COUNT=4
+if [[ "${FLAGCX_CI_WORKLOAD:-}" == unirunner-perf ]]; then
+  FLAGCX_CI_MUSA_DEVICE_COUNT=8
+fi
+if [[ ${#FLAGCX_CI_MUSA_DEVICE_IDS[@]} -ne $FLAGCX_CI_MUSA_DEVICE_COUNT ]]; then
+  echo "FLAGCX_CI_MUSA_DEVICES must list exactly $FLAGCX_CI_MUSA_DEVICE_COUNT device IDs" >&2
   return 1 2>/dev/null || exit 1
 fi
 export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES
@@ -78,7 +82,7 @@ export NP=4
 
 flagcx_ci_configure_suite() {
   case "$1" in
-    device_api|device_api_unified_ir|perf-test-experimental)
+    device_api|device_api_unified_ir|perf-test-experimental|unirunner-perf)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;
@@ -122,7 +126,7 @@ flagcx_ci_prepare() {
     "$DEVICE_HOME/bin/mcc" --version || return
   fi
   case "$suite" in
-    runner|device_api_host|device_api|device_api_unified_ir|rma|symmem|perf|torch-api|perf-test-experimental)
+    runner|device_api_host|device_api|device_api_unified_ir|rma|symmem|perf|torch-api|perf-test-experimental|unirunner-perf)
       python3 "$FLAGCX_CI_ENV_DIR/../ci/check_musa_runtime.py" || return
       ;;
   esac

@@ -63,7 +63,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
             outputs["platforms"] = json.loads(outputs["platforms"])
             return outputs, result.stdout
 
-    def test_metax_full_coverage_includes_other_workloads(self):
+    def test_metax_selects_new_suite_and_excludes_legacy_workloads(self):
         config = yaml.safe_load((CONFIG_DIR / "metax.yml").read_text())
         self.assertIn("symmem", config["unit_test_suites"])
         self.assertIn("core", config["unit_test_suites"])
@@ -81,7 +81,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
         workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/unit-test.yml').read_text())
         for job in ('performance_tests', 'torch_api_tests'):
             self.assertEqual(workflow['jobs'][job]['with']['platforms'],
-                             '${{ needs.prepare.outputs.platforms }}')
+                             '${{ needs.prepare.outputs.legacy_platforms }}')
 
     def test_push_and_schedule_always_run_all_enabled_platforms(self):
         self.assertEqual(
@@ -703,12 +703,13 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("name: FlagCX CI", workflow)
         self.assertIn("  ci_complete:\n    name: ci-complete", workflow)
         self.assertIn(
-            "needs: [prepare, unit_tests, performance_tests, torch_api_tests, format-check]",
+            "needs: [prepare, unit_tests, performance_tests, unirunner_performance, torch_api_tests, format-check]",
             workflow,
         )
         for reusable in (
             "unit_tests_common.yml",
             "test.yml",
+            "unirunner-perf.yml",
             "torch-api-test.yml",
             "format-check.yml",
         ):
@@ -722,7 +723,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             source = path.read_text()
             self.assertIn("workflow_call:", source)
             for platform in ("cuda", "hygon", "metax", "ppu", "kunlunxin", "iluvatar"):
-                self.assertIn(f"contains(fromJSON(inputs.platforms), '{platform}')", source)
+                self.assertIn(f"contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), '{platform}')", source)
             self.assertIn("if: always()", source)
             self.assertIn("check_platform_workflow.sh", source)
 
@@ -733,7 +734,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         jobs = workflow["jobs"]
         job = jobs["perf-test-kunlunxin"]
         self.assertEqual(
-            job["if"], "contains(fromJSON(inputs.platforms), 'kunlunxin')"
+            job["if"], "contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'kunlunxin')"
         )
         self.assertIn(
             "outputs.kunlunxin_runs_on",
@@ -759,7 +760,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         jobs = workflow["jobs"]
         job = jobs["torch-api-test-kunlunxin"]
         self.assertEqual(
-            job["if"], "contains(fromJSON(inputs.platforms), 'kunlunxin')"
+            job["if"], "contains(fromJSON(needs.load-hardware-container-configs.outputs.platforms || '[]'), 'kunlunxin')"
         )
         self.assertIn(
             "outputs.kunlunxin_runs_on",

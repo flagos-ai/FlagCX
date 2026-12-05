@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Five-algorithm performance manifests and OpenMPI app contexts (stdlib only)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SELECTORS = {2, 4, 6, 7, 8}
+PLATFORMS = {"cuda", "hygon", "ppu", "mthreads", "metax"}
+TOPOLOGIES = ("intra", "simulated-2x4")
+VISIBLE_ENVS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES", "MUSA_VISIBLE_DEVICES", "MACA_VISIBLE_DEVICES")
+
+
+def validate_config(platform, config):
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unsupported UniRunner performance platform: {platform}")
+    if config.get("visible_env") not in VISIBLE_ENVS:
+        raise ValueError("A native visible-device variable is required")
+    devices = config.get("devices", [])
+    if (len(devices) != 8 or len(set(devices)) != 8
+            or any(type(d) is not int or d < 0 for d in devices)):
+        raise ValueError("Exactly eight distinct physical device IDs are required")
+    cases = config.get("perf_cases", {})
+    if set(cases) != {str(s) for s in SELECTORS}:
+        raise ValueError("Every platform must declare exactly selectors 2,4,6,7,8")
+    for selector, topologies in cases.items():
+        if set(topologies) != set(TOPOLOGIES):
+            raise ValueError(f"Selector {selector} needs both topology declarations")
+        for topology, capability in topologies.items():
+            if capability.get("status") not in {"candidate", "supported", "unsupported", "not_applicable"}:
+                raise ValueError("Unknown capability status")
+            if not capability.get("reason"):
+                raise ValueError("Capability evidence/reason must not be empty")
+            if selector == "2" and topology == "simulated-2x4" and capability["status"] != "not_applicable":
+                raise ValueError("IpcRingAR is intra-node only")
+    for values in [config.get("environment", {}), *config.get("node_environment", [{}, {}])]:
+        for key, value in values.items():
+            if not isinstance(value, str) or any(c in value for c in "\r\n\0") or not key.replace("_", "").isalnum():
+                raise ValueError("Environment settings must be string-valued variable names")
+            if (key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_PERF_", "FLAGCX_CI_EXPECT_"))
+                    or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
+                               "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_HOSTID", "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID")):
+                # EXPECT_NET_ADAPTOR is the one platform-level assertion.
+                if key != "FLAGCX_CI_EXPECT_NET_ADAPTOR":
+                    raise ValueError(f"Platform environment cannot override case identity: {key}")
+    if len(config.get("node_environment", [{}, {}])) != 2:
+        raise ValueError("node_environment needs exactly two maps")
+
+
+def make_manifest(platform, config, profile="full", topology="both", commit="unknown"):
+    validate_config(platform, config)
+    if profile not in {"full", "smoke"} or topology not in (*TOPOLOGIES, "both"):
+        raise ValueError("Unknown profile/topology")
+    definitions = json.loads((ROOT / ".github/configs/unirunner_perf_cases.yml").read_text())["algorithms"]
+    if len(definitions) != 5 or {a["selector"] for a in definitions} != SELECTORS:
+        raise ValueError("The suite definition must contain exactly five algorithms")
+    sizes = [1 << exponent for exponent in range(16, 33)] if profile == "full" else [65536, 1048576, 4194304]
+    repeats = 3 if profile == "full" else 1
+    runs, exclusions = [], []
+    for topo in TOPOLOGIES if topology == "both" else (topology,):
+        allowed = []
+        for algorithm in definitions:
+            capability = config["perf_cases"][str(algorithm["selector"])][topo]
+            if capability["status"] in {"candidate", "supported"}:
+                allowed.append(algorithm)
+            else:
+                exclusions.append(dict(topology=topo, selector=algorithm["selector"], **capability))
+        if not allowed:
+            # An explicitly unsupported topology must not prevent the same
+            # platform's supported topology from running.
+            continue
+        for repeat in range(repeats):
+            for size in sizes:
+                warmup, iterations = (20, 100) if size <= 1048576 else (10, 50) if size <= 67108864 else (3, 10)
+                if profile == "smoke":
+                    warmup, iterations = 2, 5
+                natives = [dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
+                           for op in sorted({a["collective"] for a in allowed})]
+                sequence = [("homo", a) for a in natives] + [("uni", a) for a in allowed]
+                if repeat % 2:
+                    sequence.reverse()
+                for runner, algorithm in sequence:
+                    selector = algorithm["selector"]
+                    key = str(selector) if selector is not None else algorithm["collective"]
+                    runs.append(dict(case_id=f"{topo}-{runner}-{key}-{size}-r{repeat}",
+                                     runner=runner, topology=topo, comm_bytes=size,
+                                     repeat=repeat, warmup=warmup, iterations=iterations,
+                                     simulated_nodes=1 if topo == "intra" else 2,
+                                     dtype="float32", op="sum" if algorithm["collective"] == "allreduce" else None,
+                                     input_bytes=size if algorithm["collective"] == "allreduce" else size // 8,
+                                     output_bytes=size, buffer="out-of-place", registration=0,
+                                     **algorithm))
+    if not runs:
+        raise ValueError(f"{platform} has no runnable algorithms for the requested topology")
+    return dict(schema_version=2, platform=platform, commit=commit, profile=profile,
+                config=config, sizes=sizes, repeats=repeats, runs=runs, exclusions=exclusions)
+
+
+def clean_environment(environ):
+    result = dict(environ)
+    for key in list(result):
+        native_override = any(key == prefix + suffix for prefix in ("NCCL", "MCCL", "PCCL")
+                              for suffix in ("_ALGO", "_PROTO", "_NET", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
+        if (native_override or key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_CI_EXPECT_", "FLAGCX_PERF_"))
+                or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
+                           "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
+                           "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID", "FLAGCX_USE_TUNER",
+                           "FLAGCX_CUSTOM_OP_ENABLE")):
+            result.pop(key)
+    return result
+
+
+def command_for(run, manifest, output_dir, root=ROOT):
+    config = manifest["config"]
+    binary = root / "test/perf/host_api/build/bin" / run["binary"]
+    args = ["-b", str(run["comm_bytes"]), "-e", str(run["comm_bytes"]), "-f", "2",
+            "-d", "float32", "-o", "sum", "-R", "0", "-p", "0", "-v", "1",
+            "-w", str(run["warmup"]), "-n", str(run["iterations"])]
+    command = ["bash", str(root / ".github/scripts/ci/run_mpi_with_timeout.sh"), "--allow-run-as-root", "--bind-to", "none"]
+    groups = [config["devices"]] if run["topology"] == "intra" else [config["devices"][:4], config["devices"][4:]]
+    for node, devices in enumerate(groups):
+        if node:
+            command.append(":")
+        host = f"flagcx-perf-node{node}"
+        env = dict(config.get("environment", {}))
+        env.update(config.get("node_environment", [{}, {}])[node])
+        env.update({config["visible_env"]: ",".join(map(str, devices)),
+                    "FLAGCX_HOSTID": host, "NCCL_HOSTID": host, "MCCL_HOSTID": host,
+                    "PCCL_HOSTID": host, "FLAGCX_PERF_SUITE": "1",
+                    "FLAGCX_PERF_TOPOLOGY": run["topology"], "FLAGCX_PERF_RUNNER": run["runner"],
+                    "FLAGCX_PERF_COLLECTIVE": run["collective"],
+                    "FLAGCX_PERF_SELECTOR": str(run["selector"]) if run["selector"] is not None else "-1",
+                    "FLAGCX_USE_TUNER": "0", "FLAGCX_CUSTOM_OP_ENABLE": "0",
+                    "FLAGCX_MEM_ENABLE": "1", "FLAGCX_VMM_ENABLE": "0", "FLAGCX_P2P_DISABLE": "0",
+                    "FLAGCX_DEBUG": "NONE",
+                    "FLAGCX_IB_DISABLE": "0"})
+        for prefix in ("NCCL", "MCCL", "PCCL"):
+            # Retain error reporting, overriding SDK config-file INFO defaults.
+            env[prefix + "_DEBUG"] = "WARN"
+            env[prefix + "_IB_DISABLE"] = "0"
+            hca = env.get("FLAGCX_IB_HCA", os.environ.get("FLAGCX_IB_HCA"))
+            if hca:
+                env.setdefault(prefix + "_IB_HCA", hca)
+        probe = config.get("native_network_probe", {})
+        env["FLAGCX_PERF_NATIVE_PROBE"] = probe.get("provider", "unavailable")
+        if run["runner"] == "uni":
+            env.update({"FLAGCX_USE_HETERO_COMM": "1", "FLAGCX_CLUSTER_SPLIT_LIST": "2",
+                        "FLAGCX_UNIRUNNER_ALGO": str(run["selector"]),
+                        "FLAGCX_CI_EXPECT_RUNNER_MODE": "HYBRID",
+                        "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL": "1",
+                        "FLAGCX_CI_EXPECT_STREAM_VALUE": "1"})
+            env.update(run["environment"])
+        else:
+            env["FLAGCX_CI_EXPECT_RUNNER_MODE"] = "HOMO"
+        command += ["-np", str(len(devices))]
+        for key, value in sorted(env.items()):
+            command += ["-x", f"{key}={value}"]
+        command += ["bash", str(root / ".github/scripts/ci/run_unirunner_perf_rank.sh"),
+                    run["topology"], host, str(binary), *args]
+    return command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", required=True, choices=sorted(PLATFORMS))
+    parser.add_argument("--config-json", type=Path, help="Exported unirunner_perf platform object")
+    parser.add_argument("--profile", choices=("full", "smoke"), default="full")
+    parser.add_argument("--topology", choices=(*TOPOLOGIES, "both"), default="both")
+    parser.add_argument("--commit", default="unknown")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    config = json.loads(args.config_json.read_text() if args.config_json else os.environ["FLAGCX_CI_UNIRUNNER_CONFIG"])
+    result = make_manifest(args.platform, config, args.profile, args.topology, args.commit)
+    data = json.dumps(result, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(data)
+    else:
+        print(data, end="")
+
+
+if __name__ == "__main__":
+    main()

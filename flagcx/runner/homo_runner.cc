@@ -89,6 +89,11 @@ flagcxResult_t homoRunnerAllReduce(const void *sendbuff, void *recvbuff,
                                    size_t count, flagcxDataType_t datatype,
                                    flagcxRedOp_t op, flagcxComm_t comm,
                                    flagcxStream_t stream) {
+  if (comm->perfEvidence.enabled) {
+    comm->perfEvidence.runner = 2;
+    comm->perfEvidence.algorithm = -1;
+    comm->perfEvidence.operation = 1;
+  }
   flagcxResult_t res = flagcxSuccess;
   if (comm->tuner == NULL) {
     FLAGCXCHECKGOTO(
@@ -130,6 +135,11 @@ exit:
 flagcxResult_t homoRunnerAllGather(const void *sendbuff, void *recvbuff,
                                    size_t sendcount, flagcxDataType_t datatype,
                                    flagcxComm_t comm, flagcxStream_t stream) {
+  if (comm->perfEvidence.enabled) {
+    comm->perfEvidence.runner = 2;
+    comm->perfEvidence.algorithm = -1;
+    comm->perfEvidence.operation = 2;
+  }
   flagcxResult_t res = flagcxSuccess;
   if (comm->tuner == NULL) {
     FLAGCXCHECKGOTO(

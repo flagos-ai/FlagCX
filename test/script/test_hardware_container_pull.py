@@ -84,7 +84,7 @@ class HardwareContainerPullTest(unittest.TestCase):
             workload_args = [workload, "device_api"] if workload == "unittest" else [workload]
             result = subprocess.run(
                 ["bash", "-c", 'export TEST_CONTAINER_LAUNCHER_PID=$$; exec bash "$@"',
-                 "container-launcher", str(SCRIPT), "cuda", *workload_args],
+                 "container-launcher", str(SCRIPT), "iluvatar", *workload_args],
                 env=environment,
                 capture_output=True,
                 text=True,
