@@ -233,6 +233,80 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             # Offline rechecking must derive diagnostics from the raw logs too.
             self.assertEqual(checker.summarize(plan, records, output / "recheck", artifact_root=output), [])
 
+    def test_native_probe_checks_all_supplied_fields_before_advisory_returns(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
+        run = next(r for r in plan["runs"] if r["runner"] == "homo")
+        prefix, raw = measurement_log(run).split("FLAGCX_PERF_RESULT ")
+        mutations = [
+            ("container", lambda p: p.update(counters="not a counter list")),
+            ("null_container", lambda p: p.update(counters=None)),
+            ("member", lambda p: p["counters"].__setitem__(1, None)),
+            ("path_type", lambda p: p["counters"][1].update(path=[])),
+            ("path_format", lambda p: p["counters"][1].update(path="/tmp/not-a-counter")),
+            ("duplicate", lambda p: p["counters"][1].update(path=p["counters"][0]["path"])),
+            ("unit_type", lambda p: p.update(unit_bytes=4.0)),
+            ("comm_type", lambda p: p.update(comm_bytes=float(run["comm_bytes"]))),
+        ]
+        for field in ("idle_before", "before", "after", "idle_after"):
+            for bad in (None, -1, True, 1.5, "100"):
+                mutations.append((f"{field}={bad!r}", lambda p, field=field, bad=bad: p["counters"][1].update({field: bad})))
+            mutations.append((f"missing_{field}", lambda p, field=field: p["counters"][1].pop(field)))
+        for field, values in (("iterations", (None, 0, True, 1.5, "1024")),
+                              ("probe_seconds", (None, 0, -1, True, "1", float("nan"), float("inf"), 10**400)),
+                              ("idle_seconds", (None, 0, True, "0.2", float("nan"), float("inf")))):
+            for bad in values:
+                mutations.append((f"{field}={bad!r}", lambda p, field=field, bad=bad: p.update({field: bad})))
+            mutations.append((f"missing_{field}", lambda p, field=field: p.pop(field)))
+        for state in ("unavailable", "unreadable", "reset"):
+            for name, mutate in mutations:
+                with self.subTest(state=state, mutation=name):
+                    value = json.loads(raw)
+                    probe = value["native_probe"]
+                    probe["counters"].append(dict(probe["counters"][0], path="/sys/class/infiniband/mock1/ports/1/counters/port_xmit_data"))
+                    if state == "unavailable":
+                        probe.update(status="UNAVAILABLE", readable=False, reason="Counters unavailable")
+                    elif state == "unreadable":
+                        probe.update(status="NOT_VERIFIED", readable=False)
+                    else:
+                        probe["counters"][0].update(before=probe["counters"][0]["after"] + 1)
+                    mutate(probe)
+                    with self.assertRaises(ValueError):
+                        checker.validate_measurement(run, prefix + "FLAGCX_PERF_RESULT " + json.dumps(value) + "\n")
+
+    def test_executor_and_offline_checker_reject_malformed_advisory_records(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
+        run = next(r for r in plan["runs"] if r["runner"] == "homo")
+        plan["runs"] = [run]
+        for state in ("unavailable", "reset"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                output = Path(tmp)
+                prefix, raw = measurement_log(run).split("FLAGCX_PERF_RESULT ")
+                value = json.loads(raw)
+                probe = value["native_probe"]
+                if state == "unavailable":
+                    probe.update(status="UNAVAILABLE", readable=False, reason="No counters", counters="not a counter list")
+                else:
+                    probe["counters"].append(dict(probe["counters"][0], path="/sys/class/infiniband/mock1/ports/1/counters/port_xmit_data", after="broken"))
+                    probe["counters"][0].update(before=probe["counters"][0]["after"] + 1)
+                text = prefix + "FLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
+                def invoke(command, **kwargs):
+                    kwargs["stdout"].write(text)
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(executor.execute(plan, output, invoke), 1)
+                record = json.loads((output / "results.jsonl").read_text())
+                self.assertEqual(record["status"], "FAIL")
+                self.assertIn("Invalid native data counter", record["reason"])
+                # Previously accepted artifacts may claim PASS; recheck raw logs.
+                record["status"] = "PASS"
+                (output / "results.jsonl").write_text(json.dumps(record) + "\n")
+                rechecked = subprocess.run([sys.executable, "-B", str(CI / "check_unirunner_perf_results.py"),
+                                            "--manifest", str(output / "manifest.json"),
+                                            "--results", str(output / "results.jsonl"),
+                                            "--output", str(output / "offline")], capture_output=True, text=True)
+                self.assertEqual(rechecked.returncode, 1, rechecked.stderr)
+                self.assertIn("Invalid native data counter", rechecked.stdout)
+                self.assertIn("**FAIL**", (output / "offline/summary.md").read_text())
+
     def test_measurement_rejects_missing_or_inconsistent_evidence(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke", "simulated-2x4")
         run = next(r for r in plan["runs"] if r["selector"] == 8)

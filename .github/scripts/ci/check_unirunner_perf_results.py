@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import sys
 
 
 RANK = re.compile(r"FLAGCX_PERF_RANK rank=(\d+) pci=(\S+) local_ranks=(\d+) host_hash=(\d+)")
@@ -25,52 +26,75 @@ def artifact_path(artifact_root, reference):
     return resolved
 
 
+def validate_native_probe_record(probe, run):
+    """Validate every supplied field before interpreting auxiliary activity."""
+    if (not isinstance(probe, dict) or probe.get("status") not in ("VERIFIED", "NOT_VERIFIED", "UNAVAILABLE")
+            or probe.get("scope") != "aggregate_port_data_activity"
+            or probe.get("provider") != "sysfs_ib_port_data"
+            or type(probe.get("unit_bytes")) is not int or probe["unit_bytes"] != 4
+            or type(probe.get("comm_bytes")) is not int or probe["comm_bytes"] != run["comm_bytes"]
+            or type(probe.get("readable")) is not bool
+            or ("reason" in probe and not isinstance(probe["reason"], str))):
+        raise ValueError("Invalid native network diagnostic record")
+    if probe["status"] == "UNAVAILABLE":
+        if probe["readable"] or not isinstance(probe.get("reason"), str) or not probe["reason"]:
+            raise ValueError("Invalid unavailable native network diagnostic")
+
+    # Initial read failures emit a compact UNAVAILABLE record without probe
+    # dimensions. If any dimension is supplied, validate the complete set.
+    dimensions = ("iterations", "probe_seconds", "idle_seconds")
+    if probe["status"] != "UNAVAILABLE" or any(key in probe for key in dimensions):
+        iterations, seconds, idle_seconds = (probe.get(key) for key in dimensions)
+        if (type(iterations) is not int or iterations != max(1, ((64 << 20) + run["comm_bytes"] - 1) // run["comm_bytes"])
+                or type(seconds) not in (int, float) or seconds <= 0
+                or seconds > sys.float_info.max or not math.isfinite(seconds)
+                or type(idle_seconds) not in (int, float) or idle_seconds != 0.2):
+            raise ValueError("Invalid native probe dimensions")
+    counters = probe.get("counters", [])
+    if not isinstance(counters, list) or any(not isinstance(c, dict) for c in counters):
+        raise ValueError("Invalid native data counters")
+    paths = set()
+    for counter in counters:
+        path = counter.get("path")
+        if not isinstance(path, str) or not re.fullmatch(r"/sys/class/infiniband/[^/]+/ports/\d+/counters/port_(xmit|rcv)_data", path):
+            raise ValueError("Not an IB port data counter")
+        if path in paths:
+            raise ValueError("Duplicate native data counters")
+        paths.add(path)
+        values = [counter.get(k) for k in ("idle_before", "before", "after", "idle_after")]
+        if any(type(v) is not int or v < 0 for v in values):
+            raise ValueError("Invalid native data counter values")
+    return counters
+
+
 def validate_native_probe(probe, run):
     """Recompute auxiliary NIC diagnostics without gating benchmark success."""
     if run["topology"] == "intra":
         if probe != {"status": "NOT_REQUIRED", "scope": "node_mapping"}:
             raise ValueError("Invalid native intra-node evidence scope")
         return dict(probe)
-    if (not isinstance(probe, dict) or probe.get("status") not in ("VERIFIED", "NOT_VERIFIED", "UNAVAILABLE")
-            or probe.get("scope") != "aggregate_port_data_activity"
-            or probe.get("provider") != "sysfs_ib_port_data" or probe.get("unit_bytes") != 4
-            or probe.get("comm_bytes") != run["comm_bytes"] or type(probe.get("readable")) is not bool
-            or ("reason" in probe and not isinstance(probe["reason"], str))):
-        raise ValueError("Invalid native network diagnostic record")
+    counters = validate_native_probe_record(probe, run)
 
     def diagnostic(status, reason):
         return dict(status=status, reason=reason, scope=probe["scope"], provider=probe["provider"])
 
     if probe["status"] == "UNAVAILABLE":
-        if probe["readable"] or not isinstance(probe.get("reason"), str) or not probe["reason"]:
-            raise ValueError("Invalid unavailable native network diagnostic")
         return diagnostic("UNAVAILABLE", probe["reason"])
-    iterations, seconds, idle_seconds = (probe.get(k) for k in ("iterations", "probe_seconds", "idle_seconds"))
-    if (type(iterations) is not int or iterations != max(1, ((64 << 20) + run["comm_bytes"] - 1) // run["comm_bytes"])
-            or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
-            or idle_seconds != 0.2):
-        raise ValueError("Invalid native probe dimensions")
-    counters = probe.get("counters", [])
-    if not isinstance(counters, list) or any(not isinstance(c, dict) for c in counters):
-        raise ValueError("Invalid native data counters")
     if not counters or probe["readable"] is False:
         return diagnostic("UNAVAILABLE", "No readable native port data counters")
-    if any(not isinstance(c.get("path"), str) for c in counters):
-        raise ValueError("Invalid native data counter paths")
-    if len({c["path"] for c in counters}) != len(counters):
-        raise ValueError("Duplicate native data counters")
+    iterations, seconds, idle_seconds = (probe[key] for key in ("iterations", "probe_seconds", "idle_seconds"))
     idle = active = 0
+    reset = False
     for counter in counters:
-        if not re.fullmatch(r"/sys/class/infiniband/[^/]+/ports/\d+/counters/port_(xmit|rcv)_data", counter.get("path", "")):
-            raise ValueError("Not an IB port data counter")
-        values = [counter.get(k) for k in ("idle_before", "before", "after", "idle_after")]
-        if any(type(v) is not int or v < 0 for v in values):
-            raise ValueError("Invalid native data counter values")
+        values = [counter[k] for k in ("idle_before", "before", "after", "idle_after")]
         if values != sorted(values):
-            return diagnostic("NOT_VERIFIED", "Native data counter reset or wrapped")
-        a, b, c, d = values
-        idle += (b - a + d - c) * 4
-        active += (c - b) * 4
+            reset = True
+        else:
+            a, b, c, d = values
+            idle += (b - a + d - c) * 4
+            active += (c - b) * 4
+    if reset:
+        return diagnostic("NOT_VERIFIED", "Native data counter reset or wrapped")
     if run.get("network_binding"):
         expected_ports = {(n["hca"], n["port"]) for n in run["network_binding"]}
         actual_ports = set()
