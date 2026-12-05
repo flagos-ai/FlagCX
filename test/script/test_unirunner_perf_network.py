@@ -61,7 +61,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                 resolved = resolve_bindings(config, inventory, sysroot)
                 nodes = resolved['resolved_network_binding']['nodes']
                 self.assertEqual([n['hca'] for n in nodes], names)
-                self.assertEqual([n['devices'] for n in nodes], [list(range(4)), list(range(4, 8))])
+                self.assertEqual([n['devices'] for n in nodes], [config['devices'][:4], config['devices'][4:]])
                 plan = make_manifest(platform, resolved, 'smoke', 'simulated-2x4')
                 for run in plan['runs']:
                     self.assertEqual(run['network_binding'], nodes)
@@ -73,6 +73,8 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                         self.assertIn(f"FLAGCX_PERF_PROBE_HCAS=={names[0]}:1,{names[1]}:1", context)
                         if platform == 'ppu':
                             self.assertIn(f'ACCL_USE_NICS={names[index]}', context)
+                            devices = '0,1,2,3' if index == 0 else '8,9,10,11'
+                            self.assertIn(f'CUDA_VISIBLE_DEVICES={devices}', context)
                     env = launch_environment(run, plan, {'OMPI_MCA_btl': '^openib', 'ACCL_USE_NICS': 'stale'})
                     self.assertNotIn('ACCL_USE_NICS', env)
                     if platform == 'metax':
@@ -81,6 +83,10 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                         self.assertEqual(command.count('OMPI_MCA_btl=self,tcp'), 2)
                     else:
                         self.assertEqual(env['OMPI_MCA_btl'], '^openib')
+                if platform == 'ppu':
+                    with self.assertRaises(ValueError):
+                        make_manifest(platform, resolved, 'smoke', 'intra')
+                    continue
                 intra = make_manifest(platform, resolved, 'smoke', 'intra')
                 self.assertNotIn('network_binding', intra['runs'][0])
                 self.assertNotIn('OMPI_MCA_btl=self,tcp', command_for(intra['runs'][0], intra, Path(tmp)))
@@ -138,6 +144,8 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                 self.assertEqual(kwargs['env']['FLAGCX_CI_MPI_TIMEOUT'], '60s')
                 self.assertEqual(kwargs['env']['OMPI_MCA_btl'], 'self,tcp')
                 self.assertEqual(command.count('--mpi'), 2)
+                self.assertEqual(command.count('FLAGCX_DEBUG=TRACE'), 2)
+                self.assertEqual(command.count('FLAGCX_DEBUG_SUBSYS=ALL'), 2)
                 for rank in range(8):
                     kwargs['stdout'].write('FLAGCX_PERF_BOOTSTRAP ' + json.dumps(dict(rank=rank,ranks=8,hostname=f'flagcx-perf-node{rank//4}')) + '\n')
                 return subprocess.CompletedProcess(command, 0)

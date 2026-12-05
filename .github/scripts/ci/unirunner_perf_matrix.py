@@ -21,6 +21,8 @@ def validate_config(platform, config):
         raise ValueError(f"Unsupported UniRunner performance platform: {platform}")
     if config.get("visible_env") not in VISIBLE_ENVS:
         raise ValueError("A native visible-device variable is required")
+    if config.get("debug_level", "NONE") not in ("NONE", "TRACE"):
+        raise ValueError("debug_level must be NONE or TRACE")
     devices = config.get("devices", [])
     if (len(devices) != 8 or len(set(devices)) != 8
             or any(type(d) is not int or d < 0 for d in devices)):
@@ -156,8 +158,10 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
                     "FLAGCX_PERF_SELECTOR": str(run["selector"]) if run["selector"] is not None else "-1",
                     "FLAGCX_USE_TUNER": "0", "FLAGCX_CUSTOM_OP_ENABLE": "0",
                     "FLAGCX_MEM_ENABLE": "1", "FLAGCX_VMM_ENABLE": "0", "FLAGCX_P2P_DISABLE": "0",
-                    "FLAGCX_DEBUG": "NONE",
+                    "FLAGCX_DEBUG": config.get("debug_level", "NONE"),
                     "FLAGCX_IB_DISABLE": "0"})
+        if env["FLAGCX_DEBUG"] == "TRACE":
+            env["FLAGCX_DEBUG_SUBSYS"] = "ALL"
         for prefix in ("NCCL", "MCCL", "PCCL"):
             # Retain error reporting, overriding SDK config-file INFO defaults.
             env[prefix + "_DEBUG"] = "WARN"

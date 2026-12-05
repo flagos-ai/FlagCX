@@ -55,6 +55,12 @@ claim that eight-card, 4 GiB, or simulated network tests have already passed.
 and `not_applicable` entries require a reason and are listed in the report.
 IpcRingAR's simulated topology is always `not_applicable`.
 
+PPU intra is temporarily disabled by CI policy for all five selectors and is
+listed in the exclusions. Its full scan runs 102 simulated-2x4 cases using
+devices `0,1,2,3` for node 0 and `8,9,10,11` for node 1. Both the workflow
+matrix and direct manifest generation honor these exclusions. NIC selection
+uses the PCI identities of these selected devices.
+
 Edit the platform's eight distinct physical `devices` IDs and network settings
 to match its hardware. Hygon uses its connected `shca_0` / `shca_3` rails.
 PPU retains ACCL/BAREX and disables external PCCL kernels. MetaX keeps its
@@ -158,10 +164,17 @@ physical servers.
 
 ## Measurement and memory
 
-FlagCX uses `FLAGCX_DEBUG=NONE` from initialization to exit. Inherited
+FlagCX defaults to `FLAGCX_DEBUG=NONE` from initialization to exit. Inherited
 `FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*` and `PCCL_DEBUG*` settings are removed;
 native libraries use `DEBUG=WARN` for error reporting, overriding any INFO
-default from SDK configuration files. No INFO/debug-file configuration is enabled. Actual uniRunner selector and homoRunner operation
+default from SDK configuration files. MetaX currently sets the explicit platform
+option `debug_level: TRACE`, which enables `FLAGCX_DEBUG=TRACE` and
+`FLAGCX_DEBUG_SUBSYS=ALL` for native preflights and all benchmark app contexts.
+These diagnostic runs include trace logging during timing; their summaries
+identify the resulting logging overhead. Remove the option or set it to `NONE`
+to restore performance measurements with logging disabled. Other platforms
+retain logging disabled. No debug-file configuration is enabled.
+Actual uniRunner selector and homoRunner operation
 are captured inside the dispatch functions during warmup. Every rank checks
 the evidence, then capture is disabled before measurement. Statistics and
 structured results are printed after timing.

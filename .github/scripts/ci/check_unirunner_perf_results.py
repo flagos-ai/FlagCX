@@ -242,9 +242,12 @@ def summarize(manifest, records, output, *, artifact_root):
         writer.writerows(comparisons)
     lines = [f"# UniRunner performance {manifest['platform']} {manifest['profile']}", "",
              f"Commit: `{manifest['commit']}`. Simulated nodes share one physical host.", "",
-             f"Status: **{'FAIL' if errors else 'PASS'}**. Results: {len(seen)}/{len(expected)}; comparisons: {len(comparisons)}.", "",
-             "| Topology | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
-             "| --- | --- | --- | --- | --- | --- |"]
+             f"Status: **{'FAIL' if errors else 'PASS'}**. Results: {len(seen)}/{len(expected)}; comparisons: {len(comparisons)}.", ""]
+    if manifest["config"].get("debug_level", "NONE") == "TRACE":
+        lines += ["Diagnostic run: FLAGCX_DEBUG=TRACE, FLAGCX_DEBUG_SUBSYS=ALL. "
+                  "Timings include trace logging overhead.", ""]
+    lines += ["| Topology | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
+              "| --- | --- | --- | --- | --- | --- |"]
     lines += [f"| {c['topology']} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]
     lines += ["", "Exclusions:", ""] + [f"- {e['topology']} / {e['selector']}: {e['status']} — {e['reason']}" for e in manifest["exclusions"]]
     if diagnostics:

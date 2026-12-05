@@ -68,18 +68,21 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 plan = matrix.make_manifest(platform, self.config(platform))
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
                 self.assertEqual(plan["repeats"], 1)
-                self.assertEqual(len(plan["runs"]), 221)
-                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), 221)
+                intra_count = 0 if platform == "ppu" else 119
+                self.assertEqual(len(plan["runs"]), intra_count + 102)
+                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + 102)
                 self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
-                self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), 119)
+                self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), intra_count)
                 self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), 102)
-                self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"}, matrix.SELECTORS)
-                self.assertEqual(plan["exclusions"][0]["selector"], 2)
-                for topology, count in (("intra", 85), ("simulated-2x4", 68)):
+                self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"},
+                                 matrix.SELECTORS - {2} if platform == "ppu" else matrix.SELECTORS)
+                self.assertTrue(any(e["selector"] == 2 and e["topology"] == "simulated-2x4"
+                                    for e in plan["exclusions"]))
+                for topology, count in (("intra", 0 if platform == "ppu" else 85), ("simulated-2x4", 68)):
                     runs = [r for r in plan["runs"] if r["runner"] == "uni" and r["topology"] == topology and r["repeat"] == 0]
                     self.assertEqual(len(runs), count)
                     p2p = [r for r in runs if r["selector"] == 8]
-                    self.assertEqual(len(p2p), 17)
+                    self.assertEqual(len(p2p), 17 if count else 0)
                     self.assertTrue(all(r["binary"] == "perf_allgather" for r in p2p))
                 self.assertTrue(all(r["collective"] == "allgather" for r in plan["runs"] if r["selector"] == 4))
 
@@ -88,6 +91,8 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                        lambda c: c["perf_cases"].update({"9": c["perf_cases"]["8"]}),
                        lambda c: c["perf_cases"]["8"]["intra"].update(reason=""),
                        lambda c: c.update(devices=[0] * 8),
+                       lambda c: c.update(debug_level="INFO"),
+                       lambda c: c.update(debug_level=["TRACE"]),
                        lambda c: c["environment"].update(FLAGCX_USE_HETERO_COMM="1"),
                        lambda c: c["perf_cases"]["2"]["simulated-2x4"].update(status="supported")):
             config = self.config()
@@ -103,15 +108,51 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         self.assertTrue(any(r["selector"] == 8 for r in matrix.make_manifest("cuda", self.config())["runs"]))
 
     def test_unsupported_network_topology_keeps_supported_local_work(self):
-        config = self.config("ppu")
+        config = self.config()
         for selector in ("4", "6", "7", "8"):
             config["perf_cases"][selector]["simulated-2x4"] = dict(status="unsupported", reason="test-only missing network capability")
-        plan = matrix.make_manifest("ppu", config)
+        plan = matrix.make_manifest("cuda", config)
         self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra"})
         self.assertEqual(len(plan["runs"]), 119)
         self.assertEqual(len(plan["exclusions"]), 5)
         with self.assertRaises(ValueError):
-            matrix.make_manifest("ppu", config, topology="simulated-2x4")
+            matrix.make_manifest("cuda", config, topology="simulated-2x4")
+
+    def test_ppu_disjoint_device_groups_and_disabled_intra(self):
+        plan = matrix.make_manifest("ppu", self.config("ppu"))
+        self.assertEqual(len(plan["runs"]), 102)
+        self.assertEqual({r["topology"] for r in plan["runs"]}, {"simulated-2x4"})
+        self.assertEqual({e["selector"] for e in plan["exclusions"] if e["topology"] == "intra"}, matrix.SELECTORS)
+        for run in plan["runs"]:
+            command = matrix.command_for(run, plan, Path("/ci-logs/case"))
+            contexts = [command[:command.index(":")], command[command.index(":") + 1:]]
+            self.assertIn("CUDA_VISIBLE_DEVICES=0,1,2,3", contexts[0])
+            self.assertIn("CUDA_VISIBLE_DEVICES=8,9,10,11", contexts[1])
+            self.assertNotIn("CUDA_VISIBLE_DEVICES=4,5,6,7", command)
+        with self.assertRaises(ValueError):
+            matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
+
+    def test_metax_trace_is_explicit_and_reported(self):
+        for platform in sorted(matrix.PLATFORMS):
+            plan = matrix.make_manifest(platform, self.config(platform), "smoke")
+            for run in plan["runs"]:
+                command = matrix.command_for(run, plan, Path("/ci-logs/case"))
+                if platform == "metax":
+                    contexts = 1 if run["topology"] == "intra" else 2
+                    self.assertEqual(command.count("FLAGCX_DEBUG=TRACE"), contexts)
+                    self.assertEqual(command.count("FLAGCX_DEBUG_SUBSYS=ALL"), contexts)
+                else:
+                    self.assertIn("FLAGCX_DEBUG=NONE", command)
+                    self.assertNotIn("FLAGCX_DEBUG=TRACE", command)
+                self.assertIn("MCCL_DEBUG=WARN", command)
+        plan = matrix.make_manifest("metax", self.config("metax"), "smoke", "intra")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            runs = iter(plan["runs"])
+            def invoke(command, **kwargs):
+                kwargs["stdout"].write(measurement_log(next(runs)))
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(executor.execute(plan, Path(tmp), invoke), 0)
+            self.assertIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
 
     def test_mpmd_native_environment_and_p2pag(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke")
@@ -148,6 +189,11 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             for topology in matrix.TOPOLOGIES:
                 with self.subTest(platform=platform, topology=topology):
                     config = self.config(platform)
+                    if platform == "ppu" and topology == "intra":
+                        for profile in ("full", "smoke"):
+                            with self.assertRaises(ValueError):
+                                matrix.make_manifest(platform, config, profile, topology)
+                        continue
                     full = matrix.make_manifest(platform, config, "full", topology)
                     smoke = matrix.make_manifest(platform, config, "smoke", topology)
                     self.assertEqual(full["repeats"], smoke["repeats"])
@@ -592,6 +638,12 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
         self.assertEqual(value.returncode, 0, value.stderr)
         self.assertEqual(len(json.loads(json.loads(value.stdout)["matrix"])["include"]), 4)
         self.assertEqual(json.loads(prepare('["ascend"]', "both").stdout)["has_platforms"], "false")
+        ppu = prepare('["ppu"]', "both")
+        self.assertEqual(ppu.returncode, 0, ppu.stderr)
+        rows = json.loads(json.loads(ppu.stdout)["matrix"])["include"]
+        self.assertEqual([(row["platform"], row["topology"]) for row in rows], [("ppu", "simulated-2x4")])
+        self.assertEqual(json.loads(rows[0]["config"])["devices"], [0, 1, 2, 3, 8, 9, 10, 11])
+        self.assertEqual(json.loads(prepare('["ppu"]', "intra").stdout)["has_platforms"], "false")
         self.assertNotEqual(prepare("unknown", "both").returncode, 0)
 
 

@@ -112,10 +112,10 @@ unirunner_perf:
   - 1
   - 2
   - 3
-  - 4
-  - 5
-  - 6
-  - 7
+  - 8
+  - 9
+  - 10
+  - 11
   environment:
     FLAGCX_P2P_TRANSPORT: accl
     PCCL_ENABLE_EXT_KERNEL: '0'
@@ -123,44 +123,39 @@ unirunner_perf:
   perf_cases:
     '2':
       intra:
-        status: candidate
-        reason: Existing four-rank experimental coverage; eight-rank size range requires
-          this suite
+        status: unsupported
+        reason: Temporarily disabled by CI policy while diagnosing simulated 4+4
       simulated-2x4:
         status: not_applicable
         reason: IpcRingAR requires localRanks == nranks
     '4':
       intra:
-        status: candidate
-        reason: Existing four-rank experimental coverage; eight-rank size range requires
-          this suite
+        status: unsupported
+        reason: Temporarily disabled by CI policy while diagnosing simulated 4+4
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '6':
       intra:
-        status: candidate
-        reason: Existing four-rank experimental coverage; eight-rank size range requires
-          this suite
+        status: unsupported
+        reason: Temporarily disabled by CI policy while diagnosing simulated 4+4
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '7':
       intra:
-        status: candidate
-        reason: Existing four-rank experimental coverage; eight-rank size range requires
-          this suite
+        status: unsupported
+        reason: Temporarily disabled by CI policy while diagnosing simulated 4+4
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '8':
       intra:
-        status: candidate
-        reason: Existing four-rank experimental coverage; eight-rank size range requires
-          this suite
+        status: unsupported
+        reason: Temporarily disabled by CI policy while diagnosing simulated 4+4
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
