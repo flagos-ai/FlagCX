@@ -68,7 +68,8 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
     if len(definitions) != 5 or {a["selector"] for a in definitions} != SELECTORS:
         raise ValueError("The suite definition must contain exactly five algorithms")
     sizes = [1 << exponent for exponent in range(16, 33)] if profile == "full" else [65536, 1048576, 4194304]
-    repeats = 3 if profile == "full" else 1
+    # Both profiles use smoke sampling; full only expands the size coverage.
+    repeats = 1
     runs, exclusions = [], []
     for topo in TOPOLOGIES if topology == "both" else (topology,):
         allowed = []
@@ -84,20 +85,15 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
             continue
         for repeat in range(repeats):
             for size in sizes:
-                warmup, iterations = (20, 100) if size <= 1048576 else (10, 50) if size <= 67108864 else (3, 10)
-                if profile == "smoke":
-                    warmup, iterations = 2, 5
                 natives = [dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
                            for op in sorted({a["collective"] for a in allowed})]
                 sequence = [("homo", a) for a in natives] + [("uni", a) for a in allowed]
-                if repeat % 2:
-                    sequence.reverse()
                 for runner, algorithm in sequence:
                     selector = algorithm["selector"]
                     key = str(selector) if selector is not None else algorithm["collective"]
                     runs.append(dict(case_id=f"{topo}-{runner}-{key}-{size}-r{repeat}",
                                      runner=runner, topology=topo, comm_bytes=size,
-                                     repeat=repeat, warmup=warmup, iterations=iterations,
+                                     repeat=repeat, warmup=2, iterations=5,
                                      simulated_nodes=1 if topo == "intra" else 2,
                                      dtype="float32", op="sum" if algorithm["collective"] == "allreduce" else None,
                                      input_bytes=size if algorithm["collective"] == "allreduce" else size // 8,

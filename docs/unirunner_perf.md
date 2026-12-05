@@ -29,19 +29,22 @@ four communication slices, two local slices, automatic reduction slices,
 ## Profiles and platform capabilities
 
 `full` scans 65536 through 4294967296 bytes, doubling the size at each step
-(17 sizes), with three independent repetitions. `smoke` scans 64 KiB, 1 MiB,
-and 4 MiB with one repetition. All runs use eight processes, float32, separate
-input/output buffers, no local registration, and Sum for AllReduce. Each MPI
-invocation measures one size and frees its resources before the next invocation.
+(17 sizes). `smoke` scans 64 KiB, 1 MiB, and 4 MiB. Both profiles use the
+same sampling conditions for every algorithm and native baseline, for both
+intra and simulated-2x4:
 
-| Full message size | Warmup iterations | Measured iterations |
-| --- | --- | --- |
-| 64 KiB through 1 MiB | 20 | 100 |
-| 2 MiB through 64 MiB | 10 | 50 |
-| 128 MiB through 4 GiB | 3 | 10 |
+| Profile | Warmup iterations per size | Measured iterations per size | Independent repetitions |
+| --- | --- | --- | --- |
+| full | 2 | 5 | 1 |
+| smoke | 2 | 5 | 1 |
 
-Smoke uses two warmup and five measured iterations. Measurements alternate the
-ordering of native and UniRunner runs between repetitions.
+All runs use eight processes, float32, separate input/output buffers, no local
+registration, and Sum for AllReduce. Each MPI invocation measures one size and
+frees its resources before the next invocation. Native baselines run before
+UniRunner for each size, matching smoke ordering. Full extends the message
+coverage while retaining smoke's sampling and process/buffer lifecycle.
+When all applicable algorithms are enabled, full contains 119 intra cases and
+102 simulated-2x4 cases per platform, including native baselines (221 total).
 
 CUDA, Hygon, PPU, MUSA (`mthreads`) and MetaX have explicit `unirunner_perf`
 sections in their platform YAML files. All five selectors and both topologies
@@ -201,8 +204,10 @@ This is an output-format example. `FLAGCX_PERF_RESULT` lines contain the
 unrounded values and verification/path evidence. The checker requires both
 representations to agree. `speedup` is median native elapsed time divided by
 median UniRunner elapsed time. Native baselines are reused only for matching
-operation, size, topology and iteration settings. Full runs need all three
-repetitions. The report includes the relative latency spread across repetitions.
+operation, size, topology and iteration settings. Every run declared by the
+manifest is required. Current profiles use one independent repetition;
+historical artifacts are checked against their saved manifest's repetition
+count. The reported repetition spread is zero with one sample.
 Correctness, rank/GPU topology, actual runner/algorithm, UniRunner connector
 routes, valid timing and completeness are required; speedup has no initial pass
 threshold. Native NIC counter diagnostics are reported separately.

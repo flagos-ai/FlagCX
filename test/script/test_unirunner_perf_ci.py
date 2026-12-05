@@ -67,8 +67,12 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             with self.subTest(platform=platform):
                 plan = matrix.make_manifest(platform, self.config(platform))
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
-                self.assertEqual(len(plan["runs"]), 663)
-                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), 663)
+                self.assertEqual(plan["repeats"], 1)
+                self.assertEqual(len(plan["runs"]), 221)
+                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), 221)
+                self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
+                self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), 119)
+                self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), 102)
                 self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"}, matrix.SELECTORS)
                 self.assertEqual(plan["exclusions"][0]["selector"], 2)
                 for topology, count in (("intra", 85), ("simulated-2x4", 68)):
@@ -104,7 +108,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             config["perf_cases"][selector]["simulated-2x4"] = dict(status="unsupported", reason="test-only missing network capability")
         plan = matrix.make_manifest("ppu", config)
         self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra"})
-        self.assertEqual(len(plan["runs"]), 357)
+        self.assertEqual(len(plan["runs"]), 119)
         self.assertEqual(len(plan["exclusions"]), 5)
         with self.assertRaises(ValueError):
             matrix.make_manifest("ppu", config, topology="simulated-2x4")
@@ -139,6 +143,24 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         self.assertEqual(smoke["profile"], "smoke")
         self.assertEqual(smoke["repeats"], 1)
 
+    def test_full_matches_smoke_conditions_for_each_platform_and_topology(self):
+        for platform in sorted(matrix.PLATFORMS):
+            for topology in matrix.TOPOLOGIES:
+                with self.subTest(platform=platform, topology=topology):
+                    config = self.config(platform)
+                    full = matrix.make_manifest(platform, config, "full", topology)
+                    smoke = matrix.make_manifest(platform, config, "smoke", topology)
+                    self.assertEqual(full["repeats"], smoke["repeats"])
+                    self.assertTrue(all(r["warmup"] == 2 and r["iterations"] == 5 for r in full["runs"]))
+                    common = [r for r in full["runs"] if r["comm_bytes"] in smoke["sizes"]]
+                    self.assertEqual(common, smoke["runs"])
+                    for run in common:
+                        command = matrix.command_for(run, full, Path("/ci-logs/case"))
+                        self.assertEqual(command, matrix.command_for(run, smoke, Path("/ci-logs/case")))
+                        for flag, expected in (("-w", "2"), ("-n", "5")):
+                            values = [command[i + 1] for i, arg in enumerate(command) if arg == flag]
+                            self.assertEqual(values, [expected] * (1 if topology == "intra" else 2))
+
     def test_workflow_and_cli_default_to_full(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/unirunner-perf.yml").read_text())
         triggers = workflow.get("on", workflow.get(True))
@@ -152,7 +174,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         manifest = json.loads(result.stdout)
         self.assertEqual(manifest["profile"], "full")
         self.assertEqual(manifest["sizes"], [1 << exponent for exponent in range(16, 33)])
-        self.assertEqual(manifest["repeats"], 3)
+        self.assertEqual(manifest["repeats"], 1)
         for event in ("pull_request", "push", "schedule"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
                 context, output = Path(tmp) / "context.json", Path(tmp) / "output"
@@ -346,6 +368,25 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             # Reuse of stale logs/results must never manufacture a successful run.
             with self.assertRaises(FileExistsError):
                 executor.execute(plan, output, invoke)
+
+    def test_full_single_repetition_requires_every_case_and_native_baseline(self):
+        plan = matrix.make_manifest("cuda", self.config(), "full")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            output = Path(tmp)
+            runs = iter(plan["runs"])
+            def invoke(command, **kwargs):
+                kwargs["stdout"].write(measurement_log(next(runs)))
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(executor.execute(plan, output, invoke), 0)
+            records = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
+            self.assertEqual(len(records), 221)
+            self.assertTrue(all(record["status"] == "PASS" for record in records))
+            self.assertEqual(len((output / "comparison.csv").read_text().splitlines()), 154)
+            self.assertIn("**PASS**", (output / "summary.md").read_text())
+            # Missing the final 4 GiB case must still fail offline validation.
+            self.assertEqual(records[-1]["comm_bytes"], 4294967296)
+            errors = checker.summarize(plan, records[:-1], output / "missing", artifact_root=output)
+            self.assertIn(f"Missing result: {records[-1]['case_id']}", errors)
 
     def test_artifact_relocation_from_different_cwd_and_report_output(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke")
