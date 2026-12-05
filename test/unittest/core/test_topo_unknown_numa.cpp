@@ -84,9 +84,8 @@ TEST(TopoUnknownNuma, SameHostCanReachNicWithoutConnectingOtherHost) {
 }
 
 
-// A parent can be moved when an earlier child is removed from the PCI array.
-// The flattening pass must re-resolve the parent before processing another
-// child, and the first PCI node must not be skipped on restart.
+// The second child must be flattened using the parent's address after the
+// PCI array is compacted to remove the first child.
 TEST(TopoSplitPciSwitch, CompactionAndRestartPreserveLinks) {
   flagcxXml *rawXml = nullptr;
   ASSERT_EQ(xmlAlloc(&rawXml, 2), flagcxSuccess);
@@ -124,12 +123,14 @@ TEST(TopoSplitPciSwitch, CompactionAndRestartPreserveLinks) {
   ASSERT_EQ(flagcxTopoGetNode(topo.get(), &flattened, PCI, 3), flagcxSuccess);
   ASSERT_NE(flattened, nullptr);
   EXPECT_EQ(flattened->nlinks, 2);
-  EXPECT_EQ(apu1->nlinks, 1);
-  EXPECT_EQ(apu2->nlinks, 1);
-  EXPECT_EQ(apu1->links[0].remNode, flattened);
-  EXPECT_EQ(apu2->links[0].remNode, flattened);
-  EXPECT_FLOAT_EQ(apu1->links[0].bw, PCI_BW);
-  EXPECT_FLOAT_EQ(apu2->links[0].bw, PCI_BW);
+  for (const auto *apu : {apu1, apu2}) {
+    ASSERT_EQ(apu->nlinks, 2);
+    EXPECT_EQ(apu->links[0].type, LINK_LOC);
+    EXPECT_EQ(apu->links[0].remNode, apu);
+    EXPECT_EQ(apu->links[1].type, LINK_PCI);
+    EXPECT_EQ(apu->links[1].remNode, flattened);
+    EXPECT_FLOAT_EQ(apu->links[1].bw, PCI_BW);
+  }
   EXPECT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
   EXPECT_EQ(topo->nodes[PCI].count, 2);
 }
