@@ -42,14 +42,25 @@ void MPI_Bcast(void*,int,int,int,int) { ++broadcasts; }
 constexpr int flagcxFloat32=7, flagcxSum=0, flagcxCommunicatorHomo=1;
 constexpr int flagcxMemcpyHostToDevice=1, flagcxMemcpyDeviceToHost=2, flagcxMemDevice=0;
 constexpr int MAXCHANNELS=2, FLAGCX_MAX_CONNS=2, TRANSPORT_P2P=0, TRANSPORT_NET=2;
-struct Proxy { bool initialized=false; int transport=0; };
+struct Proxy { bool initialized=false; int transport=0,netDev=0; };
 struct Connector { Proxy proxyConn; };
 struct Peer { Connector send[2],recv[2]; };
 struct Channel { Peer** peers=nullptr; };
 struct PeerInfo { uint64_t hostHash; };
-struct Hetero { Channel channels[2]; PeerInfo* peerInfo=nullptr; };
+struct flagcxNetProperties_t { char *name,*pciPath; int port; uint64_t guid; };
+int topologyPrints=0,nicQueries=0,lastNetDev=-1;
+int flagcxTopoPrint(void*) { ++topologyPrints; return 0; }
+int properties(int netDev,void* p) {
+  ++nicQueries;
+  lastNetDev=netDev;
+  static char name[]="mock_hca",pci[]="/sys/devices/pci0000:00/0000:01:00.0";
+  *static_cast<flagcxNetProperties_t*>(p)={name,pci,1,123}; return 0;
+}
+struct NetAdaptor { int(*getProperties)(int,void*)=properties; } netAdaptor;
+struct Hetero { Channel channels[2]; PeerInfo* peerInfo=nullptr;
+  NetAdaptor* netAdaptor=nullptr; void* topoServer=nullptr; int netDev=0,node=0; };
 struct Evidence { bool enabled=false; int runner=0,algorithm=0,operation=0; };
-struct Comm { Evidence perfEvidence; int localRanks=8,commType=1,homoRanks=8; void* tuner=nullptr; Hetero* heteroComm=nullptr; };
+struct Comm { Evidence perfEvidence; int localRank=0,localRanks=8,commType=1,homoRanks=8; void* tuner=nullptr; Hetero* heteroComm=nullptr; };
 struct Device {
   int getDevice(int* value) { *value=0; return 0; }
   int deviceMemcpy(void* dst,void* src,size_t n,int,void*) { memcpy(dst,src,n); return 0; }
@@ -117,6 +128,35 @@ int main() {
   assert(!perfSuiteCounterSelected("/sys/class/infiniband/shca_3/ports/2/counters/port_rcv_data"));
   unsetenv("FLAGCX_PERF_PROBE_HCAS");
   unsetenv("FLAGCX_IB_HCA");
+  // Diagnostics are opt-in and neither native nor non-leaders print a
+  // FlagCX topology as if it were native SDK evidence.
+  Comm diagnosticComm;
+  Hetero hetero;
+  hetero.topoServer=&hetero; hetero.netAdaptor=&netAdaptor;
+  Peer networkPeer;
+  networkPeer.send[0].proxyConn.initialized=true;
+  networkPeer.send[0].proxyConn.transport=TRANSPORT_NET;
+  networkPeer.send[0].proxyConn.netDev=3;
+  Peer* peers[8]={}; peers[1]=&networkPeer;
+  hetero.channels[0].peers=peers;
+  diagnosticComm.heteroComm=&hetero;
+  PerfContext diagnosticCtx; diagnosticCtx.comm=&diagnosticComm;
+  setenv("FLAGCX_PERF_RUNNER","uni",1);
+  perfSuiteInfoTopology(diagnosticCtx); perfSuiteInfoNics(diagnosticCtx);
+  assert(topologyPrints==0 && nicQueries==0);
+  setenv("FLAGCX_PERF_INFO_DIAGNOSTIC","1",1);
+  perfSuiteInfoTopology(diagnosticCtx); perfSuiteInfoNics(diagnosticCtx);
+  assert(topologyPrints==1 && nicQueries==2 && lastNetDev==3);
+  diagnosticCtx.proc=4; hetero.node=1;
+  perfSuiteInfoTopology(diagnosticCtx);
+  assert(topologyPrints==2); // The second logical node is covered too.
+  diagnosticComm.localRank=1;
+  perfSuiteInfoTopology(diagnosticCtx);
+  assert(topologyPrints==2);
+  setenv("FLAGCX_PERF_RUNNER","homo",1);
+  perfSuiteInfoTopology(diagnosticCtx); perfSuiteInfoNics(diagnosticCtx);
+  assert(topologyPrints==2 && nicQueries==2);
+  unsetenv("FLAGCX_PERF_INFO_DIAGNOSTIC");
   setenv("FLAGCX_PERF_SUITE","1",1);
   setenv("FLAGCX_PERF_RUNNER","homo",1);
   setenv("FLAGCX_PERF_SELECTOR","-1",1);
@@ -266,7 +306,7 @@ inline int MPI_Finalize(){return 0;}
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "utils.h").write_text("inline uint64_t getHostHash(){return 42;}\n")
-            for header in ("adaptor.h", "comm.h", "global_comm.h", "perf_common.h", "transport.h"):
+            for header in ("adaptor.h", "comm.h", "global_comm.h", "perf_common.h", "transport.h", "net.h", "topo.h"):
                 (directory / header).write_text("#pragma once\n")
             source = directory / "measure.cpp"
             source.write_text(HARNESS)
@@ -284,6 +324,7 @@ inline int MPI_Finalize(){return 0;}
             self.assertIn('"bus_factor":1.75', result.stdout)
             self.assertIn('"bus_factor":0.875', result.stdout)
             self.assertEqual(result.stdout.count("Comm size:"), 2)
+            self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=send netDev=3 hca=mock_hca', result.stdout)
             probe = json.loads(next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
                                     if line.startswith("FLAGCX_PERF_TEST_PROBE ")))
             self.assertEqual(probe["status"], "UNAVAILABLE")

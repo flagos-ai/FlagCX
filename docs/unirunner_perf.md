@@ -55,11 +55,11 @@ claim that eight-card, 4 GiB, or simulated network tests have already passed.
 and `not_applicable` entries require a reason and are listed in the report.
 IpcRingAR's simulated topology is always `not_applicable`.
 
-PPU intra is temporarily disabled by CI policy for all five selectors and is
-listed in the exclusions. Its full scan runs 102 simulated-2x4 cases using
-devices `0,1,2,3` for node 0 and `8,9,10,11` for node 1. Both the workflow
-matrix and direct manifest generation honor these exclusions. Runtime NIC
-topology discovery uses the PCI identities of these selected devices.
+Hygon, PPU and MUSA currently disable all intra selectors to focus CI on
+simulated-2x4 (102 full cases per platform). The workflow matrix and direct CLI
+both honor these exclusions. PPU uses `0,1,2,3` for node 0 and `8,9,10,11` for
+node 1; Hygon and MUSA use `0,1,2,3` / `4,5,6,7`. IpcRingAR remains
+intra-only and is excluded from simulated nodes.
 
 Edit the platform's eight distinct physical `devices` IDs and network settings
 to match its hardware. PPU, MUSA, Hygon and MetaX use the same platform NIC
@@ -175,16 +175,52 @@ physical servers.
 
 ## Measurement and memory
 
-FlagCX defaults to `FLAGCX_DEBUG=NONE` from initialization to exit. Inherited
-`FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*` and `PCCL_DEBUG*` settings are removed;
-native libraries use `DEBUG=WARN` for error reporting, overriding any INFO
-default from SDK configuration files. All five platforms, including MetaX,
-keep FlagCX logging disabled for native preflights and benchmark app contexts.
-No debug-file configuration is enabled.
-Actual uniRunner selector and homoRunner operation
-are captured inside the dispatch functions during warmup. Every rank checks
-the evidence, then capture is disabled before measurement. Statistics and
-structured results are printed after timing.
+Formal measurements use `FLAGCX_DEBUG=NONE` from initialization to exit.
+Inherited `FLAGCX_DEBUG*`, `NCCL_DEBUG*`, `MCCL_DEBUG*`, `PCCL_DEBUG*` and suite
+metadata are removed; native libraries use `DEBUG=WARN`. No debug-file
+configuration is inherited. Actual UniRunner selector and homoRunner operation
+are captured during warmup, checked by every rank, then capture is disabled
+before measurement. Statistics and structured results are printed after timing.
+
+### Separate INFO diagnostics
+
+Hygon, PPU and MUSA set `info_diagnostics: true`. Before each formal case, a
+separate MPI process group runs the same algorithm, collective, size, GPU/NIC
+visibility and warmup, with one measured iteration. It sets:
+
+```bash
+FLAGCX_DEBUG=INFO
+FLAGCX_DEBUG_SUBSYS=INIT,NET,GRAPH,P2P,UNIRUNNER
+# Native libraries independently log their own initialization/NET decisions:
+NCCL_DEBUG=INFO
+MCCL_DEBUG=INFO
+PCCL_DEBUG=INFO
+```
+
+Native debug subsystem filters are `INIT,NET,GRAPH`. The diagnostic saves
+`diagnostic.log`, `diagnostic.command.json` and `diagnostic.json` beside each
+case's formal `mpi.log` / `command.json`. Relative references are retained in
+`results.jsonl`, so downloaded artifacts can be rechecked from another directory.
+Diagnostic timings never enter `comparison.csv`, bandwidth tables or speedup.
+After the diagnostic exits successfully, the original 2-warmup/5-measurement
+formal case starts in a fresh MPI process group with logging disabled.
+
+UniRunner diagnostics print the complete local topology tree and paths on both
+logical-node leaders. After warmup, `FLAGCX_PERF_NIC` records rank, GPU PCI,
+process-local default netDev and initialized NET connector selections, including
+HCA name, PCI path, port and GUID. These records precede correctness checks and
+timing, which preserves evidence when verification fails. Native HCA evidence
+comes from the native library's own INFO output, rather than FlagCX's topology.
+SDK-specific INFO detail can vary; candidate visibility and port counters are
+not substituted for missing native per-rank NIC evidence.
+
+The bounded native network preflights also use INFO on these three platforms;
+their timing is diagnostic and is not a baseline sample. Both online execution
+and offline rechecking validate diagnostic correctness, runner/algorithm, GPU
+mapping and timing records. Only these explicit diagnostic paths accept library
+INFO/TRACE lines; formal logs remain subject to the logging-disabled check.
+An MPI error, timeout or invalid diagnostic result stops the scan before the
+formal case and any further GPU submission. Missing NIC counters remain advisory.
 
 Timing covers repeated public API calls and final stream completion. Input
 initialization, per-size warmup, topology checks, result verification and MPI

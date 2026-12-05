@@ -130,8 +130,8 @@ def validate_native_probe(probe, run):
     return diagnostic("VERIFIED", "Aggregate port data activity observed; not a per-edge route proof")
 
 
-def validate_measurement(run, text):
-    if re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=", text):
+def validate_measurement(run, text, *, allow_library_logs=False):
+    if not allow_library_logs and re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=", text):
         raise ValueError("Library debug output must be disabled for performance measurements")
     records = re.findall(r"FLAGCX_PERF_RESULT (\{[^\n]+\})", text)
     if len(records) != 1:
@@ -209,6 +209,33 @@ def validate_measurement(run, text):
     return value
 
 
+def validate_info_diagnostic(run, diagnostic, artifact_root):
+    if (not isinstance(diagnostic, dict) or diagnostic.get("status") != "PASS"
+            or diagnostic.get("logging") != "INFO"
+            or type(diagnostic.get("iterations")) is not int or diagnostic["iterations"] != 1
+            or type(diagnostic.get("exit_code")) is not int or diagnostic["exit_code"] != 0
+            or type(diagnostic.get("warmup")) is not int or diagnostic["warmup"] != run["warmup"]
+            or any(not isinstance(diagnostic.get(k), str) for k in ("command", "log"))):
+        raise ValueError("Missing or invalid separate INFO diagnostic")
+    command = json.loads(artifact_path(artifact_root, diagnostic["command"]).read_text())
+    if not isinstance(command, list) or not command or any(not isinstance(arg, str) for arg in command):
+        raise ValueError("Invalid INFO diagnostic command")
+    contexts = 1 if run["topology"] == "intra" else 2
+    for setting in ("FLAGCX_PERF_INFO_DIAGNOSTIC=1", "FLAGCX_DEBUG=INFO",
+                    "FLAGCX_DEBUG_SUBSYS=INIT,NET,GRAPH,P2P,UNIRUNNER",
+                    "NCCL_DEBUG=INFO", "MCCL_DEBUG=INFO", "PCCL_DEBUG=INFO"):
+        if command.count(setting) != contexts:
+            raise ValueError("Invalid INFO diagnostic command")
+    for flag, expected in (("-n", "1"), ("-w", str(run["warmup"])),
+                           ("-b", str(run["comm_bytes"])), ("-e", str(run["comm_bytes"]))):
+        values = [command[i + 1] for i, arg in enumerate(command[:-1]) if arg == flag]
+        if values != [expected] * contexts:
+            raise ValueError("INFO diagnostic arguments differ from the case")
+    return validate_measurement(dict(run, iterations=1),
+                                artifact_path(artifact_root, diagnostic["log"]).read_text(errors="replace"),
+                                allow_library_logs=True)
+
+
 def summarize(manifest, records, output, *, artifact_root):
     output.mkdir(parents=True, exist_ok=True)
     if manifest.get("schema_version") != 2:
@@ -229,6 +256,8 @@ def summarize(manifest, records, output, *, artifact_root):
             if record.get("schema_version") != 2:
                 raise ValueError("Result schema v2 required")
             measured = validate_measurement(run, artifact_path(artifact_root, record["log"]).read_text(errors="replace"))
+            if manifest["config"].get("info_diagnostics", False) or "info_diagnostic" in record:
+                validate_info_diagnostic(run, record.get("info_diagnostic"), artifact_root)
         except (ValueError, KeyError, OSError) as error:
             errors.append(f"{case_id}: {error}")
             continue
@@ -267,6 +296,9 @@ def summarize(manifest, records, output, *, artifact_root):
     if manifest["config"].get("debug_level", "NONE") == "TRACE":
         lines += ["Diagnostic run: FLAGCX_DEBUG=TRACE, FLAGCX_DEBUG_SUBSYS=ALL. "
                   "Timings include trace logging overhead.", ""]
+    if manifest["config"].get("info_diagnostics", False):
+        lines += ["Separate INFO diagnostics: each case saves diagnostic.log and diagnostic.command.json. "
+                  "Diagnostic timings are excluded from all performance comparisons.", ""]
     lines += ["| Topology | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
               "| --- | --- | --- | --- | --- | --- |"]
     lines += [f"| {c['topology']} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]

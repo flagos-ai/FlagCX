@@ -5,7 +5,9 @@
 #include "adaptor.h"
 #include "comm.h"
 #include "global_comm.h"
+#include "net.h"
 #include "perf_suite_stats.h"
+#include "topo.h"
 #include "transport.h"
 #include "utils.h"
 #include <dlfcn.h>
@@ -32,6 +34,80 @@ inline void perfSuiteRequire(bool condition, const char *message) {
   MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (!valid)
     perfAbort(message, __FILE__, __LINE__);
+}
+
+inline bool perfSuiteInfoDiagnostic() {
+  const char *value = getenv("FLAGCX_PERF_INFO_DIAGNOSTIC");
+  return value != nullptr && strcmp(value, "1") == 0;
+}
+
+inline void perfSuiteInfoTopology(PerfContext &ctx) {
+  if (!perfSuiteInfoDiagnostic() ||
+      strcmp(perfSuiteEnv("FLAGCX_PERF_RUNNER"), "uni") != 0)
+    return;
+  auto *comm = ctx.comm->heteroComm;
+  // The library's initialization print covers world rank 0 only. Print the
+  // complete local tree/paths once on each logical node in this diagnostic.
+  if (comm != nullptr && comm->topoServer != nullptr &&
+      ctx.comm->localRank == 0) {
+    printf("FLAGCX_PERF_TOPO rank=%d node=%d BEGIN\n", ctx.proc, comm->node);
+    fflush(stdout);
+    PERF_CHECK(flagcxTopoPrint(comm->topoServer));
+    printf("FLAGCX_PERF_TOPO rank=%d node=%d END\n", ctx.proc, comm->node);
+    fflush(stdout);
+  }
+}
+
+inline void perfSuiteInfoNics(PerfContext &ctx) {
+  if (!perfSuiteInfoDiagnostic())
+    return;
+  if (strcmp(perfSuiteEnv("FLAGCX_PERF_RUNNER"), "uni") != 0)
+    return; // Native NIC evidence comes from its own INFO log, not FlagCX.
+  auto *comm = ctx.comm->heteroComm;
+  if (comm == nullptr || comm->netAdaptor == nullptr ||
+      comm->netAdaptor->getProperties == nullptr)
+    return;
+  int device = 0;
+  char gpu[32] = {};
+  PERF_CHECK(ctx.devHandle->getDevice(&device));
+  PERF_CHECK(deviceAdaptor->getDevicePciBusId(gpu, sizeof(gpu), device));
+  auto print = [&](int netDev, const char *scope, int peer, int channel,
+                   int connection, const char *direction) {
+    flagcxNetProperties_t props = {};
+    if (netDev < 0 || comm->netAdaptor->getProperties(netDev, &props) != 0) {
+      printf("FLAGCX_PERF_NIC rank=%d gpu=%s scope=%s netDev=%d "
+             "status=UNAVAILABLE\n",
+             ctx.proc, gpu, scope, netDev);
+      return;
+    }
+    printf("FLAGCX_PERF_NIC rank=%d gpu=%s scope=%s peer=%d channel=%d "
+           "connection=%d direction=%s netDev=%d hca=%s pci_path=%s port=%d "
+           "guid=%llu\n",
+           ctx.proc, gpu, scope, peer, channel, connection, direction, netDev,
+           props.name ? props.name : "unknown",
+           props.pciPath ? props.pciPath : "unknown", props.port,
+           static_cast<unsigned long long>(props.guid));
+  };
+  print(comm->netDev, "comm_default", -1, -1, -1, "none");
+  for (int channel = 0; channel < MAXCHANNELS; ++channel) {
+    if (comm->channels[channel].peers == nullptr)
+      continue;
+    for (int peer = 0; peer < 8; ++peer) {
+      if (peer == ctx.proc || comm->channels[channel].peers[peer] == nullptr)
+        continue;
+      for (int index = 0; index < FLAGCX_MAX_CONNS; ++index) {
+        auto *entry = comm->channels[channel].peers[peer];
+        for (int send = 0; send < 2; ++send) {
+          auto &proxy =
+              (send ? entry->send[index] : entry->recv[index]).proxyConn;
+          if (proxy.initialized && proxy.transport == TRANSPORT_NET)
+            print(proxy.netDev, "connector", peer, channel, index,
+                  send ? "send" : "recv");
+        }
+      }
+    }
+  }
+  fflush(stdout);
 }
 
 inline void perfSuiteSetup(PerfContext &ctx) {
@@ -90,6 +166,7 @@ inline void perfSuiteSetup(PerfContext &ctx) {
          ctx.proc, bus, ctx.comm->localRanks,
          static_cast<unsigned long long>(hash));
   fflush(stdout);
+  perfSuiteInfoTopology(ctx);
 }
 
 inline void perfSuiteMemoryCheck(PerfContext &ctx, size_t send, size_t recv,
@@ -254,6 +331,7 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
     collFn(ctx, count);
   PERF_CHECK(ctx.devHandle->streamSynchronize(ctx.stream));
   perfSuiteExecutionEvidence(ctx);
+  perfSuiteInfoNics(ctx);
   perfSuiteVerify(ctx);
   int local = 0, network = 0;
   perfSuiteRoutes(ctx, &local, &network);

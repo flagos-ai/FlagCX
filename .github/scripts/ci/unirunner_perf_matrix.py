@@ -23,6 +23,8 @@ def validate_config(platform, config):
         raise ValueError("A native visible-device variable is required")
     if config.get("debug_level", "NONE") not in ("NONE", "TRACE"):
         raise ValueError("debug_level must be NONE or TRACE")
+    if type(config.get("info_diagnostics", False)) is not bool:
+        raise ValueError("info_diagnostics must be boolean")
     devices = config.get("devices", [])
     if (len(devices) != 8 or len(set(devices)) != 8
             or any(type(d) is not int or d < 0 for d in devices)):
@@ -141,7 +143,7 @@ def launch_environment(run, manifest, environ):
     return env
 
 
-def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
+def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnostic=False):
     config = manifest["config"]
     binary = root / "test/perf/host_api/build/bin" / run["binary"]
     args = ["-b", str(run["comm_bytes"]), "-e", str(run["comm_bytes"]), "-f", "2",
@@ -185,15 +187,16 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
             # from the same device-family prefix using its own GPU topology.
             for prefix in ("FLAGCX", "NCCL", "MCCL", "PCCL"):
                 env[prefix + "_IB_HCA"] = policy["hca_prefix"]
+            resolved = config.get("resolved_network_binding")
+            if manifest["platform"] == "ppu" and resolved:
+                # Local ACCL communication also consumes explicit device
+                # names, even when no simulated-node NET preflight is needed.
+                env["ACCL_USE_NICS"] = ",".join(dict.fromkeys(c["hca"] for c in resolved["candidates"]))
         binding = config.get("resolved_network_binding") if run["topology"] == "simulated-2x4" else None
         if binding:
             selected = binding["nodes"][node]
             if policy["strategy"] == "topology":
                 ports = selected["hcas"]
-                if manifest["platform"] == "ppu":
-                    # ACCL consumes device names, so expand the common prefix
-                    # into the same full pool for both nodes, without pinning.
-                    env["ACCL_USE_NICS"] = ",".join(dict.fromkeys(p["hca"] for p in ports))
             else:
                 hca = f"={selected['hca']}:{selected['port']}"
                 env["FLAGCX_IB_HCA"] = hca
@@ -215,6 +218,13 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False):
             env.update(run["environment"])
         else:
             env["FLAGCX_CI_EXPECT_RUNNER_MODE"] = "HOMO"
+        if diagnostic:
+            env["FLAGCX_PERF_INFO_DIAGNOSTIC"] = "1"
+            env["FLAGCX_DEBUG"] = "INFO"
+            env["FLAGCX_DEBUG_SUBSYS"] = "INIT,NET,GRAPH,P2P,UNIRUNNER"
+            for prefix in ("NCCL", "MCCL", "PCCL"):
+                env[prefix + "_DEBUG"] = "INFO"
+                env[prefix + "_DEBUG_SUBSYS"] = "INIT,NET,GRAPH"
         command += ["-np", str(len(devices))]
         for key, value in sorted(env.items()):
             command += ["-x", f"{key}={value}"]

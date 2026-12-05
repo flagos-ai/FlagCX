@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -96,13 +97,30 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                         self.assertEqual(command.count('OMPI_MCA_btl=self,tcp'), 2)
                     else:
                         self.assertEqual(env['OMPI_MCA_btl'], '^openib')
-                if platform == 'ppu':
+                if platform in {'hygon', 'ppu', 'mthreads'}:
                     with self.assertRaises(ValueError):
                         make_manifest(platform, resolved, 'smoke', 'intra')
                     continue
                 intra = make_manifest(platform, resolved, 'smoke', 'intra')
                 self.assertNotIn('network_binding', intra['runs'][0])
                 self.assertNotIn('OMPI_MCA_btl=self,tcp', command_for(intra['runs'][0], intra, Path(tmp)))
+                if platform == 'ppu':
+                    self.assertIn('ACCL_USE_NICS=' + ','.join(names), command_for(intra['runs'][0], intra, Path(tmp)))
+
+    def test_disabled_intra_stops_before_hardware_access(self):
+        import run_unirunner_perf as executor
+        for platform in ('ppu', 'hygon', 'mthreads'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                config = self.config(platform)
+                argv = ['run_unirunner_perf.py', '--platform', platform, '--topology', 'intra',
+                        '--output', tmp]
+                with patch.object(sys, 'argv', argv), patch.dict(os.environ, FLAGCX_CI_UNIRUNNER_CONFIG=json.dumps(config)), \
+                     patch('unirunner_perf_network.prepare_network_config') as discover, \
+                     patch.object(executor, 'execute') as execute:
+                    with self.assertRaises(ValueError):
+                        executor.main()
+                    discover.assert_not_called()
+                    execute.assert_not_called()
 
     def test_topology_pool_can_be_shared_and_does_not_pin_nics(self):
         for platform, prefix in (('ppu', 'vsolar'), ('mthreads', 'mlx5'),
@@ -161,10 +179,10 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
             config = self.config('mthreads')
             sysroot, inventory, names = fixture(Path(tmp), config)
             plan = make_manifest('mthreads', resolve_bindings(config, inventory, sysroot), 'smoke', 'simulated-2x4')
-            runs = iter(plan['runs'])
+            by_id = {run['case_id']: run for run in plan['runs']}
             output = Path(tmp) / 'output'
             def invoke(command, **kwargs):
-                run = next(runs)
+                run = by_id[Path(kwargs['stdout'].name).parent.name]
                 text = contract.measurement_log(run)
                 for rank in range(8):
                     text = text.replace(f'pci=0000:{rank:02x}:00.0', 'pci=' + inventory['devices'][rank]['pci'])
@@ -235,6 +253,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
         spec.loader.exec_module(contract)
         with tempfile.TemporaryDirectory() as tmp:
             config = self.config()
+            config['info_diagnostics'] = True
             sysroot, inventory, names = fixture(Path(tmp), config)
             plan = make_manifest('cuda', resolve_bindings(config, inventory, sysroot), 'full', 'simulated-2x4')
             calls = []
@@ -242,6 +261,8 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
             def invoke(command, **kwargs):
                 operation = 'allreduce' if any(str(arg).endswith('/perf_allreduce') for arg in command) else 'allgather'
                 calls.append(operation)
+                self.assertEqual(command.count('FLAGCX_DEBUG=INFO'), 2)
+                self.assertEqual(command.count('MCCL_DEBUG=INFO'), 2)
                 self.assertEqual(kwargs['env']['FLAGCX_CI_MPI_TIMEOUT'], '2m')
                 run = next(r for r in plan['runs'] if r['runner']=='homo' and r['collective']==operation)
                 text = contract.measurement_log(run)
@@ -256,7 +277,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                                                  reason='No readable native port data counters', counters=[])
                 if mode == 'bad_correctness':
                     value['verified'] = False
-                kwargs['stdout'].write(prefix + 'FLAGCX_PERF_RESULT ' + json.dumps(value) + '\n')
+                kwargs['stdout'].write('FLAGCX INFO topology\nMCCL INFO native NIC selection\n' + prefix + 'FLAGCX_PERF_RESULT ' + json.dumps(value) + '\n')
                 return subprocess.CompletedProcess(command, 0)
             verify_native_network(plan, Path(tmp), invoke)
             self.assertEqual(calls, ['allreduce','allgather'])

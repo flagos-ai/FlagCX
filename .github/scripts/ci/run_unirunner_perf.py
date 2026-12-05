@@ -8,8 +8,37 @@ from pathlib import Path
 import subprocess
 import sys
 
-from check_unirunner_perf_results import summarize, validate_measurement
+from check_unirunner_perf_results import summarize, validate_measurement, validate_info_diagnostic
 from unirunner_perf_matrix import ROOT, clean_environment, command_for, make_manifest, launch_environment
+
+
+def run_info_diagnostic(run, manifest, directory, output, invoke=subprocess.run):
+    """A separate process group; its INFO timing is never a baseline/sample."""
+    diagnostic_run = dict(run, iterations=1)
+    command = command_for(diagnostic_run, manifest, directory, diagnostic=True)
+    command_path, log = directory / "diagnostic.command.json", directory / "diagnostic.log"
+    command_path.write_text(json.dumps(command, indent=2) + "\n")
+    record = dict(status="FAIL", logging="INFO", warmup=run["warmup"], iterations=1,
+                  exit_code=None, command=command_path.relative_to(output).as_posix(),
+                  log=log.relative_to(output).as_posix())
+    env = launch_environment(run, manifest, os.environ)
+    env.update(FLAGCX_CI_TEST_MAX_ATTEMPTS="1", FLAGCX_CI_MPI_TIMEOUT="15m",
+               FLAGCX_CI_MPI_LABEL=f"unirunner-perf INFO diagnostic {run['case_id']}")
+    try:
+        with log.open("w") as handle:
+            completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
+        record["exit_code"] = completed.returncode
+        if completed.returncode:
+            raise ValueError(f"INFO diagnostic MPI exited {completed.returncode}")
+        record["status"] = "PASS"
+        validate_info_diagnostic(run, record, output)
+    except (OSError, ValueError) as error:
+        record.update(status="FAIL", reason=str(error))
+        if log.exists():
+            print("\n".join(log.read_text(errors="replace").splitlines()[-80:]), flush=True)
+    (directory / "diagnostic.json").write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    print(f"[UNIRUNNER PERF] {run['case_id']}: separate INFO diagnostic {record['status']}", flush=True)
+    return record
 
 
 def execute(manifest, output, invoke=subprocess.run):
@@ -31,6 +60,13 @@ def execute(manifest, output, invoke=subprocess.run):
             record = dict(run, platform=manifest["platform"], commit=manifest["commit"],
                           profile=manifest["profile"], schema_version=2, log=log.relative_to(output).as_posix(), status="FAIL")
             try:
+                if manifest["config"].get("info_diagnostics", False):
+                    diagnostic = run_info_diagnostic(run, manifest, directory, output, invoke)
+                    record["info_diagnostic"] = diagnostic
+                    if diagnostic["status"] != "PASS":
+                        record.update(failure_phase="info_diagnostic", log=diagnostic["log"],
+                                      exit_code=diagnostic["exit_code"])
+                        raise ValueError(diagnostic["reason"])
                 with log.open("w") as handle:
                     completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
                 record["exit_code"] = completed.returncode
@@ -97,7 +133,8 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
         if template is None:
             continue
         run = dict(template, comm_bytes=65536, warmup=2, iterations=1)
-        command = command_for(run, manifest, output)
+        info = manifest["config"].get("info_diagnostics", False)
+        command = command_for(run, manifest, output, diagnostic=info)
         env = launch_environment(run, manifest, os.environ)
         env.update(FLAGCX_CI_MPI_TIMEOUT="2m", FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
                    FLAGCX_CI_MPI_LABEL=f"unirunner-perf bound native {operation} preflight")
@@ -109,11 +146,12 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
                 completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
             if completed.returncode:
                 raise ValueError(f"Native {operation} preflight exited {completed.returncode}")
-            measured = validate_measurement(run, log.read_text(errors="replace"))
+            measured = validate_measurement(run, log.read_text(errors="replace"), allow_library_logs=info)
             diagnostic = measured["network_diagnostic"]
             print(f"[UNIRUNNER PERF] Native {operation} preflight PASS; network counters {diagnostic['status']}: {diagnostic['reason']}", flush=True)
             (output / f"network-preflight-{operation}.json").write_text(json.dumps(
-                dict(status="PASS", log=log.name, measurement=measured), indent=2, allow_nan=False) + "\n")
+                dict(status="PASS", log=log.name, logging="INFO" if info else "NONE",
+                     comparison_sample=False, measurement=measured), indent=2, allow_nan=False) + "\n")
         except (OSError, ValueError) as error:
             (output / "network-preflight-failure.json").write_text(json.dumps(
                 dict(status="FAIL", collective=operation, reason=str(error), log=log.name), indent=2) + "\n")
@@ -137,11 +175,15 @@ def main():
     output = args.output.resolve()
     if any((output / name).exists() for name in ("manifest.json", "results.jsonl", "gpu-inventory.log", "mpi-bootstrap.log")):
         raise FileExistsError("Use a fresh performance results directory; existing measurement/preflight data found")
-    if any(run["topology"] == "simulated-2x4" for run in manifest["runs"]):
+    network_runs = any(run["topology"] == "simulated-2x4" for run in manifest["runs"])
+    # PPU's local ACCL/BAREX path also needs an expanded device-name pool;
+    # collecting it does not turn an intra run into a network preflight.
+    if network_runs or args.platform == "ppu":
         from unirunner_perf_network import prepare_network_config
         config = prepare_network_config(config, output, ROOT, clean_environment(os.environ))
         manifest = make_manifest(args.platform, config, args.profile, args.topology, commit)
         (output / "planned-network.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if network_runs:
         bootstrap_network(manifest, output)
         verify_native_network(manifest, output)
     return execute(manifest, output)

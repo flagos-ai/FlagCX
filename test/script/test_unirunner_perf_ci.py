@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -68,17 +69,17 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 plan = matrix.make_manifest(platform, self.config(platform))
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
                 self.assertEqual(plan["repeats"], 1)
-                intra_count = 0 if platform == "ppu" else 119
+                intra_count = 0 if platform in {"hygon", "ppu", "mthreads"} else 119
                 self.assertEqual(len(plan["runs"]), intra_count + 102)
                 self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + 102)
                 self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
                 self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), intra_count)
                 self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), 102)
                 self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"},
-                                 matrix.SELECTORS - {2} if platform == "ppu" else matrix.SELECTORS)
+                                 matrix.SELECTORS - {2} if not intra_count else matrix.SELECTORS)
                 self.assertTrue(any(e["selector"] == 2 and e["topology"] == "simulated-2x4"
                                     for e in plan["exclusions"]))
-                for topology, count in (("intra", 0 if platform == "ppu" else 85), ("simulated-2x4", 68)):
+                for topology, count in (("intra", 85 if intra_count else 0), ("simulated-2x4", 68)):
                     runs = [r for r in plan["runs"] if r["runner"] == "uni" and r["topology"] == topology and r["repeat"] == 0]
                     self.assertEqual(len(runs), count)
                     p2p = [r for r in runs if r["selector"] == 8]
@@ -162,6 +163,87 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             self.assertEqual(executor.execute(plan, Path(tmp), invoke), 0)
             self.assertNotIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
 
+    def test_info_diagnostics_are_separate_and_portable(self):
+        plan = matrix.make_manifest("mthreads", self.config("mthreads"), "smoke")
+        by_id = {run["case_id"]: run for run in plan["runs"]}
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            output = Path(tmp) / "original"
+            def invoke(command, **kwargs):
+                run = by_id[Path(kwargs["stdout"].name).parent.name]
+                info = "FLAGCX_PERF_INFO_DIAGNOSTIC=1" in command
+                calls.append((run["case_id"], info))
+                self.assertNotIn("FLAGCX_PERF_INFO_DIAGNOSTIC", kwargs["env"])
+                text = measurement_log(run)
+                if info:
+                    self.assertEqual(command.count("FLAGCX_DEBUG=INFO"), 2)
+                    self.assertEqual(command.count("MCCL_DEBUG=INFO"), 2)
+                    self.assertEqual([command[i+1] for i, arg in enumerate(command[:-1]) if arg == "-n"], ["1", "1"])
+                    prefix, raw = text.split("FLAGCX_PERF_RESULT ")
+                    value = json.loads(raw)
+                    for key in ("elapsed_sec", "elapsed_mean_sec", "elapsed_min_sec"):
+                        value[key] *= 10
+                    value["rank_times"] = [t * 10 for t in value["rank_times"]]
+                    for key in ("algo_bw_gbs", "bus_bw_gbs"):
+                        value[key] /= 10
+                    row = f"Comm size: {run['comm_bytes']} bytes; Elapsed time: {value['elapsed_sec']:.6f} sec; Algo bandwidth: {value['algo_bw_gbs']:.6f} GB/s; Bus bandwidth: {value['bus_bw_gbs']:.6f} GB/s"
+                    prefix = re.sub(r"Comm size: [^\n]+", row, prefix)
+                    text = "FLAGCX INFO topology and NIC selection\nMCCL INFO native NET selection\n" + prefix + "FLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
+                else:
+                    self.assertIn("FLAGCX_DEBUG=NONE", command)
+                    self.assertNotIn("FLAGCX_DEBUG=INFO", command)
+                    self.assertIn("MCCL_DEBUG=WARN", command)
+                kwargs["stdout"].write(text)
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(executor.execute(plan, output, invoke), 0)
+            self.assertEqual(calls, [(r["case_id"], info) for r in plan["runs"] for info in (True, False)])
+            records = [json.loads(s) for s in (output / "results.jsonl").read_text().splitlines()]
+            self.assertTrue(all(r["elapsed_sec"] == .008 for r in records))
+            self.assertTrue(all(not Path(r["info_diagnostic"]["log"]).is_absolute() for r in records))
+            first = records[0]
+            diag_text = (output / first["info_diagnostic"]["log"]).read_text()
+            with self.assertRaisesRegex(ValueError, "debug output"):
+                checker.validate_measurement(plan["runs"][0], diag_text)
+            for changes in ({"iterations": True}, {"exit_code": 1}, {"log": "../escape"}):
+                with self.assertRaises(ValueError):
+                    checker.validate_info_diagnostic(plan["runs"][0], dict(first["info_diagnostic"], **changes), output)
+            command_path = output / first["info_diagnostic"]["command"]
+            command_text = command_path.read_text()
+            command_path.write_text(json.dumps([None, *json.loads(command_text)]))
+            with self.assertRaisesRegex(ValueError, "diagnostic command"):
+                checker.validate_info_diagnostic(plan["runs"][0], first["info_diagnostic"], output)
+            command_path.write_text(command_text)
+            bad = diag_text.replace('"verified": true', '"verified": false')
+            with self.assertRaisesRegex(ValueError, "correctness"):
+                checker.validate_measurement(plan["runs"][0], bad, allow_library_logs=True)
+            expected = (output / "comparison.csv").read_bytes()
+            moved = Path(tmp) / "moved artifact with spaces"
+            output.rename(moved)
+            result = subprocess.run([sys.executable, "-B", str(CI / "check_unirunner_perf_results.py"),
+                                     "--manifest", str(moved / "manifest.json"), "--results", str(moved / "results.jsonl"),
+                                     "--output", str(Path(tmp) / "recheck")], cwd="/", capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((Path(tmp) / "recheck/comparison.csv").read_bytes(), expected)
+            self.assertIn("Diagnostic timings are excluded", (moved / "summary.md").read_text())
+
+    def test_failed_info_diagnostic_stops_before_formal_gpu_work(self):
+        plan = matrix.make_manifest("hygon", self.config("hygon"), "smoke")
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            def invoke(command, **kwargs):
+                calls.append(command)
+                kwargs["stdout"].write("FLAGCX INFO failed diagnostic\n" + measurement_log(plan["runs"][0]))
+                return subprocess.CompletedProcess(command, 1)
+            output = Path(tmp)
+            self.assertEqual(executor.execute(plan, output, invoke), 1)
+            self.assertEqual(len(calls), 1)
+            record = json.loads((output / "results.jsonl").read_text())
+            self.assertEqual(record["status"], "FAIL")
+            self.assertEqual(record["failure_phase"], "info_diagnostic")
+            self.assertEqual(record["exit_code"], 1)
+            self.assertTrue(record["log"].endswith("diagnostic.log"))
+            self.assertFalse((output / record["case_id"] / "mpi.log").exists())
+
     def test_mpmd_native_environment_and_p2pag(self):
         plan = matrix.make_manifest("cuda", self.config(), "smoke")
         for run in plan["runs"]:
@@ -197,7 +279,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             for topology in matrix.TOPOLOGIES:
                 with self.subTest(platform=platform, topology=topology):
                     config = self.config(platform)
-                    if platform == "ppu" and topology == "intra":
+                    if platform in {"hygon", "ppu", "mthreads"} and topology == "intra":
                         for profile in ("full", "smoke"):
                             with self.assertRaises(ValueError):
                                 matrix.make_manifest(platform, config, profile, topology)
@@ -287,9 +369,9 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         plan = matrix.make_manifest("ppu", self.config("ppu"), "smoke", "simulated-2x4")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             output = Path(tmp)
-            runs = iter(plan["runs"])
+            by_id = {run["case_id"]: run for run in plan["runs"]}
             def invoke(command, **kwargs):
-                run = next(runs)
+                run = by_id[Path(kwargs["stdout"].name).parent.name]
                 text = measurement_log(run)
                 if run["runner"] == "homo":
                     prefix, raw = text.split("FLAGCX_PERF_RESULT ")
@@ -646,12 +728,15 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
         self.assertEqual(value.returncode, 0, value.stderr)
         self.assertEqual(len(json.loads(json.loads(value.stdout)["matrix"])["include"]), 4)
         self.assertEqual(json.loads(prepare('["ascend"]', "both").stdout)["has_platforms"], "false")
-        ppu = prepare('["ppu"]', "both")
-        self.assertEqual(ppu.returncode, 0, ppu.stderr)
-        rows = json.loads(json.loads(ppu.stdout)["matrix"])["include"]
-        self.assertEqual([(row["platform"], row["topology"]) for row in rows], [("ppu", "simulated-2x4")])
-        self.assertEqual(json.loads(rows[0]["config"])["devices"], [0, 1, 2, 3, 8, 9, 10, 11])
-        self.assertEqual(json.loads(prepare('["ppu"]', "intra").stdout)["has_platforms"], "false")
+        for platform in ('ppu', 'hygon', 'mthreads'):
+            value = prepare(json.dumps([platform]), "both")
+            self.assertEqual(value.returncode, 0, value.stderr)
+            rows = json.loads(json.loads(value.stdout)["matrix"])["include"]
+            self.assertEqual([(row["platform"], row["topology"]) for row in rows], [(platform, "simulated-2x4")])
+            self.assertIs(json.loads(rows[0]["config"])["info_diagnostics"], True)
+            if platform == 'ppu':
+                self.assertEqual(json.loads(rows[0]["config"])["devices"], [0, 1, 2, 3, 8, 9, 10, 11])
+            self.assertEqual(json.loads(prepare(json.dumps([platform]), "intra").stdout)["has_platforms"], "false")
         self.assertNotEqual(prepare("unknown", "both").returncode, 0)
 
 
