@@ -115,6 +115,8 @@ class NativeRailTest(unittest.TestCase):
             validate_channels(native_log(single,False).replace('shca_3','shca_2'),single,wrapper=False)
         with self.assertRaisesRegex(ValueError,'debug output'):
             validate_measurement({},'FLAGCX_NATIVE_RAIL {}')
+        with self.assertRaisesRegex(ValueError,'debug output'):
+            validate_measurement({},'FLAGCX_NATIVE_INIT {}')
 
     def test_timeout_retains_pair_diagnosis_and_offline_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,7 +182,7 @@ MOCK = r'''
 #include "hygon_native_net_v8.h"
 #include <cstdlib>
 #include <cstring>
-static ncclResult_t init(ncclDebugLogger_t) {return ncclSuccess;}
+static ncclResult_t init(ncclDebugLogger_t) {return std::getenv("FAIL_INIT")?ncclSystemError:ncclSuccess;}
 static ncclResult_t devices(int*n) {*n=2;return ncclSuccess;}
 static ncclResult_t properties(int d,ncclNetProperties_v8_t*p) {
  *p={};p->name=(char*)(d?"shca_3":"shca_2");p->pciPath=(char*)(d?"/sys/nic3":"/sys/nic2");
@@ -211,10 +213,12 @@ HARNESS = r'''
 int main(int argc,char**argv){
  void*lib=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);assert(lib);
  auto*p=(ncclNet_v8_t*)dlsym(lib,"ncclNetPlugin_v8");assert(p);
- // Copy before init, just as RCCL ABI compatibility wrappers may do.
+ // RCCL's compatibility loader calls init before reading operational callbacks.
+ auto initialize=p->init;
+ if(std::getenv("BAD")){auto r=initialize(nullptr);assert(r!=ncclSuccess);assert(initialize(nullptr)==r);return 0;}
+ assert(initialize(nullptr)==ncclSuccess);
  auto table=*p;
- if(std::getenv("BAD")){assert(table.init(nullptr)!=ncclSuccess);return 0;}
- assert(table.init(nullptr)==ncclSuccess);assert(table.init(nullptr)==ncclSuccess);
+ assert(table.init(nullptr)==ncclSuccess);
  int n=0;assert(table.devices(&n)==ncclSuccess && n==2);
  ncclNetProperties_v8_t props={};assert(table.getProperties(0,&props)==ncclSuccess);
  assert(!strcmp(props.name,"shca_3") && props.guid==103 && props.speed==200 && props.ptrSupport==3);
@@ -243,7 +247,13 @@ class RealNativePluginTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);include=ROOT/'test/perf/host_api'
             (root/'mock.cpp').write_text(MOCK);(root/'harness.cpp').write_text(HARNESS)
+            lazy=MOCK.replace('static ncclResult_t init(ncclDebugLogger_t) {return std::getenv("FAIL_INIT")?ncclSystemError:ncclSuccess;}',
+                              'static ncclResult_t init(ncclDebugLogger_t);')
+            lazy=lazy.replace('extern "C" {ncclNet_v8_t ncclNetPlugin_v8={', 'static ncclNet_v8_t fullTable={').replace('nullptr,nullptr};}', 'nullptr,nullptr};')
+            lazy+='\nextern "C" {ncclNet_v8_t ncclNetPlugin_v8={"IBext_v8",init};}\nstatic ncclResult_t init(ncclDebugLogger_t) {if(std::getenv("FAIL_INIT"))return ncclSystemError; ncclNetPlugin_v8=fullTable; if(std::getenv("MISSING_CALLBACK"))ncclNetPlugin_v8.iflush=nullptr;return ncclSuccess;}\n'
+            (root/'lazy.cpp').write_text(lazy)
             for source,target,flags in [(root/'mock.cpp',root/'vendor.so',['-shared','-fPIC']),
+                    (root/'lazy.cpp',root/'lazy.so',['-shared','-fPIC']),
                     (include/'hygon_native_rail_plugin.cpp',root/'adapter.so',['-shared','-fPIC','-pthread']),
                     (root/'harness.cpp',root/'harness',[])]:
                 libs=['-ldl'] if sys.platform.startswith('linux') else []
@@ -254,9 +264,20 @@ class RealNativePluginTest(unittest.TestCase):
                      OMPI_COMM_WORLD_RANK='4',FLAGCX_HOSTID='flagcx-perf-node1')
             result=subprocess.run([str(root/'harness'),str(root/'adapter.so')],env=env,capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr);self.assertNotIn('FLAGCX_NATIVE_RAIL',result.stderr)
+            self.assertNotIn('FLAGCX_NATIVE_INIT',result.stderr)
             result=subprocess.run([str(root/'harness'),str(root/'adapter.so')],
                                   env=dict(env,FLAGCX_PERF_INFO_DIAGNOSTIC='1'),capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
+            lazy_env=dict(env,FLAGCX_PERF_SHCA_VENDOR=str(root/'lazy.so'),FLAGCX_PERF_INFO_DIAGNOSTIC='1')
+            result=subprocess.run([str(root/'harness'),str(root/'adapter.so')],env=lazy_env,capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            stages=[json.loads(l.split(' ',1)[1]) for l in result.stderr.splitlines() if l.startswith('FLAGCX_NATIVE_INIT ')]
+            self.assertLess([r['stage'] for r in stages].index('vendor_init.end'), [r['stage'] for r in stages].index('callbacks'))
+            for extra,stage in [({'FAIL_INIT':'1'},'vendor_init.end'),({'MISSING_CALLBACK':'1'},'callbacks')]:
+                result=subprocess.run([str(root/'harness'),str(root/'adapter.so')],env=dict(lazy_env,BAD='1',**extra),capture_output=True,text=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertIn('"stage":"'+stage+'"',result.stderr)
+            result=subprocess.run([str(root/'harness'),str(root/'adapter.so')],env=lazy_env,capture_output=True,text=True)
             rows=[json.loads(l.split(' ',1)[1]) for l in result.stderr.splitlines() if l.startswith('FLAGCX_NATIVE_RAIL ')]
             self.assertEqual([(r['logical'],r['vendor_dev'],r['hca'],r['node']) for r in rows],
                              [(0,1,'shca_3',1),(1,0,'shca_2',1)])

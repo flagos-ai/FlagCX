@@ -66,6 +66,7 @@ struct flagcxNetRelayImport {
 
 struct sendNetResources {
   void *netSendComm;
+  bool setupConnectLogged;
   struct flagcxSendMem *sendMem;
   struct flagcxRecvMem *recvMem;
 
@@ -167,6 +168,7 @@ struct flagcxNetRelayCancelRequest {
 struct recvNetResources {
   void *netListenComm;
   void *netRecvComm;
+  bool setupConnectLogged;
   struct flagcxSendMem *sendMem;
   struct flagcxRecvMem *recvMem;
 

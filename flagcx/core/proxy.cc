@@ -18,6 +18,7 @@
 #include "net.h"
 #include "onesided.h"
 #include "p2p.h"
+#include "setup_trace.h"
 #include "socket.h"
 #include "transport.h"
 #include "worker_pool.h"
@@ -1425,6 +1426,19 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
       done == NULL)
     return flagcxInvalidArgument;
 
+  const int setupRank = proxyState ? proxyState->tpRank : -1;
+  const int setupPeer =
+      connection->send
+          ? static_cast<sendNetResources *>(connection->transportResources)
+                ->tpRemoteRank
+          : static_cast<recvNetResources *>(connection->transportResources)
+                ->tpRemoteRank;
+  const int setupChannel =
+      connection->send
+          ? static_cast<sendNetResources *>(connection->transportResources)
+                ->channelId
+          : static_cast<recvNetResources *>(connection->transportResources)
+                ->channelId;
   bool dmaBufferSupport = flagcxProxyDmaBufferSupport();
   if (connection->send) {
     struct sendNetResources *resources =
@@ -1442,8 +1456,13 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
       dmaBufferSupport = false;
     resources->useDmaBuf = dmaBufferSupport;
     if (resources->netSendComm == NULL) {
-      FLAGCXCHECK(resources->netAdaptor->connect(resources->netDev, reqBuff,
-                                                 &resources->netSendComm));
+      FLAGCXCHECK(flagcxSetupPollCall(
+          setupRank, setupPeer, setupChannel,
+          connection->send ? "send" : "recv", "connect",
+          &resources->setupConnectLogged, &resources->netSendComm, [&]() {
+            return resources->netAdaptor->connect(resources->netDev, reqBuff,
+                                                  &resources->netSendComm);
+          }));
       return flagcxSuccess;
     }
 
@@ -1452,10 +1471,14 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
         int dmabufFd;
         FLAGCXCHECK(deviceAdaptor->getHandleForAddressRange(
             &dmabufFd, resources->buffers[0], resources->buffSizes[0], 0));
-        flagcxResult_t result = resources->netAdaptor->regMrDmaBuf(
-            resources->netSendComm, resources->buffers[0],
-            resources->buffSizes[0], FLAGCX_PTR_CUDA, 0ULL, dmabufFd, 0,
-            &resources->mhandles[0]);
+        flagcxResult_t result = flagcxSetupCall(
+            setupRank, setupPeer, setupChannel,
+            connection->send ? "send" : "recv", "regMrDmaBuf", [&]() {
+              return resources->netAdaptor->regMrDmaBuf(
+                  resources->netSendComm, resources->buffers[0],
+                  resources->buffSizes[0], FLAGCX_PTR_CUDA, 0ULL, dmabufFd, 0,
+                  &resources->mhandles[0]);
+            });
         (void)close(dmabufFd);
         return result;
       }
@@ -1465,9 +1488,13 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
                          (resources->ptrSupport & FLAGCX_PTR_CUDA))
                             ? FLAGCX_PTR_CUDA
                             : FLAGCX_PTR_HOST);
-      return resources->netAdaptor->regMr(
-          resources->netSendComm, resources->buffers[0],
-          resources->buffSizes[0], type, 0, &resources->mhandles[0]);
+      return flagcxSetupCall(
+          setupRank, setupPeer, setupChannel,
+          connection->send ? "send" : "recv", "regMr", [&]() {
+            return resources->netAdaptor->regMr(
+                resources->netSendComm, resources->buffers[0],
+                resources->buffSizes[0], type, 0, &resources->mhandles[0]);
+          });
     };
     if (resources->relayIpcBuffer)
       INFO(FLAGCX_NET, "PXN relay registering %d-byte buffer %p on NET/%d",
@@ -1497,8 +1524,13 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
         (struct recvNetResources *)connection->transportResources;
     resources->useDmaBuf = dmaBufferSupport;
     if (resources->netRecvComm == NULL) {
-      FLAGCXCHECK(resources->netAdaptor->accept(resources->netListenComm,
-                                                &resources->netRecvComm));
+      FLAGCXCHECK(flagcxSetupPollCall(
+          setupRank, setupPeer, setupChannel,
+          connection->send ? "send" : "recv", "accept",
+          &resources->setupConnectLogged, &resources->netRecvComm, [&]() {
+            return resources->netAdaptor->accept(resources->netListenComm,
+                                                 &resources->netRecvComm);
+          }));
       return flagcxSuccess;
     }
 
@@ -1506,10 +1538,14 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
       int dmabufFd;
       FLAGCXCHECK(deviceAdaptor->getHandleForAddressRange(
           &dmabufFd, resources->buffers[0], resources->buffSizes[0], 0));
-      flagcxResult_t result = resources->netAdaptor->regMrDmaBuf(
-          resources->netRecvComm, resources->buffers[0],
-          resources->buffSizes[0], FLAGCX_PTR_CUDA, 0ULL, dmabufFd, 0,
-          &resources->mhandles[0]);
+      flagcxResult_t result = flagcxSetupCall(
+          setupRank, setupPeer, setupChannel,
+          connection->send ? "send" : "recv", "regMrDmaBuf", [&]() {
+            return resources->netAdaptor->regMrDmaBuf(
+                resources->netRecvComm, resources->buffers[0],
+                resources->buffSizes[0], FLAGCX_PTR_CUDA, 0ULL, dmabufFd, 0,
+                &resources->mhandles[0]);
+          });
       (void)close(dmabufFd);
       FLAGCXCHECK(result);
     } else {
@@ -1519,9 +1555,13 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
                          (resources->ptrSupport & FLAGCX_PTR_CUDA))
                             ? FLAGCX_PTR_CUDA
                             : FLAGCX_PTR_HOST);
-      FLAGCXCHECK(resources->netAdaptor->regMr(
-          resources->netRecvComm, resources->buffers[0],
-          resources->buffSizes[0], type, 0, &resources->mhandles[0]));
+      FLAGCXCHECK(flagcxSetupCall(
+          setupRank, setupPeer, setupChannel,
+          connection->send ? "send" : "recv", "regMr", [&]() {
+            return resources->netAdaptor->regMr(
+                resources->netRecvComm, resources->buffers[0],
+                resources->buffSizes[0], type, 0, &resources->mhandles[0]);
+          }));
     }
   }
   *done = 1;

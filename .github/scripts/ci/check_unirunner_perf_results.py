@@ -261,7 +261,7 @@ def validate_native_probe(probe, run):
 
 
 def validate_measurement(run, text, *, allow_library_logs=False):
-    if not allow_library_logs and re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=|FLAGCX_NATIVE_RAIL ", text):
+    if not allow_library_logs and re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=|FLAGCX_NATIVE_(?:RAIL|INIT) ", text):
         raise ValueError("Library debug output must be disabled for performance measurements")
     records = re.findall(r"FLAGCX_PERF_RESULT (\{[^\n]+\})", text)
     if len(records) != 1:

@@ -5,6 +5,7 @@
 #include "net.h"
 #include "p2p.h"
 #include "proxy.h"
+#include "setup_trace.h"
 #include "shmutils.h"
 #include "topo.h"
 #include <string.h>
@@ -191,10 +192,16 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
           resources->channelId = c;
           resources->netDev = comm->netDev;
           resources->netAdaptor = comm->netAdaptor;
-          FLAGCXCHECK(deviceAdaptor->streamCreate(&resources->cpStream));
+          FLAGCXCHECK(flagcxSetupCall(
+              comm->rank, peer, c, "recv", "streamCreate", [&]() {
+                return deviceAdaptor->streamCreate(&resources->cpStream);
+              }));
           for (int s = 0; s < flagcxNetChunks; s++) {
-            FLAGCXCHECK(deviceAdaptor->eventCreate(&resources->cpEvents[s],
-                                                   flagcxEventDisableTiming));
+            FLAGCXCHECK(flagcxSetupCall(
+                comm->rank, peer, c, "recv", "eventCreate", [&]() {
+                  return deviceAdaptor->eventCreate(&resources->cpEvents[s],
+                                                    flagcxEventDisableTiming);
+                }));
           }
           resources->buffSizes[0] = flagcxNetBufferSize;
           if (comm->netAdaptor == getNetAdaptor(SOCKET)) {
@@ -203,18 +210,24 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
               return flagcxSystemError;
             }
           } else if (comm->netAdaptor == getNetAdaptor(RDMA)) {
-            FLAGCXCHECK(
-                deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
-                                           resources->buffSizes[0], NULL));
+            FLAGCXCHECK(flagcxSetupCall(comm->rank, peer, c, "recv",
+                                        "gdrMemAlloc", [&]() {
+                                          return deviceAdaptor->gdrMemAlloc(
+                                              (void **)&resources->buffers[0],
+                                              resources->buffSizes[0], NULL);
+                                        }));
           } else {
             flagcxNetProperties_t props;
             FLAGCXCHECK(
                 comm->netAdaptor->getProperties(resources->netDev, &props));
             resources->ptrSupport = props.ptrSupport;
             if (resources->ptrSupport & FLAGCX_PTR_CUDA) {
-              FLAGCXCHECK(
-                  deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
-                                             resources->buffSizes[0], NULL));
+              FLAGCXCHECK(flagcxSetupCall(comm->rank, peer, c, "recv",
+                                          "gdrMemAlloc", [&]() {
+                                            return deviceAdaptor->gdrMemAlloc(
+                                                (void **)&resources->buffers[0],
+                                                resources->buffSizes[0], NULL);
+                                          }));
             } else {
               resources->buffers[0] = (char *)malloc(resources->buffSizes[0]);
               if (!resources->buffers[0])
@@ -231,9 +244,12 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
           FLAGCXCHECK(
               comm->netAdaptor->getProperties(resources->netDev, &listenProps));
           listenInfo->netGuid = listenProps.guid;
-          FLAGCXCHECK(comm->netAdaptor->listen(resources->netDev,
-                                               (void *)&listenInfo->handle,
-                                               &resources->netListenComm));
+          FLAGCXCHECK(
+              flagcxSetupCall(comm->rank, peer, c, "recv", "listen", [&]() {
+                return comm->netAdaptor->listen(resources->netDev,
+                                                (void *)&listenInfo->handle,
+                                                &resources->netListenComm);
+              }));
           FLAGCXCHECK(bootstrapSend(comm->bootstrap, peer, 1001 + c, listenInfo,
                                     sizeof(*listenInfo)));
           FLAGCXCHECK(flagcxProxyCallAsync(
@@ -269,11 +285,18 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
                                       sizeof(flagcxShmIpcDesc_t)));
           } else {
             // Self-copy: initialize proxyInfo stream/events for deviceMemcpy
-            FLAGCXCHECK(
-                deviceAdaptor->streamCreate(&resources->proxyInfo.stream));
+            FLAGCXCHECK(flagcxSetupCall(comm->rank, peer, c, "send",
+                                        "streamCreate", [&]() {
+                                          return deviceAdaptor->streamCreate(
+                                              &resources->proxyInfo.stream);
+                                        }));
             for (int s = 0; s < FLAGCX_P2P_MAX_STEPS; s++) {
-              FLAGCXCHECK(deviceAdaptor->eventCreate(
-                  &resources->proxyInfo.events[s], flagcxEventDisableTiming));
+              FLAGCXCHECK(flagcxSetupCall(comm->rank, peer, c, "send",
+                                          "eventCreate", [&]() {
+                                            return deviceAdaptor->eventCreate(
+                                                &resources->proxyInfo.events[s],
+                                                flagcxEventDisableTiming);
+                                          }));
             }
           }
         } else {
@@ -376,8 +399,11 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
             resources->commPtr = comm;
             resources->tpRemoteRank = peer;
             resources->channelId = c;
-            FLAGCXCHECK(flagcxNetInitSendResources(comm->netAdaptor, sendNetDev,
-                                                   resources));
+            FLAGCXCHECK(flagcxSetupCall(
+                comm->rank, peer, c, "send", "send_resources", [&]() {
+                  return flagcxNetInitSendResources(comm->netAdaptor,
+                                                    sendNetDev, resources);
+                }));
           } else {
             struct flagcxNetSendSetupRequest setup = {relayNetGuid};
             INFO(FLAGCX_NET,

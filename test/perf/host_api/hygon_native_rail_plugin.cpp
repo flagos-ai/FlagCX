@@ -70,66 +70,102 @@ ncclResult_t connect(int dev, void *handle, void **comm,
     return ncclInvalidArgument;
   return vendor->connect(devices[dev], handle, comm, deviceComm);
 }
-ncclNet_v8_t loadTable();
 ncclResult_t init(ncclDebugLogger_t logger);
-ncclNet_v8_t loadTable() {
-  ncclNet_v8_t table = {};
-  table.name = "FlagCX_SHCA_Rails_v8";
-  table.init = init;
-  table.devices = count;
-  table.getProperties = properties;
-  table.listen = listen;
-  table.connect = connect;
+void stage(const char *name, ncclResult_t result, const char *detail = "") {
+  if (result != ncclSuccess ||
+      std::strcmp(env("FLAGCX_PERF_INFO_DIAGNOSTIC"), "1") == 0)
+    std::fprintf(stderr,
+                 "FLAGCX_NATIVE_INIT {\"rank\":%s,\"stage\":%s,\"result\":%d,"
+                 "\"detail\":%s}\n",
+                 quote(env("OMPI_COMM_WORLD_RANK")).c_str(),
+                 quote(name).c_str(), result, quote(detail).c_str());
+}
+ncclResult_t loadVendor(ncclDebugLogger_t logger) {
   const char *path = env("FLAGCX_PERF_SHCA_VENDOR");
-  if (path[0] != '/')
-    return table;
+  if (path[0] != '/') {
+    stage("load", ncclInvalidArgument, "Vendor path must be absolute");
+    return ncclInvalidArgument;
+  }
+  stage("load.begin", ncclSuccess, path);
   // Retain the handle for the lifetime of forwarded communication objects.
   void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (!library) {
-    std::fprintf(stderr, "Cannot load native SHCA vendor plugin %s: %s\n", path,
-                 dlerror());
-    return table;
+    stage("load.end", ncclSystemError, dlerror());
+    return ncclSystemError;
   }
+  stage("load.end", ncclSuccess, path);
   vendor = static_cast<ncclNet_v8_t *>(dlsym(library, "ncclNetPlugin_v8"));
   if (!vendor)
     vendor = static_cast<ncclNet_v8_t *>(dlsym(library, "rcclNetPlugin_v8"));
-  if (!vendor || vendor == &ncclNetPlugin_v8 || !vendor->init ||
-      !vendor->devices || !vendor->getProperties || !vendor->listen ||
-      !vendor->connect || !vendor->accept || !vendor->regMr ||
-      !vendor->deregMr || !vendor->isend || !vendor->irecv || !vendor->iflush ||
-      !vendor->test || !vendor->closeSend || !vendor->closeRecv ||
-      !vendor->closeListen)
-    return table;
-  // Populate the full table during dlopen, before RCCL can copy it into an
-  // ABI compatibility table. Optional callbacks keep their exact null value.
-  table = *vendor;
-  table.name = "FlagCX_SHCA_Rails_v8";
-  table.init = init;
-  table.devices = count;
-  table.getProperties = properties;
-  table.listen = listen;
-  table.connect = connect;
-  return table;
+  if (!vendor) {
+    stage("symbol", ncclInvalidUsage, "Missing vendor NET v8 symbol");
+    return ncclInvalidUsage;
+  }
+  if (vendor == &ncclNetPlugin_v8) {
+    stage("symbol", ncclInvalidUsage, "Recursive adapter symbol binding");
+    return ncclInvalidUsage;
+  }
+  if (!vendor->init) {
+    stage("callbacks", ncclInvalidUsage, "init");
+    return ncclInvalidUsage;
+  }
+  Dl_info owner = {};
+  dladdr(vendor, &owner);
+  stage("symbol", ncclSuccess, owner.dli_fname ? owner.dli_fname : path);
+  // Compatibility plugins may populate their callback table inside init.
+  // Never inspect/copy those callbacks before this call succeeds.
+  stage("vendor_init.begin", ncclSuccess);
+  ncclResult_t result = vendor->init(logger);
+  stage("vendor_init.end", result);
+  if (result != ncclSuccess)
+    return result;
+#define REQUIRE_CALLBACK(member)                                               \
+  if (!vendor->member) {                                                       \
+    stage("callbacks", ncclInvalidUsage, #member);                             \
+    return ncclInvalidUsage;                                                   \
+  }
+  REQUIRE_CALLBACK(devices)
+  REQUIRE_CALLBACK(getProperties)
+  REQUIRE_CALLBACK(listen)
+  REQUIRE_CALLBACK(connect)
+  REQUIRE_CALLBACK(accept)
+  REQUIRE_CALLBACK(regMr)
+  REQUIRE_CALLBACK(deregMr)
+  REQUIRE_CALLBACK(isend)
+  REQUIRE_CALLBACK(irecv)
+  REQUIRE_CALLBACK(iflush)
+  REQUIRE_CALLBACK(test)
+  REQUIRE_CALLBACK(closeSend)
+  REQUIRE_CALLBACK(closeRecv)
+  REQUIRE_CALLBACK(closeListen)
+#undef REQUIRE_CALLBACK
+  stage("callbacks", ncclSuccess);
+  return ncclSuccess;
 }
 ncclResult_t setup(ncclDebugLogger_t logger) {
-  if (!vendor || !ncclNetPlugin_v8.accept)
-    return ncclInvalidUsage;
-  ncclResult_t result = vendor->init(logger);
+  ncclResult_t result = loadVendor(logger);
   if (result != ncclSuccess)
     return result;
   int n = 0;
+  stage("devices.begin", ncclSuccess);
   result = vendor->devices(&n);
+  stage("devices.end", result);
   if (result != ncclSuccess)
     return result;
-  if (n <= 0 || n > 256)
+  if (n <= 0 || n > 256) {
+    stage("devices.validate", ncclInvalidUsage, "Device count outside 1..256");
     return ncclInvalidUsage;
+  }
   std::vector<ncclNetProperties_v8_t> props(n);
   for (int i = 0; i < n; ++i) {
+    stage("properties.begin", ncclSuccess);
     result = vendor->getProperties(i, &props[i]);
+    stage("properties.end", result);
     if (result != ncclSuccess)
       return result;
   }
   std::string spec = env("FLAGCX_PERF_SHCA_RAILS");
+  stage("mapping.begin", ncclSuccess, spec.c_str());
   if (spec.empty())
     return ncclInvalidArgument;
   std::vector<int> mapping;
@@ -178,6 +214,7 @@ ncclResult_t setup(ncclDebugLogger_t logger) {
   if (mapping.size() != static_cast<size_t>(n))
     return ncclInvalidUsage;
   devices = mapping;
+  stage("mapping", ncclSuccess, spec.c_str());
   if (std::strcmp(env("FLAGCX_PERF_INFO_DIAGNOSTIC"), "1") == 0) {
     const char *rank = env("OMPI_COMM_WORLD_RANK");
     const char *host = env("FLAGCX_HOSTID");
@@ -196,6 +233,16 @@ ncclResult_t setup(ncclDebugLogger_t logger) {
                    quote(p.pciPath).c_str());
     }
   }
+  // RCCL initializes the plugin before reading its operational callbacks.
+  // Publish the complete table only after vendor initialization and mapping.
+  ncclNet_v8_t table = *vendor;
+  table.name = "FlagCX_SHCA_Rails_v8";
+  table.init = init;
+  table.devices = count;
+  table.getProperties = properties;
+  table.listen = listen;
+  table.connect = connect;
+  ncclNetPlugin_v8 = table;
   return ncclSuccess;
 }
 ncclResult_t init(ncclDebugLogger_t logger) {
@@ -203,6 +250,7 @@ ncclResult_t init(ncclDebugLogger_t logger) {
   if (!initialized) {
     initStatus = setup(logger);
     initialized = true;
+    stage("initialize.end", initStatus);
     if (initStatus != ncclSuccess)
       std::fprintf(stderr,
                    "Hygon native rail adapter initialization failed: %d\n",
@@ -210,7 +258,13 @@ ncclResult_t init(ncclDebugLogger_t logger) {
   }
   return initStatus;
 }
+constexpr ncclNet_v8_t initialTable() {
+  ncclNet_v8_t table = {};
+  table.name = "FlagCX_SHCA_Rails_v8";
+  table.init = init;
+  return table;
+}
 } // namespace
 extern "C" {
-ncclNet_v8_t ncclNetPlugin_v8 = loadTable();
+ncclNet_v8_t ncclNetPlugin_v8 = initialTable();
 }

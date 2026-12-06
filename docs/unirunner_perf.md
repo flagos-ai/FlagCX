@@ -166,6 +166,16 @@ identities or build failures stop the suite. Native app contexts explicitly
 select this adapter; UniRunner retains the original native SHCA plugin and its
 independent FlagCX verified route file.
 
+The adapter publishes its static name/init entry first. It loads the vendor
+library and calls the vendor's init before inspecting or copying operational
+callbacks: compatibility plugins may populate those callbacks during init.
+After successful initialization it validates callbacks and device identities,
+then publishes the complete remapped table. INFO diagnostics emit
+`FLAGCX_NATIVE_INIT` stages for load, symbol ownership, vendor initialization,
+callback validation, device properties and mapping. Errors include the failing
+stage/return code or missing callback name. Repeated init calls reuse the cached
+result; failed initialization never publishes a partially usable table.
+
 Before the normal dual-HCA native preflight, each verified pair runs independent
 eight-rank native AllReduce and AllGather correctness checks at 64 KiB in
 `native-single-rail-N/`. These INFO diagnostics are not comparison samples. CI
@@ -186,6 +196,26 @@ must not be used to interpret remapped channel device numbers.
 The checker replays both single-pair and dual-HCA preflights
 and each native case's separate INFO log from relative artifact paths. Formal
 measurements suppress these records and continue to use the same adapter.
+
+### UniRunner connection preparation
+
+Host DAG execution prebuilds connections whenever the actual DAG contains P2P
+nodes, including SlicedAR without a separate NET stream. It deduplicates edges
+through the transport's channel/direction masks, waits for asynchronous NET
+connection/registration and IPC import completion, verifies connectors, and
+warms cached user-buffer registrations before launching persistent RED work.
+Existing transport connections and registration handles are reused. AllReduce
+and GroupedAG use the collective preparation-status convergence; generic P2P
+entry points do not gain a collective barrier. Preparation errors prevent RED
+launch. This adds required control-plane convergence to the collective call,
+which remains part of its measured execution cost.
+
+Independent INFO diagnostics print `Comm setup` begin/end records for streams,
+events, GDR allocation, listen/connect/accept and memory registration, including
+rank, peer, channel, direction and result. Connect/accept retries emit a single
+begin and the terminal completion/error to avoid flooding the log. Formal perf
+runs keep INFO disabled. The next PPU CI run must confirm whether eager setup
+resolves the observed SlicedAR hang; the exact prior blocked API is not known.
 
 ### PPU ICN evidence
 

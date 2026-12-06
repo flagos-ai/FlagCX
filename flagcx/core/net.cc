@@ -8,6 +8,7 @@
 #include "p2p.h"
 #include "proxy.h"
 #include "reg_pool.h"
+#include "setup_trace.h"
 #include "transport.h"
 
 #include <errno.h>
@@ -550,10 +551,18 @@ flagcxResult_t flagcxNetInitSendResources(struct flagcxNetAdaptor *netAdaptor,
 
   resources->netDev = netDev;
   resources->netAdaptor = netAdaptor;
-  FLAGCXCHECK(deviceAdaptor->streamCreate(&resources->cpStream));
+  FLAGCXCHECK(flagcxSetupCall(
+      resources->commPtr ? resources->commPtr->rank : -1,
+      resources->tpRemoteRank, resources->channelId, "send", "streamCreate",
+      [&]() { return deviceAdaptor->streamCreate(&resources->cpStream); }));
   for (int s = 0; s < flagcxNetChunks; ++s)
-    FLAGCXCHECK(deviceAdaptor->eventCreate(&resources->cpEvents[s],
-                                           flagcxEventDisableTiming));
+    FLAGCXCHECK(flagcxSetupCall(
+        resources->commPtr ? resources->commPtr->rank : -1,
+        resources->tpRemoteRank, resources->channelId, "send", "eventCreate",
+        [&]() {
+          return deviceAdaptor->eventCreate(&resources->cpEvents[s],
+                                            flagcxEventDisableTiming);
+        }));
 
   resources->buffSizes[0] = flagcxNetBufferSize;
   if (relay) {
@@ -570,15 +579,25 @@ flagcxResult_t flagcxNetInitSendResources(struct flagcxNetAdaptor *netAdaptor,
     if (resources->buffers[0] == NULL)
       return flagcxSystemError;
   } else if (resources->netAdaptor == getNetAdaptor(RDMA)) {
-    FLAGCXCHECK(deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
-                                           resources->buffSizes[0], NULL));
+    FLAGCXCHECK(flagcxSetupCall(
+        resources->commPtr ? resources->commPtr->rank : -1,
+        resources->tpRemoteRank, resources->channelId, "send", "gdrMemAlloc",
+        [&]() {
+          return deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
+                                            resources->buffSizes[0], NULL);
+        }));
   } else {
     flagcxNetProperties_t props = {};
     FLAGCXCHECK(resources->netAdaptor->getProperties(netDev, &props));
     resources->ptrSupport = props.ptrSupport;
     if (resources->ptrSupport & FLAGCX_PTR_CUDA) {
-      FLAGCXCHECK(deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
-                                             resources->buffSizes[0], NULL));
+      FLAGCXCHECK(flagcxSetupCall(
+          resources->commPtr ? resources->commPtr->rank : -1,
+          resources->tpRemoteRank, resources->channelId, "send", "gdrMemAlloc",
+          [&]() {
+            return deviceAdaptor->gdrMemAlloc((void **)&resources->buffers[0],
+                                              resources->buffSizes[0], NULL);
+          }));
     } else {
       resources->buffers[0] = (char *)malloc(resources->buffSizes[0]);
       if (resources->buffers[0] == NULL)

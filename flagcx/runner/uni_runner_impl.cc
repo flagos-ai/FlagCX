@@ -12,6 +12,7 @@
 #include "p2p.h"
 #include "proxy.h"
 #include "runner_result.h"
+#include "setup_trace.h"
 #include "socket.h"
 #include "transport.h"
 #include "uni_runner_gemm.h"
@@ -6736,15 +6737,13 @@ static flagcxResult_t
 prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
                                flagcxComm_t consensusComm = nullptr) {
   flagcxUniRunnerState &state = comm->proxyState->uniRunnerState;
-  const bool needsConnections = state.netCommStream != NULL ||
-                                state.dagPlan.hasGemm ||
-                                consensusComm != nullptr;
-  flagcxResult_t initResult = flagcxSuccess;
-  if (needsConnections && !comm->proxyState->initialized)
-    initResult = flagcxProxyInit(comm);
   size_t p2pNodes = 0;
   for (int i = 0; i < state.numDagNodes; ++i)
     p2pNodes += state.dagNodes[i].nodeType == uniRunnerDagNodeTypeP2p;
+  const bool needsConnections = p2pNodes != 0;
+  flagcxResult_t initResult = flagcxSuccess;
+  if (needsConnections && !comm->proxyState->initialized)
+    initResult = flagcxProxyInit(comm);
   if (initResult == flagcxSuccess && p2pNodes != 0) {
     bool streamValueSupported = false;
     initResult = flagcxStreamValueSupported(&streamValueSupported);
@@ -6784,7 +6783,43 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
     }
   }
   if (pending)
-    FLAGCXCHECK(flagcxTransportP2pSetup(comm, NULL, 0));
+    FLAGCXCHECK(
+        flagcxSetupCall(comm->rank, -1, -1, "both", "connections", [&]() {
+          return flagcxTransportP2pSetup(comm, NULL, 0);
+        }));
+  // Setup waits for asynchronous NET connect, registration, and IPC imports.
+  // Refuse to start a persistent RED executor with any unprepared DAG edge.
+  for (int i = 0; i < state.numDagNodes; ++i) {
+    const auto &node = state.dagNodes[i];
+    if (node.nodeType != uniRunnerDagNodeTypeP2p)
+      continue;
+    for (int j = 0; j < node.nodeData.p2p.numOps; ++j) {
+      const auto &op = node.nodeData.p2p.ops[j];
+      const bool send = op.type == flagcxDevicePrimSend;
+      const int channelId = flagcxCollProxyChannelForEdge(
+          send ? comm->rank : op.peerRank, send ? op.peerRank : comm->rank, 0);
+      auto &connector =
+          send ? comm->channels[channelId].peers[op.peerRank]->send[0]
+               : comm->channels[channelId].peers[op.peerRank]->recv[0];
+      if (!connector.connected)
+        return flagcxInternalError;
+      if (connector.proxyConn.transport == TRANSPORT_NET &&
+          connector.proxyConn.sameProcess) {
+        size_t bytes = 0;
+        FLAGCXCHECK(
+            checkedUniRunnerTypeBytes(op.count, 1, op.datatype, &bytes));
+        flagcxConnector *connections[] = {&connector};
+        int registered = 0;
+        void *handle = nullptr;
+        FLAGCXCHECK(flagcxSetupCall(
+            comm->rank, op.peerRank, channelId, send ? "send" : "recv",
+            "user_buffer_registration", [&]() {
+              return flagcxNetRegisterBuffer(comm, op.addr, bytes, connections,
+                                             1, &registered, &handle);
+            }));
+      }
+    }
+  }
   if (state.netCommStream == NULL)
     return flagcxSuccess;
   FLAGCXCHECK(flagcxCalloc(&state.dagCompletionEvents, state.numDagNodes));

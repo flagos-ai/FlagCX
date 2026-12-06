@@ -351,7 +351,7 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
       res = flagcxInvalidArgument;
       goto out;
   }
-  res = runUniRunner(comm);
+  res = runUniRunner(comm, true);
 out:
   if (algorithm == uniRunnerAlgorithmIpcRingAR && res != flagcxSuccess) {
     runnerState->ipcRingResourcesDirty = true;
@@ -523,7 +523,7 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
                                               sendcount, datatype, comm,
                                               groupSize),
                   res, out);
-  FLAGCXCHECKGOTO(runUniRunner(comm), res, out);
+  FLAGCXCHECKGOTO(runUniRunner(comm, true), res, out);
 out:
   flagcxRunnerRecordFirstError(cleanupUniRunner(comm), &res);
   return res;
