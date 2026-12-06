@@ -81,6 +81,7 @@ unirunner_perf:
       - [shca_2, shca_3]
     verify_routes: true
     require_native_rdma: true
+    align_native_rails: true
   # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
   # inconclusive counters are reported separately and do not fail benchmarks.
   native_network_probe:

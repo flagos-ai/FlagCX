@@ -57,7 +57,7 @@ IpcRingAR's simulated topology is always `not_applicable`.
 
 Hygon, PPU and MUSA currently disable all intra selectors to focus CI on
 simulated-2x4 (102 full cases per platform). The workflow matrix and direct CLI
-both honor these exclusions. PPU uses `0,1,2,3` for node 0 and `8,9,10,11` for
+both honor these exclusions. PPU uses `2,6,15,11` for node 0 and `3,7,14,10` for
 node 1; Hygon and MUSA use `0,1,2,3` / `4,5,6,7`. IpcRingAR remains
 intra-only and is excluded from simulated nodes.
 
@@ -148,14 +148,61 @@ not substitute another provider. Missing/broken dependencies produce
 `native-net-plugin.json` and stop before measurement. Native INFO preflights also
 require non-Socket cross-node NET data edges. Port counters remain auxiliary.
 
+### Hygon native rail alignment
+
+Hygon enables `align_native_rails`. CI derives a complete one-to-one rail mapping
+from the bidirectional pair probes rather than relying on HCA filter order. For
+example, verified pairs shca_0/shca_3 and shca_1/shca_2 produce logical device
+orders `shca_0,shca_1` / `shca_3,shca_2`, with the existing GPU groups and HCA
+pools preserved. A mapping that drops an HCA is rejected.
+
+The perf-only `hygon_native_rail_plugin.cpp` is built by the host C++ compiler
+into `native-rail-plugin/`. It loads the original SHCA library by absolute path
+and forwards the NET v8 ABI, translating device indices in `getProperties`,
+`listen` and `connect`. NIC names, GUIDs, ports, PCI paths, memory registration,
+data operations and optional callbacks retain their vendor implementation.
+The selected vendor library must export NET v8. Missing ABI, mismatched NIC
+identities or build failures stop the suite. Native app contexts explicitly
+select this adapter; UniRunner retains the original native SHCA plugin and its
+independent FlagCX verified route file.
+
+Before the normal dual-HCA native preflight, each verified pair runs independent
+eight-rank native AllReduce and AllGather correctness checks at 64 KiB in
+`native-single-rail-N/`. These INFO diagnostics are not comparison samples. CI
+then checks both dual-HCA operations and requires matching send/receive channel
+endpoints to use the verified rail pairs. Enumeration alone does not qualify a
+route: if RCCL still selects incompatible endpoints after remapping, preflight
+fails. The next hardware CI run must validate the mapping and GPU/GDR paths.
+After native preflights pass, CI runs a separate GroupedAG 64 KiB diagnostic in
+`groupedag-preflight/` to revisit the earlier hang before starting the full scan.
+Any failed preflight stops further GPU work.
+
+`native-rail-mapping.json` retains the expected mapping. INFO runs emit
+`FLAGCX_NATIVE_RAIL` records for every rank/device; preflight retains joined
+endpoints and source line numbers in `network-preflight-*.rails.json`, including
+when MPI times out. These records distinguish logical and vendor device indices;
+the vendor's own `NET/IB : Using` enumeration still uses its original order and
+must not be used to interpret remapped channel device numbers.
+The checker replays both single-pair and dual-HCA preflights
+and each native case's separate INFO log from relative artifact paths. Formal
+measurements suppress these records and continue to use the same adapter.
+
 ### PPU ICN evidence
 
 PPU preparation additionally captures bounded `ppu-smi topo -m` output outside
-measurement. The archived PCCL INFO topology already shows ICN links within
-physical GPUs 0–3 and 8–11. Those records do not establish ICN links between
-0/4/8/12 or 2/6/10/14. Keep the existing GPU groups until the complete SMI matrix
-and actual interprocess P2P/IPC checks validate an alternative. PCI proximity to
-four HCAs alone does not establish GPU interconnect connectivity.
+measurement. The complete matrix from CI run `47624654590` supports the ordered
+physical groups `2,6,15,11` and `3,7,14,10`: adjacent GPUs, including the closing
+edge, have ICN links. In each group the nearest HCAs are respectively
+`vsolar_3`, `vsolar_1`, `vsolar_0`, `vsolar_2`, all at PIX distance. Preserve this
+GPU order in both MPI app contexts; sorting the IDs breaks the ICN ring.
+Both groups retain the `vsolar` prefix for topology-based NIC selection.
+
+These are ICN rings, not ICN cliques: the opposite pairs 2/15, 6/11, 3/14 and
+7/10 have SYS paths. Actual interprocess P2P/IPC correctness and paths still
+require hardware validation, especially for GroupedAG and P2pAG. Covering four
+nearest HCAs does not imply that every algorithm uses all four. The alternative
+groups 0/4/8/12 and 2/6/10/14 each contain two disconnected ICN pairs in this
+matrix. Changing groups does not fix or validate SlicedAR connection setup.
 
 `gpu-inventory.json` and `network-binding.json` retain the physical identities,
 per-group GPU mappings, configured candidate pools, PCI distances, counter paths

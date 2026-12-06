@@ -261,7 +261,7 @@ def validate_native_probe(probe, run):
 
 
 def validate_measurement(run, text, *, allow_library_logs=False):
-    if not allow_library_logs and re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=", text):
+    if not allow_library_logs and re.search(r"\b(?:FLAGCX|NCCL|MCCL|PCCL)\s+(?:INFO|TRACE)\b|UniRunner actual algorithm=|FLAGCX_NATIVE_RAIL ", text):
         raise ValueError("Library debug output must be disabled for performance measurements")
     records = re.findall(r"FLAGCX_PERF_RESULT (\{[^\n]+\})", text)
     if len(records) != 1:
@@ -339,7 +339,7 @@ def validate_measurement(run, text, *, allow_library_logs=False):
     return value
 
 
-def validate_info_diagnostic(run, diagnostic, artifact_root):
+def validate_info_diagnostic(run, diagnostic, artifact_root, *, native_rails=None):
     if (not isinstance(diagnostic, dict) or diagnostic.get("status") != "PASS"
             or diagnostic.get("logging") != "INFO"
             or type(diagnostic.get("iterations")) is not int or diagnostic["iterations"] != 1
@@ -361,9 +361,13 @@ def validate_info_diagnostic(run, diagnostic, artifact_root):
         values = [command[i + 1] for i, arg in enumerate(command[:-1]) if arg == flag]
         if values != [expected] * contexts:
             raise ValueError("INFO diagnostic arguments differ from the case")
-    return validate_measurement(dict(run, iterations=1),
-                                artifact_path(artifact_root, diagnostic["log"]).read_text(errors="replace"),
-                                allow_library_logs=True)
+    text = artifact_path(artifact_root, diagnostic["log"]).read_text(errors="replace")
+    result = validate_measurement(dict(run, iterations=1), text, allow_library_logs=True)
+    if native_rails and run['runner'] == 'homo' and run['topology'] == 'simulated-2x4':
+        from unirunner_perf_native_rails import validate_channels
+        validate_native_rdma_log(text)
+        validate_channels(text, native_rails)
+    return result
 
 
 def summarize(manifest, records, output, *, artifact_root):
@@ -374,6 +378,8 @@ def summarize(manifest, records, output, *, artifact_root):
     seen, errors, groups, diagnostics = set(), [], {}, {}
     try:
         validate_route_artifacts(manifest, artifact_root)
+        from unirunner_perf_native_rails import validate_native_artifacts
+        validate_native_artifacts(manifest, artifact_root)
         if manifest['config']['network_binding'].get('require_native_rdma'):
             for operation in ('allreduce', 'allgather'):
                 native = artifact_path(artifact_root, f'network-preflight-{operation}.log')
@@ -395,7 +401,8 @@ def summarize(manifest, records, output, *, artifact_root):
                 raise ValueError("Result schema v2 required")
             measured = validate_measurement(run, artifact_path(artifact_root, record["log"]).read_text(errors="replace"))
             if manifest["config"].get("info_diagnostics", False) or "info_diagnostic" in record:
-                validate_info_diagnostic(run, record.get("info_diagnostic"), artifact_root)
+                validate_info_diagnostic(run, record.get("info_diagnostic"), artifact_root,
+                                         native_rails=manifest['config'].get('native_rails'))
         except (ValueError, KeyError, OSError) as error:
             errors.append(f"{case_id}: {error}")
             continue

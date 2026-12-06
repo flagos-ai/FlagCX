@@ -15,7 +15,7 @@ from unirunner_perf_matrix import ROOT, clean_environment, command_for, make_man
 def run_info_diagnostic(run, manifest, directory, output, invoke=subprocess.run):
     """A separate process group; its INFO timing is never a baseline/sample."""
     diagnostic_run = dict(run, iterations=1)
-    command = command_for(diagnostic_run, manifest, directory, diagnostic=True)
+    command = command_for(diagnostic_run, manifest, directory, diagnostic=True, artifact_root=output)
     command_path, log = directory / "diagnostic.command.json", directory / "diagnostic.log"
     command_path.write_text(json.dumps(command, indent=2) + "\n")
     record = dict(status="FAIL", logging="INFO", warmup=run["warmup"], iterations=1,
@@ -31,7 +31,8 @@ def run_info_diagnostic(run, manifest, directory, output, invoke=subprocess.run)
         if completed.returncode:
             raise ValueError(f"INFO diagnostic MPI exited {completed.returncode}")
         record["status"] = "PASS"
-        validate_info_diagnostic(run, record, output)
+        validate_info_diagnostic(run, record, output,
+                                 native_rails=manifest['config'].get('native_rails'))
     except (OSError, ValueError) as error:
         record.update(status="FAIL", reason=str(error))
         if log.exists():
@@ -144,20 +145,43 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
         try:
             with log.open("w") as handle:
                 completed = invoke(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
+            text = log.read_text(errors='replace')
+            rail_error = None
+            rails = manifest['config'].get('native_rails') or manifest['config'].get('native_single_rail')
+            if rails:
+                from unirunner_perf_native_rails import channel_report
+                report = channel_report(text, rails, wrapper='native_rails' in manifest['config'])
+                (output / f'network-preflight-{operation}.rails.json').write_text(json.dumps(report, indent=2)+'\n')
+                if report['status'] != 'PASS':
+                    rail_error = '; '.join(report['errors'][:4])
             if completed.returncode:
-                raise ValueError(f"Native {operation} preflight exited {completed.returncode}")
-            measured = validate_measurement(run, log.read_text(errors="replace"), allow_library_logs=info)
+                raise ValueError(f"Native {operation} preflight exited {completed.returncode}"
+                                 + (f'; rail validation: {rail_error}' if rail_error else ''))
+            if rail_error:
+                raise ValueError(rail_error)
+            measured = validate_measurement(run, text, allow_library_logs=info)
             if manifest['config']['network_binding'].get('require_native_rdma'):
                 validate_native_rdma_log(log.read_text(errors='replace'))
             diagnostic = measured["network_diagnostic"]
             print(f"[UNIRUNNER PERF] Native {operation} preflight PASS; network counters {diagnostic['status']}: {diagnostic['reason']}", flush=True)
             (output / f"network-preflight-{operation}.json").write_text(json.dumps(
                 dict(status="PASS", log=log.name, logging="INFO" if info else "NONE",
-                     comparison_sample=False, measurement=measured), indent=2, allow_nan=False) + "\n")
+                     exit_code=0, comparison_sample=False, measurement=measured), indent=2, allow_nan=False) + "\n")
         except (OSError, ValueError) as error:
             (output / "network-preflight-failure.json").write_text(json.dumps(
                 dict(status="FAIL", collective=operation, reason=str(error), log=log.name), indent=2) + "\n")
             raise ValueError(f"Bound network preflight failed: {error}; see {log.name}") from error
+
+
+def verify_hygon_groupedag(manifest, output, invoke=subprocess.run):
+    """Revisit the prior 64 KiB GroupedAG hang before starting the full scan."""
+    run = next(r for r in manifest['runs'] if r['selector'] == 7
+               and r['topology'] == 'simulated-2x4' and r['comm_bytes'] == 65536)
+    directory = output/'groupedag-preflight'
+    directory.mkdir()
+    record = run_info_diagnostic(run, manifest, directory, output, invoke)
+    if record['status'] != 'PASS':
+        raise ValueError(f"GroupedAG 64 KiB preflight failed: {record['reason']}")
 
 
 def main():
@@ -192,11 +216,22 @@ def main():
         if manifest['config']['network_binding'].get('require_native_rdma'):
             from prepare_hygon_native_net import prepare
             plugin_env = output / 'native-net-plugin.env'
-            prepare(plugin_env)
+            align = manifest['config']['network_binding'].get('align_native_rails', False)
+            prepare(plugin_env, require_v8=align)
             for line in plugin_env.read_text().splitlines():
                 key, value = line.split('=', 1)
                 os.environ[key] = value
+            if align:
+                from unirunner_perf_native_rails import prepare_native_rails, single_rail_manifests
+                plugin = json.loads(plugin_env.with_suffix('.json').read_text())['plugin']
+                manifest = prepare_native_rails(manifest, output, plugin)
+                for rail, single in enumerate(single_rail_manifests(manifest)):
+                    directory = output / f'native-single-rail-{rail}'
+                    directory.mkdir()
+                    verify_native_network(single, directory)
         verify_native_network(manifest, output)
+        if manifest['config']['network_binding'].get('align_native_rails'):
+            verify_hygon_groupedag(manifest, output)
     return execute(manifest, output)
 
 

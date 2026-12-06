@@ -12,10 +12,12 @@ ROOTS = ('/opt/shca', '/opt/hyhal', '/opt/dtk', '/usr/local/lib', '/usr/lib')
 CHECK = '''import ctypes,os,sys
 lib=ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW|os.RTLD_LOCAL)
 assert any(hasattr(lib,prefix+str(version)) for prefix in ('ncclNetPlugin_v','rcclNetPlugin_v') for version in range(4,11)), 'Missing vendor net plugin ABI'
+if len(sys.argv)>2:
+ assert any(hasattr(lib,prefix+'8') for prefix in ('ncclNetPlugin_v','rcclNetPlugin_v')), 'Native rail adapter requires vendor NET v8 ABI'
 '''
 
 
-def prepare(output, roots=ROOTS, environ=None, invoke=subprocess.run):
+def prepare(output, roots=ROOTS, environ=None, invoke=subprocess.run, require_v8=False):
     env = dict(os.environ if environ is None else environ)
     explicit = env.get('FLAGCX_CI_SHCA_PLUGIN_PATH')
     candidates = [Path(explicit)] if explicit else []
@@ -29,7 +31,8 @@ def prepare(output, roots=ROOTS, environ=None, invoke=subprocess.run):
         child = dict(env)
         child['LD_LIBRARY_PATH'] = str(candidate.parent) + ':' + env.get('LD_LIBRARY_PATH', '')
         try:
-            checked = invoke([sys.executable, '-c', CHECK, str(candidate)], env=child,
+            command = [sys.executable, '-c', CHECK, str(candidate)] + (['--require-v8'] if require_v8 else [])
+            checked = invoke(command, env=child,
                              capture_output=True, text=True, timeout=10)
             attempts.append(dict(path=str(candidate), exit_code=checked.returncode,
                                  detail=checked.stdout + checked.stderr))

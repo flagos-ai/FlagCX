@@ -66,11 +66,15 @@ def validate_config(platform, config):
                        for pool in pools)
                 or set(pools[0]) & set(pools[1])):
             raise ValueError("node_hcas requires two disjoint nonempty HCA name pools")
-    for key in ("verify_routes", "require_native_rdma"):
+    for key in ("verify_routes", "require_native_rdma", "align_native_rails"):
         if type(binding.get(key, False)) is not bool:
             raise ValueError(f"{key} must be boolean")
     if binding.get("verify_routes") and pools is None:
         raise ValueError("Verified routes require disjoint node_hcas")
+    if binding.get('align_native_rails') and (platform != 'hygon'
+            or not binding.get('verify_routes') or not binding.get('require_native_rdma')
+            or not config.get('info_diagnostics')):
+        raise ValueError('Native rail alignment requires Hygon verified routes and INFO diagnostics')
     if config.get("verified_route_file", "verified-routes.xml") != "verified-routes.xml":
         raise ValueError("Verified route artifact must be verified-routes.xml")
     if binding["strategy"] == "topology":
@@ -143,7 +147,7 @@ def clean_environment(environ):
     result = dict(environ)
     for key in list(result):
         native_override = any(key == prefix + suffix for prefix in ("NCCL", "MCCL", "PCCL")
-                              for suffix in ("_ALGO", "_PROTO", "_NET", "_IB_HCA", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
+                              for suffix in ("_ALGO", "_PROTO", "_NET", "_NET_PLUGIN", "_IB_HCA", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
         if (native_override or key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_CI_EXPECT_", "FLAGCX_PERF_"))
                 or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
                            "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_IB_HCA", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
@@ -160,8 +164,9 @@ def launch_environment(run, manifest, environ):
     return env
 
 
-def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnostic=False):
+def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnostic=False, *, artifact_root=None):
     config = manifest["config"]
+    artifact_root = artifact_root or (output_dir.parent if output_dir.name == run['case_id'] else output_dir)
     binary = root / "test/perf/host_api/build/bin" / run["binary"]
     args = ["-b", str(run["comm_bytes"]), "-e", str(run["comm_bytes"]), "-f", "2",
             "-d", "float32", "-o", "sum", "-R", "0", "-p", "0", "-v", "1",
@@ -207,8 +212,17 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnosti
                 env[prefix + "_IB_HCA"] = "=" + ",".join(pool) if pool else policy["hca_prefix"]
             route = config.get("verified_route_file")
             if route and run["runner"] == "uni" and not bootstrap:
-                route_root = output_dir.parent if output_dir.name == run["case_id"] else output_dir
-                env["FLAGCX_INTERSERVER_ROUTE_FILE"] = str((route_root / route).resolve())
+                env["FLAGCX_INTERSERVER_ROUTE_FILE"] = str((artifact_root / route).resolve())
+            if policy.get('require_native_rdma'):
+                env['NCCL_NET_PLUGIN'] = 'shca'
+            if (config.get('native_rails') and run['runner'] == 'homo'
+                    and run['topology'] == 'simulated-2x4' and not bootstrap):
+                library = (artifact_root / config['native_rail_plugin']).resolve()
+                env.update(NCCL_NET_PLUGIN='flagcx_rail', NCCL_NET='FlagCX_SHCA_Rails_v8',
+                           FLAGCX_PERF_SHCA_VENDOR=config['native_rail_vendor'],
+                           FLAGCX_PERF_SHCA_RAILS=','.join(
+                               f"{p['hca']}:{p['port']}:{p['guid']}" for p in config['native_rails'][node]),
+                           LD_LIBRARY_PATH=str(library.parent)+':'+os.environ.get('LD_LIBRARY_PATH', ''))
             resolved = config.get("resolved_network_binding")
             if manifest["platform"] == "ppu" and resolved:
                 # Local ACCL communication also consumes explicit device

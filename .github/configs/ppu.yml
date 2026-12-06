@@ -109,15 +109,17 @@ unirunner_perf:
   native_network_probe:
     provider: sysfs_ib_port_data
   visible_env: CUDA_VISIBLE_DEVICES
+  # Keep the physical order: each four-GPU group forms an ICN ring and
+  # covers vsolar_3, vsolar_1, vsolar_0, vsolar_2 at PIX distance.
   devices:
-  - 0
-  - 1
   - 2
-  - 3
-  - 8
-  - 9
-  - 10
+  - 6
+  - 15
   - 11
+  - 3
+  - 7
+  - 14
+  - 10
   environment:
     FLAGCX_P2P_TRANSPORT: accl
     PCCL_ENABLE_EXT_KERNEL: '0'

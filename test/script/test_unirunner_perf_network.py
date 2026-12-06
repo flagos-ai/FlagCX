@@ -97,7 +97,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                         self.assertIn('FLAGCX_PERF_PROBE_HCAS==' + ','.join(n + ':1' for n in probe_names), context)
                         if platform == 'ppu':
                             self.assertIn('ACCL_USE_NICS=' + ','.join(names), context)
-                            devices = '0,1,2,3' if index == 0 else '8,9,10,11'
+                            devices = '2,6,15,11' if index == 0 else '3,7,14,10'
                             self.assertIn(f'CUDA_VISIBLE_DEVICES={devices}', context)
                     dirty = {'OMPI_MCA_btl': '^openib', 'ACCL_USE_NICS': 'stale',
                              **{p + '_IB_HCA': '=stale0' for p in ('FLAGCX', 'NCCL', 'MCCL', 'PCCL')}}

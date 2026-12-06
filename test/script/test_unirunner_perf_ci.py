@@ -138,8 +138,8 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         for run in plan["runs"]:
             command = matrix.command_for(run, plan, Path("/ci-logs/case"))
             contexts = [command[:command.index(":")], command[command.index(":") + 1:]]
-            self.assertIn("CUDA_VISIBLE_DEVICES=0,1,2,3", contexts[0])
-            self.assertIn("CUDA_VISIBLE_DEVICES=8,9,10,11", contexts[1])
+            self.assertIn("CUDA_VISIBLE_DEVICES=2,6,15,11", contexts[0])
+            self.assertIn("CUDA_VISIBLE_DEVICES=3,7,14,10", contexts[1])
             self.assertNotIn("CUDA_VISIBLE_DEVICES=4,5,6,7", command)
         with self.assertRaises(ValueError):
             matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
@@ -736,7 +736,7 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
             self.assertEqual([(row["platform"], row["topology"]) for row in rows], [(platform, "simulated-2x4")])
             self.assertIs(json.loads(rows[0]["config"])["info_diagnostics"], True)
             if platform == 'ppu':
-                self.assertEqual(json.loads(rows[0]["config"])["devices"], [0, 1, 2, 3, 8, 9, 10, 11])
+                self.assertEqual(json.loads(rows[0]["config"])["devices"], [2, 6, 15, 11, 3, 7, 14, 10])
             self.assertEqual(json.loads(prepare(json.dumps([platform]), "intra").stdout)["has_platforms"], "false")
         self.assertNotEqual(prepare("unknown", "both").returncode, 0)
 
