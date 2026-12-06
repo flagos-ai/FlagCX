@@ -122,11 +122,12 @@ int target = -1, launches = 0;
 void flagcxInterTestWaitSignalFlushKernel(flagcxDevComm dc) {
   assert(dc.rank == 7); target = 0;
 }
-void kernelNetWaitSignalFlushS(const void *dc) {
+void kernelNetWaitSignalFlushS(const void *dc, uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7); target = 1;
 }
 void kernelNetCounterPipelineS(const void *dc, const void *src,
-                               const void *dst, size_t count) {
+                               const void *dst, size_t count,
+                               uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7);
   assert(src != dst && src && dst && count == 19); target = 2;
 }

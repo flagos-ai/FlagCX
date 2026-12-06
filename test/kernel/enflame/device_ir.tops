@@ -2942,12 +2942,10 @@ kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
 
   // Flush to ensure all operations complete
-  if (myBlockIdx < nContexts) {
-    flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
+  // Every producer flushes after its own submissions, even on a shared context.
+  flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
                    flagcxDeviceMemoryOrderRelaxed);
-  } else {
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  }
+
 
   // Write result
   if (myBlockIdx == 0 && FLAGCX_THREAD_IDX_X == 0) {
