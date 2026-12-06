@@ -66,7 +66,7 @@ def validate_config(platform, config):
                        for pool in pools)
                 or set(pools[0]) & set(pools[1])):
             raise ValueError("node_hcas requires two disjoint nonempty HCA name pools")
-    for key in ("verify_routes", "require_native_rdma", "align_native_rails"):
+    for key in ("verify_routes", "require_native_rdma", "align_native_rails", "align_native_graphs"):
         if type(binding.get(key, False)) is not bool:
             raise ValueError(f"{key} must be boolean")
     if binding.get("verify_routes") and pools is None:
@@ -75,6 +75,12 @@ def validate_config(platform, config):
             or not binding.get('verify_routes') or not binding.get('require_native_rdma')
             or not config.get('info_diagnostics')):
         raise ValueError('Native rail alignment requires Hygon verified routes and INFO diagnostics')
+    if binding.get('align_native_graphs') and not binding.get('align_native_rails'):
+        raise ValueError('Native graph alignment requires verified native rails')
+    if binding.get('align_native_graphs') and any(
+            k in values for values in [config.get('environment', {}), *config.get('node_environment', [{}, {}])]
+            for k in ('NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_GRAPH_DUMP_FILE_RANK')):
+        raise ValueError('Native graph settings are managed by the verified graph pipeline')
     if config.get("verified_route_file", "verified-routes.xml") != "verified-routes.xml":
         raise ValueError("Verified route artifact must be verified-routes.xml")
     if binding["strategy"] == "topology":
@@ -149,7 +155,7 @@ def clean_environment(environ):
     result = dict(environ)
     for key in list(result):
         native_override = any(key == prefix + suffix for prefix in ("NCCL", "MCCL", "PCCL")
-                              for suffix in ("_ALGO", "_PROTO", "_NET", "_NET_PLUGIN", "_IB_HCA", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE"))
+                              for suffix in ("_ALGO", "_PROTO", "_NET", "_NET_PLUGIN", "_IB_HCA", "_IB_DISABLE", "_P2P_DISABLE", "_SHM_DISABLE", "_NVLS_ENABLE", "_GRAPH_FILE", "_GRAPH_DUMP_FILE", "_GRAPH_DUMP_FILE_RANK"))
         if (native_override or key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_CI_EXPECT_", "FLAGCX_PERF_"))
                 or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
                            "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_IB_HCA", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
@@ -225,6 +231,11 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnosti
                            FLAGCX_PERF_SHCA_RAILS=','.join(
                                f"{p['hca']}:{p['port']}:{p['guid']}" for p in config['native_rails'][node]),
                            LD_LIBRARY_PATH=str(library.parent)+':'+os.environ.get('LD_LIBRARY_PATH', ''))
+                if config.get('native_graph_files'):
+                    env['NCCL_GRAPH_FILE'] = str((artifact_root / config['native_graph_files'][node]).resolve())
+                if config.get('native_graph_dump'):
+                    env['NCCL_GRAPH_DUMP_FILE'] = str((artifact_root / config['native_graph_dump'][node]).resolve())
+                    env['NCCL_GRAPH_DUMP_FILE_RANK'] = str(node * 4)
             resolved = config.get("resolved_network_binding")
             if manifest["platform"] == "ppu" and resolved:
                 # Local ACCL communication also consumes explicit device

@@ -90,7 +90,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 plan = matrix.make_manifest(platform, self.config(platform))
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
                 self.assertEqual(plan["repeats"], 1)
-                intra_count = 0 if platform in {"hygon", "ppu", "mthreads"} else 119
+                intra_count = 119
                 self.assertEqual(len(plan["runs"]), intra_count + 102)
                 self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + 102)
                 self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
@@ -151,19 +151,25 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.make_manifest("cuda", config, topology="simulated-2x4")
 
-    def test_ppu_disjoint_device_groups_and_disabled_intra(self):
+    def test_ppu_disjoint_device_groups_and_enabled_intra(self):
         plan = matrix.make_manifest("ppu", self.config("ppu"))
-        self.assertEqual(len(plan["runs"]), 102)
-        self.assertEqual({r["topology"] for r in plan["runs"]}, {"simulated-2x4"})
-        self.assertEqual({e["selector"] for e in plan["exclusions"] if e["topology"] == "intra"}, matrix.SELECTORS)
+        self.assertEqual(len(plan["runs"]), 221)
+        self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra", "simulated-2x4"})
+        self.assertFalse(any(e["topology"] == "intra" for e in plan["exclusions"]))
         for run in plan["runs"]:
             command = matrix.command_for(run, plan, Path("/ci-logs/case"))
+            if run['topology'] == 'intra':
+                self.assertIn('CUDA_VISIBLE_DEVICES=2,6,15,11,3,7,14,10', command)
+                self.assertEqual([command[i+1] for i, v in enumerate(command) if v == '-np'], ['8'])
+                self.assertNotIn(':', command)
+                continue
             contexts = [command[:command.index(":")], command[command.index(":") + 1:]]
             self.assertIn("CUDA_VISIBLE_DEVICES=2,6,15,11", contexts[0])
             self.assertIn("CUDA_VISIBLE_DEVICES=3,7,14,10", contexts[1])
             self.assertNotIn("CUDA_VISIBLE_DEVICES=4,5,6,7", command)
-        with self.assertRaises(ValueError):
-            matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
+        intra = matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
+        self.assertEqual(len(intra['runs']), 119)
+        self.assertEqual({r['selector'] for r in intra['runs'] if r['runner'] == 'uni'}, matrix.SELECTORS)
 
     def test_all_platforms_disable_trace(self):
         for platform in sorted(matrix.PLATFORMS):
@@ -184,6 +190,33 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             self.assertEqual(executor.execute(plan, Path(tmp), invoke), 0)
             self.assertNotIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
 
+    def test_reenabled_intra_completes_without_network_preflight_artifacts(self):
+        for platform in ('hygon', 'ppu', 'mthreads'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                plan = matrix.make_manifest(platform, self.config(platform), topology='intra')
+                by_id = {run['case_id']: run for run in plan['runs']}
+                output = Path(tmp)/'results'
+                def invoke(command, **kwargs):
+                    run = by_id[Path(kwargs['stdout'].name).parent.name]
+                    self.assertEqual([command[i+1] for i, v in enumerate(command) if v == '-np'], ['8'])
+                    self.assertNotIn(':', command)
+                    self.assertFalse(any(v.startswith(('NCCL_GRAPH_FILE=', 'FLAGCX_PERF_SHCA_')) for v in command))
+                    info = 'FLAGCX_PERF_INFO_DIAGNOSTIC=1' in command
+                    text = ('FLAGCX INFO local topology\n' if info else '')+measurement_log(run)
+                    kwargs['stdout'].write(text)
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(executor.execute(plan, output, invoke), 0)
+                records = [json.loads(line) for line in (output/'results.jsonl').read_text().splitlines()]
+                self.assertEqual(len(records), 119)
+                self.assertTrue(all(r['status'] == 'PASS' and r['info_diagnostic']['status'] == 'PASS' for r in records))
+                self.assertEqual(len((output/'comparison.csv').read_text().splitlines()), 86)
+                self.assertFalse((output/'network-pairs.json').exists())
+                self.assertFalse(list(output.glob('network-preflight-*')))
+                checked = subprocess.run([sys.executable, str(CI/'check_unirunner_perf_results.py'),
+                    '--manifest', str(output/'manifest.json'), '--results', str(output/'results.jsonl'),
+                    '--output', str(Path(tmp)/'recheck')], cwd='/', capture_output=True, text=True)
+                self.assertEqual(checked.returncode, 0, checked.stdout+checked.stderr)
+
     def test_info_diagnostics_are_separate_and_portable(self):
         plan = matrix.make_manifest("mthreads", self.config("mthreads"), "smoke")
         by_id = {run["case_id"]: run for run in plan["runs"]}
@@ -197,9 +230,10 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 self.assertNotIn("FLAGCX_PERF_INFO_DIAGNOSTIC", kwargs["env"])
                 text = measurement_log(run)
                 if info:
-                    self.assertEqual(command.count("FLAGCX_DEBUG=INFO"), 2)
-                    self.assertEqual(command.count("MCCL_DEBUG=INFO"), 2)
-                    self.assertEqual([command[i+1] for i, arg in enumerate(command[:-1]) if arg == "-n"], ["1", "1"])
+                    contexts = 1 if run['topology'] == 'intra' else 2
+                    self.assertEqual(command.count("FLAGCX_DEBUG=INFO"), contexts)
+                    self.assertEqual(command.count("MCCL_DEBUG=INFO"), contexts)
+                    self.assertEqual([command[i+1] for i, arg in enumerate(command[:-1]) if arg == "-n"], ["1"] * contexts)
                     prefix, raw = text.split("FLAGCX_PERF_RESULT ")
                     value = json.loads(raw)
                     for key in ("elapsed_sec", "elapsed_mean_sec", "elapsed_min_sec"):
@@ -300,11 +334,6 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             for topology in matrix.TOPOLOGIES:
                 with self.subTest(platform=platform, topology=topology):
                     config = self.config(platform)
-                    if platform in {"hygon", "ppu", "mthreads"} and topology == "intra":
-                        for profile in ("full", "smoke"):
-                            with self.assertRaises(ValueError):
-                                matrix.make_manifest(platform, config, profile, topology)
-                        continue
                     full = matrix.make_manifest(platform, config, "full", topology)
                     smoke = matrix.make_manifest(platform, config, "smoke", topology)
                     self.assertEqual(full["repeats"], smoke["repeats"])
@@ -728,6 +757,7 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
                 self.assertIn("perf_allreduce", builds)
                 self.assertIn("perf_allgather", builds)
                 self.assertIn("perf_net_pair", builds)
+                self.assertEqual('perf_native_graph' in builds, platform == 'hygon')
                 self.assertTrue((root / "reached").exists())
 
     def test_musa_old_and_new_device_counts(self):
@@ -755,11 +785,12 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
             value = prepare(json.dumps([platform]), "both")
             self.assertEqual(value.returncode, 0, value.stderr)
             rows = json.loads(json.loads(value.stdout)["matrix"])["include"]
-            self.assertEqual([(row["platform"], row["topology"]) for row in rows], [(platform, "simulated-2x4")])
+            self.assertEqual([(row["platform"], row["topology"]) for row in rows],
+                             [(platform, "intra"), (platform, "simulated-2x4")])
             self.assertIs(json.loads(rows[0]["config"])["info_diagnostics"], True)
             if platform == 'ppu':
                 self.assertEqual(json.loads(rows[0]["config"])["devices"], [2, 6, 15, 11, 3, 7, 14, 10])
-            self.assertEqual(json.loads(prepare(json.dumps([platform]), "intra").stdout)["has_platforms"], "false")
+            self.assertEqual(json.loads(prepare(json.dumps([platform]), "intra").stdout)["has_platforms"], "true")
         self.assertNotEqual(prepare("unknown", "both").returncode, 0)
 
 

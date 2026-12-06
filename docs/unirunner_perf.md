@@ -59,11 +59,16 @@ claim that eight-card, 4 GiB, or simulated network tests have already passed.
 and `not_applicable` entries require a reason and are listed in the report.
 IpcRingAR's simulated topology is always `not_applicable`.
 
-Hygon, PPU and MUSA currently disable all intra selectors to focus CI on
-simulated-2x4 (102 full cases per platform). The workflow matrix and direct CLI
-both honor these exclusions. PPU uses `2,6,15,11` for node 0 and `3,7,14,10` for
-node 1; Hygon and MUSA use `0,1,2,3` / `4,5,6,7`. IpcRingAR remains
-intra-only and is excluded from simulated nodes.
+All five platforms enable every intra selector: each full intra job runs 119
+cases, including native AllReduce/AllGather baselines, from 64 KiB through 4 GiB.
+The default `both` topology schedules intra and simulated-2x4 as separate jobs,
+for 221 full cases per platform. PPU uses all eight configured GPUs
+`2,6,15,11,3,7,14,10` for intra; simulated-2x4 splits them into
+`2,6,15,11` / `3,7,14,10`. Hygon and MUSA use `0,1,2,3,4,5,6,7` for intra
+and `0,1,2,3` / `4,5,6,7` for simulated nodes. IpcRingAR remains intra-only.
+Hygon's route, native rail and graph preflight artifacts are required only
+when simulated-2x4 cases are present; an intra-only report validates its local
+measurements without requiring those network artifacts.
 
 Edit the platform's eight distinct physical `devices` IDs and network settings
 to match its hardware. PPU, MUSA and MetaX use the same platform NIC prefix for
@@ -183,7 +188,8 @@ result; failed initialization never publishes a partially usable table.
 Before the normal dual-HCA native preflight, each verified pair runs independent
 eight-rank native AllReduce and AllGather correctness checks at 64 KiB in
 `native-single-rail-N/`. These INFO diagnostics are not comparison samples. CI
-then checks both dual-HCA operations and requires matching send/receive channel
+then prepares the native graphs described below, checks both dual-HCA operations
+and requires matching send/receive channel
 endpoints to use the verified rail pairs. Enumeration alone does not qualify a
 route: if RCCL still selects incompatible endpoints after remapping, preflight
 fails. The next hardware CI run must validate the mapping and GPU/GDR paths.
@@ -202,6 +208,56 @@ must not be used to interpret remapped channel device numbers.
 The checker replays both single-pair and dual-HCA preflights
 and each native case's separate INFO log from relative artifact paths. Formal
 measurements suppress these records and continue to use the same adapter.
+
+### Hygon native graph endpoint alignment
+
+Device enumeration alone cannot constrain RCCL's channel endpoints: the vendor
+graph can still select logical rail 0 on one node and rail 1 on the other.
+Hygon therefore enables `align_native_graphs` in addition to rail alignment.
+After the single-pair GPU/GDR preflights, three bounded, init-only MPI probes
+run with the same eight GPUs, two app contexts and native NET adapter:
+
+1. **Export:** initialize and destroy the native communicator, exporting each
+   node's real ring/tree graphs with `NCCL_GRAPH_DUMP_FILE`. Global ranks 0 and 4
+   dump to different files. The helper runs no GPU collective or benchmark.
+2. **Round trip:** import those original files unchanged via `NCCL_GRAPH_FILE`
+   and re-export them. Each of the eight processes must report loading both
+   graphs, and the re-exported trees must equal the originals. This checks the
+   installed SDK's interfaces instead of assuming reference RCCL support.
+3. **Correct and verify:** preserve node0's graphs and change only node1's two
+   NET endpoints per channel to the corresponding node0 logical rail. GPU IDs
+   and order, channel count, speeds and all other attributes remain intact.
+   Re-import and re-export, then join actual send/receive channel logs. Every
+   cross-node channel must use a verified HCA pair, and both rails must appear.
+
+For the verified shca_0/shca_3 and shca_1/shca_2 pairs, both nodes consequently
+need matching logical endpoints (0/0 or 1/1). NIC PCI paths, GUIDs and the
+vendor's data path are unchanged. The correction does not force a collective
+algorithm or protocol. Each probe has a two-minute MPI timeout and no retry;
+failure stops subsequent GPU work.
+
+This implementation accepts SDK XML version 1 with active graph IDs 0 (ring)
+and 1 (tree), `crossnic=0`, four distinct GPUs per channel, and NET IDs in the
+local logical rail range. Both graphs must cover all configured rails. Other
+encodings/layouts, missing exports, ignored imports, changed re-exports and
+unreachable actual channel pairs fail explicitly, with the phase and reason in
+`native-graphs/manifest.json`. They do not fall back to a fabricated graph,
+single HCA or Socket.
+
+Each phase retains `command.json`, `init.log`, `result.json`, a joined endpoint
+diagnosis in `rails.json` (including on timeout), and two XML files
+under `native-graphs/{export,roundtrip,verify}/`; approved inputs live under
+`native-graphs/corrected/`. After verification, every dual-HCA native preflight
+and performance case imports its node's corrected file. Separate INFO logs
+must confirm all-rank imports and reachable channel pairs; formal timing keeps
+logging disabled. UniRunner, bootstrap and single-pair diagnostics receive no
+managed graph files. Inherited graph overrides are cleared, and conflicting
+platform configuration is rejected.
+
+The offline checker replays the three graph phases, recomputes the permitted
+endpoint changes, and checks each native INFO import from relative artifact
+paths. It needs no SDK, plugin binary or original CI directory. Real vendor
+graph compatibility and GPU/GDR performance still require hardware CI.
 
 ### UniRunner connection preparation
 
@@ -454,6 +510,8 @@ Hardware-free validation:
 ```bash
 python3 -B test/script/test_unirunner_perf_ci.py
 python3 -B test/script/test_unirunner_perf_measurement.py
+python3 -B test/script/test_hygon_native_rails.py
+python3 -B test/script/test_unirunner_perf_graphs.py
 python3 -B test/script/test_metax_unirunner_ci.py
 ```
 

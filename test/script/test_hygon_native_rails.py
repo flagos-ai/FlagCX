@@ -49,6 +49,9 @@ def native_log(rails=RAILS, wrapper=True):
 class NativeRailTest(unittest.TestCase):
     def plan(self, root):
         config = yaml.safe_load((ROOT/'.github/configs/hygon.yml').read_text())['unirunner_perf']
+        # Rail-only tests; graph capability and end-to-end replay have their
+        # own fixtures using the same vendor pipeline with graphs enabled.
+        config['network_binding']['align_native_graphs'] = False
         sysroot, inventory, _ = fixture(root, config)
         plan = make_manifest('hygon', resolve_bindings(config, inventory, sysroot), 'smoke', 'simulated-2x4')
         def invoke(command, **kw):

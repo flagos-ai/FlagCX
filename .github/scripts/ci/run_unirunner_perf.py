@@ -32,7 +32,8 @@ def run_info_diagnostic(run, manifest, directory, output, invoke=subprocess.run)
             raise ValueError(f"INFO diagnostic MPI exited {completed.returncode}")
         record["status"] = "PASS"
         validate_info_diagnostic(run, record, output,
-                                 native_rails=manifest['config'].get('native_rails'))
+                                 native_rails=manifest['config'].get('native_rails'),
+                                 native_graph_config=manifest['config'])
     except (OSError, ValueError) as error:
         record.update(status="FAIL", reason=str(error))
         if log.exists():
@@ -163,6 +164,12 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
                 (output / f'network-preflight-{operation}.rails.json').write_text(json.dumps(report, indent=2)+'\n')
                 if report['status'] != 'PASS':
                     rail_error = '; '.join(report['errors'][:4])
+            if manifest['config'].get('native_graph_files'):
+                from unirunner_perf_native_graphs import validate_case_graphs
+                try:
+                    validate_case_graphs(text, manifest['config'], output)
+                except ValueError as error:
+                    rail_error = (rail_error+'; ' if rail_error else '')+str(error)
             if completed.returncode:
                 raise ValueError(f"Native {operation} preflight exited {completed.returncode}"
                                  + (f'; rail validation: {rail_error}' if rail_error else ''))
@@ -227,6 +234,9 @@ def main():
                     directory = output / f'native-single-rail-{rail}'
                     directory.mkdir()
                     verify_native_network(single, directory)
+                if manifest['config']['network_binding'].get('align_native_graphs'):
+                    from unirunner_perf_native_graphs import prepare_native_graphs
+                    manifest = prepare_native_graphs(manifest, output)
         verify_native_network(manifest, output)
     return execute(manifest, output)
 

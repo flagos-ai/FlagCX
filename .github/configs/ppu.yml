@@ -127,39 +127,39 @@ unirunner_perf:
   perf_cases:
     '2':
       intra:
-        status: unsupported
-        reason: Temporarily disabled to focus CI on simulated 4+4
+        status: candidate
+        reason: Validate eight-rank intra correctness and full size range in this suite
       simulated-2x4:
         status: not_applicable
         reason: IpcRingAR requires localRanks == nranks
     '4':
       intra:
-        status: unsupported
-        reason: Temporarily disabled to focus CI on simulated 4+4
+        status: candidate
+        reason: Validate eight-rank intra correctness and full size range in this suite
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '6':
       intra:
-        status: unsupported
-        reason: Temporarily disabled to focus CI on simulated 4+4
+        status: candidate
+        reason: Validate eight-rank intra correctness and full size range in this suite
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '7':
       intra:
-        status: unsupported
-        reason: Temporarily disabled to focus CI on simulated 4+4
+        status: candidate
+        reason: Validate eight-rank intra correctness and full size range in this suite
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range
           in this suite
     '8':
       intra:
-        status: unsupported
-        reason: Temporarily disabled to focus CI on simulated 4+4
+        status: candidate
+        reason: Validate eight-rank intra correctness and full size range in this suite
       simulated-2x4:
         status: candidate
         reason: Validate simulated nodes, NET route, correctness and full size range

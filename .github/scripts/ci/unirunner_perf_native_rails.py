@@ -168,6 +168,9 @@ def single_rail_manifests(manifest):
         for key in ('native_rails', 'native_rail_plugin', 'native_rail_vendor'):
             result['config'].pop(key)
         result['config']['network_binding']['align_native_rails'] = False
+        result['config']['network_binding']['align_native_graphs'] = False
+        result['config'].pop('native_graph_files', None)
+        result['config'].pop('native_graph_dump', None)
         result['config']['network_binding']['node_hcas'] = [[a['hca']], [b['hca']]]
         result['config']['native_single_rail'] = [[a], [b]]
         yield result
@@ -191,6 +194,8 @@ def validate_native_artifacts(manifest, root):
             or mapping.get('plugin') != config.get('native_rail_plugin')
             or mapping.get('vendor') != config.get('native_rail_vendor')):
         raise ValueError('Native rail mapping differs from verified probe evidence')
+    from unirunner_perf_native_graphs import validate_graph_artifacts, validate_case_graphs
+    validate_graph_artifacts(manifest, root)
     # Recompute all diagnoses from portable source logs, not cached verdicts.
     checks = [(manifest, root, rails, True)]
     checks += [(single, artifact_path(root, f'native-single-rail-{i}'),
@@ -211,6 +216,8 @@ def validate_native_artifacts(manifest, root):
                                  text, allow_library_logs=True)
             validate_native_rdma_log(text)
             validate_channels(text, expected, wrapper=wrapper)
+            if wrapper:
+                validate_case_graphs(text, config, root)
     grouped = next(r for r in manifest['runs'] if r['selector'] == 7
                    and r['topology'] == 'simulated-2x4' and r['comm_bytes'] == 65536)
     record = json.loads(artifact_path(root, 'groupedag-preflight/diagnostic.json').read_text())

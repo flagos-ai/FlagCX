@@ -110,10 +110,6 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                         self.assertEqual(command.count('OMPI_MCA_btl=self,tcp'), 2)
                     else:
                         self.assertEqual(env['OMPI_MCA_btl'], '^openib')
-                if platform in {'hygon', 'ppu', 'mthreads'}:
-                    with self.assertRaises(ValueError):
-                        make_manifest(platform, resolved, 'smoke', 'intra')
-                    continue
                 intra = make_manifest(platform, resolved, 'smoke', 'intra')
                 self.assertNotIn('network_binding', intra['runs'][0])
                 self.assertNotIn('OMPI_MCA_btl=self,tcp', command_for(intra['runs'][0], intra, Path(tmp)))
@@ -125,6 +121,10 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
         for platform in ('ppu', 'hygon', 'mthreads'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
                 config = self.config(platform)
+                # Explicitly excluded configurations still fail before any
+                # hardware access, independently of the enabled defaults.
+                for case in config['perf_cases'].values():
+                    case['intra'] = dict(status='unsupported', reason='test-only disabled intra')
                 argv = ['run_unirunner_perf.py', '--platform', platform, '--topology', 'intra',
                         '--output', tmp]
                 with patch.object(sys, 'argv', argv), patch.dict(os.environ, FLAGCX_CI_UNIRUNNER_CONFIG=json.dumps(config)), \
