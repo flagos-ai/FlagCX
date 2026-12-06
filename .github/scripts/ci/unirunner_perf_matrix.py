@@ -116,12 +116,14 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
             # An explicitly unsupported topology must not prevent the same
             # platform's supported topology from running.
             continue
+        natives = [dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
+                   for op in sorted({a["collective"] for a in allowed})]
+        sequence = [("homo", a) for a in natives] + [("uni", a) for a in allowed]
         for repeat in range(repeats):
-            for size in sizes:
-                natives = [dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
-                           for op in sorted({a["collective"] for a in allowed})]
-                sequence = [("homo", a) for a in natives] + [("uni", a) for a in allowed]
-                for runner, algorithm in sequence:
+            # Complete one baseline/algorithm's entire size scan before the
+            # next one, so a late GroupedAG failure cannot hide earlier scans.
+            for runner, algorithm in sequence:
+                for size in sizes:
                     selector = algorithm["selector"]
                     key = str(selector) if selector is not None else algorithm["collective"]
                     runs.append(dict(case_id=f"{topo}-{runner}-{key}-{size}-r{repeat}",

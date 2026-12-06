@@ -1426,19 +1426,38 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
       done == NULL)
     return flagcxInvalidArgument;
 
-  const int setupRank = proxyState ? proxyState->tpRank : -1;
-  const int setupPeer =
+  const flagcxHeteroComm *setupComm =
       connection->send
+          ? static_cast<sendNetResources *>(connection->transportResources)
+                ->commPtr
+          : static_cast<recvNetResources *>(connection->transportResources)
+                ->commPtr;
+  const int setupRank = setupComm ? setupComm->rank : -1;
+  const int setupPeer =
+      !setupComm ? -1
+      : connection->send
           ? static_cast<sendNetResources *>(connection->transportResources)
                 ->tpRemoteRank
           : static_cast<recvNetResources *>(connection->transportResources)
                 ->tpRemoteRank;
   const int setupChannel =
-      connection->send
+      !setupComm ? -1
+      : connection->send
           ? static_cast<sendNetResources *>(connection->transportResources)
                 ->channelId
           : static_cast<recvNetResources *>(connection->transportResources)
                 ->channelId;
+  if (!(connection->send
+            ? static_cast<sendNetResources *>(connection->transportResources)
+                  ->setupConnectLogged
+            : static_cast<recvNetResources *>(connection->transportResources)
+                  ->setupConnectLogged))
+    INFO(FLAGCX_NET,
+         "NET proxy setup identity rank=%d request_rank=%d proxy_device=%d "
+         "peer=%d channel=%d context=%s",
+         setupRank, connection->tpRank, proxyState ? proxyState->cudaDev : -1,
+         setupComm ? setupPeer : -1, setupComm ? setupChannel : -1,
+         setupComm ? "local_comm" : "relay_or_unknown");
   bool dmaBufferSupport = flagcxProxyDmaBufferSupport();
   if (connection->send) {
     struct sendNetResources *resources =

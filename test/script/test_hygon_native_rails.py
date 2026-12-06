@@ -18,7 +18,7 @@ from unirunner_perf_network import resolve_bindings
 from unirunner_perf_routes import verify_routes
 from unirunner_perf_native_rails import (derive_rails, prepare_native_rails, single_rail_manifests,
                                         channel_report, validate_channels, validate_native_artifacts)
-from run_unirunner_perf import verify_native_network, verify_hygon_groupedag, execute
+from run_unirunner_perf import verify_native_network, execute
 from check_unirunner_perf_results import validate_measurement
 from test_unirunner_perf_network import fixture
 from test_unirunner_perf_routes import evidence
@@ -123,9 +123,11 @@ class NativeRailTest(unittest.TestCase):
             root = Path(tmp); plan, inventory = self.plan(root)
             plan = prepare_native_rails(plan,root,'/sdk/librccl-net-shca.so',
                                        lambda *a,**kw:subprocess.CompletedProcess(a[0],0))
+            algorithm_calls=[]
             def invoke(cmd, **kw):
                 settings=dict(v.split('=',1) for v in cmd if v.startswith('FLAGCX_PERF_') and '=' in v)
                 selector=int(settings['FLAGCX_PERF_SELECTOR'])
+                algorithm_calls.append(selector)
                 size=int(cmd[cmd.index('-b')+1])
                 run = next(r for r in plan['runs'] if r['runner']==settings['FLAGCX_PERF_RUNNER']
                            and r['selector']==(None if selector==-1 else selector)
@@ -151,11 +153,12 @@ class NativeRailTest(unittest.TestCase):
                 directory=root/f'native-single-rail-{i}';directory.mkdir()
                 verify_native_network(single,directory,invoke)
             verify_native_network(plan,root,invoke)
-            verify_hygon_groupedag(plan,root,invoke)
-            grouped=json.loads((root/'groupedag-preflight/diagnostic.command.json').read_text())
+            self.assertEqual(execute(plan,root,invoke),0)
+            self.assertGreater(algorithm_calls.index(7),max(i for i,v in enumerate(algorithm_calls) if v==8))
+            qualification=json.loads((root/'groupedag-preflight/diagnostic.json').read_text())
+            grouped=json.loads((root/qualification['command']).read_text())
             self.assertEqual(grouped.count('FLAGCX_INTERSERVER_ROUTE_FILE='+str((root/'verified-routes.xml').resolve())),2)
             validate_native_artifacts(plan,root)
-            self.assertEqual(execute(plan,root,invoke),0)
             moved=root/'moved';shutil.copytree(root,moved,symlinks=True,ignore=shutil.ignore_patterns('moved'))
             # Offline validation must use moved log paths, not runtime plugin paths.
             for path in list(root.glob('network-preflight-*.log'))+list(root.glob('native-single-rail-*/network-preflight-*.log')):

@@ -64,6 +64,15 @@ def execute(manifest, output, invoke=subprocess.run):
                 if manifest["config"].get("info_diagnostics", False):
                     diagnostic = run_info_diagnostic(run, manifest, directory, output, invoke)
                     record["info_diagnostic"] = diagnostic
+                    if (manifest['config']['network_binding'].get('align_native_rails')
+                            and run['selector'] == 7 and run['topology'] == 'simulated-2x4'
+                            and run['comm_bytes'] == 65536):
+                        # Qualify GroupedAG when its scan is reached, never
+                        # before the preceding algorithms (including P2pAG).
+                        qualification = output/'groupedag-preflight'
+                        qualification.mkdir(exist_ok=True)
+                        (qualification/'diagnostic.json').write_text(
+                            json.dumps(diagnostic, indent=2, allow_nan=False)+'\n')
                     if diagnostic["status"] != "PASS":
                         record.update(failure_phase="info_diagnostic", log=diagnostic["log"],
                                       exit_code=diagnostic["exit_code"])
@@ -173,17 +182,6 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
             raise ValueError(f"Bound network preflight failed: {error}; see {log.name}") from error
 
 
-def verify_hygon_groupedag(manifest, output, invoke=subprocess.run):
-    """Revisit the prior 64 KiB GroupedAG hang before starting the full scan."""
-    run = next(r for r in manifest['runs'] if r['selector'] == 7
-               and r['topology'] == 'simulated-2x4' and r['comm_bytes'] == 65536)
-    directory = output/'groupedag-preflight'
-    directory.mkdir()
-    record = run_info_diagnostic(run, manifest, directory, output, invoke)
-    if record['status'] != 'PASS':
-        raise ValueError(f"GroupedAG 64 KiB preflight failed: {record['reason']}")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", required=True)
@@ -230,8 +228,6 @@ def main():
                     directory.mkdir()
                     verify_native_network(single, directory)
         verify_native_network(manifest, output)
-        if manifest['config']['network_binding'].get('align_native_rails'):
-            verify_hygon_groupedag(manifest, output)
     return execute(manifest, output)
 
 

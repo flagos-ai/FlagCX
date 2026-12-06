@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -62,6 +63,26 @@ def measurement_log(run):
 class UniRunnerPerfMatrixTest(unittest.TestCase):
     def config(self, platform="cuda"):
         return yaml.safe_load((ROOT / f".github/configs/{platform}.yml").read_text())["unirunner_perf"]
+
+    def test_each_algorithm_completes_its_size_scan_before_the_next(self):
+        for platform in sorted(matrix.PLATFORMS):
+            for profile in ('full', 'smoke'):
+                plan = matrix.make_manifest(platform, self.config(platform), profile)
+                for topology in matrix.TOPOLOGIES:
+                    runs = [r for r in plan['runs'] if r['topology'] == topology]
+                    if not runs:
+                        continue
+                    blocks = [(key, list(group)) for key, group in itertools.groupby(
+                        runs, key=lambda r: (r['runner'], r['selector'], r['collective']))]
+                    enabled = {r['selector'] for r in runs if r['runner'] == 'uni'}
+                    expected = [('homo', None, op) for op in sorted(
+                        {r['collective'] for r in runs if r['runner'] == 'uni'})]
+                    expected += [('uni', selector, 'allreduce' if selector in (2, 6) else 'allgather')
+                                 for selector in (2, 4, 6, 8, 7) if selector in enabled]
+                    with self.subTest(platform=platform, profile=profile, topology=topology):
+                        self.assertEqual([key for key, _ in blocks], expected)
+                        for _, block in blocks:
+                            self.assertEqual([r['comm_bytes'] for r in block], plan['sizes'])
 
     def test_all_platform_full_matrix(self):
         for platform in sorted(matrix.PLATFORMS):
@@ -492,6 +513,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
 
             def invoke(command, **kwargs):
                 run = next(by_size)
+                self.assertEqual(Path(kwargs['stdout'].name).parent.name, run['case_id'])
                 kwargs["stdout"].write(measurement_log(run))
                 self.assertNotIn("FLAGCX_UNIRUNNER_ALGO", kwargs["env"])
                 return subprocess.CompletedProcess(command, 0)

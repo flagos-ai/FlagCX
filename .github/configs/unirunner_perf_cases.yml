@@ -31,6 +31,13 @@
       }
     },
     {
+      "selector": 8,
+      "name": "P2pAG",
+      "binary": "perf_allgather",
+      "collective": "allgather",
+      "environment": {}
+    },
+    {
       "selector": 7,
       "name": "GroupedAG",
       "binary": "perf_allgather",
@@ -38,13 +45,6 @@
       "environment": {
         "FLAGCX_UNIRUNNER_GROUPSIZE": "1"
       }
-    },
-    {
-      "selector": 8,
-      "name": "P2pAG",
-      "binary": "perf_allgather",
-      "collective": "allgather",
-      "environment": {}
     }
   ]
 }

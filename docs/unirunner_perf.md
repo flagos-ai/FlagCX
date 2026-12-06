@@ -17,8 +17,8 @@ An empty request or an intentionally empty legacy selection remains valid.
 | 2 | IpcRingAR | perf_allreduce | AllReduce | intra |
 | 4 | RingAG | perf_allreduce | AllGather | intra, simulated-2x4 |
 | 6 | SlicedAR | perf_allreduce | AllReduce | intra, simulated-2x4 |
-| 7 | GroupedAG | perf_allgather | AllGather | intra, simulated-2x4 |
 | 8 | P2pAG | perf_allgather | AllGather | intra, simulated-2x4 |
+| 7 | GroupedAG | perf_allgather | AllGather | intra, simulated-2x4 |
 
 RingAG is selected through the AllReduce API but performs an AllGather.
 Its bandwidth factor and baseline follow AllGather semantics. GroupedAG keeps
@@ -40,9 +40,13 @@ intra and simulated-2x4:
 
 All runs use eight processes, float32, separate input/output buffers, no local
 registration, and Sum for AllReduce. Each MPI invocation measures one size and
-frees its resources before the next invocation. Native baselines run before
-UniRunner for each size, matching smoke ordering. Full extends the message
-coverage while retaining smoke's sampling and process/buffer lifecycle.
+frees its resources before the next invocation. Within each topology, each native
+baseline completes its entire size scan first (AllGather, then AllReduce), followed
+by complete UniRunner scans in order 2, 4, 6, 8, 7, skipping unsupported selectors.
+Each scan advances from 64 KiB through 4 GiB in full; smoke uses the same ordering
+with its three sizes. P2pAG therefore runs before GroupedAG. Full retains smoke's
+sampling and process/buffer lifecycle. A failed MPI invocation still stops further
+GPU work; missing later cases remain explicit failures.
 When all applicable algorithms are enabled, full contains 119 intra cases and
 102 simulated-2x4 cases per platform, including native baselines (221 total).
 
@@ -183,9 +187,11 @@ then checks both dual-HCA operations and requires matching send/receive channel
 endpoints to use the verified rail pairs. Enumeration alone does not qualify a
 route: if RCCL still selects incompatible endpoints after remapping, preflight
 fails. The next hardware CI run must validate the mapping and GPU/GDR paths.
-After native preflights pass, CI runs a separate GroupedAG 64 KiB diagnostic in
-`groupedag-preflight/` to revisit the earlier hang before starting the full scan.
-Any failed preflight stops further GPU work.
+The GroupedAG 64 KiB qualification is taken from that case's separate INFO
+diagnostic when the GroupedAG scan is reached, after earlier algorithm scans
+including P2pAG. `groupedag-preflight/diagnostic.json` references the case's
+diagnostic artifacts. It does not launch GroupedAG ahead of the preceding scans.
+Any failed preflight or MPI case stops further GPU work.
 
 `native-rail-mapping.json` retains the expected mapping. INFO runs emit
 `FLAGCX_NATIVE_RAIL` records for every rank/device; preflight retains joined
@@ -216,6 +222,10 @@ rank, peer, channel, direction and result. Connect/accept retries emit a single
 begin and the terminal completion/error to avoid flooding the log. Formal perf
 runs keep INFO disabled. The next PPU CI run must confirm whether eager setup
 resolves the observed SlicedAR hang; the exact prior blocked API is not known.
+NET proxy stage records take their rank from the resource's communicator. They
+do not use proxyState.tpRank as a world-rank fallback. Resources without a local
+communicator report rank=-1; a separate identity record gives request_rank,
+proxy_device and relay_or_unknown context without conflating device and rank IDs.
 
 ### PPU ICN evidence
 
