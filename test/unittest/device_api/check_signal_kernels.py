@@ -376,6 +376,12 @@ def main():
         if platform == 'klx':
             reference.append('using XPUStream = void *;\n'
                              'void irWait(XPUStream, const char *) {}')
+        elif platform == 'enflame':
+            reference.append(
+                'template <int Grid, int Blocks, int Threads, class Kernel, class... Args>\n'
+                'void launchKernelExC(Kernel kernel, flagcxStream_t, Args... args) {\n'
+                '  kernel(args...);\n'
+                '}')
         for team in ['Intra', 'Inter']:
             for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']:
                 name = f'launchKernelDev{variant}{team}WorldS'

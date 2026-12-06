@@ -47,25 +47,20 @@
  *    - Skipped scenarios:
  *      * S19: DevGet (INTER+WORLD) — SKIP
  *
- * 3. Signal Operations Use SignalSet Instead of SignalInc/Add
- *    - ECCL maps both SignalInc and SignalAdd to SignalSet (write-value)
- *    - Signal slot is overwritten with value instead of atomically accumulated
- *    - This is correct only when each signal slot has a single sender
- *    - Affects signal-based completion semantics in S20-S25
+ * 3. No Atomic Completion Operations (FLAGCX_TEST_NO_ATOMIC_COMPLETION)
+ *    - Enflame lacks global-memory RMW (Read-Modify-Write) instructions
+ *    - ECCL maps SignalAdd to SignalSet (write-value, not accumulate)
+ *    - Two SignalAdd(slot, 3) calls without reset leave 3 instead of 6
+ *    - Cannot preserve the additive contract required by the public IR API
+ *    - ALL S20-S25 scenarios are entirely skipped:
+ *      * S20: DevSignalStandalone — SKIP
+ *      * S21: DevPutSignalWait — SKIP
+ *      * S22: DevPut_RSig — SKIP
+ *      * S23: DevPutCounter — SKIP
+ *      * S24: DevPutValue_RSig — SKIP
+ *      * S25: DevSignalShadowFlush — SKIP
  *
- * 4. Shadow Increment is SET Operation, Not ADD (S25 specific)
- *    - ECCL's increaseSignalShadow is actually a SET operation (not additive)
- *    - Can only set shadow to 1 and signal once to meet it
- *    - Cannot accumulate multiple signals to meet a higher shadow value
- *    - S25 kernel uses ENFLAME_SHADOW_INCREMENT=1 (instead of 5) to work
- *      around this: sets shadow to 1, signals once, then WaitSignalMeetShadow
- *    - Defined in device_ir.tops S25 INTER kernel
- *
- * Note: Unlike the INTRA suite, S20-S25 are NOT gated by
- * FLAGCX_TEST_NO_ATOMIC_COMPLETION in this INTER suite. These scenarios
- * actually run and PASS on Enflame with the WARP and shadow workarounds above.
- *
- * Summary: S16-S18 PASS, S19 SKIP, S20-S25 PASS
+ * Summary: S16-S18 PASS, S19 SKIP, S20-S25 SKIP
  *
  * These limitations are enforced via compile-time macros defined in the
  * Makefile when KERNEL_PLATFORM=enflame.
@@ -270,7 +265,9 @@ static int runDeviceApiTest(int argc, char *argv[],
   const uint32_t expectedPutCounterMask =
       FLAGCX_TEST_UNIFIED_INTER_PUT_COUNTER_EXPECTED_MASK;
   // Each completion scenario must publish a verdict from every CTA.
+#ifndef FLAGCX_TEST_NO_ATOMIC_COMPLETION
   int zeroResults[kFlagcxTestUnifiedCtas] = {};
+#endif
 
   // =========================================================================
   // Main test loop
@@ -602,6 +599,37 @@ static int runDeviceApiTest(int argc, char *argv[],
       }
 #endif
 
+      // =====================================================================
+      // S20-S25 capability gate.  Each of these cases ends in a fetchAdd-
+      // based completion (remote signal or local counter).  On platforms
+      // whose device pass has no global-memory RMW instruction the
+      // capability is declared absent in the platform traits, the matching
+      // device_ir launchers stay declared-but-not-defined, and this macro
+      // compiles the call sites out: a leftover reference would fail the
+      // link instead of reporting a pass, and per this suite's contract a
+      // skipped case never reaches the report as a pass.
+      // =====================================================================
+#ifdef FLAGCX_TEST_NO_ATOMIC_COMPLETION
+      RPRINTF("S20 DevSignalStandalone(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S20", size, "SKIP");
+      RPRINTF("S21 DevPutSignalWait(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S21", size, "SKIP");
+      RPRINTF("S22 DevPut_RSig(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S22", size, "SKIP");
+      RPRINTF("S23 DevPutCounter(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S23", size, "SKIP");
+      RPRINTF("S24 DevPutValue_RSig(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S24", size, "SKIP");
+      RPRINTF("S25 DevSignalShadowFlush(INTER+WORLD): SKIP (no RMW "
+              "completion atomic on this device)\n");
+      reporter.report("S25", size, "SKIP");
+      MPI_Barrier(MPI_COMM_WORLD);
+#else
       // =======================================================================
       // S20: DevSignalStandalone — 3 coop × 2 teams × 2 actions = 12 cases
       //      — INTER + WORLD
@@ -828,6 +856,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         allPass &= s25Pass;
         MPI_Barrier(MPI_COMM_WORLD);
       }
+#endif
 
       if (proc == 0)
         printf("\n");
