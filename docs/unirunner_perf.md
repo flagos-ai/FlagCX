@@ -62,8 +62,9 @@ node 1; Hygon and MUSA use `0,1,2,3` / `4,5,6,7`. IpcRingAR remains
 intra-only and is excluded from simulated nodes.
 
 Edit the platform's eight distinct physical `devices` IDs and network settings
-to match its hardware. PPU, MUSA, Hygon and MetaX use the same platform NIC
-prefix for both simulated nodes.
+to match its hardware. PPU, MUSA and MetaX use the same platform NIC prefix for
+both simulated nodes. Hygon uses disjoint two-HCA pools and verifies their
+interconnect routes.
 PPU retains ACCL/BAREX and disables external PCCL kernels. MetaX keeps its
 interface/GID/HCA selection and `FLAGCX_SIGNAL_HOST_ENABLE=0`. MUSA's new
 workload exposes eight devices at both the container runtime and SDK levels;
@@ -90,20 +91,21 @@ reports the scope `node_mapping`; it does not claim per-edge transport inspectio
 For simulated nodes, the suite builds `perf_topology` and queries the native
 GPU SDK for the eight visible ordinals and physical PCI IDs without MPI or a
 collective communicator. It inventories PCI paths and ACTIVE HCA ports from
-sysfs. PPU, MUSA, Hygon and MetaX use `strategy: topology`: both app contexts
-receive the same family prefix, and FlagCX/native topology selects actual NICs.
-CI does not reduce the pool to one HCA per node or require different HCA names
-for the two simulated nodes.
+sysfs. All four platforms use `strategy: topology`. PPU, MUSA and MetaX give
+both app contexts the same family prefix. Hygon configures `node_hcas` as
+`[shca_0, shca_1]` and `[shca_2, shca_3]`; each node selects within its pool.
+CI does not reduce these platforms to a single HCA per node.
 
 | Platform | FLAGCX_IB_HCA in both contexts | Native HCA filter |
 | --- | --- | --- |
 | PPU | vsolar | PCCL_IB_HCA=vsolar; NCCL compatibility filter also set |
 | MUSA | mlx5 | MCCL_IB_HCA=mlx5 |
-| Hygon | shca | NCCL_IB_HCA=shca |
+| Hygon | node0: =shca_0,shca_1; node1: =shca_2,shca_3 | NCCL_IB_HCA uses the same per-node pool |
 | MetaX | bnxt_roce | MCCL_IB_HCA=bnxt_roce |
 
-These values use prefix matching, with no literal leading `=`. Both native and
-UniRunner receive the same filter. PPU additionally expands matching ACTIVE
+Shared family filters use prefix matching, with no leading `=`. Hygon node
+pools use exact names to exclude similarly named devices such as shca_10.
+Both native and UniRunner receive the same per-node filter. PPU additionally expands matching ACTIVE
 NICs to the same full device-name list in `ACCL_USE_NICS` for both contexts,
 so BAREX can select through its topology without relying on ACCL prefix syntax.
 The inventory describes visible candidates, not a claim that every candidate
@@ -114,8 +116,49 @@ reachability. CUDA retains the legacy per-node single-HCA policy. Existing
 `explicit` and `pci_distance` policies and archived single-HCA artifacts remain
 supported.
 
+### Hygon verified routes and native plugin
+
+Before native preflights or measured cases, Hygon runs the standalone
+`perf_net_pair` helper for each of the four cross-pool HCA combinations in both
+directions. Each independent two-rank process group transfers and checks 64 KiB
+of host memory through the build-selected RDMA adaptor. Its deadline is 45 seconds
+with a five-second kill bound. This establishes NIC reachability, not GPU MR
+visibility or a performance baseline. The helper does not start a collective or
+persistent GPU kernel. Probe commands/logs and `network-pairs.json` are retained.
+
+Only pairs with successful data verification in both directions enter
+`verified-routes.xml`, keyed by actual HCA GUIDs rather than process-local device
+indexes. Every configured HCA must have a verified route. Failures on other pairs
+are retained as diagnostics. The XML has no inferred switch-bandwidth measurements.
+The offline checker reconstructs the route set from pair records and original logs.
+
+An explicit route file applies to direct NET sends even with PXN disabled. The
+sender selects a reachable NIC from its local pool using the receiver's advertised
+GUID. Missing routes fail instead of falling back to an incompatible default NIC.
+This mode uses direct registration; it does not enable GPU relays or certify that
+all GPU/HCA memory-registration paths work. The regular PXN path keeps its existing
+selection behavior when no explicit route file is supplied.
+
+`prepare_hygon_native_net.py` searches `/opt/shca`, `/opt/hyhal`, `/opt/dtk`,
+`/usr/local/lib` and `/usr/lib` for a loadable `librccl-net-shca.so`, checks its net
+plugin ABI and dependencies in a bounded subprocess, and prepends its directory to
+`LD_LIBRARY_PATH`. `FLAGCX_CI_SHCA_PLUGIN_PATH` can identify another installed path.
+The image must contain the vendor plugin and its unversioned loader soname; CI does
+not substitute another provider. Missing/broken dependencies produce
+`native-net-plugin.json` and stop before measurement. Native INFO preflights also
+require non-Socket cross-node NET data edges. Port counters remain auxiliary.
+
+### PPU ICN evidence
+
+PPU preparation additionally captures bounded `ppu-smi topo -m` output outside
+measurement. The archived PCCL INFO topology already shows ICN links within
+physical GPUs 0–3 and 8–11. Those records do not establish ICN links between
+0/4/8/12 or 2/6/10/14. Keep the existing GPU groups until the complete SMI matrix
+and actual interprocess P2P/IPC checks validate an alternative. PCI proximity to
+four HCAs alone does not establish GPU interconnect connectivity.
+
 `gpu-inventory.json` and `network-binding.json` retain the physical identities,
-per-group GPU mappings, shared candidate pools, PCI distances, counter paths
+per-group GPU mappings, configured candidate pools, PCI distances, counter paths
 and read failures.
 The manifest and every network case retain the resolved mapping; the checker
 matches the measured rank PCI IDs against it. MetaX simulated nodes use

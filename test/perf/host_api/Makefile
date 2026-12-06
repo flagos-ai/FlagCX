@@ -45,5 +45,9 @@ $(BINDIR)/perf_topology: unirunner_perf_topology.cpp
 	@mkdir -p $(BINDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(ALL_INCLUDES) $(ALL_LINK)
 
+$(BINDIR)/perf_net_pair: unirunner_perf_net_pair.cpp
+	@mkdir -p $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(ALL_INCLUDES) $(ALL_LINK)
+
 clean:
 	@rm -rf $(BUILDDIR)

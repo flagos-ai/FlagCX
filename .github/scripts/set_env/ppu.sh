@@ -233,6 +233,10 @@ flagcx_ci_prepare() {
 
   if command -v ppu-smi >/dev/null 2>&1; then
     ppu-smi || true
+    if [[ "$suite" == unirunner-perf ]]; then
+      echo "PPU full-device ICN/PCI topology (outside benchmark timing):"
+      timeout --signal=TERM --kill-after=5s 30s ppu-smi topo -m || true
+    fi
   fi
 
   echo "PPU devices:"

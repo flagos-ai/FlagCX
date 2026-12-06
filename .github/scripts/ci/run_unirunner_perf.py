@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from check_unirunner_perf_results import summarize, validate_measurement, validate_info_diagnostic
+from check_unirunner_perf_results import summarize, validate_measurement, validate_info_diagnostic, validate_native_rdma_log
 from unirunner_perf_matrix import ROOT, clean_environment, command_for, make_manifest, launch_environment
 
 
@@ -147,6 +147,8 @@ def verify_native_network(manifest, output, invoke=subprocess.run):
             if completed.returncode:
                 raise ValueError(f"Native {operation} preflight exited {completed.returncode}")
             measured = validate_measurement(run, log.read_text(errors="replace"), allow_library_logs=info)
+            if manifest['config']['network_binding'].get('require_native_rdma'):
+                validate_native_rdma_log(log.read_text(errors='replace'))
             diagnostic = measured["network_diagnostic"]
             print(f"[UNIRUNNER PERF] Native {operation} preflight PASS; network counters {diagnostic['status']}: {diagnostic['reason']}", flush=True)
             (output / f"network-preflight-{operation}.json").write_text(json.dumps(
@@ -185,6 +187,15 @@ def main():
         (output / "planned-network.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if network_runs:
         bootstrap_network(manifest, output)
+        from unirunner_perf_routes import verify_routes
+        manifest = verify_routes(manifest, output)
+        if manifest['config']['network_binding'].get('require_native_rdma'):
+            from prepare_hygon_native_net import prepare
+            plugin_env = output / 'native-net-plugin.env'
+            prepare(plugin_env)
+            for line in plugin_env.read_text().splitlines():
+                key, value = line.split('=', 1)
+                os.environ[key] = value
         verify_native_network(manifest, output)
     return execute(manifest, output)
 

@@ -79,7 +79,8 @@ flagcxResult_t flagcxTopoSelectPxnRelay(struct flagcxTopoServer *topoServer,
 flagcxResult_t flagcxTopoSelectNetRoute(
     struct flagcxTopoServer *local, struct flagcxTopoServer *remote,
     struct flagcxInterServerTopo *interServer, int sourceRank, int peerRank,
-    int remoteNetDev, int *netDev, int *relayRank, int logicalRanksPerNode) {
+    int remoteNetDev, int *netDev, int *relayRank, int logicalRanksPerNode,
+    bool allowRelay, bool requireExplicitRoute) {
   if (local == NULL || remote == NULL || interServer == NULL ||
       netDev == NULL || relayRank == NULL || logicalRanksPerNode < 0)
     return flagcxInvalidArgument;
@@ -176,7 +177,8 @@ flagcxResult_t flagcxTopoSelectNetRoute(
       if (net->net.dev != candidateDevs[choice])
         continue;
       bool reachable = false;
-      if (local->serverId == remote->serverId && net->id == remoteNet->id) {
+      if (!requireExplicitRoute && local->serverId == remote->serverId &&
+          net->id == remoteNet->id) {
         reachable = net->net.bw > 0 && remoteNet->net.bw > 0;
       } else {
         auto localRoutes = interServer->routeMap.find(net->net.guid);
@@ -187,7 +189,7 @@ flagcxResult_t flagcxTopoSelectNetRoute(
         }
         // CI's two logical nodes share a physical network. The forced-NET
         // baseline and this end-to-end test exercise the actual NIC pair.
-        if (!reachable && logicalRanksPerNode > 0 &&
+        if (!requireExplicitRoute && !reachable && logicalRanksPerNode > 0 &&
             local->serverId == remote->serverId)
           reachable = net->net.bw > 0 && remoteNet->net.bw > 0;
       }
@@ -195,8 +197,9 @@ flagcxResult_t flagcxTopoSelectNetRoute(
         continue;
 
       int candidateRank = sourceRank;
-      FLAGCXCHECK(flagcxTopoSelectPxnRelay(
-          local, sourceIndex, n, &candidateRank, logicalRanksPerNode));
+      if (allowRelay)
+        FLAGCXCHECK(flagcxTopoSelectPxnRelay(
+            local, sourceIndex, n, &candidateRank, logicalRanksPerNode));
       int candidateIndex = sourceIndex;
       for (int i = 0; i < local->nodes[APU].count; ++i) {
         if (local->nodes[APU].nodes[i].apu.rank == candidateRank) {
@@ -206,7 +209,10 @@ flagcxResult_t flagcxTopoSelectNetRoute(
       }
       const flagcxTopoNode *sender = local->nodes[APU].nodes + candidateIndex;
       const flagcxTopoPath *netPath = sender->paths[NET] + n;
-      if (!flagcxTopoApuCanUseNet(sender, net) || netPath->type > PATH_PXB ||
+      // Direct NET registration remains the provider's responsibility; the
+      // GPU GDR capability bit is only probed during PXN initialization.
+      if ((allowRelay && (!flagcxTopoApuCanUseNet(sender, net) ||
+                          netPath->type > PATH_PXB)) ||
           netPath->bw <= 0)
         continue;
       *netDev = net->net.dev;

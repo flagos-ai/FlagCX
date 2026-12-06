@@ -100,9 +100,11 @@ inline void perfSuiteInfoNics(PerfContext &ctx) {
         for (int send = 0; send < 2; ++send) {
           auto &proxy =
               (send ? entry->send[index] : entry->recv[index]).proxyConn;
+          // Recv setup listens on comm->netDev; proxy.netDev is populated
+          // only for sends, including a topology-selected PXN send route.
           if (proxy.initialized && proxy.transport == TRANSPORT_NET)
-            print(proxy.netDev, "connector", peer, channel, index,
-                  send ? "send" : "recv");
+            print(send ? proxy.netDev : comm->netDev, "connector", peer,
+                  channel, index, send ? "send" : "recv");
         }
       }
     }

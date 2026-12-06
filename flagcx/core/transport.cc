@@ -303,27 +303,45 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
             }
             logicalRanksPerNode = static_cast<int>(parsed);
           }
-          if (flagcxPxnDisable(comm) == 0 && comm->topoServer != NULL &&
-              comm->interServerTopo != NULL &&
-              deviceAdaptor->ipcMemHandleCreate != NULL &&
-              deviceAdaptor->ipcMemHandleGet != NULL &&
-              deviceAdaptor->ipcMemHandleFree != NULL &&
-              deviceAdaptor->ipcMemHandleOpen != NULL &&
-              deviceAdaptor->ipcMemHandleClose != NULL) {
+          const char *routeFile = flagcxGetEnv("FLAGCX_INTERSERVER_ROUTE_FILE");
+          const bool explicitRoutes = routeFile != NULL && routeFile[0] != '\0';
+          const bool allowRelay = !explicitRoutes &&
+                                  flagcxPxnDisable(comm) == 0 &&
+                                  deviceAdaptor->ipcMemHandleCreate != NULL &&
+                                  deviceAdaptor->ipcMemHandleGet != NULL &&
+                                  deviceAdaptor->ipcMemHandleFree != NULL &&
+                                  deviceAdaptor->ipcMemHandleOpen != NULL &&
+                                  deviceAdaptor->ipcMemHandleClose != NULL;
+          if (explicitRoutes || allowRelay) {
             struct flagcxTopoServer *remote = NULL;
-            if (flagcxTopoGetServerFromRank(peer, comm->interServerTopo,
+            flagcxResult_t routeStatus = flagcxNotSupported;
+            if (comm->topoServer != NULL && comm->interServerTopo != NULL &&
+                flagcxTopoGetServerFromRank(peer, comm->interServerTopo,
                                             comm->topoServer,
-                                            &remote) == flagcxSuccess) {
-              peerNetDev = -1;
-              if (flagcxTopoNetDevFromGuid(remote, listenInfo->netGuid,
-                                           &peerNetDev) == flagcxSuccess &&
-                  flagcxTopoSelectNetRoute(
-                      comm->topoServer, remote, comm->interServerTopo,
-                      comm->rank, peer, peerNetDev, &sendNetDev, &proxyRank,
-                      logicalRanksPerNode) != flagcxSuccess) {
-                sendNetDev = comm->netDev;
-                proxyRank = comm->rank;
+                                            &remote) == flagcxSuccess &&
+                flagcxTopoNetDevFromGuid(remote, listenInfo->netGuid,
+                                         &peerNetDev) == flagcxSuccess) {
+              routeStatus = flagcxTopoSelectNetRoute(
+                  comm->topoServer, remote, comm->interServerTopo, comm->rank,
+                  peer, peerNetDev, &sendNetDev, &proxyRank,
+                  logicalRanksPerNode, allowRelay, explicitRoutes);
+            }
+            if (routeStatus != flagcxSuccess) {
+              if (explicitRoutes) {
+                WARN("No verified NET route: rank %d peer %d receive GUID %llu",
+                     comm->rank, peer,
+                     static_cast<unsigned long long>(listenInfo->netGuid));
+                free(listenInfo);
+                return routeStatus;
               }
+              sendNetDev = comm->netDev;
+              proxyRank = comm->rank;
+            } else if (explicitRoutes) {
+              INFO(FLAGCX_NET,
+                   "Verified direct NET route: rank %d peer %d channel %d "
+                   "send NET/%d receive GUID %llu",
+                   comm->rank, peer, c, sendNetDev,
+                   static_cast<unsigned long long>(listenInfo->netGuid));
             }
           }
           uint64_t relayNetGuid = 0;

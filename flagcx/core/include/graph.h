@@ -45,7 +45,8 @@ flagcxResult_t flagcxTopoGetNetDev(struct flagcxHeteroComm *comm, int rank,
 flagcxResult_t flagcxTopoSelectNetRoute(
     struct flagcxTopoServer *local, struct flagcxTopoServer *remote,
     struct flagcxInterServerTopo *interServer, int sourceRank, int peerRank,
-    int remoteNetDev, int *netDev, int *relayRank, int logicalRanksPerNode = 0);
+    int remoteNetDev, int *netDev, int *relayRank, int logicalRanksPerNode = 0,
+    bool allowRelay = true, bool requireExplicitRoute = false);
 flagcxResult_t flagcxTopoCheckP2p(struct flagcxTopoServer *topoServer,
                                   int64_t id1, int64_t id2, int *p2p, int *read,
                                   int *intermediateRank);

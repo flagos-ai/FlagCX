@@ -48,7 +48,7 @@ def validate_config(platform, config):
                 raise ValueError("Environment settings must be string-valued variable names")
             if (key.startswith(("FLAGCX_DEBUG", "NCCL_DEBUG", "MCCL_DEBUG", "PCCL_DEBUG", "FLAGCX_UNIRUNNER_", "FLAGCX_PERF_", "FLAGCX_CI_EXPECT_"))
                     or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
-                               "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_HOSTID", "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID")):
+                               "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_HOSTID", "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID", "FLAGCX_INTERSERVER_ROUTE_FILE")):
                 # EXPECT_NET_ADAPTOR is the one platform-level assertion.
                 if key != "FLAGCX_CI_EXPECT_NET_ADAPTOR":
                     raise ValueError(f"Platform environment cannot override case identity: {key}")
@@ -56,6 +56,23 @@ def validate_config(platform, config):
     if binding.get("strategy") not in {"explicit", "pci_distance", "topology"} or not binding.get("hca_pattern"):
         raise ValueError("Explicit network binding policy is required")
     re.compile(binding["hca_pattern"])
+    pools = binding.get("node_hcas")
+    if pools is not None:
+        if (binding["strategy"] != "topology" or not isinstance(pools, list) or len(pools) != 2
+                or any(not isinstance(pool, list) or not pool
+                       or any(not isinstance(hca, str) or not re.fullmatch(r"[A-Za-z0-9_]+", hca)
+                              or not hca.startswith(binding.get("hca_prefix", "")) for hca in pool)
+                       or len(set(pool)) != len(pool)
+                       for pool in pools)
+                or set(pools[0]) & set(pools[1])):
+            raise ValueError("node_hcas requires two disjoint nonempty HCA name pools")
+    for key in ("verify_routes", "require_native_rdma"):
+        if type(binding.get(key, False)) is not bool:
+            raise ValueError(f"{key} must be boolean")
+    if binding.get("verify_routes") and pools is None:
+        raise ValueError("Verified routes require disjoint node_hcas")
+    if config.get("verified_route_file", "verified-routes.xml") != "verified-routes.xml":
+        raise ValueError("Verified route artifact must be verified-routes.xml")
     if binding["strategy"] == "topology":
         if (not isinstance(binding.get("hca_prefix"), str)
                 or not re.fullmatch(r"[A-Za-z0-9_]+", binding["hca_prefix"])):
@@ -131,7 +148,7 @@ def clean_environment(environ):
                 or key in (*VISIBLE_ENVS, "FLAGCX_USE_HETERO_COMM", "FLAGCX_USE_HOST_COMM",
                            "FLAGCX_CLUSTER_SPLIT_LIST", "FLAGCX_IB_HCA", "FLAGCX_P2P_DISABLE", "FLAGCX_P2P_TRANSPORT", "FLAGCX_HOSTID",
                            "NCCL_HOSTID", "MCCL_HOSTID", "PCCL_HOSTID", "FLAGCX_USE_TUNER",
-                           "FLAGCX_CUSTOM_OP_ENABLE", "ACCL_USE_NICS")):
+                           "FLAGCX_CUSTOM_OP_ENABLE", "ACCL_USE_NICS", "FLAGCX_INTERSERVER_ROUTE_FILE")):
             result.pop(key)
     return result
 
@@ -183,10 +200,15 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnosti
         env["FLAGCX_PERF_NATIVE_PROBE"] = probe.get("provider", "unavailable")
         policy = config["network_binding"]
         if policy["strategy"] == "topology":
-            # No exact-match marker or per-node NIC pin: each library selects
-            # from the same device-family prefix using its own GPU topology.
+            # Select within a family prefix or an explicitly configured node
+            # pool. Exact pool names prevent shca_1 from also matching shca_10.
+            pool = policy.get("node_hcas", [None, None])[node] if run["topology"] != "intra" else None
             for prefix in ("FLAGCX", "NCCL", "MCCL", "PCCL"):
-                env[prefix + "_IB_HCA"] = policy["hca_prefix"]
+                env[prefix + "_IB_HCA"] = "=" + ",".join(pool) if pool else policy["hca_prefix"]
+            route = config.get("verified_route_file")
+            if route and run["runner"] == "uni" and not bootstrap:
+                route_root = output_dir.parent if output_dir.name == run["case_id"] else output_dir
+                env["FLAGCX_INTERSERVER_ROUTE_FILE"] = str((route_root / route).resolve())
             resolved = config.get("resolved_network_binding")
             if manifest["platform"] == "ppu" and resolved:
                 # Local ACCL communication also consumes explicit device

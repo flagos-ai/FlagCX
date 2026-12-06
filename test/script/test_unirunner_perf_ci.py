@@ -705,6 +705,7 @@ Path(os.environ['REACHED']).write_text(json.dumps(sys.argv))
                 self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
                 self.assertIn("perf_allreduce", builds)
                 self.assertIn("perf_allgather", builds)
+                self.assertIn("perf_net_pair", builds)
                 self.assertTrue((root / "reached").exists())
 
     def test_musa_old_and_new_device_counts(self):

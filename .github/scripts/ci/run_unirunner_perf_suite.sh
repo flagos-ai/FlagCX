@@ -52,7 +52,8 @@ flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
 perf_dir="$project_root/test/perf/host_api"
 flagcx_ci_run build-tests make -C "$perf_dir" --jobs="$(nproc)" \
   "${FLAGCX_CI_TEST_MAKE_ARGS[@]}" COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 \
-  "$perf_dir/build/bin/perf_allreduce" "$perf_dir/build/bin/perf_allgather" "$perf_dir/build/bin/perf_topology"
+  "$perf_dir/build/bin/perf_allreduce" "$perf_dir/build/bin/perf_allgather" "$perf_dir/build/bin/perf_topology" \
+  "$perf_dir/build/bin/perf_net_pair"
 # Capture the device/native library versions printed by platform preparation,
 # plus linked CCL/runtime identities and kernel/driver details.
 { uname -a; ldd "$project_root/build/lib/libflagcx.so"; } > "$output/runtime.txt" 2>&1

@@ -73,12 +73,18 @@ def resolve_bindings(config, inventory, sys_root=Path('/sys')):
     if policy['strategy'] == 'topology':
         if not candidates:
             raise ValueError('Topology selection requires an active matching HCA with PCI topology')
-        # Both logical nodes see the same pool. FlagCX/native topology picks
-        # the actual NIC; this inventory must not claim a particular choice.
+        # FlagCX/native picks within the shared family or configured node pool;
+        # this inventory must not claim a particular rank's actual NIC choice.
         ports = [dict(hca=c['hca'], port=c['port']) for c in candidates]
-        nodes = [dict(node=node, devices=config['devices'][node*4:node*4+4],
-                      gpu_pcis=[d['pci'].lower() for d in devices[node*4:node*4+4]],
-                      hcas=deepcopy(ports)) for node in range(2)]
+        nodes = []
+        for node in range(2):
+            pool = policy.get('node_hcas', [None, None])[node]
+            selected = [p for p in ports if pool is None or p['hca'] in pool]
+            if pool is not None and {p['hca'] for p in selected} != set(pool):
+                raise ValueError(f'Node {node} HCA pool has missing/inactive devices: {pool}')
+            nodes.append(dict(node=node, devices=config['devices'][node*4:node*4+4],
+                              gpu_pcis=[d['pci'].lower() for d in devices[node*4:node*4+4]],
+                              hcas=deepcopy(selected)))
         config['resolved_network_binding'] = dict(
             strategy='topology', hca_prefix=policy['hca_prefix'], nodes=nodes, candidates=candidates)
         return config

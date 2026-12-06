@@ -9,9 +9,139 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import xml.etree.ElementTree as ET
 
 
 RANK = re.compile(r"FLAGCX_PERF_RANK rank=(\d+) pci=(\S+) local_ranks=(\d+) host_hash=(\d+)")
+
+
+def validate_pair(text, ports, sender):
+    lines = re.findall(r'^FLAGCX_PERF_NET_PAIR (\{[^\n]+\})$', text, re.M)
+    if len(lines) != 1:
+        raise ValueError('Missing unique NET pair result')
+    data = json.loads(lines[0])
+    if (type(data.get('sender')) is not int or data['sender'] != sender
+            or data.get('verified') is not True or type(data.get('bytes')) is not int
+            or data['bytes'] != 65536):
+        raise ValueError('Invalid NET pair data verification')
+    for direction, node in [('send', sender), ('recv', 1 - sender)]:
+        if (data.get(direction + '_hca') != ports[node]['hca']
+                or type(data.get(direction + '_port')) is not int
+                or data[direction + '_port'] != ports[node]['port']):
+            raise ValueError('NET pair used an unexpected HCA/port')
+        guid = data.get(direction + '_guid')
+        if (not isinstance(guid, str) or not re.fullmatch(r'[1-9][0-9]*', guid)
+                or int(guid) >= 1 << 64):
+            raise ValueError('Invalid NET pair GUID')
+    if data['send_guid'] == data['recv_guid']:
+        raise ValueError('Disjoint HCA pools must have distinct GUIDs')
+    return data
+
+
+def route_tree(nodes, records):
+    """Reject changing identities; require two-direction evidence per XML edge."""
+    if not isinstance(records, list):
+        raise ValueError('Invalid NET pair record container')
+    identities, passed = {}, {}
+    expected = {(a['hca'], a['port'], b['hca'], b['port'], sender)
+                for a in nodes[0]['hcas'] for b in nodes[1]['hcas'] for sender in (0, 1)}
+    seen = set()
+    for record in records:
+        if (not isinstance(record, dict) or not isinstance(record.get('ports'), list)
+                or len(record['ports']) != 2 or type(record.get('sender')) is not int
+                or record['sender'] not in (0, 1) or record.get('status') not in {'PASS', 'FAIL'}):
+            raise ValueError('Invalid NET pair record')
+        for port in record['ports']:
+            if (not isinstance(port, dict) or not isinstance(port.get('hca'), str)
+                    or type(port.get('port')) is not int or port['port'] < 1):
+                raise ValueError('Invalid NET pair HCA/port')
+        if 'exit_code' in record and type(record['exit_code']) is not int:
+            raise ValueError('Invalid NET pair exit code')
+        a, b = record['ports']
+        key = (a['hca'], a['port'], b['hca'], b['port'], record['sender'])
+        if key not in expected or key in seen:
+            raise ValueError('Unexpected/duplicate network pair')
+        seen.add(key)
+        if record['status'] != 'PASS':
+            if 'evidence' in record:
+                validate_pair(record['evidence'], record['ports'], record['sender'])
+            continue
+        if record.get('exit_code', 0) != 0:
+            raise ValueError('Passing NET pair has nonzero exit code')
+        data = validate_pair(record['evidence'], record['ports'], record['sender'])
+        for direction, node in [('send', record['sender']), ('recv', 1 - record['sender'])]:
+            identity = (node, record['ports'][node]['hca'], record['ports'][node]['port'])
+            guid = data[direction + '_guid']
+            if identity in identities and identities[identity] != guid:
+                raise ValueError('HCA GUID changed between probes')
+            identities[identity] = guid
+        passed[key] = True
+    if seen != expected:
+        raise ValueError('Incomplete HCA pair probe matrix')
+    if len(set(identities.values())) != len(identities):
+        raise ValueError('Ambiguous HCA GUID ownership')
+    root = ET.Element('interserver_route')
+    pairs = ET.SubElement(root, 'nic_pairs')
+    covered = set()
+    for a in nodes[0]['hcas']:
+        for b in nodes[1]['hcas']:
+            key = (a['hca'], a['port'], b['hca'], b['port'])
+            if all(passed.get((*key, sender)) for sender in (0, 1)):
+                pair = ET.SubElement(pairs, 'pair')
+                for node, port in enumerate((a, b)):
+                    ident = (node, port['hca'], port['port'])
+                    ET.SubElement(pair, f'nic{node+1}', guid=identities[ident])
+                    covered.add(ident)
+                # No switch bandwidth measurement is inferred. The topology
+                # parser uses the two physical NIC rates with zero switches.
+                ET.SubElement(pair, 'interSwitch', count='0')
+    required = {(n, p['hca'], p['port']) for n in range(2) for p in nodes[n]['hcas']}
+    if covered != required:
+        raise ValueError('No bidirectionally verified route for every configured HCA')
+    return root
+
+
+def validate_native_rdma_log(text):
+    networks = re.findall(r'NCCL INFO Using network (\S+)', text)
+    edges = re.findall(r'(\d+)\[[0-9a-fA-F]+\] -> (\d+)\[[0-9a-fA-F]+\].*?via NET/(\S+)', text)
+    cross = [backend for src, dst, backend in edges if int(src)//4 != int(dst)//4]
+    if (not any(not name.lower().startswith('socket') for name in networks) or not cross
+            or any(backend.lower().startswith('socket') for backend in cross)):
+        raise ValueError('Native SHCA RDMA evidence missing or Socket fallback observed; check vendor network plugin')
+
+
+def validate_route_artifacts(manifest, artifact_root):
+    config = manifest['config']
+    if not config['network_binding'].get('verify_routes'):
+        return
+    nodes = config['resolved_network_binding']['nodes']
+    pairs = json.loads(artifact_path(artifact_root, 'network-pairs.json').read_text())
+    if (not isinstance(pairs, dict) or pairs.get('provider') != 'flagcx_net_host'
+            or type(pairs.get('bytes')) is not int or pairs['bytes'] != 65536):
+        raise ValueError('Invalid network pair provider/size')
+    expected = route_tree(nodes, pairs['records'])
+    route = ET.parse(artifact_path(artifact_root, config['verified_route_file'])).getroot()
+    def edges(tree):
+        if tree.tag != 'interserver_route' or len(tree) != 1 or tree[0].tag != 'nic_pairs':
+            raise ValueError('Invalid verified route XML')
+        result = []
+        for pair in tree[0]:
+            if pair.tag != 'pair' or [n.tag for n in pair] != ['nic1', 'nic2', 'interSwitch']:
+                raise ValueError('Invalid verified route pair')
+            if pair[2].attrib != {'count': '0'} or len(pair[2]):
+                raise ValueError('Unexpected switch data in verified routes')
+            result.append((pair[0].attrib['guid'], pair[1].attrib['guid']))
+        if len(set(result)) != len(result):
+            raise ValueError('Duplicate verified route')
+        return set(result)
+    if edges(route) != edges(expected):
+        raise ValueError('Verified route XML differs from bidirectional probe evidence')
+    for record in pairs['records']:
+        path = artifact_path(artifact_root, record['log'])
+        if record['status'] == 'PASS':
+            data = validate_pair(path.read_text(errors='replace'), record['ports'], record['sender'])
+            if data != validate_pair(record['evidence'], record['ports'], record['sender']):
+                raise ValueError('NET pair log differs from recorded evidence')
 
 
 def node_ports(node):
@@ -242,6 +372,14 @@ def summarize(manifest, records, output, *, artifact_root):
         raise ValueError("Artifact schema v2 required; regenerate or explicitly migrate v1 artifacts")
     expected = {r["case_id"]: r for r in manifest["runs"]}
     seen, errors, groups, diagnostics = set(), [], {}, {}
+    try:
+        validate_route_artifacts(manifest, artifact_root)
+        if manifest['config']['network_binding'].get('require_native_rdma'):
+            for operation in ('allreduce', 'allgather'):
+                native = artifact_path(artifact_root, f'network-preflight-{operation}.log')
+                validate_native_rdma_log(native.read_text(errors='replace'))
+    except (ValueError, OSError, KeyError, TypeError, ET.ParseError) as error:
+        errors.append(f"Invalid verified network routes: {error}")
     for record in records:
         case_id = record.get("case_id")
         if case_id not in expected or case_id in seen:

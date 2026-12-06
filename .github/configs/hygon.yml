@@ -76,6 +76,11 @@ unirunner_perf:
     strategy: topology
     hca_prefix: shca
     hca_pattern: 'shca_[0-9]+'
+    node_hcas:
+      - [shca_0, shca_1]
+      - [shca_2, shca_3]
+    verify_routes: true
+    require_native_rdma: true
   # Auxiliary IB port diagnostics (4-octet units), outside timing. Missing or
   # inconclusive counters are reported separately and do not fail benchmarks.
   native_network_probe:

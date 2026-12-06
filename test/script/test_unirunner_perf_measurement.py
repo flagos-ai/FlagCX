@@ -132,11 +132,14 @@ int main() {
   // FlagCX topology as if it were native SDK evidence.
   Comm diagnosticComm;
   Hetero hetero;
-  hetero.topoServer=&hetero; hetero.netAdaptor=&netAdaptor;
+  hetero.topoServer=&hetero; hetero.netAdaptor=&netAdaptor; hetero.netDev=2;
   Peer networkPeer;
   networkPeer.send[0].proxyConn.initialized=true;
   networkPeer.send[0].proxyConn.transport=TRANSPORT_NET;
   networkPeer.send[0].proxyConn.netDev=3;
+  // The receive proxy retains its default zero; listen uses comm.netDev.
+  networkPeer.recv[0].proxyConn.initialized=true;
+  networkPeer.recv[0].proxyConn.transport=TRANSPORT_NET;
   Peer* peers[8]={}; peers[1]=&networkPeer;
   hetero.channels[0].peers=peers;
   diagnosticComm.heteroComm=&hetero;
@@ -146,7 +149,7 @@ int main() {
   assert(topologyPrints==0 && nicQueries==0);
   setenv("FLAGCX_PERF_INFO_DIAGNOSTIC","1",1);
   perfSuiteInfoTopology(diagnosticCtx); perfSuiteInfoNics(diagnosticCtx);
-  assert(topologyPrints==1 && nicQueries==2 && lastNetDev==3);
+  assert(topologyPrints==1 && nicQueries==3 && lastNetDev==3);
   diagnosticCtx.proc=4; hetero.node=1;
   perfSuiteInfoTopology(diagnosticCtx);
   assert(topologyPrints==2); // The second logical node is covered too.
@@ -155,7 +158,7 @@ int main() {
   assert(topologyPrints==2);
   setenv("FLAGCX_PERF_RUNNER","homo",1);
   perfSuiteInfoTopology(diagnosticCtx); perfSuiteInfoNics(diagnosticCtx);
-  assert(topologyPrints==2 && nicQueries==2);
+  assert(topologyPrints==2 && nicQueries==3);
   unsetenv("FLAGCX_PERF_INFO_DIAGNOSTIC");
   setenv("FLAGCX_PERF_SUITE","1",1);
   setenv("FLAGCX_PERF_RUNNER","homo",1);
@@ -325,6 +328,8 @@ inline int MPI_Finalize(){return 0;}
             self.assertIn('"bus_factor":0.875', result.stdout)
             self.assertEqual(result.stdout.count("Comm size:"), 2)
             self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=send netDev=3 hca=mock_hca', result.stdout)
+            self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=recv netDev=2 hca=mock_hca', result.stdout)
+            self.assertNotIn('direction=recv netDev=0', result.stdout)
             probe = json.loads(next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
                                     if line.startswith("FLAGCX_PERF_TEST_PROBE ")))
             self.assertEqual(probe["status"], "UNAVAILABLE")

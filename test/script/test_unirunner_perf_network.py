@@ -26,7 +26,7 @@ def fixture(root, config):
     sysroot = root / 'sys'
     inventory = {'devices': []}
     names = ['mlx5_0', 'mlx5_1']
-    if config['network_binding'].get('hca_prefix') == 'shca': names = ['shca_0', 'shca_3']
+    if config['network_binding'].get('hca_prefix') == 'shca': names = ['shca_0', 'shca_2']
     if config['visible_env'] == 'MACA_VISIBLE_DEVICES': names = ['bnxt_roce0', 'bnxt_roce1']
     if config['environment'].get('FLAGCX_CI_EXPECT_NET_ADAPTOR') == 'BAREX': names = ['vsolar_0', 'vsolar_1']
     for node in range(2):
@@ -50,6 +50,16 @@ def fixture(root, config):
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(gpu)
             inventory['devices'].append(dict(ordinal=ordinal, pci=pci))
+    if config['network_binding'].get('node_hcas'):
+        for node, name in enumerate(('shca_1', 'shca_3')):
+            device = sysroot / 'devices/pci0000:00' / f'0000:0{node+1}:00.0' / f'0000:7{node}:00.0'
+            device.mkdir()
+            hca = sysroot / 'class/infiniband' / name
+            (hca / 'ports/1/counters').mkdir(parents=True)
+            (hca / 'device').symlink_to(device)
+            (hca / 'ports/1/state').write_text('4: ACTIVE')
+            (hca / 'ports/1/link_layer').write_text('InfiniBand')
+        names = ['shca_0', 'shca_1', 'shca_2', 'shca_3']
     return sysroot, inventory, names
 
 
@@ -66,8 +76,9 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                 nodes = resolved['resolved_network_binding']['nodes']
                 automatic = config['network_binding']['strategy'] == 'topology'
                 if automatic:
-                    for entry in nodes:
-                        self.assertEqual(entry['hcas'], [dict(hca=n, port=1) for n in names])
+                    for index, entry in enumerate(nodes):
+                        pool = config['network_binding'].get('node_hcas', [names, names])[index]
+                        self.assertEqual(entry['hcas'], [dict(hca=n, port=1) for n in pool])
                         self.assertNotIn('hca', entry)
                 else:
                     self.assertEqual([n['hca'] for n in nodes], names)
@@ -79,9 +90,11 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                     contexts = [command[:command.index(':')], command[command.index(':')+1:]]
                     for index, context in enumerate(contexts):
                         for prefix in ('FLAGCX', 'NCCL', 'MCCL', 'PCCL'):
-                            setting = config['network_binding']['hca_prefix'] if automatic else f'={names[index]}:1'
+                            pool = config['network_binding'].get('node_hcas')
+                            setting = '=' + ','.join(pool[index]) if pool else config['network_binding']['hca_prefix'] if automatic else f'={names[index]}:1'
                             self.assertIn(f'{prefix}_IB_HCA={setting}', context)
-                        self.assertIn(f"FLAGCX_PERF_PROBE_HCAS=={names[0]}:1,{names[1]}:1", context)
+                        probe_names = config['network_binding'].get('node_hcas', [names, names])[index]
+                        self.assertIn('FLAGCX_PERF_PROBE_HCAS==' + ','.join(n + ':1' for n in probe_names), context)
                         if platform == 'ppu':
                             self.assertIn('ACCL_USE_NICS=' + ','.join(names), context)
                             devices = '0,1,2,3' if index == 0 else '8,9,10,11'
@@ -124,7 +137,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
 
     def test_topology_pool_can_be_shared_and_does_not_pin_nics(self):
         for platform, prefix in (('ppu', 'vsolar'), ('mthreads', 'mlx5'),
-                                 ('hygon', 'shca'), ('metax', 'bnxt_roce')):
+                                 ('metax', 'bnxt_roce')):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
                 config = self.config(platform)
                 self.assertEqual(config['network_binding']['hca_prefix'], prefix)
