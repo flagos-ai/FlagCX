@@ -653,7 +653,7 @@ struct ecclCommProperties_t { int deviceApiSupport, multimemSupport; };
 #define ECCL_COMM_PROPERTIES_INITIALIZER {1, 1}
 struct ecclDevCommRequirements_t {
  int barrierCount, lsaBarrierCount, lsaLLA2ABlockCount, lsaLLA2ASlotCount;
- int ginContextCount, railGinBarrierCount, ginCounterCount, ginConnectionType;
+ int ginContextCount, railGinBarrierCount, ginSignalCount, ginCounterCount, ginConnectionType;
 };
 #define ECCL_DEV_COMM_REQUIREMENTS_INITIALIZER {}
 enum { ECCL_GIN_CONNECTION_FULL = 7 };
@@ -687,9 +687,9 @@ int main() {
 #ifdef FLAGCX_ENFLAME_DEVICE_API
  assert(nativeAllocs == 1 && nativeFrees == 1 && topsAllocs == 0);
  assert(ecclAdaptorDevCommReqsInit(&comm, &reqs) == flagcxSuccess);
- reqs.interContextCount = 2; reqs.interBarrierCount = 3; reqs.interCounterCount = 4;
+ reqs.interContextCount = 2; reqs.interBarrierCount = 3; reqs.interSignalCount = 5; reqs.interCounterCount = 4;
  assert(ecclAdaptorDevCommCreate(&comm, &reqs, &device) == flagcxSuccess);
- assert(seenReqs.ginContextCount == 2 && seenReqs.railGinBarrierCount == 3 && seenReqs.ginCounterCount == 4);
+ assert(seenReqs.ginContextCount == 2 && seenReqs.railGinBarrierCount == 3 && seenReqs.ginSignalCount == 5 && seenReqs.ginCounterCount == 4);
  closeResult = flagcxRemoteError;
  assert(ecclAdaptorDevCommDestroy(&comm, device) == flagcxRemoteError);
  assert(device->base.value == 42);
