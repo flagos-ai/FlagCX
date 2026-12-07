@@ -21,13 +21,9 @@ enum FlagcxTestSignalKind {
   FlagcxTestAlltoAll,
   FlagcxTestSignalKinds
 };
-#if defined(USE_ASCEND_ADAPTOR)
-// The measured 910C launcher executes one AI core, without SIMT CTA
-// concurrency.
-constexpr int kFlagcxTestUnifiedCtas = 1;
-#else
+// Every backend runs four blocks, one per context; each block owns its
+// verdict slot and its payload slice.
 constexpr int kFlagcxTestUnifiedCtas = 4;
-#endif
 constexpr int kFlagcxTestUnifiedSlots = 18;
 constexpr int kFlagcxTestUnifiedCompletionCount =
     kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedSlots;
