@@ -12,6 +12,71 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class PpuCiRegressionTest(unittest.TestCase):
+    def test_sdk_and_pccl_paths_support_both_layouts_and_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / 'sdk'
+            native_lib = sdk / 'targets/x86_64-linux/lib'
+            native_lib.mkdir(parents=True)
+            marker = native_lib / 'libhggc_wrapper.so'
+            clean = {key: value for key, value in os.environ.items()
+                     if key not in ('PPU_SDK_ROOT', 'DEVICE_HOME', 'PCCL_HOME',
+                                    'CCL_HOME', 'HGGC_LIB', 'MPI_HOME')}
+            for targets in (False, True):
+                if targets:
+                    marker.touch()
+                for overrides in (False, True):
+                    with self.subTest(targets=targets, overrides=overrides):
+                        env = dict(clean, PPU_SDK_ROOT=str(sdk),
+                                   PCCL_HOME=str(root / 'pccl'),
+                                   MPI_HOME=str(root / 'mpi'), LD_LIBRARY_PATH='/inherited')
+                        if overrides:
+                            env.update(DEVICE_HOME=str(root / 'other-sdk'),
+                                       CCL_HOME=str(root / 'other-pccl'),
+                                       HGGC_LIB=str(root / 'other-lib'))
+                        result = subprocess.run(
+                            ['bash', '-euc', 'source "$1"; printf "%s\\n" '
+                             '"$DEVICE_HOME" "$CCL_HOME" "$HGGC_LIB" "$LD_LIBRARY_PATH"',
+                             'bash', str(REPO_ROOT / '.github/scripts/set_env/ppu.sh')],
+                            env=env, check=True, capture_output=True, text=True,
+                        )
+                        device = root / 'other-sdk' if overrides else sdk
+                        ccl = root / 'other-pccl' if overrides else root / 'pccl'
+                        lib = root / 'other-lib' if overrides else native_lib if targets else sdk / 'lib'
+                        self.assertEqual(result.stdout.splitlines(), [
+                            str(device), str(ccl), str(lib),
+                            f'{ccl}/lib:{lib}:{device}/CUDA_SDK/lib64:/inherited',
+                        ])
+
+    def test_kernel_architecture_and_backend_selection_reach_all_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'include').mkdir()
+            (root / 'include/pccl.h').write_text('#include <hggc_runtime.h>\n')
+            (root / 'include/pccl_device.h').write_text('')
+            for vendor in (0, 1):
+                for extra, expected in (
+                    ([], []),
+                    (['PPU_HGCC_ARCH=ppu_10'], ['-arch=ppu_10']),
+                    (['PPU_HGCC_ARCH=ppu_15'], ['-arch=ppu_15']),
+                    (['PPU_HGCC_ARCH=ppu_10,ppu_15'], ['-arch=ppu_10', '-arch=ppu_15']),
+                    (['DEVICE_BITCODE_ARCH=ppu_10', 'PPU_HGCC_ARCH=ppu_15'], ['-arch=ppu_10']),
+                ):
+                    with self.subTest(vendor=vendor, args=extra):
+                        result = subprocess.run(
+                            ['make', '-n', '-B', '-C', str(REPO_ROOT / 'test/kernel/ppu'),
+                             'all', 'gdr_visibility.o', str(root / 'build/bin/test_device_api_traits'),
+                             'USE_PPU=1', f'CCL_HOME={root}', f'BUILDDIR={root / "build"}',
+                             f'PPU_VENDOR_DEVICE_API={vendor}', *extra],
+                            check=True, capture_output=True, text=True,
+                        )
+                        commands = [line for line in result.stdout.replace('\\\n', ' ').splitlines()
+                                    if line.lstrip().split(' ', 1)[0].endswith('hgcc')]
+                        self.assertEqual(len(commands), 4)
+                        for command in commands:
+                            self.assertEqual([arg for arg in command.split() if arg.startswith('-arch=')], expected)
+                            self.assertIn('-DFLAGCX_COMM_TRAITS_' + ('CCL' if vendor else 'DEFAULT'), command)
+
     def test_legacy_unit_skip_keeps_other_p2p_phases_and_failures(self):
         source = (REPO_ROOT / '.github/scripts/ci/run_unit_test.sh').read_text()
         case = source[source.index('    p2p)\n'):source.index('    rma)\n')]

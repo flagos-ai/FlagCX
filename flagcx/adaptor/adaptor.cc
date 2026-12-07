@@ -158,15 +158,15 @@ struct flagcxDeviceAdaptor *deviceAdaptor = &ptpuAdaptor;
 #elif USE_PPU_ADAPTOR
 #ifdef USE_BOOTSTRAP_ADAPTOR
 struct flagcxCCLAdaptor *cclAdaptors[NCCLADAPTORS] = {&bootstrapAdaptor,
-                                                      &ppupcclAdaptor};
+                                                      &ppuPcclAdaptor};
 #elif USE_GLOO_ADAPTOR
 struct flagcxCCLAdaptor *cclAdaptors[NCCLADAPTORS] = {&glooAdaptor,
-                                                      &ppupcclAdaptor};
+                                                      &ppuPcclAdaptor};
 #elif USE_MPI_ADAPTOR
 struct flagcxCCLAdaptor *cclAdaptors[NCCLADAPTORS] = {&mpiAdaptor,
-                                                      &ppupcclAdaptor};
+                                                      &ppuPcclAdaptor};
 #endif
-struct flagcxDeviceAdaptor *deviceAdaptor = &hggcAdaptor;
+struct flagcxDeviceAdaptor *deviceAdaptor = &ppuAdaptor;
 #endif
 
 // External adaptor declarations
