@@ -7,6 +7,8 @@ paths_watch:
   - .github/configs/iluvatar.yml
   - .github/scripts/set_env/iluvatar.sh
   - .github/scripts/ci/check_iluvatar_driver.py
+  - .github/scripts/ci/check_iluvatar_device.py
+  - .github/scripts/ci/test_iluvatar_device_selection.py
   - .github/scripts/ci/run_iluvatar_workload.sh
   - .github/scripts/ci/check_required_gtests.py
   - .github/scripts/ci/run_gtest_rank_xml.sh
@@ -41,7 +43,7 @@ docker_options:
   - --ulimit=stack=67108864
   - --ulimit=nofile=65535:65535
   - --env=COREX_VISIBLE_DEVICES=all
-  - --env=CUDA_VISIBLE_DEVICES=4,5,14,15
+  - --env=CUDA_VISIBLE_DEVICES=all
 
 set_env: .github/scripts/set_env/iluvatar.sh
 

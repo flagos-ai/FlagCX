@@ -20,5 +20,5 @@ configuration: adaptor, core, device_api, device_api_host,
 device_api_unified_ir, p2p, rma, runner, service and symmem. Each suite compiles
 and tests the checked-out C++ source; the installed Python wheel is retained.
 The existing CI filters and capability skips remain in effect.
-The hardware configuration selects CUDA devices 4,5,14,15 and requires
+The hardware configuration selects four idle devices after bounded context probes and requires
 an active RDMA HCA and the device access specified in the platform YAML.

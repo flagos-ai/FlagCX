@@ -71,3 +71,29 @@ starting tests. The published image digest is unchanged.
 On ub39, extended validation passed the Torch device preflight and homogeneous
 Torch/perf modes, but heterogeneous communication hung. This remains unverified
 on a compatible driver and is not claimed fixed by the version check.
+
+
+
+## Verified selection fix (2026-12-07)
+
+The hardcoded 4,5,14,15 selection and the unconditional rejection of host
+5.0.0 have been removed. The earlier claim that a driver upgrade was required
+was too broad: on u121, the same image and host driver run healthy devices.
+Preparation now selects four idle devices after bounded context and allocation
+probes, and carries those indices into MPI node pairs and PXN.
+
+On u121, with the unchanged 5.0.0 host driver, the final script was tested with
+candidate scope 4,8,9,10,11. Physical GPU 4 failed its context probe; selection
+continued with 8,9,10,11. All four selected devices passed torch.ones(4),
+sum().item()==4 and synchronize. Node pairs were 8,9 and 10,11; PXN used
+8,9,10,11. The unrestricted selection also passed its four-device Torch check.
+No reboot, driver reload or GPU reset was performed.
+
+Five hardware-independent regression checks cover busy/hung device exclusion,
+explicit candidate scope, insufficient devices, malformed inventory and duplicate
+rows. Bash syntax and Python compilation checks passed.
+
+Evidence on u121: /data/flagcx-runtime-fix-20261207/selection-skip4.log and
+selection-skip4.exit (0). This validates the initialization/configuration fix.
+A full GitHub hardware CI run, including heterogeneous performance and Torch
+communication, remains required; these are not claimed passed by this follow-up.

@@ -89,9 +89,11 @@ Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
 when its host headers, device headers and runtime are detected. Both the
 library and tests then build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and unified
 IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
-an installation inside the container. Without SHMEM, these two device suites
-fail before building; other suites retain their default backend.
-`FLAGCX_CI_ASCEND_SHMEM=0` explicitly disables automatic SHMEM detection.
+an installation inside the container. Without SHMEM, configuration continues
+with the original IPC capability gates and a warning in the log and CI
+summary. Unified IR then uses one rank and reports SKIP / NO CASES GRADED;
+this path does not validate SHMEM communication. `FLAGCX_CI_ASCEND_SHMEM=0`
+explicitly disables automatic SHMEM selection.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;
@@ -115,26 +117,6 @@ unit/IPC-local tests, and runner default tests remain enabled. P2P, RMA and SymM
 phase exclusions emit workflow warnings and summary entries. With an active
 RDMA HCA these tests run normally. Other platforms retain their required RDMA
 preflight.
-
-## Device API Build Modes
-
-On all nine platforms, `device_api_host` explicitly passes `COMPILE_KERNEL=0`
-to both the library and test Makefiles, including test execution through make.
-The common runner rejects conflicting platform arguments and overrides an
-inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
-`FORCE_DEFAULT_PATH=1`. Existing device suites continue to use
-`COMPILE_KERNEL=1` with their platform backend settings.
-
-Ascend's ordinary `device_api` suite first compiles the default-backend library
-with `USE_ASCEND=1 USE_SHMEM=0 COMPILE_KERNEL=1` in a fresh output directory.
-The helper requires `device_api_host_helpers.asc`, its compiled object, and the
-linked library; a failure stops the suite. The normal library and device tests
-then build with `USE_SHMEM=1 COMPILE_KERNEL=1` in their usual directories. This
-preserves both backend checks within the device-suite job, with no separate
-library-build job. Coverage runs omit the extra default build, as before.
-Enflame's device-source compilation gate remains deferred to a later PR that
-supplies the complete ECCL device SDK; its host suite still uses `0`, with its
-existing lifecycle-test exclusion.
 
 ## Retry Logs
 
@@ -165,28 +147,32 @@ the common CUDA/Hygon UniRunner coverage. Existing DMA-BUF and SymMem VMM exclus
 remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
-`docker build -f .github/docker/Dockerfile.mthreads-ci .`.
+`docker build -f docker/mthreads-ci.Dockerfile .`.
 
 Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
-`docker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
-by that Dockerfile. Build the configured CI image with
-`docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
-and publish it before using the updated platform configuration. The container
-uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
-libraries are mounted. The image requires host driver 5.0.1 or newer. Iluvatar preparation checks the
-loaded driver reported by ixsmi and fails before launching GPU workloads on
-older drivers. Container rebuilds do not update the host kernel driver.
-Workload logs include the full `ixsmi` report and resolved CoreX library paths.
-Iluvatar CI currently selects physical devices `4,5,14,15` to investigate the
-context-initialization stalls observed with the previous device selection.
-Tests retain logical device indices `0..3`; simulated node groups select physical
-devices `4,5` and `14,15`.
-All Iluvatar workloads set `COREX_VISIBLE_DEVICES=all` and select GPUs through
-`CUDA_VISIBLE_DEVICES`, including simulated node groups and PXN.
-Perf, Torch and PXN use the same four-device selection. Torch also sets
-`CUDA_DEVICE_MAX_CONNECTIONS=1` and
-`TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
-`0..3`.
+`.github/docker/Dockerfile.iluvatar-corex5.0.1-runtime`. The image retains
+its /flagos Python environment and adds the MPI, RDMA, build and debugging tools.
+Its SDK and userspace driver come from /usr/local/corex/lib; host libraries are
+not mounted. The host driver version is reported for diagnosis. An older version
+alone does not establish whether the selected devices can run the workload.
+
+Before building or testing, CI parses the physical device inventory from ixsmi.
+It considers only devices within CUDA_VISIBLE_DEVICES (all by default), skips
+devices with more than 256 MiB in use, and checks context creation plus a small
+allocation/free in a separate process. Each probe has a 15-second timeout and
+3-second kill grace period. The first four passing devices become the workload
+selection. Fewer than four causes a clear infrastructure failure, not a test skip.
+A timed-out device may remain stuck in the kernel; the probe does not reset it.
+
+The selected physical indices are propagated to the regular four-rank workload,
+PXN, and the two simulated MPI nodes (two indices each). Tests still use logical
+indices 0..3. COREX_VISIBLE_DEVICES remains all; CUDA_VISIBLE_DEVICES selects the
+physical devices. Torch retains CUDA_DEVICE_MAX_CONNECTIONS=1 and
+TORCH_DEVICE_BACKEND_AUTOLOAD=0.
+
+Health selection is an inventory snapshot, not a device reservation. Runners
+must have exclusive access or an externally assigned CUDA_VISIBLE_DEVICES scope;
+new unrelated GPU jobs can invalidate the free-memory observation.
 
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
