@@ -39,6 +39,9 @@ static_assert(offsetof(flagcxShmemCommInternal, scratchBuffer) ==
 static_assert(offsetof(flagcxShmemCommInternal, barrierCapacity) ==
                   offsetof(CommTraits<AclshmemBackend>::Comm, barrierCapacity),
               "barrierCapacity offset mismatch");
+static_assert(offsetof(flagcxShmemCommInternal, stagingCapacity) ==
+                  offsetof(CommTraits<AclshmemBackend>::Comm, stagingCapacity),
+              "stagingCapacity offset mismatch");
 
 static flagcxResult_t
 aclshmemDevApiCommCreate(flagcxComm_t comm,
