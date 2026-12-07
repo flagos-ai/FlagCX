@@ -315,11 +315,43 @@ KERNEL_API_TARGETS += dlink_api.o
 KERNEL_IR_TARGETS  += dlink_ir.o
 endif
 
-$(DEVICE_API_OBJ) $(DLINK_API_OBJ): $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP)
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_API_TARGETS)
+# Always enter the kernel submake so generated header dependencies are
+# evaluated even when the top-level .mu source has not changed. One coordinator
+# per API/IR pair prevents parallel parent makes from launching duplicate
+# recursive builds for the kernel and its optional device-link object.
+ifeq ($(KERNEL_PLATFORM),ppu)
+# Check leaf configurations together to support standalone builds and avoid
+# concurrent updates to the same objects.
+.PHONY: ppu_kernel_check
+ppu_kernel_check: | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR)/ppu BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) all
 
-$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP)
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_IR_TARGETS)
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
+	@test -f $@
+
+PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
+DEVICE_TEST_LINK_INPUTS = $(filter-out ppu_test_config_force,$^)
+device_test_config_quote = '$(subst ','"'"',$(1))'
+PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
+    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - \
+    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG_STAMP)) || echo 1)
+else
+.PHONY: kernel-api-check kernel-ir-check
+kernel-api-check: $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_api.o
+ifneq ($(DLINK_API_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_api.o
+endif
+
+kernel-ir-check: $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_ir.o
+ifneq ($(DLINK_IR_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_ir.o
+endif
+
+$(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
+$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
+endif
 
 $(TOOLS_OBJ): $(TOOLS_SRC) $(DEVICE_TEST_CONFIG_STAMP)
 	@mkdir -p $(OBJDIR)
@@ -329,8 +361,13 @@ $(TOOLS_OBJ): $(TOOLS_SRC) $(DEVICE_TEST_CONFIG_STAMP)
 .PHONY: unit_config_force
 $(DEVICE_TEST_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
+ifeq ($(KERNEL_PLATFORM),ppu)
+	@printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - $@ || \
+	  printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) > $@
+else
 	@printf '%s\n' '$(DEVICE_TEST_CONFIG)' | cmp -s - $@ || \
 	  printf '%s\n' '$(DEVICE_TEST_CONFIG)' > $@
+endif
 
 $(UNIT_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
@@ -628,3 +665,12 @@ $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.
 
 $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
     device_api_test_buffer.h
+
+ifeq ($(KERNEL_PLATFORM),ppu)
+$(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)
+.PHONY: ppu_test_config_force
+ifneq ($(PPU_TEST_CONFIG_CHANGED),)
+# 显式重编译和重链接，避免快速配置切换被低精度时间戳遗漏。
+$(PPU_HOST_OBJECTS) $(MPI_TARGETS): ppu_test_config_force
+endif
+endif

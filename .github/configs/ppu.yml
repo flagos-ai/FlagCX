@@ -9,7 +9,7 @@ paths_watch:
   - .github/scripts/ci/run_ppu_workload.sh
   - .github/scripts/ci/run_ppu_perf_experimental.sh
   - flagcx/adaptor/device/ptpu_adaptor.cc
-  - flagcx/adaptor/device/hggc_adaptor.cc
+  - flagcx/adaptor/device/ppu_adaptor.cc
   - flagcx/adaptor/ccl/ppu_pccl_adaptor.cc
   - flagcx/adaptor/include/ppu_adaptor.h
   - flagcx/adaptor/include/device_api/ppu_*.h

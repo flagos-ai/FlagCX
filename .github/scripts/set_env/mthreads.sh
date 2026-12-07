@@ -38,6 +38,10 @@ export FLAGCX_SOCKET_IFNAME="${FLAGCX_SOCKET_IFNAME:-^lo,docker,br-,veth}"
 # FLAGCX_DEBUG configures FlagCX only, not the underlying native collective.
 export MCCL_DEBUG="${MCCL_DEBUG:-INFO}"
 export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET,ENV}"
+# The runner's mlx5 DMA-BUF import path fails with ENOMEM in
+# ibv_reg_dmabuf_mr. Keep RDMA/GPU-MR coverage on the working ordinary MR
+# route until the host driver stack supports importing MUSA DMA-BUFs.
+export FLAGCX_DMABUF_ENABLE=0
 
 FLAGCX_CI_MUSA_DEVICES=${FLAGCX_CI_MUSA_DEVICES:-0,1,2,3}
 IFS=, read -r -a FLAGCX_CI_MUSA_DEVICE_IDS <<< "$FLAGCX_CI_MUSA_DEVICES"
@@ -84,6 +88,9 @@ flagcx_ci_configure_suite() {
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
       export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"
+      # Capture stacks while the kernel is still live. MUSA may terminate a
+      # stalled launch before the shared eight-minute MPI watchdog fires.
+      export FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-60s}"
       export FLAGCX_CI_DEVICE_API_ROUNDS=${FLAGCX_CI_DEVICE_API_ROUNDS:-1}
       export FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=0
       FLAGCX_CI_DEVICE_API_FLAGS=(-b 1K -e 16M -f 2 -R 2)

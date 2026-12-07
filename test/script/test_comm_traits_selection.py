@@ -194,6 +194,7 @@ using DeviceAPI = CommTraits<EcclBackend>;
 """)
             cases = (
                 ((), "DefaultBackend<DefaultPlatform>"),
+                (("USE_MUSA_ADAPTOR",), "DefaultBackend<MusaPlatform>"),
                 (("USE_MUSA_ADAPTOR", "FLAGCX_MUSA_PROXY_COMPLETION_SYNC=0"),
                  "DefaultBackend<MusaPlatform>"),
                 (("USE_ASCEND_ADAPTOR",), "DefaultBackend<AscendPlatform>"),

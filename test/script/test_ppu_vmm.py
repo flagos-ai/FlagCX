@@ -395,7 +395,7 @@ static void pointerProvenance(void) {
     const struct flagcxSymSegmentMeta *meta = NULL;
     int count = -1; size_t offset = 0, alignment = 0;
     int retains = calls[RETAIN], clears = clearedErrors;
-    assert(hggcAdaptorSymPhysDescribe((void *)0x100100, 1024, &bundle, &meta,
+    assert(ppuAdaptorSymPhysDescribe((void *)0x100100, 1024, &bundle, &meta,
                                      &count, &offset, &alignment) == flagcxNotSupported);
     assert((bundle == NULL) == (pointerKind == 1));
     assert(meta == NULL && count == 0 && calls[RETAIN] == retains);
@@ -430,9 +430,9 @@ class PpuVmmHostTest(unittest.TestCase):
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(cls.directory.name)
         source = root / "test.c"
-        production = (ROOT / "flagcx/adaptor/device/hggc_adaptor.cc").read_text()
-        start = production.index("flagcxResult_t hggcAdaptorSymPhysDescribe(")
-        end = production.index("flagcxResult_t hggcAdaptorSymPhysExportSegment(", start)
+        production = (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text()
+        start = production.index("flagcxResult_t ppuAdaptorSymPhysDescribe(")
+        end = production.index("flagcxResult_t ppuAdaptorSymPhysExportSegment(", start)
         describe = production[start:end].replace("const flagcxSymSegmentMeta", "const struct flagcxSymSegmentMeta")
         source.write_text(SOURCE.replace("/* PRODUCTION_DESCRIBE */", describe))
         cls.binaries = []

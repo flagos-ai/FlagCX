@@ -585,7 +585,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         ):
             self.assertIn(f"/bin/{target}", build.stdout)
         for source in ("device_api.cu", "device_ir.cu"):
-            self.assertIn(f"test/kernel/ppu {source[:-3]}.o", build.stdout)
+            self.assertIn(f"/obj/{source[:-3]}.o {source}", build.stdout)
         self.assertIn("-DUSE_PPU_ADAPTOR", build.stdout)
         self.assertIn("-DFLAGCX_COMM_TRAITS_DEFAULT", build.stdout)
 
@@ -723,7 +723,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         )
         self.assertEqual(
             self._run_platform_matrix(
-                "pull_request", "flagcx/adaptor/device/hggc_adaptor.cc"
+                "pull_request", "flagcx/adaptor/device/ppu_adaptor.cc"
             ),
             ["ppu"],
         )
@@ -2320,7 +2320,7 @@ run_suite
             "cuda_adaptor.cc",
             "maca_adaptor.cc",
             "duhip_adaptor.cc",
-            "hggc_adaptor.cc",
+            "ppu_adaptor.cc",
         )
         for filename in adaptor_sources:
             source = (
@@ -2541,7 +2541,7 @@ run_suite
             ("cuda_adaptor.cc", "cudaAdaptorSymMulticastImport"),
             ("maca_adaptor.cc", "macaAdaptorSymMulticastImport"),
             ("duhip_adaptor.cc", "duhipAdaptorSymMulticastImport"),
-            ("hggc_adaptor.cc", "hggcAdaptorSymMulticastImport"),
+            ("ppu_adaptor.cc", "ppuAdaptorSymMulticastImport"),
         ):
             source = (
                 REPO_ROOT / "flagcx/adaptor/device" / filename
