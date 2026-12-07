@@ -5,13 +5,11 @@ and backend. It intentionally uses the same collective workflow in both modes.
 """
 
 import argparse
-import ctypes
 import gc
 import importlib
 import os
 import time
 from datetime import timedelta
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -23,14 +21,26 @@ _retained_groups = []
 VENDOR_PACKAGES = {
     "ascend": ("torch_npu", "npu"),
     "enflame": ("torch_gcu", "gcu"),
+    "nvidia": ("torch", "cuda"),
     "tsm": ("torch_txda", "txda"),
 }
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--grouped-base", action="store_true")
     parser.add_argument("--adaptor", choices=VENDOR_PACKAGES, required=True)
+    parser.add_argument(
+        "--coalesced-collectives",
+        action="store_true",
+        help="exercise Torch coalescing manager, direct start/endCoalescing, "
+        "dropped Work, and separate cross-stream Work/Future consumers",
+    )
+    parser.add_argument(
+        "--overlap",
+        action="store_true",
+        help="check async group close does not serialize independent compute "
+        "behind pending communication before Work.wait()",
+    )
     parser.add_argument(
         "--p2p-retention",
         action="store_true",
@@ -71,70 +81,240 @@ def assert_tensor_equal(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
-def check_grouped_base(rank, device, device_module):
-    # A native caller owns the outer group; the Torch backend counter is zero.
-    import flagcx
+def wait_for_collective(work, mode):
+    (work.get_future() if mode == "future" else work).wait()
 
-    lib = ctypes.CDLL(str(Path(flagcx.__file__).parent / "lib" / "libflagcx.so"))
-    for function in (lib.flagcxGroupStart, lib.flagcxGroupEnd):
-        function.argtypes = [ctypes.c_void_p]
-        function.restype = ctypes.c_int
-    size = dist.get_world_size()
-    x = torch.full((8,), rank + 1, device=device, dtype=torch.float32)
-    ag = torch.empty(size * x.numel(), device=device)
-    rs = torch.empty_like(x)
-    rs_input = x.repeat(size)
-    assert lib.flagcxGroupStart(None) == 0
-    try:
-        assert lib.flagcxGroupStart(None) == 0
-        try:
-            works = [
-                dist.all_gather_into_tensor(ag, x, async_op=True),
-                dist.reduce_scatter_tensor(rs, rs_input, async_op=True),
-            ]
-        finally:
-            assert lib.flagcxGroupEnd(None) == 0
-        assert all(not w.is_completed() for w in works)
-        backend = dist.distributed_c10d._get_default_group()._get_backend(device)
-        try:
-            flagcx.shutdown_backend(backend)
-        except RuntimeError as exc:
-            assert "outer FlagCX group" in str(exc), exc
-        else:
-            raise AssertionError("Shutdown accepted an open group")
-        for label, call in (
-            ("Work.wait()", works[0].wait),
-            ("Work.get_future()", works[0].get_future),
-        ):
-            try:
-                call()
-            except RuntimeError as exc:
-                assert "outer FlagCX group" in str(exc), exc
-            else:
-                raise AssertionError(
-                    f"{label} accepted an unsubmitted operation"
-                )
-    finally:
-        assert lib.flagcxGroupEnd(None) == 0
-    futures = [work.get_future() for work in works]
-    assert all(f.done() for f in futures)
+
+def check_on_side_stream(work, mode, device_module, device, *output_pairs):
     with device_module.stream(device_module.Stream(device=device)):
-        for work in works:
-            work.wait()
-        expected = torch.arange(1, size + 1).repeat_interleave(8).float()
-        assert_tensor_equal(ag.clone(), expected)
-        assert_tensor_equal(rs.clone(), torch.full((8,), size * (size + 1) / 2))
-    assert_tensor_equal(futures[0].wait(), ag)
-    assert_tensor_equal(futures[1].wait(), rs)
-    # A rejected shutdown must leave the backend usable for new submissions.
-    dist.all_reduce(x)
-    assert_tensor_equal(x, torch.full((8,), size * (size + 1) / 2))
-    deadline = time.monotonic() + 5
-    while not all(w.is_completed() for w in works):
+        wait_for_collective(work, mode)
+        copies = [output.clone() for output, _ in output_pairs]
+    device_module.synchronize()
+    for copy, (_, expected) in zip(copies, output_pairs):
+        assert_tensor_equal(copy, expected)
+
+
+def check_coalesced_collectives(rank, device, device_module, world_size):
+    pg = dist.distributed_c10d._get_default_group()
+    numel = 4096
+    gathered_size = world_size * numel
+    rank_sum = world_size * (world_size + 1) / 2.0
+    ranks = torch.arange(1, world_size + 1, dtype=torch.float32)
+    expected_ag = ranks.repeat_interleave(numel)
+    expected_rs = torch.full((numel,), rank_sum)
+
+    def source(size):
+        return torch.full((size,), rank + 1.0, device=device)
+
+    # AG uses Torch's fast path. Device-bound RS returns the Work from group close.
+    for op, manager_device, in_size, expected in (
+        (dist.all_gather_into_tensor, None, numel, expected_ag),
+        (dist.reduce_scatter_tensor, device, gathered_size, expected_rs),
+    ):
+        for mode in ("work", "future"):
+            inputs = [source(in_size) for _ in range(2)]
+            outputs = [torch.empty(expected.numel(), device=device) for _ in inputs]
+            with dist._coalescing_manager(
+                group=pg, device=manager_device, async_ops=True
+            ) as cm:
+                for i in range(len(inputs)):
+                    op(outputs[i], inputs[i], group=pg, async_op=True)
+            assert len(cm.works) == 1, cm.works
+            del inputs
+            gc.collect()
+            churn_allocator(device, in_size)
+            check_on_side_stream(
+                cm.works[0], mode, device_module, device,
+                (outputs[0], expected), (outputs[1], expected),
+            )
+
+    # Broadcast enters the backend immediately, bypassing Torch's fast path.
+    for mode in ("work", "future"):
+        value = source(numel)
+        with dist._coalescing_manager(group=pg, device=device, async_ops=True) as cm:
+            dist.broadcast(value, src=0, group=pg, async_op=True)
+        assert len(cm.works) == 1 and cm.works[0] is not None, cm.works
+        check_on_side_stream(
+            cm.works[0], mode, device_module, device, (value, torch.ones(numel))
+        )
+
+    for mode in ("work", "future", "drop"):
+        ag_in, rs_in = source(numel), source(gathered_size)
+        ag_out = torch.empty(gathered_size, device=device)
+        rs_out = torch.empty(numel, device=device)
+        pg._start_coalescing(device)
+        w1 = dist.all_gather_into_tensor(ag_out, ag_in, group=pg, async_op=True)
+        w2 = dist.reduce_scatter_tensor(rs_out, rs_in, group=pg, async_op=True)
+        assert w1 is None and w2 is None, (w1, w2)
+        work = pg._end_coalescing(device)
+        assert work is not None
+        del ag_in, rs_in
+        if mode == "drop":
+            del work
+        gc.collect()
+        churn_allocator(device, gathered_size)
+        if mode == "drop":
+            device_module.synchronize()
+            dist.barrier()
+            assert_tensor_equal(ag_out, expected_ag)
+            assert_tensor_equal(rs_out, expected_rs)
+        else:
+            check_on_side_stream(
+                work, mode, device_module, device, (ag_out, expected_ag), (rs_out, expected_rs)
+            )
+
+    check_group_interleaving(rank, device, device_module)
+
+    pg._start_coalescing(device)
+    empty_work = pg._end_coalescing(device)
+    assert empty_work is None, empty_work
+    probe = source(8)
+    dist.all_reduce(probe, group=pg)
+    assert_tensor_equal(probe, torch.full((8,), rank_sum))
+
+
+def check_group_interleaving(rank, device, device_module):
+    pg = dist.distributed_c10d._get_default_group()
+    size = dist.get_world_size(pg)
+    expected_ag = torch.arange(1, size + 1, dtype=torch.float32)
+
+    def source():
+        return torch.tensor([rank + 1.0], device=device)
+
+    # The immediate broadcast overwrites the preceding grouped AG's input.
+    for mode in ("work", "future"):
+        value = source()
+        output = value.new_empty(size)
+        reopened = torch.empty_like(output)
+        pg._start_coalescing(device)
+        dist.all_gather_into_tensor(output, value, group=pg, async_op=True)
+        try:
+            broadcast = dist.broadcast(value, src=0, group=pg, async_op=True)
+            check_on_side_stream(
+                broadcast, mode, device_module, device, (value, torch.ones(1))
+            )
+            dist.all_gather_into_tensor(reopened, value, group=pg, async_op=True)
+        finally:
+            work = pg._end_coalescing(device)
+        check_on_side_stream(
+            work, mode, device_module, device,
+            (output, expected_ag), (reopened, torch.ones(size)),
+        )
+
+    # A forced heterogeneous route submits AG without opening a native group.
+    splits = os.environ.get("FLAGCX_CLUSTER_SPLIT_LIST", "")
+    if int(os.environ.get("FLAGCX_USE_HETERO_COMM", "0")) == 1 or (
+        splits and sum(map(int, splits.split(","))) > 1
+    ):
+        return
+    other = dist.new_group(backend=f"{device.type}:flagcx")
+    try:
+        warm = source()
+        dist.all_reduce(warm, group=other)
+        assert_tensor_equal(warm, expected_ag.sum().reshape(1))
+        value, foreign = source(), source()
+        output = value.new_empty(size)
+        pg._start_coalescing(device)
+        dist.all_gather_into_tensor(output, value, group=pg, async_op=True)
+        accepted = []
+        try:
+            for action in ("start_coalescing", "broadcast"):
+                try:
+                    if action == "start_coalescing":
+                        other._start_coalescing(device)
+                    else:
+                        dist.broadcast(foreign, src=0, group=other, async_op=True)
+                except RuntimeError as exc:
+                    assert "another FlagCX process group" in str(exc), str(exc)
+                else:
+                    accepted.append(action)
+                    if action == "start_coalescing":
+                        other._end_coalescing(device)
+        finally:
+            work = pg._end_coalescing(device)
+        assert not accepted, f"Second PG accepted {accepted} while first PG owned native group"
+        check_on_side_stream(work, "work", device_module, device, (output, expected_ag))
+        assert_tensor_equal(foreign, torch.tensor([rank + 1.0]))
+        dist.broadcast(foreign, src=0, group=other)
+        assert_tensor_equal(foreign, torch.ones(1))
+    finally:
+        dist.destroy_process_group(other)
+
+
+def check_pending_compute(work, mode, device, device_module, compute_stream):
+    independent = torch.ones((1024,), device=device) * 3.0 + 4.0
+    compute_done = device_module.Event()
+    compute_done.record(compute_stream)
+    probe_stream = device_module.Stream(device=device)
+    comm_done = device_module.Event()
+    with device_module.stream(probe_stream):
+        wait_for_collective(work, mode)
+        comm_done.record(probe_stream)
+
+    deadline = time.monotonic() + 5.0
+    while not compute_done.query():
         if time.monotonic() > deadline:
-            raise AssertionError("Completed grouped Work was not retired")
-        time.sleep(0.01)
-    flagcx.shutdown_backend(backend)  # Retry after the outer group closed.
+            raise AssertionError(
+                "Independent compute after async group close "
+                "was serialized behind pending communication"
+            )
+        time.sleep(0.005)
+    if comm_done.query():
+        raise AssertionError("Communication completion event fired before peer submitted")
+    return independent, comm_done
+
+
+def check_async_overlap(rank, device, device_module, world_size):
+    """Hold back rank 1 until rank 0 completes independent compute after group close."""
+    pg = dist.distributed_c10d._get_default_group()
+    control = dist.new_group(backend="gloo", timeout=timedelta(seconds=60))
+    try:
+        warm_in = torch.full((8,), rank + 1.0, device=device)
+        warm_out = torch.empty(world_size * 8, device=device)
+        dist.all_gather_into_tensor(warm_out, warm_in, group=pg)
+        device_module.synchronize()
+        dist.barrier(group=control)
+
+        numel = 4096
+        ranks = torch.arange(1, world_size + 1, dtype=torch.float32)
+        expected = ranks.repeat_interleave(numel)
+        release = torch.ones(1, dtype=torch.int64)
+        for mode in ("work", "future"):
+            source = torch.full((numel,), rank + 1.0, device=device)
+            output = torch.empty(world_size * numel, device=device)
+            if rank == 1:
+                dist.recv(release, src=0, group=control)
+            try:
+                compute_stream = device_module.current_stream(device)
+                submit_stream = compute_stream
+                if rank == 0 and device.type == "npu":
+                    # Ascend submits on the stream active at startCoalescing.
+                    submit_stream = device_module.Stream(device=device)
+                    submit_stream.wait_stream(compute_stream)
+                with device_module.stream(submit_stream):
+                    pg._start_coalescing(device)
+                    dist.all_gather_into_tensor(output, source, group=pg, async_op=True)
+                work = pg._end_coalescing(device)  # Close on the compute stream.
+                assert work is not None
+                if rank == 0:
+                    independent, comm_done = check_pending_compute(
+                        work, mode, device, device_module, compute_stream
+                    )
+            finally:
+                if rank == 0:
+                    dist.send(release, dst=1, group=control)
+
+            if rank == 0:
+                comm_done.synchronize()
+                check_on_side_stream(work, mode, device_module, device, (output, expected))
+                assert_tensor_equal(independent, torch.full((1024,), 7.0))
+            else:
+                wait_for_collective(work, mode)
+                device_module.synchronize()
+                assert_tensor_equal(output, expected)
+            dist.barrier(group=control)
+    finally:
+        dist.destroy_process_group(control)
 
 
 def churn_allocator(device, numel):
@@ -412,8 +592,16 @@ def main():
             check_p2p_retention(rank, device, device_module)
         if args.tensor_retention:
             check_collective_retention(rank, device, device_module, world_size)
-        if args.grouped_base:
-            check_grouped_base(rank, device, device_module)
+        if args.coalesced_collectives:
+            check_coalesced_collectives(rank, device, device_module, world_size)
+        if args.overlap:
+            if device_type == "flagos" and args.adaptor in ("ascend", "enflame"):
+                # Rank 1 cannot submit while rank 0 is in a host-blocking wait.
+                if rank == 0:
+                    print(f"SKIP: --overlap on {args.adaptor}/FlagOS "
+                          "(Work.wait and get_future synchronize the host)")
+            else:
+                check_async_overlap(rank, device, device_module, world_size)
         if rank == 0:
             print(
                 f"PASS: adaptor={args.adaptor} "

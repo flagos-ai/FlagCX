@@ -360,6 +360,8 @@ struct flagcxCCLAdaptor ixncclAdaptor = {
     ixncclAdaptorGroupStart, ixncclAdaptorGroupEnd,
     // Device API
     ixncclAdaptorDevCommReqsInit, ixncclAdaptorDevCommCreate,
-    ixncclAdaptorDevCommDestroy};
+    ixncclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_ILUVATAR_ADAPTOR

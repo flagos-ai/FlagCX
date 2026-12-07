@@ -14,7 +14,6 @@
 
 #include "adaptor.h"
 #include "flagcx.h"
-#include "flagcx_submission_internal.h"
 #include "flagcx_tuner.h"
 #include "global_comm.h"
 #include "topo.h"
@@ -1156,28 +1155,35 @@ TEST(CCLAdaptorCompatibilityTest, V1UpgradeDisablesNameQuery) {
   static_assert(offsetof(flagcxCCLAdaptor_latest, devCommReqsInit) ==
                     sizeof(flagcxCCLAdaptor_v1),
                 "latest adaptor no longer preserves the v1 prefix");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, commGetName) ==
+                    offsetof(flagcxCCLAdaptor_latest, devCommDestroy) +
+                        sizeof(void *),
+                "commGetName must follow devCommDestroy in latest");
   flagcxCCLAdaptor_v1 v1{};
   v1.name = "legacy";
   flagcxCCLAdaptor latest{};
   latest.commGetName = [](flagcxInnerComm_t, char *, size_t) {
     return flagcxSuccess;
   };
-  latest.baseCollectivesOnStream = 1;
   flagcxCCLAdaptorUpgradeV1(&v1, &latest);
   EXPECT_EQ(std::memcmp(&v1, &latest, sizeof(v1)), 0);
+  EXPECT_EQ(latest.devCommReqsInit, nullptr);
+  EXPECT_EQ(latest.devCommCreate, nullptr);
+  EXPECT_EQ(latest.devCommDestroy, nullptr);
   EXPECT_EQ(latest.commGetName, nullptr);
-  EXPECT_EQ(latest.baseCollectivesOnStream, 0);
 }
 
-TEST(CCLAdaptorCompatibilityTest, V2PreservesOptionalNameOnly) {
-  flagcxCCLAdaptor_v2 v2{};
-  v2.commGetName = [](flagcxInnerComm_t, char *, size_t) {
-    return flagcxSuccess;
-  };
-  flagcxCCLAdaptor latest{};
-  flagcxCCLAdaptorUpgradeV2(&v2, &latest);
-  EXPECT_EQ(latest.commGetName, v2.commGetName);
-  EXPECT_EQ(latest.baseCollectivesOnStream, 0);
+TEST(CommNameTest, BuiltInAdaptorsWireExplicitCallback) {
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorDevice], nullptr);
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorHost], nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorDevice]->commGetName, nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorHost]->commGetName, nullptr);
+  char name[32] = "unchanged";
+  EXPECT_EQ(cclAdaptors[flagcxCCLAdaptorHost]->commGetName(nullptr, name,
+                                                           sizeof(name)),
+            flagcxNotSupported);
+  EXPECT_EQ(flagcxCCLAdaptorUnsupportedCommGetName(nullptr, name, sizeof(name)),
+            flagcxNotSupported);
 }
 
 TEST(CommNameTest, RejectsInvalidArguments) {
@@ -1217,99 +1223,97 @@ TEST(CommNameTest, RejectsClosingCommunicator) {
   EXPECT_EQ(name[0], '\0');
 }
 
-TEST(BaseGroupTest, DrainsEveryFenceAfterOutermostSubmit) {
-  // Model an SDK that enqueues AG only on its outermost groupEnd.
+TEST(CommNameTest, ValidatesRankSizeBufferAndV1NullFallback) {
   auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
   struct Restore {
     flagcxCCLAdaptor *target;
     flagcxCCLAdaptor saved;
     ~Restore() { *target = saved; }
   } restore{adaptor, *adaptor};
-  static int depth, queued, submitted;
-  depth = queued = submitted = 0;
-  adaptor->groupStart = [] {
-    ++depth;
-    return flagcxSuccess;
-  };
-  adaptor->groupEnd = [] {
-    if (--depth == 0)
-      submitted = queued;
-    return flagcxSuccess;
-  };
-  adaptor->allGather = [](const void *, void *, size_t, flagcxDataType_t,
-                          flagcxInnerComm_t, flagcxStream_t) {
-    ++queued;
-    return flagcxSuccess;
-  };
-  flagcxComm comm{};
-  comm.commType = flagcxCommunicatorHomo;
-  comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
-  ASSERT_EQ(flagcxGroupStart(nullptr), flagcxSuccess);
-  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
-  int finished = 0;
-  for (int i = 0; i < 2; ++i) {
-    flagcxBaseSubmission receipt;
-    ASSERT_EQ(flagcxSubmitAllGather(nullptr, nullptr, 0, flagcxInt, &comm,
-                                    nullptr, &receipt),
-              flagcxSuccess);
-    EXPECT_TRUE(receipt.grouped);
-    EXPECT_FALSE(receipt.streamOrdered);
-    flagcxAfterGroup([&, i](flagcxResult_t result) {
-      EXPECT_EQ(result, flagcxSuccess);
-      EXPECT_EQ(submitted, 2);
-      ++finished;
-      return i == 0 ? flagcxUnhandledDeviceError : flagcxSuccess;
-    });
-  }
-  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxSuccess);
-  EXPECT_EQ(submitted, 0);
-  EXPECT_EQ(finished, 0);
-  EXPECT_EQ(flagcxGroupEnd(nullptr), flagcxUnhandledDeviceError);
-  EXPECT_EQ(finished, 2);
-}
 
-TEST(BaseGroupTest, PropagatesInnerGroupFailureToOutermost) {
-  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
-  struct Restore {
-    flagcxCCLAdaptor *target;
-    flagcxCCLAdaptor saved;
-    ~Restore() { *target = saved; }
-  } restore{adaptor, *adaptor};
-  static int depth;
-  depth = 0;
-  adaptor->groupStart = [] {
-    ++depth;
+  static int mockRank, mockSize;
+  static const char *mockName;
+  static bool omitNul;
+  mockRank = 1;
+  mockSize = 4;
+  mockName = "comm_1234";
+  omitNul = false;
+
+  adaptor->commUserRank = [](const flagcxInnerComm_t, int *rank) {
+    *rank = mockRank;
     return flagcxSuccess;
   };
-  adaptor->groupEnd = [] {
-    return --depth == 1 ? flagcxUnhandledCCLError : flagcxSuccess;
-  };
-  adaptor->allGather = [](const void *, void *, size_t, flagcxDataType_t,
-                          flagcxInnerComm_t, flagcxStream_t) {
+  adaptor->commCount = [](const flagcxInnerComm_t, int *count) {
+    *count = mockSize;
     return flagcxSuccess;
   };
+  adaptor->commGetName = [](flagcxInnerComm_t, char *buf, size_t cap) {
+    if (omitNul) {
+      std::memset(buf, 'A', cap);
+      return flagcxSuccess;
+    }
+    const size_t needed = std::strlen(mockName) + 1;
+    if (cap < needed)
+      return flagcxInvalidArgument;
+    std::memcpy(buf, mockName, needed);
+    return flagcxSuccess;
+  };
+
   flagcxComm comm{};
   comm.commType = flagcxCommunicatorHomo;
   comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
-  ASSERT_EQ(flagcxGroupStart(nullptr), flagcxSuccess);
-  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
-  flagcxBaseSubmission receipt;
-  ASSERT_EQ(flagcxSubmitAllGather(nullptr, nullptr, 0, flagcxInt, &comm,
-                                  nullptr, &receipt),
-            flagcxSuccess);
-  EXPECT_TRUE(receipt.grouped);
-  int finished = 0;
-  flagcxResult_t observed = flagcxSuccess;
-  flagcxAfterGroup([&](flagcxResult_t result) {
-    ++finished;
-    observed = result;
-    return result;
-  });
-  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxUnhandledCCLError);
-  EXPECT_EQ(finished, 0);
-  EXPECT_EQ(flagcxGroupEnd(nullptr), flagcxUnhandledCCLError);
-  EXPECT_EQ(finished, 1);
-  EXPECT_EQ(observed, flagcxUnhandledCCLError);
+  comm.rank = 1;
+  comm.nranks = 4;
+
+  // Success with exact fit
+  char exact[10] = {};
+  EXPECT_EQ(flagcxCommGetName(&comm, exact, sizeof(exact)), flagcxSuccess);
+  EXPECT_STREQ(exact, "comm_1234");
+
+  // Buffer 1 byte too short
+  char tight[9] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, tight, sizeof(tight)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(tight[0], '\0');
+
+  // Empty name rejected
+  mockName = "";
+  char buf[32] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
+  EXPECT_EQ(buf[0], '\0');
+
+  // Missing NUL rejected
+  mockName = "comm_1234";
+  omitNul = true;
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
+  EXPECT_EQ(buf[0], '\0');
+  omitNul = false;
+
+  // Rank mismatch rejected
+  mockRank = 2;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+  mockRank = 1;
+
+  // Size mismatch rejected
+  mockSize = 2;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+  mockSize = 4;
+
+  // Explicit unsupported callback
+  adaptor->commGetName = flagcxCCLAdaptorUnsupportedCommGetName;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+
+  // Upgraded V1 plugin (NULL callback) safely returns NotSupported
+  adaptor->commGetName = nullptr;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
 }
 
 int main(int argc, char **argv) {

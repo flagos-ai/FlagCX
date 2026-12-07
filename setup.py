@@ -61,7 +61,6 @@ print(f"[flagcx] Using {torch_backend.name} torch backend")
 sources = [
     os.path.join("plugin", "torch", "flagcx", "src", "backend_flagcx.cpp"),
     os.path.join("plugin", "torch", "flagcx", "src", "utils_flagcx.cpp"),
-    os.path.join("plugin", "torch", "flagcx", "src", "tensor_lifetime.cpp"),
 ]
 
 VENDORED_JSON_INCLUDE_DIR = os.path.join(

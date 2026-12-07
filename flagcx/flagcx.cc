@@ -12,7 +12,6 @@
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
 #include "flagcx_net.h"
-#include "flagcx_submission_internal.h"
 #include "gdr_visibility.h"
 #include "launch_kernel.h"
 #include "mem_alloc_registry.h"
@@ -3276,9 +3275,8 @@ flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo) {
   return flagcxSuccess;
 }
 
-flagcxResult_t flagcxCommGetNameForAdaptor(flagcxComm_t comm,
-                                           const char *required, char *name,
-                                           size_t capacity) {
+flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
+                                 size_t capacity) {
   if (!comm || !name || !capacity)
     return flagcxInvalidArgument;
   name[0] = '\0';
@@ -3287,10 +3285,9 @@ flagcxResult_t flagcxCommGetNameForAdaptor(flagcxComm_t comm,
   if (useHeteroComm() || !useHomoComm(comm) || comm->tuner)
     return flagcxNotSupported;
   auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
-  if (!adaptor || !adaptor->commGetName ||
-      (required && (!adaptor->name || strcmp(required, adaptor->name) != 0)))
+  if (!adaptor || !adaptor->commGetName)
     return flagcxNotSupported;
-  if (!comm->homoComm)
+  if (!comm->homoComm || !adaptor->commUserRank || !adaptor->commCount)
     return flagcxInternalError;
   int rank, size;
   FLAGCXCHECK(adaptor->commUserRank(comm->homoComm, &rank));
@@ -3303,11 +3300,6 @@ flagcxResult_t flagcxCommGetNameForAdaptor(flagcxComm_t comm,
   if (result != flagcxSuccess)
     name[0] = '\0';
   return result;
-}
-
-flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
-                                 size_t capacity) {
-  return flagcxCommGetNameForAdaptor(comm, nullptr, name, capacity);
 }
 
 flagcxResult_t flagcxGetVersion(int *version) {
@@ -5689,30 +5681,14 @@ flagcxResult_t flagcxReduceScatter(const void *sendbuff, void *recvbuff,
                                    size_t recvcount, flagcxDataType_t datatype,
                                    flagcxRedOp_t op, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  return flagcxSubmitReduceScatter(sendbuff, recvbuff, recvcount, datatype, op,
-                                   comm, stream, nullptr);
-}
-
-flagcxResult_t flagcxSubmitReduceScatter(const void *sendbuff, void *recvbuff,
-                                         size_t recvcount,
-                                         flagcxDataType_t datatype,
-                                         flagcxRedOp_t op, flagcxComm_t comm,
-                                         flagcxStream_t stream,
-                                         flagcxBaseSubmission *receipt) {
-  if (receipt)
-    *receipt = {flagcxGroupIsOpen(), false};
   FLAGCXCHECK(flagcxCommCheckSubmission(comm));
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
   if (useHeteroComm()) {
     return flagcxRunners[flagcxUniRunner]->reduceScatter(
         sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
   } else if (useHomoComm(comm)) {
-    auto result = flagcxRunners[flagcxHomoRunner]->reduceScatter(
+    return flagcxRunners[flagcxHomoRunner]->reduceScatter(
         sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
-    if (receipt && result == flagcxSuccess && !comm->tuner && !receipt->grouped)
-      receipt->streamOrdered =
-          cclAdaptors[flagcxCCLAdaptorDevice]->baseCollectivesOnStream;
-    return result;
   } else if (useHostComm() || comm->hasSingleRankHomoComm) {
     // c2c validation
     if (comm->hasSingleRankHomoComm) {
@@ -5731,29 +5707,14 @@ flagcxResult_t flagcxSubmitReduceScatter(const void *sendbuff, void *recvbuff,
 flagcxResult_t flagcxAllGather(const void *sendbuff, void *recvbuff,
                                size_t sendcount, flagcxDataType_t datatype,
                                flagcxComm_t comm, flagcxStream_t stream) {
-  return flagcxSubmitAllGather(sendbuff, recvbuff, sendcount, datatype, comm,
-                               stream, nullptr);
-}
-
-flagcxResult_t flagcxSubmitAllGather(const void *sendbuff, void *recvbuff,
-                                     size_t sendcount,
-                                     flagcxDataType_t datatype,
-                                     flagcxComm_t comm, flagcxStream_t stream,
-                                     flagcxBaseSubmission *receipt) {
-  if (receipt)
-    *receipt = {flagcxGroupIsOpen(), false};
   FLAGCXCHECK(flagcxCommCheckSubmission(comm));
   FLAGCXCHECK(flagcxEnsureCommReady(comm));
   if (useHeteroComm()) {
     return flagcxRunners[flagcxUniRunner]->allGather(
         sendbuff, recvbuff, sendcount, datatype, comm, stream);
   } else if (useHomoComm(comm)) {
-    auto result = flagcxRunners[flagcxHomoRunner]->allGather(
+    return flagcxRunners[flagcxHomoRunner]->allGather(
         sendbuff, recvbuff, sendcount, datatype, comm, stream);
-    if (receipt && result == flagcxSuccess && !comm->tuner && !receipt->grouped)
-      receipt->streamOrdered =
-          cclAdaptors[flagcxCCLAdaptorDevice]->baseCollectivesOnStream;
-    return result;
   } else if (useHostComm()) {
     return flagcxRunners[flagcxHostRunner]->allGather(
         sendbuff, recvbuff, sendcount, datatype, comm, stream);
@@ -6125,15 +6086,6 @@ exit:
   return result;
 }
 
-// One boundary per submitting thread, independent of which Torch backend
-// opened the group. An inner SDK failure also invalidates the outer receipt.
-static thread_local std::vector<flagcxGroupCompletion> groupCompletions;
-static thread_local flagcxResult_t groupFailure = flagcxSuccess;
-
-void flagcxAfterGroup(flagcxGroupCompletion finish) {
-  groupCompletions.push_back(std::move(finish));
-}
-
 flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   flagcxResult_t result = flagcxSuccess;
   int runnerIndex = flagcxGroupRunnerIndex(comm);
@@ -6148,37 +6100,11 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   if (comm == NULL && runnerIndex == flagcxHomoRunner)
     INFO(FLAGCX_COLL,
          "flagcxGroupEnd: comm is NULL, delegating to homo runner directly");
-  try {
-    result = flagcxRunners[runnerIndex]->groupEnd();
-  } catch (...) {
-    result = flagcxInternalError;
-  }
+  FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupEnd(), result, exit);
+exit:
   // Keep the guard active until SDK GroupEnd returns, then consume its matched
   // boundary on every result, as the native SDK does.
   if (native)
     --flagcxNativeGroupDepth;
-  if (result != flagcxSuccess && groupFailure == flagcxSuccess)
-    groupFailure = result;
-  if (!flagcxGroupIsOpen()) {
-    const auto submitted = groupFailure;
-    groupFailure = flagcxSuccess;
-    if (groupCompletions.empty())
-      return result; // Preserve native groupEnd semantics for plain C callers.
-    result = submitted;
-    std::vector<flagcxGroupCompletion> pending;
-    pending.swap(groupCompletions);
-    for (auto &finish : pending) {
-      // A fence failure for one Work does not undo a successful SDK submit
-      // or prevent the other Works from obtaining their own fences.
-      try {
-        auto status = finish(submitted);
-        if (result == flagcxSuccess)
-          result = status;
-      } catch (...) {
-        if (result == flagcxSuccess)
-          result = flagcxInternalError;
-      }
-    }
-  }
   return result;
 }

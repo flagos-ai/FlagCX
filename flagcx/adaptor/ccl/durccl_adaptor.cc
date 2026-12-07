@@ -359,6 +359,8 @@ struct flagcxCCLAdaptor durcclAdaptor = {
     durcclAdaptorGroupStart, durcclAdaptorGroupEnd,
     // Device API
     durcclAdaptorDevCommReqsInit, durcclAdaptorDevCommCreate,
-    durcclAdaptorDevCommDestroy};
+    durcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_DU_ADAPTOR

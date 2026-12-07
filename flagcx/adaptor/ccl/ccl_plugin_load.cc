@@ -38,14 +38,12 @@ flagcxResult_t flagcxCCLAdaptorPluginLoad() {
   }
 
   // Try the highest known version first, then fall back to older versions.
-  auto *v2 = static_cast<flagcxCCLAdaptor_v2 *>(
-      dlsym(cclPluginDlHandle, "flagcxCCLAdaptorPlugin_v2"));
-  auto *v1 = v2 ? &v2->v1
-                : static_cast<flagcxCCLAdaptor_v1 *>(
-                      dlsym(cclPluginDlHandle, "flagcxCCLAdaptorPlugin_v1"));
+  // Currently only v1 exists. When v2 is added, try v2 first, then v1.
+  struct flagcxCCLAdaptor_v1 *v1 = (struct flagcxCCLAdaptor_v1 *)dlsym(
+      cclPluginDlHandle, "flagcxCCLAdaptorPlugin_v1");
   if (v1 == NULL) {
     WARN("ADAPTOR/Plugin: Failed to find symbol "
-         "'flagcxCCLAdaptorPlugin_v2' or '_v1' in '%s': %s",
+         "'flagcxCCLAdaptorPlugin_v1' in '%s': %s",
          envValue, dlerror());
     FLAGCXCHECK(flagcxAdaptorClosePluginLib(cclPluginDlHandle));
     cclPluginDlHandle = NULL;
@@ -59,10 +57,7 @@ flagcxResult_t flagcxCCLAdaptorPluginLoad() {
     cclPluginDlHandle = NULL;
     return flagcxSystemError;
   }
-  if (v2)
-    flagcxCCLAdaptorUpgradeV2(v2, cclUpgradedPlugin);
-  else
-    flagcxCCLAdaptorUpgradeV1(v1, cclUpgradedPlugin);
+  flagcxCCLAdaptorUpgradeV1(v1, cclUpgradedPlugin);
   struct flagcxCCLAdaptor *plugin = cclUpgradedPlugin;
 
   // Validate all 34 function pointers
