@@ -174,6 +174,14 @@ private:
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  checkPost(const flagcxXpuNetioDeviceContext &state,
+            xpu_netio_status_t status) {
+    if (status != XPU_NETIO_SUCCESS)
+      fail(state, status);
+    return status == XPU_NETIO_SUCCESS;
+  }
+
+  FLAGCX_DEVICE_INLINE_DECORATOR static bool
   wait(const flagcxXpuNetioDeviceContext &state, xpu_netio_status_t status,
        xpu_netio_request_t &request) {
     if (status == XPU_NETIO_SUCCESS) {
@@ -183,20 +191,23 @@ private:
           state.abortFlag ? state.abortFlag : state.errorFlag;
       status = xpu_netio_request_wait(state.contexts, &request, &operation);
     }
-    if (status != XPU_NETIO_SUCCESS)
-      fail(state, status);
-    return status == XPU_NETIO_SUCCESS;
+    return checkPost(state, status);
   }
 
+  // Put callers supply registered windows, valid ranges and any user signal.
   template <typename RA, typename LA, typename Coop, typename Desc>
   FLAGCX_DEVICE_INLINE_DECORATOR static void
   put(DefaultNetContext ctx, const Net &net, Team team, int peer, Window dst,
       size_t dstOff, Window src, size_t srcOff, size_t bytes, RA remoteAction,
       LA localAction, Coop coop, Desc, flagcxDeviceScope_t,
       flagcxDeviceScope_t) {
+    constexpr bool isWarp = std::is_same<Coop, typename Api::CoopWarp>::value;
+    constexpr bool useBatch =
+        isWarp || std::is_same<Coop, typename Api::CoopBlock>::value;
     const auto &state = view(ctx);
-    coop.sync();
-    if (coop.threadRank() == 0 && ready(state)) {
+    if constexpr (!useBatch)
+      coop.sync();
+    if (useBatch || coop.threadRank() == 0) {
       const int worldPeer = net.teamRankToWorld(team, peer);
       const auto *source =
           static_cast<const flagcxXpuNetioDeviceWindow *>(src.netDeviceHandle);
@@ -204,41 +215,37 @@ private:
           static_cast<const flagcxXpuNetioDeviceWindow *>(dst.netDeviceHandle);
       const bool signalAction = net.isSignal(remoteAction);
       const int signalIdx = net.getSignalIdx(remoteAction);
-      if ((!std::is_same<RA, flagcxDevNet_None>::value && !signalAction) ||
-          !std::is_same<LA, flagcxDevNet_None>::value ||
-          (signalAction && (signalIdx < 0 || static_cast<uint32_t>(signalIdx) >=
-                                                 state.userSignalCount)) ||
-          source == nullptr || target == nullptr || target->remote == nullptr ||
-          worldPeer < 0 || static_cast<uint32_t>(worldPeer) >= state.nranks ||
-          srcOff > source->bytes || bytes > source->bytes - srcOff ||
-          dstOff > target->remote[worldPeer].length ||
-          bytes > target->remote[worldPeer].length - dstOff) {
-        fail(state, XPU_NETIO_INVALID_ARGUMENT);
-      } else {
-        xpu_netio_write_op_t operation{};
-        operation.peer = worldPeer;
-        operation.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
-        operation.flags =
-            sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
-        operation.local = source->local;
-        operation.remote = target->remote[worldPeer];
-        operation.local_offset = srcOff;
-        operation.remote_offset = dstOff;
-        operation.bytes = bytes;
-        operation.wait = {state.timeoutNs,
-                          state.abortFlag ? state.abortFlag : state.errorFlag};
-        xpu_netio_request_t request{};
-        const bool written =
-            wait(state,
-                 xpu_netio_post_write_cooperative(state.contexts, &operation,
-                                                  &request, ThreadCoop{}),
-                 request);
-        // Signal follows every payload chunk on the same logical peer QP.
-        // Do not publish successful completion after a failed Write.
-        if (written && signalAction)
-          postSignal(ctx, state, worldPeer, signalIdx,
-                     net.getSignalValue(remoteAction));
+      xpu_netio_write_op_t write{};
+      write.peer = worldPeer;
+      write.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
+      write.flags = sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
+      write.local = source->local;
+      write.remote = target->remote[worldPeer];
+      write.local_offset = srcOff;
+      write.remote_offset = dstOff;
+      write.bytes = bytes;
+      write.wait = {state.timeoutNs,
+                    state.abortFlag ? state.abortFlag : state.errorFlag};
+      if constexpr (useBatch) {
+        constexpr auto scope = isWarp ? xpu_netio_batch_scope::warp
+                                      : xpu_netio_batch_scope::block;
+        xpu_netio_atomic_op_t signal{};
+        if (signalAction)
+          signal = makeSignal(ctx, state, worldPeer, signalIdx,
+                              net.getSignalValue(remoteAction));
+        checkPost(state, xpu_netio_post_write_batch<scope>(
+                             state.contexts, &write,
+                             signalAction ? &signal : nullptr));
+        return;
       }
+      xpu_netio_request_t request{};
+      const bool posted = checkPost(
+          state, xpu_netio_post_write_cooperative(
+                     state.contexts, &write, &request, ThreadCoop{}));
+      // Queue the signal after a successful write post on the same peer SQ.
+      if (posted && signalAction)
+        postSignal(ctx, state, worldPeer, signalIdx,
+                   net.getSignalValue(remoteAction));
     }
     coop.sync();
   }
@@ -280,12 +287,10 @@ private:
         operation.wait = {state.timeoutNs,
                           state.abortFlag ? state.abortFlag : state.errorFlag};
         xpu_netio_request_t request{};
-        const bool written =
-            wait(state,
-                 xpu_netio_post_inline_cooperative(state.contexts, &operation,
-                                                   &request, ThreadCoop{}),
-                 request);
-        if (written && signalAction)
+        const bool posted = checkPost(
+            state, xpu_netio_post_inline_cooperative(
+                       state.contexts, &operation, &request, ThreadCoop{}));
+        if (posted && signalAction)
           postSignal(ctx, state, worldPeer, signalIdx,
                      net.getSignalValue(remoteAction));
       }
@@ -300,6 +305,8 @@ private:
     const auto &state = view(ctx);
     coop.sync();
     if (coop.threadRank() == 0 && ready(state)) {
+      // Snapshot and drain all earlier posts, including inline and atomic
+      // signal WQEs. Callers must synchronize their producers before flush.
       for (uint32_t peer = 0; peer < state.nranks; ++peer) {
         if (peer == state.rank)
           continue;
@@ -330,6 +337,15 @@ private:
       fail(state, XPU_NETIO_INVALID_ARGUMENT);
       return;
     }
+    const auto operation = makeSignal(ctx, state, targetRank, signalIdx, increment);
+    xpu_netio_request_t request{};
+    checkPost(state, xpu_netio_post_atomic_cooperative(
+                         state.contexts, &operation, &request, ThreadCoop{}));
+  }
+
+  FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_atomic_op_t
+  makeSignal(DefaultNetContext ctx, const flagcxXpuNetioDeviceContext &state,
+             int targetRank, int signalIdx, uint64_t increment) {
     // Each arrival increments this source's slot on the destination. Fetch
     // result is discarded, but RC atomic requires a registered return buffer.
     // Separate slots prevent concurrent peers/Barrier channels aliasing it.
@@ -351,11 +367,7 @@ private:
         sizeof(uint64_t);
     operation.wait = {state.timeoutNs,
                       state.abortFlag ? state.abortFlag : state.errorFlag};
-    xpu_netio_request_t request{};
-    wait(state,
-         xpu_netio_post_atomic_cooperative(state.contexts, &operation, &request,
-                                           ThreadCoop{}),
-         request);
+    return operation;
   }
 
   template <typename Coop, typename Desc>

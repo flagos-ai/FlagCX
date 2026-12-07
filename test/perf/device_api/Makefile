@@ -1,7 +1,11 @@
 include ../../make.inc
+.DEFAULT_GOAL := all
 
 # Each test_*.cpp becomes its own binary: $(BINDIR)/perf_<name>
 SRCS := $(wildcard test_*.cpp)
+ifneq ($(USE_XPUNETIO)$(USE_NVIDIA),11)
+SRCS := $(filter-out test_internode_gda_proxy.cpp,$(SRCS))
+endif
 BINS := $(SRCS:test_%.cpp=$(BINDIR)/perf_%)
 
 # Shared source files
@@ -47,7 +51,29 @@ ifeq ($(COMPILE_KERNEL),1)
 CXXFLAGS += -DCOMPILE_KERNEL
 endif
 
-.PHONY: all clean require-compile-kernel
+.PHONY: all clean require-compile-kernel gda_proxy
+
+ifeq ($(USE_XPUNETIO)$(USE_NVIDIA),11)
+GDA_PROXY_OBJ := $(KERNEL_OBJ_DIR)/gda_proxy_benchmark.o
+$(GDA_PROXY_OBJ): $(KERNEL_DIR)/nvidia/gda_proxy_benchmark.cu $(KERNEL_DIR)/include/gda_proxy_benchmark.h
+	@$(MAKE) -C $(KERNEL_DIR)/nvidia gda_proxy_benchmark.o
+
+$(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
+    $(KERNEL_DIR)/include/gda_proxy_benchmark.h \
+    $(PROJECT_ROOT)/test/fixtures/device_api_test_session.hpp \
+    $(PROJECT_ROOT)/test/include/device_api_window.h
+	@mkdir -p $(BINDIR)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ \
+	    $< $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
+	    $(ALL_INCLUDES) $(FIXTURE_INCLUDE) $(ALL_LINK)
+
+-include $(GDA_PROXY_OBJ).d
+
+gda_proxy: require-compile-kernel $(BINDIR)/perf_internode_gda_proxy
+else
+gda_proxy:
+	$(error gda_proxy requires USE_NVIDIA=1 USE_XPUNETIO=1 COMPILE_KERNEL=1)
+endif
 
 all: require-compile-kernel $(BINS)
 

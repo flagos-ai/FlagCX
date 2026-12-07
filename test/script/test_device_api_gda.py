@@ -218,8 +218,7 @@ struct flagcxDevMem {
   void *getRawPtr() const { return data; }
 };
 struct flagcxDevComm {
-  struct { int barrierSignalBase = 3; } _commBase;
-  int interBarrierCount = 1;
+  struct { int barrierSignalBase = 3; int interBarrierCount = 1; } _commBase;
   int getRank() const { return 0; }
   int getSize() const { return ranks; }
   int getContextCount() const { return 1; }

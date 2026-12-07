@@ -47,11 +47,17 @@ device_traits: $(BINDIR)/test_device_api_traits
 
 # The independent GDA program owns both synthetic GPU and MPI/NIC tests.
 ifeq ($(USE_XPUNETIO),1)
-.PHONY: device_api_gda.o gda_device_tests
+.PHONY: device_api_gda.o gda_device_tests gda_proxy_benchmark.o
+gda_proxy_benchmark.o: $(OBJDIR)/gda_proxy_benchmark.o
+$(OBJDIR)/gda_proxy_benchmark.o: gda_proxy_benchmark.cu ../include/gda_proxy_benchmark.h
+	@mkdir -p $(OBJDIR)
+	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $(abspath $<) \
+	    -MMD -MP -MF $@.d -MT $@ \
+	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
 device_api_gda.o: $(OBJDIR)/device_api_gda.o
 $(OBJDIR)/device_api_gda.o: device_api_gda.cu ../include/net_gda_test.h
 	@mkdir -p $(OBJDIR)
-	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $< \
+	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $(abspath $<) \
 	    -MMD -MP -MF $@.d -MT $@ \
 	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
 
@@ -134,8 +140,9 @@ clean:
 	@rm -rf $(BUILDDIR)
 
 ifeq ($(USE_XPUNETIO),1)
-$(OBJDIR)/device_api_gda.o: $(DEVICE_CONFIG_STAMP)
+$(OBJDIR)/device_api_gda.o $(OBJDIR)/gda_proxy_benchmark.o: $(DEVICE_CONFIG_STAMP)
 -include $(OBJDIR)/device_api_gda.o.d
+-include $(OBJDIR)/gda_proxy_benchmark.o.d
 endif
 $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
     ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
