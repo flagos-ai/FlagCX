@@ -142,17 +142,20 @@ struct PlatformTraits<EnflamePlatform> {
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR static void threadfenceSystem() {
-      __builtin_trap();
+      __fence_global_memory();
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR static void threadfenceDevice() {
-      __builtin_trap();
+      __fence_device_memory();
     }
 
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void coopCopyBytes(DstPtr, SrcPtr,
-                                                             size_t, int, int) {
-      __builtin_trap();
+    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank, int size) {
+      auto d = FLAGCX_IR_GLOBAL_PTR_CAST(unsigned char, dst);
+      auto s = FLAGCX_IR_GLOBAL_PTR_CAST(const unsigned char, src);
+      for (size_t i = (size_t)rank; i < bytes; i += (size_t)size)
+        d[i] = s[i];
     }
 #else
     // Host pass: retain the constants, erase the device builtins.

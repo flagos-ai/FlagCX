@@ -122,11 +122,12 @@ int target = -1, launches = 0;
 void flagcxInterTestWaitSignalFlushKernel(flagcxDevComm dc) {
   assert(dc.rank == 7); target = 0;
 }
-void kernelNetWaitSignalFlushS(const void *dc) {
+void kernelNetWaitSignalFlushS(const void *dc, uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7); target = 1;
 }
 void kernelNetCounterPipelineS(const void *dc, const void *src,
-                               const void *dst, size_t count) {
+                               const void *dst, size_t count,
+                               uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7);
   assert(src != dst && src && dst && count == 19); target = 2;
 }
@@ -401,6 +402,12 @@ def main():
         if platform == 'klx':
             reference.append('using XPUStream = void *;\n'
                              'void irWait(XPUStream, const char *) {}')
+        elif platform == 'enflame':
+            reference.append(
+                'template <int Grid, int Blocks, int Threads, class Kernel, class... Args>\n'
+                'void launchKernelExC(Kernel kernel, flagcxStream_t, Args... args) {\n'
+                '  kernel(args...);\n'
+                '}')
         for team in ['Intra', 'Inter']:
             for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']:
                 name = f'launchKernelDev{variant}{team}WorldS'
