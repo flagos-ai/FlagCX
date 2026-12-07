@@ -371,7 +371,7 @@ $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
 	@test -f $@
 
 PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
-DEVICE_TEST_LINK_INPUTS = $(filter-out ppu_test_config_force,$^)
+DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS) ppu_test_config_force,$^)
 device_test_config_quote = '$(subst ','"'"',$(1))'
 PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
     $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - \
@@ -512,12 +512,12 @@ $(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp devic
 $(BINDIR)/test_device_api_inter_enflame: $(OBJDIR)/test_device_api_inter_enflame.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_inter_enflame: $(OBJDIR)/test_device_ir_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(OBJDIR)/test_device_ir_unified_intra_enflame.o: enflame/test_device_ir_unified_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
@@ -532,12 +532,12 @@ $(OBJDIR)/test_device_ir_unified_inter_enflame.o: enflame/test_device_ir_unified
 $(BINDIR)/test_device_ir_unified_intra_enflame: $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_unified_inter_enflame: $(OBJDIR)/test_device_ir_unified_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 clean:
 	@rm -rf $(BUILDDIR)
