@@ -22,9 +22,9 @@
 
 #include <cstdio>
 #include <cstring>
-#include <hip/hip_runtime.h>
 #include <dushmem.h>
 #include <dushmemx.h>
+#include <hip/hip_runtime.h>
 
 // ============================================================
 // Lifecycle: reference-counted init/finalize
@@ -138,8 +138,8 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
       reqs->interBarrierCount > FLAGCX_DEVICE_CTA_COUNT) {
     WARN("dushmem devCommCreate: barrier channel counts (%d/%d/%d) outside "
          "[0, %d]",
-         reqs->barrierCount, reqs->intraBarrierCount,
-         reqs->interBarrierCount, FLAGCX_DEVICE_CTA_COUNT);
+         reqs->barrierCount, reqs->intraBarrierCount, reqs->interBarrierCount,
+         FLAGCX_DEVICE_CTA_COUNT);
     return flagcxInvalidArgument;
   }
 

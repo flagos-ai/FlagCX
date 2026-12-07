@@ -12,8 +12,8 @@
 #include "bootstrap.h"
 #include "comm.h"
 #include "dev_api_backend.h"
-#include "device_api/flagcx_device.h"
 #include "device_api/dushmem_comm_traits.h"
+#include "device_api/flagcx_device.h"
 #include "dushmem_adaptor.h"
 #include "global_comm.h"
 #include "shmem_adaptor.h"
@@ -80,8 +80,7 @@ dushmemDevApiCommCreate(flagcxComm_t comm,
     }
   }
   if (bootstrapCollBroadcast(comm->bootstrap, comm->homoRank, comm->homoRanks,
-                             0, &uid,
-                             sizeof(uid)) != flagcxSuccess) {
+                             0, &uid, sizeof(uid)) != flagcxSuccess) {
     WARN("broadcasting the dushmem unique id failed");
     return flagcxInternalError;
   }

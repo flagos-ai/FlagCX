@@ -15,8 +15,8 @@
 #ifndef FLAGCX_DUSHMEM_COMM_TRAITS_H_
 #define FLAGCX_DUSHMEM_COMM_TRAITS_H_
 
-#include "flagcx_kernel_core.h"
 #include "du_platform_traits.h"
+#include "flagcx_kernel_core.h"
 #include <dushmem.h>
 #include <dushmemx.h>
 
@@ -633,8 +633,8 @@ struct CommTraits<DushmemBackend> {
 // ============================================================
 
 // Base of one barrier kind's region inside the symmetric gridSyncState.
-FLAGCX_HOST_DEVICE_INLINE uint64_t *
-dushmemBarrierGroup(uint64_t *gridSyncState, int nRanks, int group) {
+FLAGCX_HOST_DEVICE_INLINE uint64_t *dushmemBarrierGroup(uint64_t *gridSyncState,
+                                                        int nRanks, int group) {
   return gridSyncState +
          (size_t)group * (size_t)(nRanks + 1) * FLAGCX_DEVICE_CTA_COUNT;
 }
@@ -643,8 +643,8 @@ dushmemBarrierGroup(uint64_t *gridSyncState, int nRanks, int group) {
 // counter[myPE][channel] slot using a remote atomic add.
 template <typename Coop>
 FLAGCX_DEVICE_INLINE_DECORATOR void
-dushmemChannelArrive(Coop &coop, uint64_t *counter, uint32_t channel,
-                     int myPE, int base, int stride, int nPes) {
+dushmemChannelArrive(Coop &coop, uint64_t *counter, uint32_t channel, int myPE,
+                     int base, int stride, int nPes) {
 #ifdef __HIPCC__
   coop.sync();
   if (coop.threadRank() == 0) {
@@ -706,8 +706,8 @@ struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
       : _coop(coop),
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 0)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
-        _channel(index), _myPE(dc.rank),
-        _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
+        _channel(index), _myPE(dc.rank), _base(dc.rank - dc.intraRank),
+        _stride(1), _nPes(dc.intraSize) {
     // The supplied team may be a subset of the node (e.g. flagcxTeam(1, 0, 1)
     // while another PE does unrelated work). Derive the participating world
     // PEs from the team instead of always waiting for the whole node.
@@ -834,8 +834,8 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
       : _coop(coop),
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 0)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
-        _channel(index), _myPE(dc.rank),
-        _base(dc.rank - dc.intraRank), _stride(1), _nPes(dc.intraSize) {
+        _channel(index), _myPE(dc.rank), _base(dc.rank - dc.intraRank),
+        _stride(1), _nPes(dc.intraSize) {
     // DevComm allocates CTA_COUNT channels; a larger index would alias
     // channel 0. Trap instead of reusing another channel's counters.
     if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
