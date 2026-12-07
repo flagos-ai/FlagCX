@@ -57,6 +57,11 @@
 
 #define DATATYPE flagcxFloat
 
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+extern "C" void flagcxDushmemSyncDeviceState();
+extern "C" void flagcxDushmemFinalizeDeviceState();
+#endif
+
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
@@ -223,6 +228,9 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = FLAGCX_DEVICE_CTA_COUNT;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemSyncDeviceState();
+#endif
 
 #ifdef FLAGCX_TEST_ALLOCATOR_SHMEM
   resources.memAllocator = flagcxMemSHMEM;
@@ -660,6 +668,9 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // One checked cleanup path serves successful and failed runs.
   resources.check(resources.finish());
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemFinalizeDeviceState();
+#endif
   return globalPass ? 0 : 1;
 }
 

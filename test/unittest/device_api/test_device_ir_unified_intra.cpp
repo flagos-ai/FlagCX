@@ -43,6 +43,11 @@
 #include <iostream>
 #include <unistd.h>
 
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+extern "C" void flagcxDushmemSyncDeviceState();
+extern "C" void flagcxDushmemFinalizeDeviceState();
+#endif
+
 constexpr int kUnifiedIrSignalComboCount = 12;
 
 static int runDeviceApiTest(int argc, char *argv[],
@@ -106,6 +111,9 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemSyncDeviceState();
+#endif
 
   // Six payload groups (coop x team), partitioned across CTAs. Completion
   // slots stay independent; variants reuse payload only after host validation.
@@ -904,6 +912,9 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // One checked cleanup path serves successful and failed runs.
   resources.check(resources.finish());
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+  flagcxDushmemFinalizeDeviceState();
+#endif
   if (proc == 0) {
     if (gradedCases == 0)
       // Every case in this build is capability-gated SKIP.  Reporting an
