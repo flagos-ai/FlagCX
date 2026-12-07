@@ -185,8 +185,9 @@ inline void perfSuiteMemoryCheck(PerfContext &ctx, size_t send, size_t recv,
   size_t freeBytes = 0, totalBytes = 0;
   const bool queried = query != nullptr && query(&freeBytes, &totalBytes) == 0;
   const size_t reserve = size_t{512} << 20;
+  const char *topologyFile = getenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
   const size_t workspace =
-      strlen(perfSuiteEnv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE")) != 0 &&
+      topologyFile != nullptr && topologyFile[0] != '\0' &&
               strcmp(perfSuiteEnv("FLAGCX_PERF_SELECTOR"), "6") == 0
           ? send
           : 0;

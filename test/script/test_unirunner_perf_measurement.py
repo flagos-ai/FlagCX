@@ -20,6 +20,7 @@ HARNESS = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <stdexcept>
 #include <vector>
 
@@ -81,7 +82,51 @@ struct PerfContext {
   Timer tim;
 };
 using PerfCollFn=void(*)(PerfContext&,size_t);
+size_t mockFreeBytes=0;
+int mockMemGetInfo(size_t* freeBytes,size_t* totalBytes) {
+  *freeBytes=mockFreeBytes; *totalBytes=mockFreeBytes; return 0;
+}
+void* mockDlsym(void*,const char* name) {
+  return strcmp(name,"cudaMemGetInfo")==0
+      ? reinterpret_cast<void*>(&mockMemGetInfo) : nullptr;
+}
+#define dlsym mockDlsym
 #include "perf_suite.h"
+#undef dlsym
+
+void checkMemoryPreflight() {
+  PerfContext ctx;
+  ctx.proc=1;
+  const size_t send=65536,recv=65536,reserve=size_t{512}<<20;
+  struct Case { const char *runner,*selector,*topology; bool scratch; };
+  const Case cases[]={
+      {"homo","-1",nullptr,false}, {"homo","-1","",false},
+      {"uni","6",nullptr,false}, {"uni","6","",false},
+      {"uni","6","plan.json",true},
+      {"uni","2","plan.json",false}, {"uni","4","plan.json",false},
+      {"uni","7","plan.json",false}, {"uni","8","plan.json",false}};
+  for(const auto& test : cases) {
+    setenv("FLAGCX_PERF_RUNNER",test.runner,1);
+    setenv("FLAGCX_PERF_SELECTOR",test.selector,1);
+    if(test.topology) setenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE",test.topology,1);
+    else unsetenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+    auto check=[&](size_t available,bool expected) {
+      mockFreeBytes=available;
+      bool passed=true;
+      try { perfSuiteMemoryCheck(ctx,send,recv,0); }
+      catch(const std::runtime_error& error) {
+        if(strcmp(error.what(),"insufficient free device memory for suite buffers")!=0) throw;
+        passed=false;
+      }
+      assert(passed==expected);
+    };
+    const size_t required=send+recv+reserve+(test.scratch?send:0);
+    check(send+recv+reserve,!test.scratch);
+    check(required,true);
+    check(required-1,false);
+  }
+  unsetenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+}
 
 bool corrupt=false;
 int collectiveCalls=0;
@@ -105,6 +150,7 @@ void collective(PerfContext& ctx,size_t count) {
 }
 
 int main() {
+  checkMemoryPreflight();
   const std::vector<double> times={1,2,3,4,5,6,7,8};
   const auto stats=perfSuiteStats(times,uint64_t{4}<<30,1.75);
   assert(stats.maximum==8 && stats.minimum==1 && stats.mean==4.5);
