@@ -4,11 +4,11 @@ import unittest
 try:
     from .uni_runner import UniRunnerWorkflow
     from .utils import Collective, DataType, RedOp
-    from .dsl_validation import validate_workflow
+    from .dsl_validation import validate_workflow, validate_host_p2p_progress
 except ImportError:
     from uni_runner import UniRunnerWorkflow
     from utils import Collective, DataType, RedOp
-    from dsl_validation import validate_workflow
+    from dsl_validation import validate_workflow, validate_host_p2p_progress
 
 
 def gemm_workflow():
@@ -113,6 +113,33 @@ class ValidationTests(unittest.TestCase):
             rb.cpy(wf.input(0), wf.weight(0), 1)
         with self.assertRaisesRegex(ValueError, "read-only"):
             validate_workflow(wf)
+
+    def test_cross_rank_stream_cycle_and_physical_node_identity(self):
+        wf = UniRunnerWorkflow("channel_order", Collective.Custom, 2, 1,
+                               input_count=1, output_count=1)
+        # Each rank's graph and messages are valid, but two IPC channels are
+        # submitted in reverse order on a shared stream across the ranks.
+        for rank, channels in ((0, (1, 2)), (1, (2, 1))):
+            for channel in channels:
+                wf.p2p(rank=rank, ops=[
+                    wf.send(1-rank, wf.input(), 1, channel_id=channel),
+                    wf.recv(1-rank, wf.output(), 1, channel_id=channel)])
+        validate_workflow(wf)
+        with self.assertRaisesRegex(ValueError, "progress cycle"):
+            validate_host_p2p_progress(wf, [0, 0])
+        # Sharing an execution domain does not turn a NET peer into IPC.
+        # NET progress is outside this validator's IPC rendezvous model.
+        self.assertEqual(validate_host_p2p_progress(wf, [0, 1])["events"], 8)
+        for nodes in ([0], [0, True], [0, -1]):
+            with self.assertRaisesRegex(ValueError, "physical node"):
+                validate_host_p2p_progress(wf, nodes)
+
+    def test_host_progress_rejects_persistent_compute_model(self):
+        wf = gemm_workflow()
+        wf.gemm(rank=0, a=wf.input(), b=wf.weight(), c=wf.output(),
+                m=2, n=2, k=3, lda=5)
+        with self.assertRaisesRegex(ValueError, "P2P/copy only"):
+            validate_host_p2p_progress(wf, [0])
 
 
 if __name__ == "__main__":

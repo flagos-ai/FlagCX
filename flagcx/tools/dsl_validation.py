@@ -50,6 +50,77 @@ def execution_order(nodes):
     return order
 
 
+def validate_host_p2p_progress(workflow, rank_nodes):
+    """Reject cycles in host-only DAG/FIFO order plus local IPC rendezvous.
+
+    Physical node identity is separate from comm_domain (execution stream).
+    Only IPC peer constraints are modeled: NET buffering/progress and persistent
+    RED/GEMM executors need different models. Passing is not hardware validation.
+    """
+    validate_workflow(workflow)
+    if (len(rank_nodes) != workflow.world_size
+            or any(type(node) is not int or node < 0 for node in rank_nodes)):
+        raise ValueError("progress validation needs one physical node per rank")
+    edges = defaultdict(set)
+    operations = defaultdict(lambda: [[], []])
+
+    def add(before, after):
+        edges[before].add(after)
+        edges[after]
+
+    for rank, dag in workflow.rank_templates().items():
+        previous = {}
+        for index in execution_order(dag.nodes):
+            node = dag.nodes[index]
+            if node.node_type not in ("p2p", "cpy"):
+                raise ValueError("host P2P progress validation supports P2P/copy only")
+            start, done = (rank, index, "start"), (rank, index, "done")
+            stream = "copy" if node.node_type == "cpy" else node.comm_domain
+            add(start, done)
+            if stream in previous:
+                add(previous[stream], start)
+            previous[stream] = done
+            for parent in node.parents:
+                add((rank, parent, "done"), start)
+            for op in node.p2p_ops:
+                if not op.count:
+                    continue
+                src, dst = ((rank, op.peer_rank) if op.type == "send"
+                            else (op.peer_rank, rank))
+                key = (src, dst, op.channel_id)
+                operations[key][op.type == "recv"].append(
+                    (start, done, op.count, op.datatype))
+
+    for (src, dst, channel), (sends, receives) in operations.items():
+        # Match runtime connection order, not independent count buckets.
+        if ([op[2:] for op in sends] != [op[2:] for op in receives]):
+            raise ValueError(f"ordered progress messages differ for {(src, dst, channel)}")
+        if rank_nodes[src] == rank_nodes[dst]:
+            for send, recv in zip(sends, receives):
+                # Offers are published only after pollStart. Neither IPC
+                # endpoint can finish before its peer reaches that node.
+                add(recv[0], send[1])
+                add(send[0], recv[1])
+
+    indegree = dict.fromkeys(edges, 0)
+    for successors in edges.values():
+        for event in successors:
+            indegree[event] += 1
+    ready = deque(event for event, degree in indegree.items() if degree == 0)
+    visited = 0
+    while ready:
+        event = ready.popleft()
+        visited += 1
+        for successor in edges[event]:
+            indegree[successor] -= 1
+            if indegree[successor] == 0:
+                ready.append(successor)
+    if visited != len(edges):
+        blocked = sorted(event for event, degree in indegree.items() if degree)[:8]
+        raise ValueError(f"host P2P progress cycle (DAG/stream/IPC); blocked events: {blocked}")
+    return {"events": visited, "validation": "host DAG/stream order and IPC rendezvous"}
+
+
 def buffer_capacities(workflow):
     return {
         name: _integer(getattr(workflow, f"{name}_count", 0),

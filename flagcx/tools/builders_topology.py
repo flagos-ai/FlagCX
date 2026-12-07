@@ -1,5 +1,6 @@
 """Explicit topology variants for the five-algorithm CI (float32, sum, OOP)."""
 from uni_runner import UniRunnerWorkflow
+from dsl_validation import validate_host_p2p_progress
 from utils import AlgoType, Collective, CommDomain, RedOp, _effective_red_slices
 
 
@@ -51,6 +52,13 @@ def build_topology(run, envelope):
             ops.append(w.send(peer_send, send_ref, send_count, channel_id=channel))
         if recv_count:
             ops.append(w.recv(peer_recv, recv_ref, recv_count, channel_id=channel))
+        if selector == 4:
+            # comm_domain selects an execution stream, not the transport. Keep
+            # each ring step atomic on one stream, including mixed IPC/NET
+            # steps. Splitting them creates rank-dependent join/FIFO order and
+            # can invert two rings' IPC handshakes across ranks.
+            return w.p2p(rank=rank, ops=ops, parents=parents,
+                         comm_domain=CommDomain.ipc)
         by_domain = {}
         for op in ops:
             domain = CommDomain.net if nodes[rank] != nodes[op.peer_rank] else CommDomain.ipc
@@ -137,4 +145,6 @@ def build_topology(run, envelope):
                             output=w.output(off), count=size, parents=[received], comm_domain=CommDomain.net)
                     gather(rank, ring, region, parent, stripe + 1)
     w.finalize()
+    if selector == 4:
+        validate_host_p2p_progress(w, nodes)
     return w

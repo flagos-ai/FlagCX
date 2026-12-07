@@ -12,13 +12,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / '.github/scripts/ci'), str(ROOT / 'flagcx/tools')]
 import unirunner_perf_topology as topology
 from unirunner_perf_matrix import make_manifest, command_for
 from builders_topology import build_topology, partition
+from dsl_validation import validate_host_p2p_progress
 from semantics import CollectiveSemantics
+from uni_runner import UniRunnerWorkflow
 from utils import Collective
 import test_unirunner_perf_ci as legacy
 measurement_log = legacy.measurement_log
@@ -47,7 +50,74 @@ def ppu_plan(network=False):
     return topology.make_plan('ppu', 'simulated-2x4' if network else 'intra', inventory(devices), weights, routes)
 
 
+def musa_network_plan():
+    inv = json.loads((FIXTURES/'musa-inventory.json').read_text())
+    weights = topology.musa_links((FIXTURES/'musa-mtlink.log').read_text(), inv)
+    routes = []
+    for src in range(8):
+        for dst in range(8):
+            if src//4 != dst//4:
+                routes.append(dict(src=src, dst=dst,
+                    send_hca=f'mlx5_{src if src < 4 else src+2}',
+                    recv_hca=f'mlx5_{dst if dst < 4 else dst+2}',
+                    send_port=1, recv_port=1, send_guid=str(src+100), recv_guid=str(dst+100)))
+    envelope = topology.make_plan('mthreads', 'simulated-2x4', inv, weights, routes)
+    # Exact four rings from failed run 47803945902, independent of planner ties.
+    envelope['plan']['rings'] = [[0,1,2,3,4,5,6,7], [0,2,5,7,4,6,1,3],
+                                 [0,1,6,4,7,5,2,3], [0,7,6,5,4,3,1,2]]
+    envelope['hash'] = str(topology.fingerprint(envelope['plan']))
+    return envelope
+
+
 class TopologyPlanTest(unittest.TestCase):
+    def test_ringag_multiring_progress_preserves_net_peers(self):
+        envelope = musa_network_plan()
+        plan = envelope['plan']
+        original = deepcopy(envelope)
+        for exponent in range(16, 33):
+            with self.subTest(comm_bytes=1 << exponent):
+                run = dict(selector=4, comm_bytes=1 << exponent, environment={})
+                workflow = build_topology(run, envelope)
+                self.assertEqual(envelope, original)
+                for rank, dag in workflow.rank_templates().items():
+                    self.assertEqual(len(dag.nodes), 29)  # copy + 4 rings * 7 steps
+                    p2ps = [n for n in dag.nodes if n.node_type == 'p2p']
+                    self.assertTrue(all(n.comm_domain == 0 and len(n.p2p_ops) == 2 for n in p2ps))
+                    expected = Counter()
+                    for channel, ring in enumerate(plan['rings'], 1):
+                        pos = ring.index(rank)
+                        expected['send', ring[(pos+1)%8], channel] += 7
+                        expected['recv', ring[(pos-1)%8], channel] += 7
+                    actual = Counter((op.type, op.peer_rank, op.channel_id)
+                                     for n in p2ps for op in n.p2p_ops)
+                    self.assertEqual(actual, expected)
+                    self.assertTrue(any(plan['nodes'][rank] != plan['nodes'][op.peer_rank]
+                                        for n in p2ps for op in n.p2p_ops))
+                self.assertEqual(validate_host_p2p_progress(workflow, plan['nodes'])['events'], 464)
+
+    def test_old_split_multiring_is_structurally_valid_but_cannot_progress(self):
+        envelope = musa_network_plan()
+        original_p2p = UniRunnerWorkflow.p2p
+        captured = []
+
+        def split(workflow, rank=None, ops=None, parents=None, **kwargs):
+            captured.append(workflow)
+            batches = {}
+            for op in ops or []:
+                domain = int(envelope['plan']['nodes'][rank] != envelope['plan']['nodes'][op.peer_rank])
+                batches.setdefault(domain, []).append(op)
+            done = [original_p2p(workflow, rank=rank, ops=batch, parents=parents, comm_domain=domain)
+                    for domain, batch in batches.items()]
+            return done[0] if len(done) == 1 else original_p2p(
+                workflow, rank=rank, ops=[], parents=done or parents)
+
+        with patch.object(UniRunnerWorkflow, 'p2p', split):
+            with self.assertRaisesRegex(ValueError, 'progress cycle'):
+                build_topology(dict(selector=4, comm_bytes=65536, environment={}), envelope)
+        workflow = captured[0]
+        self.assertTrue(all(len(dag.nodes) == 57 for dag in workflow.rank_templates().values()))
+        workflow.validate_structure()  # Local acyclicity/message pairing misses the defect.
+
     def test_legacy_mode_and_profile_validation(self):
         for platform in ('ppu','mthreads'):
             config=legacy.UniRunnerPerfMatrixTest().config(platform)

@@ -74,7 +74,7 @@ rings; NET listen/connect consumes its peer-specific HCA/port/GUID routes.
 | Selector | topology-v1 execution |
 | --- | --- |
 | 2 | Plan-selected channel rings; remains intra-only |
-| 4 | Stripes on different full rings; split mixed local/NET dependencies |
+| 4 | Stripes on different full rings; each step groups send/recv on one communication stream |
 | 6 | Fast-ring intra RS/AG; simulated local RS → four NET AR lanes → local AG |
 | 7 | Local gather, one cross-group transmission per contribution, local fast-ring dissemination; MUSA intra uses a grouped all-to-all |
 | 8 | Original direct all-to-all, with profile-specific devices and NET routes |
@@ -84,6 +84,15 @@ Concurrent stripes use separate internal P2P channels. Matching counters are sco
 to connections and cleared on release, so other channels' submission order cannot
 change a peer's counter. SlicedAR additionally allocates one message-sized scratch
 buffer, included in the memory precheck.
+
+RingAG keeps mixed local/NET send and receive operations in the same P2P group
+on `ipcCommStream`. The domain selects the execution stream; the actual peer's
+logical node and verified route still select IPC or NET transport. Splitting a
+step across IPC/NET streams and joining it can invert channel order across ranks
+and deadlock IPC handshakes. Generation and offline replay both reject cycles
+in the host-only RingAG DAG combined with stream FIFO order and cross-rank IPC
+rendezvous. This check uses the plan's real node identities, models no NET
+buffering or persistent compute executor, and does not replace GPU CI.
 
 The executor manages `FLAGCX_UNIRUNNER_TOPOLOGY_FILE` and the generated
 `FLAGCX_UNIRUNNER_ALGO_PATH`. The plan fingerprint salts cache identity. Missing or
