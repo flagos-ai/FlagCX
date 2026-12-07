@@ -117,10 +117,15 @@ if BuildExtension is not None:
 
             # -- Step 1: Build libflagcx.so, optionally with device bitcode --
             bitcode_arch = os.environ.get("FLAGCX_BITCODE_ARCH", "")
-            if bitcode_arch and adaptor not in ("nvidia", "iluvatar", "du", "musa", "ppu", "metax", "enflame"):
+            bitcode_platforms = {
+                name: name for name in
+                ("nvidia", "iluvatar", "du", "musa", "ppu", "metax", "enflame", "ascend")
+            }
+            bitcode_platforms["klx"] = "kunlunxin"
+            if bitcode_arch and adaptor not in bitcode_platforms:
                 raise RuntimeError(
                     "FLAGCX_BITCODE_ARCH is set but this build is for the "
-                    f"{adaptor} adaptor, which has no bindings/ir Makefile"
+                    f"{adaptor} adaptor, which has no wheel bitcode build route"
                 )
             requested_kernel_mode = os.environ.get("COMPILE_KERNEL", "")
             if bitcode_arch and requested_kernel_mode not in ("", "1"):
@@ -141,6 +146,7 @@ if BuildExtension is not None:
             # Forward additional env vars to make
             env_to_make = [
                 "DEVICE_HOME", "CCL_HOME", "HOST_CCL_HOME", "MPI_HOME", "UCX_HOME",
+                "XTDK_HOME", "SHMEM_HOME", "GDA_PROVIDER_HOME", "USE_SHMEM",
                 "USE_GLOO", "USE_BOOTSTRAP", "USE_MPI", "USE_UCX", "USE_IBUC",
                 "USE_SHMEM", "SHMEM_HOME",
             ]
@@ -172,8 +178,11 @@ if BuildExtension is not None:
                 subprocess.check_call([
                     sys.executable, os.path.join(ROOT_DIR, "tools", "device_ir_build_state.py"),
                     "verify", f"--build-dir={build_dir}",
-                    f"--platform={adaptor}", f"--arch={bitcode_arch}",
+                    f"--platform={bitcode_platforms[adaptor]}", f"--arch={bitcode_arch}",
                 ])
+                import json
+                with open(os.path.join(lib_dir, ".flagcx_device_build.json"), encoding="utf-8") as file:
+                    bitcode_manifest = json.load(file)
 
             # -- Step 2: Update library_dirs and rpath for the extension --
             for ext in self.extensions:
@@ -211,43 +220,36 @@ if BuildExtension is not None:
             payload = [src_so]
             headers = []
             if bitcode_bc:
-                payload.append(bitcode_bc)
+                # The verifier certifies the complete platform-specific file
+                # set, including both named Ascend modules and its vec alias.
+                for name in sorted(bitcode_manifest["files"]):
+                    path = os.path.join(build_dir, name)
+                    if name.startswith("lib/"):
+                        payload.append(path)
+                    else:
+                        headers.append(path)
                 payload.append(os.path.join(lib_dir, ".flagcx_device_build.json"))
-                header_dir = os.path.join(build_dir, "include")
-                manifest = os.path.join(header_dir, ".flagcx_device_headers")
-                if not os.path.isfile(manifest):
-                    raise RuntimeError(
-                        f"device bitcode header manifest is missing: {manifest}"
-                    )
-                with open(manifest, encoding="utf-8") as file:
-                    header_names = [line.strip() for line in file if line.strip()]
-                if not header_names:
-                    raise RuntimeError(
-                        f"device bitcode header manifest is empty: {manifest}"
-                    )
-                headers = [os.path.join(header_dir, name) for name in header_names]
-                if not headers:
-                    raise RuntimeError(f"device bitcode headers are missing from {header_dir}")
-                missing_headers = [path for path in headers if not os.path.isfile(path)]
-                if missing_headers:
-                    raise RuntimeError(
-                        "device bitcode headers are missing: "
-                        + ", ".join(missing_headers)
-                    )
 
             for base in (self.build_lib, os.path.join(ROOT_DIR, "src")):
                 dst_lib = os.path.join(base, "flagcx", "lib")
                 os.makedirs(dst_lib, exist_ok=True)
-                if not bitcode_bc:
-                    for name in ("libflagcx_device.bc", ".flagcx_device_build.json"):
-                        stale_bc = os.path.join(dst_lib, name)
-                        if os.path.isfile(stale_bc):
-                            os.remove(stale_bc)
+                selected_names = {os.path.basename(path) for path in payload}
+                for name in ("libflagcx_device.bc", "libflagcx_device.vec.bc",
+                             "libflagcx_device.cube.bc", "libflagcx_device-vec.bc",
+                             "libflagcx_device-cube.bc", ".flagcx_device_build.json"):
+                    stale_bc = os.path.join(dst_lib, name)
+                    if name not in selected_names and os.path.lexists(stale_bc):
+                        os.remove(stale_bc)
                 # Editable installs keep _C.so in-tree and reach the library
                 # through its $ORIGIN/lib rpath, so the source tree is not a
                 # convenience here — it is where the loader looks.
                 for path in payload:
                     print(f"[flagcx] Copying {path} -> {dst_lib}")
+                    destination = os.path.join(dst_lib, os.path.basename(path))
+                    if os.path.islink(destination):
+                        os.remove(destination)
+                    # Wheel installers need not preserve symlinks. Flatten
+                    # Ascend's default alias into an ordinary vec-content file.
                     shutil.copy2(path, dst_lib)
                 if not headers:
                     # These package include directories are generated by BC
@@ -274,6 +276,9 @@ if BuildExtension is not None:
                             os.remove(existing)
                     for path in headers:
                         print(f"[flagcx] Copying {path} -> {dst_inc}")
+                        destination = os.path.join(dst_inc, os.path.basename(path))
+                        if os.path.islink(destination):
+                            os.remove(destination)
                         shutil.copy2(path, dst_inc)
 else:
     BuildExtWithMake = None

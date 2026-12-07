@@ -37,7 +37,9 @@ LIBDIR := $(BUILDDIR)/lib
 INCLUDEDIR := $(BUILDDIR)/include
 
 FINAL_BC      := $(LIBDIR)/libflagcx_device.bc
-FINAL_CUBE_BC := $(LIBDIR)/libflagcx_device-cube.bc
+FINAL_VEC_BC  := $(LIBDIR)/libflagcx_device.vec.bc
+FINAL_CUBE_BC := $(LIBDIR)/libflagcx_device.cube.bc
+IR_OBSOLETE_ARTIFACTS := $(LIBDIR)/libflagcx_device-vec.bc $(LIBDIR)/libflagcx_device-cube.bc
 FINAL_LL      := $(OBJDIR)/libflagcx_device.ll
 FINAL_CUBE_LL := $(OBJDIR)/libflagcx_device-cube.ll
 COMPILE_STAMP := $(OBJDIR)/.compiled
@@ -130,7 +132,7 @@ $(COMPILE_STAMP): Makefile $(LLVM_SRC) $(SYMBOLS_FILE) \
 # no command to recreate it, and the disassembly checks would then fail on the
 # missing file. Both rules depend on the single stamp, so parallel builds
 # still run the compiler once.
-$(FINAL_BC): $(COMPILE_STAMP)
+$(FINAL_VEC_BC): $(COMPILE_STAMP)
 	cp $(STAGE_DIR)/device-vec.bc $@.tmp
 	mv -f $@.tmp $@
 
@@ -138,7 +140,21 @@ $(FINAL_CUBE_BC): $(COMPILE_STAMP)
 	cp $(STAGE_DIR)/device-cube.bc $@.tmp
 	mv -f $@.tmp $@
 
-$(FINAL_LL): $(FINAL_BC)
+# Keep the default entry relocatable and repair wrong aliases regardless of
+# their timestamp. Disassembly depends on vec itself, not the alias.
+$(FINAL_BC): $(FINAL_VEC_BC)
+	rm -f $@.tmp
+	ln -s $(notdir $(FINAL_VEC_BC)) $@.tmp
+	@if [ -L $@ ] && [ -d $@ ]; then rm -f $@; fi
+	mv -f $@.tmp $@
+
+.PHONY: ascend_alias_force
+ascend_alias_force:
+ifneq ($(shell test -L '$(FINAL_BC)' && test "$$(readlink '$(FINAL_BC)')" = '$(notdir $(FINAL_VEC_BC))' && echo valid),valid)
+$(FINAL_BC): ascend_alias_force
+endif
+
+$(FINAL_LL): $(FINAL_VEC_BC)
 	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
 $(FINAL_CUBE_LL): $(FINAL_CUBE_BC)
@@ -171,11 +187,12 @@ check_ir: $(FINAL_LL) $(FINAL_CUBE_LL)
 	@grep -q '__init_kfc_workspace_addr\.cube' $(FINAL_CUBE_LL) || { \
 		echo "Ascend Device IR cube module lacks the cube-core marker"; exit 1; }
 
-llvm_ir: $(FINAL_BC) $(FINAL_CUBE_BC) headers check_public_symbols check_ir
+llvm_ir: $(FINAL_BC) $(FINAL_VEC_BC) $(FINAL_CUBE_BC) headers check_public_symbols check_ir
 	@echo "LLVM IR and bitcode generated successfully:"
 	@echo "  SoC:               $(ASCEND_SOC)"
 	@echo "  Adaptor:           $(ADAPTOR_FLAG)"
-	@echo "  Final BC (AIV):    $(FINAL_BC)"
+	@echo "  Default BC (AIV):  $(FINAL_BC)"
+	@echo "  Final BC (AIV):    $(FINAL_VEC_BC)"
 	@echo "  Final BC (AIC):    $(FINAL_CUBE_BC)"
 	@echo "  Public Headers:    $(INCLUDEDIR)"
 
@@ -200,7 +217,7 @@ endif
 build: llvm_ir
 
 clean:
-	rm -rf $(OBJDIR) $(FINAL_BC) $(FINAL_CUBE_BC)
+	rm -rf $(OBJDIR) $(FINAL_BC) $(FINAL_VEC_BC) $(FINAL_CUBE_BC) $(IR_OBSOLETE_ARTIFACTS)
 	rm -f $(INCLUDEDIR)/flagcx_device_wrapper.h \
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 

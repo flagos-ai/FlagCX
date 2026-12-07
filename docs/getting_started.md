@@ -34,10 +34,53 @@ pip install . -v --no-build-isolation
 ```
 
 `FLAGCX_BITCODE_ARCH` (`sm_90`, `ivcore11`, `gfx906`, etc.) enables the BC build.
-The root Makefile passes its selected adaptor and CommTraits flags to the BC build.
-Without this variable, the wheel contains only the ordinary library.
+Supported adaptors are `nvidia`, `iluvatar`, `du`, `musa`, `ppu`, `metax`, `enflame`,
+`ascend`, and `klx` (KunlunXin). The root Makefile passes its selected adaptor and
+CommTraits flags to the BC build. Without this variable, the wheel contains only
+the ordinary library. Explicit `COMPILE_KERNEL=0` is incompatible with bitcode builds.
+
+For Ascend, use the CANN toolkit and its bisheng compiler:
+
+```shell
+FLAGCX_ADAPTOR=ascend FLAGCX_BITCODE_ARCH=Ascend910_9382 \
+DEVICE_HOME=/usr/local/Ascend/ascend-toolkit/latest \
+pip wheel . -v --no-deps --no-build-isolation -w dist
+```
+
+The default Ascend backend does not require SHMEM. To select ACLSHMEM, also set
+`USE_SHMEM=1` and `SHMEM_HOME=/path/to/ascend/shmem`; native helpers and IR then use
+the same backend and SoC.
+
+For KunlunXin, provide matching XTDK, XRE and XCCL installations:
+
+```shell
+FLAGCX_ADAPTOR=klx FLAGCX_BITCODE_ARCH=xpu3 \
+XTDK_HOME=/usr/local/xtdk DEVICE_HOME=/usr/local/xpu CCL_HOME=/usr/local/xccl \
+pip wheel . -v --no-deps --no-build-isolation -w dist
+```
+
+KunlunXin bitcode builds default to `USE_SHMEM=1` because IR requires XSHMEM from
+XCCL; an explicit `USE_SHMEM=0` is rejected. Ordinary native builds retain their
+existing backend default. `DEVICE_BITCODE_ARCH` selects the native and IR
+architecture; a conflicting explicit `XPU_ARCH` is rejected. The default XTDK root
+is `/usr/local/xtdk` for both build paths. These settings do not certify additional
+XPU architectures beyond the toolchain/device being tested.
 
 The files land in the package as `flagcx/lib/libflagcx_device.bc` and `flagcx/include/*.h`.
+Ascend also publishes both named core modules:
+
+```text
+build/lib/libflagcx_device.vec.bc                  # AIV
+build/lib/libflagcx_device.cube.bc                 # AIC
+build/lib/libflagcx_device.bc -> libflagcx_device.vec.bc
+```
+
+The build-tree default is a relative symlink. Wheels and editable-install payloads
+contain both named modules and a regular `libflagcx_device.bc` with identical vec
+contents, so installation does not depend on preserving symlinks. The default TLE
+path selects vec only; including cube does not imply TLE can load it. Validate the
+packaged headers, LLVM compatibility and loader/link path on the target CANN or
+XTDK environment before using them with a consumer.
 
 **Device bitcode cache and packaging:**
 
@@ -60,8 +103,9 @@ A -> B -> A, rebuilds the IR pipeline. Use separate `BUILDDIR` directories for c
 builds of different configurations. These Make/POSIX shell cache rules require no Python
 interpreter. Native-library configuration also tracks SDK and compiler identity.
 
-Missing final bitcode is restored from retained intermediates. Ascend regenerates both
-core modules if either required staging module is missing. Compiler/LLVM outputs and
+Missing final bitcode is restored from retained intermediates. Ascend also repairs a
+missing or incorrect default-to-vec symlink, and regenerates both core modules if
+either required staging module is missing. Compiler/LLVM outputs and
 success records are published only after successful generation and validation, so failed
 pipelines retry on the next build. Included headers remain tracked by compiler dependency
 files. SDK symlinks are resolved to their actual paths; for an unversioned SDK replaced
@@ -72,8 +116,9 @@ identity and bitcode/header checksums. Root builds bind it to the native `.build
 Wheel packaging uses its existing Python interpreter to verify the requested platform,
 architecture, native configuration, consumer headers, and payload checksums, then packages
 `flagcx/lib/.flagcx_device_build.json` with SHA-256 checksums alongside the bitcode.
-Headers-only builds do not certify a wheel payload. This does not add wheel support for
-platforms that `setup.py` does not already support.
+Headers-only builds do not certify a wheel payload. Packaging reads the verified file
+list, checks both Ascend modules and the default alias, and removes obsolete optional
+payloads when switching platforms or building a plain wheel.
 
 **Option B — C++ library (make):**
 

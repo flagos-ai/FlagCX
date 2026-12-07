@@ -1,6 +1,8 @@
 """Exercise real Device IR Make rules with configuration-marked tool substitutes."""
 import ast
 import contextlib
+import csv
+import hashlib
 import io
 import json
 import multiprocessing
@@ -13,6 +15,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / "tools/device_ir_build_state.py"
@@ -64,6 +67,8 @@ if compile_step:
         suffix = '.' + core if core else ''
         text = '; metadata=' + json.dumps(metadata) + '\n'
         text += 'target triple = "' + triple + '"\n'
+        if platform == 'ppu':
+            text += 'attributes #0 = { "target-cpu"="' + arch + '" }\n'
         for symbol in symbols:
             if symbol and not symbol.startswith('#'):
                 result = 'void'
@@ -283,6 +288,49 @@ class DeviceIrCacheTest(unittest.TestCase):
         self.assertEqual(len(self.calls("compile")), 4)
         self.verify("ascend", "Ascend910_9382")
 
+    def test_ascend_named_modules_default_alias_and_cache_recovery(self):
+        self.make("ascend")
+        lib = self.build / "lib"
+        alias = lib / "libflagcx_device.bc"
+        vector = lib / "libflagcx_device.vec.bc"
+        cube = lib / "libflagcx_device.cube.bc"
+        self.assertEqual(os.readlink(alias), vector.name)
+        self.assertIn(".vector(", vector.read_text())
+        self.assertIn(".cube(", cube.read_text())
+        self.verify("ascend", "Ascend910_9382")
+        record = json.loads((lib / ".flagcx_device_build.json").read_text())["files"]
+        self.assertEqual(record["lib/" + alias.name], record["lib/" + vector.name])
+        for artifact in (alias, vector, cube):
+            artifact.unlink()
+            self.make("ascend")
+            self.verify("ascend", "Ascend910_9382")
+            self.assertEqual(os.readlink(alias), vector.name)
+            self.assertEqual(len(self.calls("compile")), 1)
+
+        outside = self.directory / "outside.bc"
+        outside.write_bytes(vector.read_bytes())
+        for target in (cube.name, str(vector), "missing.bc", str(outside), str(self.directory)):
+            with self.subTest(alias_target=target):
+                alias.unlink()
+                alias.symlink_to(target)
+                self.verify("ascend", "Ascend910_9382", check=False)
+                self.make("ascend")
+                self.assertEqual(os.readlink(alias), vector.name)
+                self.verify("ascend", "Ascend910_9382")
+                self.assertEqual(len(self.calls("compile")), 1)
+        alias.unlink()
+        alias.write_bytes(vector.read_bytes())
+        self.verify("ascend", "Ascend910_9382", check=False)
+        for name in ("libflagcx_device-vec.bc", "libflagcx_device-cube.bc"):
+            (lib / name).write_text("legacy")
+        self.make("ascend")
+        self.assertTrue(alias.is_symlink())
+        self.assertFalse(list(lib.glob("libflagcx_device-*.bc")))
+        # A correctly named alias must not allow its target to escape the build.
+        vector.unlink()
+        vector.symlink_to(outside)
+        self.verify("ascend", "Ascend910_9382", check=False)
+
     def test_payload_checks_and_header_only_disabled_paths(self):
         for platform in SPECS:
             self.make(platform, target="headers")
@@ -297,6 +345,77 @@ class DeviceIrCacheTest(unittest.TestCase):
         self.make("metax")
         (self.build / ".build-config").write_text("another native configuration\n")
         self.verify("metax", "xcore1000", check=False)
+
+    def test_kunlunxin_root_bitcode_route_selects_xshmem(self):
+        for target, extra, shmem in (("all", (), False),
+                                     ("device_bitcode", (), True),
+                                     ("device_bitcode", ("USE_SHMEM=1",), True)):
+            with self.subTest(target=target, extra=extra):
+                result = subprocess.run(
+                    ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
+                     f"BUILDDIR={self.build}", "DEVICE_BITCODE_ARCH=xpu3", *extra, target],
+                    capture_output=True, text=True)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                flags = next(line for line in result.stdout.splitlines()
+                             if line.startswith("ADAPTOR_FLAG :="))
+                self.assertEqual("-DFLAGCX_COMM_TRAITS_SHMEM" in flags, shmem)
+                helpers = next(line for line in result.stdout.splitlines()
+                               if line.startswith("PLATFORM_KERNEL_SRCS :="))
+                self.assertEqual("device_api_host_helpers.xpu" in helpers, shmem)
+                self.assertIn("DEVICE_BITCODE_DIR := kunlunxin", result.stdout)
+                self.assertIn("DEVICE_BITCODE_ARCH_ARG := XPU_ARCH=xpu3", result.stdout)
+        rejected = subprocess.run(
+            ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1", "USE_SHMEM=0",
+             "DEVICE_BITCODE_ARCH=xpu3", "device_bitcode"], capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("requires USE_SHMEM=1", rejected.stderr)
+
+    def test_kunlunxin_native_and_ir_share_architecture_and_sdk(self):
+        for extra, arch in (((), "xpu3"), (("DEVICE_BITCODE_ARCH=xpu2",), "xpu2"),
+                            (("XPU_ARCH=xpu2",), "xpu2")):
+            with self.subTest(extra=extra):
+                target = "device_bitcode" if any(arg.startswith("DEVICE_BITCODE_ARCH=")
+                                               for arg in extra) else "all"
+                result = subprocess.run(
+                    ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
+                     f"BUILDDIR={self.build}", "XTDK_HOME=/fixture/xtdk", *extra, target],
+                    capture_output=True, text=True)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                flags = next(line for line in result.stdout.splitlines()
+                             if line.startswith("DEVICE_COMPILE_FLAG :="))
+                self.assertIn("--xpu-arch=" + arch + " ", flags)
+                self.assertIn("DEVICE_COMPILER := /fixture/xtdk/bin/clang++", result.stdout)
+
+        for extra in (("XPU_ARCH=xpu2",), ("XPU_ARCH=",),
+                      ("DEVICE_BITCODE_ARCH=xpu2 xpu3",)):
+            result = subprocess.run(
+                ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
+                 "DEVICE_BITCODE_ARCH=xpu3", *extra, "device_bitcode"],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertRegex(result.stderr, "must (match|select a single)")
+
+        # Skip native compilation, but execute the actual root recursive IR
+        # recipe and real IR rules with substituted SDK tools.
+        xtdk = self.directory / "xtdk"
+        (xtdk / "bin").mkdir(parents=True)
+        for name in ("clang++", "opt", "llvm-as", "llvm-dis"):
+            (xtdk / "bin" / name).symlink_to(self.tool)
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-j4", "-C", str(ROOT), "-o", "all",
+             "USE_KUNLUNXIN=1", "DEVICE_BITCODE_ARCH=xpu3",
+             f"BUILDDIR={self.build}", f"XTDK_HOME={xtdk}",
+             "DEVICE_HOME=/fixture/xre", "CCL_HOME=/fixture/xccl", "device_bitcode"],
+            env={**os.environ, "TEST_PLATFORM": "kunlunxin", "CALL_LOG": str(self.log),
+                 "PUBLIC_SYMBOLS": str(ROOT / "bindings/ir/public_symbols.txt"),
+                 "KLX_SPECIAL_SYMBOLS": str(ROOT / "bindings/ir/kunlunxin/special_symbols.txt"),
+                 "EXTRA_HEADER": str(self.header)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.verify("kunlunxin", "xpu3")
+        args = self.calls("compile")[-1]["args"]
+        for value in ("--xpu-arch=xpu3", "-I/fixture/xre/include", "-I/fixture/xccl/include",
+                      "-DFLAGCX_COMM_TRAITS_SHMEM"):
+            self.assertIn(value, args)
 
     def test_enflame_native_architectures_match_the_bitcode_target(self):
         cases = (
@@ -419,6 +538,8 @@ fi
                     module = self.directory / key
                     suffix = "." + core if core else ""
                     content = f'target triple = "{triples[platform]}"\n'
+                    if platform == "ppu":
+                        content += 'attributes #0 = { "target-cpu"="ppu001" }\n'
                     for name in platform_symbols:
                         if not name or name.startswith("#"):
                             continue
@@ -459,15 +580,15 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(forbidden.exists())
 
-    def test_wheel_payload_follows_last_architecture_and_backend(self):
+    def wheel_builder(self, adaptor="nvidia", make_callback=None):
         # Execute the packaging method; only native make/Torch compilation are
         # stubbed. IR rules and the payload validator run normally.
         definition = next(node for node in ast.walk(ast.parse((ROOT / "setup.py").read_text()))
                           if isinstance(node, ast.ClassDef) and node.name == "BuildExtWithMake")
-        (self.directory / "tools").mkdir()
+        (self.directory / "tools").mkdir(exist_ok=True)
         shutil.copyfile(STATE, self.directory / "tools/device_ir_build_state.py")
         json_dir = self.directory / "json"
-        (json_dir / "nlohmann").mkdir(parents=True)
+        (json_dir / "nlohmann").mkdir(parents=True, exist_ok=True)
         (json_dir / "nlohmann/json.hpp").touch()
 
         class Base:
@@ -475,17 +596,154 @@ fi
                 pass
 
         def check_call(command):
-            if command[0] != "make":
+            if command[0] == "make":
+                if make_callback:
+                    make_callback(command)
+            else:
                 subprocess.check_call(command)
 
         namespace = dict(BuildExtension=Base, ROOT_DIR=str(self.directory),
                          JSON_INCLUDE_DIR=str(json_dir), VENDORED_JSON_INCLUDE_DIR=str(json_dir),
-                         adaptor="nvidia", adaptor_make_flag="USE_NVIDIA", os=os, shutil=shutil,
+                         adaptor=adaptor, adaptor_make_flag="USE_" + {
+                             "klx": "KUNLUNXIN"}.get(adaptor, adaptor.upper()), os=os, shutil=shutil,
                          multiprocessing=multiprocessing, subprocess=SimpleNamespace(check_call=check_call))
         exec(compile(ast.Module(body=[definition], type_ignores=[]), "setup.py", "exec"), namespace)
         builder = namespace["BuildExtWithMake"]()
         builder.extensions = []
         builder.build_lib = str(self.directory / "wheel")
+        return builder
+
+    def test_wheel_new_adaptors_reach_bitcode_and_canonical_verifier(self):
+        for adaptor, platform in (("ascend", "ascend"), ("klx", "kunlunxin")):
+            with self.subTest(adaptor=adaptor):
+                commands = []
+                builder = self.wheel_builder(adaptor, commands.append)
+                arch = SPECS[platform][2]
+                # Existing Make rules provide the payload while the root call
+                # is recorded to test argument forwarding independently.
+                self.make(platform)
+                (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+                with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch,
+                                     XTDK_HOME="/fixture/xtdk", SHMEM_HOME="/fixture/shmem",
+                                     USE_SHMEM="1"), contextlib.redirect_stdout(io.StringIO()):
+                    builder.build_extensions()
+                self.assertIn("device_bitcode", commands[0])
+                self.assertIn("USE_" + ("KUNLUNXIN" if adaptor == "klx" else "ASCEND") + "=1", commands[0])
+                self.assertIn("DEVICE_BITCODE_ARCH=" + arch, commands[0])
+                for value in ("XTDK_HOME=/fixture/xtdk", "SHMEM_HOME=/fixture/shmem", "USE_SHMEM=1"):
+                    self.assertIn(value, commands[0])
+                for base in (self.directory / "wheel", self.directory / "src"):
+                    package = base / "flagcx"
+                    metadata = json.loads((package / "lib/.flagcx_device_build.json").read_text())
+                    for name, expected in metadata["files"].items():
+                        artifact = package / name
+                        self.assertFalse(artifact.is_symlink())
+                        self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), expected)
+                    modules = {path.name for path in (package / "lib").glob("*.bc")}
+                    expected_modules = {"libflagcx_device.bc"}
+                    if adaptor == "ascend":
+                        expected_modules.update({"libflagcx_device.vec.bc", "libflagcx_device.cube.bc"})
+                    self.assertEqual(modules, expected_modules)
+
+    def test_wheel_platform_and_plain_transitions_remove_stale_artifacts(self):
+        outside = self.directory / "old-link-target"
+        outside.write_bytes(b"preserve old link target")
+        for adaptor, backend in (("ascend", "SHMEM"), ("klx", "SHMEM"),
+                                 ("klx", ""), ("ascend", "DEFAULT")):
+            platform = "kunlunxin" if adaptor == "klx" else adaptor
+            arch = SPECS[platform][2] if backend else ""
+            builder = self.wheel_builder(adaptor)
+            if arch:
+                self.make(platform, {"ADAPTOR_FLAG": "-DFLAGCX_COMM_TRAITS_" + backend})
+            (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+            for base in (self.directory / "wheel", self.directory / "src"):
+                lib = base / "flagcx/lib"
+                lib.mkdir(parents=True, exist_ok=True)
+                for name in ("libflagcx_device.bc", "libflagcx_device.cube.bc",
+                             "libflagcx_device-vec.bc", "libflagcx_device-cube.bc"):
+                    path = lib / name
+                    path.unlink(missing_ok=True)
+                    path.symlink_to(outside if name == "libflagcx_device.bc" else "missing.bc")
+            with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                builder.build_extensions()
+            self.assertEqual(outside.read_bytes(), b"preserve old link target")
+            for base in (self.directory / "wheel", self.directory / "src"):
+                package = base / "flagcx"
+                expected = {"libflagcx.so"}
+                headers = set()
+                if arch:
+                    metadata = json.loads((package / "lib/.flagcx_device_build.json").read_text())
+                    expected |= {Path(name).name for name in metadata["files"] if name.startswith("lib/")}
+                    expected.add(".flagcx_device_build.json")
+                    headers = {Path(name).name for name in metadata["files"] if name.startswith("include/")}
+                self.assertEqual({path.name for path in (package / "lib").iterdir()}, expected)
+                self.assertEqual({path.name for path in (package / "include").iterdir()}, headers)
+
+    def test_wheel_rejects_invalid_ascend_payload_before_copy(self):
+        self.make("ascend")
+        (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+        builder = self.wheel_builder("ascend")
+        cube = self.build / "lib/libflagcx_device.cube.bc"
+        original = cube.read_bytes()
+        for invalid in (None, b"tampered"):
+            if invalid is None:
+                cube.unlink()
+            else:
+                cube.write_bytes(invalid)
+            with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=SPECS["ascend"][2]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                builder.build_extensions()
+            self.assertFalse((self.directory / "wheel/flagcx/lib").exists())
+            cube.write_bytes(original)
+
+    def test_ascend_wheel_archive_and_installed_default_match_vec(self):
+        # Use the real packaging method and the project's package-data rules;
+        # only native/Torch compilation is substituted for this CPU fixture.
+        self.make("ascend")
+        (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+        builder = self.wheel_builder("ascend")
+        with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=SPECS["ascend"][2]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            builder.build_extensions()
+        (self.directory / "src/flagcx/__init__.py").touch()
+        setup_call = next(node.value for node in ast.parse((ROOT / "setup.py").read_text()).body
+                          if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                          and isinstance(node.value.func, ast.Name) and node.value.func.id == "setup")
+        keywords = {item.arg: ast.literal_eval(item.value) for item in setup_call.keywords
+                    if item.arg in ("package_dir", "packages", "package_data")}
+        fixture = self.directory / "setup.py"
+        fixture.write_text("from setuptools import setup\nsetup(name='flagcx', version='0.0.0', **" +
+                           repr(keywords) + ")\n")
+        result = subprocess.run([sys.executable, str(fixture), "bdist_wheel"],
+                                cwd=self.directory, capture_output=True, text=True)
+        if result.returncode and "invalid command 'bdist_wheel'" in result.stderr:
+            self.skipTest("wheel build command is unavailable in this test environment")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = next((self.directory / "dist").glob("*.whl"))
+        with zipfile.ZipFile(archive) as wheel:
+            record = next(name for name in wheel.namelist() if name.endswith(".dist-info/RECORD"))
+            recorded = {row[0] for row in csv.reader(io.StringIO(wheel.read(record).decode()))}
+            metadata = json.loads(wheel.read("flagcx/lib/.flagcx_device_build.json"))
+            for name, expected in metadata["files"].items():
+                member = "flagcx/" + name
+                self.assertIn(member, recorded)
+                self.assertEqual(hashlib.sha256(wheel.read(member)).hexdigest(), expected)
+            self.assertEqual(wheel.read("flagcx/lib/libflagcx_device.bc"),
+                             wheel.read("flagcx/lib/libflagcx_device.vec.bc"))
+        installed = self.directory / "installed"
+        result = subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
+                                 "--no-compile", "--disable-pip-version-check", "--target", str(installed),
+                                 str(archive)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name, expected in metadata["files"].items():
+            artifact = installed / "flagcx" / name
+            self.assertFalse(artifact.is_symlink())
+            self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), expected)
+
+    def test_wheel_payload_follows_last_architecture_and_backend(self):
+        builder = self.wheel_builder()
         for arch, backend in (("sm_80", "DEFAULT"), ("sm_90", "CCL"), ("sm_80", "SHMEM")):
             self.make("nvidia", {"BITCODE_LIB_ARCH": arch,
                                 "ADAPTOR_FLAG": "-DUSE_NVIDIA_ADAPTOR -DFLAGCX_COMM_TRAITS_" + backend})

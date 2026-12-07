@@ -63,7 +63,10 @@ def verify(args):
     names = (build / "include/.flagcx_device_headers").read_text().splitlines()
     expected = {"lib/libflagcx_device.bc"} | {"include/" + name for name in names}
     if args.platform == "ascend":
-        expected.add("lib/libflagcx_device-cube.bc")
+        expected.update({"lib/libflagcx_device.vec.bc", "lib/libflagcx_device.cube.bc"})
+        alias = build / "lib/libflagcx_device.bc"
+        if not alias.is_symlink() or os.readlink(alias) != "libflagcx_device.vec.bc":
+            raise ValueError("Ascend default bitcode must be a relative symlink to libflagcx_device.vec.bc")
     if not names or set(files) != expected:
         raise ValueError("Device IR payload/header manifest is incomplete or outdated")
     payload = {}

@@ -54,6 +54,15 @@ ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
   ifeq ($(USE_ENFLAME),1)
     override ENFLAME_DEVICE_API := 1
   endif
+  # KunlunXin IR requires XSHMEM and matching native host helpers.
+  ifeq ($(USE_KUNLUNXIN),1)
+    ifneq ($(origin USE_SHMEM),undefined)
+      ifneq ($(USE_SHMEM),1)
+        $(error KunlunXin device_bitcode requires USE_SHMEM=1)
+      endif
+    endif
+    USE_SHMEM := 1
+  endif
 else
   COMPILE_KERNEL ?= 0
 endif
@@ -515,6 +524,9 @@ else ifeq ($(USE_ASCEND),1)
 else ifeq ($(USE_ENFLAME),1)
   DEVICE_BITCODE_DIR := enflame
   DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_KUNLUNXIN),1)
+  DEVICE_BITCODE_DIR := kunlunxin
+  DEVICE_BITCODE_ARCH_ARG := XPU_ARCH=$(DEVICE_BITCODE_ARCH)
 endif
 
 ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
@@ -528,7 +540,7 @@ endif
 
 .PHONY: device_bitcode
 device_bitcode: all
-	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
+	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) $(if $(XTDK_HOME),XTDK_HOME='$(XTDK_HOME)') IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
 
 print_var:
 	@echo "USE_KUNLUNXIN : $(USE_KUNLUNXIN)"

@@ -10,6 +10,7 @@ IR_STATE := sh $(call ir_quote,$(IR_STATE_TOOL))
 IR_RUN = $(IR_STATE) run --output $(call ir_quote,$@) --
 IR_CONFIG_FILE := $(abspath $(BUILDDIR))/obj/llvm_ir/.config
 IR_BUILD_MANIFEST := $(LIBDIR)/.flagcx_device_build
+IR_ARTIFACTS := $(strip $(FINAL_BC) $(FINAL_VEC_BC) $(FINAL_CUBE_BC))
 IR_DEPFILE := $(OBJDIR)/libflagcx_device.d
 IR_DEPFLAGS := -MMD -MP -MF $(IR_DEPFILE) -MT $(IR_INPUT_BC)
 
@@ -45,8 +46,8 @@ $(error Failed to fingerprint the Device IR configuration)
 endif
 IR_CONFIG_CHANGED := $(shell $(IR_STATE) matches --state $(call ir_quote,$(IR_CONFIG_FILE)) --expected $(IR_CONFIG_SIGNATURE) || echo 1)
 IR_PIPELINE_TARGETS := $(sort $(IR_INPUT_BC) $(UNOPTIMIZED_BC) $(STRIPPED_LL) \
-  $(STRIPPED_BC) $(OPTIMIZED_BC) $(LLVM_IR_FILE) $(FINAL_BC) \
-  $(COMPILE_STAMP) $(FINAL_CUBE_BC) $(FINAL_LL) $(FINAL_CUBE_LL))
+  $(STRIPPED_BC) $(OPTIMIZED_BC) $(LLVM_IR_FILE) $(IR_ARTIFACTS) \
+  $(COMPILE_STAMP) $(FINAL_LL) $(FINAL_CUBE_LL))
 
 .PHONY: ir_config_force ir_prepare ir_publish
 ir_config_force:
@@ -67,16 +68,17 @@ endif
 # target alone does not certify a payload; llvm_ir publishes it after checks.
 ir_prepare:
 	@$(IR_STATE) invalidate --manifest $(call ir_quote,$(IR_BUILD_MANIFEST))
+	$(if $(IR_OBSOLETE_ARTIFACTS),@rm -f $(foreach file,$(IR_OBSOLETE_ARTIFACTS),$(call ir_quote,$(file))))
 
 $(IR_PIPELINE_TARGETS): $(IR_CONFIG_FILE) | ir_prepare
 
-ir_publish: $(FINAL_BC) $(FINAL_CUBE_BC) headers check_public_symbols $(IR_CHECK_TARGETS)
+ir_publish: $(IR_ARTIFACTS) headers check_public_symbols $(IR_CHECK_TARGETS)
 	@$(IR_STATE) publish --state $(call ir_quote,$(IR_CONFIG_FILE)) \
 	  --expected $(IR_CONFIG_SIGNATURE) --manifest $(call ir_quote,$(IR_BUILD_MANIFEST)) \
 	  --build-dir $(call ir_quote,$(abspath $(BUILDDIR))) \
 	  --headers $(call ir_quote,$(IR_HEADER_MANIFEST)) \
 	  --native-config $(call ir_quote,$(IR_NATIVE_CONFIG)) \
-	  $(foreach file,$(FINAL_BC) $(FINAL_CUBE_BC),--artifact $(call ir_quote,$(file)))
+	  $(foreach file,$(IR_ARTIFACTS),--artifact $(call ir_quote,$(file)))
 
 llvm_ir: ir_publish
 endif

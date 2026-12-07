@@ -13,13 +13,26 @@ DEVICE_PLATFORM := KLX
 # XPU (XTDK) clang toolchain: compiles the .xpu device sources
 # ($(PLATFORM_KERNEL_DIR)/*.xpu) for the library build, and the test kernels
 # under test/kernel/klx. The host .cc sources still go through g++.
-XTDK_HOME ?= /workspace/my_flagcx/xtdk-llvm15-ubuntu2004_x86_64
+XTDK_HOME ?= /usr/local/xtdk
 DEVICE_COMPILER := $(XTDK_HOME)/bin/clang++
+# Use one architecture for native kernels and the optional bitcode build.
+XPU_ARCH ?= $(if $(strip $(DEVICE_BITCODE_ARCH)),$(DEVICE_BITCODE_ARCH),xpu3)
+ifneq ($(words $(XPU_ARCH)),1)
+  $(error XPU_ARCH must select a single KunlunXin architecture)
+endif
+ifneq ($(strip $(DEVICE_BITCODE_ARCH)),)
+  ifneq ($(words $(DEVICE_BITCODE_ARCH)),1)
+    $(error DEVICE_BITCODE_ARCH must select a single KunlunXin architecture)
+  endif
+  ifneq ($(XPU_ARCH),$(DEVICE_BITCODE_ARCH))
+    $(error XPU_ARCH must match DEVICE_BITCODE_ARCH)
+  endif
+endif
 # The root kernel rule (Makefile: $(OBJDIR)/%.o: %.$(DEVICE_FILE_EXTENSION))
 # passes DEVICE_COMPILE_FLAG verbatim and adds no -c of its own, so -c must be
 # here or clang++ would try to LINK each .xpu into an executable. --xpu-arch
-# selects P800 (xpu3); -fPIC because these objects land in libflagcx.so.
-DEVICE_COMPILE_FLAG := -c --xpu-arch=xpu3 -std=c++17 -O2 -fno-builtin \
+# defaults to P800 (xpu3); -fPIC because these objects land in libflagcx.so.
+DEVICE_COMPILE_FLAG := -c --xpu-arch=$(XPU_ARCH) -std=c++17 -O2 -fno-builtin \
     --target=x86_64-linux-gnu -fPIC -MMD -MP
 DEVICE_LINK_FLAG :=
 # XTDK clang has no nvcc-style `-dlink` separate device-link step: each .xpu
