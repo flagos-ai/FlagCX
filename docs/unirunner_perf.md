@@ -342,8 +342,17 @@ graph compatibility and GPU/GDR performance still require hardware CI.
 
 ### UniRunner connection preparation
 
+After materializing a cached DAG or building a new DAG, the runtime creates a
+dedicated NET stream if the DAG contains NET-domain P2P nodes. Cache hits and
+fused DAGs use the same preparation; an existing stream is reused and IPC-only
+DAGs do not allocate one. This happens before connections, cross-domain completion
+events and persistent RED launch. Stream creation errors propagate, and normal
+invocation cleanup synchronizes and destroys the owned NET stream.
+
 Host DAG execution prebuilds connections whenever the actual DAG contains P2P
-nodes, including SlicedAR without a separate NET stream. It deduplicates edges
+nodes. A NET-domain P2P node without a NET stream fails preparation through the
+existing collective status convergence before connection setup or RED launch.
+Connection preparation deduplicates edges
 through the transport's channel/direction masks, waits for asynchronous NET
 connection/registration and IPC import completion, verifies connectors, and
 warms cached user-buffer registrations before launching persistent RED work.

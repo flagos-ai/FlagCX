@@ -16,12 +16,16 @@ STUBS = r'''
 #include <set>
 #define COMPILE_KERNEL_HOST
 #define USE_PPU_ADAPTOR
-enum flagcxResult_t {flagcxSuccess,flagcxInternalError,flagcxSystemError,flagcxNotSupported,flagcxUnhandledDeviceError};
+enum flagcxResult_t {flagcxSuccess,flagcxInternalError,flagcxSystemError,flagcxNotSupported,flagcxUnhandledDeviceError,
+                    flagcxInvalidArgument,flagcxInvalidUsage};
 #define FLAGCXCHECK(x) do{auto r=(x);if(r!=flagcxSuccess)return r;}while(0)
 #define TRACE(...) do{}while(0)
+#define WARN(...) do{++warnings;}while(0)
+int warnings=0;
 bool debugOn=false;
 #include "setup_trace.h"
 constexpr int uniRunnerDagNodeTypeP2p=1,uniRunnerDagNodeTypeRed=2;
+constexpr int uniRunnerDagCommIpc=0,uniRunnerDagCommNet=1;
 constexpr int flagcxDevicePrimSend=1,TRANSPORT_NET=2,flagcxEventDisableTiming=0;
 struct Op {int type,peerRank;size_t count;int datatype;void*addr;int channelId=0;};
 struct Node {int nodeType;struct {struct {int numOps;Op*ops;}p2p;}nodeData;
@@ -40,6 +44,8 @@ using flagcxHeteroComm_t=Hcomm*;
 struct Comm{};using flagcxComm_t=Comm*;
 struct uniRunnerStaticExecutorSchedule {int numRedBlocks=1,numNetRedTasks=1,numNetRedBlocks=1;};
 bool red=false,failInit=false,failSetup=false,incomplete=false,failRegistration=false;
+bool failStream=false,failEvent=false;
+int streams=0,events=0;
 int initCalls=0,setupCalls=0,registrations=0,launches=0,reserves=0,convergences=0,remoteFailureAt=0;
 std::vector<std::string> order;std::set<void*> registeredBuffers;
 void allocation(const char*name){assert(!red);order.push_back(name);}
@@ -62,7 +68,12 @@ flagcxResult_t flagcxNetRegisterBuffer(Hcomm*,const void*addr,size_t,Connector**
  if(registeredBuffers.insert(const_cast<void*>(addr)).second)++registrations;
  *registered=1;*handle=(void*)1;return flagcxSuccess;}
 template<class T> flagcxResult_t flagcxCalloc(T**p,size_t n){allocation("calloc");*p=(T*)calloc(n,sizeof(T));return flagcxSuccess;}
-struct Adaptor{flagcxResult_t eventCreate(void**p,int){allocation("event");*p=(void*)1;return flagcxSuccess;}}adaptor;
+struct Adaptor{
+ flagcxResult_t streamCreate(void**p){allocation("net-stream");++streams;
+  if(failStream)return flagcxSystemError;*p=(void*)1;return flagcxSuccess;}
+ flagcxResult_t eventCreate(void**p,int){allocation("event");++events;
+  if(failEvent)return flagcxSystemError;*p=(void*)1;return flagcxSuccess;}
+}adaptor;
 Adaptor*deviceAdaptor=&adaptor;
 flagcxResult_t prepareStaticRedExecution(Hcomm*,uniRunnerStaticExecutorSchedule*,size_t*triggers,size_t*blocks){
  allocation("executor");*triggers=1;*blocks=1;return flagcxSuccess;}
@@ -107,6 +118,40 @@ int main(){
  int before=initCalls,beforeSetup=setupCalls,beforeReserve=reserves;
  assert(runStaticHostRed(&comm)==flagcxSuccess);
  assert(initCalls==before && setupCalls==beforeSetup && reserves==beforeReserve);
+ // IPC -> NET -> IPC dependencies need both cross-domain completion events.
+ Node mixed[3]={};int parent0=0,parent1=1;
+ for(auto&node:mixed){node.nodeType=uniRunnerDagNodeTypeP2p;node.nodeData.p2p={1,ops};}
+ mixed[1].commDomain=uniRunnerDagCommNet;mixed[1].numParents=1;mixed[1].parents=&parent0;
+ mixed[2].numParents=1;mixed[2].parents=&parent1;
+ state.dagNodes=mixed;state.numDagNodes=3;state.netCommStream=nullptr;
+ before=launches;beforeSetup=setupCalls;beforeReserve=reserves;
+ int beforeInit=initCalls,beforeRegistrations=registrations,beforeEvents=events;
+ convergences=0;
+ assert(runStaticHostRed(&comm,&consensus)==flagcxInvalidUsage);
+ assert(warnings==1 && launches==before && convergences>0 && !red);
+ assert(initCalls==beforeInit && setupCalls==beforeSetup && reserves==beforeReserve);
+ assert(registrations==beforeRegistrations && events==beforeEvents);
+ // A stream creation error propagates without accepting GPU work.
+ failStream=true;
+ assert(prepareUniRunnerDagStreams(&state)==flagcxSystemError);
+ assert(state.netCommStream==nullptr && launches==before && !red);
+ failStream=false;
+ assert(prepareUniRunnerDagStreams(&state)==flagcxSuccess && state.netCommStream!=nullptr);
+ int beforeStreams=streams;
+ assert(prepareUniRunnerDagStreams(&state)==flagcxSuccess && streams==beforeStreams);
+ order.clear();peer1=Peer{};
+ assert(runStaticHostRed(&comm,&consensus)==flagcxSuccess);
+ assert(launches==before+1 && events==beforeEvents+2 && !red);
+ assert(state.numDagCompletionEvents==3 && state.dagCompletionEvents[0]!=nullptr);
+ assert(state.dagCompletionEvents[1]!=nullptr && state.dagCompletionEvents[2]==nullptr);
+ assert(order[order.size()-2]=="launch" && order.back()=="submit");
+ free(state.dagCompletionEvents);state.dagCompletionEvents=nullptr;state.numDagCompletionEvents=0;
+ // Completion event failure must also stop before launching RED.
+ before=launches;failEvent=true;
+ assert(runStaticHostRed(&comm,&consensus)==flagcxSystemError);
+ assert(launches==before && !red);
+ free(state.dagCompletionEvents);state.dagCompletionEvents=nullptr;state.numDagCompletionEvents=0;
+ failEvent=false;
  // The trace helper must preserve errors and skip logging in normal runs.
  assert(flagcxSetupCall(0,1,2,"recv","failure",[]{return flagcxSystemError;})==flagcxSystemError);
  bool started=false;void*connection=nullptr;
@@ -122,10 +167,12 @@ class ConnectionPreparationTest(unittest.TestCase):
         source=(ROOT/'flagcx/runner/uni_runner_impl.cc').read_text()
         start=source.index('static flagcxResult_t\nprepareUniRunnerP2pConnections(')
         end=source.index('static flagcxResult_t recoverFailedStaticCollectiveLaunch',start)
+        helper_start=source.index('static flagcxResult_t\nprepareUniRunnerDagStreams(')
+        streams=source[helper_start:source.index('\n}',helper_start)+2]
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             (root/'debug.h').write_text('#pragma once\n#include <cstdio>\nconstexpr int FLAGCX_NET=1,FLAGCX_P2P=2;\n#define INFO(flags,...) do{if(debugOn){std::printf(__VA_ARGS__);std::puts("");}}while(0)\n')
-            (root/'runner.cpp').write_text(STUBS+source[start:end]+MAIN)
+            (root/'runner.cpp').write_text(STUBS+streams+source[start:end]+MAIN)
             compiled=subprocess.run(['c++','-std=c++17','-I',str(root),'-I',str(ROOT/'flagcx/core/include'),
                                       str(root/'runner.cpp'),'-o',str(root/'runner')],capture_output=True,text=True)
             self.assertEqual(compiled.returncode,0,compiled.stderr)

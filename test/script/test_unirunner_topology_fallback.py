@@ -20,9 +20,32 @@ STUBS = r'''
 #include "uni_runner_algorithm.h"
 struct uniRunnerDagCacheKey {};
 struct uniRunnerDagRuntimeBindings {};
-struct flagcxUniRunnerState { struct { bool staticValidated=false; } dagPlan; };
+using flagcxStream_t=void*;
+constexpr int uniRunnerDagNodeTypeP2p=1,uniRunnerDagNodeTypeRed=2,uniRunnerDagNodeTypeGemm=3,
+    uniRunnerDagNodeTypeCpy=4,uniRunnerDagNodeTypeIpc=5,uniRunnerDagNodeTypeRingStep=6;
+constexpr int uniRunnerDagCommIpc=0,uniRunnerDagCommNet=1;
+struct uniRunnerDagNode {int nodeType,commDomain;};
+uniRunnerDagNode nodes[]={{uniRunnerDagNodeTypeP2p,uniRunnerDagCommIpc},
+                        {uniRunnerDagNodeTypeP2p,uniRunnerDagCommNet}};
+struct flagcxUniRunnerState {
+  struct { bool staticValidated=false,hasGemm=true; int numIpcNodes=0; } dagPlan;
+  int numDagNodes=0; uniRunnerDagNode*dagNodes=nullptr;
+  bool redSliceWorkersEnabled=false;
+  flagcxStream_t netCommStream=nullptr,ipcCommStream=nullptr,redStream=nullptr,cpyStream=nullptr;
+};
 const char* flagcxGetEnv(const char* name) { return std::getenv(name); }
 int builds=0,persists=0,prepares=0,launches=0,cleanups=0,resets=0;
+int streamCreates=0;
+bool cacheHasNet=false,failStream=false,nullStream=false;
+struct Adaptor {
+  flagcxResult_t streamCreate(flagcxStream_t* stream) {
+    ++streamCreates;
+    if(failStream)return flagcxSystemError;
+    if(!nullStream)*stream=reinterpret_cast<void*>(uintptr_t(100+streamCreates));
+    return flagcxSuccess;
+  }
+} adaptor;
+Adaptor*deviceAdaptor=&adaptor;
 flagcxResult_t loadResult=flagcxSuccess;
 bool cacheHit=false;
 std::string warning;
@@ -33,8 +56,12 @@ void warn(const char* format,...) {
 #define WARN(...) warn(__VA_ARGS__)
 #define TRACE(...) do{}while(0)
 #define FLAGCXCHECK(expr) do { auto result=(expr); if(result!=flagcxSuccess)return result; } while(0)
-flagcxResult_t tryLoadCachedUniRunnerDag(flagcxUniRunnerState*,const uniRunnerDagCacheKey&,
-    const uniRunnerDagRuntimeBindings&,bool* hit) { *hit=cacheHit; return loadResult; }
+flagcxResult_t tryLoadCachedUniRunnerDag(flagcxUniRunnerState*state,const uniRunnerDagCacheKey&,
+    const uniRunnerDagRuntimeBindings&,bool* hit) {
+  *hit=cacheHit;
+  if(cacheHit){state->dagNodes=nodes;state->numDagNodes=cacheHasNet?2:1;}
+  return loadResult;
+}
 flagcxResult_t applyUniRunnerDagLaunchShape(flagcxUniRunnerState*) { ++launches; return flagcxSuccess; }
 flagcxResult_t cleanupDagScheduler(flagcxUniRunnerState*) { ++cleanups; return flagcxSuccess; }
 void resetDagSchedulerRuntimeState(flagcxUniRunnerState*) { ++resets; }
@@ -42,7 +69,16 @@ flagcxResult_t prepareUniRunnerDagExecutionPlan(flagcxUniRunnerState*) { ++prepa
 flagcxResult_t cacheBuiltUniRunnerDag(flagcxUniRunnerState*,const uniRunnerDagCacheKey&,
     const uniRunnerDagRuntimeBindings&) { ++persists; return flagcxSuccess; }
 unsigned long getUniRunnerDagPatternHash(const uniRunnerDagCacheKey&) { return 123; }
-void reset() { builds=persists=prepares=launches=cleanups=resets=0; warning.clear(); }
+void reset() {
+  builds=persists=prepares=launches=cleanups=resets=streamCreates=0;
+  failStream=nullStream=false; warning.clear();
+}
+struct uniRunnerDagAlgorithmConfig {};
+using flagcxComm_t=void*;
+constexpr int flagcxCommOpAllGather=1,flagcxCommOpReduceScatter=2,flagcxFloat32=7,flagcxRedNoOp=0,flagcxSum=1;
+std::string getUniRunnerDagCacheDirFromEnv(){return "cache";}
+template<class... A>uniRunnerDagCacheKey makeUniRunnerDagCacheKey(A...){return {};}
+template<class... A>flagcxResult_t validateUniRunnerFusedDagKey(A...){return flagcxSuccess;}
 '''
 
 MAIN = r'''
@@ -111,6 +147,61 @@ int main() {
         uniRunnerDagRuntimeBindings{},[](){++builds;return flagcxSuccess;})==flagcxSuccess);
     assert(builds==1 && persists==1);
   }
+  unsetenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+  for(auto algo:{uniRunnerDagAlgoRingAG,uniRunnerDagAlgoSlicedAR,uniRunnerDagAlgoGroupedAG}) {
+    auto initialize=[&](flagcxUniRunnerState* state) {
+      return initUniRunnerStateCached(state,algo,uniRunnerDagCacheKey{},
+          uniRunnerDagRuntimeBindings{},[&](){
+            ++builds;state->dagNodes=nodes;state->numDagNodes=2;return flagcxSuccess;
+          });
+    };
+    reset(); cacheHasNet=true; cacheHit=true; loadResult=flagcxSuccess;
+    flagcxUniRunnerState first;
+    assert(initialize(&first)==flagcxSuccess);
+    assert(first.netCommStream!=nullptr && streamCreates==1 && builds==0);
+    assert(getDagNodeExecutionStream(&first,&nodes[1])==first.netCommStream);
+    auto existing=first.netCommStream;
+    assert(initialize(&first)==flagcxSuccess);
+    assert(first.netCommStream==existing && streamCreates==1);
+    // A new invocation materializing the same cached DAG still needs its stream.
+    flagcxUniRunnerState next;
+    assert(initialize(&next)==flagcxSuccess && streamCreates==2);
+    assert(next.netCommStream!=nullptr);
+    for(bool hit:{false,true}) {
+      reset();cacheHit=hit;failStream=true;
+      flagcxUniRunnerState failed;
+      assert(initialize(&failed)==flagcxSystemError);
+      assert(failed.netCommStream==nullptr && streamCreates==1 && launches==0 && persists==0);
+      reset();cacheHit=hit;
+      flagcxUniRunnerState valid;
+      assert(initialize(&valid)==flagcxSuccess && streamCreates==1);
+      assert(valid.netCommStream!=nullptr && persists==!hit);
+    }
+    reset();cacheHit=true;nullStream=true;
+    flagcxUniRunnerState broken;
+    assert(initialize(&broken)==flagcxInternalError && launches==0);
+    // An IPC-only cached DAG allocates no NET stream.
+    reset();cacheHasNet=false;
+    flagcxUniRunnerState ipc;
+    assert(initialize(&ipc)==flagcxSuccess && streamCreates==0 && ipc.netCommStream==nullptr);
+  }
+  // Fused DAGs use the same resource preparation, including error propagation.
+  for(auto algo:{uniRunnerDagAlgoAllGatherGemm,uniRunnerDagAlgoGemmReduceScatter}) {
+    auto fused=[&](flagcxUniRunnerState* state) {
+      return loadUniRunnerFusedDag(state,algo,uniRunnerDagAlgorithmConfig{},16,
+          uniRunnerDagRuntimeBindings{},reinterpret_cast<void*>(1));
+    };
+    reset();cacheHasNet=true;cacheHit=true;loadResult=flagcxSuccess;
+    flagcxUniRunnerState state;
+    assert(fused(&state)==flagcxSuccess && streamCreates==1 && state.netCommStream!=nullptr);
+    assert(fused(&state)==flagcxSuccess && streamCreates==1);
+    reset();failStream=true;
+    flagcxUniRunnerState failed;
+    assert(fused(&failed)==flagcxSystemError && launches==0);
+    reset();cacheHasNet=false;
+    flagcxUniRunnerState ipc;
+    assert(fused(&ipc)==flagcxSuccess && streamCreates==0);
+  }
 }
 '''
 
@@ -121,6 +212,12 @@ class TopologyFallbackTest(unittest.TestCase):
         source = (ROOT / "flagcx/runner/uni_runner_impl.cc").read_text()
         start = source.index("template <typename BuildFn>\nstatic flagcxResult_t initUniRunnerStateCached(")
         initializer = source[start:source.index("\nflagcxResult_t validateUniRunnerDagTemplateBindings(", start)]
+        start = source.index("static flagcxResult_t\nprepareUniRunnerDagStreams(")
+        streams = source[start:source.index("\n}", start) + 2]
+        start = source.index("static inline flagcxStream_t\ngetDagNodeExecutionStream(")
+        execution_stream = source[start:source.index("\n}", start) + 2]
+        start = source.index("flagcxResult_t\nloadUniRunnerFusedDag(")
+        fused = source[start:source.index("\n}", start) + 2]
         source = (ROOT / "flagcx/runner/include/uni_runner_impl.h").read_text()
         start = source.index("typedef enum {\n  uniRunnerDagAlgoDummy")
         algorithms = source[start:source.index("} uniRunnerDagAlgoType;", start) + len("} uniRunnerDagAlgoType;")]
@@ -133,9 +230,9 @@ class TopologyFallbackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "flagcx.h").write_text(
-                "#pragma once\nenum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage };\n")
+                "#pragma once\n#include <cstdint>\nenum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage, flagcxSystemError, flagcxInternalError };\n")
             cpp, binary = directory / "fallback.cc", directory / "fallback"
-            cpp.write_text(STUBS + algorithms + names + parser + initializer + MAIN)
+            cpp.write_text(STUBS + algorithms + names + parser + execution_stream + streams + initializer + fused + MAIN)
             compiled = subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 "-I", str(directory), "-I", str(ROOT / "flagcx/runner/include"), str(cpp), "-o", str(binary)],
                 capture_output=True, text=True)

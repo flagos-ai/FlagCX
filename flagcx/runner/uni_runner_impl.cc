@@ -4448,6 +4448,26 @@ cleanupUniRunnerDagTemplateInstance(flagcxUniRunnerState *state) {
   return cleanupDagScheduler(state);
 }
 
+// Prepare execution resources before connection/event setup or persistent RED.
+// NET P2P nodes cannot use the caller's IPC stream or a null/default stream.
+static flagcxResult_t
+prepareUniRunnerDagStreams(flagcxUniRunnerState *runnerState) {
+  if (runnerState == NULL || runnerState->numDagNodes < 0 ||
+      (runnerState->numDagNodes != 0 && runnerState->dagNodes == NULL))
+    return flagcxInvalidArgument;
+  for (int i = 0; i < runnerState->numDagNodes; ++i) {
+    const auto &node = runnerState->dagNodes[i];
+    if (node.nodeType == uniRunnerDagNodeTypeP2p &&
+        node.commDomain == uniRunnerDagCommNet &&
+        runnerState->netCommStream == NULL) {
+      FLAGCXCHECK(deviceAdaptor->streamCreate(&runnerState->netCommStream));
+      if (runnerState->netCommStream == NULL)
+        return flagcxInternalError;
+    }
+  }
+  return flagcxSuccess;
+}
+
 template <typename BuildFn>
 static flagcxResult_t initUniRunnerStateCached(
     flagcxUniRunnerState *runnerState, uniRunnerDagAlgoType algoType,
@@ -4457,6 +4477,7 @@ static flagcxResult_t initUniRunnerStateCached(
   flagcxResult_t cacheLoadRes =
       tryLoadCachedUniRunnerDag(runnerState, key, bindings, &cacheHit);
   if (cacheLoadRes == flagcxSuccess && cacheHit) {
+    FLAGCXCHECK(prepareUniRunnerDagStreams(runnerState));
     FLAGCXCHECK(applyUniRunnerDagLaunchShape(runnerState));
     return flagcxSuccess;
   }
@@ -4484,6 +4505,7 @@ static flagcxResult_t initUniRunnerStateCached(
   FLAGCXCHECK(buildFn());
   FLAGCXCHECK(prepareUniRunnerDagExecutionPlan(runnerState));
   runnerState->dagPlan.staticValidated = true;
+  FLAGCXCHECK(prepareUniRunnerDagStreams(runnerState));
   FLAGCXCHECK(cacheBuiltUniRunnerDag(runnerState, key, bindings));
   FLAGCXCHECK(applyUniRunnerDagLaunchShape(runnerState));
   return flagcxSuccess;
@@ -4611,11 +4633,7 @@ loadUniRunnerFusedDag(flagcxUniRunnerState *state, uniRunnerDagAlgoType algo,
   FLAGCXCHECK(tryLoadCachedUniRunnerDag(state, key, bindings, &hit));
   if (!hit || !state->dagPlan.hasGemm || state->dagPlan.numIpcNodes != 0)
     return flagcxInvalidArgument;
-  bool needsNet = false;
-  for (int i = 0; i < state->numDagNodes; ++i)
-    needsNet |= state->dagNodes[i].commDomain == uniRunnerDagCommNet;
-  if (needsNet && state->netCommStream == nullptr)
-    FLAGCXCHECK(deviceAdaptor->streamCreate(&state->netCommStream));
+  FLAGCXCHECK(prepareUniRunnerDagStreams(state));
   FLAGCXCHECK(applyUniRunnerDagLaunchShape(state));
   return flagcxSuccess;
 }
@@ -6781,11 +6799,22 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
                                flagcxComm_t consensusComm = nullptr) {
   flagcxUniRunnerState &state = comm->proxyState->uniRunnerState;
   size_t p2pNodes = 0;
-  for (int i = 0; i < state.numDagNodes; ++i)
-    p2pNodes += state.dagNodes[i].nodeType == uniRunnerDagNodeTypeP2p;
+  bool missingNetStream = false;
+  for (int i = 0; i < state.numDagNodes; ++i) {
+    const auto &node = state.dagNodes[i];
+    if (node.nodeType == uniRunnerDagNodeTypeP2p) {
+      ++p2pNodes;
+      missingNetStream |=
+          node.commDomain == uniRunnerDagCommNet && state.netCommStream == NULL;
+    }
+  }
   const bool needsConnections = p2pNodes != 0;
-  flagcxResult_t initResult = flagcxSuccess;
-  if (needsConnections && !comm->proxyState->initialized)
+  flagcxResult_t initResult =
+      missingNetStream ? flagcxInvalidUsage : flagcxSuccess;
+  if (missingNetStream)
+    WARN("rank %d NET P2P DAG has no execution stream", comm->rank);
+  if (initResult == flagcxSuccess && needsConnections &&
+      !comm->proxyState->initialized)
     initResult = flagcxProxyInit(comm);
   if (initResult == flagcxSuccess && p2pNodes != 0) {
     bool streamValueSupported = false;
