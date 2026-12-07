@@ -49,11 +49,11 @@ FLAGCX_CI_DEVICE_API_IR=0
 FLAGCX_CI_DEVICE_API_INTER=1
 FLAGCX_CI_DEVICE_IR_INTER=0
 
-# Unified IR CI also keeps the existing INTRA matrix. USE_SHMEM=1 builds
-# the inter executables, but enabling those and the FORCE_NET matrix is a
-# separate coverage change.
-FLAGCX_CI_UNIFIED_IR_INTER=0
-FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
+# Match the shared unified IR matrix: intra, inter, and both FORCE_NET runs.
+# These suites require cann-shmem, which builds the inter executable and
+# supplies the device NET path. Inter uses two logical nodes via MPI MPMD.
+FLAGCX_CI_UNIFIED_IR_INTER=1
+FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=1
 
 # The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep
 # the original capability-gated Device API smoke usable without cann-shmem.
