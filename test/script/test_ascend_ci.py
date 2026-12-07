@@ -1,7 +1,9 @@
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -110,6 +112,87 @@ printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("project:USE_ASCEND=1\n", result.stdout)
                     self.assertNotIn("USE_SHMEM=1", result.stdout)
+
+    def run_unified_ir(self, tmp, failed_label=""):
+        platform, env = self.ascend_environment(tmp, shmem=True)
+        scripts = tmp / ".github/scripts/ci"
+        scripts.mkdir(parents=True)
+        shutil.copy2(CI / "ignore_test.py", scripts / "ignore_test.py")
+        (tmp / "test/unittest/device_api").mkdir(parents=True)
+        capture = tmp / "calls.jsonl"
+        mpi = tmp / "mpi"
+        mpi.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+with open(os.environ["CAPTURE"], "a") as out:
+    out.write(json.dumps({"label": os.environ["FLAGCX_CI_MPI_LABEL"],
+                         "args": sys.argv[1:]}) + "\\n")
+sys.exit(7 if os.environ["FLAGCX_CI_MPI_LABEL"] == os.environ["FAIL_LABEL"] else 0)
+''')
+        mpi.chmod(0o755)
+        source = (CI / "run_unit_test.sh").read_text()
+        functions = source[source.index("flagcx_ci_device_api_intra_only() {"):
+                           source.index("run_suite() {")]
+        command = '''set -euo pipefail
+source "$ENV_SCRIPT"
+flagcx_ci_configure_suite "$SUITE"
+''' + functions + '\nrun_device_api_unified_ir\n'
+        env = {key: value for key, value in env.items()
+               if not key.startswith("FLAGCX_CI_") and key != "UNIFIED_IR_NP"}
+        env.update(ENV_SCRIPT=str(platform), SET_ENV_SCRIPT=str(platform),
+                   PROJECT_ROOT=str(tmp), SUITE="device_api_unified_ir",
+                   FLAGCX_CI_ASCEND_SHMEM="1",
+                   FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY="0",
+                   FLAGCX_CI_IGNORE_TEST="{}", MPI_RUNNER=str(mpi),
+                   CAPTURE=str(capture), FAIL_LABEL=failed_label)
+        result = subprocess.run(["bash", "-c", command], env=env,
+                                capture_output=True, text=True, timeout=15)
+        calls = [json.loads(line) for line in capture.read_text().splitlines()] \
+            if capture.exists() else []
+        return result, calls
+
+    def test_unified_ir_shmem_runs_the_four_shared_matrix_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, calls = self.run_unified_ir(Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cann-shmem backend enabled", result.stderr)
+        self.assertEqual([call["label"] for call in calls], [
+            "unified IR intra", "unified IR inter",
+            "unified IR intra forced fallback", "unified IR inter forced fallback"])
+        for call in calls:
+            inter = " inter" in call["label"]
+            forced = "forced fallback" in call["label"]
+            apps = [[]]
+            for arg in call["args"]:
+                if arg == ":":
+                    apps.append([])
+                else:
+                    apps[-1].append(arg)
+            self.assertEqual(len(apps), 2 if inter else 1)
+            for node, app in enumerate(apps):
+                self.assertEqual(app.count("-np"), 1)
+                self.assertEqual(app[app.index("-np") + 1], "2" if inter else "4")
+                self.assertIn("build/bin/test_device_ir_unified_" +
+                              ("inter" if inter else "intra"), app)
+                for setting in ("FLAGCX_GDA_ENABLE=0", "FLAGCX_USE_HETERO_COMM=0",
+                                "FLAGCX_VMM_ENABLE=1"):
+                    self.assertEqual(app.count(setting), 1)
+                self.assertEqual(app.count("FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1"),
+                                 int(forced))
+                self.assertEqual(app[-8:], ["-b", "1K", "-e",
+                                           "2K" if forced else "16M",
+                                           "-f", "2", "-R", "1"])
+                if inter:
+                    for setting in ("FLAGCX_HOSTID", "NCCL_HOSTID"):
+                        self.assertIn(f"{setting}=node{node}", app)
+
+    def test_unified_ir_shmem_inter_failures_propagate(self):
+        for label, count in (("unified IR inter", 2),
+                             ("unified IR inter forced fallback", 4)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                result, calls = self.run_unified_ir(Path(tmp), label)
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertEqual(len(calls), count)
+                self.assertEqual(calls[-1]["label"], label)
 
     def test_device_api_suites_require_detected_shmem(self):
         # MC952 review P2: these suites certify the cann-shmem backend, so a
