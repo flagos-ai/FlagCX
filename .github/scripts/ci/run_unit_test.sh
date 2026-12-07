@@ -530,11 +530,10 @@ run_device_api_unified_ir() {
   fi
 
   # The inter steps exercise the one-sided NET transport across two logical
-  # nodes.  A platform whose Device IR bindings declare the NET arm absent
-  # (Ascend: FLAGCX_DEVICE_HAS_NET_TRANSPORT=0) does not even build
-  # test_device_ir_unified_inter, so both inter steps are gated off for it via
-  # FLAGCX_CI_UNIFIED_IR_INTER.  The default of 1 keeps every other platform's
-  # matrix byte-for-byte unchanged.
+  # nodes. Platforms without a device NET path can disable both inter steps
+  # via FLAGCX_CI_UNIFIED_IR_INTER. Ascend's IPC backend lacks that path,
+  # while its required cann-shmem build provides it and builds the inter
+  # executable. Both inter steps default to enabled.
   if [[ "${FLAGCX_CI_UNIFIED_IR_INTER:-1}" == 1 ]]; then
     FLAGCX_CI_MPI_LABEL="unified IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
