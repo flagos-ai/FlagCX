@@ -17,7 +17,18 @@ DEVICE_LINK  := -ltopsrt
 DEVICE_PLATFORM := ENFLAME
 DEVICE_COMPILER := /usr/bin/topscc
 
-TOPSCC_ARCH ?= gcu400 gcu410
+# Match the native helpers to the requested bitcode architecture. Ordinary
+# builds keep their multi-architecture default; explicit native lists must
+# contain the single architecture selected for bitcode.
+TOPSCC_ARCH ?= $(if $(strip $(DEVICE_BITCODE_ARCH)),$(DEVICE_BITCODE_ARCH),gcu400 gcu410)
+ifneq ($(strip $(DEVICE_BITCODE_ARCH)),)
+  ifneq ($(words $(DEVICE_BITCODE_ARCH)),1)
+    $(error DEVICE_BITCODE_ARCH must select a single Enflame architecture)
+  endif
+  ifeq ($(filter $(DEVICE_BITCODE_ARCH),$(TOPSCC_ARCH)),)
+    $(error TOPSCC_ARCH ($(TOPSCC_ARCH)) must include DEVICE_BITCODE_ARCH ($(DEVICE_BITCODE_ARCH)))
+  endif
+endif
 TOPSCC_ARCH_FLAG := $(addprefix -arch ,$(TOPSCC_ARCH))
 
 DEVICE_COMPILE_FLAG := -c -std=c++17 -O3 -fPIC -MMD -MP $(TOPSCC_ARCH_FLAG)

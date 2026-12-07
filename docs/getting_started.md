@@ -48,6 +48,11 @@ backend and an explicit architecture. For example:
 make USE_NVIDIA=1 DEVICE_BITCODE_ARCH=sm_90 device_bitcode
 ```
 
+For Enflame, `DEVICE_BITCODE_ARCH` also selects the native helper-kernel architecture.
+An explicit `TOPSCC_ARCH` list must include that architecture; conflicting targets
+fail before compilation. Without a bitcode architecture, ordinary native builds
+keep the default `gcu400 gcu410` targets.
+
 A shared configuration signature tracks the platform, architecture, backend, compiler
 flags, SDK roots and versions, and compiler/LLVM tool identities. Unchanged configurations
 reuse their bitcode; switching configurations in the same build directory, including

@@ -298,6 +298,51 @@ class DeviceIrCacheTest(unittest.TestCase):
         (self.build / ".build-config").write_text("another native configuration\n")
         self.verify("metax", "xcore1000", check=False)
 
+    def test_enflame_native_architectures_match_the_bitcode_target(self):
+        cases = (
+            ((), ("gcu400", "gcu410")),
+            (("TOPSCC_ARCH=gcu410",), ("gcu410",)),
+            (("DEVICE_BITCODE_ARCH=gcu400",), ("gcu400",)),
+            (("DEVICE_BITCODE_ARCH=gcu410",), ("gcu410",)),
+            (("DEVICE_BITCODE_ARCH=gcu400", "TOPSCC_ARCH=gcu410 gcu400"),
+             ("gcu410", "gcu400")),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                bitcode_arch = next((arg.split("=", 1)[1] for arg in arguments
+                                     if arg.startswith("DEVICE_BITCODE_ARCH=")), None)
+                target = "device_bitcode" if bitcode_arch else "all"
+                result = subprocess.run(
+                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1",
+                     f"BUILDDIR={self.build}", *arguments, target],
+                    capture_output=True, text=True,
+                )
+                # Query mode returns 1 when targets would need rebuilding.
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                flags = next(line.split(":=", 1)[1].split()
+                             for line in result.stdout.splitlines()
+                             if line.startswith("DEVICE_COMPILE_FLAG :="))
+                actual = tuple(flags[index + 1] for index, flag in enumerate(flags)
+                               if flag == "-arch")
+                self.assertEqual(actual, expected)
+                if bitcode_arch:
+                    self.assertIn("DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=" +
+                                  bitcode_arch, result.stdout)
+
+        for arguments, message in (
+                (("TOPSCC_ARCH=gcu410",), "must include DEVICE_BITCODE_ARCH"),
+                (("TOPSCC_ARCH=gcu4000",), "must include DEVICE_BITCODE_ARCH"),
+                (("TOPSCC_ARCH=",), "must include DEVICE_BITCODE_ARCH"),
+                (("DEVICE_BITCODE_ARCH=gcu400 gcu410",), "must select a single")):
+            with self.subTest(rejected=arguments):
+                result = subprocess.run(
+                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1",
+                     f"BUILDDIR={self.build}", "DEVICE_BITCODE_ARCH=gcu400",
+                     *arguments, "device_bitcode"], capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_native_configuration_tracks_sdk_and_compiler_identity(self):
         sdk = self.directory / "sdk"
         (sdk / "mxgpu_llvm/bin").mkdir(parents=True)
