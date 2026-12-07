@@ -105,7 +105,7 @@ class AlgoType(str, Enum):
     gemm_reduce_scatter = "gemm_reduce_scatter"
 
 
-FORMAT_VERSION = 8
+FORMAT_VERSION = 9
 ALGORITHM_HASH_SCHEMA_VERSION = 2
 FNV_OFFSET_BASIS = 14695981039346656037
 FNV_PRIME = 1099511628211
@@ -295,6 +295,8 @@ def _algorithm_hash(algo: str, config: Mapping[str, int]) -> int:
         names = fields[algo]
     values = [ALGORITHM_HASH_SCHEMA_VERSION, ALGO_TO_INT[algo]]
     values.extend(config.get(name, 0) for name in names)
+    if config.get("topology_plan_hash", 0):
+        values.append(config["topology_plan_hash"])
     result = FNV_OFFSET_BASIS
     for value in values:
         if not isinstance(value, int) or value < 0 or value > SIZE_T_MASK:

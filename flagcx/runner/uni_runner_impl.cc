@@ -17,6 +17,7 @@
 #include "transport.h"
 #include "uni_runner_gemm.h"
 #include "uni_runner_helper.h"
+#include "unirunner_topology.h"
 #define ENABLE_TIMER 0
 #include "timer.h"
 
@@ -826,6 +827,9 @@ makeUniRunnerDagCacheKey(uniRunnerDagAlgoType algoType,
                          int root, flagcxComm_t comm) {
   uniRunnerDagCacheKey key{};
   key.algoHash = getUniRunnerDagAlgorithmHash(algoType, algorithmConfig);
+  if (comm->heteroComm != NULL && comm->heteroComm->uniRunnerTopology != NULL)
+    key.algoHash = hashAlgorithmUint64(
+        key.algoHash, comm->heteroComm->uniRunnerTopology->hash);
   key.commOp = commOp;
   key.count = count;
   key.datatype = datatype;
@@ -4005,6 +4009,7 @@ static flagcxResult_t captureUniRunnerDagTemplateFromState(
         uniRunnerDagP2pOpDesc opDesc;
         opDesc.count = op->count;
         opDesc.peerRank = op->peerRank;
+        opDesc.channelId = op->channelId;
         opDesc.datatype = op->datatype;
         opDesc.type = op->type;
         size_t opBytes = 0;
@@ -4146,6 +4151,7 @@ materializeUniRunnerDagTemplate(flagcxUniRunnerState *runnerState,
         uniRunnerP2pOpData *dstOp = &dst->nodeData.p2p.ops[opIdx];
         dstOp->count = srcOp.count;
         dstOp->peerRank = srcOp.peerRank;
+        dstOp->channelId = srcOp.channelId;
         dstOp->datatype = srcOp.datatype;
         dstOp->type = srcOp.type;
         size_t opBytes = 0;
@@ -4461,6 +4467,18 @@ static flagcxResult_t initUniRunnerStateCached(
     resetDagSchedulerRuntimeState(runnerState);
   }
 
+  // A requested topology DAG must never silently fall back to the legacy
+  // rank ring when its generated file is missing, corrupt or mismatched.
+  const char *topologyFile = flagcxGetEnv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+  const char *selector = flagcxGetEnv("FLAGCX_UNIRUNNER_ALGO");
+  if (topologyFile != NULL && topologyFile[0] != '\0' && selector != NULL &&
+      (strcmp(selector, "4") == 0 || strcmp(selector, "6") == 0 ||
+       strcmp(selector, "7") == 0)) {
+    WARN("Missing or invalid required UniRunner topology DAG, selector=%s "
+         "hash=%lu",
+         selector, getUniRunnerDagPatternHash(key));
+    return flagcxInvalidUsage;
+  }
   FLAGCXCHECK(buildFn());
   FLAGCXCHECK(prepareUniRunnerDagExecutionPlan(runnerState));
   runnerState->dagPlan.staticValidated = true;
@@ -4823,7 +4841,8 @@ flagcxResult_t initUniRunnerStateSlicedAR(flagcxUniRunnerState *runnerState,
                                           const void *sendbuff, void *recvbuff,
                                           size_t count,
                                           flagcxDataType_t datatype,
-                                          flagcxRedOp_t op, flagcxComm_t comm) {
+                                          flagcxRedOp_t op, flagcxComm_t comm,
+                                          void *topologyScratch) {
   runnerState->redSliceWorkersEnabled = true;
   setUniRunnerAvgDivisor(runnerState, op, comm->nranks);
   FLAGCXCHECK(setEffectiveUniRunnerRedSlices(runnerState, count, comm->nranks));
@@ -4834,6 +4853,13 @@ flagcxResult_t initUniRunnerStateSlicedAR(flagcxUniRunnerState *runnerState,
   FLAGCXCHECK(
       checkedUniRunnerTypeBytes(count, 1, datatype, &bindings.inputBytes));
   bindings.outputBytes = bindings.inputBytes;
+
+  if (comm->heteroComm->uniRunnerTopology != NULL) {
+    if (count != 0 && topologyScratch == NULL)
+      return flagcxInvalidArgument;
+    bindings.scratchBase = topologyScratch;
+    bindings.scratchBytes = bindings.inputBytes;
+  }
 
   uniRunnerDagAlgorithmConfig algorithmConfig{};
   algorithmConfig.numSlices = runnerState->uniRunnerNSlices;
@@ -5083,12 +5109,16 @@ static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
               opResult = flagcxHeteroSendOnChannel(
                   op->addr, op->count, op->datatype, op->peerRank, comm,
                   currentStream,
-                  flagcxCollProxyChannelForEdge(comm->rank, op->peerRank, 0));
+                  op->channelId ? op->channelId
+                                : flagcxCollProxyChannelForEdge(
+                                      comm->rank, op->peerRank, 0));
             } else if (op->type == flagcxDevicePrimRecv) {
               opResult = flagcxHeteroRecvOnChannel(
                   op->addr, op->count, op->datatype, op->peerRank, comm,
                   currentStream,
-                  flagcxCollProxyChannelForEdge(op->peerRank, comm->rank, 0));
+                  op->channelId ? op->channelId
+                                : flagcxCollProxyChannelForEdge(op->peerRank,
+                                                                comm->rank, 0));
             } else {
               return flagcxInvalidArgument;
             }
@@ -6769,8 +6799,11 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
     for (int j = 0; j < node.nodeData.p2p.numOps; ++j) {
       const auto &op = node.nodeData.p2p.ops[j];
       const bool send = op.type == flagcxDevicePrimSend;
-      const int channelId = flagcxCollProxyChannelForEdge(
-          send ? comm->rank : op.peerRank, send ? op.peerRank : comm->rank, 0);
+      const int channelId = op.channelId
+                                ? op.channelId
+                                : flagcxCollProxyChannelForEdge(
+                                      send ? comm->rank : op.peerRank,
+                                      send ? op.peerRank : comm->rank, 0);
       auto &connector =
           send ? comm->channels[channelId].peers[op.peerRank]->send[0]
                : comm->channels[channelId].peers[op.peerRank]->recv[0];
@@ -6796,8 +6829,11 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
     for (int j = 0; j < node.nodeData.p2p.numOps; ++j) {
       const auto &op = node.nodeData.p2p.ops[j];
       const bool send = op.type == flagcxDevicePrimSend;
-      const int channelId = flagcxCollProxyChannelForEdge(
-          send ? comm->rank : op.peerRank, send ? op.peerRank : comm->rank, 0);
+      const int channelId = op.channelId
+                                ? op.channelId
+                                : flagcxCollProxyChannelForEdge(
+                                      send ? comm->rank : op.peerRank,
+                                      send ? op.peerRank : comm->rank, 0);
       auto &connector =
           send ? comm->channels[channelId].peers[op.peerRank]->send[0]
                : comm->channels[channelId].peers[op.peerRank]->recv[0];

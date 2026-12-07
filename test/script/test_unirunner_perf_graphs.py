@@ -27,20 +27,7 @@ RAILS, native_log = rail_tests.RAILS, rail_tests.native_log
 
 
 def original_graph(node):
-    root = ET.Element('graphs', version='1')
-    for ident, pattern in [(0, 4), (1, 1)]:
-        graph = ET.SubElement(root, 'graph', id=str(ident), pattern=str(pattern),
-            crossnic='0', nchannels='4', speedintra='32', speedinter='25',
-            typeintra='PIX', typeinter='PHB', samechannels='0', latencyinter='0')
-        for channel in range(4):
-            rail = (channel+node) % 2
-            part = ET.SubElement(graph, 'channel')
-            ET.SubElement(part, 'net', dev=f'0x{rail:x}')
-            for dev in (0, 3, 1, 2):
-                ET.SubElement(part, 'gpu', dev=f'{dev+node*4:x}')
-            ET.SubElement(part, 'net', dev=f'0x{rail:x}')
-    ET.SubElement(root, 'graph', id='2', nchannels='0')
-    return root
+    return ET.parse(Path(__file__).parent/'fixtures/hygon_native_graphs'/f'node{node}.xml').getroot()
 
 
 def receipts():
@@ -161,17 +148,63 @@ class GraphTest(unittest.TestCase):
             self.assertEqual(calls, ['export', 'roundtrip', 'verify'])
             self.assertNotIn('native_graph_files', plan['config'])
             self.assertEqual(result['config']['native_graph_files'], files('corrected'))
+            for phase in ('export', 'roundtrip', 'corrected', 'verify'):
+                for node, name in enumerate(files(phase)):
+                    saved = ET.parse(root/name).getroot()
+                    self.assertEqual([canonical(g) for g in saved if not len(g)],
+                                     [canonical(g) for g in original_graph(node) if not len(g)])
             validate_graph_artifacts(result, root)
             moved = Path(tmp)/'moved'; shutil.move(root, moved)
             validate_graph_artifacts(result, moved)
             path = moved/files('corrected')[1]; good = path.read_text()
-            path.write_text(good.replace('speedintra="32"', 'speedintra="31"'))
+            path.write_text(good.replace('speedintra="24"', 'speedintra="23"'))
             with self.assertRaisesRegex(ValueError, 'unapproved NET'):
                 validate_graph_artifacts(result, moved)
             path.write_text(good)
             (moved/'native-graphs/verify/result.json').write_text('{"status":"PASS","exit_code":false}')
             with self.assertRaisesRegex(ValueError, 'did not complete'):
                 validate_graph_artifacts(result, moved)
+
+    def test_real_sdk_inactive_graphs_can_share_an_id_with_distinct_patterns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for node in range(2):
+                original = original_graph(node)
+                path = Path(tmp)/f'node{node}.xml'
+                ET.ElementTree(original).write(path)
+                parsed = parse_graph(path, RAILS[node])
+                self.assertEqual(canonical(parsed), canonical(original))
+                self.assertEqual([(g.get('id'), g.get('pattern'), g.get('nchannels'))
+                                  for g in parsed if not len(g)],
+                                 [('2', '6', '0'), ('2', '3', '0'), ('3', '5', '0')])
+
+    def test_duplicate_active_or_inactive_identities_and_damaged_empty_graphs_fail(self):
+        faults = ('active_duplicate', 'inactive_duplicate', 'inactive_conflict',
+                  'inactive_missing_pattern', 'inactive_bad_pattern', 'inactive_child',
+                  'inactive_missing_child', 'inactive_negative_count',
+                  'inactive_after_active', 'inactive_before_active')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'graph.xml'
+            for fault in faults:
+                graph = original_graph(0)
+                inactive = graph[2]
+                if fault == 'active_duplicate':
+                    other = deepcopy(graph[0]); other.set('pattern', '1'); graph.append(other)
+                if fault in ('inactive_duplicate', 'inactive_conflict'):
+                    other = deepcopy(inactive)
+                    if fault == 'inactive_conflict': other.set('speedinter', '1')
+                    graph.append(other)
+                if fault == 'inactive_missing_pattern': inactive.attrib.pop('pattern')
+                if fault == 'inactive_bad_pattern': inactive.set('pattern', 'invalid')
+                if fault == 'inactive_child': ET.SubElement(inactive, 'channel')
+                if fault == 'inactive_missing_child': inactive.set('nchannels', '1')
+                if fault == 'inactive_negative_count': inactive.set('nchannels', '-1')
+                if fault.startswith('inactive_') and fault.endswith('_active'):
+                    other = deepcopy(inactive); other.set('id', '0')
+                    if fault == 'inactive_before_active': graph.insert(0, other)
+                    else: graph.append(other)
+                ET.ElementTree(graph).write(path)
+                with self.subTest(fault=fault), self.assertRaises(ValueError):
+                    parse_graph(path, RAILS[0])
 
     def test_unsupported_ignored_and_wrong_actual_endpoints_stop_before_gpu_work(self):
         for fault, phases in [('unsupported', 1), ('timeout', 1), ('identity', 1),

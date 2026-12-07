@@ -124,6 +124,18 @@ unirunner_perf:
     FLAGCX_P2P_TRANSPORT: accl
     PCCL_ENABLE_EXT_KERNEL: '0'
     FLAGCX_CI_EXPECT_NET_ADAPTOR: BAREX
+  topology_profiles:
+    intra:
+      icn-ring:
+        devices: [0, 1, 2, 3, 4, 5, 6, 7]
+        selectors: [2, 4, 6, 7]
+      numa-direct:
+        devices: [0, 1, 2, 3, 8, 9, 10, 11]
+        selectors: [8]
+    simulated-2x4:
+      network:
+        devices: [2, 6, 15, 11, 3, 7, 14, 10]
+        selectors: [4, 6, 7, 8]
   perf_cases:
     '2':
       intra:

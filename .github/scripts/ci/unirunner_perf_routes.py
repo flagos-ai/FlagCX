@@ -11,7 +11,7 @@ from unirunner_perf_matrix import ROOT, command_for, launch_environment
 from check_unirunner_perf_results import validate_pair, route_tree
 
 
-def pair_command(run, manifest, output, ports, sender):
+def pair_command(run, manifest, output, ports, sender, devices=None):
     command = command_for(run, manifest, output, bootstrap=True)
     split = command.index(':')
     contexts = [command[:split], command[split + 1:]]
@@ -26,6 +26,8 @@ def pair_command(run, manifest, output, ports, sender):
         context[binary:] = [str(ROOT / 'test/perf/host_api/build/bin/perf_net_pair'),
                             '--hca', ports[node]['hca'], '--port', str(ports[node]['port']),
                             '--sender', str(sender)]
+        if devices is not None:
+            context += ['--device', str(devices[node])]
         if node:
             result.append(':')
         result.extend(context)

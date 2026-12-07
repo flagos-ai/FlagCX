@@ -2,6 +2,7 @@
 """Five-algorithm performance manifests and OpenMPI app contexts (stdlib only)."""
 
 import argparse
+from copy import deepcopy
 import json
 import os
 import re
@@ -16,6 +17,12 @@ VISIBLE_ENVS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
                 "ROCR_VISIBLE_DEVICES", "MUSA_VISIBLE_DEVICES", "MACA_VISIBLE_DEVICES")
 
 
+def valid_devices(devices):
+    return (isinstance(devices, list) and len(devices) == 8
+            and all(type(d) is int and d >= 0 for d in devices)
+            and len(set(devices)) == 8)
+
+
 def validate_config(platform, config):
     if platform not in PLATFORMS:
         raise ValueError(f"Unsupported UniRunner performance platform: {platform}")
@@ -26,9 +33,29 @@ def validate_config(platform, config):
     if type(config.get("info_diagnostics", False)) is not bool:
         raise ValueError("info_diagnostics must be boolean")
     devices = config.get("devices", [])
-    if (len(devices) != 8 or len(set(devices)) != 8
-            or any(type(d) is not int or d < 0 for d in devices)):
+    if not valid_devices(devices):
         raise ValueError("Exactly eight distinct physical device IDs are required")
+    profiles = config.get("topology_profiles")
+    if profiles is not None:
+        if platform not in {"mthreads", "ppu"} or not isinstance(profiles, dict) or set(profiles) != set(TOPOLOGIES):
+            raise ValueError("Topology profiles require MUSA/PPU and both topology declarations")
+        for topology, entries in profiles.items():
+            covered = []
+            if not isinstance(entries, dict) or not entries:
+                raise ValueError("Each topology needs device profiles")
+            for name, entry in entries.items():
+                if not isinstance(name, str) or not isinstance(entry, dict):
+                    raise ValueError("Invalid topology profile container")
+                ids = entry.get("devices", [])
+                selectors = entry.get("selectors", [])
+                if (not re.fullmatch(r"[a-z][a-z0-9-]*", name)
+                        or not valid_devices(ids) or not isinstance(selectors, list) or not selectors
+                        or any(type(s) is not int or s not in SELECTORS for s in selectors)):
+                    raise ValueError("Invalid topology device profile")
+                covered.extend(selectors)
+            wanted = SELECTORS if topology == "intra" else SELECTORS - {2}
+            if len(covered) != len(set(covered)) or set(covered) != wanted:
+                raise ValueError("Topology profiles must cover each applicable algorithm exactly once")
     cases = config.get("perf_cases", {})
     if set(cases) != {str(s) for s in SELECTORS}:
         raise ValueError("Every platform must declare exactly selectors 2,4,6,7,8")
@@ -99,7 +126,15 @@ def validate_config(platform, config):
         raise ValueError("node_environment needs exactly two maps")
 
 
-def make_manifest(platform, config, profile="full", topology="both", commit="unknown"):
+def make_manifest(platform, config, profile="full", topology="both", commit="unknown", orchestration="auto"):
+    if orchestration not in {"auto", "legacy", "topology"}:
+        raise ValueError("Unknown orchestration")
+    if orchestration == "legacy":
+        config = deepcopy(config)
+        config.pop("topology_profiles", None)
+        config.pop("profile_configs", None)
+    if orchestration == "topology" and not config.get("topology_profiles"):
+        raise ValueError("Topology orchestration requires configured device profiles")
     validate_config(platform, config)
     if profile not in {"full", "smoke"} or topology not in (*TOPOLOGIES, "both"):
         raise ValueError("Unknown profile/topology")
@@ -122,8 +157,26 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
             # An explicitly unsupported topology must not prevent the same
             # platform's supported topology from running.
             continue
-        natives = [dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
-                   for op in sorted({a["collective"] for a in allowed})]
+        profiles = config.get("topology_profiles", {}).get(topo)
+        def with_profile(algorithm):
+            if not profiles:
+                return dict(algorithm)
+            name, entry = next((n, e) for n, e in profiles.items()
+                               if algorithm["selector"] in e["selectors"])
+            env = dict(algorithm["environment"])
+            # Topology groups are structural, not a GROUPSIZE parameter sweep.
+            env.pop("FLAGCX_UNIRUNNER_GROUPSIZE", None)
+            env.pop("FLAGCX_UNIRUNNER_LOCAL_NSLICES", None)
+            return dict(algorithm, environment=env, device_profile=name, devices=entry["devices"],
+                        variant="topology-v1")
+        allowed = [with_profile(a) for a in allowed]
+        native_keys = sorted({(a.get("device_profile", ""), a["collective"]) for a in allowed})
+        natives = []
+        for name, op in native_keys:
+            native = dict(selector=None, name="native", collective=op, binary=f"perf_{op}", environment={})
+            if profiles:
+                native.update(device_profile=name, devices=profiles[name]["devices"], variant="native")
+            natives.append(native)
         sequence = [("homo", a) for a in natives] + [("uni", a) for a in allowed]
         for repeat in range(repeats):
             # Complete one baseline/algorithm's entire size scan before the
@@ -132,6 +185,8 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
                 for size in sizes:
                     selector = algorithm["selector"]
                     key = str(selector) if selector is not None else algorithm["collective"]
+                    if profiles:
+                        key += "-" + algorithm["device_profile"]
                     runs.append(dict(case_id=f"{topo}-{runner}-{key}-{size}-r{repeat}",
                                      runner=runner, topology=topo, comm_bytes=size,
                                      repeat=repeat, warmup=2, iterations=5,
@@ -148,6 +203,7 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
             if run["topology"] == "simulated-2x4":
                 run["network_binding"] = resolved["nodes"]
     return dict(schema_version=2, platform=platform, commit=commit, profile=profile,
+                orchestration="topology" if config.get("topology_profiles") else "legacy",
                 config=config, sizes=sizes, repeats=repeats, runs=runs, exclusions=exclusions)
 
 
@@ -173,7 +229,10 @@ def launch_environment(run, manifest, environ):
 
 
 def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnostic=False, *, artifact_root=None):
-    config = manifest["config"]
+    config = dict(manifest["config"])
+    profile_key = run["topology"] + "/" + run.get("device_profile", "")
+    config.update(config.get("profile_configs", {}).get(profile_key, {}))
+    config["devices"] = run.get("devices", config["devices"])
     artifact_root = artifact_root or (output_dir.parent if output_dir.name == run['case_id'] else output_dir)
     binary = root / "test/perf/host_api/build/bin" / run["binary"]
     args = ["-b", str(run["comm_bytes"]), "-e", str(run["comm_bytes"]), "-f", "2",
@@ -265,6 +324,10 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnosti
                         "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL": "1",
                         "FLAGCX_CI_EXPECT_STREAM_VALUE": "1"})
             env.update(run["environment"])
+            if config.get("topology_file") and not bootstrap:
+                env["FLAGCX_UNIRUNNER_TOPOLOGY_FILE"] = str((artifact_root / config["topology_file"]).resolve())
+                if run["selector"] in (4, 6, 7):
+                    env["FLAGCX_UNIRUNNER_ALGO_PATH"] = str((output_dir / "topology-dag").resolve())
         else:
             env["FLAGCX_CI_EXPECT_RUNNER_MODE"] = "HOMO"
         if diagnostic:
@@ -289,10 +352,11 @@ def main():
     parser.add_argument("--profile", choices=("full", "smoke"), default="full")
     parser.add_argument("--topology", choices=(*TOPOLOGIES, "both"), default="both")
     parser.add_argument("--commit", default="unknown")
+    parser.add_argument("--orchestration", choices=("auto", "legacy", "topology"), default="auto")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config_json.read_text() if args.config_json else os.environ["FLAGCX_CI_UNIRUNNER_CONFIG"])
-    result = make_manifest(args.platform, config, args.profile, args.topology, args.commit)
+    result = make_manifest(args.platform, config, args.profile, args.topology, args.commit, args.orchestration)
     data = json.dumps(result, indent=2) + "\n"
     if args.output:
         args.output.write_text(data)

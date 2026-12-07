@@ -409,18 +409,18 @@ class DagSemanticChecker:
                     continue
                 for op in node.p2p_ops:
                     if op.type == "send":
-                        key = (rank, op.peer_rank, node.comm_domain)
+                        key = (rank, op.peer_rank, node.comm_domain, op.channel_id)
                         sends.setdefault(key, []).append(
                             (op.count, op.datatype, node_idx)
                         )
                     elif op.type == "recv":
-                        key = (op.peer_rank, rank, node.comm_domain)
+                        key = (op.peer_rank, rank, node.comm_domain, op.channel_id)
                         receives.setdefault(key, []).append(
                             (op.count, op.datatype, node_idx)
                         )
 
         for key in sorted(sends.keys() | receives.keys()):
-            src, dst, domain = key
+            src, dst, domain, channel = key
             sent = sends.get(key, [])
             received = receives.get(key, [])
             for send, recv in zip(sent, received):
@@ -544,14 +544,14 @@ class DagSemanticChecker:
                 _, node = node_by_key[(rank, node_idx)]
                 for op in node.p2p_ops:
                     if op.type == "send":
-                        key = (rank, op.peer_rank, op.count, op.datatype)
+                        key = (rank, op.peer_rank, op.count, op.datatype, op.channel_id)
                         send_counts[key] = send_counts.get(key, 0) + 1
             for rank, node_idx in list(executable):
                 _, node = node_by_key[(rank, node_idx)]
                 needed: Dict[Tuple[int, int, int, int], int] = {}
                 for op in node.p2p_ops:
                     if op.type == "recv":
-                        key = (op.peer_rank, rank, op.count, op.datatype)
+                        key = (op.peer_rank, rank, op.count, op.datatype, op.channel_id)
                         needed[key] = needed.get(key, 0) + 1
                 if any(send_counts.get(key, 0) < count for key, count in needed.items()):
                     executable.remove((rank, node_idx))
@@ -570,14 +570,14 @@ class DagSemanticChecker:
                 if op.type != "send":
                     continue
                 values = self._read_range(buffers[rank], op.buffer, op.count, result)
-                key = (rank, op.peer_rank, op.count, op.datatype)
+                key = (rank, op.peer_rank, op.count, op.datatype, op.channel_id)
                 sends.setdefault(key, []).append(values)
 
         for rank, node in nodes:
             for op in node.p2p_ops:
                 if op.type != "recv":
                     continue
-                key = (op.peer_rank, rank, op.count, op.datatype)
+                key = (op.peer_rank, rank, op.count, op.datatype, op.channel_id)
                 if key not in sends or not sends[key]:
                     result.add_error(
                         f"rank {rank} node {node.node_idx} recv from {op.peer_rank} has no matching send"

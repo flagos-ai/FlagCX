@@ -21,10 +21,82 @@ An empty request or an intentionally empty legacy selection remains valid.
 | 7 | GroupedAG | perf_allgather | AllGather | intra, simulated-2x4 |
 
 RingAG is selected through the AllReduce API but performs an AllGather.
-Its bandwidth factor and baseline follow AllGather semantics. GroupedAG keeps
-the experimental configuration `FLAGCX_UNIRUNNER_GROUPSIZE=1`. SlicedAR keeps
-four communication slices, two local slices, automatic reduction slices,
-1048576 reduction elements per slice, 64 maximum blocks, and 512 maximum threads.
+Its bandwidth factor and baseline follow AllGather semantics. CUDA, Hygon and
+MetaX keep the experimental GroupedAG `FLAGCX_UNIRUNNER_GROUPSIZE=1` variant.
+MUSA and PPU use the topology variants below. SlicedAR retains four communication
+slices, automatic reduction slices, 1048576 reduction elements per slice,
+64 maximum blocks, and 512 maximum threads. Selector 6 does not consume legacy
+GROUPSIZE or LOCAL_NSLICES; topology cases remove those settings and use the plan.
+
+## MUSA and PPU topology variants
+
+`topology_profiles` selects devices independently for each topology and algorithm.
+`--orchestration auto` uses those profiles when configured; `--orchestration legacy`
+reproduces the old device list and DAG layout in a fresh results directory. The
+suite wrapper accepts `FLAGCX_CI_UNIRUNNER_ORCHESTRATION` with the same values.
+Every applicable selector belongs to exactly one profile. Native baselines are
+generated per collective **and device profile**; speedup never crosses GPU sets.
+Case IDs and comparisons retain `device_profile`; UniRunner cases are labeled
+`topology-v1` rather than claiming the legacy DAG ran.
+
+| Platform / profile | Physical GPUs | Purpose |
+| --- | --- | --- |
+| MUSA intra / mtlink | 0,1,2,3,4,5,6,7 | Different MTLink neighbor rings |
+| MUSA simulated / network | 0,1,2,3 / 4,5,6,7 | Four network lanes |
+| PPU intra / icn-ring | 0,1,2,3,4,5,6,7 | Selectors 2,4,6,7; all-ICN2 primary ring |
+| PPU intra / numa-direct | 0,1,2,3,8,9,10,11 | P2pAG; same-NUMA candidate without SYS |
+| PPU simulated / network | 2,6,15,11 / 3,7,14,10 | ICN groups covering four near HCAs each |
+
+These ordinals describe the current runners. Preparation queries SDK PCI identities
+for every profile and reads live PPU SMI topology, or a separate native MCCL INFO
+process's MTLink records. Missing link evidence or a disconnected fast-link ring
+fails preparation. PPU's direct profile rejects SYS paths. Old machine mappings
+are not silently accepted.
+
+The planner balances local link, endpoint and physical HCA load. The recorded PPU
+matrix gives primary intra ring `0→1→2→6→5→4→7→3→0`, entirely ICN2. Other channels
+use additional ICN links; MUSA rings cover different MTLink neighbors. Simulated
+rings have exactly two NET edges and fast local segments, with rotating boundary
+ranks. Candidate pools retain the `mlx5` / `vsolar` prefixes.
+
+Before publishing simulated plans, independent two-process probes register 64 KiB
+GPU allocations, transfer/check their contents, and record GPU PCI, HCA, port and
+GUID identities. For every directed cross-group GPU pair, PCI-near HCA pairs are
+tried until one passes. Endpoints must use different physical HCA/port identities;
+this also handles direct P2pAG pairs sharing the nearest PPU HCA. Shared PPU ports
+are budgeted once. Failed candidates remain in the artifact; no route fails setup.
+
+`topology/<topology>/<profile>/plan.json` contains a fingerprint, rank PCI identities,
+logical nodes, link matrix, rings, groups, lane peers and verified NET routes. The
+library checks it against actual communicator peers. RingSimple consumes its
+rings; NET listen/connect consumes its peer-specific HCA/port/GUID routes.
+
+| Selector | topology-v1 execution |
+| --- | --- |
+| 2 | Plan-selected channel rings; remains intra-only |
+| 4 | Stripes on different full rings; split mixed local/NET dependencies |
+| 6 | Fast-ring intra RS/AG; simulated local RS → four NET AR lanes → local AG |
+| 7 | Local gather, one cross-group transmission per contribution, local fast-ring dissemination; MUSA intra uses a grouped all-to-all |
+| 8 | Original direct all-to-all, with profile-specific devices and NET routes |
+
+Lane permutations preserve reduced segment identity and global-rank output order.
+Concurrent stripes use separate internal P2P channels. Matching counters are scoped
+to connections and cleared on release, so other channels' submission order cannot
+change a peer's counter. SlicedAR additionally allocates one message-sized scratch
+buffer, included in the memory precheck.
+
+The executor manages `FLAGCX_UNIRUNNER_TOPOLOGY_FILE` and the generated
+`FLAGCX_UNIRUNNER_ALGO_PATH`. The plan fingerprint salts cache identity. Missing or
+invalid required DAGs fail instead of falling back to legacy rings. DSL/cache
+format **9** requires regenerating format-8 files: old readers must not silently
+ignore explicit P2P channels.
+
+Online and offline validation use relative artifacts to check fingerprints, rank
+PCI identities, raw GPU/GDR evidence, per-rank plan initialization and actual NET
+connectors. Native retains its own topology selection within the same device/HCA
+pool. Shared-HCA simulation does not prove identical external-wire traffic.
+NIC counters remain auxiliary diagnostics. No parameter sweep or executor resource
+caching belongs to this stage; GPU correctness and throughput require CI validation.
 
 ## Profiles and platform capabilities
 
@@ -48,7 +120,9 @@ with its three sizes. P2pAG therefore runs before GroupedAG. Full retains smoke'
 sampling and process/buffer lifecycle. A failed MPI invocation still stops further
 GPU work; missing later cases remain explicit failures.
 When all applicable algorithms are enabled, full contains 119 intra cases and
-102 simulated-2x4 cases per platform, including native baselines (221 total).
+102 simulated-2x4 cases, including native baselines (221 total). PPU adds a
+17-size native AG scan for its direct profile: 136 intra and 102 simulated cases
+(238 total).
 
 CUDA, Hygon, PPU, MUSA (`mthreads`) and MetaX have explicit `unirunner_perf`
 sections in their platform YAML files. All five selectors and both topologies
@@ -63,8 +137,8 @@ All five platforms enable every intra selector: each full intra job runs 119
 cases, including native AllReduce/AllGather baselines, from 64 KiB through 4 GiB.
 The default `both` topology schedules intra and simulated-2x4 as separate jobs,
 for 221 full cases per platform. PPU uses all eight configured GPUs
-`2,6,15,11,3,7,14,10` for intra; simulated-2x4 splits them into
-`2,6,15,11` / `3,7,14,10`. Hygon and MUSA use `0,1,2,3,4,5,6,7` for intra
+`0,1,2,3,4,5,6,7` for ring-oriented intra and a separate same-NUMA P2pAG profile;
+simulated-2x4 uses `2,6,15,11` / `3,7,14,10`. Hygon and MUSA use `0,1,2,3,4,5,6,7` for intra
 and `0,1,2,3` / `4,5,6,7` for simulated nodes. IpcRingAR remains intra-only.
 Hygon's route, native rail and graph preflight artifacts are required only
 when simulated-2x4 cases are present; an intra-only report validates its local
@@ -238,7 +312,12 @@ failure stops subsequent GPU work.
 
 This implementation accepts SDK XML version 1 with active graph IDs 0 (ring)
 and 1 (tree), `crossnic=0`, four distinct GPUs per channel, and NET IDs in the
-local logical rail range. Both graphs must cover all configured rails. Other
+local logical rail range. Both graphs must cover all configured rails. Inactive
+graphs with `nchannels=0` and no child nodes may share an ID when their numeric
+patterns differ, as in the vendor's two inactive CollNet variants. Their
+attributes and order are preserved through export, correction and replay.
+Duplicate `(id, pattern)` identities, repeated active IDs, active/inactive ID
+collisions and inconsistent channel counts remain errors. Other
 encodings/layouts, missing exports, ignored imports, changed re-exports and
 unreachable actual channel pairs fail explicitly, with the phase and reason in
 `native-graphs/manifest.json`. They do not fall back to a fabricated graph,

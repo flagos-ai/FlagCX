@@ -7,9 +7,16 @@ MSCCL-style workflow builders: an algorithm is described in Python inside a
 plus dependencies. The generated JSON can be written in the cache format that
 the existing uniRunner runtime loads from `FLAGCX_UNIRUNNER_ALGO_PATH`.
 
-Executing these DAGs currently requires `USE_NVIDIA=1 COMPILE_KERNEL=1` on every
-rank. Other platforms return `flagcxNotSupported` for the DAG and fused execution
-paths; generating and inspecting the JSON does not require a GPU.
+Executing a DAG requires `COMPILE_KERNEL=1` and the backend's UniRunner kernel
+and stream-value support on every rank. MUSA and PPU CI use the common P2P/RED/copy
+executor; fused GEMM support has separate backend requirements. Generating and
+inspecting JSON does not require a GPU.
+
+Format 9 adds optional `channel_id` to P2P operations: zero retains the legacy
+edge-hashed channel, and 1 through 31 select independent internal channels.
+Both endpoints must use the same channel. Validation and semantic matching include
+this field; concurrent topology stripes must not share a matching sequence.
+Regenerate format-8 cache files rather than letting an older reader ignore it.
 
 ## Goals
 
@@ -31,7 +38,7 @@ uses the single-template file form for rank files:
 
 ```json
 {
-  "format_version": 8,
+  "format_version": 9,
   "hash": "<computed pattern hash>",
   "key": {
     "algo_hash": "<computed algorithm hash>",
@@ -366,7 +373,7 @@ The test does not compile C/CUDA code. It checks JSON generation, runtime cache
 file names, and symbolic correctness of the grouped AllGather, sliced
 AllReduce, and hierarchical sliced AllReduce examples.
 
-## Persistent executor contract (format 8)
+## Persistent executor contract (format 9)
 
 The fused examples use `pipeline_version=2`; regenerate matching inputs when
 changing the pipeline version. The input remains a logical DAG. No changes to the persistent device kernel or

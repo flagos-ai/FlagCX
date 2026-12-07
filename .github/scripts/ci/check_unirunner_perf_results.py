@@ -404,14 +404,21 @@ def summarize(manifest, records, output, *, artifact_root):
             if record.get("schema_version") != 2:
                 raise ValueError("Result schema v2 required")
             measured = validate_measurement(run, artifact_path(artifact_root, record["log"]).read_text(errors="replace"))
+            if manifest['config'].get('topology_profiles'):
+                from unirunner_perf_topology import validate_topology_evidence
+                validate_topology_evidence(run, manifest, artifact_root,
+                    artifact_path(artifact_root, record['log']).read_text(errors='replace'))
             if manifest["config"].get("info_diagnostics", False) or "info_diagnostic" in record:
                 validate_info_diagnostic(run, record.get("info_diagnostic"), artifact_root,
                                          native_rails=manifest['config'].get('native_rails'),
                                          native_graph_config=manifest['config'])
-        except (ValueError, KeyError, OSError) as error:
+                if manifest['config'].get('topology_profiles'):
+                    validate_topology_evidence(run, manifest, artifact_root,
+                        artifact_path(artifact_root, record['info_diagnostic']['log']).read_text(errors='replace'), diagnostic=True)
+        except (ValueError, KeyError, OSError, TypeError, IndexError) as error:
             errors.append(f"{case_id}: {error}")
             continue
-        key = run["topology"], run["runner"], run["collective"], run["selector"], run["comm_bytes"]
+        key = run["topology"], run["runner"], run["collective"], run["selector"], run["comm_bytes"], run.get("device_profile", "")
         groups.setdefault(key, []).append(measured)
         diagnostic = measured.get("network_diagnostic", {})
         if run["topology"] == "simulated-2x4" and diagnostic:
@@ -420,16 +427,17 @@ def summarize(manifest, records, output, *, artifact_root):
     errors.extend(f"Missing result: {case_id}" for case_id in sorted(set(expected) - seen))
     comparisons = []
     ordered = sorted(groups.items(), key=lambda item: (item[0][0], -1 if item[0][3] is None else item[0][3], item[0][4]))
-    for (topo, runner, collective, selector, size), values in ordered:
+    for (topo, runner, collective, selector, size, device_profile), values in ordered:
         if runner != "uni":
             continue
-        native = groups.get((topo, "homo", collective, None, size), [])
+        native = groups.get((topo, "homo", collective, None, size, device_profile), [])
         if len(values) != manifest["repeats"] or len(native) != manifest["repeats"]:
             errors.append(f"Incomplete repetitions/native baseline: {topo}/{selector}/{size}")
             continue
         latency = statistics.median(v["elapsed_sec"] for v in values)
         baseline = statistics.median(v["elapsed_sec"] for v in native)
         comparisons.append(dict(platform=manifest["platform"], topology=topo, selector=selector,
+                                device_profile=device_profile,
                                 collective=collective, comm_bytes=size, elapsed_sec=latency,
                                 homo_elapsed_sec=baseline, speedup=baseline / latency,
                                 algo_bw_gbs=size / latency / 1e9,
@@ -442,6 +450,7 @@ def summarize(manifest, records, output, *, artifact_root):
         writer.writerows(comparisons)
     lines = [f"# UniRunner performance {manifest['platform']} {manifest['profile']}", "",
              f"Commit: `{manifest['commit']}`. Simulated nodes share one physical host.", "",
+             f"Orchestration: {manifest.get('orchestration', 'legacy')}. Native comparisons use the same device profile.", "",
              f"Status: **{'FAIL' if errors else 'PASS'}**. Results: {len(seen)}/{len(expected)}; comparisons: {len(comparisons)}.", ""]
     if manifest["config"].get("debug_level", "NONE") == "TRACE":
         lines += ["Diagnostic run: FLAGCX_DEBUG=TRACE, FLAGCX_DEBUG_SUBSYS=ALL. "
@@ -449,9 +458,9 @@ def summarize(manifest, records, output, *, artifact_root):
     if manifest["config"].get("info_diagnostics", False):
         lines += ["Separate INFO diagnostics: each case saves diagnostic.log and diagnostic.command.json. "
                   "Diagnostic timings are excluded from all performance comparisons.", ""]
-    lines += ["| Topology | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
-              "| --- | --- | --- | --- | --- | --- |"]
-    lines += [f"| {c['topology']} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]
+    lines += ["| Topology | Device profile | Selector | Bytes | Uni seconds | Native seconds | Speedup |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {c['topology']} | {c['device_profile'] or 'legacy'} | {c['selector']} | {c['comm_bytes']} | {c['elapsed_sec']:.9f} | {c['homo_elapsed_sec']:.9f} | {c['speedup']:.3f} |" for c in comparisons]
     lines += ["", "Exclusions:", ""] + [f"- {e['topology']} / {e['selector']}: {e['status']} — {e['reason']}" for e in manifest["exclusions"]]
     if diagnostics:
         lines += ["", "Native network counter diagnostics (auxiliary):", "",

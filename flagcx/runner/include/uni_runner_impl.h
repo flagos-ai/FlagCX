@@ -110,6 +110,7 @@ struct uniRunnerP2pOpData {
   int peerRank;              // Peer rank
   flagcxDataType_t datatype; // Data type
   flagcxDevicePrim type;     // Primitive type (send/recv/term/wait)
+  int channelId = 0;         // 0 selects the legacy edge hash; 1..31 explicit.
 };
 
 // P2P node data (supports multiple operations in a group)
@@ -399,7 +400,8 @@ flagcxResult_t initUniRunnerStateSlicedAR(flagcxUniRunnerState *runnerState,
                                           const void *sendbuff, void *recvbuff,
                                           size_t count,
                                           flagcxDataType_t datatype,
-                                          flagcxRedOp_t op, flagcxComm_t comm);
+                                          flagcxRedOp_t op, flagcxComm_t comm,
+                                          void *topologyScratch = nullptr);
 flagcxResult_t initUniRunnerStateIpcRingAR(flagcxUniRunnerState *runnerState,
                                            const void *sendbuff, void *recvbuff,
                                            size_t count,

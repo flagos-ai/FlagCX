@@ -34,6 +34,9 @@ def run_info_diagnostic(run, manifest, directory, output, invoke=subprocess.run)
         validate_info_diagnostic(run, record, output,
                                  native_rails=manifest['config'].get('native_rails'),
                                  native_graph_config=manifest['config'])
+        if manifest['config'].get('profile_configs'):
+            from unirunner_perf_topology import validate_topology_evidence
+            validate_topology_evidence(run, manifest, output, log.read_text(errors='replace'), diagnostic=True)
     except (OSError, ValueError) as error:
         record.update(status="FAIL", reason=str(error))
         if log.exists():
@@ -53,6 +56,10 @@ def execute(manifest, output, invoke=subprocess.run):
         for run in manifest["runs"]:
             directory = output / run["case_id"]
             directory.mkdir()
+            if (run["runner"] == "uni" and run["selector"] in (4, 6, 7)
+                    and manifest["config"].get("topology_profiles")):
+                from unirunner_perf_topology import write_topology_dag
+                write_topology_dag(run, manifest, directory)
             log = directory / "mpi.log"
             command = command_for(run, manifest, directory)
             (directory / "command.json").write_text(json.dumps(command, indent=2) + "\n")
@@ -90,6 +97,9 @@ def execute(manifest, output, invoke=subprocess.run):
                 if completed.returncode:
                     raise ValueError(f"MPI exited {completed.returncode}")
                 measured = validate_measurement(run, text)
+                if manifest['config'].get('topology_profiles'):
+                    from unirunner_perf_topology import validate_topology_evidence
+                    validate_topology_evidence(run, manifest, output, text)
                 record.update(measured, selector=run["selector"], status="PASS",
                               qualification="validated_by_this_run")
                 if run["topology"] == "simulated-2x4" and "network_diagnostic" in measured:
@@ -196,17 +206,28 @@ def main():
     parser.add_argument("--topology", choices=("intra", "simulated-2x4", "both"), default="both")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--orchestration", choices=("auto", "legacy", "topology"), default="auto")
     args = parser.parse_args()
     config = json.loads(os.environ["FLAGCX_CI_UNIRUNNER_CONFIG"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    manifest = make_manifest(args.platform, config, args.profile, args.topology, commit)
+    manifest = make_manifest(args.platform, config, args.profile, args.topology, commit, args.orchestration)
+    config = manifest['config']
     if args.dry_run:
         print(json.dumps(manifest, indent=2))
         return 0
     output = args.output.resolve()
-    if any((output / name).exists() for name in ("manifest.json", "results.jsonl", "gpu-inventory.log", "mpi-bootstrap.log")):
+    if any((output / name).exists() for name in ("manifest.json", "results.jsonl", "gpu-inventory.log", "mpi-bootstrap.log", "topology", "ppu-topology.log")):
         raise FileExistsError("Use a fresh performance results directory; existing measurement/preflight data found")
     network_runs = any(run["topology"] == "simulated-2x4" for run in manifest["runs"])
+    if config.get("topology_profiles"):
+        from unirunner_perf_topology import prepare_profiles
+        output.mkdir(parents=True, exist_ok=True)
+        if network_runs:
+            bootstrap_network(manifest, output)
+        manifest = prepare_profiles(manifest, output)
+        if network_runs:
+            verify_native_network(manifest, output)
+        return execute(manifest, output)
     # PPU's local ACCL/BAREX path also needs an expanded device-name pool;
     # collecting it does not turn an intra run into a network preflight.
     if network_runs or args.platform == "ppu":
@@ -244,6 +265,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, OSError, KeyError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         print(f"UniRunner performance failed: {error}", file=sys.stderr)
         sys.exit(1)

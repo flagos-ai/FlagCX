@@ -77,6 +77,9 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                     enabled = {r['selector'] for r in runs if r['runner'] == 'uni'}
                     expected = [('homo', None, op) for op in sorted(
                         {r['collective'] for r in runs if r['runner'] == 'uni'})]
+                    if self.config(platform).get('topology_profiles'):
+                        expected = [('homo', None, op) for _, op in sorted({
+                            (r['device_profile'], r['collective']) for r in runs if r['runner'] == 'uni'})]
                     expected += [('uni', selector, 'allreduce' if selector in (2, 6) else 'allgather')
                                  for selector in (2, 4, 6, 8, 7) if selector in enabled]
                     with self.subTest(platform=platform, profile=profile, topology=topology):
@@ -90,7 +93,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 plan = matrix.make_manifest(platform, self.config(platform))
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
                 self.assertEqual(plan["repeats"], 1)
-                intra_count = 119
+                intra_count = 136 if platform == 'ppu' else 119
                 self.assertEqual(len(plan["runs"]), intra_count + 102)
                 self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + 102)
                 self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
@@ -153,13 +156,13 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
 
     def test_ppu_disjoint_device_groups_and_enabled_intra(self):
         plan = matrix.make_manifest("ppu", self.config("ppu"))
-        self.assertEqual(len(plan["runs"]), 221)
+        self.assertEqual(len(plan["runs"]), 238)
         self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra", "simulated-2x4"})
         self.assertFalse(any(e["topology"] == "intra" for e in plan["exclusions"]))
         for run in plan["runs"]:
             command = matrix.command_for(run, plan, Path("/ci-logs/case"))
             if run['topology'] == 'intra':
-                self.assertIn('CUDA_VISIBLE_DEVICES=2,6,15,11,3,7,14,10', command)
+                self.assertIn('CUDA_VISIBLE_DEVICES=' + ','.join(map(str, run['devices'])), command)
                 self.assertEqual([command[i+1] for i, v in enumerate(command) if v == '-np'], ['8'])
                 self.assertNotIn(':', command)
                 continue
@@ -168,7 +171,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             self.assertIn("CUDA_VISIBLE_DEVICES=3,7,14,10", contexts[1])
             self.assertNotIn("CUDA_VISIBLE_DEVICES=4,5,6,7", command)
         intra = matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
-        self.assertEqual(len(intra['runs']), 119)
+        self.assertEqual(len(intra['runs']), 136)
         self.assertEqual({r['selector'] for r in intra['runs'] if r['runner'] == 'uni'}, matrix.SELECTORS)
 
     def test_all_platforms_disable_trace(self):
@@ -193,7 +196,9 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
     def test_reenabled_intra_completes_without_network_preflight_artifacts(self):
         for platform in ('hygon', 'ppu', 'mthreads'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-                plan = matrix.make_manifest(platform, self.config(platform), topology='intra')
+                config = self.config(platform)
+                config.pop('topology_profiles', None)  # Legacy execution contract; profiles have dedicated integration tests.
+                plan = matrix.make_manifest(platform, config, topology='intra')
                 by_id = {run['case_id']: run for run in plan['runs']}
                 output = Path(tmp)/'results'
                 def invoke(command, **kwargs):
@@ -218,7 +223,9 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 self.assertEqual(checked.returncode, 0, checked.stdout+checked.stderr)
 
     def test_info_diagnostics_are_separate_and_portable(self):
-        plan = matrix.make_manifest("mthreads", self.config("mthreads"), "smoke")
+        config = self.config("mthreads")
+        config.pop('topology_profiles')
+        plan = matrix.make_manifest("mthreads", config, "smoke")
         by_id = {run["case_id"]: run for run in plan["runs"]}
         calls = []
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -416,7 +423,9 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 checker.validate_measurement(run, bad)
 
     def test_performance_scan_continues_without_counters_and_reports_diagnostics(self):
-        plan = matrix.make_manifest("ppu", self.config("ppu"), "smoke", "simulated-2x4")
+        config = self.config("ppu")
+        config.pop("topology_profiles")
+        plan = matrix.make_manifest("ppu", config, "smoke", "simulated-2x4")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             output = Path(tmp)
             by_id = {run["case_id"]: run for run in plan["runs"]}

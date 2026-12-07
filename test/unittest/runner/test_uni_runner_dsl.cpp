@@ -50,7 +50,7 @@ uniRunnerDagRuntimeBindings bindings() {
 TEST(UniRunnerDsl, GemmRoundTripKeepsOnlyStructuralFields) {
   auto dag = gemmTemplate();
   Json json = uniRunnerSerializeDagTemplate(dag);
-  EXPECT_EQ(json.at("format_version"), 8);
+  EXPECT_EQ(json.at("format_version"), 9);
   const auto &g = json.at("dag").at("nodes").at(0).at("gemm");
   EXPECT_EQ(g.size(), 11);
   EXPECT_FALSE(g.contains("worker_count"));
@@ -64,6 +64,40 @@ TEST(UniRunnerDsl, GemmRoundTripKeepsOnlyStructuralFields) {
   EXPECT_EQ(compiled.numRedNodes, 1);
   EXPECT_EQ(validateUniRunnerDagTemplateBindings(restored, bindings()),
             flagcxSuccess);
+}
+
+TEST(UniRunnerDsl, ExplicitP2pChannelsRoundTripAndMaterialize) {
+  auto dag = gemmTemplate();
+  dag.nodes.clear();
+  uniRunnerDagNodeDesc node;
+  node.nodeType = uniRunnerDagNodeTypeP2p;
+  uniRunnerDagP2pOpDesc op;
+  op.peerRank = 1;
+  op.count = 8;
+  op.datatype = flagcxFloat32;
+  op.buffer = {uniRunnerDagBufferTypeInput, 0};
+  op.channelId = 7;
+  node.p2pOps.push_back(op);
+  dag.nodes.push_back(node);
+  Json json = uniRunnerSerializeDagTemplate(dag);
+  EXPECT_EQ(json["dag"]["nodes"][0]["p2p_ops"][0]["channel_id"], 7);
+  uniRunnerDagTemplate restored;
+  ASSERT_TRUE(uniRunnerDeserializeDagTemplate(json, &restored));
+  flagcxUniRunnerState state{};
+  ASSERT_EQ(materializeUniRunnerDagTemplate(&state, restored, bindings()),
+            flagcxSuccess);
+  ASSERT_EQ(state.dagNodes[0].nodeData.p2p.numOps, 1);
+  EXPECT_EQ(state.dagNodes[0].nodeData.p2p.ops[0].channelId, 7);
+  EXPECT_EQ(cleanupUniRunnerDagTemplateInstance(&state), flagcxSuccess);
+  for (const Json &bad : {Json(-1), Json(32), Json(true), Json("7")}) {
+    json["dag"]["nodes"][0]["p2p_ops"][0]["channel_id"] = bad;
+    EXPECT_FALSE(uniRunnerDeserializeDagTemplate(json, &restored));
+  }
+  json["dag"]["nodes"][0]["p2p_ops"][0].erase("channel_id");
+  ASSERT_TRUE(uniRunnerDeserializeDagTemplate(json, &restored));
+  EXPECT_EQ(restored.nodes[0].p2pOps[0].channelId, 0);
+  json["format_version"] = 8;
+  EXPECT_FALSE(uniRunnerDeserializeDagTemplate(json, &restored));
 }
 
 TEST(UniRunnerDsl, RejectsInvalidGemmShapeAndRuntimePayload) {

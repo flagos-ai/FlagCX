@@ -15,7 +15,7 @@
 
 using Json = nlohmann::json;
 
-inline constexpr int kUniRunnerDagCacheFormatVersion = 8;
+inline constexpr int kUniRunnerDagCacheFormatVersion = 9;
 
 inline bool uniRunnerDagDataTypeValueValid(int value) {
   return value >= 0 && value < flagcxNumTypes;
@@ -66,6 +66,7 @@ struct uniRunnerDagP2pOpDesc {
   int peerRank = -1;
   flagcxDataType_t datatype = flagcxInt8;
   flagcxDevicePrim type = flagcxDevicePrimSend;
+  int channelId = 0;
 };
 
 struct uniRunnerDagRedOpDesc {
@@ -735,6 +736,8 @@ uniRunnerDagTemplateToJson(const uniRunnerDagTemplate &dagTemplate) {
             {"datatype", static_cast<int>(op.datatype)},
             {"buffer", uniRunnerDagBufferRefToJson(op.buffer)},
         });
+        if (op.channelId != 0)
+          ops.back()["channel_id"] = op.channelId;
       }
       nodeJson["p2p_ops"] = ops;
     } else if (node.nodeType == uniRunnerDagNodeTypeRed) {
@@ -884,6 +887,14 @@ inline bool uniRunnerDagTemplateFromJson(const Json &j,
             return false;
           }
           op.peerRank = opJson.at("peer_rank").get<int>();
+          if (opJson.contains("channel_id")) {
+            if (!opJson.at("channel_id").is_number_integer())
+              return false;
+            const int64_t channel = opJson.at("channel_id").get<int64_t>();
+            if (channel < 0 || channel >= 32)
+              return false;
+            op.channelId = static_cast<int>(channel);
+          }
           if (!uniRunnerDagSizeFromJson(opJson.at("count"), &op.count)) {
             return false;
           }

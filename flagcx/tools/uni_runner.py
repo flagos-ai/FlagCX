@@ -70,15 +70,19 @@ class P2pOp:
     buffer: BufferRef
     count: int
     datatype: int
+    channel_id: int = 0
 
     def to_json(self) -> Dict:
-        return {
+        result = {
             "type": self.type,
             "peer_rank": self.peer_rank,
             "count": self.count,
             "datatype": self.datatype,
             "buffer": self.buffer.to_json(),
         }
+        if self.channel_id:
+            result["channel_id"] = self.channel_id
+        return result
 
 
 @dataclass
@@ -337,11 +341,11 @@ class UniRunnerWorkflow:
         kind_value = _enum_value(kind)
         return BufferRef(kind_value, offset * self.type_size)
 
-    def send(self, peer_rank: int, buffer: BufferRef, count: int, datatype: Optional[int] = None) -> P2pOp:
-        return P2pOp(P2pType.send.value, peer_rank, buffer, count, self.datatype if datatype is None else datatype)
+    def send(self, peer_rank: int, buffer: BufferRef, count: int, datatype: Optional[int] = None, channel_id: int = 0) -> P2pOp:
+        return P2pOp(P2pType.send.value, peer_rank, buffer, count, self.datatype if datatype is None else datatype, channel_id)
 
-    def recv(self, peer_rank: int, buffer: BufferRef, count: int, datatype: Optional[int] = None) -> P2pOp:
-        return P2pOp(P2pType.recv.value, peer_rank, buffer, count, self.datatype if datatype is None else datatype)
+    def recv(self, peer_rank: int, buffer: BufferRef, count: int, datatype: Optional[int] = None, channel_id: int = 0) -> P2pOp:
+        return P2pOp(P2pType.recv.value, peer_rank, buffer, count, self.datatype if datatype is None else datatype, channel_id)
 
     def p2p(
         self,

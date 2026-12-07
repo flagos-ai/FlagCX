@@ -73,7 +73,7 @@ done
 # permission to isolate UTS hostnames. Existing workloads keep their settings.
 if [[ "$workload" == unirunner-perf ]]; then
   : "${FLAGCX_CI_UNIRUNNER_CONFIG:?Export the platform suite configuration}"
-  for suite_var in FLAGCX_CI_UNIRUNNER_CONFIG FLAGCX_CI_UNIRUNNER_PROFILE FLAGCX_CI_UNIRUNNER_TOPOLOGY; do
+  for suite_var in FLAGCX_CI_UNIRUNNER_CONFIG FLAGCX_CI_UNIRUNNER_PROFILE FLAGCX_CI_UNIRUNNER_TOPOLOGY FLAGCX_CI_UNIRUNNER_ORCHESTRATION; do
     if [[ -n "${!suite_var:-}" ]]; then
       docker_args+=(--env "$suite_var")
     fi

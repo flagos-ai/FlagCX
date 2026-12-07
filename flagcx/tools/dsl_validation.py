@@ -135,6 +135,7 @@ def validate_workflow(workflow):
                         raise ValueError("P2P groups allow at most one send and one recv per peer; split repeated peer operations into ordered nodes")
                     peer_ops.add(peer_op)
                     _integer(op.peer_rank, "peer", workflow.world_size - 1)
+                    _integer(op.channel_id, "channel_id", 31)
                     count = _integer(op.count, "P2P count")
                     size = _datatype_size(op.datatype)
                     if op.type not in ("send", "recv"):
@@ -147,10 +148,10 @@ def validate_workflow(workflow):
                             raise ValueError(f"{label}: peer and communication domain disagree")
                     signature = (count, op.datatype)
                     if op.type == "send":
-                        sends[(rank, op.peer_rank, node.comm_domain)].append(signature)
+                        sends[(rank, op.peer_rank, node.comm_domain, op.channel_id)].append(signature)
                         sent[node.comm_domain] += count * size
                     else:
-                        receives[(op.peer_rank, rank, node.comm_domain)].append(signature)
+                        receives[(op.peer_rank, rank, node.comm_domain, op.channel_id)].append(signature)
                         received[node.comm_domain] += count * size
             elif node.node_type == "cpy":
                 desc = node.cpy

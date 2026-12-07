@@ -2,6 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  ************************************************************************/
 
+#include "coll_proxy_transport.h"
 #include "uni_runner_helper.h"
 
 #include "alloc.h"
@@ -538,7 +539,8 @@ validateUniRunnerDagTemplatePayload(const uniRunnerDagTemplate &dagTemplate) {
         for (const uniRunnerDagP2pOpDesc &op : node.p2pOps) {
           size_t bytes = 0;
           if (!checkedCompiledTypeBytes(op.count, op.datatype, &bytes) ||
-              !isValidP2pPrim(op.type) || op.peerRank < 0 ||
+              !isValidP2pPrim(op.type) || op.peerRank < 0 || op.channelId < 0 ||
+              op.channelId >= FLAGCX_COLL_PROXY_MAX_CHANNELS ||
               op.peerRank >= dagTemplate.key.nranks ||
               !isValidCompiledBufferRef(op.buffer, bytes)) {
             return flagcxInvalidArgument;

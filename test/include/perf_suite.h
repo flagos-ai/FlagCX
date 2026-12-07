@@ -100,11 +100,9 @@ inline void perfSuiteInfoNics(PerfContext &ctx) {
         for (int send = 0; send < 2; ++send) {
           auto &proxy =
               (send ? entry->send[index] : entry->recv[index]).proxyConn;
-          // Recv setup listens on comm->netDev; proxy.netDev is populated
-          // only for sends, including a topology-selected PXN send route.
           if (proxy.initialized && proxy.transport == TRANSPORT_NET)
-            print(send ? proxy.netDev : comm->netDev, "connector", peer,
-                  channel, index, send ? "send" : "recv");
+            print(proxy.netDev, "connector", peer, channel, index,
+                  send ? "send" : "recv");
         }
       }
     }
@@ -187,8 +185,13 @@ inline void perfSuiteMemoryCheck(PerfContext &ctx, size_t send, size_t recv,
   size_t freeBytes = 0, totalBytes = 0;
   const bool queried = query != nullptr && query(&freeBytes, &totalBytes) == 0;
   const size_t reserve = size_t{512} << 20;
-  perfSuiteRequire(!queried || (freeBytes >= send + recv &&
-                                freeBytes - send - recv >= reserve),
+  const size_t workspace =
+      strlen(perfSuiteEnv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE")) != 0 &&
+              strcmp(perfSuiteEnv("FLAGCX_PERF_SELECTOR"), "6") == 0
+          ? send
+          : 0;
+  perfSuiteRequire(!queried || (freeBytes >= send + recv + workspace &&
+                                freeBytes - send - recv - workspace >= reserve),
                    "insufficient free device memory for suite buffers");
   uint64_t available = 0;
   std::ifstream memory("/proc/meminfo");

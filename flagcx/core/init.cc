@@ -18,6 +18,7 @@
 #include "topo.h"
 #include "transport.h"
 #include "type.h"
+#include "unirunner_topology.h"
 #include "utils.h"
 #include <algorithm>
 #include <string.h>
@@ -96,6 +97,36 @@ static flagcxResult_t initCollectiveRingState(flagcxHeteroComm_t comm) {
   if (comm == NULL || comm->nRanks <= 0 || comm->peerInfo == NULL)
     return flagcxInvalidArgument;
 
+  const char *topologyFile = flagcxGetEnv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+  if (topologyFile != NULL && topologyFile[0] != '\0') {
+    try {
+      std::ifstream file(topologyFile);
+      nlohmann::json envelope;
+      if (!file.is_open())
+        return flagcxInvalidArgument;
+      file >> envelope;
+      auto plan = flagcxUniRunnerTopology::parse(envelope);
+      if (plan.buses.size() != static_cast<size_t>(comm->nRanks))
+        return flagcxInvalidArgument;
+      for (int r = 0; r < comm->nRanks; ++r) {
+        if (plan.buses[r] != static_cast<uint64_t>(comm->peerInfo[r].busId))
+          return flagcxInvalidArgument;
+        for (int peer = 0; peer < comm->nRanks; ++peer)
+          if ((plan.nodes[r] == plan.nodes[peer]) !=
+              (comm->peerInfo[r].hostHash == comm->peerInfo[peer].hostHash))
+            return flagcxInvalidArgument;
+      }
+      comm->uniRunnerTopology = new flagcxUniRunnerTopology(std::move(plan));
+      INFO(FLAGCX_INIT, "UniRunner topology rank=%d hash=%llu rings=%zu",
+           comm->rank,
+           static_cast<unsigned long long>(comm->uniRunnerTopology->hash),
+           comm->uniRunnerTopology->rings.size());
+    } catch (const std::exception &error) {
+      WARN("Invalid UniRunner topology plan: %s", error.what());
+      return flagcxInvalidArgument;
+    }
+  }
+
   // UniRunner's Ring/Simple path consumes communicator tuning fields that
   // are normally populated by a collective tuner. The hetero communicator
   // has no collective tuner yet, so install the device protocol defaults.
@@ -108,7 +139,11 @@ static flagcxResult_t initCollectiveRingState(flagcxHeteroComm_t comm) {
   for (int c = 0; c < comm->collChannels; ++c) {
     struct flagcxRing *ring = &comm->channels[c].ring;
     FLAGCXCHECK(flagcxCalloc(&ring->userRanks, comm->nRanks));
-    if (c == 0) {
+    if (comm->uniRunnerTopology != NULL) {
+      const auto &rings = comm->uniRunnerTopology->rings;
+      const auto &selected = rings[(c / 2) % rings.size()];
+      std::copy(selected.begin(), selected.end(), ring->userRanks);
+    } else if (c == 0) {
       for (int i = 0; i < comm->nRanks; ++i)
         ring->userRanks[i] = i;
       // The rank tie-breaker makes this order identical to the old sort.
@@ -862,6 +897,8 @@ flagcxResult_t flagcxHeteroCommDestroy(flagcxHeteroComm_t comm) {
   free(comm->tasks.peers);
   free(comm->tasks.p2pOrder);
   free(comm->p2pSchedule);
+  delete comm->uniRunnerTopology;
+  comm->uniRunnerTopology = NULL;
   free((void *)comm->abortFlag);
   free(comm->abortFlagRefCount);
   if (comm->topoServer) {

@@ -44,7 +44,7 @@ def export_examples(output_dir):
     # Preserve previous generated inputs. Select a new directory to regenerate.
     output.mkdir(parents=True, exist_ok=False)
     manifest = {
-        "format_version": 8, "world_size": 16, "datatype": "float32",
+        "format_version": 9, "world_size": 16, "datatype": "float32",
         "logical_bytes": 4 << 30, "gpu_execution": False, "examples": {},
     }
     common_env = {

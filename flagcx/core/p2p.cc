@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cassert>
 #include <map>
+#include <mutex>
 #include <sched.h>  // for sched_yield
 #include <string.h> // for memcpy
 #include <time.h>
@@ -74,8 +75,9 @@ struct p2pIpcExpInfo {
   size_t allocationSize;
 };
 
-static std::map<uint64_t, std::pair<int, int>>
-    p2pOpHashMap;                         // <opHash, sendCounter, recvCounter>
+static std::map<std::pair<uintptr_t, uint64_t>, std::pair<int, int>>
+    p2pOpHashMap; // Each channel/connection has an independent matching order.
+static std::mutex p2pOpHashMutex;
 constexpr unsigned int rankBits = 14;     // 16384 ranks
 constexpr unsigned int peerDeltaBits = 5; // [-16, +15]
 constexpr unsigned int sizeBits = 37;     // 128GB
@@ -107,11 +109,15 @@ static inline uint64_t makeKey(uint32_t rank, uint32_t peerRank, uint64_t size,
   return key;
 }
 
-void setP2pSlotInfo(int rank, int peerRank, size_t size, flagcxDataType_t dtype,
-                    int isRecv, uint64_t *opHash, size_t *slotIdx) {
+static void setScopedP2pSlotInfo(int rank, int peerRank, size_t size,
+                                 flagcxDataType_t dtype, int isRecv,
+                                 uint64_t *opHash, size_t *slotIdx,
+                                 uintptr_t scope) {
+  std::lock_guard<std::mutex> lock(p2pOpHashMutex);
   uint64_t key = makeKey(rank, peerRank, size, dtype);
+  const auto scopedKey = std::make_pair(scope, key);
   int opHashCounter;
-  auto it = p2pOpHashMap.find(key);
+  auto it = p2pOpHashMap.find(scopedKey);
   if (it != p2pOpHashMap.end()) {
     if (isRecv) {
       opHashCounter = ++(it->second.second);
@@ -120,9 +126,9 @@ void setP2pSlotInfo(int rank, int peerRank, size_t size, flagcxDataType_t dtype,
     }
   } else {
     if (isRecv) {
-      p2pOpHashMap[key] = std::make_pair(0, 1);
+      p2pOpHashMap[scopedKey] = std::make_pair(0, 1);
     } else {
-      p2pOpHashMap[key] = std::make_pair(1, 0);
+      p2pOpHashMap[scopedKey] = std::make_pair(1, 0);
     }
     opHashCounter = 1;
   }
@@ -133,6 +139,20 @@ void setP2pSlotInfo(int rank, int peerRank, size_t size, flagcxDataType_t dtype,
   if (isRecv) {
     *slotIdx += (FLAGCX_P2P_MAX_OPS / 2);
   }
+}
+
+void setP2pSlotInfo(int rank, int peerRank, size_t size, flagcxDataType_t dtype,
+                    int isRecv, uint64_t *opHash, size_t *slotIdx) {
+  setScopedP2pSlotInfo(rank, peerRank, size, dtype, isRecv, opHash, slotIdx, 0);
+}
+
+static void releaseP2pSlotInfo(uintptr_t scope) {
+  std::lock_guard<std::mutex> lock(p2pOpHashMutex);
+  auto begin = p2pOpHashMap.lower_bound({scope, 0});
+  auto end = begin;
+  while (end != p2pOpHashMap.end() && end->first.first == scope)
+    ++end;
+  p2pOpHashMap.erase(begin, end);
 }
 
 static inline bool slotIsReusable(flagcxP2pSyncSlot *s) {
@@ -178,10 +198,12 @@ flagcxResult_t flagcxP2pPrepareProxyOp(struct flagcxHeteroComm *comm,
   op->args.chunkSteps = (size + op->args.chunkSize - 1) / op->args.chunkSize;
   op->args.sendStepMask = flagcxP2pChunks - 1;
   op->args.p2pPlan = flagcxP2pPlanPending;
-  setP2pSlotInfo(comm->rank, peer, size, dtype, isRecv, &op->args.p2pOpHash,
-                 &op->args.p2pSlotIdx);
-  setP2pSlotInfo(peer, comm->rank, size, dtype, !isRecv,
-                 &op->args.p2pPeerOpHash, &op->args.p2pPeerSlotIdx);
+  setScopedP2pSlotInfo(comm->rank, peer, size, dtype, isRecv,
+                       &op->args.p2pOpHash, &op->args.p2pSlotIdx,
+                       reinterpret_cast<uintptr_t>(op->connection));
+  setScopedP2pSlotInfo(peer, comm->rank, size, dtype, !isRecv,
+                       &op->args.p2pPeerOpHash, &op->args.p2pPeerSlotIdx,
+                       reinterpret_cast<uintptr_t>(op->connection));
 
   int peerRanks[] = {peer};
   uintptr_t regOffset = 0;
@@ -294,6 +316,7 @@ flagcxP2pCleanupProxyConnection(struct flagcxProxyConnection *connection,
                                 : flagcxP2pRecvProxyFree(resources);
     if (result != flagcxSuccess)
       return result;
+    releaseP2pSlotInfo(reinterpret_cast<uintptr_t>(connection));
     return flagcxSuccess;
   }
   return flagcxInvalidArgument;

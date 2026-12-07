@@ -190,6 +190,7 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
         spec.loader.exec_module(contract)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             config = self.config('mthreads')
+            config.pop('topology_profiles', None)  # Legacy binding contract.
             sysroot, inventory, names = fixture(Path(tmp), config)
             plan = make_manifest('mthreads', resolve_bindings(config, inventory, sysroot), 'smoke', 'simulated-2x4')
             by_id = {run['case_id']: run for run in plan['runs']}

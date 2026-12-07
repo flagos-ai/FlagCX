@@ -234,15 +234,26 @@ inline int MPI_Allgather(const void*src,int n,int,void*dst,int,int,int){
 PAIR_PROVIDER = r'''
 #include "flagcx_net.h"
 #include "flagcx_net_adaptor.h"
+#include "flagcx_device_adaptor.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 struct flagcxNetAdaptor* getNetAdaptor(int);
 constexpr int RDMA=1;
+inline flagcxResult_t gpuAlloc(void**p,size_t n,void*){*p=std::malloc(n);return flagcxSuccess;}
+inline flagcxResult_t gpuFree(void*p,void*){std::free(p);return flagcxSuccess;}
+inline flagcxResult_t gpuCopy(void*d,void*s,size_t n,flagcxMemcpyType_t,flagcxStream_t,void*){std::memcpy(d,s,n);return flagcxSuccess;}
+inline flagcxResult_t gpuSync(){return flagcxSuccess;}
+inline flagcxResult_t gpuPci(char*p,int n,int){std::snprintf(p,n,"0000:00:00.0");return flagcxSuccess;}
+inline flagcxDeviceAdaptor*deviceAdaptor=[](){static flagcxDeviceAdaptor d={};d.gdrMemAlloc=gpuAlloc;d.gdrMemFree=gpuFree;d.deviceMemcpy=gpuCopy;d.deviceSynchronize=gpuSync;d.getDevicePciBusId=gpuPci;return &d;}();
+inline flagcxResult_t gpuSet(int){return flagcxSuccess;}
+extern "C" flagcxResult_t flagcxDeviceHandleInit(flagcxDeviceHandle_t*h){static flagcxDeviceHandle d={};d.setDevice=gpuSet;*h=&d;return flagcxSuccess;}
+extern "C" flagcxResult_t flagcxDeviceHandleFree(flagcxDeviceHandle_t){return flagcxSuccess;}
 inline flagcxResult_t success(){return flagcxSuccess;}
 inline flagcxResult_t count(int*n){*n=1;return flagcxSuccess;}
 inline flagcxResult_t properties(int,void*p){
  auto*props=(flagcxNetProperties_t*)p;props->name=(char*)"shca_0";props->port=1;
- props->guid=100;props->ptrSupport=FLAGCX_PTR_HOST;return flagcxSuccess;}
+ props->guid=100;props->ptrSupport=FLAGCX_PTR_HOST|FLAGCX_PTR_CUDA;return flagcxSuccess;}
 inline flagcxResult_t listen(int,void*,void**c){*c=(void*)1;return flagcxSuccess;}
 inline flagcxResult_t connect(int,void*,void**c){*c=(void*)1;return flagcxSuccess;}
 inline flagcxResult_t accept(void*,void**c){*c=(void*)1;return flagcxSuccess;}
@@ -255,10 +266,11 @@ inline flagcxResult_t recv(void*,int,void**p,size_t*n,int*,void**,void**,void**r
  if(std::getenv("CORRUPT"))((unsigned char*)*p)[3]=0;
  *r=(void*)1;return flagcxSuccess;}
 inline flagcxResult_t test(void*,int*done,int*bytes){*done=1;*bytes=65536;return flagcxSuccess;}
+inline flagcxResult_t flush(void*,int,void**,int*,void**,void**r){*r=nullptr;return flagcxSuccess;}
 inline flagcxNetAdaptor*getNetAdaptor(int){
  static flagcxNetAdaptor net={};net.name="IB";net.init=success;net.devices=count;net.getProperties=properties;
  net.listen=listen;net.connect=connect;net.accept=accept;net.regMr=reg;net.deregMr=dereg;
- net.closeSend=close;net.closeRecv=close;net.closeListen=close;net.isend=send;net.irecv=recv;net.test=test;return &net;
+ net.closeSend=close;net.closeRecv=close;net.closeListen=close;net.isend=send;net.irecv=recv;net.test=test;net.iflush=flush;return &net;
 }
 '''
 
@@ -280,6 +292,9 @@ class RealPairProbeTest(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
                 ports=[dict(hca='shca_0',port=1),dict(hca='shca_3',port=1)]
                 validate_pair(result.stdout,ports,sender)
+                gpu=subprocess.run(args+['--device','0'],capture_output=True,text=True)
+                self.assertEqual(gpu.returncode,0,gpu.stderr)
+                self.assertEqual(validate_pair(gpu.stdout,ports,sender)['memory'],'device')
             result=subprocess.run(args,env={**os.environ,'CORRUPT':'1'},capture_output=True,text=True)
             self.assertNotEqual(result.returncode,0)
 

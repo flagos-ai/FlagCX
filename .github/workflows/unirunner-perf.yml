@@ -18,6 +18,9 @@ on:
       topology:
         default: both
         type: string
+      orchestration:
+        default: auto
+        type: string
   workflow_dispatch:
     inputs:
       platforms:
@@ -33,6 +36,11 @@ on:
         default: both
         type: choice
         options: [both, intra, simulated-2x4]
+      orchestration:
+        description: "auto uses MUSA/PPU topology plans; legacy retains original DAGs"
+        default: auto
+        type: choice
+        options: [auto, legacy]
 
 permissions:
   contents: read
@@ -57,8 +65,10 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
           TOPOLOGY: ${{ inputs.topology }}
           PROFILE: ${{ inputs.profile }}
+          ORCHESTRATION: ${{ inputs.orchestration }}
         run: |
           case "$PROFILE" in full|smoke) ;; *) exit 2 ;; esac
+          case "$ORCHESTRATION" in auto|legacy|topology) ;; *) exit 2 ;; esac
           ruby .github/scripts/ci/prepare_unirunner_perf.rb "$PLATFORMS" "$TOPOLOGY"
 
   benchmark:
@@ -85,6 +95,7 @@ jobs:
           FLAGCX_CI_UNIRUNNER_CONFIG: ${{ matrix.config }}
           FLAGCX_CI_UNIRUNNER_PROFILE: ${{ inputs.profile }}
           FLAGCX_CI_UNIRUNNER_TOPOLOGY: ${{ matrix.topology }}
+          FLAGCX_CI_UNIRUNNER_ORCHESTRATION: ${{ inputs.orchestration }}
           FLAGCX_CI_WORKLOAD_TIMEOUT: 90m
           FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
           FLAGCX_CI_CONTAINER_NAME: flagcx-unirunner-perf-${{ matrix.platform }}-${{ matrix.topology }}-${{ github.run_id }}-${{ github.run_attempt }}

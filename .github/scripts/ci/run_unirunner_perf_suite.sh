@@ -11,12 +11,13 @@ flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "${FLAGCX_CI_WORKLOAD_TIMEOUT
 : "${FLAGCX_CI_UNIRUNNER_CONFIG:?Export the platform unirunner_perf object first}"
 profile=${FLAGCX_CI_UNIRUNNER_PROFILE:-full}
 topology=${FLAGCX_CI_UNIRUNNER_TOPOLOGY:-both}
+orchestration=${FLAGCX_CI_UNIRUNNER_ORCHESTRATION:-auto}
 output="${FLAGCX_CI_LOG_DIR:-$project_root/.ci-logs}/unirunner-perf/$FLAGCX_CI_PLATFORM/$topology"
 mkdir -p "$output"
 exec > >(tee -a "$output/suite.log") 2>&1
 # Validate the exact manifest before preparing hardware or allocating memory.
 python3 "$script_dir/unirunner_perf_matrix.py" --platform "$FLAGCX_CI_PLATFORM" \
-  --profile "$profile" --topology "$topology" > "$output/planned.json"
+  --profile "$profile" --topology "$topology" --orchestration "$orchestration" > "$output/planned.json"
 if [[ "$FLAGCX_CI_PLATFORM" == mthreads ]]; then
   export FLAGCX_CI_MUSA_DEVICES
   FLAGCX_CI_MUSA_DEVICES=$(python3 -c 'import json,os; print(",".join(map(str,json.loads(os.environ["FLAGCX_CI_UNIRUNNER_CONFIG"])["devices"])))')
@@ -63,4 +64,4 @@ fi
 # plus linked CCL/runtime identities and kernel/driver details.
 { uname -a; ldd "$project_root/build/lib/libflagcx.so"; } > "$output/runtime.txt" 2>&1
 python3 "$script_dir/run_unirunner_perf.py" --platform "$FLAGCX_CI_PLATFORM" \
-  --profile "$profile" --topology "$topology" --output "$output"
+  --profile "$profile" --topology "$topology" --orchestration "$orchestration" --output "$output"

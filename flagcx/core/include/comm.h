@@ -171,8 +171,10 @@ struct flagcxOneSideMeshCleanup;
 struct flagcxSymWindow;
 struct flagcxSymLsaArena;
 class flagcxWorkerPool;
+struct flagcxUniRunnerTopology;
 
 struct flagcxHeteroComm {
+  flagcxUniRunnerTopology *uniRunnerTopology;
   struct flagcxComm *ownerComm;
   bool importsClosedConfirmed, registrationsClosed, closeLocalDone,
       closeStarted;

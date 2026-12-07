@@ -23,7 +23,7 @@ bool debugOn=false;
 #include "setup_trace.h"
 constexpr int uniRunnerDagNodeTypeP2p=1,uniRunnerDagNodeTypeRed=2;
 constexpr int flagcxDevicePrimSend=1,TRANSPORT_NET=2,flagcxEventDisableTiming=0;
-struct Op {int type,peerRank;size_t count;int datatype;void*addr;};
+struct Op {int type,peerRank;size_t count;int datatype;void*addr;int channelId=0;};
 struct Node {int nodeType;struct {struct {int numOps;Op*ops;}p2p;}nodeData;
  int numParents=0;int*parents=nullptr;int commDomain=0;};
 struct Connector {int connected=0,registered=0;struct {int transport=TRANSPORT_NET,sameProcess=1;}proxyConn;};

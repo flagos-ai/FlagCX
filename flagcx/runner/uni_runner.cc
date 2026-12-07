@@ -10,6 +10,7 @@
 #include "runner_result.h"
 #include "uni_runner_algorithm.h"
 #include "uni_runner_impl.h"
+#include "unirunner_topology.h"
 #include <cerrno>
 #include <cstdlib>
 
@@ -35,6 +36,9 @@ flagcxResult_t flagcxReadUniRunnerAlgorithm(int64_t *value) {
 }
 
 static int resolveUniRunnerGroupedAGGroupSize(flagcxComm_t comm) {
+  if (comm->heteroComm->uniRunnerTopology != nullptr)
+    return static_cast<int>(
+        comm->heteroComm->uniRunnerTopology->groups.front().size());
   if (comm->nranks <= 0) {
     return 0;
   }
@@ -335,10 +339,21 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
       break;
     }
     case uniRunnerAlgorithmSlicedAR:
+      if (hcomm->uniRunnerTopology != nullptr) {
+        FLAGCXCHECKGOTO(
+            checkedUniRunnerTypeBytes(count, 1, datatype, &scratchBytes), res,
+            out);
+        FLAGCXCHECKGOTO(flagcxCalloc(&scratchOwner, 1), res, out);
+        FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&scratchOwner->workspace,
+                                                    scratchBytes,
+                                                    flagcxMemDevice, stream),
+                        res, out);
+        scratchbuff = scratchOwner->workspace;
+      }
       /* initialize uniRunnerState for sliced AllReduce */
       FLAGCXCHECKGOTO(initUniRunnerStateSlicedAR(runnerState, sendbuff,
                                                  recvbuff, count, datatype, op,
-                                                 comm),
+                                                 comm, scratchbuff),
                       res, out);
       break;
     case uniRunnerAlgorithmRingAR:

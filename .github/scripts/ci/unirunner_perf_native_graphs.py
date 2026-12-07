@@ -31,17 +31,24 @@ def parse_graph(path, rails):
         raise ValueError('Unsupported RCCL graph root/version')
     if any((n.text and n.text.strip()) or (n.tail and n.tail.strip()) for n in root.iter()):
         raise ValueError('Unexpected text in RCCL graph')
-    active, seen = {}, set()
+    active, seen = {}, {}
     for graph in root:
         if graph.tag != 'graph':
             raise ValueError('Unexpected RCCL graph member')
         try:
-            ident, count = int(graph.attrib['id']), int(graph.attrib['nchannels'])
+            ident = int(graph.attrib['id'])
+            pattern = int(graph.attrib['pattern'])
+            count = int(graph.attrib['nchannels'])
         except (KeyError, ValueError) as error:
-            raise ValueError('Invalid RCCL graph ID/channel count') from error
-        if ident in seen or count < 0 or count > 256 or count != len(graph):
-            raise ValueError('Duplicate graph or inconsistent channel count')
-        seen.add(ident)
+            raise ValueError('Invalid RCCL graph ID/pattern/channel count') from error
+        if count < 0 or count > 256 or count != len(graph):
+            raise ValueError('Inconsistent graph channel count')
+        # Some vendor SDKs share an ID between inactive CollNet variants.
+        # Only distinct patterns with no channels may share it; active IDs
+        # remain unique and cannot alias inactive entries in either order.
+        if ident in seen and (count > 0 or ident in active or pattern in seen[ident]):
+            raise ValueError('Duplicate graph identity or active graph ID')
+        seen.setdefault(ident, set()).add(pattern)
         if count == 0:
             continue
         if ident not in (0, 1) or graph.get('crossnic') != '0':

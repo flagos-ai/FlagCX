@@ -8,6 +8,7 @@
 #include "setup_trace.h"
 #include "shmutils.h"
 #include "topo.h"
+#include "unirunner_topology.h"
 #include <string.h>
 #define ENABLE_TIMER 0
 #include "timer.h"
@@ -18,7 +19,36 @@ struct flagcxNetListenInfo {
   struct flagcxIbHandle handle;
   int netDev;
   uint64_t netGuid;
+  char hca[128];
+  int port;
 };
+
+static flagcxResult_t topologyNetDevice(flagcxHeteroComm_t comm, int src,
+                                        int dst, bool send, int *netDev) {
+  if (comm->uniRunnerTopology == NULL)
+    return flagcxSuccess;
+  const auto *route = comm->uniRunnerTopology->route(src, dst);
+  if (route == NULL)
+    return flagcxInvalidArgument;
+  const std::string &name = send ? route->sendHca : route->recvHca;
+  const int port = send ? route->sendPort : route->recvPort;
+  int count = 0;
+  FLAGCXCHECK(comm->netAdaptor->devices(&count));
+  for (int dev = 0; dev < count; ++dev) {
+    flagcxNetProperties_t props = {};
+    FLAGCXCHECK(comm->netAdaptor->getProperties(dev, &props));
+    if (props.name != NULL && name == props.name && port == props.port &&
+        props.guid == (send ? route->sendGuid : route->recvGuid)) {
+      if (!(props.ptrSupport & FLAGCX_PTR_CUDA))
+        return flagcxNotSupported;
+      *netDev = dev;
+      return flagcxSuccess;
+    }
+  }
+  WARN("Topology HCA unavailable: rank %d peer %d HCA %s port %d", comm->rank,
+       send ? dst : src, name.c_str(), port);
+  return flagcxNotSupported;
+}
 
 flagcxResult_t
 flagcxNetFinalizePxnSendRoute(struct flagcxNetAdaptor *netAdaptor,
@@ -191,6 +221,9 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
           resources->tpRemoteRank = peer;
           resources->channelId = c;
           resources->netDev = comm->netDev;
+          FLAGCXCHECK(topologyNetDevice(comm, peer, comm->rank, false,
+                                        &resources->netDev));
+          conn->proxyConn.netDev = resources->netDev;
           resources->netAdaptor = comm->netAdaptor;
           FLAGCXCHECK(flagcxSetupCall(
               comm->rank, peer, c, "recv", "streamCreate", [&]() {
@@ -244,6 +277,9 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
           FLAGCXCHECK(
               comm->netAdaptor->getProperties(resources->netDev, &listenProps));
           listenInfo->netGuid = listenProps.guid;
+          snprintf(listenInfo->hca, sizeof(listenInfo->hca), "%s",
+                   listenProps.name ? listenProps.name : "");
+          listenInfo->port = listenProps.port;
           FLAGCXCHECK(
               flagcxSetupCall(comm->rank, peer, c, "recv", "listen", [&]() {
                 return comm->netAdaptor->listen(resources->netDev,
@@ -313,6 +349,22 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
           int sendNetDev = comm->netDev;
           int proxyRank = comm->rank;
           int peerNetDev = listenInfo->netDev;
+          if (comm->uniRunnerTopology != NULL) {
+            const auto *route =
+                comm->uniRunnerTopology->route(comm->rank, peer);
+            if (route == NULL || route->recvHca != listenInfo->hca ||
+                route->recvPort != listenInfo->port ||
+                route->recvGuid != listenInfo->netGuid) {
+              free(listenInfo);
+              return flagcxInvalidArgument;
+            }
+            flagcxResult_t selected =
+                topologyNetDevice(comm, comm->rank, peer, true, &sendNetDev);
+            if (selected != flagcxSuccess) {
+              free(listenInfo);
+              return selected;
+            }
+          }
           int logicalRanksPerNode = 0;
           const char *logicalRanksEnv =
               flagcxGetEnv("FLAGCX_CI_PXN_RANKS_PER_NODE");
@@ -335,7 +387,8 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
                                   deviceAdaptor->ipcMemHandleFree != NULL &&
                                   deviceAdaptor->ipcMemHandleOpen != NULL &&
                                   deviceAdaptor->ipcMemHandleClose != NULL;
-          if (explicitRoutes || allowRelay) {
+          if (comm->uniRunnerTopology == NULL &&
+              (explicitRoutes || allowRelay)) {
             struct flagcxTopoServer *remote = NULL;
             flagcxResult_t routeStatus = flagcxNotSupported;
             if (comm->topoServer != NULL && comm->interServerTopo != NULL &&

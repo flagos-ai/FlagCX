@@ -137,7 +137,8 @@ int main() {
   networkPeer.send[0].proxyConn.initialized=true;
   networkPeer.send[0].proxyConn.transport=TRANSPORT_NET;
   networkPeer.send[0].proxyConn.netDev=3;
-  // The receive proxy retains its default zero; listen uses comm.netDev.
+  // Recv records its selected listener independently of comm.netDev.
+  networkPeer.recv[0].proxyConn.netDev=4;
   networkPeer.recv[0].proxyConn.initialized=true;
   networkPeer.recv[0].proxyConn.transport=TRANSPORT_NET;
   Peer* peers[8]={}; peers[1]=&networkPeer;
@@ -328,7 +329,7 @@ inline int MPI_Finalize(){return 0;}
             self.assertIn('"bus_factor":0.875', result.stdout)
             self.assertEqual(result.stdout.count("Comm size:"), 2)
             self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=send netDev=3 hca=mock_hca', result.stdout)
-            self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=recv netDev=2 hca=mock_hca', result.stdout)
+            self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=recv netDev=4 hca=mock_hca', result.stdout)
             self.assertNotIn('direction=recv netDev=0', result.stdout)
             probe = json.loads(next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
                                     if line.startswith("FLAGCX_PERF_TEST_PROBE ")))
