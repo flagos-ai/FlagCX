@@ -60,4 +60,8 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test: {}
+ignore_test:
+  perf:
+    modes: [heterogeneous]
+    operations: [alltoall]
+    reason: Heterogeneous AlltoAll hangs after P2P proxy connection on CoreX; homogeneous AlltoAll and other operations remain enabled
