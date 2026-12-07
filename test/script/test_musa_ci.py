@@ -209,10 +209,16 @@ sys.exit(29)
         self.assertEqual(config["ci_image"],
                          "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80")
         dockerfile = (ROOT / ".github/docker/Dockerfile.mthreads-ci").read_text()
-        self.assertEqual(dockerfile.splitlines()[0],
-                         "FROM harbor.baai.ac.cn/flagos-runtime/"
-                         "flagos-runtime-mthreads-musa5.2.0@sha256:"
-                         "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27")
+        self.assertEqual(
+            dockerfile.splitlines()[0],
+            "FROM harbor.baai.ac.cn/flagos-runtime/"
+            "flagos-runtime-mthreads-musa5.2.0@sha256:"
+            "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27 "
+            "AS base",
+        )
+        self.assertIn("FROM base AS dev", dockerfile)
+        self.assertIn("FROM base AS test", dockerfile)
+        self.assertIn("PYTHONPATH=/opt/triton", dockerfile)
         self.assertIn("'flagcx==0.14.1+musa5.2.0'", dockerfile)
         self.assertIn("COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so",
                       dockerfile)
@@ -289,7 +295,10 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                     calls = [json.loads(line) for line in capture.read_text().splitlines()]
                     run = next(args for args in calls if args[:2] == ["container", "run"])
                     options = run[:run.index(config["ci_image"])]
-                    self.assertIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
+                    self.assertFalse(
+                          any("MTHREADS_VISIBLE_DEVICES=" in option
+                              for option in options)
+                      )
                     self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
