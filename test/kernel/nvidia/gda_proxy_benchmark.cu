@@ -52,13 +52,17 @@ __global__ void alltoall(flagcxDevMem send, flagcxDevMem recv,
       const size_t bytes = remaining < chunkBytes ? remaining : chunkBytes;
       if (net.context().useGda && active == producers) {
         if (signalEveryChunk)
-          net.put(team, peer, recv, rankOffset + offset, send,
-                  size_t(peer) * bytesPerPeer + offset, bytes,
-                  flagcxDevNet_SignalInc{0}, flagcxDevNet_None{}, block);
+          DefaultNetProvider<NvidiaPlatform>::putBatch(
+              net.context(), net, team._teamBase, peer, recv._winBase,
+              rankOffset + offset, send._winBase,
+              size_t(peer) * bytesPerPeer + offset, bytes,
+              flagcxDevNet_SignalInc{0}, block._base);
         else
-          net.put(team, peer, recv, rankOffset + offset, send,
-                  size_t(peer) * bytesPerPeer + offset, bytes,
-                  flagcxDevNet_None{}, flagcxDevNet_None{}, block);
+          DefaultNetProvider<NvidiaPlatform>::putBatch(
+              net.context(), net, team._teamBase, peer, recv._winBase,
+              rankOffset + offset, send._winBase,
+              size_t(peer) * bytesPerPeer + offset, bytes,
+              flagcxDevNet_None{}, block._base);
       } else {
         // Proxy and partial GDA batches issue one put per active thread.
         if (tid < active) {
