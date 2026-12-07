@@ -113,6 +113,90 @@ int main(int argc, char **argv) {
                     self.assertIn("--cuda-device-only", result.stdout)
                     self.assertIn("-DCOMPILE_KERNEL", result.stdout)
 
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_parent_build_rechecks_kernel_header_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kernels = root / "kernels"
+            objects = kernels / "musa/build/obj"
+            objects.mkdir(parents=True)
+            (kernels / "musa/Makefile").touch()
+            header = kernels / "traits.h"
+            header.write_text("before")
+            rules = []
+            for name in ("device_api", "device_ir"):
+                source = kernels / "musa" / (name + ".mu")
+                source.touch()
+                os.utime(source, (1, 1))
+                target = objects / (name + ".o")
+                rules += [f".PHONY: {name}.o", f"{name}.o: {target}",
+                          f"{target}: traits.h",
+                          chr(9) + "@cp $< $@"]
+            (kernels / "Makefile").write_text(chr(10).join(rules) + chr(10))
+            common = ["make", "--no-print-directory", "-C",
+                      str(ROOT / "test/unittest/device_api"),
+                      "USE_MUSA=1", "COMPILE_KERNEL=1",
+                      f"BUILDDIR={root / 'parent'}",
+                      f"KERNEL_DIR={kernels}", f"KERNEL_OBJ_DIR={objects}"]
+            for version in ("before", "after"):
+                header.write_text(version)
+                os.utime(header, (3, 3))
+                stamp = root / "parent/obj/.device_test_config"
+                if stamp.exists():
+                    os.utime(stamp, (1, 1))
+                for name in ("device_api", "device_ir"):
+                    target = objects / (name + ".o")
+                    if target.exists():
+                        os.utime(target, (2, 2))
+                    result = subprocess.run(common + [str(target)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(target.read_text(), version)
+
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_shmem_kernel_pairs_share_coordinator_under_parallel_make(self):
+        source = (ROOT / "test/unittest/device_api/Makefile").read_text()
+        start = source.index("# Always enter the kernel submake")
+        end = source.index("$(TOOLS_OBJ):", start)
+        rules = source[start:end]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kernels = root / "kernels"
+            kernels.mkdir()
+            for name in ("device_api", "dlink_api", "device_ir", "dlink_ir"):
+                (kernels / f"{name}.o").write_text("old")
+            (kernels / "Makefile").write_text("""\
+.PHONY: device_api.o dlink_api.o device_ir.o dlink_ir.o
+device_api.o dlink_api.o device_ir.o dlink_ir.o:
+	@python3 -c 'import pathlib,time; p=pathlib.Path("$(MAKELOG)"); p.open("a").write("$@\\n"); time.sleep(.05); pathlib.Path("$@").write_text("built")'
+""")
+            parent = root / "Makefile"
+            parent.write_text(f"""\
+export MAKELOG := {root / 'make.log'}
+KERNEL_DIR := {kernels}
+KERNEL_API_SRCS := api.mu
+KERNEL_IR_SRCS := ir.mu
+DEVICE_TEST_CONFIG_STAMP := config
+DEVICE_API_OBJ := {kernels / 'device_api.o'}
+DEVICE_IR_OBJ := {kernels / 'device_ir.o'}
+DLINK_API_OBJ := {kernels / 'dlink_api.o'}
+DLINK_IR_OBJ := {kernels / 'dlink_ir.o'}
+api.mu ir.mu config:
+	@touch $@
+.PHONY: require-compile-kernel
+require-compile-kernel:
+	@:
+{rules}""")
+            result = subprocess.run(
+                ["make", "--no-print-directory", "-j4", "-f", str(parent),
+                 str(kernels / "device_api.o"), str(kernels / "dlink_api.o"),
+                 str(kernels / "device_ir.o"), str(kernels / "dlink_ir.o")],
+                cwd=root, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            built = (root / "make.log").read_text().splitlines()
+            self.assertCountEqual(built, ["device_api.o", "dlink_api.o", "device_ir.o", "dlink_ir.o"])
+
     def test_missing_musa_compiler_fails_instead_of_skipping(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(

@@ -5,7 +5,23 @@
 #include "adaptor.h"
 #include "comm.h"
 #include "dlsymbols.h"
+#include "flagcx_device_api.h"
+#include "flagcx_kernel_core.h"
+#include <algorithm>
+#include <cstddef>
 #include <pthread.h>
+#include <type_traits>
+
+#if defined(__has_include)
+#if __has_include("pccl_device.h")
+#define FLAGCX_PPU_HAS_PCCL_DEVICE_API 1
+#define PCCL_HOSTLIB_ONLY
+#include "pccl_device.h"
+#endif
+#endif
+#ifndef FLAGCX_PPU_HAS_PCCL_DEVICE_API
+#define FLAGCX_PPU_HAS_PCCL_DEVICE_API 0
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -320,13 +336,73 @@ static flagcxResult_t ppupcclRedOpToNative(flagcxRedOp_t op,
 static_assert(sizeof(pcclUniqueId) <= sizeof(flagcxInnerUniqueId),
               "pcclUniqueId does not fit inside flagcxInnerUniqueId");
 
-flagcxResult_t ppupcclAdaptorGetVersion(int *version) {
+// Optional Device API and collectives share the resident RTLD_LOCAL PCCL
+// handle.
+template <typename Fn>
+static Fn ppupcclResolveOptional(const char *name) {
+  const ppupcclSymbols *api = nullptr;
+  if (ppupcclLoadApi(&api) != flagcxSuccess)
+    return nullptr;
+  return reinterpret_cast<Fn>(dlsym(ppupcclLibraryHandle, name));
+}
+
+static bool ppupcclVendorMemorySupported() {
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API && defined(FLAGCX_COMM_TRAITS_CCL)
+  return ppupcclResolveOptional<decltype(&pcclMemAlloc)>("pcclMemAlloc") &&
+         ppupcclResolveOptional<decltype(&pcclMemFree)>("pcclMemFree") &&
+         ppupcclResolveOptional<decltype(&pcclCommWindowRegister)>(
+             "pcclCommWindowRegister") &&
+         ppupcclResolveOptional<decltype(&pcclCommWindowDeregister)>(
+             "pcclCommWindowDeregister");
+#else
+  // Gate Default allocation and Window support together to preserve the
+  // NotSupported-to-IPC fallback.
+  return false;
+#endif
+}
+
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+static_assert(std::is_same<decltype(pcclDevCommRequirements_t::ginContextCount),
+                           int>::value,
+              "PCCL GIN context field changed type");
+static_assert(sizeof(pcclWindow_t) == sizeof(void *),
+              "PCCL window must remain a pointer handle");
+static_assert(PCCL_WIN_COLL_SYMMETRIC == FLAGCX_WIN_SYMMETRIC,
+              "PCCL and FlagCX symmetric window flags differ");
+
+static pcclDevCommRequirements_t
+ppupcclRequirements(const flagcxDevCommRequirements *reqs) {
+  pcclDevCommRequirements_t native = PCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  native.lsaMultimem = false;
+  native.lsaBarrierCount = reqs->intraBarrierCount;
+  native.lsaLLA2ABlockCount = reqs->intraLLA2ABlockCount;
+  native.lsaLLA2ASlotCount = reqs->intraLLA2ASlotCount;
+  native.barrierCount = reqs->barrierCount;
+  if (reqs->interBarrierCount > 0)
+    native.barrierCount = std::max(
+        {reqs->barrierCount, reqs->intraBarrierCount, reqs->interBarrierCount});
+  native.railGinBarrierCount = reqs->interBarrierCount;
+  native.ginContextCount = reqs->interContextCount;
+  native.ginSignalCount = reqs->interSignalCount;
+  native.ginCounterCount = reqs->interCounterCount;
+  native.ginForceEnable = reqs->interForceEnable;
+  const bool full = reqs->interForceEnable || reqs->interSignalCount > 0 ||
+                    reqs->interCounterCount > 0;
+  const bool rail = reqs->barrierCount > 0 || reqs->interBarrierCount > 0;
+  native.ginConnectionType = full   ? PCCL_GIN_CONNECTION_FULL
+                             : rail ? PCCL_GIN_CONNECTION_RAIL
+                                    : PCCL_GIN_CONNECTION_NONE;
+  return native;
+}
+#endif
+
+flagcxResult_t ppuPcclAdaptorGetVersion(int *version) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclGetVersion(version));
 }
 
-flagcxResult_t ppupcclAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
+flagcxResult_t ppuPcclAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   if (*uniqueId == NULL) {
@@ -338,13 +414,13 @@ flagcxResult_t ppupcclAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
       api->pcclGetUniqueId((pcclUniqueId *)(*uniqueId)));
 }
 
-flagcxResult_t ppupcclAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
                                              void **buff, size_t size,
                                              int isRecv) {
   return flagcxNotSupported;
 }
 
-const char *ppupcclAdaptorGetErrorString(flagcxResult_t result) {
+const char *ppuPcclAdaptorGetErrorString(flagcxResult_t result) {
   switch (result) {
     case flagcxSuccess:
       return ppupcclErrorString(pcclSuccess);
@@ -369,7 +445,7 @@ const char *ppupcclAdaptorGetErrorString(flagcxResult_t result) {
   }
 }
 
-const char *ppupcclAdaptorGetLastError(flagcxInnerComm_t comm) {
+const char *ppuPcclAdaptorGetLastError(flagcxInnerComm_t comm) {
   const ppupcclSymbols *api = NULL;
   if (ppupcclLoadApi(&api) != flagcxSuccess)
     return "PPU PCCL library could not be loaded; consult the initialization "
@@ -378,7 +454,7 @@ const char *ppupcclAdaptorGetLastError(flagcxInnerComm_t comm) {
 }
 
 flagcxResult_t
-ppupcclAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
+ppuPcclAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                            flagcxInnerUniqueId_t commId, int rank,
                            struct bootstrapState * /*bootstrap*/) {
   const ppupcclSymbols *api = NULL;
@@ -393,13 +469,13 @@ ppupcclAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
       &(*comm)->base, nranks, *(pcclUniqueId *)commId, rank));
 }
 
-flagcxResult_t ppupcclAdaptorCommFinalize(flagcxInnerComm_t comm) {
+flagcxResult_t ppuPcclAdaptorCommFinalize(flagcxInnerComm_t comm) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclCommFinalize(comm->base));
 }
 
-flagcxResult_t ppupcclAdaptorCommDestroy(flagcxInnerComm_t comm) {
+flagcxResult_t ppuPcclAdaptorCommDestroy(flagcxInnerComm_t comm) {
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->base == NULL) {
@@ -417,7 +493,7 @@ flagcxResult_t ppupcclAdaptorCommDestroy(flagcxInnerComm_t comm) {
   return flagcxSuccess;
 }
 
-flagcxResult_t ppupcclAdaptorCommAbort(flagcxInnerComm_t comm) {
+flagcxResult_t ppuPcclAdaptorCommAbort(flagcxInnerComm_t comm) {
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->base == NULL)
@@ -432,36 +508,36 @@ flagcxResult_t ppupcclAdaptorCommAbort(flagcxInnerComm_t comm) {
   return flagcxSuccess;
 }
 
-flagcxResult_t ppupcclAdaptorCommResume(flagcxInnerComm_t comm) {
+flagcxResult_t ppuPcclAdaptorCommResume(flagcxInnerComm_t comm) {
   return flagcxNotSupported;
 }
 
-flagcxResult_t ppupcclAdaptorCommSuspend(flagcxInnerComm_t comm) {
+flagcxResult_t ppuPcclAdaptorCommSuspend(flagcxInnerComm_t comm) {
   return flagcxNotSupported;
 }
 
-flagcxResult_t ppupcclAdaptorCommCount(const flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommCount(const flagcxInnerComm_t comm,
                                        int *count) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclCommCount(comm->base, count));
 }
 
-flagcxResult_t ppupcclAdaptorCommCuDevice(const flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommCuDevice(const flagcxInnerComm_t comm,
                                           int *device) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclCommCuDevice(comm->base, device));
 }
 
-flagcxResult_t ppupcclAdaptorCommUserRank(const flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommUserRank(const flagcxInnerComm_t comm,
                                           int *rank) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclCommUserRank(comm->base, rank));
 }
 
-flagcxResult_t ppupcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
                                                flagcxResult_t *asyncError) {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
@@ -475,35 +551,117 @@ flagcxResult_t ppupcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
   return result;
 }
 
-flagcxResult_t ppupcclAdaptorMemAlloc(void **ptr, size_t size) {
+flagcxResult_t ppuPcclAdaptorMemAlloc(void **ptr, size_t size) {
+  if (ptr == nullptr || size == 0)
+    return flagcxInvalidArgument;
+  *ptr = nullptr;
+  if (!ppupcclVendorMemorySupported())
+    return flagcxNotSupported;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto fn = ppupcclResolveOptional<decltype(&pcclMemAlloc)>("pcclMemAlloc");
+  return ppupcclResultToFlagcx(fn(ptr, size));
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorMemFree(void *ptr) { return flagcxNotSupported; }
+flagcxResult_t ppuPcclAdaptorMemFree(void *ptr) {
+  if (ptr == nullptr)
+    return flagcxSuccess;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto fn = ppupcclResolveOptional<decltype(&pcclMemFree)>("pcclMemFree");
+  return fn == nullptr ? flagcxNotSupported : ppupcclResultToFlagcx(fn(ptr));
+#else
+  return flagcxNotSupported;
+#endif
+}
 
-flagcxResult_t ppupcclAdaptorCommRegister(flagcxInnerComm_t comm, void *buff,
+flagcxResult_t ppuPcclAdaptorCommRegister(flagcxInnerComm_t comm, void *buff,
                                           size_t size, void **handle) {
+  if (comm == nullptr || comm->base == nullptr || handle == nullptr)
+    return flagcxInvalidArgument;
+  *handle = nullptr;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API && defined(FLAGCX_COMM_TRAITS_CCL)
+  auto fn =
+      ppupcclResolveOptional<decltype(&pcclCommRegister)>("pcclCommRegister");
+  return fn == nullptr
+             ? flagcxNotSupported
+             : ppupcclResultToFlagcx(fn(comm->base, buff, size, handle));
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorCommDeregister(flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommDeregister(flagcxInnerComm_t comm,
                                             void *handle) {
+  if (comm == nullptr || comm->base == nullptr)
+    return flagcxInvalidArgument;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API && defined(FLAGCX_COMM_TRAITS_CCL)
+  auto fn = ppupcclResolveOptional<decltype(&pcclCommDeregister)>(
+      "pcclCommDeregister");
+  return fn == nullptr ? flagcxNotSupported
+                       : ppupcclResultToFlagcx(fn(comm->base, handle));
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorCommWindowRegister(flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommWindowRegister(flagcxInnerComm_t comm,
                                                 void *buff, size_t size,
                                                 flagcxInnerWindow_t *win,
                                                 int winFlags) {
+  if (comm == nullptr || comm->base == nullptr || win == nullptr)
+    return flagcxInvalidArgument;
+  *win = nullptr;
+  if (!ppupcclVendorMemorySupported())
+    return flagcxNotSupported;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto *wrapper =
+      static_cast<flagcxInnerWindow *>(calloc(1, sizeof(flagcxInnerWindow)));
+  if (wrapper == nullptr)
+    return flagcxSystemError;
+  pcclWindow_t native = nullptr;
+  auto fn = ppupcclResolveOptional<decltype(&pcclCommWindowRegister)>(
+      "pcclCommWindowRegister");
+  flagcxResult_t result =
+      ppupcclResultToFlagcx(fn(comm->base, buff, size, &native, winFlags));
+  if (native != nullptr) {
+    wrapper->base = native;
+    *win = wrapper;
+  } else {
+    free(wrapper);
+    if (result == flagcxSuccess)
+      result = flagcxInternalError;
+  }
+  return result;
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorCommWindowDeregister(flagcxInnerComm_t comm,
+flagcxResult_t ppuPcclAdaptorCommWindowDeregister(flagcxInnerComm_t comm,
                                                   flagcxInnerWindow_t win) {
+  if (win == nullptr)
+    return flagcxSuccess;
+  if (comm == nullptr || comm->base == nullptr)
+    return flagcxInvalidArgument;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto fn = ppupcclResolveOptional<decltype(&pcclCommWindowDeregister)>(
+      "pcclCommWindowDeregister");
+  if (fn == nullptr)
+    return flagcxNotSupported;
+  flagcxResult_t result = ppupcclResultToFlagcx(
+      fn(comm->base, static_cast<pcclWindow_t>(win->base)));
+  if (result != flagcxSuccess)
+    return result;
+  free(win);
+  return flagcxSuccess;
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorReduce(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorReduce(const void *sendbuff, void *recvbuff,
                                     size_t count, flagcxDataType_t datatype,
                                     flagcxRedOp_t op, int root,
                                     flagcxInnerComm_t comm,
@@ -519,7 +677,7 @@ flagcxResult_t ppupcclAdaptorReduce(const void *sendbuff, void *recvbuff,
                                                comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorGather(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorGather(const void *sendbuff, void *recvbuff,
                                     size_t count, flagcxDataType_t datatype,
                                     int root, flagcxInnerComm_t comm,
                                     flagcxStream_t stream) {
@@ -553,7 +711,7 @@ group_exit:
   return res;
 }
 
-flagcxResult_t ppupcclAdaptorScatter(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorScatter(const void *sendbuff, void *recvbuff,
                                      size_t count, flagcxDataType_t datatype,
                                      int root, flagcxInnerComm_t comm,
                                      flagcxStream_t stream) {
@@ -587,7 +745,7 @@ group_exit:
   return res;
 }
 
-flagcxResult_t ppupcclAdaptorBroadcast(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorBroadcast(const void *sendbuff, void *recvbuff,
                                        size_t count, flagcxDataType_t datatype,
                                        int root, flagcxInnerComm_t comm,
                                        flagcxStream_t stream) {
@@ -600,7 +758,7 @@ flagcxResult_t ppupcclAdaptorBroadcast(const void *sendbuff, void *recvbuff,
                                                   comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorAllReduce(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorAllReduce(const void *sendbuff, void *recvbuff,
                                        size_t count, flagcxDataType_t datatype,
                                        flagcxRedOp_t op, flagcxInnerComm_t comm,
                                        flagcxStream_t stream) {
@@ -616,7 +774,7 @@ flagcxResult_t ppupcclAdaptorAllReduce(const void *sendbuff, void *recvbuff,
 }
 
 flagcxResult_t
-ppupcclAdaptorReduceScatter(const void *sendbuff, void *recvbuff, size_t count,
+ppuPcclAdaptorReduceScatter(const void *sendbuff, void *recvbuff, size_t count,
                             flagcxDataType_t datatype, flagcxRedOp_t op,
                             flagcxInnerComm_t comm, flagcxStream_t stream) {
   const struct ppupcclSymbols *api = NULL;
@@ -630,7 +788,7 @@ ppupcclAdaptorReduceScatter(const void *sendbuff, void *recvbuff, size_t count,
                              nativeOp, comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorAllGather(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorAllGather(const void *sendbuff, void *recvbuff,
                                        size_t count, flagcxDataType_t datatype,
                                        flagcxInnerComm_t comm,
                                        flagcxStream_t stream) {
@@ -642,7 +800,7 @@ flagcxResult_t ppupcclAdaptorAllGather(const void *sendbuff, void *recvbuff,
       sendbuff, recvbuff, count, nativeDatatype, comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorAlltoAll(const void *sendbuff, void *recvbuff,
+flagcxResult_t ppuPcclAdaptorAlltoAll(const void *sendbuff, void *recvbuff,
                                       size_t count, flagcxDataType_t datatype,
                                       flagcxInnerComm_t comm,
                                       flagcxStream_t stream) {
@@ -674,7 +832,7 @@ group_exit:
   return res;
 }
 
-flagcxResult_t ppupcclAdaptorAlltoAllv(const void *sendbuff, size_t *sendcounts,
+flagcxResult_t ppuPcclAdaptorAlltoAllv(const void *sendbuff, size_t *sendcounts,
                                        size_t *sdispls, void *recvbuff,
                                        size_t *recvcounts, size_t *rdispls,
                                        flagcxDataType_t datatype,
@@ -714,7 +872,7 @@ group_exit:
   return res;
 }
 
-flagcxResult_t ppupcclAdaptorSend(const void *sendbuff, size_t count,
+flagcxResult_t ppuPcclAdaptorSend(const void *sendbuff, size_t count,
                                   flagcxDataType_t datatype, int peer,
                                   flagcxInnerComm_t comm,
                                   flagcxStream_t stream) {
@@ -726,7 +884,7 @@ flagcxResult_t ppupcclAdaptorSend(const void *sendbuff, size_t count,
                                              peer, comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorRecv(void *recvbuff, size_t count,
+flagcxResult_t ppuPcclAdaptorRecv(void *recvbuff, size_t count,
                                   flagcxDataType_t datatype, int peer,
                                   flagcxInnerComm_t comm,
                                   flagcxStream_t stream) {
@@ -738,62 +896,121 @@ flagcxResult_t ppupcclAdaptorRecv(void *recvbuff, size_t count,
                                              peer, comm->base, stream->base));
 }
 
-flagcxResult_t ppupcclAdaptorGroupStart() {
+flagcxResult_t ppuPcclAdaptorGroupStart() {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclGroupStart());
 }
 
-flagcxResult_t ppupcclAdaptorGroupEnd() {
+flagcxResult_t ppuPcclAdaptorGroupEnd() {
   const struct ppupcclSymbols *api = NULL;
   FLAGCXCHECK(ppupcclLoadApi(&api));
   return ppupcclResultToFlagcx(api->pcclGroupEnd());
 }
 
-flagcxResult_t
-ppupcclAdaptorDevCommReqsInit(flagcxInnerComm_t /*comm*/,
-                              flagcxDevCommRequirements * /*reqs*/) {
+flagcxResult_t ppuPcclAdaptorDevCommReqsInit(flagcxInnerComm_t comm,
+                                             flagcxDevCommRequirements *reqs) {
+  if (comm == nullptr || comm->base == nullptr || reqs == nullptr)
+    return flagcxInvalidArgument;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto fn = ppupcclResolveOptional<decltype(&pcclCommQueryProperties)>(
+      "pcclCommQueryProperties");
+  if (fn == nullptr)
+    return flagcxNotSupported;
+  pcclCommProperties_t props = PCCL_COMM_PROPERTIES_INITIALIZER;
+  flagcxResult_t result = ppupcclResultToFlagcx(fn(comm->base, &props));
+  if (result != flagcxSuccess)
+    return result;
+  if (!props.deviceApiSupport)
+    return flagcxNotSupported;
+  *reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  reqs->intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
+  return flagcxSuccess;
+#else
   return flagcxNotSupported;
+#endif
 }
 
 flagcxResult_t
-ppupcclAdaptorDevCommCreate(flagcxInnerComm_t /*comm*/,
-                            const flagcxDevCommRequirements * /*reqs*/,
-                            flagcxInnerDevComm_t * /*devComm*/) {
+ppuPcclAdaptorDevCommCreate(flagcxInnerComm_t comm,
+                            const flagcxDevCommRequirements *reqs,
+                            flagcxInnerDevComm_t *devComm) {
+  if (comm == nullptr || comm->base == nullptr || reqs == nullptr ||
+      devComm == nullptr)
+    return flagcxInvalidArgument;
+  *devComm = nullptr;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto create =
+      ppupcclResolveOptional<decltype(&pcclDevCommCreate)>("pcclDevCommCreate");
+  auto destroy = ppupcclResolveOptional<decltype(&pcclDevCommDestroy)>(
+      "pcclDevCommDestroy");
+  if (create == nullptr || destroy == nullptr)
+    return flagcxNotSupported;
+  auto *native = static_cast<pcclDevComm_t *>(calloc(1, sizeof(pcclDevComm_t)));
+  if (native == nullptr)
+    return flagcxSystemError;
+  const auto nativeReqs = ppupcclRequirements(reqs);
+  flagcxResult_t result =
+      ppupcclResultToFlagcx(create(comm->base, &nativeReqs, native));
+  if (result != flagcxSuccess) {
+    free(native);
+    return result;
+  }
+  *devComm = reinterpret_cast<flagcxInnerDevComm_t>(native);
+  return flagcxSuccess;
+#else
   return flagcxNotSupported;
+#endif
 }
 
-flagcxResult_t ppupcclAdaptorDevCommDestroy(flagcxInnerComm_t /*comm*/,
-                                            flagcxInnerDevComm_t /*devComm*/) {
+flagcxResult_t ppuPcclAdaptorDevCommDestroy(flagcxInnerComm_t comm,
+                                            flagcxInnerDevComm_t devComm) {
+  if (devComm == nullptr)
+    return flagcxSuccess;
+  if (comm == nullptr || comm->base == nullptr)
+    return flagcxInvalidUsage;
+#if FLAGCX_PPU_HAS_PCCL_DEVICE_API
+  auto fn = ppupcclResolveOptional<decltype(&pcclDevCommDestroy)>(
+      "pcclDevCommDestroy");
+  if (fn == nullptr)
+    return flagcxNotSupported;
+  flagcxResult_t result = ppupcclResultToFlagcx(
+      fn(comm->base, reinterpret_cast<const pcclDevComm_t *>(devComm)));
+  if (result != flagcxSuccess)
+    return result;
+  free(devComm);
+  return flagcxSuccess;
+#else
   return flagcxNotSupported;
+#endif
 }
 
-struct flagcxCCLAdaptor ppupcclAdaptor = {
+struct flagcxCCLAdaptor ppuPcclAdaptor = {
     "PPU_PCCL",
     // Basic functions
-    ppupcclAdaptorGetVersion, ppupcclAdaptorGetUniqueId,
-    ppupcclAdaptorGetErrorString, ppupcclAdaptorGetLastError,
-    ppupcclAdaptorGetStagedBuffer,
+    ppuPcclAdaptorGetVersion, ppuPcclAdaptorGetUniqueId,
+    ppuPcclAdaptorGetErrorString, ppuPcclAdaptorGetLastError,
+    ppuPcclAdaptorGetStagedBuffer,
     // Communicator functions
-    ppupcclAdaptorCommInitRank, ppupcclAdaptorCommFinalize,
-    ppupcclAdaptorCommDestroy, ppupcclAdaptorCommAbort,
-    ppupcclAdaptorCommResume, ppupcclAdaptorCommSuspend,
-    ppupcclAdaptorCommCount, ppupcclAdaptorCommCuDevice,
-    ppupcclAdaptorCommUserRank, ppupcclAdaptorCommGetAsyncError,
-    ppupcclAdaptorMemAlloc, ppupcclAdaptorMemFree, ppupcclAdaptorCommRegister,
-    ppupcclAdaptorCommDeregister,
+    ppuPcclAdaptorCommInitRank, ppuPcclAdaptorCommFinalize,
+    ppuPcclAdaptorCommDestroy, ppuPcclAdaptorCommAbort,
+    ppuPcclAdaptorCommResume, ppuPcclAdaptorCommSuspend,
+    ppuPcclAdaptorCommCount, ppuPcclAdaptorCommCuDevice,
+    ppuPcclAdaptorCommUserRank, ppuPcclAdaptorCommGetAsyncError,
+    ppuPcclAdaptorMemAlloc, ppuPcclAdaptorMemFree, ppuPcclAdaptorCommRegister,
+    ppuPcclAdaptorCommDeregister,
     // Symmetric functions
-    ppupcclAdaptorCommWindowRegister, ppupcclAdaptorCommWindowDeregister,
+    ppuPcclAdaptorCommWindowRegister, ppuPcclAdaptorCommWindowDeregister,
     // Communication functions
-    ppupcclAdaptorReduce, ppupcclAdaptorGather, ppupcclAdaptorScatter,
-    ppupcclAdaptorBroadcast, ppupcclAdaptorAllReduce,
-    ppupcclAdaptorReduceScatter, ppupcclAdaptorAllGather,
-    ppupcclAdaptorAlltoAll, ppupcclAdaptorAlltoAllv, ppupcclAdaptorSend,
-    ppupcclAdaptorRecv,
+    ppuPcclAdaptorReduce, ppuPcclAdaptorGather, ppuPcclAdaptorScatter,
+    ppuPcclAdaptorBroadcast, ppuPcclAdaptorAllReduce,
+    ppuPcclAdaptorReduceScatter, ppuPcclAdaptorAllGather,
+    ppuPcclAdaptorAlltoAll, ppuPcclAdaptorAlltoAllv, ppuPcclAdaptorSend,
+    ppuPcclAdaptorRecv,
     // Group semantics
-    ppupcclAdaptorGroupStart, ppupcclAdaptorGroupEnd,
+    ppuPcclAdaptorGroupStart, ppuPcclAdaptorGroupEnd,
     // Device API
-    ppupcclAdaptorDevCommReqsInit, ppupcclAdaptorDevCommCreate,
-    ppupcclAdaptorDevCommDestroy};
+    ppuPcclAdaptorDevCommReqsInit, ppuPcclAdaptorDevCommCreate,
+    ppuPcclAdaptorDevCommDestroy};
 
 #endif // USE_PPU_ADAPTOR

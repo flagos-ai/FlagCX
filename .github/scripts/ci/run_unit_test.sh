@@ -1564,7 +1564,10 @@ run_suite() {
       fi
       return "$symmem_status"
       ;;
-    device_api|device_api_shmem)
+    device_api)
+      run_device_api
+      ;;
+    device_api_shmem)
       run_device_api
       ;;
     device_api_host)

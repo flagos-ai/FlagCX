@@ -50,6 +50,7 @@ shared_paths_watch:
   - flagcx/core/**
   - flagcx/*.cc
   - flagcx/*.h
+  - flagcx/adaptor/include/device_api/comm_traits.h
   - flagcx/adaptor/*.cc
   - flagcx/include/**
   - include/**

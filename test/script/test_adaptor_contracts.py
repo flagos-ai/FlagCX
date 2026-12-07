@@ -39,7 +39,7 @@ def generate_native_contracts(output):
         ('nccl', 'nccl', 'nccl', True), ('rccl', 'rccl', 'nccl', True),
         ('durccl', 'durccl', 'nccl', True), ('ixnccl', 'ixnccl', 'nccl', True),
         ('mccl', 'mccl', 'mccl', True), ('musa_mccl', 'mccl', 'mccl', True),
-        ('ppu_pccl', 'ppupccl', 'pccl', True), ('tccl', 'tccl', 'tccl', True),
+        ('ppu_pccl', 'ppuPccl', 'pccl', True), ('tccl', 'tccl', 'tccl', True),
         ('hccl', 'hccl', 'Hccl', False), ('cncl', 'cncl', 'cncl', False),
         ('pccl', 'pccl', 'pccl', False), ('xccl', 'xccl', 'bkcl', False),
         ('eccl', 'eccl', 'eccl', False),
@@ -144,7 +144,7 @@ EVENT_CONTRACTS = (
     ("ptpu", "ptpu", "sunrise", "tangEventCreateWithFlags", "tangEventDestroy", "tangSuccess", "tangEventDefault", "tangEventDisableTiming"),
     ("tsmicro", "tsmicro", "tsmicro", "txEventCreate", "txEventDestroy", "TX_SUCCESS", None, None),
     ("kunlunxin", "kunlun", "kunlunxin", "cudaEventCreateWithFlags", "cudaEventDestroy", "cudaSuccess", "cudaEventDefault", "cudaEventDisableTiming"),
-    ("hggc", "hggc", "ppu", "hggcEventCreateWithFlags", "hggcEventDestroy", "hggcSuccess", "hggcEventDefault", "hggcEventDisableTiming"),
+    ("ppu", "ppu", "ppu", "hggcEventCreateWithFlags", "hggcEventDestroy", "hggcSuccess", "hggcEventDefault", "hggcEventDisableTiming"),
 )
 
 
@@ -178,14 +178,14 @@ def generate_event_contracts(output):
         flags = "flags" if default else "0"
         text += f"static int {create}({args}) {{ return DeviceEventMock::create(p, {flags}); }}\n"
         text += f"static int {destroy}(uintptr_t p) {{ return DeviceEventMock::destroy(p); }}\n"
-        macro = "HGGCCHECK" if file == "hggc" else "DEVCHECK"
-        if file == "hggc":
+        macro = "HGGCCHECK" if header == "ppu" else "DEVCHECK"
+        if header == "ppu":
             text += "static flagcxResult_t hggcResultToFlagcx(int r) { return r == 0 ? flagcxSuccess : r == 70 ? flagcxInProgress : flagcxUnhandledDeviceError; }\n"
         text += error_macro(header, macro) + "\n"
         for operation in ("Create", "Destroy"):
             text += production_function(source, adaptor + "AdaptorEvent" + operation) + "\n"
         text += f"#undef {macro}\n}} // namespace {namespace}\n"
-        expected = "flagcxInProgress" if file == "hggc" else "flagcxUnhandledDeviceError"
+        expected = "flagcxInProgress" if header == "ppu" else "flagcxUnhandledDeviceError"
         cases.append(f'''  {{"{adaptor}", {7 if default else 0}, {11 if default else 0}, {expected},
     [](void **p, flagcxEventType_t type) {{ return {namespace}::{adaptor}AdaptorEventCreate(({namespace}::flagcxEvent_t *)p, type); }},
     [](void *p) {{ return {namespace}::{adaptor}AdaptorEventDestroy(({namespace}::flagcxEvent_t)p); }} }}''')
@@ -593,6 +593,207 @@ static void releaseWrapper(void *p) { ++frees; std::free(p); }
                 result = subprocess.run([str(tmp / 'test')], text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_ppu_generated_contracts_use_renamed_callbacks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            generate_native_contracts(folder)
+            contracts = (Path(folder) / 'native_owners.h').read_text()
+            for operation in ('Finalize', 'Destroy', 'Abort'):
+                self.assertIn('ppuPcclAdaptorComm' + operation, contracts)
+                self.assertNotIn('ppupcclAdaptorComm' + operation, contracts)
+
+    def test_ppu_vendor_create_preserves_adaptor_owner(self):
+        backend = (ROOT / 'flagcx/adaptor/device_api/ppu_pccl_dev_api_backend.cc').read_text()
+        source = r'''
+#include "flagcx.h"
+#include <cassert>
+#include <cstddef>
+struct flagcxInnerComm {};
+struct flagcxInnerDevComm {};
+using flagcxInnerComm_t = flagcxInnerComm *;
+using flagcxInnerDevComm_t = flagcxInnerDevComm *;
+struct flagcxDevCommRequirements {};
+struct flagcxComm { flagcxInnerComm_t homoComm; int nranks, localRanks, rank; };
+struct flagcxDevCommInternal {
+  flagcxInnerDevComm_t devComm;
+  int nInterPeers, teamRank, nTeamRanks;
+};
+using flagcxDevComm_t = flagcxDevCommInternal *;
+static flagcxInnerDevComm owner;
+static flagcxResult_t createResult, destroyResult;
+static int destroys;
+static flagcxResult_t create(flagcxInnerComm_t, const flagcxDevCommRequirements *, flagcxInnerDevComm_t *out) {
+  *out = &owner;
+  return createResult;
+}
+static flagcxResult_t destroy(flagcxInnerComm_t, flagcxInnerDevComm_t p) {
+  assert(p == &owner); ++destroys; return destroyResult;
+}
+struct Ccl {
+  flagcxResult_t (*devCommCreate)(flagcxInnerComm_t, const flagcxDevCommRequirements *, flagcxInnerDevComm_t *);
+  flagcxResult_t (*devCommDestroy)(flagcxInnerComm_t, flagcxInnerDevComm_t);
+};
+static Ccl sdk{create, destroy};
+static Ccl *cclAdaptors[] = {nullptr, &sdk};
+#define flagcxCCLAdaptorDevice 1
+'''
+        source += production_function(backend, 'pcclDevApiCommCreate') + '\n'
+        source += production_function(backend, 'pcclDevApiCommDestroy') + r'''
+int main() {
+  flagcxInnerComm inner;
+  flagcxComm comm{&inner, 4, 2, 3};
+  flagcxDevCommInternal dev{};
+  flagcxDevCommRequirements reqs;
+  createResult = flagcxSystemError;
+  assert(pcclDevApiCommCreate(&comm, &reqs, sizeof(reqs), &dev) == flagcxSystemError);
+  assert(dev.devComm == &owner);
+  destroyResult = flagcxInProgress;
+  assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxInProgress);
+  assert(dev.devComm == &owner);
+  destroyResult = flagcxRemoteError;
+  assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxRemoteError);
+  assert(dev.devComm == &owner);
+  destroyResult = flagcxSuccess;
+  assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxSuccess);
+  assert(dev.devComm == nullptr && destroys == 3);
+  assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxSuccess && destroys == 3);
+  createResult = flagcxSuccess;
+  assert(pcclDevApiCommCreate(&comm, &reqs, sizeof(reqs), &dev) == flagcxSuccess);
+  assert(dev.nInterPeers == 1 && dev.teamRank == 1 && dev.nTeamRanks == 2);
+  assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxSuccess && destroys == 4);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / 'owner.cc', Path(folder) / 'owner'
+            cpp.write_text(source)
+            result = subprocess.run([CXX, '-std=c++17', f'-I{ROOT / "flagcx/include"}',
+                                     str(cpp), '-o', str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_ppu_vendor_cache_failure_keeps_retryable_owner(self):
+        backend = (ROOT / 'flagcx/adaptor/device_api/ppu_pccl_dev_api_backend.cc').read_text()
+        source = r'''
+#include "flagcx.h"
+#include <cassert>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <pthread.h>
+#include <unordered_set>
+struct flagcxDevCommInternal {
+  void *cachedDevicePtr, *cachedNetContextsPtr, *cachedGridBarrierPtr;
+  bool cachedDevicePtrReady;
+  pthread_mutex_t cachedPtrMutex;
+};
+struct flagcxDevMemInternal {
+  void *cachedDevicePtr;
+  bool cachedDevicePtrReady;
+  pthread_mutex_t cachedPtrMutex;
+};
+using flagcxDevComm_t = flagcxDevCommInternal *;
+using flagcxDevMem_t = flagcxDevMemInternal *;
+struct flagcxDevComm {
+  void *_netContexts;
+  unsigned int *_gridBarrierState;
+  int _contextCount;
+  explicit flagcxDevComm(const flagcxDevCommInternal &) : _netContexts(nullptr), _gridBarrierState(nullptr), _contextCount(1) {}
+};
+struct flagcxDevMem { explicit flagcxDevMem(const flagcxDevMemInternal &) {} };
+static std::unordered_set<void *> live;
+static int allocs, copies, failCopy;
+static bool failSet, failFree, failSync;
+static flagcxResult_t allocate(void **p, size_t n, flagcxMemType_t, flagcxStream_t) {
+  *p = std::malloc(n); assert(*p); ++allocs; assert(live.insert(*p).second); return flagcxSuccess;
+}
+static flagcxResult_t release(void *p, flagcxMemType_t, flagcxStream_t) {
+  assert(live.count(p));
+  if (failFree) return flagcxRemoteError;
+  assert(live.erase(p) == 1); std::free(p); return flagcxSuccess;
+}
+static flagcxResult_t set(void *p, int v, size_t n, flagcxMemType_t, flagcxStream_t) {
+  if (failSet) return flagcxSystemError;
+  std::memset(p, v, n); return flagcxSuccess;
+}
+static flagcxResult_t copy(void *p, const void *q, size_t n, int, flagcxStream_t, void *) {
+  if (++copies == failCopy) return flagcxSystemError;
+  std::memcpy(p, q, n); return flagcxSuccess;
+}
+static flagcxResult_t sync() { return failSync ? flagcxSystemError : flagcxSuccess; }
+struct Device {
+  decltype(&allocate) deviceMalloc;
+  decltype(&release) deviceFree;
+  decltype(&set) deviceMemset;
+  decltype(&copy) deviceMemcpy;
+  decltype(&sync) deviceSynchronize;
+};
+static Device sdk{allocate, release, set, copy, sync};
+static Device *deviceAdaptor = &sdk;
+static size_t flagcxDevNetSizeOf() { return 8; }
+static void flagcxDevNetLaunchConstruct(void *, void *, int, void *) {}
+#define FLAGCXCHECKGOTO(call, result, label) do { result = (call); if (result != flagcxSuccess) goto label; } while (0)
+'''
+        for name in ('pcclFreeCommCacheLocked', 'pcclFreeMemCacheLocked',
+                     'pcclDevApiCommGetDevicePtr', 'pcclDevApiCommFreeDevicePtr',
+                     'pcclDevApiMemGetDevicePtr', 'pcclDevApiMemFreeDevicePtr'):
+            source += production_function(backend, name) + '\n'
+        source += r'''
+int main() {
+  // Inject failures in grid initialization, host copy, net pointer patching,
+  // and synchronization.
+  for (int stage = 0; stage < 4; ++stage) {
+    flagcxDevCommInternal dev{};
+    assert(pthread_mutex_init(&dev.cachedPtrMutex, nullptr) == 0);
+    copies = 0; failSet = stage == 0; failCopy = stage == 1 ? 1 : stage == 2 ? 2 : 0;
+    failSync = stage == 3; failFree = true;
+    void *out = (void *)1;
+    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxSystemError);
+    assert(out == nullptr && !dev.cachedDevicePtrReady && !live.empty());
+    int before = allocs;
+    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxRemoteError);
+    assert(out == nullptr && allocs == before && !dev.cachedDevicePtrReady);
+    failSet = failFree = failSync = false; failCopy = 0;
+    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxSuccess);
+    assert(out != nullptr && dev.cachedDevicePtrReady && live.size() == 3);
+    before = allocs;
+    void *again = nullptr;
+    assert(pcclDevApiCommGetDevicePtr(&dev, &again) == flagcxSuccess);
+    assert(again == out && allocs == before);
+    failFree = true;
+    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxRemoteError);
+    assert(!dev.cachedDevicePtrReady);
+    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxRemoteError && out == nullptr);
+    failFree = false;
+    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxSuccess && live.empty());
+    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxSuccess);
+    pthread_mutex_destroy(&dev.cachedPtrMutex);
+  }
+  flagcxDevMemInternal mem{};
+  assert(pthread_mutex_init(&mem.cachedPtrMutex, nullptr) == 0);
+  copies = 0; failCopy = 1; failFree = true;
+  void *out = (void *)1;
+  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxSystemError);
+  assert(out == nullptr && mem.cachedDevicePtr && !mem.cachedDevicePtrReady && live.size() == 1);
+  int before = allocs;
+  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxRemoteError && allocs == before);
+  failFree = false; failCopy = 0;
+  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxSuccess && mem.cachedDevicePtrReady);
+  assert(live.size() == 1 && out == mem.cachedDevicePtr);
+  assert(pcclDevApiMemFreeDevicePtr(&mem) == flagcxSuccess && live.empty());
+  assert(pcclDevApiMemFreeDevicePtr(&mem) == flagcxSuccess);
+  pthread_mutex_destroy(&mem.cachedPtrMutex);
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            cpp, binary = Path(folder) / 'cache.cc', Path(folder) / 'cache'
+            cpp.write_text(source)
+            result = subprocess.run([CXX, '-std=c++17', '-pthread', f'-I{ROOT / "flagcx/include"}',
+                                     str(cpp), '-o', str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_eccl_runtime_only_and_full_sdk_use_actual_adaptor(self):
         for full in (False, True):
             with self.subTest(full=full), tempfile.TemporaryDirectory() as folder:
@@ -653,7 +854,7 @@ struct ecclCommProperties_t { int deviceApiSupport, multimemSupport; };
 #define ECCL_COMM_PROPERTIES_INITIALIZER {1, 1}
 struct ecclDevCommRequirements_t {
  int barrierCount, lsaBarrierCount, lsaLLA2ABlockCount, lsaLLA2ASlotCount;
- int ginContextCount, railGinBarrierCount, ginCounterCount, ginConnectionType;
+ int ginContextCount, railGinBarrierCount, ginSignalCount, ginCounterCount, ginConnectionType;
 };
 #define ECCL_DEV_COMM_REQUIREMENTS_INITIALIZER {}
 enum { ECCL_GIN_CONNECTION_FULL = 7 };
@@ -687,9 +888,9 @@ int main() {
 #ifdef FLAGCX_ENFLAME_DEVICE_API
  assert(nativeAllocs == 1 && nativeFrees == 1 && topsAllocs == 0);
  assert(ecclAdaptorDevCommReqsInit(&comm, &reqs) == flagcxSuccess);
- reqs.interContextCount = 2; reqs.interBarrierCount = 3; reqs.interCounterCount = 4;
+ reqs.interContextCount = 2; reqs.interBarrierCount = 3; reqs.interSignalCount = 5; reqs.interCounterCount = 4;
  assert(ecclAdaptorDevCommCreate(&comm, &reqs, &device) == flagcxSuccess);
- assert(seenReqs.ginContextCount == 2 && seenReqs.railGinBarrierCount == 3 && seenReqs.ginCounterCount == 4);
+ assert(seenReqs.ginContextCount == 2 && seenReqs.railGinBarrierCount == 3 && seenReqs.ginSignalCount == 5 && seenReqs.ginCounterCount == 4);
  closeResult = flagcxRemoteError;
  assert(ecclAdaptorDevCommDestroy(&comm, device) == flagcxRemoteError);
  assert(device->base.value == 42);
@@ -796,7 +997,7 @@ void *flagcxOpenLib(const char *path, int flags,
             with self.subTest(settings=env):
                 self.compile_and_run(source + f"""
 int main() {{
-  assert(ppupcclAdaptorGetVersion(nullptr) == flagcxSuccess);
+  assert(ppuPcclAdaptorGetVersion(nullptr) == flagcxSuccess);
   assert(kernelEnabledAtOpen == {expected});
 }}
 """, runtime_env=env)
@@ -807,27 +1008,27 @@ int main() {{
 int main() {
  flagcxInnerComm comm{};
   flagcxStream stream{};
-  assert(ppupcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
+  assert(ppuPcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
                                flagcxMax, &comm, &stream) == flagcxSuccess);
   assert(seenType == pcclFloat32 && seenOp == pcclMax);
-  assert(ppupcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxNumTypes,
+  assert(ppuPcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxNumTypes,
                                flagcxMax, &comm, &stream) == flagcxInvalidArgument);
   assert(collectiveCalls == 1);
-  assert(ppupcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
+  assert(ppuPcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
                                flagcxNumRedOps, &comm, &stream) == flagcxInvalidArgument);
   assert(collectiveCalls == 1);
   pcclStatus = pcclTimeout;
-  assert(ppupcclAdaptorGetVersion(nullptr) == flagcxUnhandledCCLError);
+  assert(ppuPcclAdaptorGetVersion(nullptr) == flagcxUnhandledCCLError);
   pcclStatus = pcclUnhandledHggcError;
-  assert(ppupcclAdaptorGetVersion(nullptr) == flagcxUnhandledDeviceError);
+  assert(ppuPcclAdaptorGetVersion(nullptr) == flagcxUnhandledDeviceError);
   flagcxResult_t async = flagcxRemoteError;
-  assert(ppupcclAdaptorCommGetAsyncError(&comm, &async) == flagcxUnhandledDeviceError);
+  assert(ppuPcclAdaptorCommGetAsyncError(&comm, &async) == flagcxUnhandledDeviceError);
   assert(async == flagcxRemoteError);
   pcclStatus = pcclSuccess;
   pcclAsyncStatus = pcclTimeout;
-  assert(ppupcclAdaptorCommGetAsyncError(&comm, &async) == flagcxSuccess);
+  assert(ppuPcclAdaptorCommGetAsyncError(&comm, &async) == flagcxSuccess);
   assert(async == flagcxUnhandledCCLError);
-  assert(ppupcclAdaptorCommGetAsyncError(&comm, nullptr) == flagcxInvalidArgument);
+  assert(ppuPcclAdaptorCommGetAsyncError(&comm, nullptr) == flagcxInvalidArgument);
   assert(openLibraryCalls == 1);
   assert((seenLoadFlags & RTLD_NOW) != 0);
   assert((seenLoadFlags & RTLD_GLOBAL) == 0);
@@ -842,14 +1043,14 @@ int main() {
         source += r"""
 int main() {
   int version = -1;
-  assert(ppupcclAdaptorGetVersion(&version) == flagcxSystemError);
+  assert(ppuPcclAdaptorGetVersion(&version) == flagcxSystemError);
   assert(version == -1);
   flagcxInnerComm comm{};
   flagcxStream stream{};
-  assert(ppupcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
+  assert(ppuPcclAdaptorAllReduce(nullptr, nullptr, 1, flagcxFloat32,
                                flagcxSum, &comm, &stream) == flagcxSystemError);
   assert(collectiveCalls == 0);
-  assert(ppupcclAdaptorGetErrorString(flagcxSystemError) != nullptr);
+  assert(ppuPcclAdaptorGetErrorString(flagcxSystemError) != nullptr);
 }
 """
         with self.subTest(failure="library"):
@@ -867,7 +1068,7 @@ int main() {
   for (int i = 0; i < 16; ++i)
     threads.emplace_back([] {
       int version = 0;
-      assert(ppupcclAdaptorGetVersion(&version) == flagcxSuccess);
+      assert(ppuPcclAdaptorGetVersion(&version) == flagcxSuccess);
     });
   for (auto &thread : threads) thread.join();
   assert(openLibraryCalls == 1);
@@ -930,7 +1131,7 @@ int main(int argc, char **argv) {
     assert(barex != nullptr);
   }
   int version = 0;
-  assert(ppupcclAdaptorGetVersion(&version) == flagcxSuccess);
+  assert(ppuPcclAdaptorGetVersion(&version) == flagcxSuccess);
   // A second dlopen must not promote the locally opened PCCL to global.
   void *pccl = dlopen("libpccl.so.2", RTLD_NOW | RTLD_NOLOAD);
   assert(pccl != nullptr);
@@ -1066,16 +1267,16 @@ int main(int argc, char **argv) {
     assert(dlopen("libpccl-ext-kernel.so", RTLD_NOW | RTLD_LOCAL) != nullptr);
     flagcxInnerComm_t comm = nullptr;
     // An earlier ordinary load cannot be rebound. Preserve the native error.
-    assert(ppupcclAdaptorCommInitRank(&comm, 4,
+    assert(ppuPcclAdaptorCommInitRank(&comm, 4,
         reinterpret_cast<flagcxInnerUniqueId_t>(&id), 0, nullptr) == flagcxInternalError);
     free(comm);
     return 0;
   }
   for (int i = 0; i < 3; ++i) {
     flagcxInnerComm_t comm = nullptr;
-    assert(ppupcclAdaptorCommInitRank(&comm, 4,
+    assert(ppuPcclAdaptorCommInitRank(&comm, 4,
         reinterpret_cast<flagcxInnerUniqueId_t>(&id), 0, nullptr) == flagcxSuccess);
-    assert(ppupcclAdaptorCommDestroy(comm) == flagcxSuccess);
+    assert(ppuPcclAdaptorCommDestroy(comm) == flagcxSuccess);
     void *plugin = dlopen("libpccl-ext-kernel.so", RTLD_NOW | RTLD_NOLOAD);
     if (strcmp(argv[1], "optional") == 0) {
       assert(plugin == nullptr);
@@ -1163,9 +1364,9 @@ int main(int argc, char **argv) {
                         self.assertEqual(result.stderr.count("registered=13 queried=13"), 3)
 
     def test_memcpy_dispatch_preserves_kind_stream_and_native_errors(self):
-        production = (ROOT / "flagcx/adaptor/device/hggc_adaptor.cc").read_text()
-        start = production.index("flagcxResult_t hggcAdaptorDeviceMemcpy(")
-        end = production.index("flagcxResult_t hggcAdaptorDeviceMemset(", start)
+        production = (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text()
+        start = production.index("flagcxResult_t ppuAdaptorDeviceMemcpy(")
+        end = production.index("flagcxResult_t ppuAdaptorDeviceMemset(", start)
         source = '#include "ppu_adaptor.h"\n#include "adaptor.h"\n' + production[start:end]
         self.compile_and_run(source + r"""
 int main() {
@@ -1175,34 +1376,34 @@ int main() {
   const hggcMemcpyKind expected[] = {hggcMemcpyHostToDevice, hggcMemcpyDeviceToHost,
                                     hggcMemcpyDeviceToDevice};
   for (int i = 0; i < 3; i++) {
-    assert(hggcAdaptorDeviceMemcpy(nullptr, nullptr, 64, types[i], nullptr, nullptr) == flagcxSuccess);
+    assert(ppuAdaptorDeviceMemcpy(nullptr, nullptr, 64, types[i], nullptr, nullptr) == flagcxSuccess);
     assert(seenMemcpyKind == expected[i] && seenMemcpyStream == nullptr);
-    assert(hggcAdaptorDeviceMemcpy(nullptr, nullptr, 64, types[i], &stream, nullptr) == flagcxSuccess);
+    assert(ppuAdaptorDeviceMemcpy(nullptr, nullptr, 64, types[i], &stream, nullptr) == flagcxSuccess);
     assert(seenMemcpyKind == expected[i] && seenMemcpyStream == stream.base);
   }
   assert(memcpyCalls == 6);
-  assert(hggcAdaptorDeviceMemcpy(nullptr, nullptr, 64, (flagcxMemcpyType_t)-1,
+  assert(ppuAdaptorDeviceMemcpy(nullptr, nullptr, 64, (flagcxMemcpyType_t)-1,
                                   &stream, nullptr) == flagcxInvalidArgument);
   assert(memcpyCalls == 6);
   memcpyStatus = hggcErrorUnknown;
-  assert(hggcAdaptorDeviceMemcpy(nullptr, nullptr, 64, flagcxMemcpyHostToDevice,
+  assert(ppuAdaptorDeviceMemcpy(nullptr, nullptr, 64, flagcxMemcpyHostToDevice,
                                   &stream, nullptr) == flagcxUnhandledDeviceError);
 }
 """)
 
     def test_async_allocator_uses_current_pool_and_preserves_stream_and_errors(self):
-        source = (ROOT / "flagcx/adaptor/device/hggc_adaptor.cc").read_text()
-        start = source.index("flagcxResult_t hggcAdaptorDeviceMalloc(")
-        end = source.index("flagcxResult_t hggcAdaptorDeviceFree(", start)
+        source = (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text()
+        start = source.index("flagcxResult_t ppuAdaptorDeviceMalloc(")
+        end = source.index("flagcxResult_t ppuAdaptorDeviceFree(", start)
         source = '#include "ppu_adaptor.h"\n#include "adaptor.h"\n' + source[start:end]
         self.compile_and_run(source + r"""
 int main() {
   void *ptr = nullptr;
   flagcxStream stream{reinterpret_cast<hggcStream_t>(4)};
-  assert(hggcAdaptorDeviceMalloc(&ptr, 64, flagcxMemDevice, &stream) == flagcxSuccess);
+  assert(ppuAdaptorDeviceMalloc(&ptr, 64, flagcxMemDevice, &stream) == flagcxSuccess);
   assert(mallocCalls == 1 && poolMallocCalls == 0 && seenStream == stream.base);
   mallocStatus = hggcErrorUnknown;
-  assert(hggcAdaptorDeviceMalloc(&ptr, 64, flagcxMemDevice, &stream) == flagcxUnhandledDeviceError);
+  assert(ppuAdaptorDeviceMalloc(&ptr, 64, flagcxMemDevice, &stream) == flagcxUnhandledDeviceError);
   assert(mallocCalls == 2 && poolMallocCalls == 0 && seenStream == stream.base);
   assert(hggcResultToFlagcx(hggcErrorNotReady) == flagcxInProgress);
   assert(hggcDriverResultToFlagcx(HGGC_ERROR_NOT_SUPPORTED) == flagcxNotSupported);
@@ -1228,20 +1429,88 @@ int main() {
 }
 """)
 
+    def test_pointer_classification_retains_legacy_device_bit(self):
+        production = production_function(
+            (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text(),
+            "ppuAdaptorGetPointerType",
+        )
+        # 使用实际公共头和生产函数；仅模拟 HGGC 的两种属性布局。
+        for modern in (0, 1):
+            with self.subTest(modern=modern), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = f"#define FLAGCX_HGGC_HAS_POINTER_TYPE {modern}\n" + r'''
+#include <cassert>
+#include <cstring>
+#include "flagcx.h"
+#include "flagcx_net.h"
+enum hggcError_t { hggcSuccess, hggcErrorInvalidValue, hggcErrorUnknown };
+enum hggcMemoryType { hggcMemoryTypeHost, hggcMemoryTypeDevice, hggcMemoryTypeManaged };
+struct hggcPointerAttributes {
+#if FLAGCX_HGGC_HAS_POINTER_TYPE
+  hggcMemoryType type;
+#else
+  hggcMemoryType memoryType;
+  bool isManaged;
+#endif
+};
+static hggcMemoryType memoryType;
+static hggcError_t status = hggcSuccess;
+static int queries, clears;
+hggcError_t hggcPointerGetAttributes(hggcPointerAttributes *attrs, const void *) {
+  ++queries;
+#if FLAGCX_HGGC_HAS_POINTER_TYPE
+  attrs->type = memoryType;
+#else
+  attrs->memoryType = memoryType;
+  attrs->isManaged = memoryType == hggcMemoryTypeManaged;
+#endif
+  return status;
+}
+hggcError_t hggcGetLastError() { ++clears; return hggcSuccess; }
+''' + production + r'''
+int main() {
+  int value = 0, type = -1;
+  assert(ppuAdaptorGetPointerType(nullptr, &type) == flagcxInvalidArgument);
+  assert(ppuAdaptorGetPointerType(&value, nullptr) == flagcxInvalidArgument);
+  assert(queries == 0);
+  for (auto memory : {hggcMemoryTypeHost, hggcMemoryTypeDevice, hggcMemoryTypeManaged}) {
+    memoryType = memory;
+    assert(ppuAdaptorGetPointerType(&value, &type) == flagcxSuccess);
+    assert(type == (memory == hggcMemoryTypeHost ? 0x1 : 0x2));
+  }
+  status = hggcErrorInvalidValue;
+  assert(ppuAdaptorGetPointerType(&value, &type) == flagcxSuccess && type == FLAGCX_PTR_HOST);
+  assert(clears == 1);
+  status = hggcErrorUnknown;
+  type = -1;
+  assert(ppuAdaptorGetPointerType(&value, &type) == flagcxUnhandledDeviceError);
+  assert(clears == 2 && type == -1);
+}
+'''
+                source = '#include <initializer_list>\n' + source
+                path = root / "pointer.cc"
+                path.write_text(source)
+                binary = root / "pointer"
+                subprocess.run([CXX, "-std=c++17", "-Werror", "-I" + str(ROOT / "flagcx/include"),
+                                "-I" + str(ROOT / "flagcx/core/include"), str(path), "-o", str(binary)],
+                               check=True)
+                subprocess.run([str(binary)], check=True)
+
     def test_native_adaptor_build_dependency_and_link_configuration(self):
-        target = ROOT / "build/obj/flagcx/adaptor/device/hggc_adaptor.o"
+        target = ROOT / "build/obj/flagcx/adaptor/device/ppu_adaptor.o"
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith("USE_") and key != "CCL_HOME"}
+                       if not key.startswith("USE_") and key not in
+                       ("CCL_HOME", "PCCL_HOME", "PPU_SDK_ROOT", "PPU_VENDOR_DEVICE_API")}
         result = subprocess.run(["make", "-B", "-n", "USE_PPU=1",
                                  "DEVICE_HOME=/opt/ppu",
                                  f"BUILDDIR={ROOT / 'build'}", str(target)],
                                 cwd=ROOT, env=environment, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CCL_INCLUDE=/usr/local/pccl/include", result.stdout)
         self.assertIn("tools/probe_hggc_sdk.py", result.stdout)
         self.assertIn("hggc_sdk_features.h", result.stdout)
         self.assertIn("-lhggc_wrapper -lhg_wrapper", result.stdout)
         self.assertNotIn("-lpccl", result.stdout)
-        self.assertIn("CCL_INCLUDE=/usr/local/PPU_SDK/include", result.stdout)
         self.assertIn("DEVICE_INCLUDE=/opt/ppu/include", result.stdout)
         self.assertNotIn("-lcudart", result.stdout)
         self.assertNotIn("-lnccl", result.stdout)
@@ -1343,9 +1612,9 @@ int main() {
 
 
     def test_hggc_device_selection_always_binds_native_context(self):
-        production = (ROOT / "flagcx/adaptor/device/hggc_adaptor.cc").read_text()
-        start = production.index("flagcxResult_t hggcAdaptorSetDevice(int dev)")
-        end = production.index("flagcxResult_t hggcAdaptorGetDevice(", start)
+        production = (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text()
+        start = production.index("flagcxResult_t ppuAdaptorSetDevice(int dev)")
+        end = production.index("flagcxResult_t ppuAdaptorGetDevice(", start)
         source = '#include "ppu_adaptor.h"\n'
         source += r"""
 static int nativeDevice = 2, selectCalls = 0;
@@ -1362,21 +1631,21 @@ static hggcError_t hggcSetDevice(int dev) {
 """
         source += production[start:end] + r"""
 int main() {
-  assert(hggcAdaptorSetDevice(2) == flagcxSuccess);
+  assert(ppuAdaptorSetDevice(2) == flagcxSuccess);
   assert(contextBound && selectCalls == 1);
   contextBound = false;
-  assert(hggcAdaptorSetDevice(2) == flagcxSuccess);
+  assert(ppuAdaptorSetDevice(2) == flagcxSuccess);
   assert(contextBound && selectCalls == 2);
-  assert(hggcAdaptorSetDevice(3) == flagcxSuccess);
+  assert(ppuAdaptorSetDevice(3) == flagcxSuccess);
   assert(selectCalls == 3 && nativeDevice == 3);
   nativeDevice = 2; // An application can switch devices outside FlagCX.
-  assert(hggcAdaptorSetDevice(3) == flagcxSuccess);
+  assert(ppuAdaptorSetDevice(3) == flagcxSuccess);
   assert(selectCalls == 4 && nativeDevice == 3);
   selectResult = hggcErrorInvalidValue;
   contextBound = false;
-  assert(hggcAdaptorSetDevice(3) == flagcxUnhandledDeviceError);
+  assert(ppuAdaptorSetDevice(3) == flagcxUnhandledDeviceError);
   assert(selectCalls == 5 && !contextBound);
-  assert(hggcAdaptorSetDevice(-1) == flagcxUnhandledDeviceError);
+  assert(ppuAdaptorSetDevice(-1) == flagcxUnhandledDeviceError);
   assert(selectCalls == 6 && nativeDevice == 3);
 }
 """

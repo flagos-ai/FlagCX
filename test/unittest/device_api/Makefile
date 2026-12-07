@@ -227,10 +227,12 @@ endif
 
 # Enflame: use platform-specific test files with dual-buffer pattern
 ifeq ($(KERNEL_PLATFORM), enflame)
-  ENFLAME_IR_TARGETS  := $(BINDIR)/test_device_ir_intra_enflame \
-                         $(BINDIR)/test_device_ir_inter_enflame
-  ENFLAME_API_TARGETS := $(BINDIR)/test_device_api_intra_enflame \
-                         $(BINDIR)/test_device_api_inter_enflame
+   ENFLAME_IR_TARGETS  := $(BINDIR)/test_device_ir_intra_enflame \
+                          $(BINDIR)/test_device_ir_inter_enflame \
+                          $(BINDIR)/test_device_ir_unified_intra_enflame \
+                          $(BINDIR)/test_device_ir_unified_inter_enflame
+   ENFLAME_API_TARGETS := $(BINDIR)/test_device_api_intra_enflame \
+                          $(BINDIR)/test_device_api_inter_enflame
   SKIPPED_TARGETS := $(notdir $(filter-out $(ENFLAME_IR_TARGETS) $(ENFLAME_API_TARGETS),\
                        $(IR_TARGETS) $(API_TARGETS)))
   IR_TARGETS      := $(ENFLAME_IR_TARGETS)
@@ -238,6 +240,9 @@ ifeq ($(KERNEL_PLATFORM), enflame)
   ALL_DEVICE_TEST_TARGETS += $(ENFLAME_IR_TARGETS) $(ENFLAME_API_TARGETS)
   # Skip host-only test: Enflame doesn't implement CommTraits/DefaultCompletionStorage
   UNIT_TARGET :=
+  # Enflame doesn't support remote read or atomic completion operations
+  CXXFLAGS += -DFLAGCX_TEST_NO_REMOTE_READ \
+              -DFLAGCX_TEST_NO_ATOMIC_COMPLETION
 endif
 
 # Ascend/CANN.  Two suites build.  test_device_api_intra keeps its launchers
@@ -351,11 +356,43 @@ KERNEL_API_TARGETS += dlink_api.o
 KERNEL_IR_TARGETS  += dlink_ir.o
 endif
 
-$(DEVICE_API_OBJ) $(DLINK_API_OBJ): $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP)
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_API_TARGETS)
+# Always enter the kernel submake so generated header dependencies are
+# evaluated even when the top-level .mu source has not changed. One coordinator
+# per API/IR pair prevents parallel parent makes from launching duplicate
+# recursive builds for the kernel and its optional device-link object.
+ifeq ($(KERNEL_PLATFORM),ppu)
+# Check leaf configurations together to support standalone builds and avoid
+# concurrent updates to the same objects.
+.PHONY: ppu_kernel_check
+ppu_kernel_check: | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR)/ppu BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) all
 
-$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP)
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_IR_TARGETS)
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
+	@test -f $@
+
+PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
+DEVICE_TEST_LINK_INPUTS = $(filter-out ppu_test_config_force,$^)
+device_test_config_quote = '$(subst ','"'"',$(1))'
+PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
+    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - \
+    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG_STAMP)) || echo 1)
+else
+.PHONY: kernel-api-check kernel-ir-check
+kernel-api-check: $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_api.o
+ifneq ($(DLINK_API_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_api.o
+endif
+
+kernel-ir-check: $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) device_ir.o
+ifneq ($(DLINK_IR_OBJ),)
+	@$(MAKE) -C $(KERNEL_DIR) dlink_ir.o
+endif
+
+$(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
+$(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
+endif
 
 ifeq ($(USE_DU), 1)
 # Check kernel headers here as well: an existing object otherwise prevents the
@@ -380,8 +417,13 @@ endif
 .PHONY: unit_config_force
 $(DEVICE_TEST_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
+ifeq ($(KERNEL_PLATFORM),ppu)
+	@printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - $@ || \
+	  printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) > $@
+else
 	@printf '%s\n' '$(DEVICE_TEST_CONFIG)' | cmp -s - $@ || \
 	  printf '%s\n' '$(DEVICE_TEST_CONFIG)' > $@
+endif
 
 $(UNIT_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
@@ -437,15 +479,15 @@ $(BINDIR)/test_device_api_inter: $(OBJDIR)/test_device_api_inter.o $(DEVICE_API_
 	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 # Enflame-specific test targets (dual-buffer pattern)
-$(OBJDIR)/test_device_api_intra_enflame.o: enflame/test_device_api_intra.cpp | require-compile-kernel
+$(OBJDIR)/test_device_api_intra_enflame.o: enflame/test_device_api_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(CXX) $(CXXFLAGS) -c -o $@ $< $(ALL_INCLUDES)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
-$(OBJDIR)/test_device_ir_intra_enflame.o: enflame/test_device_ir_intra.cpp | require-compile-kernel
+$(OBJDIR)/test_device_ir_intra_enflame.o: enflame/test_device_ir_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(CXX) $(CXXFLAGS) -c -o $@ $< $(ALL_INCLUDES)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
 $(BINDIR)/test_device_api_intra_enflame: $(OBJDIR)/test_device_api_intra_enflame.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
@@ -457,15 +499,15 @@ $(BINDIR)/test_device_ir_intra_enflame: $(OBJDIR)/test_device_ir_intra_enflame.o
 	@echo "Linking   $@"
 	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
-$(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp | require-compile-kernel
+$(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(CXX) $(CXXFLAGS) -c -o $@ $< $(ALL_INCLUDES)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
-$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp | require-compile-kernel
+$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(CXX) $(CXXFLAGS) -c -o $@ $< $(ALL_INCLUDES)
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
 $(BINDIR)/test_device_api_inter_enflame: $(OBJDIR)/test_device_api_inter_enflame.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
@@ -473,6 +515,26 @@ $(BINDIR)/test_device_api_inter_enflame: $(OBJDIR)/test_device_api_inter_enflame
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_inter_enflame: $(OBJDIR)/test_device_ir_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
+	@mkdir -p $(BINDIR)
+	@echo "Linking   $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+
+$(OBJDIR)/test_device_ir_unified_intra_enflame.o: enflame/test_device_ir_unified_intra.cpp device_api_report.h | require-compile-kernel
+	@mkdir -p $(OBJDIR)
+	@echo "Compiling $<"
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+
+$(OBJDIR)/test_device_ir_unified_inter_enflame.o: enflame/test_device_ir_unified_inter.cpp device_api_report.h | require-compile-kernel
+	@mkdir -p $(OBJDIR)
+	@echo "Compiling $<"
+	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+
+$(BINDIR)/test_device_ir_unified_intra_enflame: $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
+	@mkdir -p $(BINDIR)
+	@echo "Linking   $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+
+$(BINDIR)/test_device_ir_unified_inter_enflame: $(OBJDIR)/test_device_ir_unified_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
@@ -538,7 +600,8 @@ UNIFIED_IR_INTER_NP ?= 2
 run-mpi-intra: $(filter $(BINDIR)/test_device_ir_intra,$(MPI_TARGETS)) \
                $(filter $(BINDIR)/test_device_api_intra,$(MPI_TARGETS)) \
                $(filter $(BINDIR)/test_device_ir_intra_enflame,$(MPI_TARGETS)) \
-               $(filter $(BINDIR)/test_device_api_intra_enflame,$(MPI_TARGETS))
+               $(filter $(BINDIR)/test_device_api_intra_enflame,$(MPI_TARGETS)) \
+               $(filter $(BINDIR)/test_device_ir_unified_intra_enflame,$(MPI_TARGETS))
 
 ifneq ($(filter $(BINDIR)/test_device_ir_intra,$(MPI_TARGETS)),)
 	@echo "Running intra-node tests..."
@@ -602,24 +665,41 @@ ifeq ($(filter $(BINDIR)/test_device_ir_inter $(BINDIR)/test_device_api_inter $(
 	@echo "Skipped legacy inter Device API/IR tests on $(KERNEL_PLATFORM)"
 endif
 
+ifneq ($(filter $(BINDIR)/test_device_ir_unified_intra $(BINDIR)/test_device_ir_unified_intra_enflame,$(MPI_TARGETS)),)
+run-mpi-unified-intra: $(filter $(BINDIR)/test_device_ir_unified_intra $(BINDIR)/test_device_ir_unified_intra_enflame,$(MPI_TARGETS))
 ifneq ($(filter $(BINDIR)/test_device_ir_unified_intra,$(MPI_TARGETS)),)
-run-mpi-unified-intra: $(BINDIR)/test_device_ir_unified_intra
 	@echo "Running unified intra suite tests (INTRA + WORLD, full coop matrices)..."
 	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) -n $(UNIFIED_IR_NP) $(UNIFIED_COMMON_ENV) \
 		$(BINDIR)/test_device_ir_unified_intra $(UNIFIED_TEST_ARGS)
+endif
+ifneq ($(filter $(BINDIR)/test_device_ir_unified_intra_enflame,$(MPI_TARGETS)),)
+	@echo "Running Enflame unified intra suite tests (INTRA + WORLD)..."
+	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) -n $(UNIFIED_IR_NP) $(UNIFIED_COMMON_ENV) \
+		$(BINDIR)/test_device_ir_unified_intra_enflame $(UNIFIED_TEST_ARGS)
+endif
 else
 run-mpi-unified-intra:
 	@echo "Skipped unified intra IR test on $(KERNEL_PLATFORM)"
 endif
 
+ifneq ($(filter $(BINDIR)/test_device_ir_unified_inter $(BINDIR)/test_device_ir_unified_inter_enflame,$(MPI_TARGETS)),)
+run-mpi-unified-inter: $(filter $(BINDIR)/test_device_ir_unified_inter $(BINDIR)/test_device_ir_unified_inter_enflame,$(MPI_TARGETS))
 ifneq ($(filter $(BINDIR)/test_device_ir_unified_inter,$(MPI_TARGETS)),)
-run-mpi-unified-inter: $(BINDIR)/test_device_ir_unified_inter
 	@echo "Running unified inter suite tests (INTER + WORLD, full coop matrices)..."
 	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) \
 		-n $(UNIFIED_IR_INTER_NP) $(UNIFIED_COMMON_ENV) $(INTER_NODE0_ENV) \
 		$(BINDIR)/test_device_ir_unified_inter $(UNIFIED_TEST_ARGS) \
 		: -n $(UNIFIED_IR_INTER_NP) $(UNIFIED_COMMON_ENV) $(INTER_NODE1_ENV) \
 		$(BINDIR)/test_device_ir_unified_inter $(UNIFIED_TEST_ARGS)
+endif
+ifneq ($(filter $(BINDIR)/test_device_ir_unified_inter_enflame,$(MPI_TARGETS)),)
+	@echo "Running Enflame unified inter suite tests (INTER + WORLD)..."
+	$(MPIRUN) $(MPI_ROOT_ARGS) $(MPI_EXTRA_ARGS) \
+		-n $(UNIFIED_IR_INTER_NP) $(UNIFIED_COMMON_ENV) $(INTER_NODE0_ENV) \
+		$(BINDIR)/test_device_ir_unified_inter_enflame $(UNIFIED_TEST_ARGS) \
+		: -n $(UNIFIED_IR_INTER_NP) $(UNIFIED_COMMON_ENV) $(INTER_NODE1_ENV) \
+		$(BINDIR)/test_device_ir_unified_inter_enflame $(UNIFIED_TEST_ARGS)
+endif
 else
 run-mpi-unified-inter:
 	@echo "Skipped unified inter IR test on $(KERNEL_PLATFORM)"
@@ -679,3 +759,12 @@ $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.
 
 $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
     device_api_test_buffer.h
+
+ifeq ($(KERNEL_PLATFORM),ppu)
+$(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)
+.PHONY: ppu_test_config_force
+ifneq ($(PPU_TEST_CONFIG_CHANGED),)
+# 显式重编译和重链接，避免快速配置切换被低精度时间戳遗漏。
+$(PPU_HOST_OBJECTS) $(MPI_TARGETS): ppu_test_config_force
+endif
+endif

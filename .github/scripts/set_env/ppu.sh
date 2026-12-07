@@ -8,10 +8,18 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=ppu
 
-export DEVICE_HOME="${DEVICE_HOME:-/usr/local/PPU_SDK}"
-export CCL_HOME="${CCL_HOME:-/usr/local/PPU_SDK}"
+export PPU_SDK_ROOT="${PPU_SDK_ROOT:-/usr/local/PPU_SDK}"
+export DEVICE_HOME="${DEVICE_HOME:-$PPU_SDK_ROOT}"
+export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
+export CCL_HOME="${CCL_HOME:-$PCCL_HOME}"
+# 与 makefiles/ppu.mk 一致，兼容 SDK 的 targets 及扁平目录布局。
+if [[ -f "$DEVICE_HOME/targets/x86_64-linux/lib/libhggc_wrapper.so" ]]; then
+  export HGGC_LIB="${HGGC_LIB:-$DEVICE_HOME/targets/x86_64-linux/lib}"
+else
+  export HGGC_LIB="${HGGC_LIB:-$DEVICE_HOME/lib}"
+fi
 export PATH="$DEVICE_HOME/bin:${PATH}"
-export LD_LIBRARY_PATH="$CCL_HOME/lib:$DEVICE_HOME/lib:$DEVICE_HOME/CUDA_SDK/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$CCL_HOME/lib:$HGGC_LIB:$DEVICE_HOME/CUDA_SDK/lib64:${LD_LIBRARY_PATH:-}"
 FLAGCX_CI_PPU_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FLAGCX_CI_PPU_DLOPEN_SHIM_SOURCE="$FLAGCX_CI_PPU_ENV_DIR/../ci/ppu_pccl_dlopen_shim.c"
 FLAGCX_CI_PPU_DLOPEN_SHIM_DIR="${RUNNER_TEMP:-/tmp}/flagcx-ci-ppu"

@@ -122,11 +122,12 @@ int target = -1, launches = 0;
 void flagcxInterTestWaitSignalFlushKernel(flagcxDevComm dc) {
   assert(dc.rank == 7); target = 0;
 }
-void kernelNetWaitSignalFlushS(const void *dc) {
+void kernelNetWaitSignalFlushS(const void *dc, uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7); target = 1;
 }
 void kernelNetCounterPipelineS(const void *dc, const void *src,
-                               const void *dst, size_t count) {
+                               const void *dst, size_t count,
+                               uint64_t *results, unsigned skew) {
   assert(static_cast<const flagcxDevComm *>(dc)->rank == 7);
   assert(src != dst && src && dst && count == 19); target = 2;
 }
@@ -154,8 +155,16 @@ int main() {
 
 
 def check_ascend(root, temporary, reference, args, sanitizer):
-    """Exercise native POD launchers and bodies with the measured one-core grid."""
+    """Exercise native POD launchers and bodies on the four-block grid."""
     source = (root / 'test/kernel/ascend/device_ir.asc').read_text()
+    # Both arguments are ints, so the fake macro below cannot tell them apart:
+    # pin the call shape that keeps blocks sharing a context on their own
+    # barrier channel (MC952 review P1).
+    drain_calls = re.findall(r'FLAGCX_IR_DRAIN_BARRIER\(([^)]*)\);', source)
+    if not drain_calls or any(call.strip() != 'b, contextId'
+                              for call in drain_calls):
+        raise ValueError('Ascend drain barrier must pass the block index as '
+                         'its channel: FLAGCX_IR_DRAIN_BARRIER(b, contextId)')
     variants = ['SignalStandalone', 'PutSignalWait', 'PutRSig',
                 'PutCounter', 'PutValueRSig', 'SignalShadowFlush']
     names = {f'kernelDev{variant}{team}WorldS'
@@ -166,7 +175,9 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                   for body in bodies]
     bodies += ['#define FLAGCX_IR_SET_FFTS(x) ((void)(x))',
                '#define FLAGCX_IR_HOST_FFTS() 0ULL',
-               '#define FLAGCX_IR_DRAIN_BARRIER() ((void)0)',
+               '#define FLAGCX_IR_DRAIN_BARRIER(blockId, contextId) '
+               '((void)(blockId), (void)(contextId))',
+               'static unsigned get_block_idx() { return (unsigned)simCta; }',
                '#define FLAGCX_SIMT_WIDTH 1',
                'constexpr int CT=FLAGCX_COOP_THREAD, CW=FLAGCX_COOP_WARP, '
                'CB=FLAGCX_COOP_BLOCK, TI=FLAGCX_TEAM_INTRA, '
@@ -178,6 +189,15 @@ def check_ascend(root, temporary, reference, args, sanitizer):
     for name in ['FlagcxAscendIrSignalArgs', 'FlagcxAscendIrPutSignalArgs',
                  'FlagcxAscendIrPutValueRSigArgs', 'FlagcxAscendIrPutValueArgs']:
         bodies.append(re.search(r'struct ' + name + r'\s*\{[^}]+\};', source)[0])
+    bodies.append(re.search(r'constexpr int kAscendBarrierSlotInts = \d+;',
+                            source)[0])
+    bodies.append(re.search(r'struct FlagcxAscendIrBarrierArgs\s*\{[^}]+\};',
+                            source)[0])
+    bodies.append('void ' +
+                  definition(source, 'flagcxAscendIrGatherBarrierSlotsKernel'))
+    bodies.append('void ' + re.sub(
+        r'<<<.*?>>>', '', definition(source, 'flagcxAscendIrGatherVerdicts'),
+        flags=re.S))
     bodies.append('bool ' + definition(source, 'flagcxAscendIrTestCoopActive'))
     # S18B uses native 128-byte offsets. Extract both actual bodies/launchers
     # so the capacity regression also checks their writes against the buffer.
@@ -222,13 +242,19 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                           f'ascendLaunch::{launcher}({callargs}); }}')
     (temporary / 'signal_test_kernels.inc').write_text('\n\n'.join(bodies))
     harness = Path(__file__).with_name('signal_kernel_sim.cpp').read_text()
-    prefix = harness[:harness.index('int main() {')].replace('ctas = 4', 'ctas = 1')
+    prefix = harness[:harness.index('int main() {')]
     unified = harness[harness.index('  int verdict[ranks][ctas];'):]
+    unified = unified.replace(
+        'int verdict[ranks][ctas];',
+        'int verdict[ranks][ctas * kAscendBarrierSlotInts];')
+    unified = unified.replace('verdict[r][b]',
+                              'verdict[r][b * kAscendBarrierSlotInts]')
     unified = unified.replace('for (bool klx : {false, true})',
                               'for (bool klx : {false})')
     unified = unified[:unified.index('  std::puts(')] + (
         '  std::puts("actual Ascend S20-S25 POD launchers/kernels: PASS '
-        '(single AI core, variant rounds, six groups, tails/guards)");\n}\n')
+        '(four-block grid, per-block verdict slots, variant rounds, six '
+        'groups, tails/guards)");\n}\n')
     model = temporary / 'ascend_signal_kernel_sim.cpp'
     s18 = r'''
   // Use the production capacity helper and actual native S18B launchers.
@@ -241,7 +267,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
       assert(capacity >= kFlagcxTestS18PutValueBytes);
       assert(guardWords * sizeof(float) + capacity <= sizeof(recvData[0]));
       flagcxDevMem boundedDst{recvData, guardWords, capacity / sizeof(float)};
-      int verdict[ranks] = {};
+      int verdict[ranks][ctas * kAscendBarrierSlotInts] = {};
       for (int r = 0; r < ranks; ++r) {
         for (auto &word : recvData[r]) word = -919;
         std::memset(recvData[r] + guardWords, 0xAA, kFlagcxTestS18PutValueBytes);
@@ -250,13 +276,14 @@ def check_ascend(root, temporary, reference, args, sanitizer):
       run([&] {
         if (inter)
           ascendLaunch::launchKernelDevPutValueInterWorldS(
-              comm, &boundedDst, &verdict[simRank], requested, nullptr);
+              comm, &boundedDst, verdict[simRank], requested, nullptr);
         else
           ascendLaunch::launchKernelDevPutValueIntraWorldS(
-              comm, &boundedDst, &verdict[simRank], requested, nullptr);
+              comm, &boundedDst, verdict[simRank], requested, nullptr);
       });
       for (int r = 0; r < ranks; ++r) {
-        assert(verdict[r] == 1);
+        for (int b = 0; b < ctas; ++b)
+          assert(verdict[r][b * kAscendBarrierSlotInts] == 1);
         unsigned char readback[kFlagcxTestS18PutValueBytes];
         std::memcpy(readback, recvData[r] + guardWords, sizeof(readback));
         for (int combo = 0; combo < 6; ++combo) {
@@ -375,6 +402,12 @@ def main():
         if platform == 'klx':
             reference.append('using XPUStream = void *;\n'
                              'void irWait(XPUStream, const char *) {}')
+        elif platform == 'enflame':
+            reference.append(
+                'template <int Grid, int Blocks, int Threads, class Kernel, class... Args>\n'
+                'void launchKernelExC(Kernel kernel, flagcxStream_t, Args... args) {\n'
+                '  kernel(args...);\n'
+                '}')
         for team in ['Intra', 'Inter']:
             for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']:
                 name = f'launchKernelDev{variant}{team}WorldS'

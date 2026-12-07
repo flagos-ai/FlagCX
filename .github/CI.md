@@ -147,7 +147,7 @@ the common CUDA/Hygon UniRunner coverage. Existing DMA-BUF and SymMem VMM exclus
 remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
-`docker build -f docker/mthreads-ci.Dockerfile .`.
+`docker build -f .github/docker/Dockerfile.mthreads-ci .`.
 
 Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
 `doker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added

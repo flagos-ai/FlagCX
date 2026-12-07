@@ -95,7 +95,8 @@ ifeq ($(strip $(DEVICE_HOME)),)
 	else ifeq ($(USE_SUNRISE), 1)
 		DEVICE_HOME = /usr/local/tangrt
 	else ifeq ($(USE_PPU), 1)
-		DEVICE_HOME = /usr/local/PPU_SDK
+		PPU_SDK_ROOT ?= /usr/local/PPU_SDK
+		DEVICE_HOME = $(PPU_SDK_ROOT)
 	else
 		DEVICE_HOME = /usr/local/cuda
 	endif
@@ -127,7 +128,8 @@ ifeq ($(strip $(CCL_HOME)),)
 	else ifeq ($(USE_SUNRISE), 1)
 		CCL_HOME = /usr/local/pccl
 	else ifeq ($(USE_PPU), 1)
-		CCL_HOME = /usr/local/PPU_SDK
+		PCCL_HOME ?= /usr/local/pccl
+		CCL_HOME = $(PCCL_HOME)
 	else
 		CCL_HOME = /usr/local/nccl/build
 	endif
@@ -439,7 +441,7 @@ $(LIBOBJ) $(DEVOBJ): $(BUILD_CONFIG_FILE)
 
 ifeq ($(USE_PPU), 1)
 HGGC_FEATURE_HEADER := $(BUILD_INCDIR)/hggc_sdk_features.h
-HGGC_SDK_PROBE_INPUTS := $(wildcard $(DEVICE_HOME)/include/hggc*.h \
+HGGC_SDK_PROBE_INPUTS := $(wildcard $(HGGC_INCLUDE)/hggc*.h \
     $(DEVICE_LIB)/libhggc_wrapper.so* $(DEVICE_LIB)/libhg_wrapper.so* \
     $(CCL_INCLUDE)/pccl.h $(CCL_LIB)/libpccl.so*)
 $(HGGC_FEATURE_HEADER): tools/probe_hggc_sdk.py $(BUILD_CONFIG_FILE) $(HGGC_SDK_PROBE_INPUTS)
@@ -448,7 +450,7 @@ $(HGGC_FEATURE_HEADER): tools/probe_hggc_sdk.py $(BUILD_CONFIG_FILE) $(HGGC_SDK_
 		$(foreach dir,$(DEVICE_INCLUDE),--include "$(dir)") \
 		--include "$(CCL_INCLUDE)" --library "$(DEVICE_LIB)" \
 		--library "$(CCL_LIB)" --output "$@"
-PPU_NATIVE_HOST_OBJECTS := $(OBJDIR)/flagcx/adaptor/device/hggc_adaptor.o \
+PPU_NATIVE_HOST_OBJECTS := $(OBJDIR)/flagcx/adaptor/device/ppu_adaptor.o \
     $(OBJDIR)/flagcx/core/flagcx_p2p_accl.o
 $(PPU_NATIVE_HOST_OBJECTS): $(HGGC_FEATURE_HEADER)
 INCLUDEDIR += $(BUILD_INCDIR)
