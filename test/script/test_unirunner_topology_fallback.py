@@ -1,0 +1,148 @@
+"""Exercise the actual cached initializer with resolved algorithms and cache stubs."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+STUBS = r'''
+#include <cassert>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include "uni_runner_algorithm.h"
+struct uniRunnerDagCacheKey {};
+struct uniRunnerDagRuntimeBindings {};
+struct flagcxUniRunnerState { struct { bool staticValidated=false; } dagPlan; };
+const char* flagcxGetEnv(const char* name) { return std::getenv(name); }
+int builds=0,persists=0,prepares=0,launches=0,cleanups=0,resets=0;
+flagcxResult_t loadResult=flagcxSuccess;
+bool cacheHit=false;
+std::string warning;
+void warn(const char* format,...) {
+  char buffer[512]; va_list args; va_start(args,format);
+  vsnprintf(buffer,sizeof(buffer),format,args); va_end(args); warning=buffer;
+}
+#define WARN(...) warn(__VA_ARGS__)
+#define TRACE(...) do{}while(0)
+#define FLAGCXCHECK(expr) do { auto result=(expr); if(result!=flagcxSuccess)return result; } while(0)
+flagcxResult_t tryLoadCachedUniRunnerDag(flagcxUniRunnerState*,const uniRunnerDagCacheKey&,
+    const uniRunnerDagRuntimeBindings&,bool* hit) { *hit=cacheHit; return loadResult; }
+flagcxResult_t applyUniRunnerDagLaunchShape(flagcxUniRunnerState*) { ++launches; return flagcxSuccess; }
+flagcxResult_t cleanupDagScheduler(flagcxUniRunnerState*) { ++cleanups; return flagcxSuccess; }
+void resetDagSchedulerRuntimeState(flagcxUniRunnerState*) { ++resets; }
+flagcxResult_t prepareUniRunnerDagExecutionPlan(flagcxUniRunnerState*) { ++prepares; return flagcxSuccess; }
+flagcxResult_t cacheBuiltUniRunnerDag(flagcxUniRunnerState*,const uniRunnerDagCacheKey&,
+    const uniRunnerDagRuntimeBindings&) { ++persists; return flagcxSuccess; }
+unsigned long getUniRunnerDagPatternHash(const uniRunnerDagCacheKey&) { return 123; }
+void reset() { builds=persists=prepares=launches=cleanups=resets=0; warning.clear(); }
+'''
+
+MAIN = r'''
+int main() {
+  struct Case { const char* selector; UniRunnerAlgorithm selected; };
+  const Case cases[]={{"4",uniRunnerAlgorithmRingAG},{"0x4",uniRunnerAlgorithmRingAG},
+    {"04",uniRunnerAlgorithmRingAG},{"6",uniRunnerAlgorithmSlicedAR},
+    {"0x6",uniRunnerAlgorithmSlicedAR},{"06",uniRunnerAlgorithmSlicedAR},
+    {"7",uniRunnerAlgorithmGroupedAG},{"0x7",uniRunnerAlgorithmGroupedAG},
+    {"07",uniRunnerAlgorithmGroupedAG},{nullptr,uniRunnerAlgorithmGroupedAG},
+    {"",uniRunnerAlgorithmGroupedAG}};
+  for(const auto& test:cases) {
+    if(test.selector) setenv("FLAGCX_UNIRUNNER_ALGO",test.selector,1);
+    else unsetenv("FLAGCX_UNIRUNNER_ALGO");
+    const bool ag=test.selected==uniRunnerAlgorithmGroupedAG;
+    UniRunnerAlgorithm selected;
+    assert(resolveUniRunnerAlgorithm(ag?uniRunnerAlgorithmGroupedAG:uniRunnerAlgorithmRingAR,
+        ag?uniRunnerAlgorithmGroupedAG:uniRunnerAlgorithmRingAR,
+        ag?uniRunnerAlgorithmP2pAG:uniRunnerAlgorithmSlicedAR,&selected)==flagcxSuccess);
+    assert(selected==test.selected);
+    const auto algo=selected==uniRunnerAlgorithmRingAG?uniRunnerDagAlgoRingAG:
+        selected==uniRunnerAlgorithmSlicedAR?uniRunnerDagAlgoSlicedAR:uniRunnerDagAlgoGroupedAG;
+    auto initialize=[&](flagcxUniRunnerState* state) {
+      return initUniRunnerStateCached(state,algo,uniRunnerDagCacheKey{},
+          uniRunnerDagRuntimeBindings{},[](){++builds;return flagcxSuccess;});
+    };
+    // A missing file, invalid file or mismatched file must not build/cache legacy DAGs.
+    setenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE","plan.json",1);
+    for(auto result:{flagcxSuccess,flagcxInvalidArgument,flagcxInvalidUsage}) {
+      reset(); loadResult=result; cacheHit=false;
+      flagcxUniRunnerState state;
+      assert(initialize(&state)==flagcxInvalidUsage);
+      assert(builds==0 && persists==0 && prepares==0 && launches==0);
+      assert(!state.dagPlan.staticValidated);
+      assert(cleanups==(result!=flagcxSuccess) && resets==cleanups);
+      assert(warning.find(uniRunnerDagAlgoTypeToString(algo))!=std::string::npos);
+      assert(warning.find("hash=123")!=std::string::npos);
+    }
+    // Successfully loaded, validated topology DAGs retain their normal hit path.
+    reset(); loadResult=flagcxSuccess; cacheHit=true;
+    flagcxUniRunnerState hit;
+    assert(initialize(&hit)==flagcxSuccess);
+    assert(builds==0 && persists==0 && launches==1 && warning.empty());
+    // Without a topology request, cache misses/errors still rebuild legacy DAGs.
+    for(const char* path:{static_cast<const char*>(nullptr),""}) {
+      if(path) setenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE",path,1);
+      else unsetenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+      for(auto result:{flagcxSuccess,flagcxInvalidArgument}) {
+        reset(); loadResult=result; cacheHit=false;
+        flagcxUniRunnerState state;
+        assert(initialize(&state)==flagcxSuccess);
+        assert(builds==1 && persists==1 && prepares==1 && launches==1);
+        assert(state.dagPlan.staticValidated && warning.empty());
+      }
+    }
+  }
+  // Use the resolved algorithm, even if the environment still says "6".
+  setenv("FLAGCX_UNIRUNNER_ALGO","6",1);
+  setenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE","plan.json",1);
+  for(auto algo:{uniRunnerDagAlgoLocRed,uniRunnerDagAlgoRingAR,
+      uniRunnerDagAlgoGroupedAR,uniRunnerDagAlgoIpcRingAR,uniRunnerDagAlgoRingRS,
+      uniRunnerDagAlgoTreeRed}) {
+    reset(); loadResult=flagcxSuccess; cacheHit=false;
+    flagcxUniRunnerState state;
+    assert(initUniRunnerStateCached(&state,algo,uniRunnerDagCacheKey{},
+        uniRunnerDagRuntimeBindings{},[](){++builds;return flagcxSuccess;})==flagcxSuccess);
+    assert(builds==1 && persists==1);
+  }
+}
+'''
+
+
+class TopologyFallbackTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    def test_actual_cached_initializer_requires_resolved_topology_algorithms(self):
+        source = (ROOT / "flagcx/runner/uni_runner_impl.cc").read_text()
+        start = source.index("template <typename BuildFn>\nstatic flagcxResult_t initUniRunnerStateCached(")
+        initializer = source[start:source.index("\nflagcxResult_t validateUniRunnerDagTemplateBindings(", start)]
+        source = (ROOT / "flagcx/runner/include/uni_runner_impl.h").read_text()
+        start = source.index("typedef enum {\n  uniRunnerDagAlgoDummy")
+        algorithms = source[start:source.index("} uniRunnerDagAlgoType;", start) + len("} uniRunnerDagAlgoType;")]
+        source = (ROOT / "flagcx/runner/include/uni_runner_helper.h").read_text()
+        start = source.index("inline const char *uniRunnerDagAlgoTypeToString(")
+        names = source[start:source.index("\n}", start) + 2]
+        source = (ROOT / "flagcx/runner/uni_runner.cc").read_text()
+        start = source.index("flagcxResult_t flagcxReadUniRunnerAlgorithm(")
+        parser = source[start:source.index("\nstatic int resolveUniRunnerGroupedAGGroupSize", start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "flagcx.h").write_text(
+                "#pragma once\nenum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage };\n")
+            cpp, binary = directory / "fallback.cc", directory / "fallback"
+            cpp.write_text(STUBS + algorithms + names + parser + initializer + MAIN)
+            compiled = subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-I", str(directory), "-I", str(ROOT / "flagcx/runner/include"), str(cpp), "-o", str(binary)],
+                capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

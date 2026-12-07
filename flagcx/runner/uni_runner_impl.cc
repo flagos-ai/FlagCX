@@ -4450,7 +4450,8 @@ cleanupUniRunnerDagTemplateInstance(flagcxUniRunnerState *state) {
 
 template <typename BuildFn>
 static flagcxResult_t initUniRunnerStateCached(
-    flagcxUniRunnerState *runnerState, const uniRunnerDagCacheKey &key,
+    flagcxUniRunnerState *runnerState, uniRunnerDagAlgoType algoType,
+    const uniRunnerDagCacheKey &key,
     const uniRunnerDagRuntimeBindings &bindings, BuildFn buildFn) {
   bool cacheHit = false;
   flagcxResult_t cacheLoadRes =
@@ -4470,13 +4471,14 @@ static flagcxResult_t initUniRunnerStateCached(
   // A requested topology DAG must never silently fall back to the legacy
   // rank ring when its generated file is missing, corrupt or mismatched.
   const char *topologyFile = flagcxGetEnv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
-  const char *selector = flagcxGetEnv("FLAGCX_UNIRUNNER_ALGO");
-  if (topologyFile != NULL && topologyFile[0] != '\0' && selector != NULL &&
-      (strcmp(selector, "4") == 0 || strcmp(selector, "6") == 0 ||
-       strcmp(selector, "7") == 0)) {
-    WARN("Missing or invalid required UniRunner topology DAG, selector=%s "
+  if (topologyFile != NULL && topologyFile[0] != '\0' &&
+      (algoType == uniRunnerDagAlgoRingAG ||
+       algoType == uniRunnerDagAlgoSlicedAR ||
+       algoType == uniRunnerDagAlgoGroupedAG)) {
+    WARN("Missing or invalid required UniRunner topology DAG, algorithm=%s "
          "hash=%lu",
-         selector, getUniRunnerDagPatternHash(key));
+         uniRunnerDagAlgoTypeToString(algoType),
+         getUniRunnerDagPatternHash(key));
     return flagcxInvalidUsage;
   }
   FLAGCXCHECK(buildFn());
@@ -4638,10 +4640,11 @@ flagcxResult_t initUniRunnerStateLocRed(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoLocRed, algorithmConfig, flagcxCommOpAllReduce, count,
       datatype, op, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateLocRed(runnerState, sendbuff, recvbuff, count,
-                                     datatype, op, comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoLocRed, key, bindings, [&]() {
+        return buildUniRunnerStateLocRed(runnerState, sendbuff, recvbuff, count,
+                                         datatype, op, comm);
+      });
 }
 
 flagcxResult_t initUniRunnerStateGroupedAR(flagcxUniRunnerState *state,
@@ -4709,11 +4712,12 @@ flagcxResult_t initUniRunnerStateGroupedAR(flagcxUniRunnerState *state,
   const uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoGroupedAR, config, flagcxCommOpAllReduce, count, datatype,
       op, -1, comm);
-  return initUniRunnerStateCached(state, key, bindings, [&]() {
-    return buildUniRunnerStateGroupedAR(state, sendbuff, recvbuff, count,
-                                        datatype, op, comm, groupSize,
-                                        static_cast<int>(nLocalSlices));
-  });
+  return initUniRunnerStateCached(
+      state, uniRunnerDagAlgoGroupedAR, key, bindings, [&]() {
+        return buildUniRunnerStateGroupedAR(state, sendbuff, recvbuff, count,
+                                            datatype, op, comm, groupSize,
+                                            static_cast<int>(nLocalSlices));
+      });
 }
 
 flagcxResult_t initUniRunnerStateGroupedAG(flagcxUniRunnerState *runnerState,
@@ -4742,10 +4746,11 @@ flagcxResult_t initUniRunnerStateGroupedAG(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoGroupedAG, algorithmConfig, flagcxCommOpAllGather, count,
       datatype, flagcxRedNoOp, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateGroupedAG(runnerState, sendbuff, recvbuff, count,
-                                        datatype, comm, groupSize);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoGroupedAG, key, bindings, [&]() {
+        return buildUniRunnerStateGroupedAG(runnerState, sendbuff, recvbuff,
+                                            count, datatype, comm, groupSize);
+      });
 }
 
 flagcxResult_t initUniRunnerStateRingAG(flagcxUniRunnerState *runnerState,
@@ -4768,10 +4773,11 @@ flagcxResult_t initUniRunnerStateRingAG(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoRingAG, algorithmConfig, flagcxCommOpAllReduce, count,
       datatype, flagcxRedNoOp, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateRingAG(runnerState, sendbuff, recvbuff, count,
-                                     datatype, op, comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoRingAG, key, bindings, [&]() {
+        return buildUniRunnerStateRingAG(runnerState, sendbuff, recvbuff, count,
+                                         datatype, op, comm);
+      });
 }
 
 flagcxResult_t initUniRunnerStateRingAR(flagcxUniRunnerState *runnerState,
@@ -4794,10 +4800,11 @@ flagcxResult_t initUniRunnerStateRingAR(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoRingAR, algorithmConfig, flagcxCommOpAllReduce, count,
       datatype, op, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateRingAR(runnerState, sendbuff, recvbuff, count,
-                                     datatype, op, comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoRingAR, key, bindings, [&]() {
+        return buildUniRunnerStateRingAR(runnerState, sendbuff, recvbuff, count,
+                                         datatype, op, comm);
+      });
 }
 
 flagcxResult_t initUniRunnerStateHierarchicalSlicedAR(
@@ -4830,11 +4837,12 @@ flagcxResult_t initUniRunnerStateHierarchicalSlicedAR(
   const uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoHierarchicalSlicedAR, algorithmConfig,
       flagcxCommOpAllReduce, count, datatype, op, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    WARN("Hierarchical slicedAR requires matching DSL DAG files in "
-         "FLAGCX_UNIRUNNER_ALGO_PATH");
-    return flagcxInvalidUsage;
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoHierarchicalSlicedAR, key, bindings, [&]() {
+        WARN("Hierarchical slicedAR requires matching DSL DAG files in "
+             "FLAGCX_UNIRUNNER_ALGO_PATH");
+        return flagcxInvalidUsage;
+      });
 }
 
 flagcxResult_t initUniRunnerStateSlicedAR(flagcxUniRunnerState *runnerState,
@@ -4870,10 +4878,11 @@ flagcxResult_t initUniRunnerStateSlicedAR(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoSlicedAR, algorithmConfig, flagcxCommOpAllReduce, count,
       datatype, op, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateSlicedAR(runnerState, sendbuff, recvbuff, count,
-                                       datatype, op, comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoSlicedAR, key, bindings, [&]() {
+        return buildUniRunnerStateSlicedAR(runnerState, sendbuff, recvbuff,
+                                           count, datatype, op, comm);
+      });
 }
 
 flagcxResult_t initUniRunnerStateIpcRingAR(flagcxUniRunnerState *runnerState,
@@ -4938,11 +4947,12 @@ flagcxResult_t initUniRunnerStateIpcRingAR(flagcxUniRunnerState *runnerState,
         uniRunnerDagAlgoIpcRingAR, algorithmConfig, flagcxCommOpAllReduce,
         count, datatype, op, -1, comm);
     try {
-      result = initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-        return buildUniRunnerStateIpcRingAR(runnerState, sendbuff, recvbuff,
-                                            count, datatype, op, comm,
-                                            numChannels, simpleBufferBytes);
-      });
+      result = initUniRunnerStateCached(
+          runnerState, uniRunnerDagAlgoIpcRingAR, key, bindings, [&]() {
+            return buildUniRunnerStateIpcRingAR(runnerState, sendbuff, recvbuff,
+                                                count, datatype, op, comm,
+                                                numChannels, simpleBufferBytes);
+          });
     } catch (...) {
       result = flagcxSystemError;
     }
@@ -5015,10 +5025,12 @@ flagcxResult_t initUniRunnerStateRingRS(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoRingRS, algorithmConfig, flagcxCommOpReduceScatter, count,
       datatype, op, -1, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateRingRS(runnerState, sendbuff, recvbuff,
-                                     scratchbuff, count, datatype, op, comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoRingRS, key, bindings, [&]() {
+        return buildUniRunnerStateRingRS(runnerState, sendbuff, recvbuff,
+                                         scratchbuff, count, datatype, op,
+                                         comm);
+      });
 }
 
 flagcxResult_t initUniRunnerStateTreeRed(flagcxUniRunnerState *runnerState,
@@ -5050,11 +5062,12 @@ flagcxResult_t initUniRunnerStateTreeRed(flagcxUniRunnerState *runnerState,
   uniRunnerDagCacheKey key = makeUniRunnerDagCacheKey(
       uniRunnerDagAlgoTreeRed, algorithmConfig, flagcxCommOpReduce, count,
       datatype, op, root, comm);
-  return initUniRunnerStateCached(runnerState, key, bindings, [&]() {
-    return buildUniRunnerStateTreeRed(runnerState, sendbuff, recvbuff,
-                                      scratchbuff, count, datatype, op, root,
-                                      comm);
-  });
+  return initUniRunnerStateCached(
+      runnerState, uniRunnerDagAlgoTreeRed, key, bindings, [&]() {
+        return buildUniRunnerStateTreeRed(runnerState, sendbuff, recvbuff,
+                                          scratchbuff, count, datatype, op,
+                                          root, comm);
+      });
 }
 
 static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,

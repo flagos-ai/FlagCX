@@ -193,6 +193,71 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             self.assertEqual(executor.execute(plan, Path(tmp), invoke), 0)
             self.assertNotIn("Timings include trace logging overhead", (Path(tmp) / "summary.md").read_text())
 
+    def test_formal_logging_config_is_rejected_before_planning(self):
+        for platform in sorted(matrix.PLATFORMS):
+            for level in ("TRACE", "INFO", "WARN", None, ["TRACE"]):
+                with self.subTest(platform=platform, level=level):
+                    config = self.config(platform)
+                    config["debug_level"] = level
+                    with self.assertRaisesRegex(ValueError, "debug_level must be NONE.*info_diagnostics"):
+                        matrix.make_manifest(platform, config, "smoke")
+            for explicit in (False, True):
+                config = self.config(platform)
+                config.pop("debug_level", None)
+                if explicit:
+                    config["debug_level"] = "NONE"
+                plan = matrix.make_manifest(platform, config, "smoke")
+                self.assertIn("FLAGCX_DEBUG=NONE", matrix.command_for(plan["runs"][0], plan, Path("/results/case")))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config = self.config()
+            config["debug_level"] = "TRACE"
+            path = directory / "config.json"
+            path.write_text(json.dumps(config))
+            output = directory / "planned.json"
+            result = subprocess.run([sys.executable, "-B", str(CI / "unirunner_perf_matrix.py"),
+                "--platform", "cuda", "--config-json", str(path), "--output", str(output)],
+                capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("debug_level must be NONE", result.stderr)
+            self.assertFalse(output.exists())
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby required")
+    def test_workflow_planning_rejects_trace_config(self):
+        config = yaml.safe_load((ROOT / ".github/configs/cuda.yml").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            configs = directory / ".github/configs"
+            configs.mkdir(parents=True)
+            (configs / "platforms.yml").write_text("platforms:\n  cuda: {}\n")
+            for level in ("TRACE", "INFO", ["TRACE"], None, "NONE", "default"):
+                with self.subTest(level=level):
+                    config["unirunner_perf"].pop("debug_level", None)
+                    if level != "default":
+                        config["unirunner_perf"]["debug_level"] = level
+                    (configs / "cuda.yml").write_text(yaml.safe_dump(config))
+                    result = subprocess.run(["ruby", str(CI / "prepare_unirunner_perf.rb"), "cuda", "intra"],
+                        cwd=directory, capture_output=True, text=True)
+                    if level in ("NONE", "default"):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(len(json.loads(json.loads(result.stdout)["matrix"])["include"]), 1)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("debug_level must be NONE", result.stderr)
+                        self.assertNotIn('"matrix"', result.stdout)
+
+    def test_formal_measurements_reject_info_and_trace(self):
+        plan = matrix.make_manifest("cuda", self.config(), "smoke", "intra")
+        run = plan["runs"][0]
+        text = measurement_log(run)
+        checker.validate_measurement(run, text)
+        for library in ("FLAGCX", "NCCL", "MCCL", "PCCL"):
+            for level in ("INFO", "TRACE"):
+                with self.subTest(library=library, level=level):
+                    logged = f"{library} {level} unintended logging\n" + text
+                    with self.assertRaisesRegex(ValueError, "debug output must be disabled"):
+                        checker.validate_measurement(run, logged)
+
     def test_reenabled_intra_completes_without_network_preflight_artifacts(self):
         for platform in ('hygon', 'ppu', 'mthreads'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):

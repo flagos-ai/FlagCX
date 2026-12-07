@@ -452,9 +452,6 @@ def summarize(manifest, records, output, *, artifact_root):
              f"Commit: `{manifest['commit']}`. Simulated nodes share one physical host.", "",
              f"Orchestration: {manifest.get('orchestration', 'legacy')}. Native comparisons use the same device profile.", "",
              f"Status: **{'FAIL' if errors else 'PASS'}**. Results: {len(seen)}/{len(expected)}; comparisons: {len(comparisons)}.", ""]
-    if manifest["config"].get("debug_level", "NONE") == "TRACE":
-        lines += ["Diagnostic run: FLAGCX_DEBUG=TRACE, FLAGCX_DEBUG_SUBSYS=ALL. "
-                  "Timings include trace logging overhead.", ""]
     if manifest["config"].get("info_diagnostics", False):
         lines += ["Separate INFO diagnostics: each case saves diagnostic.log and diagnostic.command.json. "
                   "Diagnostic timings are excluded from all performance comparisons.", ""]

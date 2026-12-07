@@ -87,7 +87,9 @@ buffer, included in the memory precheck.
 
 The executor manages `FLAGCX_UNIRUNNER_TOPOLOGY_FILE` and the generated
 `FLAGCX_UNIRUNNER_ALGO_PATH`. The plan fingerprint salts cache identity. Missing or
-invalid required DAGs fail instead of falling back to legacy rings. DSL/cache
+invalid required RingAG/SlicedAR/GroupedAG DAGs fail instead of falling back to
+legacy rings. This check uses the resolved DAG algorithm, so hexadecimal/octal
+selector spellings and AllGather's default GroupedAG follow the same rule. DSL/cache
 format **9** requires regenerating format-8 files: old readers must not silently
 ignore explicit P2P channels.
 
@@ -448,6 +450,11 @@ are captured during warmup, checked by every rank, then capture is disabled
 before measurement. Statistics and structured results are printed after timing.
 
 ### Separate INFO diagnostics
+
+Formal performance configurations only accept `debug_level: NONE` (the default).
+Both workflow planning and manifest validation reject TRACE or other logging
+levels before GPU work starts. Use `info_diagnostics: true` to collect library
+logs in the separate process groups described below.
 
 Hygon, PPU and MUSA set `info_diagnostics: true`. Before each formal case, a
 separate MPI process group runs the same algorithm, collective, size, GPU/NIC

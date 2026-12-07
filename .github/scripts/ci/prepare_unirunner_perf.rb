@@ -24,6 +24,9 @@ exclusions = []
 rows = (requested & supported).flat_map do |platform|
   config = YAML.safe_load(File.read(".github/configs/#{platform}.yml"))
   suite = config.fetch("unirunner_perf")
+  unless suite.fetch("debug_level", "NONE") == "NONE"
+    abort "#{platform}: debug_level must be NONE for performance measurements; use info_diagnostics for separate INFO logs"
+  end
   abort "#{platform}: five explicit algorithms required" unless suite.fetch("perf_cases").keys.sort == %w[2 4 6 7 8]
   (topology == "both" ? %w[intra simulated-2x4] : [topology]).map do |mode|
     capabilities = suite.fetch("perf_cases").values.map { |entry| entry.fetch(mode) }
