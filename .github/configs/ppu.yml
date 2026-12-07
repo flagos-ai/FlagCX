@@ -135,7 +135,15 @@ unirunner_perf:
     simulated-2x4:
       network:
         devices: [2, 6, 15, 11, 3, 7, 14, 10]
-        selectors: [4, 6, 7, 8]
+        selectors: [4, 6, 7]
+      network-direct:
+        # Same eight GPUs regrouped within NUMA; each group has an ICN1 ring
+        # and two disjoint near HCAs. Validate all 32 directed GDR paths.
+        devices: [2, 3, 10, 11, 6, 7, 14, 15]
+        selectors: [8]
+        node_hcas:
+        - [vsolar_2, vsolar_3]
+        - [vsolar_0, vsolar_1]
   perf_cases:
     '2':
       intra:

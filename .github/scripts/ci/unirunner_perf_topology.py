@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-from unirunner_perf_matrix import ROOT, command_for, launch_environment
+from unirunner_perf_matrix import ROOT, command_for, launch_environment, profile_config
 from unirunner_perf_network import pci_distance, prepare_network_config
 
 
@@ -190,6 +190,28 @@ def expected_dag(run, envelope):
     return workflow
 
 
+def validate_direct_routes(plan, pools):
+    """The two-rail direct profile must retain every near-NIC GDR edge."""
+    near = plan.get('near_hcas', [])
+    if (not isinstance(near, list) or len(near) != 8
+            or any(not isinstance(p, dict) or not isinstance(p.get('hca'), str)
+                            or type(p.get('port')) is not int or p['port'] < 1 for p in near)
+            or any({p['hca'] for p in near[n*4:n*4+4]} != set(pools[n]) for n in range(2))):
+        raise ValueError('PPU direct profile must cover its configured near HCA pools')
+    expected = {(a,b) for a in range(8) for b in range(8) if a//4 != b//4}
+    routes = plan.get('routes')
+    if (not isinstance(routes, list) or len(routes) != 32
+            or any(not isinstance(e, dict)
+                   or any(type(e.get(k)) is not int for k in ('src','dst','send_port','recv_port'))
+                   for e in routes)
+            or {(e['src'],e['dst']) for e in routes} != expected):
+        raise ValueError('PPU direct profile requires all 32 directed GPU/GDR routes')
+    for edge in routes:
+        for direction, rank in (('send', edge['src']), ('recv', edge['dst'])):
+            if (edge[direction+'_hca'], edge[direction+'_port']) != (near[rank]['hca'], near[rank]['port']):
+                raise ValueError('PPU direct route must use each GPU\'s near HCA')
+
+
 def validate_topology_evidence(run, manifest, root, text, *, diagnostic=False):
     """Same relative-artifact checks online and after moving downloaded logs."""
     from check_unirunner_perf_results import artifact_path, validate_pair
@@ -206,6 +228,12 @@ def validate_topology_evidence(run, manifest, root, text, *, diagnostic=False):
             or envelope["hash"] != config["topology_hash"] or plan != config["topology_plan"]
             or run["devices"] != config["devices"] or run["topology_hash"] != envelope["hash"]):
         raise ValueError("Topology profile/fingerprint mismatch")
+    entry = manifest['config']['topology_profiles'][run['topology']][run['device_profile']]
+    if 'node_hcas' in entry:
+        if (config['network_binding'].get('node_hcas') != entry['node_hcas']
+                or config['devices'] != entry['devices'] or run['devices'] != entry['devices']):
+            raise ValueError('PPU direct profile HCA pool mismatch')
+        validate_direct_routes(plan, entry['node_hcas'])
     ranks = re.findall(r"FLAGCX_PERF_RANK rank=(\d+) pci=(\S+)", text)
     if len(ranks) != 8 or {int(r) for r, _ in ranks} != set(range(8)):
         raise ValueError("Missing topology rank identities")
@@ -302,7 +330,7 @@ def prepare_profiles(manifest, output, invoke=subprocess.run, sys_root=Path("/sy
         template = next(r for r in manifest["runs"] if r["topology"] == topology and r["device_profile"] == name and r["runner"] == "homo")
         directory = output / "topology" / topology / name
         directory.mkdir(parents=True, exist_ok=True)
-        config = deepcopy(manifest["config"])
+        config = profile_config(manifest["config"], topology, name)
         config["devices"] = template["devices"]
         config = prepare_network_config(config, directory, ROOT, launch_environment(template, manifest, os.environ), invoke=invoke, sys_root=sys_root)
         inventory = json.loads((directory / "gpu-inventory.json").read_text())
@@ -310,7 +338,9 @@ def prepare_profiles(manifest, output, invoke=subprocess.run, sys_root=Path("/sy
         local_manifest["config"] = config
         if ppu_text is not None:
             weights, paths = ppu_links(ppu_text, template["devices"])
-            if name == "numa-direct" and any(p == "SYS" for row in paths for p in row):
+            if ((name == "numa-direct" and any(p == "SYS" for row in paths for p in row))
+                    or ('node_hcas' in config['network_binding'] and any(
+                        paths[a][b] == 'SYS' for n in (0,4) for a in range(n,n+4) for b in range(n,n+4)))):
                 raise ValueError("PPU direct profile unexpectedly contains SYS paths")
         else:
             from run_unirunner_perf import run_info_diagnostic
@@ -324,14 +354,20 @@ def prepare_profiles(manifest, output, invoke=subprocess.run, sys_root=Path("/sy
             gpu_paths = [(sys_root / "bus/pci/devices" / d["pci"]).resolve() for d in inventory["devices"]]
             nearest = [min(candidates, key=lambda c: (pci_distance(gpu,c['pci_path']), c['hca'], c['port'])) for gpu in gpu_paths]
             pools = [{(p['hca'],p['port']) for p in nearest[n:n+4]} for n in (0,4)]
-            if any(len(pool)!=4 for pool in pools) or (manifest['platform']=='mthreads' and pools[0]&pools[1]):
+            configured = config['network_binding'].get('node_hcas')
+            if configured:
+                if any({p[0] for p in pools[n]} != set(configured[n]) for n in range(2)):
+                    raise ValueError('PPU direct profile must cover its configured near HCA pools')
+            elif any(len(pool)!=4 for pool in pools) or (manifest['platform']=='mthreads' and pools[0]&pools[1]):
                 raise ValueError('GPU profile must cover four distinct near HCAs per group; MUSA groups must be disjoint')
             for src in range(8):
                 for dst in range(8):
                     if src // 4 == dst // 4:
                         continue
                     pairs = sorted((pci_distance(gpu_paths[src], a["pci_path"]) + pci_distance(gpu_paths[dst], b["pci_path"]), a["hca"], a["port"], b["hca"], b["port"])
-                                   for a in candidates for b in candidates if (a["hca"], a["port"]) != (b["hca"], b["port"]))
+                                   for a in ([nearest[src]] if configured else candidates)
+                                   for b in ([nearest[dst]] if configured else candidates)
+                                   if (a["hca"], a["port"]) != (b["hca"], b["port"]))
                     selected = None
                     for cost, send_hca, send_port, recv_hca, recv_port in pairs:
                         ports = [None, None]
@@ -375,6 +411,8 @@ def prepare_profiles(manifest, output, invoke=subprocess.run, sys_root=Path("/sy
                 part for part in reversed(Path(p['pci_path']).parts)
                 if re.fullmatch(r'[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]',part))) for p in nearest]
             envelope['hash'] = str(fingerprint(envelope['plan']))
+            if configured:
+                validate_direct_routes(envelope['plan'], configured)
         plan_file = directory / "plan.json"
         plan_file.write_text(json.dumps(envelope, indent=2) + "\n")
         (directory / "links.json").write_text(json.dumps(weights, indent=2) + "\n")

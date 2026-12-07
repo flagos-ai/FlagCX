@@ -60,6 +60,16 @@ def fixture(root, config):
             (hca / 'ports/1/state').write_text('4: ACTIVE')
             (hca / 'ports/1/link_layer').write_text('InfiniBand')
         names = ['shca_0', 'shca_1', 'shca_2', 'shca_3']
+    if names[0] == 'vsolar_0':
+        for index in (2, 3):
+            device = sysroot / 'devices' / f'0000:{index+64:02x}:00.0'
+            device.mkdir()
+            hca = sysroot / 'class/infiniband' / f'vsolar_{index}'
+            (hca / 'ports/1/counters').mkdir(parents=True)
+            (hca / 'device').symlink_to(device)
+            (hca / 'ports/1/state').write_text('4: ACTIVE')
+            (hca / 'ports/1/link_layer').write_text('InfiniBand')
+            names.append(f'vsolar_{index}')
     return sysroot, inventory, names
 
 
@@ -88,16 +98,18 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                     self.assertEqual(run['network_binding'], nodes)
                     command = command_for(run, plan, Path(tmp))
                     contexts = [command[:command.index(':')], command[command.index(':')+1:]]
+                    profile = config.get('topology_profiles', {}).get('simulated-2x4', {}).get(run.get('device_profile'), {})
+                    configured_pool = profile.get('node_hcas', config['network_binding'].get('node_hcas'))
                     for index, context in enumerate(contexts):
                         for prefix in ('FLAGCX', 'NCCL', 'MCCL', 'PCCL'):
-                            pool = config['network_binding'].get('node_hcas')
+                            pool = configured_pool
                             setting = '=' + ','.join(pool[index]) if pool else config['network_binding']['hca_prefix'] if automatic else f'={names[index]}:1'
                             self.assertIn(f'{prefix}_IB_HCA={setting}', context)
-                        probe_names = config['network_binding'].get('node_hcas', [names, names])[index]
+                        probe_names = configured_pool[index] if configured_pool else names
                         self.assertIn('FLAGCX_PERF_PROBE_HCAS==' + ','.join(n + ':1' for n in probe_names), context)
                         if platform == 'ppu':
-                            self.assertIn('ACCL_USE_NICS=' + ','.join(names), context)
-                            devices = '2,6,15,11' if index == 0 else '3,7,14,10'
+                            self.assertIn('ACCL_USE_NICS=' + ','.join(probe_names), context)
+                            devices = ','.join(map(str, run['devices'][index*4:index*4+4]))
                             self.assertIn(f'CUDA_VISIBLE_DEVICES={devices}', context)
                     dirty = {'OMPI_MCA_btl': '^openib', 'ACCL_USE_NICS': 'stale',
                              **{p + '_IB_HCA': '=stale0' for p in ('FLAGCX', 'NCCL', 'MCCL', 'PCCL')}}
@@ -144,7 +156,8 @@ class UniRunnerPerfNetworkTest(unittest.TestCase):
                 sysroot, inventory, names = fixture(Path(tmp), config)
                 # Unlike the legacy pair policy, topology selection permits
                 # both logical nodes to see even a single available HCA.
-                (sysroot / f'class/infiniband/{names[1]}/ports/1/state').write_text('1: DOWN')
+                for name in names[1:]:
+                    (sysroot / f'class/infiniband/{name}/ports/1/state').write_text('1: DOWN')
                 resolved = resolve_bindings(config, inventory, sysroot)
                 nodes = resolved['resolved_network_binding']['nodes']
                 self.assertEqual(nodes[0]['hcas'], [dict(hca=names[0], port=1)])

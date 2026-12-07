@@ -73,14 +73,15 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                     if not runs:
                         continue
                     blocks = [(key, list(group)) for key, group in itertools.groupby(
-                        runs, key=lambda r: (r['runner'], r['selector'], r['collective']))]
+                        runs, key=lambda r: (r['runner'], r['selector'], r['collective'], r.get('device_profile', '')))]
                     enabled = {r['selector'] for r in runs if r['runner'] == 'uni'}
-                    expected = [('homo', None, op) for op in sorted(
+                    expected = [('homo', None, op, '') for op in sorted(
                         {r['collective'] for r in runs if r['runner'] == 'uni'})]
                     if self.config(platform).get('topology_profiles'):
-                        expected = [('homo', None, op) for _, op in sorted({
+                        expected = [('homo', None, op, name) for name, op in sorted({
                             (r['device_profile'], r['collective']) for r in runs if r['runner'] == 'uni'})]
-                    expected += [('uni', selector, 'allreduce' if selector in (2, 6) else 'allgather')
+                    expected += [('uni', selector, 'allreduce' if selector in (2, 6) else 'allgather',
+                                  next(r.get('device_profile','') for r in runs if r['selector'] == selector))
                                  for selector in (2, 4, 6, 8, 7) if selector in enabled]
                     with self.subTest(platform=platform, profile=profile, topology=topology):
                         self.assertEqual([key for key, _ in blocks], expected)
@@ -94,11 +95,12 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 self.assertEqual(plan["sizes"], [1 << i for i in range(16, 33)])
                 self.assertEqual(plan["repeats"], 1)
                 intra_count = 136 if platform == 'ppu' else 119
-                self.assertEqual(len(plan["runs"]), intra_count + 102)
-                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + 102)
+                network_count = 119 if platform == 'ppu' else 102
+                self.assertEqual(len(plan["runs"]), intra_count + network_count)
+                self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + network_count)
                 self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
                 self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), intra_count)
-                self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), 102)
+                self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), network_count)
                 self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"},
                                  matrix.SELECTORS - {2} if not intra_count else matrix.SELECTORS)
                 self.assertTrue(any(e["selector"] == 2 and e["topology"] == "simulated-2x4"
@@ -156,7 +158,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
 
     def test_ppu_disjoint_device_groups_and_enabled_intra(self):
         plan = matrix.make_manifest("ppu", self.config("ppu"))
-        self.assertEqual(len(plan["runs"]), 238)
+        self.assertEqual(len(plan["runs"]), 255)
         self.assertEqual({r["topology"] for r in plan["runs"]}, {"intra", "simulated-2x4"})
         self.assertFalse(any(e["topology"] == "intra" for e in plan["exclusions"]))
         for run in plan["runs"]:
@@ -167,12 +169,32 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 self.assertNotIn(':', command)
                 continue
             contexts = [command[:command.index(":")], command[command.index(":") + 1:]]
-            self.assertIn("CUDA_VISIBLE_DEVICES=2,6,15,11", contexts[0])
-            self.assertIn("CUDA_VISIBLE_DEVICES=3,7,14,10", contexts[1])
+            if run['device_profile'] == 'network-direct':
+                self.assertIn("CUDA_VISIBLE_DEVICES=2,3,10,11", contexts[0])
+                self.assertIn("CUDA_VISIBLE_DEVICES=6,7,14,15", contexts[1])
+                for node, pool in enumerate(('vsolar_2,vsolar_3','vsolar_0,vsolar_1')):
+                    self.assertIn('FLAGCX_IB_HCA==' + pool, contexts[node])
+                    self.assertIn('ACCL_USE_NICS=' + pool, contexts[node])
+                    for prefix in ('NCCL','MCCL','PCCL'):
+                        self.assertIn(prefix+'_IB_HCA==' + pool, contexts[node])
+                self.assertIn(run['selector'], (None, 8))
+            else:
+                self.assertIn("CUDA_VISIBLE_DEVICES=2,6,15,11", contexts[0])
+                self.assertIn("CUDA_VISIBLE_DEVICES=3,7,14,10", contexts[1])
             self.assertNotIn("CUDA_VISIBLE_DEVICES=4,5,6,7", command)
         intra = matrix.make_manifest("ppu", self.config("ppu"), topology="intra")
         self.assertEqual(len(intra['runs']), 136)
         self.assertEqual({r['selector'] for r in intra['runs'] if r['runner'] == 'uni'}, matrix.SELECTORS)
+
+    def test_ppu_direct_pool_validation(self):
+        for pools in (None, [], [['vsolar_2'], ['vsolar_0']],
+                      [['vsolar_2','vsolar_3'], ['vsolar_3','vsolar_0']],
+                      [['vsolar_2','vsolar_2'], ['vsolar_0','vsolar_1']],
+                      [['other_2','vsolar_3'], ['vsolar_0','vsolar_1']]):
+            config = self.config('ppu')
+            config['topology_profiles']['simulated-2x4']['network-direct']['node_hcas'] = pools
+            with self.subTest(pools=pools), self.assertRaisesRegex(ValueError, 'two-HCA pools'):
+                matrix.make_manifest('ppu', config)
 
     def test_all_platforms_disable_trace(self):
         for platform in sorted(matrix.PLATFORMS):

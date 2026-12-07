@@ -23,6 +23,28 @@ def valid_devices(devices):
             and len(set(devices)) == 8)
 
 
+def valid_hca_pools(pools, prefix):
+    return (isinstance(prefix, str) and bool(prefix)
+            and isinstance(pools, list) and len(pools) == 2
+            and all(isinstance(pool, list) and pool
+                    and all(isinstance(hca, str) and re.fullmatch(r"[A-Za-z0-9_]+", hca)
+                            and hca.startswith(prefix) for hca in pool)
+                    and len(set(pool)) == len(pool) for pool in pools)
+            and not set(pools[0]) & set(pools[1]))
+
+
+def profile_config(config, topology, name):
+    """Apply a profile before inventory as well as before every MPI launch."""
+    result = deepcopy(config)
+    entry = config.get("topology_profiles", {}).get(topology, {}).get(name, {})
+    if entry:
+        result["devices"] = entry["devices"]
+        if "node_hcas" in entry:
+            result["network_binding"]["node_hcas"] = entry["node_hcas"]
+    result.update(config.get("profile_configs", {}).get(topology + "/" + name, {}))
+    return result
+
+
 def validate_config(platform, config):
     if platform not in PLATFORMS:
         raise ValueError(f"Unsupported UniRunner performance platform: {platform}")
@@ -52,6 +74,13 @@ def validate_config(platform, config):
                         or not valid_devices(ids) or not isinstance(selectors, list) or not selectors
                         or any(type(s) is not int or s not in SELECTORS for s in selectors)):
                     raise ValueError("Invalid topology device profile")
+                if "node_hcas" in entry:
+                    binding = config.get("network_binding", {})
+                    if (platform != "ppu" or topology != "simulated-2x4" or selectors != [8]
+                            or binding.get("strategy") != "topology"
+                            or not valid_hca_pools(entry["node_hcas"], binding.get("hca_prefix", ""))
+                            or any(len(pool) != 2 for pool in entry["node_hcas"])):
+                        raise ValueError("PPU direct profile requires two disjoint two-HCA pools")
                 covered.extend(selectors)
             wanted = SELECTORS if topology == "intra" else SELECTORS - {2}
             if len(covered) != len(set(covered)) or set(covered) != wanted:
@@ -85,13 +114,8 @@ def validate_config(platform, config):
     re.compile(binding["hca_pattern"])
     pools = binding.get("node_hcas")
     if pools is not None:
-        if (binding["strategy"] != "topology" or not isinstance(pools, list) or len(pools) != 2
-                or any(not isinstance(pool, list) or not pool
-                       or any(not isinstance(hca, str) or not re.fullmatch(r"[A-Za-z0-9_]+", hca)
-                              or not hca.startswith(binding.get("hca_prefix", "")) for hca in pool)
-                       or len(set(pool)) != len(pool)
-                       for pool in pools)
-                or set(pools[0]) & set(pools[1])):
+        if (binding["strategy"] != "topology"
+                or not valid_hca_pools(pools, binding.get("hca_prefix", ""))):
             raise ValueError("node_hcas requires two disjoint nonempty HCA name pools")
     for key in ("verify_routes", "require_native_rdma", "align_native_rails", "align_native_graphs"):
         if type(binding.get(key, False)) is not bool:
@@ -229,9 +253,7 @@ def launch_environment(run, manifest, environ):
 
 
 def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnostic=False, *, artifact_root=None):
-    config = dict(manifest["config"])
-    profile_key = run["topology"] + "/" + run.get("device_profile", "")
-    config.update(config.get("profile_configs", {}).get(profile_key, {}))
+    config = profile_config(manifest["config"], run["topology"], run.get("device_profile", ""))
     config["devices"] = run.get("devices", config["devices"])
     artifact_root = artifact_root or (output_dir.parent if output_dir.name == run['case_id'] else output_dir)
     binary = root / "test/perf/host_api/build/bin" / run["binary"]
@@ -294,15 +316,17 @@ def command_for(run, manifest, output_dir, root=ROOT, bootstrap=False, diagnosti
                     env['NCCL_GRAPH_DUMP_FILE'] = str((artifact_root / config['native_graph_dump'][node]).resolve())
                     env['NCCL_GRAPH_DUMP_FILE_RANK'] = str(node * 4)
             resolved = config.get("resolved_network_binding")
-            if manifest["platform"] == "ppu" and resolved:
+            if manifest["platform"] == "ppu" and (pool or resolved):
                 # Local ACCL communication also consumes explicit device
                 # names, even when no simulated-node NET preflight is needed.
-                env["ACCL_USE_NICS"] = ",".join(dict.fromkeys(c["hca"] for c in resolved["candidates"]))
+                env["ACCL_USE_NICS"] = ",".join(pool or dict.fromkeys(c["hca"] for c in resolved["candidates"]))
         binding = config.get("resolved_network_binding") if run["topology"] == "simulated-2x4" else None
         if binding:
             selected = binding["nodes"][node]
             if policy["strategy"] == "topology":
                 ports = selected["hcas"]
+                if pool:
+                    ports = [p for p in ports if p["hca"] in pool]
             else:
                 hca = f"={selected['hca']}:{selected['port']}"
                 env["FLAGCX_IB_HCA"] = hca

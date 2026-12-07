@@ -45,7 +45,24 @@ Case IDs and comparisons retain `device_profile`; UniRunner cases are labeled
 | MUSA simulated / network | 0,1,2,3 / 4,5,6,7 | Four network lanes |
 | PPU intra / icn-ring | 0,1,2,3,4,5,6,7 | Selectors 2,4,6,7; all-ICN2 primary ring |
 | PPU intra / numa-direct | 0,1,2,3,8,9,10,11 | P2pAG; same-NUMA candidate without SYS |
-| PPU simulated / network | 2,6,15,11 / 3,7,14,10 | ICN groups covering four near HCAs each |
+| PPU simulated / network | 2,6,15,11 / 3,7,14,10 | Selectors 4,6,7; four near HCAs per group |
+| PPU simulated / network-direct | 2,3,10,11 / 6,7,14,15 | P2pAG and its native AG; disjoint two-HCA pools |
+
+PPU's simulated `network-direct` profile keeps the same eight physical GPUs but
+regroups them within NUMA. Node0 uses `vsolar_2,vsolar_3`; node1 uses
+`vsolar_0,vsolar_1`. The fixture has an ICN1 ring per group, PHB diagonals and no
+local SYS paths. Live preparation rejects local SYS paths or a nearest-HCA set
+that differs from these pools. Every one of the 32 directed cross-group GPU
+paths must pass a GPU/GDR probe using both endpoints' nearest HCA; no non-near
+fallback is accepted for this profile. Failed routes still fail preparation.
+FlagCX and native PCCL/ACCL receive the same node pools (`ACCL_USE_NICS` contains
+the exact expanded names). Native AG is measured independently for this device
+profile; its baseline cannot be reused from the four-HCA `network` profile.
+Each logical node has two HCAs serving four GPUs, so potential peak bandwidth
+differs from the other profile. These topology candidates still need GPU CI.
+The four-HCA `network` profile retains its existing all-pair GDR preparation;
+a failure there still stops the suite before measurement, including this new
+profile. Adding a direct profile does not qualify or bypass the old routes.
 
 These ordinals describe the current runners. Preparation queries SDK PCI identities
 for every profile and reads live PPU SMI topology, or a separate native MCCL INFO
@@ -132,8 +149,8 @@ sampling and process/buffer lifecycle. A failed MPI invocation still stops furth
 GPU work; missing later cases remain explicit failures.
 When all applicable algorithms are enabled, full contains 119 intra cases and
 102 simulated-2x4 cases, including native baselines (221 total). PPU adds a
-17-size native AG scan for its direct profile: 136 intra and 102 simulated cases
-(238 total).
+17-size native AG scan for each direct profile: 136 intra and 119 simulated cases
+(255 total).
 
 CUDA, Hygon, PPU, MUSA (`mthreads`) and MetaX have explicit `unirunner_perf`
 sections in their platform YAML files. All five selectors and both topologies
@@ -149,7 +166,8 @@ cases, including native AllReduce/AllGather baselines, from 64 KiB through 4 GiB
 The default `both` topology schedules intra and simulated-2x4 as separate jobs,
 for 221 full cases per platform. PPU uses all eight configured GPUs
 `0,1,2,3,4,5,6,7` for ring-oriented intra and a separate same-NUMA P2pAG profile;
-simulated-2x4 uses `2,6,15,11` / `3,7,14,10`. Hygon and MUSA use `0,1,2,3,4,5,6,7` for intra
+simulated-2x4 uses `2,6,15,11` / `3,7,14,10` for selectors 4,6,7 and
+`2,3,10,11` / `6,7,14,15` for P2pAG. Hygon and MUSA use `0,1,2,3,4,5,6,7` for intra
 and `0,1,2,3` / `4,5,6,7` for simulated nodes. IpcRingAR remains intra-only.
 Hygon's route, native rail and graph preflight artifacts are required only
 when simulated-2x4 cases are present; an intra-only report validates its local

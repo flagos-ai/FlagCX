@@ -252,6 +252,9 @@ properties[0].guid^=1;assert(topologyNetDevice(&c,edge.src,edge.dst,true,&dev)==
                 ids=[list(map(int,v.split('=',1)[1].split(','))) for v in command if v.startswith('CUDA_VISIBLE_DEVICES=')]
                 sender=int(command[command.index('--sender')+1]);src,dst=sender,1-sender
                 self.assertNotEqual(hcas[0],hcas[1])
+                if ids[0] == [2,3,10,11]:
+                    for node in (0,1):
+                        self.assertEqual(hcas[node], f'vsolar_{near[ids[node][devices[node]]]}')
                 evidence=dict(sender=sender,send_hca=hcas[src],recv_hca=hcas[dst],send_port=ports[src],recv_port=ports[dst],
                     send_guid=str(100+int(hcas[src][-1])),recv_guid=str(100+int(hcas[dst][-1])),bytes=65536,verified=True,memory='device',
                     send_gpu_pci=inventory([ids[src][devices[src]]])['devices'][0]['pci'],
@@ -260,8 +263,28 @@ properties[0].guid^=1;assert(topologyNetDevice(&c,edge.src,edge.dst,true,&dev)==
                 kwargs['stdout'].write('FLAGCX_PERF_NET_PAIR '+json.dumps(evidence)+'\n')
                 return subprocess.CompletedProcess(command,0)
             prepared=topology.prepare_profiles(manifest,output,preflight,sysroot)
-            self.assertEqual(len(probes),32)
-            self.assertEqual(len(prepared['config']['profile_configs']),3)
+            self.assertEqual(len(probes),64)
+            self.assertEqual(len(prepared['config']['profile_configs']),4)
+            direct = prepared['config']['profile_configs']['simulated-2x4/network-direct']
+            self.assertEqual(direct['devices'], [2,3,10,11,6,7,14,15])
+            self.assertEqual([{p['hca'] for p in n['hcas']} for n in direct['resolved_network_binding']['nodes']],
+                             [{'vsolar_2','vsolar_3'}, {'vsolar_0','vsolar_1'}])
+            topology.validate_direct_routes(direct['topology_plan'], direct['network_binding']['node_hcas'])
+            # A failed near-NIC probe must not fall back to a remote NIC or
+            # silently leave a hole in P2pAG's complete transfer graph.
+            only_direct = make_manifest('ppu', config, 'smoke', 'simulated-2x4')
+            only_direct['runs'] = [r for r in only_direct['runs'] if r['device_profile'] == 'network-direct']
+            failed_probes = []
+            def fail_gdr(command, **kwargs):
+                if '--device' in command:
+                    failed_probes.append(command)
+                    return subprocess.CompletedProcess(command, 1)
+                return preflight(command, **kwargs)
+            failed = root/'failed-direct';failed.mkdir()
+            with self.assertRaisesRegex(ValueError, 'No GPU/GDR route'):
+                topology.prepare_profiles(only_direct, failed, fail_gdr, sysroot)
+            self.assertEqual(len(failed_probes), 1)
+            self.assertFalse((failed/'topology/simulated-2x4/network-direct/plan.json').exists())
             runs={r['case_id']:r for r in prepared['runs']}
             def invoke(command,**kwargs):
                 run=runs[Path(kwargs['stdout'].name).parent.name]
@@ -285,12 +308,28 @@ properties[0].guid^=1;assert(topologyNetDevice(&c,edge.src,edge.dst,true,&dev)==
                         for rank,peer,direction,channel in sorted(connections):
                             edge=edges[rank,peer] if direction=='send' else edges[peer,rank]
                             text+=f"FLAGCX_PERF_NIC rank={rank} peer={peer} scope=connector direction={direction} channel={channel} hca={edge[direction+'_hca']} port={edge[direction+'_port']} guid={edge[direction+'_guid']}\n"
+                if run['device_profile'] == 'network-direct':
+                    split = command.index(':')
+                    for node, context in enumerate((command[:split], command[split+1:])):
+                        pool = cfg['network_binding']['node_hcas'][node]
+                        self.assertIn('ACCL_USE_NICS=' + ','.join(pool), context)
+                        self.assertIn('FLAGCX_IB_HCA==' + ','.join(pool), context)
                 kwargs['stdout'].write(text)
                 return subprocess.CompletedProcess(command,0)
             self.assertEqual(execute(prepared,output,invoke),0)
             records=[json.loads(s) for s in (output/'results.jsonl').read_text().splitlines()]
             moved=root/'moved';shutil.copytree(output,moved)
             self.assertEqual(summarize(prepared,records,root/'recheck',artifact_root=moved),[])
+            # A successful moved artifact must retain all direct edges. A raw
+            # GDR record cannot be deleted just because other algorithms pass.
+            pairs_file = moved/'topology/simulated-2x4/network-direct/gdr-pairs.json'
+            pairs = pairs_file.read_text()
+            data = json.loads(pairs)
+            self.assertEqual(len(data), 32)
+            pairs_file.write_text(json.dumps(data[:-1]))
+            self.assertTrue(any('lacks successful GPU/GDR' in e for e in
+                                summarize(prepared,records,root/'missing-direct',artifact_root=moved)))
+            pairs_file.write_text(pairs)
             network=next(r for r in records if r['runner']=='uni' and r['topology']=='simulated-2x4')
             log=moved/network['info_diagnostic']['log']
             log.write_text(log.read_text().replace('hca=vsolar_','hca=wrong_'))
@@ -333,6 +372,32 @@ properties[0].guid^=1;assert(topologyNetDevice(&c,edge.src,edge.dst,true,&dev)==
     def test_ppu_direct_profile_has_no_sys(self):
         _,paths=topology.ppu_links((FIXTURES/'ppu-topo.txt').read_text(),[0,1,2,3,8,9,10,11])
         self.assertFalse(any(p=='SYS' for row in paths for p in row))
+
+    def test_ppu_network_direct_topology_and_complete_near_routes(self):
+        devices = [2,3,10,11,6,7,14,15]
+        weights, paths = topology.ppu_links((FIXTURES/'ppu-topo.txt').read_text(), devices)
+        pools = [['vsolar_2','vsolar_3'], ['vsolar_0','vsolar_1']]
+        names = ['vsolar_3','vsolar_3','vsolar_2','vsolar_2',
+                 'vsolar_1','vsolar_1','vsolar_0','vsolar_0']
+        routes = [dict(src=a, dst=b, send_hca=names[a], recv_hca=names[b],
+                       send_port=1, recv_port=1, send_guid=str(int(names[a][-1])+100),
+                       recv_guid=str(int(names[b][-1])+100))
+                  for a in range(8) for b in range(8) if a//4 != b//4]
+        plan = topology.make_plan('ppu','simulated-2x4',inventory(devices),weights,routes)['plan']
+        plan['near_hcas'] = [dict(hca=hca,port=1) for hca in names]
+        topology.validate_direct_routes(plan,pools)
+        for group in (list(range(4)), list(range(4,8))):
+            self.assertTrue(all(weights[a][b] == 1 for a,b in zip(group,group[1:]+group[:1])))
+            self.assertFalse(any(paths[a][b] == 'SYS' for a in group for b in group))
+        for mutate in (lambda p:p['routes'].pop(),
+                       lambda p:p['routes'].append(deepcopy(p['routes'][0])),
+                       lambda p:p['routes'][0].update(src=False),
+                       lambda p:p['routes'][0].update(send_port=True),
+                       lambda p:p['routes'][0].update(send_hca='vsolar_2'),
+                       lambda p:p['near_hcas'][0].update(hca='vsolar_0')):
+            bad = deepcopy(plan);mutate(bad)
+            with self.assertRaises(ValueError):
+                topology.validate_direct_routes(bad,pools)
 
     def test_collective_semantics_and_permuted_lane_data(self):
         for network in (False,True):
