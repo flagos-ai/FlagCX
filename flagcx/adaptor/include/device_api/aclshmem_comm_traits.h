@@ -91,7 +91,8 @@ inline uint64_t aclshmemHostFftsConfig() {
 #endif
 }
 
-// ---- The measured 32-bit ordered channel (see CceAtomic for the record) ----FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
+// ---- The measured 32-bit ordered channel (see CceAtomic for the record) ----
+FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
 aclshmemGmLoad32(const FLAGCX_ACLSHMEM_GM volatile uint32_t *p) {
 #if defined(__CCE_IS_AICORE__)
   asc_dcci_entire_all();
