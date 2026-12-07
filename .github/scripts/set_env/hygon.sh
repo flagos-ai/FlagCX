@@ -119,14 +119,6 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_INTRA_NP=4
       FLAGCX_CI_NODE_NP=2
       ;;
-    device_api_shmem|device_api_unified_ir_shmem)
-      export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
-      export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 USE_SHMEM=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 USE_SHMEM=1)
-      FLAGCX_CI_INTRA_NP=4
-      FLAGCX_CI_NODE_NP=2
-      ;;
   esac
 }
 
