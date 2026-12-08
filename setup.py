@@ -148,7 +148,6 @@ if BuildExtension is not None:
                 "DEVICE_HOME", "CCL_HOME", "HOST_CCL_HOME", "MPI_HOME", "UCX_HOME",
                 "XTDK_HOME", "SHMEM_HOME", "GDA_PROVIDER_HOME", "USE_SHMEM",
                 "USE_GLOO", "USE_BOOTSTRAP", "USE_MPI", "USE_UCX", "USE_IBUC",
-                "USE_SHMEM", "SHMEM_HOME",
             ]
             for var in env_to_make:
                 val = os.environ.get(var, "")

@@ -66,6 +66,23 @@ architecture; a conflicting explicit `XPU_ARCH` is rejected. The default XTDK ro
 is `/usr/local/xtdk` for both build paths. These settings do not certify additional
 XPU architectures beyond the toolchain/device being tested.
 
+For Hygon (`FLAGCX_ADAPTOR=du`), `USE_SHMEM=0` selects the default backend.
+`USE_SHMEM=1` selects DUSHMEM; set `SHMEM_HOME` to its SDK root, or let the root
+Makefile detect the DTK-bundled install. The IR build uses the same backend and
+SDK root as the native library. Only SHMEM builds add the DUSHMEM include path
+and package `dushmem_comm_traits.h`; vendor SDK headers/libraries remain external.
+Both backends use `libflagcx_device.bc`, rebuilt when the configuration changes.
+
+**DU SHMEM bitcode consumer support is unverified.** The DTK/HIP backend rejects
+`DUSHMEM_BUILD_BITCODE_LIBRARY`. FlagCX's hipcc rule emits wrapper IR; it does not
+build or embed DUSHMEM's device implementation, supplied by the vendor's
+`libdushmem_device.a`. A consumer must resolve the required DUSHMEM device symbols
+through a supported final device-link path. Do not assume TLE can consume that
+HIP offload archive as LLVM bitcode. Successful hipcc IR emission or a native-only
+link does not establish TLE support: validate the actual TLE loading/link path and
+run a multi-rank communication smoke test with matching DTK/DUSHMEM versions on
+target hardware. This validation requirement applies to the SHMEM backend.
+
 The files land in the package as `flagcx/lib/libflagcx_device.bc` and `flagcx/include/*.h`.
 Ascend also publishes both named core modules:
 

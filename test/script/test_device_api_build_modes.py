@@ -157,7 +157,10 @@ FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=0 COMPILE_KERNEL=0)
         for platform in PLATFORMS:
             if platform == "enflame":  # Device SDK coverage belongs to a later PR.
                 continue
-            for suite in ("device_api", "device_api_unified_ir"):
+            suites = ["device_api", "device_api_unified_ir"]
+            if platform == "hygon":
+                suites += ["device_api_shmem", "device_api_unified_ir_shmem"]
+            for suite in suites:
                 with self.subTest(platform=platform, suite=suite):
                     result = subprocess.run(
                         ["bash", "-eu", "-c", '''
@@ -173,7 +176,7 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
                                 if line.startswith(stage + ":")]
                         self.assertIn("COMPILE_KERNEL=1", args)
                         self.assertNotIn("COMPILE_KERNEL=0", args)
-                        if platform in ("ascend", "kunlunxin"):
+                        if platform in ("ascend", "kunlunxin") or suite.endswith("_shmem"):
                             self.assertIn("USE_SHMEM=1", args)
 
     def library_build(self, **environment):

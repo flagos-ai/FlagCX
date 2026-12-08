@@ -32,7 +32,7 @@ SPECS = {
 }
 
 TOOL = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 from pathlib import Path
 a = sys.argv[1:]
 if '--version' in a:
@@ -48,12 +48,28 @@ kind = 'compile' if compile_step else 'verify' if verify else 'opt' if optimize 
 with open(os.environ['CALL_LOG'], 'a') as f:
     f.write(json.dumps({'kind': kind, 'args': a}) + '\n')
 failure = os.environ.get('FAIL_TOOL')
+dependency_cpp = os.environ.get('DU_DEPENDENCY_CXX') if os.environ['TEST_PLATFORM'] == 'du' else ''
 if compile_step:
     arch = next((v.split('=',1)[1] for v in a if v.startswith(('--cuda-gpu-arch=', '--offload-arch=', '--ppu-arch=', '-offload-arch=', '--xpu-arch=', '--npu-soc='))), None)
     if '-arch' in a:
         arch = a[a.index('-arch') + 1]
     metadata = {'arch': arch, 'args': a}
     platform = os.environ['TEST_PLATFORM']
+    if dependency_cpp:
+        # Exercise the real project's include graph with vendor header shims.
+        # The IR below is still a fixture, not a DTK compilation result.
+        includes = [v for v in a if v.startswith(('-I', '-D'))]
+        depflags = []
+        for flag in ('-MF', '-MT'):
+            if flag in a:
+                value = a[a.index(flag) + 1]
+                if flag == '-MF':
+                    Path(value).parent.mkdir(parents=True, exist_ok=True)
+                depflags += [flag, value]
+        source = next(v for v in a if 'flagcx_device_wrapper_impl.h' in v)
+        subprocess.run([dependency_cpp, '-E', '-x', 'c++', '-std=c++17',
+                        '-DFLAGCX_DEVICE_COMPILE=1', *includes, '-MMD', '-MP', *depflags,
+                        '-include', os.environ['EXTRA_HEADER'], source, '-o', os.devnull], check=True)
     triple = {'nvidia':'nvptx64-nvidia-cuda', 'du':'amdgcn-amd-amdhsa',
               'musa':'mtgpu-mt-musa', 'ppu':'alippu', 'metax':'maca',
               'ascend':'aarch64-unknown-linux-gnu', 'kunlunxin':'xpu-xpu3-baidu-none-gnu',
@@ -95,7 +111,7 @@ if compile_step:
             continue
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(module(core))
-    if '-MF' in a:
+    if '-MF' in a and not dependency_cpp:
         dep = Path(a[a.index('-MF')+1])
         dep.parent.mkdir(parents=True, exist_ok=True)
         dep.write_text(a[a.index('-MT')+1] + ': ' + os.environ['EXTRA_HEADER'] + '\n')
@@ -345,6 +361,110 @@ class DeviceIrCacheTest(unittest.TestCase):
         self.make("metax")
         (self.build / ".build-config").write_text("another native configuration\n")
         self.verify("metax", "xcore1000", check=False)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ preprocessor required")
+    def test_du_backend_switches_track_sdk_headers_and_wheel_payload(self):
+        hip = self.directory / "sdk/include/hip/hip_runtime.h"
+        hip.parent.mkdir(parents=True)
+        hip.touch()
+        installs = [self.directory / name for name in ("dushmem-a", "dushmem-b")]
+        for install in installs:
+            (install / "include").mkdir(parents=True)
+            (install / "include/dushmem.h").write_text("#pragma once\n")
+            (install / "include/dushmemx.h").write_text("#pragma once\n")
+        environment = {"DU_DEPENDENCY_CXX": shutil.which("c++")}
+        base = "-DUSE_DU_ADAPTOR -D__HIP_PLATFORM_AMD__"
+        for install in (None, installs[0], installs[1], installs[0], None):
+            flags = base + (" -DFLAGCX_COMM_TRAITS_SHMEM" if install else "")
+            values = {"ADAPTOR_FLAG": flags, "SHMEM_HOME": str(install or self.directory / "absent")}
+            with self.subTest(install=install):
+                count = len(self.calls("compile"))
+                self.make("du", values, env_extra=environment)
+                self.assertEqual(len(self.calls("compile")), count + 1)
+                self.make("du", values, env_extra=environment)
+                self.assertEqual(len(self.calls("compile")), count + 1)
+                args = self.calls("compile")[-1]["args"]
+                self.assertEqual("-I" + values["SHMEM_HOME"] + "/include" in args, bool(install))
+                self.verify("du", "gfx906")
+                (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+                commands = []
+                builder = self.wheel_builder("du", commands.append)
+                with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH="gfx906",
+                                     COMPILE_KERNEL="1", USE_SHMEM="1" if install else "0",
+                                     SHMEM_HOME=values["SHMEM_HOME"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    builder.build_extensions()
+                self.assertEqual(commands[0].count("USE_SHMEM=" + ("1" if install else "0")), 1)
+                self.assertEqual(commands[0].count("SHMEM_HOME=" + values["SHMEM_HOME"]), 1)
+                for target in (self.build, self.directory / "src/flagcx", self.directory / "wheel/flagcx"):
+                    manifest = json.loads((target / "lib/.flagcx_device_build.json").read_text())
+                    self.assertEqual("include/dushmem_comm_traits.h" in manifest["files"], bool(install))
+                # Preprocess with only packaged FlagCX headers + vendor SDK:
+                # no repository include fallback can conceal missing exports.
+                consumer = self.directory / "consumer.cpp"
+                consumer.write_text('#include "flagcx_device_wrapper.h"\n')
+                command = [shutil.which("c++"), "-E", "-x", "c++", "-std=c++17",
+                           "-DFLAGCX_DEVICE_COMPILE=1", *flags.split(),
+                           "-I" + str(self.directory / "wheel/flagcx/include"),
+                           "-I" + str(hip.parents[1]), str(consumer), "-o", os.devnull]
+                if install:
+                    command += ["-I" + str(install / "include")]
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.directory / "wheel/flagcx/include/dushmem_comm_traits.h").exists(), bool(install))
+                if install:
+                    (self.build / "lib/libflagcx_device.bc").unlink()
+                    self.make("du", values, env_extra=environment)
+                    self.assertEqual(len(self.calls("compile")), count + 1)
+
+        values = {"ADAPTOR_FLAG": base + " -DFLAGCX_COMM_TRAITS_SHMEM", "SHMEM_HOME": str(installs[0])}
+        self.make("du", values, env_extra=environment)
+        # Real preprocessor dependencies track vendor-header edits/removal.
+        sdk_header = installs[0] / "include/dushmem.h"
+        sdk_header.write_text("#pragma once\n// changed SDK header\n")
+        count = len(self.calls("compile"))
+        self.make("du", values, env_extra=environment, newer=sdk_header)
+        self.assertEqual(len(self.calls("compile")), count + 1)
+        sdk_header.unlink()
+        result = self.make("du", values, env_extra=environment, newer=sdk_header, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.manifest().exists())
+        sdk_header.write_text("#pragma once\n")
+        self.make("du", values, env_extra=environment)
+        self.verify("du", "gfx906")
+
+    def test_du_native_configuration_preserves_backend_and_toolchain_tracking(self):
+        installs = [self.directory / name for name in ("dushmem-a", "dushmem-b")]
+        for install in installs:
+            (install / "lib").mkdir(parents=True)
+            (install / "lib/libdushmem_device.a").touch()
+        state = self.build / ".build-config"
+
+        def configure(backend, install, *extra):
+            command = ["make", "--no-print-directory", "-C", str(ROOT), str(state),
+                       "USE_DU=1", f"USE_SHMEM={backend}", f"SHMEM_HOME={install}",
+                       f"BUILDDIR={self.build}", f"DEVICE_HOME={self.directory / 'sdk'}",
+                       f"HOST_COMPILER={self.tool}", f"DEVICE_COMPILER={self.tool}", *extra]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            content = state.read_text()
+            for field in ("TOOLCHAIN_SIGNATURE=", f"USE_SHMEM={backend}",
+                          f"SHMEM_HOME={install}", "PLATFORM_EXTRA_SRCS="):
+                self.assertIn(field, content)
+            return state.read_bytes(), state.stat().st_mtime_ns
+
+        default = configure(0, installs[0])
+        self.assertEqual(configure(0, installs[0]), default)
+        shmem_a = configure(1, installs[0])
+        self.assertNotEqual(shmem_a[0], default[0])
+        self.assertIn(b"dushmem_dev_api_backend.cc", shmem_a[0])
+        self.assertEqual(configure(1, installs[0]), shmem_a)
+        self.assertNotEqual(configure(1, installs[1])[0], shmem_a[0])
+        self.assertEqual(configure(1, installs[0])[0], shmem_a[0])
+        self.assertNotEqual(configure(1, installs[0], "PLATFORM_EXTRA_SRCS=fixture.cc")[0], shmem_a[0])
+        self.tool.write_text(TOOL + "\n# changed compiler identity\n")
+        self.assertNotEqual(configure(1, installs[0])[0], shmem_a[0])
+        self.assertEqual(configure(0, installs[0])[0].count(b"dushmem_dev_api_backend.cc"), 0)
 
     def test_kunlunxin_root_bitcode_route_selects_xshmem(self):
         for target, extra, shmem in (("all", (), False),
