@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 STUBS = r'''
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 #include <vector>
 #include <string>
