@@ -6,6 +6,7 @@
 #include "device_api/flagcx_device.h"
 #include "device_utils.h"
 #include "flagcx_hetero.h"
+#include "group.h"
 #include "info.h"
 #include "launch_kernel.h"
 #include "net.h"
@@ -18,6 +19,7 @@
 #include "uni_runner_gemm.h"
 #include "uni_runner_helper.h"
 #include "uni_runner_prepared.h"
+
 #include "unirunner_topology.h"
 #define ENABLE_TIMER 0
 #include "timer.h"
@@ -41,6 +43,67 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+static flagcxResult_t retirePreparedUniRunnerP2p(flagcxUniRunnerState *state) {
+  auto *p = state->preparedP2p;
+  if (p == nullptr)
+    return flagcxSuccess;
+  if (p->active.load())
+    return flagcxInvalidUsage;
+  const auto result = flagcxPreparedGroupDestroy(&p->group);
+  if (result != flagcxSuccess)
+    return result;
+  delete p;
+  state->preparedP2p = nullptr;
+  return flagcxSuccess;
+}
+
+static flagcxResult_t retirePreparedUniRunnerGroups(uniRunnerPreparedRuntime *p,
+                                                    bool destroy) {
+  if (p == nullptr)
+    return flagcxSuccess;
+  if (destroy)
+    p->groupsRetiring = true;
+  else if (p->groupsRetiring)
+    return flagcxInProgress;
+  for (auto &group : p->groups) {
+    if (group == nullptr)
+      continue;
+    auto result = flagcxPreparedGroupPoll(group);
+    // A completed API also waits for the proxy's final access. No MPI barrier
+    // is necessary, and no slot is reset while deferred requests own it.
+    while (!destroy && result == flagcxInProgress) {
+      sched_yield();
+      result = flagcxPreparedGroupPoll(group);
+    }
+    if (result != flagcxSuccess)
+      return result;
+    if (destroy) {
+      result = flagcxPreparedGroupDestroy(&group);
+      if (result != flagcxSuccess)
+        return result;
+    }
+  }
+  if (destroy) {
+    p->groups.clear();
+    p->commands.clear();
+    p->groupsReady = false;
+    p->groupsRetiring = false;
+  }
+  return flagcxSuccess;
+}
+
+flagcxResult_t releaseUniRunnerPreparedGroups(flagcxUniRunnerState *state) {
+  if (state == nullptr)
+    return flagcxSuccess;
+  uniRunnerHostGuard owner(state->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
+  const auto result = retirePreparedUniRunnerGroups(state->prepared, true);
+  if (result != flagcxSuccess)
+    return result;
+  return retirePreparedUniRunnerP2p(state);
+}
 
 FLAGCX_PARAM(UniRunnerNSlices, "UNIRUNNER_NSLICES", 1);
 FLAGCX_PARAM(UniRunnerLocalNSlices, "UNIRUNNER_LOCAL_NSLICES", 1);
@@ -4306,6 +4369,8 @@ static flagcxResult_t tryLoadCachedUniRunnerDag(
     flagcxUniRunnerState *runnerState, const uniRunnerDagCacheKey &key,
     const uniRunnerDagRuntimeBindings &bindings, bool *cacheHit) {
   *cacheHit = false;
+  if (runnerState->prepared != nullptr && runnerState->prepared->groupsRetiring)
+    return flagcxInProgress;
   std::shared_ptr<const uniRunnerCompiledDagTemplate> compiled;
   size_t hashValue = getUniRunnerDagPatternHash(key);
   if (!findUniRunnerCompiledDagTemplate(hashValue, key, &compiled)) {
@@ -4329,7 +4394,8 @@ static flagcxResult_t tryLoadCachedUniRunnerDag(
         uniRunnerCommOpToString(key.commOp), hashValue);
   auto *prepared = runnerState->prepared;
   if (prepared != nullptr && prepared->bound) {
-    if (uniRunnerDagCacheKeysEqual(prepared->key, key) &&
+    if (prepared->registrationEpoch == flagcxRegistrationEpoch.load() &&
+        uniRunnerDagCacheKeysEqual(prepared->key, key) &&
         uniRunnerBindingsEqual(prepared->bindings, bindings) &&
         prepared->maxThreads == runnerState->uniRunnerMaxThreads &&
         prepared->maxBlocks == runnerState->uniRunnerMaxBlocks &&
@@ -4339,6 +4405,9 @@ static flagcxResult_t tryLoadCachedUniRunnerDag(
     }
     // The previous synchronous invocation has completed. Invalidate its
     // instance before binding different pointers, shape or launch settings.
+    const auto retirement = retirePreparedUniRunnerGroups(prepared, true);
+    if (retirement != flagcxSuccess)
+      return retirement;
     prepared->bound = false;
     prepared->connectionsReady = false;
     prepared->executorCapacity = 0;
@@ -4556,6 +4625,8 @@ static flagcxResult_t initUniRunnerStateCached(
     flagcxUniRunnerState *runnerState, uniRunnerDagAlgoType algoType,
     const uniRunnerDagCacheKey &key,
     const uniRunnerDagRuntimeBindings &bindings, BuildFn buildFn) {
+  if (runnerState->prepared != nullptr && runnerState->prepared->groupsRetiring)
+    return flagcxInProgress;
   if (runnerState->prepared != nullptr)
     runnerState->prepared->laneStreams = algoType == uniRunnerDagAlgoRingAG ||
                                          algoType == uniRunnerDagAlgoSlicedAR;
@@ -4569,6 +4640,9 @@ static flagcxResult_t initUniRunnerStateCached(
     FLAGCXCHECK(applyUniRunnerDagLaunchShape(runnerState));
     return flagcxSuccess;
   }
+  if (cacheLoadRes != flagcxSuccess && runnerState->prepared != nullptr &&
+      runnerState->prepared->groupsRetiring)
+    return cacheLoadRes;
   if (cacheLoadRes != flagcxSuccess) {
     TRACE(FLAGCX_UNIRUNNER,
           "uniRunner DAG cache load failed, rebuild dag instead, result=%d",
@@ -4718,7 +4792,10 @@ loadUniRunnerFusedDag(flagcxUniRunnerState *state, uniRunnerDagAlgoType algo,
       count, flagcxFloat32, ag ? flagcxRedNoOp : flagcxSum, -1, comm);
   FLAGCXCHECK(validateUniRunnerFusedDagKey(key, algo, config, bindings));
   bool hit = false;
-  FLAGCXCHECK(tryLoadCachedUniRunnerDag(state, key, bindings, &hit));
+  const auto cacheResult =
+      tryLoadCachedUniRunnerDag(state, key, bindings, &hit);
+  if (cacheResult != flagcxSuccess)
+    return cacheResult;
   if (!hit || !state->dagPlan.hasGemm || state->dagPlan.numIpcNodes != 0)
     return flagcxInvalidArgument;
   FLAGCXCHECK(prepareUniRunnerDagStreams(state));
@@ -5176,9 +5253,50 @@ flagcxResult_t initUniRunnerStateTreeRed(flagcxUniRunnerState *runnerState,
       });
 }
 
+static flagcxResult_t buildUniRunnerHostGroup(flagcxHeteroComm_t comm,
+                                              uniRunnerDagNode *current,
+                                              flagcxStream_t currentStream,
+                                              flagcxPreparedGroup **prepared) {
+  auto *ops = current->nodeData.p2p.ops;
+  return flagcxRunnerRunGroup(
+      []() { return flagcxHeteroGroupStart(); },
+      [&]() {
+        for (int i = 0; i < current->nodeData.p2p.numOps; i++) {
+          struct uniRunnerP2pOpData *op = &ops[i];
+          flagcxResult_t opResult = flagcxSuccess;
+          if (op->type == flagcxDevicePrimSend) {
+            opResult = flagcxHeteroSendOnChannel(
+                op->addr, op->count, op->datatype, op->peerRank, comm,
+                currentStream,
+                op->channelId ? op->channelId
+                              : flagcxCollProxyChannelForEdge(comm->rank,
+                                                              op->peerRank, 0));
+          } else if (op->type == flagcxDevicePrimRecv) {
+            opResult = flagcxHeteroRecvOnChannel(
+                op->addr, op->count, op->datatype, op->peerRank, comm,
+                currentStream,
+                op->channelId ? op->channelId
+                              : flagcxCollProxyChannelForEdge(op->peerRank,
+                                                              comm->rank, 0));
+          } else {
+            return flagcxInvalidArgument;
+          }
+          if (!flagcxRunnerResultAccepted(opResult))
+            return opResult;
+        }
+        return flagcxSuccess;
+      },
+      [&]() {
+        return prepared == nullptr ? flagcxGroupEndInternal(true)
+                                   : flagcxGroupEndPrepare(prepared);
+      });
+}
+
 static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
                                         flagcxHeteroComm_t comm,
                                         uniRunnerDagNode *current) {
+  if (runnerState->prepared != nullptr && runnerState->prepared->groupsRetiring)
+    return flagcxInvalidUsage;
   if (runnerState == NULL || comm == NULL || current == NULL ||
       current->nodeIdx < 0 || current->nodeIdx >= runnerState->numDagNodes) {
     return flagcxInvalidArgument;
@@ -5215,38 +5333,15 @@ static flagcxResult_t launchHostDagNode(flagcxUniRunnerState *runnerState,
             comm->rank, current->nodeIdx, parentIdx);
     }
 
-    // Prepare ops list
-    struct uniRunnerP2pOpData *ops = current->nodeData.p2p.ops;
-
-    flagcxResult_t result = flagcxRunnerRunGroup(
-        []() { return flagcxHeteroGroupStart(); },
-        [&]() {
-          for (int i = 0; i < current->nodeData.p2p.numOps; i++) {
-            struct uniRunnerP2pOpData *op = &ops[i];
-            flagcxResult_t opResult = flagcxSuccess;
-            if (op->type == flagcxDevicePrimSend) {
-              opResult = flagcxHeteroSendOnChannel(
-                  op->addr, op->count, op->datatype, op->peerRank, comm,
-                  currentStream,
-                  op->channelId ? op->channelId
-                                : flagcxCollProxyChannelForEdge(
-                                      comm->rank, op->peerRank, 0));
-            } else if (op->type == flagcxDevicePrimRecv) {
-              opResult = flagcxHeteroRecvOnChannel(
-                  op->addr, op->count, op->datatype, op->peerRank, comm,
-                  currentStream,
-                  op->channelId ? op->channelId
-                                : flagcxCollProxyChannelForEdge(op->peerRank,
-                                                                comm->rank, 0));
-            } else {
-              return flagcxInvalidArgument;
-            }
-            if (!flagcxRunnerResultAccepted(opResult))
-              return opResult;
-          }
-          return flagcxSuccess;
-        },
-        []() { return flagcxGroupEndInternal(true); });
+    flagcxResult_t result = flagcxSuccess;
+    if (runnerState->prepared != nullptr &&
+        runnerState->prepared->groupsReady) {
+      if (current->nodeData.p2p.numOps != 0)
+        result = flagcxPreparedGroupReplay(
+            runnerState->prepared->groups[current->nodeIdx], currentStream);
+    } else {
+      result = buildUniRunnerHostGroup(comm, current, currentStream, nullptr);
+    }
     if (result != flagcxSuccess) {
       return result;
     }
@@ -5314,6 +5409,42 @@ static flagcxResult_t launchP2pOps(flagcxUniRunnerState *runnerState,
 
 static flagcxResult_t submitStaticHostDag(flagcxUniRunnerState *runnerState,
                                           flagcxHeteroComm_t comm) {
+  if (runnerState->prepared != nullptr && runnerState->prepared->groupsRetiring)
+    return flagcxInvalidUsage;
+  if (runnerState->prepared != nullptr && runnerState->prepared->groupsReady) {
+    for (const auto &command : runnerState->prepared->commands) {
+      const auto stream =
+          command.callerStream ? runnerState->ipcCommStream : command.stream;
+      flagcxResult_t result = flagcxSuccess;
+      switch (command.type) {
+        case uniRunnerHostCommandType::Write:
+          result = deviceAdaptor->streamWriteValue64(stream, command.address,
+                                                     command.value, 0);
+          break;
+        case uniRunnerHostCommandType::Wait:
+          result = deviceAdaptor->streamWaitValue64(stream, command.address,
+                                                    command.value, 0);
+          break;
+        case uniRunnerHostCommandType::WaitEvent:
+          result = deviceAdaptor->streamWaitEvent(stream, command.event);
+          break;
+        case uniRunnerHostCommandType::Record:
+          result = deviceAdaptor->eventRecord(command.event, stream);
+          break;
+        case uniRunnerHostCommandType::Copy:
+          result = deviceAdaptor->deviceMemcpy(
+              command.address, const_cast<void *>(command.source),
+              command.value, flagcxMemcpyDeviceToDevice, stream, nullptr);
+          break;
+        case uniRunnerHostCommandType::Group:
+          result = flagcxPreparedGroupReplay(command.group, stream);
+          break;
+      }
+      if (result != flagcxSuccess)
+        return result;
+    }
+    return flagcxSuccess;
+  }
   for (size_t topoSlot = 0; topoSlot < runnerState->dagPlan.numNodes;
        ++topoSlot) {
     const int nodeIdx = runnerState->dagPlan.topoOrder[topoSlot];
@@ -5976,12 +6107,25 @@ static flagcxResult_t initUniRunnerImpl(flagcxComm_t comm,
 }
 
 flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream,
+                             const uniRunnerHostGuard &owner,
                              bool reuseResources) {
   if (comm == NULL || comm->heteroComm == NULL ||
       comm->heteroComm->proxyState == NULL)
     return flagcxInvalidArgument;
-  FLAGCXCHECK(deviceAdaptor->setDevice(comm->heteroComm->cudaDev));
   auto *state = &comm->heteroComm->proxyState->uniRunnerState;
+  if (!owner.owns(state->hostOwner))
+    return flagcxInvalidUsage;
+  FLAGCXCHECK(deviceAdaptor->setDevice(comm->heteroComm->cudaDev));
+  if (state->preparedP2p != nullptr) {
+    const auto status = cleanupUniRunnerOwned(comm, owner);
+    if (status != flagcxSuccess)
+      return status;
+  }
+  if (state->prepared != nullptr && state->prepared->groupsRetiring) {
+    const auto status = cleanupUniRunnerOwned(comm, owner);
+    if (status != flagcxSuccess)
+      return status;
+  }
   if (state->prepared != nullptr) {
     if (state->prepared->active.exchange(true))
       return flagcxInvalidUsage;
@@ -5998,11 +6142,11 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream,
       if (result == flagcxSuccess)
         return result;
       state->prepared->active = false;
-      (void)cleanupUniRunner(comm);
+      (void)cleanupUniRunnerOwned(comm, owner);
       return result;
     }
     state->prepared->active = false;
-    const auto cleanup = cleanupUniRunner(comm);
+    const auto cleanup = cleanupUniRunnerOwned(comm, owner);
     if (cleanup != flagcxSuccess)
       return cleanup;
   }
@@ -6020,7 +6164,7 @@ flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream,
   if (started && result != flagcxSuccess) {
     // No stream work has been submitted by init. Retryable cleanup retains
     // each successful allocation until the corresponding release succeeds.
-    flagcxResult_t cleanup = cleanupUniRunner(comm);
+    flagcxResult_t cleanup = cleanupUniRunnerOwned(comm, owner);
     if (cleanup != flagcxSuccess)
       return cleanup;
   }
@@ -6053,18 +6197,322 @@ flagcxResult_t reserveUniRunnerScratch(flagcxUniRunnerState *state,
 }
 
 flagcxResult_t finishUniRunnerInvocation(flagcxComm_t comm,
-                                         flagcxResult_t result) {
+                                         flagcxResult_t result,
+                                         const uniRunnerHostGuard &owner) {
   auto *state = &comm->heteroComm->proxyState->uniRunnerState;
+  if (!owner.owns(state->hostOwner))
+    return flagcxInvalidUsage;
   if (result == flagcxSuccess && state->prepared != nullptr &&
       state->prepared->bound) {
+    const auto retired = retirePreparedUniRunnerGroups(state->prepared, false);
+    if (retired != flagcxSuccess)
+      return retired;
     // runUniRunner completed/drained all owned streams before returning.
     // The caller owns this stream and may destroy it before comm teardown.
     state->ipcCommStream = nullptr;
     state->prepared->active = false;
     return result;
   }
-  const auto cleanup = cleanupUniRunner(comm);
+  const auto cleanup = cleanupUniRunnerOwned(comm, owner);
   return result == flagcxSuccess ? cleanup : result;
+}
+
+// Stack-only control record. Every rank makes the same cold/steady decision,
+// even when just one rank invalidates its local cache or fails allocation.
+static flagcxResult_t agreeUniRunnerPreparation(flagcxComm_t comm,
+                                                flagcxResult_t local,
+                                                bool needsPrepare,
+                                                flagcxResult_t *common,
+                                                bool *anyNeedsPrepare) {
+  if (comm == nullptr || comm->bootstrap == nullptr || common == nullptr ||
+      anyNeedsPrepare == nullptr || comm->rank < 0 ||
+      comm->rank >= comm->nranks || comm->nranks <= 0)
+    return flagcxInvalidArgument;
+  struct Status {
+    int result;
+    int prepare;
+  };
+  constexpr int gatherTag = 0x5a70, broadcastTag = 0x5a71;
+  Status agreed{static_cast<int>(local), needsPrepare ? 1 : 0};
+  if (comm->rank == 0) {
+    for (int peer = 1; peer < comm->nranks; ++peer) {
+      Status remote{};
+      const auto status = bootstrapRecv(comm->bootstrap, peer, gatherTag,
+                                        &remote, sizeof(remote));
+      if (status != flagcxSuccess)
+        return status;
+      if (agreed.result == flagcxSuccess && remote.result != flagcxSuccess)
+        agreed.result = remote.result;
+      agreed.prepare |= remote.prepare;
+    }
+    for (int peer = 1; peer < comm->nranks; ++peer) {
+      const auto status = bootstrapSend(comm->bootstrap, peer, broadcastTag,
+                                        &agreed, sizeof(agreed));
+      if (status != flagcxSuccess)
+        return status;
+    }
+  } else {
+    auto status =
+        bootstrapSend(comm->bootstrap, 0, gatherTag, &agreed, sizeof(agreed));
+    if (status != flagcxSuccess)
+      return status;
+    status = bootstrapRecv(comm->bootstrap, 0, broadcastTag, &agreed,
+                           sizeof(agreed));
+    if (status != flagcxSuccess)
+      return status;
+  }
+  *common = static_cast<flagcxResult_t>(agreed.result);
+  *anyNeedsPrepare = agreed.prepare != 0;
+  return flagcxSuccess;
+}
+
+static flagcxResult_t prepareUniRunnerAllGatherConnections(flagcxComm_t comm) {
+  auto *hcomm = comm->heteroComm;
+  auto local = streamValueBufferPool.reserve(1);
+  auto common = flagcxSuccess;
+  auto status = flagcxConvergeBootstrapStatus(comm, local, &common);
+  if (status != flagcxSuccess || common != flagcxSuccess)
+    return status != flagcxSuccess ? status : common;
+  if (!hcomm->proxyState->initialized)
+    local = flagcxProxyInit(hcomm);
+  status = flagcxConvergeBootstrapStatus(comm, local, &common);
+  if (status != flagcxSuccess || common != flagcxSuccess) {
+    // Proxy init contains its own bootstrap phase. A rank-local retry after
+    // partial init could otherwise enter that phase without the cached peers.
+    const auto error = status != flagcxSuccess ? status : common;
+    flagcxProxyRecordAsyncError(hcomm->proxyState, error);
+    return error;
+  }
+
+  bool pending = false;
+  for (int peer = 0; peer < comm->nranks; ++peer) {
+    const int send = flagcxCollProxyChannelForEdge(comm->rank, peer, 0);
+    const int recv = flagcxCollProxyChannelForEdge(peer, comm->rank, 0);
+    if (send < 0 || send >= MAXCHANNELS || recv < 0 || recv >= MAXCHANNELS ||
+        hcomm->channels[send].peers == nullptr ||
+        hcomm->channels[recv].peers == nullptr ||
+        hcomm->channels[send].peers[peer] == nullptr ||
+        hcomm->channels[recv].peers[peer] == nullptr) {
+      local = flagcxInvalidArgument;
+      break;
+    }
+    auto &sendConn = hcomm->channels[send].peers[peer]->send[0];
+    auto &recvConn = hcomm->channels[recv].peers[peer]->recv[0];
+    if (!sendConn.connected) {
+      hcomm->connectSend[peer] |= 1UL << send;
+      sendConn.registered = 1;
+      pending = true;
+    }
+    if (!recvConn.connected) {
+      hcomm->connectRecv[peer] |= 1UL << recv;
+      recvConn.registered = 1;
+      pending = true;
+    }
+  }
+  bool anyPending = false;
+  status =
+      agreeUniRunnerPreparation(comm, local, pending, &common, &anyPending);
+  if (status != flagcxSuccess || common != flagcxSuccess)
+    return status != flagcxSuccess ? status : common;
+  // A partially connected pair cannot be repaired by reopening only one end.
+  // Validate symmetric endpoints before entering transport's peer waits.
+  if (anyPending) {
+    constexpr int pairTag = 0x5a72;
+    for (int peer = 0; peer < comm->nranks; ++peer) {
+      if (peer == comm->rank)
+        continue;
+      const int send = flagcxCollProxyChannelForEdge(comm->rank, peer, 0);
+      const int recv = flagcxCollProxyChannelForEdge(peer, comm->rank, 0);
+      int own[2] = {hcomm->channels[send].peers[peer]->send[0].connected,
+                    hcomm->channels[recv].peers[peer]->recv[0].connected};
+      int remote[2] = {};
+      const auto sendState = [&]() {
+        return bootstrapSend(comm->bootstrap, peer, pairTag, own, sizeof(own));
+      };
+      const auto recvState = [&]() {
+        return bootstrapRecv(comm->bootstrap, peer, pairTag, remote,
+                             sizeof(remote));
+      };
+      auto pair = comm->rank < peer ? sendState() : recvState();
+      if (pair == flagcxSuccess)
+        pair = comm->rank < peer ? recvState() : sendState();
+      if (pair != flagcxSuccess)
+        return pair;
+      if (own[0] != remote[1] || own[1] != remote[0])
+        local = flagcxInvalidUsage;
+    }
+    status = flagcxConvergeBootstrapStatus(comm, local, &common);
+    if (status != flagcxSuccess || common != flagcxSuccess)
+      return status != flagcxSuccess ? status : common;
+  }
+  // All cold-path ranks participate, including ones reusing their connections.
+  // No task/group allocations can prevent a rank from reaching setup now.
+  if (anyPending)
+    local = flagcxTransportP2pSetup(hcomm, nullptr, 0);
+  if (local == flagcxSuccess) {
+    for (int peer = 0; peer < comm->nranks; ++peer) {
+      const int send = flagcxCollProxyChannelForEdge(comm->rank, peer, 0);
+      const int recv = flagcxCollProxyChannelForEdge(peer, comm->rank, 0);
+      if (!hcomm->channels[send].peers[peer]->send[0].connected ||
+          !hcomm->channels[recv].peers[peer]->recv[0].connected) {
+        local = flagcxInternalError;
+        break;
+      }
+    }
+  }
+  status = flagcxConvergeBootstrapStatus(comm, local, &common);
+  const auto error = status != flagcxSuccess ? status : common;
+  if (error != flagcxSuccess)
+    flagcxProxyRecordAsyncError(hcomm->proxyState, error);
+  return error;
+}
+
+flagcxResult_t
+submitUniRunnerPreparedAllGather(const void *sendbuff, void *recvbuff,
+                                 size_t sendcount, flagcxDataType_t datatype,
+                                 flagcxComm_t comm, flagcxStream_t stream,
+                                 size_t rankBytes) {
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(state.hostOwner);
+  // Keep a new prepared state private until old DAG cleanup and all-rank
+  // preparation succeed. Cleanup must not delete the state just allocated.
+  std::unique_ptr<uniRunnerPreparedP2p> candidate;
+  auto *p = owner ? state.preparedP2p : nullptr;
+  if (owner && p == nullptr) {
+    candidate.reset(new (std::nothrow) uniRunnerPreparedP2p());
+    p = candidate.get();
+  }
+  bool acquired = false, touched = false, needsPrepare = false;
+  auto result = !owner         ? flagcxInvalidUsage
+                : p == nullptr ? flagcxSystemError
+                               : flagcxSuccess;
+  if (p != nullptr) {
+    acquired = !p->active.exchange(true);
+    if (!acquired)
+      result = flagcxInvalidUsage;
+  }
+  if (result == flagcxSuccess) {
+    const auto proxyError = __atomic_load_n(
+        &comm->heteroComm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
+    if (proxyError != flagcxSuccess && proxyError != flagcxInProgress)
+      result = proxyError;
+    needsPrepare = state.prepared != nullptr || p->group == nullptr ||
+                   p->input != sendbuff || p->output != recvbuff ||
+                   p->count != sendcount || p->datatype != datatype ||
+                   p->registrationEpoch != flagcxRegistrationEpoch.load() ||
+                   !flagcxPreparedGroupValid(p->group);
+  }
+  auto common = flagcxSuccess;
+  bool anyNeedsPrepare = false;
+  const auto agreement = agreeUniRunnerPreparation(comm, result, needsPrepare,
+                                                   &common, &anyNeedsPrepare);
+  result = agreement != flagcxSuccess ? agreement : common;
+  if (result == flagcxSuccess && anyNeedsPrepare) {
+    if (state.prepared != nullptr)
+      result = cleanupUniRunnerOwned(comm, owner);
+    if (result == flagcxSuccess && needsPrepare && p->group != nullptr) {
+      touched = true;
+      result = flagcxPreparedGroupDestroy(&p->group);
+    }
+    // Finish local cleanup before any peer-dependent connection setup.
+    auto status = flagcxConvergeBootstrapStatus(comm, result, &common);
+    result = status != flagcxSuccess ? status : common;
+    if (result == flagcxSuccess)
+      result = prepareUniRunnerAllGatherConnections(comm);
+    if (result == flagcxSuccess) {
+      if (p->group == nullptr) {
+        touched = true;
+        result = flagcxRunnerRunGroup(
+            []() { return flagcxHeteroGroupStart(); },
+            [&]() {
+              for (int r = 0; r < comm->nranks; ++r) {
+                auto local = flagcxHeteroSendOnChannel(
+                    sendbuff, sendcount, datatype, r, comm->heteroComm, stream,
+                    flagcxCollProxyChannelForEdge(comm->rank, r, 0));
+                if (!flagcxRunnerResultAccepted(local))
+                  return local;
+                local = flagcxHeteroRecvOnChannel(
+                    static_cast<char *>(recvbuff) + r * rankBytes, sendcount,
+                    datatype, r, comm->heteroComm, stream,
+                    flagcxCollProxyChannelForEdge(r, comm->rank, 0));
+                if (!flagcxRunnerResultAccepted(local))
+                  return local;
+              }
+              return flagcxSuccess;
+            },
+            [&]() { return flagcxGroupEndPrepare(&p->group); });
+        if (result == flagcxSuccess) {
+          p->input = sendbuff;
+          p->output = recvbuff;
+          p->count = sendcount;
+          p->datatype = datatype;
+          p->registrationEpoch = flagcxRegistrationEpoch.load();
+        }
+      }
+      status = flagcxConvergeBootstrapStatus(comm, result, &common);
+      result = status != flagcxSuccess ? status : common;
+    }
+  }
+  if (result == flagcxSuccess) {
+    if (candidate)
+      state.preparedP2p = candidate.release();
+    touched = true;
+    result = flagcxPreparedGroupReplay(p->group, stream);
+  }
+  if (result == flagcxSuccess)
+    result = deviceAdaptor->streamSynchronize(stream);
+  if (result == flagcxSuccess) {
+    do {
+      result = flagcxPreparedGroupPoll(p->group);
+      if (result == flagcxInProgress)
+        sched_yield();
+    } while (result == flagcxInProgress);
+  }
+  if (acquired) {
+    if (result != flagcxSuccess && touched) {
+      // Retain owners if cancellation/destruction cannot retire them yet.
+      const auto cleanup = flagcxPreparedGroupDestroy(&p->group);
+      (void)cleanup;
+    }
+    p->active = false;
+  }
+  if (candidate && p->group != nullptr)
+    state.preparedP2p = candidate.release();
+  return result;
+}
+
+flagcxResult_t flagcxUniRunnerGroupSnapshot(flagcxComm_t comm, uint64_t *counts,
+                                            bool *ready, int *groups,
+                                            int *ops) {
+  if (comm == nullptr || comm->heteroComm == nullptr ||
+      comm->heteroComm->proxyState == nullptr || counts == nullptr ||
+      ready == nullptr || groups == nullptr || ops == nullptr)
+    return flagcxInvalidArgument;
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uint64_t inventory[4] = {};
+  *ready = true;
+  if (state.preparedP2p != nullptr) {
+    auto *p = state.preparedP2p;
+    *ready = p->group != nullptr && !p->active.load() &&
+             flagcxPreparedGroupValid(p->group) &&
+             flagcxPreparedGroupPoll(p->group) == flagcxSuccess;
+    flagcxPreparedGroupCounts(p->group, inventory);
+  } else if (state.prepared != nullptr && state.prepared->groupsReady) {
+    *ready = !state.prepared->active.load() && !state.prepared->groupsRetiring;
+    for (auto *group : state.prepared->groups) {
+      if (group == nullptr)
+        continue;
+      *ready = *ready && flagcxPreparedGroupValid(group) &&
+               flagcxPreparedGroupPoll(group) == flagcxSuccess;
+      flagcxPreparedGroupCounts(group, inventory);
+    }
+  } else {
+    *ready = false;
+  }
+  *groups = static_cast<int>(inventory[0]);
+  *ops = static_cast<int>(inventory[3]);
+  flagcxReadGroupResources(counts);
+  return flagcxSuccess;
 }
 
 flagcxResult_t flagcxUniRunnerResourceSnapshot(flagcxComm_t comm,
@@ -6077,7 +6525,7 @@ flagcxResult_t flagcxUniRunnerResourceSnapshot(flagcxComm_t comm,
   auto *state = &comm->heteroComm->proxyState->uniRunnerState;
   std::copy(state->resourceBuilds, state->resourceBuilds + 5, counts);
   auto *p = state->prepared;
-  *ready = p != nullptr && p->bound && !p->active.load();
+  *ready = p != nullptr && p->bound && !p->active.load() && !p->groupsRetiring;
   *lanes = 0;
   if (p != nullptr)
     for (int lane = 1; lane < 32; ++lane)
@@ -6090,8 +6538,25 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   if (comm == nullptr || comm->heteroComm == nullptr ||
       comm->heteroComm->proxyState == nullptr)
     return flagcxInvalidArgument;
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(state.hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
+  return cleanupUniRunnerOwned(comm, owner);
+}
+
+flagcxResult_t cleanupUniRunnerOwned(flagcxComm_t comm,
+                                     const uniRunnerHostGuard &owner) {
+  if (comm == nullptr || comm->heteroComm == nullptr ||
+      comm->heteroComm->proxyState == nullptr)
+    return flagcxInvalidArgument;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *state = &hcomm->proxyState->uniRunnerState;
+  if (!owner.owns(state->hostOwner))
+    return flagcxInvalidUsage;
+  const auto p2pStatus = retirePreparedUniRunnerP2p(state);
+  if (p2pStatus != flagcxSuccess)
+    return p2pStatus;
   const bool borrowedRingBuffers = state->ipcOwner == comm &&
                                    state->ipcInputMem == NULL &&
                                    state->ipcOutputMem == NULL;
@@ -6144,6 +6609,9 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
       return cleanupStatus;
   }
 
+  const auto retirement = retirePreparedUniRunnerGroups(state->prepared, true);
+  if (retirement != flagcxSuccess)
+    return retirement;
   if (state->groupedAgInputReadyEvent != nullptr) {
     flagcxResult_t destroyResult =
         deviceAdaptor->eventDestroy(state->groupedAgInputReadyEvent);
@@ -6248,6 +6716,9 @@ flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {
   }
   if (result == flagcxSuccess && state->prepared != nullptr) {
     auto *p = state->prepared;
+    const auto retirement = retirePreparedUniRunnerGroups(p, true);
+    if (retirement != flagcxSuccess)
+      return retirement;
     for (int lane = 0; lane < 32; ++lane) {
       if (p->done[lane] != nullptr) {
         const auto status = deviceAdaptor->eventDestroy(p->done[lane]);
@@ -7195,10 +7666,108 @@ prepareUniRunnerP2pConnections(flagcxHeteroComm_t comm,
   return flagcxSuccess;
 }
 
+static flagcxResult_t prepareUniRunnerHostGroups(flagcxHeteroComm_t comm) {
+  auto *state = &comm->proxyState->uniRunnerState;
+  auto *p = state->prepared;
+  if (p == nullptr)
+    return flagcxSuccess;
+  if (p->groupsRetiring) {
+    const auto retirement = retirePreparedUniRunnerGroups(p, true);
+    if (retirement != flagcxSuccess)
+      return retirement;
+  }
+  if (p->groupsReady) {
+    bool valid = true;
+    for (auto *group : p->groups)
+      valid = valid && (group == nullptr || flagcxPreparedGroupValid(group));
+    if (valid)
+      return flagcxSuccess;
+    const auto retirement = retirePreparedUniRunnerGroups(p, true);
+    if (retirement != flagcxSuccess)
+      return retirement;
+  }
+  try {
+    p->groups.resize(state->numDagNodes, nullptr);
+    for (size_t i = 0; i < state->dagPlan.numNodes; ++i) {
+      auto &node = state->dagNodes[state->dagPlan.topoOrder[i]];
+      if (node.nodeType != uniRunnerDagNodeTypeP2p ||
+          node.nodeData.p2p.numOps == 0 || p->groups[node.nodeIdx] != nullptr)
+        continue;
+      const auto result = buildUniRunnerHostGroup(
+          comm, &node, getDagNodeExecutionStream(state, &node),
+          &p->groups[node.nodeIdx]);
+      if (result != flagcxSuccess)
+        return result;
+    }
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  }
+  try {
+    p->commands.clear();
+    for (size_t i = 0; i < state->dagPlan.numNodes; ++i) {
+      auto &node = state->dagNodes[state->dagPlan.topoOrder[i]];
+      if (node.nodeType != uniRunnerDagNodeTypeP2p &&
+          node.nodeType != uniRunnerDagNodeTypeCpy)
+        continue;
+      auto stream = getDagNodeExecutionStream(state, &node);
+      const bool caller = stream == state->ipcCommStream;
+      auto add = [&](uniRunnerHostCommandType type) -> uniRunnerHostCommand & {
+        p->commands.push_back({type, stream, caller});
+        return p->commands.back();
+      };
+      auto &start = add(uniRunnerHostCommandType::Write);
+      start.address = getDagNodeFlag(state, node.nodeIdx);
+      start.value = flagcxStreamFlagPend;
+      for (int j = 0; j < node.numParents; ++j) {
+        const int parent = node.parents[j];
+        if (getDagNodeExecutionStream(state, &state->dagNodes[parent]) ==
+            stream)
+          continue;
+        if (node.nodeType == uniRunnerDagNodeTypeP2p &&
+            state->dagCompletionEvents != nullptr &&
+            state->dagCompletionEvents[parent] != nullptr) {
+          add(uniRunnerHostCommandType::WaitEvent).event =
+              state->dagCompletionEvents[parent];
+        } else {
+          auto &wait = add(uniRunnerHostCommandType::Wait);
+          wait.address = getDagNodeFlag(state, parent);
+          wait.value = flagcxStreamFlagDone;
+        }
+      }
+      if (node.nodeType == uniRunnerDagNodeTypeP2p) {
+        if (node.nodeData.p2p.numOps != 0)
+          add(uniRunnerHostCommandType::Group).group = p->groups[node.nodeIdx];
+      } else {
+        size_t bytes = 0;
+        FLAGCXCHECK(checkedUniRunnerTypeBytes(
+            node.nodeData.cpy.count, 1, node.nodeData.cpy.datatype, &bytes));
+        auto &copy = add(uniRunnerHostCommandType::Copy);
+        copy.address = node.nodeData.cpy.dst;
+        copy.source = node.nodeData.cpy.src;
+        copy.value = bytes;
+      }
+      auto &done = add(uniRunnerHostCommandType::Write);
+      done.address = getDagNodeFlag(state, node.nodeIdx);
+      done.value = flagcxStreamFlagDone;
+      if (state->dagCompletionEvents != nullptr &&
+          state->dagCompletionEvents[node.nodeIdx] != nullptr)
+        add(uniRunnerHostCommandType::Record).event =
+            state->dagCompletionEvents[node.nodeIdx];
+    }
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  }
+  p->registrationEpoch = flagcxRegistrationEpoch.load();
+  p->groupsReady = true;
+  return flagcxSuccess;
+}
+
 static flagcxResult_t beginPreparedUniRunner(flagcxUniRunnerState *state) {
   if (state->prepared == nullptr)
     return flagcxSuccess;
   auto *p = state->prepared;
+  if (p->groupsRetiring)
+    return flagcxInvalidUsage;
   if (p->inputReady == nullptr) {
     FLAGCXCHECK(
         deviceAdaptor->eventCreate(&p->inputReady, flagcxEventDisableTiming));
@@ -7307,6 +7876,16 @@ static flagcxResult_t runStaticHostRed(flagcxHeteroComm_t hcomm,
     return prepareResult;
   }
 
+  prepareResult = prepareUniRunnerHostGroups(hcomm);
+  if (consensusComm != nullptr) {
+    flagcxResult_t common = flagcxSuccess;
+    FLAGCXCHECK(
+        flagcxConvergeBootstrapStatus(consensusComm, prepareResult, &common));
+    if (common != flagcxSuccess)
+      return common;
+  }
+  if (prepareResult != flagcxSuccess)
+    return prepareResult;
   prepareResult = beginPreparedUniRunner(runnerState);
   if (consensusComm != nullptr) {
     flagcxResult_t common = flagcxSuccess;
@@ -7751,9 +8330,13 @@ flagcxResult_t runUniRunner(flagcxComm_t comm, bool convergeHostPreparation) {
   const bool ipcIntent = runnerState->ipcOwner == comm &&
                          (runnerState->dagPlan.numIpcNodes != 0 ||
                           runnerState->dagPlan.numRingStepNodes != 0);
-  flagcxResult_t localPreparationResult = flagcxSuccess;
-  if (runnerState->numDagNodes < 0 ||
-      (runnerState->numDagNodes == 0) != (runnerState->dagNodes == NULL)) {
+  flagcxResult_t localPreparationResult =
+      runnerState->prepared != nullptr && runnerState->prepared->groupsRetiring
+          ? flagcxInProgress
+          : flagcxSuccess;
+  if (localPreparationResult == flagcxSuccess &&
+      (runnerState->numDagNodes < 0 ||
+       (runnerState->numDagNodes == 0) != (runnerState->dagNodes == NULL))) {
     localPreparationResult = flagcxInternalError;
   }
   if (localPreparationResult == flagcxSuccess &&
@@ -7831,6 +8414,9 @@ flagcxResult_t runUniRunner(flagcxComm_t comm, bool convergeHostPreparation) {
 flagcxResult_t cleanupUniRunnerIpcImports(flagcxUniRunnerState *state) {
   if (!state)
     return flagcxSuccess;
+  uniRunnerHostGuard owner(state->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
   {
     flagcxResult_t cleanupStatus = (destroyUniRunnerIpcDataViews(state));
     FLAGCXCHECK(cleanupStatus);
@@ -7851,8 +8437,15 @@ flagcxResult_t
 cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState) {
   if (runnerState == nullptr)
     return flagcxSuccess;
+  uniRunnerHostGuard owner(runnerState->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
+  const auto p2pStatus = retirePreparedUniRunnerP2p(runnerState);
+  if (p2pStatus != flagcxSuccess)
+    return p2pStatus;
   if (runnerState->prepared != nullptr) {
-    const auto status = cleanupUniRunner(runnerState->prepared->owner);
+    const auto status =
+        cleanupUniRunnerOwned(runnerState->prepared->owner, owner);
     if (status != flagcxSuccess)
       return status;
   }

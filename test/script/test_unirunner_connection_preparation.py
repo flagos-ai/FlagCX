@@ -38,7 +38,7 @@ struct Connector {int connected=0,registered=0;struct {int transport=TRANSPORT_N
 using flagcxConnector=Connector;
 struct Peer {Connector send[1],recv[1];};
 struct Fifo {void*buffer=nullptr;flagcxResult_t flagcxRedFifoDestroy(){return flagcxSuccess;}};
-struct Prepared{bool connectionsReady=false,laneStreams=false;uint32_t laneMask=0;void*streams[32]={};void*done[32]={};void*inputReady=nullptr;};
+struct Prepared{bool connectionsReady=false,laneStreams=false,groupsRetiring=false;uint32_t laneMask=0;void*streams[32]={};void*done[32]={};void*inputReady=nullptr;};
 struct flagcxUniRunnerState {int numDagNodes=0;Node*dagNodes=nullptr;void*netCommStream=nullptr;
  Prepared*prepared=nullptr;uint64_t resourceBuilds[5]={};void*cpyStream=nullptr;void*ipcCommStream=nullptr;
  void**dagCompletionEvents=nullptr;size_t numDagCompletionEvents=0;Fifo*fifo=nullptr;
@@ -277,6 +277,11 @@ class ConnectionPreparationTest(unittest.TestCase):
         source=(ROOT/'flagcx/runner/uni_runner_impl.cc').read_text()
         start=source.index('static flagcxResult_t\nprepareUniRunnerP2pConnections(')
         end=source.index('static flagcxResult_t recoverFailedStaticCollectiveLaunch',start)
+        # This fixture isolates connection setup; full prepared groups and
+        # compiled commands are exercised by test_unirunner_prepared_groups.
+        group_start=source.index('static flagcxResult_t prepareUniRunnerHostGroups(', start)
+        group_end=source.index('\n}', group_start)+2
+        section=source[start:group_start]+('static flagcxResult_t prepareUniRunnerHostGroups(Hcomm*) { return flagcxSuccess; }\n')+source[group_end:end]
         helper_start=source.index('static flagcxResult_t\nprepareUniRunnerDagStreams(')
         streams=source[helper_start:source.index('\n}',helper_start)+2]
         mapping_start=source.index('static inline flagcxStream_t\ngetDagNodeExecutionStream(')
@@ -284,7 +289,7 @@ class ConnectionPreparationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             (root/'debug.h').write_text('#pragma once\n#include <cstdio>\nconstexpr int FLAGCX_NET=1,FLAGCX_P2P=2;\n#define INFO(flags,...) do{if(debugOn){std::printf(__VA_ARGS__);std::puts("");}}while(0)\n')
-            (root/'runner.cpp').write_text(STUBS+mapping+streams+source[start:end]+main)
+            (root/'runner.cpp').write_text(STUBS+mapping+streams+section+main)
             compiled=subprocess.run(['c++','-std=c++17','-I',str(root),'-I',str(ROOT/'flagcx/core/include'),
                                       str(root/'runner.cpp'),'-o',str(root/'runner')],capture_output=True,text=True)
             self.assertEqual(compiled.returncode,0,compiled.stderr)

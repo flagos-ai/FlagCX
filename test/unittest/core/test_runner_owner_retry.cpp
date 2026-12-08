@@ -331,8 +331,13 @@ TEST_F(IpcLifecycleMock, UniRunnerPartialStreamCreationRetainsFirstOwner) {
   };
   device.setDevice = [](int) { return flagcxSuccess; };
   failDevice = true;
-  EXPECT_EQ(initUniRunner(comm, nullptr), flagcxRemoteError);
   auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  {
+    uniRunnerHostGuard owner(state.hostOwner);
+    ASSERT_TRUE(owner);
+    EXPECT_EQ(initUniRunner(comm, nullptr, owner), flagcxRemoteError);
+  }
+  EXPECT_EQ(state.hostOwner, 0u);
   EXPECT_EQ(state.redStream, (flagcxStream_t)0x1000);
   failDevice = false;
   EXPECT_EQ(cleanupUniRunner(comm), flagcxSuccess);
@@ -426,9 +431,14 @@ TEST_F(IpcLifecycleMock,
     ADD_FAILURE() << "device synchronization cannot retire accepted requests";
     return flagcxSuccess;
   };
-  EXPECT_EQ(flagcxFusedFinishInvocation(flagcxRemoteError, true, comm, buffers,
-                                        nullptr, false),
-            flagcxRemoteError);
+  {
+    uniRunnerHostGuard owner(state.hostOwner);
+    ASSERT_TRUE(owner);
+    EXPECT_EQ(flagcxFusedFinishInvocation(flagcxRemoteError, true, comm,
+                                          buffers, nullptr, false, owner),
+              flagcxRemoteError);
+  }
+  EXPECT_EQ(state.hostOwner, 0u);
   ASSERT_EQ(state.pendingFusedBuffers, buffers);
   EXPECT_TRUE(buffers->runnerCleanupPending);
   EXPECT_NE(buffers->workspace, nullptr);
@@ -457,9 +467,15 @@ TEST_F(IpcLifecycleMock, FusedPreparationRetainsFailedStreamDrainForRetry) {
     return active->nativeResult;
   };
   nativeResult = flagcxInProgress;
-  EXPECT_EQ(flagcxFusedFinishInvocation(flagcxRemoteError, false, comm, buffers,
-                                        (flagcxStream_t)0x1000, true),
-            flagcxRemoteError);
+  {
+    uniRunnerHostGuard owner(state.hostOwner);
+    ASSERT_TRUE(owner);
+    EXPECT_EQ(flagcxFusedFinishInvocation(flagcxRemoteError, false, comm,
+                                          buffers, (flagcxStream_t)0x1000, true,
+                                          owner),
+              flagcxRemoteError);
+  }
+  EXPECT_EQ(state.hostOwner, 0u);
   ASSERT_EQ(state.pendingFusedBuffers, buffers);
   EXPECT_TRUE(buffers->streamDrainPending);
   EXPECT_TRUE(frees.empty());

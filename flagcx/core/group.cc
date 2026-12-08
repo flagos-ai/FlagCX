@@ -37,8 +37,201 @@ int flagcxGetGroupDepth() { return flagcxGroupDepth; }
 
 FLAGCX_PARAM(P2pScheduleDisable, "P2P_SCHEDULE_DISABLE", 0);
 
+static flagcxResult_t groupCleanup(struct flagcxAsyncJob *job_);
+static inline void groupResetJobState();
+
+// Compiled by the ordinary scheduler once, but never published by that builder.
+// Baselines contain only pre-progress state and stable registrations. NET's
+// embedded scoreboard is reinitialized in-place; IPC gets fresh matching IDs.
+struct flagcxPreparedGroupSlot {
+  flagcxProxyOp *op;
+  flagcxProxyArgs baseline;
+};
+struct flagcxPreparedGroup {
+  flagcxHeteroComm_t comm = nullptr;
+  std::shared_ptr<flagcxStreamValueSemaphore> semaphore;
+  std::vector<flagcxPreparedGroupSlot> slots;
+  std::vector<flagcxProxyOp *> operations;
+  std::vector<flagcxEvent_t> ready;
+  bool submitted = false, published = false;
+  flagcxResult_t error = flagcxSuccess;
+};
+static thread_local flagcxPreparedGroup *preparingGroup = nullptr;
+
+flagcxResult_t flagcxGroupEndPrepare(flagcxPreparedGroup **out) {
+  if (out == nullptr || *out != nullptr || flagcxGetGroupDepth() != 1 ||
+      preparingGroup != nullptr)
+    return flagcxInvalidUsage;
+  auto *group = new (std::nothrow) flagcxPreparedGroup();
+  if (group == nullptr) {
+    // Close the open builder without executing its tasks.
+    flagcxGroupJob job{};
+    job.groupCommHeadPtr = &flagcxGroupCommHead;
+    job.groupCommPreconnectHeadPtr = &flagcxGroupCommPreconnectHead;
+    job.asyncJobsPtr = &flagcxAsyncJobs;
+    (void)groupCleanup(&job.base);
+    --flagcxGroupDepth;
+    groupResetJobState();
+    return flagcxSystemError;
+  }
+  *out = group; // Retain a partially prepared owner on every failure path.
+  preparingGroup = group;
+  const auto result = flagcxGroupEndInternal(true);
+  preparingGroup = nullptr;
+  group->error = result;
+  return result;
+}
+
+flagcxResult_t flagcxPreparedGroupPoll(flagcxPreparedGroup *group) {
+  if (group == nullptr)
+    return flagcxInvalidArgument;
+  for (auto &slot : group->slots)
+    if (!__atomic_load_n(&slot.op->preparedRetired, __ATOMIC_ACQUIRE))
+      return flagcxInProgress;
+  if (group->submitted && group->semaphore != nullptr) {
+    const auto result = group->semaphore->drainNotifications();
+    if (result != flagcxSuccess)
+      return result;
+    // Each published descriptor is returned only after its GPU notification
+    // and accepted requests retire. Avoid querying the same completed event
+    // again from the caller. An unpublished failed prefix needs its own proof.
+    if (group->published)
+      group->semaphore->markCompletionDrained();
+    if (!group->semaphore->pollEnd()) {
+      const auto error = group->semaphore->getNotificationError();
+      return error == flagcxSuccess ? flagcxInProgress : error;
+    }
+  }
+  return flagcxSuccess;
+}
+
+bool flagcxPreparedGroupValid(flagcxPreparedGroup *group) {
+  if (group == nullptr || group->error != flagcxSuccess)
+    return false;
+  for (auto &slot : group->slots) {
+    const auto *op = slot.op;
+    if (op->root == group->comm->rank)
+      continue; // Self copies have no transport connection to validate.
+    auto *peer = group->comm->channels[op->channelId].peers[op->root];
+    auto *connector =
+        op->pattern == flagcxPatternRecv ? &peer->recv[0] : &peer->send[0];
+    if (op->connection != connector->proxyConn.connection ||
+        !connector->connected)
+      return false;
+  }
+  return true;
+}
+
+flagcxResult_t flagcxPreparedGroupReplay(flagcxPreparedGroup *group,
+                                         flagcxStream_t stream) {
+  if (group == nullptr)
+    return flagcxInvalidArgument;
+  const auto ready = flagcxPreparedGroupPoll(group);
+  if (ready != flagcxSuccess)
+    return ready;
+  if (group->error != flagcxSuccess)
+    return group->error;
+  if (!flagcxPreparedGroupValid(group))
+    return flagcxInvalidUsage;
+  if (group->slots.empty())
+    return flagcxSuccess;
+  auto *sem = group->semaphore.get();
+  if (stream == nullptr)
+    stream = sem->ownedDefaultStream;
+  if (stream == nullptr)
+    return flagcxInvalidArgument;
+  flagcxResult_t result = sem->resetPrepared();
+  if (result != flagcxSuccess)
+    return result;
+  // This group is single-stream; rebinding never retains a borrowed caller
+  // wrapper from a previous invocation.
+  sem->notificationStreams[0] = stream;
+  group->published = false;
+  for (auto &slot : group->slots) {
+    auto *op = slot.op;
+    op->args = slot.baseline;
+    op->next = nullptr;
+    op->enqNext = nullptr;
+    op->retirementCounted = false;
+    op->stream = stream;
+    op->prepareMode = flagcxProxyPrepareMode::Invocation;
+    result = flagcxTransportResetPreparedProxyOp(op);
+    if (result != flagcxSuccess)
+      goto fail;
+  }
+  group->submitted = true;
+  // Even a partially accepted readiness prefix must acquire a completion proof.
+  sem->markCompletionUnsafe();
+  for (auto event : group->ready) {
+    result = deviceAdaptor->eventRecord(event, stream);
+    if (result != flagcxSuccess)
+      goto fail;
+  }
+  // SaveOp preserves scheduler order and publishes before the GPU start signal.
+  result = flagcxProxySavePreparedOps(group->comm, group->operations.data(),
+                                      group->operations.size());
+  if (result != flagcxSuccess)
+    goto fail;
+  group->published = true;
+  result = sem->enqueueCompletion(stream);
+  if (result != flagcxSuccess)
+    goto fail;
+  sem->sealNotifications();
+  return flagcxSuccess;
+fail:
+  group->error = result;
+  sem->cancelNotifications(result);
+  if (group->submitted)
+    sem->recordNotificationError(sem->captureCancellationCompletion(stream));
+  sem->sealNotifications();
+  flagcxProxyRecordAsyncError(group->comm->proxyState, result);
+  return result;
+}
+
+flagcxResult_t flagcxPreparedGroupDestroy(flagcxPreparedGroup **owner) {
+  if (owner == nullptr || *owner == nullptr)
+    return flagcxSuccess;
+  auto *group = *owner;
+  const auto ready = flagcxPreparedGroupPoll(group);
+  if (ready != flagcxSuccess)
+    return ready;
+  // A failed partial destruction can be retried, but never replayed.
+  group->error = flagcxInvalidUsage;
+  for (auto &slot : group->slots) {
+    // Relay buffers/events remain pinned while the plan owns this slot.
+    slot.op->prepared = false;
+    const auto result = flagcxNetCleanupRelaySendOp(slot.op);
+    if (result != flagcxSuccess) {
+      slot.op->prepared = true;
+      return result;
+    }
+  }
+  if (group->semaphore != nullptr) {
+    const auto result = group->semaphore->release();
+    if (result != flagcxSuccess)
+      return result;
+  }
+  for (auto &slot : group->slots)
+    delete slot.op;
+  delete group;
+  *owner = nullptr;
+  return flagcxSuccess;
+}
+
+void flagcxPreparedGroupCounts(flagcxPreparedGroup *group, uint64_t counts[4]) {
+  if (group == nullptr || group->semaphore == nullptr)
+    return;
+  counts[0] += 1;
+  counts[1] += group->semaphore->events.size() + 1;
+  counts[2] += 1; // Semaphore and its mapped signal slot.
+  counts[3] += group->slots.size();
+}
+
 static flagcxResult_t flagcxNewProxyOp(flagcxProxyOp **op) {
+  flagcxCountGroupResource(flagcxResourceProxy);
   *op = new (std::nothrow) flagcxProxyOp{};
+  if (*op != nullptr && preparingGroup != nullptr)
+    (*op)->prepareMode = flagcxProxyPrepareMode::Resources;
   return *op == nullptr ? flagcxSystemError : flagcxSuccess;
 }
 
@@ -131,7 +324,7 @@ flagcxResult_t flagcxGroupDrainRejected(flagcxHeteroComm_t comm) {
     if (result == flagcxSuccess)
       result = flagcxReleaseSemaphore(&op->args.semaphore);
     if (result == flagcxSuccess)
-      delete op;
+      flagcxProxyReleaseOp(op);
     else {
       groupRetainRejected(comm, op);
       if (first == flagcxSuccess)
@@ -168,6 +361,14 @@ static flagcxResult_t groupReadyStream(flagcxSemaphore *semaphore,
     found |= semaphore->notificationStreams[i] == (*operationStream);
   if (!found)
     semaphore->notificationStreams.push_back((*operationStream));
+  if (preparingGroup != nullptr) {
+    if (semaphore->notificationStreams.size() != 1)
+      return flagcxNotSupported;
+    preparingGroup->ready.push_back(readyEvent);
+    *launchStream = *operationStream;
+    *launchEvent = readyEvent;
+    return flagcxSuccess;
+  }
   {
     flagcxResult_t cleanupStatus =
         (deviceAdaptor->eventRecord(readyEvent, (*operationStream)));
@@ -222,6 +423,8 @@ static flagcxResult_t groupAddCounter(flagcxHeteroComm_t comm,
     domain->next = *domains;
     *domains = domain;
   }
+  op->rank = comm->rank;
+  op->comm = comm;
   op->args.opId = domain->mapped;
   semaphore->addCounter(op->args.opId);
   return flagcxSuccess;
@@ -229,6 +432,7 @@ static flagcxResult_t groupAddCounter(flagcxHeteroComm_t comm,
 
 static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
   flagcxResult_t ret = flagcxSuccess;
+  flagcxCountGroupResource(flagcxResourceGroup);
   // bool errorJobAbortFlag = false;
   struct flagcxGroupJob *gjob = (struct flagcxGroupJob *)job_;
   struct flagcxHeteroComm *groupCommHeadMain = *gjob->groupCommHeadPtr;
@@ -255,9 +459,12 @@ static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
     if (probeResult != flagcxSuccess)
       return probeResult;
   }
+  if (preparingGroup != nullptr && !useStreamValueGroup)
+    return flagcxNotSupported;
   std::shared_ptr<flagcxSemaphore> semaphore;
   std::shared_ptr<flagcxStreamValueSemaphore> streamValueSemaphore;
   try {
+    flagcxCountGroupResource(flagcxResourceSemaphore);
     if (useStreamValueGroup) {
       streamValueSemaphore = std::make_shared<flagcxStreamValueSemaphore>();
       if (streamValueSemaphore->initResult != flagcxSuccess)
@@ -506,6 +713,7 @@ static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
               op->args.semaphore = semaphore;
               op->pattern = flagcxPatternRecv;
               op->nbytes = p2p->bytes;
+              op->dtype = p2p->dtype;
               op->recvbuff = (uint8_t *)p2p->buff;
               op->channelId = p2p->channelId;
               op->root = peer;
@@ -581,6 +789,7 @@ static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
               op->args.semaphore = semaphore;
               op->pattern = flagcxPatternSend;
               op->nbytes = p2p->bytes;
+              op->dtype = p2p->dtype;
               op->recvbuff = (uint8_t *)p2p->buff;
               op->channelId = p2p->channelId;
               op->root = peer;
@@ -650,6 +859,52 @@ static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
       } while (comm != nullptr);
     }
 
+    if (preparingGroup != nullptr) {
+      if (groupCommHeadMain != nullptr &&
+          groupCommHeadMain->groupNext != nullptr) {
+        ret = flagcxInvalidUsage;
+        goto fail;
+      }
+      size_t count = 0;
+      for (auto &step : proxyOps)
+        count += step.second.size();
+      preparingGroup->slots.reserve(count);
+      preparingGroup->operations.reserve(count);
+      // The caller may rebind a stable plan to the default stream. Prepare
+      // its wrapper here, while allocation is still outside replay.
+      if (semaphore->ownedDefaultStream == nullptr &&
+          deviceAdaptor->streamCopy != nullptr &&
+          deviceAdaptor->streamFree != nullptr) {
+        FLAGCXCHECKGOTO(
+            deviceAdaptor->streamCopy(&semaphore->ownedDefaultStream, nullptr),
+            ret, fail);
+        if (ret != flagcxSuccess || semaphore->ownedDefaultStream == nullptr) {
+          if (ret == flagcxSuccess)
+            ret = flagcxSystemError;
+          goto fail;
+        }
+      }
+      FLAGCXCHECKGOTO(streamValueSemaphore->prepareCompletion(), ret, fail);
+      if (ret != flagcxSuccess)
+        goto fail;
+      preparingGroup->comm = groupCommHeadMain;
+      preparingGroup->semaphore = streamValueSemaphore;
+      for (auto &step : proxyOps)
+        for (auto &entry : step.second) {
+          INFO(FLAGCX_UNIRUNNER,
+               "PREPARED_OP rank=%d peer=%d channel=%d direction=%s "
+               "connector=%p",
+               entry.first->rank, entry.second->root, entry.second->channelId,
+               entry.second->pattern == flagcxPatternSend ? "send" : "recv",
+               static_cast<void *>(entry.second->connection));
+          entry.second->prepared = true;
+          preparingGroup->slots.push_back({entry.second, entry.second->args});
+          preparingGroup->operations.push_back(entry.second);
+          entry.second = nullptr;
+        }
+      // Owner now holds the captured ops. No transport/GPU operation ran.
+      goto prepared;
+    }
     if (launchEvent != NULL) {
       // This event precedes every host callback. It merges only input
       // readiness.
@@ -743,6 +998,7 @@ static flagcxResult_t groupLaunch(struct flagcxAsyncJob *job_) {
     ret = flagcxSystemError;
     goto fail;
   }
+prepared:
   while (!flagcxIntruQueueEmpty(asyncJobsMain)) {
     struct flagcxAsyncJob *job = flagcxIntruQueueDequeue(asyncJobsMain);
     free(job);

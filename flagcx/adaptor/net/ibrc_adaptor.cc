@@ -8,6 +8,7 @@
 #include "core.h"
 #include "flagcx_common.h"
 #include "flagcx_net.h"
+#include "group_resource.h"
 #include "ib_common.h"
 #include "ib_gid.h"
 #include "ib_retrans.h"
@@ -1045,6 +1046,8 @@ flagcxResult_t flagcxIbDestroyBase(struct flagcxIbNetCommDevBase *base) {
 flagcxResult_t flagcxIbCreateQp(uint8_t ib_port,
                                 struct flagcxIbNetCommDevBase *base,
                                 int accessFlags, struct flagcxIbQp *qp) {
+  qp->dataUsed = false;
+  qp->remoteQpn = 0;
   struct ibv_qp_init_attr qpInitAttr;
   memset(&qpInitAttr, 0, sizeof(struct ibv_qp_init_attr));
   qpInitAttr.send_cq = base->cq;
@@ -1057,6 +1060,7 @@ flagcxResult_t flagcxIbCreateQp(uint8_t ib_port,
   qpInitAttr.cap.max_recv_sge = 1;
   qpInitAttr.cap.max_inline_data =
       flagcxParamIbUseInline() ? sizeof(struct flagcxIbSendFifo) : 0;
+  flagcxCountGroupResource(flagcxResourceQp);
   FLAGCXCHECK(flagcxWrapIbvCreateQp(&qp->qp, base->pd, &qpInitAttr));
   struct ibv_qp_attr qpAttr;
   memset(&qpAttr, 0, sizeof(struct ibv_qp_attr));
@@ -1459,6 +1463,12 @@ ib_connect:
     FLAGCXCHECK(flagcxIbRtrQp(qp, ibDev, &commDev->base.gidInfo, remQpInfo->qpn,
                               remDevInfo));
     FLAGCXCHECK(flagcxIbRtsQp(qp, ibDev, remDevInfo));
+    comm->base.qps[q].remoteQpn = remQpInfo->qpn;
+    INFO(FLAGCX_NET,
+         "IBRC_QP netComm=%p direction=send index=%d count=%d hca=%s port=%d "
+         "local_qpn=%u remote_qpn=%u",
+         static_cast<void *>(comm), q, comm->base.nqps, ibDev->devName,
+         ibDev->portNum, qp->qp_num, remQpInfo->qpn);
   }
 
   if (linkLayer == IBV_LINK_LAYER_ETHERNET) { // RoCE
@@ -1825,6 +1835,12 @@ ib_recv:
     FLAGCXCHECK(flagcxIbRtrQp(qp->qp, ibDev, &rCommDev->base.gidInfo,
                               remMeta.qpInfo[q].qpn, remDevInfo));
     FLAGCXCHECK(flagcxIbRtsQp(qp->qp, ibDev, remDevInfo));
+    qp->remoteQpn = remMeta.qpInfo[q].qpn;
+    INFO(FLAGCX_NET,
+         "IBRC_QP netComm=%p direction=recv index=%d count=%d hca=%s port=%d "
+         "local_qpn=%u remote_qpn=%u",
+         static_cast<void *>(rComm), q, rComm->base.nqps, ibDev->devName,
+         ibDev->portNum, qp->qp->qp_num, qp->remoteQpn);
   }
 
   // Keep the provider capability static, but honor the runtime kill switch on

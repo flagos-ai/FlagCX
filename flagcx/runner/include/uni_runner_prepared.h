@@ -4,13 +4,40 @@
 #include "uni_runner_helper.h"
 #include <atomic>
 
+struct flagcxPreparedGroup;
+
 // A single active, synchronously completed plan per communicator. A binding
 // change rebuilds the instance/registrations; capacity-owned memory survives.
+enum class uniRunnerHostCommandType {
+  Write,
+  Wait,
+  WaitEvent,
+  Record,
+  Copy,
+  Group
+};
+struct uniRunnerHostCommand {
+  uniRunnerHostCommandType type;
+  flagcxStream_t stream;
+  bool callerStream;
+  void *address = nullptr;
+  const void *source = nullptr;
+  uint64_t value = 0;
+  flagcxEvent_t event = nullptr;
+  flagcxPreparedGroup *group = nullptr;
+};
+
 struct uniRunnerPreparedRuntime {
   flagcxComm_t owner = nullptr;
   std::atomic<bool> active{true};
   bool bound = false;
   bool connectionsReady = false;
+  bool groupsReady = false;
+  // A partially retired command list must never become a cache hit/replay.
+  bool groupsRetiring = false;
+  uint64_t registrationEpoch = 0;
+  std::vector<flagcxPreparedGroup *> groups;
+  std::vector<uniRunnerHostCommand> commands;
   bool laneStreams = false;
   uint32_t laneMask = 0;
   size_t executorCapacity = 0;
@@ -24,6 +51,16 @@ struct uniRunnerPreparedRuntime {
   flagcxEvent_t inputReady = nullptr;
   void *scratch = nullptr;
   size_t scratchCapacity = 0;
+};
+
+struct uniRunnerPreparedP2p {
+  flagcxPreparedGroup *group = nullptr;
+  std::atomic<bool> active{false};
+  const void *input = nullptr;
+  void *output = nullptr;
+  uint64_t registrationEpoch = 0;
+  size_t count = 0;
+  flagcxDataType_t datatype = flagcxFloat32;
 };
 
 inline bool uniRunnerBindingsEqual(const uniRunnerDagRuntimeBindings &a,

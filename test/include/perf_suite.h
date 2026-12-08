@@ -314,6 +314,7 @@ inline void perfSuiteRoutes(PerfContext &ctx, int *local, int *network) {
                    "suite did not observe the requested data transports");
 }
 
+#include "group_resource.h"
 #include "perf_suite_probe.h"
 
 inline void perfSuiteExecutionEvidence(PerfContext &ctx) {
@@ -355,6 +356,11 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
   MPI_Barrier(MPI_COMM_WORLD);
   const char *topologyFile = getenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
   const int selector = atoi(perfSuiteEnv("FLAGCX_PERF_SELECTOR"));
+  const bool preparedGroupsRequired =
+      strcmp(perfSuiteEnv("FLAGCX_PERF_RUNNER"), "uni") == 0 &&
+      ((topologyFile != nullptr && topologyFile[0] != '\0' &&
+        (selector == 4 || selector == 6 || selector == 7)) ||
+       (selector == 8 && ctx.comm->streamValueSupported));
   const bool preparedRequired =
       strcmp(perfSuiteEnv("FLAGCX_PERF_RUNNER"), "uni") == 0 &&
       topologyFile != nullptr && topologyFile[0] != '\0' &&
@@ -367,6 +373,17 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
         flagcxUniRunnerResourceSnapshot(ctx.comm, before, &prepared, &lanes));
     perfSuiteRequire(prepared,
                      "UniRunner resources were not prepared by warmup");
+  }
+  uint64_t groupBefore[flagcxGroupResourceCount] = {};
+  uint64_t groupAfter[flagcxGroupResourceCount] = {};
+  bool groupsReady = false;
+  int preparedGroups = 0, preparedOps = 0;
+  if (preparedGroupsRequired) {
+    PERF_CHECK(flagcxUniRunnerGroupSnapshot(ctx.comm, groupBefore, &groupsReady,
+                                            &preparedGroups, &preparedOps));
+    perfSuiteRequire(
+        groupsReady && preparedGroups > 0 && preparedOps > 0,
+        "UniRunner groups were not prepared and retired by warmup");
   }
   ctx.tim.reset();
   for (int i = 0; i < ctx.numIters; ++i)
@@ -381,6 +398,17 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
       reused = reused && before[i] == after[i];
     perfSuiteRequire(reused,
                      "UniRunner rebuilt DAG resources during measurement");
+  }
+  if (preparedGroupsRequired) {
+    int groups = 0, ops = 0;
+    PERF_CHECK(flagcxUniRunnerGroupSnapshot(ctx.comm, groupAfter, &groupsReady,
+                                            &groups, &ops));
+    bool reused = groupsReady && groups == preparedGroups && ops == preparedOps;
+    for (int i = 0; i < flagcxGroupResourceCount; ++i)
+      reused = reused && groupBefore[i] == groupAfter[i];
+    perfSuiteRequire(
+        reused,
+        "UniRunner rebuilt group/transport resources during measurement");
   }
   std::vector<double> times(8);
   MPI_Allgather(&elapsed, 1, MPI_DOUBLE, times.data(), 1, MPI_DOUBLE,
@@ -435,6 +463,18 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
       record << "],\"after\":[";
       for (int i = 0; i < 5; ++i)
         record << (i ? "," : "") << after[i];
+      record << "]}";
+    }
+    if (preparedGroupsRequired) {
+      record
+          << ",\"prepared_groups\":{\"version\":1,\"ready\":true,\"ranks\":8,"
+             "\"groups\":"
+          << preparedGroups << ",\"ops\":" << preparedOps << ",\"before\":[";
+      for (int i = 0; i < flagcxGroupResourceCount; ++i)
+        record << (i ? "," : "") << groupBefore[i];
+      record << "],\"after\":[";
+      for (int i = 0; i < flagcxGroupResourceCount; ++i)
+        record << (i ? "," : "") << groupAfter[i];
       record << "]}";
     }
     record << ",\"first_call_seconds\":" << firstCallSeconds

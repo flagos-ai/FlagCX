@@ -5,6 +5,7 @@
 #include "check.h"
 #include "debug.h"
 #include "flagcx.h"
+#include "group_resource.h"
 #include "param.h"
 #include "topo.h"
 #include "utils.h"
@@ -113,6 +114,7 @@ struct flagcxHostSemaphore : public flagcxSemaphore {
   flagcxResult_t drainNotifications() override;
   void runCallback();
   flagcxEvent_t getEvent() override {
+    flagcxCountGroupResource(flagcxResourceReadyEvent);
     events.push_back(nullptr);
     auto &event = events.back();
     initResult = deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);
@@ -349,7 +351,7 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   uint64_t *signals;
   void *dSignals;
   flagcxEvent_t completionEvent;
-  // 0: not recorded, 1: recorded, 2: failed submission safely drained.
+  // 0: not recorded, 1: recorded, 2: completion proven (or never submitted).
   int completionState;
   bool completionUnsafe;
   std::map<int, int> stepInfo;
@@ -366,6 +368,9 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   void cancelNotifications(flagcxResult_t error = flagcxRemoteError) override;
   flagcxResult_t captureCancellationCompletion(flagcxStream_t stream) override;
 
+  flagcxResult_t prepareCompletion();
+  // Caller proves all proxy references are retired before resetting storage.
+  flagcxResult_t resetPrepared();
   flagcxResult_t enqueueCompletion(flagcxStream_t launchStream);
   void markCompletionDrained() {
     __atomic_store_n(&completionUnsafe, false, __ATOMIC_RELEASE);
@@ -374,6 +379,7 @@ struct flagcxStreamValueSemaphore : public flagcxSemaphore {
   void markCompletionUnsafe() { completionUnsafe = true; }
 
   flagcxEvent_t getEvent() override {
+    flagcxCountGroupResource(flagcxResourceReadyEvent);
     events.push_back(nullptr);
     auto &event = events.back();
     initResult = deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming);

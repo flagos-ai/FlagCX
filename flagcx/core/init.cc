@@ -595,6 +595,14 @@ flagcxResult_t flagcxHeteroCommCloseRegistrations(flagcxHeteroComm_t comm) {
       return cleanupStatus;
   }
   {
+    // Prepared relay slots pin connection-owned imports and registrations.
+    // Return them while proxy progress and those connections are still alive.
+    const auto cleanupStatus =
+        releaseUniRunnerPreparedGroups(&comm->proxyState->uniRunnerState);
+    if (cleanupStatus != flagcxSuccess)
+      return cleanupStatus;
+  }
+  {
     flagcxResult_t cleanupStatus =
         (flagcxSymRetryPendingCleanup(comm, flagcxSymCleanupLocal));
     FLAGCXCHECK(cleanupStatus);

@@ -13,6 +13,7 @@
 #include "net.h"
 #include "reg_pool.h"
 #include "socket.h"
+#include "uni_runner_owner.h"
 #include "utils.h"
 #include <memory>
 #include <pthread.h>
@@ -271,11 +272,22 @@ struct flagcxFusedInvocationBuffers {
 };
 
 struct uniRunnerPreparedRuntime;
+struct uniRunnerPreparedP2p;
+flagcxResult_t flagcxUniRunnerGroupSnapshot(flagcxComm_t comm, uint64_t *counts,
+                                            bool *ready, int *groups, int *ops);
+flagcxResult_t
+submitUniRunnerPreparedAllGather(const void *sendbuff, void *recvbuff,
+                                 size_t sendcount, flagcxDataType_t datatype,
+                                 flagcxComm_t comm, flagcxStream_t stream,
+                                 size_t rankBytes);
 
 typedef struct flagcxUniRunnerState {
+  // Serializes host access across DAG, P2pAG and external cleanup.
+  uint32_t hostOwner = 0;
   // Communicator-owned host-DAG execution resources; never in the process
   // cache.
   uniRunnerPreparedRuntime *prepared = nullptr;
+  uniRunnerPreparedP2p *preparedP2p = nullptr;
   uint64_t resourceBuilds[5] = {}; // DAG, stream, event, scratch, RED FIFO.
   pthread_t thread;
   flagcxFifo_t fifo;
@@ -439,9 +451,11 @@ uint64_t getUniRunnerDagAlgorithmHash(
 // Collective and lazy: called before submitting any UniRunner dependencies.
 
 flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream,
+                             const uniRunnerHostGuard &owner,
                              bool reuseResources = false);
 flagcxResult_t finishUniRunnerInvocation(flagcxComm_t comm,
-                                         flagcxResult_t result);
+                                         flagcxResult_t result,
+                                         const uniRunnerHostGuard &owner);
 flagcxResult_t reserveUniRunnerScratch(flagcxUniRunnerState *state,
                                        size_t bytes, void **scratch);
 
@@ -454,6 +468,8 @@ flagcxResult_t validateUniRunnerLaunchConfig(flagcxCommOp_t commOp);
 flagcxResult_t validateUniRunnerReduceArgs(size_t count,
                                            flagcxDataType_t datatype,
                                            flagcxRedOp_t op);
+// Must precede registration/import and proxy-connection destruction.
+flagcxResult_t releaseUniRunnerPreparedGroups(flagcxUniRunnerState *state);
 flagcxResult_t checkedUniRunnerTypeBytes(size_t count, size_t multiplier,
                                          flagcxDataType_t datatype,
                                          size_t *bytes);
@@ -521,6 +537,9 @@ ensureUniRunnerIpcRingResources(flagcxUniRunnerState *runnerState,
 flagcxResult_t ensureUniRunnerIpcReadyStorage(flagcxUniRunnerState *runnerState,
                                               flagcxComm_t comm, size_t slots);
 flagcxResult_t cleanupUniRunner(flagcxComm_t comm);
+// Internal cleanup requires the current host invocation's lease.
+flagcxResult_t cleanupUniRunnerOwned(flagcxComm_t comm,
+                                     const uniRunnerHostGuard &owner);
 flagcxResult_t cleanupUniRunnerIpcImports(flagcxUniRunnerState *state);
 flagcxResult_t
 cleanupUniRunnerPersistentState(flagcxUniRunnerState *runnerState);

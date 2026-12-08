@@ -3,6 +3,7 @@
 #include "adaptor_plugin_load.h"
 #include "device.h"
 #include "gdr_visibility.h"
+#include "group_resource.h"
 #include "ib_common.h"
 #include "net_transport.h"
 #include "p2p.h"
@@ -281,6 +282,16 @@ flagcxResult_t flagcxNetCleanupRelaySendOp(struct flagcxProxyOp *op) {
   auto *state = static_cast<flagcxNetRelaySendState *>(op->relaySendState);
   if (state->phase != 0)
     return flagcxInProgress;
+  if (op->prepared) {
+    const auto stream = state->stream;
+    const auto event = state->event;
+    const bool counted = state->counted;
+    *state = flagcxNetRelaySendState{};
+    state->stream = stream;
+    state->event = event;
+    state->counted = counted;
+    return flagcxSuccess;
+  }
   if (state->event != NULL) {
     flagcxResult_t result = deviceAdaptor->eventDestroy(state->event);
     if (result != flagcxSuccess)
@@ -634,12 +645,14 @@ flagcxResult_t flagcxNetPrepareProxyOp(struct flagcxHeteroComm *comm,
         op->pattern == flagcxPatternRecv ? "recv" : "send", buffer, size,
         op->args.chunkSteps, (long long)flagcxNetChunkSize,
         (unsigned long long)orderingKey, submitFlags);
-  const uint64_t generation =
-      __atomic_add_fetch(&op->connection->collGeneration, 1, __ATOMIC_RELAXED);
-  FLAGCXCHECK(flagcxCollProxyTransportInit(
-      &op->args.collTransport, (uint32_t)flagcxNetChunks, generation,
-      orderingKey, submitFlags));
-  op->args.collTransport.laneMask = &op->connection->collDataLaneMask;
+  if (op->prepareMode == flagcxProxyPrepareMode::Invocation) {
+    const uint64_t generation = __atomic_add_fetch(
+        &op->connection->collGeneration, 1, __ATOMIC_RELAXED);
+    FLAGCXCHECK(flagcxCollProxyTransportInit(
+        &op->args.collTransport, (uint32_t)flagcxNetChunks, generation,
+        orderingKey, submitFlags));
+    op->args.collTransport.laneMask = &op->connection->collDataLaneMask;
+  }
   flagcxConnector *peerConns[] = {
       op->pattern == flagcxPatternRecv
           ? comm->channels[op->channelId].peers[peer]->recv
@@ -658,6 +671,7 @@ flagcxResult_t flagcxNetPrepareProxyOp(struct flagcxHeteroComm *comm,
               static_cast<size_t>(flagcxNetChunkSize))
         return flagcxInternalError;
       flagcxNetRelaySendState *state = NULL;
+      flagcxCountGroupResource(flagcxResourceRelay);
       FLAGCXCHECK(flagcxCalloc(&state, 1));
       op->relaySendState = state;
       flagcxResult_t result = deviceAdaptor->streamCreate(&state->stream);
@@ -1778,6 +1792,7 @@ static flagcxResult_t netRegisterBuffer(flagcxHeteroComm *comm,
         if (result != flagcxSuccess)
           return result;
         bool responseReceived = false;
+        flagcxCountGroupResource(flagcxResourceRegistration);
         result =
             flagcxProxyCallBlocking(comm, peerProxyConn, flagcxProxyMsgRegister,
                                     &info, sizeof(struct netRegInfo), &handle,

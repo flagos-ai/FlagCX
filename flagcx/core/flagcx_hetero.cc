@@ -3,6 +3,7 @@
 #include "gdr_visibility.h"
 #include "global_comm.h"
 #include "group.h"
+#include "group_resource.h"
 #include "net.h"
 #include "net_transport.h"
 #include "onesided.h"
@@ -2037,6 +2038,7 @@ flagcxResult_t flagcxHeteroSendOnChannel(const void *sendbuff, size_t count,
   }
   struct flagcxTaskP2p *p2p;
   struct flagcxTasks *tasks = &comm->tasks;
+  flagcxCountGroupResource(flagcxResourceTask);
   FLAGCXCHECK(flagcxCalloc(&p2p, 1));
   p2p->buff = (void *)sendbuff;
   p2p->bytes = count * getFlagcxDataTypeSize(datatype);
@@ -2080,6 +2082,7 @@ flagcxResult_t flagcxHeteroRecvOnChannel(void *recvbuff, size_t count,
   }
   struct flagcxTaskP2p *p2p;
   struct flagcxTasks *tasks = &comm->tasks;
+  flagcxCountGroupResource(flagcxResourceTask);
   FLAGCXCHECK(flagcxCalloc(&p2p, 1));
   p2p->buff = (void *)recvbuff;
   p2p->bytes = count * getFlagcxDataTypeSize(datatype);

@@ -5,6 +5,7 @@
 #include "coll_proxy_transport.h"
 #include "flagcx_hetero.h"
 #include "group.h"
+#include "launch_kernel.h"
 #include "proxy.h"
 #include "runner.h"
 #include "runner_result.h"
@@ -102,10 +103,12 @@ convergeUniRunnerReduceTypeSupport(flagcxComm_t comm,
 
 static flagcxResult_t
 finishUniRunnerScratch(flagcxComm_t comm, flagcxFusedInvocationBuffers *buffers,
-                       bool initialized, flagcxResult_t result) {
+                       bool initialized, flagcxResult_t result,
+                       const uniRunnerHostGuard &owner) {
   if (buffers == NULL)
     return result;
-  flagcxResult_t cleanup = initialized ? cleanupUniRunner(comm) : flagcxSuccess;
+  flagcxResult_t cleanup =
+      initialized ? cleanupUniRunnerOwned(comm, owner) : flagcxSuccess;
   buffers->runnerCleanupPending = cleanup != flagcxSuccess;
   if (result == flagcxSuccess)
     result = cleanup;
@@ -138,6 +141,9 @@ flagcxResult_t uniRunnerReduce(const void *sendbuff, void *recvbuff,
   flagcxResult_t res = flagcxSuccess;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(runnerState->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
   flagcxFusedInvocationBuffers *scratchOwner = nullptr;
   void *scratchbuff = nullptr;
   bool initialized = false;
@@ -155,8 +161,8 @@ flagcxResult_t uniRunnerReduce(const void *sendbuff, void *recvbuff,
                                     flagcxMemDevice, stream);
   scratchbuff = scratchOwner->workspace;
   if (res != flagcxSuccess)
-    return finishUniRunnerScratch(comm, scratchOwner, false, res);
-  res = initUniRunner(comm, stream);
+    return finishUniRunnerScratch(comm, scratchOwner, false, res, owner);
+  res = initUniRunner(comm, stream, owner);
   if (res != flagcxSuccess)
     goto out;
   initialized = true;
@@ -166,7 +172,7 @@ flagcxResult_t uniRunnerReduce(const void *sendbuff, void *recvbuff,
                   res, out);
   FLAGCXCHECKGOTO(runUniRunner(comm), res, out);
 out:
-  return finishUniRunnerScratch(comm, scratchOwner, initialized, res);
+  return finishUniRunnerScratch(comm, scratchOwner, initialized, res, owner);
 }
 
 flagcxResult_t uniRunnerGather(const void *sendbuff, void *recvbuff,
@@ -255,6 +261,9 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
   flagcxResult_t res = flagcxSuccess;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(runnerState->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
   flagcxFusedInvocationBuffers *scratchOwner = nullptr;
   void *scratchbuff = nullptr;
   size_t scratchBytes = 0;
@@ -290,7 +299,7 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
     comm->perfEvidence.algorithm = static_cast<int>(algorithm);
     comm->perfEvidence.operation = static_cast<int>(algorithm) == 4 ? 2 : 1;
   }
-  res = initUniRunner(comm, stream,
+  res = initUniRunner(comm, stream, owner,
                       hcomm->uniRunnerTopology != nullptr &&
                           (algorithm == uniRunnerAlgorithmRingAG ||
                            algorithm == uniRunnerAlgorithmSlicedAR));
@@ -372,9 +381,9 @@ out:
     runnerState->ipcRingResourcesDirty = true;
   }
   if (scratchOwner == NULL) {
-    return finishUniRunnerInvocation(comm, res);
+    return finishUniRunnerInvocation(comm, res, owner);
   }
-  return finishUniRunnerScratch(comm, scratchOwner, true, res);
+  return finishUniRunnerScratch(comm, scratchOwner, true, res, owner);
 }
 
 flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
@@ -389,6 +398,9 @@ flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
   flagcxResult_t res = flagcxSuccess;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(runnerState->hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
   flagcxFusedInvocationBuffers *scratchOwner = nullptr;
   void *scratchbuff = nullptr;
   bool initialized = false;
@@ -407,8 +419,8 @@ flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
                                     flagcxMemDevice, stream);
   scratchbuff = scratchOwner->workspace;
   if (res != flagcxSuccess)
-    return finishUniRunnerScratch(comm, scratchOwner, false, res);
-  res = initUniRunner(comm, stream);
+    return finishUniRunnerScratch(comm, scratchOwner, false, res, owner);
+  res = initUniRunner(comm, stream, owner);
   if (res != flagcxSuccess)
     goto out;
   initialized = true;
@@ -418,7 +430,7 @@ flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
                   res, out);
   FLAGCXCHECKGOTO(runUniRunner(comm), res, out);
 out:
-  return finishUniRunnerScratch(comm, scratchOwner, initialized, res);
+  return finishUniRunnerScratch(comm, scratchOwner, initialized, res, owner);
 }
 
 static flagcxResult_t
@@ -426,6 +438,9 @@ submitUniRunnerP2pAllGather(const void *sendbuff, void *recvbuff,
                             size_t sendcount, flagcxDataType_t datatype,
                             flagcxComm_t comm, flagcxStream_t stream,
                             size_t rankBytes) {
+  if (comm->streamValueSupported && flagcxGetGroupDepth() == 0)
+    return submitUniRunnerPreparedAllGather(sendbuff, recvbuff, sendcount,
+                                            datatype, comm, stream, rankBytes);
   char *bufferOut = static_cast<char *>(recvbuff);
   return flagcxRunnerRunGroup(
       []() { return flagcxHeteroGroupStart(); },
@@ -473,6 +488,14 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
 
   const bool groupedAgSupported =
       comm->uniRunnerKernelSupported && comm->streamValueSupported;
+  const bool useGroupedAg =
+      algorithm == uniRunnerAlgorithmGroupedAG && groupedAgSupported;
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  // GroupedAG carries a busy owner through its existing capability agreement.
+  // The P2pAG branch acquires its own lease in the prepared submission path.
+  uniRunnerHostGuard owner(state.hostOwner, useGroupedAg);
+  if (useGroupedAg && !owner && localResult == flagcxSuccess)
+    localResult = flagcxInvalidUsage;
   if (algorithm == uniRunnerAlgorithmGroupedAG) {
     if (localResult == flagcxSuccess && !groupedAgSupported) {
       int64_t configured = -1;
@@ -489,8 +512,6 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
       return common;
   }
 
-  const bool useGroupedAg =
-      algorithm == uniRunnerAlgorithmGroupedAG && groupedAgSupported;
   if (localResult == flagcxSuccess && useGroupedAg)
     localResult = validateUniRunnerLaunchConfig(flagcxCommOpAllGather);
   FLAGCXCHECK(localResult);
@@ -517,7 +538,7 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
   flagcxResult_t res = flagcxSuccess;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
-  res = initUniRunner(comm, stream, hcomm->uniRunnerTopology != nullptr);
+  res = initUniRunner(comm, stream, owner, hcomm->uniRunnerTopology != nullptr);
   if (res != flagcxSuccess)
     return res;
   // The self-copy uses cpyStream, while the caller may still be producing
@@ -542,7 +563,7 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
                   res, out);
   FLAGCXCHECKGOTO(runUniRunner(comm, true), res, out);
 out:
-  return finishUniRunnerInvocation(comm, res);
+  return finishUniRunnerInvocation(comm, res, owner);
 }
 
 flagcxResult_t uniRunnerAlltoAll(const void *sendbuff, void *recvbuff,

@@ -10,6 +10,8 @@
 #include "core.h"
 #include "device.h"
 
+flagcxResult_t flagcxTransportResetPreparedProxyOp(struct flagcxProxyOp *op);
+
 #define NTRANSPORTS 4
 #define TRANSPORT_P2P 0
 #define TRANSPORT_SHM 1

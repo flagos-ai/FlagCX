@@ -26,7 +26,7 @@ constexpr int uniRunnerDagNodeTypeP2p=1,uniRunnerDagNodeTypeRed=2,uniRunnerDagNo
 constexpr int uniRunnerDagCommIpc=0,uniRunnerDagCommNet=1;
 struct Op {int channelId=0;};
 struct uniRunnerDagNode {int nodeType,commDomain;struct{struct{int numOps=0;Op*ops=nullptr;}p2p;}nodeData;};
-struct Prepared {bool laneStreams=false;uint32_t laneMask=0;void*streams[32]={};void*done[32]={};};
+struct Prepared {bool laneStreams=false,groupsRetiring=false;uint32_t laneMask=0;void*streams[32]={};void*done[32]={};};
 uniRunnerDagNode nodes[]={{uniRunnerDagNodeTypeP2p,uniRunnerDagCommIpc,{}},
                         {uniRunnerDagNodeTypeP2p,uniRunnerDagCommNet,{}}};
 struct flagcxUniRunnerState {
@@ -235,7 +235,7 @@ class TopologyFallbackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "flagcx.h").write_text(
-                "#pragma once\n#include <cstdint>\nenum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage, flagcxSystemError, flagcxInternalError };\n")
+                "#pragma once\n#include <cstdint>\nenum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage, flagcxSystemError, flagcxInternalError, flagcxInProgress };\n")
             cpp, binary = directory / "fallback.cc", directory / "fallback"
             cpp.write_text(STUBS + algorithms + names + parser + execution_stream + streams + initializer + fused + MAIN)
             compiled = subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",

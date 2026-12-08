@@ -46,6 +46,7 @@ exit:
 }
 
 flagcxResult_t flagcxDeviceSemaphoreBufferPool::grow() {
+  flagcxCountGroupResource(flagcxResourcePoolGrowth);
   if (pending == NULL) {
     int count = flagcxParamSemaphoreBufferPoolCapacity();
     if (count <= 0 || count > INT_MAX - capacity ||
@@ -275,7 +276,9 @@ flagcxResult_t flagcxHostSemaphore::release() {
     if (events[i] == NULL)
       continue;
     {
-      flagcxResult_t cleanupStatus = (deviceAdaptor->eventDestroy(events[i]));
+      flagcxResult_t cleanupStatus =
+          (flagcxCountGroupResource(flagcxResourceEventDestroy),
+           deviceAdaptor->eventDestroy(events[i]));
       FLAGCXCHECK(cleanupStatus);
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
@@ -356,7 +359,9 @@ flagcxResult_t flagcxDeviceSemaphore::release() {
     if (events[i] == NULL)
       continue;
     {
-      flagcxResult_t cleanupStatus = (deviceAdaptor->eventDestroy(events[i]));
+      flagcxResult_t cleanupStatus =
+          (flagcxCountGroupResource(flagcxResourceEventDestroy),
+           deviceAdaptor->eventDestroy(events[i]));
       FLAGCXCHECK(cleanupStatus);
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
@@ -438,12 +443,15 @@ flagcxResult_t flagcxStreamValueSemaphore::release() {
   if (__atomic_load_n(&completionUnsafe, __ATOMIC_ACQUIRE))
     return flagcxInProgress;
   if (completionEvent != NULL) {
-    if (!pollEnd())
+    // State 2 already proves completion, including an unused prepared group.
+    // Retrying event destruction must not re-check its unconsumed counters.
+    if (completionState == 1 && !pollEnd())
       return flagcxInProgress;
     markCompletionDrained();
     {
       flagcxResult_t cleanupStatus =
-          (deviceAdaptor->eventDestroy(completionEvent));
+          (flagcxCountGroupResource(flagcxResourceEventDestroy),
+           deviceAdaptor->eventDestroy(completionEvent));
       FLAGCXCHECK(cleanupStatus);
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
@@ -454,7 +462,9 @@ flagcxResult_t flagcxStreamValueSemaphore::release() {
     if (events[i] == NULL)
       continue;
     {
-      flagcxResult_t cleanupStatus = (deviceAdaptor->eventDestroy(events[i]));
+      flagcxResult_t cleanupStatus =
+          (flagcxCountGroupResource(flagcxResourceEventDestroy),
+           deviceAdaptor->eventDestroy(events[i]));
       FLAGCXCHECK(cleanupStatus);
       if (cleanupStatus == flagcxInProgress)
         return cleanupStatus;
@@ -653,6 +663,7 @@ void flagcxClearStreamValueProbeCache() {
 }
 
 flagcxResult_t flagcxStreamValueBufferPool::grow() {
+  flagcxCountGroupResource(flagcxResourcePoolGrowth);
   Chunk chunk{};
   chunk.capacity = flagcxParamSemaphoreBufferPoolCapacity();
   if (chunk.capacity < 1) {
@@ -746,10 +757,31 @@ void flagcxStreamValueBufferPool::release(uint64_t *signals) {
   assert(false);
 }
 
+flagcxResult_t flagcxStreamValueSemaphore::prepareCompletion() {
+  if (completionEvent != nullptr)
+    return flagcxSuccess;
+  flagcxCountGroupResource(flagcxResourceCompletionEvent);
+  return deviceAdaptor->eventCreate(&completionEvent, flagcxEventDisableTiming);
+}
+
+flagcxResult_t flagcxStreamValueSemaphore::resetPrepared() {
+  if (!isSealed() || completionUnsafe || (completionState != 0 && !pollEnd()))
+    return flagcxInProgress;
+  if (isCancelled())
+    return getNotificationError();
+  prepareNotifications();
+  completionState = 0;
+  counter = static_cast<int>(steps.size());
+  for (auto &step : steps)
+    step.first = 0;
+  __atomic_store_n(signals, uint64_t(0), __ATOMIC_RELEASE);
+  __atomic_store_n(signals + 1, uint64_t(0), __ATOMIC_RELEASE);
+  return flagcxSuccess;
+}
+
 flagcxResult_t
 flagcxStreamValueSemaphore::enqueueCompletion(flagcxStream_t launchStream) {
-  flagcxResult_t result =
-      deviceAdaptor->eventCreate(&completionEvent, flagcxEventDisableTiming);
+  flagcxResult_t result = prepareCompletion();
   if (result != flagcxSuccess)
     return result;
   __atomic_store_n(&completionUnsafe, true, __ATOMIC_RELEASE);

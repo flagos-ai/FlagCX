@@ -8,6 +8,7 @@
 #include "adaptor.h"
 #include "flagcx.h"
 #include "global_comm.h"
+#include "uni_runner_owner.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,11 +30,10 @@ extern struct flagcxRunner *flagcxRunners[];
 // stream drain. Called before communicator teardown frees the runner state.
 struct flagcxFusedInvocationBuffers;
 // Shared completion/rollback helper for the two fused entry points.
-flagcxResult_t
-flagcxFusedFinishInvocation(flagcxResult_t result, bool initialized,
-                            flagcxComm_t comm,
-                            struct flagcxFusedInvocationBuffers *buffers,
-                            flagcxStream_t stream, bool streamWorkMayBePending);
+flagcxResult_t flagcxFusedFinishInvocation(
+    flagcxResult_t result, bool initialized, flagcxComm_t comm,
+    struct flagcxFusedInvocationBuffers *buffers, flagcxStream_t stream,
+    bool streamWorkMayBePending, const uniRunnerHostGuard &owner);
 flagcxResult_t flagcxFusedDrainPendingBuffers(flagcxComm_t comm);
 flagcxResult_t flagcxC2cDrainPendingResources(flagcxComm_t comm);
 

@@ -15,6 +15,7 @@ extern int64_t flagcxP2pBufferSize;
 extern int64_t flagcxP2pChunkSize;
 extern int64_t flagcxP2pChunks;
 size_t computeP2pChunkSize(size_t nbytes);
+void flagcxP2pRefreshPreparedSlots(flagcxProxyOp *op);
 #define FLAGCX_P2P_MAX_STEPS 16
 #define FLAGCX_P2P_MAX_OPS                                                     \
   (FLAGCX_P2P_MAX_STEPS * 2) // Maximum number of concurrent P2P operation pairs

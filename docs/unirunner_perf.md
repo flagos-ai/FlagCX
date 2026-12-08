@@ -368,6 +368,118 @@ endpoint changes, and checks each native INFO import from relative artifact
 paths. It needs no SDK, plugin binary or original CI directory. Real vendor
 graph compatibility and GPU/GDR performance still require hardware CI.
 
+### Prepared groups and execution commands
+
+Topology RingAG, SlicedAR and GroupedAG compile every nonempty DAG P2P group
+before launching RED. Preparation uses the existing group scheduler to preserve
+peer/channel order and operation/step matching, but records no GPU work and
+publishes no proxy operations. Each compiled group owns its semaphore, mapped
+signals, ready/completion events, operation descriptors and stable registration
+bindings. Self copies and empty dependency joins preserve their original
+semantics. Direct P2pAG has a separate prepared all-to-all group and does not
+require RED kernel support.
+
+DAG and prepared P2pAG calls share a communicator-owned host invocation guard.
+The guard remains held through host submission and final cleanup, even when GPU
+streams are temporarily idle. A competing call cannot inspect, replace or destroy
+the active plan. P2pAG reports a busy owner through its existing preparation
+agreement; internal cleanup requires the current guard, while external cleanup
+must acquire its own guard. Failed drains retain their resources for retry.
+This preserves the existing collective ordering requirement; it does not add
+support for concurrent or differently ordered collectives on one communicator.
+
+Stable calls replay a compiled list of flag writes/waits, event waits/records,
+copies and groups. They bypass GroupStart/Send/Recv/GroupEnd construction.
+Each group publishes its operations in scheduler order under one proxy mutex
+acquisition; the existing single progress worker asynchronously advances the
+separate channel/peer connections. Rings, streams, GPU/HCA routing and QP counts
+are unchanged. Posting, polling, data transfer, descriptor reset and completion
+waiting remain inside the measured operation.
+
+A slot becomes reusable only after GPU notifications **and** all accepted
+transport requests retire. The proxy returns prepared descriptors to their owner
+instead of deleting them; ordinary descriptors still use their original deletion
+path. Resource-only preparation seeds both IPC matching keys without advancing
+their counters and does not advance NET generations. Replay claims one fresh
+IPC hash/slot pair and NET generation for each invocation and initializes the
+embedded NET scoreboard in place. Rank-local address/registration changes and
+repeated or failed preparations therefore do not shift the peer's next match. Ready/completion events are re-recorded,
+not recreated. Relay streams/events remain owned by their prepared descriptor
+until plan destruction. Cancellation retains unsafe resources for cleanup retry.
+Prepared groups are released before registrations, relay imports and proxy connections during
+communicator shutdown; partially destroyed plans cannot be replayed.
+Group retirement must return strict success before cache rebinding, rebuilding
+or runtime deletion. `InProgress` retains the old owner and unfinished resources;
+a partially retired plan is excluded from cache hits and host replay. The next
+invocation completes its pending cleanup before creating a new plan. Retrying
+event destruction preserves an existing completion proof, including groups that
+were prepared but never submitted.
+Prepared execution permits one in-flight collective per communicator and waits
+for local completion/retirement before returning.
+
+Buffer A→B→A, shape/settings changes, registration lifecycle changes and replaced
+connectors invalidate the appropriate plan. A caller-stream change rebinds the
+compiled commands without retaining an old borrowed stream wrapper. A default
+stream wrapper is prepared ahead of replay where the adaptor supports it.
+Registration invalidation uses a conservative process-wide epoch; an unrelated
+registration change may rebuild a plan on the next warmup.
+
+P2pAG first agrees on a stack-only status and global preparation decision before
+any rank enters peer-dependent setup. Allocation or ownership errors converge
+on every rank, and only the active flag acquired by that invocation is released.
+Stable replay keeps one control agreement per call. A global cold decision adds
+cleanup, connection and final group-preparation agreements; cache hits participate
+in the same cold phases without rebuilding their groups. Connections are ready
+before task/group construction. Asymmetric half-connections fail before transport
+waits; partial proxy/transport initialization errors are latched on all ranks,
+preventing a one-sided bootstrap retry. A new state owner remains private until
+preparation succeeds, or until retained resources require communicator cleanup.
+IPC registration retries reuse the existing metadata and only count/allocate a
+record when none exists.
+
+New suite manifests require `prepared_groups` evidence for topology DAGs and
+MUSA/PPU P2pAG. Version 1 records group/operation counts, all-rank readiness and
+12 before/after construction counters, in this order:
+
+1. Group builders, P2P tasks, proxy descriptors and semaphores.
+2. Ready events, completion events and event destruction.
+3. Relay resources, transport connections and registrations.
+4. Semaphore pool growth and IBRC QP creation.
+
+Every rank must observe equal before/after counters and fully retired groups;
+otherwise the suite fails. The offline checker validates the same evidence and
+continues accepting older schema-v2 artifacts that did not require it. Counters
+cover FlagCX-controlled resources, including proxy retirement threads; vendor
+internal allocations and active asynchronous request handles are outside this
+claim.
+
+Independent INFO diagnostics add `PREPARED_OP`, `NET_ENDPOINT`, `IBRC_QP` and
+`IBRC_QP_DATA` records. Together they associate rank/channel/peer/direction with
+connector/netComm, local HCA/port, QP index/count and local/remote QPN, including
+first data-lane use. Interpret QPNs within their HCA/port and process identity;
+BAREX/vendor transports may not expose IBRC QP details. Formal timing keeps
+library logs disabled. Actual overlap, correctness and performance changes must
+be verified on MUSA/PPU hardware, using the same machine and full 64 KiB–4 GiB
+configuration as the baseline.
+
+CPU regression (requires the repository's nlohmann JSON headers):
+
+```bash
+FLAGCX_TEST_JSON_INCLUDE=/path/to/json/single_include \
+  python3 -m unittest discover -s test/script -p 'test_unirunner_prepared*.py'
+```
+
+The production-code harness runs 20 warmups plus 100 stable replays without
+CPU/event allocation or registration growth, and covers delayed GPU/request
+retirement, stale notifications, cancelled prefixes, legacy deletion, P2pAG
+A→B→A/shape/registration changes, compiled copy/RED/join dependencies and caller
+stream rebinding. The matching tests execute production preparation on both
+endpoints, including single-end rebuild/failure, multiple peers/channels and
+legacy/prepared interleaving. A separate two-rank bootstrap simulation tests
+root/non-root OOM, busy owners, global cold decisions, setup failures, retries
+and the single steady-state control agreement. `FLAGCX_TEST_ASAN=1` enables
+AddressSanitizer for these harnesses.
+
 ### UniRunner connection preparation
 
 Topology RingAG, SlicedAR and GroupedAG retain one prepared runtime per
@@ -376,7 +488,9 @@ instance, streams, completion events, RED FIFO and scratch capacity. A changed
 key or binding rebuilds the instance and prepares registrations for the new
 addresses. Only one synchronous invocation may be active per communicator.
 Communicator teardown drains owned streams before release; a failed drain retains
-resources for retry. IpcRingAR and direct P2pAG keep their existing lifecycle.
+resources for retry. IpcRingAR keeps its existing lifecycle. Direct P2pAG also
+retains a prepared group when stream-value notifications are supported; outer
+public groups and devices without that capability use the legacy P2pAG path.
 
 RingAG and SlicedAR allocate a communication stream and final completion event
 per explicit nonzero channel. An input-ready event orders caller work before

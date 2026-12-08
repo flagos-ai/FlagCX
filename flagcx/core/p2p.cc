@@ -1,6 +1,7 @@
 #include "p2p.h"
 #include "adaptor.h"
 #include "comm.h"
+#include "group_resource.h"
 #include "info.h"
 #include "net_transport.h"
 #include "onesided.h"
@@ -10,6 +11,7 @@
 #include <cassert>
 #include <map>
 #include <mutex>
+#include <new>
 #include <sched.h>  // for sched_yield
 #include <string.h> // for memcpy
 #include <time.h>
@@ -185,6 +187,31 @@ static inline void resetSlot(flagcxP2pSyncSlot *slotPtr,
   }
 }
 
+static flagcxResult_t reserveScopedP2pSlots(int rank, int peer, size_t bytes,
+                                            flagcxDataType_t dtype,
+                                            uintptr_t scope) {
+  std::lock_guard<std::mutex> lock(p2pOpHashMutex);
+  try {
+    p2pOpHashMap.try_emplace({scope, makeKey(rank, peer, bytes, dtype)}, 0, 0);
+    p2pOpHashMap.try_emplace({scope, makeKey(peer, rank, bytes, dtype)}, 0, 0);
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  }
+  return flagcxSuccess;
+}
+
+void flagcxP2pRefreshPreparedSlots(flagcxProxyOp *op) {
+  const int isRecv = op->pattern == flagcxPatternRecv;
+  setScopedP2pSlotInfo(op->rank, op->root, op->nbytes,
+                       static_cast<flagcxDataType_t>(op->dtype), isRecv,
+                       &op->args.p2pOpHash, &op->args.p2pSlotIdx,
+                       reinterpret_cast<uintptr_t>(op->connection));
+  setScopedP2pSlotInfo(op->root, op->rank, op->nbytes,
+                       static_cast<flagcxDataType_t>(op->dtype), !isRecv,
+                       &op->args.p2pPeerOpHash, &op->args.p2pPeerSlotIdx,
+                       reinterpret_cast<uintptr_t>(op->connection));
+}
+
 flagcxResult_t flagcxP2pPrepareProxyOp(struct flagcxHeteroComm *comm,
                                        struct flagcxProxyOp *op, void *buffer,
                                        size_t size, int peer,
@@ -198,12 +225,16 @@ flagcxResult_t flagcxP2pPrepareProxyOp(struct flagcxHeteroComm *comm,
   op->args.chunkSteps = (size + op->args.chunkSize - 1) / op->args.chunkSize;
   op->args.sendStepMask = flagcxP2pChunks - 1;
   op->args.p2pPlan = flagcxP2pPlanPending;
-  setScopedP2pSlotInfo(comm->rank, peer, size, dtype, isRecv,
-                       &op->args.p2pOpHash, &op->args.p2pSlotIdx,
-                       reinterpret_cast<uintptr_t>(op->connection));
-  setScopedP2pSlotInfo(peer, comm->rank, size, dtype, !isRecv,
-                       &op->args.p2pPeerOpHash, &op->args.p2pPeerSlotIdx,
-                       reinterpret_cast<uintptr_t>(op->connection));
+  const auto scope = reinterpret_cast<uintptr_t>(op->connection);
+  if (op->prepareMode == flagcxProxyPrepareMode::Resources) {
+    FLAGCXCHECK(reserveScopedP2pSlots(comm->rank, peer, size, dtype, scope));
+  } else {
+    setScopedP2pSlotInfo(comm->rank, peer, size, dtype, isRecv,
+                         &op->args.p2pOpHash, &op->args.p2pSlotIdx, scope);
+    setScopedP2pSlotInfo(peer, comm->rank, size, dtype, !isRecv,
+                         &op->args.p2pPeerOpHash, &op->args.p2pPeerSlotIdx,
+                         scope);
+  }
 
   int peerRanks[] = {peer};
   uintptr_t regOffset = 0;
@@ -1242,8 +1273,10 @@ p2pRegisterBuffer(flagcxHeteroComm *comm, const void *userbuff, size_t buffsize,
       ipcExpInfo.allocationSize = allocationSize;
 
       struct flagcxIpcRegInfo *newInfo = existingInfo;
-      if (newInfo == NULL)
+      if (newInfo == NULL) {
+        flagcxCountGroupResource(flagcxResourceRegistration);
         newInfo = (flagcxIpcRegInfo *)calloc(1, sizeof(flagcxIpcRegInfo));
+      }
       if (newInfo == NULL) {
         ret = flagcxSystemError;
         goto fail;

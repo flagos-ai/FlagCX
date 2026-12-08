@@ -183,7 +183,16 @@ struct flagcxProxyArgs {
   union flagcxProxyOpSpecifics specifics;
 };
 
+enum class flagcxProxyPrepareMode { Invocation, Resources };
+
 struct flagcxProxyOp {
+  // Resource compilation must not advance either endpoint's invocation order.
+  flagcxProxyPrepareMode prepareMode = flagcxProxyPrepareMode::Invocation;
+  // Only the owning prepared plan deletes these descriptors. Published slots
+  // become reusable at the proxy's final access, after transport AND GPU
+  // retire.
+  bool prepared = false;
+  bool preparedRetired = true;
   bool retirementCounted = false;
   struct flagcxProxyConnection *connection;
   ssize_t nbytes;
@@ -225,6 +234,16 @@ struct flagcxProxyOp {
   int selfCopy = 0;
   void *relaySendState = NULL;
 };
+
+inline void flagcxProxyReleaseOp(flagcxProxyOp *op) {
+  if (op->prepared) {
+    op->next = nullptr;
+    op->enqNext = nullptr;
+    __atomic_store_n(&op->preparedRetired, true, __ATOMIC_RELEASE);
+  } else {
+    delete op;
+  }
+}
 
 #define FLAGCX_MAX_NETDEVS 128
 
@@ -506,6 +525,9 @@ void *flagcxProxyService(void *args);
 flagcxResult_t flagcxProxySaveOp(struct flagcxHeteroComm *comm,
                                  struct flagcxProxyOp *proxyOp,
                                  bool *justInquire = NULL);
+flagcxResult_t flagcxProxySavePreparedOps(flagcxHeteroComm_t comm,
+                                          flagcxProxyOp *const *ops,
+                                          size_t count);
 flagcxResult_t flagcxProxyScratchReady(struct flagcxHeteroComm *comm);
 flagcxResult_t flagcxProxyTransportReady(struct flagcxHeteroComm *comm);
 

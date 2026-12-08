@@ -60,6 +60,9 @@ def measurement_log(run):
         value['resource_reuse'] = dict(ready=True, ranks=8, lanes=0 if run['selector']==7 else
             (7 if run['device_profile']=='mtlink' else 3) if run['selector']==4 and run['topology']=='intra' else 4,
             before=[1,9,9,1,1],after=[1,9,9,1,1])
+    if run.get('prepared_groups'):
+        value['prepared_groups'] = dict(version=1, ready=True, ranks=8, groups=28, ops=56,
+                                        before=[1]*12, after=[1]*12)
     row = f"Comm size: {run['comm_bytes']} bytes; Elapsed time: {value['elapsed_sec']:.6f} sec; Algo bandwidth: {value['algo_bw_gbs']:.6f} GB/s; Bus bandwidth: {value['bus_bw_gbs']:.6f} GB/s"
     return ranks + "\n" + row + "\nFLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
 
@@ -81,6 +84,36 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
             value=json.loads(text.split('FLAGCX_PERF_RESULT ',1)[1]);mutate(value)
             bad=text.split('FLAGCX_PERF_RESULT ',1)[0]+'FLAGCX_PERF_RESULT '+json.dumps(value)+'\n'
             with self.assertRaises(ValueError):checker.validate_measurement(run,bad)
+
+    def test_prepared_groups_require_retirement_and_all_resource_counters(self):
+        plan = matrix.make_manifest('mthreads', self.config('mthreads'), 'smoke')
+        for selector in (4, 6, 7, 8):
+            run = next(r for r in plan['runs'] if r['selector'] == selector)
+            self.assertTrue(run['prepared_groups'])
+            text = measurement_log(run)
+            for mutate in (
+                lambda v: v.pop('prepared_groups'),
+                lambda v: v['prepared_groups'].update(ready=False),
+                lambda v: v['prepared_groups'].update(ranks=True),
+                lambda v: v['prepared_groups'].update(version=True),
+                lambda v: v['prepared_groups'].update(groups=0),
+                lambda v: v['prepared_groups'].update(ops=True),
+                lambda v: v['prepared_groups'].update(before=[1]*11),
+                lambda v: v['prepared_groups']['after'].__setitem__(2, True),
+                lambda v: v['prepared_groups']['after'].__setitem__(4, 2),
+                lambda v: v['prepared_groups']['after'].__setitem__(8, 2),
+                lambda v: v['prepared_groups']['after'].__setitem__(11, 2)):
+                value = json.loads(text.split('FLAGCX_PERF_RESULT ', 1)[1])
+                mutate(value)
+                damaged = text.split('FLAGCX_PERF_RESULT ', 1)[0] + 'FLAGCX_PERF_RESULT ' + json.dumps(value)
+                with self.assertRaises(ValueError):
+                    checker.validate_measurement(run, damaged)
+        # Old downloaded v2 artifacts remain independently checkable.
+        old = dict(run)
+        old.pop('prepared_groups')
+        value = json.loads(text.split('FLAGCX_PERF_RESULT ', 1)[1])
+        value.pop('prepared_groups')
+        checker.validate_measurement(old, text.split('FLAGCX_PERF_RESULT ', 1)[0] + 'FLAGCX_PERF_RESULT ' + json.dumps(value))
 
     def config(self, platform="cuda"):
         return yaml.safe_load((ROOT / f".github/configs/{platform}.yml").read_text())["unirunner_perf"]

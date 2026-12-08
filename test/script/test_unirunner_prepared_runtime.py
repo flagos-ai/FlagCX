@@ -1,6 +1,7 @@
 """Exercise production cache/lifetime/stream helpers with a CPU adaptor."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,8 @@ typedef struct { unsigned long bits[16]; } cpu_set_t;
 #include <cstring>
 #include <set>
 #include <vector>
+#include <atomic>
+#include <thread>
 #undef TRACE
 #undef WARN
 #define TRACE(...) do{}while(0)
@@ -31,8 +34,8 @@ void* failSync=nullptr;
 flagcxResult_t syncFailure=flagcxSystemError;
 int materializations=0,allocations=0;
 int fifoAllocations=0,occupancyQueries=0;
-bool failAlias=false;
-flagcxResult_t setDevice(int){return flagcxSuccess;}
+bool failAlias=false,failSetDevice=false;
+flagcxResult_t setDevice(int){return failSetDevice?flagcxSystemError:flagcxSuccess;}
 flagcxResult_t createStream(flagcxStream_t*p){*p=(flagcxStream_t)malloc(1);streams.insert(*p);return flagcxSuccess;}
 flagcxResult_t destroyStream(flagcxStream_t p){assert(streams.erase(p)==1);free(p);return flagcxSuccess;}
 flagcxResult_t syncStream(flagcxStream_t p){return p==failSync&&p!=nullptr?syncFailure:flagcxSuccess;}
@@ -60,6 +63,16 @@ flagcxResult_t populateUniRunnerStaticRedTriggers(uniRunnerDagNode*,size_t,const
  for(size_t i=0;i<count*sizeof(flagcxReduceTrigger);++i)assert(bytes[i]==0);
  memset(triggers,0x5a,count*sizeof(flagcxReduceTrigger));*out=count;if(net)*net=0;return flagcxSuccess;}
 flagcxResult_t flagcxProxyScratchReady(flagcxHeteroComm_t){return flagcxSuccess;}
+struct flagcxPreparedGroup {
+ int id;flagcxResult_t poll=flagcxSuccess,destruction=flagcxSuccess;
+};
+std::vector<int> destroyedGroups;
+flagcxResult_t flagcxPreparedGroupPoll(flagcxPreparedGroup*p){return p?p->poll:flagcxSuccess;}
+flagcxResult_t flagcxPreparedGroupDestroy(flagcxPreparedGroup**p){
+ if(!*p)return flagcxSuccess;
+ if((*p)->destruction!=flagcxSuccess)return (*p)->destruction;
+ destroyedGroups.push_back((*p)->id);delete *p;*p=nullptr;return flagcxSuccess;
+}
 static flagcxResult_t releaseUniRunnerIpcRingInvocation(flagcxUniRunnerState*){return flagcxSuccess;}
 void destroyUniRunnerDagExecutionPlan(uniRunnerDagExecutionPlan*p){*p={};}
 flagcxResult_t loadUniRunnerDagBuilderConfig(uint64_t*s,uint64_t*r,uint64_t*b){*s=4;*r=1;*b=1024;return flagcxSuccess;}
@@ -106,7 +119,8 @@ int main(){
  uniRunnerDagRuntimeBindings binding{};binding.inputBase=a;binding.inputBytes=64;
  uint64_t before[5],after[5];bool ready=false;int lanes=0;void*scratch=nullptr;
  for(int i=0;i<20;++i){
-  assert(initUniRunner(&comm,caller,true)==flagcxSuccess);
+  uniRunnerHostGuard owner(state.hostOwner);
+  assert(initUniRunner(&comm,caller,owner,true)==flagcxSuccess);
   state.prepared->laneStreams=true;
   assert(reserveUniRunnerScratch(&state,64,&scratch)==flagcxSuccess);
   bool hit=false;assert(tryLoadCachedUniRunnerDag(&state,key,binding,&hit)==flagcxSuccess && hit);
@@ -120,7 +134,7 @@ int main(){
   assert(waits.back().second==input);
   assert(joinPreparedUniRunner(&state)==flagcxSuccess);
   assert(waits.back().first==caller && waits.back().second==state.prepared->done[2]);
-  assert(finishUniRunnerInvocation(&comm,flagcxSuccess)==flagcxSuccess);
+  assert(finishUniRunnerInvocation(&comm,flagcxSuccess,owner)==flagcxSuccess);
   if(i==0)assert(flagcxUniRunnerResourceSnapshot(&comm,before,&ready,&lanes)==flagcxSuccess);
  }
  assert(materializations==1 && allocations==1);
@@ -130,18 +144,76 @@ int main(){
  assert(flagcxUniRunnerResourceSnapshot(&comm,after,&ready,&lanes)==flagcxSuccess && ready && lanes==2);
  for(int i=0;i<5;++i)assert(before[i]==after[i]);
  // A nested invocation cannot reset buffers currently owned by a live call.
- assert(initUniRunner(&comm,caller,true)==flagcxSuccess);
- assert(initUniRunner(&comm,caller,true)==flagcxInvalidUsage);
- assert(finishUniRunnerInvocation(&comm,flagcxSuccess)==flagcxSuccess);
+ {uniRunnerHostGuard owner(state.hostOwner);
+ assert(initUniRunner(&comm,caller,owner,true)==flagcxSuccess);
+ {uniRunnerHostGuard rejected(state.hostOwner);
+ assert(!rejected);
+ assert(initUniRunner(&comm,caller,rejected,true)==flagcxInvalidUsage);
+ assert(cleanupUniRunner(&comm)==flagcxInvalidUsage);
+ assert(releaseUniRunnerPreparedGroups(&state)==flagcxInvalidUsage);
+ assert(state.prepared->active && state.hostOwner==1);}
+ assert(finishUniRunnerInvocation(&comm,flagcxSuccess,owner)==flagcxSuccess);
+ }
+ // P2pAG owns the same stable word: a DAG entry and external cleanup lose
+ // before touching a live P2P owner, even when all GPU streams are idle.
+ {
+  std::atomic<bool> parked{false},resume{false};
+  auto kept=state.prepared;const auto oldStreams=streams.size(),oldEvents=events.size();
+  std::thread p2p([&]{
+   uniRunnerHostGuard host(state.hostOwner);assert(host);
+   state.preparedP2p=new uniRunnerPreparedP2p();state.preparedP2p->active=true;
+   parked=true;while(!resume.load())std::this_thread::yield();
+   assert(state.preparedP2p->active && state.prepared==kept);
+   delete state.preparedP2p;state.preparedP2p=nullptr;
+  });
+  while(!parked.load())std::this_thread::yield();
+  {uniRunnerHostGuard rejected(state.hostOwner);
+   assert(!rejected && initUniRunner(&comm,caller,rejected,true)==flagcxInvalidUsage);
+   assert(cleanupUniRunner(&comm)==flagcxInvalidUsage);
+   assert(releaseUniRunnerPreparedGroups(&state)==flagcxInvalidUsage);
+   assert(state.prepared==kept && state.preparedP2p->active);
+   assert(streams.size()==oldStreams && events.size()==oldEvents);
+  }
+  assert(state.hostOwner==1);resume=true;p2p.join();assert(state.hostOwner==0);
+ }
+ // Initialization failure unwinds only this host lease and retains the cache.
+ {
+  auto kept=state.prepared;failSetDevice=true;
+  auto attempt=[&]{uniRunnerHostGuard host(state.hostOwner);
+   return initUniRunner(&comm,caller,host,true);};
+  assert(attempt()==flagcxSystemError && state.hostOwner==0 && state.prepared==kept);
+  failSetDevice=false;
+  uint32_t foreign=0;uniRunnerHostGuard wrong(foreign);
+  assert(cleanupUniRunnerOwned(&comm,wrong)==flagcxInvalidUsage && state.prepared==kept);
+ }
  // Changing bindings must not replay stale user addresses (A -> B -> A).
  for(auto input:{b,a}){
-  assert(initUniRunner(&comm,caller,true)==flagcxSuccess);binding.inputBase=input;bool hit=false;
+  uniRunnerHostGuard owner(state.hostOwner);
+  assert(initUniRunner(&comm,caller,owner,true)==flagcxSuccess);binding.inputBase=input;bool hit=false;
   assert(tryLoadCachedUniRunnerDag(&state,key,binding,&hit)==flagcxSuccess);
   assert(state.dagNodes[0].nodeData.p2p.ops[0].addr==input);
-  assert(finishUniRunnerInvocation(&comm,flagcxSuccess)==flagcxSuccess);
+  assert(finishUniRunnerInvocation(&comm,flagcxSuccess,owner)==flagcxSuccess);
  }
  assert(materializations==3 && allocations==1);
  assert(oldCompiled.expired());
+ // Cleanup cannot invalidate commands retained by a paused DAG submitter.
+ {
+  std::atomic<bool> parked{false},resume{false};
+  std::thread dag([&]{
+   uniRunnerHostGuard host(state.hostOwner);assert(host);
+   assert(initUniRunner(&comm,caller,host,true)==flagcxSuccess);
+   state.prepared->commands.push_back({uniRunnerHostCommandType::Write,caller,true});
+   const auto &command=state.prepared->commands.back();
+   parked=true;while(!resume.load())std::this_thread::yield();
+   assert(command.type==uniRunnerHostCommandType::Write && command.stream==caller);
+   state.prepared->commands.clear();
+   assert(finishUniRunnerInvocation(&comm,flagcxSuccess,host)==flagcxSuccess);
+  });
+  while(!parked.load())std::this_thread::yield();
+  assert(cleanupUniRunner(&comm)==flagcxInvalidUsage);
+  assert(state.prepared->commands.size()==1 && state.prepared->active);
+  resume=true;dag.join();assert(state.hostOwner==0 && !state.prepared->active);
+ }
  // Persistent RED FIFO allocation survives repeated calls, while control and
  // trigger bytes are reset before repopulation; query occupancy only once.
  state.dagPlan.numRedNodes=2;state.dagPlan.numRedTasks=2;
@@ -164,18 +236,20 @@ int main(){
  assert(prepareStaticRedExecution(&hetero,&schedule,&triggers,&blocks)==flagcxSuccess);
  assert(fifoAllocations==2 && occupancyQueries==1);
  // Shape/runtime changes rebuild, while reusable scratch capacity is explicit.
- assert(initUniRunner(&comm,caller,true)==flagcxSuccess);key.count=32;bool hit=false;
+ {uniRunnerHostGuard owner(state.hostOwner);
+ assert(initUniRunner(&comm,caller,owner,true)==flagcxSuccess);key.count=32;bool hit=false;
  assert(tryLoadCachedUniRunnerDag(&state,key,binding,&hit)==flagcxSuccess);
  assert(materializations==4);
  assert(reserveUniRunnerScratch(&state,128,&scratch)==flagcxSuccess && allocations==2);
- assert(finishUniRunnerInvocation(&comm,flagcxSuccess)==flagcxSuccess);
+ assert(finishUniRunnerInvocation(&comm,flagcxSuccess,owner)==flagcxSuccess);
+ }
  // Failed drain retains every object instead of freeing data still in use.
  auto kept=state.prepared;auto streamCount=streams.size(),eventCount=events.size();
  failSync=state.prepared->streams[1];
- assert(cleanupUniRunner(&comm)==flagcxSystemError);
+ assert(cleanupUniRunner(&comm)==flagcxSystemError && state.hostOwner==0);
  assert(state.prepared==kept && streams.size()==streamCount && events.size()==eventCount && !memory.empty());
  syncFailure=flagcxInProgress;
- assert(cleanupUniRunner(&comm)==flagcxInProgress);
+ assert(cleanupUniRunner(&comm)==flagcxInProgress && state.hostOwner==0);
  assert(state.prepared==kept && streams.size()==streamCount && events.size()==eventCount);
  failSync=nullptr;
  assert(cleanupUniRunner(&comm)==flagcxSuccess && state.prepared==nullptr);
@@ -186,15 +260,25 @@ int main(){
 
 
 def function(source, start):
-    index = source.index(start)
+    pattern = "".join(re.escape(c) + r"\s*" for c in start if not c.isspace())
+    match = re.search(pattern, source)
+    if match is None:
+        raise AssertionError("Production function missing: " + start)
+    index = match.start()
     return source[index:source.index('\n}', index)+2]
 
 
 class PreparedRuntimeTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
     def test_actual_runtime_reuses_resources_rebinds_and_preserves_failed_drain(self):
+        self.compile_runtime(HARNESS, MAIN)
+
+    def compile_runtime(self, harness, main, extra_functions=()):
         source=(ROOT/'flagcx/runner/uni_runner_impl.cc').read_text()
         pieces=[function(source, start) for start in (
+            'static flagcxResult_t retirePreparedUniRunnerP2p(',
+            'static flagcxResult_t retirePreparedUniRunnerGroups(',
+            'flagcxResult_t releaseUniRunnerPreparedGroups(',
             'static flagcxResult_t cleanupDagScheduler(flagcxUniRunnerState *runnerState) {',
             'static inline flagcxStream_t\ngetDagNodeExecutionStream(',
             'static flagcxResult_t tryLoadCachedUniRunnerDag(',
@@ -204,8 +288,10 @@ class PreparedRuntimeTest(unittest.TestCase):
             'flagcxResult_t finishUniRunnerInvocation(',
             'flagcxResult_t flagcxUniRunnerResourceSnapshot(',
             'flagcxResult_t cleanupUniRunner(flagcxComm_t comm) {',
+            'flagcxResult_t cleanupUniRunnerOwned(',
             'static flagcxResult_t beginPreparedUniRunner(',
             'static flagcxResult_t joinPreparedUniRunner(')]
+        pieces.extend(function(source, name) for name in extra_functions)
         start = source.index('static flagcxResult_t\nprepareStaticRedExecution(')
         end = source.index('\nstatic void preserveFirstUniRunnerError', start)
         pieces.append('#define COMPILE_KERNEL_HOST\n#define USE_MUSA_ADAPTOR\n' + source[start:end])
@@ -216,8 +302,11 @@ class PreparedRuntimeTest(unittest.TestCase):
         includes.append(str(json_include))
         with tempfile.TemporaryDirectory() as tmp:
             tmp=Path(tmp);cpp=tmp/'prepared.cc';exe=tmp/'prepared'
-            cpp.write_text(HARNESS+'\n'.join(pieces)+MAIN)
-            result=subprocess.run(['c++','-std=c++17',*[x for p in includes for x in ('-I',p)],str(cpp),'-o',str(exe)],capture_output=True,text=True)
+            cpp.write_text(harness+'\n'.join(pieces)+main)
+            command=['c++','-std=c++17','-pthread',*[x for p in includes for x in ('-I',p)],str(cpp),'-o',str(exe)]
+            if os.environ.get('FLAGCX_TEST_ASAN'):
+                command[1:1]=['-fsanitize=address','-g']
+            result=subprocess.run(command,capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             result=subprocess.run([str(exe)],capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)

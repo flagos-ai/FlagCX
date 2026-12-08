@@ -220,6 +220,9 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
                                      output_bytes=size, buffer="out-of-place", registration=0,
                                      **algorithm))
                     runs[-1]['prepared_resources'] = bool(profiles and runner == 'uni' and selector in (4, 6, 7))
+                    runs[-1]['prepared_groups'] = bool(
+                        runner == 'uni' and (runs[-1]['prepared_resources'] or
+                                             (selector == 8 and platform in ('mthreads', 'ppu'))))
     if not runs:
         raise ValueError(f"{platform} has no runnable algorithms for the requested topology")
     resolved = config.get("resolved_network_binding")

@@ -335,6 +335,8 @@ struct flagcxIbRetransState {
 
 struct flagcxIbQp {
   struct ibv_qp *qp;
+  uint32_t remoteQpn;
+  bool dataUsed;
   int devIndex;
   int remDevIdx;
 };

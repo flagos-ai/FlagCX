@@ -1,6 +1,7 @@
 #include "adaptor.h"
 #include "bootstrap.h"
 #include "comm.h"
+#include "group_resource.h"
 #include "info.h"
 #include "net.h"
 #include "p2p.h"
@@ -127,6 +128,29 @@ flagcxGetRelayImport(struct flagcxHeteroComm *comm, int proxyRank,
     free(entry);
   }
   pthread_mutex_unlock(&state->relayImportMutex);
+  return result;
+}
+
+flagcxResult_t flagcxTransportResetPreparedProxyOp(flagcxProxyOp *op) {
+  if (op->selfCopy || op->root == op->rank)
+    return flagcxSuccess;
+  if (op->connection == nullptr)
+    return flagcxInternalError;
+  if (op->connection->transport == TRANSPORT_P2P) {
+    flagcxP2pRefreshPreparedSlots(op);
+    return flagcxSuccess;
+  }
+  if (op->connection->transport != TRANSPORT_NET)
+    return flagcxNotSupported;
+  const int src = op->pattern == flagcxPatternRecv ? op->root : op->rank;
+  const int dst = op->pattern == flagcxPatternRecv ? op->rank : op->root;
+  const uint64_t generation =
+      __atomic_add_fetch(&op->connection->collGeneration, 1, __ATOMIC_RELAXED);
+  flagcxResult_t result = flagcxCollProxyTransportInit(
+      &op->args.collTransport, static_cast<uint32_t>(op->args.sendStepMask + 1),
+      generation, flagcxCollProxyOrderingKey(op->channelId, src, dst),
+      op->channelId == 0 ? 0 : FLAGCX_NET_SUBMIT_INDEPENDENT);
+  op->args.collTransport.laneMask = &op->connection->collDataLaneMask;
   return result;
 }
 
@@ -517,6 +541,7 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
                comm->rank, peer, c);
           FLAGCXCHECK(waitForProxyConnect(comm, conn));
         }
+        flagcxCountGroupResource(flagcxResourceConnection);
         comm->channels[c].peers[peer]->recv[0].connected = 1;
         comm->connectRecv[peer] ^= (1UL << c);
       }
@@ -580,6 +605,7 @@ flagcxResult_t flagcxTransportP2pSetup(struct flagcxHeteroComm *comm,
                  conn->proxyConn.tpRank, c, import->capacity);
           }
         }
+        flagcxCountGroupResource(flagcxResourceConnection);
         comm->channels[c].peers[peer]->send[0].connected = 1;
         comm->connectSend[peer] ^= (1UL << c);
       }

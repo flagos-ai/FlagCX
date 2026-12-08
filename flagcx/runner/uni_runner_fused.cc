@@ -20,11 +20,15 @@ int64_t flagcxParamUniRunnerGroupSize();
 FLAGCX_PARAM(UniRunnerGemmKSlices, "UNIRUNNER_GEMM_KSLICES", 1);
 FLAGCX_PARAM(UniRunnerGemmWorkersPerStep, "UNIRUNNER_GEMM_WORKERS_PER_STEP", 0);
 
-extern "C" flagcxResult_t flagcxFusedDrainPendingBuffers(flagcxComm_t comm) {
+static flagcxResult_t
+drainUniRunnerFusedBuffersOwned(flagcxComm_t comm,
+                                const uniRunnerHostGuard &owner) {
   if (comm == nullptr || comm->heteroComm == nullptr ||
       comm->heteroComm->proxyState == nullptr)
     return flagcxSuccess;
   auto *state = &comm->heteroComm->proxyState->uniRunnerState;
+  if (!owner.owns(state->hostOwner))
+    return flagcxInvalidUsage;
   if (state->pendingFusedBuffers == nullptr)
     return flagcxSuccess;
   {
@@ -47,7 +51,7 @@ extern "C" flagcxResult_t flagcxFusedDrainPendingBuffers(flagcxComm_t comm) {
        node = node->next)
     needsRunnerCleanup |= node->runnerCleanupPending;
   flagcxResult_t cleanupResult =
-      needsRunnerCleanup ? cleanupUniRunner(comm) : flagcxSuccess;
+      needsRunnerCleanup ? cleanupUniRunnerOwned(comm, owner) : flagcxSuccess;
 
   if (cleanupResult != flagcxSuccess)
     return cleanupResult;
@@ -92,6 +96,17 @@ extern "C" flagcxResult_t flagcxFusedDrainPendingBuffers(flagcxComm_t comm) {
     }
   }
   return result;
+}
+
+extern "C" flagcxResult_t flagcxFusedDrainPendingBuffers(flagcxComm_t comm) {
+  if (comm == nullptr || comm->heteroComm == nullptr ||
+      comm->heteroComm->proxyState == nullptr)
+    return flagcxSuccess;
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(state.hostOwner);
+  if (!owner)
+    return flagcxInvalidUsage;
+  return drainUniRunnerFusedBuffersOwned(comm, owner);
 }
 
 namespace {
@@ -572,12 +587,12 @@ static flagcxResult_t validateCommon(const void *input, const void *weight,
 flagcxResult_t flagcxFusedFinishInvocation(
     flagcxResult_t res, bool initialized, flagcxComm_t comm,
     flagcxFusedInvocationBuffers *buffers, flagcxStream_t stream,
-    bool streamWorkMayBePending) {
+    bool streamWorkMayBePending, const uniRunnerHostGuard &owner) {
   if (buffers == NULL)
     return res;
   bool drained = true;
   if (initialized) {
-    flagcxResult_t cleanupRes = cleanupUniRunner(comm);
+    flagcxResult_t cleanupRes = cleanupUniRunnerOwned(comm, owner);
     if (res == flagcxSuccess)
       res = cleanupRes;
     drained = cleanupRes == flagcxSuccess;
@@ -654,8 +669,11 @@ flagcxResult_t flagcxAllGatherGemm(const void *input, const void *weight,
   INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=%d",
        static_cast<int>(algorithm));
 
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(state.hostOwner);
   flagcxFusedInvocationBuffers *buffers = nullptr;
-  res = flagcxFusedDrainPendingBuffers(comm);
+  res =
+      owner ? drainUniRunnerFusedBuffersOwned(comm, owner) : flagcxInvalidUsage;
   if (res == flagcxSuccess)
     res = flagcxCalloc(&buffers, 1);
   size_t slices = 0;
@@ -714,14 +732,14 @@ flagcxResult_t flagcxAllGatherGemm(const void *input, const void *weight,
   if (agreement != flagcxSuccess || commonPrepare != flagcxSuccess)
     return flagcxFusedFinishInvocation(
         agreement != flagcxSuccess ? agreement : commonPrepare, false, comm,
-        buffers, stream, workspaceStreamWork);
+        buffers, stream, workspaceStreamWork, owner);
 
   void *workspace = buffers->workspace;
   char *counterBase = static_cast<char *>(workspace) + counterOffset;
 
   void *dslCounters = nullptr;
   bool initialized = false;
-  res = initUniRunner(comm, stream);
+  res = initUniRunner(comm, stream, owner);
   if (res == flagcxSuccess) {
     initialized = true;
     flagcxUniRunnerState *runnerState =
@@ -759,10 +777,10 @@ flagcxResult_t flagcxAllGatherGemm(const void *input, const void *weight,
   if (agreement != flagcxSuccess || commonPrepare != flagcxSuccess)
     return flagcxFusedFinishInvocation(
         agreement != flagcxSuccess ? agreement : commonPrepare, initialized,
-        comm, buffers, NULL, false);
+        comm, buffers, NULL, false, owner);
   res = runUniRunner(comm, true);
   return flagcxFusedFinishInvocation(res, initialized, comm, buffers, NULL,
-                                     false);
+                                     false, owner);
 }
 
 flagcxResult_t flagcxGemmReduceScatter(const void *input, const void *weight,
@@ -795,8 +813,11 @@ flagcxResult_t flagcxGemmReduceScatter(const void *input, const void *weight,
   INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=%d",
        static_cast<int>(algorithm));
 
+  auto &state = comm->heteroComm->proxyState->uniRunnerState;
+  uniRunnerHostGuard owner(state.hostOwner);
   flagcxFusedInvocationBuffers *buffers = nullptr;
-  res = flagcxFusedDrainPendingBuffers(comm);
+  res =
+      owner ? drainUniRunnerFusedBuffersOwned(comm, owner) : flagcxInvalidUsage;
   if (res == flagcxSuccess)
     res = flagcxCalloc(&buffers, 1);
   size_t slices = 0;
@@ -857,14 +878,14 @@ flagcxResult_t flagcxGemmReduceScatter(const void *input, const void *weight,
   if (agreement != flagcxSuccess || commonPrepare != flagcxSuccess)
     return flagcxFusedFinishInvocation(
         agreement != flagcxSuccess ? agreement : commonPrepare, false, comm,
-        buffers, stream, workspaceStreamWork);
+        buffers, stream, workspaceStreamWork, owner);
 
   void *workspace = buffers->workspace;
   char *counterBase = static_cast<char *>(workspace) + counterOffset;
 
   void *dslCounters = nullptr;
   bool initialized = false;
-  res = initUniRunner(comm, stream);
+  res = initUniRunner(comm, stream, owner);
   if (res == flagcxSuccess) {
     initialized = true;
     flagcxUniRunnerState *runnerState =
@@ -910,8 +931,8 @@ flagcxResult_t flagcxGemmReduceScatter(const void *input, const void *weight,
   if (agreement != flagcxSuccess || commonPrepare != flagcxSuccess)
     return flagcxFusedFinishInvocation(
         agreement != flagcxSuccess ? agreement : commonPrepare, initialized,
-        comm, buffers, NULL, false);
+        comm, buffers, NULL, false, owner);
   res = runUniRunner(comm, true);
   return flagcxFusedFinishInvocation(res, initialized, comm, buffers, NULL,
-                                     false);
+                                     false, owner);
 }

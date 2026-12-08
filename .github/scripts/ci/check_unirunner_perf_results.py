@@ -283,7 +283,25 @@ def validate_measurement(run, text, *, allow_library_logs=False):
             raise ValueError('UniRunner rebuilt DAG resources during measurement')
         if run.get('prepared_resources') and run['selector'] in (4,6) and reuse['lanes'] < 1:
             raise ValueError('Missing independent communication lanes')
+    groups = value.get('prepared_groups')
+    if groups is not None or run.get('prepared_groups'):
+        if (not isinstance(groups, dict) or type(groups.get('version')) is not int
+                or groups['version'] != 1 or groups.get('ready') is not True
+                or type(groups.get('ranks')) is not int or groups['ranks'] != 8
+                or any(type(groups.get(k)) is not int or groups[k] < 1 for k in ('groups', 'ops'))):
+            raise ValueError('Invalid prepared group evidence')
+        for phase in ('before', 'after'):
+            values = groups.get(phase)
+            if (not isinstance(values, list) or len(values) != 12
+                    or any(type(n) is not int or n < 0 for n in values)):
+                raise ValueError('Invalid prepared group counters')
+        if groups['before'] != groups['after']:
+            raise ValueError('UniRunner rebuilt group/transport resources during measurement')
+        # group, proxy, semaphore, ready/completion events must actually exist.
+        if any(groups['before'][i] < 1 for i in (0, 2, 3, 4, 5)):
+            raise ValueError('Missing prepared group resource construction')
     for key in ("comm_bytes", "runner", "collective", "topology"):
+
         if value.get(key) != run[key]:
             raise ValueError(f"Measurement {key} differs from the manifest")
     if value.get("selector") != (run["selector"] if run["selector"] is not None else -1):

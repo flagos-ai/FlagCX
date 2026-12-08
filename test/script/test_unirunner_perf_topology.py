@@ -181,7 +181,7 @@ struct flagcxNetProperties_t {const char*name;int port,ptrSupport;uint64_t guid;
 std::vector<flagcxNetProperties_t> properties;
 flagcxResult_t devices(int*n){*n=properties.size();return flagcxSuccess;}
 flagcxResult_t getProperties(int n,flagcxNetProperties_t*p){*p=properties.at(n);return flagcxSuccess;}
-struct Net {decltype(&devices)devices;decltype(&getProperties)getProperties;} net{devices,getProperties};
+struct Net {decltype(&::devices)devices;decltype(&::getProperties)getProperties;} net{devices,getProperties};
 struct flagcxRing {int*userRanks=nullptr;int index,prev,next;};
 struct Peer {uint64_t busId,hostHash;};
 struct Comm {int nRanks=8,rank=0,nChannels=0,collChannels=0;Peer*peerInfo=nullptr;

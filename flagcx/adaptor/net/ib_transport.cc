@@ -67,6 +67,17 @@ flagcxIbCommitDataLane(struct flagcxIbNetCommBase *base,
   if (policy == NULL)
     return flagcxInvalidArgument;
   flagcxResult_t result = flagcxIbCommitLane(base, policy->mode, lane);
+  if (result == flagcxSuccess &&
+      __atomic_load_n(&flagcxDebugLevel, __ATOMIC_RELAXED) >= FLAGCX_LOG_INFO &&
+      (flagcxDebugMask & FLAGCX_NET) != 0 && lane != nullptr &&
+      lane->ibQp != nullptr &&
+      !__atomic_exchange_n(&lane->ibQp->dataUsed, true, __ATOMIC_RELAXED))
+    INFO(FLAGCX_NET,
+         "IBRC_QP_DATA netComm=%p direction=%s index=%u count=%d "
+         "local_qpn=%u remote_qpn=%u ordering_key=%llu",
+         static_cast<void *>(base), base->isSend ? "send" : "recv",
+         lane->base.index, base->nqps, lane->ibQp->qp->qp_num,
+         lane->ibQp->remoteQpn, (unsigned long long)policy->orderingKey);
   if (result == flagcxSuccess && lane != NULL && lane->base.index < 64 &&
       policy->laneMask != NULL)
     __atomic_fetch_or(policy->laneMask, 1ULL << lane->base.index,

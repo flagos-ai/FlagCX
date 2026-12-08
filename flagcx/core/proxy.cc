@@ -692,6 +692,42 @@ static flagcxResult_t SaveProxy(struct flagcxHeteroComm *comm,
   return flagcxSuccess;
 }
 
+flagcxResult_t flagcxProxySavePreparedOps(flagcxHeteroComm_t comm,
+                                          flagcxProxyOp *const *ops,
+                                          size_t count) {
+  if (comm == nullptr || (count != 0 && ops == nullptr))
+    return flagcxInvalidArgument;
+  auto *state = comm->proxyState;
+  const auto error = __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE);
+  if (error != flagcxSuccess && error != flagcxInProgress)
+    return error;
+  // Validate the entire batch before transferring ownership of any slot.
+  for (size_t i = 0; i < count; ++i)
+    if (!ops[i]->prepared || ops[i]->channelId >= MAXCHANNELS ||
+        ops[i]->root < 0 || ops[i]->root >= comm->nRanks ||
+        (ops[i]->pattern != flagcxPatternSend &&
+         ops[i]->pattern != flagcxPatternRecv) ||
+        (ops[i]->pattern == flagcxPatternRecv && ops[i]->root == comm->rank))
+      return flagcxInvalidUsage;
+  pthread_mutex_lock(&state->mutex);
+  for (size_t i = 0; i < count; ++i) {
+    auto *op = ops[i];
+    auto *channel = &state->proxyOps[op->channelId];
+    flagcxProdProgChannelListEnList(&state->prodProgChannelHead, channel);
+    op->selfCopy = op->root == comm->rank;
+    op->retirementCounted = true;
+    __atomic_store_n(&op->preparedRetired, false, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&state->pendingTransportOps, 1, __ATOMIC_RELEASE);
+    if (op->pattern == flagcxPatternSend)
+      flagcxIntruQueueEnqueue(&channel->prodPeers.sendQueue, op);
+    else
+      flagcxIntruQueueEnqueue(&channel->prodPeers.recvQueue, op);
+  }
+  pthread_cond_signal(&state->cond);
+  pthread_mutex_unlock(&state->mutex);
+  return flagcxSuccess;
+}
+
 flagcxResult_t flagcxProxySaveOp(struct flagcxHeteroComm *comm,
                                  struct flagcxProxyOp *op, bool *justInquire) {
   struct flagcxChannel *channel = &comm->channels[op->channelId];
@@ -815,7 +851,7 @@ static void flagcxProxyRetireOp(
   }
 
   proxyTransportRetired(proxyState, op);
-  delete op;
+  flagcxProxyReleaseOp(op);
 }
 
 static void flagcxProxyRetireFailedQueue(
@@ -867,7 +903,7 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     *link = op->next;
 
     proxyTransportRetired(state, op);
-    delete op;
+    flagcxProxyReleaseOp(op);
   }
 }
 
@@ -1583,6 +1619,23 @@ flagcxNetProxyConnect(struct flagcxProxyConnection *connection,
           }));
     }
   }
+  const auto netComm =
+      connection->send
+          ? static_cast<sendNetResources *>(connection->transportResources)
+                ->netSendComm
+          : static_cast<recvNetResources *>(connection->transportResources)
+                ->netRecvComm;
+  const int netDev =
+      connection->send
+          ? static_cast<sendNetResources *>(connection->transportResources)
+                ->netDev
+          : static_cast<recvNetResources *>(connection->transportResources)
+                ->netDev;
+  INFO(FLAGCX_NET,
+       "NET_ENDPOINT rank=%d peer=%d channel=%d direction=%s connector=%p "
+       "netComm=%p netDev=%d",
+       setupRank, setupPeer, setupChannel, connection->send ? "send" : "recv",
+       static_cast<void *>(connection), netComm, netDev);
   *done = 1;
   return flagcxSuccess;
 }

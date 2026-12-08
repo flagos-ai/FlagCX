@@ -61,13 +61,18 @@ struct NetAdaptor { int(*getProperties)(int,void*)=properties; } netAdaptor;
 struct Hetero { Channel channels[2]; PeerInfo* peerInfo=nullptr;
   NetAdaptor* netAdaptor=nullptr; void* topoServer=nullptr; int netDev=0,node=0; };
 struct Evidence { bool enabled=false; int runner=0,algorithm=0,operation=0; };
-struct Comm { Evidence perfEvidence; int localRank=0,localRanks=8,commType=1,homoRanks=8; void* tuner=nullptr; Hetero* heteroComm=nullptr; };
+struct Comm { bool streamValueSupported=true; Evidence perfEvidence; int localRank=0,localRanks=8,commType=1,homoRanks=8; void* tuner=nullptr; Hetero* heteroComm=nullptr; };
 bool rebuildResources=false;
 int snapshotCalls=0;
 int flagcxUniRunnerResourceSnapshot(Comm*,uint64_t counts[5],bool*ready,int*lanes){
  ++snapshotCalls;for(int i=0;i<5;++i)counts[i]=i+1;
  if(rebuildResources && snapshotCalls%2==0)++counts[0];
  *ready=true;*lanes=4;return 0;
+}
+int groupSnapshotCalls=0;
+int flagcxUniRunnerGroupSnapshot(Comm*,uint64_t*counts,bool*ready,int*groups,int*ops){
+ ++groupSnapshotCalls;for(int i=0;i<12;++i)counts[i]=i+1;
+ *ready=true;*groups=28;*ops=56;return 0;
 }
 struct Device {
   int getDevice(int* value) { *value=0; return 0; }
@@ -389,7 +394,7 @@ inline int MPI_Finalize(){return 0;}
             source = directory / "measure.cpp"
             source.write_text(HARNESS)
             binary = directory / "measure"
-            command = [CXX, "-std=c++17", "-Wall", "-Wextra", "-I", str(directory),
+            command = [CXX, "-std=c++17", "-idirafter", str(ROOT/"flagcx/core/include"), "-Wall", "-Wextra", "-I", str(directory),
                        "-I", str(ROOT / "test/include"), str(source), "-o", str(binary)]
             if sys.platform.startswith("linux"):
                 command.append("-ldl")

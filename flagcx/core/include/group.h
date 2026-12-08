@@ -56,6 +56,17 @@ struct flagcxGroupJob {
   bool useStreamValue;
 };
 
+struct flagcxPreparedGroup;
+// Internal, single-comm/single-stream group compilation. End prepares without
+// publishing operations or enqueueing work. Ordinary group APIs are unchanged.
+flagcxResult_t flagcxGroupEndPrepare(flagcxPreparedGroup **group);
+flagcxResult_t flagcxPreparedGroupReplay(flagcxPreparedGroup *group,
+                                         flagcxStream_t stream);
+bool flagcxPreparedGroupValid(flagcxPreparedGroup *group);
+flagcxResult_t flagcxPreparedGroupPoll(flagcxPreparedGroup *group);
+flagcxResult_t flagcxPreparedGroupDestroy(flagcxPreparedGroup **group);
+void flagcxPreparedGroupCounts(flagcxPreparedGroup *group, uint64_t counts[4]);
+
 flagcxResult_t flagcxGroupStartInternal();
 // Only DAG-owned groups opt into stream-value completion at the outermost End.
 flagcxResult_t flagcxGroupEndInternal(bool useStreamValue = false);

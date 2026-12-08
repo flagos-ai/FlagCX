@@ -1,5 +1,6 @@
 #include "reg_pool.h"
 #include "adaptor.h"
+#include "group_resource.h"
 #include "p2p.h"
 #include "proxy.h"
 #include <algorithm>
@@ -299,6 +300,7 @@ flagcxResult_t flagcxRegPool::removeHandles(void *comm, flagcxRegItem *reg,
 
 flagcxResult_t flagcxRegPool::removeRegItemNetHandles(void *comm,
                                                       flagcxRegItem *reg) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   std::unique_lock<std::mutex> lock(mutex);
   if (reg == nullptr)
     return flagcxSuccess;
@@ -316,6 +318,7 @@ flagcxResult_t flagcxRegPool::removeRegItemNetHandles(void *comm,
 
 flagcxResult_t flagcxRegPool::removeRegItemP2pHandles(void *comm,
                                                       flagcxRegItem *reg) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   std::unique_lock<std::mutex> lock(mutex);
   if (reg == nullptr)
     return flagcxSuccess;
@@ -350,15 +353,18 @@ flagcxResult_t flagcxRegPool::removeAllHandles(void *comm, bool p2p) {
   return result;
 }
 flagcxResult_t flagcxRegPool::removeAllP2pHandles(void *comm) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   return removeAllHandles(comm, true);
 }
 flagcxResult_t flagcxRegPool::removeAllNetHandles(void *comm) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   return removeAllHandles(comm, false);
 }
 
 flagcxResult_t flagcxRegPool::registerBuffer(void *comm, void *data,
                                              size_t length,
                                              flagcxRegItem **pinned) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   std::lock_guard<std::mutex> lock(mutex);
   if (pinned != nullptr)
     *pinned = nullptr;
@@ -622,6 +628,7 @@ flagcxResult_t flagcxRegPool::releaseRegistration(void *comm,
 
 flagcxResult_t flagcxRegPool::deregisterBuffer(void *comm, void *handle,
                                                void *nativeComm) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   if (handle == nullptr)
     return flagcxSuccess;
   std::unique_lock<std::mutex> lock(mutex);
@@ -655,6 +662,7 @@ flagcxResult_t flagcxRegPool::deregisterBuffer(void *comm, void *handle,
 }
 
 flagcxResult_t flagcxRegPool::releaseOwner(void *comm, void *nativeComm) {
+  flagcxRegistrationEpoch.fetch_add(1, std::memory_order_acq_rel);
   if (comm == nullptr)
     return flagcxSuccess;
   std::unique_lock<std::mutex> lock(mutex);
