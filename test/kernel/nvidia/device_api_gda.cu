@@ -23,10 +23,82 @@
 #include <type_traits>
 
 namespace GdaSyntheticPutSignal {
+using Platform = xpu_netio_device_platform;
 using NativeQp = xpu_netio_mlx5_doca_gpu_dev_verbs_qp;
 using NativeWqe = xpu_netio_mlx5_doca_gpu_dev_verbs_wqe;
 using NativeCqe = xpu_netio_mlx5_doca_gpunetio_ib_mlx5_cqe64;
-constexpr int capacity = 8;
+constexpr int capacity = 1024;
+constexpr unsigned warpSize = DeviceAPI::Intrin::simtWidth;
+
+__global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
+                              flagcxXpuNetioDeviceWindow *window, int phase,
+                              uint64_t *probe) {
+  auto *native = static_cast<NativeQp *>(
+      state->contexts->queue_pairs[1].native_queue_pair);
+  const bool useWarp = phase == 7;
+  const unsigned firstProducer = useWarp ? warpSize : 0;
+  const unsigned producers = blockDim.x * blockDim.y - firstProducer;
+  const unsigned tid = threadIdx.x + blockDim.x * threadIdx.y;
+  const bool notify = phase == 1 || phase == 6 || useWarp;
+  const unsigned count = producers * (notify ? 2 : 1);
+  const uint64_t first = phase == 4 || phase == 5 ? capacity - 16 : 0;
+  if (blockIdx.x == 1) {
+    if (tid == 0) {
+      const uint64_t start = Platform::clockNs();
+      while (Platform::loadDevice(&native->sq_wqe_pi) <
+             first + count) {
+        if (Platform::clockNs() - start > 10000000000ULL) {
+          *probe = 1;
+          return;
+        }
+      }
+      // Inspect SQ concurrently at publication, before the producer CTA ends.
+      Platform::acquireSystem();
+      for (unsigned i = 0; i < count; ++i) {
+        auto *wqe = xpu_netio_mlx5_doca_gpu_dev_verbs_get_wqe_ptr(native, first+i);
+        if (!Platform::loadDma32(
+                &wqe->rw_cseg.opmod_idx_opcode) ||
+            !Platform::loadDma64(
+                reinterpret_cast<const uint64_t *>(&wqe->rw_rseg.raddr)))
+          *probe = 1;
+      }
+    }
+    return;
+  }
+  if (tid < firstProducer)
+    return;
+  DeviceAPI::Comm comm{};
+  comm.rank = 0;
+  comm.nRanks = 2;
+  comm.intraSize = 1;
+  comm.contextCount = 1;
+  comm.signalCount = 3;
+  comm.signalBuffer = state->signalBuffer;
+  comm.netUseGda = true;
+  comm.gdaDeviceContext = state;
+  DeviceAPI::Net net(comm, 0);
+  DeviceAPI::Window win{};
+  win.netDeviceHandle = window;
+  DeviceAPI::Team team{2, 0, 1};
+  const size_t offset = size_t(tid - firstProducer) * 16;
+  // One lane exceeds the SDK's transfer limit while staying inside its MR.
+  const size_t bytes =
+      phase == 8 && tid + 1 == producers ? state->contexts->max_transfer_bytes + 1
+                                         : 16;
+  const DeviceAPI::CoopBlock block{};
+  const flagcxDevNet_None none{};
+  if (useWarp)
+    DefaultNetProvider<NvidiaPlatform>::putBatch(
+        net.context(), net, team, 1, win, offset, win, offset, 16,
+        flagcxDevNet_SignalInc{0}, DeviceAPI::CoopWarp{});
+  else if (notify)
+    DefaultNetProvider<NvidiaPlatform>::putBatch(
+        net.context(), net, team, 1, win, offset, win, offset, 16,
+        flagcxDevNet_SignalInc{0}, block);
+  else
+    DefaultNetProvider<NvidiaPlatform>::putBatch(
+        net.context(), net, team, 1, win, offset, win, offset, bytes, none, block);
+}
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                          flagcxXpuNetioDeviceWindow *window, int phase,
@@ -47,8 +119,8 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
   win.netDeviceHandle = window;
   DeviceAPI::Team team{2, 0, 1};
   if (phase < 2) {
-    // A valid data chunk emits Write followed by FAA; invalid/failing Writes
-    // must not publish a data-completion signal.
+    // A valid data chunk emits Write followed by FAA; a failed submission
+    // must not enqueue a data-completion signal.
     net.put(team, 1, win, 0, win, 0, 16, flagcxDevNet_SignalInc{0},
             flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
             flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
@@ -61,32 +133,45 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
     net.waitSignal(DeviceAPI::CoopThread{}, 0, phase == 2 ? 2 : 3, 64,
                    flagcxDeviceMemoryOrderAcquire);
   } else if (phase == 4) {
-    net.put(team, 1, win, 0, win, 0, 16, flagcxDevNet_SignalInc{1},
-            flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
-            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
-  } else if (phase == 5) {
     net.signal(team, 1, flagcxDevNet_SignalAdd{0, 2}, DeviceAPI::CoopThread{},
                flagcxDevNet_None{}, flagcxDeviceScopeThread,
                flagcxDeviceScopeDevice);
-  } else if (phase >= 8) {
+  } else if (phase == 19) {
+    net.flush(DeviceAPI::CoopThread{}, flagcxDeviceMemoryOrderAcqRel);
+  } else if (phase >= 16) {
+    // The CQ has no completions. These calls must return after posting all
+    // six WQEs, rather than waiting for the first Write/inline/atomic CQE.
+    net.put(team, 1, win, 0, win, 0, 16, flagcxDevNet_SignalInc{0},
+            flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+    net.putValue(team, 1, win, 16, uint64_t{42}, flagcxDevNet_SignalInc{0},
+                 DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+                 flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+    net.signal(team, 1, flagcxDevNet_SignalInc{0}, DeviceAPI::CoopThread{},
+               flagcxDevNet_None{}, flagcxDeviceScopeThread,
+               flagcxDeviceScopeDevice);
+    net.put(team, 1, win, 32, win, 32, 16, flagcxDevNet_None{},
+            flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  } else if (phase >= 7) {
     // Each peer has its own Window length. The destination is bounded by
-    // peer 1's region, while the source is bounded by this rank's Window.
-    if (phase == 10 || phase == 11 || phase == 15 || phase == 17) {
-      const size_t dstOff = phase == 10   ? 64
-                            : phase == 11 ? 28
-                            : phase == 15 ? SIZE_MAX
+    // peer 1's region, while the source is bounded by its registered region.
+    if (phase == 9 || phase == 10 || phase == 14 || phase == 15) {
+      const size_t dstOff = phase == 9   ? 64
+                            : phase == 10 ? 28
+                            : phase == 14 ? SIZE_MAX
                                           : 0;
       net.putValue(team, 1, win, dstOff, uint64_t{42},
                    flagcxDevNet_SignalInc{0}, DeviceAPI::CoopThread{},
                    flagcxDevNet_None{}, flagcxDeviceScopeThread,
                    flagcxDeviceScopeDevice);
     } else {
-      const size_t dstOff = phase == 8    ? 64
-                            : phase == 9  ? 24
-                            : phase == 13 ? 120
-                            : phase == 14 ? SIZE_MAX
+      const size_t dstOff = phase == 7    ? 64
+                            : phase == 8  ? 24
+                            : phase == 12 ? 120
+                            : phase == 13 ? SIZE_MAX
                                           : 0;
-      const size_t srcOff = phase == 12 ? 24 : 0;
+      const size_t srcOff = phase == 11 ? 24 : 0;
       net.put(team, 1, win, dstOff, win, srcOff, 16, flagcxDevNet_SignalInc{0},
               flagcxDevNet_None{}, DeviceAPI::CoopThread{}, flagcxDevNet_None{},
               flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
@@ -98,6 +183,68 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
   }
 }
 
+__global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
+                                flagcxXpuNetioDeviceWindow *window, int phase) {
+  DeviceAPI::Comm comm{};
+  comm.rank = state->rank;
+  comm.nRanks = state->nranks;
+  comm.intraSize = 1;
+  comm.contextCount = 1;
+  comm.signalCount = state->signalCount;
+  comm.signalBuffer = state->signalBuffer;
+  comm.netUseGda = true;
+  comm.gdaDeviceContext = state;
+  DeviceAPI::Net net(comm, 0);
+  DeviceAPI::Team team{static_cast<int>(state->nranks), 0, 1};
+  DeviceAPI::Window src{}, dst{};
+  src.netDeviceHandle = dst.netDeviceHandle = window;
+  DeviceAPI::CoopBlock block;
+  const flagcxDevNet_None none{};
+  const auto ar = flagcxDeviceScopeThread;
+  const auto es = flagcxDeviceScopeDevice;
+  if (phase == 13) {
+    net.flush(block, flagcxDeviceMemoryOrderAcqRel);
+    return;
+  }
+  if (phase == 12) {
+    net.put(team, 0, dst, 0, src, 0, 16, flagcxDevNet_SignalInc{0}, none,
+            block, none, ar, es);
+    net.putValue(team, 0, dst, 16, uint64_t{42}, flagcxDevNet_SignalInc{0},
+                 block, none, ar, es);
+    net.signal(team, 0, flagcxDevNet_SignalInc{0}, block, none, ar, es);
+    return;
+  }
+  int peer = phase == 5 ? -1 : phase == 6 ? 2 : 1;
+  const flagcxDevNet_SignalInc signal{phase == 7 ? 1 : 0};
+  if (phase == 2)
+    src.netDeviceHandle = nullptr;
+  if (phase == 3)
+    dst.netDeviceHandle = nullptr;
+  if (phase >= 8) {
+    auto badWindow = *window;
+    badWindow.remote = nullptr;
+    size_t offset = 0;
+    if (threadIdx.x == blockDim.x - 1) {
+      if (phase == 8)
+        src.netDeviceHandle = nullptr;
+      if (phase == 9)
+        dst.netDeviceHandle = &badWindow;
+      if (phase == 10)
+        peer = 2;
+      if (phase == 11)
+        offset = SIZE_MAX;
+    }
+    DefaultNetProvider<NvidiaPlatform>::putBatch(
+        net.context(), net, team, peer, dst, offset, src, offset, 16,
+        signal, block);
+  } else if (phase == 1) {
+    net.put(team, peer, dst, 0, src, 0, 16, signal, none,
+            DeviceAPI::CoopWarp{}, none, ar, es);
+  } else {
+    net.put(team, peer, dst, 0, src, 0, 16, signal, none, block, none, ar, es);
+  }
+}
+
 void run() {
   xpu_netio_device_context_t *ctx;
   xpu_netio_device_qp_t *qps;
@@ -105,7 +252,7 @@ void run() {
   NativeWqe *sq;
   NativeCqe *cq;
   uint32_t *fatal, *error, *dbr;
-  uint64_t *db, *signals, *observed;
+  uint64_t *db, *signals, *observed, *probe;
   flagcxXpuNetioDeviceContext *state;
   flagcxXpuNetioDeviceWindow *window;
   xpu_netio_remote_region_t *remote;
@@ -124,7 +271,8 @@ void run() {
   ALLOC(dbr, 4);
   ALLOC(db, 8);
   ALLOC(signals, 3 * sizeof(*signals));
-  ALLOC(observed, 8);
+  ALLOC(observed, sizeof(*observed));
+  ALLOC(probe, 8);
   ALLOC(state, sizeof(*state));
   ALLOC(window, sizeof(*window));
   ALLOC(remote, 2 * sizeof(*remote));
@@ -134,7 +282,8 @@ void run() {
   ctx->queue_pairs = qps;
   ctx->queue_pair_count = 2;
   ctx->operation_bits = XPU_NETIO_OP_WRITE | XPU_NETIO_OP_WRITE_ASYNC |
-                        XPU_NETIO_OP_INLINE | XPU_NETIO_OP_ATOMIC;
+                        XPU_NETIO_OP_INLINE | XPU_NETIO_OP_ATOMIC |
+                        XPU_NETIO_OP_FLUSH | XPU_NETIO_OP_FLUSH_ASYNC;
   ctx->atomic_bits = XPU_NETIO_ATOMIC_FETCH_ADD_64;
   ctx->memory_bits =
       XPU_NETIO_MEMORY_REMOTE_WRITE | XPU_NETIO_MEMORY_REMOTE_ATOMIC;
@@ -173,13 +322,14 @@ void run() {
   state->nranks = 2;
   state->signalCount = 3;
   state->userSignalCount = 1;
-  for (int phase = 0; phase < 18; ++phase) {
+  for (int phase = 0; phase < 19; ++phase) {
     *fatal = *error = 0;
     *observed = 0;
     signals[0] = 2;
-    window->bytes = (phase == 8 || phase == 10 || phase == 12) ? 32 : 128;
-    remote[1].length = (phase == 9 || phase == 11) ? 32 : 128;
-    window->remote = phase >= 16 ? nullptr : remote;
+    window->bytes = window->local.length =
+        (phase == 7 || phase == 9 || phase == 11) ? 32 : 128;
+    remote[1].length = (phase == 8 || phase == 10) ? 32 : 128;
+    window->remote = phase == 15 ? nullptr : remote;
     std::memset(qp, 0, sizeof(*qp));
     std::memset(sq, 0, capacity * sizeof(*sq));
     std::memset(cq, 0, capacity * sizeof(*cq));
@@ -197,12 +347,36 @@ void run() {
     qp->cq_sq.cqe_mask = capacity - 1;
     qp->cq_sq.cqe_size = 64;
     for (int i = 0; i < capacity; ++i)
-      cq[i].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4;
-    if (phase == 1 || phase == 7)
-      cq[0].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ_ERR << 4;
+      cq[i].op_own = (XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4) |
+                    (phase >= 16 ? 1 : 0);
+    if (phase == 1 || phase == 6)
+      *fatal = 1; // Immediate post failure; no payload or signal is enqueued.
     exercise<<<1, 1>>>(state, window, phase, observed);
     assert(cudaDeviceSynchronize() == cudaSuccess);
-    if (phase == 0) {
+    if (phase >= 16) {
+      assert(*error == 0 && qp->sq_rsvd_index == 6 && qp->sq_wqe_pi == 6);
+      assert(qp->cq_sq.cqe_ci == 0);
+      const int opcodes[] = {0x08, 0x12, 0x08, 0x12, 0x12, 0x08};
+      for (int i = 0; i < 6; ++i)
+        assert((__builtin_bswap32(sq[i].rw_cseg.opmod_idx_opcode) & 0xff) ==
+               opcodes[i]);
+      if (phase >= 17) {
+        for (int i = 0; i < 6; ++i)
+          cq[i].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4;
+        if (phase == 18)
+          cq[5].op_own =
+              XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ_ERR << 4;
+      }
+      exercise<<<1, 1>>>(state, window, 19, observed);
+      assert(cudaDeviceSynchronize() == cudaSuccess);
+      if (phase == 16) {
+        assert(*error == XPU_NETIO_TIMEOUT && qp->cq_sq.cqe_ci == 0);
+      } else if (phase == 17) {
+        assert(*error == 0 && qp->cq_sq.cqe_ci == 6);
+      } else {
+        assert(*error == XPU_NETIO_PROVIDER_ERROR && *fatal != 0);
+      }
+    } else if (phase == 0) {
       assert(*error == 0 && qp->sq_rsvd_index == 4);
       for (int i = 0; i < 4; ++i)
         assert((__builtin_bswap32(sq[i].rw_cseg.opmod_idx_opcode) & 0xff) ==
@@ -212,40 +386,154 @@ void run() {
       assert(__builtin_bswap64(sq[1].at_dseg.addr) ==
              window->local.address + 8);
     } else if (phase == 1) {
-      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 1);
+      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 0);
     } else if (phase == 2) {
       assert(*observed == 2 && *error == 0);
     } else if (phase == 3) {
       assert(*observed == 2 && *error == XPU_NETIO_TIMEOUT);
-    } else if (phase == 4) {
-      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0);
-    } else if (phase == 6) {
+    } else if (phase == 5) {
       assert(*error == 0 && qp->sq_rsvd_index == 2);
       assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) ==
              0x12);
       assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
-    } else if (phase == 7) {
-      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 1);
-    } else if (phase == 8 || phase == 10) {
+    } else if (phase == 6) {
+      assert(*error == XPU_NETIO_PROVIDER_ERROR && qp->sq_rsvd_index == 0);
+    } else if (phase == 7 || phase == 9) {
       assert(*error == 0 && qp->sq_rsvd_index == 2);
       assert(__builtin_bswap64(sq[0].rw_rseg.raddr) == remote[1].address + 64);
       assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) ==
              0x12);
-    } else if (phase >= 9) {
+    } else if (phase >= 8) {
       assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0);
     } else {
       assert(*error == 0 && qp->sq_rsvd_index == 1);
       assert(__builtin_bswap64(sq[0].at_seg.swap_add) == 2);
     }
   }
+  window->remote = remote;
+  window->bytes = window->local.length = remote[1].length = 16384;
+  constexpr int groupPhases = 9;
+  for (int phase = 0; phase < groupPhases; ++phase) {
+    // Keep the deliberately missing-credit case bounded at 5 ms.
+    state->timeoutNs = phase == 5 ? 5000000 : 1000000000;
+    *fatal = *error = *probe = 0;
+    state->abortFlag = nullptr;
+    std::memset(sq, 0, capacity * sizeof(*sq));
+    std::memset(cq, 0, capacity * sizeof(*cq));
+    qp->sq_rsvd_index = qp->sq_ready_index = qp->sq_wqe_pi =
+        phase == 4 || phase == 5 ? capacity - 16 : 0;
+    qp->sq_lock = qp->cq_sq.cqe_ci = 0;
+    qp->sq_wqe_num = capacity;
+    qp->sq_wqe_mask = qp->sq_wqe_num - 1;
+    for (int i = 0; i < capacity; ++i)
+      cq[i].op_own = (XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4) |
+                    (phase == 4 ? 0 : 1);
+    if (phase == 2) {
+      *probe = 1;
+      state->abortFlag = reinterpret_cast<uint32_t *>(probe);
+    }
+    const bool useWarp = phase == 7;
+    const bool valid = phase != 2 && phase != 5 && phase != 8;
+    // One warp skips Put, one full warp and a partial warp submit to the SQ.
+    const dim3 block = useWarp      ? dim3(16, 5)
+                       : phase == 3 ? dim3(17)
+                       : phase == 6 ? dim3(8, 4)
+                                    : dim3(512);
+    exerciseGroup<<<valid ? 2 : 1, block>>>(state, window, phase, probe);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    if (valid) {
+      const unsigned producers = block.x * block.y - (useWarp ? warpSize : 0);
+      const unsigned perThread = phase == 1 || phase >= 6 ? 2 : 1;
+      const uint64_t first = phase == 4 ? capacity - 16 : 0;
+      const uint64_t end = first + producers * perThread;
+      // Only the wrap case polls prior CQEs to reclaim SQ credits.
+      const uint64_t credits = phase == 4 ? end - capacity : 0;
+      if (*error || *probe || qp->sq_wqe_pi != end || qp->cq_sq.cqe_ci != credits)
+        std::fprintf(stderr,
+                     "group phase=%d error=%u probe=%llu pi=%llu ci=%llu\n",
+                     phase, *error, (unsigned long long)*probe,
+                     (unsigned long long)qp->sq_wqe_pi,
+                     (unsigned long long)qp->cq_sq.cqe_ci);
+      assert(*error == 0 && *probe == 0 && qp->sq_rsvd_index == end &&
+             qp->sq_ready_index == end && qp->sq_wqe_pi == end &&
+             qp->cq_sq.cqe_ci == credits);
+      bool seen[capacity]{};
+      unsigned writes = 0, signalsPosted = 0;
+      for (uint64_t ticket = first; ticket < end; ++ticket) {
+        const auto &wqe = sq[ticket & (capacity - 1)];
+        const auto opcode = __builtin_bswap32(wqe.rw_cseg.opmod_idx_opcode) & 0xff;
+        if (opcode == 0x12) {
+          assert(__builtin_bswap64(wqe.at_seg.swap_add) == 1);
+          ++signalsPosted;
+          continue;
+        }
+        assert(opcode == 0x08);
+        const uint64_t dst = __builtin_bswap64(wqe.rw_rseg.raddr);
+        const uint64_t lane = (dst - remote[1].address) / 16;
+        assert(lane < producers && !seen[lane]);
+        seen[lane] = true;
+        assert(dst == remote[1].address + lane * 16);
+        assert(__builtin_bswap64(wqe.rw_dseg0.addr) ==
+               window->local.address + lane * 16);
+        ++writes;
+      }
+      assert(writes == producers && signalsPosted == producers * (perThread - 1));
+    } else if (phase == 2 || phase == 8) {
+      const auto expected = phase == 2 ? XPU_NETIO_ABORTED
+                                       : XPU_NETIO_INVALID_ARGUMENT;
+      assert(*error == expected && qp->sq_rsvd_index == 0 &&
+             qp->sq_ready_index == 0 && qp->sq_wqe_pi == 0);
+    } else {
+      assert(*error == XPU_NETIO_TIMEOUT && *fatal != 0 &&
+             qp->sq_wqe_pi >= capacity - 16 && qp->sq_wqe_pi <= capacity &&
+             qp->cq_sq.cqe_ci == 0);
+    }
+  }
+  state->abortFlag = nullptr;
+  // Public collective calls issue one write/signal, while a bad batch lane
+  // must reject the whole group without dereferencing an invalid descriptor.
+  for (int phase = 0; phase <= 12; ++phase) {
+    *fatal = *error = 0;
+    window->remote = phase == 4 ? nullptr : remote;
+    state->nranks = phase == 12 ? 1 : 2;
+    qp->sq_rsvd_index = qp->sq_ready_index = qp->sq_wqe_pi = 0;
+    qp->sq_lock = qp->cq_sq.cqe_ci = 0;
+    std::memset(sq, 0, capacity * sizeof(*sq));
+    for (int i = 0; i < capacity; ++i)
+      cq[i].op_own = (XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4) | 1;
+    exerciseAdapter<<<1, 32>>>(state, window, phase);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    if (phase < 2) {
+      assert(*error == 0 && qp->sq_wqe_pi == 2 && qp->cq_sq.cqe_ci == 0);
+      assert((__builtin_bswap32(sq[0].rw_cseg.opmod_idx_opcode) & 0xff) == 0x08);
+      assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) == 0x12);
+      assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
+    } else if (phase == 12) {
+      assert(*error == 0 && qp->sq_wqe_pi == 5 && qp->cq_sq.cqe_ci == 0);
+      for (int i = 0; i < 5; ++i)
+        cq[i].op_own = XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4;
+      exerciseAdapter<<<1, 32>>>(state, window, 13);
+      assert(cudaDeviceSynchronize() == cudaSuccess);
+      assert(*error == 0 && qp->cq_sq.cqe_ci == 5);
+    } else {
+      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_wqe_pi == 0);
+    }
+  }
   for (void *p : std::initializer_list<void *>{ctx, qps, qp, sq, cq, fatal,
                                                error, dbr, db, signals,
-                                               observed, state, window, remote})
+                                               observed, probe, state, window, remote})
     assert(cudaFree(p) == cudaSuccess);
-  std::puts("MOCK PASS: GDA Put(SignalInc), same-QP Write/FAA, write failure "
-            "without signal, Read/WaitSignal, timeout, reserved slot, "
+  std::puts("MOCK PASS: GDA Put(SignalInc), same-QP Write/FAA, post failure "
+            "without signal, Read/WaitSignal, timeout, "
             "SignalAdd, PutValue(SignalInc), unequal Window lengths and "
-            "source/peer bounds; no NIC DMA");
+            "source/peer bounds, Put/PutValue/Signal without CQEs, flush "
+            "drain/timeout/completion error; no NIC DMA");
+  std::puts("MOCK PASS: 512 per-thread SDK writes with and without signals, "
+            "17-thread and 2D blocks, independent full and partial warps, "
+            "abort, transfer limit, SQ wrap credit success/timeout; no NIC DMA");
+  std::puts("MOCK PASS: collective block/warp put posts once, invalid handles "
+            "and peers, invalid batch lane, self put/inline/signal flush; "
+            "no NIC DMA");
 }
 
 } // namespace GdaSyntheticPutSignal
@@ -804,7 +1092,7 @@ flagcxInterGdaAlltoAllKernel(flagcxDevMem send, flagcxDevMem recv,
   const int rank = comm.getRank();
   const int nranks = comm.getSize();
   if (nranks <= 0 || rank < 0 || rank >= nranks ||
-      comm.getContextCount() <= 0 || comm.interBarrierCount <= 0 ||
+      comm.getContextCount() <= 0 || comm._commBase.interBarrierCount <= 0 ||
       comm._commBase.barrierSignalBase <= 0 ||
       bytesPerPeer > SIZE_MAX / static_cast<size_t>(nranks) ||
       errorFlag == nullptr || chunkBytes == 0) {

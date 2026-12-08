@@ -526,7 +526,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             capture_output=True,
             text=True,
         )
+        # This benchmark is built only with USE_NVIDIA=1 USE_XPUNETIO=1.
+        self.assertNotIn("test_internode_gda_proxy.cpp", perf_result.stdout)
+        self.assertNotIn("/bin/perf_internode_gda_proxy ", perf_result.stdout)
         for source in sorted((REPO_ROOT / "test/perf/device_api").glob("test_*.cpp")):
+            if source.name == "test_internode_gda_proxy.cpp":
+                continue
             target = source.stem.removeprefix("test_")
             compile_line = next(
                 line for line in perf_result.stdout.splitlines()

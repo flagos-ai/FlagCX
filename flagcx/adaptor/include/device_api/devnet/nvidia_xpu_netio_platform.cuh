@@ -32,6 +32,11 @@ struct flagcxXpuNetioNvidiaPlatform {
     return Atomic::fetchAdd<T, scope<Scope>()>(p, v,
                                                flagcxDeviceMemoryOrderRelaxed);
   }
+  template <class T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T addBlockAcqRel(T *p, T v) {
+    return Atomic::fetchAdd<T, flagcxDeviceScopeBlock>(
+        p, v, flagcxDeviceMemoryOrderAcqRel);
+  }
   template <int Scope, bool Acquire = false, class T>
   static FLAGCX_DEVICE_INLINE_DECORATOR T maxScoped(T *p, T v) {
     return Atomic::fetchMax<T, scope<Scope>()>(
@@ -82,6 +87,15 @@ struct flagcxXpuNetioNvidiaPlatform {
   static FLAGCX_DEVICE_INLINE_DECORATOR void
   warpSync(uint32_t mask = 0xffffffff) {
     PT::Intrin::syncwarp(mask);
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void blockSync() {
+    PT::CoopBlock{}.sync();
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR bool blockAll(bool pred) {
+    return __syncthreads_and(pred);
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR bool warpAll(bool pred, uint32_t mask) {
+    return __all_sync(mask, pred);
   }
   struct Max {
     FLAGCX_DEVICE_INLINE_DECORATOR uint32_t operator()(uint32_t a,
