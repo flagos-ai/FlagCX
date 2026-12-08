@@ -50,12 +50,15 @@ def execution_order(nodes):
     return order
 
 
-def validate_host_p2p_progress(workflow, rank_nodes):
-    """Reject cycles in host-only DAG/FIFO order plus local IPC rendezvous.
+def validate_host_p2p_progress(workflow, rank_nodes, *, lane_streams=False,
+                               allow_red=False):
+    """Reject cycles in DAG dependencies/FIFO order plus local IPC rendezvous.
 
     Physical node identity is separate from comm_domain (execution stream).
-    Only IPC peer constraints are modeled: NET buffering/progress and persistent
-    RED/GEMM executors need different models. Passing is not hardware validation.
+    Lane mode matches the executor's explicit-channel stream mapping. With
+    allow_red, logical RED completion flags are modeled without imposing FIFO
+    order on persistent executor tasks. NET buffering/progress and actual RED
+    CTA residency are outside this model. Passing is not hardware validation.
     """
     validate_workflow(workflow)
     if (len(rank_nodes) != workflow.world_size
@@ -72,14 +75,24 @@ def validate_host_p2p_progress(workflow, rank_nodes):
         previous = {}
         for index in execution_order(dag.nodes):
             node = dag.nodes[index]
-            if node.node_type not in ("p2p", "cpy"):
+            if node.node_type not in (("p2p", "cpy", "red") if allow_red else ("p2p", "cpy")):
                 raise ValueError("host P2P progress validation supports P2P/copy only")
             start, done = (rank, index, "start"), (rank, index, "done")
             stream = "copy" if node.node_type == "cpy" else node.comm_domain
+            if node.node_type == 'red':
+                # Persistent RED completion is a node flag, not a whole-kernel
+                # stream event. Do not serialize logical REDs as host launches.
+                stream = None
+            elif lane_streams and node.node_type == 'p2p' and node.p2p_ops:
+                channels = {op.channel_id for op in node.p2p_ops}
+                if len(channels) != 1 or 0 in channels:
+                    raise ValueError('a communication lane needs one explicit channel per P2P group')
+                stream = ('lane', next(iter(channels)))
             add(start, done)
-            if stream in previous:
+            if stream is not None and stream in previous:
                 add(previous[stream], start)
-            previous[stream] = done
+            if stream is not None:
+                previous[stream] = done
             for parent in node.parents:
                 add((rank, parent, "done"), start)
             for op in node.p2p_ops:

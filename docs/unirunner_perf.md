@@ -91,8 +91,8 @@ rings; NET listen/connect consumes its peer-specific HCA/port/GUID routes.
 | Selector | topology-v1 execution |
 | --- | --- |
 | 2 | Plan-selected channel rings; remains intra-only |
-| 4 | Stripes on different full rings; each step groups send/recv on one communication stream |
-| 6 | Fast-ring intra RS/AG; simulated local RS → four NET AR lanes → local AG |
+| 4 | Stripes on different full rings, with an independent stream per ring; each step groups send/recv |
+| 6 | Independent stripe streams for fast-ring intra RS/AG; simulated local RS → four NET AR lanes → local AG |
 | 7 | Local gather, one cross-group transmission per contribution, local fast-ring dissemination; MUSA intra uses a grouped all-to-all |
 | 8 | Original direct all-to-all, with profile-specific devices and NET routes |
 
@@ -102,14 +102,15 @@ to connections and cleared on release, so other channels' submission order canno
 change a peer's counter. SlicedAR additionally allocates one message-sized scratch
 buffer, included in the memory precheck.
 
-RingAG keeps mixed local/NET send and receive operations in the same P2P group
-on `ipcCommStream`. The domain selects the execution stream; the actual peer's
-logical node and verified route still select IPC or NET transport. Splitting a
-step across IPC/NET streams and joining it can invert channel order across ranks
-and deadlock IPC handshakes. Generation and offline replay both reject cycles
-in the host-only RingAG DAG combined with stream FIFO order and cross-rank IPC
-rendezvous. This check uses the plan's real node identities, models no NET
-buffering or persistent compute executor, and does not replace GPU CI.
+RingAG and SlicedAR keep mixed local/NET send and receive operations in the same
+P2P group. Explicit channels map to independent ring/stripe streams; the actual
+peer's logical node and verified route still select IPC or NET transport.
+Splitting a step across IPC/NET streams and joining it can invert channel order
+across ranks and deadlock IPC handshakes. Generation and offline replay reject
+cycles in DAG dependencies, lane FIFO order and cross-rank IPC rendezvous.
+SlicedAR models individual RED completion flags, rather than waiting for its
+entire persistent kernel. This check uses real node identities, models neither
+NET buffering nor RED CTA residency, and does not replace GPU CI.
 
 The executor manages `FLAGCX_UNIRUNNER_TOPOLOGY_FILE` and the generated
 `FLAGCX_UNIRUNNER_ALGO_PATH`. The plan fingerprint salts cache identity. Missing or
@@ -123,8 +124,8 @@ Online and offline validation use relative artifacts to check fingerprints, rank
 PCI identities, raw GPU/GDR evidence, per-rank plan initialization and actual NET
 connectors. Native retains its own topology selection within the same device/HCA
 pool. Shared-HCA simulation does not prove identical external-wire traffic.
-NIC counters remain auxiliary diagnostics. No parameter sweep or executor resource
-caching belongs to this stage; GPU correctness and throughput require CI validation.
+NIC counters remain auxiliary diagnostics. No parameter sweep is performed;
+GPU correctness, actual stream overlap and throughput require CI validation.
 
 ## Profiles and platform capabilities
 
@@ -135,8 +136,8 @@ intra and simulated-2x4:
 
 | Profile | Warmup iterations per size | Measured iterations per size | Independent repetitions |
 | --- | --- | --- | --- |
-| full | 2 | 5 | 1 |
-| smoke | 2 | 5 | 1 |
+| full | 20 | 5 | 1 |
+| smoke | 20 | 5 | 1 |
 
 All runs use eight processes, float32, separate input/output buffers, no local
 registration, and Sum for AllReduce. Each MPI invocation measures one size and
@@ -369,16 +370,32 @@ graph compatibility and GPU/GDR performance still require hardware CI.
 
 ### UniRunner connection preparation
 
-After materializing a cached DAG or building a new DAG, the runtime creates a
-dedicated NET stream if the DAG contains NET-domain P2P nodes. Cache hits and
-fused DAGs use the same preparation; an existing stream is reused and IPC-only
-DAGs do not allocate one. This happens before connections, cross-domain completion
-events and persistent RED launch. Stream creation errors propagate, and normal
-invocation cleanup synchronizes and destroys the owned NET stream.
+Topology RingAG, SlicedAR and GroupedAG retain one prepared runtime per
+communicator. Stable keys, runtime settings and buffer addresses reuse the DAG
+instance, streams, completion events, RED FIFO and scratch capacity. A changed
+key or binding rebuilds the instance and prepares registrations for the new
+addresses. Only one synchronous invocation may be active per communicator.
+Communicator teardown drains owned streams before release; a failed drain retains
+resources for retry. IpcRingAR and direct P2pAG keep their existing lifecycle.
+
+RingAG and SlicedAR allocate a communication stream and final completion event
+per explicit nonzero channel. An input-ready event orders caller work before
+copy/communication/RED work. Reusable cross-stream parent events order copies
+and P2P groups; same-lane steps use stream FIFO. RED dependencies keep their
+individual completion flags. The caller waits for every active lane's done
+event. Actual overlap still requires a device trace. Other DAGs create a
+dedicated NET stream when they contain NET-domain P2P nodes. All stream/event
+creation and connection preparation precede persistent RED launch.
+
+Cached topology DAGs may retain NET-domain P2P nodes. In lane mode their explicit
+channels select execution streams regardless of domain; connection preflight
+checks those actual lane streams. Invalid channels never fall back to the caller
+or dedicated NET stream. Non-lane NET nodes still require the dedicated NET
+stream, and empty join nodes keep their existing domain behavior.
 
 Host DAG execution prebuilds connections whenever the actual DAG contains P2P
-nodes. A NET-domain P2P node without a NET stream fails preparation through the
-existing collective status convergence before connection setup or RED launch.
+nodes. Missing required execution streams fail preparation through the existing
+collective status convergence before connection setup or RED launch.
 Connection preparation deduplicates edges
 through the transport's channel/direction masks, waits for asynchronous NET
 connection/registration and IPC import completion, verifies connectors, and
@@ -510,7 +527,7 @@ Native debug subsystem filters are `INIT,NET,GRAPH`. The diagnostic saves
 case's formal `mpi.log` / `command.json`. Relative references are retained in
 `results.jsonl`, so downloaded artifacts can be rechecked from another directory.
 Diagnostic timings never enter `comparison.csv`, bandwidth tables or speedup.
-After the diagnostic exits successfully, the original 2-warmup/5-measurement
+After the diagnostic exits successfully, the 20-warmup/5-measurement
 formal case starts in a fresh MPI process group with logging disabled.
 
 UniRunner diagnostics print the complete local topology tree and paths on both
@@ -535,6 +552,16 @@ initialization, per-size warmup, topology checks, result verification and MPI
 statistics are outside the timed interval. The reported elapsed time is the
 maximum of the eight ranks' average per-call times. JSON also retains all rank
 times and their mean/minimum.
+
+Results also record rank 0's `first_call_seconds` (first API call plus stream
+completion) and `warmup_seconds` (the whole warmup phase). They are diagnostic
+wall times, excluded from performance comparisons. Prepared topology selectors
+4/6/7 additionally require every rank to report ready resources and unchanged
+allocation counters across measurement. `resource_reuse` saves rank 0's before
+and after counters in order: DAG instances, streams, events, device scratch,
+RED FIFO. Online and offline checking reject missing or inconsistent evidence;
+lane counts must match the generated plan. These counters cover managed runtime
+resources, rather than every allocation in the public API or transport.
 
 Each rank's float32 input varies by rank and element index. The suite checks
 every output element before and after timing. Verification uses a 4 MiB host

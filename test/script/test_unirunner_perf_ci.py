@@ -56,11 +56,32 @@ def measurement_log(run):
                      counters=[dict(path="/sys/class/infiniband/mock0/ports/1/counters/port_xmit_data",
                                     idle_before=100, before=100, after=100 + iterations * run["comm_bytes"] // 4, idle_after=100 + iterations * run["comm_bytes"] // 4)])
     value["native_probe"] = probe
+    if run.get('prepared_resources'):
+        value['resource_reuse'] = dict(ready=True, ranks=8, lanes=0 if run['selector']==7 else
+            (7 if run['device_profile']=='mtlink' else 3) if run['selector']==4 and run['topology']=='intra' else 4,
+            before=[1,9,9,1,1],after=[1,9,9,1,1])
     row = f"Comm size: {run['comm_bytes']} bytes; Elapsed time: {value['elapsed_sec']:.6f} sec; Algo bandwidth: {value['algo_bw_gbs']:.6f} GB/s; Bus bandwidth: {value['bus_bw_gbs']:.6f} GB/s"
     return ranks + "\n" + row + "\nFLAGCX_PERF_RESULT " + json.dumps(value) + "\n"
 
 
 class UniRunnerPerfMatrixTest(unittest.TestCase):
+    def test_prepared_evidence_cannot_hide_rebuilds_or_invalid_counters(self):
+        manifest=matrix.make_manifest('mthreads',self.config('mthreads'),'smoke')
+        run=next(r for r in manifest['runs'] if r.get('prepared_resources'))
+        text=measurement_log(run)
+        checker.validate_measurement(run,text)
+        for mutate in (
+            lambda v:v.pop('resource_reuse'),
+            lambda v:v['resource_reuse'].update(ready=False),
+            lambda v:v['resource_reuse'].update(ranks=True),
+            lambda v:v['resource_reuse'].update(lanes=0),
+            lambda v:v['resource_reuse'].update(before='invalid'),
+            lambda v:v['resource_reuse']['before'].__setitem__(1,True),
+            lambda v:v['resource_reuse']['after'].__setitem__(3,2)):
+            value=json.loads(text.split('FLAGCX_PERF_RESULT ',1)[1]);mutate(value)
+            bad=text.split('FLAGCX_PERF_RESULT ',1)[0]+'FLAGCX_PERF_RESULT '+json.dumps(value)+'\n'
+            with self.assertRaises(ValueError):checker.validate_measurement(run,bad)
+
     def config(self, platform="cuda"):
         return yaml.safe_load((ROOT / f".github/configs/{platform}.yml").read_text())["unirunner_perf"]
 
@@ -98,7 +119,7 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                 network_count = 119 if platform == 'ppu' else 102
                 self.assertEqual(len(plan["runs"]), intra_count + network_count)
                 self.assertEqual(len({r["case_id"] for r in plan["runs"]}), intra_count + network_count)
-                self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 2 and r["iterations"] == 5 for r in plan["runs"]))
+                self.assertTrue(all(r["repeat"] == 0 and r["warmup"] == 20 and r["iterations"] == 5 for r in plan["runs"]))
                 self.assertEqual(sum(r["topology"] == "intra" for r in plan["runs"]), intra_count)
                 self.assertEqual(sum(r["topology"] == "simulated-2x4" for r in plan["runs"]), network_count)
                 self.assertEqual({r["selector"] for r in plan["runs"] if r["runner"] == "uni"},
@@ -431,13 +452,13 @@ class UniRunnerPerfMatrixTest(unittest.TestCase):
                     full = matrix.make_manifest(platform, config, "full", topology)
                     smoke = matrix.make_manifest(platform, config, "smoke", topology)
                     self.assertEqual(full["repeats"], smoke["repeats"])
-                    self.assertTrue(all(r["warmup"] == 2 and r["iterations"] == 5 for r in full["runs"]))
+                    self.assertTrue(all(r["warmup"] == 20 and r["iterations"] == 5 for r in full["runs"]))
                     common = [r for r in full["runs"] if r["comm_bytes"] in smoke["sizes"]]
                     self.assertEqual(common, smoke["runs"])
                     for run in common:
                         command = matrix.command_for(run, full, Path("/ci-logs/case"))
                         self.assertEqual(command, matrix.command_for(run, smoke, Path("/ci-logs/case")))
-                        for flag, expected in (("-w", "2"), ("-n", "5")):
+                        for flag, expected in (("-w", "20"), ("-n", "5")):
                             values = [command[i + 1] for i, arg in enumerate(command) if arg == flag]
                             self.assertEqual(values, [expected] * (1 if topology == "intra" else 2))
 

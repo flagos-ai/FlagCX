@@ -290,7 +290,10 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
     comm->perfEvidence.algorithm = static_cast<int>(algorithm);
     comm->perfEvidence.operation = static_cast<int>(algorithm) == 4 ? 2 : 1;
   }
-  res = initUniRunner(comm, stream);
+  res = initUniRunner(comm, stream,
+                      hcomm->uniRunnerTopology != nullptr &&
+                          (algorithm == uniRunnerAlgorithmRingAG ||
+                           algorithm == uniRunnerAlgorithmSlicedAR));
   if (res != flagcxSuccess)
     return res;
   switch (algorithm) {
@@ -343,12 +346,9 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
         FLAGCXCHECKGOTO(
             checkedUniRunnerTypeBytes(count, 1, datatype, &scratchBytes), res,
             out);
-        FLAGCXCHECKGOTO(flagcxCalloc(&scratchOwner, 1), res, out);
-        FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&scratchOwner->workspace,
-                                                    scratchBytes,
-                                                    flagcxMemDevice, stream),
-                        res, out);
-        scratchbuff = scratchOwner->workspace;
+        FLAGCXCHECKGOTO(
+            reserveUniRunnerScratch(runnerState, scratchBytes, &scratchbuff),
+            res, out);
       }
       /* initialize uniRunnerState for sliced AllReduce */
       FLAGCXCHECKGOTO(initUniRunnerStateSlicedAR(runnerState, sendbuff,
@@ -372,8 +372,7 @@ out:
     runnerState->ipcRingResourcesDirty = true;
   }
   if (scratchOwner == NULL) {
-    flagcxRunnerRecordFirstError(cleanupUniRunner(comm), &res);
-    return res;
+    return finishUniRunnerInvocation(comm, res);
   }
   return finishUniRunnerScratch(comm, scratchOwner, true, res);
 }
@@ -518,15 +517,18 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
   flagcxResult_t res = flagcxSuccess;
   flagcxHeteroComm_t hcomm = comm->heteroComm;
   flagcxUniRunnerState *runnerState = &hcomm->proxyState->uniRunnerState;
-  res = initUniRunner(comm, stream);
+  res = initUniRunner(comm, stream, hcomm->uniRunnerTopology != nullptr);
   if (res != flagcxSuccess)
     return res;
   // The self-copy uses cpyStream, while the caller may still be producing
   // sendbuff on stream. Order both streams before submitting the DAG.
-  FLAGCXCHECKGOTO(
-      deviceAdaptor->eventCreate(&runnerState->groupedAgInputReadyEvent,
-                                 flagcxEventDisableTiming),
-      res, out);
+  if (runnerState->groupedAgInputReadyEvent == nullptr) {
+    FLAGCXCHECKGOTO(
+        deviceAdaptor->eventCreate(&runnerState->groupedAgInputReadyEvent,
+                                   flagcxEventDisableTiming),
+        res, out);
+    ++runnerState->resourceBuilds[2];
+  }
   FLAGCXCHECKGOTO(
       deviceAdaptor->eventRecord(runnerState->groupedAgInputReadyEvent, stream),
       res, out);
@@ -540,8 +542,7 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
                   res, out);
   FLAGCXCHECKGOTO(runUniRunner(comm, true), res, out);
 out:
-  flagcxRunnerRecordFirstError(cleanupUniRunner(comm), &res);
-  return res;
+  return finishUniRunnerInvocation(comm, res);
 }
 
 flagcxResult_t uniRunnerAlltoAll(const void *sendbuff, void *recvbuff,

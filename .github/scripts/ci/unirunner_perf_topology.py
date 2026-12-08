@@ -229,6 +229,11 @@ def validate_topology_evidence(run, manifest, root, text, *, diagnostic=False):
             or run["devices"] != config["devices"] or run["topology_hash"] != envelope["hash"]):
         raise ValueError("Topology profile/fingerprint mismatch")
     entry = manifest['config']['topology_profiles'][run['topology']][run['device_profile']]
+    if run.get('prepared_resources'):
+        result = json.loads(re.findall(r'FLAGCX_PERF_RESULT (\{[^\n]+\})',text)[0])
+        expected_lanes = len(plan['rings']) if run['selector']==4 else int(run['environment'].get('FLAGCX_UNIRUNNER_NSLICES','1')) if run['selector']==6 else 0
+        if result.get('resource_reuse',{}).get('lanes') != expected_lanes:
+            raise ValueError('Actual execution lanes differ from the topology DAG')
     if 'node_hcas' in entry:
         if (config['network_binding'].get('node_hcas') != entry['node_hcas']
                 or config['devices'] != entry['devices'] or run['devices'] != entry['devices']):

@@ -24,10 +24,13 @@ using flagcxStream_t=void*;
 constexpr int uniRunnerDagNodeTypeP2p=1,uniRunnerDagNodeTypeRed=2,uniRunnerDagNodeTypeGemm=3,
     uniRunnerDagNodeTypeCpy=4,uniRunnerDagNodeTypeIpc=5,uniRunnerDagNodeTypeRingStep=6;
 constexpr int uniRunnerDagCommIpc=0,uniRunnerDagCommNet=1;
-struct uniRunnerDagNode {int nodeType,commDomain;};
-uniRunnerDagNode nodes[]={{uniRunnerDagNodeTypeP2p,uniRunnerDagCommIpc},
-                        {uniRunnerDagNodeTypeP2p,uniRunnerDagCommNet}};
+struct Op {int channelId=0;};
+struct uniRunnerDagNode {int nodeType,commDomain;struct{struct{int numOps=0;Op*ops=nullptr;}p2p;}nodeData;};
+struct Prepared {bool laneStreams=false;uint32_t laneMask=0;void*streams[32]={};void*done[32]={};};
+uniRunnerDagNode nodes[]={{uniRunnerDagNodeTypeP2p,uniRunnerDagCommIpc,{}},
+                        {uniRunnerDagNodeTypeP2p,uniRunnerDagCommNet,{}}};
 struct flagcxUniRunnerState {
+  Prepared*prepared=nullptr;uint64_t resourceBuilds[5]={};
   struct { bool staticValidated=false,hasGemm=true; int numIpcNodes=0; } dagPlan;
   int numDagNodes=0; uniRunnerDagNode*dagNodes=nullptr;
   bool redSliceWorkersEnabled=false;
@@ -38,6 +41,7 @@ int builds=0,persists=0,prepares=0,launches=0,cleanups=0,resets=0;
 int streamCreates=0;
 bool cacheHasNet=false,failStream=false,nullStream=false;
 struct Adaptor {
+  flagcxResult_t eventCreate(void**event,int){*event=(void*)1;return flagcxSuccess;}
   flagcxResult_t streamCreate(flagcxStream_t* stream) {
     ++streamCreates;
     if(failStream)return flagcxSystemError;
@@ -45,6 +49,7 @@ struct Adaptor {
     return flagcxSuccess;
   }
 } adaptor;
+constexpr int flagcxEventDisableTiming=0;
 Adaptor*deviceAdaptor=&adaptor;
 flagcxResult_t loadResult=flagcxSuccess;
 bool cacheHit=false;

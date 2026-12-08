@@ -213,12 +213,13 @@ def make_manifest(platform, config, profile="full", topology="both", commit="unk
                         key += "-" + algorithm["device_profile"]
                     runs.append(dict(case_id=f"{topo}-{runner}-{key}-{size}-r{repeat}",
                                      runner=runner, topology=topo, comm_bytes=size,
-                                     repeat=repeat, warmup=2, iterations=5,
+                                     repeat=repeat, warmup=20, iterations=5,
                                      simulated_nodes=1 if topo == "intra" else 2,
                                      dtype="float32", op="sum" if algorithm["collective"] == "allreduce" else None,
                                      input_bytes=size if algorithm["collective"] == "allreduce" else size // 8,
                                      output_bytes=size, buffer="out-of-place", registration=0,
                                      **algorithm))
+                    runs[-1]['prepared_resources'] = bool(profiles and runner == 'uni' and selector in (4, 6, 7))
     if not runs:
         raise ValueError(f"{platform} has no runnable algorithms for the requested topology")
     resolved = config.get("resolved_network_binding")

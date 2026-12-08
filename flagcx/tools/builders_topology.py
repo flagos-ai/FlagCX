@@ -52,7 +52,7 @@ def build_topology(run, envelope):
             ops.append(w.send(peer_send, send_ref, send_count, channel_id=channel))
         if recv_count:
             ops.append(w.recv(peer_recv, recv_ref, recv_count, channel_id=channel))
-        if selector == 4:
+        if selector in (4, 6):
             # comm_domain selects an execution stream, not the transport. Keep
             # each ring step atomic on one stream, including mixed IPC/NET
             # steps. Splitting them creates rank-dependent join/FIFO order and
@@ -145,6 +145,7 @@ def build_topology(run, envelope):
                             output=w.output(off), count=size, parents=[received], comm_domain=CommDomain.net)
                     gather(rank, ring, region, parent, stripe + 1)
     w.finalize()
-    if selector == 4:
-        validate_host_p2p_progress(w, nodes)
+    if selector in (4, 6):
+        validate_host_p2p_progress(w, nodes, lane_streams=True,
+                                   allow_red=selector == 6)
     return w

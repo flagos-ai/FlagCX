@@ -112,11 +112,13 @@ class TopologyPlanTest(unittest.TestCase):
                 workflow, rank=rank, ops=[], parents=done or parents)
 
         with patch.object(UniRunnerWorkflow, 'p2p', split):
-            with self.assertRaisesRegex(ValueError, 'progress cycle'):
-                build_topology(dict(selector=4, comm_bytes=65536, environment={}), envelope)
+            build_topology(dict(selector=4, comm_bytes=65536, environment={}), envelope)
         workflow = captured[0]
         self.assertTrue(all(len(dag.nodes) == 57 for dag in workflow.rank_templates().values()))
         workflow.validate_structure()  # Local acyclicity/message pairing misses the defect.
+        with self.assertRaisesRegex(ValueError, 'progress cycle'):
+            validate_host_p2p_progress(workflow, envelope['plan']['nodes'])
+        validate_host_p2p_progress(workflow, envelope['plan']['nodes'], lane_streams=True)
 
     def test_legacy_mode_and_profile_validation(self):
         for platform in ('ppu','mthreads'):

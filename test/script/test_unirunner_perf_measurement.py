@@ -62,6 +62,13 @@ struct Hetero { Channel channels[2]; PeerInfo* peerInfo=nullptr;
   NetAdaptor* netAdaptor=nullptr; void* topoServer=nullptr; int netDev=0,node=0; };
 struct Evidence { bool enabled=false; int runner=0,algorithm=0,operation=0; };
 struct Comm { Evidence perfEvidence; int localRank=0,localRanks=8,commType=1,homoRanks=8; void* tuner=nullptr; Hetero* heteroComm=nullptr; };
+bool rebuildResources=false;
+int snapshotCalls=0;
+int flagcxUniRunnerResourceSnapshot(Comm*,uint64_t counts[5],bool*ready,int*lanes){
+ ++snapshotCalls;for(int i=0;i<5;++i)counts[i]=i+1;
+ if(rebuildResources && snapshotCalls%2==0)++counts[0];
+ *ready=true;*lanes=4;return 0;
+}
 struct Device {
   int getDevice(int* value) { *value=0; return 0; }
   int deviceMemcpy(void* dst,void* src,size_t n,int,void*) { memcpy(dst,src,n); return 0; }
@@ -135,8 +142,9 @@ void collective(PerfContext& ctx,size_t count) {
   auto* output=static_cast<float*>(ctx.recvbuff);
   const bool ar=strcmp(getenv("FLAGCX_PERF_COLLECTIVE"),"allreduce")==0;
   if(ctx.comm->perfEvidence.enabled) {
-    ctx.comm->perfEvidence.runner=2;
-    ctx.comm->perfEvidence.algorithm=-1;
+    const bool uni=strcmp(getenv("FLAGCX_PERF_RUNNER"),"uni")==0;
+    ctx.comm->perfEvidence.runner=uni?1:2;
+    ctx.comm->perfEvidence.algorithm=uni?atoi(getenv("FLAGCX_PERF_SELECTOR")):-1;
     ctx.comm->perfEvidence.operation=ar?1:2;
   }
   for(size_t i=0;i<count;++i) {
@@ -245,6 +253,26 @@ int main() {
   ctx.proc=0;
   unsetenv("FLAGCX_PERF_PROBE_HCAS");
   setenv("FLAGCX_PERF_TOPOLOGY","intra",1);
+  setenv("FLAGCX_PERF_RUNNER","uni",1);
+  setenv("FLAGCX_PERF_SELECTOR","6",1);
+  setenv("FLAGCX_PERF_COLLECTIVE","allreduce",1);
+  setenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE","plan.json",1);
+  Hetero localHetero;Peer localPeer;Peer* localPeers[8]={};localPeers[1]=&localPeer;
+  localPeer.send[0].proxyConn.initialized=true;
+  localPeer.send[0].proxyConn.transport=TRANSPORT_P2P;
+  PeerInfo localInfo[8]={};localHetero.peerInfo=localInfo;
+  localHetero.channels[0].peers=localPeers;comm.heteroComm=&localHetero;
+  ctx.numWarmupIters=20;
+  snapshotCalls=0;
+  perfSuiteBenchmark(ctx,collective);
+  assert(snapshotCalls==2);
+  rebuildResources=true;bool rejectedRebuild=false;
+  try { perfSuiteBenchmark(ctx,collective); }
+  catch(const std::runtime_error& error) {
+    rejectedRebuild=strcmp(error.what(),"UniRunner rebuilt DAG resources during measurement")==0;
+  }
+  assert(rejectedRebuild);
+  unsetenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
   // Exercise the rank-owned input chunk used by RingAG's AllReduce API.
   setenv("FLAGCX_PERF_SELECTOR","4",1);
   ctx.proc=5;
@@ -356,7 +384,7 @@ inline int MPI_Finalize(){return 0;}
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "utils.h").write_text("inline uint64_t getHostHash(){return 42;}\n")
-            for header in ("adaptor.h", "comm.h", "global_comm.h", "perf_common.h", "transport.h", "net.h", "topo.h"):
+            for header in ("adaptor.h", "comm.h", "global_comm.h", "flagcx_kernel_internal.h", "perf_common.h", "transport.h", "net.h", "topo.h"):
                 (directory / header).write_text("#pragma once\n")
             source = directory / "measure.cpp"
             source.write_text(HARNESS)
@@ -370,10 +398,10 @@ inline int MPI_Finalize(){return 0;}
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.count("FLAGCX_PERF_RESULT "), 2)
+            self.assertEqual(result.stdout.count("FLAGCX_PERF_RESULT "), 3)
             self.assertIn('"bus_factor":1.75', result.stdout)
             self.assertIn('"bus_factor":0.875', result.stdout)
-            self.assertEqual(result.stdout.count("Comm size:"), 2)
+            self.assertEqual(result.stdout.count("Comm size:"), 3)
             self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=send netDev=3 hca=mock_hca', result.stdout)
             self.assertIn('scope=connector peer=1 channel=0 connection=0 direction=recv netDev=4 hca=mock_hca', result.stdout)
             self.assertNotIn('direction=recv netDev=0', result.stdout)
@@ -384,13 +412,21 @@ inline int MPI_Finalize(){return 0;}
             self.assertIs(probe["readable"], False)
             self.assertEqual(probe["counters"], [])
             records = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines() if line.startswith("FLAGCX_PERF_RESULT ")]
-            for record in records:
+            for record in records[:2]:
                 self.assertEqual(record["schema_version"], 2)
                 self.assertEqual(record["actual_runner"], "homo")
                 self.assertEqual(record["actual_algorithm"], -1)
                 self.assertEqual(record["evidence_phase"], "warmup")
                 self.assertTrue(record["evidence_agreed"])
                 self.assertEqual(record["native_probe"], {"status": "NOT_REQUIRED", "scope": "node_mapping"})
+            prepared = records[2]
+            self.assertEqual(prepared["actual_runner"], "uni")
+            self.assertEqual(prepared["actual_algorithm"], 6)
+            self.assertEqual(prepared["resource_reuse"], {
+                "ready": True, "ranks": 8, "lanes": 4,
+                "before": [1, 2, 3, 4, 5], "after": [1, 2, 3, 4, 5]})
+            self.assertGreater(prepared["first_call_seconds"], 0)
+            self.assertGreaterEqual(prepared["warmup_seconds"], prepared["first_call_seconds"])
 
 
 if __name__ == "__main__":

@@ -127,12 +127,26 @@ class ValidationTests(unittest.TestCase):
         validate_workflow(wf)
         with self.assertRaisesRegex(ValueError, "progress cycle"):
             validate_host_p2p_progress(wf, [0, 0])
+        # The same channel order is safe when each channel has its own lane.
+        self.assertEqual(validate_host_p2p_progress(
+            wf, [0, 0], lane_streams=True)["events"], 8)
         # Sharing an execution domain does not turn a NET peer into IPC.
         # NET progress is outside this validator's IPC rendezvous model.
         self.assertEqual(validate_host_p2p_progress(wf, [0, 1])["events"], 8)
         for nodes in ([0], [0, True], [0, -1]):
             with self.assertRaisesRegex(ValueError, "physical node"):
                 validate_host_p2p_progress(wf, nodes)
+
+    def test_lane_group_rejects_mixed_channels(self):
+        wf = UniRunnerWorkflow("mixed_lane", Collective.Custom, 2, 1,
+                               input_count=1, output_count=1)
+        for rank in range(2):
+            wf.p2p(rank=rank, ops=[
+                wf.send(1-rank, wf.input(), 1, channel_id=rank+1),
+                wf.recv(1-rank, wf.output(), 1, channel_id=2-rank)])
+        validate_workflow(wf)
+        with self.assertRaisesRegex(ValueError, "one explicit channel"):
+            validate_host_p2p_progress(wf, [0, 0], lane_streams=True)
 
     def test_host_progress_rejects_persistent_compute_model(self):
         wf = gemm_workflow()

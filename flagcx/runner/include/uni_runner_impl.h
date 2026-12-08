@@ -270,7 +270,13 @@ struct flagcxFusedInvocationBuffers {
   flagcxFusedInvocationBuffers *next;
 };
 
-typedef struct {
+struct uniRunnerPreparedRuntime;
+
+typedef struct flagcxUniRunnerState {
+  // Communicator-owned host-DAG execution resources; never in the process
+  // cache.
+  uniRunnerPreparedRuntime *prepared = nullptr;
+  uint64_t resourceBuilds[5] = {}; // DAG, stream, event, scratch, RED FIFO.
   pthread_t thread;
   flagcxFifo_t fifo;
   flagcxFifo_t ipcFifo;
@@ -432,7 +438,12 @@ uint64_t getUniRunnerDagAlgorithmHash(
     const uniRunnerDagAlgorithmConfig &algorithmConfig);
 // Collective and lazy: called before submitting any UniRunner dependencies.
 
-flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream);
+flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream,
+                             bool reuseResources = false);
+flagcxResult_t finishUniRunnerInvocation(flagcxComm_t comm,
+                                         flagcxResult_t result);
+flagcxResult_t reserveUniRunnerScratch(flagcxUniRunnerState *state,
+                                       size_t bytes, void **scratch);
 
 // Validate executor launch parameters before allocating per-invocation
 // resources. Reduction collectives require at least one RED executor block.

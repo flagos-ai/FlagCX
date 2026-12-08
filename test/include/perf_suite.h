@@ -4,6 +4,7 @@
 // retain their original allocation, warmup, verification and timing behavior.
 #include "adaptor.h"
 #include "comm.h"
+#include "flagcx_kernel_internal.h"
 #include "global_comm.h"
 #include "net.h"
 #include "perf_suite_stats.h"
@@ -333,9 +334,17 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
   const size_t count = ctx.maxBytes / sizeof(float);
   ctx.comm->perfEvidence = {};
   ctx.comm->perfEvidence.enabled = true;
-  for (int i = 0; i < ctx.numWarmupIters; ++i)
+  ctx.tim.reset();
+  double firstCallSeconds = 0;
+  for (int i = 0; i < ctx.numWarmupIters; ++i) {
     collFn(ctx, count);
+    if (i == 0) {
+      PERF_CHECK(ctx.devHandle->streamSynchronize(ctx.stream));
+      firstCallSeconds = ctx.tim.elapsed();
+    }
+  }
   PERF_CHECK(ctx.devHandle->streamSynchronize(ctx.stream));
+  const double warmupSeconds = ctx.tim.elapsed();
   perfSuiteExecutionEvidence(ctx);
   perfSuiteInfoNics(ctx);
   perfSuiteVerify(ctx);
@@ -344,11 +353,35 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
   const std::string nativeProbe = perfSuiteNativeProbe(ctx, collFn);
   perfSuiteVerify(ctx);
   MPI_Barrier(MPI_COMM_WORLD);
+  const char *topologyFile = getenv("FLAGCX_UNIRUNNER_TOPOLOGY_FILE");
+  const int selector = atoi(perfSuiteEnv("FLAGCX_PERF_SELECTOR"));
+  const bool preparedRequired =
+      strcmp(perfSuiteEnv("FLAGCX_PERF_RUNNER"), "uni") == 0 &&
+      topologyFile != nullptr && topologyFile[0] != '\0' &&
+      (selector == 4 || selector == 6 || selector == 7);
+  uint64_t before[5] = {}, after[5] = {};
+  bool prepared = false;
+  int lanes = 0;
+  if (preparedRequired) {
+    PERF_CHECK(
+        flagcxUniRunnerResourceSnapshot(ctx.comm, before, &prepared, &lanes));
+    perfSuiteRequire(prepared,
+                     "UniRunner resources were not prepared by warmup");
+  }
   ctx.tim.reset();
   for (int i = 0; i < ctx.numIters; ++i)
     collFn(ctx, count);
   PERF_CHECK(ctx.devHandle->streamSynchronize(ctx.stream));
   double elapsed = ctx.tim.elapsed() / ctx.numIters;
+  if (preparedRequired) {
+    PERF_CHECK(
+        flagcxUniRunnerResourceSnapshot(ctx.comm, after, &prepared, &lanes));
+    bool reused = prepared;
+    for (int i = 0; i < 5; ++i)
+      reused = reused && before[i] == after[i];
+    perfSuiteRequire(reused,
+                     "UniRunner rebuilt DAG resources during measurement");
+  }
   std::vector<double> times(8);
   MPI_Allgather(&elapsed, 1, MPI_DOUBLE, times.data(), 1, MPI_DOUBLE,
                 MPI_COMM_WORLD);
@@ -393,7 +426,20 @@ inline void perfSuiteBenchmark(PerfContext &ctx, PerfCollFn collFn) {
            << ",\"net_connections\":" << network << ",\"rank_times\":[";
     for (int i = 0; i < 8; ++i)
       record << (i ? "," : "") << times[i];
-    record << "]}";
+    record << "]";
+    if (preparedRequired) {
+      record << ",\"resource_reuse\":{\"ready\":true,\"ranks\":8,\"lanes\":"
+             << lanes << ",\"before\":[";
+      for (int i = 0; i < 5; ++i)
+        record << (i ? "," : "") << before[i];
+      record << "],\"after\":[";
+      for (int i = 0; i < 5; ++i)
+        record << (i ? "," : "") << after[i];
+      record << "]}";
+    }
+    record << ",\"first_call_seconds\":" << firstCallSeconds
+           << ",\"warmup_seconds\":" << warmupSeconds;
+    record << "}";
     printf("%s\n", record.str().c_str());
     fflush(stdout);
   }

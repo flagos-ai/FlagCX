@@ -22,6 +22,11 @@
 #include "flagcx_device_api.h"
 #include "flagcx_kernel_core.h"
 
+// Private benchmark evidence: monotonically increasing resource-build counts.
+flagcxResult_t flagcxUniRunnerResourceSnapshot(flagcxComm_t comm,
+                                               uint64_t counts[5], bool *ready,
+                                               int *lanes);
+
 // The original public requirements layout ends immediately before the first
 // appended field. Keep compatibility metadata private to the library.
 #define FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE                               \

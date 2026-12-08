@@ -269,6 +269,20 @@ def validate_measurement(run, text, *, allow_library_logs=False):
     value = json.loads(records[0])
     if value.get("schema_version") != 2:
         raise ValueError("Measurement schema v2 required; regenerate v1 artifacts")
+    reuse = value.get('resource_reuse')
+    if reuse is not None or run.get('prepared_resources'):
+        if (not isinstance(reuse, dict) or reuse.get('ready') is not True or type(reuse.get('ranks')) is not int or reuse['ranks'] != 8
+                or type(reuse.get('lanes')) is not int or not 0 <= reuse['lanes'] <= 31):
+            raise ValueError('Invalid prepared resource evidence')
+        for phase in ('before','after'):
+            values = reuse.get(phase)
+            if (not isinstance(values, list) or len(values) != 5
+                    or any(type(n) is not int or n < 0 for n in values)):
+                raise ValueError('Invalid prepared resource counters')
+        if reuse['before'][0] < 1 or reuse['before'] != reuse['after']:
+            raise ValueError('UniRunner rebuilt DAG resources during measurement')
+        if run.get('prepared_resources') and run['selector'] in (4,6) and reuse['lanes'] < 1:
+            raise ValueError('Missing independent communication lanes')
     for key in ("comm_bytes", "runner", "collective", "topology"):
         if value.get(key) != run[key]:
             raise ValueError(f"Measurement {key} differs from the manifest")
