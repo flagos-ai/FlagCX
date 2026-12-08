@@ -54,6 +54,29 @@ class GdaTestIsolation(unittest.TestCase):
                 self.assertNotIn("FLAGCX_GDA_ENABLE=1", launch)
                 self.assertNotIn("device_api_gda", output)
 
+    def test_gda_benchmark_requires_nvidia_and_xpu_netio(self):
+        for platform in (
+            ("USE_NVIDIA=1", "USE_XPUNETIO=1"),
+            ("USE_NVIDIA=1", "USE_XPUNETIO=0"),
+            ("USE_DU=1", "USE_XPUNETIO=0"),
+        ):
+            with self.subTest(platform=platform):
+                result = subprocess.run(
+                    ["make", "-n", "-B", "-C",
+                     str(ROOT / "test/perf/device_api"), "all", *platform,
+                     "COMPILE_KERNEL=1", "GDA_PROVIDER_HOME=/fixture/xpu-netio"],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if platform == ("USE_NVIDIA=1", "USE_XPUNETIO=1"):
+                    self.assertIn("test_internode_gda_proxy.cpp", result.stdout)
+                    self.assertIn("gda_proxy_benchmark.cu", result.stdout)
+                    self.assertIn("/bin/perf_internode_gda_proxy ", result.stdout)
+                else:
+                    self.assertNotIn("test_internode_gda_proxy.cpp", result.stdout)
+                    self.assertNotIn("gda_proxy_benchmark.cu", result.stdout)
+                    self.assertNotIn("/bin/perf_internode_gda_proxy ", result.stdout)
+
     @unittest.skipUnless(CXX, "C++ compiler required")
     def test_actual_launcher_abi_and_single_cta_profile(self):
         source = (ROOT / "test/kernel/nvidia/device_api_gda.cu").read_text()
@@ -218,8 +241,7 @@ struct flagcxDevMem {
   void *getRawPtr() const { return data; }
 };
 struct flagcxDevComm {
-  struct { int barrierSignalBase = 3; } _commBase;
-  int interBarrierCount = 1;
+  struct { int barrierSignalBase = 3; int interBarrierCount = 1; } _commBase;
   int getRank() const { return 0; }
   int getSize() const { return ranks; }
   int getContextCount() const { return 1; }
