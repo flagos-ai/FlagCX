@@ -1,16 +1,16 @@
-#include "device_api/devnet/xpu_netio_gda_host.h"
 #include "device_api/comm_traits.h"
+#include "device_api/devnet/xpu_netio_gda_host.h"
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
 #include "gda_proxy_benchmark.h"
 #include "global_comm.h"
 #include "utils.h"
-#include <cuda_runtime.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cuda_runtime.h>
 #include <limits>
 
 static void cudaCheck(cudaError_t status) {
@@ -74,12 +74,12 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     s.check(flagcxSuccess);
   MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, s.group);
   s.checkInit(flagcxCommInitRank(&s.comm, nranks, &id, rank));
-  s.check(nranks >= 2 && s.comm->localRanks == 1
-              ? flagcxSuccess : flagcxInvalidArgument);
+  s.check(nranks >= 2 && s.comm->localRanks == 1 ? flagcxSuccess
+                                                 : flagcxInvalidArgument);
   int requestedGda = 0;
   // Require an explicit path so accidental fallback cannot produce a sample.
   s.check(std::getenv("FLAGCX_GDA_ENABLE") ? flagcxSuccess
-                                         : flagcxInvalidArgument);
+                                           : flagcxInvalidArgument);
   s.check(flagcxReadGdaConfig(&requestedGda));
   flagcxDevCommRequirements req = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
   req.intraBarrierCount = 1;
@@ -96,31 +96,38 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     unsigned capabilities = 0;
     uint32_t *error = nullptr;
     uint64_t maxChunk = 0;
-    s.check(XpuNetioGda::queryComm(s.devComm, &capabilities, &error,
-                                  &maxChunk, &alignment));
+    s.check(XpuNetioGda::queryComm(s.devComm, &capabilities, &error, &maxChunk,
+                                   &alignment));
     const unsigned required = DefaultNetGdaPut | DefaultNetGdaSignal |
-        DefaultNetGdaSignalCompletion | DefaultNetGdaFlush | DefaultNetGdaBarrier;
+                              DefaultNetGdaSignalCompletion |
+                              DefaultNetGdaFlush | DefaultNetGdaBarrier;
     s.check((capabilities & required) == required && alignment &&
-                chunk <= maxChunk && chunk % alignment == 0
-                ? flagcxSuccess : flagcxNotSupported);
+                    chunk <= maxChunk && chunk % alignment == 0
+                ? flagcxSuccess
+                : flagcxNotSupported);
   }
   s.check(minBytes % (nranks * sizeof(float)) == 0 &&
-              maxBytes % (nranks * sizeof(float)) == 0 && chunk % sizeof(float) == 0
-              ? flagcxSuccess : flagcxInvalidArgument);
+                  maxBytes % (nranks * sizeof(float)) == 0 &&
+                  chunk % sizeof(float) == 0
+              ? flagcxSuccess
+              : flagcxInvalidArgument);
   s.check(s.devHandle->streamCreate(&s.stream));
   const cudaStream_t stream = *reinterpret_cast<cudaStream_t *>(s.stream);
   s.check(flagcxMemAlloc(&s.sendBuff, maxBytes, s.memAllocator));
   s.check(flagcxMemAlloc(&s.recvBuff, maxBytes, s.memAllocator));
   s.check(flagcxCommWindowRegister(s.comm, s.sendBuff, maxBytes, &s.sendWin,
-                                  windowMode, s.memAllocator));
+                                   windowMode, s.memAllocator));
   s.check(flagcxCommWindowRegister(s.comm, s.recvBuff, maxBytes, &s.recvWin,
-                                  windowMode, s.memAllocator));
-  s.check(flagcxDevMemCreate(s.comm, s.sendBuff, maxBytes, s.sendWin, &s.sendMem));
-  s.check(flagcxDevMemCreate(s.comm, s.recvBuff, maxBytes, s.recvWin, &s.recvMem));
+                                   windowMode, s.memAllocator));
+  s.check(
+      flagcxDevMemCreate(s.comm, s.sendBuff, maxBytes, s.sendWin, &s.sendMem));
+  s.check(
+      flagcxDevMemCreate(s.comm, s.recvBuff, maxBytes, s.recvWin, &s.recvMem));
   s.hostBuff = std::malloc(maxBytes);
   s.check(s.hostBuff ? flagcxSuccess : flagcxSystemError);
   s.check(s.devHandle->deviceMalloc(reinterpret_cast<void **>(&s.dResultBuf),
-                                   sizeof(uint64_t), flagcxMemDevice, s.stream));
+                                    sizeof(uint64_t), flagcxMemDevice,
+                                    s.stream));
   cudaEvent_t begin, end;
   cudaCheck(cudaEventCreate(&begin));
   cudaCheck(cudaEventCreate(&end));
@@ -141,8 +148,7 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     std::printf("# backend=%s ranks=%d CTA=1 threads=%d contexts=1 "
                 "chunk=%zu warmup=%d iterations=%d producers=%zu "
                 "sharing=GPU signal_mode=%s\n",
-                gda ? "GDA" : "Proxy", nranks,
-                static_cast<int>(producers),
+                gda ? "GDA" : "Proxy", nranks, static_cast<int>(producers),
                 chunk, warmup, iterations, producers,
                 signalEveryChunk ? "chunk" : "batch");
     std::printf("# Size(B) Peer(B) Chunk(B) GPUTime(us) HostTime(us) "
@@ -156,9 +162,10 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     const size_t count = peerBytes / sizeof(float);
     for (int peer = 0; peer < nranks; ++peer)
       for (size_t i = 0; i < count; ++i)
-        host[peer * count + i] = static_cast<float>(rank * 1000 + peer * 100 +
-                                                    static_cast<int>(i));
-    cudaCheck(cudaMemcpyAsync(s.sendBuff, host, size, cudaMemcpyHostToDevice, stream));
+        host[peer * count + i] =
+            static_cast<float>(rank * 1000 + peer * 100 + static_cast<int>(i));
+    cudaCheck(cudaMemcpyAsync(s.sendBuff, host, size, cudaMemcpyHostToDevice,
+                              stream));
     cudaCheck(cudaMemsetAsync(s.recvBuff, 0xff, size, stream));
     cudaCheck(cudaMemsetAsync(s.dResultBuf, 0, sizeof(uint64_t), stream));
     sync();
@@ -166,19 +173,21 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     launch(peerBytes, s.dResultBuf);
     sync();
     uint64_t wrong = 0;
-    cudaCheck(cudaMemcpy(&wrong, s.dResultBuf, sizeof(wrong), cudaMemcpyDeviceToHost));
+    cudaCheck(cudaMemcpy(&wrong, s.dResultBuf, sizeof(wrong),
+                         cudaMemcpyDeviceToHost));
     cudaCheck(cudaMemcpy(host, s.recvBuff, size, cudaMemcpyDeviceToHost));
     bool correct = wrong == 0;
     for (int source = 0; source < nranks; ++source)
       for (size_t i = 0; i < count; ++i)
         correct &= host[source * count + i] ==
-            static_cast<float>(source * 1000 + rank * 100 + static_cast<int>(i));
+                   static_cast<float>(source * 1000 + rank * 100 +
+                                      static_cast<int>(i));
     int pass = correct ? 1 : 0;
     MPI_Allreduce(MPI_IN_PLACE, &pass, 1, MPI_INT, MPI_MIN, s.group);
     allPass &= pass != 0;
     if (!pass) {
       std::fprintf(stderr, "rank=%d size=%zu payload check failed wrong=%llu\n",
-                    rank, size, static_cast<unsigned long long>(wrong));
+                   rank, size, static_cast<unsigned long long>(wrong));
       break;
     }
     for (int i = 0; i < warmup; ++i)
@@ -203,8 +212,9 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
                   std::min(chunk, peerBytes), gpuUs, hostUs,
                   peerBytes * (nranks - 1) / (gpuUs * 1000.0),
                   pass ? "PASS" : "FAIL",
-                  std::min(producers, ((peerBytes - 1) /
-                      std::min(chunk, peerBytes) + 1) * (nranks - 1)));
+                  std::min(producers,
+                           ((peerBytes - 1) / std::min(chunk, peerBytes) + 1) *
+                               (nranks - 1)));
     if (size > maxBytes / static_cast<size_t>(factor))
       break;
     size *= factor;
