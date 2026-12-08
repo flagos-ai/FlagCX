@@ -88,16 +88,16 @@ __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
   const DeviceAPI::CoopBlock block{};
   const flagcxDevNet_None none{};
   if (useWarp)
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, 16,
-        flagcxDevNet_SignalInc{0}, DeviceAPI::CoopWarp{});
+    net.put(team, 1, win, offset, win, offset, 16,
+            flagcxDevNet_SignalInc{0}, none, DeviceAPI::CoopWarp{}, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
   else if (notify)
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, 16,
-        flagcxDevNet_SignalInc{0}, block);
+    net.put(team, 1, win, offset, win, offset, 16,
+            flagcxDevNet_SignalInc{0}, none, block, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
   else
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, bytes, none, block);
+    net.put(team, 1, win, offset, win, offset, bytes, none, none, block, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
 }
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
@@ -207,8 +207,9 @@ __global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
     return;
   }
   if (phase == 12) {
-    net.put(team, 0, dst, 0, src, 0, 16, flagcxDevNet_SignalInc{0}, none,
-            block, none, ar, es);
+    if (threadIdx.x == 0)
+      net.put(team, 0, dst, 0, src, 0, 16, flagcxDevNet_SignalInc{0}, none,
+              DeviceAPI::CoopThread{}, none, ar, es);
     net.putValue(team, 0, dst, 16, uint64_t{42}, flagcxDevNet_SignalInc{0},
                  block, none, ar, es);
     net.signal(team, 0, flagcxDevNet_SignalInc{0}, block, none, ar, es);
@@ -234,14 +235,16 @@ __global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
       if (phase == 11)
         offset = SIZE_MAX;
     }
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, peer, dst, offset, src, offset, 16,
-        signal, block);
+    net.put(team, peer, dst, offset, src, offset, 16, signal, none, block,
+            none, ar, es);
   } else if (phase == 1) {
-    net.put(team, peer, dst, 0, src, 0, 16, signal, none,
+    const size_t offset = threadIdx.x * 16;
+    net.put(team, peer, dst, offset, src, offset, 16, signal, none,
             DeviceAPI::CoopWarp{}, none, ar, es);
   } else {
-    net.put(team, peer, dst, 0, src, 0, 16, signal, none, block, none, ar, es);
+    const size_t offset = threadIdx.x * 16;
+    net.put(team, peer, dst, offset, src, offset, 16, signal, none, block, none,
+            ar, es);
   }
 }
 
@@ -490,7 +493,7 @@ void run() {
     }
   }
   state->abortFlag = nullptr;
-  // Public collective calls issue one write/signal, while a bad batch lane
+  // Every public put caller issues one write/signal, while an invalid lane
   // must reject the whole group without dereferencing an invalid descriptor.
   for (int phase = 0; phase <= 12; ++phase) {
     *fatal = *error = 0;
@@ -504,7 +507,7 @@ void run() {
     exerciseAdapter<<<1, 32>>>(state, window, phase);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     if (phase < 2) {
-      assert(*error == 0 && qp->sq_wqe_pi == 2 && qp->cq_sq.cqe_ci == 0);
+      assert(*error == 0 && qp->sq_wqe_pi == 64 && qp->cq_sq.cqe_ci == 0);
       assert((__builtin_bswap32(sq[0].rw_cseg.opmod_idx_opcode) & 0xff) == 0x08);
       assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) == 0x12);
       assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
@@ -531,7 +534,7 @@ void run() {
   std::puts("MOCK PASS: 512 per-thread SDK writes with and without signals, "
             "17-thread and 2D blocks, independent full and partial warps, "
             "abort, transfer limit, SQ wrap credit success/timeout; no NIC DMA");
-  std::puts("MOCK PASS: collective block/warp put posts once, invalid handles "
+  std::puts("MOCK PASS: thread/warp/block put posts once per caller, invalid handles "
             "and peers, invalid batch lane, self put/inline/signal flush; "
             "no NIC DMA");
 }

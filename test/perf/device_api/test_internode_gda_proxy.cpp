@@ -51,6 +51,17 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
       !readPositiveSetting("FLAGCX_BENCH_PRODUCERS", &producers) ||
       producers > FLAGCX_DEVICE_THREADS_PER_CTA)
     return 1;
+  GdaProxyPutScope putScope = GdaProxyPutScope::Thread;
+  const char *putScopeName = "thread";
+  if (const char *scope = std::getenv("FLAGCX_BENCH_PUT_SCOPE")) {
+    if (std::strcmp(scope, "warp") == 0)
+      putScope = GdaProxyPutScope::Warp;
+    else if (std::strcmp(scope, "block") == 0)
+      putScope = GdaProxyPutScope::Block;
+    else if (std::strcmp(scope, "thread") != 0)
+      return 1;
+    putScopeName = scope;
+  }
   bool signalEveryChunk = true;
   if (const char *mode = std::getenv("FLAGCX_BENCH_SIGNAL_MODE")) {
     if (std::strcmp(mode, "chunk") == 0)
@@ -126,16 +137,20 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
   s.hostBuff = std::malloc(maxBytes);
   s.check(s.hostBuff ? flagcxSuccess : flagcxSystemError);
   s.check(s.devHandle->deviceMalloc(reinterpret_cast<void **>(&s.dResultBuf),
-                                    sizeof(uint64_t), flagcxMemDevice,
-                                    s.stream));
+                                    (size_t(iterations) + 1) * sizeof(uint64_t),
+                                    flagcxMemDevice, s.stream));
+  // Slot 0 belongs to the untimed validation launch. Every timed launch writes
+  // one independent nanosecond sample to the remaining slots.
+  std::vector<uint64_t> elapsedNs(iterations);
   cudaEvent_t begin, end;
   cudaCheck(cudaEventCreate(&begin));
   cudaCheck(cudaEventCreate(&end));
-  auto launch = [&](size_t peerBytes, uint64_t *validation = nullptr) {
+  auto launch = [&](size_t peerBytes, uint64_t *validation = nullptr,
+                    uint64_t *timing = nullptr) {
     const flagcxResult_t status = launchGdaProxyAlltoAll(
         s.sendMem, s.recvMem, peerBytes, std::min(chunk, peerBytes), s.devComm,
         s.stream, validation, static_cast<unsigned>(producers),
-        signalEveryChunk);
+        signalEveryChunk, timing, putScope);
     if (status != flagcxSuccess)
       MPI_Abort(s.group, static_cast<int>(status));
   };
@@ -147,12 +162,15 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
   if (rank == 0) {
     std::printf("# backend=%s ranks=%d CTA=1 threads=%d contexts=1 "
                 "chunk=%zu warmup=%d iterations=%d producers=%zu "
-                "sharing=GPU signal_mode=%s\n",
+                "sharing=GPU signal_mode=%s put_scope=%s primary=CommTime "
+                "timing_scope=send+waitSignal+flush include_self=0 "
+                "self_transfer=copy\n",
                 gda ? "GDA" : "Proxy", nranks, static_cast<int>(producers),
                 chunk, warmup, iterations, producers,
-                signalEveryChunk ? "chunk" : "batch");
-    std::printf("# Size(B) Peer(B) Chunk(B) GPUTime(us) HostTime(us) "
-                "NetBW(GB/s) Result ActiveProducers\n");
+                signalEveryChunk ? "chunk" : "batch", putScopeName);
+    std::printf(
+        "# Size(B) Peer(B) Chunk(B) CommTime(us) KernelTime(us) HostTime(us) "
+        "NetBW(GB/s) Result ActiveProducers\n");
   }
   bool allPass = true;
   for (size_t size = minBytes; size <= maxBytes;) {
@@ -197,7 +215,7 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     const double start = MPI_Wtime();
     cudaCheck(cudaEventRecord(begin, stream));
     for (int i = 0; i < iterations; ++i)
-      launch(peerBytes);
+      launch(peerBytes, nullptr, s.dResultBuf + 1 + i);
     cudaCheck(cudaEventRecord(end, stream));
     cudaCheck(cudaEventSynchronize(end));
     double hostUs = (MPI_Wtime() - start) * 1e6 / iterations;
@@ -205,12 +223,24 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     cudaCheck(cudaEventElapsedTime(&ms, begin, end));
     double gpuUs = ms * 1000.0 / iterations;
     sync();
+    cudaCheck(cudaMemcpy(elapsedNs.data(), s.dResultBuf + 1,
+                         elapsedNs.size() * sizeof(uint64_t),
+                         cudaMemcpyDeviceToHost));
+    double commUs = 0;
+    bool timingValid = true;
+    for (uint64_t ns : elapsedNs) {
+      timingValid &= ns != 0;
+      commUs += static_cast<double>(ns) / 1000.0 / iterations;
+    }
+    // Keep every rank in the same error path if a timing sample is invalid.
+    s.check(timingValid ? flagcxSuccess : flagcxInternalError);
+    MPI_Allreduce(MPI_IN_PLACE, &commUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     MPI_Allreduce(MPI_IN_PLACE, &gpuUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     MPI_Allreduce(MPI_IN_PLACE, &hostUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     if (rank == 0)
-      std::printf("%zu %zu %zu %.3f %.3f %.6f %s %zu\n", size, peerBytes,
-                  std::min(chunk, peerBytes), gpuUs, hostUs,
-                  peerBytes * (nranks - 1) / (gpuUs * 1000.0),
+      std::printf("%zu %zu %zu %.3f %.3f %.3f %.6f %s %zu\n", size, peerBytes,
+                  std::min(chunk, peerBytes), commUs, gpuUs, hostUs,
+                  peerBytes * (nranks - 1) / (commUs * 1000.0),
                   pass ? "PASS" : "FAIL",
                   std::min(producers,
                            ((peerBytes - 1) / std::min(chunk, peerBytes) + 1) *
