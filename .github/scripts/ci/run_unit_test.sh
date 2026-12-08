@@ -1662,6 +1662,9 @@ case "$SUITE" in
     ;;
 esac
 
+if declare -F flagcx_ci_before_build_project >/dev/null; then
+  flagcx_ci_before_build_project "$SUITE" "$SET_ENV_SCRIPT"
+fi
 build_project
 build_suite
 flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"

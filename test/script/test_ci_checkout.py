@@ -29,7 +29,6 @@ class CheckoutWorkflowTest(unittest.TestCase):
             {(filename, name) for filename, name, _ in jobs},
             {
                 ("unit_tests_common.yml", "unit_test"),
-                ("unit_tests_common.yml", "device_library_build"),
                 ("unit_tests_common.yml", "unit_test_enflame"),
                 ("unit_tests_common.yml", "kunlunxin_unit_test"),
             },

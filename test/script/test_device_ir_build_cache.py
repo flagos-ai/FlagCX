@@ -362,6 +362,49 @@ class DeviceIrCacheTest(unittest.TestCase):
         (self.build / ".build-config").write_text("another native configuration\n")
         self.verify("metax", "xcore1000", check=False)
 
+    def nvidia_consumer(self, include, flags):
+        # Only vendor headers are shimmed. All FlagCX headers must resolve
+        # from the export/package directory, including the SDK's callback.
+        sdk = self.directory / "cuda-sdk/include"
+        for name in ("cuda.h", "cuda_runtime.h", "cuda/atomic", "nvshmem.h",
+                     "nvshmemx.h", "nccl_device.h", "xpu_netio/device.h"):
+            path = sdk / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        (sdk / "nccl.h").write_text(
+            "#pragma once\n#define NCCL_VERSION(a,b,c) ((a)*10000+(b)*100+(c))\n"
+            "#ifndef NCCL_VERSION_CODE\n#define NCCL_VERSION_CODE 22900\n#endif\n")
+        (sdk / "xpu_netio/device_api.cuh").write_text(
+            "#pragma once\n#include XPU_NETIO_DEVICE_PLATFORM_HEADER\n")
+        source = self.directory / "nvidia-consumer.cpp"
+        source.write_text('#include "flagcx_device_wrapper.h"\n')
+        return subprocess.run(
+            [shutil.which("c++"), "-E", "-x", "c++", "-std=c++17", "-D__CUDACC__",
+             "-DFLAGCX_DEVICE_COMPILE=1", "-D__clang_llvm_bitcode_lib__",
+             "-DUSE_NVIDIA_ADAPTOR", *flags.split(), "-I" + str(include),
+             "-I" + str(sdk), str(source), "-o", os.devnull], capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ preprocessor required")
+    def test_nvidia_exports_resolve_all_backend_project_headers(self):
+        variants = ("-DFLAGCX_COMM_TRAITS_DEFAULT", "-DFLAGCX_COMM_TRAITS_CCL",
+                    "-DFLAGCX_COMM_TRAITS_CCL -DNCCL_VERSION_CODE=22800",
+                    "-DFLAGCX_COMM_TRAITS_SHMEM",
+                    "-DFLAGCX_COMM_TRAITS_DEFAULT -DFLAGCX_USE_XPU_NETIO")
+        for index, flags in enumerate(variants):
+            with self.subTest(flags=flags):
+                build = self.directory / "exports" / str(index)
+                result = self.make("nvidia", {"BUILDDIR": str(build),
+                                   "ADAPTOR_FLAG": "-DUSE_NVIDIA_ADAPTOR " + flags}, target="headers")
+                include = build / "include"
+                self.assertTrue((include / "nvidia_ptx_memory.h").is_file())
+                result = self.nvidia_consumer(include, flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Prove the consumer actually traverses exported dependencies.
+                required = ("device_api/devnet/nvidia_xpu_netio_platform.cuh"
+                            if "FLAGCX_USE_XPU_NETIO" in flags else "nvidia_ptx_memory.h")
+                (include / required).unlink()
+                self.assertNotEqual(self.nvidia_consumer(include, flags).returncode, 0)
+
     @unittest.skipUnless(shutil.which("c++"), "C++ preprocessor required")
     def test_du_backend_switches_track_sdk_headers_and_wheel_payload(self):
         hip = self.directory / "sdk/include/hip/hip_runtime.h"
@@ -827,6 +870,11 @@ fi
         with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=SPECS["ascend"][2]), \
                 contextlib.redirect_stdout(io.StringIO()):
             builder.build_extensions()
+        installed = self.install_fixture_wheel()
+        self.assertEqual((installed / "flagcx/lib/libflagcx_device.bc").read_bytes(),
+                         (installed / "flagcx/lib/libflagcx_device.vec.bc").read_bytes())
+
+    def install_fixture_wheel(self):
         (self.directory / "src/flagcx/__init__.py").touch()
         setup_call = next(node.value for node in ast.parse((ROOT / "setup.py").read_text()).body
                           if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
@@ -850,8 +898,6 @@ fi
                 member = "flagcx/" + name
                 self.assertIn(member, recorded)
                 self.assertEqual(hashlib.sha256(wheel.read(member)).hexdigest(), expected)
-            self.assertEqual(wheel.read("flagcx/lib/libflagcx_device.bc"),
-                             wheel.read("flagcx/lib/libflagcx_device.vec.bc"))
         installed = self.directory / "installed"
         result = subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
                                  "--no-compile", "--disable-pip-version-check", "--target", str(installed),
@@ -861,6 +907,59 @@ fi
             artifact = installed / "flagcx" / name
             self.assertFalse(artifact.is_symlink())
             self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), expected)
+        return installed
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ preprocessor required")
+    def test_nvidia_wheel_preserves_nested_headers_and_cleans_backend_changes(self):
+        outside = self.directory / "outside"
+        outside.mkdir()
+        (outside / "keep.cuh").write_text("preserve outside directory\n")
+        for base in (self.directory / "wheel", self.directory / "src"):
+            include = base / "flagcx/include"
+            include.mkdir(parents=True)
+            (include / "devnet").symlink_to(outside, target_is_directory=True)
+            (include / "device_api").symlink_to("missing", target_is_directory=True)
+        variants = (("nvidia", "-DFLAGCX_COMM_TRAITS_DEFAULT -DFLAGCX_USE_XPU_NETIO"),
+                    ("nvidia", "-DFLAGCX_COMM_TRAITS_DEFAULT"),
+                    ("nvidia", "-DFLAGCX_COMM_TRAITS_SHMEM"),
+                    ("metax", "-DUSE_METAX_ADAPTOR"), ("nvidia", ""))
+        for platform, flags in variants:
+            with self.subTest(platform=platform, flags=flags):
+                arch = SPECS[platform][2] if flags else ""
+                if flags:
+                    self.make(platform, {"ADAPTOR_FLAG": "-DUSE_" + platform.upper() + "_ADAPTOR " + flags})
+                (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+                builder = self.wheel_builder(platform)
+                with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch, COMPILE_KERNEL="1"), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    builder.build_extensions()
+                expected = set()
+                if flags:
+                    metadata = json.loads((self.build / "lib/.flagcx_device_build.json").read_text())
+                    expected = {name[len("include/"):] for name in metadata["files"]
+                                if name.startswith("include/")}
+                for base in (self.directory / "wheel", self.directory / "src"):
+                    package = base / "flagcx"
+                    include = package / "include"
+                    self.assertEqual({str(path.relative_to(include)) for path in include.rglob("*")
+                                      if path.is_file()}, expected)
+                    self.assertFalse(any(path.is_symlink() for path in include.rglob("*")))
+                    if flags:
+                        for name in expected:
+                            self.assertEqual(hashlib.sha256((include / name).read_bytes()).hexdigest(),
+                                             metadata["files"]["include/" + name])
+                    if platform == "nvidia" and flags:
+                        result = self.nvidia_consumer(include, flags)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                if "FLAGCX_USE_XPU_NETIO" in flags:
+                    installed = self.install_fixture_wheel()
+                    include = installed / "flagcx/include"
+                    result = self.nvidia_consumer(include, flags)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (include / "device_api/devnet/nvidia_xpu_netio_platform.cuh").unlink()
+                    self.assertNotEqual(self.nvidia_consumer(include, flags).returncode, 0)
+        self.assertEqual((outside / "keep.cuh").read_text(), "preserve outside directory\n")
+        self.assertEqual({path.name for path in outside.iterdir()}, {"keep.cuh"})
 
     def test_wheel_payload_follows_last_architecture_and_backend(self):
         builder = self.wheel_builder()
@@ -876,7 +975,9 @@ fi
                 self.assertEqual((package / "lib/libflagcx_device.bc").read_bytes(),
                                  (self.build / "lib/libflagcx_device.bc").read_bytes())
                 names = (self.build / "include/.flagcx_device_headers").read_text().splitlines()
-                self.assertEqual({p.name for p in (package / "include").iterdir()}, set(names))
+                include = package / "include"
+                self.assertEqual({str(p.relative_to(include)) for p in include.rglob("*")
+                                  if p.is_file()}, set(names))
                 self.assertTrue((package / "lib/.flagcx_device_build.json").exists())
 
 

@@ -83,7 +83,9 @@ link does not establish TLE support: validate the actual TLE loading/link path a
 run a multi-rank communication smoke test with matching DTK/DUSHMEM versions on
 target hardware. This validation requirement applies to the SHMEM backend.
 
-The files land in the package as `flagcx/lib/libflagcx_device.bc` and `flagcx/include/*.h`.
+The files land in the package as `flagcx/lib/libflagcx_device.bc` and headers
+under `flagcx/include/`. Manifest-relative subdirectories and `.cuh` files are
+preserved, including NVIDIA provider/GDA headers and their SDK include aliases.
 Ascend also publishes both named core modules:
 
 ```text

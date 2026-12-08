@@ -125,15 +125,16 @@ inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
 `FORCE_DEFAULT_PATH=1`. Existing device suites continue to use
 `COMPILE_KERNEL=1` with their platform backend settings.
 
-Ascend also has an independent `device library build` job in the ordinary unit
-workflow. It builds only the library with
-`USE_ASCEND=1 USE_SHMEM=0 COMPILE_KERNEL=1` in a fresh output directory and
-requires `device_api_host_helpers.asc`, its compiled object, and the linked
-library. It does not build or run test kernels, MPI tests, or GoogleTest, and
-does not require runtime hardware/RDMA preflight. Build logs use the existing
-container timeout and artifact handling. Enflame's device-source compilation
-gate is deferred to a later PR that supplies the complete ECCL device SDK;
-its host suite still uses `0`, with its existing lifecycle-test exclusion.
+Ascend's ordinary `device_api` suite first compiles the default-backend library
+with `USE_ASCEND=1 USE_SHMEM=0 COMPILE_KERNEL=1` in a fresh output directory.
+The helper requires `device_api_host_helpers.asc`, its compiled object, and the
+linked library; a failure stops the suite. The normal library and device tests
+then build with `USE_SHMEM=1 COMPILE_KERNEL=1` in their usual directories. This
+preserves both backend checks within the device-suite job, with no separate
+library-build job. Coverage runs omit the extra default build, as before.
+Enflame's device-source compilation gate remains deferred to a later PR that
+supplies the complete ECCL device SDK; its host suite still uses `0`, with its
+existing lifecycle-test exclusion.
 
 ## Retry Logs
 

@@ -243,15 +243,54 @@ flagcx_ci_skip_suite() { exit 94; }
                 self.assertIn(expected, result.stderr)
                 self.assertNotIn("Unknown hardware workload", result.stderr)
 
-    def test_workflow_runs_independent_ascend_build_and_defers_enflame(self):
+    def test_ascend_device_suite_builds_both_backends_before_running_tests(self):
+        (self.root / "test/unittest/device_api").mkdir(parents=True)
+        self.executable(self.scripts / "run_mpi_with_timeout.sh", "exit 0\n")
+        script = self.platform("ascend")
+        result = self.run_script("run_unit_test.sh", script, "device_api",
+                                 FLAGCX_CI_REQUIRE_GTEST_PASS="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = self.records()
+        self.assertEqual(len(records), 4, records)
+        for record in records[:2]:
+            self.assertIn("USE_SHMEM=0", record["args"])
+            self.assertIn("COMPILE_KERNEL=1", record["args"])
+            self.assertIsNone(record["gtest"])
+            self.assertTrue(any(arg.startswith("BUILDDIR=") for arg in record["args"]))
+        for record in records[2:]:
+            self.assertIn("USE_SHMEM=1", record["args"])
+            self.assertIn("COMPILE_KERNEL=1", record["args"])
+            self.assertNotIn("USE_SHMEM=0", record["args"])
+            self.assertIsNone(record["gtest"])
+        self.assertIn("mpi", records[3]["args"])
+
+    def test_ascend_extra_default_build_is_scoped_to_ordinary_device_api(self):
+        script = self.platform("ascend")
+        for suite, coverage in (("device_api_host", "0"), ("device_api_unified_ir", "0"),
+                                ("device_api", "1")):
+            with self.subTest(suite=suite, coverage=coverage):
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", 'source "$1"; flagcx_ci_before_build_project "$2" "$1"',
+                     "bash", str(script), suite], env={**self.env, "FLAGCX_CI_COVERAGE": coverage},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.log.exists())
+
+    def test_ascend_default_compile_failure_stops_device_suite(self):
+        script = self.platform("ascend")
+        result = self.run_script("run_unit_test.sh", script, "device_api", FAIL_MAKE_TARGET="all")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertEqual(len(self.records()), 2)
+        self.assertTrue(all("USE_SHMEM=0" in row["args"] for row in self.records()))
+
+    def test_workflow_uses_device_suites_and_defers_enflame(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())
-        job = workflow["jobs"]["device_library_build"]
-        self.assertEqual(job["needs"], "load_config")
-        self.assertEqual(job["if"], "inputs.platform == 'ascend' && !inputs.cpp_coverage")
-        self.assertNotIn("strategy", job)
+        self.assertNotIn("device_library_build", workflow["jobs"])
+        job = workflow["jobs"]["unit_test"]
+        self.assertIn("matrix", job["strategy"])
         step = next(step for step in job["steps"] if step.get("id") == "workload")
         self.assertIn("run_hardware_container.sh", step["run"])
-        self.assertIn("device-library-build", step["run"])
+        self.assertIn("unittest", step["run"])
         self.assertTrue(any(step.get("if") == "always()" and
                             step.get("uses", "").startswith("actions/upload-artifact@")
                             for step in job["steps"]))

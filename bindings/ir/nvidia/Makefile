@@ -31,12 +31,22 @@ FINAL_BC       := $(LIBDIR)/libflagcx_device.bc
 
 # Export only the headers used by the selected Device API backend.
 ADAPTOR_FLAG ?= -DUSE_NVIDIA_ADAPTOR
-IR_PLATFORM_HEADERS := nvidia_platform_traits.h nvidia_comm_traits.h
+IR_PLATFORM_HEADERS := nvidia_platform_traits.h nvidia_ptx_memory.h nvidia_comm_traits.h
+# The provider header is also needed by NCCL's default-backend fallback.
+IR_PLATFORM_HEADERS += devnet/nvidia_net_provider.h
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_CCL,$(ADAPTOR_FLAG)),)
 IR_PLATFORM_HEADERS += nccl_comm_traits.h
 endif
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 IR_PLATFORM_HEADERS += nvshmem_comm_traits.h
+endif
+ifneq ($(findstring -DFLAGCX_USE_XPU_NETIO,$(ADAPTOR_FLAG)),)
+IR_PLATFORM_HEADERS += devnet/default_net_gda_policy.h \
+	devnet/nvidia_xpu_netio_gda.h devnet/xpu_netio_gda_view.h \
+	device_api/default_comm_traits.h device_api/nvidia_platform_traits.h \
+	device_api/devnet/nvidia_xpu_netio_platform.cuh
+# XPU NetIO's platform callback and shared policy use device_api/... includes;
+# retain these aliases alongside the existing flat public include entrypoints.
 endif
 include ../device_ir_headers.mk
 
