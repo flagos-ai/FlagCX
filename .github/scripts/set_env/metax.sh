@@ -4,7 +4,7 @@
 
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=metax
 # Select one GPU per presumed GPU/NIC branch; confirm the physical mapping

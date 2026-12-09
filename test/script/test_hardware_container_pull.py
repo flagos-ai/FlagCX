@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
+SCRIPT = REPO_ROOT / ".github/scripts/common/run_hardware_container.sh"
 REGISTRY_TIMEOUT = (
     'Error response from daemon: Get "https://harbor.baai.ac.cn/v2/": '
     "net/http: request canceled while waiting for connection "

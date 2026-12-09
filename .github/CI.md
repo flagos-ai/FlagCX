@@ -10,7 +10,7 @@ Platform-specific test exclusions are defined under `ignore_test` in each
 platform's `configs/*.yml` file. The same configuration drives test filtering
 and the plan Summary, where exclusions remain visible as skipped coverage.
 
-`unit-test.yml` is the automatic controller for PRs to `main`/`devops`, pushes
+`ci.yml` is the automatic controller for PRs to `main`/`devops`, pushes
 to those branches, and the daily schedule. It runs the selected platforms'
 unit, performance, and Torch API tests, plus common checks. Platform-specific
 changes use `paths_watch`; any shared or unknown changed path selects every
@@ -48,6 +48,52 @@ Comment requests have separate concurrency groups and cannot cancel PR checks.
 GitHub only enables `issue_comment` workflows present on the default branch;
 comment-triggered runs belong to that branch's check suite, so the automatic
 PR run remains the merge gate.
+
+## Repository Layout
+
+The CI implementation follows the same ownership boundaries as the Megatron
+repository:
+
+* `configs/<platform>.yml` contains platform metadata, device types, runner and
+  container settings, environment setup, test groups, and documented exclusions.
+* `scripts/common/` contains shared orchestration, timeout, reporting, and
+  configuration helpers.
+* `scripts/ci/<platform>/` contains platform workload, diagnostics, and launch
+  scripts. Runtime probes and host inventory helpers live in
+  `scripts/platform_support/<platform>/`; environment setup remains in
+  `scripts/set_env/`.
+* `docker/<platform>/Dockerfile` contains the platform image recipe; shared
+  base recipes use `docker/base/Dockerfile`. Platform image directories contain
+  only their Dockerfile. CI must use the native runtime SDK without compiling
+  provider shims or rewriting vendor shared libraries.
+* `workflows/` contains the controller and reusable workload workflows;
+  `ci.yml`, `performance_tests_common.yml`, `torch_api_tests_common.yml`,
+  `lint.yml`, and `coverage.yml` are the common entry points.
+
+The repository-level routing catalog is `.flagcicd/project.yaml`. It describes
+groups and dependencies; it does not alter the test cases or their execution
+parallelism. Its levels and stage defaults match the workflow controller.
+`scripts/common/validate_project_config.py` checks catalog references, setup
+scripts, reusable workflow paths, and Dockerfile layout before script tests run.
+
+## Runtime Issues Requiring Verification
+
+* PPU: the previous image recipe imported BAREX from PPU 2.1.0, rewrote the
+  vendor libraries, and injected a compiled PCCL `LD_PRELOAD` shim. Those
+  workarounds have been removed. The pinned PPU 2.2.1 runtime must supply native
+  BAREX headers and libraries; its previous recipe documents that they are
+  missing. The image now checks those dependencies and fails when they are
+  absent. A corrected upstream runtime and hardware regression run are required
+  before publishing a replacement PPU image. PCCL/BAREX symbol conflicts must
+  also be retested with the native libraries.
+* Enflame: the Dockerfile uses TOPS 1.9.10 for S60 compatibility, while the
+  configured CI image repository is named `tops4.1.6`. Do not infer the installed
+  SDK from that repository name. Verify the image's actual SDK, host driver
+  compatibility, and immutable image tag before publishing a new release.
+* Hygon: the image still replaces DUSHMEM and copies a SHCA ABI bundle from
+  another image. This reorganization has not validated or removed those SDK
+  overrides. They need an upstream runtime fix and hardware verification before
+  claiming compliance with the native-runtime image policy.
 
 ## Test Levels
 
@@ -165,12 +211,12 @@ the common CUDA/Hygon UniRunner coverage. Existing DMA-BUF and SymMem VMM exclus
 remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
-`docker build -f .github/docker/Dockerfile.mthreads-ci .`.
+`docker build -f .github/docker/mthreads/Dockerfile .`.
 
 Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
-`docker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
+`.github/docker/iluvatar/Dockerfile`, with MPI, RDMA and debugging dependencies added
 by that Dockerfile. Build the configured CI image with
-`docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
+`docker build --platform linux/amd64 -f .github/docker/iluvatar/Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
 and publish it before using the updated platform configuration. The container
 uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
 libraries are mounted. The image's documented host-driver version is 5.0.1;
@@ -188,7 +234,7 @@ Perf, Torch and PXN use the same four-device selection. Torch also sets
 `0..3`.
 
 CI runs each build and test once by default. Individual commands are bounded
-by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
+by phase limits in `.github/scripts/common/timeouts.sh`, and their timeout is capped
 by the remaining suite, mode, and workload budgets. The default single MPI
 invocation limit is eight minutes across platforms, or fifteen minutes with C++
 coverage. Perf workloads use a fifteen-minute MPI limit.
@@ -254,7 +300,7 @@ prove upload success.
 
 ## C++ Coverage
 
-`cpp-coverage.yml` runs the full platform unit-test suite on Saturday UTC and
+`coverage.yml` runs the full platform unit-test suite on Saturday UTC and
 can be dispatched for selected platforms. It builds FlagCX host sources with
 GCC gcov instrumentation and archives per-platform/suite JSON and HTML reports
 with line, function, and branch metrics. The matrix summary keeps platforms

@@ -4,7 +4,7 @@ set -euo pipefail
 
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
 
 MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 CCL_HOME=${CCL_HOME:-/usr/local/xccl_Linux_x86_64}

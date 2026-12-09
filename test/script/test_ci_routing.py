@@ -10,9 +10,9 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MATRIX_SCRIPT = REPO_ROOT / ".github/scripts/ci/resolve_ci_matrix.rb"
-TIMEOUT_SCRIPT = REPO_ROOT / ".github/scripts/ci/run_with_timeout.sh"
-GATE_SCRIPT = REPO_ROOT / ".github/scripts/ci/check_ci_results.sh"
+MATRIX_SCRIPT = REPO_ROOT / ".github/scripts/common/resolve_ci_matrix.rb"
+TIMEOUT_SCRIPT = REPO_ROOT / ".github/scripts/common/run_with_timeout.sh"
+GATE_SCRIPT = REPO_ROOT / ".github/scripts/common/check_ci_results.sh"
 CONFIG_DIR = REPO_ROOT / ".github/configs"
 PLATFORM_REGISTRY = yaml.safe_load(
     (CONFIG_DIR / "platforms.yml").read_text(encoding="utf-8")
@@ -65,8 +65,9 @@ class CiMatrixRoutingTest(unittest.TestCase):
 
     def test_metax_full_coverage_includes_other_workloads(self):
         config = yaml.safe_load((CONFIG_DIR / "metax.yml").read_text())
-        self.assertIn("symmem", config["unit_test_suites"])
-        self.assertIn("core", config["unit_test_suites"])
+        suites = [group["name"] for group in config["test_matrix"]["unit"]["groups"]]
+        self.assertIn("symmem", suites)
+        self.assertIn("core", suites)
         for context in (
             {"event_name": "pull_request", "labels": ["platform:metax"]},
             {"event_name": "workflow_dispatch", "selection": "metax", "level": "L2"},
@@ -78,7 +79,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve(context)
                 self.assertIn("metax", outputs["platforms"])
                 self.assertIn("metax", [p["platform"] for p in outputs["matrix"]["include"]])
-        workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/unit-test.yml').read_text())
+        workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/ci.yml').read_text())
         for job in ('performance_tests', 'torch_api_tests'):
             self.assertEqual(workflow['jobs'][job]['with']['platforms'],
                              '${{ needs.prepare.outputs.platforms }}')
@@ -130,7 +131,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
-                "docker/iluvatar-ci.Dockerfile",
+                ".github/docker/iluvatar/Dockerfile",
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
@@ -139,7 +140,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
             ),
             (".github/scripts/set_env/enflame.sh", ["enflame"]),
             (
-                ".github/scripts/ci/run_ppu_workload.sh",
+                ".github/scripts/ci/ppu/run_ppu_workload.sh",
                 enabled_platform_or_matrix("ppu"),
             ),
             (
@@ -177,27 +178,27 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("cuda"),
             ),
             (
-                ".github/scripts/ci/run_iluvatar_workload.sh",
+                ".github/scripts/ci/iluvatar/run_iluvatar_workload.sh",
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
-                ".github/scripts/ci/run_cuda_workload.sh",
+                ".github/scripts/ci/cuda/run_cuda_workload.sh",
                 enabled_platform_or_matrix("cuda"),
             ),
             (
-                ".github/scripts/ci/run_cuda_perf_experimental.sh",
+                ".github/scripts/ci/cuda/run_cuda_perf_experimental.sh",
                 enabled_platform_or_matrix("cuda"),
             ),
             (
-                ".github/scripts/ci/run_hygon_perf_experimental.sh",
+                ".github/scripts/ci/hygon/run_hygon_perf_experimental.sh",
                 enabled_platform_or_matrix("hygon"),
             ),
             (
-                ".github/scripts/ci/run_mthreads_perf_experimental.sh",
+                ".github/scripts/ci/mthreads/run_mthreads_perf_experimental.sh",
                 enabled_platform_or_matrix("mthreads"),
             ),
             (
-                ".github/scripts/ci/check_musa_runtime.py",
+                ".github/scripts/platform_support/mthreads/check_musa_runtime.py",
                 enabled_platform_or_matrix("mthreads"),
             ),
             (
@@ -209,11 +210,11 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("mthreads"),
             ),
             (
-                ".github/scripts/ci/run_metax_workload.sh",
+                ".github/scripts/ci/metax/run_metax_workload.sh",
                 enabled_platform_or_matrix("metax"),
             ),
             (
-                ".github/scripts/ci/run_metax_perf_experimental.sh",
+                ".github/scripts/ci/metax/run_metax_perf_experimental.sh",
                 enabled_platform_or_matrix("metax"),
             ),
         ):
@@ -687,19 +688,19 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                              "${{ inputs.cpp_coverage && '15m' || '8m' }}")
             self.assertEqual(settings["timeout-minutes"],
                              "${{ inputs.cpp_coverage && 65 || 50 }}")
-        torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())
+        torch = yaml.safe_load((workflows / "torch_api_tests_common.yml").read_text())
         self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
         for name, job in torch["jobs"].items():
             if name.startswith("torch-api-test-"):
                 self.assertEqual(job["timeout-minutes"], 65)
-        perf = yaml.safe_load((workflows / "test.yml").read_text())
+        perf = yaml.safe_load((workflows / "performance_tests_common.yml").read_text())
         self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
         for name, job in perf["jobs"].items():
             if name.startswith("perf-test-"):
                 self.assertEqual(job["timeout-minutes"], 65)
 
     def test_single_gate_calls_all_platform_workflows(self):
-        workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("name: FlagCX CI", workflow)
         self.assertIn("  ci_complete:\n    name: ci-complete", workflow)
         self.assertIn(
@@ -708,16 +709,16 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         )
         for reusable in (
             "unit_tests_common.yml",
-            "test.yml",
-            "torch-api-test.yml",
-            "format-check.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
+            "lint.yml",
         ):
             self.assertIn(reusable, workflow)
 
     def test_platform_specific_jobs_are_conditioned_on_matrix_selection(self):
         for path in (
-            REPO_ROOT / ".github/workflows/test.yml",
-            REPO_ROOT / ".github/workflows/torch-api-test.yml",
+            REPO_ROOT / ".github/workflows/performance_tests_common.yml",
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml",
         ):
             source = path.read_text()
             self.assertIn("workflow_call:", source)
@@ -728,7 +729,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
 
     def test_kunlunxin_performance_job_uses_platform_config_and_gate(self):
         workflow = yaml.safe_load(
-            (REPO_ROOT / ".github/workflows/test.yml").read_text()
+            (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         )
         jobs = workflow["jobs"]
         job = jobs["perf-test-kunlunxin"]
@@ -754,7 +755,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
 
     def test_kunlunxin_torch_api_job_uses_platform_config_and_hardware_runner(self):
         workflow = yaml.safe_load(
-            (REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text()
+            (REPO_ROOT / ".github/workflows/torch_api_tests_common.yml").read_text()
         )
         jobs = workflow["jobs"]
         job = jobs["torch-api-test-kunlunxin"]
@@ -779,7 +780,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         )
 
         handler = (
-            REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/kunlunxin/run_kunlunxin_workload.sh"
         ).read_text()
         self.assertIn("FLAGCX_ADAPTOR=klx", handler)
         self.assertNotIn("export XTDK_HOME=", handler)
@@ -787,8 +788,8 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("test/script/torch_api_test.sh", handler)
 
     def test_torch_coverage_upload_is_optional_and_uses_flagcicd_contract(self):
-        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text())
-        caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/torch_api_tests_common.yml").read_text())
+        caller = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
         for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar"):
@@ -811,16 +812,16 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertEqual(steps["Archive Python coverage report"]["with"]["path"], report)
                 workload = steps[f"Run torch-api-test ({platform}) in configured container"]
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
-                runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
-                self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)
+                runner = (REPO_ROOT / f".github/scripts/ci/{platform}/run_{platform}_workload.sh").read_text()
+                self.assertIn('bash "$project_root/.github/scripts/common/run_torch_coverage.sh"', runner)
 
-        container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
+        container_runner = (REPO_ROOT / ".github/scripts/common/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)
-        runner = (REPO_ROOT / ".github/scripts/ci/run_torch_coverage.sh").read_text()
+        runner = (REPO_ROOT / ".github/scripts/common/run_torch_coverage.sh").read_text()
         self.assertIn("-m coverage run -m unittest discover", runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
-        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         self.assertIn("github.event_name == 'issue_comment' && github.run_id", workflow["concurrency"]["group"])
         self.assertIn("startsWith(github.event.comment.body, '/test')", workflow["jobs"]["prepare"]["if"])
 
@@ -879,7 +880,7 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
         return subprocess.run(
             [
                 "bash",
-                str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"),
+                str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh"),
                 platforms,
                 config,
                 cuda_base,
@@ -902,7 +903,7 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
                     if result is not None:
                         env["ILUVATAR_RESULT"] = result
                     checked = subprocess.run(
-                        ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"), '["iluvatar"]', config]
+                        ["bash", str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh"), '["iluvatar"]', config]
                         + ["skipped"] * 6,
                         env=env, text=True, capture_output=True)
                     self.assertEqual(checked.returncode == 0,
@@ -913,13 +914,13 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
         env = os.environ.copy()
         env["ILUVATAR_RESULT"] = "failure"
         checked = subprocess.run(
-            ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"), '["cuda"]', "success", "success",
+            ["bash", str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh"), '["cuda"]', "success", "success",
              "success", "skipped", "skipped", "skipped", "skipped"],
             env=env, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_hygon_experimental_perf_is_required(self):
-        script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")
+        script = str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh")
         args = ["bash", script, '["hygon"]', "success", "skipped",
                 "skipped", "success", "failure", "skipped", "skipped",
                 "skipped"]
@@ -931,7 +932,7 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
         self.assertEqual(passed.returncode, 0, passed.stderr)
 
     def test_metax_experimental_perf_is_required(self):
-        script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")
+        script = str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh")
         args = ["bash", script, '["metax"]', "success", "skipped",
                 "skipped", "skipped", "skipped", "success", "skipped",
                 "skipped", "skipped"]
@@ -953,14 +954,14 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
     def test_metax_torch_does_not_require_experimental_perf(self):
         env = os.environ.copy()
         env.pop("METAX_EXPERIMENTAL_RESULT", None)
-        args = ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"),
+        args = ["bash", str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh"),
                 '["metax"]', "success", "skipped", "skipped", "skipped",
                 "success", "skipped", "skipped"]
         checked = subprocess.run(args, env=env, capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_ppu_experimental_perf_is_required(self):
-        script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")
+        script = str(REPO_ROOT / ".github/scripts/common/check_platform_workflow.sh")
         args = ["bash", script, '["ppu"]', "success", "skipped",
                 "skipped", "skipped", "skipped", "skipped", "success",
                 "failure", "skipped"]

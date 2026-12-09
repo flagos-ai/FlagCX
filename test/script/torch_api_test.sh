@@ -6,16 +6,16 @@ export FLAGCX_DEBUG_SUBSYS="${FLAGCX_DEBUG_SUBSYS:-INIT}"
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
-TEST_RUNNER=${FLAGCX_TORCH_TEST_RUNNER:-$REPO_ROOT/.github/scripts/ci/run_with_timeout.sh}
+TEST_RUNNER=${FLAGCX_TORCH_TEST_RUNNER:-$REPO_ROOT/.github/scripts/common/run_with_timeout.sh}
 if [[ "${FLAGCX_TORCH_USE_INSTALLED_PACKAGE:-0}" != "1" ]]; then
     export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-torch_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch homogeneous)
+torch_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/common/ignore_test.py" torch homogeneous)
 if [[ " $torch_ignored_operations " == *" gather "* ]]; then
     export FLAGCX_TORCH_SKIP_GATHER=1
 fi
-heterogeneous_skip_reason=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" \
+heterogeneous_skip_reason=$(python3 "$REPO_ROOT/.github/scripts/common/ignore_test.py" \
     phase torch-api heterogeneous)
 if [[ -n "$heterogeneous_skip_reason" ]]; then
     export FLAGCX_SKIP_HETERO=1
@@ -50,7 +50,7 @@ readonly HETERO_MEM_ENABLE=${FLAGCX_MEM_ENABLE:-1}
 readonly HETERO_VMM_ENABLE=${FLAGCX_VMM_ENABLE-}
 readonly HETERO_P2P_TRANSPORT=${FLAGCX_P2P_TRANSPORT-}
 readonly HETERO_P2P_DISABLE=${FLAGCX_P2P_DISABLE-}
-torch_hetero_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" \
+torch_hetero_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/common/ignore_test.py" \
     torch heterogeneous)
 readonly HETERO_SKIP_OPS=${FLAGCX_TORCH_HETERO_SKIP_OPS:-${torch_hetero_ignored_operations// /,}}
 

@@ -8,7 +8,7 @@ import unittest
 
 SCRIPT = (
     Path(__file__).resolve().parents[2]
-    / ".github/scripts/ci/check_ascend_pci_runtime.py"
+    / ".github/scripts/platform_support/ascend/check_ascend_pci_runtime.py"
 )
 SPEC = importlib.util.spec_from_file_location("check_ascend_pci_runtime", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)

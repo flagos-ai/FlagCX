@@ -4,7 +4,7 @@
 
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
 
 export MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 export FLAGCX_ADAPTOR=iluvatar

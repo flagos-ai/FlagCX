@@ -14,7 +14,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
 PLATFORMS = yaml.safe_load(
     (ROOT / ".github/configs/platforms.yml").read_text())["platforms"]
 ASCEND_HELPER = "flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc"
@@ -57,7 +57,7 @@ class DeviceApiBuildModesTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.scripts = self.root / ".github/scripts/ci"
+        self.scripts = self.root / ".github/scripts/common"
         self.scripts.mkdir(parents=True)
         for name in ("run_unit_test.sh", "run_hardware_workload.sh",
                      "run_device_library_build.sh", "timeouts.sh", "ignore_test.py",
@@ -295,7 +295,7 @@ flagcx_ci_skip_suite() { exit 94; }
                             step.get("uses", "").startswith("actions/upload-artifact@")
                             for step in job["steps"]))
         registry = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())
-        self.assertIn(".github/scripts/ci/run_device_library_build.sh",
+        self.assertIn(".github/scripts/common/run_device_library_build.sh",
                       registry["shared_paths_watch"])
 
 

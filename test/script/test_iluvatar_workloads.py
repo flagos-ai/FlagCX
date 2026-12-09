@@ -18,11 +18,11 @@ class IluvatarWorkloadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative in (
-                ".github/scripts/ci/run_hardware_workload.sh",
-                ".github/scripts/ci/run_iluvatar_workload.sh",
-                ".github/scripts/ci/run_with_timeout.sh",
-                ".github/scripts/ci/timeouts.sh",
-                ".github/scripts/ci/rdma_static_preflight.sh",
+                ".github/scripts/common/run_hardware_workload.sh",
+                ".github/scripts/ci/iluvatar/run_iluvatar_workload.sh",
+                ".github/scripts/common/run_with_timeout.sh",
+                ".github/scripts/common/timeouts.sh",
+                ".github/scripts/common/rdma_static_preflight.sh",
                 ".github/scripts/set_env/iluvatar.sh",
             ):
                 target = root / relative
@@ -77,9 +77,9 @@ if kind == "python":
             # Actual handler calls these shared suites; log calls and inject
             # failures rather than reproducing their implementation here.
             suites = {
-                ".github/scripts/ci/run_host_perf_suite.sh": "perf",
+                ".github/scripts/common/run_host_perf_suite.sh": "perf",
                 "test/script/torch_api_test.sh": "api",
-                ".github/scripts/ci/run_torch_coverage.sh": "coverage",
+                ".github/scripts/common/run_torch_coverage.sh": "coverage",
             }
             for relative, kind in suites.items():
                 target = root / relative
@@ -108,7 +108,7 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
                 "FLAGCX_CI_TORCH_COVERAGE": str(int(coverage)),
             })
             result = subprocess.run(
-                ["bash", str(root / ".github/scripts/ci/run_hardware_workload.sh"),
+                ["bash", str(root / ".github/scripts/common/run_hardware_workload.sh"),
                  "iluvatar", workload, ".github/scripts/set_env/iluvatar.sh", ""],
                 env=env, text=True, capture_output=True, timeout=30)
             records = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
@@ -186,8 +186,8 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
 
 class IluvatarWorkflowTest(unittest.TestCase):
     def test_jobs_use_configured_containers_and_required_results(self):
-        for filename, kind, gate in (("test.yml", "perf-test", "perf_complete"),
-                                     ("torch-api-test.yml", "torch-api-test", "torch_api_complete")):
+        for filename, kind, gate in (("performance_tests_common.yml", "perf-test", "perf_complete"),
+                                     ("torch_api_tests_common.yml", "torch-api-test", "torch_api_complete")):
             with self.subTest(filename=filename):
                 jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
                 name = f"{kind}-iluvatar"
@@ -206,13 +206,13 @@ class IluvatarWorkflowTest(unittest.TestCase):
                 self.assertEqual(steps[f"Cleanup {kind} (iluvatar) container"]["if"], "always()")
 
     def test_container_failure_survives_log_pipeline(self):
-        for filename, kind in (("test.yml", "perf-test"), ("torch-api-test.yml", "torch-api-test")):
+        for filename, kind in (("performance_tests_common.yml", "perf-test"), ("torch_api_tests_common.yml", "torch-api-test")):
             jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
             step = next(step for step in jobs[f"{kind}-iluvatar"]["steps"]
                         if step.get("name") == f"Run {kind} (iluvatar) in configured container")
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                handler = root / ".github/scripts/ci/run_hardware_container.sh"
+                handler = root / ".github/scripts/common/run_hardware_container.sh"
                 handler.parent.mkdir(parents=True)
                 handler.write_text('echo "mock build failed"; exit 27\n')
                 env = os.environ.copy()

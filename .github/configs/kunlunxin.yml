@@ -6,7 +6,8 @@ display_name: KunlunXin Tests
 paths_watch:
   - .github/configs/kunlunxin.yml
   - .github/scripts/set_env/kunlunxin.sh
-  - .github/docker/Dockerfile.kunlunxin-ci
+  - .github/scripts/ci/kunlunxin/**
+  - .github/docker/kunlunxin/Dockerfile
   - makefiles/kunlunxin.mk
   - flagcx/adaptor/device/kunlunxin_adaptor.cc
   - flagcx/adaptor/kernel/kunlunxin/**/*
@@ -16,56 +17,59 @@ paths_watch:
 
 ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-kunlunxin-xre5.37.1:2.3.0
 
+device_types:
+  - kunlunxin
+
 runner_labels:
   - kl-8g-cicd-flagcx
 
 # Use the XRE and CUDA compatibility libraries shipped in ci_image. Mounting
 # /usr/local/xpu from the runner replaces them with the host's XRE version.
-docker_volumes: []
+container_volumes: []
 
 # Job containers keep the Actions bridge for checkout/artifact actions. Hardware
 # workloads enter this network namespace while retaining the image filesystem.
 job_container_volumes:
   - /proc:/run/flagcx-host-proc:ro
 
-docker_options:
-  - --network=host
-  - --ipc=host
-  - --privileged=true
-  - --shm-size=64G
-  - --ulimit=memlock=-1
-  - --ulimit=stack=67108864
-  - --ulimit=nofile=65535:65535
-  - --group-add=video
-  - --env=PLATFORM=kunlunxin
-  - --env=MPI_HOME=/usr/local/openmpi
-  - --env=CCL_HOME=/usr/local/xccl_Linux_x86_64
-  - --env=DEVICE_HOME=/opt/flagcx-sdk/xre-peermem
-  - --env=LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/xccl_Linux_x86_64/so:/opt/flagcx-sdk/xre-peermem/so:/opt/flagcx-sdk/xre-peermem/lib:/usr/local/xcudart/lib
-  - --device=/dev/xpuctrl
-  - --device=/dev/xpu0
-  - --device=/dev/xpu1
-  - --device=/dev/xpu2
-  - --device=/dev/xpu3
-  - --device=/dev/xpu4
-  - --device=/dev/xpu5
-  - --device=/dev/xpu6
-  - --device=/dev/xpu7
+container_options: >-
+  --network=host --ipc=host --privileged=true --shm-size=64G --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --group-add=video --env=PLATFORM=kunlunxin --env=MPI_HOME=/usr/local/openmpi --env=CCL_HOME=/usr/local/xccl_Linux_x86_64 --env=DEVICE_HOME=/opt/flagcx-sdk/xre-peermem --env=LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/xccl_Linux_x86_64/so:/opt/flagcx-sdk/xre-peermem/so:/opt/flagcx-sdk/xre-peermem/lib:/usr/local/xcudart/lib --device=/dev/xpuctrl --device=/dev/xpu0 --device=/dev/xpu1 --device=/dev/xpu2 --device=/dev/xpu3 --device=/dev/xpu4 --device=/dev/xpu5 --device=/dev/xpu6 --device=/dev/xpu7
 
-set_env: .github/scripts/set_env/kunlunxin.sh
+setup_script: .github/scripts/set_env/kunlunxin.sh
 
 # Device adaptor coverage lives in adaptor; topology coverage lives in core.
 # KunlunXin's Device API coverage uses the unified IR targets.
-unit_test_suites:
-  - adaptor
-  - core
-  - device_api_host
-  - device_api_unified_ir
-  - p2p
-  - rma
-  - runner
-  - service
-  - symmem
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: adaptor
+        path: test/unittest/adaptor/
+        description: Adaptor unit tests
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+      - name: device_api_host
+        path: test/unittest/device_api/
+        description: Device api host unit tests
+      - name: device_api_unified_ir
+        path: test/unittest/device_api/
+        description: Device api unified ir unit tests
+      - name: p2p
+        path: test/unittest/p2p/
+        description: P2p unit tests
+      - name: rma
+        path: test/unittest/rma/
+        description: Rma unit tests
+      - name: runner
+        path: test/unittest/runner/
+        description: Runner unit tests
+      - name: service
+        path: test/unittest/service/
+        description: Service unit tests
+      - name: symmem
+        path: test/unittest/symmem/
+        description: Symmem unit tests
 
 # Platform exclusions; every entry must document its reason.
 ignore_test:
