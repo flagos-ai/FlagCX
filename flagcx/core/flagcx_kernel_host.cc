@@ -194,6 +194,7 @@ FLAGCX_HOST_DECORATOR flagcxResult_t dequeue(void *fifoBuffer,
         trigger->getPeerRank(), trigger->fst, trigger->snd, trigger->trd);
 
   // Clear trd valid bit in slot for reuse.
+  // The caller releases consumed only after this clear, permitting reuse.
   __atomic_store_n(slotTrd, (uint64_t)0, __ATOMIC_RELAXED);
   return flagcxSuccess;
 }
