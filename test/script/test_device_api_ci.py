@@ -13,7 +13,14 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
+
+
+def ci_script(name):
+    common = CI / name
+    if common.is_file():
+        return common
+    return next((candidate for parent in (CI.parent / "ci", CI.parent / "platform_support") for candidate in parent.glob("*/" + name)))
 SPEC = importlib.util.spec_from_file_location("device_api_checked", CI / "run_device_api_checked.py")
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
@@ -321,7 +328,7 @@ int main(int argc, char **argv) {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runner = root / "run_device_api_checked.py"
-            runner.write_text((CI / runner.name).read_text())
+            runner.write_text((ci_script(runner.name)).read_text())
             mpi = root / "run_mpi_with_timeout.sh"
             mpi.write_text(f"#!{sys.executable}\n" + '''import os, pathlib, sys
 with open(os.environ["CAPTURE"], "a") as out:
@@ -353,7 +360,7 @@ sys.exit(int(os.environ.get("MPI_STATUS", "0")))
         functions = source[source.index("flagcx_ci_device_api_intra_only() {"):source.index("run_suite() {")]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            scripts = root / ".github/scripts/ci"
+            scripts = root / ".github/scripts/common"
             scripts.mkdir(parents=True)
             (scripts / "ignore_test.py").write_text((CI / "ignore_test.py").read_text())
             (root / "test/unittest/device_api").mkdir(parents=True)

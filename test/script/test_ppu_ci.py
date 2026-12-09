@@ -78,7 +78,7 @@ class PpuCiRegressionTest(unittest.TestCase):
                             self.assertIn('-DFLAGCX_COMM_TRAITS_' + ('CCL' if vendor else 'DEFAULT'), command)
 
     def test_legacy_unit_skip_keeps_other_p2p_phases_and_failures(self):
-        source = (REPO_ROOT / '.github/scripts/ci/run_unit_test.sh').read_text()
+        source = (REPO_ROOT / '.github/scripts/common/run_unit_test.sh').read_text()
         case = source[source.index('    p2p)\n'):source.index('    rma)\n')]
         helpers = source[source.index('flagcx_ci_report_skipped_suite() {'):
                          source.index('\nif [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == kunlunxin ]]')]
@@ -221,7 +221,7 @@ if label == os.environ["FAIL_LABEL"]:
             REPO_ROOT / ".github/scripts/set_env/ppu.sh"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         test_make = (REPO_ROOT / "test/make.inc").read_text()
         read_test = (
@@ -303,7 +303,7 @@ if label == os.environ["FAIL_LABEL"]:
 
     def test_ppu_symmem_requires_vmm_local_and_barex_vmm_net(self):
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         symmem_runner = (
             REPO_ROOT / "test/script/symmem_test.sh"
@@ -421,10 +421,10 @@ if label == os.environ["FAIL_LABEL"]:
 
     def test_ppu_perf_uses_supported_collectives_for_each_runner(self):
         ppu_source = (
-            REPO_ROOT / ".github/scripts/ci/run_ppu_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/ppu/run_ppu_workload.sh"
         ).read_text()
         source = (
-            REPO_ROOT / ".github/scripts/ci/run_host_perf_suite.sh"
+            REPO_ROOT / ".github/scripts/common/run_host_perf_suite.sh"
         ).read_text()
         homogeneous_operations = (
             "alltoall",
@@ -480,7 +480,7 @@ if label == os.environ["FAIL_LABEL"]:
 
     def test_ppu_torch_heterogeneous_mode_uses_hybrid_runner(self):
         source = (
-            REPO_ROOT / ".github/scripts/ci/run_ppu_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/ppu/run_ppu_workload.sh"
         ).read_text()
         torch_case = source[source.index("  torch-api)\n"):]
         torch_case = torch_case[:torch_case.index("    ;;")]
@@ -493,10 +493,10 @@ if label == os.environ["FAIL_LABEL"]:
 
     def test_ppu_jobs_are_present_in_public_workflows(self):
         perf_workflow = (
-            REPO_ROOT / ".github/workflows/test.yml"
+            REPO_ROOT / ".github/workflows/performance_tests_common.yml"
         ).read_text()
         torch_workflow = (
-            REPO_ROOT / ".github/workflows/torch-api-test.yml"
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml"
         ).read_text()
 
         self.assertIn("perf-test-ppu:", perf_workflow)
@@ -517,7 +517,7 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertNotIn("container", yaml.safe_load(torch_workflow)["jobs"]["torch-api-test-ppu"])
 
         container_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
+            REPO_ROOT / ".github/scripts/common/run_hardware_container.sh"
         ).read_text()
         ppu_config = (REPO_ROOT / ".github/configs/ppu.yml").read_text()
         self.assertIn("docker container run --rm", container_runner)

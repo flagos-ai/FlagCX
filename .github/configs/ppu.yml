@@ -6,8 +6,7 @@ display_name: T-Head PPU Tests
 paths_watch:
   - .github/configs/ppu.yml
   - .github/scripts/set_env/ppu.sh
-  - .github/scripts/ci/run_ppu_workload.sh
-  - .github/scripts/ci/run_ppu_perf_experimental.sh
+  - .github/scripts/ci/ppu/**
   - flagcx/adaptor/device/ptpu_adaptor.cc
   - flagcx/adaptor/device/ppu_adaptor.cc
   - flagcx/adaptor/ccl/ppu_pccl_adaptor.cc
@@ -23,59 +22,55 @@ paths_watch:
 
 ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-thead-ppu2.2.1:2.3.0-20261202-unicm-ea7ad245@sha256:ea7ad245e2e7c4f9dd2f1bfaedaec910b5a033691b0b73cbbe55255aeda2dc34
 
+device_types:
+  - ppu
+
 runner_labels:
   - flagcicd-810e
 
-docker_volumes: []
+container_volumes: []
 
-docker_options:
-  - --network=host
-  - --shm-size=100gb
-  - --ulimit=memlock=-1
-  - --ulimit=stack=67108864
-  - --device=/dev/alixpu
-  - --device=/dev/alixpu_ctl
-  - --device=/dev/alixpu_ppu0
-  - --device=/dev/alixpu_ppu1
-  - --device=/dev/alixpu_ppu2
-  - --device=/dev/alixpu_ppu3
-  - --device=/dev/alixpu_ppu4
-  - --device=/dev/alixpu_ppu5
-  - --device=/dev/alixpu_ppu6
-  - --device=/dev/alixpu_ppu7
-  - --device=/dev/alixpu_ppu8
-  - --device=/dev/alixpu_ppu9
-  - --device=/dev/alixpu_ppu10
-  - --device=/dev/alixpu_ppu11
-  - --device=/dev/alixpu_ppu12
-  - --device=/dev/alixpu_ppu13
-  - --device=/dev/alixpu_ppu14
-  - --device=/dev/alixpu_ppu15
-  - --device=/dev/infiniband/rdma_cm
-  - --device=/dev/infiniband/uverbs0
-  - --device=/dev/infiniband/uverbs1
-  - --device=/dev/infiniband/uverbs2
-  - --device=/dev/infiniband/uverbs3
-  - --device=/dev/infiniband/fic2_soe_ucmd0
-  - --device=/dev/infiniband/fic2_soe_ucmd1
-  - --device=/dev/infiniband/fic2_soe_ucmd2
-  - --device=/dev/infiniband/fic2_soe_ucmd3
+container_options: >-
+  --network=host --shm-size=100gb --ulimit=memlock=-1 --ulimit=stack=67108864 --device=/dev/alixpu --device=/dev/alixpu_ctl --device=/dev/alixpu_ppu0 --device=/dev/alixpu_ppu1 --device=/dev/alixpu_ppu2 --device=/dev/alixpu_ppu3 --device=/dev/alixpu_ppu4 --device=/dev/alixpu_ppu5 --device=/dev/alixpu_ppu6 --device=/dev/alixpu_ppu7 --device=/dev/alixpu_ppu8 --device=/dev/alixpu_ppu9 --device=/dev/alixpu_ppu10 --device=/dev/alixpu_ppu11 --device=/dev/alixpu_ppu12 --device=/dev/alixpu_ppu13 --device=/dev/alixpu_ppu14 --device=/dev/alixpu_ppu15 --device=/dev/infiniband/rdma_cm --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/uverbs1 --device=/dev/infiniband/uverbs2 --device=/dev/infiniband/uverbs3 --device=/dev/infiniband/fic2_soe_ucmd0 --device=/dev/infiniband/fic2_soe_ucmd1 --device=/dev/infiniband/fic2_soe_ucmd2 --device=/dev/infiniband/fic2_soe_ucmd3
 
-set_env: .github/scripts/set_env/ppu.sh
+setup_script: .github/scripts/set_env/ppu.sh
 
 # PPU validates Device API through the common DefaultBackend and native HGGC
 # kernels, in addition to the ACCL P2P/RMA suites.
-unit_test_suites:
-  - adaptor
-  - core
-  - device_api
-  - device_api_host
-  - device_api_unified_ir
-  - p2p
-  - rma
-  - runner
-  - service
-  - symmem
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: adaptor
+        path: test/unittest/adaptor/
+        description: Adaptor unit tests
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+      - name: device_api
+        path: test/unittest/device_api/
+        description: Device api unit tests
+      - name: device_api_host
+        path: test/unittest/device_api/
+        description: Device api host unit tests
+      - name: device_api_unified_ir
+        path: test/unittest/device_api/
+        description: Device api unified ir unit tests
+      - name: p2p
+        path: test/unittest/p2p/
+        description: P2p unit tests
+      - name: rma
+        path: test/unittest/rma/
+        description: Rma unit tests
+      - name: runner
+        path: test/unittest/runner/
+        description: Runner unit tests
+      - name: service
+        path: test/unittest/service/
+        description: Service unit tests
+      - name: symmem
+        path: test/unittest/symmem/
+        description: Symmem unit tests
 
 # Platform exclusions; every entry must document its reason.
 ignore_test:

@@ -9,7 +9,14 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
+
+
+def ci_script(name):
+    common = CI / name
+    if common.is_file():
+        return common
+    return next((candidate for parent in (CI.parent / "ci", CI.parent / "platform_support") for candidate in parent.glob("*/" + name)))
 
 
 class AscendCiTest(unittest.TestCase):
@@ -55,7 +62,7 @@ done
         shutil.copy2(CI / "rdma_static_preflight.sh",
                      scripts / "ci/rdma_static_preflight.sh")
         if shmem:
-            shutil.copy2(CI / "check_shmem.sh", scripts / "ci/check_shmem.sh")
+            shutil.copy2(CI.parent / "platform_support/ascend/check_shmem.sh", scripts / "ci/check_shmem.sh")
         else:
             # Model the detector's failure even on runners with SHMEM installed.
             self.script(scripts / "ci/check_shmem.sh", "exit 1\n")
@@ -115,7 +122,7 @@ printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
 
     def run_unified_ir(self, tmp, failed_label=""):
         platform, env = self.ascend_environment(tmp, shmem=True)
-        scripts = tmp / ".github/scripts/ci"
+        scripts = tmp / ".github/scripts/common"
         scripts.mkdir(parents=True)
         shutil.copy2(CI / "ignore_test.py", scripts / "ignore_test.py")
         (tmp / "test/unittest/device_api").mkdir(parents=True)
@@ -278,7 +285,7 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
             env = {**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(log),
                    "FLAGCX_CI_MPIRUN": str(launcher), "FLAGCX_CI_LOG_DIR": str(tmp)}
             result = subprocess.run(
-                ["bash", str(CI / "run_ascend_runner_mpi.sh"), "-np", "4", str(binary)],
+                ["bash", str(CI.parent / "ci/ascend/run_ascend_runner_mpi.sh"), "-np", "4", str(binary)],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
@@ -287,7 +294,7 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
             self.assertNotIn("OtherTest", log.read_text())
             log.unlink()
             result = subprocess.run(
-                ["bash", str(CI / "run_ascend_runner_mpi.sh"), "-np", "4", str(binary),
+                ["bash", str(CI.parent / "ci/ascend/run_ascend_runner_mpi.sh"), "-np", "4", str(binary),
                  "--gtest_filter=FlagCXCollTest.AllReduce"],
                 env=env, capture_output=True, text=True,
             )
@@ -299,11 +306,11 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
             tmp = Path(tmp)
             ci = tmp / "ci"
             ci.mkdir()
-            shutil.copy2(CI / "run_ascend_runner_mpi.sh",
+            shutil.copy2(CI.parent / "ci/ascend/run_ascend_runner_mpi.sh",
                          ci / "run_ascend_runner_mpi.sh")
             shutil.copy2(CI / "ignore_test.py", ci / "ignore_test.py")
             for shared in ("run_runner_mpi.sh", "timeouts.sh"):
-                shutil.copy2(CI / shared, ci / shared)
+                shutil.copy2(ci_script(shared), ci / shared)
             self.script(ci / "run_mpi_with_timeout.sh",
                         'printf "%s\\n" "$*" >> "$COMMAND_LOG"\n')
             tools = tmp / "tools"
@@ -359,10 +366,10 @@ printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n  AlltoAllvAsymmetric\n  Redu
     def test_rma_unit_failure_does_not_hide_ipc_or_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            scripts = tmp / ".github/scripts/ci"
+            scripts = tmp / ".github/scripts/common"
             scripts.mkdir(parents=True)
             for name in ("ignore_test.py", "timeouts.sh"):
-                shutil.copyfile(CI / name, scripts / name)
+                shutil.copyfile(ci_script(name), scripts / name)
             self.script(scripts / "run_with_timeout.sh", 'exec "$@"\n')
             self.script(scripts / "run_ascend_diagnostics.sh", 'exit 0\n')
             self.script(
@@ -417,7 +424,7 @@ flagcx_ci_validate_rdma() { return 0; }
             for name in ("SHMEM_HOME", "DEVICE_HOME"):
                 env.pop(name, None)
             result = subprocess.run(
-                ["bash", str(CI / "check_shmem.sh")],
+                ["bash", str(CI.parent / "platform_support/ascend/check_shmem.sh")],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -449,7 +456,7 @@ flagcx_ci_validate_rdma() { return 0; }
             for name in ("SHMEM_HOME", "DEVICE_HOME"):
                 env.pop(name, None)
             result = subprocess.run(
-                ["bash", str(CI / "check_shmem.sh")],
+                ["bash", str(CI.parent / "platform_support/ascend/check_shmem.sh")],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -459,7 +466,7 @@ flagcx_ci_validate_rdma() { return 0; }
                 f"-I{ROOT}/flagcx/adaptor/shmem/shmem_compat/src/device", argv)
             self.assertIn("shmem_compat fallback", result.stderr)
             result = subprocess.run(
-                ["bash", str(CI / "check_shmem.sh")],
+                ["bash", str(CI.parent / "platform_support/ascend/check_shmem.sh")],
                 env={**env, "FAKE_BISHENG_RC": "1"},
                 capture_output=True, text=True,
             )
@@ -472,7 +479,7 @@ flagcx_ci_validate_rdma() { return 0; }
         (scripts / "set_env").mkdir(parents=True)
         (scripts / "ci").mkdir()
         for name in ("check_shmem.sh", "rdma_static_preflight.sh"):
-            shutil.copy2(CI / name, scripts / "ci" / name)
+            shutil.copy2(ci_script(name), scripts / "ci" / name)
         shutil.copyfile(ROOT / ".github/scripts/set_env/ascend.sh",
                         scripts / "set_env/ascend.sh")
         return scripts / "set_env/ascend.sh"
@@ -544,7 +551,7 @@ flagcx_ci_validate_rdma() { return 0; }
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
-                ["bash", str(CI / "run_ascend_diagnostics.sh"), "p2p"],
+                ["bash", str(CI.parent / "ci/ascend/run_ascend_diagnostics.sh"), "p2p"],
                 env={**os.environ, "BASH_ENV": "", "FLAGCX_CI_LOG_DIR": tmp, "GITHUB_WORKSPACE": str(ROOT)},
                 capture_output=True, text=True,
             )

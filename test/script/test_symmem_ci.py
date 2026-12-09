@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def install_lifecycle_reports(ci):
-    shutil.copyfile(REPO_ROOT / '.github/scripts/ci/check_required_gtests.py',
+    shutil.copyfile(REPO_ROOT / '.github/scripts/common/check_required_gtests.py',
                     ci / 'check_required_gtests.py')
     (ci / 'mock_lifecycle_xml.py').write_text("""import sys
 from pathlib import Path
@@ -50,10 +50,10 @@ class SymmemCiTest(unittest.TestCase):
             scripts = root / 'test/script'
             scripts.mkdir(parents=True)
             shutil.copy(REPO_ROOT / 'test/script/symmem_test.sh', scripts)
-            ci = root / '.github/scripts/ci'
+            ci = root / '.github/scripts/common'
             ci.mkdir(parents=True)
             install_lifecycle_reports(ci)
-            shutil.copy(REPO_ROOT / '.github/scripts/ci/ignore_test.py', ci)
+            shutil.copy(REPO_ROOT / '.github/scripts/common/ignore_test.py', ci)
             for name in ('run_with_timeout.sh', 'run_mpi_with_timeout.sh'):
                 wrapper = ci / name
                 wrapper.write_text('''#!/bin/bash
@@ -85,7 +85,7 @@ fi
                             self.assertEqual(parent.stat().st_mode & 0o777, 0o755)
 
     def test_iluvatar_matches_cuda_except_untracked_vmm_ipc_with_va_only_mr(self):
-        source = (REPO_ROOT / '.github/scripts/ci/run_unit_test.sh').read_text()
+        source = (REPO_ROOT / '.github/scripts/common/run_unit_test.sh').read_text()
         start = source.index('    symmem)\n')
         end = source.index('    device_api)\n', start)
         with tempfile.TemporaryDirectory() as directory:
@@ -93,10 +93,10 @@ fi
             scripts = root / 'test/script'
             scripts.mkdir(parents=True)
             shutil.copy(REPO_ROOT / 'test/script/symmem_test.sh', scripts)
-            ci = root / '.github/scripts/ci'
+            ci = root / '.github/scripts/common'
             ci.mkdir(parents=True)
             install_lifecycle_reports(ci)
-            shutil.copyfile(REPO_ROOT / '.github/scripts/ci/ignore_test.py',
+            shutil.copyfile(REPO_ROOT / '.github/scripts/common/ignore_test.py',
                             ci / 'ignore_test.py')
             for name in ('run_with_timeout.sh', 'run_mpi_with_timeout.sh'):
                 wrapper = ci / name
@@ -117,8 +117,8 @@ PROJECT_ROOT=$2
 SUITE=symmem
 source "$SET_ENV_SCRIPT"
 flagcx_ci_configure_suite symmem
-MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_mpi_with_timeout.sh"
-TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
+MPI_RUNNER="$PROJECT_ROOT/.github/scripts/common/run_mpi_with_timeout.sh"
+TEST_RUNNER="$PROJECT_ROOT/.github/scripts/common/run_with_timeout.sh"
 ''' + source[source.index('flagcx_ci_report_skipped_suite() {'):source.index('\nif [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == kunlunxin ]]')] + '''
 run_suite() {
   case "$SUITE" in
@@ -163,10 +163,10 @@ run_suite
             script = root / "test/script/symmem_test.sh"
             script.parent.mkdir(parents=True)
             shutil.copyfile(REPO_ROOT / "test/script/symmem_test.sh", script)
-            ci_dir = root / ".github/scripts/ci"
+            ci_dir = root / ".github/scripts/common"
             ci_dir.mkdir(parents=True)
             install_lifecycle_reports(ci_dir)
-            shutil.copyfile(REPO_ROOT / ".github/scripts/ci/ignore_test.py",
+            shutil.copyfile(REPO_ROOT / ".github/scripts/common/ignore_test.py",
                             ci_dir / "ignore_test.py")
             for name in ("run_with_timeout.sh", "run_mpi_with_timeout.sh"):
                 runner = ci_dir / name

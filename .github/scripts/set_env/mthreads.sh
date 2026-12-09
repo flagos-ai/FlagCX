@@ -4,7 +4,7 @@
 
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=musa
 export USE_MUSA=1
@@ -87,7 +87,7 @@ flagcx_ci_configure_suite() {
     device_api|device_api_unified_ir)
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
-      export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"
+      export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../common/run_device_api_checked.py"
       # Capture stacks while the kernel is still live. MUSA may terminate a
       # stalled launch before the shared eight-minute MPI watchdog fires.
       export FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-60s}"
@@ -123,7 +123,10 @@ flagcx_ci_prepare() {
   fi
   case "$suite" in
     runner|device_api_host|device_api|device_api_unified_ir|rma|symmem|perf|torch-api|perf-test-experimental)
-      python3 "$FLAGCX_CI_ENV_DIR/../ci/check_musa_runtime.py" || return
+      runtime_checker="$FLAGCX_CI_ENV_DIR/../platform_support/mthreads/check_musa_runtime.py"
+      [[ -f "$runtime_checker" ]] || runtime_checker="$FLAGCX_CI_ENV_DIR/../ci/mthreads/check_musa_runtime.py"
+      [[ -f "$runtime_checker" ]] || runtime_checker="$FLAGCX_CI_ENV_DIR/../ci/check_musa_runtime.py"
+      python3 "$runtime_checker" || return
       ;;
   esac
   command -v mthreads-gmi || command -v musa-smi || command -v mthreads-smi || true

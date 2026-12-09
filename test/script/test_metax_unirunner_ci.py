@@ -16,7 +16,14 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
+
+
+def ci_script(name):
+    common = CI / name
+    if common.is_file():
+        return common
+    return next((candidate for parent in (CI.parent / "ci", CI.parent / "platform_support") for candidate in parent.glob("*/" + name)))
 
 MPI = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -52,10 +59,10 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         project = Path(temporary.name)
-        scripts = project / ".github/scripts/ci"
+        scripts = project / ".github/scripts/common"
         scripts.mkdir(parents=True)
         for name in (f"run_{platform}_perf_experimental.sh", "run_unirunner_perf_experimental.sh"):
-            shutil.copyfile(CI / name, scripts / name)
+            shutil.copyfile(ci_script(name), scripts / name)
         (scripts / "timeouts.sh").write_text(
             'FLAGCX_CI_PERF_TIMEOUT=10m\n'
             'nproc() { echo 4; }\n'
@@ -93,7 +100,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
             'FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"); '
             'FLAGCX_CI_NODE1_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=0,1 -x FLAGCX_HOSTID=node0); '
             'FLAGCX_CI_NODE2_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=2,3 -x FLAGCX_HOSTID=node1); '
-            f'source "$GITHUB_WORKSPACE/.github/scripts/ci/run_{platform}_perf_experimental.sh"'
+            f'source "$GITHUB_WORKSPACE/.github/scripts/common/run_{platform}_perf_experimental.sh"'
         )
         completed = subprocess.run(["bash", "-c", command], env=env, text=True,
                                    capture_output=True, timeout=30)
@@ -182,7 +189,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                     self.assertEqual(len(calls), count)
 
     def test_experimental_preflight_does_not_require_unused_mccl_alltoall(self):
-        spec = importlib.util.spec_from_file_location("metax_preflight", CI / "check_metax_devices.py")
+        spec = importlib.util.spec_from_file_location("metax_preflight", CI.parent / "platform_support/metax/check_metax_devices.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         for workload, expected, calls in (("perf-test-experimental", 0, 0), ("perf", 1, 1)):
@@ -196,7 +203,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                 self.assertEqual(check.call_count, calls)
 
     def test_workflow_requires_experimental_and_always_uploads(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
+        workflow = yaml.safe_load((ROOT / ".github/workflows/performance_tests_common.yml").read_text())
         jobs = workflow["jobs"]
         job = jobs["perf-test-experimental-metax"]
         self.assertIn("'metax'", job["if"])

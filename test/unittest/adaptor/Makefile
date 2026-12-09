@@ -33,7 +33,7 @@ MPI_ENV    ?=
 MPI_XML_DIR ?=
 MPI_TEST_CMD = $(MPI_TARGET)
 ifneq ($(strip $(MPI_XML_DIR)),)
-MPI_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/ci/run_gtest_rank_xml.sh $(MPI_XML_DIR) $(MPI_TARGET)
+MPI_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/common/run_gtest_rank_xml.sh $(MPI_XML_DIR) $(MPI_TARGET)
 endif
 
 .PHONY: all clean run-unit run-mpi run

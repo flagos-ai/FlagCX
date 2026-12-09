@@ -15,7 +15,14 @@ from test_iluvatar_runner_ci import timeout_wrapper_unsupported
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
+
+
+def ci_script(name):
+    common = CI / name
+    if common.is_file():
+        return common
+    return next((candidate for parent in (CI.parent / "ci", CI.parent / "platform_support") for candidate in parent.glob("*/" + name)))
 PLATFORMS = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())["platforms"]
 
 
@@ -79,7 +86,7 @@ printf '[  PASSED  ] 1 test.\\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for filename in ("run_with_timeout.sh", "timeouts.sh"):
-                shutil.copy2(CI / filename, root / filename)
+                shutil.copy2(ci_script(filename), root / filename)
             (root / "collect_process_stacks.py").write_text("raise RuntimeError('sampler unavailable')\n")
             env = {**os.environ, "FLAGCX_CI_TEST_DIAGNOSTICS_AFTER": "0",
                    "FLAGCX_CI_TEST_TIMEOUT": "4s", "FLAGCX_CI_TEST_KILL_AFTER": "0.1s",

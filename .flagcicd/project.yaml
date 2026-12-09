@@ -1,0 +1,213 @@
+schema_version: flagcicd.project/v1
+repository: FlagCX
+plan_schema: 1
+
+stages:
+  pr:
+    selection: affected
+    default_level: L2
+  branch:
+    selection: configured
+    default_level: L3
+    fixed_level: true
+  nightly:
+    selection: configured
+    default_level: L3
+    fixed_level: true
+  manual:
+    selection: requested
+    default_level: L2
+
+levels:
+  L0:
+    purpose: Configuration, script regression, and format checks without hardware workloads.
+    required_groups: []
+  L1:
+    purpose: Selected platforms' unit suites with core coverage required.
+    required_groups:
+      - core
+  L2:
+    purpose: Selected platforms' unit, performance, and Torch API workloads.
+    required_groups:
+      - core
+      - collectives
+  L3:
+    purpose: Unit, performance, and Torch API workloads on all enabled platforms.
+    required_groups:
+      - core
+      - collectives
+
+global:
+  documentation_paths:
+    - docs/
+  documentation_suffixes:
+    - .md
+    - .rst
+  shared_paths:
+    - .flagcicd/
+    - .github/
+    - .gitmodules
+    - Makefile
+    - test/make.inc
+    - makefiles/
+    - flagcx/include/
+    - flagcx/core/include/
+    - flagcx/adaptor/include/
+    - test/include/
+    - test/script/
+    - third-party/
+
+test_groups:
+  - name: core
+    description: Core services and backend-independent unit tests.
+    status: active
+    execution_group: core
+    paths:
+      - flagcx/core/
+      - flagcx/service/
+      - test/unittest/core/
+      - test/unittest/service/
+    depends_on: []
+  - name: adaptor
+    description: Device, communication, and network adaptor unit tests.
+    status: active
+    execution_group: adaptor
+    paths:
+      - flagcx/adaptor/
+      - test/unittest/adaptor/
+    depends_on:
+      - core
+  - name: collectives
+    description: Collective runner implementation and MPI correctness tests.
+    status: active
+    execution_group: runner
+    paths:
+      - flagcx/runner/
+      - test/unittest/runner/
+      - test/unittest/coll/
+    depends_on:
+      - core
+      - adaptor
+  - name: p2p
+    description: Point-to-point transport and engine unit tests.
+    status: active
+    execution_group: p2p
+    paths:
+      - flagcx/core/p2p*
+      - test/unittest/p2p/
+    depends_on:
+      - core
+      - adaptor
+  - name: rma
+    description: Remote-memory access unit and MPI tests.
+    status: active
+    execution_group: rma
+    paths:
+      - test/unittest/rma/
+    depends_on:
+      - core
+      - adaptor
+  - name: symmem
+    description: Symmetric-memory unit and MPI tests.
+    status: active
+    execution_group: symmem
+    paths:
+      - flagcx/core/sym_heap*
+      - test/unittest/symmem/
+    depends_on:
+      - core
+      - adaptor
+  - name: device_api
+    description: Device API host, kernel, and inter/intra-node correctness tests.
+    status: active
+    execution_group: device_api
+    paths:
+      - flagcx/adaptor/device_api/
+      - flagcx/adaptor/kernel/
+      - bindings/ir/
+      - test/unittest/device_api/
+      - test/unittest/kernel/
+      - test/kernel/
+    depends_on:
+      - core
+      - adaptor
+  - name: perf_host
+    description: Host API collective performance tests.
+    status: active
+    execution_group: host_api
+    paths:
+      - test/perf/host_api/
+    depends_on:
+      - collectives
+  - name: perf_device
+    description: Device API performance tests.
+    status: active
+    execution_group: device_api
+    paths:
+      - test/perf/device_api/
+    depends_on:
+      - device_api
+  - name: perf_kv_transfer
+    description: Key-value transfer benchmark utilities.
+    status: active
+    execution_group: kv_transfer
+    paths:
+      - test/perf/kv_transfer/
+    depends_on:
+      - core
+  - name: perf_p2p
+    description: Point-to-point benchmark utilities.
+    status: active
+    execution_group: p2p
+    paths:
+      - test/perf/p2p/
+    depends_on:
+      - p2p
+  - name: tools
+    description: Repository command-line tools and probes.
+    status: planned
+    reason: No platform declares an independent tools execution group yet.
+    paths:
+      - tools/
+      - probe/
+    depends_on:
+      - core
+  - name: functional
+    description: End-to-end and functional suites without a separately routed FlagCX CI entry yet.
+    status: planned
+    reason: FlagCX has no test/functional tree or functional workflow entry yet.
+    paths:
+      - test/functional/
+    depends_on:
+      - core
+      - collectives
+  - name: flagcicd_cov
+    description: Supplemental CI coverage cases.
+    status: planned
+    reason: No separate supplemental coverage group is currently configured for FlagCX.
+    stages:
+      - nightly
+      - manual
+    paths:
+      - test/unittest/flagcicd_cov/
+    depends_on:
+      - core
+
+gate_policy:
+  pr:
+    required_plan_status:
+      - ready
+      - partial
+    allow_catalog_partial: true
+  branch:
+    required_plan_status:
+      - ready
+    allow_catalog_partial: true
+  nightly:
+    required_plan_status:
+      - ready
+    allow_catalog_partial: true
+  manual:
+    required_plan_status:
+      - ready
+    allow_catalog_partial: true

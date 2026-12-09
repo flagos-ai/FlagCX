@@ -21,7 +21,7 @@ class LifecycleCiTest(unittest.TestCase):
                 result = subprocess.run(
                     ['bash', '-c', 'source "$1"; python3 "$2" gtest runner',
                      'bash', str(ROOT / f'.github/scripts/set_env/{platform}.sh'),
-                     str(ROOT / '.github/scripts/ci/ignore_test.py')],
+                     str(ROOT / '.github/scripts/common/ignore_test.py')],
                     env={**os.environ, 'FLAGCX_CI_IGNORE_TEST': json.dumps(yaml.safe_load(
                         (ROOT / f'.github/configs/{platform}.yml').read_text())['ignore_test'])},
                     text=True, capture_output=True, timeout=10)
@@ -58,7 +58,7 @@ if os.getenv('TEST_XML_MODE') == 'fail':
     sys.exit(7)
 '''.replace("report.removeprefix('xml:')", "report[4:]"))
             binary.chmod(0o755)
-            command = ["bash", str(ROOT / ".github/scripts/ci/run_mpi_with_timeout.sh"),
+            command = ["bash", str(ROOT / ".github/scripts/common/run_mpi_with_timeout.sh"),
                        "-np", "2", str(binary), "--gtest_filter=" + selected]
             if strict_umask:
                 command = ["bash", "-c", 'umask 077; exec "$@"', "bash"] + command

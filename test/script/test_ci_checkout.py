@@ -9,8 +9,8 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HELPER = REPO_ROOT / ".github/scripts/ci/checkout_submodules.sh"
-WORKFLOWS = ("unit_tests_common.yml", "test.yml", "torch-api-test.yml",
+HELPER = REPO_ROOT / ".github/scripts/common/checkout_submodules.sh"
+WORKFLOWS = ("unit_tests_common.yml", "performance_tests_common.yml", "torch_api_tests_common.yml",
              "build-deb.yml", "build-rpm.yml")
 
 
@@ -97,7 +97,7 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         parent.mkdir()
         self.git(parent, "init", "-q")
         self.git(parent, "submodule", "add", "-q", str(child), "third-party/json")
-        helper = parent / ".github/scripts/ci/checkout_submodules.sh"
+        helper = parent / ".github/scripts/common/checkout_submodules.sh"
         helper.parent.mkdir(parents=True)
         shutil.copy2(HELPER, helper)
         self.git(parent, "add", ".")
@@ -112,7 +112,7 @@ class SubmoduleCheckoutTest(unittest.TestCase):
     def update(self, checkout=None, **overrides):
         checkout = checkout or self.checkout
         env = dict(self.env, GITHUB_WORKSPACE=str(checkout), **overrides)
-        return subprocess.run(["bash", str(checkout / ".github/scripts/ci/checkout_submodules.sh")],
+        return subprocess.run(["bash", str(checkout / ".github/scripts/common/checkout_submodules.sh")],
                               env=env, text=True, capture_output=True, timeout=20)
 
     def test_fresh_checkout_populates_pinned_dependency(self):

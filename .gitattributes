@@ -1,3 +1,12 @@
 flagcx/adaptor/device/cann_adaptor.cc whitespace=cr-at-eol
 flagcx/adaptor/include/ascend_adaptor.h whitespace=cr-at-eol
 flagcx/adaptor/ccl/hccl_adaptor.cc whitespace=cr-at-eol
+
+# CI files also run on Linux when edited from Windows.
+.github/**/*.sh text eol=lf
+.github/**/*.py text eol=lf
+.github/**/*.rb text eol=lf
+.github/**/*.yml text eol=lf
+.github/**/*.yaml text eol=lf
+.github/**/Dockerfile text eol=lf
+.flagcicd/*.yaml text eol=lf

@@ -444,11 +444,11 @@ class MetaxCiTest(unittest.TestCase):
     def test_three_suites_use_shared_runner_and_propagate_mpi_failures(self):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
-            scripts = directory / ".github/scripts/ci"
+            scripts = directory / ".github/scripts/common"
             scripts.mkdir(parents=True)
             for filename in ("run_unit_test.sh", "timeouts.sh", "ignore_test.py",
                              "filter_supplemental_tests.sh"):
-                shutil.copy2(ROOT / ".github/scripts/ci" / filename, scripts)
+                shutil.copy2(ROOT / ".github/scripts/common" / filename, scripts)
             (directory / "test/unittest/device_api").mkdir(parents=True)
             binaries = directory / "tools"
             binaries.mkdir()

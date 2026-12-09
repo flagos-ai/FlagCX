@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+if [[ -f "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh" ]]; then
+  source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
+else
+  source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+fi
 
 if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
   # shellcheck source=/dev/null
@@ -69,7 +73,10 @@ export UNIFIED_IR_NP
 # rollback, the symmem VMM cases).  Missing SHMEM retains the IPC-gated build;
 # the warning makes the unavailable communication coverage visible.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
-  if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
+  shmem_checker="$FLAGCX_CI_ENV_DIR/../platform_support/ascend/check_shmem.sh"
+  [[ -f "$shmem_checker" ]] || shmem_checker="$FLAGCX_CI_ENV_DIR/../ci/ascend/check_shmem.sh"
+  [[ -f "$shmem_checker" ]] || shmem_checker="$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"
+  if ASCEND_SHMEM_HOME=$("$shmem_checker"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
     export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-$DEVICE_HOME}
     export LD_LIBRARY_PATH="$SHMEM_HOME/lib:$SHMEM_HOME:${LD_LIBRARY_PATH:-}"
@@ -138,7 +145,7 @@ flagcx_ci_before_build_project() {
   # another CI job or allowing its objects to satisfy the SHMEM build.
   if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
     env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \
-      bash "$PROJECT_ROOT/.github/scripts/ci/run_device_library_build.sh" "$2"
+      bash "$PROJECT_ROOT/.github/scripts/common/run_device_library_build.sh" "$2"
   fi
 }
 
@@ -165,7 +172,10 @@ flagcx_ci_prepare() {
   # can be attributed without a re-run.
   command -v bisheng || true
   bisheng --version 2>&1 | sed -n '1,3p' || true
-  python3 "$FLAGCX_CI_ENV_DIR/../ci/check_ascend_pci_runtime.py"
+  pci_checker="$FLAGCX_CI_ENV_DIR/../platform_support/ascend/check_ascend_pci_runtime.py"
+  [[ -f "$pci_checker" ]] || pci_checker="$FLAGCX_CI_ENV_DIR/../ci/ascend/check_ascend_pci_runtime.py"
+  [[ -f "$pci_checker" ]] || pci_checker="$FLAGCX_CI_ENV_DIR/../ci/check_ascend_pci_runtime.py"
+  python3 "$pci_checker"
   if [[ "$suite" == core ]]; then
     flagcx_ci_validate_rdma core
   fi
