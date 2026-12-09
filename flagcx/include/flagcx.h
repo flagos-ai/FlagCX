@@ -536,8 +536,12 @@ flagcxResult_t flagcxAlltoAll(const void *sendbuff, void *recvbuff,
 /*
  * All-to-allv
  *
- * Each device may send different count values to other APUs into recvbuffer,
- * receiving different count values from other APUs into sendbuffer.
+ * On each rank, sendcounts[peer] and sdispls[peer] describe the segment
+ * sent from sendbuff to peer. recvcounts[peer] and rdispls[peer] describe
+ * the segment received from peer into recvbuff. Counts and displacements
+ * are in elements of datatype. Matching send and receive counts are
+ * required for each rank pair. A zero count denotes an empty segment,
+ * and ranks with no sends or no receives still participate.
  *
  * In-place operations will happen if sendbuff == recvbuff.
  */

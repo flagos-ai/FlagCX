@@ -9,6 +9,17 @@
 namespace {
 
 size_t pairCount(int src, int dst, int nranks, int round) {
+  if (round >= 2) {
+    // Route to one owner and then replay the same transfers in reverse.
+    // The owner sends zero elements during dispatch and receives zero during
+    // return. With at least three ranks, one rank is idle in both rounds.
+    const int sender = round == 2 ? src : dst;
+    const int owner = round == 2 ? dst : src;
+    const bool idle = nranks > 2 && sender == nranks - 1;
+    if (owner != 0 || sender == 0 || idle)
+      return 0;
+    return 1 + static_cast<size_t>(sender % 5);
+  }
   if (dst == (src + round + 1) % nranks)
     return 0;
   return 1 + static_cast<size_t>((src * 7 + dst * 3 + round) % 5);
@@ -26,7 +37,7 @@ TEST_F(FlagCXCollTest, AlltoAllvAsymmetric) {
   constexpr float kRecvSentinel = -303.0f;
   const size_t hostElements = size / sizeof(float);
 
-  for (int round = 0; round < 2; ++round) {
+  for (int round = 0; round < 4; ++round) {
     std::vector<size_t> sendcounts(nranks);
     std::vector<size_t> recvcounts(nranks);
     std::vector<size_t> sdispls(nranks);
