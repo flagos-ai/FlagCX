@@ -102,6 +102,8 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
   s.check(flagcxDevCommCreate(s.comm, &req, &s.devComm));
   const bool gda = s.devComm->netUseGda != 0;
   s.check(gda == (requestedGda != 0) ? flagcxSuccess : flagcxInvalidArgument);
+  s.check(gda || putScope == GdaProxyPutScope::Thread ? flagcxSuccess
+                                                     : flagcxNotSupported);
   unsigned alignment = sizeof(float);
   if (gda) {
     unsigned capabilities = 0;
