@@ -21,6 +21,10 @@ class GdaProxyTiming(unittest.TestCase):
         kernel = source[source.index("void alltoall("):
                         source.index("} // namespace")]
         kernel = helpers + "template<typename Coop>\n" + kernel
+        # The extracted host fixture cannot use CUDA's nonportable "l" constraint.
+        cuda_constraint = '"l"(checksum)'
+        self.assertEqual(kernel.count(cuda_constraint), 1)
+        kernel = kernel.replace(cuda_constraint, '"r"(checksum)', 1)
         harness = r"""
 #include <cassert>
 #define FLAGCX_DEVICE_INLINE_DECORATOR
