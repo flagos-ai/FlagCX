@@ -86,10 +86,12 @@ scripts, reusable workflow paths, and Dockerfile layout before script tests run.
   absent. A corrected upstream runtime and hardware regression run are required
   before publishing a replacement PPU image. PCCL/BAREX symbol conflicts must
   also be retested with the native libraries.
-* Enflame: the Dockerfile uses TOPS 1.9.10 for S60 compatibility, while the
-  configured CI image repository is named `tops4.1.6`. Do not infer the installed
-  SDK from that repository name. Verify the image's actual SDK, host driver
-  compatibility, and immutable image tag before publishing a new release.
+* Enflame: the Dockerfile pins the TOPS 1.9.29 runtime by digest and installs
+  `flagcx==0.14.1+tops1.9.29`. CI selects the `dev` image tagged
+  `0.14.1-tops1.9.29`. The existing Harbor repository retains `tops4.1.6` in its
+  name; use the tag and installed package version to identify the software
+  stack. Verify device discovery and host driver compatibility on the runner
+  before publishing or selecting a replacement CI image.
 * Hygon: the image still replaces DUSHMEM and copies a SHCA ABI bundle from
   another image. This reorganization has not validated or removed those SDK
   overrides. They need an upstream runtime fix and hardware verification before
