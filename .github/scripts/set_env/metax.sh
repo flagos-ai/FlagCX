@@ -18,6 +18,11 @@ export OMPI_MCA_pml='^ucx'
 export OMPI_MCA_osc='^ucx'
 export OMPI_MCA_btl='^openib'
 
+# The CI node split is 0,2 / 4,6. Match the two RoCE adapters already
+# validated by the PXN runner checks instead of probing unrelated HCA ports.
+export FLAGCX_IB_HCA="${FLAGCX_IB_HCA:-bnxt_roce0,bnxt_roce2}"
+export FLAGCX_IB_GID_INDEX="${FLAGCX_IB_GID_INDEX:-3}"
+
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
 # Use the real OpenMPI launcher if the image provides a wrapper.
