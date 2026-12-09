@@ -29,12 +29,17 @@ class IluvatarWorkloadTest(unittest.TestCase):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / relative, target)
-            # Keep actual platform configuration; replace only hardware probes.
-            with (root / ".github/scripts/set_env/iluvatar.sh").open("a") as output:
-                output.write('\nflagcx_ci_prepare() { echo "mock CoreX SDK"; }\n'
-                             'flagcx_ci_validate_rdma() { echo "mock RDMA"; }\n')
             mock_bin = root / "bin"
             mock_bin.mkdir()
+            # Keep actual platform configuration; replace only hardware probes.
+            # Re-prepend the mock bin after sourcing set_env, which puts SDK
+            # directories at the front of PATH.
+            with (root / ".github/scripts/set_env/iluvatar.sh").open("a") as output:
+                output.write(
+                    f'\nflagcx_ci_prepare() {{ export PATH="{mock_bin}:$PATH"; '
+                    'echo "mock CoreX SDK"; }\n'
+                    'flagcx_ci_validate_rdma() { echo "mock RDMA"; }\n'
+                )
             logger = f'''#!{sys.executable}
 import json, os, sys, time, types
 from pathlib import Path
