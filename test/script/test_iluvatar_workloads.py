@@ -22,6 +22,7 @@ class IluvatarWorkloadTest(unittest.TestCase):
                 ".github/scripts/ci/iluvatar/run_iluvatar_workload.sh",
                 ".github/scripts/common/run_with_timeout.sh",
                 ".github/scripts/common/timeouts.sh",
+                ".github/scripts/common/collect_process_stacks.py",
                 ".github/scripts/common/rdma_static_preflight.sh",
                 ".github/scripts/set_env/iluvatar.sh",
             ):

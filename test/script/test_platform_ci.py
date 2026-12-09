@@ -970,8 +970,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         cuda_env = (
             REPO_ROOT / ".github/scripts/set_env/cuda.sh"
         ).read_text()
-        self.assertIn("  - adaptor", cuda_config)
-        self.assertNotIn("  - ibuc", cuda_config)
+        cuda_groups = yaml.safe_load(cuda_config)["test_matrix"]["unit"]["groups"]
+        self.assertIn("adaptor", [group["name"] for group in cuda_groups])
+        self.assertNotIn("ibuc", [group["name"] for group in cuda_groups])
         self.assertNotIn("ibuc)", cuda_env)
         self.assertIn("FLAGCX_CI_ENABLE_IBUC=1", cuda_env)
 
@@ -2174,7 +2175,10 @@ run_suite
         net_stage = runner_case.index('FLAGCX_CI_MPI_LABEL="runner forced NET"')
         self.assertGreater(net_stage, hybrid_stage)
         self.assertIn('elif [[ "$platform_name" == iluvatar ]]', runner_case)
-        self.assertIn('ci/run_iluvatar_runner_mpi.sh', runner_case)
+        self.assertIn(
+            '.github/scripts/ci/iluvatar/run_iluvatar_runner_mpi.sh',
+            runner_case,
+        )
         self.assertIn('FLAGCX_CI_MPI_LABEL="runner forced NET multi-QP striping"', runner_case)
         self.assertIn('FLAGCX_CI_MPI_LABEL="runner $platform_name PXN four-rank"', runner_case)
 
@@ -2939,10 +2943,11 @@ run_suite
         core_case = core_case[: core_case.index("    rma)")]
         self.assertIn('make -C "$suite_dir" run-unit', core_case)
         for platform in ("cuda", "metax", "ppu"):
-            config = (
-                REPO_ROOT / f".github/configs/{platform}.yml"
-            ).read_text()
-            self.assertIn("  - core", config, platform)
+            config = yaml.safe_load(
+                (REPO_ROOT / f".github/configs/{platform}.yml").read_text()
+            )
+            groups = config["test_matrix"]["unit"]["groups"]
+            self.assertIn("core", [group["name"] for group in groups], platform)
 
         self.assertIn(
             "OutOfOrderRequestsAdvanceOnlyContiguousPrefix", transport_test
