@@ -13,7 +13,7 @@ paths_watch:
   - makefiles/enflame.mk
   - .github/scripts/common/run_unit_test.sh
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:latest
+ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:0.14.1-tops1.9.29
 
 device_types:
   - enflame
