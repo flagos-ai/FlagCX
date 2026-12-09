@@ -3348,6 +3348,7 @@ bool flagcxIbAdvertisesDeviceMemory(void) {
     case FLAGCX_GDR_DEVICE_METAX:
     case FLAGCX_GDR_DEVICE_ASCEND:
     case FLAGCX_GDR_DEVICE_ILUVATAR:
+    case FLAGCX_GDR_DEVICE_PPU:
       return true;
     case FLAGCX_GDR_DEVICE_MUSA:
       return access("/sys/kernel/mm/memory_peers/mt_peermem/version", F_OK) ==
