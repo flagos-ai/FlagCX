@@ -2183,14 +2183,15 @@ run_suite
         self.assertIn('FLAGCX_CI_MPI_LABEL="runner $platform_name PXN four-rank"', runner_case)
 
         for platform in ("cuda", "metax", "hygon", "ppu"):
-            config = (
-                REPO_ROOT / f".github/configs/{platform}.yml"
-            ).read_text()
+            config = yaml.safe_load(
+                (REPO_ROOT / f".github/configs/{platform}.yml").read_text()
+            )
+            groups = config["test_matrix"]["unit"]["groups"]
             source = (
                 REPO_ROOT / f".github/scripts/set_env/{platform}.sh"
             ).read_text()
             if platform != "hygon":
-                self.assertIn("  - symmem", config)
+                self.assertIn("symmem", [group["name"] for group in groups])
             self.assertIn("FLAGCX_CI_NODE1_MPI_ARGS=(", source)
             self.assertIn("FLAGCX_CI_NODE2_MPI_ARGS=(", source)
 
@@ -2988,10 +2989,11 @@ run_suite
         )
         self.assertIn("maxConcurrentDomains", coll_proxy_test)
 
-        cuda_config = (
-            REPO_ROOT / ".github/configs/cuda.yml"
-        ).read_text()
-        self.assertIn("  - device_api_host", cuda_config)
+        cuda_config = yaml.safe_load(
+            (REPO_ROOT / ".github/configs/cuda.yml").read_text()
+        )
+        cuda_groups = cuda_config["test_matrix"]["unit"]["groups"]
+        self.assertIn("device_api_host", [group["name"] for group in cuda_groups])
         cleanup_test = (
             REPO_ROOT
             / "test/unittest/device_api/test_dev_comm_cleanup.cpp"
