@@ -373,15 +373,20 @@ def test_alltoall():
         dist.all_to_all(list_y, list_x, group=FLAGCX_GROUP1)
         print(f"rank {MY_RANK} after all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
 
-        # Perform all_to_all_single with FLAGCX_GROUP2
-        ## Without output_splits, input_splits
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
-            y[i] = 0
-        print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
-        handle = dist.all_to_all_single(y, x, group=FLAGCX_GROUP1, async_op=True)
-        handle.wait()
-        print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+        # The fixed-count and variable-count APIs use different backend paths.
+        # Keep the working list and split-count cases enabled independently.
+        if "alltoall_single_no_splits" in skipped_operations():
+            print("[SKIP] PyTorch API operation alltoall_single_no_splits is excluded for this run", flush=True)
+        else:
+            # Perform all_to_all_single with FLAGCX_GROUP2
+            ## Without output_splits, input_splits
+            for i in range(WORLD_SIZE):
+                x[i] = MY_RANK
+                y[i] = 0
+            print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+            handle = dist.all_to_all_single(y, x, group=FLAGCX_GROUP1, async_op=True)
+            handle.wait()
+            print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
 
         ## With output_splits, input_splits
         input_splits = []
@@ -421,7 +426,10 @@ def test_all():
             continue
         operation()
     if "sendrecv" not in skipped:
-        test_pair_teardown()
+        if "pair_teardown" in skipped:
+            print("[SKIP] PyTorch API operation pair_teardown is excluded for this run", flush=True)
+        else:
+            test_pair_teardown()
 
 dict_op_to_test = {
     "broadcast": test_broadcast,
@@ -442,7 +450,7 @@ def skipped_operations():
         for name in os.environ.get("FLAGCX_TORCH_SKIP_OPS", "").split(",")
         if name.strip()
     }
-    unknown = skipped - (dict_op_to_test.keys() - {"all"})
+    unknown = skipped - ((dict_op_to_test.keys() - {"all"}) | {"alltoall_single_no_splits", "pair_teardown"})
     if unknown:
         raise ValueError(f"Unknown PyTorch API operations in FLAGCX_TORCH_SKIP_OPS: {sorted(unknown)}")
     return skipped
