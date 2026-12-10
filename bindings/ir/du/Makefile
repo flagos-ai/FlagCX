@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 #
-# LLVM bitcode for the Hygon Device API DefaultBackend.
+# LLVM bitcode for the Hygon Device API DefaultBackend or DUSHMEM backend.
 
 EMIT_LLVM_IR ?= 1
 
@@ -26,7 +26,20 @@ OPTIMIZED_BC := $(OBJDIR)/libflagcx_device.bc.optimized
 LLVM_IR_FILE := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC := $(LIBDIR)/libflagcx_device.bc
 
+ADAPTOR_FLAG ?= -DUSE_DU_ADAPTOR -D__HIP_PLATFORM_AMD__
 IR_PLATFORM_HEADERS := du_platform_traits.h du_comm_traits.h
+SHMEM_INCLUDES :=
+ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
+# Root device_bitcode passes du.mk's selected DUSHMEM install. Standalone
+# SHMEM builds must set SHMEM_HOME to that same vendor SDK root.
+# DTK/HIP rejects DUSHMEM_BUILD_BITCODE_LIBRARY. This rule emits FlagCX
+# wrapper IR only; it does not build or embed DUSHMEM's device library.
+# SHMEM bc consumption with TLE remains unverified: validate device-symbol
+# resolution through the actual consumer link path and run on target hardware.
+# Successful hipcc IR emission or a native-only link does not prove TLE support.
+SHMEM_INCLUDES := -I$(SHMEM_HOME)/include
+IR_PLATFORM_HEADERS += dushmem_comm_traits.h
+endif
 include ../device_ir_headers.mk
 
 # Keep the optimizer/assembler on the same DTK LLVM build as hipcc. Each
@@ -49,13 +62,12 @@ HIP_SDK_INCLUDES := \
 	-I$(DEVICE_HOME)/include \
 	-I$(CCL_HOME)/include/rccl
 
-ADAPTOR_FLAG ?= -DUSE_DU_ADAPTOR -D__HIP_PLATFORM_AMD__
 COMMON_HIP_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x hip --offload-device-only \
 	--offload-arch=$(BITCODE_LIB_ARCH) -fgpu-rdc \
 	-D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG)
 HIP_FLAGS := -c -emit-llvm -O1 $(COMMON_HIP_FLAGS) \
-	$(FLAGCX_INCLUDES) $(HIP_SDK_INCLUDES)
+	$(FLAGCX_INCLUDES) $(HIP_SDK_INCLUDES) $(SHMEM_INCLUDES)
 OPT_PASSES := --passes=internalize,inline,globaldce \
 	-internalize-public-api-file=$(SYMBOLS_FILE)
 IR_INPUT_BC := $(UNOPTIMIZED_BC)
@@ -66,27 +78,28 @@ ifneq ($(EMIT_LLVM_IR),0)
 
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
-	$(HIP_CLANG) $(HIP_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(HIP_CLANG) $(HIP_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Drop compiler retention lists before internalization. Unlike the NVIDIA
 # route, AMDGPU module flags do not need the nvvm-reflect-ftz cleanup.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(LLVM_DIS) $< -o $@
+	$(IR_RUN) $(LLVM_DIS) $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_public_symbols: $(LLVM_IR_FILE)
 	@missing=0; \
@@ -122,4 +135,9 @@ clean:
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 
 .PHONY: all build llvm_ir check_public_symbols check_ir clean
+IR_PLATFORM := du
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(HIP_CLANG)
+IR_COMPILE_FLAGS := $(HIP_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk

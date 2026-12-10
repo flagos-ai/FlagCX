@@ -126,6 +126,22 @@ flagcx_ci_configure_suite() {
   esac
 }
 
+flagcx_ci_configure_device_library_build() {
+  # The device suite also checks the default backend in an isolated build.
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=0 COMPILE_KERNEL=1)
+  FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
+}
+
+flagcx_ci_before_build_project() {
+  # Run once in the device_api matrix entry; the normal library/test build
+  # below still uses SHMEM=1. Keep the former compile-only coverage without
+  # another CI job or allowing its objects to satisfy the SHMEM build.
+  if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+    env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \
+      bash "$PROJECT_ROOT/.github/scripts/ci/run_device_library_build.sh" "$2"
+  fi
+}
+
 flagcx_ci_prepare() {
   local suite=$1
   if [[ "$suite" == rma || "$suite" == symmem ]]; then
