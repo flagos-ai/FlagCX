@@ -35,7 +35,7 @@ enum { flagcxDevNetResourceSharingThread, flagcxDevNetResourceSharingBlock,
 enum { XPU_NETIO_SHARING_THREAD = 1, XPU_NETIO_SHARING_CTA = 2 };
 enum { XPU_NETIO_OP_FLAG_SHARING_THREAD = 1, XPU_NETIO_OP_FLAG_SHARING_CTA = 2,
        XPU_NETIO_OP_FLAG_SHARING_GPU = 4, XPU_NETIO_OP_FLAG_RELEASE_SYSTEM = 8 };
-enum { XPU_NETIO_QUEUE_HINT_NONE, XPU_NETIO_ATOMIC_OPCODE_ADD };
+enum { XPU_NETIO_ATOMIC_OPCODE_ADD };
 enum { XPU_NETIO_INLINE_VALUE_CAPACITY = 16 };
 enum xpu_netio_status_t { XPU_NETIO_SUCCESS, XPU_NETIO_INVALID_ARGUMENT,
                         XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT,
@@ -45,21 +45,21 @@ struct Region { uint64_t address = 1, length = 4096; };
 struct DeviceContext { uint64_t sharing_bits = 0, max_transfer_bytes = 128; };
 struct WaitControl { uint64_t timeout_ns = 0; const uint32_t *abort_flag = nullptr; };
 struct xpu_netio_write_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0;
   Region local, remote;
   uint64_t local_offset = 0, remote_offset = 0, bytes = 0;
   WaitControl wait;
 };
 struct xpu_netio_atomic_op_t {
-  int peer = 0, queue_hint = 0, opcode = 0, operand_size = 0, fetch = 0;
+  int peer = 0, opcode = 0, operand_size = 0, fetch = 0;
   unsigned flags = 0;
   Region remote, result;
   uint64_t remote_offset = 0, operand = 0, result_offset = 0;
   WaitControl wait;
 };
 struct xpu_netio_inline_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0, value_size = 0;
   Region remote;
   uint64_t remote_offset = 0;
@@ -67,7 +67,7 @@ struct xpu_netio_inline_op_t {
   WaitControl wait;
 };
 struct xpu_netio_flush_async_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0;
   WaitControl wait;
 };

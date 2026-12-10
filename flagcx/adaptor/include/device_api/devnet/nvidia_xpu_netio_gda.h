@@ -186,9 +186,6 @@ private:
        xpu_netio_request_t &request) {
     if (status == XPU_NETIO_SUCCESS) {
       xpu_netio_request_wait_op_t operation{};
-      operation.timeout_ns = state.timeoutNs;
-      operation.abort_flag =
-          state.abortFlag ? state.abortFlag : state.errorFlag;
       status = xpu_netio_request_wait(state.contexts, &request, &operation);
     }
     return checkPost(state, status);
@@ -221,15 +218,12 @@ private:
         bytes > target->remote[worldPeer].length - dstOff)
       return false;
     write.peer = worldPeer;
-    write.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
     write.flags = sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
     write.local = source->local;
     write.remote = target->remote[worldPeer];
     write.local_offset = srcOff;
     write.remote_offset = dstOff;
     write.bytes = bytes;
-    write.wait = {state.timeoutNs,
-                  state.abortFlag ? state.abortFlag : state.errorFlag};
     return true;
   }
 
@@ -298,7 +292,6 @@ private:
       } else {
         xpu_netio_inline_op_t operation{};
         operation.peer = worldPeer;
-        operation.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
         operation.flags =
             sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
         operation.remote = target->remote[worldPeer];
@@ -307,8 +300,6 @@ private:
         const uint8_t *source = reinterpret_cast<const uint8_t *>(&value);
         for (unsigned i = 0; i < sizeof(T); ++i)
           operation.value[i] = source[i];
-        operation.wait = {state.timeoutNs,
-                          state.abortFlag ? state.abortFlag : state.errorFlag};
         xpu_netio_request_t request{};
         const bool posted = checkPost(
             state, xpu_netio_post_inline_cooperative(state.contexts, &operation,
@@ -333,10 +324,7 @@ private:
       for (uint32_t peer = 0; peer < state.nranks; ++peer) {
         xpu_netio_flush_async_op_t operation{};
         operation.peer = peer;
-        operation.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
         operation.flags = sharingFlags(ctx, state);
-        operation.wait = {state.timeoutNs,
-                          state.abortFlag ? state.abortFlag : state.errorFlag};
         xpu_netio_request_t request{};
         if (!wait(state,
                   xpu_netio_flush_async(state.contexts, &operation, &request),
@@ -373,7 +361,6 @@ private:
     // Separate slots prevent concurrent peers/Barrier channels aliasing it.
     xpu_netio_atomic_op_t operation{};
     operation.peer = targetRank;
-    operation.queue_hint = XPU_NETIO_QUEUE_HINT_NONE;
     operation.flags =
         sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
     operation.remote = state.signalRemote[targetRank];
@@ -387,8 +374,6 @@ private:
     operation.result_offset =
         (static_cast<uint64_t>(signalIdx) * state.nranks + targetRank) *
         sizeof(uint64_t);
-    operation.wait = {state.timeoutNs,
-                      state.abortFlag ? state.abortFlag : state.errorFlag};
     return operation;
   }
 
