@@ -172,7 +172,7 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
                 signalEveryChunk ? "chunk" : "batch", putScopeName);
     std::printf(
         "# Size(B) Peer(B) Chunk(B) CommTime(us) KernelTime(us) HostTime(us) "
-        "NetBW(GB/s) Result ActiveProducers\n");
+        "NetBW(GB/s) Result ActiveProducers EffectiveScope\n");
   }
   bool allPass = true;
   for (size_t size = minBytes; size <= maxBytes;) {
@@ -239,14 +239,18 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     MPI_Allreduce(MPI_IN_PLACE, &commUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     MPI_Allreduce(MPI_IN_PLACE, &gpuUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     MPI_Allreduce(MPI_IN_PLACE, &hostUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
+    const size_t actualChunk = std::min(chunk, peerBytes);
+    const size_t chunks = (peerBytes - 1) / actualChunk + 1;
+    const size_t fullWaveChunks = (peerBytes / actualChunk) / producers * producers;
+    const char *effectiveScope =
+        putScope == GdaProxyPutScope::Thread || fullWaveChunks == 0 ? "thread"
+        : fullWaveChunks == chunks ? putScopeName : "mixed";
     if (rank == 0)
-      std::printf("%zu %zu %zu %.3f %.3f %.3f %.6f %s %zu\n", size, peerBytes,
-                  std::min(chunk, peerBytes), commUs, gpuUs, hostUs,
+      std::printf("%zu %zu %zu %.3f %.3f %.3f %.6f %s %zu %s\n", size, peerBytes,
+                  actualChunk, commUs, gpuUs, hostUs,
                   peerBytes * (nranks - 1) / (commUs * 1000.0),
                   pass ? "PASS" : "FAIL",
-                  std::min(producers,
-                           ((peerBytes - 1) / std::min(chunk, peerBytes) + 1) *
-                               (nranks - 1)));
+                  std::min(producers, chunks * (nranks - 1)), effectiveScope);
     if (size > maxBytes / static_cast<size_t>(factor))
       break;
     size *= factor;

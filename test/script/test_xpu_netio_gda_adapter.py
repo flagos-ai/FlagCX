@@ -39,24 +39,27 @@ enum { XPU_NETIO_ATOMIC_OPCODE_ADD };
 enum { XPU_NETIO_INLINE_VALUE_CAPACITY = 16 };
 enum xpu_netio_status_t { XPU_NETIO_SUCCESS, XPU_NETIO_INVALID_ARGUMENT,
                         XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT,
-                        XPU_NETIO_PROVIDER_ERROR };
+                        XPU_NETIO_PROVIDER_ERROR, XPU_NETIO_UNSUPPORTED };
 enum class xpu_netio_write_scope { thread, warp, block };
 struct Region { uint64_t address = 1, length = 4096; };
 struct DeviceContext { uint64_t sharing_bits = 0, max_transfer_bytes = 128; };
-struct WaitControl { uint64_t timeout_ns = 0; const uint32_t *abort_flag = nullptr; };
+struct xpu_netio_wait_control_t {
+  uint64_t timeout_ns = 0;
+  const uint32_t *abort_flag = nullptr;
+};
 struct xpu_netio_write_op_t {
   int peer = 0;
   unsigned flags = 0;
   Region local, remote;
   uint64_t local_offset = 0, remote_offset = 0, bytes = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_atomic_op_t {
   int peer = 0, opcode = 0, operand_size = 0, fetch = 0;
   unsigned flags = 0;
   Region remote, result;
   uint64_t remote_offset = 0, operand = 0, result_offset = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_inline_op_t {
   int peer = 0;
@@ -64,15 +67,15 @@ struct xpu_netio_inline_op_t {
   Region remote;
   uint64_t remote_offset = 0;
   uint8_t value[XPU_NETIO_INLINE_VALUE_CAPACITY]{};
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_flush_async_op_t {
   int peer = 0;
   unsigned flags = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_request_t { int peer = 0; uint64_t end = 0; };
-using xpu_netio_request_wait_op_t = WaitControl;
+using xpu_netio_request_wait_op_t = xpu_netio_wait_control_t;
 struct flagcxXpuNetioDeviceWindow { Region local; const Region *remote; uint64_t bytes; };
 struct flagcxXpuNetioDeviceContext {
   const DeviceContext *contexts;
@@ -144,7 +147,13 @@ struct Group {
 };
 thread_local Group *group = nullptr;
 thread_local unsigned lane = 0;
-unsigned __activemask() { return group->count == 32 ? ~0u : (1u << group->count) - 1; }
+unsigned warpMembership() {
+  return group->count == 32 ? ~0u : (1u << group->count) - 1;
+}
+unsigned __ballot_sync(unsigned mask, bool predicate) {
+  assert(mask == ~0u && predicate);
+  return warpMembership();
+}
 struct CoopBlock {
   unsigned threadRank() const { return lane; }
   void sync() { group->all(true); }
@@ -160,7 +169,10 @@ struct TestApi {
   using CoopThread = ::CoopThread;
 };
 struct xpu_netio_device_platform {
-  static bool warpAll(bool valid, unsigned) { return group->all(valid); }
+  static bool warpAll(bool valid, unsigned mask) {
+    assert(mask == warpMembership());
+    return group->all(valid);
+  }
   static bool blockAll(bool valid) { return group->all(valid); }
 };
 struct Queue {
@@ -168,6 +180,10 @@ struct Queue {
   std::atomic<uint64_t> signalValue{0};
 } queues[2];
 std::atomic<unsigned> waits{0};
+unsigned pendingPolls = 0;
+bool stallCompletion = false, abortAfterPoll = false;
+std::mutex pendingMutex;
+std::condition_variable pendingChanged;
 xpu_netio_status_t postStatus = XPU_NETIO_SUCCESS, waitStatus = XPU_NETIO_SUCCESS;
 bool validRange(const Region &region, uint64_t offset, uint64_t bytes) {
   return offset <= region.length && bytes <= region.length - offset &&
@@ -222,17 +238,36 @@ xpu_netio_status_t xpu_netio_post_write(
 xpu_netio_status_t xpu_netio_flush_async(
     const DeviceContext *, const xpu_netio_flush_async_op_t *op,
     xpu_netio_request_t *request) {
+  assert(op->wait.timeout_ns != 0 && op->wait.abort_flag != nullptr);
   request->peer = op->peer;
   request->end = queues[op->peer].posted;
   return XPU_NETIO_SUCCESS;
 }
 xpu_netio_status_t xpu_netio_request_wait(
     const DeviceContext *, xpu_netio_request_t *request,
-    const xpu_netio_request_wait_op_t *) {
+    const xpu_netio_request_wait_op_t *control) {
   ++waits;
-  if (waitStatus == XPU_NETIO_SUCCESS)
-    queues[request->peer].completed = request->end;
-  return waitStatus;
+  if (waitStatus != XPU_NETIO_SUCCESS) return waitStatus;
+  assert(control->timeout_ns != 0 && control->abort_flag != nullptr);
+  if (stallCompletion) {
+    for (uint64_t elapsed = 0; elapsed < control->timeout_ns; ++elapsed) {
+      {
+        std::unique_lock<std::mutex> lock(pendingMutex);
+        ++pendingPolls;
+        if (abortAfterPoll && pendingPolls == 1) {
+          pendingChanged.notify_one();
+          pendingChanged.wait(lock, [&] {
+            return __atomic_load_n(control->abort_flag, __ATOMIC_ACQUIRE) != 0;
+          });
+        }
+      }
+      if (__atomic_load_n(control->abort_flag, __ATOMIC_ACQUIRE))
+        return XPU_NETIO_ABORTED;
+    }
+    return XPU_NETIO_TIMEOUT;
+  }
+  queues[request->peer].completed = request->end;
+  return XPU_NETIO_SUCCESS;
 }
 struct Adapter {
   using Api = TestApi;
@@ -259,6 +294,8 @@ struct Fixture {
       q.signalValue = 0;
     }
     waits = 0;
+    pendingPolls = 0;
+    stallCompletion = abortAfterPoll = false;
     postStatus = waitStatus = XPU_NETIO_SUCCESS;
   }
   template<class F> void run(unsigned count, F call) {
@@ -415,6 +452,28 @@ void errors() {
   f.run(17, [&](unsigned) { f.put(f.win, f.win); });
   assert(f.error == XPU_NETIO_PROVIDER_ERROR && queues[1].signals == 0);
 }
+void stalledFlush(bool abort) {
+  Fixture f;
+  f.state.abortFlag = &f.abort;
+  f.state.timeoutNs = 3;
+  f.put<CoopThread>(f.win, f.win, 0);
+  stallCompletion = true;
+  abortAfterPoll = abort;
+  std::thread aborter;
+  if (abort) {
+    aborter = std::thread([&] {
+      std::unique_lock<std::mutex> lock(pendingMutex);
+      pendingChanged.wait(lock, [] { return pendingPolls != 0; });
+      __atomic_store_n(&f.abort, 1u, __ATOMIC_RELEASE);
+      pendingChanged.notify_one();
+    });
+  }
+  f.run(17, [&](unsigned) { Adapter::flush(f.ctx, f.net, CoopBlock{}, 0); });
+  if (abort) aborter.join();
+  assert(f.error == (abort ? XPU_NETIO_ABORTED : XPU_NETIO_TIMEOUT));
+  assert(pendingPolls == (abort ? 1 : f.state.timeoutNs));
+  assert(waits == 1 && queues[0].completed == 0);
+}
 int main(int argc, char **argv) {
   assert(argc == 2);
   if (!std::strcmp(argv[1], "independent")) independent();
@@ -423,6 +482,8 @@ int main(int argc, char **argv) {
   else if (!std::strcmp(argv[1], "scopes")) executionScopes();
   else if (!std::strcmp(argv[1], "self-flush")) selfFlush();
   else if (!std::strcmp(argv[1], "errors")) errors();
+  else if (!std::strcmp(argv[1], "abort-wait")) stalledFlush(true);
+  else if (!std::strcmp(argv[1], "timeout-wait")) stalledFlush(false);
   else assert(false);
 }
 """
@@ -471,6 +532,12 @@ class GdaAdapterRegression(unittest.TestCase):
 
     def test_post_and_completion_errors(self):
         self.run_case("errors")
+
+    def test_flush_observes_abort_raised_during_wait(self):
+        self.run_case("abort-wait")
+
+    def test_flush_times_out_if_completion_never_arrives(self):
+        self.run_case("timeout-wait")
 
 
 if __name__ == "__main__":

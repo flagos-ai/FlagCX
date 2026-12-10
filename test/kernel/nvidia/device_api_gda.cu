@@ -30,6 +30,13 @@ using NativeCqe = xpu_netio_mlx5_doca_gpunetio_ib_mlx5_cqe64;
 constexpr int capacity = 1024;
 constexpr unsigned warpSize = DeviceAPI::Intrin::simtWidth;
 
+// Both backend branches must instantiate when compiling the public Proxy API.
+__global__ void compileProxyTilePut(flagcxDevComm comm, flagcxDevMem window) {
+  flagcxDevNet net(comm, 0);
+  net.put(flagcxTeamWorld(comm), 1, window, 0, window, 0, 16,
+          flagcxDevNet_None{}, flagcxDevNet_None{}, flagcxCoopTile<8>{});
+}
+
 __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
                               flagcxXpuNetioDeviceWindow *window, int phase,
                               uint64_t *probe) {
@@ -102,7 +109,7 @@ __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                          flagcxXpuNetioDeviceWindow *window, int phase,
-                         uint64_t *observed) {
+                         uint64_t *observed, uint32_t *flushEntered = nullptr) {
   DeviceAPI::Comm comm{};
   comm.rank = 0;
   comm.nRanks = 2;
@@ -137,7 +144,9 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                flagcxDevNet_None{}, flagcxDeviceScopeThread,
                flagcxDeviceScopeDevice);
   } else if (phase == 19) {
-    net.flush(DeviceAPI::CoopThread{}, flagcxDeviceMemoryOrderAcqRel);
+    if (flushEntered && threadIdx.x == 0)
+      Platform::storeSystem(flushEntered, uint32_t{1});
+    net.flush(DeviceAPI::CoopBlock{}, flagcxDeviceMemoryOrderAcqRel);
   } else if (phase >= 16) {
     // The CQ has no completions. These calls must return after posting all
     // six WQEs, rather than waiting for the first Write/inline/atomic CQE.
@@ -235,8 +244,12 @@ __global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
       if (phase == 11)
         offset = SIZE_MAX;
     }
-    net.put(team, peer, dst, offset, src, offset, 16, signal, none, block,
-            none, ar, es);
+    if (phase == 11)
+      net.put(team, peer, dst, offset, src, offset, 16, signal, none,
+              DeviceAPI::CoopWarp{}, none, ar, es);
+    else
+      net.put(team, peer, dst, offset, src, offset, 16, signal, none, block,
+              none, ar, es);
   } else if (phase == 1) {
     const size_t offset = threadIdx.x * 16;
     net.put(team, peer, dst, offset, src, offset, 16, signal, none,
@@ -370,10 +383,33 @@ void run() {
           cq[5].op_own =
               XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ_ERR << 4;
       }
-      exercise<<<1, 1>>>(state, window, 19, observed);
+      exercise<<<1, 32>>>(state, window, 19, observed);
       assert(cudaDeviceSynchronize() == cudaSuccess);
       if (phase == 16) {
         assert(*error == XPU_NETIO_TIMEOUT && qp->cq_sq.cqe_ci == 0);
+        uint32_t *hostControl, *gpuControl;
+        assert(cudaHostAlloc(&hostControl, 2 * sizeof(uint32_t),
+                             cudaHostAllocMapped) == cudaSuccess);
+        assert(cudaHostGetDevicePointer(&gpuControl, hostControl, 0) ==
+               cudaSuccess);
+        hostControl[0] = hostControl[1] = *error = 0;
+        state->abortFlag = gpuControl;
+        state->timeoutNs = 5000000000ULL;
+        exercise<<<1, 32>>>(state, window, 19, observed, gpuControl + 1);
+        assert(cudaGetLastError() == cudaSuccess);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (__atomic_load_n(hostControl + 1, __ATOMIC_ACQUIRE) == 0) {
+          assert(std::chrono::steady_clock::now() < deadline);
+          std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        __atomic_store_n(hostControl, 1u, __ATOMIC_RELEASE);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(*error == XPU_NETIO_ABORTED && qp->cq_sq.cqe_ci == 0);
+        state->abortFlag = nullptr;
+        state->timeoutNs = 5000000;
+        assert(cudaFreeHost(hostControl) == cudaSuccess);
       } else if (phase == 17) {
         assert(*error == 0 && qp->cq_sq.cqe_ci == 6);
       } else {
@@ -504,7 +540,7 @@ void run() {
     std::memset(sq, 0, capacity * sizeof(*sq));
     for (int i = 0; i < capacity; ++i)
       cq[i].op_own = (XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4) | 1;
-    exerciseAdapter<<<1, 32>>>(state, window, phase);
+    exerciseAdapter<<<1, phase == 11 ? 17 : 32>>>(state, window, phase);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     if (phase < 2) {
       assert(*error == 0 && qp->sq_wqe_pi == 64 && qp->cq_sq.cqe_ci == 0);
@@ -519,7 +555,8 @@ void run() {
       assert(cudaDeviceSynchronize() == cudaSuccess);
       assert(*error == 0 && qp->cq_sq.cqe_ci == 5);
     } else {
-      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_wqe_pi == 0);
+      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0 &&
+             qp->sq_wqe_pi == 0);
     }
   }
   for (void *p : std::initializer_list<void *>{ctx, qps, qp, sq, cq, fatal,

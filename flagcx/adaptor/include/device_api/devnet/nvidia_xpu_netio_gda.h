@@ -181,11 +181,19 @@ private:
     return status == XPU_NETIO_SUCCESS;
   }
 
+  FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_wait_control_t
+  waitControl(const flagcxXpuNetioDeviceContext &state) {
+    return {state.timeoutNs, state.abortFlag ? state.abortFlag : state.errorFlag};
+  }
+
   FLAGCX_DEVICE_INLINE_DECORATOR static bool
   wait(const flagcxXpuNetioDeviceContext &state, xpu_netio_status_t status,
        xpu_netio_request_t &request) {
     if (status == XPU_NETIO_SUCCESS) {
+      const auto control = waitControl(state);
       xpu_netio_request_wait_op_t operation{};
+      operation.timeout_ns = control.timeout_ns;
+      operation.abort_flag = control.abort_flag;
       status = xpu_netio_request_wait(state.contexts, &request, &operation);
     }
     return checkPost(state, status);
@@ -224,6 +232,7 @@ private:
     write.local_offset = srcOff;
     write.remote_offset = dstOff;
     write.bytes = bytes;
+    write.wait = waitControl(state);
     return true;
   }
 
@@ -235,36 +244,42 @@ private:
     constexpr bool isThread =
         std::is_same<Coop, typename Api::CoopThread>::value;
     constexpr bool isWarp = std::is_same<Coop, typename Api::CoopWarp>::value;
-    static_assert(isThread || isWarp ||
-                      std::is_same<Coop, typename Api::CoopBlock>::value,
-                  "GDA put requires thread, warp or block scope");
+    constexpr bool isBlock = std::is_same<Coop, typename Api::CoopBlock>::value;
     const auto &state = view(ctx);
-    xpu_netio_write_op_t write{};
-    const bool valid =
-        ready(state) &&
-        prepareWrite(ctx, net, team, peer, dst, dstOff, src, srcOff, bytes,
-                     remoteAction, localAction, write);
-    bool allValid = valid;
-    if constexpr (isWarp)
-      allValid = xpu_netio_device_platform::warpAll(valid, __activemask());
-    else if constexpr (!isThread)
-      allValid = xpu_netio_device_platform::blockAll(valid);
-    if (!allValid) {
-      fail(state, XPU_NETIO_INVALID_ARGUMENT);
-      return;
+    if constexpr (!(isThread || isWarp || isBlock)) {
+      fail(state, XPU_NETIO_UNSUPPORTED);
+    } else {
+      // Establish physical warp membership before descriptor validation diverges.
+      uint32_t warpMask = 0;
+      if constexpr (isWarp)
+        warpMask = __ballot_sync(0xffffffffu, true);
+      xpu_netio_write_op_t write{};
+      const bool valid =
+          ready(state) &&
+          prepareWrite(ctx, net, team, peer, dst, dstOff, src, srcOff, bytes,
+                       remoteAction, localAction, write);
+      bool allValid = valid;
+      if constexpr (isWarp)
+        allValid = xpu_netio_device_platform::warpAll(valid, warpMask);
+      else if constexpr (!isThread)
+        allValid = xpu_netio_device_platform::blockAll(valid);
+      if (!allValid) {
+        fail(state, XPU_NETIO_INVALID_ARGUMENT);
+        return;
+      }
+      xpu_netio_atomic_op_t signal{};
+      const bool notify = net.isSignal(remoteAction);
+      if (notify)
+        signal =
+            makeSignal(ctx, state, write.peer, net.getSignalIdx(remoteAction),
+                       net.getSignalValue(remoteAction));
+      constexpr auto scope = isThread ? xpu_netio_write_scope::thread
+                             : isWarp ? xpu_netio_write_scope::warp
+                                      : xpu_netio_write_scope::block;
+      checkPost(state,
+                xpu_netio_post_write<scope>(state.contexts, &write, nullptr,
+                                            notify ? &signal : nullptr));
     }
-    xpu_netio_atomic_op_t signal{};
-    const bool notify = net.isSignal(remoteAction);
-    if (notify)
-      signal =
-          makeSignal(ctx, state, write.peer, net.getSignalIdx(remoteAction),
-                     net.getSignalValue(remoteAction));
-    constexpr auto scope = isThread ? xpu_netio_write_scope::thread
-                           : isWarp ? xpu_netio_write_scope::warp
-                                    : xpu_netio_write_scope::block;
-    checkPost(state,
-              xpu_netio_post_write<scope>(state.contexts, &write, nullptr,
-                                          notify ? &signal : nullptr));
   }
 
   template <typename T, typename RA, typename Coop, typename Desc>
@@ -300,6 +315,7 @@ private:
         const uint8_t *source = reinterpret_cast<const uint8_t *>(&value);
         for (unsigned i = 0; i < sizeof(T); ++i)
           operation.value[i] = source[i];
+        operation.wait = waitControl(state);
         xpu_netio_request_t request{};
         const bool posted = checkPost(
             state, xpu_netio_post_inline_cooperative(state.contexts, &operation,
@@ -325,6 +341,7 @@ private:
         xpu_netio_flush_async_op_t operation{};
         operation.peer = peer;
         operation.flags = sharingFlags(ctx, state);
+        operation.wait = waitControl(state);
         xpu_netio_request_t request{};
         if (!wait(state,
                   xpu_netio_flush_async(state.contexts, &operation, &request),
@@ -374,6 +391,7 @@ private:
     operation.result_offset =
         (static_cast<uint64_t>(signalIdx) * state.nranks + targetRank) *
         sizeof(uint64_t);
+    operation.wait = waitControl(state);
     return operation;
   }
 
