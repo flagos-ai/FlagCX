@@ -92,10 +92,11 @@ scripts, reusable workflow paths, and Dockerfile layout before script tests run.
   name; use the tag and installed package version to identify the software
   stack. Verify device discovery and host driver compatibility on the runner
   before publishing or selecting a replacement CI image.
-* MetaX: the VMM + NET route-union SymMem phase is listed as a visible CI
-  exclusion because `bnxt_roce` CQ creation timed out during network MR
-  registration on the tested runner. Re-enable it after the RDMA transport
-  issue is fixed and verified.
+* MetaX: CQ creation failed during both the SymMem VMM + NET route-union phase
+  and Device API unified-IR inter-node setup on the tested runner. Keep those
+  phases enabled: an active RDMA port alone does not establish that CQ/QP
+  allocation works. Reproduce on the MetaX runner and check HCA resources,
+  the kernel driver, and the userspace provider before classifying the cause.
 * Hygon: the image still replaces DUSHMEM and copies a SHCA ABI bundle from
   another image. This reorganization has not validated or removed those SDK
   overrides. They need an upstream runtime fix and hardware verification before
