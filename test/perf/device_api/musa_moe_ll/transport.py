@@ -319,13 +319,13 @@ class Workspace:
         _bind(self.lib, "ep_ll_error", ct.c_char_p)
         self.handle = ptr()
         self.stream_ptr = ptr(comm.stream.musa_stream)
-        self._call(
-            "ep_ll_open",
+        status = self.lib.ep_ll_open(
             comm.lib.ep_comm(comm.ep),
             self.arena.data_ptr(),
             self.arena.numel(),
             ct.byref(self.handle),
         )
+        self._check("ep_ll_open", status)
         try:
             self._call(
                 "ep_reply_bases",
@@ -344,9 +344,12 @@ class Workspace:
             self.close()
             raise
 
-    def _call(self, name, *args):
-        if getattr(self.lib, name)(self.handle, *args):
+    def _check(self, name, status):
+        if status:
             raise RuntimeError(f"{name}: {self.lib.ep_ll_error().decode()}")
+
+    def _call(self, name, *args):
+        self._check(name, getattr(self.lib, name)(self.handle, *args))
 
     def dispatch(self, encoded, scales, ids, weights, placement):
         rows = self.rows
