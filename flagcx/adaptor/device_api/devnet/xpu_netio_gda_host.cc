@@ -531,7 +531,9 @@ flagcxResult_t createCommAttempt(flagcxComm_t comm, flagcxDevComm_t devComm,
       XPU_NETIO_MEMORY_REMOTE_ATOMIC | XPU_NETIO_MEMORY_STRICT_ORDERING;
   attr.required_completion_bits = XPU_NETIO_COMPLETION_LOCAL_SEND |
                                   XPU_NETIO_COMPLETION_ASYNC_REQUEST |
-                                  XPU_NETIO_COMPLETION_ATOMIC_FETCH_RESULT;
+                                  XPU_NETIO_COMPLETION_ATOMIC_FETCH_RESULT |
+                                  XPU_NETIO_COMPLETION_TIMEOUT_WAIT;
+  attr.required_posting_bits = XPU_NETIO_POST_WAIT_CONTROL;
   attr.required_routing_bits =
       XPU_NETIO_ROUTING_LOGICAL_PEER | XPU_NETIO_ROUTING_SELF;
   // GPU sharing is mandatory. Negotiate narrower modes when advertised so

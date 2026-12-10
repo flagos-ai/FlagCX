@@ -181,11 +181,19 @@ private:
     return status == XPU_NETIO_SUCCESS;
   }
 
+  FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_wait_control_t
+  waitControl(const flagcxXpuNetioDeviceContext &state) {
+    return {state.timeoutNs, state.abortFlag ? state.abortFlag : state.errorFlag};
+  }
+
   FLAGCX_DEVICE_INLINE_DECORATOR static bool
   wait(const flagcxXpuNetioDeviceContext &state, xpu_netio_status_t status,
        xpu_netio_request_t &request) {
     if (status == XPU_NETIO_SUCCESS) {
+      const auto control = waitControl(state);
       xpu_netio_request_wait_op_t operation{};
+      operation.timeout_ns = control.timeout_ns;
+      operation.abort_flag = control.abort_flag;
       status = xpu_netio_request_wait(state.contexts, &request, &operation);
     }
     return checkPost(state, status);
@@ -224,6 +232,7 @@ private:
     write.local_offset = srcOff;
     write.remote_offset = dstOff;
     write.bytes = bytes;
+    write.wait = waitControl(state);
     return true;
   }
 
@@ -300,6 +309,7 @@ private:
         const uint8_t *source = reinterpret_cast<const uint8_t *>(&value);
         for (unsigned i = 0; i < sizeof(T); ++i)
           operation.value[i] = source[i];
+        operation.wait = waitControl(state);
         xpu_netio_request_t request{};
         const bool posted = checkPost(
             state, xpu_netio_post_inline_cooperative(state.contexts, &operation,
@@ -325,6 +335,7 @@ private:
         xpu_netio_flush_async_op_t operation{};
         operation.peer = peer;
         operation.flags = sharingFlags(ctx, state);
+        operation.wait = waitControl(state);
         xpu_netio_request_t request{};
         if (!wait(state,
                   xpu_netio_flush_async(state.contexts, &operation, &request),
@@ -374,6 +385,7 @@ private:
     operation.result_offset =
         (static_cast<uint64_t>(signalIdx) * state.nranks + targetRank) *
         sizeof(uint64_t);
+    operation.wait = waitControl(state);
     return operation;
   }
 
