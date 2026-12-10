@@ -1053,6 +1053,48 @@ struct flagcxDevNet : DeviceAPI::Net {
   }
 };
 
+#if defined(USE_MUSA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+// A CTA owns a pair of signals and exchanges one packet per generation with
+// exactly one reciprocal peer. Both ranks use the same context and signal IDs.
+// Callers own the windows and keep them registered and disjoint until the
+// stream has drained. Keep each generation on a single ordered stream.
+struct flagcxDevNetPairedExchange {
+  const flagcxDevNet &net;
+  flagcxTeam team;
+  int peer;
+  flagcxDevSignal_t receiveCredit;
+  flagcxDevSignal_t dataReady;
+
+  // Called by one thread, after the local receive window is safe to overwrite.
+  // It can run ahead of the local send-buffer producer.
+  FLAGCX_DEVICE_INLINE_DECORATOR void postReceiveCredit() const {
+    net.increaseSignalShadow(receiveCredit, 1);
+    net.signal(team, peer, flagcxDevNet_SignalInc{receiveCredit},
+               flagcxCoopThread{});
+  }
+
+  // Collective within the caller's CTA, once per credit. The local send
+  // packet is already device-visible. Each peer must send a nonempty packet,
+  // using a header-only packet if it has no payload. The sender may reuse its
+  // send window on return. The next credit must follow the local consumer.
+  FLAGCX_DEVICE_INLINE_DECORATOR void
+  exchange(const flagcxDevMem &receive, size_t receiveOffset,
+           const flagcxDevMem &send, size_t sendOffset, size_t bytes) const {
+    flagcxCoopBlock block;
+    if (block.threadRank() == 0)
+      net.increaseSignalShadow(dataReady, 1);
+    block.sync();
+    net.waitSignalMeetShadow(block, receiveCredit);
+    if (block.threadRank() == 0)
+      net.put(team, peer, receive, receiveOffset, send, sendOffset, bytes,
+              flagcxDevNet_SignalInc{dataReady}, flagcxDevNet_None{},
+              flagcxCoopThread{});
+    net.waitSignalMeetShadow(block, dataReady);
+    net.flush(block);
+  }
+};
+#endif
+
 // Typed view of the comm-owned array of pre-built contexts. The array lives in
 // device memory, so its element pointer needs the platform's address-space tag;
 // keeping the cast here lets callers write `auto nets = ...` and stay free of

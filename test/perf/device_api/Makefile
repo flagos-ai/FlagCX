@@ -129,3 +129,19 @@ endif
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+.PHONY: musa-paired-exchange
+ifeq ($(USE_MUSA),1)
+musa-paired-exchange: require-compile-kernel $(BINDIR)/perf_musa_paired_exchange
+
+$(BINDIR)/perf_musa_paired_exchange: musa_paired_exchange.mu \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/flagcx_device_core.h
+	@mkdir -p $(BINDIR)
+	$(DEVICE_COMPILER) -std=c++17 -O2 -mtgpu --musa-path=$(DEVICE_HOME) \
+	    --offload-arch=$(MUSA_ARCH) -DFLAGCX_MUSA_DEVICE_COMPILE=1 \
+	    -DOMPI_SKIP_MPICXX -DMPICH_SKIP_MPICXX $(ADAPTOR_DEFINE) \
+	    $(ALL_INCLUDES) $(FIXTURE_INCLUDE) -o $@ $< $(ALL_LINK)
+else
+musa-paired-exchange:
+	$(error musa-paired-exchange requires USE_MUSA=1 COMPILE_KERNEL=1)
+endif
