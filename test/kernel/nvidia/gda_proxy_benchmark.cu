@@ -57,7 +57,8 @@ __global__ __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA) void alltoall(
   const int rank = comm.getRank(), nranks = comm.getSize();
   const unsigned tid = block.threadRank(), producers = block.size();
   const size_t rankOffset = size_t(rank) * peerBytes;
-  const uint64_t chunks = peerBytes / chunkBytes;
+  const size_t chunks = (peerBytes - 1) / chunkBytes + 1;
+  const size_t fullWaveChunks = (peerBytes / chunkBytes) / producers * producers;
   const uint64_t expected =
       net.readSignal(0) + (signalEveryChunk ? chunks : 1) * (nranks - 1);
   auto *dst = static_cast<uint8_t *>(recv.getRawPtr());
@@ -81,12 +82,23 @@ __global__ __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA) void alltoall(
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == rank)
       continue;
-    for (uint64_t first = 0; first < chunks; first += producers) {
+    for (size_t first = 0; first < fullWaveChunks; first += producers) {
       const size_t offset = (first + tid) * chunkBytes;
       putChunk(net, team, peer, send, recv, size_t(peer) * peerBytes + offset,
                rankOffset + offset, chunkBytes, signalEveryChunk, Coop{});
       if constexpr (!std::is_same_v<Coop, flagcxCoopBlock>)
         block.sync();
+    }
+    if (fullWaveChunks != chunks) {
+      // A short final chunk or an incomplete wave uses independent puts.
+      if (tid < chunks - fullWaveChunks) {
+        const size_t offset = (fullWaveChunks + tid) * chunkBytes;
+        const size_t remaining = peerBytes - offset;
+        putChunk(net, team, peer, send, recv, size_t(peer) * peerBytes + offset,
+                 rankOffset + offset, remaining < chunkBytes ? remaining : chunkBytes,
+                 signalEveryChunk, flagcxCoopThread{});
+      }
+      block.sync();
     }
   }
   if (!signalEveryChunk && tid == 0)
@@ -112,9 +124,7 @@ flagcxResult_t launchGdaProxyAlltoAll(
     uint64_t *elapsedNs, GdaProxyPutScope putScope) {
   if (!send || !recv || !comm || !stream || !bytesPerPeer || !chunkBytes ||
       comm->contextCount != 1 || !producers ||
-      producers > FLAGCX_DEVICE_THREADS_PER_CTA || (mismatches && elapsedNs) ||
-      bytesPerPeer % chunkBytes != 0 ||
-      ((bytesPerPeer - 1) / chunkBytes + 1) % producers != 0)
+      producers > FLAGCX_DEVICE_THREADS_PER_CTA || (mismatches && elapsedNs))
     return flagcxInvalidArgument;
   const auto cudaStream = *reinterpret_cast<cudaStream_t *>(stream);
   auto launch = [&](auto coop) {
