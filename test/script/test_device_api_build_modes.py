@@ -1,6 +1,7 @@
 """Check effective host build arguments and isolated device-library CI builds."""
 
 import json
+import fnmatch
 import os
 from pathlib import Path
 import shlex
@@ -69,6 +70,9 @@ class DeviceApiBuildModesTest(unittest.TestCase):
         self.executable(self.tools / "make", FAKE_MAKE, sys.executable)
         self.executable(self.tools / "cmake", "exit 0\n")
         self.executable(self.tools / "nproc", "echo 1\n")
+        mpi_bin = self.root / "mpi/bin"
+        mpi_bin.mkdir(parents=True)
+        self.executable(mpi_bin / "mpirun", "exit 0\n")
         self.log = self.root / "make.jsonl"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith("FLAGCX_CI_") and key not in (
@@ -98,6 +102,7 @@ class DeviceApiBuildModesTest(unittest.TestCase):
         original = ROOT / f".github/scripts/set_env/{name}.sh"
         script.write_text(
             f"source {shlex.quote(str(original))}\n"
+            f"export PATH={shlex.quote(str(self.tools))}:$PATH\n"
             "flagcx_ci_prepare() { :; }\n"
             "flagcx_ci_validate_rdma() { :; }\n"
             "FLAGCX_CI_ASCEND_SHMEM_READY=1\n" + extra)
@@ -295,8 +300,9 @@ flagcx_ci_skip_suite() { exit 94; }
                             step.get("uses", "").startswith("actions/upload-artifact@")
                             for step in job["steps"]))
         registry = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())
-        self.assertIn(".github/scripts/common/run_device_library_build.sh",
-                      registry["shared_paths_watch"])
+        self.assertTrue(any(
+            fnmatch.fnmatch(".github/scripts/common/run_device_library_build.sh", pattern)
+            for pattern in registry["shared_paths_watch"]))
 
 
 if __name__ == "__main__":
