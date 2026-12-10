@@ -4,7 +4,7 @@ This is an opt-in round-trip benchmark for two S5000 nodes with eight ranks each
 
 The workspace owns one set of mutually disjoint windows on one stream. It is used for serial dispatch/consume/combine generations with a fixed per-rank capacity. The intervening reverse phase attests consumption of the previous forward window. Header-only packets participate in both phases. Graph addresses stay stable across changes to tokens and routes. The benchmark uses 16 contiguous ranks, eight per node, 1–16 physical token rows per rank, hidden widths divisible by 512 up to 8192, and an equal expert allocation. Logical IDs are valid expert indices or -1, with zero weight for inactive slots.
 
-Build FlagCX with the MUSA Device API and use the same build on both nodes.
+Build FlagCX with the MUSA Device API. Compile the extension with the headers from the same checkout as the loaded FlagCX library. Use that library and the same extension build on both nodes.
 
 ~~~sh
 make -C test/perf/device_api USE_MUSA=1 COMPILE_KERNEL=1 musa-moe-ll

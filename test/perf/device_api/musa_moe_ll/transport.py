@@ -98,13 +98,9 @@ def _route_pack_node(
     bits = tl.sum(tl.where(rows == token, masks, 0), axis=0)
     if (tile == 0) & (token == 0):
         if lane < 8:
-            _packet_return_index(
-                logical, physical, peer, rows, Slots, Counts, Index, S, B
-            )
+            _packet_return_index(physical, peer, rows, Slots, Counts, Index, S, B)
             other = (1 - NODE) * 8 + lane
-            _packet_return_index(
-                logical, physical, other, rows, Slots, Counts, Index, S, B
-            )
+            _packet_return_index(physical, other, rows, Slots, Counts, Index, S, B)
             count_ptr = (Tx + peer * S * K_DISPATCH_BYTES + K_COUNT_OFFSET).to(
                 tl.pointer_type(tl.int32)
             )
