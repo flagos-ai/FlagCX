@@ -25,7 +25,14 @@ def checkout_jobs():
 class CheckoutWorkflowTest(unittest.TestCase):
     def test_hardware_checkouts_reuse_workspace_and_keep_failure_logs(self):
         jobs = list(checkout_jobs())
-        self.assertEqual(len(jobs), 3)
+        self.assertSetEqual(
+            {(filename, name) for filename, name, _ in jobs},
+            {
+                ("unit_tests_common.yml", "unit_test"),
+                ("unit_tests_common.yml", "unit_test_enflame"),
+                ("unit_tests_common.yml", "kunlunxin_unit_test"),
+            },
+        )
         for filename, name, job in jobs:
             with self.subTest(workflow=filename, job=name):
                 env, steps = job.get("env", {}), job["steps"]

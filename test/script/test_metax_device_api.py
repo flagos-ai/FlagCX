@@ -7,7 +7,9 @@ Actual MACA code generation and peer visibility require the hardware suites.
 from pathlib import Path
 import ast
 import contextlib
+import hashlib
 import io
+import json
 import multiprocessing
 import os
 import re
@@ -392,6 +394,16 @@ class MetaxBuildTest(unittest.TestCase):
             (build / "lib").mkdir()
             for filename in ("libflagcx.so", "libflagcx_device.bc"):
                 (build / "lib" / filename).write_bytes(b"test payload")
+            manifest = (build / "include/.flagcx_device_headers").read_text().splitlines()
+            files = ["lib/libflagcx_device.bc"] + ["include/" + name for name in manifest]
+            # Verification is stubbed below. Supply the JSON file set that
+            # packaging consumes, with hashes of the actual fixture files.
+            payload_manifest = {
+                "schema": 2,
+                "files": {name: hashlib.sha256((build / name).read_bytes()).hexdigest()
+                          for name in files},
+            }
+            (build / "lib/.flagcx_device_build.json").write_text(json.dumps(payload_manifest))
             json_dir = directory / "json"
             (json_dir / "nlohmann").mkdir(parents=True)
             (json_dir / "nlohmann/json.hpp").touch()
@@ -413,7 +425,7 @@ class MetaxBuildTest(unittest.TestCase):
             self.assertIn("USE_METAX=1", calls[0])
             self.assertIn("DEVICE_BITCODE_ARCH=xcore1000", calls[0])
             self.assertEqual(calls[0][-1], "device_bitcode")
-            manifest = (build / "include/.flagcx_device_headers").read_text().splitlines()
+            self.assertIn("verify", calls[1])
             self.assertIn("metax_platform_traits.h", manifest)
             for base in (directory / "wheel", directory / "src"):
                 package = base / "flagcx"
@@ -421,6 +433,11 @@ class MetaxBuildTest(unittest.TestCase):
                                  b"test payload")
                 self.assertEqual({p.name for p in (package / "include").iterdir()},
                                  set(manifest))
+                self.assertEqual(json.loads((package / "lib/.flagcx_device_build.json").read_text()),
+                                 payload_manifest)
+                for name, expected_hash in payload_manifest["files"].items():
+                    self.assertEqual(hashlib.sha256((package / name).read_bytes()).hexdigest(),
+                                     expected_hash)
 
 
 class MetaxCiTest(unittest.TestCase):
@@ -503,7 +520,8 @@ exec "$@"
                         self.assertIn("rdma", labels)
                     for label, arguments in records:
                         if label == "make":
-                            self.assertIn("COMPILE_KERNEL=1", arguments)
+                            self.assertIn("COMPILE_KERNEL=" + (
+                                "0" if suite == "device_api_host" else "1"), arguments)
                             self.assertIn("FORCE_DEFAULT_PATH=1", arguments)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records

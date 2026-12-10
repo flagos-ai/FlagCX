@@ -36,6 +36,7 @@ shared_paths_watch:
   - .github/scripts/ci/rdma_static_preflight.sh
   - .github/scripts/ci/run_hardware_container.sh
   - .github/scripts/ci/run_hardware_workload.sh
+  - .github/scripts/ci/run_device_library_build.sh
   - .github/scripts/ci/run_mpi_with_timeout.sh
   - .github/scripts/ci/run_unit_test.sh
   - .github/scripts/ci/collect_cpp_coverage.py
