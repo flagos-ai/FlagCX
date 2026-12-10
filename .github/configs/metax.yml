@@ -90,3 +90,7 @@ ignore_test:
     modes:
     - homogeneous
     reason: MetaX AllReduce and ReduceScatter fail FP32 SUM data verification at 128 MiB; pending diagnosis
+  phases:
+  - suite: symmem
+    name: vmm-net-route-union
+    reason: MetaX bnxt_roce CQ creation times out during VMM network MR registration; pending RDMA transport diagnosis
