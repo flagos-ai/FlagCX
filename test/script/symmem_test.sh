@@ -138,7 +138,9 @@ else
   echo "Skipping symmem VMM-local tests: $vmm_skip_reason"
 fi
 
-if ((run_multi_segment)); then
+multi_segment_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
+  phase symmem vmm-multi-segment)
+if ((run_multi_segment)) && [[ -z "$multi_segment_skip_reason" ]]; then
   provider_multi_segment_status=0
   for provider_test in \
     SymMemTest.SegmentedVmmSubrangeMapsOnlyTouchedSegment \
@@ -152,6 +154,8 @@ if ((run_multi_segment)); then
   if ((provider_multi_segment_status)); then
     test_status=1
   fi
+elif ((run_multi_segment)); then
+  echo "Skipping symmem VMM multi-segment tests: $multi_segment_skip_reason"
 fi
 
 if [[ "${FLAGCX_ADAPTOR:-}" == iluvatar ]]; then

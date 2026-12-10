@@ -1,4 +1,4 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.2.1-910c:2.3.0
+FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c@sha256:738386322ee3dc559e9ab301542c5c27990e72626cc756c31b5ecc23910c92de
 
 ENV DEBIAN_FRONTEND=noninteractive \
     MPI_HOME=/usr
@@ -16,3 +16,5 @@ RUN apt-get update && \
         iproute2 \
         python3-yaml && \
     rm -rf /var/lib/apt/lists/*
+
+RUN /flagos/bin/python3 -m pip install --no-cache-dir flagcx==0.14.1+cann9.0.0.910c
