@@ -26,6 +26,13 @@ flagcxResult_t connectBothWays(flagcxTopoNode *first, flagcxTopoNode *second) {
   return flagcxSuccess;
 }
 
+void expectLink(const flagcxTopoLink &link, const flagcxTopoNode *remote,
+                int type, float bandwidth) {
+  EXPECT_EQ(link.remNode, remote);
+  EXPECT_EQ(link.type, type);
+  EXPECT_FLOAT_EQ(link.bw, bandwidth);
+}
+
 TEST(TopoUnknownNuma, SameHostCanReachNicWithoutConnectingOtherHost) {
   flagcxXml *rawXml = nullptr;
   ASSERT_EQ(xmlAlloc(&rawXml, 5), flagcxSuccess);
@@ -83,30 +90,21 @@ TEST(TopoUnknownNuma, SameHostCanReachNicWithoutConnectingOtherHost) {
   EXPECT_EQ(netDev, 3);
 }
 
-
-// The second child must be flattened using the parent's address after the
-// PCI array is compacted to remove the first child.
-TEST(TopoSplitPciSwitch, CompactionAndRestartPreserveLinks) {
-  flagcxXml *rawXml = nullptr;
-  ASSERT_EQ(xmlAlloc(&rawXml, 2), flagcxSuccess);
-  std::unique_ptr<flagcxXml, decltype(&std::free)> xml(rawXml, &std::free);
-  flagcxXmlNode *system = nullptr;
-  ASSERT_EQ(xmlAddNode(xml.get(), nullptr, "system", &system), flagcxSuccess);
-  ASSERT_EQ(addCpuXml(xml.get(), system, "11", "0"), flagcxSuccess);
-
+TEST(TopoSplitPciSwitch, FlattenThenConnectPreservesActiveLinks) {
   flagcxTopoServer *rawTopo = nullptr;
-  ASSERT_EQ(flagcxTopoGetServerTopoFromXml(xml.get(), &rawTopo, 0x11),
-            flagcxSuccess);
+  ASSERT_EQ(flagcxCalloc(&rawTopo, 1), flagcxSuccess);
   std::unique_ptr<flagcxTopoServer, decltype(&flagcxTopoFree)> topo(
       rawTopo, &flagcxTopoFree);
-  flagcxTopoNode *first = nullptr, *child1 = nullptr, *parent = nullptr;
-  flagcxTopoNode *child2 = nullptr, *apu1 = nullptr, *apu2 = nullptr;
-  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &first, PCI, 1), flagcxSuccess);
+  flagcxTopoNode *parent = nullptr, *child1 = nullptr, *child2 = nullptr;
+  flagcxTopoNode *cpu = nullptr, *apu = nullptr, *newEndpoint = nullptr;
+  // The XML builder creates a parent before recursing into its children.
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &parent, PCI, 1), flagcxSuccess);
   ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &child1, PCI, 2), flagcxSuccess);
-  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &parent, PCI, 3), flagcxSuccess);
-  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &child2, PCI, 4), flagcxSuccess);
-  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu1, APU, 5), flagcxSuccess);
-  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu2, APU, 6), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &child2, PCI, 3), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &cpu, CPU, 4), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu, APU, 5), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &newEndpoint, APU, 6),
+            flagcxSuccess);
 
   // Gen5 encodes the base and subordinate switch levels separately.
   parent->pci.device = 0x1000c03010000000ULL;
@@ -114,25 +112,57 @@ TEST(TopoSplitPciSwitch, CompactionAndRestartPreserveLinks) {
   child2->pci.device = 0x1000c03010001000ULL;
   ASSERT_EQ(connectBothWays(parent, child1), flagcxSuccess);
   ASSERT_EQ(connectBothWays(parent, child2), flagcxSuccess);
-  ASSERT_EQ(connectBothWays(child1, apu1), flagcxSuccess);
-  ASSERT_EQ(connectBothWays(child2, apu2), flagcxSuccess);
+  ASSERT_EQ(connectBothWays(parent, cpu), flagcxSuccess);
+  // Two links are removed, but only one downstream link replaces them.
+  ASSERT_EQ(connectBothWays(child1, apu), flagcxSuccess);
 
   ASSERT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
-  ASSERT_EQ(topo->nodes[PCI].count, 2);
-  flagcxTopoNode *flattened = nullptr;
-  ASSERT_EQ(flagcxTopoGetNode(topo.get(), &flattened, PCI, 3), flagcxSuccess);
-  ASSERT_NE(flattened, nullptr);
-  EXPECT_EQ(flattened->nlinks, 2);
-  for (const auto *apu : {apu1, apu2}) {
-    ASSERT_EQ(apu->nlinks, 2);
-    EXPECT_EQ(apu->links[0].type, LINK_LOC);
-    EXPECT_EQ(apu->links[0].remNode, apu);
-    EXPECT_EQ(apu->links[1].type, LINK_PCI);
-    EXPECT_EQ(apu->links[1].remNode, flattened);
-    EXPECT_FLOAT_EQ(apu->links[1].bw, PCI_BW);
-  }
-  EXPECT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
-  EXPECT_EQ(topo->nodes[PCI].count, 2);
+  ASSERT_EQ(topo->nodes[PCI].count, 1);
+  ASSERT_EQ(parent->nlinks, 2);
+  ASSERT_EQ(apu->nlinks, 2);
+  expectLink(apu->links[0], apu, LINK_LOC, LOC_BW);
+  expectLink(apu->links[1], parent, LINK_PCI, PCI_BW);
+
+  constexpr float newBandwidth = PCI_BW / 2.0f;
+  ASSERT_EQ(flagcxTopoConnectNodes(parent, newEndpoint, LINK_PCI, newBandwidth),
+            flagcxSuccess);
+  ASSERT_EQ(flagcxTopoFlattenBcmSwitches(topo.get()), flagcxSuccess);
+  ASSERT_EQ(topo->nodes[PCI].count, 1);
+  ASSERT_EQ(parent->nlinks, 3);
+  expectLink(parent->links[0], cpu, LINK_PCI, PCI_BW);
+  expectLink(parent->links[1], apu, LINK_PCI, PCI_BW);
+  expectLink(parent->links[2], newEndpoint, LINK_PCI, newBandwidth);
+}
+
+TEST(TopoRemoveNode, RemoveMiddlePciLinkThenConnectPreservesActiveLinks) {
+  flagcxTopoServer *rawTopo = nullptr;
+  ASSERT_EQ(flagcxCalloc(&rawTopo, 1), flagcxSuccess);
+  std::unique_ptr<flagcxTopoServer, decltype(&flagcxTopoFree)> topo(
+      rawTopo, &flagcxTopoFree);
+  flagcxTopoNode *apu = nullptr, *removed = nullptr, *retained = nullptr;
+  flagcxTopoNode *newEndpoint = nullptr;
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &apu, APU, 1), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &removed, PCI, 2), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &retained, PCI, 3), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoCreateNode(topo.get(), &newEndpoint, CPU, 4),
+            flagcxSuccess);
+  ASSERT_EQ(connectBothWays(apu, removed), flagcxSuccess);
+  ASSERT_EQ(connectBothWays(apu, retained), flagcxSuccess);
+  ASSERT_EQ(apu->nlinks, 3);
+
+  ASSERT_EQ(flagcxTopoRemoveNode(topo.get(), PCI, 0), flagcxSuccess);
+  ASSERT_EQ(topo->nodes[PCI].count, 1);
+  ASSERT_EQ(apu->nlinks, 2);
+  retained = topo->nodes[PCI].nodes;
+  ASSERT_EQ(retained->id, 3);
+
+  constexpr float newBandwidth = PCI_BW / 2.0f;
+  ASSERT_EQ(flagcxTopoConnectNodes(apu, newEndpoint, LINK_PCI, newBandwidth),
+            flagcxSuccess);
+  ASSERT_EQ(apu->nlinks, 3);
+  expectLink(apu->links[0], apu, LINK_LOC, LOC_BW);
+  expectLink(apu->links[1], retained, LINK_PCI, PCI_BW);
+  expectLink(apu->links[2], newEndpoint, LINK_PCI, newBandwidth);
 }
 
 } // namespace

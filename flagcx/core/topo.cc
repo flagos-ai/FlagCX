@@ -240,7 +240,6 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
     // Flatten Gen4 PEX switches in base mode
     if (gen) {
       // Find sub switches with the same device ID.
-      const int64_t parentId = pciSwitch->id;
       int64_t *subSwIds;
       FLAGCXCHECK(flagcxCalloc(&subSwIds, pciSwitch->nlinks));
       int subs = 0;
@@ -291,15 +290,10 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
             }
           }
         }
+        // XML construction adds the parent before its children, so
+        // compacting the array at the child leaves pciSwitch in place.
         FLAGCXCHECKGOTO(flagcxTopoRemoveNode(topoServer, PCI, index), ret,
                         fail);
-        // Removing an earlier PCI node compacts the array and may move the
-        // parent. Resolve its stable ID before processing the next child.
-        int parentIndex;
-        FLAGCXCHECKGOTO(
-            flagcxTopoIdToIndex(topoServer, PCI, parentId, &parentIndex), ret,
-            fail);
-        pciSwitch = topoServer->nodes[PCI].nodes + parentIndex;
       }
       // Set subdevice to 0xffff to make sure we don't merge this switch again.
       pciSwitch->pci.device |= 0xffff;
