@@ -39,4 +39,8 @@ common_env=(
 
 unirunner_platform=MetaX
 unirunner_sliced_ar_max_bytes=${FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES:-64M}
+# This 200-iteration, 64 MiB sliced all-reduce can exceed the common 15-minute
+# MPI limit on MetaX. Give this measured workload 30 minutes; all other steps
+# retain their existing timeout.
+unirunner_sliced_ar_mpi_timeout=${FLAGCX_CI_METAX_SLICED_AR_MPI_TIMEOUT:-30m}
 source "$project_root/.github/scripts/common/run_unirunner_perf_experimental.sh" || exit $?

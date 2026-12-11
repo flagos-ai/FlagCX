@@ -47,7 +47,8 @@ command = args[i:]
 label = os.environ.get('FLAGCX_CI_MPI_LABEL', '')
 with open(os.environ['INVOCATIONS'], 'a') as output:
     output.write(json.dumps({'env': values, 'command': command, 'label': label,
-                             'perf_op': os.environ.get('FLAGCX_P2P_PERF_OP')}) + '\n')
+                             'perf_op': os.environ.get('FLAGCX_P2P_PERF_OP'),
+                             'mpi_timeout': os.environ.get('FLAGCX_CI_MPI_TIMEOUT')}) + '\n')
 if label == os.environ.get('FAIL_LABEL'):
     sys.exit(19)
 # No algorithm/launcher logs or XML: acceptance uses the MPI/GTest return code.
@@ -93,6 +94,8 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
             BUILDS=str(project / "builds.log"),
             **overrides,
         )
+        if platform == "metax":
+            env["unirunner_sliced_ar_mpi_timeout"] = "30m"
         build_platform = {"cuda": "NVIDIA", "hygon": "DU", "ppu": "PPU",
                           "mthreads": "MUSA", "metax": "METAX"}[platform]
         command = (
@@ -156,6 +159,9 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                                           ("NREDSLICES", "0"), ("REDSLICESIZE", "1048576"),
                                           ("MAX_BLOCKS", "64"), ("MAX_THREADS", "512")):
                         self.assertEqual(common[8]["env"]["FLAGCX_UNIRUNNER_" + key], expected)
+                    if platform == "metax":
+                        self.assertEqual(common[8]["mpi_timeout"], "30m")
+                        self.assertEqual(common[7]["mpi_timeout"], "15m")
                     builds = (project / "builds.log").read_text()
                     self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
                     self.assertIn("unirunner-experimental", builds)
