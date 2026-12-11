@@ -150,7 +150,9 @@ pull_image() {
   local attempt pull_log pull_timeout status
   for attempt in 1 2 3; do
     pull_log="$log_dir/image-pull-attempt-$attempt.log"
-    pull_timeout=$(flagcx_ci_limit_timeout 5m) || return $?
+    # A cold pull of the CUDA runtime can exceed five minutes on CI runners.
+    # Keep the per-attempt limit bounded by the remaining workload budget.
+    pull_timeout=$(flagcx_ci_limit_timeout "${FLAGCX_CI_IMAGE_PULL_TIMEOUT:-15m}") || return $?
     if timeout --signal=TERM --kill-after=10s "$pull_timeout" docker pull "$image" >"$pull_log" 2>&1; then
       cat "$pull_log"
       printf -- '- **Image pull:** succeeded on attempt %s/3\n' "$attempt" >> "$summary_file"
@@ -163,9 +165,9 @@ pull_image() {
     # unknown errors still fail immediately. Never substitute a cached image.
     if [[ "$attempt" == 3 ]] || grep -Eiq \
         'unauthorized|authentication required|no basic auth credentials|pull access denied|manifest unknown|invalid reference format' \
-        "$pull_log" || ! grep -Eiq \
+        "$pull_log" || { [[ "$status" != 124 ]] && ! grep -Eiq \
         'timeout|timed out|connection reset|connection refused|temporary failure|no such host|network is unreachable|unexpected (HTTP )?status.*50[0-9]|service unavailable|bad gateway|internal server error' \
-        "$pull_log"; then
+        "$pull_log"; }; then
       printf -- '- **Image pull:** failed on attempt %s/3 (exit=%s)\n' "$attempt" "$status" >> "$summary_file"
       return "$status"
     fi
