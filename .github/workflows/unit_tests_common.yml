@@ -26,6 +26,33 @@ env:
   FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
 
 jobs:
+  cuda_traits_compile:
+    if: inputs.platform == 'cuda' && ! inputs.cpp_coverage
+    name: CUDA traits / ${{ matrix.toolkit }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        toolkit:
+          - 11.7.1-devel-ubuntu22.04
+          - 11.8.0-devel-ubuntu22.04
+          - 12.8.1-devel-ubuntu24.04
+          - 13.2.0-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - name: Compile copy probes for all targets of this toolkit
+        env:
+          TOOLKIT: ${{ matrix.toolkit }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" "nvidia/cuda:$TOOLKIT" \
+            bash -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends make python3
+              make -C /src/test/kernel/nvidia device_api_traits_build USE_NVIDIA=1 DEVICE_HOME=/usr/local/cuda BUILDDIR=/tmp/traits-build'
+
   load_config:
     name: Load platform configuration
     runs-on: ubuntu-latest

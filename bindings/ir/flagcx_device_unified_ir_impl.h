@@ -83,7 +83,9 @@ flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
                  size_t bytes) {
   flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
 #if defined(USE_NVIDIA_ADAPTOR)
-  DeviceAPI::CoopOps::copyBytes(coop, dst, src, bytes);
+  DeviceAPI::CoopOps::copyBytes<flagcxDeviceMemoryGlobal,
+                                flagcxDeviceMemoryGlobal>(coop, dst, src,
+                                                          bytes);
 #else
   flagcxCoopCopyBytesInternal<DeviceAPI::Intrin>(
       dst, src, bytes, coop.threadRank(), coop.size(), 0);
