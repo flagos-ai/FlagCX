@@ -147,7 +147,7 @@ flagcx_ci_select_rdma() {
 
   if [[ -z "${FLAGCX_IB_HCA:-}" ]]; then
     case "$suite" in
-      device_api|device_api_unified_ir)
+      device_api|device_api_unified_ir|symmem)
         # bnxt_roce1 (0000:4b:00.0) fails a standalone ibv_create_cq
         # probe with ETIMEDOUT. Restore it after driver/firmware recovery.
         export FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce2,bnxt_roce3

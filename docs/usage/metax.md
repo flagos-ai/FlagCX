@@ -25,7 +25,7 @@ The `device_api` and `device_api_unified_ir` suites use
 one-sided IPut on the C550 runner, while the native host-mapped signal path
 passes the same tests. Payload communication still uses RoCE.
 
-The default HCA list for these two suites temporarily excludes `bnxt_roce1`
+The default HCA list for these two suites and `symmem` temporarily excludes `bnxt_roce1`
 on the CI runner (`0000:4b:00.0`). A standalone `ibv_create_cq` probe fails
 with `ETIMEDOUT`, and the kernel reports `Create HW CQ failed` / `rc=-110`.
 Restore this HCA after the infrastructure team repairs and validates the
