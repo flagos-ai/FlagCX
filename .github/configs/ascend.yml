@@ -23,7 +23,7 @@ paths_watch:
   - flagcx/adaptor/kernel/ascend/*
   - test/kernel/ascend/*
   - test/unittest/device_api/*
-ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-ascend-cann9.0.0:asend-runtime
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:ascend-dev-fixed-20261028-debug
 runner_labels:
   - flagcicd-910c
 docker_volumes:
@@ -76,18 +76,6 @@ ignore_test:
   - suite: rma
     name: gdr-visibility
     reason: CUDA immediate-consumer conformance cases are outside Ascend RMA/SymMem coverage
-  - suite: symmem
-    name: vmm-local-and-remote-without-net
-    reason: "CANN 9.0.0 on 910C: aclrtMemSetAccess fails with ACL 507899 during VMM allocation"
-  - suite: symmem
-    name: vmm-net-data
-    reason: "CANN 9.0.0 on 910C: aclrtMemSetAccess fails with ACL 507899 during VMM allocation"
-  - suite: symmem
-    name: vmm-net-route-union
-    reason: "CANN 9.0.0 on 910C: aclrtMemSetAccess fails with ACL 507899 during VMM allocation"
-  - suite: symmem
-    name: vmm-multi-segment
-    reason: "CANN 9.0.0 on 910C: aclrtMemSetAccess fails with ACL 507899 during VMM allocation"
   torch:
     modes:
     - heterogeneous
