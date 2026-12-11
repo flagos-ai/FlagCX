@@ -322,7 +322,9 @@ build_project() {
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_traits ]]; then
-    return 0
+    flagcx_ci_run build-tests make -C "$PROJECT_ROOT/test/kernel/nvidia" \
+      device_api_traits_build "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+    return
   fi
   if [[ "$SUITE" == device_api_host ||
         "$SUITE" == device_api_shmem ||
@@ -1608,9 +1610,10 @@ run_suite() {
       ;;
     device_api_traits)
       local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_BUILD_TEST_TIMEOUT" \
       FLAGCX_CI_TEST_LABEL="NVIDIA device API traits" \
         "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/nvidia" \
-          device_api_traits "${args[@]}"
+          device_api_traits_gpu_ci "${args[@]}"
       ;;
     *)
       echo "Unsupported unit test suite: $SUITE" >&2

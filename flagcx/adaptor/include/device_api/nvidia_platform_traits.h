@@ -24,6 +24,88 @@
 #include <type_traits>
 #include <utility>
 
+namespace flagcxNvidiaMemory {
+template <flagcxDeviceMemorySpace_t Src, flagcxDeviceMemorySpace_t Dst>
+struct AsyncCopy;
+template <>
+struct AsyncCopy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad> {
+  static FLAGCX_DEVICE_INLINE_DECORATOR void issue(void *dst, const void *src,
+                                                   size_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto d = Address<flagcxDeviceMemoryScratchpad>::get(dst);
+    auto s = Address<flagcxDeviceMemoryGlobal>::get(src);
+
+    while (bytes != 0) {
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                   :
+                   : "r"(d), "l"(s)
+                   : "memory");
+      d += 16;
+      s += 16;
+      bytes -= 16;
+    }
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+};
+template <>
+struct AsyncCopy<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal> {
+  static FLAGCX_DEVICE_INLINE_DECORATOR void issue(void *dst, const void *src,
+                                                   size_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    auto d = Address<flagcxDeviceMemoryGlobal>::get(dst);
+    auto s = Address<flagcxDeviceMemoryScratchpad>::get(src);
+
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    const size_t maxChunk = size_t(UINT32_MAX) & ~size_t{15};
+    while (bytes != 0) {
+      const uint32_t chunk =
+          static_cast<uint32_t>(bytes > maxChunk ? maxChunk : bytes);
+      asm volatile("cp.async.bulk.global.shared::cta.bulk_group "
+                   "[%0], [%1], %2;"
+                   :
+                   : "l"(d), "r"(s), "r"(chunk)
+                   : "memory");
+      d += chunk;
+      s += chunk;
+      bytes -= chunk;
+    }
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+#else
+    FLAGCX_DEVICE_TRAP();
+#endif
+  }
+};
+} // namespace flagcxNvidiaMemory
+
 struct NvidiaPlatform {};
 
 template <>
@@ -101,22 +183,23 @@ struct PlatformTraits<NvidiaPlatform> {
       __threadfence();
     }
 
-    // One thread copies a contiguous range between ordinary Global addresses.
+    // One thread copies a contiguous range between the selected address spaces.
     // Alignment selects the widest safe PTX access; callers own
     // synchronization.
-    template <typename DstPtr, typename SrcPtr>
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
     static FLAGCX_DEVICE_INLINE_DECORATOR void
-    copyBytes(DstPtr dstIn, SrcPtr srcIn, size_t bytes) {
+    copyBytes(void *dstIn, const void *srcIn, size_t bytes) {
       if (bytes == 0)
         return;
-      auto dst = reinterpret_cast<unsigned char *>(dstIn);
-      auto src = reinterpret_cast<const unsigned char *>(srcIn);
+      auto dst = flagcxNvidiaMemory::Address<DstSpace>::convert(dstIn);
+      auto src = flagcxNvidiaMemory::Address<SrcSpace>::convert(srcIn);
       const uintptr_t alignment =
-          reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+          static_cast<uintptr_t>(dst) | static_cast<uintptr_t>(src);
 
       if ((alignment & 15u) == 0) {
         while (bytes >= 16) {
-          flagcxNvidiaMemory::copyGlobalUnit<16>(dst, src);
+          flagcxNvidiaMemory::copyUnit<SrcSpace, DstSpace, 16>(dst, src);
           dst += 16;
           src += 16;
           bytes -= 16;
@@ -124,7 +207,7 @@ struct PlatformTraits<NvidiaPlatform> {
       }
       if ((alignment & 7u) == 0) {
         while (bytes >= 8) {
-          flagcxNvidiaMemory::copyGlobalUnit<8>(dst, src);
+          flagcxNvidiaMemory::copyUnit<SrcSpace, DstSpace, 8>(dst, src);
           dst += 8;
           src += 8;
           bytes -= 8;
@@ -132,7 +215,7 @@ struct PlatformTraits<NvidiaPlatform> {
       }
       if ((alignment & 3u) == 0) {
         while (bytes >= 4) {
-          flagcxNvidiaMemory::copyGlobalUnit<4>(dst, src);
+          flagcxNvidiaMemory::copyUnit<SrcSpace, DstSpace, 4>(dst, src);
           dst += 4;
           src += 4;
           bytes -= 4;
@@ -140,14 +223,14 @@ struct PlatformTraits<NvidiaPlatform> {
       }
       if ((alignment & 1u) == 0) {
         while (bytes >= 2) {
-          flagcxNvidiaMemory::copyGlobalUnit<2>(dst, src);
+          flagcxNvidiaMemory::copyUnit<SrcSpace, DstSpace, 2>(dst, src);
           dst += 2;
           src += 2;
           bytes -= 2;
         }
       }
       while (bytes != 0) {
-        flagcxNvidiaMemory::copyGlobalUnit<1>(dst, src);
+        flagcxNvidiaMemory::copyUnit<SrcSpace, DstSpace, 1>(dst, src);
         ++dst;
         ++src;
         --bytes;
@@ -197,12 +280,110 @@ struct PlatformTraits<NvidiaPlatform> {
     static inline void threadfenceDevice() {
       assert(false && "threadfenceDevice() called on host");
     }
-    template <typename DstPtr, typename SrcPtr>
-    static inline void copyBytes(DstPtr, SrcPtr, size_t) {
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
+    static inline void copyBytes(void *, const void *, size_t) {
       assert(false && "copyBytes() called on host");
     }
 #endif // __CUDACC__
 
+    // Generic-pointer compatibility entry: classify once per contiguous range.
+    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    copyBytes(void *dst, const void *src, size_t bytes) {
+      if (bytes == 0)
+        return;
+      switch (flagcxNvidiaMemory::spaceOf(src)) {
+        case flagcxDeviceMemoryGlobal:
+          copyBytesFrom<flagcxDeviceMemoryGlobal>(dst, src, bytes);
+          break;
+        case flagcxDeviceMemoryScratchpad:
+          copyBytesFrom<flagcxDeviceMemoryScratchpad>(dst, src, bytes);
+          break;
+        case flagcxDeviceMemoryLocal:
+          copyBytesFrom<flagcxDeviceMemoryLocal>(dst, src, bytes);
+          break;
+      }
+    }
+
+    // Direct async-copy support (rows: source, columns: destination):
+    //                 Local          Scratchpad       Global
+    //   Local         unsupported    unsupported      unsupported
+    //   Scratchpad    unsupported    unsupported      bulk groups, SM90+ / CUDA
+    //   12+ Global        unsupported    groups, SM80+    unsupported
+    // Local endpoints and Global -> Global have no direct cp.async/bulk copy.
+    // Same-CTA Scratchpad -> Scratchpad has no direct async copy either;
+    // cluster bulk copies require a different CTA and an mbarrier, not exposed
+    // here. Global -> Scratchpad uses ordinary cp.async, without TMA/mbarrier.
+    // All ranges require 16-byte aligned endpoints and a multiple of 16 bytes.
+    // Completion belongs to the issuing thread; commit/wait must use the same
+    // source/destination spaces as the issued copies. No synchronous fallback.
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
+    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    copyBytesAsync(void *dst, const void *src, size_t bytes) {
+      validateAsyncCopyDirection<SrcSpace, DstSpace>();
+      if (bytes == 0)
+        return;
+      if ((bytes & 15u) || (reinterpret_cast<uintptr_t>(dst) & 15u) ||
+          (reinterpret_cast<uintptr_t>(src) & 15u))
+        FLAGCX_DEVICE_TRAP();
+      flagcxNvidiaMemory::AsyncCopy<SrcSpace, DstSpace>::issue(dst, src, bytes);
+    }
+
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
+    static FLAGCX_DEVICE_INLINE_DECORATOR void commitAsync() {
+      validateAsyncCopyDirection<SrcSpace, DstSpace>();
+      flagcxNvidiaMemory::AsyncCopy<SrcSpace, DstSpace>::commit();
+    }
+
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
+    static FLAGCX_DEVICE_INLINE_DECORATOR void waitAsync() {
+      validateAsyncCopyDirection<SrcSpace, DstSpace>();
+      flagcxNvidiaMemory::AsyncCopy<SrcSpace, DstSpace>::wait();
+    }
+
+  private:
+    template <flagcxDeviceMemorySpace_t SrcSpace,
+              flagcxDeviceMemorySpace_t DstSpace>
+    static FLAGCX_DEVICE_INLINE_DECORATOR void validateAsyncCopyDirection() {
+      static_assert((SrcSpace == flagcxDeviceMemoryGlobal &&
+                     DstSpace == flagcxDeviceMemoryScratchpad) ||
+                        (SrcSpace == flagcxDeviceMemoryScratchpad &&
+                         DstSpace == flagcxDeviceMemoryGlobal),
+                    "async copy supports Global -> Scratchpad and "
+                    "Scratchpad -> Global only");
+#if defined(__CUDA_ARCH__)
+      static_assert(__CUDA_ARCH__ >= 800 || SrcSpace != SrcSpace,
+                    "async copy requires sm_80 or newer");
+      static_assert(SrcSpace != flagcxDeviceMemoryScratchpad ||
+                        __CUDA_ARCH__ >= 900,
+                    "Scratchpad -> Global async copy requires sm_90 or newer");
+      static_assert(
+          SrcSpace != flagcxDeviceMemoryScratchpad || CUDART_VERSION >= 12000,
+          "Scratchpad -> Global async copy requires CUDA 12 or newer");
+#endif
+    }
+
+    template <flagcxDeviceMemorySpace_t SrcSpace, typename DstPtr,
+              typename SrcPtr>
+    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    copyBytesFrom(DstPtr dst, SrcPtr src, size_t bytes) {
+      switch (flagcxNvidiaMemory::spaceOf(dst)) {
+        case flagcxDeviceMemoryGlobal:
+          copyBytes<SrcSpace, flagcxDeviceMemoryGlobal>(dst, src, bytes);
+          break;
+        case flagcxDeviceMemoryScratchpad:
+          copyBytes<SrcSpace, flagcxDeviceMemoryScratchpad>(dst, src, bytes);
+          break;
+        case flagcxDeviceMemoryLocal:
+          copyBytes<SrcSpace, flagcxDeviceMemoryLocal>(dst, src, bytes);
+          break;
+      }
+    }
+
+  public:
     template <typename T, typename Shape, flagcxDeviceMemorySpace_t Space,
               flagcxDeviceMemoryOrder_t Order = flagcxDeviceMemoryOrderWeak,
               flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem,
@@ -576,13 +757,6 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   // MMIO additionally requires a caller-verified mapped I/O address and
   // access permissions; no enum can establish pointer provenance by itself.
 
-  // One batch belongs to one issuing thread. It does not represent a Coop-wide
-  // completion event and cannot be used to wait for storeAsync.
-  struct AsyncCopyBatch {
-    bool issued = false;
-    bool committed = false;
-  };
-
   // T is the entire value; Shape selects its PTX register decomposition.
   // Each caller performs its own load/store, including for Local addresses.
   template <
@@ -612,31 +786,70 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
                                      CacheHint>(dst, value);
   }
 
-  // Cooperative copy of ordinary Global memory, with a byte count.
+  // Cooperative byte copy between the selected address spaces.
   // Adjacent ranks own adjacent naturally aligned units. Rank zero owns the
   // tail.
-  template <typename Coop, typename DstPtr, typename SrcPtr>
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, typename Coop>
   static FLAGCX_DEVICE_INLINE_DECORATOR void
-  copyBytes(Coop coop, DstPtr dstIn, SrcPtr srcIn, size_t bytes) {
+  copyBytes(Coop coop, void *dstIn, const void *srcIn, size_t bytes) {
     if (coop.size() <= 0 || coop.threadRank() < 0 ||
         coop.threadRank() >= coop.size())
       reject();
     if (bytes == 0)
       return;
-    auto dst = reinterpret_cast<unsigned char *>(dstIn);
-    auto src = reinterpret_cast<const unsigned char *>(srcIn);
+    if ((SrcSpace == flagcxDeviceMemoryLocal ||
+         DstSpace == flagcxDeviceMemoryLocal) &&
+        coop.size() != 1)
+      reject();
+    auto dst = static_cast<unsigned char *>(dstIn);
+    auto src = static_cast<const unsigned char *>(srcIn);
     const uintptr_t alignment =
         reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
     if ((alignment & 15u) == 0)
-      copyBytesUnits<16>(coop, dst, src, bytes);
+      copyBytesUnits<SrcSpace, DstSpace, 16>(coop, dst, src, bytes);
     else if ((alignment & 7u) == 0)
-      copyBytesUnits<8>(coop, dst, src, bytes);
+      copyBytesUnits<SrcSpace, DstSpace, 8>(coop, dst, src, bytes);
     else if ((alignment & 3u) == 0)
-      copyBytesUnits<4>(coop, dst, src, bytes);
+      copyBytesUnits<SrcSpace, DstSpace, 4>(coop, dst, src, bytes);
     else if ((alignment & 1u) == 0)
-      copyBytesUnits<2>(coop, dst, src, bytes);
+      copyBytesUnits<SrcSpace, DstSpace, 2>(coop, dst, src, bytes);
     else
-      copyBytesUnits<1>(coop, dst, src, bytes);
+      copyBytesUnits<SrcSpace, DstSpace, 1>(coop, dst, src, bytes);
+  }
+
+  // Generic pointers retain their address-space semantics. Local storage can
+  // only be copied by its owning thread, including a type-erased thread group.
+  template <typename Coop, typename DstPtr, typename SrcPtr>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  copyBytes(Coop coop, DstPtr dst, SrcPtr src, size_t bytes) {
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
+      reject();
+    if (bytes == 0)
+      return;
+    const auto srcSpace = flagcxNvidiaMemory::spaceOf(src);
+    const auto dstSpace = flagcxNvidiaMemory::spaceOf(dst);
+    if (srcSpace == flagcxDeviceMemoryLocal ||
+        dstSpace == flagcxDeviceMemoryLocal) {
+      if (coop.size() != 1)
+        reject();
+      Platform::Intrin::copyBytes(dst, src, bytes);
+    } else if (srcSpace == flagcxDeviceMemoryScratchpad) {
+      if (dstSpace == flagcxDeviceMemoryScratchpad)
+        copyBytes<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryScratchpad>(
+            coop, dst, src, bytes);
+      else
+        copyBytes<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal>(
+            coop, dst, src, bytes);
+    } else {
+      if (dstSpace == flagcxDeviceMemoryScratchpad)
+        copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad>(
+            coop, dst, src, bytes);
+      else
+        copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+            coop, dst, src, bytes);
+    }
   }
 
   // Count is a number of T values. Each rank copies its own strided subset.
@@ -658,15 +871,17 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, T *dst,
                                                   const T *src, Count count) {
     static_assert(std::is_integral<Count>::value, "count must be integral");
-    static_assert((SrcSpace != flagcxDeviceMemoryLocal &&
-                   DstSpace != flagcxDeviceMemoryLocal) ||
-                      std::is_same<Coop, Platform::CoopThread>::value,
-                  "Local cooperative copy requires CoopThread");
     if (negativeCount(count, typename std::is_signed<Count>::type()))
       reject();
     const size_t n = static_cast<size_t>(count);
     if (n > SIZE_MAX / sizeof(T) || coop.size() <= 0 || coop.threadRank() < 0 ||
         coop.threadRank() >= coop.size())
+      reject();
+    if (n == 0)
+      return;
+    if ((SrcSpace == flagcxDeviceMemoryLocal ||
+         DstSpace == flagcxDeviceMemoryLocal) &&
+        coop.size() != 1)
       reject();
     const size_t step = static_cast<size_t>(coop.size());
     for (size_t i = static_cast<size_t>(coop.threadRank()); i < n;) {
@@ -680,34 +895,20 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
     }
   }
 
-  // Convenience form for ordinary Global memory; count is a number of elements.
+  // Element-count convenience forms share the same size/type validation.
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, typename Coop, typename DstPtr,
+            typename SrcPtr, typename Count>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
+                                                  SrcPtr src, Count count) {
+    copyBytes<SrcSpace, DstSpace>(coop, dst, src,
+                                  copySize<DstPtr, SrcPtr>(count));
+  }
+
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count>
   static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
                                                   SrcPtr src, Count count) {
-    static_assert(std::is_pointer<DstPtr>::value &&
-                      std::is_pointer<SrcPtr>::value,
-                  "copy requires typed source and destination pointers");
-    using Dst = typename std::remove_cv<
-        typename std::remove_pointer<DstPtr>::type>::type;
-    using Src = typename std::remove_cv<
-        typename std::remove_pointer<SrcPtr>::type>::type;
-    static_assert(std::is_same<Dst, Src>::value &&
-                      std::is_trivially_copyable<Dst>::value,
-                  "copy requires equal, trivially copyable element types");
-    static_assert(std::is_integral<Count>::value, "count must be integral");
-    static_assert(
-        !std::is_const<typename std::remove_pointer<DstPtr>::type>::value &&
-            !std::is_volatile<
-                typename std::remove_pointer<DstPtr>::type>::value &&
-            !std::is_volatile<
-                typename std::remove_pointer<SrcPtr>::type>::value,
-        "copy requires non-const, non-volatile destination and source");
-    if (negativeCount(count, typename std::is_signed<Count>::type()))
-      reject();
-    const size_t n = static_cast<size_t>(count);
-    if (n > SIZE_MAX / sizeof(Dst))
-      reject();
-    copyBytes(coop, dst, src, n * sizeof(Dst));
+    copyBytes(coop, dst, src, copySize<DstPtr, SrcPtr>(count));
   }
 
   template <typename Coop, typename T>
@@ -758,105 +959,49 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
 #endif
   }
 
-  // The only first-version async copy is CTA shared -> global bulk copy.
-  // Callers synchronize shared-memory producers before issuing, and synchronize
-  // the Coop separately after every issuing thread has waited on its batch.
-  template <typename Coop, typename DstPtr, typename SrcPtr, typename Count,
-            flagcxDeviceMemorySpace_t DstSpace = flagcxDeviceMemoryGlobal,
-            flagcxDeviceMemorySpace_t SrcSpace = flagcxDeviceMemoryScratchpad>
+  // Global -> Scratchpad: ranks own strided 16-byte units; every issuing
+  // thread commits/waits with that direction, then consumers synchronize.
+  // Scratchpad -> Global: shared producers publish to the async proxy and
+  // synchronize first; rank zero issues the whole range and owns commit/wait.
+  // Neither direction performs a group synchronization inside this call.
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, typename Coop>
   static FLAGCX_DEVICE_INLINE_DECORATOR void
-  copyAsync(Coop coop, AsyncCopyBatch &batch, DstPtr dst, SrcPtr src,
-            Count count) {
-    static_assert(DstSpace == flagcxDeviceMemoryGlobal &&
-                      SrcSpace == flagcxDeviceMemoryScratchpad,
-                  "copyAsync supports Scratchpad to Global only");
-    static_assert(std::is_pointer<DstPtr>::value &&
-                      std::is_pointer<SrcPtr>::value &&
-                      std::is_integral<Count>::value,
-                  "copyAsync requires pointers and an integral count");
-    using Dst = typename std::remove_cv<
-        typename std::remove_pointer<DstPtr>::type>::type;
-    using Src = typename std::remove_cv<
-        typename std::remove_pointer<SrcPtr>::type>::type;
-    static_assert(std::is_same<Dst, Src>::value &&
-                      std::is_trivially_copyable<Dst>::value,
-                  "copyAsync element types must match");
-    static_assert(
-        !std::is_const<typename std::remove_pointer<DstPtr>::type>::value,
-        "copyAsync destination must be writable");
-    static_assert(
-        !std::is_volatile<typename std::remove_pointer<DstPtr>::type>::value &&
-            !std::is_volatile<
-                typename std::remove_pointer<SrcPtr>::type>::value,
-        "copyAsync does not accept volatile pointers");
-#if defined(__CUDA_ARCH__)
-    static_assert(__CUDA_ARCH__ >= 900 || sizeof(Coop) == 0,
-                  "copyAsync bulk_group requires sm_90 or newer");
-#endif
-    if (negativeCount(count, typename std::is_signed<Count>::type()))
+  copyBytesAsync(Coop coop, void *dst, const void *src, size_t bytes) {
+    static_assert((SrcSpace == flagcxDeviceMemoryGlobal &&
+                   DstSpace == flagcxDeviceMemoryScratchpad) ||
+                      (SrcSpace == flagcxDeviceMemoryScratchpad &&
+                       DstSpace == flagcxDeviceMemoryGlobal),
+                  "async copy supports Global -> Scratchpad and "
+                  "Scratchpad -> Global only");
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
       reject();
-    const size_t n = static_cast<size_t>(count);
-    if (n > SIZE_MAX / sizeof(Dst) || batch.committed || coop.size() <= 0 ||
-        coop.threadRank() < 0 || coop.threadRank() >= coop.size())
-      reject();
-    const size_t bytes = n * sizeof(Dst);
-    if ((bytes & 15) != 0 || (reinterpret_cast<uintptr_t>(dst) & 15) != 0 ||
-        (reinterpret_cast<uintptr_t>(src) & 15) != 0)
-      reject();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    const char *s = reinterpret_cast<const char *>(src);
-    char *d = reinterpret_cast<char *>(dst);
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    for (size_t chunk = static_cast<size_t>(coop.threadRank());
-         chunk < bytes / 16; chunk += static_cast<size_t>(coop.size())) {
-      const uint32_t sharedAddr =
-          static_cast<uint32_t>(__cvta_generic_to_shared(s + chunk * 16));
-      asm volatile("cp.async.bulk.global.shared::cta.bulk_group "
-                   "[%0], [%1], 16;"
-                   :
-                   : "l"(d + chunk * 16), "r"(sharedAddr)
-                   : "memory");
-      batch.issued = true;
+    if (bytes == 0)
+      return;
+    if (SrcSpace == flagcxDeviceMemoryScratchpad) {
+      if (coop.threadRank() == 0)
+        Platform::Intrin::template copyBytesAsync<SrcSpace, DstSpace>(dst, src,
+                                                                      bytes);
+    } else {
+      if ((bytes & 15u) || (reinterpret_cast<uintptr_t>(dst) & 15u) ||
+          (reinterpret_cast<uintptr_t>(src) & 15u))
+        reject();
+      auto *d = static_cast<unsigned char *>(dst);
+      auto *s = static_cast<const unsigned char *>(src);
+      const size_t units = bytes / 16;
+      const size_t step = static_cast<size_t>(coop.size());
+      for (size_t i = static_cast<size_t>(coop.threadRank()); i < units;) {
+        Platform::Intrin::template copyBytesAsync<SrcSpace, DstSpace>(
+            d + i * 16, s + i * 16, 16);
+        if (units - i <= step)
+          break;
+        i += step;
+      }
     }
-#else
-    reject();
-#endif
   }
 
-  template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
-  commitAsync(Coop coop, AsyncCopyBatch &batch) {
-    (void)coop;
-    if (batch.committed)
-      reject();
-#if defined(__CUDA_ARCH__)
-    static_assert(__CUDA_ARCH__ >= 900 || sizeof(Coop) == 0,
-                  "commitAsync bulk_group requires sm_90 or newer");
-    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
-    batch.committed = true;
-#else
-    reject();
-#endif
-  }
-
-  template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void waitAsync(Coop coop,
-                                                       AsyncCopyBatch &batch) {
-    (void)coop;
-    if (!batch.committed)
-      reject();
-#if defined(__CUDA_ARCH__)
-    static_assert(__CUDA_ARCH__ >= 900 || sizeof(Coop) == 0,
-                  "waitAsync bulk_group requires sm_90 or newer");
-    asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
-    batch.issued = false;
-    batch.committed = false;
-#else
-    reject();
-#endif
-  }
-
-  // st.async.global has no bulk-group completion and is not waitAsync-able.
+  // st.async.global uses a separate completion mechanism from bulk copies.
   template <
       typename Coop, typename Ptr, typename T,
       flagcxDeviceMemorySpace_t Space = flagcxDeviceMemoryGlobal,
@@ -937,7 +1082,8 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   }
 
 private:
-  template <size_t Width, typename Coop>
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, size_t Width, typename Coop>
   static FLAGCX_DEVICE_INLINE_DECORATOR void
   copyBytesUnits(Coop coop, unsigned char *dst, const unsigned char *src,
                  size_t bytes) {
@@ -951,14 +1097,16 @@ private:
     const size_t units = bytes / Width;
     const size_t step = static_cast<size_t>(coop.size());
     for (size_t i = static_cast<size_t>(coop.threadRank()); i < units;) {
-      Platform::Intrin::copyBytes(dst + i * Width, src + i * Width, Width);
+      Platform::Intrin::template copyBytes<SrcSpace, DstSpace>(
+          dst + i * Width, src + i * Width, Width);
       if (units - i <= step)
         break;
       i += step;
     }
     const size_t copied = units * Width;
     if (coop.threadRank() == 0 && copied != bytes)
-      Platform::Intrin::copyBytes(dst + copied, src + copied, bytes - copied);
+      Platform::Intrin::template copyBytes<SrcSpace, DstSpace>(
+          dst + copied, src + copied, bytes - copied);
   }
 
   static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
@@ -967,6 +1115,34 @@ private:
 #else
     assert(false && "unsupported NVIDIA CoopOps operation");
 #endif
+  }
+
+  template <typename DstPtr, typename SrcPtr, typename Count>
+  static FLAGCX_DEVICE_INLINE_DECORATOR size_t copySize(Count count) {
+    static_assert(std::is_pointer<DstPtr>::value &&
+                      std::is_pointer<SrcPtr>::value,
+                  "copy requires typed source and destination pointers");
+    using Dst = typename std::remove_cv<
+        typename std::remove_pointer<DstPtr>::type>::type;
+    using Src = typename std::remove_cv<
+        typename std::remove_pointer<SrcPtr>::type>::type;
+    static_assert(std::is_same<Dst, Src>::value &&
+                      std::is_trivially_copyable<Dst>::value,
+                  "copy requires equal, trivially copyable element types");
+    static_assert(std::is_integral<Count>::value, "count must be integral");
+    static_assert(
+        !std::is_const<typename std::remove_pointer<DstPtr>::type>::value &&
+            !std::is_volatile<
+                typename std::remove_pointer<DstPtr>::type>::value &&
+            !std::is_volatile<
+                typename std::remove_pointer<SrcPtr>::type>::value,
+        "copy requires non-const, non-volatile destination and source");
+    if (negativeCount(count, typename std::is_signed<Count>::type()))
+      reject();
+    const size_t n = static_cast<size_t>(count);
+    if (n > SIZE_MAX / sizeof(Dst))
+      reject();
+    return n * sizeof(Dst);
   }
 
   template <typename Count>

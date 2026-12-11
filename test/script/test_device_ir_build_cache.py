@@ -376,6 +376,9 @@ class DeviceIrCacheTest(unittest.TestCase):
             "#ifndef NCCL_VERSION_CODE\n#define NCCL_VERSION_CODE 22900\n#endif\n")
         (sdk / "xpu_netio/device_api.cuh").write_text(
             "#pragma once\n#include XPU_NETIO_DEVICE_PLATFORM_HEADER\n")
+        (sdk / "xpu_netio/platform_contract.h").write_text(
+            "#pragma once\n"
+            "enum class xpu_netio_memory_space { Local, Scratchpad, Global };\n")
         source = self.directory / "nvidia-consumer.cpp"
         source.write_text('#include "flagcx_device_wrapper.h"\n')
         return subprocess.run(

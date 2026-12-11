@@ -527,28 +527,6 @@ FCX_ST_SC(16, "st.global.release.mmio.sys", uint64_t, "l", 8, 64, uint64_t, "l")
 #undef FCX_ST_BASE
 #endif // __CUDA_ARCH__
 
-// Copy one naturally aligned unit between caller-verified Global addresses.
-// Keep the register representation intact between load and store.
-template <int Bytes>
-static FLAGCX_DEVICE_INLINE_DECORATOR void copyGlobalUnit(void *dst,
-                                                          const void *src) {
-  static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 ||
-                    Bytes == 16,
-                "unsupported Global copy width");
-#if defined(__CUDA_ARCH__)
-  enum { lanes = Bytes == 16 ? 4 : 1, registerBytes = Bytes / lanes };
-  typename Register<registerBytes>::type regs[lanes];
-  PtxLoad<0, lanes, registerBytes>::run(
-      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), regs);
-  PtxStore<0, lanes, registerBytes>::run(
-      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), regs);
-#else
-  (void)dst;
-  (void)src;
-  assert(false && "Global copy called on host");
-#endif
-}
-
 template <flagcxDeviceMemorySpace_t Space>
 struct Address;
 template <>
@@ -561,6 +539,9 @@ struct Address<flagcxDeviceMemoryGlobal> {
 #endif
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
   }
+  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+    return static_cast<type>(reinterpret_cast<uintptr_t>(p));
+  }
 };
 template <>
 struct Address<flagcxDeviceMemoryScratchpad> {
@@ -569,6 +550,13 @@ struct Address<flagcxDeviceMemoryScratchpad> {
 #if defined(__CUDA_ARCH__)
     if (!__isShared(p))
       __trap();
+    return static_cast<type>(__cvta_generic_to_shared(p));
+#else
+    return static_cast<type>(reinterpret_cast<uintptr_t>(p));
+#endif
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+#if defined(__CUDA_ARCH__)
     return static_cast<type>(__cvta_generic_to_shared(p));
 #else
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
@@ -587,7 +575,61 @@ struct Address<flagcxDeviceMemoryLocal> {
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
 #endif
   }
+  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+#if defined(__CUDA_ARCH__)
+    return static_cast<type>(__cvta_generic_to_local(p));
+#else
+    return static_cast<type>(reinterpret_cast<uintptr_t>(p));
+#endif
+  }
 };
+
+// Each space has an existing PTX mode and native address representation.
+template <flagcxDeviceMemorySpace_t SrcSpace,
+          flagcxDeviceMemorySpace_t DstSpace, int Bytes>
+static FLAGCX_DEVICE_INLINE_DECORATOR void
+copyUnit(typename Address<DstSpace>::type dst,
+         typename Address<SrcSpace>::type src) {
+  static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 ||
+                    Bytes == 16,
+                "unsupported copy width");
+#if defined(__CUDA_ARCH__)
+  enum {
+    lanes = Bytes == 16 ? 4 : 1,
+    registerBytes = Bytes / lanes,
+    srcMode = SrcSpace == flagcxDeviceMemoryGlobal       ? 0
+              : SrcSpace == flagcxDeviceMemoryScratchpad ? 1
+                                                         : 2,
+    dstMode = DstSpace == flagcxDeviceMemoryGlobal       ? 0
+              : DstSpace == flagcxDeviceMemoryScratchpad ? 1
+                                                         : 2
+  };
+  typename Register<registerBytes>::type regs[lanes];
+  PtxLoad<srcMode, lanes, registerBytes>::run(src, regs);
+  PtxStore<dstMode, lanes, registerBytes>::run(dst, regs);
+#else
+  (void)dst;
+  (void)src;
+  assert(false && "copy called on host");
+#endif
+}
+
+static FLAGCX_DEVICE_INLINE_DECORATOR flagcxDeviceMemorySpace_t
+spaceOf(const void *ptr) {
+#if defined(__CUDA_ARCH__)
+  if (__isShared(ptr))
+    return flagcxDeviceMemoryScratchpad;
+  if (__isLocal(ptr))
+    return flagcxDeviceMemoryLocal;
+  if (__isGlobal(ptr))
+    return flagcxDeviceMemoryGlobal;
+  __trap();
+#else
+  (void)ptr;
+  assert(false && "address-space detection called on host");
+#endif
+  return flagcxDeviceMemoryGlobal;
+}
 
 template <typename T, flagcxDeviceScope_t Scope>
 struct AtomicSeq;
