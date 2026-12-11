@@ -161,7 +161,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                         self.assertEqual(common[8]["env"]["FLAGCX_UNIRUNNER_" + key], expected)
                     if platform == "metax":
                         self.assertEqual(common[8]["mpi_timeout"], "30m")
-                        self.assertEqual(common[7]["mpi_timeout"], "15m")
+                        self.assertEqual(common[7]["mpi_timeout"], "10m")
                     builds = (project / "builds.log").read_text()
                     self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
                     self.assertIn("unirunner-experimental", builds)
