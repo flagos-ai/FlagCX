@@ -1,10 +1,11 @@
 /*************************************************************************
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
- * Single-GPU PlatformTraits smoke test. Build with FLAGCX_FORCE_DEFAULT_PATH;
+ * Single-GPU PlatformTraits and unified IR copy test. Uses FLAGCX_FORCE_DEFAULT_PATH;
  * no communicator, network provider, or NIC mapping is used here.
  ************************************************************************/
-#include "device_api/comm_traits.h"
+#include "device_api/flagcx_device_internal.h"
+#include "flagcx_device_wrapper_impl.h"
 
 #include <cstdio>
 #include <cstring>
@@ -71,7 +72,7 @@ struct Sum {
 
 FLAGCX_GLOBAL_DECORATOR void
 testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
-           uint32_t *dstSingle, uint32_t *dstLegacy, uint32_t *results,
+           uint32_t *dstSingle, uint32_t *dstBytes, uint32_t *results,
            uint32_t *atomicWord, uint64_t *elapsed) {
   const int lane = NvidiaTraits::Intrin::lane();
   NvidiaTraits::CoopBlock block;
@@ -130,8 +131,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   Ops::copy<uint32_t, Vector4, Vector4, flagcxDeviceMemoryGlobal,
             flagcxDeviceMemoryGlobal>(block, dst, src, 67u);
   Ops::copy(warp, dstWarp, src, 67u);
-  NvidiaTraits::Intrin::coopCopyBytes(dstLegacy, src, 67u * sizeof(uint32_t),
-                                      lane, 32);
+  Ops::copyBytes(warp, dstBytes, src, 67u * sizeof(uint32_t));
   if (lane == 0) {
     Ops::copy(thread, dstThread, src, 67u);
     NvidiaTraits::Intrin::copyBytes(dstSingle, src, 67u * sizeof(uint32_t));
@@ -140,7 +140,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   if (lane < 32 &&
       (dst[lane] != src[lane] || dstWarp[lane] != src[lane] ||
        dstThread[lane] != src[lane] || dstSingle[lane] != src[lane] ||
-       dstLegacy[lane] != src[lane]))
+       dstBytes[lane] != src[lane]))
     results[lane] |= 32u;
 
   uint32_t localCopy = src[lane];
@@ -424,6 +424,164 @@ static bool cudaOk(cudaError_t result, const char *operation) {
   return false;
 }
 
+// Exercise every pair of address residues, all width boundaries, and strided
+// copies across several CTA iterations. Each case owns a guarded output slot.
+constexpr int kByteCopyStride = 4160;
+constexpr int kByteCopyLengthCount = 21;
+enum ByteCopyMode {
+  ByteCopySingle,
+  ByteCopyThread,
+  ByteCopyWarp,
+  ByteCopyBlock,
+  ByteCopyTile,
+  ByteCopySpan,
+  ByteCopyLanes,
+  ByteCopyAny,
+  ByteCopyElements,
+  ByteCopyWords,
+  ByteCopyIrThread,
+  ByteCopyIrWarp,
+  ByteCopyIrBlock,
+  ByteCopyModeCount
+};
+constexpr int kByteCopyCases = 16 * 16 * kByteCopyLengthCount;
+
+FLAGCX_GLOBAL_DECORATOR void testByteCopyRanges(const uint8_t *src,
+                                               uint8_t *dst,
+                                               uint32_t *failures,
+                                               ByteCopyMode mode) {
+  const size_t lengths[kByteCopyLengthCount] = {
+      0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 127, 255, 256,
+      257, 1023, 1024, 1031, 4097};
+  int index = blockIdx.x;
+  const int srcOffset = 16 + index % 16;
+  index /= 16;
+  const int dstOffset = 16 + index % 16;
+  index /= 16;
+  const size_t requestedBytes = lengths[index];
+  const size_t bytes = mode == ByteCopyWords
+                           ? requestedBytes / sizeof(uint32_t) * sizeof(uint32_t)
+                           : requestedBytes;
+  uint8_t *slot = dst + size_t(blockIdx.x) * kByteCopyStride;
+  uint8_t *out = bytes ? slot + dstOffset : nullptr;
+  const uint8_t *in = bytes ? src + srcOffset : nullptr;
+  if (threadIdx.x == 0)
+    failures[blockIdx.x] = 0;
+
+  switch (mode) {
+    case ByteCopySingle:
+      if (threadIdx.x == 0)
+        NvidiaTraits::Intrin::copyBytes(out, in, bytes);
+      break;
+    case ByteCopyThread:
+      if (threadIdx.x == 0)
+        Ops::copyBytes(NvidiaTraits::CoopThread{}, out, in, bytes);
+      break;
+    case ByteCopyWarp:
+      if (threadIdx.x < 32)
+        Ops::copyBytes(NvidiaTraits::CoopWarp{}, out, in, bytes);
+      break;
+    case ByteCopyBlock:
+      Ops::copyBytes(NvidiaTraits::CoopBlock{}, out, in, bytes);
+      break;
+    case ByteCopyTile:
+      if (threadIdx.x < 8)
+        Ops::copyBytes(NvidiaTraits::CoopTile<8>{}, out, in, bytes);
+      break;
+    case ByteCopySpan:
+      if (threadIdx.x < 64)
+        Ops::copyBytes(NvidiaTraits::CoopTileSpan{0, 2, 0}, out, in, bytes);
+      break;
+    case ByteCopyLanes:
+      if (threadIdx.x < 32 && (threadIdx.x & 1) == 0)
+        Ops::copyBytes(NvidiaTraits::CoopLanes{0x55555555u}, out, in, bytes);
+      break;
+    case ByteCopyAny:
+      Ops::copyBytes(NvidiaTraits::CoopAny{NvidiaTraits::CoopBlock{}}, out, in,
+                     bytes);
+      break;
+    case ByteCopyElements:
+      Ops::copy(NvidiaTraits::CoopBlock{}, out, in, bytes);
+      break;
+    case ByteCopyWords:
+      Ops::copy(NvidiaTraits::CoopBlock{}, reinterpret_cast<uint32_t *>(out),
+                reinterpret_cast<const uint32_t *>(in),
+                bytes / sizeof(uint32_t));
+      break;
+    case ByteCopyIrThread:
+      if (threadIdx.x == 0)
+        flagcxCoopMemcpy(FLAGCX_COOP_THREAD, out, in, bytes);
+      break;
+    case ByteCopyIrWarp:
+      if (threadIdx.x < 32)
+        flagcxCoopMemcpy(FLAGCX_COOP_WARP, out, in, bytes);
+      break;
+    case ByteCopyIrBlock:
+      flagcxCoopMemcpy(FLAGCX_COOP_BLOCK, out, in, bytes);
+      break;
+    default:
+      __trap();
+  }
+  __syncthreads();
+
+  for (size_t i = threadIdx.x; i < kByteCopyStride; i += blockDim.x) {
+    const uint8_t expected =
+        i >= size_t(dstOffset) && i - dstOffset < bytes
+            ? src[srcOffset + i - dstOffset]
+            : uint8_t{0xa5};
+    if (slot[i] != expected)
+      atomicOr(failures + blockIdx.x, 1u);
+  }
+}
+
+static bool checkByteCopyRanges() {
+  uint8_t *src = nullptr, *dst = nullptr;
+  uint32_t *failures = nullptr;
+  if (!cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&src),
+                                kByteCopyStride), "byte-copy source") ||
+      !cudaOk(cudaMalloc(reinterpret_cast<void **>(&dst),
+                         size_t(kByteCopyCases) * kByteCopyStride),
+              "byte-copy destination") ||
+      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&failures),
+                                kByteCopyCases * sizeof(uint32_t)),
+              "byte-copy results")) {
+    cudaFree(src);
+    cudaFree(dst);
+    cudaFree(failures);
+    return false;
+  }
+  for (int i = 0; i < kByteCopyStride; ++i)
+    src[i] = uint8_t(i * 37 + 11);
+  bool ok = true;
+  // Reuse the output allocation across modes to keep peak device memory bounded.
+  for (int mode = 0; mode < ByteCopyModeCount && ok; ++mode) {
+    ok = cudaOk(cudaMemset(dst, 0xa5,
+                           size_t(kByteCopyCases) * kByteCopyStride),
+                "byte-copy sentinels");
+    if (!ok)
+      break;
+    testByteCopyRanges<<<kByteCopyCases, 128>>>(
+        src, dst, failures, static_cast<ByteCopyMode>(mode));
+    ok = cudaOk(cudaDeviceSynchronize(), "testByteCopyRanges");
+    if (!ok)
+      break;
+    for (int i = 0; i < kByteCopyCases; ++i) {
+      if (failures[i]) {
+        std::fprintf(stderr,
+                     "byte copy failed: mode=%d srcOffset=%d dstOffset=%d "
+                     "lengthIndex=%d\n",
+                     mode, 16 + i % 16, 16 + i / 16 % 16, i / 256);
+        ok = false;
+        break;
+      }
+    }
+  }
+  cudaFree(src);
+  cudaFree(dst);
+  cudaFree(failures);
+  return ok;
+}
+
 int main() {
   int count = 0;
   if (!cudaOk(cudaGetDeviceCount(&count), "cudaGetDeviceCount") || count == 0)
@@ -432,9 +590,12 @@ int main() {
   if (!cudaOk(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties"))
     return 1;
 
+  if (!checkByteCopyRanges())
+    return 1;
+
   uint32_t *src = nullptr, *dst = nullptr, *dstWarp = nullptr;
   uint32_t *dstThread = nullptr, *dstSingle = nullptr;
-  uint32_t *dstLegacy = nullptr, *results = nullptr, *atomicWord = nullptr;
+  uint32_t *dstBytes = nullptr, *results = nullptr, *atomicWord = nullptr;
   uint64_t *elapsed = nullptr;
   int *bulkRan = nullptr;
   uint8_t *bytes8 = nullptr;
@@ -455,7 +616,7 @@ int main() {
               "thread allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstSingle), bytes),
               "single allocation") ||
-      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstLegacy), bytes),
+      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstBytes), bytes),
               "legacy allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&results),
                                 32 * sizeof(uint32_t)),
@@ -498,7 +659,7 @@ int main() {
   std::memset(dstWarp, 0, bytes);
   std::memset(dstThread, 0, bytes);
   std::memset(dstSingle, 0, bytes);
-  std::memset(dstLegacy, 0, bytes);
+  std::memset(dstBytes, 0, bytes);
   std::memset(results, 0, 32 * sizeof(uint32_t));
   *atomicWord = 0;
   *elapsed = 0;
@@ -519,7 +680,7 @@ int main() {
     blocks32[0].words[i] = uint32_t(0x01020304u + i * 0x10101010u);
   formatRan[0] = formatRan[1] = 0;
 
-  testTraits<<<1, 32>>>(src, dst, dstWarp, dstThread, dstSingle, dstLegacy,
+  testTraits<<<1, 32>>>(src, dst, dstWarp, dstThread, dstSingle, dstBytes,
                         results, atomicWord, elapsed);
   if (!cudaOk(cudaDeviceSynchronize(), "testTraits"))
     return 1;
@@ -531,7 +692,7 @@ int main() {
   }
   for (int i = 0; i < 67; ++i) {
     if (dst[i] != src[i] || dstWarp[i] != src[i] || dstThread[i] != src[i] ||
-        dstSingle[i] != src[i] || dstLegacy[i] != src[i]) {
+        dstSingle[i] != src[i] || dstBytes[i] != src[i]) {
       std::fprintf(stderr, "copy failed at element %d\n", i);
       return 1;
     }
@@ -622,7 +783,7 @@ int main() {
   cudaFree(dstWarp);
   cudaFree(dstThread);
   cudaFree(dstSingle);
-  cudaFree(dstLegacy);
+  cudaFree(dstBytes);
   cudaFree(results);
   cudaFree(atomicWord);
   cudaFree(elapsed);

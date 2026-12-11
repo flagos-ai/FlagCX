@@ -527,6 +527,28 @@ FCX_ST_SC(16, "st.global.release.mmio.sys", uint64_t, "l", 8, 64, uint64_t, "l")
 #undef FCX_ST_BASE
 #endif // __CUDA_ARCH__
 
+// Copy one naturally aligned unit between caller-verified Global addresses.
+// Keep the register representation intact between load and store.
+template <int Bytes>
+static FLAGCX_DEVICE_INLINE_DECORATOR void copyGlobalUnit(void *dst,
+                                                          const void *src) {
+  static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 ||
+                    Bytes == 16,
+                "unsupported Global copy width");
+#if defined(__CUDA_ARCH__)
+  enum { lanes = Bytes == 16 ? 4 : 1, registerBytes = Bytes / lanes };
+  typename Register<registerBytes>::type regs[lanes];
+  PtxLoad<0, lanes, registerBytes>::run(
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), regs);
+  PtxStore<0, lanes, registerBytes>::run(
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), regs);
+#else
+  (void)dst;
+  (void)src;
+  assert(false && "Global copy called on host");
+#endif
+}
+
 template <flagcxDeviceMemorySpace_t Space>
 struct Address;
 template <>
