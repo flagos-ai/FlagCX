@@ -1,24 +1,20 @@
 # Iluvatar CI capability limits and restoration checks
 
-Heterogeneous Perf `alltoallv` and `sendrecv`, plus heterogeneous Torch
-`sendrecv` and pair teardown, are enabled for hardware validation. Heterogeneous
-Perf `alltoall` is temporarily excluded: on runner 10.31.28.37 it stalled after
-all ranks completed P2P proxy setup/connect and timed out after 15 minutes, while
-homogeneous `alltoall` and `alltoallv` passed. See
-[run 47777105338](https://github.com/flagos-ai/FlagCX/actions/runs/47777105338).
-Restore it only after a CoreX run completes with verified data.
+Heterogeneous Perf `alltoall` is enabled. On runner 10.31.28.37 it stalled
+after all ranks completed P2P proxy setup/connect and timed out after 15 minutes,
+while homogeneous `alltoall` and `alltoallv` passed. This is a known backend or
+platform issue; retain the failing case and its logs until the implementation
+is fixed and validated with correct data.
+See [run 47777105338](https://github.com/flagos-ai/FlagCX/actions/runs/47777105338).
 
-Heterogeneous Torch temporarily excludes the fixed-count (no splits)
-`all_to_all_single` call and the later P2P pair-teardown check. In the 2026-12-10
-Torch job, all four device probes, Torch compute preflight and the homogeneous
-phase passed. Heterogeneous list `all_to_all`, fixed-count and split-count
-`all_to_all_single` are separately visible in the logs: the fixed-count call
-stalled on the original run. In a follow-up with that call excluded, list and
-split-count calls completed, then the job remained in pair teardown until the
-watchdog expired. The exact blocking operation inside teardown is not localized.
-These are narrow CI workarounds, not communication implementation fixes. Restore
-each case after a four-rank CoreX run verifies its data and completes without
-timeout; increasing the watchdog is not a fix.
+Heterogeneous Torch AllToAll, fixed-count and split-count
+`all_to_all_single`, and pair teardown remain enabled. A 2026-12-10 run completed
+the four-device probe, Torch preflight and homogeneous phase. Heterogeneous
+list `all_to_all` returned, then fixed-count `all_to_all_single` stalled. In a
+follow-up with the fixed-count call temporarily excluded, list and split-count
+calls completed, but the job remained in pair teardown until timeout. These
+observations do not localize the root cause; preserve the cases and collect rank
+stacks on a healthy CoreX baseline.
 
 The earlier
 [AlltoAll timeout on runner 10.31.30.121](https://github.com/flagos-ai/FlagCX/actions/runs/46810522625/job/143219517507),

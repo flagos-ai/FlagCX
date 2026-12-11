@@ -43,6 +43,19 @@ jobs:
       - name: Checkout code
         id: checkout
         uses: actions/checkout@v7
+        env:
+          # Self-hosted accelerator runners fetch GitHub through an HTTP proxy.
+          # Keep the checkout fetch on HTTP/1.1 and limit parallel requests;
+          # the default HTTP/2 transfer has intermittently ended with early EOF.
+          GIT_CONFIG_COUNT: "4"
+          GIT_CONFIG_KEY_0: http.version
+          GIT_CONFIG_VALUE_0: HTTP/1.1
+          GIT_CONFIG_KEY_1: http.lowSpeedLimit
+          GIT_CONFIG_VALUE_1: "1000"
+          GIT_CONFIG_KEY_2: http.lowSpeedTime
+          GIT_CONFIG_VALUE_2: "120"
+          GIT_CONFIG_KEY_3: http.maxRequests
+          GIT_CONFIG_VALUE_3: "1"
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
