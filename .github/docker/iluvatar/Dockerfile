@@ -1,4 +1,5 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1@sha256:fb0280be3f2b1c7feba3b1b933dce9e6ae85690c0b7edb615d7577c1c632777c AS base
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1@sha256:fb0280be3f2b1c7feba3b1b933dce9e6ae85690c0b7edb615d7577c1c632777c
+FROM ${BUILD_BASE_IMAGE} AS base
 ENV PYTHONPATH=/opt/triton
 
 ENV DEBIAN_FRONTEND=noninteractive

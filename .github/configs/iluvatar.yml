@@ -33,7 +33,7 @@ container_volumes:
   - /sys/class/infiniband_verbs:/sys/class/infiniband_verbs:ro
 
 container_options: >-
-  --network=host --hostname=flagcx-iluvatar --ipc=host --privileged --shm-size=500g --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --env=COREX_VISIBLE_DEVICES=all --env=CUDA_VISIBLE_DEVICES=4,5,14,15
+  --network=host --hostname=flagcx-iluvatar --ipc=host --privileged --shm-size=500g --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535
 
 setup_script: .github/scripts/set_env/iluvatar.sh
 

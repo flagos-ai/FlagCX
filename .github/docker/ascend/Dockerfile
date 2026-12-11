@@ -1,4 +1,5 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0 AS base
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
+FROM ${BUILD_BASE_IMAGE} AS base
 ENV PYTHONPATH=/opt/triton
 
 ENV DEBIAN_FRONTEND=noninteractive

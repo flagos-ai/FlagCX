@@ -30,7 +30,7 @@ runner_labels:
 container_volumes: []
 
 container_options: >-
-  --network=host --runtime=mthreads --env=MTHREADS_VISIBLE_DEVICES=0,1,2,3 --env=MTHREADS_DRIVER_CAPABILITIES=compute,utility --privileged --ipc=host --shm-size=32g --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --group-add=video
+  --network=host --runtime=mthreads --env=MTHREADS_DRIVER_CAPABILITIES=compute,utility --privileged --ipc=host --shm-size=32g --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --group-add=video
 
 setup_script: .github/scripts/set_env/mthreads.sh
 
