@@ -101,90 +101,57 @@ struct PlatformTraits<NvidiaPlatform> {
       __threadfence();
     }
 
-    // Internal strided byte-copy core shared by the legacy and new entries.
-    //
-    // Cascades from 16B vectors (int4) down to byte level so that aligned
-    // regions move in the widest available store. Pattern adopted from NVSHMEM
-    // for stronger memory ordering guarantees.
+    // One thread copies a contiguous range between ordinary Global addresses.
+    // Alignment selects the widest safe PTX access; callers own
+    // synchronization.
     template <typename DstPtr, typename SrcPtr>
     static FLAGCX_DEVICE_INLINE_DECORATOR void
-    copyBytesStridedImpl(DstPtr dstIn, SrcPtr srcIn, size_t bytes, int rank,
-                         int size) {
-      void *dst = (void *)dstIn;
-      const void *src = (const void *)srcIn;
+    copyBytes(DstPtr dstIn, SrcPtr srcIn, size_t bytes) {
+      if (bytes == 0)
+        return;
+      auto dst = reinterpret_cast<unsigned char *>(dstIn);
+      auto src = reinterpret_cast<const unsigned char *>(srcIn);
+      const uintptr_t alignment =
+          reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
 
-      if (((uintptr_t)dst % 16 == 0) && ((uintptr_t)src % 16 == 0)) {
-        int4 *d = (int4 *)dst;
-        const int4 *s = (const int4 *)src;
-        size_t nelems = bytes / 16;
-        for (size_t i = (size_t)rank; i < nelems; i += (size_t)size)
-          d[i] = s[i];
-        bytes -= nelems * 16;
-        if (bytes == 0)
-          return;
-        dst = (void *)(d + nelems);
-        src = (const void *)(s + nelems);
+      if ((alignment & 15u) == 0) {
+        while (bytes >= 16) {
+          flagcxNvidiaMemory::copyGlobalUnit<16>(dst, src);
+          dst += 16;
+          src += 16;
+          bytes -= 16;
+        }
       }
-
-      if (((uintptr_t)dst % 8 == 0) && ((uintptr_t)src % 8 == 0)) {
-        uint64_t *d = (uint64_t *)dst;
-        const uint64_t *s = (const uint64_t *)src;
-        size_t nelems = bytes / 8;
-        for (size_t i = (size_t)rank; i < nelems; i += (size_t)size)
-          d[i] = s[i];
-        bytes -= nelems * 8;
-        if (bytes == 0)
-          return;
-        dst = (void *)(d + nelems);
-        src = (const void *)(s + nelems);
+      if ((alignment & 7u) == 0) {
+        while (bytes >= 8) {
+          flagcxNvidiaMemory::copyGlobalUnit<8>(dst, src);
+          dst += 8;
+          src += 8;
+          bytes -= 8;
+        }
       }
-
-      if (((uintptr_t)dst % 4 == 0) && ((uintptr_t)src % 4 == 0)) {
-        uint32_t *d = (uint32_t *)dst;
-        const uint32_t *s = (const uint32_t *)src;
-        size_t nelems = bytes / 4;
-        for (size_t i = (size_t)rank; i < nelems; i += (size_t)size)
-          d[i] = s[i];
-        bytes -= nelems * 4;
-        if (bytes == 0)
-          return;
-        dst = (void *)(d + nelems);
-        src = (const void *)(s + nelems);
+      if ((alignment & 3u) == 0) {
+        while (bytes >= 4) {
+          flagcxNvidiaMemory::copyGlobalUnit<4>(dst, src);
+          dst += 4;
+          src += 4;
+          bytes -= 4;
+        }
       }
-
-      if (((uintptr_t)dst % 2 == 0) && ((uintptr_t)src % 2 == 0)) {
-        uint16_t *d = (uint16_t *)dst;
-        const uint16_t *s = (const uint16_t *)src;
-        size_t nelems = bytes / 2;
-        for (size_t i = (size_t)rank; i < nelems; i += (size_t)size)
-          d[i] = s[i];
-        bytes -= nelems * 2;
-        if (bytes == 0)
-          return;
-        dst = (void *)(d + nelems);
-        src = (const void *)(s + nelems);
+      if ((alignment & 1u) == 0) {
+        while (bytes >= 2) {
+          flagcxNvidiaMemory::copyGlobalUnit<2>(dst, src);
+          dst += 2;
+          src += 2;
+          bytes -= 2;
+        }
       }
-
-      unsigned char *d = (unsigned char *)dst;
-      const unsigned char *s = (const unsigned char *)src;
-      for (size_t i = (size_t)rank; i < bytes; i += (size_t)size)
-        d[i] = s[i];
-    }
-
-    template <typename DstPtr, typename SrcPtr>
-    FLAGCX_DEVICE_API_DEPRECATED("use CoopOps::copy for cooperative copies")
-    static FLAGCX_DEVICE_INLINE_DECORATOR
-        void coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank,
-                           int size) {
-      copyBytesStridedImpl(dst, src, bytes, rank, size);
-    }
-
-    // One issuing thread copies the entire byte range.  coopCopyBytes above
-    // retains its legacy rank/size partitioning and tail behavior.
-    template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void copyBytes(DstPtr dst, SrcPtr src,
-                                                         size_t bytes) {
-      copyBytesStridedImpl(dst, src, bytes, 0, 1);
+      while (bytes != 0) {
+        flagcxNvidiaMemory::copyGlobalUnit<1>(dst, src);
+        ++dst;
+        ++src;
+        --bytes;
+      }
     }
 
 #else
@@ -229,16 +196,6 @@ struct PlatformTraits<NvidiaPlatform> {
     }
     static inline void threadfenceDevice() {
       assert(false && "threadfenceDevice() called on host");
-    }
-    template <typename DstPtr, typename SrcPtr>
-    static inline void copyBytesStridedImpl(DstPtr, SrcPtr, size_t, int, int) {
-      assert(false && "copyBytesStridedImpl() called on host");
-    }
-    template <typename DstPtr, typename SrcPtr>
-    FLAGCX_DEVICE_API_DEPRECATED("use CoopOps::copy for cooperative copies")
-    static inline void coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes,
-                                     int rank, int size) {
-      copyBytesStridedImpl(dst, src, bytes, rank, size);
     }
     template <typename DstPtr, typename SrcPtr>
     static inline void copyBytes(DstPtr, SrcPtr, size_t) {
@@ -655,6 +612,33 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
                                      CacheHint>(dst, value);
   }
 
+  // Cooperative copy of ordinary Global memory, with a byte count.
+  // Adjacent ranks own adjacent naturally aligned units. Rank zero owns the
+  // tail.
+  template <typename Coop, typename DstPtr, typename SrcPtr>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  copyBytes(Coop coop, DstPtr dstIn, SrcPtr srcIn, size_t bytes) {
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
+      reject();
+    if (bytes == 0)
+      return;
+    auto dst = reinterpret_cast<unsigned char *>(dstIn);
+    auto src = reinterpret_cast<const unsigned char *>(srcIn);
+    const uintptr_t alignment =
+        reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if ((alignment & 15u) == 0)
+      copyBytesUnits<16>(coop, dst, src, bytes);
+    else if ((alignment & 7u) == 0)
+      copyBytesUnits<8>(coop, dst, src, bytes);
+    else if ((alignment & 3u) == 0)
+      copyBytesUnits<4>(coop, dst, src, bytes);
+    else if ((alignment & 1u) == 0)
+      copyBytesUnits<2>(coop, dst, src, bytes);
+    else
+      copyBytesUnits<1>(coop, dst, src, bytes);
+  }
+
   // Count is a number of T values. Each rank copies its own strided subset.
   template <typename T, typename SrcShape, typename DstShape,
             flagcxDeviceMemorySpace_t SrcSpace,
@@ -696,8 +680,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
     }
   }
 
-  // Preserve the existing arbitrary-size byte-copy form for callers that do
-  // not select a PTX shape. New typed copies use Intrin::copy above.
+  // Convenience form for ordinary Global memory; count is a number of elements.
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count>
   static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
                                                   SrcPtr src, Count count) {
@@ -722,11 +705,9 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
     if (negativeCount(count, typename std::is_signed<Count>::type()))
       reject();
     const size_t n = static_cast<size_t>(count);
-    if (n > SIZE_MAX / sizeof(Dst) || coop.size() <= 0 ||
-        coop.threadRank() < 0 || coop.threadRank() >= coop.size())
+    if (n > SIZE_MAX / sizeof(Dst))
       reject();
-    Platform::Intrin::copyBytesStridedImpl(dst, src, n * sizeof(Dst),
-                                           coop.threadRank(), coop.size());
+    copyBytes(coop, dst, src, n * sizeof(Dst));
   }
 
   template <typename Coop, typename T>
@@ -956,6 +937,30 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   }
 
 private:
+  template <size_t Width, typename Coop>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  copyBytesUnits(Coop coop, unsigned char *dst, const unsigned char *src,
+                 size_t bytes) {
+#if defined(__CUDA_ARCH__)
+    // The caller selected Width from both base addresses. Convey that fact to
+    // the inlined single-thread copy so its alignment dispatch folds away.
+    dst = static_cast<unsigned char *>(__builtin_assume_aligned(dst, Width));
+    src = static_cast<const unsigned char *>(
+        __builtin_assume_aligned(src, Width));
+#endif
+    const size_t units = bytes / Width;
+    const size_t step = static_cast<size_t>(coop.size());
+    for (size_t i = static_cast<size_t>(coop.threadRank()); i < units;) {
+      Platform::Intrin::copyBytes(dst + i * Width, src + i * Width, Width);
+      if (units - i <= step)
+        break;
+      i += step;
+    }
+    const size_t copied = units * Width;
+    if (coop.threadRank() == 0 && copied != bytes)
+      Platform::Intrin::copyBytes(dst + copied, src + copied, bytes - copied);
+  }
+
   static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
 #if defined(__CUDA_ARCH__)
     __trap();
