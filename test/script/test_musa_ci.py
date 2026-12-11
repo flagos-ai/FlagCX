@@ -300,8 +300,10 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                     calls = [json.loads(line) for line in capture.read_text().splitlines()]
                     run = next(args for args in calls if args[:2] == ["container", "run"])
                     options = run[:run.index(config["ci_image"])]
-                    self.assertIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
+                    self.assertNotIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
                     self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
+                    setup = (ROOT / config["set_env"]).read_text()
+                    self.assertIn("export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES", setup)
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
         policy = json.loads(config["ignore_test"])

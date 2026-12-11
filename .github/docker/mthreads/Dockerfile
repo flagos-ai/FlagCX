@@ -1,4 +1,5 @@
-FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27 AS base
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27
+FROM ${BUILD_BASE_IMAGE} AS base
 ENV PYTHONPATH=/opt/triton
 
 ENV DEBIAN_FRONTEND=noninteractive
