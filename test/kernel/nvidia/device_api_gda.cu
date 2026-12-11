@@ -6,6 +6,34 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+
+#include "device_api/platform_traits.h"
+#define XPU_NETIO_DEVICE_PLATFORM_HEADER "device_api/devnet/nvidia_xpu_netio_platform.cuh"
+#include <xpu_netio/device_provider.cuh>
+#undef XPU_NETIO_DEVICE_PLATFORM_HEADER
+
+// Instrument this test translation unit at the SDK CQ polling boundary.
+#define xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at testPollOneCqAt
+#include <xpu_netio/providers/mlx5/doca_gpunetio/device/doca_gpunetio_dev_verbs_cq.cuh>
+#undef xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at
+
+namespace {
+__device__ uint32_t *pendingCqNotification;
+}
+
+template <xpu_netio_mlx5_doca_gpu_dev_verbs_resource_sharing_mode SharingMode,
+          xpu_netio_mlx5_doca_gpu_dev_verbs_qp_type QpType =
+              XPU_NETIO_MLX5_DOCA_GPUNETIO_VERBS_QP_SQ>
+XPU_NETIO_DEVICE_INLINE int xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at(
+    xpu_netio_mlx5_doca_gpu_dev_verbs_cq *cq, uint64_t ticket) {
+  const int status = testPollOneCqAt<SharingMode, QpType>(cq, ticket);
+  if (status == EBUSY && pendingCqNotification) {
+    xpu_netio_device_platform::storeSystem(pendingCqNotification, uint32_t{1});
+    pendingCqNotification = nullptr;
+  }
+  return status;
+}
+
 #include "device_api/flagcx_device.h"
 #include "device_api/devnet/xpu_netio_gda_host.h"
 #include "flagcx_kernel.h"
@@ -109,7 +137,7 @@ __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                          flagcxXpuNetioDeviceWindow *window, int phase,
-                         uint64_t *observed, uint32_t *flushEntered = nullptr) {
+                         uint64_t *observed, uint32_t *cqPending = nullptr) {
   DeviceAPI::Comm comm{};
   comm.rank = 0;
   comm.nRanks = 2;
@@ -144,9 +172,11 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                flagcxDevNet_None{}, flagcxDeviceScopeThread,
                flagcxDeviceScopeDevice);
   } else if (phase == 19) {
-    if (flushEntered && threadIdx.x == 0)
-      Platform::storeSystem(flushEntered, uint32_t{1});
+    if (threadIdx.x == 0)
+      pendingCqNotification = cqPending;
     net.flush(DeviceAPI::CoopBlock{}, flagcxDeviceMemoryOrderAcqRel);
+    if (threadIdx.x == 0)
+      pendingCqNotification = nullptr;
   } else if (phase >= 16) {
     // The CQ has no completions. These calls must return after posting all
     // six WQEs, rather than waiting for the first Write/inline/atomic CQE.
@@ -403,7 +433,6 @@ void run() {
           assert(std::chrono::steady_clock::now() < deadline);
           std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         __atomic_store_n(hostControl, 1u, __ATOMIC_RELEASE);
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(*error == XPU_NETIO_ABORTED && qp->cq_sq.cqe_ci == 0);
