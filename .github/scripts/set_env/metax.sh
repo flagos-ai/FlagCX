@@ -62,6 +62,14 @@ flagcx_ci_configure_suite() {
   local suite=$1
 
   case "$suite" in
+    device_api|device_api_unified_ir)
+      # MACA GPU signal MRs fail IPut on this runner. Use the native
+      # host-mapped completion plane while retaining one-sided RoCE coverage.
+      export FLAGCX_SIGNAL_HOST_ENABLE=1
+      ;;
+  esac
+
+  case "$suite" in
     device_api_host)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
@@ -138,7 +146,16 @@ flagcx_ci_select_rdma() {
   fi
 
   if [[ -z "${FLAGCX_IB_HCA:-}" ]]; then
-    export FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce1,bnxt_roce2,bnxt_roce3,bond0,bond1,bond2,bond3
+    case "$suite" in
+      device_api|device_api_unified_ir)
+        # bnxt_roce1 (0000:4b:00.0) fails a standalone ibv_create_cq
+        # probe with ETIMEDOUT. Restore it after driver/firmware recovery.
+        export FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce2,bnxt_roce3
+        ;;
+      *)
+        export FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce1,bnxt_roce2,bnxt_roce3,bond0,bond1,bond2,bond3
+        ;;
+    esac
   fi
 }
 
