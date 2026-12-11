@@ -103,7 +103,7 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
   const bool gda = s.devComm->netUseGda != 0;
   s.check(gda == (requestedGda != 0) ? flagcxSuccess : flagcxInvalidArgument);
   s.check(gda || putScope == GdaProxyPutScope::Thread ? flagcxSuccess
-                                                     : flagcxNotSupported);
+                                                      : flagcxNotSupported);
   unsigned alignment = sizeof(float);
   if (gda) {
     unsigned capabilities = 0;
@@ -241,13 +241,15 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     MPI_Allreduce(MPI_IN_PLACE, &hostUs, 1, MPI_DOUBLE, MPI_MAX, s.group);
     const size_t actualChunk = std::min(chunk, peerBytes);
     const size_t chunks = (peerBytes - 1) / actualChunk + 1;
-    const size_t fullWaveChunks = (peerBytes / actualChunk) / producers * producers;
+    const size_t fullWaveChunks =
+        (peerBytes / actualChunk) / producers * producers;
     const char *effectiveScope =
         putScope == GdaProxyPutScope::Thread || fullWaveChunks == 0 ? "thread"
-        : fullWaveChunks == chunks ? putScopeName : "mixed";
+        : fullWaveChunks == chunks ? putScopeName
+                                   : "mixed";
     if (rank == 0)
-      std::printf("%zu %zu %zu %.3f %.3f %.3f %.6f %s %zu %s\n", size, peerBytes,
-                  actualChunk, commUs, gpuUs, hostUs,
+      std::printf("%zu %zu %zu %.3f %.3f %.3f %.6f %s %zu %s\n", size,
+                  peerBytes, actualChunk, commUs, gpuUs, hostUs,
                   peerBytes * (nranks - 1) / (commUs * 1000.0),
                   pass ? "PASS" : "FAIL",
                   std::min(producers, chunks * (nranks - 1)), effectiveScope);

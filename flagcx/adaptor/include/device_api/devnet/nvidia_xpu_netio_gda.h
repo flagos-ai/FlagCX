@@ -183,7 +183,8 @@ private:
 
   FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_wait_control_t
   waitControl(const flagcxXpuNetioDeviceContext &state) {
-    return {state.timeoutNs, state.abortFlag ? state.abortFlag : state.errorFlag};
+    return {state.timeoutNs,
+            state.abortFlag ? state.abortFlag : state.errorFlag};
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR static bool
@@ -249,7 +250,8 @@ private:
     if constexpr (!(isThread || isWarp || isBlock)) {
       fail(state, XPU_NETIO_UNSUPPORTED);
     } else {
-      // Establish physical warp membership before descriptor validation diverges.
+      // Establish physical warp membership before descriptor validation
+      // diverges.
       uint32_t warpMask = 0;
       if constexpr (isWarp)
         warpMask = __ballot_sync(0xffffffffu, true);
