@@ -25,8 +25,13 @@ flagcx_ci_unirunner_gtest() {
 flagcx_ci_unirunner_perf() {
   local label=$1 algorithm=$2 binary=$3
   shift 3
+  local mpi_timeout_args=()
+  if [[ "$label" == SlicedAR && -n "${unirunner_sliced_ar_mpi_timeout:-}" ]]; then
+    mpi_timeout_args+=(FLAGCX_CI_MPI_TIMEOUT="$unirunner_sliced_ar_mpi_timeout")
+  fi
   FLAGCX_CI_MPI_LABEL="$unirunner_platform experimental $label" \
-    env -u FLAGCX_UNIRUNNER_ALGO "$mpi_runner" -np 4 --allow-run-as-root \
+    env -u FLAGCX_UNIRUNNER_ALGO "${mpi_timeout_args[@]}" \
+      "$mpi_runner" -np 4 --allow-run-as-root \
       "${common_env[@]}" -x FLAGCX_UNIRUNNER_ALGO="$algorithm" "$@" \
       "$perf_bin/$binary" "${unirunner_perf_args[@]}"
 }
