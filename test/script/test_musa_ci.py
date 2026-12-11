@@ -218,10 +218,11 @@ sys.exit(29)
         dockerfile = (ROOT / ".github/docker/mthreads/Dockerfile").read_text()
         self.assertEqual(
             dockerfile.splitlines()[0],
-            "FROM harbor.baai.ac.cn/flagos-runtime/"
+            "ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/"
             "flagos-runtime-mthreads-musa5.2.0@sha256:"
-            "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27 AS base",
+            "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27",
         )
+        self.assertEqual(dockerfile.splitlines()[1], "FROM ${BUILD_BASE_IMAGE} AS base")
         self.assertIn("'flagcx==0.14.1+musa5.2.0'", dockerfile)
         self.assertIn("COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so",
                       dockerfile)
