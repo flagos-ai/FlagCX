@@ -1329,10 +1329,15 @@ static flagcxResult_t prepareDagStreamFlags(flagcxUniRunnerState *runnerState) {
   runnerState->streamFlagsSize = activeFlags;
 
   if (runnerState->streamFlagsSize != 0) {
+    // The executor and P2P streams are nonblocking. Do not rely on a
+    // default-stream memset completing before they publish or poll flags:
+    // a delayed reset can overwrite DONE and leave both streams waiting.
     FLAGCXCHECK(deviceAdaptor->deviceMemset(runnerState->streamFlagsPool, 0,
                                             runnerState->streamFlagsSize *
                                                 sizeof(uint64_t),
-                                            flagcxMemDevice, NULL));
+                                            flagcxMemDevice,
+                                            runnerState->redStream));
+    FLAGCXCHECK(deviceAdaptor->streamSynchronize(runnerState->redStream));
   }
 
   return flagcxSuccess;
