@@ -78,8 +78,10 @@ public:
   flagcxResult_t allocDevice(flagcxDeviceHandle_t devHandleArg, size_t sizeArg,
                              flagcxMemType_t memTypeArg,
                              flagcxStream_t streamArg) {
+    const int savedDeviceIdx = deviceIdx;
     reset();
     devHandle = devHandleArg;
+    deviceIdx = savedDeviceIdx;
     memType = memTypeArg;
     stream = streamArg;
     allocKind = AllocKind::DeviceMalloc;
