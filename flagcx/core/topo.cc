@@ -190,6 +190,7 @@ flagcxResult_t flagcxTopoRemoveNode(struct flagcxTopoServer *topoServer,
           memmove(node->links + l, node->links + l + 1,
                   (node->nlinks - l - 1) * sizeof(struct flagcxTopoLink));
           node->nlinks--;
+          node->links[node->nlinks] = {};
         }
         if (l < node->nlinks && node->links[l].remNode->type == type &&
             node->links[l].remNode >= delNode) {
@@ -253,6 +254,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
         memmove(pciSwitch->links + l, pciSwitch->links + l + 1,
                 (pciSwitch->nlinks - l - 1) * (sizeof(struct flagcxTopoLink)));
         pciSwitch->nlinks--;
+        pciSwitch->links[pciSwitch->nlinks] = {};
         // Don't increase l for the next iteration as we just shifted all links
         // by one.
         l--;
@@ -288,6 +290,8 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
             }
           }
         }
+        // XML construction adds the parent before its children, so
+        // compacting the array at the child leaves pciSwitch in place.
         FLAGCXCHECKGOTO(flagcxTopoRemoveNode(topoServer, PCI, index), ret,
                         fail);
       }
@@ -295,7 +299,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
       pciSwitch->pci.device |= 0xffff;
       free(subSwIds);
       // Restart, as topoServer->nodes[PCI].nodes has changed.
-      s = 0;
+      s = -1; // The loop increment restarts at index zero.
       continue;
     fail:
       free(subSwIds);
