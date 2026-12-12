@@ -1,13 +1,27 @@
 # Iluvatar CI capability limits and restoration checks
 
-Heterogeneous Perf `alltoall`, `alltoallv` and `sendrecv`, plus heterogeneous
-Torch `sendrecv` and pair teardown, are enabled again for hardware revalidation.
+Heterogeneous Perf `alltoall` is enabled. On runner 10.31.28.37 it stalled
+after all ranks completed P2P proxy setup/connect and timed out after 15 minutes,
+while homogeneous `alltoall` and `alltoallv` passed. This is a known backend or
+platform issue; retain the failing case and its logs until the implementation
+is fixed and validated with correct data.
+See [run 47777105338](https://github.com/flagos-ai/FlagCX/actions/runs/47777105338).
+
+Heterogeneous Torch AllToAll, fixed-count and split-count
+`all_to_all_single`, and pair teardown remain enabled. A 2026-12-10 run completed
+the four-device probe, Torch preflight and homogeneous phase. Heterogeneous
+list `all_to_all` returned, then fixed-count `all_to_all_single` stalled. In a
+follow-up with the fixed-count call temporarily excluded, list and split-count
+calls completed, but the job remained in pair teardown until timeout. These
+observations do not localize the root cause; preserve the cases and collect rank
+stacks on a healthy CoreX baseline.
+
 The earlier
 [AlltoAll timeout on runner 10.31.30.121](https://github.com/flagos-ai/FlagCX/actions/runs/46810522625/job/143219517507),
 [SendRecv warmup timeout on runner 10.31.30.32](https://github.com/flagos-ai/FlagCX/actions/runs/46849175894/job/143349369541)
 and [Torch batch_isend_irecv timeout on runner 10.31.30.32](https://github.com/flagos-ai/FlagCX/actions/runs/46810522625/job/143219533829)
 remain references for checking correctness and completion within the timeout.
-The AlltoAll timeout run did not reach heterogeneous AlltoAllv.
+The earlier AlltoAll timeout run did not reach heterogeneous AlltoAllv.
 
 The runner now executes `FlagCXCollTest.SendRecv` in HYBRID P2P, forced NET
 and PXN modes, and `FlagCXCollTest.AlltoAll` in PXN mode. Historical T-3/T-4

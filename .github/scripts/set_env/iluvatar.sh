@@ -9,7 +9,7 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 export MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 export FLAGCX_ADAPTOR=iluvatar
 export COREX_VISIBLE_DEVICES=all
-export CUDA_VISIBLE_DEVICES=4,5,14,15
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}
 
 export PATH="$MPI_HOME/bin:/usr/local/corex/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/corex/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
@@ -21,18 +21,18 @@ FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
 FLAGCX_CI_RUNNER_NP=4
-FLAGCX_CI_PXN_VISIBLE_DEVICES=4,5,14,15
+FLAGCX_CI_PXN_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES
 export NP=4
 
 FLAGCX_CI_NODE1_MPI_ARGS=(
   -x COREX_VISIBLE_DEVICES=all
-  -x CUDA_VISIBLE_DEVICES=4,5
+  -x CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES
   -x FLAGCX_HOSTID=node0
   -x NCCL_HOSTID=node0
 )
 FLAGCX_CI_NODE2_MPI_ARGS=(
   -x COREX_VISIBLE_DEVICES=all
-  -x CUDA_VISIBLE_DEVICES=14,15
+  -x CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES
   -x FLAGCX_HOSTID=node1
   -x NCCL_HOSTID=node1
 )
@@ -77,6 +77,26 @@ flagcx_ci_configure_suite() {
   esac
 }
 
+flagcx_ci_select_devices() {
+  local report=$1 csv
+  if [[ "$CUDA_VISIBLE_DEVICES" != all && ! "$CUDA_VISIBLE_DEVICES" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    echo "Iluvatar CUDA_VISIBLE_DEVICES must be all or comma-separated physical indices." >&2
+    return 1
+  fi
+  csv=$(printf '%s\n' "$report" | python3 "$FLAGCX_CI_ENV_DIR/../ci/check_iluvatar_device.py" --report) || return $?
+  local -a selected=()
+  IFS=, read -r -a selected <<< "$csv"
+  if (( ${#selected[@]} != 4 )); then
+    echo "Device health selector returned invalid selection: $csv" >&2
+    return 1
+  fi
+  export COREX_VISIBLE_DEVICES=all CUDA_VISIBLE_DEVICES="$csv"
+  FLAGCX_CI_PXN_VISIBLE_DEVICES="$csv"
+  FLAGCX_CI_NODE1_MPI_ARGS=(-x COREX_VISIBLE_DEVICES=all -x CUDA_VISIBLE_DEVICES="${selected[0]},${selected[1]}" -x FLAGCX_HOSTID=node0 -x NCCL_HOSTID=node0)
+  FLAGCX_CI_NODE2_MPI_ARGS=(-x COREX_VISIBLE_DEVICES=all -x CUDA_VISIBLE_DEVICES="${selected[2]},${selected[3]}" -x FLAGCX_HOSTID=node1 -x NCCL_HOSTID=node1)
+  echo "Selected idle Iluvatar physical devices: $csv"
+}
+
 flagcx_ci_prepare() {
   local suite=$1
   echo "Preparing Iluvatar CoreX environment for CI workload: $suite"
@@ -97,7 +117,12 @@ flagcx_ci_prepare() {
   command -v ixsmi
   mpirun --version
   clang --version
-  timeout --signal=TERM --kill-after=5s 30s ixsmi
+  local ixsmi_output
+  ixsmi_output=$(timeout --signal=TERM --kill-after=5s 30s ixsmi) || return $?
+  echo "$ixsmi_output"
+  python3 "$FLAGCX_CI_ENV_DIR/../ci/check_iluvatar_driver.py" <<< "$ixsmi_output" || return $?
+  flagcx_ci_select_devices "$ixsmi_output" || return $?
+  echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
   local library
   for library in libcuda.so.1 libixml.so libcudart.so libnccl.so; do
     if [[ -e "/usr/local/corex/lib/$library" ]]; then
