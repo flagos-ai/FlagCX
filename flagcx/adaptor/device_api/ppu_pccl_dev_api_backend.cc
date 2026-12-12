@@ -86,11 +86,21 @@ static flagcxResult_t pcclDevApiCommDestroy(flagcxComm_t comm,
 static flagcxResult_t pcclDevApiMemCreate(flagcxComm_t comm, void *buff,
                                           size_t size, flagcxWindow_t win,
                                           flagcxDevMem_t devMem) {
-  (void)buff;
-  (void)size;
+  if (buff == nullptr || size == 0 || devMem == nullptr)
+    return flagcxInvalidArgument;
+  if (win != nullptr) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(win->userBase);
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(buff);
+    // Subtract only after checking order, and avoid overflowing end pointers.
+    if (win->isSymmetricDefault || win->vendorBase == nullptr ||
+        win->vendorBase->base == nullptr || win->userBase == nullptr ||
+        win->userSize > UINTPTR_MAX - base || ptr < base ||
+        ptr - base >= win->userSize || size > win->userSize - (ptr - base))
+      return flagcxInvalidUsage;
+  }
 
-  // On the vendor path only the pcclWindow_t carried by the vendor window is
-  // needed: GIN owns the transport, so no IPC peer pointers are exchanged.
+  // GIN owns the transport; retain the registered window and view displacement
+  // without exchanging IPC peer pointers.
   if (comm != nullptr) {
     devMem->intraRank = comm->localRank;
   }

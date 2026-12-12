@@ -72,13 +72,16 @@ struct CommTraits<PpuPcclBackend> {
   // ---- Window: wraps pcclWindow_t ----
   struct Window {
     pcclWindow_t _impl;
+    size_t _viewOffset;
+    void *_rawPtr;
 
-    FLAGCX_HOST_DEVICE_INLINE Window() : _impl(nullptr) {}
+    FLAGCX_HOST_DEVICE_INLINE Window()
+        : _impl(nullptr), _viewOffset(0), _rawPtr(nullptr) {}
 
 #if FLAGCX_CHECK_DEVICE_CC
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getPeerPointer(size_t offset, const Team &team, int peer) const {
-      return pcclGetPeerPointer(_impl, offset, (pcclTeam_t)team, peer);
+      return pcclGetPeerPointer(_impl, _viewOffset + offset, (pcclTeam_t)team, peer);
     }
 
     // pccl windows support all declared access contracts.
@@ -96,12 +99,12 @@ struct CommTraits<PpuPcclBackend> {
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
-      return pcclGetLocalPointer(_impl, offset);
+      return pcclGetLocalPointer(_impl, _viewOffset + offset);
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR void *getIntraPointer(size_t offset,
                                                          int peer) const {
-      return pcclGetLsaPointer(_impl, offset, peer);
+      return pcclGetLsaPointer(_impl, _viewOffset + offset, peer);
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR void *
@@ -127,13 +130,13 @@ struct CommTraits<PpuPcclBackend> {
       return _impl != nullptr;
     }
     FLAGCX_HOST_DEVICE_INLINE void *getRawPtr() const {
-      return _impl ? _impl->winHost : nullptr;
+      return _rawPtr;
     }
     FLAGCX_HOST_DEVICE_INLINE void **getDevPeerPtrs() const { return nullptr; }
     FLAGCX_HOST_DEVICE_INLINE int getMrIndex() const { return -1; }
 
     FLAGCX_HOST_DEVICE_INLINE bool operator==(const Window &o) const {
-      return _impl == o._impl;
+      return _impl == o._impl && _viewOffset == o._viewOffset;
     }
     FLAGCX_HOST_DEVICE_INLINE bool operator!=(const Window &o) const {
       return !(*this == o);
@@ -141,12 +144,26 @@ struct CommTraits<PpuPcclBackend> {
 
 #ifndef __HGGCCC__
     // Host-side population from flagcxWindow_t (vendor path).
-    void populateFromHost(flagcxWindow_t win, void * /*rawPtr*/,
+    void populateFromHost(flagcxWindow_t win, void *rawPtr,
                           int /*intraRank*/, int /*mrIndex*/,
                           uintptr_t /*mrBase*/, int /*ipcIndex*/,
                           void ** /*ipcDevPeerPtrs*/) {
-      if (win && !win->isSymmetricDefault && win->vendorBase) {
+      _impl = nullptr;
+      _viewOffset = 0;
+      _rawPtr = nullptr;
+      // The backend checks the complete view range before publishing it.
+      if (win && !win->isSymmetricDefault && win->vendorBase &&
+          win->vendorBase->base &&
+          win->userBase && rawPtr &&
+          reinterpret_cast<uintptr_t>(rawPtr) >=
+              reinterpret_cast<uintptr_t>(win->userBase) &&
+          reinterpret_cast<uintptr_t>(rawPtr) -
+                  reinterpret_cast<uintptr_t>(win->userBase) < win->userSize) {
         _impl = (pcclWindow_t)win->vendorBase->base;
+        _viewOffset = reinterpret_cast<uintptr_t>(rawPtr) -
+                      reinterpret_cast<uintptr_t>(win->userBase);
+        // Native winHost is SDK metadata, not the user buffer address.
+        _rawPtr = rawPtr;
       }
     }
 #endif // __HGGCCC__
@@ -392,7 +409,8 @@ struct CommTraits<PpuPcclBackend> {
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
-      _gin.put((pcclTeam_t)team, peer, dst._impl, dstOff, src._impl, srcOff,
+      _gin.put((pcclTeam_t)team, peer, dst._impl, dst._viewOffset + dstOff,
+               src._impl, src._viewOffset + srcOff,
                bytes, toPccl(ra), toPccl(la), coop._impl, toPccl(desc),
                Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
@@ -403,7 +421,8 @@ struct CommTraits<PpuPcclBackend> {
     putValue(Team team, int peer, Window dst, size_t dstOff, T value, RA ra,
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
-      _gin.putValue((pcclTeam_t)team, peer, dst._impl, dstOff, value,
+      _gin.putValue((pcclTeam_t)team, peer, dst._impl,
+                    dst._viewOffset + dstOff, value,
                     toPccl(ra), coop._impl, toPccl(desc),
                     Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
@@ -518,7 +537,8 @@ struct CommTraits<PpuPcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     get(Team team, int peer, Window src, size_t srcOff, Window dst,
         size_t dstOff, size_t bytes, Coop coop) const {
-      _gin.get((pcclTeam_t)team, peer, src._impl, srcOff, dst._impl, dstOff,
+      _gin.get((pcclTeam_t)team, peer, src._impl, src._viewOffset + srcOff,
+               dst._impl, dst._viewOffset + dstOff,
                bytes, coop._impl);
     }
   };
@@ -633,19 +653,21 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagInter, Coop> {
   FLAGCX_DEVICE_INLINE_DECORATOR void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
          flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // pcclGinBarrierSession only exposes sync; arrive is a no-op on vendor
+    // PCCL has no split GIN barrier. Reject rather than omit rendezvous.
     (void)order;
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
+    if (_nInterPeers == 0 && fence == flagcxDevNetFenceLevel::Relaxed)
+      return;
+    FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // pcclGinBarrierSession only exposes sync; wait is a no-op on vendor
+    // Use sync() for inter-node barriers on this backend.
     (void)order;
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
+    if (_nInterPeers == 0 && fence == flagcxDevNetFenceLevel::Relaxed)
+      return;
+    FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -733,9 +755,10 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagWorld, Coop> {
     if (_intraOnly) {
       reinterpret_cast<pcclLsaBarrierSession<NativeCoop> *>(_implStorage)
           ->arrive(_coop._base._impl, Atomic::toNativeOrder(order));
+    } else {
+      // PCCL world/inter sessions expose sync() only.
+      FLAGCX_DEVICE_TRAP();
     }
-    // pcclBarrierSession (World/Inter) only exposes sync; arrive is a no-op
-    (void)fence;
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -746,9 +769,9 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagWorld, Coop> {
     if (_intraOnly) {
       reinterpret_cast<pcclLsaBarrierSession<NativeCoop> *>(_implStorage)
           ->wait(_coop._base._impl, Atomic::toNativeOrder(order));
+    } else {
+      FLAGCX_DEVICE_TRAP();
     }
-    // pcclBarrierSession (World/Inter) only exposes sync; wait is a no-op
-    (void)fence;
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
