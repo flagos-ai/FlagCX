@@ -8,7 +8,9 @@ paths_watch:
   - .github/scripts/set_env/metax.sh
   - .github/scripts/ci/run_metax_workload.sh
   - .github/scripts/ci/run_metax_perf_experimental.sh
+  - .github/scripts/ci/run_unirunner_perf_experimental.sh
   - .github/scripts/ci/check_metax_devices.py
+  - docker/metax/**
   - flagcx/adaptor/device/maca_adaptor.cc
   - makefiles/metax.mk
   - flagcx/adaptor/kernel/metax/**/*
