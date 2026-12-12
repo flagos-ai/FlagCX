@@ -356,10 +356,10 @@ awaitFlagcxSubmission(flagcxResult_t result, flagcxComm_t comm,
   }
   return result;
 }
-void pollFlagcxState(
-    const std::shared_ptr<flagcxExecutionState> &state,
-    const std::shared_ptr<flagcxWorkCompletion> &lifetime,
-    std::chrono::milliseconds timeout = std::chrono::milliseconds(0)) {
+void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
+                     const std::shared_ptr<flagcxWorkCompletion> &lifetime,
+                     std::chrono::steady_clock::time_point callerDeadline =
+                         std::chrono::steady_clock::time_point::max()) {
   const auto observed = state->snapshot();
   if (observed.deviceComplete) {
     state->finish(flagcxExecutionResult::Success);
@@ -412,7 +412,9 @@ void pollFlagcxState(
     }
     if (fenceReady && canComplete) {
       state->finish(flagcxExecutionResult::Success);
-    } else if (!(healthDeferred && fenceReady) && state->timedOut(timeout)) {
+    } else if (!(healthDeferred && fenceReady) &&
+               (state->timedOut() ||
+                std::chrono::steady_clock::now() >= callerDeadline)) {
       state->finish(
           flagcxExecutionResult::Timeout,
           std::make_exception_ptr(std::runtime_error("FlagCX work timed out")),
@@ -456,12 +458,16 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   const auto waitStarted = std::chrono::steady_clock::now();
   synchronize();
   if (timeout.count() > 0 || isBarrierOp_ || blockingWait_) {
+    auto deadline = std::chrono::steady_clock::time_point::max();
+    if (state_->timeout.count() > 0)
+      deadline = state_->started + state_->timeout;
+    if (timeout.count() > 0)
+      deadline = std::min(deadline, waitStarted + timeout);
     while (!isCompleted()) {
-      pollFlagcxState(state_, completion_, timeout);
+      pollFlagcxState(state_, completion_, deadline);
       state_->rethrow();
       TORCH_CHECK(
-          !(timeout.count() > 0 &&
-            std::chrono::steady_clock::now() - waitStarted >= timeout &&
+          !(std::chrono::steady_clock::now() >= deadline &&
             state_->status() == flagcxExecutionResult::Pending),
           "FlagCX wait budget expired while checking communicator health");
       std::this_thread::sleep_for(std::chrono::milliseconds(1));

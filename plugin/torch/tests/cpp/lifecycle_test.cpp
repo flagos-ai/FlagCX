@@ -690,7 +690,10 @@ void testReadyWithBusyCore(const c10::intrusive_ptr<c10d::HashStore> &store) {
     auto pg = static_cast<flagcxBackend *>(backend.get());
     std::vector<at::Tensor> values{tensor()};
     ready = false;
+    setenv("FLAGCX_BLOCKING_WAIT", "1", 1);
     auto work = pg->allreduce(values);
+    unsetenv("FLAGCX_BLOCKING_WAIT");
+    auto barrier = pg->barrier();
     auto status = static_cast<flagcxWork *>(work.get())->getFutureResult();
     {
       std::lock_guard<std::recursive_mutex> core(flagcxTorchCoreMutex());
@@ -706,7 +709,19 @@ void testReadyWithBusyCore(const c10::intrusive_ptr<c10d::HashStore> &store) {
       assert(waiter.wait_for(std::chrono::seconds(1)) ==
                  std::future_status::ready &&
              waiter.get());
-      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      for (auto blocked : {work, barrier}) {
+        auto defaultWait = std::async(std::launch::async, [&] {
+          try {
+            blocked->wait();
+          } catch (const c10::Error &) {
+            return true;
+          }
+          return false;
+        });
+        assert(defaultWait.wait_for(std::chrono::seconds(1)) ==
+                   std::future_status::ready &&
+               defaultWait.get());
+      }
       assert(!status->completed());
       if (injectError)
         nativeError = flagcxRemoteError;
