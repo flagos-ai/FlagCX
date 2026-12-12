@@ -14,7 +14,7 @@ SCRIPT = ROOT / ".github/scripts/ci/run_torch_lifecycle.sh"
 
 
 class TorchLifecycleCiTest(unittest.TestCase):
-    def run_script(self, *, skip="", failure=0, operations=(), config=None):
+    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2, uni=False):
         with tempfile.TemporaryDirectory(prefix="flagcx-lifecycle-ci-") as temp:
             root = Path(temp)
             ci = root / ".github/scripts/ci"
@@ -30,6 +30,8 @@ class TorchLifecycleCiTest(unittest.TestCase):
                 "import json, os, subprocess, sys\n"
                 "if sys.argv[1].endswith('ignore_test.py'):\n"
                 "    sys.exit(subprocess.call([sys.executable, *sys.argv[1:]]))\n"
+                "elif '--device-count' in sys.argv:\n"
+                "    print(os.environ['TEST_DEVICES'])\n"
                 "else:\n"
                 "    with open(os.environ['TEST_LOG'], 'a') as output:\n"
                 "        output.write(json.dumps({'args': sys.argv[1:], "
@@ -48,12 +50,14 @@ class TorchLifecycleCiTest(unittest.TestCase):
                                       "reason": skip}]}
             environment = dict(os.environ, GITHUB_WORKSPACE=str(root),
                                PYTHON_BIN=str(python), TEST_LOG=str(log),
-                               TEST_FAILURE=str(failure), FLAGCX_SKIP_HETERO="0",
+                               TEST_FAILURE=str(failure), TEST_DEVICES=str(devices), FLAGCX_SKIP_HETERO="0",
                                FLAGCX_CI_IGNORE_TEST=json.dumps(config),
                                FLAGCX_TORCH_BACKEND="flagos",
                                FLAGCX_P2P_TRANSPORT="accl", FLAGCX_VMM_ENABLE="0",
                                FLAGCX_CLUSTER_SPLIT_LIST="99")
             environment.pop("FLAGCX_USE_HETERO_COMM", None)
+            if uni:
+                environment["FLAGCX_USE_HETERO_COMM"] = "1"
             result = subprocess.run(["bash", str(ci / SCRIPT.name)],
                                     env=environment, text=True,
                                     capture_output=True, timeout=10)
@@ -77,6 +81,19 @@ class TorchLifecycleCiTest(unittest.TestCase):
             self.assertIn("--ddp", entry["args"])
             mode_index = entry["args"].index("--submission-mode")
             self.assertEqual(entry["args"][mode_index + 1], "coordinated")
+
+    def test_two_rank_host_and_four_rank_hybrid_coverage(self):
+        result, entries = self.run_script(devices=2)
+        self.assertIn("four visible devices, found 2", result.stdout)
+        self.assertEqual(entries[1]["args"][-1], "host")
+        result, entries = self.run_script(devices=4, uni=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(entries[1]["args"][-1], "uni")
+        self.assertEqual(entries[2]["args"][-1], "hybrid")
+        self.assertEqual(entries[2]["hetero"], "0")
+        self.assertEqual(entries[2]["split"], "2")
+        self.assertIn("--nproc_per_node=4", entries[2]["args"])
+        self.assertNotIn("--ddp", entries[2]["args"])
 
     def test_device_test_failure_is_not_swallowed(self):
         result, entries = self.run_script(failure=23)
@@ -103,6 +120,12 @@ class TorchLifecycleCiTest(unittest.TestCase):
                 result, entries = self.run_script(operations=[operation])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(entries), 1)
+
+    def test_four_rank_collectives_run_when_only_p2p_is_excluded(self):
+        result, entries = self.run_script(operations=["sendrecv"], devices=4)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["args"][-1], "hybrid")
 
     def test_unrelated_operations_do_not_disable_lifecycle(self):
         result, entries = self.run_script(operations=["reduce", "alltoall"])

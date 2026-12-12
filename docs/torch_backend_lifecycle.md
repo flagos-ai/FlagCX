@@ -240,7 +240,12 @@ extensions fail explicitly. No FlagOS preflight imports a vendor Torch package.
 The API example allocates on the accelerator registered by the compiled plugin.
 The heterogeneous lifecycle job inherits the platform transport, VMM and runner
 selection, with a default two-cluster split. Operation exclusions use the
-actual whitespace-delimited helper output.
+actual whitespace-delimited helper output. Under a two-rank split the reduction
+can use HostRunner because each subcluster has just one member. A forced
+UniRunner run is labelled separately. With four visible devices CI also runs
+coordinated all-reduce, all-gather and reduce-scatter with a 2+2 split. Each
+rank checks its native all-reduce log before reporting runner coverage. The
+four-rank job skips two-rank-only P2P and delayed-peer protocols.
 
 The coalesced all-reduce check consumes the public API's returned Future
 directly. Grouped scatter is covered by the device driver and controlled

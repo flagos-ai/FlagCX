@@ -9,6 +9,8 @@ from datetime import timedelta
 import gc
 import json
 import os
+from pathlib import Path
+import re
 
 from runtime_contract_probe import ADAPTORS, load_runtime, probe
 
@@ -96,6 +98,21 @@ def check_grouped_barriers(torch, dist, device, world):
             raise AssertionError("Synchronous grouped all_gather produced incorrect output")
 
 
+def verify_allreduce_runner(path, expected):
+    # Read immediately after the first all-reduce. Other collectives can
+    # legitimately select a different runner on the same communicator.
+    patterns = {
+        "host": r"Flagcx timings - .+ AllReduce: rank ",
+        "hybrid": r"(?:No available plan is found, create a new one with|Found available plan with) communication pattern",
+        "uni": r"UniRunner actual algorithm=",
+    }
+    data = path.read_text(errors="replace")
+    observed = [name for name, pattern in patterns.items() if re.search(pattern, data)]
+    if observed != [expected]:
+        raise AssertionError(f"Expected {expected} all-reduce, observed {observed} in {path}")
+    return observed[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adaptor", choices=ADAPTORS, default="auto")
@@ -105,13 +122,17 @@ def main():
     parser.add_argument("--submission-mode", choices=("coordinated", "delayed-peer"),
                         default="coordinated",
                         help="Use delayed-peer only for a verified host-asynchronous submission path")
+    parser.add_argument("--expect-runner", choices=("host", "hybrid", "uni"))
     args = parser.parse_args()
     torch, extension = load_runtime(args.backend, args.adaptor)
     import torch.distributed as dist
     local = int(os.environ["LOCAL_RANK"])
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
-    if world != 2:
-        raise RuntimeError("This lifecycle suite requires exactly two ranks")
+    hybrid = args.expect_runner == "hybrid"
+    if world != (4 if hybrid else 2):
+        raise RuntimeError(f"Unexpected world size {world} for the selected lifecycle suite")
+    if hybrid and (args.ddp or args.submission_mode != "coordinated"):
+        raise RuntimeError("Four-rank HybridRunner validation requires coordinated collectives")
     report = probe(torch, extension, local, 128)
     device = torch.device(report["device"])
     device_module = getattr(torch, device.type)
@@ -132,6 +153,9 @@ def main():
         device_module.synchronize()
         if iluvatar_vendor and warmup.item() != world:
             raise AssertionError("Synchronous warmup all-reduce produced the wrong sum")
+        if args.expect_runner:
+            log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
+            report["allreduce_runner"] = verify_allreduce_runner(log, args.expect_runner)
         dist.barrier(group=control)
         value = torch.full((4096,), rank + 1.0, device=device)
         work, submission_report = submit_allreduce(
@@ -180,6 +204,12 @@ def main():
         for i, output in enumerate(rs_outputs):
             if not torch.all(output.cpu() == expected + world * i):
                 raise AssertionError("Optimizer-style reduce-scatter batch failed")
+
+        if hybrid:
+            report.update(requested_backend=args.backend, compiled_backend=extension._torch_backend,
+                          adaptor=args.adaptor, rank=rank, world=world, lifecycle="collectives_passed")
+            print(json.dumps(report, sort_keys=True))
+            return
 
         # List all-gather requires post-copies from a flattened temporary.
         # Exercise its native group boundary rather than just direct buffers.

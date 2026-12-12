@@ -35,6 +35,21 @@ class RuntimeProbeTest(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "stale/_C.so"):
                             load_runtime(requested, "auto")
 
+    def test_runner_requires_native_evidence(self):
+        from distributed_lifecycle import verify_allreduce_runner
+        log = mock.Mock()
+        for runner, message in (("host", "Flagcx timings - GLOO AllReduce: rank 0"),
+                                ("uni", "UniRunner actual algorithm=2"),
+                                ("hybrid", "Found available plan with communication pattern")):
+            log.read_text.return_value = message
+            self.assertEqual(verify_allreduce_runner(log, runner), runner)
+            log.read_text.return_value = ""
+            with self.assertRaises(AssertionError):
+                verify_allreduce_runner(log, runner)
+        log.read_text.return_value = "Flagcx timings - GLOO AllReduce: rank 0"
+        with self.assertRaises(AssertionError):
+            verify_allreduce_runner(log, "hybrid")
+
     def test_reusable_pool(self):
         rows = [self.row(i % 4 + 1, i % 4 + 4097) for i in range(16)]
         report = probe(types.SimpleNamespace(__version__="test"),

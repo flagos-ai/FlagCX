@@ -68,10 +68,15 @@ def main():
     parser.add_argument("--adaptor", choices=ADAPTORS, default="auto")
     parser.add_argument("--device", type=int, default=int(os.getenv("LOCAL_RANK", "0")))
     parser.add_argument("--samples", type=int, default=128)
+    parser.add_argument("--device-count", action="store_true")
     args = parser.parse_args()
     if args.samples < 2:
         parser.error("--samples must be at least 2")
     torch, extension = load_runtime(args.backend, args.adaptor)
+    if args.device_count:
+        device = torch.device(extension._pool_stream_info(args.device)["device"])
+        print(getattr(torch, device.type).device_count())
+        return
     report = probe(torch, extension, args.device, args.samples)
     report.update(requested_backend=args.backend, compiled_backend=extension._torch_backend)
     print(json.dumps(report, sort_keys=True))
