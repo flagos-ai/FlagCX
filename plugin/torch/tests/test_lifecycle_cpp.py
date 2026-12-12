@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class LifecycleCppTest(unittest.TestCase):
     def test_actual_backend_lifecycle(self):
-        for backend, adaptor in (("vendor", "NVIDIA"), ("vendor", "METAX"), ("flagos", "METAX"),
-                                 ("flagos", "ENFLAME")):
+        for backend, adaptor in (("vendor", "NVIDIA"), ("vendor", "ILUVATAR"), ("vendor", "METAX"),
+                                 ("flagos", "METAX"), ("flagos", "ENFLAME")):
             with self.subTest(backend=backend, adaptor=adaptor):
                 self.build_and_run(backend, adaptor)
 

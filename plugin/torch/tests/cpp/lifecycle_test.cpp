@@ -70,6 +70,9 @@ std::mutex logMutex;
 std::vector<std::string> logEntries;
 thread_local int currentDevice = 0;
 thread_local c10::StreamId currentStream = 17;
+#ifndef FLAGCX_TORCH_BACKEND_FLAGOS
+thread_local bool exportNullHandle = false;
+#endif
 thread_local bool modelSoftwareQueue = false;
 thread_local std::set<c10::StreamId> queuedEvents;
 std::atomic<int> poolIndex{0};
@@ -264,7 +267,7 @@ TORCH_LIBRARY_IMPL(aten, CUDA, m) {
 namespace c10d {
 #ifndef FLAGCX_TORCH_BACKEND_FLAGOS
 void *flagcxTorchRuntime::nativeHandle(c10::Stream s) {
-  if (nullDefaultHandle(s))
+  if (exportNullHandle)
     return nullptr;
   return reinterpret_cast<void *>(static_cast<uintptr_t>(4096 + s.id()));
 }
@@ -1186,6 +1189,30 @@ int main(int argc, char **argv) {
       auto current = flagcxTorchRuntime::current(values[0].device());
       assert(lastAllreduceStream == flagcxTorchRuntime::nativeHandle(current));
     }
+#if !defined(FLAGCX_TORCH_BACKEND_FLAGOS) &&                                   \
+    (defined(USE_ILUVATAR_ADAPTOR) || defined(USE_NVIDIA_ADAPTOR))
+    // Inject the vendor encoding independently of the plugin's allowlist.
+    exportNullHandle = true;
+    currentStream = 0;
+    assert(!pg->allreduce(values, sync));
+    assert(lastAllreduceStream == nullptr);
+    currentStream = 31;
+    const auto beforeRejected = copies.load();
+    for (bool async : {false, true}) {
+      AllreduceOptions options;
+      options.asyncOp = async;
+      bool rejected = false;
+      try {
+        pg->allreduce(values, options);
+      } catch (const c10::Error &error) {
+        rejected = std::string(error.what_without_backtrace())
+                       .find("Torch stream has no usable native handle") !=
+                   std::string::npos;
+      }
+      assert(rejected && copies == beforeRejected);
+    }
+    exportNullHandle = false;
+#endif
     BarrierProbe syncBarrier;
     barrierProbe = &syncBarrier;
     ready = false;

@@ -160,7 +160,9 @@ The last row is an explicit compatibility requirement, not a claim that every
 historical vendor wheel exports that API. These wheels still need validation;
 missing support raises an error. No raw pointer is fabricated from a pool
 StreamId. Wrong-device pools, default-stream ID 0 placeholders and null native
-handles from the pool are rejected. A current default stream with a null native handle is supported on the CUDA and HIP adaptors with that encoding. Guard never acquires a second pool stream. Ascend vendor
+handles from the pool are rejected. NVIDIA, Iluvatar, AMD and DU vendor builds
+accept a null native handle for the current default stream. Guard never acquires
+a second pool stream. Ascend vendor
 software queues are flushed before recording producer/completion events and
 between Torch copies and direct native submission.
 
@@ -265,8 +267,9 @@ The macOS arm64 test environments use CPython 3.12, Apple Clang and separately
 installed release wheels. The SHA in the build log comes from the wheel itself.
 The tag column identifies the checkout used for source comparison. The ten release
 wheels each passed all 34 plugin tests. Each wheel built and ran the native
-fixture in four configurations. The Torch API and lifecycle CI drivers passed
-13 Linux script tests.
+fixture in five configurations (NVIDIA, Iluvatar and MetaX vendor, plus MetaX
+and Enflame FlagOS). The Torch API and lifecycle CI drivers passed 13 Linux
+script tests.
 
 | PyTorch | Wheel SHA | Local release tag | C++ standard |
 |---|---|---|---|

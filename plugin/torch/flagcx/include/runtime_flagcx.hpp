@@ -35,8 +35,8 @@ struct flagcxTorchRuntime {
   }
   static bool nullDefaultHandle(c10::Stream stream) {
 #if !defined(FLAGCX_TORCH_BACKEND_FLAGOS) &&                                   \
-    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_AMD_ADAPTOR) ||                \
-     defined(USE_DU_ADAPTOR))
+    (defined(USE_NVIDIA_ADAPTOR) || defined(USE_ILUVATAR_ADAPTOR) ||           \
+     defined(USE_AMD_ADAPTOR) || defined(USE_DU_ADAPTOR))
     return stream == c10::Stream(c10::Stream::DEFAULT, stream.device());
 #else
     return false;

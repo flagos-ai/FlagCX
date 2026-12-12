@@ -4,6 +4,7 @@ Run with torchrun. The C++ mock test covers injected errors and cleanup retry;
 this test checks actual device ordering, allocator pressure and framework use.
 """
 import argparse
+from contextlib import nullcontext
 from datetime import timedelta
 import gc
 import json
@@ -119,9 +120,18 @@ def main():
     expected = world * (world + 1) / 2
     try:
         # Warm communicator initialization before either submission protocol.
-        warmup = torch.ones(1, device=device)
-        dist.all_reduce(warmup)
+        iluvatar_vendor = args.backend == "vendor" and args.adaptor == "iluvatar"
+        warmup_stream = nullcontext()
+        if iluvatar_vendor:
+            default_stream = device_module.default_stream(device)
+            report["default_stream_native_handle"] = default_stream.cuda_stream
+            warmup_stream = device_module.stream(default_stream)
+        with warmup_stream:
+            warmup = torch.ones(1, device=device)
+            dist.all_reduce(warmup, async_op=False)
         device_module.synchronize()
+        if iluvatar_vendor and warmup.item() != world:
+            raise AssertionError("Synchronous warmup all-reduce produced the wrong sum")
         dist.barrier(group=control)
         value = torch.full((4096,), rank + 1.0, device=device)
         work, submission_report = submit_allreduce(
