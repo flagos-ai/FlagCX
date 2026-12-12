@@ -32,3 +32,18 @@ The benchmarks synchronize local work and converge import teardown results on
 their MPI communicator before releasing backing buffers. Cleanup failure keeps
 the backing allocations alive. This application-level coordination does not
 change the local semantics of `flagcxCommWindowDeregister`.
+
+## MUSA paired-window credit check
+
+The device helper posts the receive-window credit before the payload producer runs. The paired sender waits for credit, puts one compact packet into the registered window, signals the receiving CTA and drains its local sends. The next credit follows consumption of that window. Each pair owns two signal IDs in one context and runs one exchange per generation.
+
+Run the check on two nodes with the same number of ranks per node and one GPU per rank. Build FlagCX for MUSA with Device API support first.
+
+~~~sh
+make -C test/perf/device_api USE_MUSA=1 COMPILE_KERNEL=1 musa-paired-exchange
+FLAGCX_USE_HETERO_COMM=1 FLAGCX_VMM_ENABLE=0 \
+  mpirun -np 16 --host NODE0:8,NODE1:8 --map-by ppr:8:node \
+    test/perf/device_api/build/bin/perf_musa_paired_exchange
+~~~
+
+The check runs an eager exchange followed by seven Graph replays on the same registered buffers. It verifies changing bytes, header-only packets and untouched receive-window tails.
