@@ -1,7 +1,11 @@
 import types
 import unittest
 
-from runtime_contract_probe import probe
+import os
+import sys
+from unittest import mock
+
+from runtime_contract_probe import load_runtime, probe
 
 
 class RuntimeProbeTest(unittest.TestCase):
@@ -14,6 +18,22 @@ class RuntimeProbeTest(unittest.TestCase):
                    current_stream_id=17, caller_restored=True)
         row.update(changes)
         return row
+
+    def test_requested_backend_matches_loaded_binary(self):
+        for requested in ("vendor", "flagos"):
+            for actual in ("vendor", "flagos", None):
+                binary = types.SimpleNamespace(__file__="stale/_C.so")
+                if actual is not None:
+                    binary._torch_backend = actual
+                modules = dict(torch=mock.Mock(), torch_fl=mock.Mock(),
+                               flagcx=types.SimpleNamespace(_C=binary))
+                with self.subTest(requested=requested, actual=actual), mock.patch.dict(
+                        sys.modules, modules), mock.patch.dict(os.environ):
+                    if actual == requested:
+                        self.assertIs(load_runtime(requested, "auto")[1], binary)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "stale/_C.so"):
+                            load_runtime(requested, "auto")
 
     def test_reusable_pool(self):
         rows = [self.row(i % 4 + 1, i % 4 + 4097) for i in range(16)]

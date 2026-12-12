@@ -241,7 +241,8 @@ def main():
 
         check_device_barrier(dist)
         check_grouped_barriers(torch, dist, device, world)
-        report.update(backend=args.backend, adaptor=args.adaptor, rank=rank,
+        report.update(backend=extension._torch_backend, requested_backend=args.backend,
+                      compiled_backend=extension._torch_backend, adaptor=args.adaptor, rank=rank,
                       lifecycle="passed", ddp=args.ddp)
         print(json.dumps(report, sort_keys=True))
     finally:

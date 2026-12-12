@@ -23,6 +23,10 @@ def load_runtime(backend, adaptor):
     import torch
     import flagcx
     from flagcx import _C
+    compiled = getattr(_C, "_torch_backend", None)
+    if compiled != backend:
+        raise RuntimeError(f"Requested {backend!r}, loaded {compiled!r} "
+                           f"from {getattr(_C, '__file__', '<unknown>')}")
     return torch, _C
 
 
@@ -68,7 +72,9 @@ def main():
     if args.samples < 2:
         parser.error("--samples must be at least 2")
     torch, extension = load_runtime(args.backend, args.adaptor)
-    print(json.dumps(probe(torch, extension, args.device, args.samples), sort_keys=True))
+    report = probe(torch, extension, args.device, args.samples)
+    report.update(requested_backend=args.backend, compiled_backend=extension._torch_backend)
+    print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":
