@@ -11,6 +11,8 @@
 namespace c10d {
 class flagcxTensorShelf {
 public:
+  const uint64_t sequence;
+  explicit flagcxTensorShelf(uint64_t sequence) : sequence(sequence) {}
   void stash(const at::Tensor &tensor) {
     std::lock_guard<std::mutex> lock(mutex_);
     tensors_.push_back(tensor);
@@ -47,10 +49,11 @@ struct flagcxExecutionState {
     bool completionUncertain;
     bool fenceReady;
   };
-  explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot)
+  explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot,
+                                uint64_t sequence = 0)
       : slot(std::move(slot)),
         event(std::make_shared<flagcxEvent>(this->slot->device().type())),
-        shelf(std::make_shared<flagcxTensorShelf>()),
+        shelf(std::make_shared<flagcxTensorShelf>(sequence)),
         resultFuture(
             c10::make_intrusive<c10::ivalue::Future>(c10::IntType::get())) {}
 

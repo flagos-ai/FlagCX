@@ -474,8 +474,11 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
     }
     const auto outcome = state_->snapshot();
     if (!currentWatchdog && outcome.result == flagcxExecutionResult::Success &&
-        outcome.deviceComplete && !outcome.completionUncertain)
+        outcome.deviceComplete && !outcome.completionUncertain) {
       state_->shelf->unstash();
+      if (releaseBeforeBarrier_)
+        releaseBeforeBarrier_();
+    }
   } else {
     pollFlagcxState(state_, completion_);
   }
@@ -1092,6 +1095,33 @@ void flagcxBackend::releaseCompletedShelves() {
   }
   CallerShelves::instance().release(ready, false);
 }
+void flagcxBackend::WatchdogState::releaseBeforeBarrier(
+    uint64_t sequence, const std::shared_ptr<flagcxWorkCompletion> &lifetime) {
+  CallerShelves::List ready;
+  std::vector<std::shared_ptr<flagcxExecutionState>> earlier;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (stop)
+      return; // Shutdown owns the remaining queues.
+    for (auto it = shelves.begin(); it != shelves.end();) {
+      auto entry = it++;
+      if ((*entry)->sequence < sequence)
+        ready.splice(ready.end(), shelves, entry);
+    }
+    for (const auto &batch : batches)
+      if (batch.state->shelf->sequence < sequence)
+        earlier.push_back(batch.state);
+  }
+  for (const auto &shelf : ready)
+    shelf->unstash();
+  for (const auto &state : earlier) {
+    // P2P may run on another stream. Check its own fence and health once.
+    pollFlagcxState(state, lifetime);
+    if (state->snapshot().result == flagcxExecutionResult::Success)
+      state->shelf->unstash();
+  }
+}
+
 void flagcxBackend::WatchdogState::run(
     std::shared_ptr<flagcxWorkCompletion> lifetime) noexcept {
   currentWatchdog = this;
@@ -1136,8 +1166,8 @@ flagcxBackend::prepareTensorBatch(int deviceId, flagcxStream_t stream) {
   checkSubmissionHealthy();
   if (batchKind_ == BatchKind::Collective && collectiveBatch_)
     return *collectiveBatch_;
-  auto state =
-      std::make_shared<flagcxExecutionState>(flagcxStreamSlot::lookup(stream));
+  auto state = std::make_shared<flagcxExecutionState>(
+      flagcxStreamSlot::lookup(stream), nextBatchSequence_++);
   state->submissionGate = std::shared_ptr<std::atomic<bool>>(
       workCompletion_, &workCompletion_->unsafe);
   state->timeout = timeout_;
@@ -1161,6 +1191,15 @@ void flagcxBackend::bindBatch(inflightTensorIter batch,
     work->state_ = batch->state;
     work->deviceId_ = batch->state->slot->device().index();
     work->isBarrierOp_ = batch->state->isBarrier;
+    if (work->isBarrierOp_) {
+      work->releaseBeforeBarrier_ =
+          [watchdog = std::weak_ptr<WatchdogState>(watchdog_),
+           sequence = batch->state->shelf->sequence,
+           lifetime = workCompletion_] {
+            if (auto owner = watchdog.lock())
+              owner->releaseBeforeBarrier(sequence, lifetime);
+          };
+    }
   }
 }
 void flagcxBackend::discardTensorBatch(inflightTensorIter batch) noexcept {

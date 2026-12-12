@@ -35,6 +35,8 @@ std::atomic<bool> failDestroy{false}, failFree{false};
 std::atomic<bool> homogeneous{true}, nextGroupInProgress{false};
 std::atomic<bool> failGroupEnd{false}, failEventRecord{false};
 std::atomic<bool> defaultPool{false};
+std::atomic<bool> callerOnlyFenceQueries{false}, sendFenceReady{false};
+thread_local bool recordingSend = false;
 std::thread::id callerThread;
 thread_local bool applicationThread = false;
 struct CompletionRace {
@@ -114,7 +116,7 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
     TORCH_CHECK(!failEventRecord.exchange(false),
                 "injected event record failure");
     if (!*e)
-      *e = new int(0);
+      *e = new int(recordingSend);
     if (modelSoftwareQueue)
       queuedEvents.insert(s.id());
     log("record:" + std::to_string(s.id()));
@@ -126,7 +128,10 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
     }
     log("block:" + std::to_string(s.id()));
   }
-  bool queryEvent(void *) const override {
+  bool queryEvent(void *event) const override {
+    if (callerOnlyFenceQueries)
+      return std::this_thread::get_id() == callerThread &&
+             (!*static_cast<int *>(event) || sendFenceReady);
     auto *race = completionRace.load();
     if (!race) {
       auto *probe = barrierProbe.load();
@@ -1651,6 +1656,25 @@ int main(int argc, char **argv) {
   }
 #endif
   testCoalescingOwnerAndPrefix(store);
+  // The watchdog cannot observe completion while the caller consumes barrier.
+  for (bool completed : {false, true}) {
+    auto barrierPg = c10::make_intrusive<flagcxBackend>(store, 0, 2);
+    callerOnlyFenceQueries = true;
+    sendFenceReady = false;
+    std::vector<at::Tensor> send{tensor()};
+    auto storage = send.front().storage().getWeakStorageImpl();
+    recordingSend = true;
+    barrierPg->send(send, 1, 0);
+    recordingSend = false;
+    send.clear();
+    auto fence = barrierPg->barrier();
+    sendFenceReady = completed;
+    assert(fence->wait() && storage.expired() == completed);
+    callerOnlyFenceQueries = false;
+    ready = true;
+    barrierPg->shutdown();
+    assert(storage.expired());
+  }
   testReadyWithBusyCore(store);
   testDeadlineAndQuarantine(store);
   testFailedGroupedBarrier(store);

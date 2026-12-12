@@ -93,6 +93,7 @@ private:
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void()> submitPrefix_;
+  std::function<void()> releaseBeforeBarrier_;
 };
 
 class flagcxBackend : public Backend {
@@ -354,6 +355,7 @@ protected:
     std::shared_ptr<flagcxExecutionState> state;
   };
   std::list<inflightTensorBatch> inflightTensorBatches_;
+  uint64_t nextBatchSequence_ = 1; // Protected by submissionMutex_.
   struct WatchdogState {
     std::list<inflightTensorBatch> batches;
     std::list<std::shared_ptr<flagcxTensorShelf>> shelves;
@@ -361,6 +363,9 @@ protected:
     std::condition_variable cv;
     bool stop = false;
     bool exited = false;
+    void
+    releaseBeforeBarrier(uint64_t sequence,
+                         const std::shared_ptr<flagcxWorkCompletion> &lifetime);
     void run(std::shared_ptr<flagcxWorkCompletion> lifetime) noexcept;
   };
   const std::shared_ptr<WatchdogState> watchdog_ =
