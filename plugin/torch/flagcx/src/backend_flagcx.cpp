@@ -820,7 +820,11 @@ c10::intrusive_ptr<Work>
 flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
                                 const std::vector<at::Tensor> &outputs,
                                 bool async) {
-  if (async || coalescingActive_)
+  bool returnWork = async;
+#ifdef FLAGCX_TORCH_MODERN_WORK_API
+  returnWork |= c10d::allow_inflight_collective_as_graph_input();
+#endif
+  if (returnWork || coalescingActive_)
     publishWorkFuture(work, outputs);
   if (coalescingActive_) {
 #ifdef FLAGCX_TORCH_MODERN_WORK_API
@@ -831,7 +835,7 @@ flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
   }
   if (!async && work->isBarrierOp_)
     work->wait();
-  return async ? work : nullptr;
+  return returnWork ? work : nullptr;
 }
 std::unique_ptr<flagcxEvent> &flagcxBackend::getEventByIndex(int index) {
   auto &event = flagcxEvents_[index];

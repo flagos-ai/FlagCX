@@ -965,6 +965,12 @@ assert os.path.samefile(flagcx.__file__, os.environ["FLAGCX_TEST_PACKAGE"])
 import torch
 pg = dist.ProcessGroup(0, 1)
 pg._register_backend(source.device, dist.ProcessGroup.BackendType.CUSTOM, backend)
+from torch.distributed import _functional_collectives as funcol
+if hasattr(funcol, "allow_inflight_collective_as_graph_input_ctx"):
+    with funcol.allow_inflight_collective_as_graph_input_ctx():
+        dist.all_reduce(source, group=pg, async_op=False)
+        waited = torch.ops._c10d_functional.wait_tensor(source)
+        assert waited.data_ptr() == source.data_ptr()
 for operation in (dist.all_gather_into_tensor, dist.reduce_scatter_tensor):
     with dist._coalescing_manager(group=pg, device=source.device, async_ops=True) as manager:
         operation(dest, source, group=pg, async_op=True)
