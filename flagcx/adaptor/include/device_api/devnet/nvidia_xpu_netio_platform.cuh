@@ -6,6 +6,7 @@
 #define FLAGCX_NVIDIA_XPU_NETIO_PLATFORM_CUH_
 
 #include "device_api/nvidia_platform_traits.h"
+#include <xpu_netio/platform_contract.h>
 
 struct flagcxXpuNetioNvidiaPlatform {
   using PT = PlatformTraits<NvidiaPlatform>;
@@ -122,10 +123,27 @@ struct flagcxXpuNetioNvidiaPlatform {
   static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t sharedAddress(const void *p) {
     return flagcxNvidiaMemory::Address<flagcxDeviceMemoryScratchpad>::get(p);
   }
+  template <xpu_netio_memory_space Space>
+  static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxDeviceMemorySpace_t
+  memorySpace() {
+    static_assert(Space == xpu_netio_memory_space::Local ||
+                      Space == xpu_netio_memory_space::Scratchpad ||
+                      Space == xpu_netio_memory_space::Global,
+                  "invalid XPU NetIO memory space");
+    return Space == xpu_netio_memory_space::Local ? flagcxDeviceMemoryLocal
+           : Space == xpu_netio_memory_space::Scratchpad
+               ? flagcxDeviceMemoryScratchpad
+               : flagcxDeviceMemoryGlobal;
+  }
+  template <xpu_netio_memory_space SrcSpace, xpu_netio_memory_space DstSpace>
   static FLAGCX_DEVICE_INLINE_DECORATOR void copyBytes(void *d, const void *s,
                                                        uint64_t n) {
-    Ops::copy(Thread{}, static_cast<uint8_t *>(d),
-              static_cast<const uint8_t *>(s), n);
+    PT::Intrin::template copyBytes<memorySpace<SrcSpace>(),
+                                   memorySpace<DstSpace>()>(d, s, n);
+  }
+  static FLAGCX_DEVICE_INLINE_DECORATOR void copyBytes(void *d, const void *s,
+                                                       uint64_t n) {
+    PT::Intrin::copyBytes(d, s, n);
   }
   template <class T>
   static FLAGCX_DEVICE_INLINE_DECORATOR T loadReadOnly(const T *p) {
@@ -228,27 +246,21 @@ struct flagcxXpuNetioNvidiaPlatform {
     writeMmio64(p, v);
 #endif
   }
-  // SDK has one implicit bulk group per issuing thread. FlagCX batches below
-  // refer to that same hardware group across the separate SDK entry points.
-  template <unsigned Bytes = 64>
+  template <xpu_netio_memory_space SrcSpace, xpu_netio_memory_space DstSpace>
   static FLAGCX_DEVICE_INLINE_DECORATOR void
-  copySharedToGlobal64(void *d, const void *s) {
-    static_assert(Bytes == 64, "SDK bulk copy is exactly 64 bytes");
-    Ops::AsyncCopyBatch batch{};
-    Ops::copyAsync(Thread{}, batch, static_cast<uint8_t *>(d),
-                   static_cast<const uint8_t *>(s), Bytes);
+  copyBytesAsync(void *d, const void *s, uint64_t n) {
+    PT::Intrin::template copyBytesAsync<memorySpace<SrcSpace>(),
+                                        memorySpace<DstSpace>()>(d, s, n);
   }
-  template <unsigned Arch = 900>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void bulkCopyCommit() {
-    Ops::AsyncCopyBatch batch{};
-    batch.issued = true;
-    Ops::commitAsync(Thread{}, batch);
+  template <xpu_netio_memory_space SrcSpace, xpu_netio_memory_space DstSpace>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void commitAsync() {
+    PT::Intrin::template commitAsync<memorySpace<SrcSpace>(),
+                                     memorySpace<DstSpace>()>();
   }
-  template <unsigned Arch = 900>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void bulkCopyWait() {
-    Ops::AsyncCopyBatch batch{};
-    batch.issued = batch.committed = true;
-    Ops::waitAsync(Thread{}, batch);
+  template <xpu_netio_memory_space SrcSpace, xpu_netio_memory_space DstSpace>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void waitAsync() {
+    PT::Intrin::template waitAsync<memorySpace<SrcSpace>(),
+                                   memorySpace<DstSpace>()>();
   }
   static FLAGCX_DEVICE_INLINE_DECORATOR void spinPause() {
     PT::Intrin::spinBackoff(6);

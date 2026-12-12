@@ -578,10 +578,13 @@ __global__ void waitKernel(flagcxXpuNetioDeviceContext *state, uint64_t **peers,
 
 __global__ void primitiveKernel(uint32_t *a, uint64_t *queue, uint8_t *copy,
                                 uint32_t *results) {
-  __shared__ uint8_t source[64];
+  __shared__ __align__(16) uint8_t source[64];
   const unsigned lane = threadIdx.x;
   source[lane] = lane;
   source[lane + 32] = lane + 32;
+#if __CUDA_ARCH__ >= 900
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
   __syncthreads();
   constexpr uint32_t mask = 0x15; // Physical lanes 0, 2, 4.
   if (mask & (uint32_t{1} << lane)) {
@@ -601,9 +604,34 @@ __global__ void primitiveKernel(uint32_t *a, uint64_t *queue, uint8_t *copy,
     assert(Bridge::loadDma64(queue) == values[0]);
     assert(Bridge::loadDma32(a) == 14);
     assert(Bridge::loadDma8(reinterpret_cast<uint8_t *>(a)) == 14);
-    Bridge::copySharedToGlobal64(copy, source);
-    Bridge::bulkCopyCommit();
-    Bridge::bulkCopyWait();
+    // Generic SDK pointers must preserve Shared and Local source semantics.
+    Bridge::copyBytes(copy, source, 64);
+    for (int i = 0; i < 64; ++i)
+      assert(copy[i] == uint8_t(i));
+    for (int i = 0; i < 64; ++i)
+      source[i] = 0xa5;
+    Bridge::copyBytesAsync<xpu_netio_memory_space::Global,
+                           xpu_netio_memory_space::Scratchpad>(source, copy,
+                                                               64);
+    Bridge::commitAsync<xpu_netio_memory_space::Global,
+                        xpu_netio_memory_space::Scratchpad>();
+    Bridge::waitAsync<xpu_netio_memory_space::Global,
+                      xpu_netio_memory_space::Scratchpad>();
+    for (int i = 0; i < 64; ++i)
+      assert(source[i] == uint8_t(i));
+    alignas(16) uint8_t local[64];
+    for (int i = 0; i < 64; ++i)
+      local[i] = uint8_t(63 - i);
+    Bridge::copyBytes(copy, local, 64);
+    for (int i = 0; i < 64; ++i)
+      assert(copy[i] == local[i]);
+    Bridge::copyBytesAsync<xpu_netio_memory_space::Scratchpad,
+                           xpu_netio_memory_space::Global>(copy + 64, source,
+                                                          64);
+    Bridge::commitAsync<xpu_netio_memory_space::Scratchpad,
+                        xpu_netio_memory_space::Global>();
+    Bridge::waitAsync<xpu_netio_memory_space::Scratchpad,
+                      xpu_netio_memory_space::Global>();
     results[32] = Bridge::clockNs() != 0;
   }
 }
@@ -669,14 +697,17 @@ void run() {
   ALLOC(atomic, 4);
   ALLOC(results, 33 * sizeof(*results));
   ALLOC(queue, 16);
-  ALLOC(copy, 64);
+  ALLOC(copy, 128);
 #undef ALLOC
+  std::memset(copy + 64, 0xa5, 64);
   std::memset(results, 0, 33 * sizeof(*results));
   primitiveKernel<<<1, 32>>>(atomic, queue, copy, results);
   assert(cudaDeviceSynchronize() == cudaSuccess);
   assert(results[0] && results[2] && results[4] && results[32]);
-  for (unsigned i = 0; i < 64; ++i)
-    assert(copy[i] == i);
+  for (unsigned i = 0; i < 64; ++i) {
+    assert(copy[i] == 63 - i);
+    assert(copy[64 + i] == i);
+  }
   for (void *p : {static_cast<void *>(state), static_cast<void *>(peers),
                   static_cast<void *>(inboxes), static_cast<void *>(epoch),
                   static_cast<void *>(signal), static_cast<void *>(atomic),
