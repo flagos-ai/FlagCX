@@ -129,3 +129,24 @@ endif
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+.PHONY: musa-moe-ll
+ifeq ($(USE_MUSA),1)
+MUSA_MOE_LL_DIR := $(BINDIR)/musa_moe_ll
+musa-moe-ll: require-compile-kernel $(MUSA_MOE_LL_DIR)/libflagcx_moe_ll_endpoint.so \
+                           $(MUSA_MOE_LL_DIR)/libflagcx_moe_ll.so
+
+$(MUSA_MOE_LL_DIR)/libflagcx_moe_ll_endpoint.so: musa_moe_ll/endpoint.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -O2 -fPIC -shared $(FLAGCX_INCLUDES) -o $@ $< $(FLAGCX_LINK)
+
+$(MUSA_MOE_LL_DIR)/libflagcx_moe_ll.so: musa_moe_ll/transport.mu
+	@mkdir -p $(@D)
+	$(DEVICE_COMPILER) -std=c++17 -O2 -mtgpu --musa-path=$(DEVICE_HOME) \
+	    --offload-arch=$(MUSA_ARCH) -DFLAGCX_MUSA_DEVICE_COMPILE=1 \
+	    -DFLAGCX_MUSA_PROXY_COMPLETION_SYNC=0 -fPIC -shared $(ADAPTOR_DEFINE) \
+	    $(ALL_INCLUDES) -o $@ $< $(FLAGCX_LINK) $(DEVICE_LINK)
+else
+musa-moe-ll:
+	$(error musa-moe-ll requires USE_MUSA=1 COMPILE_KERNEL=1)
+endif
