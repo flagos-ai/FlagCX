@@ -4,46 +4,63 @@ display_name: Enflame Tests
 
 paths_watch:
   - .github/configs/enflame.yml
-  - .github/docker/Dockerfile.enflame
+  - .github/docker/enflame/Dockerfile
   - .github/scripts/set_env/enflame.sh
+  - .github/scripts/ci/enflame/**
   - flagcx/adaptor/device/tops_adaptor.cc
   - flagcx/adaptor/ccl/eccl_adaptor.cc
   - flagcx/adaptor/include/enflame_adaptor.h
   - makefiles/enflame.mk
-  - .github/scripts/ci/run_unit_test.sh
+  - .github/scripts/common/run_unit_test.sh
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:latest
+ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:0.14.1-tops1.9.29
+
+device_types:
+  - enflame
 
 runner_labels:
   - sy-8g-cicd-flagcx
 
-docker_volumes:
+container_volumes:
   - /dev/infiniband:/dev/infiniband
   - /sys/class/infiniband:/sys/class/infiniband:ro
   - /sys/bus/pci/devices:/sys/bus/pci/devices:ro
   # Do not bind /sys/class/infiniband_verbs: it is absent on the Enflame
   # runner, and Docker cannot create missing mount sources under sysfs.
 
-docker_options:
-  - --network=host
-  - --privileged=true
-  - --ipc=host
-  - --shm-size=100gb
-  - --ulimit=memlock=-1
-  - --ulimit=stack=67108864
-  - --ulimit=nofile=65535:65535
+container_options: >-
+  --network=host --privileged=true --ipc=host --shm-size=100gb --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535
 
-set_env: .github/scripts/set_env/enflame.sh
+setup_script: .github/scripts/set_env/enflame.sh
 
-unit_test_suites:
-  - adaptor
-  - core
-  - device_api_host
-  - p2p
-  - rma
-  - runner
-  - service
-  - symmem
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: adaptor
+        path: test/unittest/adaptor/
+        description: Adaptor unit tests
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+      - name: device_api_host
+        path: test/unittest/device_api/
+        description: Device api host unit tests
+      - name: p2p
+        path: test/unittest/p2p/
+        description: P2p unit tests
+      - name: rma
+        path: test/unittest/rma/
+        description: Rma unit tests
+      - name: runner
+        path: test/unittest/runner/
+        description: Runner unit tests
+      - name: service
+        path: test/unittest/service/
+        description: Service unit tests
+      - name: symmem
+        path: test/unittest/symmem/
+        description: Symmem unit tests
 
 # Platform exclusions; every entry must document its reason.
 ignore_test:

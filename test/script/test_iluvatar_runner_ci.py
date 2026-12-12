@@ -10,7 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
 
 
 def require_linux(reason):
@@ -85,7 +85,7 @@ printf '[  PASSED  ] 1 test.\n'
                     if mode == "HYBRID":
                         run_env["FLAGCX_CI_SENDRECV_SYNC_BEFORE_D2H"] = "1"
                     result = subprocess.run(
-                        ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                        ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                          "-x", f"FLAGCX_CI_EXPECT_RUNNER_MODE={mode}",
                          "-x", f"FLAGCX_CI_EXPECT_PXN={pxn}", str(binary)],
                         env=run_env,
@@ -125,7 +125,7 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
 exit 7
 ''')
                     result = subprocess.run(
-                        ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                        ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                          "-x", "FLAGCX_CI_EXPECT_RUNNER_MODE=HYBRID", str(binary)],
                         env={**os.environ, "BASH_ENV": "",
                              "FLAGCX_CI_MPIRUN": str(launcher),
@@ -154,7 +154,7 @@ printf 'FlagCXCollTest.\n  SendRecv\n'
 printf '[  SKIPPED ] FlagCXCollTest.SendRecv\n'
 ''')
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"), str(binary)],
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"), str(binary)],
                 env={**os.environ, "BASH_ENV": "", "FLAGCX_CI_MPIRUN": str(launcher),
                      "FLAGCX_CI_LOG_DIR": str(root / "logs")},
                 capture_output=True, text=True, timeout=10,
@@ -190,7 +190,7 @@ case "$*" in
 esac
 ''')
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                  "-np", "4", str(binary)],
                 env={**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(root / "calls"),
                      "FLAGCX_CI_MPIRUN": str(launcher),
@@ -224,7 +224,7 @@ printf 'FlagCXCollTest.\n  AllReduce\nRunnerResult.\n  KeepsResult\n'
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 ''')
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                  "-np", "4", str(binary)],
                 env={**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(root / "calls"),
                      "FLAGCX_CI_MPIRUN": str(launcher),
@@ -255,7 +255,7 @@ printf '%s\n' "$*" >> "$COMMAND_LOG"
 ''')
             # Leave startup/discovery headroom; Slow must exceed the budget.
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                  "-np", "4", str(binary)],
                 env={**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(root / "calls"),
                      "FLAGCX_CI_MPIRUN": str(launcher),
@@ -287,7 +287,7 @@ printf 'FlagCXCollTest.\n  AllReduce\n'
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 ''')
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"),
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"),
                  "-np", "4", str(binary),
                  "--gtest_filter=FlagCXCollTest.All*:FlagCXCollTest.SendRecv-FlagCXCollTest.AllGather"],
                 env={**os.environ, "BASH_ENV": "", "GTEST_FILTER": "unrelated.*",
@@ -316,7 +316,7 @@ printf 'FlagCXCollTest.\n  SendRecv\n  AllReduce\n'
 [[ "$*" != *SendRecv* ]] || exec sleep 10
 ''')
             result = subprocess.run(
-                ["bash", str(CI / "run_iluvatar_runner_mpi.sh"), str(binary)],
+                ["bash", str(CI.parent / "ci/iluvatar/run_iluvatar_runner_mpi.sh"), str(binary)],
                 env={**os.environ, "BASH_ENV": "", "GTEST_FILTER": "*-CoverageSupplemental.*",
                      "FLAGCX_CI_MPIRUN": str(launcher),
                      "FLAGCX_CI_LOG_DIR": str(root / "logs"),

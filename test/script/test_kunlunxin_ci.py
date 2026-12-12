@@ -13,7 +13,7 @@ import yaml
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HANDLER = REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
+HANDLER = REPO_ROOT / ".github/scripts/ci/kunlunxin/run_kunlunxin_workload.sh"
 
 
 def load_kunlunxin_ignore_config():
@@ -34,7 +34,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             **os.environ,
             "FLAGCX_CI_IGNORE_TEST": json.dumps(config),
         }
-        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        helper = REPO_ROOT / ".github/scripts/common/ignore_test.py"
         s16 = subprocess.run(
             [sys.executable, str(helper), "case", "device_api_unified_ir", "S16"],
             env=env, check=True, capture_output=True, text=True,
@@ -70,11 +70,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                        extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            ci = root / ".github/scripts/ci"
+            ci = root / ".github/scripts/common"
             ci.mkdir(parents=True)
             for name in ("run_unit_test.sh", "filter_supplemental_tests.sh",
                          "ignore_test.py", "timeouts.sh"):
-                shutil.copyfile(REPO_ROOT / ".github/scripts/ci" / name, ci / name)
+                shutil.copyfile(REPO_ROOT / ".github/scripts/common" / name, ci / name)
             symmem_script = root / "test/script/symmem_test.sh"
             symmem_script.parent.mkdir(parents=True)
             shutil.copyfile(REPO_ROOT / "test/script/symmem_test.sh", symmem_script)
@@ -283,7 +283,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             **os.environ,
             "FLAGCX_CI_IGNORE_TEST": json.dumps(config),
         }
-        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        helper = REPO_ROOT / ".github/scripts/common/ignore_test.py"
         for suite, phase in skipped_phases:
             if (suite, phase) not in {
                 ("rma", "rma-mpi"),
@@ -337,10 +337,10 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
     def test_other_platform_build_hook_receives_directory_and_make_arguments(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            scripts = root / ".github/scripts/ci"
+            scripts = root / ".github/scripts/common"
             scripts.mkdir(parents=True)
             for name in ("run_unit_test.sh", "filter_supplemental_tests.sh", "ignore_test.py", "timeouts.sh"):
-                shutil.copyfile(REPO_ROOT / ".github/scripts/ci" / name, scripts / name)
+                shutil.copyfile(REPO_ROOT / ".github/scripts/common" / name, scripts / name)
             (scripts / "run_with_timeout.sh").write_text('#!/bin/bash\n"$@"\n')
             (scripts / "run_with_timeout.sh").chmod(0o755)
             platform = root / "metax.sh"
@@ -381,13 +381,13 @@ class KunlunXinWorkloadTest(unittest.TestCase):
     def run_workload(self, workload, *, sdk=True, make_status=0):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            scripts = root / ".github/scripts/ci"
+            scripts = root / ".github/scripts/common"
             scripts.mkdir(parents=True)
             handler = scripts / HANDLER.name
             shutil.copyfile(HANDLER, handler)
-            shutil.copyfile(REPO_ROOT / ".github/scripts/ci/timeouts.sh", scripts / "timeouts.sh")
+            shutil.copyfile(REPO_ROOT / ".github/scripts/common/timeouts.sh", scripts / "timeouts.sh")
             (scripts / "run_with_timeout.sh").write_text('#!/bin/bash\nexec "$@"\n')
-            shutil.copyfile(REPO_ROOT / ".github/scripts/ci/ignore_test.py",
+            shutil.copyfile(REPO_ROOT / ".github/scripts/common/ignore_test.py",
                             scripts / "ignore_test.py")
             (root / "platform.sh").write_text(
                 "FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_KUNLUNXIN=1)\n"
@@ -409,7 +409,7 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             (scripts / "run_mpi_with_timeout.sh").chmod(0o755)
             torch_script = root / "test/script/torch_api_test.sh"
             torch_script.parent.mkdir(parents=True)
-            helper = root / ".github/scripts/ci/ignore_test.py"
+            helper = root / ".github/scripts/common/ignore_test.py"
             torch_script.write_text(
                 f'ops=$("{sys.executable}" "{helper}" torch homogeneous)\n'
                 '[[ " $ops " != *" gather "* ]] || export FLAGCX_TORCH_SKIP_GATHER=1\n'

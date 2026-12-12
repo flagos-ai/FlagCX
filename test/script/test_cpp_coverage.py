@@ -9,9 +9,9 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-COLLECTOR = REPO_ROOT / ".github/scripts/ci/collect_cpp_coverage.py"
-AGGREGATOR = REPO_ROOT / ".github/scripts/ci/aggregate_cpp_coverage.py"
-FILTER_SCRIPT = REPO_ROOT / ".github/scripts/ci/filter_supplemental_tests.sh"
+COLLECTOR = REPO_ROOT / ".github/scripts/common/collect_cpp_coverage.py"
+AGGREGATOR = REPO_ROOT / ".github/scripts/common/aggregate_cpp_coverage.py"
+FILTER_SCRIPT = REPO_ROOT / ".github/scripts/common/filter_supplemental_tests.sh"
 HAS_GCOV_TOOLCHAIN = all(shutil.which(command) for command in ("g++", "gcov"))
 
 
@@ -37,7 +37,7 @@ class SupplementalFilterTest(unittest.TestCase):
     def test_only_production_library_receives_coverage_instrumentation(self):
         project_makefile = (REPO_ROOT / "Makefile").read_text()
         test_makefile = (REPO_ROOT / "test/make.inc").read_text()
-        runner = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        runner = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         self.assertIn("HOST_CXXFLAGS += --coverage -O0", project_makefile)
         self.assertNotIn("CXXFLAGS += --coverage", test_makefile)
         self.assertIn("FLAGCX_CI_PROJECT_MAKE_ARGS+=(FLAGCX_COVERAGE=1)", runner)
@@ -45,7 +45,7 @@ class SupplementalFilterTest(unittest.TestCase):
         self.assertIn("--gtest_filter='CoverageSupplemental.*'", runner)
 
     def test_weekly_workflow_runs_platform_suite_artifacts(self):
-        workflow = (REPO_ROOT / ".github/workflows/cpp-coverage.yml").read_text()
+        workflow = (REPO_ROOT / ".github/workflows/coverage.yml").read_text()
         self.assertIn("'0 18 * * 6'", workflow)
         self.assertIn("workflow_dispatch:", workflow)
         self.assertIn("cpp_coverage: true", workflow)

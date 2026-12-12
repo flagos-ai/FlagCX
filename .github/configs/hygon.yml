@@ -6,8 +6,8 @@ display_name: Hygon DCU Tests
 paths_watch:
   - .github/configs/hygon.yml
   - .github/scripts/set_env/hygon.sh
-  - .github/scripts/ci/run_hygon_workload.sh
-  - .github/scripts/ci/run_hygon_perf_experimental.sh
+  - .github/scripts/ci/hygon/**
+  - .github/docker/hygon/Dockerfile
   - flagcx/adaptor/device/duhip_adaptor.cc
   - flagcx/adaptor/ccl/durccl_adaptor.cc
   - flagcx/adaptor/kernel/du/**/*
@@ -22,45 +22,56 @@ paths_watch:
 # contains a working HCOLL or an Open MPI build without that dependency.
 ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:hygon-dev-fixed-20260912
 
+device_types:
+  - hygon
+
 runner_labels:
   - hg-8g-cicd-flagcx
 
-docker_volumes:
+container_volumes:
   - /usr/local/hyhal:/opt/hyhal:ro
   # The SHCA provider uses this host directory and control node when opening
   # the HCA from inside the explicitly managed CI container.
   - /var/log/shca:/var/log/shca
 
-docker_options:
-  - --network=host
-  - --ipc=host
-  - --privileged=true
-  - --shm-size=100gb
-  - --ulimit=memlock=-1
-  - --ulimit=stack=67108864
-  - --ulimit=nofile=65535:65535
-  - --device=/dev/kfd
-  - --device=/dev/dri
-  - --device=/dev/shca-ioctl
-  - --mount=type=bind,src=/dev/infiniband,dst=/dev/infiniband
-  - --mount=type=bind,src=/sys/class/infiniband,dst=/sys/class/infiniband,readonly
-  - --mount=type=bind,src=/sys/class/infiniband_verbs,dst=/sys/class/infiniband_verbs,readonly
-  - --group-add=video
-  - --env=PLATFORM=hygon
-  - --env=FLAGCX_ADAPTOR=du
-set_env: .github/scripts/set_env/hygon.sh
+container_options: >-
+  --network=host --ipc=host --privileged=true --shm-size=100gb --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --device=/dev/kfd --device=/dev/dri --device=/dev/shca-ioctl --mount=type=bind,src=/dev/infiniband,dst=/dev/infiniband --mount=type=bind,src=/sys/class/infiniband,dst=/sys/class/infiniband,readonly --mount=type=bind,src=/sys/class/infiniband_verbs,dst=/sys/class/infiniband_verbs,readonly --group-add=video --env=PLATFORM=hygon --env=FLAGCX_ADAPTOR=du
+setup_script: .github/scripts/set_env/hygon.sh
 
-unit_test_suites:
-  - adaptor
-  - core
-  - device_api
-  - device_api_host
-  - device_api_unified_ir
-  - p2p
-  - rma
-  - runner
-  - service
-  - symmem
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: adaptor
+        path: test/unittest/adaptor/
+        description: Adaptor unit tests
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+      - name: device_api
+        path: test/unittest/device_api/
+        description: Device api unit tests
+      - name: device_api_host
+        path: test/unittest/device_api/
+        description: Device api host unit tests
+      - name: device_api_unified_ir
+        path: test/unittest/device_api/
+        description: Device api unified ir unit tests
+      - name: p2p
+        path: test/unittest/p2p/
+        description: P2p unit tests
+      - name: rma
+        path: test/unittest/rma/
+        description: Rma unit tests
+      - name: runner
+        path: test/unittest/runner/
+        description: Runner unit tests
+      - name: service
+        path: test/unittest/service/
+        description: Service unit tests
+      - name: symmem
+        path: test/unittest/symmem/
+        description: Symmem unit tests
 
 # Platform exclusions; every entry must document its reason.
 ignore_test:

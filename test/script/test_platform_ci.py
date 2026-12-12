@@ -47,23 +47,23 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 else:
                     self.assertTrue(ignore_config)
         for filename in (
-            "test.yml",
-            "torch-api-test.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
             "unit_tests_common.yml",
         ):
             workflow = (REPO_ROOT / ".github/workflows" / filename).read_text()
             self.assertIn("FLAGCX_CI_IGNORE_TEST:", workflow)
-        loader = (REPO_ROOT / ".github/scripts/ci/load_platform_config.rb").read_text()
+        loader = (REPO_ROOT / ".github/scripts/common/load_platform_config.rb").read_text()
         self.assertIn('"ignore_test"', loader)
         container_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
+            REPO_ROOT / ".github/scripts/common/run_hardware_container.sh"
         ).read_text()
         self.assertIn("FLAGCX_CI_IGNORE_TEST", container_runner)
 
     def test_kunlunxin_workloads_use_job_containers(self):
         for filename, job_name, workload in (
-            ("test.yml", "perf-test-kunlunxin", "perf"),
-            ("torch-api-test.yml", "torch-api-test-kunlunxin", "torch-api"),
+            ("performance_tests_common.yml", "perf-test-kunlunxin", "perf"),
+            ("torch_api_tests_common.yml", "torch-api-test-kunlunxin", "torch-api"),
         ):
             with self.subTest(job=job_name):
                 workflow = yaml.safe_load(
@@ -81,8 +81,8 @@ class PlatformCiRegressionTest(unittest.TestCase):
     def test_kunlunxin_checkout_trusts_workspace_before_checkout(self):
         for filename, job in (
             ("unit_tests_common.yml", "kunlunxin_unit_test"),
-            ("test.yml", "perf-test-kunlunxin"),
-            ("torch-api-test.yml", "torch-api-test-kunlunxin"),
+            ("performance_tests_common.yml", "perf-test-kunlunxin"),
+            ("torch_api_tests_common.yml", "torch-api-test-kunlunxin"),
         ):
             with self.subTest(job=job):
                 workflow = yaml.safe_load(
@@ -108,9 +108,9 @@ class PlatformCiRegressionTest(unittest.TestCase):
     def test_platform_submodule_checkouts_use_retry_script(self):
         cases = (
             ("unit_tests_common.yml", "unit_test", "Checkout code"),
-            ("test.yml", "perf-test-experimental-cuda", "Checkout Code"),
-            ("test.yml", "perf-test-cuda", "Checkout Code"),
-            ("torch-api-test.yml", "torch-api-test-cuda", "Checkout Code"),
+            ("performance_tests_common.yml", "perf-test-experimental-cuda", "Checkout Code"),
+            ("performance_tests_common.yml", "perf-test-cuda", "Checkout Code"),
+            ("torch_api_tests_common.yml", "torch-api-test-cuda", "Checkout Code"),
         )
         for filename, job_name, checkout_name in cases:
             with self.subTest(job=job_name):
@@ -125,7 +125,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 retry = next(i for i, step in enumerate(steps)
                              if step.get("name") == retry_name)
                 self.assertLess(checkout, retry)
-                self.assertIn("bash .github/scripts/ci/checkout_submodules.sh", steps[retry]["run"])
+                self.assertIn("bash .github/scripts/common/checkout_submodules.sh", steps[retry]["run"])
                 self.assertNotIn("path", steps[checkout]["with"])
                 if job_name == "unit_test":
                     self.assertIn("set -euo pipefail", steps[retry]["run"])
@@ -139,7 +139,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
         )
 
     def test_backend_phase_skips_follow_platform_setup(self):
-        runner = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        runner = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         helper = "flagcx_ci_phase_supported() {" + runner.split(
             "flagcx_ci_phase_supported() {", 1
         )[1].split("\n}", 1)[0] + "\n}\n"
@@ -204,7 +204,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertEqual({key for key, value in phases.items()
                           if value.get("when") == {"FLAGCX_CI_HAS_RDMA": "0"}},
                          expected)
-        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        helper = REPO_ROOT / ".github/scripts/common/ignore_test.py"
         for rdma, should_skip in (("0", True), ("1", False)):
             for suite, phase in sorted(expected):
                 with self.subTest(rdma=rdma, suite=suite, phase=phase):
@@ -217,7 +217,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                     self.assertEqual(bool(result.stdout.strip()), should_skip)
 
     def test_ignore_helper_resolves_platform_from_adaptor(self):
-        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        helper = REPO_ROOT / ".github/scripts/common/ignore_test.py"
         env = {key: value for key, value in os.environ.items()
                if key not in ("FLAGCX_CI_IGNORE_TEST", "FLAGCX_CI_PLATFORM")}
         result = subprocess.run(
@@ -235,12 +235,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("MUSA advertises neither", result.stdout)
 
     def test_unit_runner_sets_platform_from_environment_script_name(self):
-        runner = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        runner = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         self.assertIn('platform_from_script=$(basename "$SET_ENV_SCRIPT" .sh)', runner)
         self.assertIn('export FLAGCX_CI_PLATFORM="${FLAGCX_CI_PLATFORM:-$platform_from_script}"', runner)
 
     def test_run_override_distinguishes_completion_failure_and_real_skip(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run = source[source.index("run_suite() {"):
                      source.index("\nrun_supplemental_unit_tests() {")]
         report = source[source.index("flagcx_ci_report_skipped_suite() {"):
@@ -293,7 +293,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "}\n"
             )
             result = subprocess.run(
-                ["bash", str(REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"),
+                ["bash", str(REPO_ROOT / ".github/scripts/common/run_unit_test.sh"),
                  str(env_script), "device_api"],
                 cwd=REPO_ROOT,
                 env={**os.environ, "GITHUB_WORKSPACE": str(REPO_ROOT)},
@@ -305,7 +305,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
 
     def test_kunlunxin_job_container_provides_host_namespace_mount(self):
         result = subprocess.run(
-            ["ruby", ".github/scripts/ci/load_platform_config.rb", "kunlunxin"],
+            ["ruby", ".github/scripts/common/load_platform_config.rb", "kunlunxin"],
             cwd=REPO_ROOT,
             env={k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"},
             capture_output=True,
@@ -331,7 +331,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"
         ).read_text()
         runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         self.assertIn("flagcx_ci_find_xpu_toolchain", env_script)
         self.assertIn("FLAGCX_CI_XPU_TOOLCHAIN_AVAILABLE=0", env_script)
@@ -351,11 +351,11 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn('    kernel)', runner)
         self.assertIn('"$MPI_RUNNER" --allow-run-as-root', runner)
 
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         self.assertIn("perf-test-kunlunxin:", perf_workflow)
         self.assertIn("kunlunxin perf", perf_workflow)
         handler = (
-            REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/kunlunxin/run_kunlunxin_workload.sh"
         ).read_text()
         self.assertIn("run_host_perf_suite.sh\" homogeneous", handler)
         self.assertIn("KunlunXin heterogeneous perf skipped", handler)
@@ -371,7 +371,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 self.assertIn("FLAGCX_CI_RUNNER_NP=4", source)
                 self.assertIn("export NP=4", source)
 
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_script = (REPO_ROOT / "test/script/torch_api_test.sh").read_text()
         device_makefile = (
             REPO_ROOT / "test/unittest/device_api/Makefile"
@@ -676,7 +676,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
     def _run_platform_matrix(
         self, event_name, changed_files="", configs_dir=None
     ):
-        script = REPO_ROOT / ".github/scripts/ci/resolve_ci_matrix.rb"
+        script = REPO_ROOT / ".github/scripts/common/resolve_ci_matrix.rb"
         config_path = configs_dir or REPO_ROOT / ".github/configs"
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -784,7 +784,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             )
 
     def test_main_unit_tests_have_one_automatic_entry_point(self):
-        unit_workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
+        unit_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         unit_trigger = unit_workflow[: unit_workflow.index("\njobs:")]
 
         self.assertIn("      - main", unit_trigger)
@@ -808,7 +808,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         submodules = checkout.index("      - name: Checkout submodules with retries")
         workload = checkout.index("      - name: Run unit-test suite in host-managed container")
         self.assertLess(submodules, workload)
-        self.assertIn("bash .github/scripts/ci/checkout_submodules.sh", checkout)
+        self.assertIn("bash .github/scripts/common/checkout_submodules.sh", checkout)
         self.assertIn("FLAGCX_CI_DOCKER_ARGS:", workflow)
         self.assertIn("outputs.docker_args", workflow)
         self.assertIn("run_hardware_container.sh", workflow)
@@ -970,8 +970,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         cuda_env = (
             REPO_ROOT / ".github/scripts/set_env/cuda.sh"
         ).read_text()
-        self.assertIn("  - adaptor", cuda_config)
-        self.assertNotIn("  - ibuc", cuda_config)
+        cuda_groups = yaml.safe_load(cuda_config)["test_matrix"]["unit"]["groups"]
+        self.assertIn("adaptor", [group["name"] for group in cuda_groups])
+        self.assertNotIn("ibuc", [group["name"] for group in cuda_groups])
         self.assertNotIn("ibuc)", cuda_env)
         self.assertIn("FLAGCX_CI_ENABLE_IBUC=1", cuda_env)
 
@@ -982,7 +983,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("FLAGCX_CI_ENABLE_IBUC=1", ppu_env)
 
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         adaptor_case = unit_runner[unit_runner.index("    adaptor)") :]
         adaptor_case = adaptor_case[: adaptor_case.index("    core|service)")]
@@ -1017,12 +1018,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             REPO_ROOT / "test/script/symmem_test.sh"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
 
-        suites = cuda_config[cuda_config.index("unit_test_suites:") :]
-        self.assertIn("  - rma", suites)
-        self.assertIn("  - symmem", suites)
+        suites = [group["name"] for group in yaml.safe_load(cuda_config)["test_matrix"]["unit"]["groups"]]
+        self.assertIn("rma", suites)
+        self.assertIn("symmem", suites)
         self.assertIn('"$BUILD_BIN/symmem_mpi_tests"', symmem_runner)
         self.assertIn('run-mpi-net', unit_runner)
 
@@ -1030,12 +1031,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         cuda_config = (REPO_ROOT / ".github/configs/cuda.yml").read_text()
         cuda_env = (REPO_ROOT / ".github/scripts/set_env/cuda.sh").read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         kernel_makefile = (REPO_ROOT / "test/kernel/nvidia/Makefile").read_text()
 
-        suites = cuda_config[cuda_config.index("unit_test_suites:") :]
-        self.assertIn("  - device_traits", suites)
+        suites = [group["name"] for group in yaml.safe_load(cuda_config)["test_matrix"]["unit"]["groups"]]
+        self.assertIn("device_traits", suites)
         self.assertIn(
             "device_api|device_api_unified_ir|device_traits)",
             cuda_env,
@@ -1050,7 +1051,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
 
     def test_ascend_p2p_write_runs_in_default_and_shared_engines(self):
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         ascend_env = (
             REPO_ROOT / ".github/scripts/set_env/ascend.sh"
@@ -1136,7 +1137,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("offsetof(struct flagcxIbSendFifo, idx) == 56", common)
 
     def test_automatic_hardware_ci_uses_enabled_platforms_and_suites(self):
-        matrix_loader = REPO_ROOT / ".github/scripts/ci/load_platform_matrix.rb"
+        matrix_loader = REPO_ROOT / ".github/scripts/common/load_platform_matrix.rb"
         result = subprocess.run(
             [
                 "ruby",
@@ -1167,7 +1168,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 [platform],
             )
         unit_workflow = (
-            REPO_ROOT / ".github/workflows/unit-test.yml"
+            REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text()
         common_unit_workflow = (
             REPO_ROOT / ".github/workflows/unit_tests_common.yml"
@@ -1296,17 +1297,11 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ],
         }
         for platform, expected in expected_suites.items():
-            config = (
-                REPO_ROOT / f".github/configs/{platform}.yml"
-            ).read_text()
-            suites = config[config.index("unit_test_suites:") :]
-            suites = suites.split("ignore_test:", 1)[0]
+            config = yaml.safe_load(
+                (REPO_ROOT / f".github/configs/{platform}.yml").read_text()
+            )
             self.assertEqual(
-                [
-                    line.strip().removeprefix("- ")
-                    for line in suites.splitlines()[1:]
-                    if line.strip().startswith("- ")
-                ],
+                [group["name"] for group in config["test_matrix"]["unit"]["groups"]],
                 expected,
                 platform,
             )
@@ -1364,16 +1359,16 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertFalse((REPO_ROOT / "test/unittest/device").exists())
         self.assertNotIn("flagcx_ci_run_suite_override", ascend_env)
         self.assertIn("check_ascend_pci_runtime.py", ascend_env)
-        shared_runner = (REPO_ROOT / '.github/scripts/ci/run_unit_test.sh').read_text()
+        shared_runner = (REPO_ROOT / '.github/scripts/common/run_unit_test.sh').read_text()
         self.assertIn('bash "$PROJECT_ROOT/test/script/symmem_test.sh"', shared_runner)
         self.assertIn('run-mpi-ipc', shared_runner)
         self.assertIn('run-mpi-net', shared_runner)
         self.assertIn('run_ascend_runner_mpi.sh', shared_runner)
 
         for workflow_name in (
-            "test.yml",
-            "torch-api-test.yml",
-            "format-check.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
+            "lint.yml",
         ):
             workflow = (
                 REPO_ROOT / f".github/workflows/{workflow_name}"
@@ -1384,18 +1379,18 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             self.assertNotIn("pull_request.number != 658", workflow)
 
     def test_reference_platform_coverage_is_explicit(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_workflow = (
-            REPO_ROOT / ".github/workflows/torch-api-test.yml"
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml"
         ).read_text()
         hygon_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_hygon_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/hygon/run_hygon_workload.sh"
         ).read_text()
         ascend_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_ascend_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/ascend/run_ascend_workload.sh"
         ).read_text()
         metax_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_metax_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/metax/run_metax_workload.sh"
         ).read_text()
         self.assertIn("hygon perf", perf_workflow)
         self.assertIn('"$perf_runner" homogeneous "$perf_bin"', hygon_handler)
@@ -1404,7 +1399,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('run_host_perf_suite.sh" heterogeneous "$perf_bin"', metax_handler)
         self.assertIn("mthreads perf", perf_workflow)
         mthreads_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_mthreads_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/mthreads/run_mthreads_workload.sh"
         ).read_text()
         self.assertIn('"$perf_runner" homogeneous "$perf_bin"', mthreads_handler)
         self.assertIn('"$perf_runner" heterogeneous "$perf_bin"', mthreads_handler)
@@ -1449,7 +1444,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 for entry in ignored_phases
             ), f"{suite} MPI must remain enabled after removing its override")
 
-        shared_runner = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        shared_runner = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         self.assertIn("    rma)", shared_runner)
         self.assertIn("    runner)", shared_runner)
         self.assertIn("    symmem)", shared_runner)
@@ -1459,9 +1454,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("HcclGetCommAsyncError(comm->base, &hcclAsyncError)", hccl_adaptor)
 
     def test_perf_and_torch_jobs_use_platform_configured_images(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_workflow = (
-            REPO_ROOT / ".github/workflows/torch-api-test.yml"
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml"
         ).read_text()
         for workflow, workload in (
             (perf_workflow, "perf"),
@@ -1471,7 +1466,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             for platform in ("cuda", "metax", "hygon", "ppu", "ascend"):
                 with self.subTest(workload=workload, platform=platform):
                     self.assertIn(
-                        f"ruby .github/scripts/ci/load_platform_config.rb {platform}",
+                        f"ruby .github/scripts/common/load_platform_config.rb {platform}",
                         workflow,
                     )
                     self.assertIn(
@@ -1520,28 +1515,28 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
 
         for platform in ("cuda", "metax", "hygon", "ppu"):
             handler = (
-                REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh"
+                REPO_ROOT / f".github/scripts/ci/{platform}/run_{platform}_workload.sh"
             ).read_text()
             self.assertIn('source "$project_root/$FLAGCX_CI_SET_ENV"', handler)
         cuda_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_cuda_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/cuda/run_cuda_workload.sh"
         ).read_text()
         self.assertIn(
-            'source "$project_root/.github/scripts/ci/run_cuda_perf_experimental.sh"',
+            'source "$project_root/.github/scripts/ci/cuda/run_cuda_perf_experimental.sh"',
             cuda_handler,
         )
         ppu_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_ppu_workload.sh"
+            REPO_ROOT / ".github/scripts/ci/ppu/run_ppu_workload.sh"
         ).read_text()
         self.assertIn(
-            'source "$project_root/.github/scripts/ci/run_ppu_perf_experimental.sh"',
+            'source "$project_root/.github/scripts/ci/ppu/run_ppu_perf_experimental.sh"',
             ppu_handler,
         )
 
     def test_experimental_p2p_perf_keeps_write_and_runs_shared_read(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         experimental_perf = (
-            REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
+            REPO_ROOT / ".github/scripts/ci/cuda/run_cuda_perf_experimental.sh"
         ).read_text()
         self.assertIn("cuda perf-test-experimental", perf_workflow)
         self.assertNotIn('run_host_perf_suite.sh" homogeneous "$perf_bin"', experimental_perf)
@@ -1562,7 +1557,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
 
     def test_rma_visibility_conformance_covers_supported_routes_and_policies(self):
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         rma_makefile = (REPO_ROOT / "test/unittest/rma/Makefile").read_text()
         rma_case = unit_runner[unit_runner.index("    rma)") :]
@@ -1659,7 +1654,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             REPO_ROOT / ".github/workflows/unit_tests_common.yml"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         self.assertNotIn("    container:\n      image:", unit_workflow.split("  unit_test_enflame:\n", 1)[0])
         enflame_job = unit_workflow.split("  unit_test_enflame:\n", 1)[1].split(
@@ -1671,13 +1666,13 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertEqual(enflame_job.count("name: cpp-coverage-"), 1)
         self.assertIn("run_hardware_container.sh", unit_workflow)
         hardware_launcher = (
-            REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
+            REPO_ROOT / ".github/scripts/common/run_hardware_container.sh"
         ).read_text()
         self.assertIn('if [[ "$platform" == "ascend" ]]; then', hardware_launcher)
         self.assertIn('flock --exclusive --wait "${lock_timeout%s}" 9', hardware_launcher)
         self.assertIn('docker container run --rm', hardware_launcher)
         config_loader = (
-            REPO_ROOT / ".github/scripts/ci/load_platform_config.rb"
+            REPO_ROOT / ".github/scripts/common/load_platform_config.rb"
         ).read_text()
         self.assertIn('"docker_args" => docker_args.join("\\n")', config_loader)
         self.assertIn("container_options", config_loader)
@@ -1720,7 +1715,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("flagcx_ci_run_suite_override", mthreads_env)
 
     def test_mthreads_rma_empty_visibility_is_failure(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -1738,7 +1733,7 @@ export FLAGCX_CI_IGNORE_TEST='{}'
 TEST_FIXTURE_ROOT=$2
 mkdir -p "$TEST_FIXTURE_ROOT/build"
 TEST_RUNNER=run_test
-MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
+MPI_RUNNER="$PROJECT_ROOT/.github/scripts/common/run_with_timeout.sh"
 run_test() { "$@"; }
 mktemp() { command mktemp -d "$TEST_FIXTURE_ROOT/build/${2##*/}"; }
 flagcx_ci_require_rdma() { return 0; }
@@ -1763,7 +1758,7 @@ run_suite
             self.assertIn("visibility=1", result.stderr)
 
     def test_mthreads_rma_requires_each_case_on_each_rank(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -1849,7 +1844,7 @@ run_suite
 
     def test_symmem_runs_required_local_and_network_vmm_matrix(self):
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         symmem_runner = (
             REPO_ROOT / "test/script/symmem_test.sh"
@@ -1987,7 +1982,7 @@ run_suite
 
     def test_iluvatar_rma_visibility_runs_consumers_and_propagates_failures(self):
         source = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         run_suite = source[
             source.index("run_suite() {") :
@@ -2060,7 +2055,7 @@ run_suite
                     self.assertIn("visibility=23", result.stderr)
 
     def test_rma_visibility_consumer_capability_allows_enflame(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -2100,7 +2095,7 @@ run_suite
             REPO_ROOT / ".github/scripts/set_env/iluvatar.sh"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         ipc_test = (
             REPO_ROOT / "test/unittest/adaptor/coll_ipc_mem_handle.cpp"
@@ -2180,19 +2175,23 @@ run_suite
         net_stage = runner_case.index('FLAGCX_CI_MPI_LABEL="runner forced NET"')
         self.assertGreater(net_stage, hybrid_stage)
         self.assertIn('elif [[ "$platform_name" == iluvatar ]]', runner_case)
-        self.assertIn('ci/run_iluvatar_runner_mpi.sh', runner_case)
+        self.assertIn(
+            '.github/scripts/ci/iluvatar/run_iluvatar_runner_mpi.sh',
+            runner_case,
+        )
         self.assertIn('FLAGCX_CI_MPI_LABEL="runner forced NET multi-QP striping"', runner_case)
         self.assertIn('FLAGCX_CI_MPI_LABEL="runner $platform_name PXN four-rank"', runner_case)
 
         for platform in ("cuda", "metax", "hygon", "ppu"):
-            config = (
-                REPO_ROOT / f".github/configs/{platform}.yml"
-            ).read_text()
+            config = yaml.safe_load(
+                (REPO_ROOT / f".github/configs/{platform}.yml").read_text()
+            )
+            groups = config["test_matrix"]["unit"]["groups"]
             source = (
                 REPO_ROOT / f".github/scripts/set_env/{platform}.sh"
             ).read_text()
             if platform != "hygon":
-                self.assertIn("  - symmem", config)
+                self.assertIn("symmem", [group["name"] for group in groups])
             self.assertIn("FLAGCX_CI_NODE1_MPI_ARGS=(", source)
             self.assertIn("FLAGCX_CI_NODE2_MPI_ARGS=(", source)
 
@@ -2602,7 +2601,7 @@ run_suite
             REPO_ROOT / "test/unittest/runner/main_mpi.cpp"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         ppu_env = (
             REPO_ROOT / ".github/scripts/set_env/ppu.sh"
@@ -2661,7 +2660,7 @@ run_suite
 
     def test_p2p_ci_runs_write_only_engine_coverage(self):
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         p2p_makefile = (
             REPO_ROOT / "test/unittest/p2p/Makefile"
@@ -2764,7 +2763,7 @@ run_suite
         self.assertIn("if (runnerTransportFailureObserved)", runner)
 
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         runner_case = unit_runner[unit_runner.index("    runner)") :]
         runner_case = runner_case[: runner_case.index("    symmem)")]
@@ -2781,11 +2780,11 @@ run_suite
         self.assertIn('FLAGCX_CI_RUNNER_BYTES=1048576', runner_case)
         self.assertNotIn("UniRunnerDagAlgorithmsRejectOuterGroup", runner_case)
         cuda_experimental = (
-            REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
+            REPO_ROOT / ".github/scripts/ci/cuda/run_cuda_perf_experimental.sh"
         ).read_text()
-        self.assertIn('source "$project_root/.github/scripts/ci/run_unirunner_perf_experimental.sh"', cuda_experimental)
+        self.assertIn('source "$project_root/.github/scripts/common/run_unirunner_perf_experimental.sh"', cuda_experimental)
         common_experimental = (
-            REPO_ROOT / ".github/scripts/ci/run_unirunner_perf_experimental.sh"
+            REPO_ROOT / ".github/scripts/common/run_unirunner_perf_experimental.sh"
         ).read_text()
         self.assertIn("UniRunnerDagAlgorithmsRejectOuterGroup", common_experimental)
         self.assertIn("FlagCXCollTest.AllGatherInsideGroup", common_experimental)
@@ -2889,7 +2888,7 @@ run_suite
             )
 
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         rma_case = unit_runner[
             unit_runner.index("    rma)\n") :
@@ -2929,7 +2928,7 @@ run_suite
             REPO_ROOT / "test/unittest/core/Makefile"
         ).read_text()
         unit_runner = (
-            REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
+            REPO_ROOT / ".github/scripts/common/run_unit_test.sh"
         ).read_text()
         transport_test = (
             REPO_ROOT
@@ -2945,10 +2944,11 @@ run_suite
         core_case = core_case[: core_case.index("    rma)")]
         self.assertIn('make -C "$suite_dir" run-unit', core_case)
         for platform in ("cuda", "metax", "ppu"):
-            config = (
-                REPO_ROOT / f".github/configs/{platform}.yml"
-            ).read_text()
-            self.assertIn("  - core", config, platform)
+            config = yaml.safe_load(
+                (REPO_ROOT / f".github/configs/{platform}.yml").read_text()
+            )
+            groups = config["test_matrix"]["unit"]["groups"]
+            self.assertIn("core", [group["name"] for group in groups], platform)
 
         self.assertIn(
             "OutOfOrderRequestsAdvanceOnlyContiguousPrefix", transport_test
@@ -2989,10 +2989,11 @@ run_suite
         )
         self.assertIn("maxConcurrentDomains", coll_proxy_test)
 
-        cuda_config = (
-            REPO_ROOT / ".github/configs/cuda.yml"
-        ).read_text()
-        self.assertIn("  - device_api_host", cuda_config)
+        cuda_config = yaml.safe_load(
+            (REPO_ROOT / ".github/configs/cuda.yml").read_text()
+        )
+        cuda_groups = cuda_config["test_matrix"]["unit"]["groups"]
+        self.assertIn("device_api_host", [group["name"] for group in cuda_groups])
         cleanup_test = (
             REPO_ROOT
             / "test/unittest/device_api/test_dev_comm_cleanup.cpp"
@@ -3078,13 +3079,13 @@ run_suite
         self.assertIn("build/bin/kernel_unit_tests", result.stdout)
 
     def test_kernel_suite_is_not_dispatched(self):
-        run_unit = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        run_unit = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         self.assertNotIn("    kernel)", run_unit)
         for config in (REPO_ROOT / ".github/configs").glob("*.yml"):
             self.assertNotIn("\n  - kernel\n", config.read_text(), config.name)
 
     def test_runner_propagates_intermediate_command_failure(self):
-        run_unit = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        run_unit = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         self.assertNotIn("run_suite || suite_status=$?", run_unit)
         self.assertIn("set +e", run_unit)
         self.assertIn("run_suite", run_unit)
@@ -3130,7 +3131,7 @@ run_suite
         self.assertEqual(res_swallow.stdout.strip(), "0")
 
     def test_runner_platform_filters_and_capability_routing(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -3212,7 +3213,7 @@ run_suite
                         self.assertNotIn("--gtest_filter=", commands[stage])
 
     def test_runner_no_rdma_skip_preserves_prior_failures(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -3266,7 +3267,7 @@ printf 'suite_status=%s\n' "$status"
                     self.assertNotIn("Runner failures:", result.stderr)
 
     def test_enflame_symmem_vmm_capability_skips_remote_vmm_data(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         run_suite = source[
             source.index("run_suite() {") :
             source.index("\nrun_supplemental_unit_tests() {")
@@ -3310,7 +3311,7 @@ run_suite
         self.assertIn("VMM is unavailable", result.stdout)
 
     def test_enflame_rdma_phase_skips_preserve_local_coverage_and_failures(self):
-        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        source = (REPO_ROOT / ".github/scripts/common/run_unit_test.sh").read_text()
         newline = chr(10)
         run_suite = source[
             source.index("run_suite() {") :

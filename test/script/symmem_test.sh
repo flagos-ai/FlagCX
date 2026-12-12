@@ -6,8 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SYMMEM_DIR="$PROJECT_ROOT/test/unittest/symmem"
 BUILD_BIN="$SYMMEM_DIR/build/bin"
-MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_mpi_with_timeout.sh"
-TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
+MPI_RUNNER="$PROJECT_ROOT/.github/scripts/common/run_mpi_with_timeout.sh"
+TEST_RUNNER="$PROJECT_ROOT/.github/scripts/common/run_with_timeout.sh"
 
 export MPI_HOME="${MPI_HOME:-/usr/local/mpi}"
 export PATH="$MPI_HOME/bin:$PATH"
@@ -82,7 +82,7 @@ publish_lifecycle_xml() {
 trap publish_lifecycle_xml EXIT
 FLAGCX_CI_MPI_LABEL="symmem bootstrap lifetime" \
   "$MPI_RUNNER" -np 4 --allow-run-as-root \
-    bash "$PROJECT_ROOT/.github/scripts/ci/run_gtest_rank_xml.sh" "$lifecycle_xml" \
+    bash "$PROJECT_ROOT/.github/scripts/common/run_gtest_rank_xml.sh" "$lifecycle_xml" \
     "$BUILD_BIN/symmem_mpi_tests" --gtest_filter=IpcFinalizeBootstrapTest.* || test_status=$?
 reports=("$lifecycle_xml"/rank-*.xml)
 if [[ ! -f "${reports[0]}" || ${#reports[@]} -ne 4 ]]; then
@@ -90,7 +90,7 @@ if [[ ! -f "${reports[0]}" || ${#reports[@]} -ne 4 ]]; then
   if ((test_status == 0)); then test_status=1; fi
 else
   lifecycle_check_status=0
-  python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
+  python3 "$PROJECT_ROOT/.github/scripts/common/check_required_gtests.py" \
     --case IpcFinalizeBootstrapTest.EmptyRanksAndDelayedImporterJoinBeforeRelease \
     --case IpcFinalizeBootstrapTest.FailedImporterKeepsAllExportersUntilCommonRetry \
     --case IpcFinalizeBootstrapTest.DeviceSelectionFailureIsAgreedBeforeAnyClose \
@@ -115,7 +115,7 @@ FLAGCX_CI_MPI_LABEL="symmem IPC local" \
     --gtest_filter=-SymMemTest.CrossGpuReadViaPeerPtr:SymMemTest.CrossGpuWriteViaPeerPtr:SymMemTest.HybridLocalAndRemoteAccess:IpcFinalizeBootstrapTest.*:CoverageSupplemental.* || test_status=$?
 
 echo ""
-vmm_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
+vmm_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/common/ignore_test.py" \
   phase symmem vmm-local-and-remote-without-net)
 if [[ "${FLAGCX_CI_SYMMEM_VMM_SUPPORTED:-1}" != 1 && -z "$vmm_skip_reason" ]]; then
   vmm_skip_reason="VMM is unavailable on this runtime"
@@ -166,7 +166,7 @@ elif [[ -z "$vmm_skip_reason" && -n "${FLAGCX_ADAPTOR:-}" &&
     -x FLAGCX_CI_REQUIRE_PROVIDER_VMM=1 || untracked_status=$?
   if ((untracked_status != 0)); then
     if [[ "$FLAGCX_ADAPTOR" == nvidia ]]; then
-      bash "$PROJECT_ROOT/.github/scripts/ci/run_ipc_vmm_diagnostics.sh" \
+      bash "$PROJECT_ROOT/.github/scripts/common/run_ipc_vmm_diagnostics.sh" \
         "$BUILD_BIN/ipc_vmm_repro" \
         "${FLAGCX_CI_LOG_DIR:-$SYMMEM_DIR/build/results}/ipc-vmm-diagnostics" || \
         echo 'IPC reproducer diagnostics failed; retaining the original SymMem failure' >&2
