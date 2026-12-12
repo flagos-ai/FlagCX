@@ -2729,6 +2729,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return info;
       },
       py::arg("device") = 0);
+  m.def(
+      "_current_stream_info",
+      [](int index) {
+        auto device = c10::Device(flagcxTorchRuntime::deviceType(), index);
+        const auto stream = flagcxTorchRuntime::current(device);
+        const auto native = flagcxTorchRuntime::nativeHandle(stream);
+        py::dict info;
+        info["device"] = stream.device().str();
+        info["stream_id"] = stream.id();
+        info["native_handle"] = reinterpret_cast<uintptr_t>(native);
+        info["is_default"] =
+            stream == c10::Stream(c10::Stream::DEFAULT, device);
+        info["allows_null_default"] =
+            flagcxTorchRuntime::nullDefaultHandle(stream);
+        return info;
+      },
+      py::arg("device") = 0);
   m.def("createFlagcxBackend", &flagcxBackend::createFlagcxBackend);
   m.def("_abort_coalescing", [](c10::intrusive_ptr<Backend> backend) {
     auto *pg = dynamic_cast<flagcxBackend *>(backend.get());

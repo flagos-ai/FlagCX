@@ -1,4 +1,5 @@
 """Diagnostic for real Torch pool identity; requires the built FlagCX extension."""
+from contextlib import contextmanager, nullcontext
 import argparse
 import importlib
 import json
@@ -61,6 +62,19 @@ def probe(torch, extension, device, samples):
     }
 
 
+@contextmanager
+def measured_default_stream(extension, module, device):
+    # Some private-use modules only expose their current stream. A fresh
+    # worker can still measure it if c10 independently confirms its identity.
+    context = (module.stream(module.default_stream(device))
+               if hasattr(module, "default_stream") else nullcontext())
+    with context:
+        info = dict(extension._current_stream_info(device.index))
+        if info["device"] != str(device) or not info["is_default"]:
+            raise AssertionError(f"Unable to select the device's c10 default stream: {info}")
+        yield info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("vendor", "flagos"),
@@ -78,6 +92,9 @@ def main():
         print(getattr(torch, device.type).device_count())
         return
     report = probe(torch, extension, args.device, args.samples)
+    device = torch.device(report["device"])
+    with measured_default_stream(extension, getattr(torch, device.type), device) as info:
+        report["default_stream"] = info
     report.update(requested_backend=args.backend, compiled_backend=extension._torch_backend)
     print(json.dumps(report, sort_keys=True))
 

@@ -5,7 +5,7 @@ import os
 import sys
 from unittest import mock
 
-from runtime_contract_probe import load_runtime, probe
+from runtime_contract_probe import load_runtime, measured_default_stream, probe
 
 
 class RuntimeProbeTest(unittest.TestCase):
@@ -49,6 +49,26 @@ class RuntimeProbeTest(unittest.TestCase):
         log.read_text.return_value = "Flagcx timings - GLOO AllReduce: rank 0"
         with self.assertRaises(AssertionError):
             verify_allreduce_runner(log, "hybrid")
+
+    def test_default_measurement_keeps_native_zero_distinct_from_policy(self):
+        device = mock.Mock(index=1)
+        device.__str__ = mock.Mock(return_value="test:1")
+        module = mock.MagicMock()
+        extension = mock.Mock()
+        for allowed in (True, False):
+            extension._current_stream_info.return_value = dict(
+                device="test:1", stream_id=0, is_default=True, native_handle=0,
+                allows_null_default=allowed)
+            with measured_default_stream(extension, module, device) as info:
+                self.assertEqual(info["native_handle"], 0)
+                self.assertEqual(info["allows_null_default"], allowed)
+        self.assertEqual(module.stream.return_value.__exit__.call_count, 2)
+        for invalid in (dict(device="test:0", is_default=True),
+                        dict(device="test:1", is_default=False)):
+            extension._current_stream_info.return_value = invalid
+            with self.assertRaisesRegex(AssertionError, "default stream"):
+                with measured_default_stream(extension, object(), device):
+                    self.fail("Wrong current stream accepted")
 
     def test_reusable_pool(self):
         rows = [self.row(i % 4 + 1, i % 4 + 4097) for i in range(16)]

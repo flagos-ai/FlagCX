@@ -4,7 +4,6 @@ Run with torchrun. The C++ mock test covers injected errors and cleanup retry;
 this test checks actual device ordering, allocator pressure and framework use.
 """
 import argparse
-from contextlib import nullcontext
 from datetime import timedelta
 import gc
 import json
@@ -12,7 +11,7 @@ import os
 from pathlib import Path
 import re
 
-from runtime_contract_probe import ADAPTORS, load_runtime, probe
+from runtime_contract_probe import ADAPTORS, load_runtime, measured_default_stream, probe
 
 
 def check_coalesced_allreduce(torch, dist, inputs, expected, world):
@@ -141,21 +140,27 @@ def main():
     expected = world * (world + 1) / 2
     try:
         # Warm communicator initialization before either submission protocol.
-        iluvatar_vendor = args.backend == "vendor" and args.adaptor == "iluvatar"
-        warmup_stream = nullcontext()
-        if iluvatar_vendor:
-            default_stream = device_module.default_stream(device)
-            report["default_stream_native_handle"] = default_stream.cuda_stream
-            warmup_stream = device_module.stream(default_stream)
-        with warmup_stream:
+        with measured_default_stream(extension, device_module, device) as info:
+            report["default_stream"] = info
+            if not info["native_handle"] and not info["allows_null_default"]:
+                raise RuntimeError(f"Unqualified null default handle for {args.backend}/{args.adaptor}: {info}")
             warmup = torch.ones(1, device=device)
             dist.all_reduce(warmup, async_op=False)
-        device_module.synchronize()
-        if iluvatar_vendor and warmup.item() != world:
-            raise AssertionError("Synchronous warmup all-reduce produced the wrong sum")
+            if warmup.item() != world:
+                raise AssertionError("Default-stream all-reduce produced the wrong sum")
         if args.expect_runner:
             log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
             report["allreduce_runner"] = verify_allreduce_runner(log, args.expect_runner)
+        side = device_module.Stream(device=device)
+        with device_module.stream(side):
+            side_info = dict(extension._current_stream_info(local))
+            if side_info["is_default"] or not side_info["native_handle"] or side_info["device"] != str(device):
+                raise AssertionError(f"Invalid non-default caller stream: {side_info}")
+            value = torch.ones(1, device=device)
+            dist.all_reduce(value, async_op=False)
+            if (value + 1).item() != world + 1:
+                raise AssertionError("Side-stream synchronous result was not ordered")
+        report["side_stream"] = side_info
         dist.barrier(group=control)
         value = torch.full((4096,), rank + 1.0, device=device)
         work, submission_report = submit_allreduce(

@@ -981,6 +981,9 @@ if extension._torch_backend == "flagos":
     sys.modules["torch_fl"] = types.ModuleType("torch_fl")
 sys.modules["flagcx._C"] = extension
 import flagcx
+stream_info = extension._current_stream_info(source.device.index)
+assert stream_info["device"] == str(source.device)
+assert stream_info["is_default"] == (stream_info["stream_id"] == 0)
 assert os.path.samefile(flagcx.__file__, os.environ["FLAGCX_TEST_PACKAGE"])
 import torch
 pg = dist.ProcessGroup(0, 1)
@@ -1216,7 +1219,8 @@ int main(int argc, char **argv) {
       assert(lastAllreduceStream == flagcxTorchRuntime::nativeHandle(current));
     }
 #if !defined(FLAGCX_TORCH_BACKEND_FLAGOS) &&                                   \
-    (defined(USE_ILUVATAR_ADAPTOR) || defined(USE_NVIDIA_ADAPTOR))
+    (defined(USE_ILUVATAR_ADAPTOR) || defined(USE_NVIDIA_ADAPTOR) ||           \
+     defined(USE_AMD_ADAPTOR) || defined(USE_DU_ADAPTOR))
     // Inject the vendor encoding independently of the plugin's allowlist.
     exportNullHandle = true;
     currentStream = 0;
@@ -1238,6 +1242,25 @@ int main(int argc, char **argv) {
       assert(rejected && copies == beforeRejected);
     }
     exportNullHandle = false;
+#else
+    // Unsupported vendor and FlagOS builds must reject a null handle before
+    // touching the SDK, including when the current stream is the default.
+    flagcxDeviceHandle_t handle{};
+    assert(flagcxDeviceHandleInit(&handle) == flagcxSuccess);
+    auto context = std::make_shared<flagcxDeviceContext>(handle);
+    for (auto caller : {0, 31}) {
+      auto stream =
+          c10::Stream(c10::Stream::UNSAFE, values[0].device(), caller);
+      bool rejected = false;
+      try {
+        flagcxStreamSlot::create(stream, nullptr, context, true);
+      } catch (const c10::Error &error) {
+        rejected = std::string(error.what_without_backtrace())
+                       .find("Torch stream has no usable native handle") !=
+                   std::string::npos;
+      }
+      assert(rejected);
+    }
 #endif
     BarrierProbe syncBarrier;
     barrierProbe = &syncBarrier;

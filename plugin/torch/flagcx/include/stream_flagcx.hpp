@@ -28,7 +28,9 @@ public:
          std::shared_ptr<flagcxDeviceContext> context, bool current = false) {
     TORCH_CHECK(native ||
                     (current && flagcxTorchRuntime::nullDefaultHandle(stream)),
-                "Torch stream has no usable native handle");
+                "Torch stream has no usable native handle on ", stream.device(),
+                " (stream id ", stream.id(), ", requested ",
+                current ? "current" : "pool", ")");
     auto slot = std::shared_ptr<flagcxStreamSlot>(
         new flagcxStreamSlot(stream, std::move(context)));
     auto result = slot->context_->handle->streamCopy(&slot->wrapped_, native);

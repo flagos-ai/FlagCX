@@ -7,7 +7,8 @@ destroys the underlying stream and never substitutes the caller/default stream
 when a pool or native export API is unavailable.
 
 For PyTorch 2.9 through 2.15, ordinary synchronous collectives borrow the
-calling thread's current stream on the tensor device. Asynchronous collectives
+calling thread's current stream on the tensor device. In the c10d graph-input
+registration context, the backend also returns the Work used by `wait_tensor`. Asynchronous collectives
 and P2P borrow the cached pool stream. Both use the same submission, tracking
 and cleanup code. A synchronous barrier waits for device completion before
 returning. On older releases whose wrappers require a Work, synchronous
@@ -162,7 +163,30 @@ missing support raises an error. No raw pointer is fabricated from a pool
 StreamId. Wrong-device pools, default-stream ID 0 placeholders and null native
 handles from the pool are rejected. NVIDIA, Iluvatar, AMD and DU vendor builds
 accept a null native handle for the current default stream. Guard never acquires
-a second pool stream. Ascend vendor
+a second pool stream.
+
+| Deployed build to qualify | Default native handle policy | Hardware check |
+|---|---|---|
+| NVIDIA, AMD, DU, Iluvatar vendor | Null allowed for the c10 default | Verify default and side-stream sums |
+| Kunlunxin, PPU vendor | Non-null required | Prioritize the CUDA-compatible exporter and native CCL |
+| MUSA vendor | Non-null required | Prioritize the deployed MUSA default encoding and MCCL |
+| Ascend, Cambricon, Enflame, TSM vendor | Non-null required | Inspect the runtime-specific stream or queue export |
+| MetaX, Sunrise vendor | Non-null required | Verify DeviceGuard implements native export |
+| FlagOS on each of the 13 adaptors | Non-null required | Verify Torch-FL and its linked device/CCL adaptor together |
+
+The standalone probe records the selected build, c10 default identity, exported
+native handle and current acceptance policy. Device CI runs a synchronous
+all-reduce on that default and on a distinct caller stream and checks the sums.
+If an unqualified build exports zero, record the probe result and verify that
+its native CCL accepts zero on the actual device before changing its policy.
+Use an isolated two-rank native test on a homogeneous communicator: wrap the
+measured handle with `streamCopy`, all-reduce the rank values 1 and 2, synchronize
+the wrapped stream, and check that both ranks read 3. Free the wrapper with
+`streamFree`. Record the Torch, runtime and CCL versions alongside the result.
+A successful test with a nonzero default validates only that encoding. A pool
+stream must always supply a nonzero handle.
+
+Ascend vendor
 software queues are flushed before recording producer/completion events and
 between Torch copies and direct native submission.
 
@@ -271,9 +295,9 @@ passes the options. The same FlagCX virtual handles both cases.
 The macOS arm64 test environments use CPython 3.12, Apple Clang and separately
 installed release wheels. The SHA in the build log comes from the wheel itself.
 The tag column identifies the checkout used for source comparison. The ten release
-wheels each passed all 34 plugin tests. Each wheel built and ran the native
+wheels each passed all 37 plugin tests. Each wheel built and ran the native
 fixture in five configurations (NVIDIA, Iluvatar and MetaX vendor, plus MetaX
-and Enflame FlagOS). The Torch API and lifecycle CI drivers passed 13 Linux
+and Enflame FlagOS). The Torch API and lifecycle CI drivers passed 15 Linux
 script tests.
 
 | PyTorch | Wheel SHA | Local release tag | C++ standard |
@@ -315,7 +339,10 @@ failed GroupEnd. The device driver includes all three batch orders. A test using
 the real Python coalescing manager, barrier and all-gather wrappers checks those
 orders and aggregate Future consumption on CPU; it does not validate hardware.
 
-A ready event with a temporarily unavailable communicator query stays pending. An explicit wait or shutdown can exhaust its own budget while the watchdog retains the query owner. The shutdown deadline covers plugin completion polling. Returning from a native
+A ready event with a temporarily unavailable communicator query stays pending. A blocking caller (including barrier) uses the earlier of the Work's PG deadline
+and any explicit wait deadline. A ready event with deferred health may outlive
+the caller's budget; the watchdog retains the query owner. A successful blocking
+barrier also reclaims earlier verified shelves from its own PG on the caller. The shutdown deadline covers plugin completion polling. Returning from a native
 SDK call that already blocks its caller still depends on the SDK. The private
 PyTorch coalescing manager owns its Python capture state. An
 application-body exception may bypass GroupEnd. The controlled test exercises
