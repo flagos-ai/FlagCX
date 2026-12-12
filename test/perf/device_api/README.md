@@ -32,3 +32,25 @@ The benchmarks synchronize local work and converge import teardown results on
 their MPI communicator before releasing backing buffers. Cleanup failure keeps
 the backing allocations alive. This application-level coordination does not
 change the local semantics of `flagcxCommWindowDeregister`.
+
+For the GDA backend, `net.put` submits one independent request per calling
+thread. `flagcxCoopThread`, `flagcxCoopWarp` and `flagcxCoopBlock` select the
+submission scope. A warp or block call requires every thread in that group to
+participate with the same context, peer and action kind; each thread supplies
+its own offsets and length. To send one buffer once, select one issuing thread
+and pass `flagcxCoopThread`. A successful put posts the request; use the signal
+and flush operations for arrival and completion.
+
+`perf_internode_gda_proxy` selects the GDA scope with
+`FLAGCX_BENCH_PUT_SCOPE=thread|warp|block`. Proxy mode supports only `thread`
+scope in this benchmark: each producer owns a different chunk, while a Proxy
+cooperative put submits one request for the group. GDA combines SQ reservations
+and publication by scope. The GDA adapter requires the scoped XPU NetIO API
+`xpu_netio_post_write<thread|warp|block>`; the former cooperative write and
+separate write-batch SDK entry points are removed.
+
+The benchmark copies self data locally before communication. `CommTime`
+measures remote puts, `waitSignal` and `flush`, excluding self copy, payload
+validation and the first/last rank barriers. `KernelTime` includes the complete
+kernel. `NetBW` uses only bytes sent to remote peers. Chunk signaling sends one
+notification per put; batch signaling sends one final notification per peer.
