@@ -6,6 +6,18 @@
 #include <mutex>
 #include <utility>
 
+// Core supports one rank per process, not concurrent host API mutation.
+// Keep background error queries serialized with submit/lifecycle calls.
+inline std::recursive_mutex &flagcxTorchCoreMutex() {
+  static auto *mutex = new std::recursive_mutex;
+  return *mutex;
+}
+template <typename Fn>
+auto flagcxTorchCoreCall(Fn &&fn) -> decltype(fn()) {
+  std::lock_guard<std::recursive_mutex> lock(flagcxTorchCoreMutex());
+  return fn();
+}
+
 using flagcxPairComms = std::map<std::pair<int, int>, flagcxComm_t>;
 
 // Retained callbacks own their remaining handles and dependencies. Retrying is

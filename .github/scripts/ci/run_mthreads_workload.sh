@@ -43,6 +43,8 @@ case "$workload" in
     # omit its Torch workload from the common CI completion gate.
     # The FlagOS image keeps Torch in /flagos, while a login shell can put
     # system Python first. Resolve the interpreter before building the plugin.
+    runtime_package=torch_musa
+    if [[ "${FLAGCX_TORCH_BACKEND:-vendor}" == flagos ]]; then runtime_package=torch_fl; fi
     if [[ -z "${PYTHON_BIN:-}" ]]; then
       python_candidates=()
       if [[ -n "${VIRTUAL_ENV:-}" ]]; then
@@ -51,18 +53,18 @@ case "$workload" in
       python_candidates+=(/flagos/bin/python3 python3 python)
       for candidate in "${python_candidates[@]}"; do
         if command -v "$candidate" >/dev/null 2>&1 &&
-            "$candidate" -c 'import torch, torch_musa' >/dev/null 2>&1; then
+            "$candidate" -c 'import importlib, sys; importlib.import_module(sys.argv[1])' "$runtime_package" >/dev/null 2>&1; then
           PYTHON_BIN=$(command -v "$candidate")
           break
         fi
       done
       if [[ -z "${PYTHON_BIN:-}" ]]; then
-        echo "No Python interpreter with torch and torch_musa was found; set PYTHON_BIN to the MUSA environment's interpreter." >&2
+        echo "No Python interpreter with torch and $runtime_package was found; set PYTHON_BIN to the MUSA environment's interpreter." >&2
         exit 1
       fi
     fi
     export PYTHON_BIN
-    flagcx_ci_run preflight "$PYTHON_BIN" -c 'import sys, torch, torch_musa; print("python", sys.executable, "torch", torch.__version__, "devices", torch.musa.device_count()); assert torch.musa.device_count() >= 4'
+    flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor musa
     flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (
@@ -71,6 +73,7 @@ case "$workload" in
       flagcx_ci_run torch-build "$PYTHON_BIN" setup.py build_ext --inplace
     )
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
+    flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor musa --extension
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7

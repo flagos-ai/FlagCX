@@ -32,7 +32,7 @@ build_flagcx() {
 case "$workload" in
   torch-api)
     command -v python3
-    flagcx_ci_run preflight python3 -c 'import torch; print("torch", torch.__version__, "devices", torch.cuda.device_count()); assert torch.cuda.device_count() >= 4'
+    flagcx_ci_run preflight python3 "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu
     build_flagcx
     flagcx_ci_run torch-build python3 -m pip install 'setuptools_scm>=8'
     (
@@ -55,6 +55,7 @@ case "$workload" in
     export FLAGCX_MEM_ENABLE=1
     export FLAGCX_VMM_ENABLE=0
     export FLAGCX_P2P_TRANSPORT=accl
+    flagcx_ci_run preflight python3 "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu --extension
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7

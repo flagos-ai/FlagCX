@@ -1,0 +1,58 @@
+import types
+import unittest
+
+from runtime_contract_probe import probe
+
+
+class RuntimeProbeTest(unittest.TestCase):
+    def extension(self, rows):
+        iterator = iter(rows)
+        return types.SimpleNamespace(_pool_stream_info=lambda device: next(iterator))
+
+    def row(self, identity=1, native=4097, **changes):
+        row = dict(device="cuda:0", pool_stream_id=identity, native_handle=native,
+                   current_stream_id=17, caller_restored=True)
+        row.update(changes)
+        return row
+
+    def test_reusable_pool(self):
+        rows = [self.row(i % 4 + 1, i % 4 + 4097) for i in range(16)]
+        report = probe(types.SimpleNamespace(__version__="test"),
+                       self.extension(rows), 0, 16)
+        self.assertEqual(report["native_handles"], 4)
+        self.assertTrue(report["caller_restored"])
+
+    def test_reused_stream_id_must_keep_its_handle(self):
+        rows = [self.row(7, handle) for handle in (11, 22, 11)]
+        with self.assertRaisesRegex(AssertionError, "cuda:0 pool stream 7.*11 to 22"):
+            probe(types.SimpleNamespace(), self.extension(rows), 0, len(rows))
+
+    def test_does_not_accept_a_new_native_stream_per_call(self):
+        rows = [self.row(i + 1, i + 4097) for i in range(16)]
+        with self.assertRaisesRegex(AssertionError, "No native handle reuse"):
+            probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, 16)
+
+    def test_does_not_accept_default_stream_placeholder(self):
+        rows = [self.row(0, 0, current_stream_id=0) for _ in range(16)]
+        with self.assertRaisesRegex(AssertionError, "Default-stream"):
+            probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, 16)
+
+    def test_rejects_one_null_handle_among_reused_streams(self):
+        rows = [self.row(), self.row(native=0), self.row()]
+        with self.assertRaisesRegex(AssertionError, "null native handle"):
+            probe(types.SimpleNamespace(), self.extension(rows), 0, len(rows))
+
+    def test_rejects_consistently_wrong_device(self):
+        with self.assertRaisesRegex(AssertionError, "requested device"):
+            probe(types.SimpleNamespace(), self.extension([self.row()] * 3), 1, 3)
+
+    def test_caller_stream_must_be_restored(self):
+        rows = [self.row(caller_restored=False) for _ in range(16)]
+        with self.assertRaisesRegex(AssertionError, "changed the caller"):
+            probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, 16)
+
+    def test_device_must_be_consistent(self):
+        rows = [self.row(device=f"cuda:{i % 2}") for i in range(16)]
+        with self.assertRaisesRegex(AssertionError, "inconsistent devices"):
+            probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, 16)
+

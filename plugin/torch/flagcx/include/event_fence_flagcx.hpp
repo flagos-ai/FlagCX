@@ -1,0 +1,44 @@
+#pragma once
+#include "stream_flagcx.hpp"
+#include <atomic>
+#include <c10/core/Event.h>
+
+namespace c10d {
+class flagcxEvent {
+public:
+  explicit flagcxEvent(c10::DeviceType type = flagcxTorchRuntime::deviceType())
+      : event_(type) {}
+  void record(int deviceId) {
+    c10::Device device(event_.device_type(), deviceId);
+    flagcxTorchRuntime::flush(device);
+    event_.record(flagcxTorchRuntime::current(device));
+    flagcxTorchRuntime::flush(device);
+    recorded_ = true;
+  }
+  void record(const flagcxStream_t &stream, int /* deviceId */) {
+    auto slot = flagcxStreamSlot::lookup(stream);
+    c10::StreamGuard guard(slot->torchStream());
+    flagcxTorchRuntime::flush(slot->device());
+    event_.record(slot->torchStream());
+    flagcxTorchRuntime::flush(slot->device());
+    recorded_ = true;
+  }
+  void block(int deviceId) {
+    TORCH_CHECK(recorded_, "Cannot wait on an unsubmitted FlagCX operation");
+    event_.block(flagcxTorchRuntime::current(
+        c10::Device(event_.device_type(), deviceId)));
+  }
+  void block(const flagcxStream_t &stream, int /* deviceId */) {
+    auto slot = flagcxStreamSlot::lookup(stream);
+    c10::StreamGuard guard(slot->torchStream());
+    event_.block(slot->torchStream());
+    flagcxTorchRuntime::flush(slot->device());
+  }
+  bool query() { return recorded_ && event_.query(); }
+  void synchronize() { event_.synchronize(); }
+
+private:
+  c10::Event event_;
+  std::atomic<bool> recorded_{false};
+};
+} // namespace c10d

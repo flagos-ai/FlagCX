@@ -1,0 +1,136 @@
+#pragma once
+#include "event_fence_flagcx.hpp"
+#include <ATen/core/Tensor.h>
+#include <ATen/core/ivalue.h>
+#include <ATen/core/ivalue_inl.h>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <vector>
+
+namespace c10d {
+class flagcxTensorShelf {
+public:
+  void stash(const at::Tensor &tensor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tensors_.push_back(tensor);
+  }
+  std::vector<at::Tensor> snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tensors_;
+  }
+  // Caller-thread operation. Never clear Tensor handles in the tracker.
+  void unstash() {
+    std::vector<at::Tensor> release;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release.swap(tensors_);
+    }
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::vector<at::Tensor> tensors_;
+};
+
+enum class flagcxExecutionResult : int64_t {
+  Pending = -1,
+  Success = 0,
+  Timeout = 1,
+  Error = 2
+};
+struct flagcxExecutionState {
+  struct Snapshot {
+    flagcxExecutionResult result;
+    std::exception_ptr exception;
+    bool deviceComplete;
+    bool completionUncertain;
+    bool fenceReady;
+  };
+  explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot)
+      : slot(std::move(slot)),
+        event(std::make_shared<flagcxEvent>(this->slot->device().type())),
+        shelf(std::make_shared<flagcxTensorShelf>()),
+        resultFuture(
+            c10::make_intrusive<c10::ivalue::Future>(c10::IntType::get())) {}
+
+  c10::intrusive_ptr<c10::ivalue::Future> getResultFuture() const {
+    return resultFuture;
+  }
+
+  bool finish(flagcxExecutionResult next, std::exception_ptr error = nullptr,
+              bool uncertain = false, bool requirePendingFence = false) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (result != flagcxExecutionResult::Pending ||
+          (requirePendingFence && fenceReady))
+        return false;
+      // Shutdown may already have proved the stream drained, while deferring
+      // result publication until it releases its native lifetime gate.
+      if (deviceComplete && next != flagcxExecutionResult::Success)
+        return false;
+      if (uncertain && submissionGate)
+        submissionGate->store(true);
+      result = next;
+      exception = std::move(error);
+      deviceComplete = next == flagcxExecutionResult::Success;
+      completionUncertain = uncertain && !deviceComplete;
+    }
+    resultFuture->markCompleted(c10::IValue(static_cast<int64_t>(next)));
+    return true;
+  }
+  Snapshot snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return {result, exception, deviceComplete, completionUncertain, fenceReady};
+  }
+  // Only after an actual stream/event synchronization. Do not notify a Future
+  // while shutdown holds the native lifetime gate. Accepted errors stay sticky.
+  bool recordDrained() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (completionUncertain)
+      return false;
+    deviceComplete = true;
+    return true;
+  }
+  flagcxExecutionResult status() const { return snapshot().result; }
+  void rethrow() const {
+    auto saved = savedException();
+    if (saved)
+      std::rethrow_exception(saved);
+  }
+  std::exception_ptr savedException() const { return snapshot().exception; }
+  bool timedOut(std::chrono::milliseconds overrideTimeout =
+                    std::chrono::milliseconds(0)) const {
+    auto limit = overrideTimeout.count() > 0 ? overrideTimeout : timeout;
+    return limit.count() > 0 &&
+           std::chrono::steady_clock::now() - started >= limit;
+  }
+  std::shared_ptr<std::atomic<bool>> submissionGate;
+  std::shared_ptr<flagcxStreamSlot> slot;
+  std::shared_ptr<flagcxEvent> event;
+  std::shared_ptr<flagcxTensorShelf> shelf;
+  std::vector<flagcxComm_t> comms;
+  std::chrono::steady_clock::time_point started =
+      std::chrono::steady_clock::now();
+  std::chrono::milliseconds timeout{std::chrono::minutes(30)};
+  std::shared_ptr<flagcxExecutionState> predecessor;
+  void noteReadyFence() {
+    std::lock_guard<std::mutex> lock(mutex);
+    fenceReady = true;
+  }
+  bool isBarrier = false;
+  std::atomic<bool> submissionStarted{false};
+  std::atomic<bool> submitted{false};
+  std::atomic<bool> asyncErrorQuerySupported{true};
+
+private:
+  const c10::intrusive_ptr<c10::ivalue::Future> resultFuture;
+
+  mutable std::mutex mutex;
+  flagcxExecutionResult result = flagcxExecutionResult::Pending;
+  std::exception_ptr exception;
+  bool fenceReady = false;
+  bool deviceComplete = false;
+  bool completionUncertain = false;
+};
+} // namespace c10d

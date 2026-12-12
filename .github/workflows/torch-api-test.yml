@@ -12,17 +12,48 @@ on:
       ref:
         required: true
         type: string
+      torch_backend:
+        description: "Torch integration; the platform image must provide the selected runtime"
+        required: false
+        type: string
+        default: vendor
     secrets:
       FLAGCICD_API_TOKEN:
         required: false
 
 env:
+  FLAGCX_TORCH_BACKEND: ${{ inputs.torch_backend }}
+  FLAGCX_CI_TORCH_LIFECYCLE: '1'
   FLAGCX_CI_TEST_MAX_ATTEMPTS: 1
   FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
   FLAGCX_CI_TEST_TIMEOUT: 15m
   FLAGCX_CI_MPI_TIMEOUT: 8m
 
 jobs:
+  torch-lifecycle-contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        torch: ['2.9.0', '2.9.1', '2.10.0', '2.11.0', '2.12.0', '2.12.1', '2.13.0', '2.14.0', '2.14.1', '2.15.0']
+    name: Torch ${{ matrix.torch }} lifecycle host contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install CPU test runtime
+        run: |
+          python3 -m pip install setuptools wheel packaging nlohmann_json
+          python3 -m pip install "torch==${{ matrix.torch }}" --index-url https://download.pytorch.org/whl/cpu
+      - name: Run actual backend lifecycle with controlled runtimes
+        run: python3 -m unittest discover -s plugin/torch/tests -p 'test_*.py' -v
+
   load-hardware-container-configs:
     if: inputs.platforms != '[]'
     name: Load platform container configurations
@@ -695,6 +726,7 @@ jobs:
     name: Validate selected Torch API jobs
     if: always()
     needs:
+      - torch-lifecycle-contracts
       - load-hardware-container-configs
       - torch-api-test-iluvatar
       - torch-api-test-hygon
@@ -718,6 +750,10 @@ jobs:
       MTHREADS_RESULT: ${{ needs['torch-api-test-mthreads'].result }}
       ASCEND_RESULT: ${{ needs['torch-api-test-ascend'].result }}
     steps:
+      - name: Require host lifecycle contracts
+        env:
+          CONTRACT_RESULT: ${{ needs['torch-lifecycle-contracts'].result }}
+        run: test "$CONTRACT_RESULT" = success
       - name: Checkout Code
         uses: actions/checkout@v7
         with:

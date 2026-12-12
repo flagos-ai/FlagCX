@@ -1,9 +1,18 @@
 import os
+import importlib.util
+from pathlib import Path
 import unittest
 from unittest import mock
 
 
-from flagcx import _backend_loader as backend_loader
+# This module has no extension dependency. Loading the package would import
+# flagcx._C and make these loader tests require an installed device build.
+_spec = importlib.util.spec_from_file_location(
+    "flagcx_backend_loader_test", Path(__file__).resolve().parents[3]
+    / "src/flagcx/_backend_loader.py"
+)
+backend_loader = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(backend_loader)
 
 
 class BackendLoaderTest(unittest.TestCase):
@@ -31,7 +40,7 @@ class BackendLoaderTest(unittest.TestCase):
         def import_package(package):
             if package == "torch_gcu":
                 return mock.sentinel.torch_gcu
-            raise ImportError(package)
+            raise ModuleNotFoundError(name=package)
 
         with self.backend_environment("vendor"), mock.patch.object(
             backend_loader.importlib,
@@ -45,6 +54,15 @@ class BackendLoaderTest(unittest.TestCase):
             [call.args[0] for call in import_module.call_args_list],
             ["torch_npu", "torch_mlu", "torch_musa", "torch_txda", "torch_gcu"],
         )
+
+    def test_installed_vendor_initialization_failure_propagates(self):
+        with self.backend_environment("vendor"), mock.patch.object(
+            backend_loader.importlib, "import_module",
+            side_effect=ModuleNotFoundError(name="vendor_sdk"),
+        ) as importer:
+            with self.assertRaises(ModuleNotFoundError):
+                backend_loader.load_torch_device_backend()
+            importer.assert_called_once_with("torch_npu")
 
     def test_invalid_backend_is_rejected_before_import(self):
         with self.backend_environment("torch_npu"), mock.patch.object(

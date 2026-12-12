@@ -118,6 +118,10 @@ run_torch_api_test() {
 
 run_torch_api_test homogeneous
 
+if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 ]]; then
+    PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh"
+fi
+
 if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
     echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"
     exit 0

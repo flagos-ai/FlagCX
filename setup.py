@@ -24,6 +24,7 @@ from _build_config import (
     ADAPTOR_TO_MAKE_FLAG,
     detect_adaptor,
     detect_torch_flag,
+    torch_cxx_standard,
     get_device_config,
     get_device_rpath_dirs,
     get_ext_classes,
@@ -59,6 +60,7 @@ print(f"[flagcx] Using {torch_backend.name} torch backend")
 # ---------------------------------------------------------------------------
 
 sources = [
+    os.path.join("plugin", "torch", "flagcx", "src", "runtime_flagcx.cpp"),
     os.path.join("plugin", "torch", "flagcx", "src", "backend_flagcx.cpp"),
     os.path.join("plugin", "torch", "flagcx", "src", "utils_flagcx.cpp"),
 ]
@@ -90,7 +92,7 @@ libs += dev_libs
 # Build extension classes
 # ---------------------------------------------------------------------------
 
-CppExtension, BuildExtension = get_ext_classes(adaptor_flag)
+CppExtension, BuildExtension = get_ext_classes(adaptor_flag, torch_backend)
 
 # ---------------------------------------------------------------------------
 # Custom build_ext: run make first, then build torch extension
@@ -290,12 +292,13 @@ else:
 
 ext_modules = []
 if CppExtension is not None:
+    import torch
     module = CppExtension(
         name="flagcx._C",
         sources=sources,
         include_dirs=include_dirs,
         extra_compile_args={
-            "cxx": [adaptor_flag, torch_flag, "-fvisibility=hidden"]
+            "cxx": [adaptor_flag, torch_flag, torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
             + torch_backend_flags
         },
         extra_link_args=[],

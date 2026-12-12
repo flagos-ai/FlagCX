@@ -51,7 +51,7 @@ class TorchBackendConfigTest(unittest.TestCase):
 
     def test_flagos_support_matrix(self):
         with self.clean_environment(FLAGCX_TORCH_BACKEND="flagos"):
-            for adaptor in ("ascend", "enflame", "tsm"):
+            for adaptor in build_config.VALID_ADAPTORS:
                 backend = build_config.resolve_torch_backend(adaptor)
                 self.assertEqual(backend.name, "flagos")
                 self.assertEqual(backend.python_package, "torch_fl")
@@ -61,8 +61,8 @@ class TorchBackendConfigTest(unittest.TestCase):
                     ("-DFLAGCX_TORCH_BACKEND_FLAGOS",),
                 )
 
-            with self.assertRaisesRegex(RuntimeError, "supports only"):
-                build_config.resolve_torch_backend("nvidia")
+            with self.assertRaisesRegex(RuntimeError, "Unknown"):
+                build_config.resolve_torch_backend("unknown-device")
 
     def test_invalid_backend_is_rejected(self):
         with self.clean_environment(FLAGCX_TORCH_BACKEND="torch_gcu"):
@@ -149,30 +149,10 @@ class TorchBackendConfigTest(unittest.TestCase):
                     build_config.ADAPTOR_MAP["tsm"], tsm_backend
                 )
 
-        self.assertEqual(
-            ascend,
-            (
-                ["/opt/ascend/include", str(include_dir)],
-                ["/opt/ascend/lib64", str(library_dir)],
-                ["ascendcl", "flagos"],
-            ),
-        )
-        self.assertEqual(
-            enflame,
-            (
-                ["/opt/tops/include", str(include_dir)],
-                ["/opt/tops/lib", str(library_dir)],
-                ["topsrt", "flagos"],
-            ),
-        )
-        self.assertEqual(
-            tsm,
-            (
-                ["/usr/local/kuiper/include", str(include_dir)],
-                ["/usr/local/kuiper/lib", str(library_dir)],
-                ["hpgr", "flagos"],
-            ),
-        )
+        expected = ([str(include_dir)], [str(library_dir)], ["flagos"])
+        self.assertEqual(ascend, expected)
+        self.assertEqual(enflame, expected)
+        self.assertEqual(tsm, expected)
         self.assertNotIn("torch_npu", sys.modules)
         self.assertNotIn("torch_gcu", sys.modules)
         self.assertNotIn("torch_txda", sys.modules)

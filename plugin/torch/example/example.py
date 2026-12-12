@@ -1,39 +1,17 @@
+import argparse
 import os
 
-import torch
-try:
-    #deps for cambricon devices
-    import torch_mlu
-    from torch_mlu.utils.gpu_migration import migration
-    dev_name = "mlu"
-except:
-    try:
-        import torch_npu
-        from torch_npu.contrib import transfer_to_npu
-        dev_name = "npu"
-    except:
-        try:
-            import torch_musa
-            import transfer_to_musa
-            dev_name = "musa"
-        except:
-            try:
-                import torch_txda
-                from torch_txda import transfer_to_txda
-                dev_name = "txda"
-            except:
-                try:
-                    import torch_gcu
-                    from torch_gcu import transfer_to_gcu
-                    dev_name = "gcu"
-                except:
-                    dev_name = "cuda"
-
+# Import the plugin first so it selects the requested PrivateUse1 provider.
 import flagcx
+import torch
 import torch.distributed as dist
-import argparse
-#import pdb
-#pdb.set_trace()
+
+(dev_name,) = dist.Backend.backend_capability["flagcx"]
+device_module = getattr(torch, dev_name)
+local_device = torch.device(dev_name, int(os.environ.get("LOCAL_RANK", "0")))
+backend = os.environ.get("FLAGCX_TORCH_BACKEND", "vendor").strip().lower()
+if flagcx._C._torch_backend != backend or (backend == "flagos" and dev_name != "flagos"):
+    raise RuntimeError(f"Requested {backend}, loaded {flagcx._C._torch_backend} on {dev_name}")
 
 FLAGCX_GROUP1 = None
 FLAGCX_GROUP2 = None
@@ -65,14 +43,16 @@ def get_args():
 # especially MetaX, exposes its accelerator through torch.cuda. Until then,
 # eager FlagCX initialization would otherwise use an unbound default device.
 def skip_if_accelerator_unavailable():
-    if torch.cuda.is_available():
+    if not hasattr(device_module, "is_available") or device_module.is_available():
         return False
 
+    if backend == "flagos":
+        raise RuntimeError("Requested FlagOS accelerator is unavailable")
     rank = int(os.environ.get("RANK", 0))
     if rank == 0:
         print(
             "[SKIP] FlagCX PyTorch API tests require an available accelerator, "
-            f"but torch.cuda.is_available() is False "
+            f"but torch.{dev_name}.is_available() is False "
             f"(torch={torch.__version__}, device={dev_name}).",
             flush=True,
         )
@@ -89,7 +69,7 @@ def init_pg():
 
     # Heterogeneous FlagCX communicators are initialized eagerly while the
     # process group is constructed, so bind the local device first.
-    torch.cuda.set_device(local_rank)
+    device_module.set_device(local_rank)
 
     # Initialize the default flagcx process group
     dist.init_process_group(f"cpu:gloo,{dev_name}:flagcx", rank=MY_RANK, world_size=WORLD_SIZE)
@@ -118,80 +98,76 @@ def destroy_pg():
     
 
 def test_broadcast():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
 
-        # Perform broadcast with FLAGCX_GROUP2
-        print(f"rank {MY_RANK} before broadcast with FLAGCX_GROUP2: x = {x}")
-        dist.broadcast(x, 0, group=FLAGCX_GROUP2)
-        print(f"rank {MY_RANK} after broadcast with FLAGCX_GROUP2: x = {x}")
+    # Perform broadcast with FLAGCX_GROUP2
+    print(f"rank {MY_RANK} before broadcast with FLAGCX_GROUP2: x = {x}")
+    dist.broadcast(x, 0, group=FLAGCX_GROUP2)
+    print(f"rank {MY_RANK} after broadcast with FLAGCX_GROUP2: x = {x}")
 
 def test_reduce():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        for i in range(WORLD_SIZE):
-            x[i] = i
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    for i in range(WORLD_SIZE):
+        x[i] = i
 
-        # Perform reduce with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before reduce on src rank 0 with FLAGCX_GROUP1: x = {x}")
-        dist.reduce(x, 0, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after reduce on src rank 0 with FLAGCX_GROUP1: x = {x}")
+    # Perform reduce with FLAGCX_GROUP1
+    print(f"rank {MY_RANK} before reduce on src rank 0 with FLAGCX_GROUP1: x = {x}")
+    dist.reduce(x, 0, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after reduce on src rank 0 with FLAGCX_GROUP1: x = {x}")
 
 def test_allreduce():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        print(f"rank {MY_RANK} before allreduce: x = {x}, y = {y}")
-        # Perform allreduce with FLAGCX_GROUP1
-        dist.all_reduce(x, op=dist.ReduceOp.MIN, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after allreduce min with FLAGCX_GROUP1: x = {x}")
-        dist.all_reduce(y, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after allreduce max with FLAGCX_GROUP1: y = {y}")
-        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after allreduce sum with FLAGCX_GROUP1: x = {x}")
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    print(f"rank {MY_RANK} before allreduce: x = {x}, y = {y}")
+    # Perform allreduce with FLAGCX_GROUP1
+    dist.all_reduce(x, op=dist.ReduceOp.MIN, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after allreduce min with FLAGCX_GROUP1: x = {x}")
+    dist.all_reduce(y, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after allreduce max with FLAGCX_GROUP1: y = {y}")
+    dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after allreduce sum with FLAGCX_GROUP1: x = {x}")
 
-        # Perform all_reduce_coalesced with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before all_reduce_coalesced sync sum with FLAGCX_GROUP1: x = {x}, y = {y}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1):
-            dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-            dist.all_reduce(y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_reduce_coalesced sync sum with FLAGCX_GROUP1: x = {x}, y = {y}")
-        print(f"rank {MY_RANK} before all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
-            dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-            dist.all_reduce(y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        cm.wait()
-        print(f"rank {MY_RANK} after all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
+    # Perform all_reduce_coalesced with FLAGCX_GROUP1
+    print(f"rank {MY_RANK} before all_reduce_coalesced sync sum with FLAGCX_GROUP1: x = {x}, y = {y}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1):
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+        dist.all_reduce(y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_reduce_coalesced sync sum with FLAGCX_GROUP1: x = {x}, y = {y}")
+    print(f"rank {MY_RANK} before all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+        dist.all_reduce(y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    cm.wait()
+    print(f"rank {MY_RANK} after all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
 
 def test_sendrecv():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    for i in range(WORLD_SIZE):
+        x[i] = MY_RANK
 
-        # Perform send and recv with FLAGCX_GROUP2
-        print(f"rank {MY_RANK} before batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
-        op_send = dist.P2POp(dist.isend, x, NEXT_RANK, group=FLAGCX_GROUP2)
-        op_recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
-        op_list = [op_send, op_recv]
-        reqs = dist.batch_isend_irecv(op_list)
-        for req in reqs:
-            req.wait()
-        print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
-        if MY_RANK % 2 == 0:
-            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
-            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
-        elif MY_RANK % 2 == 1:
-            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
-            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
-        handle = dist.barrier(group=FLAGCX_GROUP2, async_op=True)
-        handle.wait()
-        print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
+    # Perform send and recv with FLAGCX_GROUP2
+    print(f"rank {MY_RANK} before batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
+    op_send = dist.P2POp(dist.isend, x, NEXT_RANK, group=FLAGCX_GROUP2)
+    op_recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
+    op_list = [op_send, op_recv]
+    reqs = dist.batch_isend_irecv(op_list)
+    for req in reqs:
+        req.wait()
+    print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
+    if MY_RANK % 2 == 0:
+        dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
+        dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+    elif MY_RANK % 2 == 1:
+        dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+        dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
+    handle = dist.barrier(group=FLAGCX_GROUP2, async_op=True)
+    handle.wait()
+    print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
 
 def test_pair_teardown():
     # Only P2P initializes this backend in homogeneous mode. The main native
@@ -231,181 +207,176 @@ def test_pair_teardown():
 
 
 def test_allgather():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        z = torch.rand(1).cuda()
-        z[0] = MY_RANK
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    z = torch.rand(1, device=local_device)
+    z[0] = MY_RANK
 
-        # Perform allgather with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
+    # Perform allgather with FLAGCX_GROUP1
+    print(f"rank {MY_RANK} before all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
+    dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
+    z_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
+    print(f"rank {MY_RANK} before all_gather with FLAGCX_GROUP1: z = {z}, z_list = {z_list}")
+    dist.all_gather(z_list, z, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_gather with FLAGCX_GROUP1: z = {z}, z_list = {z_list}")
+    all_rank_infos = [None] * WORLD_SIZE
+    #cur_rank_info = {'rank': MY_RANK, 'device_type': f"cpu:gloo,{dev_name}:flagcx"}
+    cur_rank_info = [MY_RANK, MY_RANK+1]
+    dist.all_gather_object(all_rank_infos, cur_rank_info, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_gather_object with FLAGCX_GROUP1: all_rank_infos = {all_rank_infos}")
+
+    # Perform all_gather_coalesced with FLAGCX_GROUP1
+    z1 = torch.rand(1, device=local_device)
+    z1[0] = MY_RANK * 10
+    print(f"rank {MY_RANK} before all_gather_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1):
+        dist.all_gather_into_tensor(x, z1, group=FLAGCX_GROUP1)
         dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_gather_into_tensor with FLAGCX_GROUP1: z = {z}, y = {y}")
-        z_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
-        print(f"rank {MY_RANK} before all_gather with FLAGCX_GROUP1: z = {z}, z_list = {z_list}")
-        dist.all_gather(z_list, z, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_gather with FLAGCX_GROUP1: z = {z}, z_list = {z_list}")
-        all_rank_infos = [None] * WORLD_SIZE
-        #cur_rank_info = {'rank': MY_RANK, 'device_type': f"cpu:gloo,{dev_name}:flagcx"}
-        cur_rank_info = [MY_RANK, MY_RANK+1]
-        dist.all_gather_object(all_rank_infos, cur_rank_info, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_gather_object with FLAGCX_GROUP1: all_rank_infos = {all_rank_infos}")
+    print(f"rank {MY_RANK} after all_gather_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    print(f"rank {MY_RANK} before all_gather_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
+        dist.all_gather_into_tensor(x, z1, group=FLAGCX_GROUP1)
+        dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
+    cm.wait()
+    print(f"rank {MY_RANK} after all_gather_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
 
-        # Perform all_gather_coalesced with FLAGCX_GROUP1
-        z1 = torch.rand(1).cuda()
-        z1[0] = MY_RANK * 10
-        print(f"rank {MY_RANK} before all_gather_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1):
-            dist.all_gather_into_tensor(x, z1, group=FLAGCX_GROUP1)
-            dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_gather_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        print(f"rank {MY_RANK} before all_gather_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
-            dist.all_gather_into_tensor(x, z1, group=FLAGCX_GROUP1)
-            dist.all_gather_into_tensor(y, z, group=FLAGCX_GROUP1)
-        cm.wait()
-        print(f"rank {MY_RANK} after all_gather_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z = {z}, z1 = {z1}")
-
-        # Perform all_gather with different input sizes (using broadcast implementation)
-        input_diff_size = torch.rand(MY_RANK + 1).cuda()
-        for i in range(MY_RANK + 1):
-            input_diff_size[i] = MY_RANK + i
-        output_diff_size_list = [torch.empty(rank + 1).cuda() for rank in range(WORLD_SIZE)]
-        print(f"rank {MY_RANK} before all_gather with different sizes with FLAGCX_GROUP1: input_diff_size = {input_diff_size}, output_diff_size_list = {output_diff_size_list}")
-        dist.all_gather(output_diff_size_list, input_diff_size, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_gather with different sizes with FLAGCX_GROUP1: input_diff_size = {input_diff_size}, output_diff_size_list = {output_diff_size_list}")
+    # Perform all_gather with different input sizes (using broadcast implementation)
+    input_diff_size = torch.rand(MY_RANK + 1, device=local_device)
+    for i in range(MY_RANK + 1):
+        input_diff_size[i] = MY_RANK + i
+    output_diff_size_list = [torch.empty(rank + 1, device=local_device) for rank in range(WORLD_SIZE)]
+    print(f"rank {MY_RANK} before all_gather with different sizes with FLAGCX_GROUP1: input_diff_size = {input_diff_size}, output_diff_size_list = {output_diff_size_list}")
+    dist.all_gather(output_diff_size_list, input_diff_size, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_gather with different sizes with FLAGCX_GROUP1: input_diff_size = {input_diff_size}, output_diff_size_list = {output_diff_size_list}")
 
 def test_reducescatter():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        z = torch.rand(1).cuda()
-        z1 = torch.rand(1).cuda()
-        z[0] = 0
-        z1[0] = MY_RANK * 10
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    z = torch.rand(1, device=local_device)
+    z1 = torch.rand(1, device=local_device)
+    z[0] = 0
+    z1[0] = MY_RANK * 10
 
-        # Perform reducescatter with FLAGCX_GROUP1
-        for i in range(WORLD_SIZE):
-            x[i] = i
-        x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
-        print(f"rank {MY_RANK} before reduce_scatter with FLAGCX_GROUP1: x_list = {x_list}, z = {z}")
-        dist.reduce_scatter(z, x_list, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after reduce_scatter with FLAGCX_GROUP1: x_list = {x_list}, z = {z}")
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
-        print(f"rank {MY_RANK} before reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
-        dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
+    # Perform reducescatter with FLAGCX_GROUP1
+    for i in range(WORLD_SIZE):
+        x[i] = i
+    x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
+    print(f"rank {MY_RANK} before reduce_scatter with FLAGCX_GROUP1: x_list = {x_list}, z = {z}")
+    dist.reduce_scatter(z, x_list, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after reduce_scatter with FLAGCX_GROUP1: x_list = {x_list}, z = {z}")
+    for i in range(WORLD_SIZE):
+        x[i] = MY_RANK
+    print(f"rank {MY_RANK} before reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
+    dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.MAX, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after reduce_scatter_tensor with FLAGCX_GROUP1: x = {x}, z = {z}")
 
-        # Perform reduce_scatter_coalesced with FLAGCX_GROUP1
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        z[0] = 0
-        z1[0] = 0
-        print(f"rank {MY_RANK} before reduce_scatter_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1):
-            dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-            dist.reduce_scatter_tensor(z1, y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after reduce_scatter_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
-        z[0] = 0
-        z1[0] = 0
-        print(f"rank {MY_RANK} before reduce_scatter_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
-        with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
-            dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-            dist.reduce_scatter_tensor(z1, y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
-        cm.wait()
-        print(f"rank {MY_RANK} after reduce_scatter_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
+    # Perform reduce_scatter_coalesced with FLAGCX_GROUP1
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    z[0] = 0
+    z1[0] = 0
+    print(f"rank {MY_RANK} before reduce_scatter_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1):
+        dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+        dist.reduce_scatter_tensor(z1, y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after reduce_scatter_coalesced sync with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
+    z[0] = 0
+    z1[0] = 0
+    print(f"rank {MY_RANK} before reduce_scatter_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
+    with dist._coalescing_manager(group=FLAGCX_GROUP1, async_ops=True)  as cm:
+        dist.reduce_scatter_tensor(z, x, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+        dist.reduce_scatter_tensor(z1, y, op=dist.ReduceOp.SUM, group=FLAGCX_GROUP1)
+    cm.wait()
+    print(f"rank {MY_RANK} after reduce_scatter_coalesced async with FLAGCX_GROUP1: x = {x}, y = {y}, z={z}, z1={z1}")
 
 
 def test_gather():
     if os.environ.get("FLAGCX_TORCH_SKIP_GATHER") == "1":
         print("SKIP gather: backend does not support this collective")
         return
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
-        z = torch.rand(1).cuda()
-        z[0] = MY_RANK
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
+    z = torch.rand(1, device=local_device)
+    z[0] = MY_RANK
 
-        # Perform gather with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before gather on dst rank 0 with FLAGCX_GROUP1: z = {z}, x_list = {x_list}")
-        if MY_RANK == 0:
-            handle = dist.gather(z, x_list, 0, group=FLAGCX_GROUP1, async_op=True)
-        else:
-            handle = dist.gather(z, None, 0, group=FLAGCX_GROUP1, async_op=True)
-        handle.wait()
-        print(f"rank {MY_RANK} after gather on dst rank 0 with FLAGCX_GROUP1: z = {z}, x_list = {x_list}")
+    # Perform gather with FLAGCX_GROUP1
+    print(f"rank {MY_RANK} before gather on dst rank 0 with FLAGCX_GROUP1: z = {z}, x_list = {x_list}")
+    if MY_RANK == 0:
+        handle = dist.gather(z, x_list, 0, group=FLAGCX_GROUP1, async_op=True)
+    else:
+        handle = dist.gather(z, None, 0, group=FLAGCX_GROUP1, async_op=True)
+    handle.wait()
+    print(f"rank {MY_RANK} after gather on dst rank 0 with FLAGCX_GROUP1: z = {z}, x_list = {x_list}")
 
 def test_scatter():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
-        z = torch.rand(1).cuda()
-        z[0] = -1
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    x_list = list(torch.chunk(x, WORLD_SIZE, dim=0))
+    z = torch.rand(1, device=local_device)
+    z[0] = -1
 
-        # Perform scatter with FLAGCX_GROUP2
-        print(f"rank {MY_RANK} before scatter from src rank 0 with FLAGCX_GROUP2: z = {z}, x_list = {x_list}")
-        if MY_RANK == 0:
-            dist.scatter(z, x_list, 0, group=FLAGCX_GROUP2)
-        else:
-            dist.scatter(z, None, 0, group=FLAGCX_GROUP2)
-        print(f"rank {MY_RANK} after scatter from src rank 0 with FLAGCX_GROUP2: z = {z}, x_list = {x_list}")
+    # Perform scatter with FLAGCX_GROUP2
+    print(f"rank {MY_RANK} before scatter from src rank 0 with FLAGCX_GROUP2: z = {z}, x_list = {x_list}")
+    if MY_RANK == 0:
+        dist.scatter(z, x_list, 0, group=FLAGCX_GROUP2)
+    else:
+        dist.scatter(z, None, 0, group=FLAGCX_GROUP2)
+    print(f"rank {MY_RANK} after scatter from src rank 0 with FLAGCX_GROUP2: z = {z}, x_list = {x_list}")
 
 def test_alltoall():
-    if torch.cuda.is_available():
-        # Create tensors
-        x = torch.rand(WORLD_SIZE).cuda()
-        y = torch.rand(WORLD_SIZE).cuda()
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
-            y[i] = 0
-        list_x = list(torch.chunk(x, WORLD_SIZE, dim=0))
-        list_y = list(torch.chunk(y, WORLD_SIZE, dim=0))
+    # Create tensors
+    x = torch.rand(WORLD_SIZE, device=local_device)
+    y = torch.rand(WORLD_SIZE, device=local_device)
+    for i in range(WORLD_SIZE):
+        x[i] = MY_RANK
+        y[i] = 0
+    list_x = list(torch.chunk(x, WORLD_SIZE, dim=0))
+    list_y = list(torch.chunk(y, WORLD_SIZE, dim=0))
 
-        # Perform all_to_all with FLAGCX_GROUP1
-        print(f"rank {MY_RANK} before all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
-        dist.all_to_all(list_y, list_x, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
+    # Perform all_to_all with FLAGCX_GROUP1
+    print(f"rank {MY_RANK} before all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
+    dist.all_to_all(list_y, list_x, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
 
-        # Perform all_to_all_single with FLAGCX_GROUP2
-        ## Without output_splits, input_splits
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
-            y[i] = 0
-        print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
-        handle = dist.all_to_all_single(y, x, group=FLAGCX_GROUP1, async_op=True)
-        handle.wait()
-        print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+    # Perform all_to_all_single with FLAGCX_GROUP2
+    ## Without output_splits, input_splits
+    for i in range(WORLD_SIZE):
+        x[i] = MY_RANK
+        y[i] = 0
+    print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+    handle = dist.all_to_all_single(y, x, group=FLAGCX_GROUP1, async_op=True)
+    handle.wait()
+    print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
 
-        ## With output_splits, input_splits
-        input_splits = []
-        output_splits = []
-        for i in range(WORLD_SIZE):
-            x[i] = MY_RANK
-            y[i] = 0
-            if MY_RANK % 2 == 0:
-                if i % 2 == 0:
-                    input_splits.append(2)
-                    output_splits.append(2)
-                else:
-                    input_splits.append(0)
-                    output_splits.append(0)
+    ## With output_splits, input_splits
+    input_splits = []
+    output_splits = []
+    for i in range(WORLD_SIZE):
+        x[i] = MY_RANK
+        y[i] = 0
+        if MY_RANK % 2 == 0:
+            if i % 2 == 0:
+                input_splits.append(2)
+                output_splits.append(2)
             else:
-                if i % 2 == 1:
-                    input_splits.append(2)
-                    output_splits.append(2)
-                else:
-                    input_splits.append(0)
-                    output_splits.append(0)
-        print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (with splits): x = {x}, y = {y}")
-        dist.all_to_all_single(y, x, output_splits, input_splits, group=FLAGCX_GROUP1)
-        print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (with splits): x = {x}, y = {y}")
+                input_splits.append(0)
+                output_splits.append(0)
+        else:
+            if i % 2 == 1:
+                input_splits.append(2)
+                output_splits.append(2)
+            else:
+                input_splits.append(0)
+                output_splits.append(0)
+    print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (with splits): x = {x}, y = {y}")
+    dist.all_to_all_single(y, x, output_splits, input_splits, group=FLAGCX_GROUP1)
+    print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (with splits): x = {x}, y = {y}")
 
 def test_all():
     skipped = skipped_operations()

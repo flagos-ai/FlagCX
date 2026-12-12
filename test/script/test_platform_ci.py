@@ -1423,7 +1423,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ascend_command,
         )
         self.assertIn("ascend torch-api", torch_workflow)
-        self.assertIn("import torch, torch_npu", ascend_handler)
+        self.assertIn('torch_runtime_preflight.py" --adaptor ascend', ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
                       ascend_handler)
         self.assertIn('export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1', ascend_handler)

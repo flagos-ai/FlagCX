@@ -7,6 +7,14 @@ if [[ $# -ne 1 ]]; then
 fi
 
 workload=$1
+if [[ "$workload" == torch-api ]]; then
+  export FLAGCX_TORCH_BACKEND=${FLAGCX_TORCH_BACKEND:-vendor}
+  case "$FLAGCX_TORCH_BACKEND" in
+    vendor|flagos) ;;
+    *) echo "Invalid FLAGCX_TORCH_BACKEND=$FLAGCX_TORCH_BACKEND" >&2; exit 2 ;;
+  esac
+  echo "[INFO] Ascend Torch backend: $FLAGCX_TORCH_BACKEND"
+fi
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
 perf_runner="$project_root/.github/scripts/ci/run_host_perf_suite.sh"
@@ -46,12 +54,12 @@ case "$workload" in
     ;;
   torch-api)
     export FLAGCX_ADAPTOR=ascend
-    export FLAGCX_TORCH_BACKEND=vendor
     export PYTHON_BIN=${PYTHON_BIN:-python3}
     # Use the plugin built from this checkout, not the CI image's wheel.
     "$PYTHON_BIN" -m pip uninstall --yes flagcx
     export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-    flagcx_ci_run preflight "$PYTHON_BIN" -c 'import torch, torch_npu; count = torch.npu.device_count(); print("torch", torch.__version__, "torch_npu", torch_npu.__version__, "devices", count); assert count >= 4'
+    flagcx_ci_run preflight "$PYTHON_BIN" \
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ascend
 
     build_flagcx
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8' wheel
@@ -61,6 +69,8 @@ case "$workload" in
     )
 
     export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1
+    flagcx_ci_run import "$PYTHON_BIN" \
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ascend --extension
     unset FLAGCX_SKIP_HETERO
     # Per-operation heterogeneous exclusions come from the platform YAML.
     bash "$project_root/test/script/torch_api_test.sh"

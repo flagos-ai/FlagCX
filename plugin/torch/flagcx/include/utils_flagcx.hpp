@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cleanup_flagcx.hpp"
 #include "flagcx.h"
 #include <c10/util/CallOnce.h>
 #include <c10/util/Exception.h>
@@ -9,7 +10,8 @@
 // Macro to throw on a non-successful Flagcx return value.
 #define C10D_FLAGCX_CHECK(cmd, failureReason)                                  \
   do {                                                                         \
-    flagcxResult_t flagcxCheckResult_ = (cmd);                                 \
+    flagcxResult_t flagcxCheckResult_ =                                        \
+        flagcxTorchCoreCall([&] { return (cmd); });                            \
     if (flagcxCheckResult_ != flagcxSuccess) {                                 \
       std::string err =                                                        \
           "FLAGCX error in: " + std::string(__FILE__) + ":" +                  \
@@ -69,7 +71,7 @@ struct flagcxGroupGuard final {
       return flagcxSuccess;
     }
     closed_ = true;
-    return flagcxGroupEnd(comm_);
+    return flagcxTorchCoreCall([&] { return flagcxGroupEnd(comm_); });
   }
   flagcxComm_t comm_ = nullptr;
   bool closed_ = false;
