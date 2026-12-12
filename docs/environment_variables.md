@@ -307,6 +307,10 @@ FLAGCX_TORCH_BACKEND=flagos torchrun --nproc_per_node=2 \
   plugin/torch/tests/distributed_smoke.py --adaptor ascend
 ```
 
+The Ascend FlagOS smoke checks each rank for Torch-NPU import attempts and
+for `libtorch_npu` in the loaded libraries. Run it with the FlagOS-mode
+published wheel to verify the installed artifact.
+
 Replace `ascend` with `enflame` to test GCU hardware, or with `tsm` to test
 TsingMicro hardware.
 

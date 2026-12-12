@@ -7,7 +7,10 @@ and backend. It intentionally uses the same collective workflow in both modes.
 import argparse
 import gc
 import importlib
+import importlib.abc
 import os
+from pathlib import Path
+import sys
 import time
 from datetime import timedelta
 
@@ -49,6 +52,32 @@ def parse_args():
         help="keep a backend reference alive through interpreter shutdown",
     )
     return parser.parse_args()
+
+
+class RejectTorchNpu(importlib.abc.MetaPathFinder):
+    """Record any attempt to use the vendor PyTorch provider."""
+
+    def __init__(self):
+        self.attempts = []
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "torch_npu":
+            self.attempts.append(fullname)
+            raise ModuleNotFoundError(
+                f"Torch-NPU import blocked during FlagOS smoke: {fullname}",
+                name=fullname,
+            )
+        return None
+
+    def check(self):
+        assert not self.attempts, f"Torch-NPU imports attempted: {self.attempts}"
+        assert not any(name.partition(".")[0] == "torch_npu" for name in sys.modules), (
+            "Torch-NPU module loaded"
+        )
+        maps = Path("/proc/self/maps").read_text()
+        assert "libtorch_npu" not in maps, (
+            "libtorch_npu is mapped in the FlagOS process"
+        )
 
 
 def resolve_device_type(adaptor):
@@ -181,8 +210,7 @@ def check_work_completion(rank, device):
         dist.destroy_process_group(control)
 
 
-def main():
-    args = parse_args()
+def run_smoke(args):
     device_type = resolve_device_type(args.adaptor)
 
     import flagcx  # noqa: F401 - registers the process-group backend
@@ -350,6 +378,23 @@ def main():
             )
     finally:
         dist.destroy_process_group()
+
+
+def main():
+    args = parse_args()
+    backend = os.environ.get("FLAGCX_TORCH_BACKEND", "vendor").strip().lower()
+    if args.adaptor != "ascend" or backend != "flagos":
+        run_smoke(args)
+        return
+
+    guard = RejectTorchNpu()
+    guard.check()
+    sys.meta_path.insert(0, guard)
+    try:
+        run_smoke(args)
+    finally:
+        sys.meta_path.remove(guard)
+        guard.check()
 
 
 if __name__ == "__main__":
