@@ -14,6 +14,8 @@
 
 #include "adaptor.h"
 #include "flagcx.h"
+#include "flagcx_tuner.h"
+#include "global_comm.h"
 #include "topo.h"
 
 TEST(DeviceAdaptorCompatibilityTest, V1UpgradePreservesSignalAcquire) {
@@ -1145,6 +1147,173 @@ TEST_F(DeviceAdaptorTest, IpcMemHandleClose) {
     GTEST_SKIP() << "IPC memory handles are not supported";
   }
   EXPECT_EQ(result, flagcxInvalidArgument);
+}
+
+TEST(CCLAdaptorCompatibilityTest, V1UpgradeDisablesNameQuery) {
+  static_assert(sizeof(flagcxCCLAdaptor_v1) == 35 * sizeof(void *),
+                "flagcxCCLAdaptor_v1 ABI changed");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, devCommReqsInit) ==
+                    sizeof(flagcxCCLAdaptor_v1),
+                "latest adaptor no longer preserves the v1 prefix");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, commGetName) ==
+                    offsetof(flagcxCCLAdaptor_latest, devCommDestroy) +
+                        sizeof(void *),
+                "commGetName must follow devCommDestroy in latest");
+  flagcxCCLAdaptor_v1 v1{};
+  v1.name = "legacy";
+  flagcxCCLAdaptor latest{};
+  latest.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  flagcxCCLAdaptorUpgradeV1(&v1, &latest);
+  EXPECT_EQ(std::memcmp(&v1, &latest, sizeof(v1)), 0);
+  EXPECT_EQ(latest.devCommReqsInit, nullptr);
+  EXPECT_EQ(latest.devCommCreate, nullptr);
+  EXPECT_EQ(latest.devCommDestroy, nullptr);
+  EXPECT_EQ(latest.commGetName, nullptr);
+}
+
+TEST(CommNameTest, BuiltInAdaptorsWireExplicitCallback) {
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorDevice], nullptr);
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorHost], nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorDevice]->commGetName, nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorHost]->commGetName, nullptr);
+  char name[32] = "unchanged";
+  EXPECT_EQ(cclAdaptors[flagcxCCLAdaptorHost]->commGetName(nullptr, name,
+                                                           sizeof(name)),
+            flagcxNotSupported);
+  EXPECT_EQ(flagcxCCLAdaptorUnsupportedCommGetName(nullptr, name, sizeof(name)),
+            flagcxNotSupported);
+}
+
+TEST(CommNameTest, RejectsInvalidArguments) {
+  flagcxComm comm{};
+  char name[128];
+  EXPECT_EQ(flagcxCommGetName(nullptr, name, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, nullptr, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, name, 0), flagcxInvalidArgument);
+}
+
+TEST(CommNameTest, RejectsHybridCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHybrid;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsTunedCommunicator) {
+  flagcxComm comm{};
+  flagcxTuner_t tuner{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.tuner = &tuner;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsClosingCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.closing = true;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxInvalidUsage);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, ValidatesRankSizeBufferAndV1NullFallback) {
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  struct Restore {
+    flagcxCCLAdaptor *target;
+    flagcxCCLAdaptor saved;
+    ~Restore() { *target = saved; }
+  } restore{adaptor, *adaptor};
+
+  static int mockRank, mockSize;
+  static const char *mockName;
+  static bool omitNul;
+  mockRank = 1;
+  mockSize = 4;
+  mockName = "comm_1234";
+  omitNul = false;
+
+  adaptor->commUserRank = [](const flagcxInnerComm_t, int *rank) {
+    *rank = mockRank;
+    return flagcxSuccess;
+  };
+  adaptor->commCount = [](const flagcxInnerComm_t, int *count) {
+    *count = mockSize;
+    return flagcxSuccess;
+  };
+  adaptor->commGetName = [](flagcxInnerComm_t, char *buf, size_t cap) {
+    if (omitNul) {
+      std::memset(buf, 'A', cap);
+      return flagcxSuccess;
+    }
+    const size_t needed = std::strlen(mockName) + 1;
+    if (cap < needed)
+      return flagcxInvalidArgument;
+    std::memcpy(buf, mockName, needed);
+    return flagcxSuccess;
+  };
+
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  comm.rank = 1;
+  comm.nranks = 4;
+
+  // Success with exact fit
+  char exact[10] = {};
+  EXPECT_EQ(flagcxCommGetName(&comm, exact, sizeof(exact)), flagcxSuccess);
+  EXPECT_STREQ(exact, "comm_1234");
+
+  // Buffer 1 byte too short
+  char tight[9] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, tight, sizeof(tight)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(tight[0], '\0');
+
+  // Empty name rejected
+  mockName = "";
+  char buf[32] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
+  EXPECT_EQ(buf[0], '\0');
+
+  // Missing NUL rejected
+  mockName = "comm_1234";
+  omitNul = true;
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
+  EXPECT_EQ(buf[0], '\0');
+  omitNul = false;
+
+  // Rank mismatch rejected
+  mockRank = 2;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+  mockRank = 1;
+
+  // Size mismatch rejected
+  mockSize = 2;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+  mockSize = 4;
+
+  // Explicit unsupported callback
+  adaptor->commGetName = flagcxCCLAdaptorUnsupportedCommGetName;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
+
+  // Upgraded V1 plugin (NULL callback) safely returns NotSupported
+  adaptor->commGetName = nullptr;
+  std::strcpy(buf, "stale");
+  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
+  EXPECT_EQ(buf[0], '\0');
 }
 
 int main(int argc, char **argv) {

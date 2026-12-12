@@ -326,6 +326,10 @@ struct flagcxCCLAdaptor pcclAdaptor = {
     pcclAdaptorAllGather, pcclAdaptorAlltoAll, pcclAdaptorAlltoAllv,
     pcclAdaptorSend, pcclAdaptorRecv,
     // Group semantics
-    pcclAdaptorGroupStart, pcclAdaptorGroupEnd};
+    pcclAdaptorGroupStart, pcclAdaptorGroupEnd,
+    // Device API
+    NULL, NULL, NULL,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_SUNRISE_ADAPTOR

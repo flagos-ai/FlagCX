@@ -557,6 +557,8 @@ struct flagcxCCLAdaptor ncclAdaptor = {
     ncclAdaptorGroupStart, ncclAdaptorGroupEnd,
     // Device API
     ncclAdaptorDevCommReqsInit, ncclAdaptorDevCommCreate,
-    ncclAdaptorDevCommDestroy};
+    ncclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_NVIDIA_ADAPTOR

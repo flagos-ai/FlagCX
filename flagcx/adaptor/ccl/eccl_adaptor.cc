@@ -326,6 +326,8 @@ struct flagcxCCLAdaptor ecclAdaptor = {
     ecclAdaptorGroupStart, ecclAdaptorGroupEnd,
     // Device API
     ecclAdaptorDevCommReqsInit, ecclAdaptorDevCommCreate,
-    ecclAdaptorDevCommDestroy};
+    ecclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_ENFLAME_ADAPTOR
