@@ -45,7 +45,9 @@ if [[ -n "$excluded_ops" ]]; then
   done
 fi
 export FLAGCX_CI_TEST_LABEL="Torch lifecycle heterogeneous"
-log_dir=$(mktemp -d)
+log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$log_root"
+log_dir=$(mktemp -d "$log_root/torch-lifecycle.XXXXXX")
 cleanup_logs() {
   if (( $? == 0 )); then
     rm -rf "$log_dir"

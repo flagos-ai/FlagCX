@@ -14,7 +14,7 @@ SCRIPT = ROOT / ".github/scripts/ci/run_torch_lifecycle.sh"
 
 
 class TorchLifecycleCiTest(unittest.TestCase):
-    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2, uni=False):
+    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2, uni=False, log_root=None, runner_failure=0):
         with tempfile.TemporaryDirectory(prefix="flagcx-lifecycle-ci-") as temp:
             root = Path(temp)
             ci = root / ".github/scripts/ci"
@@ -39,6 +39,10 @@ class TorchLifecycleCiTest(unittest.TestCase):
                 "'transport': os.getenv('FLAGCX_P2P_TRANSPORT'), 'vmm': os.getenv('FLAGCX_VMM_ENABLE'), "
                 "'split': os.getenv('FLAGCX_CLUSTER_SPLIT_LIST'), "
                 "'backend': os.getenv('FLAGCX_TORCH_BACKEND')}) + '\\n')\n"
+                "    if '--expect-runner' in sys.argv:\n"
+                "        with open(os.environ['FLAGCX_DEBUG_FILE'].replace('%p', str(os.getpid())), 'w') as f:\n"
+                "            f.write('native runner evidence')\n"
+                "        sys.exit(int(os.environ['TEST_RUNNER_FAILURE']))\n"
                 "    sys.exit(int(os.environ['TEST_FAILURE']))\n"
             )
             python.chmod(0o755)
@@ -50,12 +54,14 @@ class TorchLifecycleCiTest(unittest.TestCase):
                                       "reason": skip}]}
             environment = dict(os.environ, GITHUB_WORKSPACE=str(root),
                                PYTHON_BIN=str(python), TEST_LOG=str(log),
-                               TEST_FAILURE=str(failure), TEST_DEVICES=str(devices), FLAGCX_SKIP_HETERO="0",
+                               TEST_FAILURE=str(failure), TEST_RUNNER_FAILURE=str(runner_failure), TEST_DEVICES=str(devices), FLAGCX_SKIP_HETERO="0",
                                FLAGCX_CI_IGNORE_TEST=json.dumps(config),
                                FLAGCX_TORCH_BACKEND="flagos",
                                FLAGCX_P2P_TRANSPORT="accl", FLAGCX_VMM_ENABLE="0",
                                FLAGCX_CLUSTER_SPLIT_LIST="99")
             environment.pop("FLAGCX_USE_HETERO_COMM", None)
+            if log_root is not None:
+                environment["FLAGCX_CI_LOG_DIR"] = str(log_root)
             if uni:
                 environment["FLAGCX_USE_HETERO_COMM"] = "1"
             result = subprocess.run(["bash", str(ci / SCRIPT.name)],
@@ -94,6 +100,17 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(entries[2]["split"], "2")
         self.assertIn("--nproc_per_node=4", entries[2]["args"])
         self.assertNotIn("--ddp", entries[2]["args"])
+
+    def test_native_logs_survive_only_the_failed_job(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "ci-logs"
+            result, _ = self.run_script(log_root=root, runner_failure=23)
+            self.assertEqual(result.returncode, 23)
+            retained, = root.glob("torch-lifecycle.*/rank-*.log")
+            self.assertEqual(retained.read_text(), "native runner evidence")
+            result, _ = self.run_script(log_root=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(root.iterdir()), [retained.parent])
 
     def test_device_test_failure_is_not_swallowed(self):
         result, entries = self.run_script(failure=23)
