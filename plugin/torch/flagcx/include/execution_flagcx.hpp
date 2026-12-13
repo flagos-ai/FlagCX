@@ -13,26 +13,37 @@ class flagcxTensorShelf {
 public:
   const uint64_t sequence;
   explicit flagcxTensorShelf(uint64_t sequence) : sequence(sequence) {}
+  struct Entry {
+    at::Tensor tensor;
+    c10::Storage storage;
+  };
   void stash(const at::Tensor &tensor) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    tensors_.push_back(tensor);
+    stash(Entry{tensor, tensor.storage()});
   }
-  std::vector<at::Tensor> snapshot() const {
+  void stash(Entry entry) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return tensors_;
+    entries_.push_back(std::move(entry));
+  }
+  std::vector<c10::ivalue::Future::WeakStorage> weakStorages() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<c10::ivalue::Future::WeakStorage> result;
+    result.reserve(entries_.size());
+    for (const auto &entry : entries_)
+      result.push_back(entry.storage.getWeakStorageImpl());
+    return result;
   }
   // Caller-thread operation. Never clear Tensor handles in the tracker.
   void unstash() {
-    std::vector<at::Tensor> release;
+    std::vector<Entry> release;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      release.swap(tensors_);
+      release.swap(entries_);
     }
   }
 
 private:
   mutable std::mutex mutex_;
-  std::vector<at::Tensor> tensors_;
+  std::vector<Entry> entries_;
 };
 
 enum class flagcxExecutionResult : int64_t {

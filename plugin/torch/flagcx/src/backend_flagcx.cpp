@@ -1317,24 +1317,24 @@ void flagcxBackend::publishWorkFuture(
   }
   auto state = work->state_;
   work->outputs_ = outputs;
-  auto retained = (outputs.empty() && !work->submitPrefix_)
-                      ? state->shelf->snapshot()
-                      : outputs;
   c10::StreamGuard guard(state->slot->torchStream());
   TORCH_CHECK(state->submitted,
               "Cannot publish a Future before final submission");
-  if (retained.empty()) {
-    // An empty result does not make Future infer a used device. A Torch-owned
-    // carrier ensures FE covers the stream without exposing a dummy result.
-    retained.push_back(at::empty(
-        {1},
-        at::TensorOptions().device(state->slot->device()).dtype(at::kByte)));
-    flagcxTorchRuntime::record(retained.back().storage().data_ptr(),
-                               state->slot->torchStream());
-  }
   std::vector<c10::ivalue::Future::WeakStorage> storages;
-  for (const auto &tensor : retained)
+  if (outputs.empty() && !work->submitPrefix_)
+    storages = state->shelf->weakStorages();
+  for (const auto &tensor : outputs)
     storages.push_back(tensor.storage().getWeakStorageImpl());
+  at::Tensor carrier;
+  if (storages.empty()) {
+    // Give an empty result a device event on the submission stream.
+    carrier = at::empty(
+        {1},
+        at::TensorOptions().device(state->slot->device()).dtype(at::kByte));
+    flagcxTorchRuntime::record(carrier.storage().data_ptr(),
+                               state->slot->torchStream());
+    storages.push_back(carrier.storage().getWeakStorageImpl());
+  }
   work->future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()),
       std::vector<c10::Device>{state->slot->device()});
@@ -1500,7 +1500,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
         finishTensorBatchOnError(batch, submitted);
     });
     for (const auto &op : pairCoalesce_.pendingOps)
-      batch->state->shelf->stash(op.tensor);
+      batch->state->shelf->stash(op.buffer);
     for (size_t i = 0; i < pairCoalesce_.pendingOps.size();) {
       int peer = pairCoalesce_.pendingOps[i].peer;
       auto comm = getOrCreatePairComm(peer);
@@ -2445,15 +2445,17 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
 #endif
 
   if (usePairComm_) {
-    auto doSend = [this, tensor, flagcxDataType, stream, dstRank]() {
+    auto doSend = [this, ptr = tensor.data_ptr(), count = tensor.numel(),
+                   flagcxDataType, stream, dstRank]() {
       flagcxComm_t p2pComm = getOrCreatePairComm(dstRank);
       int peerRank = (rank_ < dstRank) ? 1 : 0;
-      C10D_FLAGCX_CHECK(flagcxSend(tensor.data_ptr(), tensor.numel(),
-                                   flagcxDataType, peerRank, p2pComm, stream),
-                        std::nullopt);
+      C10D_FLAGCX_CHECK(
+          flagcxSend(ptr, count, flagcxDataType, peerRank, p2pComm, stream),
+          std::nullopt);
     };
     if (pairCoalesce_.active) {
-      pairCoalesce_.pendingOps.push_back({dstRank, tensor, std::move(doSend)});
+      pairCoalesce_.pendingOps.push_back(
+          {dstRank, {tensor, tensor.storage()}, std::move(doSend)});
       pairCoalesce_.deviceId = deviceId_;
       return nullptr;
     }
@@ -2565,15 +2567,17 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
 #endif
 
   if (usePairComm_) {
-    auto doRecv = [this, tensor, flagcxDataType, stream, srcRank]() {
+    auto doRecv = [this, ptr = tensor.data_ptr(), count = tensor.numel(),
+                   flagcxDataType, stream, srcRank]() {
       flagcxComm_t p2pComm = getOrCreatePairComm(srcRank);
       int peerRank = (rank_ < srcRank) ? 1 : 0;
-      C10D_FLAGCX_CHECK(flagcxRecv(tensor.data_ptr(), tensor.numel(),
-                                   flagcxDataType, peerRank, p2pComm, stream),
-                        std::nullopt);
+      C10D_FLAGCX_CHECK(
+          flagcxRecv(ptr, count, flagcxDataType, peerRank, p2pComm, stream),
+          std::nullopt);
     };
     if (pairCoalesce_.active) {
-      pairCoalesce_.pendingOps.push_back({srcRank, tensor, std::move(doRecv)});
+      pairCoalesce_.pendingOps.push_back(
+          {srcRank, {tensor, tensor.storage()}, std::move(doRecv)});
       pairCoalesce_.deviceId = deviceId_;
       return nullptr;
     }

@@ -345,7 +345,7 @@ protected:
     int deviceId = -1;
     struct PendingOp {
       int peer;
-      at::Tensor tensor;
+      flagcxTensorShelf::Entry buffer;
       std::function<void()> submit;
     };
     std::vector<PendingOp> pendingOps;

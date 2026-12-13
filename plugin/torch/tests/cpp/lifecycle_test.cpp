@@ -61,6 +61,9 @@ struct BarrierProbe {
 };
 std::atomic<BarrierProbe *> barrierProbe{nullptr};
 void *lastAllreduceStream = nullptr;
+thread_local const void *lastSendBuffer = nullptr;
+thread_local void *lastRecvBuffer = nullptr;
+thread_local size_t lastSendCount = 0, lastRecvCount = 0;
 int allGatherCalls = 0, reduceScatterCalls = 0;
 int coreBarrierCalls = 0;
 int groupDepth = 0;
@@ -1328,9 +1331,10 @@ int main(int argc, char **argv) {
   auto input = tensor();
   auto weak = input.storage().getWeakStorageImpl();
   auto base = pg->_allgather_base(y, input);
+  base->wait();
+  input.unsafeGetTensorImpl()->set_storage_keep_dtype(tensor().storage());
   input = at::Tensor();
   assert(!weak.expired());
-  base->wait();
   assert(!weak.expired()); // an external allocation can ignore allocator
                            // registration
 
@@ -1379,6 +1383,7 @@ int main(int argc, char **argv) {
   });
   pg->shutdown();
   observer.join();
+  assert(weak.expired());
   notification->wait();
   assert(notifications == 1 && notification->value().toInt() == 0);
   assert(work->wait() && work->isSuccess());
@@ -1443,11 +1448,22 @@ int main(int argc, char **argv) {
   int initializations = initCalls;
   auto pair = c10::make_intrusive<flagcxBackend>(store, 0, 2);
   pair->startCoalescing();
-  pair->send(xs, 1, 0);
-  pair->recv(xs, 1, 0);
+  auto view = tensor().as_strided({2}, {1}, 1);
+  auto oldStorage = view.storage().getWeakStorageImpl();
+  auto ptr = view.data_ptr();
+  std::vector<at::Tensor> views{view};
+  pair->send(views, 1, 0);
+  pair->recv(views, 1, 0);
+  auto impl = view.unsafeGetTensorImpl();
+  impl->set_storage_keep_dtype(tensor().storage());
+  impl->set_storage_offset(0);
+  impl->set_sizes_contiguous({4});
+  assert(!oldStorage.expired());
   assert(initCalls == initializations);
   auto p2p = pair->endCoalescing();
   assert(initCalls == initializations + 1);
+  assert(lastSendBuffer == ptr && lastRecvBuffer == ptr);
+  assert(lastSendCount == 2 && lastRecvCount == 2);
   assert(p2p->getFuture()->value().toTensorVector().empty());
   pair->shutdown();
   assert(p2p->wait());
@@ -1819,12 +1835,16 @@ flagcxAlltoAllv(const void *sendbuff, size_t *sendcounts, size_t *sdispls,
 extern "C" flagcxResult_t flagcxSend(const void *sendbuff, size_t count,
                                      flagcxDataType_t datatype, int peer,
                                      flagcxComm_t comm, flagcxStream_t stream) {
+  lastSendBuffer = sendbuff;
+  lastSendCount = count;
   log("submit");
   return flagcxSuccess;
 }
 extern "C" flagcxResult_t flagcxRecv(void *recvbuff, size_t count,
                                      flagcxDataType_t datatype, int peer,
                                      flagcxComm_t comm, flagcxStream_t stream) {
+  lastRecvBuffer = recvbuff;
+  lastRecvCount = count;
   log("submit");
   return flagcxSuccess;
 }
