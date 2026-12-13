@@ -450,7 +450,7 @@ void flagcxWork::waitOnCurrentStream() {
   state_->rethrow();
   TORCH_CHECK(state_->submitted, "Cannot wait before endCoalescing");
   if (!state_->snapshot().deviceComplete)
-    state_->event->block(deviceId_);
+    state_->event->block(state_->slot->device().index());
 }
 #ifdef FLAGCX_TORCH_MODERN_WORK_API
 void flagcxWork::blockCurrentStream() { waitOnCurrentStream(); }
@@ -1196,23 +1196,21 @@ flagcxBackend::prepareTensorBatch(int deviceId, flagcxStream_t stream) {
     collectiveBatch_ = batch;
   return batch;
 }
-void flagcxBackend::bindBatch(inflightTensorIter batch,
-                              const c10::intrusive_ptr<flagcxWork> &work) {
-  if (work) {
-    batch->state->isBarrier |= work->isBarrierOp_;
-    work->state_ = batch->state;
-    work->deviceId_ = batch->state->slot->device().index();
-    work->isBarrierOp_ = batch->state->isBarrier;
-    if (work->isBarrierOp_) {
-      work->releaseBeforeBarrier_ =
-          [watchdog = std::weak_ptr<WatchdogState>(watchdog_),
-           sequence = batch->state->shelf->sequence,
-           lifetime = workCompletion_] {
-            if (auto owner = watchdog.lock())
-              owner->releaseBeforeBarrier(sequence, lifetime);
-          };
-    }
+c10::intrusive_ptr<flagcxWork>
+flagcxBackend::makeWork(OpType type, inflightTensorIter batch) {
+  auto state = batch->state;
+  auto work = c10::make_intrusive<flagcxWork>(type, state, workCompletion_);
+  state->isBarrier |= type == OpType::BARRIER;
+  work->isBarrierOp_ = state->isBarrier;
+  if (work->isBarrierOp_) {
+    work->releaseBeforeBarrier_ =
+        [watchdog = std::weak_ptr<WatchdogState>(watchdog_),
+         sequence = state->shelf->sequence, lifetime = workCompletion_] {
+          if (auto owner = watchdog.lock())
+            owner->releaseBeforeBarrier(sequence, lifetime);
+        };
   }
+  return work;
 }
 void flagcxBackend::discardTensorBatch(inflightTensorIter batch) noexcept {
   if (collectiveBatch_ && *collectiveBatch_ == batch)
@@ -1223,10 +1221,7 @@ void flagcxBackend::discardTensorBatch(inflightTensorIter batch) noexcept {
   std::lock_guard<std::mutex> lock(watchdog_->mutex);
   inflightTensorBatches_.erase(batch);
 }
-void flagcxBackend::finishTensorBatch(
-    inflightTensorIter batch, const c10::intrusive_ptr<flagcxWork> &work,
-    bool force) {
-  bindBatch(batch, work);
+void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
   if (batch->state->snapshot().completionUncertain) {
     batch->state->rethrow();
     TORCH_CHECK(false, "Cannot complete an uncertain FlagCX batch");
@@ -1292,10 +1287,9 @@ void flagcxBackend::retainedTensorBatch::add(
   for (const auto &tensor : tensors)
     add(tensor);
 }
-void flagcxBackend::retainedTensorBatch::finish(
-    const c10::intrusive_ptr<flagcxWork> &work) {
+void flagcxBackend::retainedTensorBatch::finish() {
   finished_ = true;
-  backend_.finishTensorBatch(batch_, work);
+  backend_.finishTensorBatch(batch_);
 }
 void flagcxBackend::publishWorkFuture(
     const c10::intrusive_ptr<flagcxWork> &work,
@@ -1487,8 +1481,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
   c10::OptionalDeviceGuard operationDeviceGuard(boundDevice_);
   auto stream = collectiveBatch_ ? (*collectiveBatch_)->state->slot->wrapped()
                                  : getStreamByIndex(0);
-  auto work = c10::make_intrusive<flagcxWork>(OpType::COALESCED, stream,
-                                              devHandle_, workCompletion_);
+  c10::intrusive_ptr<flagcxWork> work;
   if (batchKind_ == BatchKind::Collective) {
     if (collectiveGroupOpen_) {
       collectiveGroupOpen_ = false;
@@ -1500,8 +1493,9 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
     if (!collectiveBatch_)
       return nullptr;
     auto batch = *collectiveBatch_;
+    work = makeWork(OpType::COALESCED, batch);
     collectiveBatch_.reset();
-    finishTensorBatch(batch, work, true);
+    finishTensorBatch(batch, true);
   } else if (batchKind_ == BatchKind::PairP2P) {
     std::stable_sort(
         pairCoalesce_.pendingOps.begin(), pairCoalesce_.pendingOps.end(),
@@ -1513,6 +1507,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
       if (!finished)
         finishTensorBatchOnError(batch, submitted);
     });
+    work = makeWork(OpType::COALESCED, batch);
     for (const auto &op : pairCoalesce_.pendingOps)
       batch->state->shelf->stash(op.buffer);
     for (size_t i = 0; i < pairCoalesce_.pendingOps.size();) {
@@ -1530,15 +1525,16 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
       C10D_FLAGCX_CHECK(submission, std::nullopt);
     }
     finished = true;
-    finishTensorBatch(batch, work, true);
+    finishTensorBatch(batch, true);
   } else {
     heteroCoalesce_.groupOpen = false;
     groupEnd();
     if (!heteroCoalesce_.batch)
       return nullptr;
     auto batch = *heteroCoalesce_.batch;
+    work = makeWork(OpType::COALESCED, batch);
     heteroCoalesce_.batch.reset();
-    finishTensorBatch(batch, work, true);
+    finishTensorBatch(batch, true);
   }
   // All groups are closed before publication. Turn off deferred publication
   // while retaining the scope cleanup for exception paths.
@@ -1568,10 +1564,9 @@ flagcxBackend::collectiveCoalesced(std::vector<at::Tensor> &inputs,
   auto collectiveStream = slot->wrapped();
   syncStream(device, collectiveStream);
   retainedTensorBatch retained(*this, device.index(), collectiveStream);
+  auto work = retained.makeWork(opType);
   retained.add(inputs);
   retained.add(outputs);
-  auto work = c10::make_intrusive<flagcxWork>(opType, collectiveStream,
-                                              devHandle_, workCompletion_);
 
   {
     int isHomo = 0;
@@ -1592,8 +1587,7 @@ flagcxBackend::collectiveCoalesced(std::vector<at::Tensor> &inputs,
     }
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, outputs, async);
 }
 
@@ -1615,6 +1609,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
   check_device(inputTensor.device(), outputTensorsTmp[0].device());
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::ALLGATHER);
   retained.add(inputTensor);
   retained.add(outputTensorsTmp);
 
@@ -1662,10 +1657,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
     }
   }
 
-  auto work = c10::make_intrusive<flagcxWork>(OpType::ALLGATHER, stream,
-                                              devHandle_, workCompletion_);
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, outputTensorsTmp, async);
 }
 
@@ -1681,11 +1673,10 @@ flagcxBackend::_allgather_base(at::Tensor &outputTensor,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(inputTensor.device(), async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::_ALLGATHER_BASE, stream,
-                                              devHandle_, workCompletion_);
   check_device(inputTensor.device(), outputTensor.device());
   syncStream(inputTensor.device(), stream);
   retainedTensorBatch retained(*this, inputTensor.device().index(), stream);
+  auto work = retained.makeWork(OpType::_ALLGATHER_BASE);
   retained.add(inputTensor);
   retained.add(outputTensor);
 
@@ -1705,8 +1696,7 @@ flagcxBackend::_allgather_base(at::Tensor &outputTensor,
                       inputTensor.numel(), flagcxDataType, comm_, stream),
       std::nullopt);
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, {outputTensor}, async);
 }
 
@@ -1752,10 +1742,9 @@ flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::ALLREDUCE, stream,
-                                              devHandle_, workCompletion_);
   syncStream(tensor.device(), stream);
   retainedTensorBatch retained(*this, tensor.device().index(), stream);
+  auto work = retained.makeWork(OpType::ALLREDUCE);
   retained.add(tensor);
 
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
@@ -1773,8 +1762,7 @@ flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
                                     flagcxReduceOp, comm_, stream),
                     std::nullopt);
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, tensors, async);
 }
 
@@ -1831,8 +1819,6 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::ALLTOALL, stream,
-                                              devHandle_, workCompletion_);
 
   for (const auto i : c10::irange(outputTensors.size())) {
     TORCH_CHECK(inputTensors[i].numel() == outputTensors[i].numel(),
@@ -1848,6 +1834,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
 
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::ALLTOALL);
   retained.add(inputTensors);
   retained.add(outputTensors);
 
@@ -1892,8 +1879,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
     }
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, outputTensors, async);
 }
 
@@ -1912,8 +1898,6 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::ALLTOALL_BASE, stream,
-                                              devHandle_, workCompletion_);
 
   TORCH_CHECK(device == outputTensor.device() && device == inputTensor.device(),
               "Tensor must be on the same device");
@@ -1938,6 +1922,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
 
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::ALLTOALL_BASE);
   retained.add(inputTensor);
   retained.add(outputTensor);
 
@@ -1966,8 +1951,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
                       std::nullopt);
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, {outputTensor}, async);
 }
 
@@ -1985,9 +1969,8 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::BARRIER, stream,
-                                              devHandle_, workCompletion_);
   retainedTensorBatch retained(*this, deviceId_, stream);
+  auto work = retained.makeWork(OpType::BARRIER);
   syncStream(device, stream);
   if (coalescingActive_) {
     // Core barriers cannot run in an open native group. A zero-valued
@@ -2007,9 +1990,7 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
     C10D_FLAGCX_CHECK(flagcxBarrier(comm_, stream), std::nullopt);
   }
 
-  work->deviceId_ = deviceId_;
-  work->isBarrierOp_ = true;
-  retained.finish(work);
+  retained.finish();
   return collectiveResult(work, {}, async);
 }
 
@@ -2025,10 +2006,9 @@ flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::BROADCAST, stream,
-                                              devHandle_, workCompletion_);
   syncStream(tensor.device(), stream);
   retainedTensorBatch retained(*this, tensor.device().index(), stream);
+  auto work = retained.makeWork(OpType::BROADCAST);
   retained.add(tensor);
 
   const auto root = opts.rootRank + opts.rootTensor;
@@ -2045,8 +2025,7 @@ flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
                                     stream),
                     std::nullopt);
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, tensors, async);
 }
 
@@ -2064,10 +2043,9 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::GATHER, stream,
-                                              devHandle_, workCompletion_);
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::GATHER);
   retained.add(inputTensor);
 
   auto root = opts.rootRank;
@@ -2128,8 +2106,7 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
     }
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, outputTensorsTmp, async);
 }
 
@@ -2146,10 +2123,9 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::REDUCE, stream,
-                                              devHandle_, workCompletion_);
   syncStream(tensor.device(), stream);
   retainedTensorBatch retained(*this, tensor.device().index(), stream);
+  auto work = retained.makeWork(OpType::REDUCE);
   retained.add(tensor);
 
   const auto root = opts.rootRank + opts.rootTensor;
@@ -2168,8 +2144,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
                                  root, comm_, stream),
                     std::nullopt);
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, tensors, async);
 }
 
@@ -2190,11 +2165,10 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::REDUCE_SCATTER, stream,
-                                              devHandle_, workCompletion_);
   check_device(outputTensor.device(), inputTensorsTmp[0].device());
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::REDUCE_SCATTER);
   retained.add(outputTensor);
   retained.add(inputTensorsTmp);
 
@@ -2234,8 +2208,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
                       std::nullopt);
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, {outputTensor}, async);
 }
 
@@ -2253,11 +2226,10 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(outputTensor.device(), async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(
-      OpType::_REDUCE_SCATTER_BASE, stream, devHandle_, workCompletion_);
   check_device(outputTensor.device(), inputTensor.device());
   syncStream(outputTensor.device(), stream);
   retainedTensorBatch retained(*this, outputTensor.device().index(), stream);
+  auto work = retained.makeWork(OpType::_REDUCE_SCATTER_BASE);
   retained.add(inputTensor);
   retained.add(outputTensor);
 
@@ -2282,8 +2254,7 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
                       std::nullopt);
   }
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, {outputTensor}, async);
 }
 
@@ -2334,10 +2305,9 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  auto work = c10::make_intrusive<flagcxWork>(OpType::SCATTER, stream,
-                                              devHandle_, workCompletion_);
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
+  auto work = retained.makeWork(OpType::SCATTER);
   retained.add(outputTensor);
 
   auto root = opts.rootRank;
@@ -2404,8 +2374,7 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
                     std::nullopt);
 #endif
 
-  retained.finish(work);
-  work->deviceId_ = deviceId_;
+  retained.finish();
   return collectiveResult(work, {outputTensor}, async);
 }
 
@@ -2444,8 +2413,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
                 "P2P tensor device differs from the initialized communicator");
   }
   auto stream = getStreamByIndex(0);
-  auto work = c10::make_intrusive<flagcxWork>(OpType::SEND, stream, devHandle_,
-                                              workCompletion_);
+  c10::intrusive_ptr<flagcxWork> work;
   syncStream(tensor.device(), stream);
   flagcxTorchRuntime::record(tensor.storage().data_ptr(),
                              flagcxStreamSlot::lookup(stream)->torchStream());
@@ -2483,6 +2451,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
         finishTensorBatchOnError(batch, mayHaveSubmitted);
       }
     });
+    work = makeWork(OpType::SEND, batch);
     batch->state->shelf->stash(tensor);
     const int peerRank = (rank_ < dstRank) ? 1 : 0;
     flagcxGroupGuard group(pairComm);
@@ -2494,7 +2463,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
                                             batch->state->started + timeout_);
     C10D_FLAGCX_CHECK(submission, std::nullopt);
     finalized = true;
-    finishTensorBatch(batch, work);
+    finishTensorBatch(batch);
   } else {
     if (inHeteroBatch) {
       if (!heteroCoalesce_.batch) {
@@ -2516,6 +2485,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
         finishTensorBatchOnError(batch, mayHaveSubmitted);
       }
     });
+    work = makeWork(OpType::SEND, batch);
     batch->state->shelf->stash(tensor);
     flagcxGroupGuard group(comm_);
     mayHaveSubmitted = true;
@@ -2526,10 +2496,9 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
                                             batch->state->started + timeout_);
     C10D_FLAGCX_CHECK(submission, std::nullopt);
     finalized = true;
-    finishTensorBatch(batch, work);
+    finishTensorBatch(batch);
   }
 
-  work->deviceId_ = deviceId_;
   publishWorkFuture(work, tensors);
   return coalescingActive_ ? nullptr : work;
 }
@@ -2566,8 +2535,7 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
                 "P2P tensor device differs from the initialized communicator");
   }
   auto stream = getStreamByIndex(0);
-  auto work = c10::make_intrusive<flagcxWork>(OpType::RECV, stream, devHandle_,
-                                              workCompletion_);
+  c10::intrusive_ptr<flagcxWork> work;
   syncStream(tensor.device(), stream);
   flagcxTorchRuntime::record(tensor.storage().data_ptr(),
                              flagcxStreamSlot::lookup(stream)->torchStream());
@@ -2605,6 +2573,7 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
         finishTensorBatchOnError(batch, mayHaveSubmitted);
       }
     });
+    work = makeWork(OpType::RECV, batch);
     batch->state->shelf->stash(tensor);
     const int peerRank = (rank_ < srcRank) ? 1 : 0;
     flagcxGroupGuard group(pairComm);
@@ -2616,7 +2585,7 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
                                             batch->state->started + timeout_);
     C10D_FLAGCX_CHECK(submission, std::nullopt);
     finalized = true;
-    finishTensorBatch(batch, work);
+    finishTensorBatch(batch);
   } else {
     if (inHeteroBatch) {
       if (!heteroCoalesce_.batch) {
@@ -2638,6 +2607,7 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
         finishTensorBatchOnError(batch, mayHaveSubmitted);
       }
     });
+    work = makeWork(OpType::RECV, batch);
     batch->state->shelf->stash(tensor);
     flagcxGroupGuard group(comm_);
     mayHaveSubmitted = true;
@@ -2648,10 +2618,9 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
                                             batch->state->started + timeout_);
     C10D_FLAGCX_CHECK(submission, std::nullopt);
     finalized = true;
-    finishTensorBatch(batch, work);
+    finishTensorBatch(batch);
   }
 
-  work->deviceId_ = deviceId_;
   publishWorkFuture(work, tensors);
   return coalescingActive_ ? nullptr : work;
 }

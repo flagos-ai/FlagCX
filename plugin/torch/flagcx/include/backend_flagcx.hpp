@@ -56,13 +56,10 @@ class flagcxWork : public Work {
   friend class flagcxBackend;
 
 public:
-  flagcxWork(OpType type, flagcxStream_t stream, flagcxDeviceHandle_t,
-             std::shared_ptr<flagcxWorkCompletion> completion,
-             c10::intrusive_ptr<c10::ivalue::Future> future = nullptr, int = 0)
-      : Work(-1, type), state_(std::make_shared<flagcxExecutionState>(
-                            flagcxStreamSlot::lookup(stream))),
-        completion_(std::move(completion)), future_(std::move(future)),
-        deviceId_(state_->slot->device().index()) {
+  flagcxWork(OpType type, std::shared_ptr<flagcxExecutionState> state,
+             std::shared_ptr<flagcxWorkCompletion> completion)
+      : Work(-1, type), state_(std::move(state)),
+        completion_(std::move(completion)) {
     const char *value = std::getenv("FLAGCX_BLOCKING_WAIT");
     blockingWait_ = value && std::strcmp(value, "1") == 0;
   }
@@ -98,11 +95,10 @@ public:
 
 private:
   void waitOnCurrentStream();
-  std::shared_ptr<flagcxExecutionState> state_;
+  const std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::vector<at::Tensor> outputs_;
-  int deviceId_;
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void()> submitPrefix_;
@@ -389,7 +385,8 @@ protected:
                          const std::vector<at::Tensor> &);
 
   using inflightTensorIter = std::list<inflightTensorBatch>::iterator;
-  void bindBatch(inflightTensorIter, const c10::intrusive_ptr<flagcxWork> &);
+  c10::intrusive_ptr<flagcxWork> makeWork(OpType type,
+                                          inflightTensorIter batch);
   enum class BatchKind { None, Collective, PairP2P, HeteroP2P };
   bool coalescingActive_ = false;
   std::thread::id coalescingOwner_;
@@ -420,9 +417,7 @@ protected:
   inflightTensorIter prepareTensorBatch(int deviceId, flagcxStream_t stream);
   void checkSubmissionHealthy();
   void discardTensorBatch(inflightTensorIter batch) noexcept;
-  void finishTensorBatch(inflightTensorIter batch,
-                         const c10::intrusive_ptr<flagcxWork> &work = nullptr,
-                         bool force = false);
+  void finishTensorBatch(inflightTensorIter batch, bool force = false);
   void finishTensorBatchOnError(inflightTensorIter batch,
                                 bool mayHaveSubmitted) noexcept;
   class retainedTensorBatch {
@@ -438,7 +433,10 @@ protected:
       mayHaveSubmitted_ = true;
       batch_->state->submissionStarted = true;
     }
-    void finish(const c10::intrusive_ptr<flagcxWork> &work);
+    c10::intrusive_ptr<flagcxWork> makeWork(OpType type) {
+      return backend_.makeWork(type, batch_);
+    }
+    void finish();
 
   private:
     flagcxBackend &backend_;
