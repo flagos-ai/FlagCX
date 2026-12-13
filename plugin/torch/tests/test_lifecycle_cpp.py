@@ -106,6 +106,7 @@ class LifecycleCppTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("lifecycle:", run.stdout)
             if backend == "vendor" or adaptor == "ENFLAME":
+                environment["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
                 environment["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), *sys.path])
                 environment["FLAGCX_TEST_PACKAGE"] = str(ROOT / "src/flagcx/__init__.py")
                 run = subprocess.run([str(executable), "--python-shutdown"],
