@@ -224,13 +224,20 @@ def main():
 
         # List all-gather requires post-copies from a flattened temporary.
         # Exercise its native group boundary rather than just direct buffers.
-        listed = [torch.empty_like(inputs[0]) for _ in range(world)]
+        backing = [torch.full((2 * inputs[0].numel() + 1,), -1., device=device)
+                   for _ in range(world)]
+        listed = [buf[1::2] for buf in backing]
+        replacements = [torch.full_like(inputs[0], -2) for _ in range(world)]
         with dist._coalescing_manager(device=device, async_ops=True) as manager:
             dist.all_gather(listed, inputs[0], async_op=True)
+            for output, replacement in zip(listed, replacements):
+                output.set_(replacement)
         manager.wait()
-        for peer, output in enumerate(listed):
-            if not torch.all(output.cpu() == peer + 1):
-                raise AssertionError("Grouped all-gather post-copy ran too early")
+        for peer, (buf, replacement) in enumerate(zip(backing, replacements)):
+            host = buf.cpu()
+            if not (torch.all(host[1::2] == peer + 1) and torch.all(host[::2] == -1)
+                    and torch.all(replacement.cpu() == -2)):
+                raise AssertionError("Grouped all-gather lost the submitted output view")
 
         # In FlagOS/Enflame this is implemented with grouped broadcasts and
         # a post-copy on each rank. Use multiple elements to check non-root

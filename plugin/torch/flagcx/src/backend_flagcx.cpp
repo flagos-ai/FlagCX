@@ -1465,13 +1465,15 @@ void flagcxBackend::abortCollectiveCoalescing() noexcept {
 }
 void flagcxBackend::copyAfterCollective(at::Tensor dst, at::Tensor src,
                                         flagcxStream_t stream, int deviceId) {
-  auto copy = [this, dst, src, stream, deviceId] {
+  if (collectiveGroupOpen_) {
+    // Preserve the submitted views even if the caller rebinds a TensorImpl.
+    collectivePostCopies_.emplace_back(
+        [this, dst = dst.detach(), src = src.detach(), stream, deviceId] {
+          copyTensorOnStream(dst, src, stream, devHandle_, deviceId);
+        });
+  } else {
     copyTensorOnStream(dst, src, stream, devHandle_, deviceId);
-  };
-  if (collectiveGroupOpen_)
-    collectivePostCopies_.push_back(std::move(copy));
-  else
-    copy();
+  }
 }
 c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);

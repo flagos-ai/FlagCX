@@ -1422,10 +1422,25 @@ int main(int argc, char **argv) {
            }) != logEntries.end());
   }
   pg->startCoalescing();
-  std::vector<std::vector<at::Tensor>> nestedOutputs{{y}};
-  assert(pg->allgather(nestedOutputs, xs));
+  auto original = fakeTensor({6}, at::kFloat, y.device()).fill_(3);
+  auto replacement = tensor().fill_(7);
+  auto dstView = original.as_strided({4}, {1}, 1);
+  std::vector<std::vector<at::Tensor>> nestedOutputs{{dstView}};
+  auto gatherChild = pg->allgather(nestedOutputs, xs);
+  assert(gatherChild);
+  dstView.unsafeGetTensorImpl()->set_storage_offset(0);
+  dstView.unsafeGetTensorImpl()->set_storage_keep_dtype(replacement.storage());
   auto withPostCopy = pg->endCoalescing();
   assert(withPostCopy);
+  assert(static_cast<flagcxWork *>(gatherChild.get())->getFutureResult() ==
+         static_cast<flagcxWork *>(withPostCopy.get())->getFutureResult());
+  assert(gatherChild->getFuture() != withPostCopy->getFuture());
+  for (int i = 0; i < 4; ++i) {
+    assert(original.data_ptr<float>()[i + 1] == 0);
+    assert(replacement.data_ptr<float>()[i] == 7);
+  }
+  assert(original.data_ptr<float>()[0] == 3 &&
+         original.data_ptr<float>()[5] == 3);
   auto emptyBarrier = pg->barrier();
   assert(emptyBarrier->getFuture()->value().toTensorVector().empty());
   ready = true;
@@ -1457,6 +1472,7 @@ int main(int argc, char **argv) {
   batch.reset();
   chained.reset();
   coalesced.reset();
+  gatherChild.reset();
   withPostCopy.reset();
   emptyBarrier.reset();
   pg.reset();
