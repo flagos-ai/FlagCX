@@ -299,8 +299,11 @@ def get_device_config(adaptor_flag, torch_backend=None):
         library_dirs += [f"{neuware_home_path}/lib64", torch_mlu_lib_dir]
         libs += ["cnrt", "cncl", "torch_mlu"]
     elif adaptor_flag == "-DUSE_METAX_ADAPTOR":
-        include_dirs += ["/opt/maca/include"]
-        library_dirs += ["/opt/maca/lib64"]
+        maca_home = os.getenv("MACA_PATH", "/opt/maca")
+        cuda_home = (os.getenv("CUDA_PATH") or os.getenv("CUDA_HOME") or
+                     os.path.join(maca_home, "tools", "cu-bridge"))
+        include_dirs += [os.path.join(maca_home, "include"), os.path.join(cuda_home, "include")]
+        library_dirs += [os.path.join(maca_home, "lib64")]
         try:
             import torch
             torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")

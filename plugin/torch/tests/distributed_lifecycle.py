@@ -156,6 +156,12 @@ def main():
             side_info = dict(extension._current_stream_info(local))
             if side_info["is_default"] or not side_info["native_handle"] or side_info["device"] != str(device):
                 raise AssertionError(f"Invalid non-default caller stream: {side_info}")
+            if args.backend == "vendor" and args.adaptor in ("metax", "sunrise"):
+                # Compare to the provider's independent Python view of this exact stream.
+                attr = "ptpu_stream" if args.adaptor == "sunrise" else "cuda_stream"
+                exported = getattr(device_module.current_stream(local), attr, None)
+                if exported is not None and side_info["native_handle"] != exported:
+                    raise AssertionError(f"Side-stream export differs from Torch: {side_info} vs {exported}")
             value = torch.ones(1, device=device)
             dist.all_reduce(value, async_op=False)
             if (value + 1).item() != world + 1:

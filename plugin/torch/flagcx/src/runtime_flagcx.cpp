@@ -1,7 +1,16 @@
 #include "runtime_flagcx.hpp"
+#include <torch/version.h>
+#include <type_traits>
 
 #ifdef FLAGCX_TORCH_BACKEND_FLAGOS
 #include <flagos.h>
+#elif defined(USE_METAX_ADAPTOR) &&                                            \
+    __has_include(<cuda_runtime_api.h>) && __has_include(<c10/cuda/CUDAStream.h>)
+#define FLAGCX_METAX_CUDA_EXPORT
+#include <c10/cuda/CUDAStream.h>
+#elif defined(USE_SUNRISE_ADAPTOR) && __has_include(<torch_ptpu/core/Stream.h>)
+#define FLAGCX_PTPU_STREAM_EXPORT
+#include <torch_ptpu/core/Stream.h>
 #elif defined(USE_ASCEND_ADAPTOR)
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #elif defined(USE_NVIDIA_ADAPTOR) || defined(USE_ILUVATAR_ADAPTOR) ||          \
@@ -21,6 +30,25 @@
 
 namespace c10d {
 namespace {
+#ifdef FLAGCX_PTPU_STREAM_EXPORT
+// Accept only a typed TANG handle exported by the installed stream wrapper.
+template <typename Stream>
+auto tangHandle(Stream &s, int)
+    -> decltype(static_cast<tangStream_t>(s.raw())) {
+  return static_cast<tangStream_t>(s.raw());
+}
+template <typename Stream>
+auto tangHandle(Stream &s, long)
+    -> decltype(static_cast<tangStream_t>(s.stream())) {
+  return static_cast<tangStream_t>(s.stream());
+}
+template <typename Stream>
+std::nullptr_t tangHandle(Stream &, ...) {
+  return nullptr;
+}
+#endif
+
+template <bool hasGuardExport>
 void *legacyNativeHandle(c10::Stream stream) {
   c10::StreamGuard guard(stream);
 #ifdef FLAGCX_TORCH_BACKEND_FLAGOS
@@ -30,7 +58,8 @@ void *legacyNativeHandle(c10::Stream stream) {
   return reinterpret_cast<void *>(
       c10_npu::getCurrentNPUStream(stream.device_index()).stream(true));
 #elif defined(USE_NVIDIA_ADAPTOR) || defined(USE_ILUVATAR_ADAPTOR) ||          \
-    defined(USE_KUNLUNXIN_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+    defined(USE_KUNLUNXIN_ADAPTOR) || defined(USE_PPU_ADAPTOR) ||              \
+    defined(FLAGCX_METAX_CUDA_EXPORT)
   return reinterpret_cast<void *>(
       c10::cuda::getCurrentCUDAStream(stream.device_index()).stream());
 #elif defined(USE_CAMBRICON_ADAPTOR)
@@ -53,6 +82,34 @@ void *legacyNativeHandle(c10::Stream stream) {
   return reinterpret_cast<void *>(static_cast<hipStream_t>(
       at::hip::getCurrentHIPStreamMasqueradingAsCUDA(stream.device_index())));
 #endif
+#elif defined(FLAGCX_PTPU_STREAM_EXPORT)
+  torchpt::PTPUStream selected(
+      torchpt::get_current_stream(stream.device_index()));
+  using Handle = decltype(tangHandle(selected, 0));
+  static_assert(
+      hasGuardExport || std::is_same_v<Handle, tangStream_t>,
+      "Sunrise vendor Torch " TORCH_VERSION
+      " requires DeviceGuard native export or a typed PTPU stream handle");
+  if constexpr (std::is_same_v<Handle, tangStream_t>)
+    return tangHandle(selected, 0);
+  TORCH_CHECK(
+      false, "Sunrise vendor Torch ", TORCH_VERSION,
+      " lacks DeviceGuard native export and a typed PTPU stream handle");
+#elif defined(USE_SUNRISE_ADAPTOR) || defined(USE_METAX_ADAPTOR)
+#ifdef USE_SUNRISE_ADAPTOR
+#define FLAGCX_EXPORT_REQUIREMENT                                              \
+  "Sunrise vendor Torch " TORCH_VERSION                                        \
+  " requires DeviceGuard native export or torch_ptpu/core/Stream.h with a "    \
+  "native stream accessor"
+#else
+#define FLAGCX_EXPORT_REQUIREMENT                                              \
+  "MetaX vendor Torch " TORCH_VERSION                                          \
+  " requires DeviceGuard native export or the MACA cu-bridge CUDAStream "      \
+  "headers"
+#endif
+  static_assert(hasGuardExport, FLAGCX_EXPORT_REQUIREMENT);
+  TORCH_CHECK(false, FLAGCX_EXPORT_REQUIREMENT);
+#undef FLAGCX_EXPORT_REQUIREMENT
 #else
   TORCH_CHECK(false,
               "This Torch runtime must implement getStreamNativeHandle; "
@@ -71,12 +128,12 @@ auto exportNative(const Impl *impl, c10::Stream stream, int)
     if (message.find("doesn't support") == std::string::npos ||
         message.find("native handle") == std::string::npos)
       throw;
-    return legacyNativeHandle(stream);
+    return legacyNativeHandle<true>(stream);
   }
 }
 template <typename Impl>
 void *exportNative(const Impl *, c10::Stream stream, long) {
-  return legacyNativeHandle(stream);
+  return legacyNativeHandle<false>(stream);
 }
 } // namespace
 

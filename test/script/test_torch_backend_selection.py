@@ -59,6 +59,22 @@ class RuntimePreflightTest(unittest.TestCase):
             self.assertEqual(modules["torch"].ones.call_args_list,
                              [mock.call(4, device=f"{device}:{i}") for i in range(4)])
 
+    def test_vendor_stream_export_preflight(self):
+        for adaptor, name in (("metax", "cuda"), ("sunrise", "ptpu")):
+            modules = self.modules(compiled="vendor")
+            modules["torch_ptpu"] = types.SimpleNamespace()
+            modules["torch"].ptpu = modules["torch"].cuda
+            extension = modules["flagcx._C"]
+            extension._pool_stream_info = lambda i: dict(
+                device=f"{name}:{i}", pool_stream_id=4, native_handle=88, caller_restored=True)
+            extension._current_stream_info = lambda i: dict(device=f"{name}:{i}", native_handle=42)
+            with self.subTest(adaptor=adaptor), mock.patch.dict(os.environ), mock.patch.object(
+                    preflight.importlib, "import_module", side_effect=modules.__getitem__):
+                self.assertEqual(preflight.check_runtime(adaptor, "vendor", 2, True)["backend"], "vendor")
+                extension._pool_stream_info = mock.Mock(side_effect=RuntimeError("no native export"))
+                with self.assertRaisesRegex(RuntimeError, f"{adaptor}/vendor, torch=test.*no native export"):
+                    preflight.check_runtime(adaptor, "vendor", 2, True)
+
     def test_missing_flagos_runtime_does_not_fall_back(self):
         with mock.patch.dict(os.environ), mock.patch.object(
                 preflight.importlib, "import_module", side_effect=ImportError("not installed")) as loader:

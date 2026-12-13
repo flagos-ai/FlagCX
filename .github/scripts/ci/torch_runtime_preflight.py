@@ -12,7 +12,8 @@ def check_runtime(adaptor, backend, devices=4, extension=False):
         raise RuntimeError(f"Invalid FLAGCX_TORCH_BACKEND={backend!r}; expected vendor or flagos")
     os.environ["FLAGCX_TORCH_BACKEND"] = backend
     vendor_runtimes = {"ascend": ("torch_npu", "npu"), "iluvatar": (None, "cuda"),
-                       "musa": ("torch_musa", "musa"), "ppu": (None, "cuda")}
+                       "musa": ("torch_musa", "musa"), "ppu": (None, "cuda"),
+                       "metax": (None, "cuda"), "sunrise": ("torch_ptpu", "ptpu")}
     if backend == "flagos":
         package, device_name = "torch_fl", "flagos"
     else:
@@ -47,16 +48,30 @@ def check_runtime(adaptor, backend, devices=4, extension=False):
         if actual != backend:
             raise RuntimeError(f"Requested {backend} but loaded FlagCX extension reports {actual!r}")
         report["extension"] = compiled.__file__
+        if backend == "vendor" and adaptor in ("metax", "sunrise"):
+            for index in range(devices):
+                try:
+                    pool = compiled._pool_stream_info(index)
+                    caller = compiled._current_stream_info(index)
+                    if (not pool["caller_restored"] or not pool["pool_stream_id"]
+                            or not pool["native_handle"] or not caller["native_handle"]
+                            or pool["device"] != f"{device_name}:{index}"
+                            or caller["device"] != pool["device"]):
+                        raise RuntimeError(f"unusable stream export: current={caller}, pool={pool}")
+                except RuntimeError as error:
+                    raise RuntimeError(f"{adaptor}/{backend}, torch={torch.__version__}, "
+                                       f"device={index}: native stream export failed: {error}") from error
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--adaptor", choices=("ascend", "iluvatar", "musa", "ppu"), required=True)
+    parser.add_argument("--adaptor", choices=("ascend", "iluvatar", "musa", "ppu", "metax", "sunrise"), required=True)
+    parser.add_argument("--devices", type=int, default=4)
     parser.add_argument("--extension", action="store_true")
     args = parser.parse_args()
     backend = os.getenv("FLAGCX_TORCH_BACKEND", "vendor")
-    print(json.dumps(check_runtime(args.adaptor, backend, extension=args.extension),
+    print(json.dumps(check_runtime(args.adaptor, backend, devices=args.devices, extension=args.extension),
                      sort_keys=True), flush=True)
 
 

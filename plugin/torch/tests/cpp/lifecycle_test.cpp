@@ -75,7 +75,7 @@ std::mutex logMutex;
 std::vector<std::string> logEntries;
 thread_local int currentDevice = 0;
 thread_local c10::StreamId currentStream = 17;
-#ifndef FLAGCX_TORCH_BACKEND_FLAGOS
+#ifndef FLAGCX_TEST_PRODUCTION_RUNTIME
 thread_local bool exportNullHandle = false;
 #endif
 thread_local bool modelSoftwareQueue = false;
@@ -181,7 +181,7 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
     log("use:" + std::to_string(s.id()));
   }
 };
-#ifdef FLAGCX_TORCH_BACKEND_FLAGOS
+#if defined(FLAGCX_TORCH_BACKEND_FLAGOS) || defined(USE_SUNRISE_ADAPTOR)
 C10_REGISTER_GUARD_IMPL(PrivateUse1, FakeGuard);
 #else
 C10_REGISTER_GUARD_IMPL(CUDA, FakeGuard);
@@ -253,7 +253,7 @@ at::Tensor &fakeFill(at::Tensor &value, const at::Scalar &scalar) {
   std::fill_n(value.data_ptr<float>(), value.numel(), scalar.toFloat());
   return value;
 }
-#ifdef FLAGCX_TORCH_BACKEND_FLAGOS
+#if defined(FLAGCX_TORCH_BACKEND_FLAGOS) || defined(USE_SUNRISE_ADAPTOR)
 // The CPU wheel has no vendor package. Model the provider's autograd
 // fallthrough on releases that leave PrivateUse1 registration to the provider.
 TORCH_LIBRARY_IMPL(_, AutogradPrivateUse1, m) {
@@ -273,7 +273,7 @@ TORCH_LIBRARY_IMPL(aten, CUDA, m) {
 } // namespace
 
 namespace c10d {
-#ifndef FLAGCX_TORCH_BACKEND_FLAGOS
+#ifndef FLAGCX_TEST_PRODUCTION_RUNTIME
 void *flagcxTorchRuntime::nativeHandle(c10::Stream s) {
   if (exportNullHandle)
     return nullptr;
@@ -701,7 +701,7 @@ void testCoalescingOwnerAndPrefix(
     rejected = true;
   }
   assert(rejected && groupDepth == 0 && pg->allreduce(inputs)->wait());
-#ifndef FLAGCX_TORCH_BACKEND_FLAGOS
+#ifndef FLAGCX_TEST_PRODUCTION_RUNTIME
   modelSoftwareQueue = true;
   auto ordered = pg->allreduce(inputs);
   assert(queuedEvents.count(currentStream) == 0);

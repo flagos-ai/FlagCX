@@ -24,7 +24,9 @@ not device completion. Errors and deadlines terminate the logical operation but
 do not prove that device accesses have stopped. Uncertain owners remain retained
 for explicit cleanup/retry.
 
-Collectives share a strong TensorShelf between Work and the tracker. Work.wait
+Work and the tracker share a TensorShelf that pins each submitted Storage even
+when the caller rebinds its Tensor. Deferred pair operations retain the original
+view pointer and count. Work.wait
 inserts a consumer-stream dependency. A live or dropped Work remains
 tracked. Completed shelves are transferred to a caller-thread release queue.
 P2P registers the actual use stream with the allocator and retains deferred
@@ -155,11 +157,14 @@ stream's guard:
 | DU, AMD vendor | CUDA-compatible HIP | version-appropriate current HIP stream |
 | TSM vendor | PrivateUse1/txda | current TXDA stream's native handle |
 | Enflame vendor | PrivateUse1/gcu | current GCU stream's native handle |
-| MetaX, Sunrise vendor | CUDA / PrivateUse1 | require working DeviceGuard native export |
+| MetaX vendor | CUDA | MACA cu-bridge `c10::cuda::getCurrentCUDAStream` |
+| Sunrise vendor | PrivateUse1/ptpu | installed PTPUStream wrapper with a typed TANG handle accessor |
 
-The last row is an explicit compatibility requirement, not a claim that every
-historical vendor wheel exports that API. These wheels still need validation;
-missing support raises an error. No raw pointer is fabricated from a pool
+These two vendor builds check the installed header capabilities. An older ABI
+needs a native bridge to compile. When the generic method exists but the provider
+does not implement it, the plugin tries the bridge. Run
+`torch_runtime_preflight.py --adaptor sunrise --devices 2 --extension` (or
+`--adaptor metax`) and the two-rank lifecycle driver on each deployed wheel. No raw pointer is fabricated from a pool
 StreamId. Wrong-device pools, default-stream ID 0 placeholders and null native
 handles from the pool are rejected. NVIDIA, Iluvatar, AMD and DU vendor builds
 accept a null native handle for the current default stream. Guard never acquires
@@ -171,7 +176,7 @@ a second pool stream.
 | Kunlunxin, PPU vendor | Non-null required | Prioritize the CUDA-compatible exporter and native CCL |
 | MUSA vendor | Non-null required | Prioritize the deployed MUSA default encoding and MCCL |
 | Ascend, Cambricon, Enflame, TSM vendor | Non-null required | Inspect the runtime-specific stream or queue export |
-| MetaX, Sunrise vendor | Non-null required | Verify DeviceGuard implements native export |
+| MetaX, Sunrise vendor | Non-null required | Verify the deployed generic or vendor export |
 | FlagOS on each of the 13 adaptors | Non-null required | Verify Torch-FL and its linked device/CCL adaptor together |
 
 The standalone probe records the selected build, c10 default identity, exported
@@ -212,9 +217,9 @@ PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
 ```
 
 `test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
-with controlled CUDA and PrivateUse1 DeviceGuards (vendor/NVIDIA, vendor/MetaX,
-FlagOS/MetaX and FlagOS/Enflame build configurations). The FlagOS variants also
-compile the production runtime adapter against a test-only public export.
+with controlled CUDA and PrivateUse1 DeviceGuards. The MetaX and Sunrise vendor
+fixtures and both FlagOS fixtures compile the production runtime adapter against
+test SDK headers. Device CI is required to qualify actual SDKs and wheel ABIs.
 The fixture has no device/network; fake tensor allocation/copy only checks
 ownership, ordering and callback behavior. Native stream create/destroy abort
 the test. It covers cached wrappers, caller restoration, dropped Work, shelf
@@ -296,9 +301,8 @@ The macOS arm64 test environments use CPython 3.12, Apple Clang and separately
 installed release wheels. The SHA in the build log comes from the wheel itself.
 The tag column identifies the checkout used for source comparison. The ten release
 wheels each passed all 37 plugin tests. Each wheel built and ran the native
-fixture in five configurations (NVIDIA, Iluvatar and MetaX vendor, plus MetaX
-and Enflame FlagOS). The Torch API and lifecycle CI drivers passed 15 Linux
-script tests.
+fixture with NVIDIA, Iluvatar, MetaX and Sunrise vendor configurations and
+MetaX and Enflame FlagOS configurations.
 
 | PyTorch | Wheel SHA | Local release tag | C++ standard |
 |---|---|---|---|

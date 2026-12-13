@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 class LifecycleCppTest(unittest.TestCase):
     def test_actual_backend_lifecycle(self):
         for backend, adaptor in (("vendor", "NVIDIA"), ("vendor", "ILUVATAR"), ("vendor", "METAX"),
+                                 ("vendor", "SUNRISE"),
                                  ("flagos", "METAX"), ("flagos", "ENFLAME")):
             with self.subTest(backend=backend, adaptor=adaptor):
                 self.build_and_run(backend, adaptor)
@@ -64,7 +65,11 @@ class LifecycleCppTest(unittest.TestCase):
             if backend == "flagos":
                 command += ["-DFLAGCX_TORCH_BACKEND_FLAGOS",
                             "-I", str(ROOT / "plugin/torch/tests/cpp")]
-                command += [str(ROOT / "plugin/torch/flagcx/src/runtime_flagcx.cpp")]
+            if backend == "vendor" and adaptor in ("METAX", "SUNRISE"):
+                command += ["-I", str(ROOT / "plugin/torch/tests/cpp/vendor_sdk")]
+            if backend == "flagos" or adaptor in ("METAX", "SUNRISE"):
+                command += ["-DFLAGCX_TEST_PRODUCTION_RUNTIME",
+                            str(ROOT / "plugin/torch/flagcx/src/runtime_flagcx.cpp")]
             for path in (
                 torch_dir / "include", torch_dir / "include/torch/csrc/api/include",
                 Path(sysconfig.get_path("include")),
