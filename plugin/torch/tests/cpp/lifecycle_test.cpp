@@ -25,6 +25,8 @@ struct flagcxComm {
   int rank;
   int size;
   int progress = 0;
+  bool supportsHealthQuery = true;
+  int healthQueries = 0;
 };
 namespace {
 std::atomic<bool> ready{false};
@@ -353,6 +355,9 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t c) {
   return flagcxSuccess;
 }
 flagcxResult_t flagcxCommGetAsyncError(flagcxComm_t comm, flagcxResult_t *e) {
+  ++comm->healthQueries;
+  if (!comm->supportsHealthQuery)
+    return flagcxNotSupported;
   if (comm->progress > 0) {
     --comm->progress;
     *e = flagcxInProgress;
@@ -443,6 +448,44 @@ void testIdleWatchdog(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
   assert(watchdog.exited && watchdog.batches.size() == 1);
 }
 
+void testHealthQuerySupport(
+    const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
+  using namespace c10d;
+  flagcxComm unsupported{0, 1}, supported{0, 1};
+  unsupported.supportsHealthQuery = false;
+  auto makePending = [&](std::vector<flagcxComm_t> comms) {
+    auto state = std::make_shared<flagcxExecutionState>(slot);
+    state->healthComms = std::move(comms);
+    state->event->record(slot->wrapped(), slot->device().index());
+    state->submitted = true;
+    return c10::make_intrusive<flagcxWork>(
+        OpType::ALLREDUCE, state, std::make_shared<flagcxWorkCompletion>());
+  };
+  ready = false;
+  auto single = makePending({&unsupported});
+  assert(!single->isCompleted() && unsupported.healthQueries == 1);
+  {
+    std::lock_guard<std::recursive_mutex> lock(flagcxTorchCoreMutex());
+    ready = true;
+    auto result =
+        std::async(std::launch::async, [&] { return single->isSuccess(); });
+    assert(result.wait_for(std::chrono::seconds(2)) ==
+           std::future_status::ready);
+    assert(result.get() && unsupported.healthQueries == 1);
+  }
+
+  ready = false;
+  auto mixed = makePending({&unsupported, &supported});
+  assert(!mixed->isCompleted());
+  assert(unsupported.healthQueries == 2 && supported.healthQueries == 1);
+  nativeError = flagcxRemoteError;
+  ready = true;
+  assert(mixed->isCompleted() && mixed->exception());
+  assert(unsupported.healthQueries == 2 && supported.healthQueries == 2);
+  nativeError = flagcxSuccess;
+  ready = false;
+}
+
 void testExecutionTransitions() {
   using namespace c10d;
   using Result = flagcxExecutionResult;
@@ -521,6 +564,7 @@ void testExecutionTransitions() {
          drainableError->status() == Result::Error);
   assert(drainableError->savedException() == savedError);
   testIdleWatchdog(slot);
+  testHealthQuerySupport(slot);
 }
 
 void testLateTimeout(const c10::intrusive_ptr<c10d::HashStore> &store) {

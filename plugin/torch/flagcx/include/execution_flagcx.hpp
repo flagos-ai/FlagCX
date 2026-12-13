@@ -123,7 +123,8 @@ struct flagcxExecutionState {
   std::shared_ptr<flagcxStreamSlot> slot;
   std::shared_ptr<flagcxEvent> event;
   std::shared_ptr<flagcxTensorShelf> shelf;
-  std::vector<flagcxComm_t> comms;
+  // After submission only pollers holding the core mutex may access this list.
+  std::vector<flagcxComm_t> healthComms;
   std::chrono::steady_clock::time_point started =
       std::chrono::steady_clock::now();
   std::chrono::milliseconds timeout{std::chrono::minutes(30)};
@@ -135,7 +136,7 @@ struct flagcxExecutionState {
   bool isBarrier = false;
   std::atomic<bool> submissionStarted{false};
   std::atomic<bool> submitted{false};
-  std::atomic<bool> asyncErrorQuerySupported{true};
+  std::atomic<bool> healthQueriesExhausted{false};
 
 private:
   const c10::intrusive_ptr<c10::ivalue::Future> resultFuture;

@@ -373,26 +373,28 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
       state->noteReadyFence();
     bool canComplete = true;
     bool healthDeferred = false;
-    {
+    if (!state->healthQueriesExhausted) {
       std::unique_lock<std::recursive_mutex> core(flagcxTorchCoreMutex(),
                                                   std::try_to_lock);
       if (!core) {
         healthDeferred = true;
         canComplete = false;
       } else if (!lifetime->retired) {
-        for (auto comm : state->comms) {
+        for (auto it = state->healthComms.begin();
+             it != state->healthComms.end();) {
           flagcxResult_t asyncError = flagcxSuccess;
-          auto result = flagcxCommGetAsyncError(comm, &asyncError);
+          auto result = flagcxCommGetAsyncError(*it, &asyncError);
           // Some native CCLs expose no asynchronous-error query. Their event
           // and deadline still make progress; never query retired handles.
           if (result == flagcxNotSupported) {
-            state->asyncErrorQuerySupported = false;
+            it = state->healthComms.erase(it);
             TORCH_WARN_ONCE(
                 "This native CCL does not support asynchronous error "
                 "queries; FlagCX can check completion events and deadlines "
                 "only");
             continue;
           }
+          ++it;
           if (result == flagcxInProgress ||
               (result == flagcxSuccess && asyncError == flagcxInProgress)) {
             canComplete = false;
@@ -401,6 +403,8 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
           C10D_FLAGCX_CHECK(result, std::nullopt);
           C10D_FLAGCX_CHECK(asyncError, std::nullopt);
         }
+        if (state->healthComms.empty())
+          state->healthQueriesExhausted = true;
       }
     }
     if (state->predecessor) {
@@ -1188,7 +1192,7 @@ flagcxBackend::prepareTensorBatch(int deviceId, flagcxStream_t stream) {
     state->isBarrier = state->predecessor->isBarrier;
   }
   if (comm_)
-    state->comms.push_back(comm_);
+    state->healthComms.push_back(comm_);
   std::lock_guard<std::mutex> lock(watchdog_->mutex);
   auto batch =
       inflightTensorBatches_.insert(inflightTensorBatches_.end(), {state});
@@ -1501,7 +1505,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
         pairCoalesce_.pendingOps.begin(), pairCoalesce_.pendingOps.end(),
         [](const auto &a, const auto &b) { return a.peer < b.peer; });
     auto batch = prepareTensorBatch(deviceId_, stream);
-    batch->state->comms.clear();
+    batch->state->healthComms.clear();
     bool submitted = false, finished = false;
     auto onError = c10::make_scope_exit([&]() noexcept {
       if (!finished)
@@ -1513,7 +1517,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
     for (size_t i = 0; i < pairCoalesce_.pendingOps.size();) {
       int peer = pairCoalesce_.pendingOps[i].peer;
       auto comm = getOrCreatePairComm(peer);
-      batch->state->comms.push_back(comm);
+      batch->state->healthComms.push_back(comm);
       flagcxGroupGuard group(comm);
       submitted = true;
       do {
@@ -2443,7 +2447,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
     }
     auto pairComm = getOrCreatePairComm(dstRank);
     auto batch = prepareTensorBatch(deviceId_, stream);
-    batch->state->comms = {pairComm};
+    batch->state->healthComms = {pairComm};
     bool mayHaveSubmitted = false;
     bool finalized = false;
     auto finishOnError = c10::make_scope_exit([&]() noexcept {
@@ -2565,7 +2569,7 @@ c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
     }
     auto pairComm = getOrCreatePairComm(srcRank);
     auto batch = prepareTensorBatch(deviceId_, stream);
-    batch->state->comms = {pairComm};
+    batch->state->healthComms = {pairComm};
     bool mayHaveSubmitted = false;
     bool finalized = false;
     auto finishOnError = c10::make_scope_exit([&]() noexcept {
