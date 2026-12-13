@@ -994,9 +994,17 @@ pg._register_backend(source.device, dist.ProcessGroup.BackendType.CUSTOM, backen
 from torch.distributed import _functional_collectives as funcol
 if hasattr(funcol, "allow_inflight_collective_as_graph_input_ctx"):
     with funcol.allow_inflight_collective_as_graph_input_ctx():
+        size = torch._C._distributed_c10d._get_work_registry_size
+        before = size()
+        explicit = dist.all_reduce(source, group=pg, async_op=True)
+        assert size() == before + 1
+        explicit.block_current_stream()
+        assert size() == before + 1
+        explicit.wait()
+        assert size() == before
         dist.all_reduce(source, group=pg, async_op=False)
         waited = torch.ops._c10d_functional.wait_tensor(source)
-        assert waited.data_ptr() == source.data_ptr()
+        assert waited.data_ptr() == source.data_ptr() and size() == before
 for operation in (dist.all_gather_into_tensor, dist.reduce_scatter_tensor):
     with dist._coalescing_manager(group=pg, device=source.device, async_ops=True) as manager:
         operation(dest, source, group=pg, async_op=True)
@@ -1314,6 +1322,16 @@ int main(int argc, char **argv) {
   assert(!work->isCompleted());
   assert(currentStream == 17);
   assert(work->result().size() == 1);
+#ifdef FLAGCX_TORCH_MODERN_WORK_API
+  currentStream = 31;
+  work->blockCurrentStream();
+  assert(currentStream == 31 && !work->isCompleted());
+  {
+    std::lock_guard<std::mutex> lock(logMutex);
+    assert(logEntries.back() == "block:31");
+  }
+  currentStream = 17;
+#endif
   work->synchronize();
   assert(!work->isCompleted());
   auto chained =

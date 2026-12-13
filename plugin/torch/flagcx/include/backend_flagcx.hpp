@@ -71,6 +71,9 @@ public:
   std::exception_ptr exception() const override;
   std::vector<at::Tensor> result() override;
   void synchronize() override;
+#ifdef FLAGCX_TORCH_MODERN_WORK_API
+  void blockCurrentStream() override;
+#endif
   bool wait(std::chrono::milliseconds timeout =
                 std::chrono::milliseconds(0)) override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
@@ -85,6 +88,7 @@ public:
   }
 
 private:
+  void waitOnCurrentStream();
   std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;

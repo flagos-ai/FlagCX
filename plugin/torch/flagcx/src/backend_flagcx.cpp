@@ -444,15 +444,20 @@ std::vector<at::Tensor> flagcxWork::result() {
   state_->rethrow();
   return outputs_;
 }
-void flagcxWork::synchronize() {
+void flagcxWork::waitOnCurrentStream() {
   if (submitPrefix_)
     submitPrefix_();
   state_->rethrow();
   TORCH_CHECK(state_->submitted, "Cannot wait before endCoalescing");
   if (!state_->snapshot().deviceComplete)
     state_->event->block(deviceId_);
-  // The caller or shutdown drains completed shelves, including external
-  // allocations.
+}
+#ifdef FLAGCX_TORCH_MODERN_WORK_API
+void flagcxWork::blockCurrentStream() { waitOnCurrentStream(); }
+#endif
+void flagcxWork::synchronize() {
+  waitOnCurrentStream();
+  Work::synchronize(); // unregister this Work in the c10d graph-input context
 }
 bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   const auto waitStarted = std::chrono::steady_clock::now();
