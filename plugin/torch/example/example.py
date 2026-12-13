@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import argparse
 import os
 
@@ -118,6 +119,23 @@ def test_reduce():
     print(f"rank {MY_RANK} after reduce on src rank 0 with FLAGCX_GROUP1: x = {x}")
 
 def test_allreduce():
+    # Exercise the production plugin on the actual default stream in torch-api-test.
+    context = (device_module.stream(device_module.default_stream(local_device))
+               if hasattr(device_module, "default_stream") else nullcontext())
+    with context:
+        info = dict(flagcx._C._current_stream_info(local_device.index))
+        if not info["is_default"] or info["device"] != str(local_device):
+            raise AssertionError(f"Expected default stream on {local_device}, observed {info}")
+        print(f"rank {MY_RANK} default stream ({backend}, torch {torch.__version__}): {info}", flush=True)
+        expected = WORLD_SIZE * (WORLD_SIZE + 1) // 2
+        for async_op in (False, True):
+            result = torch.full((1,), float(MY_RANK + 1), device=local_device)
+            work = dist.all_reduce(result, group=FLAGCX_GROUP1, async_op=async_op)
+            if async_op:
+                work.wait()
+            if result.item() != expected:
+                raise AssertionError(f"Default-stream all_reduce failed ({async_op=}, {info=})")
+
     # Create tensors
     x = torch.rand(WORLD_SIZE, device=local_device)
     y = torch.rand(WORLD_SIZE, device=local_device)
