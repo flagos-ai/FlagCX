@@ -401,6 +401,48 @@ const char *flagcxGetErrorString(flagcxResult_t) { return "mock error"; }
 const char *flagcxGetLastError(flagcxComm_t) { return "mock detail"; }
 }
 
+void testIdleWatchdog(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
+  using namespace c10d;
+  struct Access : flagcxBackend {
+    using flagcxBackend::WatchdogState;
+  };
+  Access::WatchdogState watchdog;
+  auto gate = std::make_shared<flagcxWorkCompletion>();
+  auto uncertain = std::make_shared<flagcxExecutionState>(slot);
+  uncertain->finish(flagcxExecutionResult::Error, nullptr, true);
+  watchdog.batches.push_back({uncertain});
+  std::thread worker([&] { watchdog.run(gate); });
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!gate->unsafe && std::chrono::steady_clock::now() < limit)
+    std::this_thread::yield();
+  assert(gate->unsafe);
+  {
+    // The first scan has quarantined this batch. Detect any extra scans of
+    // the same queue by observing the private test gate.
+    std::lock_guard<std::mutex> lock(watchdog.mutex);
+    gate->unsafe = false;
+  }
+  watchdog.cv.notify_one();
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  auto next = std::make_shared<flagcxExecutionState>(slot);
+  next->recordDrained();
+  {
+    std::lock_guard<std::mutex> lock(watchdog.mutex);
+    assert(!gate->unsafe);
+    watchdog.batches.push_back({next});
+  }
+  watchdog.cv.notify_one();
+  next->getResultFuture()->waitAndThrow();
+  {
+    std::lock_guard<std::mutex> lock(watchdog.mutex);
+    assert(gate->unsafe);
+    watchdog.stop = true;
+  }
+  watchdog.cv.notify_all();
+  worker.join();
+  assert(watchdog.exited && watchdog.batches.size() == 1);
+}
+
 void testExecutionTransitions() {
   using namespace c10d;
   using Result = flagcxExecutionResult;
@@ -478,6 +520,7 @@ void testExecutionTransitions() {
   assert(drainableError->snapshot().deviceComplete &&
          drainableError->status() == Result::Error);
   assert(drainableError->savedException() == savedError);
+  testIdleWatchdog(slot);
 }
 
 void testLateTimeout(const c10::intrusive_ptr<c10d::HashStore> &store) {

@@ -1161,7 +1161,14 @@ void flagcxBackend::WatchdogState::run(
     }
     if (stop && !pending)
       break;
-    cv.wait_for(lock, std::chrono::milliseconds(10));
+    if (pending) {
+      cv.wait_for(lock, std::chrono::milliseconds(10));
+    } else {
+      // We alone remove batches until shutdown joins us. Any entries left
+      // here are retained for cleanup; only a new submission needs polling.
+      const auto retained = batches.size();
+      cv.wait(lock, [&] { return stop || batches.size() != retained; });
+    }
   }
   exited = true;
   cv.notify_all();
