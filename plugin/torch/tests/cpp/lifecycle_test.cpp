@@ -640,6 +640,8 @@ void testCoalescingOwnerAndPrefix(
     assert(rejected([&] { pg->allreduce(inputs); }));
     assert(rejected([&] { pg->endCoalescing(); }));
     assert(rejected([&] { gathered->wait(); }));
+    assert(rejected(
+        [&] { static_cast<flagcxWork *>(gathered.get())->getFutureResult(); }));
     assert(rejected([&] { pg->shutdown(); }));
   });
   other.join();
@@ -1713,6 +1715,31 @@ int main(int argc, char **argv) {
   }
 #endif
   testCoalescingOwnerAndPrefix(store);
+  for (bool timeout : {false, true}) {
+    ready = false;
+    auto backend = backendWithTimeout(store, timeout ? 50 : 5000);
+    auto pg = static_cast<flagcxBackend *>(backend.get());
+    pg->startCoalescing();
+    std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+    auto child = pg->allgather(outputs, xs);
+    auto w = static_cast<flagcxWork *>(child.get());
+    auto status = w->getFutureResult(); // owner commits pending prefix
+    pg->endCoalescing();
+    if (!timeout)
+      nativeError = flagcxRemoteError;
+    status->waitAndThrow();
+    assert(status->value().toInt() == (timeout ? 1 : 2));
+    assert(w->getFutureResult() == status);
+    bool threw = false;
+    try {
+      w->wait();
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    assert(threw);
+    nativeError = flagcxSuccess;
+    ready = true;
+  }
   // The watchdog cannot observe completion while the caller consumes barrier.
   for (bool completed : {false, true}) {
     auto barrierPg = c10::make_intrusive<flagcxBackend>(store, 0, 2);

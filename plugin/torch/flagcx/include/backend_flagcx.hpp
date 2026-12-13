@@ -82,8 +82,17 @@ public:
       override
 #endif
   {
-    if (submitPrefix_)
-      submitPrefix_();
+    if (submitPrefix_ && !state_->submitted &&
+        state_->status() == flagcxExecutionResult::Pending) {
+      try {
+        submitPrefix_();
+      } catch (...) {
+        // A raced or failed submission can already have published its status.
+        // Keep owner/usage errors visible while the operation is still pending.
+        if (state_->status() == flagcxExecutionResult::Pending)
+          throw;
+      }
+    }
     return state_->getResultFuture();
   }
 
