@@ -76,6 +76,9 @@ public:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       pending_.splice(pending_.begin(), work);
+      // Destroying a completed callback may have queued a dependent cleanup.
+      if (first == flagcxSuccess && !pending_.empty())
+        first = flagcxInProgress;
       retrying_ = false;
     }
     if (error)

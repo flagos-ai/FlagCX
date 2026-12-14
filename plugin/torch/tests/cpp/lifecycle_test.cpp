@@ -2045,10 +2045,17 @@ int main(int argc, char **argv) {
   failFree = true;
   freeWork.reset();
   freePg.reset();
-  assert(flagcxPendingBackendCleanup::instance().retry() == flagcxRemoteError);
+  auto &registry = flagcxPendingBackendCleanup::instance();
+  assert(registry.retry() == flagcxRemoteError);
   failFree = false;
-  assert(flagcxPendingBackendCleanup::instance().retry() == flagcxSuccess);
-  assert(frees == copies);
+  const int freedHandles = handleFrees;
+  // Freeing the wrapper drops the last context. Its failed handle free
+  // enqueues a second cleanup while the wrapper retry is being erased.
+  failHandleFreeOnce = true;
+  assert(registry.retry() == flagcxInProgress);
+  assert(frees == copies && handleFrees == freedHandles);
+  assert(registry.retry() == flagcxSuccess && handleFrees == freedHandles + 1);
+  assert(registry.retry() == flagcxSuccess && handleFrees == freedHandles + 1);
 
   // Heterogeneous collective runners use a logical batch, not an unsupported
   // native collective group. P2P still uses its actual native group.
