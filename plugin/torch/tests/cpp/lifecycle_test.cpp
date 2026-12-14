@@ -1130,6 +1130,9 @@ void testPythonShutdown() {
   py::dict scope;
   scope["extension"] = ext;
   scope["backend"] = wrapped;
+  scope["abandoned_backend"] =
+      py::cast(c10::intrusive_ptr<Backend>(c10::make_intrusive<flagcxBackend>(
+          c10::make_intrusive<HashStore>(), 0, 1)));
   scope["source"] = py::cast(inputs[0]);
   scope["dest"] = py::cast(tensor());
   py::exec(R"PY(
@@ -1173,17 +1176,27 @@ for operation in (dist.all_gather_into_tensor, dist.reduce_scatter_tensor):
     manager.wait()
     with dist._coalescing_manager(group=pg, device=source.device):
         operation(dest, source, group=pg)
-# A Python exception can bypass the private manager's normal GroupEnd.
-# Recover both owners explicitly before using that same PG again.
 class BodyError(Exception):
     pass
+abandoned = dist.ProcessGroup(0, 1)
+abandoned._register_backend(source.device, dist.ProcessGroup.BackendType.CUSTOM, abandoned_backend)
 try:
-    with dist._coalescing_manager(group=pg, device=source.device, async_ops=True):
-        raise BodyError
-except BodyError:
-    extension._abort_coalescing(backend)
-    dist.distributed_c10d._world.pg_coalesce_state.pop(pg, None)
+    with dist.distributed_c10d._coalescing_manager(group=abandoned, device=source.device):
+        dist.all_gather([dest], source, group=abandoned, async_op=True)
+        raise BodyError("after native submission")
+except BodyError as error:
+    assert str(error) == "after native submission"
+else:
+    raise AssertionError("coalescing manager swallowed the user's exception")
+assert abandoned not in dist.distributed_c10d._world.pg_coalesce_state
+del abandoned, abandoned_backend
 with dist._coalescing_manager(group=pg, device=source.device, async_ops=True) as manager:
+    try:
+        with dist.distributed_c10d._coalescing_manager(group=pg, device=source.device):
+            raise AssertionError("nested region should fail at entry")
+    except RuntimeError:
+        pass
+    assert pg in dist.distributed_c10d._world.pg_coalesce_state
     dist.all_gather_into_tensor(dest, source, group=pg, async_op=True)
 manager.wait()
 del pg, manager
@@ -1221,7 +1234,7 @@ if "group_peer" in __import__("inspect").signature(dist.P2POp).parameters:
 assert group not in dist.distributed_c10d._world.pg_coalesce_state
 )PY",
            scope);
-  assert(allGatherCalls == 3 && reduceScatterCalls == 2);
+  assert(allGatherCalls == 4 && reduceScatterCalls == 2);
   pg->startCoalescing(); // the failed Python batch released the native region
   pg->abortCoalescing();
   ready = true;

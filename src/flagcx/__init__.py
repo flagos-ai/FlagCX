@@ -16,9 +16,11 @@ from ._backend_loader import load_torch_device_backend
 # "Two accelerators cannot be used at the same time" error.
 load_torch_device_backend()
 
+from contextlib import contextmanager
 from functools import wraps
 import torch.distributed as dist
 _original_batch_isend_irecv = dist.batch_isend_irecv
+_original_coalescing_manager = dist.distributed_c10d._coalescing_manager
 
 from . import _C
 from ._C import *
@@ -83,6 +85,48 @@ def _batch_isend_irecv(p2p_op_list):
     except BaseException:
         _C._abort_coalescing(backend)
         raise
+
+@wraps(_original_coalescing_manager)
+@contextmanager
+def _coalescing_manager(group=None, device=None, async_ops=False):
+    manager = _original_coalescing_manager(group, device, async_ops)
+    pg = group
+    backend = None
+    if device is not None:
+        if pg is None:
+            pg = dist.distributed_c10d._get_default_group()
+        backend = pg._get_backend(device)
+    if backend is None or backend.name() != "flagcx":
+        with manager as batch:
+            yield batch
+        return
+
+    # Torch uses this list to capture operations before dispatch. Remember its
+    # identity so a failed nested entry cannot discard the enclosing region.
+    captures = dist.distributed_c10d._world.pg_coalesce_state
+    new_capture = []
+    capture = captures.setdefault(pg, new_capture)
+    entered = False
+    try:
+        with manager as batch:
+            entered = True
+            yield batch
+    except BaseException as error:
+        try:
+            current = captures.get(pg)
+            if entered and (current is capture or current is None):
+                _C._abort_coalescing(backend)
+        except BaseException as cleanup_error:
+            if hasattr(error, "add_note"):
+                error.add_note(f"FlagCX coalescing rollback failed: {cleanup_error}")
+        finally:
+            if (entered or capture is new_capture) and captures.get(pg) is capture:
+                captures.pop(pg, None)
+        raise
+
+
+dist._coalescing_manager = _coalescing_manager
+dist.distributed_c10d._coalescing_manager = _coalescing_manager
 
 # A lightweight hook to support batch_isend_irecv in PyTorch 2.7 and newer
 torch.distributed.batch_isend_irecv = _batch_isend_irecv
