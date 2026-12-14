@@ -1053,8 +1053,10 @@ void testGroupedWaitDeadline(const c10::intrusive_ptr<c10d::HashStore> &store) {
                                     std::string::npos);
       }
       auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
-      assert(status->completed() &&
-             status->value().toInt() == (expectTimeout ? 1 : 0));
+      // Work's terminal state is committed before its Future is notified.
+      // The owner wait below also bounds this notification.
+      status->waitAndThrow();
+      assert(status->value().toInt() == (expectTimeout ? 1 : 0));
     });
     waiting.get_future().wait();
     // The owner must return before the test permits a pending GroupEnd to
