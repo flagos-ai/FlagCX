@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -497,6 +498,10 @@ flagcxResult_t flagcxSocketGetAddr(struct flagcxSocket *sock,
   return flagcxSuccess;
 }
 
+// Opt-in for abortable, synchronous bootstrap listeners only. Do not
+// change async progress, established sessions, or the transfer/CQ loops.
+FLAGCX_PARAM(BootstrapIdlePoll, "BOOTSTRAP_IDLE_POLL", 0);
+
 static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
   if (socketAbortRequested(sock))
     return flagcxInProgress;
@@ -510,6 +515,26 @@ static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
       return flagcxInProgress;
     WARN("socketTryAccept: Accept failed: %s", strerror(errno));
     return flagcxSystemError;
+  } else if (!sock->asyncFlag && sock->abortFlag != nullptr &&
+             sock->type == flagcxSocketTypeBootstrap &&
+             flagcxParamBootstrapIdlePoll() == 1) {
+    // No peer was pending. Readiness wakes poll immediately; the bound
+    // only protects abort when close() in a different thread does not wake
+    // a waiter. The caller owns all retries, including racing acceptors.
+    struct pollfd pfd = {sock->acceptFd, POLLIN, 0};
+    int rc = poll(&pfd, 1, 10);
+    int savedErrno = errno;
+    if (socketAbortRequested(sock))
+      return flagcxInProgress;
+    if (rc < 0 && savedErrno != EINTR) {
+      WARN("socketTryAccept: listener poll failed: %s", strerror(savedErrno));
+      return flagcxSystemError;
+    }
+    if (rc > 0 && !(pfd.revents & POLLIN) &&
+        (pfd.revents & (POLLNVAL | POLLERR | POLLHUP))) {
+      WARN("socketTryAccept: listener poll events: %d", int(pfd.revents));
+      return flagcxSystemError;
+    }
   }
   return flagcxSuccess;
 }
