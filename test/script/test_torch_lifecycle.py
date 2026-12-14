@@ -14,7 +14,7 @@ SCRIPT = ROOT / ".github/scripts/ci/run_torch_lifecycle.sh"
 
 
 class TorchLifecycleCiTest(unittest.TestCase):
-    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2, uni=False, log_root=None, runner_failure=0):
+    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2, uni=False, log_root=None, runner_failure=0, hetero_skip_ops=""):
         with tempfile.TemporaryDirectory(prefix="flagcx-lifecycle-ci-") as temp:
             root = Path(temp)
             ci = root / ".github/scripts/ci"
@@ -56,6 +56,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
                                PYTHON_BIN=str(python), TEST_LOG=str(log),
                                TEST_FAILURE=str(failure), TEST_RUNNER_FAILURE=str(runner_failure), TEST_DEVICES=str(devices), FLAGCX_SKIP_HETERO="0",
                                FLAGCX_CI_IGNORE_TEST=json.dumps(config),
+                               FLAGCX_TORCH_HETERO_SKIP_OPS=hetero_skip_ops,
                                FLAGCX_TORCH_BACKEND="flagos",
                                FLAGCX_P2P_TRANSPORT="accl", FLAGCX_VMM_ENABLE="0",
                                FLAGCX_CLUSTER_SPLIT_LIST="99")
@@ -129,7 +130,19 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(entries), 1)
         self.assertIn("not validated: configured operation exclusions", result.stdout)
-        self.assertIn("reduce allreduce reducescatter", result.stdout)
+        self.assertIn("reduce,allreduce,reducescatter", result.stdout)
+
+    def test_standalone_operation_override_replaces_platform_exclusions(self):
+        for configured, override, expected in (
+            ("sendrecv", "reduce, AllReduce ", []),
+            ("allreduce", "sendrecv", ["hybrid"]),
+        ):
+            with self.subTest(override=override):
+                result, entries = self.run_script(
+                    operations=[configured], devices=4, hetero_skip_ops=override)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--expect-runner", entries[0]["args"])
+                self.assertEqual([entry["args"][-1] for entry in entries[1:]], expected)
 
     def test_single_relevant_operation_is_excluded(self):
         for operation in ("reducescatter", "scatter", "broadcast", "sendrecv"):

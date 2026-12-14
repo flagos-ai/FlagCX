@@ -27,11 +27,11 @@ if [[ "${FLAGCX_SKIP_HETERO:-0}" == 1 ]]; then
   echo "[INFO] Heterogeneous lifecycle not validated: FLAGCX_SKIP_HETERO=1"
   exit 0
 fi
-excluded_ops=$("$python_bin" "$project_root/.github/scripts/ci/ignore_test.py" \
-  torch heterogeneous)
+# torch-api-test passes its resolved CSV, including an empty list.
+excluded_ops=${1-$("$python_bin" "$project_root/.github/scripts/ci/ignore_test.py" torch-hetero-skip-ops)}
 run_two_ranks=1
 if [[ -n "$excluded_ops" ]]; then
-  read -r -a excluded_operations <<< "$excluded_ops"
+  IFS=, read -r -a excluded_operations <<< "$excluded_ops"
   for operation in "${excluded_operations[@]}"; do
     case "$operation" in
       allreduce|reducescatter|allgather)

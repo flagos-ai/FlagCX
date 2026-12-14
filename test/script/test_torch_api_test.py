@@ -150,6 +150,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             ci = root / ".github/scripts/ci"
             ci.mkdir(parents=True)
             (ci / "run_with_timeout.sh").symlink_to("/usr/bin/env")
+            (ci / "ignore_test.py").symlink_to(SCRIPT.resolve().parents[2] / ".github/scripts/ci/ignore_test.py")
             # python3 can run CI helpers but cannot run Torch.
             python3 = root / "python3"
             python3.write_text(
@@ -161,7 +162,8 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             python.write_text(
                 '#!/bin/sh\ncase "$1" in\n'
                 '  -c) echo 29500;;\n'
-                '  -m) echo "$*" >> "$TEST_TORCH_CALLS";;\n'
+                '  -m) echo "${FLAGCX_TORCH_SKIP_OPS-}|$*" >> "$TEST_TORCH_CALLS";;\n'
+                '  */ignore_test.py) exec "$TEST_HOST_PYTHON" "$@";;\n'
                 'esac\n'
             )
             python.chmod(0o755)
@@ -173,7 +175,9 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                                GITHUB_WORKSPACE=str(root), TEST_HOST_PYTHON=sys.executable,
                                TEST_TORCH_CALLS=str(calls), FLAGCX_CI_IGNORE_TEST="{}",
                                FLAGCX_TORCH_TEST_RUNNER="/usr/bin/env",
-                               FLAGCX_CI_TORCH_LIFECYCLE="1", FLAGCX_SKIP_HETERO="1")
+                               FLAGCX_CI_TORCH_LIFECYCLE="1", FLAGCX_SKIP_HETERO="0",
+                               FLAGCX_TORCH_TEST_INTER_MODE_DELAY="0",
+                               FLAGCX_TORCH_HETERO_SKIP_OPS="reduce, AllReduce ")
                     if explicit:
                         env["PYTHON_BIN"] = str(python)
                     else:
@@ -182,9 +186,14 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     launches = calls.read_text().splitlines()
-                    self.assertEqual(len(launches), 2)
+                    self.assertEqual(len(launches), 3)
+                    self.assertTrue(launches[0].startswith("|"))
                     self.assertIn("example.py", launches[0])
+                    self.assertTrue(launches[1].startswith("|"))
                     self.assertIn("distributed_lifecycle.py", launches[1])
+                    self.assertIn("configured operation exclusions (reduce,allreduce)", result.stdout)
+                    self.assertTrue(launches[2].startswith("reduce,allreduce|"))
+                    self.assertIn("example.py", launches[2])
 
     def test_homogeneous_and_heterogeneous_environments_are_isolated(self):
         result, lines = self.run_script()

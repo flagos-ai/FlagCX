@@ -50,9 +50,8 @@ readonly HETERO_MEM_ENABLE=${FLAGCX_MEM_ENABLE:-1}
 readonly HETERO_VMM_ENABLE=${FLAGCX_VMM_ENABLE-}
 readonly HETERO_P2P_TRANSPORT=${FLAGCX_P2P_TRANSPORT-}
 readonly HETERO_P2P_DISABLE=${FLAGCX_P2P_DISABLE-}
-torch_hetero_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" \
-    torch heterogeneous)
-readonly HETERO_SKIP_OPS=${FLAGCX_TORCH_HETERO_SKIP_OPS:-${torch_hetero_ignored_operations// /,}}
+HETERO_SKIP_OPS=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch-hetero-skip-ops)
+readonly HETERO_SKIP_OPS
 
 # Always remove mode-selecting variables before constructing either child
 # environment. This prevents a platform setup script (PPU in particular) from
@@ -119,7 +118,7 @@ run_torch_api_test() {
 run_torch_api_test homogeneous
 
 if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 ]]; then
-    PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh"
+    PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh" "$HETERO_SKIP_OPS"
 fi
 
 if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
