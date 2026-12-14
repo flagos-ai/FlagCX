@@ -59,6 +59,7 @@ struct flagcxExecutionState {
     bool deviceComplete;
     bool completionUncertain;
     bool fenceReady;
+    bool canVerifyTimeout;
   };
   explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot,
                                 uint64_t sequence = 0)
@@ -76,6 +77,8 @@ struct flagcxExecutionState {
               bool uncertain = false, bool requirePendingFence = false) {
     {
       std::lock_guard<std::mutex> lock(mutex);
+      if (next == flagcxExecutionResult::Error && uncertain)
+        canVerifyTimeout = false;
       if (result != flagcxExecutionResult::Pending ||
           (requirePendingFence && fenceReady))
         return false;
@@ -85,6 +88,8 @@ struct flagcxExecutionState {
         return false;
       if (uncertain && submissionGate)
         submissionGate->store(true);
+      canVerifyTimeout =
+          next == flagcxExecutionResult::Timeout && uncertain && submitted;
       result = next;
       exception = std::move(error);
       deviceComplete = next == flagcxExecutionResult::Success;
@@ -95,14 +100,21 @@ struct flagcxExecutionState {
   }
   Snapshot snapshot() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return {result, exception, deviceComplete, completionUncertain, fenceReady};
+    return {result,     exception,       deviceComplete, completionUncertain,
+            fenceReady, canVerifyTimeout};
   }
   // Only after an actual stream/event synchronization. Do not notify a Future
   // while shutdown holds the native lifetime gate. Accepted errors stay sticky.
-  bool recordDrained() {
+  void disallowLateDrain() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (completionUncertain)
+    canVerifyTimeout = false;
+  }
+  bool recordDrained(bool verifiedTimeout = false) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (completionUncertain && !(verifiedTimeout && canVerifyTimeout))
       return false;
+    canVerifyTimeout = false;
+    completionUncertain = false;
     deviceComplete = true;
     return true;
   }
@@ -147,5 +159,6 @@ private:
   bool fenceReady = false;
   bool deviceComplete = false;
   bool completionUncertain = false;
+  bool canVerifyTimeout = false;
 };
 } // namespace c10d

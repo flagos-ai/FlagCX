@@ -356,6 +356,40 @@ awaitFlagcxSubmission(flagcxResult_t result, flagcxComm_t comm,
   }
   return result;
 }
+enum class CommHealth { Ready, Pending, Deferred };
+CommHealth
+queryFlagcxHealth(const std::shared_ptr<flagcxExecutionState> &state,
+                  const std::shared_ptr<flagcxWorkCompletion> &lifetime) {
+  if (state->healthQueriesExhausted)
+    return CommHealth::Ready;
+  std::unique_lock<std::recursive_mutex> core(flagcxTorchCoreMutex(),
+                                              std::try_to_lock);
+  if (!core || lifetime->retired)
+    return CommHealth::Deferred;
+  auto health = CommHealth::Ready;
+  for (auto it = state->healthComms.begin(); it != state->healthComms.end();) {
+    flagcxResult_t asyncError = flagcxSuccess;
+    auto result = flagcxCommGetAsyncError(*it, &asyncError);
+    if (result == flagcxNotSupported) {
+      it = state->healthComms.erase(it);
+      TORCH_WARN_ONCE(
+          "This native CCL does not support asynchronous error "
+          "queries; FlagCX can check completion events and deadlines only");
+      continue;
+    }
+    ++it;
+    if (result == flagcxInProgress ||
+        (result == flagcxSuccess && asyncError == flagcxInProgress)) {
+      health = CommHealth::Pending;
+      continue;
+    }
+    C10D_FLAGCX_CHECK(result, std::nullopt);
+    C10D_FLAGCX_CHECK(asyncError, std::nullopt);
+  }
+  if (state->healthComms.empty())
+    state->healthQueriesExhausted = true;
+  return health;
+}
 void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
                      const std::shared_ptr<flagcxWorkCompletion> &lifetime,
                      std::chrono::steady_clock::time_point callerDeadline =
@@ -371,42 +405,9 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
     const bool fenceReady = observed.fenceReady || state->event->query();
     if (fenceReady && !observed.fenceReady)
       state->noteReadyFence();
-    bool canComplete = true;
-    bool healthDeferred = false;
-    if (!state->healthQueriesExhausted) {
-      std::unique_lock<std::recursive_mutex> core(flagcxTorchCoreMutex(),
-                                                  std::try_to_lock);
-      if (!core) {
-        healthDeferred = true;
-        canComplete = false;
-      } else if (!lifetime->retired) {
-        for (auto it = state->healthComms.begin();
-             it != state->healthComms.end();) {
-          flagcxResult_t asyncError = flagcxSuccess;
-          auto result = flagcxCommGetAsyncError(*it, &asyncError);
-          // Some native CCLs expose no asynchronous-error query. Their event
-          // and deadline still make progress; never query retired handles.
-          if (result == flagcxNotSupported) {
-            it = state->healthComms.erase(it);
-            TORCH_WARN_ONCE(
-                "This native CCL does not support asynchronous error "
-                "queries; FlagCX can check completion events and deadlines "
-                "only");
-            continue;
-          }
-          ++it;
-          if (result == flagcxInProgress ||
-              (result == flagcxSuccess && asyncError == flagcxInProgress)) {
-            canComplete = false;
-            continue;
-          }
-          C10D_FLAGCX_CHECK(result, std::nullopt);
-          C10D_FLAGCX_CHECK(asyncError, std::nullopt);
-        }
-        if (state->healthComms.empty())
-          state->healthQueriesExhausted = true;
-      }
-    }
+    auto health = queryFlagcxHealth(state, lifetime);
+    bool canComplete = health == CommHealth::Ready;
+    bool healthDeferred = health == CommHealth::Deferred;
     if (state->predecessor) {
       state->predecessor->rethrow();
       if (state->predecessor->status() == flagcxExecutionResult::Pending) {
@@ -624,8 +625,23 @@ struct flagcxBackend::ShutdownState {
         c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
     for (auto &batch : batches) {
       auto state = batch.state;
-      if (state->snapshot().completionUncertain || !state->submitted)
+      auto observed = state->snapshot();
+      if (!state->submitted)
         return flagcxInvalidUsage;
+      if (observed.completionUncertain) {
+        if (!observed.canVerifyTimeout)
+          return flagcxInvalidUsage;
+        try {
+          if (!state->event->query() ||
+              queryFlagcxHealth(state, completion) != CommHealth::Ready)
+            return flagcxInProgress;
+        } catch (...) {
+          state->disallowLateDrain();
+          throw;
+        }
+        if (!state->recordDrained(/*verifiedTimeout=*/true))
+          return flagcxInvalidUsage;
+      }
       // Entries outside the watchdog can have a recorded fence when launching
       // the thread failed. Their original deadline still bounds cleanup.
       while (!state->snapshot().deviceComplete) {
@@ -742,10 +758,10 @@ void flagcxBackend::shutdown() {
             return;
         } catch (...) {
         }
-        flagcxPendingBackendCleanup::instance().retain(cleanup);
+        flagcxPendingBackendCleanup::instance().retainBackend(cleanup);
       }).detach();
     } catch (...) {
-      flagcxPendingBackendCleanup::instance().retain(cleanup);
+      flagcxPendingBackendCleanup::instance().retainBackend(cleanup);
     }
     if (groupError)
       std::rethrow_exception(groupError);
@@ -762,7 +778,7 @@ void flagcxBackend::shutdown() {
 void flagcxBackend::retainFailedShutdown() {
   auto state = shutdownState_;
   if (state != nullptr)
-    flagcxPendingBackendCleanup::instance().retain(
+    flagcxPendingBackendCleanup::instance().retainBackend(
         [state] { return state->releaseAndNotify(); });
 }
 

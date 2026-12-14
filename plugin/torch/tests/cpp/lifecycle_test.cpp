@@ -858,6 +858,75 @@ void testReadyWithBusyCore(const c10::intrusive_ptr<c10d::HashStore> &store) {
   pg->shutdown();
 }
 
+void testCleanupRetryOrder() {
+  flagcxPendingBackendCleanup registry;
+  std::vector<int> calls;
+  bool pending = true;
+  registry.retainBackend([&] {
+    calls.push_back(1);
+    return pending ? flagcxInProgress : flagcxSuccess;
+  });
+  registry.retainBackend([&] {
+    calls.push_back(2);
+    return flagcxSuccess;
+  });
+  registry.retain([&] {
+    calls.push_back(3);
+    return flagcxSuccess;
+  });
+  assert(registry.retry() == flagcxInProgress);
+  assert((calls == std::vector<int>{1, 3}));
+  pending = false;
+  assert(registry.retry() == flagcxSuccess);
+  assert((calls == std::vector<int>{1, 3, 1, 2}));
+}
+
+void testLateTimeoutDrain(const c10::intrusive_ptr<c10d::HashStore> &store,
+                          bool healthError) {
+  using namespace c10d;
+  ready = false;
+  auto backend = backendWithTimeout(store, 250);
+  auto pg = static_cast<flagcxBackend *>(backend.get());
+  auto input = tensor(), output = tensor();
+  auto weak = input.storage().getWeakStorageImpl();
+  auto work = pg->_allgather_base(output, input);
+  auto status = static_cast<flagcxWork *>(work.get())->getFutureResult();
+  std::atomic<int> callbacks{0};
+  status->addCallback([&](c10::ivalue::Future &) { ++callbacks; });
+  input = at::Tensor();
+  try {
+    work->wait(std::chrono::milliseconds(5));
+    assert(false);
+  } catch (const std::exception &) {
+    status->waitAndThrow();
+    assert(status->value().toInt() == 1);
+  }
+  try {
+    pg->shutdown();
+    assert(false);
+  } catch (const std::exception &) {
+    assert(!weak.expired());
+  }
+  ready = true;
+  if (healthError) {
+    // An observed native error disqualifies this timeout from late recovery,
+    // including future retries that might no longer see the native error.
+    for (auto error : {flagcxRemoteError, flagcxSuccess}) {
+      nativeError = error;
+      try {
+        pg->shutdown();
+        assert(false);
+      } catch (const std::exception &) {
+        assert(!weak.expired() && status->value().toInt() == 1);
+      }
+    }
+    return;
+  }
+  pg->shutdown();
+  assert(weak.expired() && work->exception() && !work->isSuccess());
+  assert(callbacks == 1 && status->value().toInt() == 1);
+}
+
 void testDeadlineAndQuarantine(
     const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
@@ -1863,6 +1932,9 @@ int main(int argc, char **argv) {
     assert(storage.expired());
   }
   testReadyWithBusyCore(store);
+  testCleanupRetryOrder();
+  testLateTimeoutDrain(store, false);
+  testLateTimeoutDrain(store, true);
   testDeadlineAndQuarantine(store);
   testFailedGroupedBarrier(store);
   testFailedShutdownFence(store);
