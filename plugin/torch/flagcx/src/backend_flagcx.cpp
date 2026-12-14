@@ -632,8 +632,12 @@ struct flagcxBackend::ShutdownState {
     // share this lifetime gate; waiting on Torch events never takes it.
     if (!handle)
       return flagcxSuccess;
-    c10::OptionalDeviceGuard operationDeviceGuard(
-        c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
+    // Device discovery can fail after handle init, before any device is usable.
+    c10::OptionalDeviceGuard operationDeviceGuard;
+    if (comm || !pairs.empty() || !streams.empty() || !events.empty() ||
+        !batches.empty())
+      operationDeviceGuard.reset_device(
+          c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
     for (auto &batch : batches) {
       auto state = batch.state;
       auto observed = state->snapshot();

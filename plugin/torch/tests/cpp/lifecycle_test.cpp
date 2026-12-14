@@ -79,6 +79,8 @@ std::vector<std::function<void()>> groupedTransfers;
 std::mutex logMutex;
 std::vector<std::string> logEntries;
 thread_local int currentDevice = 0;
+thread_local bool deviceUnavailable = false, failHandleFreeOnce = false;
+thread_local int unavailableSelections = 0;
 thread_local c10::StreamId currentStream = 17;
 #ifndef FLAGCX_TEST_PRODUCTION_RUNTIME
 thread_local bool exportNullHandle = false;
@@ -99,10 +101,16 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
   }
   c10::Device exchangeDevice(c10::Device d) const override {
     auto old = getDevice();
-    currentDevice = d.index();
+    setDevice(d);
     return old;
   }
-  void setDevice(c10::Device d) const override { currentDevice = d.index(); }
+  void setDevice(c10::Device d) const override {
+    if (deviceUnavailable) {
+      ++unavailableSelections;
+      TORCH_CHECK(false, "no selectable device");
+    }
+    currentDevice = d.index();
+  }
   void uncheckedSetDevice(c10::Device d) const noexcept override {
     currentDevice = d.index();
   }
@@ -304,6 +312,8 @@ flagcxResult_t flagcxDeviceHandleInit(flagcxDeviceHandle_t *out) {
     return flagcxSuccess;
   };
   (*out)->getDeviceCount = [](int *n) {
+    if (deviceUnavailable)
+      return flagcxUnhandledDeviceError;
     *n = 2;
     return flagcxSuccess;
   };
@@ -334,6 +344,8 @@ flagcxResult_t flagcxDeviceHandleInit(flagcxDeviceHandle_t *out) {
   return flagcxSuccess;
 }
 flagcxResult_t flagcxDeviceHandleFree(flagcxDeviceHandle_t h) {
+  if (std::exchange(failHandleFreeOnce, false))
+    return flagcxRemoteError;
   ++handleFrees;
   delete h;
   return flagcxSuccess;
@@ -861,6 +873,30 @@ void testReadyWithBusyCore(const c10::intrusive_ptr<c10d::HashStore> &store) {
   status->waitAndThrow();
   assert(status->value().toInt() == 0);
   pg->shutdown();
+}
+
+void testDeviceDiscoveryFailure() {
+  using namespace c10d;
+  deviceUnavailable = true;
+  for (bool retryFree : {false, true}) {
+    const auto before = handleFrees.load();
+    failHandleFreeOnce = retryFree;
+    try {
+      c10::make_intrusive<flagcxBackend>(c10::make_intrusive<HashStore>(), 0,
+                                         1);
+      assert(false);
+    } catch (const c10::Error &error) {
+      assert(std::string(error.what()).find("flagcxUnhandledDeviceError") !=
+             std::string::npos);
+    }
+    assert(unavailableSelections == 0);
+    assert(handleFrees == before + (retryFree ? 0 : 1));
+    auto &registry = flagcxPendingBackendCleanup::instance();
+    assert(registry.retry() == flagcxSuccess && handleFrees == before + 1);
+    assert(registry.retry() == flagcxSuccess && handleFrees == before + 1);
+    assert(unavailableSelections == 0);
+  }
+  deviceUnavailable = false;
 }
 
 void testCleanupRetryOrder() {
@@ -1574,6 +1610,7 @@ int main(int argc, char **argv) {
     testPythonShutdown();
     return 0;
   }
+  testDeviceDiscoveryFailure();
   defaultPool = true;
   bool rejectedPool = false;
   try {
