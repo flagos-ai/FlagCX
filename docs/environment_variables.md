@@ -236,7 +236,6 @@ and [MetaX UniRunner](metax_unirunner.md) for platform build details.
 |----------|---------|-------------|
 | `FLAGCX_SOCKET_FAMILY` | Auto | Socket address family. Values: AF_INET (IPv4), AF_INET6 (IPv6) |
 | `FLAGCX_SOCKET_IFNAME` | Auto | Network interface name(s) to use. Prefix with ^ to exclude, = for exact match |
-| `FLAGCX_BOOTSTRAP_IDLE_POLL` | 0 | Set to 1 to wait for socket readiness after an empty accept on synchronous, abortable bootstrap listeners. The wait is bounded to 10 ms to check cancellation. Async accept and data-plane polling are unchanged. |
 | `FLAGCX_NSOCKS_PERTHREAD` | -2 | Number of sockets per thread (-2=auto) |
 | `FLAGCX_SOCKET_NTHREADS` | -2 | Number of socket threads (-2=auto) |
 | `FLAGCX_FORCE_NET_SOCKET` | 0 | When set to 1, forces socket network instead of IB |

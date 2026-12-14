@@ -498,9 +498,8 @@ flagcxResult_t flagcxSocketGetAddr(struct flagcxSocket *sock,
   return flagcxSuccess;
 }
 
-// Opt-in for abortable, synchronous bootstrap listeners only. Do not
-// change async progress, established sessions, or the transfer/CQ loops.
-FLAGCX_PARAM(BootstrapIdlePoll, "BOOTSTRAP_IDLE_POLL", 0);
+// A change to the abort flag alone does not signal socket readiness.
+static constexpr int kBootstrapAbortCheckIntervalMs = 10;
 
 static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
   if (socketAbortRequested(sock))
@@ -516,13 +515,12 @@ static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
     WARN("socketTryAccept: Accept failed: %s", strerror(errno));
     return flagcxSystemError;
   } else if (!sock->asyncFlag && sock->abortFlag != nullptr &&
-             sock->type == flagcxSocketTypeBootstrap &&
-             flagcxParamBootstrapIdlePoll() == 1) {
-    // No peer was pending. Readiness wakes poll immediately; the bound
-    // only protects abort when close() in a different thread does not wake
-    // a waiter. The caller owns all retries, including racing acceptors.
+             sock->type == flagcxSocketTypeBootstrap) {
+    // Only wait after an empty accept. A queued peer takes the fast path,
+    // while an idle listener wakes on readiness or rechecks cancellation at
+    // the next timeout. The caller retries, including after a racing accept.
     struct pollfd pfd = {sock->acceptFd, POLLIN, 0};
-    int rc = poll(&pfd, 1, 10);
+    int rc = poll(&pfd, 1, kBootstrapAbortCheckIntervalMs);
     int savedErrno = errno;
     if (socketAbortRequested(sock))
       return flagcxInProgress;
