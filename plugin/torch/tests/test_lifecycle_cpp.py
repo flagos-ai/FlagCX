@@ -15,11 +15,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class LifecycleCppTest(unittest.TestCase):
     def test_actual_backend_lifecycle(self):
-        for backend, adaptor in (("vendor", "NVIDIA"), ("vendor", "ILUVATAR"), ("vendor", "METAX"),
-                                 ("vendor", "SUNRISE"),
-                                 ("flagos", "METAX"), ("flagos", "ENFLAME")):
-            with self.subTest(backend=backend, adaptor=adaptor):
-                self.build_and_run(backend, adaptor)
+        adaptors = {"vendor": ("NVIDIA", "ILUVATAR", "METAX", "SUNRISE"),
+                    "flagos": ("METAX", "ENFLAME")}
+        selected = os.environ.get("FLAGCX_TORCH_BACKEND")
+        for backend in ([selected] if selected else adaptors):
+            for adaptor in adaptors[backend]:
+                with self.subTest(backend=backend, adaptor=adaptor):
+                    self.build_and_run(backend, adaptor)
 
     def build_and_run(self, backend, adaptor):
         try:

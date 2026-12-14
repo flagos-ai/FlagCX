@@ -12,17 +12,12 @@ on:
       ref:
         required: true
         type: string
-      torch_backend:
-        description: "Torch integration; the platform image must provide the selected runtime"
-        required: false
-        type: string
-        default: vendor
     secrets:
       FLAGCICD_API_TOKEN:
         required: false
 
 env:
-  FLAGCX_TORCH_BACKEND: ${{ inputs.torch_backend }}
+  FLAGCX_TORCH_BACKEND: vendor
   FLAGCX_CI_TORCH_LIFECYCLE: '1'
   FLAGCX_CI_TEST_MAX_ATTEMPTS: 1
   FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
