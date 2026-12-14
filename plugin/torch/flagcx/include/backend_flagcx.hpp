@@ -391,7 +391,11 @@ protected:
   bool coalescingActive_ = false;
   std::thread::id coalescingOwner_;
   c10::intrusive_ptr<Work> lastPrefix_;
-  std::vector<c10::intrusive_ptr<flagcxWork>> groupedChildren_;
+  struct GroupedChild {
+    c10::intrusive_ptr<flagcxWork> work;
+    std::vector<at::Tensor> submittedViews;
+  };
+  std::vector<GroupedChild> groupedChildren_;
   void resetCoalescing() noexcept;
   void checkCoalescingOwner() const;
   auto guardChild();

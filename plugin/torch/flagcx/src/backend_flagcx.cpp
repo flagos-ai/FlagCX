@@ -1319,7 +1319,13 @@ void flagcxBackend::publishWorkFuture(
     if (work->opType_ != OpType::ALLGATHER && work->opType_ != OpType::BARRIER)
       return;
 #endif
+    // Child results are published only after GroupEnd. Preserve the submitted
+    // views just as the deferred post-copies do, even across a caller set_().
     work->outputs_ = outputs;
+    GroupedChild child{work, {}};
+    child.submittedViews.reserve(outputs.size());
+    for (const auto &output : outputs)
+      child.submittedViews.push_back(output.detach());
     auto weak = c10::weak_intrusive_ptr<flagcxBackend>(
         c10::intrusive_ptr<flagcxBackend>::unsafe_reclaim_from_nonowning(this));
     work->submitPrefix_ = [weak, state = work->state_] {
@@ -1338,7 +1344,7 @@ void flagcxBackend::publishWorkFuture(
       state->rethrow();
       TORCH_CHECK(state->submitted, "FlagCX grouped Work was never submitted");
     };
-    groupedChildren_.push_back(work);
+    groupedChildren_.push_back(std::move(child));
     return;
   }
   auto state = work->state_;
@@ -1560,8 +1566,24 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
   // while retaining the scope cleanup for exception paths.
   coalescingActive_ = false;
   publishWorkFuture(work, {});
-  for (auto &child : groupedChildren_)
+  for (auto &[child, views] : groupedChildren_) {
+    // Preserve Tensor identity (including autograd metadata) for ordinary
+    // results. Use the saved view only if the caller changed the destination.
+    for (const auto i : c10::irange(views.size())) {
+      auto &output = child->outputs_[i];
+      const auto &view = views[i];
+      if (output.storage().unsafeGetStorageImpl() !=
+              view.storage().unsafeGetStorageImpl() ||
+          output.scalar_type() != view.scalar_type() ||
+          output.storage_offset() != view.storage_offset() ||
+          !output.sizes().equals(view.sizes()) ||
+          !output.strides().equals(view.strides()) ||
+          output.is_conj() != view.is_conj() ||
+          output.is_neg() != view.is_neg())
+        output = view;
+    }
     publishWorkFuture(child, child->outputs_);
+  }
   return work;
 }
 

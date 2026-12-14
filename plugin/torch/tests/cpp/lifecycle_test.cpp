@@ -39,6 +39,7 @@ std::atomic<bool> failGroupEnd{false}, failEventRecord{false};
 std::atomic<bool> defaultPool{false};
 std::atomic<bool> callerOnlyFenceQueries{false}, sendFenceReady{false};
 thread_local bool recordingSend = false;
+thread_local const void *lastRegisteredAllocation = nullptr;
 std::thread::id callerThread;
 thread_local bool applicationThread = false;
 struct CompletionRace {
@@ -180,6 +181,7 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
         }
       }
     }
+    lastRegisteredAllocation = data.get();
     log("use:" + std::to_string(s.id()));
   }
 };
@@ -1548,6 +1550,25 @@ int main(int argc, char **argv) {
   assert(static_cast<flagcxWork *>(gatherChild.get())->getFutureResult() ==
          static_cast<flagcxWork *>(withPostCopy.get())->getFutureResult());
   assert(gatherChild->getFuture() != withPostCopy->getFuture());
+  {
+    auto output = gatherChild->result().at(0);
+    assert(output.storage().is_alias_of(original.storage()));
+    assert(output.storage_offset() == 1 && output.stride(0) == 1);
+    auto previous = currentStream;
+    currentStream = 31;
+    auto childValue = gatherChild->getFuture()->then(
+        [&](c10::ivalue::Future &f) {
+          auto value = f.value().toTensorVector().at(0);
+          assert(lastRegisteredAllocation ==
+                 original.storage().data_ptr().get());
+          assert(value.data_ptr() == output.data_ptr());
+          assert(value.data_ptr<float>()[0] == 0);
+          return f.value();
+        },
+        c10::ListType::create(c10::TensorType::get()));
+    childValue->waitAndThrow();
+    currentStream = previous;
+  }
   for (int i = 0; i < 4; ++i) {
     assert(original.data_ptr<float>()[i + 1] == 0);
     assert(replacement.data_ptr<float>()[i] == 7);

@@ -229,9 +229,21 @@ def main():
         listed = [buf[1::2] for buf in backing]
         replacements = [torch.full_like(inputs[0], -2) for _ in range(world)]
         with dist._coalescing_manager(device=device, async_ops=True) as manager:
-            dist.all_gather(listed, inputs[0], async_op=True)
+            gather_child = dist.all_gather(listed, inputs[0], async_op=True)
             for output, replacement in zip(listed, replacements):
                 output.set_(replacement)
+        def check_child(future):
+            values = future.value()
+            if len(values) != world:
+                raise AssertionError("Grouped child Future returned the wrong number of outputs")
+            for peer, (value, buf) in enumerate(zip(values, backing)):
+                view = buf[1::2]
+                if (value.data_ptr() != view.data_ptr() or value.stride() != view.stride()
+                        or not torch.all(value.cpu() == peer + 1)):
+                    raise AssertionError("Grouped child Future did not return the submitted view")
+
+        with device_module.stream(consumer):
+            gather_child.get_future().then(check_child).wait()
         manager.wait()
         for peer, (buf, replacement) in enumerate(zip(backing, replacements)):
             host = buf.cpu()
