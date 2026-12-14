@@ -984,6 +984,33 @@ void testDeadlineAndQuarantine(
   ready = true;
 }
 
+void testSubmittedChildWait(const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  struct BackendWithLock : flagcxBackend {
+    using flagcxBackend::flagcxBackend;
+    using flagcxBackend::submissionMutex_;
+  };
+  auto pg = c10::make_intrusive<BackendWithLock>(store, 0, 1);
+  std::vector<at::Tensor> inputs{tensor()};
+  std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+  pg->startCoalescing();
+  auto child = pg->allgather(outputs, inputs);
+  pg->endCoalescing();
+  ready = true;
+  // Model a later submitter holding the PG lock while the child is waited.
+  {
+    std::lock_guard<std::recursive_mutex> lock(pg->submissionMutex_);
+    auto waiter = std::async(std::launch::async, [&] {
+      applicationThread = true;
+      return child->wait(std::chrono::milliseconds(100));
+    });
+    assert(waiter.wait_for(std::chrono::seconds(2)) ==
+           std::future_status::ready);
+    assert(waiter.get());
+  }
+  pg->shutdown();
+}
+
 void testShutdownOpenCollective(
     const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
@@ -1825,6 +1852,7 @@ int main(int argc, char **argv) {
   blockingWork.reset();
   blocking.reset();
 
+  testSubmittedChildWait(store);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);

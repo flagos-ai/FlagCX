@@ -450,7 +450,9 @@ std::vector<at::Tensor> flagcxWork::result() {
   return outputs_;
 }
 void flagcxWork::waitOnCurrentStream() {
-  if (submitPrefix_)
+  // The fence is usable as soon as submission is published. A later PG
+  // submission may hold its mutex for longer than this Work's wait budget.
+  if (!state_->submitted && submitPrefix_)
     submitPrefix_();
   state_->rethrow();
   TORCH_CHECK(state_->submitted, "Cannot wait before endCoalescing");
