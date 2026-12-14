@@ -35,6 +35,7 @@ std::atomic<int> nativeError{0}, commDestroys{0};
 std::atomic<bool> expectReleasedGil{false};
 std::atomic<bool> failDestroy{false}, failFree{false};
 std::atomic<bool> homogeneous{true}, nextGroupInProgress{false};
+std::atomic<bool> holdGroupSubmission{false};
 std::atomic<bool> failGroupEnd{false}, failEventRecord{false};
 std::atomic<bool> defaultPool{false};
 std::atomic<bool> callerOnlyFenceQueries{false}, sendFenceReady{false};
@@ -361,7 +362,8 @@ flagcxResult_t flagcxCommGetAsyncError(flagcxComm_t comm, flagcxResult_t *e) {
   if (!comm->supportsHealthQuery)
     return flagcxNotSupported;
   if (comm->progress > 0) {
-    --comm->progress;
+    if (!holdGroupSubmission)
+      --comm->progress;
     *e = flagcxInProgress;
     return flagcxSuccess;
   }
@@ -982,6 +984,62 @@ void testDeadlineAndQuarantine(
   assert(saved->value().toInt() == 1 && work->exception());
   assert(std::chrono::steady_clock::now() - before < std::chrono::seconds(2));
   ready = true;
+}
+
+void testGroupedWaitDeadline(const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  ready = true;
+  for (const auto [pgMs, waitMs] :
+       {std::pair<int, int>{10000, 20}, {20, 10000}, {10000, 10000}}) {
+    const bool expectTimeout = pgMs == 20 || waitMs == 20;
+    auto backend = backendWithTimeout(store, pgMs);
+    auto *pg = static_cast<flagcxBackend *>(backend.get());
+    std::vector<at::Tensor> inputs{tensor()};
+    std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+    auto storage = inputs.front().storage().getWeakStorageImpl();
+    holdGroupSubmission = expectTimeout;
+    std::promise<void> waiting;
+    auto owner = std::async(std::launch::async, [&] {
+      applicationThread = true;
+      pg->startCoalescing();
+      auto child = pg->allgather(outputs, inputs);
+      inputs.clear();
+      nextGroupInProgress = true;
+      waiting.set_value();
+      try {
+        assert(child->wait(std::chrono::milliseconds(waitMs)));
+        assert(!expectTimeout);
+        pg->endCoalescing();
+      } catch (const c10::Error &e) {
+        assert(expectTimeout && std::string(e.what_without_backtrace())
+                                        .find("group submission timed out") !=
+                                    std::string::npos);
+      }
+      auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
+      assert(status->completed() &&
+             status->value().toInt() == (expectTimeout ? 1 : 0));
+    });
+    waiting.get_future().wait();
+    // The owner must return before the test permits a pending GroupEnd to
+    // succeed.
+    assert(owner.wait_for(std::chrono::seconds(2)) ==
+           std::future_status::ready);
+    owner.get();
+    holdGroupSubmission = false;
+    assert(groupDepth == 0);
+    if (expectTimeout) {
+      assert(!storage.expired());
+      try {
+        pg->shutdown();
+        assert(false);
+      } catch (const std::exception &) {
+        assert(!storage.expired());
+      }
+    } else {
+      pg->shutdown();
+      assert(storage.expired());
+    }
+  }
 }
 
 void testSubmittedChildWait(const c10::intrusive_ptr<c10d::HashStore> &store) {
@@ -2045,6 +2103,7 @@ int main(int argc, char **argv) {
   testFailedGroupedBarrier(store);
   testFailedShutdownFence(store, false);
   testFailedShutdownFence(store, true);
+  testGroupedWaitDeadline(store);
   // Uncertain execution is intentionally retained rather than freed by
   // teardown.
   std::cout << "lifecycle: pool reuse, Future, consumer wait, shelf, group, "

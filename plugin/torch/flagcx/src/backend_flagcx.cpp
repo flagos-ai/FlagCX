@@ -336,12 +336,17 @@ bool asyncCollective(const Options &opts) {
 #endif
 }
 
+class FlagcxSubmissionTimeout : public c10::Error {
+  using c10::Error::Error;
+};
+
 flagcxResult_t
 awaitFlagcxSubmission(flagcxResult_t result, flagcxComm_t comm,
                       std::chrono::steady_clock::time_point deadline) {
   while (result == flagcxInProgress) {
-    TORCH_CHECK(std::chrono::steady_clock::now() < deadline,
-                "FlagCX group submission timed out");
+    if (std::chrono::steady_clock::now() >= deadline)
+      throw FlagcxSubmissionTimeout({__func__, __FILE__, __LINE__},
+                                    "FlagCX group submission timed out");
     flagcxResult_t status = flagcxInProgress;
     {
       std::unique_lock<std::recursive_mutex> core(flagcxTorchCoreMutex(),
@@ -448,15 +453,15 @@ std::exception_ptr flagcxWork::exception() const {
 }
 std::vector<at::Tensor> flagcxWork::result() {
   if (submitPrefix_)
-    submitPrefix_();
+    submitPrefix_(FlagcxDeadline::max());
   state_->rethrow();
   return outputs_;
 }
-void flagcxWork::waitOnCurrentStream() {
+void flagcxWork::waitOnCurrentStream(FlagcxDeadline deadline) {
   // The fence is usable as soon as submission is published. A later PG
   // submission may hold its mutex for longer than this Work's wait budget.
   if (!state_->submitted && submitPrefix_)
-    submitPrefix_();
+    submitPrefix_(deadline);
   state_->rethrow();
   TORCH_CHECK(state_->submitted, "Cannot wait before endCoalescing");
   if (!state_->snapshot().deviceComplete)
@@ -465,19 +470,20 @@ void flagcxWork::waitOnCurrentStream() {
 #ifdef FLAGCX_TORCH_MODERN_WORK_API
 void flagcxWork::blockCurrentStream() { waitOnCurrentStream(); }
 #endif
-void flagcxWork::synchronize() {
-  waitOnCurrentStream();
+void flagcxWork::synchronize() { synchronizeUntil(FlagcxDeadline::max()); }
+void flagcxWork::synchronizeUntil(FlagcxDeadline deadline) {
+  waitOnCurrentStream(deadline);
   Work::synchronize(); // unregister this Work in the c10d graph-input context
 }
 bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   const auto waitStarted = std::chrono::steady_clock::now();
-  synchronize();
+  auto deadline = FlagcxDeadline::max();
+  if (state_->timeout.count() > 0)
+    deadline = state_->started + state_->timeout;
+  if (timeout.count() > 0)
+    deadline = std::min(deadline, waitStarted + timeout);
+  synchronizeUntil(deadline);
   if (timeout.count() > 0 || isBarrierOp_ || blockingWait_) {
-    auto deadline = std::chrono::steady_clock::time_point::max();
-    if (state_->timeout.count() > 0)
-      deadline = state_->started + state_->timeout;
-    if (timeout.count() > 0)
-      deadline = std::min(deadline, waitStarted + timeout);
     while (!isCompleted()) {
       pollFlagcxState(state_, completion_, deadline);
       state_->rethrow();
@@ -502,7 +508,7 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
 }
 c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
   if (submitPrefix_)
-    submitPrefix_();
+    submitPrefix_(FlagcxDeadline::max());
   TORCH_CHECK(future_, "Future is available only after the batch is submitted");
   return future_;
 }
@@ -823,8 +829,8 @@ flagcxStream_t flagcxBackend::getStreamByIndex(int streamId) {
   }
   return it->second->wrapped();
 }
-void flagcxBackend::closePrefix() {
-  auto prefix = endCoalescing();
+void flagcxBackend::closePrefix(FlagcxDeadline deadline) {
+  auto prefix = endCoalescingUntil(deadline);
   startCoalescing();
   lastPrefix_ = std::move(prefix);
 }
@@ -1035,7 +1041,8 @@ void flagcxBackend::syncStream(at::Device device, flagcxStream_t stream) {
   event->block(stream, device.index());
 }
 
-void flagcxBackend::groupEnd(bool waitForSubmission) {
+void flagcxBackend::groupEnd(bool waitForSubmission,
+                             FlagcxDeadline callerDeadline) {
   TORCH_CHECK(activeGroupCounter_ > 0, "FlagCX groupEnd without groupStart");
   auto clearGroup =
       c10::make_scope_exit([&]() noexcept { --activeGroupCounter_; });
@@ -1051,8 +1058,19 @@ void flagcxBackend::groupEnd(bool waitForSubmission) {
     deadline = (*collectiveBatch_)->state->started + timeout_;
   else if (heteroCoalesce_.batch)
     deadline = (*heteroCoalesce_.batch)->state->started + timeout_;
-  if (waitForSubmission)
-    result = awaitFlagcxSubmission(result, comm_, deadline);
+  if (waitForSubmission) {
+    try {
+      result = awaitFlagcxSubmission(result, comm_,
+                                     std::min(deadline, callerDeadline));
+    } catch (const FlagcxSubmissionTimeout &) {
+      workCompletion_->unsafe = true;
+      if (collectiveBatch_)
+        (*collectiveBatch_)
+            ->state->finish(flagcxExecutionResult::Timeout,
+                            std::current_exception(), true);
+      throw;
+    }
+  }
   if (result != flagcxSuccess)
     workCompletion_->unsafe = true;
   C10D_FLAGCX_CHECK(result, std::nullopt);
@@ -1334,7 +1352,8 @@ void flagcxBackend::publishWorkFuture(
       child.submittedViews.push_back(output.detach());
     auto weak = c10::weak_intrusive_ptr<flagcxBackend>(
         c10::intrusive_ptr<flagcxBackend>::unsafe_reclaim_from_nonowning(this));
-    work->submitPrefix_ = [weak, state = work->state_] {
+    work->submitPrefix_ = [weak,
+                           state = work->state_](FlagcxDeadline deadline) {
       auto pg = weak.lock();
       if (pg) {
         std::lock_guard<std::recursive_mutex> lock(pg->submissionMutex_);
@@ -1344,7 +1363,7 @@ void flagcxBackend::publishWorkFuture(
           TORCH_CHECK(pg->collectiveBatch_ &&
                           (*pg->collectiveBatch_)->state == state,
                       "FlagCX coalescing region has closed");
-          pg->closePrefix();
+          pg->closePrefix(deadline);
         }
       }
       state->rethrow();
@@ -1518,6 +1537,10 @@ void flagcxBackend::copyAfterCollective(at::Tensor dst, at::Tensor src,
   }
 }
 c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
+  return endCoalescingUntil(FlagcxDeadline::max());
+}
+c10::intrusive_ptr<Work>
+flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
   checkCoalescingOwner();
   TORCH_CHECK(coalescingActive_, "endCoalescing without startCoalescing");
@@ -1533,7 +1556,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
   if (batchKind_ == BatchKind::Collective) {
     if (collectiveGroupOpen_) {
       collectiveGroupOpen_ = false;
-      groupEnd();
+      groupEnd(/*waitForSubmission=*/true, deadline);
     }
     for (auto &copy : collectivePostCopies_)
       copy();

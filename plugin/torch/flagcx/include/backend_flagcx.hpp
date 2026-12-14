@@ -44,6 +44,8 @@
 
 namespace c10d {
 
+using FlagcxDeadline = std::chrono::steady_clock::time_point;
+
 constexpr const char *FLAGCX_BACKEND_NAME = "flagcx";
 
 // Work and shutdown share submission admission and native-handle lifetime.
@@ -82,7 +84,7 @@ public:
     if (submitPrefix_ && !state_->submitted &&
         state_->status() == flagcxExecutionResult::Pending) {
       try {
-        submitPrefix_();
+        submitPrefix_(FlagcxDeadline::max());
       } catch (...) {
         // A raced or failed submission can already have published its status.
         // Keep owner/usage errors visible while the operation is still pending.
@@ -94,14 +96,15 @@ public:
   }
 
 private:
-  void waitOnCurrentStream();
+  void waitOnCurrentStream(FlagcxDeadline deadline = FlagcxDeadline::max());
+  void synchronizeUntil(FlagcxDeadline deadline);
   const std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::vector<at::Tensor> outputs_;
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
-  std::function<void()> submitPrefix_;
+  std::function<void(FlagcxDeadline)> submitPrefix_;
   std::function<void()> releaseBeforeBarrier_;
 };
 
@@ -310,8 +313,10 @@ protected:
   c10::intrusive_ptr<Work>
   collectiveResult(const c10::intrusive_ptr<flagcxWork> &,
                    const std::vector<at::Tensor> &outputs, bool async);
-  void closePrefix();
-  void groupEnd(bool waitForSubmission = true);
+  void closePrefix(FlagcxDeadline deadline = FlagcxDeadline::max());
+  c10::intrusive_ptr<Work> endCoalescingUntil(FlagcxDeadline deadline);
+  void groupEnd(bool waitForSubmission = true,
+                FlagcxDeadline deadline = FlagcxDeadline::max());
 
   c10::intrusive_ptr<::c10d::Store> store_;
   int nDevs_;
