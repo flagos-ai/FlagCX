@@ -1107,7 +1107,25 @@ void testShutdownOpenCollective(
   assert(initCalls == beforeInit);
 }
 
-void testAbortedCollective(const c10::intrusive_ptr<c10d::HashStore> &store) {
+enum class GroupExit { Shutdown, ExplicitAbort, ThreadExit };
+
+template <class Submit>
+void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
+  auto run = [&] {
+    applicationThread = true;
+    pg.startCoalescing();
+    submit();
+    if (exit == GroupExit::ExplicitAbort)
+      pg.abortCoalescing();
+  };
+  if (exit == GroupExit::ThreadExit)
+    std::thread(run).join();
+  else
+    run();
+}
+
+void testAbortedCollective(const c10::intrusive_ptr<c10d::HashStore> &store,
+                           GroupExit exit) {
   using namespace c10d;
   for (bool nativeGroup : {true, false}) {
     homogeneous = nativeGroup;
@@ -1116,44 +1134,48 @@ void testAbortedCollective(const c10::intrusive_ptr<c10d::HashStore> &store) {
     std::vector<at::Tensor> inputs{tensor()};
     std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
     auto weak = inputs[0].storage().getWeakStorageImpl();
-    pg->startCoalescing();
-    auto child = pg->allgather(outputs, inputs);
+    c10::intrusive_ptr<Work> child;
+    submitTestRegion(*pg, exit, [&] {
+      child = pg->allgather(outputs, inputs);
+      nextGroupInProgress = nativeGroup;
+    });
     inputs.clear();
-    nextGroupInProgress = nativeGroup;
-    pg->abortCoalescing();
     auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
     assert(status->completed() && status->value().toInt() == 2);
     assert(child->exception() && !child->isSuccess());
+    if (exit == GroupExit::ThreadExit && nativeGroup)
+      child.reset();
+    const auto destroyed = commDestroys.load();
     try {
       pg->shutdown();
       assert(false);
     } catch (const std::exception &) {
-      assert(!weak.expired());
+      assert(!weak.expired() && commDestroys == destroyed);
     }
-    const auto destroyed = commDestroys.load();
     ready = true;
     pg->shutdown();
     assert(weak.expired() && commDestroys == destroyed + 1);
-    assert(status->value().toInt() == 2 && child->exception() &&
-           !child->isSuccess());
+    assert(status->value().toInt() == 2);
+    if (child)
+      assert(child->exception() && !child->isSuccess());
   }
   homogeneous = true;
 }
 
 void testFailedShutdownFence(const c10::intrusive_ptr<c10d::HashStore> &store,
-                             bool bodyAborted) {
+                             GroupExit exit) {
   using namespace c10d;
   for (bool failClose : {true, false}) {
     auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
     auto input = tensor(), output = tensor();
     auto weak = input.storage().getWeakStorageImpl();
-    pg->startCoalescing();
-    auto child = pg->_allgather_base(output, input);
+    c10::intrusive_ptr<Work> child;
+    submitTestRegion(*pg, exit, [&] {
+      child = pg->_allgather_base(output, input);
+      failGroupEnd = failClose;
+      failEventRecord = !failClose;
+    });
     input = at::Tensor();
-    failGroupEnd = failClose;
-    failEventRecord = !failClose;
-    if (bodyAborted)
-      pg->abortCoalescing();
     for (int i = 0; i < 2; ++i) {
       bool rejected = false;
       try {
@@ -1954,7 +1976,8 @@ int main(int argc, char **argv) {
   blocking.reset();
 
   testSubmittedChildWait(store);
-  testAbortedCollective(store);
+  testAbortedCollective(store, GroupExit::ExplicitAbort);
+  testAbortedCollective(store, GroupExit::ThreadExit);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);
@@ -2101,8 +2124,9 @@ int main(int argc, char **argv) {
   testLateTimeoutDrain(store, true);
   testDeadlineAndQuarantine(store);
   testFailedGroupedBarrier(store);
-  testFailedShutdownFence(store, false);
-  testFailedShutdownFence(store, true);
+  testFailedShutdownFence(store, GroupExit::Shutdown);
+  testFailedShutdownFence(store, GroupExit::ExplicitAbort);
+  testFailedShutdownFence(store, GroupExit::ThreadExit);
   testGroupedWaitDeadline(store);
   // Uncertain execution is intentionally retained rather than freed by
   // teardown.

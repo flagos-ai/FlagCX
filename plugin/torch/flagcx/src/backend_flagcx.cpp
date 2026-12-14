@@ -1456,10 +1456,7 @@ void flagcxBackend::startCoalescing() {
   TORCH_CHECK(!coalescingActive_, "Nested FlagCX coalescing is not supported");
   auto owner =
       c10::intrusive_ptr<flagcxBackend>::unsafe_reclaim_from_nonowning(this);
-  threadRegions.regions.emplace(this, [owner] {
-    std::lock_guard<std::recursive_mutex> lock(owner->submissionMutex_);
-    owner->resetCoalescing();
-  });
+  threadRegions.regions.emplace(this, [owner] { owner->abortCoalescing(); });
   coalescingOwner_ = std::this_thread::get_id();
   coalescingActive_ = true;
   batchKind_ = BatchKind::None;
