@@ -1049,7 +1049,41 @@ void testShutdownOpenCollective(
   assert(initCalls == beforeInit);
 }
 
-void testFailedShutdownFence(const c10::intrusive_ptr<c10d::HashStore> &store) {
+void testAbortedCollective(const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  for (bool nativeGroup : {true, false}) {
+    homogeneous = nativeGroup;
+    ready = false;
+    auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
+    std::vector<at::Tensor> inputs{tensor()};
+    std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+    auto weak = inputs[0].storage().getWeakStorageImpl();
+    pg->startCoalescing();
+    auto child = pg->allgather(outputs, inputs);
+    inputs.clear();
+    nextGroupInProgress = nativeGroup;
+    pg->abortCoalescing();
+    auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
+    assert(status->completed() && status->value().toInt() == 2);
+    assert(child->exception() && !child->isSuccess());
+    try {
+      pg->shutdown();
+      assert(false);
+    } catch (const std::exception &) {
+      assert(!weak.expired());
+    }
+    const auto destroyed = commDestroys.load();
+    ready = true;
+    pg->shutdown();
+    assert(weak.expired() && commDestroys == destroyed + 1);
+    assert(status->value().toInt() == 2 && child->exception() &&
+           !child->isSuccess());
+  }
+  homogeneous = true;
+}
+
+void testFailedShutdownFence(const c10::intrusive_ptr<c10d::HashStore> &store,
+                             bool bodyAborted) {
   using namespace c10d;
   for (bool failClose : {true, false}) {
     auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
@@ -1060,6 +1094,8 @@ void testFailedShutdownFence(const c10::intrusive_ptr<c10d::HashStore> &store) {
     input = at::Tensor();
     failGroupEnd = failClose;
     failEventRecord = !failClose;
+    if (bodyAborted)
+      pg->abortCoalescing();
     for (int i = 0; i < 2; ++i) {
       bool rejected = false;
       try {
@@ -1162,6 +1198,10 @@ void testPythonShutdown() {
           c10::make_intrusive<HashStore>(), 0, 1)));
   scope["source"] = py::cast(inputs[0]);
   scope["dest"] = py::cast(tensor());
+  auto abandonedInput = tensor();
+  auto abandonedStorage = abandonedInput.storage().getWeakStorageImpl();
+  scope["abandoned_input"] = py::cast(abandonedInput);
+  abandonedInput = at::Tensor();
   py::exec(R"PY(
 import sys
 from unittest.mock import Mock
@@ -1209,14 +1249,14 @@ abandoned = dist.ProcessGroup(0, 1)
 abandoned._register_backend(source.device, dist.ProcessGroup.BackendType.CUSTOM, abandoned_backend)
 try:
     with dist.distributed_c10d._coalescing_manager(group=abandoned, device=source.device):
-        dist.all_gather([dest], source, group=abandoned, async_op=True)
+        dist.all_gather([dest], abandoned_input, group=abandoned, async_op=True)
         raise BodyError("after native submission")
 except BodyError as error:
     assert str(error) == "after native submission"
 else:
     raise AssertionError("coalescing manager swallowed the user's exception")
 assert abandoned not in dist.distributed_c10d._world.pg_coalesce_state
-del abandoned, abandoned_backend
+del abandoned_input, abandoned, abandoned_backend
 with dist._coalescing_manager(group=pg, device=source.device, async_ops=True) as manager:
     try:
         with dist.distributed_c10d._coalescing_manager(group=pg, device=source.device):
@@ -1264,7 +1304,10 @@ assert group not in dist.distributed_c10d._world.pg_coalesce_state
   assert(allGatherCalls == 4 && reduceScatterCalls == 2);
   pg->startCoalescing(); // the failed Python batch released the native region
   pg->abortCoalescing();
+  assert(!abandonedStorage.expired() && commDestroys == 0);
   ready = true;
+  assert(ext.attr("retry_pending_cleanup")().cast<int>() == flagcxSuccess);
+  assert(abandonedStorage.expired() && commDestroys == 1);
   entering.get_future().wait(); // callback is waiting for the caller's GIL
   expectReleasedGil = true;
   scope.clear();
@@ -1274,7 +1317,7 @@ assert group not in dist.distributed_c10d._world.pg_coalesce_state
                         // needs the GIL
   py::module_::import("gc").attr("collect")();
   expectReleasedGil = false;
-  assert(done.attr("wait")().cast<int>() == 0 && commDestroys == 1);
+  assert(done.attr("wait")().cast<int>() == 0 && commDestroys == 2);
 }
 
 int hostThreadCount() {
@@ -1853,6 +1896,7 @@ int main(int argc, char **argv) {
   blocking.reset();
 
   testSubmittedChildWait(store);
+  testAbortedCollective(store);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);
@@ -1999,7 +2043,8 @@ int main(int argc, char **argv) {
   testLateTimeoutDrain(store, true);
   testDeadlineAndQuarantine(store);
   testFailedGroupedBarrier(store);
-  testFailedShutdownFence(store);
+  testFailedShutdownFence(store, false);
+  testFailedShutdownFence(store, true);
   // Uncertain execution is intentionally retained rather than freed by
   // teardown.
   std::cout << "lifecycle: pool reuse, Future, consumer wait, shelf, group, "

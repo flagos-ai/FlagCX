@@ -423,7 +423,10 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
       state->finish(
           flagcxExecutionResult::Timeout,
           std::make_exception_ptr(std::runtime_error("FlagCX work timed out")),
-          true, healthDeferred || canComplete);
+          true,
+          healthDeferred || canComplete
+              ? flagcxExecutionState::Fence::RequirePending
+              : flagcxExecutionState::Fence::Unspecified);
     }
   } catch (...) {
     state->finish(flagcxExecutionResult::Error, std::current_exception(), true);
@@ -631,7 +634,7 @@ struct flagcxBackend::ShutdownState {
       if (!state->submitted)
         return flagcxInvalidUsage;
       if (observed.completionUncertain) {
-        if (!observed.canVerifyTimeout)
+        if (!observed.canVerifyDrain)
           return flagcxInvalidUsage;
         try {
           if (!state->event->query() ||
@@ -641,7 +644,7 @@ struct flagcxBackend::ShutdownState {
           state->disallowLateDrain();
           throw;
         }
-        if (!state->recordDrained(/*verifiedTimeout=*/true))
+        if (!state->recordDrained(/*verifiedFence=*/true))
           return flagcxInvalidUsage;
       }
       // Entries outside the watchdog can have a recorded fence when launching
@@ -1032,7 +1035,7 @@ void flagcxBackend::syncStream(at::Device device, flagcxStream_t stream) {
   event->block(stream, device.index());
 }
 
-void flagcxBackend::groupEnd() {
+void flagcxBackend::groupEnd(bool waitForSubmission) {
   TORCH_CHECK(activeGroupCounter_ > 0, "FlagCX groupEnd without groupStart");
   auto clearGroup =
       c10::make_scope_exit([&]() noexcept { --activeGroupCounter_; });
@@ -1048,7 +1051,8 @@ void flagcxBackend::groupEnd() {
     deadline = (*collectiveBatch_)->state->started + timeout_;
   else if (heteroCoalesce_.batch)
     deadline = (*heteroCoalesce_.batch)->state->started + timeout_;
-  result = awaitFlagcxSubmission(result, comm_, deadline);
+  if (waitForSubmission)
+    result = awaitFlagcxSubmission(result, comm_, deadline);
   if (result != flagcxSuccess)
     workCompletion_->unsafe = true;
   C10D_FLAGCX_CHECK(result, std::nullopt);
@@ -1396,10 +1400,10 @@ void flagcxBackend::checkCoalescingOwner() const {
                   coalescingOwner_ == std::this_thread::get_id(),
               "FlagCX coalescing region belongs to another thread");
 }
-void flagcxBackend::resetCoalescing() noexcept {
+void flagcxBackend::resetCoalescing(bool bodyAborted) noexcept {
   abortPairCoalescing();
   abortHeteroCoalescing();
-  abortCollectiveCoalescing();
+  abortCollectiveCoalescing(bodyAborted);
   if (nativeGroupOwner == this)
     nativeGroupOwner = nullptr;
   groupedChildren_.clear();
@@ -1413,7 +1417,7 @@ void flagcxBackend::abortCoalescing() {
   std::lock_guard<std::recursive_mutex> lock(submissionMutex_);
   checkCoalescingOwner();
   if (coalescingActive_)
-    resetCoalescing();
+    resetCoalescing(/*bodyAborted=*/true);
 }
 auto flagcxBackend::guardChild() {
   checkCoalescingOwner();
@@ -1467,21 +1471,37 @@ void flagcxBackend::beginP2PBatch() {
     heteroCoalesce_.batch.reset();
   }
 }
-void flagcxBackend::abortCollectiveCoalescing() noexcept {
+void flagcxBackend::abortCollectiveCoalescing(bool bodyAborted) noexcept {
   if (collectiveGroupOpen_) {
+    collectiveGroupOpen_ = false;
     try {
-      if (flagcxTorchCoreCall([&] { return flagcxGroupEnd(comm_); }) !=
-          flagcxSuccess)
-        workCompletion_->unsafe = true;
+      // During native failure unwinding only close the group. An explicit
+      // body abort may verify a pending close before fencing accepted work.
+      groupEnd(bodyAborted && !workCompletion_->unsafe);
     } catch (...) {
       workCompletion_->unsafe = true;
     }
-    collectiveGroupOpen_ = false;
-    --activeGroupCounter_;
   }
   if (collectiveBatch_) {
-    finishTensorBatchOnError(*collectiveBatch_, false);
+    auto batch = *collectiveBatch_;
     collectiveBatch_.reset();
+    auto state = batch->state;
+    if (bodyAborted && state->submissionStarted && !workCompletion_->unsafe) {
+      try {
+        // All child calls returned and the native group (if any) closed.
+        // Deferred result copies are abandoned. Fence only the accepted work.
+        auto error = std::make_exception_ptr(
+            std::runtime_error("FlagCX collective group was aborted"));
+        state->event->record(state->slot->wrapped(),
+                             state->slot->device().index());
+        state->finish(flagcxExecutionResult::Error, error, true,
+                      flagcxExecutionState::Fence::RecordedOnRollback);
+      } catch (...) {
+        finishTensorBatchOnError(batch, true);
+      }
+    } else {
+      finishTensorBatchOnError(batch, false);
+    }
   }
   collectivePostCopies_.clear();
 }

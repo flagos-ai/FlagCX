@@ -59,7 +59,7 @@ struct flagcxExecutionState {
     bool deviceComplete;
     bool completionUncertain;
     bool fenceReady;
-    bool canVerifyTimeout;
+    bool canVerifyDrain;
   };
   explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot,
                                 uint64_t sequence = 0)
@@ -73,14 +73,15 @@ struct flagcxExecutionState {
     return resultFuture;
   }
 
+  enum class Fence { Unspecified, RequirePending, RecordedOnRollback };
   bool finish(flagcxExecutionResult next, std::exception_ptr error = nullptr,
-              bool uncertain = false, bool requirePendingFence = false) {
+              bool uncertain = false, Fence fence = Fence::Unspecified) {
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (next == flagcxExecutionResult::Error && uncertain)
-        canVerifyTimeout = false;
+        canVerifyDrain = false;
       if (result != flagcxExecutionResult::Pending ||
-          (requirePendingFence && fenceReady))
+          (fence == Fence::RequirePending && fenceReady))
         return false;
       // Shutdown may already have proved the stream drained, while deferring
       // result publication until it releases its native lifetime gate.
@@ -88,8 +89,13 @@ struct flagcxExecutionState {
         return false;
       if (uncertain && submissionGate)
         submissionGate->store(true);
-      canVerifyTimeout =
-          next == flagcxExecutionResult::Timeout && uncertain && submitted;
+      // Publish the rollback fence together with the failure. Pollers must
+      // never see a pending Work with an already-queryable rollback fence.
+      if (fence == Fence::RecordedOnRollback)
+        submitted = true;
+      canVerifyDrain =
+          fence == Fence::RecordedOnRollback ||
+          (next == flagcxExecutionResult::Timeout && uncertain && submitted);
       result = next;
       exception = std::move(error);
       deviceComplete = next == flagcxExecutionResult::Success;
@@ -100,20 +106,20 @@ struct flagcxExecutionState {
   }
   Snapshot snapshot() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return {result,     exception,       deviceComplete, completionUncertain,
-            fenceReady, canVerifyTimeout};
+    return {result,     exception,     deviceComplete, completionUncertain,
+            fenceReady, canVerifyDrain};
   }
   // Only after an actual stream/event synchronization. Do not notify a Future
   // while shutdown holds the native lifetime gate. Accepted errors stay sticky.
   void disallowLateDrain() {
     std::lock_guard<std::mutex> lock(mutex);
-    canVerifyTimeout = false;
+    canVerifyDrain = false;
   }
-  bool recordDrained(bool verifiedTimeout = false) {
+  bool recordDrained(bool verifiedFence = false) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (completionUncertain && !(verifiedTimeout && canVerifyTimeout))
+    if (completionUncertain && !(verifiedFence && canVerifyDrain))
       return false;
-    canVerifyTimeout = false;
+    canVerifyDrain = false;
     completionUncertain = false;
     deviceComplete = true;
     return true;
@@ -159,6 +165,6 @@ private:
   bool fenceReady = false;
   bool deviceComplete = false;
   bool completionUncertain = false;
-  bool canVerifyTimeout = false;
+  bool canVerifyDrain = false;
 };
 } // namespace c10d

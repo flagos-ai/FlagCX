@@ -311,7 +311,7 @@ protected:
   collectiveResult(const c10::intrusive_ptr<flagcxWork> &,
                    const std::vector<at::Tensor> &outputs, bool async);
   void closePrefix();
-  void groupEnd();
+  void groupEnd(bool waitForSubmission = true);
 
   c10::intrusive_ptr<::c10d::Store> store_;
   int nDevs_;
@@ -396,7 +396,7 @@ protected:
     std::vector<at::Tensor> submittedViews;
   };
   std::vector<GroupedChild> groupedChildren_;
-  void resetCoalescing() noexcept;
+  void resetCoalescing(bool bodyAborted = false) noexcept;
   void checkCoalescingOwner() const;
   auto guardChild();
 
@@ -407,7 +407,7 @@ protected:
                            flagcxStream_t stream, int deviceId);
   std::optional<inflightTensorIter> collectiveBatch_;
   void beginP2PBatch();
-  void abortCollectiveCoalescing() noexcept;
+  void abortCollectiveCoalescing(bool bodyAborted) noexcept;
   std::chrono::milliseconds timeout_{std::chrono::minutes(30)};
 
   struct heteroCoalesceCtx {
