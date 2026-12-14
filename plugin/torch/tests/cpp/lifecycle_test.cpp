@@ -36,6 +36,7 @@ std::atomic<bool> expectReleasedGil{false};
 std::atomic<bool> failDestroy{false}, failFree{false};
 std::atomic<bool> homogeneous{true}, nextGroupInProgress{false};
 std::atomic<bool> holdGroupSubmission{false};
+thread_local std::promise<void> *pendingGroupEnd = nullptr;
 std::atomic<bool> failGroupEnd{false}, failEventRecord{false};
 bool failAllReduce = false;
 std::atomic<bool> defaultPool{false};
@@ -407,6 +408,8 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   }
   if (nextGroupInProgress.exchange(false)) {
     comm->progress = 2;
+    if (pendingGroupEnd)
+      std::exchange(pendingGroupEnd, nullptr)->set_value();
     return flagcxInProgress;
   }
   return flagcxSuccess;
@@ -1081,6 +1084,48 @@ void testGroupedWaitDeadline(const c10::intrusive_ptr<c10d::HashStore> &store) {
   }
 }
 
+void testChildWaitDuringGroupEnd(
+    const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  auto backend = backendWithTimeout(store, 5000);
+  auto pg = static_cast<flagcxBackend *>(backend.get());
+  ready = true;
+  std::vector<at::Tensor> inputs{tensor()};
+  std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+  pg->startCoalescing();
+  auto child = pg->allgather(outputs, inputs);
+  const auto beforeClose = logEntries.size();
+  std::promise<void> closing;
+  pendingGroupEnd = &closing;
+  nextGroupInProgress = true;
+  holdGroupSubmission = true;
+  auto waiter = std::async(std::launch::async, [&] {
+    applicationThread = true;
+    assert(closing.get_future().wait_for(std::chrono::seconds(2)) ==
+           std::future_status::ready);
+    const auto start = std::chrono::steady_clock::now();
+    try {
+      child->wait(std::chrono::milliseconds(10));
+      assert(false);
+    } catch (const c10::Error &error) {
+      assert(std::string(error.what_without_backtrace())
+                 .find("waiting for grouped submission") != std::string::npos);
+    }
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    // Only the waiter can release the native group, after its own timeout.
+    holdGroupSubmission = false;
+  });
+  pg->endCoalescing();
+  waiter.get();
+  assert(child->wait());
+  auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
+  status->waitAndThrow();
+  assert(status->value().toInt() == 0 && child->isSuccess());
+  pg->shutdown();
+  assert(std::count(logEntries.begin() + beforeClose, logEntries.end(),
+                    "groupEnd") == 1);
+}
+
 void testSubmittedChildWait(const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
   struct BackendWithLock : flagcxBackend {
@@ -1096,7 +1141,7 @@ void testSubmittedChildWait(const c10::intrusive_ptr<c10d::HashStore> &store) {
   ready = true;
   // Model a later submitter holding the PG lock while the child is waited.
   {
-    std::lock_guard<std::recursive_mutex> lock(pg->submissionMutex_);
+    std::lock_guard lock(pg->submissionMutex_);
     auto waiter = std::async(std::launch::async, [&] {
       applicationThread = true;
       return child->wait(std::chrono::milliseconds(100));
@@ -2079,6 +2124,7 @@ int main(int argc, char **argv) {
   blocking.reset();
 
   testSubmittedChildWait(store);
+  testChildWaitDuringGroupEnd(store);
   testAbortedCollective(store, GroupExit::ExplicitAbort);
   testAbortedCollective(store, GroupExit::ThreadExit);
   testAbortedCollective(store, GroupExit::InvalidChild);

@@ -718,7 +718,7 @@ void flagcxBackend::shutdown() {
   {
     // Protect the handoff from submissions and other closers. Never join or
     // run exposed status callbacks under this mutex.
-    std::lock_guard<std::recursive_mutex> closing(submissionMutex_);
+    std::lock_guard closing(submissionMutex_);
     if (shutdownStarted_) {
       if (onWatchdog)
         return;
@@ -1360,7 +1360,15 @@ void flagcxBackend::publishWorkFuture(
                            state = work->state_](FlagcxDeadline deadline) {
       auto pg = weak.lock();
       if (pg) {
-        std::lock_guard<std::recursive_mutex> lock(pg->submissionMutex_);
+        std::unique_lock lock(pg->submissionMutex_, std::defer_lock);
+        if (deadline == FlagcxDeadline::max()) {
+          lock.lock();
+        } else if (!lock.try_lock_until(deadline)) {
+          // The owner can still finish the group after this wait expires.
+          state->rethrow();
+          TORCH_CHECK(false,
+                      "FlagCX wait timed out waiting for grouped submission");
+        }
         if (!state->submitted) {
           state->rethrow();
           pg->checkCoalescingOwner();
@@ -1437,7 +1445,7 @@ void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix) noexcept {
   threadRegions.regions.erase(this);
 }
 void flagcxBackend::abortCoalescing() {
-  std::lock_guard<std::recursive_mutex> lock(submissionMutex_);
+  std::lock_guard lock(submissionMutex_);
   checkCoalescingOwner();
   if (coalescingActive_)
     resetCoalescing(/*fenceAcceptedPrefix=*/true);
@@ -1459,7 +1467,7 @@ flagcxBackend::ChildGuard::~ChildGuard() noexcept {
 }
 
 void flagcxBackend::startCoalescing() {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   checkCoalescingOwner();
   checkSubmissionHealthy();
   TORCH_CHECK(!coalescingActive_, "Nested FlagCX coalescing is not supported");
@@ -1546,7 +1554,7 @@ c10::intrusive_ptr<Work> flagcxBackend::endCoalescing() {
 }
 c10::intrusive_ptr<Work>
 flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   checkCoalescingOwner();
   TORCH_CHECK(coalescingActive_, "endCoalescing without startCoalescing");
   auto cleanup = c10::make_scope_exit([&]() noexcept { resetCoalescing(); });
@@ -1687,7 +1695,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
                          std::vector<at::Tensor> &inputTensors,
                          const AllgatherOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto inputTensor = inputTensors.back();
   auto outputTensorsTmp = outputTensors.back();
@@ -1758,7 +1766,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::_allgather_base(at::Tensor &outputTensor,
                                at::Tensor &inputTensor,
                                const AllgatherOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto flagcxDataType = getFlagcxDataType(inputTensor.scalar_type());
   check_device(inputTensor.device(), outputTensor.device());
@@ -1798,7 +1806,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::allgather_into_tensor_coalesced(std::vector<at::Tensor> &outputs,
                                                std::vector<at::Tensor> &inputs,
                                                const AllgatherOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(inputs);
@@ -1826,7 +1834,7 @@ flagcxBackend::allgather_into_tensor_coalesced(std::vector<at::Tensor> &outputs,
 c10::intrusive_ptr<Work>
 flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
                          const AllreduceOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto &tensor = tensors.back();
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
@@ -1865,7 +1873,7 @@ flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
 c10::intrusive_ptr<Work>
 flagcxBackend::allreduce_coalesced(std::vector<at::Tensor> &tensors,
                                    const AllreduceCoalescedOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(tensors);
@@ -1900,7 +1908,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
                         std::vector<at::Tensor> &inputTensors,
                         const AllToAllOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   TORCH_CHECK(inputTensors.size() == outputTensors.size(),
               "Number of input and output tensors must be equal");
@@ -1984,7 +1992,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
                              std::vector<int64_t> &outputSplitSizes,
                              std::vector<int64_t> &inputSplitSizes,
                              const AllToAllOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto count = outputTensor.numel() / size_;
   auto device = outputTensor.device();
@@ -2052,7 +2060,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
 }
 
 c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   TORCH_CHECK(opts.device_ids.size() <= 1,
               "FlagCX barrier supports one device");
@@ -2094,7 +2102,7 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
 c10::intrusive_ptr<Work>
 flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
                          const BroadcastOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto &tensor = tensors.back();
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
@@ -2131,7 +2139,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
                       std::vector<at::Tensor> &inputTensors,
                       const GatherOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto &inputTensor = inputTensors.back();
   auto device = inputTensor.device();
@@ -2211,7 +2219,7 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
 
 c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
                                                const ReduceOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto &tensor = tensors.back();
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
@@ -2252,7 +2260,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
     std::vector<at::Tensor> &outputTensors,
     std::vector<std::vector<at::Tensor>> &inputTensors,
     const ReduceScatterOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto outputTensor = outputTensors.back();
   auto inputTensorsTmp = inputTensors.back();
@@ -2317,7 +2325,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
                                     at::Tensor &inputTensor,
                                     const ReduceScatterOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
   auto flagcxReduceOp =
@@ -2361,7 +2369,7 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
 c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter_tensor_coalesced(
     std::vector<at::Tensor> &outputs, std::vector<at::Tensor> &inputs,
     const ReduceScatterOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(inputs);
@@ -2396,7 +2404,7 @@ c10::intrusive_ptr<Work>
 flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
                        std::vector<std::vector<at::Tensor>> &inputTensors,
                        const ScatterOptions &opts) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   auto &outputTensor = outputTensors.back();
   auto device = outputTensor.device();
@@ -2482,7 +2490,7 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
 
 c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
                                              int dstRank, int tag) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   TORCH_CHECK(tensors.size() == 1, "FlagCX send expects a single tensor");
   TORCH_CHECK(dstRank >= 0 && dstRank < size_, "Invalid FlagCX send peer ",
@@ -2604,7 +2612,7 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
 
 c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
                                              int srcRank, int tag) {
-  std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
+  std::lock_guard submission(submissionMutex_);
   ChildGuard region(*this);
   TORCH_CHECK(tensors.size() == 1, "FlagCX recv expects a single tensor");
   TORCH_CHECK(srcRank >= 0 && srcRank < size_, "Invalid FlagCX recv peer ",

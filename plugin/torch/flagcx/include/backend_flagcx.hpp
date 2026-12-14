@@ -347,7 +347,7 @@ protected:
   bool usePairComm_ = true;
   flagcxPairComms pairComms_;
   void retainFailedShutdown();
-  std::recursive_mutex submissionMutex_;
+  std::recursive_timed_mutex submissionMutex_;
   bool shutdownStarted_ = false;
   struct ShutdownState;
   static std::shared_ptr<ShutdownState> makeShutdownState();
