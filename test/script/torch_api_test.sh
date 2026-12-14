@@ -11,6 +11,10 @@ if [[ "${FLAGCX_TORCH_USE_INSTALLED_PACKAGE:-0}" != "1" ]]; then
     export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+if [[ "${FLAGCX_ADAPTOR:-}" == "sunrise" ]]; then
+    python3 "$REPO_ROOT/test/script/test_adaptor_contracts.py" SdkCompileTest.test_sunrise_async_error
+fi
+
 torch_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch homogeneous)
 if [[ " $torch_ignored_operations " == *" gather "* ]]; then
     export FLAGCX_TORCH_SKIP_GATHER=1

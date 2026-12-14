@@ -157,8 +157,18 @@ flagcxResult_t pcclAdaptorCommUserRank(const flagcxInnerComm_t comm,
 
 flagcxResult_t pcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
                                             flagcxResult_t *asyncError) {
-  return (flagcxResult_t)
-      p2f_ret_map[pcclCommGetAsyncError(comm->base, &f2p_ret_map[*asyncError])];
+  if (comm == nullptr || comm->base == nullptr || asyncError == nullptr)
+    return flagcxInvalidArgument;
+
+  const auto toFlagcx = [](pcclResult_t status) {
+    const auto it = p2f_ret_map.find(status);
+    return it == p2f_ret_map.end() ? flagcxUnhandledDeviceError : it->second;
+  };
+  pcclResult_t nativeError = pcclSuccess;
+  const auto result = toFlagcx(pcclCommGetAsyncError(comm->base, &nativeError));
+  if (result == flagcxSuccess)
+    *asyncError = toFlagcx(nativeError);
+  return result;
 }
 
 // TODO: unsupported
