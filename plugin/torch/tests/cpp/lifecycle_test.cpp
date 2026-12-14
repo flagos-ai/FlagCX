@@ -1146,7 +1146,13 @@ void testShutdownOpenCollective(
   assert(initCalls == beforeInit);
 }
 
-enum class GroupExit { Shutdown, ExplicitAbort, ThreadExit, InvalidChild };
+enum class GroupExit {
+  Shutdown,
+  ExplicitAbort,
+  ThreadExit,
+  InvalidChild,
+  InvalidReduceScatter
+};
 
 template <class Submit>
 void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
@@ -1156,6 +1162,19 @@ void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
     submit();
     if (exit == GroupExit::ExplicitAbort)
       pg.abortCoalescing();
+    if (exit == GroupExit::InvalidReduceScatter) {
+      auto input = tensor();
+      auto output = fakeTensor({2}, input.scalar_type(), input.device());
+      const int calls = reduceScatterCalls;
+      try {
+        pg._reduce_scatter_base(output, input);
+        assert(false);
+      } catch (const std::exception &error) {
+        assert(std::string(error.what()).find("world size") !=
+               std::string::npos);
+      }
+      assert(reduceScatterCalls == calls && groupDepth == 0);
+    }
     if (exit == GroupExit::InvalidChild) {
       c10d::BarrierOptions invalid;
       invalid.device_ids = {0, 1};
@@ -2063,6 +2082,7 @@ int main(int argc, char **argv) {
   testAbortedCollective(store, GroupExit::ExplicitAbort);
   testAbortedCollective(store, GroupExit::ThreadExit);
   testAbortedCollective(store, GroupExit::InvalidChild);
+  testAbortedCollective(store, GroupExit::InvalidReduceScatter);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);

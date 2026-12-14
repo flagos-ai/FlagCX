@@ -2323,6 +2323,9 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, outputTensor, flagcxDataType);
   check_device(outputTensor.device(), inputTensor.device());
+  if (inputTensor.numel() != outputTensor.numel() * size_)
+    throw std::runtime_error(
+        "Input size must equal output size times world size");
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(outputTensor.device());
   initComm(outputTensor.device());
@@ -2335,26 +2338,21 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
   retained.add(inputTensor);
   retained.add(outputTensor);
 
-  if (inputTensor.numel() != outputTensor.numel() * size_) {
-    throw std::runtime_error(
-        "Input tensor must be the same szie as output size times world size");
-  } else {
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
     defined(TORCH_VER_GE_250)
-    if (needRecording()) {
-      recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
-                       outputTensor.numel());
-    }
+  if (needRecording()) {
+    recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
+                     outputTensor.numel());
+  }
 
 #endif
-    // Perform the reducescatter operation
-    retained.markSubmitted();
-    C10D_FLAGCX_CHECK(flagcxReduceScatter(inputTensor.data_ptr(),
-                                          outputTensor.data_ptr(),
-                                          outputTensor.numel(), flagcxDataType,
-                                          flagcxReduceOp, comm_, stream),
-                      std::nullopt);
-  }
+  // Perform the reducescatter operation
+  retained.markSubmitted();
+  C10D_FLAGCX_CHECK(flagcxReduceScatter(inputTensor.data_ptr(),
+                                        outputTensor.data_ptr(),
+                                        outputTensor.numel(), flagcxDataType,
+                                        flagcxReduceOp, comm_, stream),
+                    std::nullopt);
 
   retained.finish();
   return collectiveResult(work, {outputTensor}, async);
