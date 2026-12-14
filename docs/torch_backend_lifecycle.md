@@ -211,15 +211,19 @@ measurements remain separate acceptance work.
 From the repository root:
 
 ```bash
-python3 -m unittest discover -s plugin/torch/tests -p 'test_*.py' -v
+FLAGCX_TORCH_BACKEND=vendor python3 -m unittest discover -s plugin/torch/tests -p 'test_*.py' -v
 PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
   test_torch_lifecycle test_torch_api_test test_ci_routing.CiWorkflowWiringTest -v
 ```
 
 `test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
-with controlled CUDA and PrivateUse1 DeviceGuards. The MetaX and Sunrise vendor
-fixtures and both FlagOS fixtures compile the production runtime adapter against
-test SDK headers. Device CI is required to qualify actual SDKs and wheel ABIs.
+with controlled CUDA and PrivateUse1 DeviceGuards. The vendor CI matrix runs
+NVIDIA, Iluvatar, MetaX and Sunrise fixtures on each listed Torch version.
+For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
+command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX and Sunrise vendor
+fixtures and both local FlagOS fixtures compile the production runtime adapter
+against test SDK headers. Device CI is required to qualify actual SDKs and
+wheel ABIs.
 The fixture has no device/network; fake tensor allocation/copy only checks
 ownership, ordering and callback behavior. Native stream create/destroy abort
 the test. It covers cached wrappers, caller restoration, dropped Work, shelf
@@ -252,25 +256,25 @@ outputs via Future.then/wait on a separate stream without Work.wait/device-wide 
 churns the allocator after dropping references, and checks batching, P2P, DDP
 comm hooks and barrier. CI runs host contracts separately and invokes this
 driver from Torch API workloads in homogeneous and supported heterogeneous
-modes. The reusable workflow accepts `torch_backend`; the selected image must
-actually contain that runtime. Existing CI images do not establish coverage
-for every adaptor/backend combination. Skipped modes are logged as unvalidated.
+modes. The reusable Torch API workflow takes `platforms`, `repository` and
+`ref`. It sets `FLAGCX_TORCH_BACKEND=vendor` for the host fixture matrix and
+hardware jobs. Each hardware image must provide its platform's vendor runtime.
+Skipped modes are logged as unvalidated.
 The default PG registers only the device FlagCX backend, so the tested barrier
 routes to FlagCX. A separate Gloo group handles every CPU control rendezvous;
 barrier device routing is checked with the real public Torch API and backend
 config parser for CUDA and renamed PrivateUse1 device names.
 
-Ascend, Iluvatar, PPU and Mthreads preserve the workflow's selected backend, defaulting to
-vendor only when none is supplied. Their shared runtime preflight imports the
-selected provider, checks the required devices and a small computation, and
-records the selection. After build it also compares the extension's compiled
-`_torch_backend` marker with that selection. Missing runtimes and stale/wrong
-extensions fail explicitly. No FlagOS preflight imports a vendor Torch package.
+In the Ascend, Iluvatar, PPU and Mthreads hardware jobs, the shared preflight
+loads the vendor provider and checks the visible devices and a small computation.
+After the build it verifies that the extension reports
+`_torch_backend == "vendor"`.
 The API example allocates on the accelerator registered by the compiled plugin.
 The heterogeneous lifecycle job inherits the platform transport, VMM and runner
-selection, with a default two-cluster split. Operation exclusions use the
-actual whitespace-delimited helper output. Under a two-rank split the reduction
-can use HostRunner because each subcluster has just one member. A forced
+selection, with a default two-cluster split. The lifecycle driver receives the
+comma-separated operation exclusions resolved by the Torch API test script.
+Under a two-rank split the reduction can use HostRunner because each subcluster
+has just one member. A forced
 UniRunner run is labelled separately. With four visible devices CI also runs
 coordinated all-reduce, all-gather and reduce-scatter with a 2+2 split. Each
 rank checks its native all-reduce log before reporting runner coverage. The
@@ -297,8 +301,9 @@ submits on the cached pool stream and returns Work. In a synchronous region
 the manager waits on Work to order consumption. Starting in 2.12 the manager
 passes the options. The same FlagCX virtual handles both cases.
 
-The macOS arm64 test environments use CPython 3.12, Apple Clang and separately
-installed release wheels. The SHA in the build log comes from the wheel itself.
+The following table records a local macOS arm64 run with CPython 3.12,
+Apple Clang and separately installed release wheels. The SHA in the build log
+comes from the wheel itself.
 The tag column identifies the checkout used for source comparison. The ten release
 wheels each passed all 37 plugin tests. Each wheel built and ran the native
 fixture with NVIDIA, Iluvatar, MetaX and Sunrise vendor configurations and
