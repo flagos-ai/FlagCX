@@ -401,9 +401,22 @@ protected:
     std::vector<at::Tensor> submittedViews;
   };
   std::vector<GroupedChild> groupedChildren_;
-  void resetCoalescing(bool bodyAborted = false) noexcept;
+  void resetCoalescing(bool fenceAcceptedPrefix = false) noexcept;
   void checkCoalescingOwner() const;
-  auto guardChild();
+  class ChildGuard {
+  public:
+    explicit ChildGuard(flagcxBackend &backend);
+    ~ChildGuard() noexcept;
+    ChildGuard(const ChildGuard &) = delete;
+    ChildGuard &operator=(const ChildGuard &) = delete;
+    // Finish host-only validation before any runtime call or batch retention.
+    void beginSubmission() noexcept { validating_ = false; }
+
+  private:
+    flagcxBackend &backend_;
+    const int exceptions_ = std::uncaught_exceptions();
+    bool validating_ = true;
+  };
 
   BatchKind batchKind_ = BatchKind::None;
   bool collectiveGroupOpen_ = false;
@@ -411,8 +424,8 @@ protected:
   void copyAfterCollective(at::Tensor dst, at::Tensor src,
                            flagcxStream_t stream, int deviceId);
   std::optional<inflightTensorIter> collectiveBatch_;
-  void beginP2PBatch();
-  void abortCollectiveCoalescing(bool bodyAborted) noexcept;
+  void beginP2PBatch(ChildGuard &child);
+  void abortCollectiveCoalescing(bool fenceAcceptedPrefix) noexcept;
   std::chrono::milliseconds timeout_{std::chrono::minutes(30)};
 
   struct heteroCoalesceCtx {

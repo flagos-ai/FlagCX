@@ -37,6 +37,7 @@ std::atomic<bool> failDestroy{false}, failFree{false};
 std::atomic<bool> homogeneous{true}, nextGroupInProgress{false};
 std::atomic<bool> holdGroupSubmission{false};
 std::atomic<bool> failGroupEnd{false}, failEventRecord{false};
+bool failAllReduce = false;
 std::atomic<bool> defaultPool{false};
 std::atomic<bool> callerOnlyFenceQueries{false}, sendFenceReady{false};
 thread_local bool recordingSend = false;
@@ -1107,7 +1108,7 @@ void testShutdownOpenCollective(
   assert(initCalls == beforeInit);
 }
 
-enum class GroupExit { Shutdown, ExplicitAbort, ThreadExit };
+enum class GroupExit { Shutdown, ExplicitAbort, ThreadExit, InvalidChild };
 
 template <class Submit>
 void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
@@ -1117,6 +1118,18 @@ void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
     submit();
     if (exit == GroupExit::ExplicitAbort)
       pg.abortCoalescing();
+    if (exit == GroupExit::InvalidChild) {
+      c10d::BarrierOptions invalid;
+      invalid.device_ids = {0, 1};
+      try {
+        pg.barrier(invalid);
+        assert(false);
+      } catch (const c10::Error &error) {
+        assert(std::string(error.what()).find("barrier supports one device") !=
+               std::string::npos);
+      }
+      assert(groupDepth == 0);
+    }
   };
   if (exit == GroupExit::ThreadExit)
     std::thread(run).join();
@@ -1190,6 +1203,38 @@ void testFailedShutdownFence(const c10::intrusive_ptr<c10d::HashStore> &store,
       assert(child->exception());
     pg.reset();
     assert(!weak.expired());
+  }
+}
+
+void testFailedNativeChild(const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
+  std::vector<at::Tensor> first{tensor()}, second{tensor()};
+  std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+  auto firstStorage = first[0].storage().getWeakStorageImpl();
+  auto secondStorage = second[0].storage().getWeakStorageImpl();
+  pg->startCoalescing();
+  auto child = pg->allgather(outputs, first);
+  failAllReduce = true;
+  try {
+    pg->allreduce(second);
+    assert(false);
+  } catch (const c10::Error &error) {
+    assert(std::string(error.what()).find("flagcxRemoteError") !=
+           std::string::npos);
+  }
+  failAllReduce = false;
+  assert(groupDepth == 0 && child->exception());
+  first.clear();
+  second.clear();
+  ready = true;
+  const int destroyed = commDestroys;
+  try {
+    pg->shutdown();
+    assert(false);
+  } catch (const c10::Error &) {
+    assert(!firstStorage.expired() && !secondStorage.expired());
+    assert(commDestroys == destroyed);
   }
 }
 
@@ -1978,6 +2023,7 @@ int main(int argc, char **argv) {
   testSubmittedChildWait(store);
   testAbortedCollective(store, GroupExit::ExplicitAbort);
   testAbortedCollective(store, GroupExit::ThreadExit);
+  testAbortedCollective(store, GroupExit::InvalidChild);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);
@@ -2124,9 +2170,11 @@ int main(int argc, char **argv) {
   testLateTimeoutDrain(store, true);
   testDeadlineAndQuarantine(store);
   testFailedGroupedBarrier(store);
+  testFailedNativeChild(store);
   testFailedShutdownFence(store, GroupExit::Shutdown);
   testFailedShutdownFence(store, GroupExit::ExplicitAbort);
   testFailedShutdownFence(store, GroupExit::ThreadExit);
+  testFailedShutdownFence(store, GroupExit::InvalidChild);
   testGroupedWaitDeadline(store);
   // Uncertain execution is intentionally retained rather than freed by
   // teardown.
@@ -2190,6 +2238,8 @@ extern "C" flagcxResult_t flagcxAllReduce(const void *sendbuff, void *recvbuff,
                                           flagcxRedOp_t op, flagcxComm_t comm,
                                           flagcxStream_t stream) {
   lastAllreduceStream = stream->native;
+  if (failAllReduce)
+    return flagcxRemoteError;
   if (modelSoftwareQueue)
     assert(queuedEvents.empty());
   if (auto *probe = barrierProbe.load()) {

@@ -1419,10 +1419,10 @@ void flagcxBackend::checkCoalescingOwner() const {
                   coalescingOwner_ == std::this_thread::get_id(),
               "FlagCX coalescing region belongs to another thread");
 }
-void flagcxBackend::resetCoalescing(bool bodyAborted) noexcept {
+void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix) noexcept {
   abortPairCoalescing();
   abortHeteroCoalescing();
-  abortCollectiveCoalescing(bodyAborted);
+  abortCollectiveCoalescing(fenceAcceptedPrefix);
   if (nativeGroupOwner == this)
     nativeGroupOwner = nullptr;
   groupedChildren_.clear();
@@ -1436,17 +1436,22 @@ void flagcxBackend::abortCoalescing() {
   std::lock_guard<std::recursive_mutex> lock(submissionMutex_);
   checkCoalescingOwner();
   if (coalescingActive_)
-    resetCoalescing(/*bodyAborted=*/true);
+    resetCoalescing(/*fenceAcceptedPrefix=*/true);
 }
-auto flagcxBackend::guardChild() {
-  checkCoalescingOwner();
-  auto rollback = c10::make_scope_exit(
-      [this, count = std::uncaught_exceptions()]() noexcept {
-        if (coalescingActive_ && std::uncaught_exceptions() > count)
-          resetCoalescing();
-      });
-  checkSubmissionHealthy();
-  return rollback;
+flagcxBackend::ChildGuard::ChildGuard(flagcxBackend &backend)
+    : backend_(backend) {
+  backend_.checkCoalescingOwner();
+  try {
+    backend_.checkSubmissionHealthy();
+  } catch (...) {
+    if (backend_.coalescingActive_)
+      backend_.resetCoalescing();
+    throw;
+  }
+}
+flagcxBackend::ChildGuard::~ChildGuard() noexcept {
+  if (backend_.coalescingActive_ && std::uncaught_exceptions() > exceptions_)
+    backend_.resetCoalescing(/*fenceAcceptedPrefix=*/validating_);
 }
 
 void flagcxBackend::startCoalescing() {
@@ -1461,13 +1466,11 @@ void flagcxBackend::startCoalescing() {
   coalescingActive_ = true;
   batchKind_ = BatchKind::None;
 }
-void flagcxBackend::beginP2PBatch() {
-  checkSubmissionHealthy();
-  if (!coalescingActive_)
-    return;
+void flagcxBackend::beginP2PBatch(ChildGuard &child) {
   TORCH_CHECK(batchKind_ != BatchKind::Collective && !lastPrefix_,
               "Cannot mix collective and P2P in one FlagCX coalescing region");
-  if (batchKind_ != BatchKind::None)
+  child.beginSubmission();
+  if (!coalescingActive_ || batchKind_ != BatchKind::None)
     return;
   if (usePairComm_) {
     batchKind_ = BatchKind::PairP2P;
@@ -1487,13 +1490,13 @@ void flagcxBackend::beginP2PBatch() {
     heteroCoalesce_.batch.reset();
   }
 }
-void flagcxBackend::abortCollectiveCoalescing(bool bodyAborted) noexcept {
+void flagcxBackend::abortCollectiveCoalescing(
+    bool fenceAcceptedPrefix) noexcept {
   if (collectiveGroupOpen_) {
     collectiveGroupOpen_ = false;
     try {
-      // During native failure unwinding only close the group. An explicit
-      // body abort may verify a pending close before fencing accepted work.
-      groupEnd(bodyAborted && !workCompletion_->unsafe);
+      // Verify a pending close only when every native submit returned.
+      groupEnd(fenceAcceptedPrefix && !workCompletion_->unsafe);
     } catch (...) {
       workCompletion_->unsafe = true;
     }
@@ -1502,9 +1505,10 @@ void flagcxBackend::abortCollectiveCoalescing(bool bodyAborted) noexcept {
     auto batch = *collectiveBatch_;
     collectiveBatch_.reset();
     auto state = batch->state;
-    if (bodyAborted && state->submissionStarted && !workCompletion_->unsafe) {
+    if (fenceAcceptedPrefix && state->submissionStarted &&
+        !workCompletion_->unsafe) {
       try {
-        // All child calls returned and the native group (if any) closed.
+        // All accepted submissions are now ordered on this stream.
         // Deferred result copies are abandoned. Fence only the accepted work.
         auto error = std::make_exception_ptr(
             std::runtime_error("FlagCX collective group was aborted"));
@@ -1680,17 +1684,18 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
                          std::vector<at::Tensor> &inputTensors,
                          const AllgatherOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto inputTensor = inputTensors.back();
   auto outputTensorsTmp = outputTensors.back();
   auto device = inputTensor.device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(inputTensor.scalar_type());
+  check_device(inputTensor.device(), outputTensorsTmp[0].device());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
   initComm(device);
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  check_device(inputTensor.device(), outputTensorsTmp[0].device());
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
   auto work = retained.makeWork(OpType::ALLGATHER);
@@ -1750,14 +1755,15 @@ flagcxBackend::_allgather_base(at::Tensor &outputTensor,
                                at::Tensor &inputTensor,
                                const AllgatherOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
-  c10::OptionalDeviceGuard operationDeviceGuard(inputTensor.device());
+  ChildGuard region(*this);
   auto flagcxDataType = getFlagcxDataType(inputTensor.scalar_type());
+  check_device(inputTensor.device(), outputTensor.device());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(inputTensor.device());
   initComm(inputTensor.device());
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(inputTensor.device(), async);
   auto stream = slot->wrapped();
-  check_device(inputTensor.device(), outputTensor.device());
   syncStream(inputTensor.device(), stream);
   retainedTensorBatch retained(*this, inputTensor.device().index(), stream);
   auto work = retained.makeWork(OpType::_ALLGATHER_BASE);
@@ -1789,15 +1795,16 @@ flagcxBackend::allgather_into_tensor_coalesced(std::vector<at::Tensor> &outputs,
                                                std::vector<at::Tensor> &inputs,
                                                const AllgatherOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(inputs);
 
+  auto flagcxDataType = getFlagcxDataType(inputs[0].scalar_type());
+  region.beginSubmission();
   return collectiveCoalesced(
       inputs, outputs,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-        auto flagcxDataType = getFlagcxDataType(input.scalar_type());
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
     defined(TORCH_VER_GE_250)
         if (options_->enableTuner && !recordingEnded) {
@@ -1816,12 +1823,13 @@ c10::intrusive_ptr<Work>
 flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
                          const AllreduceOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto &tensor = tensors.back();
-  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, tensor, flagcxDataType);
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   initComm(tensor.device());
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
@@ -1854,21 +1862,21 @@ c10::intrusive_ptr<Work>
 flagcxBackend::allreduce_coalesced(std::vector<at::Tensor> &tensors,
                                    const AllreduceCoalescedOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
-  checkSubmissionHealthy();
+  ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(tensors);
   TORCH_CHECK(
       !isFloat8Type(tensors.back().scalar_type()),
       "Float8 dtypes are not currenlty supported for FlagCX reductions");
 
+  auto flagcxDataType = getFlagcxDataType(tensors[0].scalar_type());
+  auto flagcxReduceOp =
+      getFlagcxReduceOp(opts.reduceOp, tensors[0], flagcxDataType);
+  region.beginSubmission();
   return collectiveCoalesced(
       tensors, tensors,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-        auto flagcxDataType = getFlagcxDataType(input.scalar_type());
-        auto flagcxReduceOp =
-            getFlagcxReduceOp(opts.reduceOp, input, flagcxDataType);
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
     defined(TORCH_VER_GE_250)
         if (needRecording()) {
@@ -1889,7 +1897,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
                         std::vector<at::Tensor> &inputTensors,
                         const AllToAllOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   TORCH_CHECK(inputTensors.size() == outputTensors.size(),
               "Number of input and output tensors must be equal");
   TORCH_CHECK(check_same_size(inputTensors) && check_same_size(outputTensors),
@@ -1897,13 +1905,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
 
   auto count = outputTensors[0].numel();
   auto device = outputTensors[0].device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(outputTensors[0].scalar_type());
-  initComm(device);
-  const bool async = asyncCollective(opts);
-  auto slot = selectCollectiveStream(device, async);
-  auto stream = slot->wrapped();
-
   for (const auto i : c10::irange(outputTensors.size())) {
     TORCH_CHECK(inputTensors[i].numel() == outputTensors[i].numel(),
                 "Tensors must have the same number of elements");
@@ -1915,6 +1917,12 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
             flagcxDataType == getFlagcxDataType(inputTensors[0].scalar_type()),
         "Tensors must have the same data type");
   }
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
+  initComm(device);
+  const bool async = asyncCollective(opts);
+  auto slot = selectCollectiveStream(device, async);
+  auto stream = slot->wrapped();
 
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
@@ -1973,16 +1981,10 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
                              std::vector<int64_t> &inputSplitSizes,
                              const AllToAllOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto count = outputTensor.numel() / size_;
   auto device = outputTensor.device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
-  initComm(device);
-  const bool async = asyncCollective(opts);
-  auto slot = selectCollectiveStream(device, async);
-  auto stream = slot->wrapped();
-
   TORCH_CHECK(device == outputTensor.device() && device == inputTensor.device(),
               "Tensor must be on the same device");
   TORCH_CHECK(flagcxDataType == getFlagcxDataType(outputTensor.scalar_type()) &&
@@ -2003,6 +2005,12 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
     c10d::computeLengthsAndOffsets(outputSplitSizes, outputTensor, &outLengths,
                                    &outOffsets);
   }
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
+  initComm(device);
+  const bool async = asyncCollective(opts);
+  auto slot = selectCollectiveStream(device, async);
+  auto stream = slot->wrapped();
 
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
@@ -2041,9 +2049,10 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
 
 c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   TORCH_CHECK(opts.device_ids.size() <= 1,
               "FlagCX barrier supports one device");
+  region.beginSubmission();
   auto device = opts.device_ids.empty()
                     ? boundDevice_.value_or(flagcxTorchRuntime::currentDevice())
                     : c10::Device(flagcxTorchRuntime::deviceType(),
@@ -2082,10 +2091,11 @@ c10::intrusive_ptr<Work>
 flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
                          const BroadcastOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto &tensor = tensors.back();
-  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   initComm(tensor.device());
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
@@ -2118,11 +2128,12 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
                       std::vector<at::Tensor> &inputTensors,
                       const GatherOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto &inputTensor = inputTensors.back();
   auto device = inputTensor.device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(inputTensor.scalar_type());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
   initComm(device);
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
@@ -2197,12 +2208,13 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
 c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
                                                const ReduceOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto &tensor = tensors.back();
-  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, tensor, flagcxDataType);
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   initComm(tensor.device());
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(tensor.device(), async);
@@ -2237,19 +2249,20 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
     std::vector<std::vector<at::Tensor>> &inputTensors,
     const ReduceScatterOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto outputTensor = outputTensors.back();
   auto inputTensorsTmp = inputTensors.back();
   auto device = outputTensor.device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, outputTensor, flagcxDataType);
+  check_device(outputTensor.device(), inputTensorsTmp[0].device());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
   initComm(device);
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
   auto stream = slot->wrapped();
-  check_device(outputTensor.device(), inputTensorsTmp[0].device());
   syncStream(device, stream);
   retainedTensorBatch retained(*this, device.index(), stream);
   auto work = retained.makeWork(OpType::REDUCE_SCATTER);
@@ -2301,16 +2314,17 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
                                     at::Tensor &inputTensor,
                                     const ReduceScatterOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
-  c10::OptionalDeviceGuard operationDeviceGuard(outputTensor.device());
+  ChildGuard region(*this);
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, outputTensor, flagcxDataType);
+  check_device(outputTensor.device(), inputTensor.device());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(outputTensor.device());
   initComm(outputTensor.device());
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(outputTensor.device(), async);
   auto stream = slot->wrapped();
-  check_device(outputTensor.device(), inputTensor.device());
   syncStream(outputTensor.device(), stream);
   retainedTensorBatch retained(*this, outputTensor.device().index(), stream);
   auto work = retained.makeWork(OpType::_REDUCE_SCATTER_BASE);
@@ -2346,20 +2360,21 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter_tensor_coalesced(
     std::vector<at::Tensor> &outputs, std::vector<at::Tensor> &inputs,
     const ReduceScatterOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   // parameter validation
   check_gpu_tensors_same_device(inputs);
   TORCH_CHECK(
       !isFloat8Type(inputs.back().scalar_type()),
       "Float8 dtypes are not currenlty supported for FlagCX reductions");
 
+  auto flagcxDataType = getFlagcxDataType(inputs[0].scalar_type());
+  auto flagcxReduceOp =
+      getFlagcxReduceOp(opts.reduceOp, inputs[0], flagcxDataType);
+  region.beginSubmission();
   return collectiveCoalesced(
       inputs, outputs,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-        auto flagcxDataType = getFlagcxDataType(input.scalar_type());
-        auto flagcxReduceOp =
-            getFlagcxReduceOp(opts.reduceOp, input, flagcxDataType);
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
     defined(TORCH_VER_GE_250)
         if (needRecording()) {
@@ -2380,11 +2395,12 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
                        std::vector<std::vector<at::Tensor>> &inputTensors,
                        const ScatterOptions &opts) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
+  ChildGuard region(*this);
   auto &outputTensor = outputTensors.back();
   auto device = outputTensor.device();
-  c10::OptionalDeviceGuard operationDeviceGuard(device);
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
+  region.beginSubmission();
+  c10::OptionalDeviceGuard operationDeviceGuard(device);
   initComm(device);
   const bool async = asyncCollective(opts);
   auto slot = selectCollectiveStream(device, async);
@@ -2465,18 +2481,15 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
 c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
                                              int dstRank, int tag) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
-  beginP2PBatch();
-  const bool inPairBatch = usePairComm_ && pairCoalesce_.active;
-  const bool inHeteroBatch = !usePairComm_ && heteroCoalesce_.active;
-  if (!inPairBatch && !inHeteroBatch) {
-    checkSubmissionHealthy();
-  }
+  ChildGuard region(*this);
   TORCH_CHECK(tensors.size() == 1, "FlagCX send expects a single tensor");
   TORCH_CHECK(dstRank >= 0 && dstRank < size_, "Invalid FlagCX send peer ",
               dstRank, " for group size ", size_);
   auto &tensor = tensors.back();
   check_device(tensor.device(), tensor.device());
+  beginP2PBatch(region);
+  const bool inPairBatch = usePairComm_ && pairCoalesce_.active;
+  const bool inHeteroBatch = !usePairComm_ && heteroCoalesce_.active;
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   if (inPairBatch && pairCoalesce_.deviceId != -1) {
     TORCH_CHECK(tensor.device().index() == pairCoalesce_.deviceId,
@@ -2590,18 +2603,15 @@ c10::intrusive_ptr<Work> flagcxBackend::send(std::vector<at::Tensor> &tensors,
 c10::intrusive_ptr<Work> flagcxBackend::recv(std::vector<at::Tensor> &tensors,
                                              int srcRank, int tag) {
   std::lock_guard<std::recursive_mutex> submission(submissionMutex_);
-  auto region = guardChild();
-  beginP2PBatch();
-  const bool inPairBatch = usePairComm_ && pairCoalesce_.active;
-  const bool inHeteroBatch = !usePairComm_ && heteroCoalesce_.active;
-  if (!inPairBatch && !inHeteroBatch) {
-    checkSubmissionHealthy();
-  }
+  ChildGuard region(*this);
   TORCH_CHECK(tensors.size() == 1, "FlagCX recv expects a single tensor");
   TORCH_CHECK(srcRank >= 0 && srcRank < size_, "Invalid FlagCX recv peer ",
               srcRank, " for group size ", size_);
   auto &tensor = tensors.back();
   check_device(tensor.device(), tensor.device());
+  beginP2PBatch(region);
+  const bool inPairBatch = usePairComm_ && pairCoalesce_.active;
+  const bool inHeteroBatch = !usePairComm_ && heteroCoalesce_.active;
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   if (inPairBatch && pairCoalesce_.deviceId != -1) {
     TORCH_CHECK(tensor.device().index() == pairCoalesce_.deviceId,
