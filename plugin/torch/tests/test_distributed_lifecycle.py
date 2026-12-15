@@ -6,7 +6,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import queue
 import threading
-import types
 
 from distributed_lifecycle import (check_coalesced_allreduce, submit_allreduce,
                                    initialize_groups, check_device_barrier,
@@ -99,17 +98,37 @@ class SubmissionProtocolTest(unittest.TestCase):
         control = object()
         test = self
 
-        class Runtime:
-            def __init__(self, rank):
-                self.rank = rank
+        import distributed_smoke as smoke
 
-            def all_reduce(self, value, async_op):
-                test.assertTrue(async_op)
+        class Runtime(threading.local):
+            def new_group(self, backend, timeout):
+                test.assertEqual(backend, "gloo")
+                return control
+
+            def destroy_process_group(self, group):
+                test.assertIs(group, control)
+
+            def barrier(self, group=None, async_op=False):
+                if async_op:
+                    return mock.Mock(is_completed=lambda: True)
+                test.assertIs(group, control)
+                rendezvous.wait(timeout=2)
+
+            def all_reduce(self, value, async_op=False):
+                if not async_op:  # communicator warmup
+                    return
                 entered[self.rank].set()
                 if host_synchronous:
-                    # The real UniRunner may wait for its peer before returning.
                     rendezvous.wait(timeout=2)
-                return types.SimpleNamespace(is_completed=lambda: completed)
+                work = mock.Mock()
+
+                def finish():
+                    value.fill_(3.0)
+                    work.is_completed.return_value = True
+
+                work.is_completed.return_value = completed
+                work.get_future.return_value.wait.side_effect = finish
+                return work
 
             def send(self, token, peer, group):
                 test.assertEqual(mode, "delayed-peer")
@@ -122,34 +141,44 @@ class SubmissionProtocolTest(unittest.TestCase):
                 test.assertIs(group, control)
                 token.fill_(mailbox.get(timeout=2))
 
-        def run(rank):
-            if mode is None:
-                return submit_allreduce(self.torch, Runtime(rank), object(), rank, control)
-            return submit_allreduce(self.torch, Runtime(rank), object(), rank,
-                                    control, mode)
+        runtime = Runtime()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        def run(rank):
+            runtime.rank = rank
+            if mode is None:
+                return smoke.check_work_completion(rank, "cpu")
+            return smoke.check_work_completion(rank, "cpu", mode)
+
+        with mock.patch.object(smoke, "dist", runtime), ThreadPoolExecutor(max_workers=2) as pool:
             tasks = [pool.submit(run, rank) for rank in (0, 1)]
             results = [task.result(timeout=3) for task in tasks]
         self.assertTrue(all(event.is_set() for event in entered))
         return results
 
+    def test_smoke_work_completion_cli(self):
+        import distributed_smoke as smoke
+        modes = (([], "coordinated"), (["--submission-mode", "delayed-peer"], "delayed-peer"))
+        for options, expected in modes:
+            with self.subTest(mode=expected), mock.patch("sys.argv", ["smoke", "--work-completion", *options]):
+                args = smoke.parse_args()
+                self.assertTrue(args.work_completion)
+                self.assertEqual(args.submission_mode, expected)
+
     def test_default_allows_both_ranks_to_enter_host_synchronous_submission(self):
         results = self.run_ranks(mode=None, host_synchronous=True, completed=True)
-        for work, report in results:
-            self.assertTrue(work.is_completed())
+        for report in results:
             self.assertEqual(report, dict(submission_mode="coordinated",
                                           pending_observed=False,
                                           delayed_peer_check="not_run"))
 
     def test_default_records_pending_without_requiring_it(self):
-        for work, report in self.run_ranks(completed=False):
+        for report in self.run_ranks(completed=False):
             self.assertTrue(report["pending_observed"])
             self.assertEqual(report["delayed_peer_check"], "not_run")
 
     def test_explicit_delayed_peer_checks_before_peer_entry(self):
         with mock.patch.dict(os.environ, FLAGCX_USE_HETERO_COMM="0"):
-            for work, report in self.run_ranks(mode="delayed-peer"):
+            for report in self.run_ranks(mode="delayed-peer"):
                 self.assertTrue(report["pending_observed"])
                 self.assertEqual(report["delayed_peer_check"], "passed")
 

@@ -6,12 +6,14 @@ and backend. It intentionally uses the same collective workflow in both modes.
 
 import argparse
 import gc
+import json
 import os
 import time
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from distributed_lifecycle import submit_allreduce
 from runtime_contract_probe import ADAPTORS, load_runtime
 
 
@@ -34,7 +36,12 @@ def parse_args():
     parser.add_argument(
         "--work-completion",
         action="store_true",
-        help="check device completion before the peer submits",
+        help="check the result and Work completion after a bounded wait",
+    )
+    parser.add_argument(
+        "--submission-mode", choices=("coordinated", "delayed-peer"), default="coordinated",
+        help="With --work-completion, use delayed-peer to check for premature completion "
+             "on a verified host-asynchronous path",
     )
     parser.add_argument(
         "--retain-group-at-exit",
@@ -137,16 +144,15 @@ def check_collective_retention(rank, device, device_module, world_size):
         assert_tensor_equal(output, torch.full((numel,), peer + 31))
 
 
-def check_work_completion(rank, device):
-    """Separate host submission from device completion with a CPU rendezvous."""
+def check_work_completion(rank, device, submission_mode="coordinated"):
     control = dist.new_group(backend="gloo", timeout=timedelta(seconds=60))
     try:
-        # Warm the communicator before holding back one rank.
+        # Warm the communicator before exercising the selected submission protocol.
         warmup = torch.tensor([rank + 1.0], device=device)
         dist.all_reduce(warmup)
         dist.barrier(group=control)
         value = torch.tensor([rank + 1.0], device=device)
-        work = dist.all_reduce(value, async_op=True)
+        work, report = submit_allreduce(torch, dist, value, rank, control, submission_mode)
         work.get_future().wait()
         assert_tensor_equal(value, torch.tensor([3.0]))
         work.wait(timedelta(seconds=60))
@@ -156,6 +162,7 @@ def check_work_completion(rank, device):
         barrier.wait()
         if not barrier.is_completed():
             raise AssertionError("Barrier remained incomplete after wait()")
+        return report
     finally:
         dist.destroy_process_group(control)
 
@@ -315,7 +322,8 @@ def main():
         barrier = dist.barrier(async_op=True)
         barrier.wait()
         if args.work_completion:
-            check_work_completion(rank, device)
+            report = check_work_completion(rank, device, args.submission_mode)
+            print(json.dumps({"rank": rank, **report}), flush=True)
         if args.p2p_retention:
             check_p2p_retention(rank, device, device_module)
         if args.tensor_retention:
