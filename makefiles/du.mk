@@ -77,10 +77,18 @@ endif
 
 ifeq ($(USE_SHMEM), 1)
   ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
-  # Keep archive host shadows/callbacks local to libflagcx.so, avoiding ELF
-  # interposition with consumers. The archive remains a HIP device-link input;
-  # each consumer initializes and registers its own device state.
-  DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a
+  # DTK 26.04 gates the warp-sync intrinsics used by DUSHMEM headers.
+  ADAPTOR_FLAG += -DHIP_ENABLE_WARP_SYNC_BUILTINS
+  # The bundled DUSHMEM 3.2.5 archive carries Code Object v4 bitcode.
+  ifneq ($(wildcard $(SHMEM_HOME)/lib/libdushmem_host.so.3.2.5),)
+    DU_SHMEM_CODE_OBJECT_FLAG := -mcode-object-version=4
+    DEVICE_COMPILE_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
+    DEVICE_LINK_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
+  endif
+  # HIP extracts archive objects before the host link, so --exclude-libs alone
+  # cannot isolate the DUSHMEM callbacks and device-state shadows. Bind the
+  # library's internal references locally; each consumer registers its state.
+  DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a -Wl,-Bsymbolic
   DEVICE_LINK  += -L$(SHMEM_HOME)/lib -ldushmem_host \
                   $(SHMEM_HOME)/lib/libdushmem_device.a
   # Compile ONLY the dushmem host adaptor — do NOT use a shmem/*.cc wildcard,
