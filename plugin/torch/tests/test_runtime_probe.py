@@ -74,6 +74,7 @@ class RuntimeProbeTest(unittest.TestCase):
         rows = [self.row(i % 4 + 1, i % 4 + 4097) for i in range(16)]
         report = probe(types.SimpleNamespace(__version__="test"),
                        self.extension(rows), 0, 16)
+        self.assertEqual(report["stream_identities"], 4)
         self.assertEqual(report["native_handles"], 4)
         self.assertTrue(report["caller_restored"])
 
@@ -82,9 +83,16 @@ class RuntimeProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "cuda:0 pool stream 7.*11 to 22"):
             probe(types.SimpleNamespace(), self.extension(rows), 0, len(rows))
 
+    def test_distinct_stream_ids_must_export_distinct_handles(self):
+        for identities in ((11, 12, 13, 14), (11, 11, 12)):
+            rows = [self.row(identity, 99) for identity in identities]
+            with self.subTest(identities=identities), self.assertRaisesRegex(
+                    AssertionError, "cuda:0 pool streams 11 and 12.*99"):
+                probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, len(rows))
+
     def test_does_not_accept_a_new_native_stream_per_call(self):
         rows = [self.row(i + 1, i + 4097) for i in range(16)]
-        with self.assertRaisesRegex(AssertionError, "No native handle reuse"):
+        with self.assertRaisesRegex(AssertionError, "No pool stream ID reuse"):
             probe(types.SimpleNamespace(__version__="test"), self.extension(rows), 0, 16)
 
     def test_does_not_accept_default_stream_placeholder(self):

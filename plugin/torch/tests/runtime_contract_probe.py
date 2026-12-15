@@ -44,6 +44,7 @@ def probe(torch, extension, device, samples):
     if any(not item["native_handle"] for item in observations):
         raise AssertionError("Pool returned a null native handle")
     by_stream = {}
+    by_handle = {}
     for item in observations:
         key = (item["device"], item["pool_stream_id"])
         handle = item["native_handle"]
@@ -52,12 +53,16 @@ def probe(torch, extension, device, samples):
             raise AssertionError(
                 f"{key[0]} pool stream {key[1]} changed native handle from {previous} to {handle}"
             )
-    handles = set(by_stream.values())
-    if len(handles) == samples:
-        raise AssertionError("No native handle reuse observed; increase samples or fix pool")
+        previous_id = by_handle.setdefault(handle, item["pool_stream_id"])
+        if previous_id != item["pool_stream_id"]:
+            raise AssertionError(
+                f"{key[0]} pool streams {previous_id} and {key[1]} exported the same handle {handle}"
+            )
+    if len(by_stream) == samples:
+        raise AssertionError("No pool stream ID reuse observed; increase samples or fix pool")
     return {
         "torch": torch.__version__, "device": observations[0]["device"],
-        "samples": samples, "native_handles": len(handles),
+        "samples": samples, "native_handles": len(by_handle),
         "stream_identities": len(by_stream), "caller_restored": True,
     }
 
