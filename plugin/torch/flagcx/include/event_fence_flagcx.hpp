@@ -15,8 +15,7 @@ public:
     flagcxTorchRuntime::flush(device);
     recorded_ = true;
   }
-  void record(const flagcxStream_t &stream, int /* deviceId */) {
-    auto slot = flagcxStreamSlot::lookup(stream);
+  void record(const std::shared_ptr<flagcxStreamSlot> &slot) {
     c10::StreamGuard guard(slot->torchStream());
     flagcxTorchRuntime::flush(slot->device());
     event_.record(slot->torchStream());
@@ -28,8 +27,7 @@ public:
     event_.block(flagcxTorchRuntime::current(
         c10::Device(event_.device_type(), deviceId)));
   }
-  void block(const flagcxStream_t &stream, int /* deviceId */) {
-    auto slot = flagcxStreamSlot::lookup(stream);
+  void block(const std::shared_ptr<flagcxStreamSlot> &slot) {
     c10::StreamGuard guard(slot->torchStream());
     event_.block(slot->torchStream());
     flagcxTorchRuntime::flush(slot->device());

@@ -16,7 +16,7 @@ class BackendBoundaryTest(unittest.TestCase):
         self.assertNotIn("aclStreams_", HEADER)
 
     def test_public_lifecycle_has_no_vendor_runtime_headers(self):
-        for name in ["stream_guard_flagcx.hpp", "event_fence_flagcx.hpp", "execution_flagcx.hpp"]:
+        for name in ["stream_flagcx.hpp", "event_fence_flagcx.hpp", "execution_flagcx.hpp"]:
             text = (PLUGIN_DIR / "flagcx/include" / name).read_text()
             for native in ["acl/acl", "cuda_runtime", "tops_runtime", "tx_runtime", "torch_npu", "torch_gcu"]:
                 self.assertNotIn(native, text)

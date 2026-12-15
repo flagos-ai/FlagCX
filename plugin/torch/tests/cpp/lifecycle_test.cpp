@@ -478,7 +478,7 @@ void testHealthQuerySupport(
   auto makePending = [&](std::vector<flagcxComm_t> comms) {
     auto state = std::make_shared<flagcxExecutionState>(slot);
     state->healthComms = std::move(comms);
-    state->event->record(slot->wrapped(), slot->device().index());
+    state->event->record(slot);
     state->submitted = true;
     return c10::make_intrusive<flagcxWork>(
         OpType::ALLREDUCE, state, std::make_shared<flagcxWorkCompletion>());
@@ -517,7 +517,7 @@ void testPrefixOutcome(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
       auto first = std::make_shared<flagcxExecutionState>(slot);
       auto next = std::make_shared<flagcxExecutionState>(slot);
       next->predecessor = first;
-      next->event->record(slot->wrapped(), slot->device().index());
+      next->event->record(slot);
       next->submitted = true;
       if (drained)
         assert(next->recordDrained()); // shutdown verified its own fence
@@ -565,7 +565,7 @@ void testPrefixOutcome(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
     auto next = std::make_shared<flagcxExecutionState>(slot, 2);
     next->predecessor = first;
     for (auto state : {first, next}) {
-      state->event->record(slot->wrapped(), slot->device().index());
+      state->event->record(slot);
       state->submitted = true;
     }
     auto error = std::make_exception_ptr(std::runtime_error("failed prefix"));

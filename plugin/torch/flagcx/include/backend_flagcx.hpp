@@ -39,7 +39,6 @@
 
 #include "cleanup_flagcx.hpp"
 #include "execution_flagcx.hpp"
-#include "stream_guard_flagcx.hpp"
 #include "utils_flagcx.hpp"
 
 namespace c10d {
@@ -305,12 +304,13 @@ public:
   }
 
 protected:
-  flagcxStream_t getStreamByIndex(int streamId);
-  std::unique_ptr<flagcxEvent> &getEventByIndex(int eventId);
+  std::shared_ptr<flagcxStreamSlot> communicationStream();
   void initComm(at::Device dev);
   void bindDevice(at::Device dev);
   void initComm();
-  void syncStream(at::Device device, flagcxStream_t stream);
+  void syncStream(const std::shared_ptr<flagcxStreamSlot> &slot);
+  std::shared_ptr<flagcxStreamSlot> prepareCollectiveStream(at::Device device,
+                                                            bool async);
   std::shared_ptr<flagcxStreamSlot> selectCollectiveStream(at::Device,
                                                            bool async);
   c10::intrusive_ptr<Work>
@@ -327,10 +327,9 @@ protected:
   std::optional<c10::Device> boundDevice_;
   int status_; // 0: allocated, 1: initialized
   uint64_t activeGroupCounter_;
-  std::unordered_map<uint64_t, std::shared_ptr<flagcxStreamSlot>>
-      flagcxStreams_;
+  std::shared_ptr<flagcxStreamSlot> communicationSlot_;
   std::shared_ptr<flagcxDeviceContext> deviceContext_;
-  std::unordered_map<int, std::unique_ptr<flagcxEvent>> flagcxEvents_;
+  std::unique_ptr<flagcxEvent> inputReadyEvent_;
   flagcxDeviceHandle_t devHandle_ = nullptr;
   flagcxComm_t comm_ = nullptr;
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
@@ -425,8 +424,10 @@ protected:
   bool collectiveGroupOpen_ = false;
   std::vector<std::function<void()>> collectivePostCopies_;
   void copyAfterCollective(at::Tensor dst, at::Tensor src,
-                           flagcxStream_t stream, int deviceId);
+                           const std::shared_ptr<flagcxStreamSlot> &slot);
   std::optional<inflightTensorIter> collectiveBatch_;
+  c10::intrusive_ptr<Work> submitP2P(std::vector<at::Tensor> &tensors, int peer,
+                                     OpType type);
   void beginP2PBatch(ChildGuard &child);
   void abortCollectiveCoalescing(bool fenceAcceptedPrefix) noexcept;
   std::chrono::milliseconds timeout_{std::chrono::minutes(30)};
@@ -439,7 +440,8 @@ protected:
     std::optional<inflightTensorIter> batch;
   };
   heteroCoalesceCtx heteroCoalesce_;
-  inflightTensorIter prepareTensorBatch(int deviceId, flagcxStream_t stream);
+  inflightTensorIter
+  prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot);
   void checkSubmissionHealthy();
   void discardTensorBatch(inflightTensorIter batch) noexcept;
   void finishTensorBatch(inflightTensorIter batch, bool force = false);
@@ -447,26 +449,24 @@ protected:
                                 bool mayHaveSubmitted) noexcept;
   class retainedTensorBatch {
   public:
-    retainedTensorBatch(flagcxBackend &backend, int deviceId,
-                        flagcxStream_t stream);
+    retainedTensorBatch(flagcxBackend &backend,
+                        const std::shared_ptr<flagcxStreamSlot> &slot);
     ~retainedTensorBatch() noexcept;
     retainedTensorBatch(const retainedTensorBatch &) = delete;
     retainedTensorBatch &operator=(const retainedTensorBatch &) = delete;
     void add(const at::Tensor &tensor);
     void add(const std::vector<at::Tensor> &tensors);
-    void markSubmitted() noexcept {
-      mayHaveSubmitted_ = true;
-      batch_->state->submissionStarted = true;
-    }
+    void markSubmitted() noexcept { batch_->state->submissionStarted = true; }
     c10::intrusive_ptr<flagcxWork> makeWork(OpType type) {
       return backend_.makeWork(type, batch_);
     }
-    void finish();
+    c10::intrusive_ptr<Work> finish(const c10::intrusive_ptr<flagcxWork> &work,
+                                    const std::vector<at::Tensor> &outputs,
+                                    bool async);
 
   private:
     flagcxBackend &backend_;
     inflightTensorIter batch_;
-    bool mayHaveSubmitted_ = false;
     bool finished_ = false;
   };
   void abortPairCoalescing() noexcept;
