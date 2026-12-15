@@ -87,6 +87,7 @@ thread_local c10::StreamId currentStream = 17;
 thread_local bool exportNullHandle = false;
 #endif
 thread_local int recordsUntilFailure = 0;
+thread_local size_t allocatorRegistrations = 0;
 thread_local bool modelSoftwareQueue = false;
 thread_local std::set<c10::StreamId> queuedEvents;
 std::atomic<int> poolIndex{0};
@@ -194,6 +195,7 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
         }
       }
     }
+    ++allocatorRegistrations;
     lastRegisteredAllocation = data.get();
     log("use:" + std::to_string(s.id()));
   }
@@ -1938,6 +1940,15 @@ int main(int argc, char **argv) {
                            // registration
 
   std::vector<at::Tensor> inputs{x, y}, outputs{tensor(), tensor()};
+  {
+    const auto beforeInPlace = allocatorRegistrations;
+    auto inPlace = pg->allreduce_coalesced(inputs);
+    assert(allocatorRegistrations - beforeInPlace == inputs.size());
+    auto inPlaceResults = inPlace->getFuture()->value().toTensorVector();
+    assert(inPlaceResults.size() == inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i)
+      assert(inPlaceResults[i].is_same(inputs[i]));
+  }
   auto coalesced = pg->allgather_into_tensor_coalesced(outputs, inputs);
   assert(coalesced->getFuture()->value().toTensorVector().size() == 2);
   pg->startCoalescing();
