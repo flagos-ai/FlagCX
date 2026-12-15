@@ -2269,6 +2269,10 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   auto flagcxReduceOp =
       getFlagcxReduceOp(opts.reduceOp, outputTensor, flagcxDataType);
   check_device(outputTensor.device(), inputTensorsTmp[0].device());
+  if (!check_same_size(inputTensorsTmp)) {
+    throw std::runtime_error(
+        "flagcx only support same size reducescatter operation");
+  }
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
   initComm(device);
@@ -2281,41 +2285,36 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   retained.add(outputTensor);
   retained.add(inputTensorsTmp);
 
-  if (!check_same_size(inputTensorsTmp)) {
-    throw std::runtime_error(
-        "flagcx only support same size reducescatter operation");
-  } else {
-    // Flatten a vector of tensors into a single, stacked tensor.
-    at::Tensor inputFlattened =
-        newLikeFlatOnStream(inputTensorsTmp, stream, device.index());
-    retained.add(inputFlattened);
-    retained.markSubmitted();
+  // Flatten a vector of tensors into a single, stacked tensor.
+  at::Tensor inputFlattened =
+      newLikeFlatOnStream(inputTensorsTmp, stream, device.index());
+  retained.add(inputFlattened);
+  retained.markSubmitted();
 
-    // Copy the input tensors to the flattened tensor.
-    {
-      flagcxStreamGuard guard(stream, device.index());
-      for (const auto j : c10::irange(inputTensorsTmp.size())) {
-        copyTensorOnStream(inputFlattened[j], inputTensorsTmp[j], stream,
-                           devHandle_, device.index());
-      }
+  // Copy the input tensors to the flattened tensor.
+  {
+    flagcxStreamGuard guard(stream, device.index());
+    for (const auto j : c10::irange(inputTensorsTmp.size())) {
+      copyTensorOnStream(inputFlattened[j], inputTensorsTmp[j], stream,
+                         devHandle_, device.index());
     }
+  }
 
 #if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
     defined(TORCH_VER_GE_250)
-    if (needRecording()) {
-      recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
-                       outputTensor.numel());
-    }
+  if (needRecording()) {
+    recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
+                     outputTensor.numel());
+  }
 
 #endif
 
-    // Perform the reducescatter operation
-    C10D_FLAGCX_CHECK(flagcxReduceScatter(inputFlattened.data_ptr(),
-                                          outputTensor.data_ptr(),
-                                          outputTensor.numel(), flagcxDataType,
-                                          flagcxReduceOp, comm_, stream),
-                      std::nullopt);
-  }
+  // Perform the reducescatter operation
+  C10D_FLAGCX_CHECK(flagcxReduceScatter(inputFlattened.data_ptr(),
+                                        outputTensor.data_ptr(),
+                                        outputTensor.numel(), flagcxDataType,
+                                        flagcxReduceOp, comm_, stream),
+                    std::nullopt);
 
   retained.finish();
   return collectiveResult(work, {outputTensor}, async);

@@ -1196,7 +1196,8 @@ enum class GroupExit {
   ExplicitAbort,
   ThreadExit,
   InvalidChild,
-  InvalidReduceScatter
+  InvalidReduceScatter,
+  InvalidListReduceScatter
 };
 
 template <class Submit>
@@ -1209,13 +1210,28 @@ void submitTestRegion(c10d::flagcxBackend &pg, GroupExit exit, Submit submit) {
       pg.abortCoalescing();
     if (exit == GroupExit::InvalidReduceScatter) {
       auto input = tensor();
-      auto output = fakeTensor({2}, input.scalar_type(), input.device());
+      auto output = fakeTensor({3}, input.scalar_type(), input.device());
       const int calls = reduceScatterCalls;
       try {
         pg._reduce_scatter_base(output, input);
         assert(false);
       } catch (const std::exception &error) {
         assert(std::string(error.what()).find("world size") !=
+               std::string::npos);
+      }
+      assert(reduceScatterCalls == calls && groupDepth == 0);
+    }
+    if (exit == GroupExit::InvalidListReduceScatter) {
+      auto first = tensor();
+      std::vector<std::vector<at::Tensor>> inputs{
+          {first, fakeTensor({2}, first.scalar_type(), first.device())}};
+      std::vector<at::Tensor> outputs{tensor()};
+      const int calls = reduceScatterCalls;
+      try {
+        pg.reduce_scatter(outputs, inputs);
+        assert(false);
+      } catch (const std::exception &error) {
+        assert(std::string(error.what()).find("same size") !=
                std::string::npos);
       }
       assert(reduceScatterCalls == calls && groupDepth == 0);
@@ -1245,9 +1261,9 @@ void testAbortedCollective(const c10::intrusive_ptr<c10d::HashStore> &store,
   for (bool nativeGroup : {true, false}) {
     homogeneous = nativeGroup;
     ready = false;
-    auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
+    auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 2);
     std::vector<at::Tensor> inputs{tensor()};
-    std::vector<std::vector<at::Tensor>> outputs{{tensor()}};
+    std::vector<std::vector<at::Tensor>> outputs{{tensor(), tensor()}};
     auto weak = inputs[0].storage().getWeakStorageImpl();
     c10::intrusive_ptr<Work> child;
     submitTestRegion(*pg, exit, [&] {
@@ -2136,6 +2152,7 @@ int main(int argc, char **argv) {
   testAbortedCollective(store, GroupExit::ThreadExit);
   testAbortedCollective(store, GroupExit::InvalidChild);
   testAbortedCollective(store, GroupExit::InvalidReduceScatter);
+  testAbortedCollective(store, GroupExit::InvalidListReduceScatter);
   testShutdownOpenCollective(store);
   testLateTimeout(store);
   testSharedWatchdog(store);
