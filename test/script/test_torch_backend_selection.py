@@ -45,6 +45,22 @@ class RuntimePreflightTest(unittest.TestCase):
             self.assertEqual(modules["torch"].ones.call_args_list,
                              [mock.call(4, device=f"flagos:{i}") for i in range(4)])
 
+    def test_matrix_requires_exact_wheel_provider_and_compiled_backend(self):
+        packages = {"torch": "2.13.0.post1+musa20261110", "torch_musa": "2.13.0.post1+musa20261110"}
+        compiled = types.SimpleNamespace(_torch_backend="vendor", __file__="flagcx.so")
+        with mock.patch.object(preflight, "version", side_effect=packages.__getitem__), \
+                mock.patch.object(preflight.importlib, "import_module", return_value=compiled):
+            expected = packages["torch"]
+            provider = "torch_musa==" + expected
+            self.assertEqual(preflight.verify_matrix_runtime(expected, provider)["packages"], packages)
+            with self.assertRaisesRegex(RuntimeError, "torch: expected"):
+                preflight.verify_matrix_runtime("2.13.0", provider)
+            with self.assertRaisesRegex(RuntimeError, "torch_musa: expected"):
+                preflight.verify_matrix_runtime(expected, "torch_musa==2.13.0")
+            compiled._torch_backend = "flagos"
+            with self.assertRaisesRegex(RuntimeError, "flagos extension"):
+                preflight.verify_matrix_runtime(expected, provider)
+
     def test_vendor_preflight_uses_platform_runtime(self):
         for adaptor, package, device in (("ascend", "torch_npu", "npu"),
                                          ("iluvatar", None, "cuda"), ("ppu", None, "cuda"),

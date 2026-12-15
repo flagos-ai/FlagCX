@@ -1,7 +1,7 @@
 # Torch backend lifecycle
 
 All vendor Torch and FlagOS integrations use one lifecycle. Torch owns the
-communication streams. FlagCX caches one pool stream per device/slot and uses
+communication streams. Each single-device FlagCX PG caches one pool stream and uses
 streamCopy/streamFree for the native-handle wrapper only. It never creates or
 destroys the underlying stream and never substitutes the caller/default stream
 when a pool or native export API is unavailable.
@@ -11,8 +11,7 @@ calling thread's current stream on the tensor device. In the c10d graph-input
 registration context, the backend also returns the Work used by `wait_tensor`. Asynchronous collectives
 and P2P borrow the cached pool stream. Both use the same submission, tracking
 and cleanup code. A synchronous barrier waits for device completion before
-returning. On older releases whose wrappers require a Work, synchronous
-wrappers wait on the Work returned by the pool-stream path.
+returning.
 
 Producer events order the caller stream before communication. Completion fences
 cover group submission and all post-copies. Device Futures are published under
@@ -216,14 +215,18 @@ PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
 ```
 
 `test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
-with controlled CUDA and PrivateUse1 DeviceGuards. The Torch plugin requires PyTorch 2.9 or later. The host CI runs the NVIDIA fixture on each listed libtorch version,
+with controlled CUDA and PrivateUse1 DeviceGuards. The Torch plugin requires
+PyTorch 2.9 or later. The host CI runs the NVIDIA fixture on each listed libtorch version,
 the Iluvatar and MetaX fixtures on 2.10 and 2.13, and the Sunrise fixture on
 2.11. Static source checks run once. The hardware workflow expands the eight
 existing vendor runners into 24 versioned jobs. CUDA runs all ten versions;
 the other seven runners use their published FlagOS runtime images and vendor
 wheels. The Ascend runner is a 910C. The hardware entry point checks the exact
 installed wheel and companion packages before running the four-rank API suite
-and the applicable lifecycle tests.
+and the applicable lifecycle tests. Jobs reuse the matching CI image where it
+carries required vendor SDK components, including Kunlunxin peer memory and
+PPU 2.2.1 BAREX. Other release images receive a cached build layer for MPI
+and development headers.
 For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
 command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX and Sunrise vendor
 fixtures and both local FlagOS fixtures compile the production runtime adapter

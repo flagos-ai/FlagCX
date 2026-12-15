@@ -24,6 +24,7 @@ platforms:
 shared_paths_watch:
   - .github/workflows/**
   - .github/configs/platforms.yml
+  - .github/docker/Dockerfile.torch-api
   - .github/scripts/ci/check_adaptor_gpu_tests.py
   - .github/scripts/ci/check_ci_results.sh
   - .github/scripts/ci/check_platform_workflow.sh

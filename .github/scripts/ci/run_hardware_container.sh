@@ -176,6 +176,27 @@ pull_image() {
 
 cleanup
 pull_image
+if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" &&
+      "$image" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  # Published runtime images need the headers and MPI tools used by this checkout.
+  target=common
+  build_args=()
+  case "$platform" in
+    cuda)
+      target=cuda
+      case "${FLAGCX_EXPECT_TORCH##*+}" in
+        cu130) build_args+=(--build-arg CUDA_TOOLKIT=13-0) ;;
+        cu132) build_args+=(--build-arg CUDA_TOOLKIT=13-3) ;;
+        *) echo "Unconfigured CUDA toolkit for $FLAGCX_EXPECT_TORCH" >&2; exit 2 ;;
+      esac ;;
+    mthreads) target=mthreads ;;
+  esac
+  iid=$(mktemp "$log_dir/torch-ci-image.XXXXXX")
+  docker build --iidfile "$iid" --target "$target" --build-arg "BASE_IMAGE=$image" \
+    "${build_args[@]}" -f "$project_root/.github/docker/Dockerfile.torch-api" \
+    "$project_root/docker/vendor/mtml"
+  image=$(<"$iid")
+fi
 
 # Ascend devices are host-global and cannot be safely shared by concurrent
 # containers. Serialize Ascend jobs even when they come from different

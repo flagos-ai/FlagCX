@@ -768,7 +768,11 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertEqual(hardware, set(expected))
         for platform, versions in expected.items():
             job_id = f"torch-api-test-{platform}"
-            rows = jobs[job_id]["strategy"]["matrix"]["include"]
+            self.assertIn(f"outputs.{platform}_torch_matrix", jobs[job_id]["strategy"]["matrix"])
+            config = json.loads(subprocess.check_output(["ruby", ".github/scripts/ci/load_platform_config.rb",
+                                                         platform], cwd=REPO_ROOT))
+            rows = json.loads(config["torch_matrix"])["include"]
+            self.assertTrue(all("@sha256:" in row["image"] for row in rows))
             self.assertEqual([row["torch"].split("+")[0] for row in rows], versions)
             self.assertTrue(all("+" in row["torch"] and row["runtime"] for row in rows))
             self.assertIn(job_id, jobs["torch_api_complete"]["needs"])
@@ -790,8 +794,10 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         run_step = steps["Run torch-api-test (kunlunxin) in job container"]
         self.assertEqual(
             job["container"]["image"],
-            "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0",
+            "${{ matrix.image }}",
         )
+        self.assertEqual(jobs["load-hardware-container-configs"]["outputs"]["kunlunxin_container_options"],
+                         "${{ steps.kunlunxin.outputs.mounted_container_options }}")
         self.assertIn("kunlunxin torch-api", run_step["run"])
         self.assertIn("torch-api-test-kunlunxin", jobs["torch_api_complete"]["needs"])
         self.assertIn(
@@ -838,7 +844,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)
         runner = (REPO_ROOT / ".github/scripts/ci/run_torch_coverage.sh").read_text()
-        self.assertIn("-m coverage run -m unittest discover", runner)
+        self.assertIn('-m coverage run -m unittest "${tests[@]}"', runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())

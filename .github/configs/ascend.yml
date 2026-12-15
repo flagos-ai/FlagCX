@@ -104,3 +104,21 @@ ignore_test:
     - runner heterogeneous
     - runner forced NET
     reason: C2C refresh deviceMemset fails before transfer
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: ascend-cann8.5.0-910c
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann8.5.0-910c:2.3.0@sha256:885b16fcdeae20f7a7272333b7c63b0e49dde2f40485631353f14538e6bd4499
+    wheels:
+      - '2.9.0+cpu'
+    providers: 'torch-npu==2.9.0'
+  - runtime: ascend-cann9.0.0-910c
+    image: harbor.baai.ac.cn/flagos-dev/flagcx:ascend-dev-fixed-20261028-debug@sha256:1e4db1717af5caf241c80ba0d756978a7ba787be7114526b4b1278662c5e89ee
+    wheels:
+      - '2.10.0+cpu'
+    providers: 'torch-npu==2.10.0'
+  - runtime: ascend-cann9.2.1-910c
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.2.1-910c:2.3.0@sha256:fe22879c3e50e794a60596bd02ad763cbdef8cc77b2255560015aa9bc2d09644
+    wheels:
+      - '2.13.0+cpu'
+    providers: 'torch-npu==2.13.0'
