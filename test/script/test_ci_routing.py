@@ -685,8 +685,12 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 step["env"] for step in settings["steps"] if step.get("id") == "workload")
             self.assertEqual(environment["FLAGCX_CI_MPI_TIMEOUT"],
                              "${{ inputs.cpp_coverage && '15m' || '8m' }}")
-            self.assertEqual(settings["timeout-minutes"],
-                             "${{ inputs.cpp_coverage && 65 || 50 }}")
+            expected_timeout = (
+                "${{ inputs.cpp_coverage && 65 || (inputs.platform == 'cuda' && "
+                "matrix.suite == 'device_api_traits' && 170) || 50 }}"
+                if job == "unit_test" else "${{ inputs.cpp_coverage && 65 || 50 }}"
+            )
+            self.assertEqual(settings["timeout-minutes"], expected_timeout)
         torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())
         self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
         for name, job in torch["jobs"].items():
