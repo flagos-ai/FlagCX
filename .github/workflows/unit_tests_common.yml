@@ -156,35 +156,18 @@ jobs:
           docker container rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Compile CUDA toolkit variants
+        id: toolkits
         if: ${{ !cancelled() && inputs.platform == 'cuda' && matrix.suite == 'device_api_traits' && !inputs.cpp_coverage && steps.docker.outcome == 'success' }}
         shell: bash
         run: |
-          toolkits=(
-            11.7.1-devel-ubuntu22.04
-            11.8.0-devel-ubuntu22.04
-            12.8.1-devel-ubuntu24.04
-            13.2.0-devel-ubuntu24.04
-          )
-          log_dir="$FLAGCX_CI_LOG_DIR/cuda-toolkits"
-          mkdir -p "$log_dir"
-          printf '### CUDA toolkit compilation\n\n| Toolkit | Result |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
-          status=0
-          for toolkit in "${toolkits[@]}"; do
-            echo "::group::CUDA $toolkit"
-            if timeout --kill-after=30s 30m docker run --rm --init --runtime=runc \
-                -v "$GITHUB_WORKSPACE:/src:ro" "nvidia/cuda:$toolkit" \
-                bash -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends make python3
-                  make -C /src/test/kernel/nvidia device_api_traits_build USE_NVIDIA=1 FORCE_DEFAULT_PATH=1 DEVICE_HOME=/usr/local/cuda BUILDDIR=/tmp/traits-build' \
-                2>&1 | tee "$log_dir/$toolkit.log"; then
-              result=PASS
-            else
-              result=FAIL
-              status=1
-            fi
-            echo "::endgroup::"
-            echo "| $toolkit | $result |" >> "$GITHUB_STEP_SUMMARY"
-          done
-          exit "$status"
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_cuda_traits_toolkits.sh"
+
+      - name: Cleanup CUDA toolkit containers
+        if: ${{ always() && steps.toolkits.outcome && steps.toolkits.outcome != 'skipped' }}
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_cuda_traits_toolkits.sh" cleanup
 
       - name: Upload test attempt logs
         if: always()
