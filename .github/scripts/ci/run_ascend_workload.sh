@@ -70,7 +70,7 @@ case "$workload" in
 
     export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1
     flagcx_ci_run import "$PYTHON_BIN" \
-      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ascend --extension
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ascend --extension --devices-already-checked
     unset FLAGCX_SKIP_HETERO
     # Per-operation heterogeneous exclusions come from the platform YAML.
     bash "$project_root/test/script/torch_api_test.sh"

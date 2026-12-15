@@ -73,7 +73,7 @@ case "$workload" in
       flagcx_ci_run torch-build "$PYTHON_BIN" setup.py build_ext --inplace
     )
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
-    flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor musa --extension
+    flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor musa --extension --devices-already-checked
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7

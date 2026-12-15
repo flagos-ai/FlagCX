@@ -18,6 +18,13 @@ class LifecycleCppTest(unittest.TestCase):
         adaptors = {"vendor": ("NVIDIA", "ILUVATAR", "METAX", "SUNRISE"),
                     "flagos": ("METAX", "ENFLAME")}
         selected = os.environ.get("FLAGCX_TORCH_BACKEND")
+        version = os.getenv("CONTRACT_TORCH")
+        if version:
+            adaptors["vendor"] = ["NVIDIA"]
+            if version in ("2.10.0", "2.13.0"):
+                adaptors["vendor"] += ["ILUVATAR", "METAX"]
+            if version == "2.11.0":
+                adaptors["vendor"].append("SUNRISE")
         for backend in ([selected] if selected else adaptors):
             for adaptor in adaptors[backend]:
                 with self.subTest(backend=backend, adaptor=adaptor):
@@ -27,9 +34,13 @@ class LifecycleCppTest(unittest.TestCase):
         try:
             import torch
         except ImportError:
+            if os.getenv("CONTRACT_TORCH"):
+                self.fail("Host contract dependencies unavailable")
             self.skipTest("libtorch headers/libraries unavailable")
         compiler = os.environ.get("CXX") or shutil.which("c++")
         if not compiler:
+            if os.getenv("CONTRACT_TORCH"):
+                self.fail("Host contract dependencies unavailable")
             self.skipTest("C++ compiler unavailable")
         import importlib.util
         config_path = ROOT / "plugin/torch/_build_config.py"

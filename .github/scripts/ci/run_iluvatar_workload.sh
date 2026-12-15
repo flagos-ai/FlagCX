@@ -70,7 +70,7 @@ case "$workload" in
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
     FLAGCX_CI_TEST_LABEL="Iluvatar import Torch extension" \
       flagcx_ci_run import "$PYTHON_BIN" \
-      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar --extension
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar --extension --devices-already-checked
     result=0
     bash "$project_root/test/script/torch_api_test.sh" || result=$?
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then

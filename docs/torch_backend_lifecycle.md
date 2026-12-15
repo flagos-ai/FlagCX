@@ -217,8 +217,14 @@ PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
 ```
 
 `test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
-with controlled CUDA and PrivateUse1 DeviceGuards. The vendor CI matrix runs
-NVIDIA, Iluvatar, MetaX and Sunrise fixtures on each listed Torch version.
+with controlled CUDA and PrivateUse1 DeviceGuards. The host CI runs the NVIDIA fixture on each listed libtorch version,
+the Iluvatar and MetaX fixtures on 2.10 and 2.13, and the Sunrise fixture on
+2.11. Static source checks run once. The hardware workflow expands the eight
+existing vendor runners into 24 versioned jobs. CUDA runs all ten versions;
+the other seven runners use their published FlagOS runtime images and vendor
+wheels. The Ascend runner is a 910C. The hardware entry point checks the exact
+installed wheel and companion packages before running the four-rank API suite
+and the applicable lifecycle tests.
 For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
 command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX and Sunrise vendor
 fixtures and both local FlagOS fixtures compile the production runtime adapter

@@ -47,49 +47,50 @@ jobs:
           python3 -m pip install setuptools wheel packaging nlohmann_json
           python3 -m pip install "torch==${{ matrix.torch }}" --index-url https://download.pytorch.org/whl/cpu
       - name: Run actual backend lifecycle with controlled runtimes
-        run: python3 -m unittest discover -s plugin/torch/tests -p 'test_*.py' -v
+        working-directory: plugin/torch/tests
+        env:
+          CONTRACT_TORCH: ${{ matrix.torch }}
+        run: |
+          modules=()
+          for module in test_*.py; do
+            if [[ "$module" == test_backend_source.py && "$CONTRACT_TORCH" != 2.15.0 ]]; then continue; fi
+            modules+=("${module%.py}")
+          done
+          python3 -m unittest -v "${modules[@]}"
 
   load-hardware-container-configs:
     if: inputs.platforms != '[]'
     name: Load platform container configurations
     runs-on: ubuntu-latest
     outputs:
-      cuda_ci_image: ${{ steps.cuda.outputs.ci_image }}
       cuda_docker_args: ${{ steps.cuda.outputs.docker_args }}
       cuda_set_env: ${{ steps.cuda.outputs.set_env }}
       cuda_ignore_test: ${{ steps.cuda.outputs.ignore_test }}
       cuda_runs_on: ${{ steps.cuda.outputs.runs_on }}
-      metax_ci_image: ${{ steps.metax.outputs.ci_image }}
       metax_docker_args: ${{ steps.metax.outputs.docker_args }}
       metax_set_env: ${{ steps.metax.outputs.set_env }}
       metax_ignore_test: ${{ steps.metax.outputs.ignore_test }}
       metax_runs_on: ${{ steps.metax.outputs.runs_on }}
-      iluvatar_ci_image: ${{ steps.iluvatar.outputs.ci_image }}
       iluvatar_docker_args: ${{ steps.iluvatar.outputs.docker_args }}
       iluvatar_set_env: ${{ steps.iluvatar.outputs.set_env }}
       iluvatar_ignore_test: ${{ steps.iluvatar.outputs.ignore_test }}
       iluvatar_runs_on: ${{ steps.iluvatar.outputs.runs_on }}
-      hygon_ci_image: ${{ steps.hygon.outputs.ci_image }}
       hygon_docker_args: ${{ steps.hygon.outputs.docker_args }}
       hygon_set_env: ${{ steps.hygon.outputs.set_env }}
       hygon_ignore_test: ${{ steps.hygon.outputs.ignore_test }}
       hygon_runs_on: ${{ steps.hygon.outputs.runs_on }}
-      ppu_ci_image: ${{ steps.ppu.outputs.ci_image }}
       ppu_docker_args: ${{ steps.ppu.outputs.docker_args }}
       ppu_set_env: ${{ steps.ppu.outputs.set_env }}
       ppu_ignore_test: ${{ steps.ppu.outputs.ignore_test }}
       ppu_runs_on: ${{ steps.ppu.outputs.runs_on }}
-      mthreads_ci_image: ${{ steps.mthreads.outputs.ci_image }}
       mthreads_docker_args: ${{ steps.mthreads.outputs.docker_args }}
       mthreads_set_env: ${{ steps.mthreads.outputs.set_env }}
       mthreads_ignore_test: ${{ steps.mthreads.outputs.ignore_test }}
       mthreads_runs_on: ${{ steps.mthreads.outputs.runs_on }}
-      ascend_ci_image: ${{ steps.ascend.outputs.ci_image }}
       ascend_docker_args: ${{ steps.ascend.outputs.docker_args }}
       ascend_set_env: ${{ steps.ascend.outputs.set_env }}
       ascend_ignore_test: ${{ steps.ascend.outputs.ignore_test }}
       ascend_runs_on: ${{ steps.ascend.outputs.runs_on }}
-      kunlunxin_ci_image: ${{ steps.kunlunxin.outputs.ci_image }}
       kunlunxin_docker_args: ${{ steps.kunlunxin.outputs.docker_args }}
       kunlunxin_container_options: ${{ steps.kunlunxin.outputs.container_options }}
       kunlunxin_container_volumes: ${{ steps.kunlunxin.outputs.container_volumes }}
@@ -138,11 +139,22 @@ jobs:
 
   torch-api-test-iluvatar:
     if: contains(fromJSON(inputs.platforms), 'iluvatar')
-    name: torch-api-test (iluvatar)
+    name: torch-api-test (iluvatar, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.10.0+corex.4.5.0.20260804'
+            runtime: iluvatar-corex4.5.0
+          - torch: '2.13.0+corex.5.0.1'
+            runtime: iluvatar-corex5.0.1
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -163,9 +175,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.iluvatar_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.iluvatar_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ignore_test }}
         run: |
@@ -178,7 +190,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -195,7 +207,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-iluvatar-gpu-torch.json
           file_type: coverage
-          job_name: coverage-iluvatar-gpu-torch
+          job_name: coverage-iluvatar-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -203,7 +215,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-iluvatar-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-iluvatar-gpu-torch
+          name: coverage-iluvatar-gpu-torch-${{ matrix.torch }}
           path: coverage-iluvatar-gpu-torch.json
           retention-days: 7
 
@@ -211,7 +223,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-iluvatar-${{ github.run_attempt }}
+          name: attempts-torch-api-test-iluvatar-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -219,11 +231,22 @@ jobs:
 
   torch-api-test-hygon:
     if: contains(fromJSON(inputs.platforms), 'hygon')
-    name: torch-api-test (hygon)
+    name: torch-api-test (hygon, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.10.0+das.opt1.dtk2604.2608131652.g28498c'
+            runtime: hygon-dtk26.04
+          - torch: '2.13.0+dtk2610.2610261432.gefb4e1'
+            runtime: hygon-dtk26.10
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -244,9 +267,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.hygon_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
         run: >-
@@ -257,7 +280,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -274,7 +297,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-hygon-gpu-torch.json
           file_type: coverage
-          job_name: coverage-hygon-gpu-torch
+          job_name: coverage-hygon-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -282,7 +305,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-hygon-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-hygon-gpu-torch
+          name: coverage-hygon-gpu-torch-${{ matrix.torch }}
           path: coverage-hygon-gpu-torch.json
           retention-days: 7
 
@@ -290,7 +313,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-hygon-${{ github.run_attempt }}
+          name: attempts-torch-api-test-hygon-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -298,11 +321,38 @@ jobs:
 
   torch-api-test-cuda:
     if: contains(fromJSON(inputs.platforms), 'cuda')
-    name: torch-api-test (cuda)
+    name: torch-api-test (cuda, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.9.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.9.1+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.10.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.11.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.12.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.12.1+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.13.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.14.0+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.14.1+cu130'
+            runtime: nvidia-cuda13.0.3
+          - torch: '2.15.0+cu132'
+            runtime: nvidia-cuda13.3
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -327,9 +377,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.cuda_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.cuda_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.cuda_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.cuda_ignore_test }}
         run: >-
@@ -340,7 +390,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -357,7 +407,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-cuda-gpu-torch.json
           file_type: coverage
-          job_name: coverage-cuda-gpu-torch
+          job_name: coverage-cuda-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -365,7 +415,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-cuda-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-cuda-gpu-torch
+          name: coverage-cuda-gpu-torch-${{ matrix.torch }}
           path: coverage-cuda-gpu-torch.json
           retention-days: 7
 
@@ -373,7 +423,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-cuda-${{ github.run_attempt }}
+          name: attempts-torch-api-test-cuda-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -381,11 +431,22 @@ jobs:
 
   torch-api-test-metax:
     if: contains(fromJSON(inputs.platforms), 'metax')
-    name: torch-api-test (metax)
+    name: torch-api-test (metax, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.10.0+metax3.8.1.0'
+            runtime: metax-maca3.8.1.3
+          - torch: '2.13.0+metax3.10.1.3'
+            runtime: metax-maca3.10.1.11
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -406,9 +467,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.metax_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.metax_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.metax_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.metax_ignore_test }}
         run: >-
@@ -419,7 +480,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -436,7 +497,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-metax-gpu-torch.json
           file_type: coverage
-          job_name: coverage-metax-gpu-torch
+          job_name: coverage-metax-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -444,7 +505,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-metax-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-metax-gpu-torch
+          name: coverage-metax-gpu-torch-${{ matrix.torch }}
           path: coverage-metax-gpu-torch.json
           retention-days: 7
 
@@ -452,7 +513,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-metax-${{ github.run_attempt }}
+          name: attempts-torch-api-test-metax-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -460,11 +521,22 @@ jobs:
 
   torch-api-test-ppu:
     if: contains(fromJSON(inputs.platforms), 'ppu')
-    name: torch-api-test (ppu)
+    name: torch-api-test (ppu, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.10.0+v0.1.0.ppu2.1.1'
+            runtime: thead-ppu2.1.0
+          - torch: '2.13.0+v0.2.0.ppu2.2.1'
+            runtime: thead-ppu2.2.1
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -485,9 +557,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ppu_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ppu_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ppu_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ppu_ignore_test }}
         run: >-
@@ -498,7 +570,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -515,7 +587,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-ppu-gpu-torch.json
           file_type: coverage
-          job_name: coverage-ppu-gpu-torch
+          job_name: coverage-ppu-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -523,7 +595,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-ppu-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-ppu-gpu-torch
+          name: coverage-ppu-gpu-torch-${{ matrix.torch }}
           path: coverage-ppu-gpu-torch.json
           retention-days: 7
 
@@ -531,7 +603,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-ppu-${{ github.run_attempt }}
+          name: attempts-torch-api-test-ppu-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -539,11 +611,24 @@ jobs:
 
   torch-api-test-mthreads:
     if: contains(fromJSON(inputs.platforms), 'mthreads')
-    name: torch-api-test (musa)
+    name: torch-api-test (musa, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.9.1+musa5.2.0'
+            runtime: mthreads-musa5.2.0
+            providers: 'torch_musa==2.9.1'
+          - torch: '2.13.0.post1+musa20261110'
+            runtime: mthreads-musa5.3.0
+            providers: 'torch_musa==2.13.0.post1+musa20261110'
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_runs_on) }}
     timeout-minutes: 65
     env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -564,9 +649,9 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.mthreads_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.mthreads_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.mthreads_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}
         run: >-
@@ -577,7 +662,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Collect Python coverage report
@@ -594,7 +679,7 @@ jobs:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           report_path: coverage-mthreads-gpu-torch.json
           file_type: coverage
-          job_name: coverage-mthreads-gpu-torch
+          job_name: coverage-mthreads-gpu-torch-${{ matrix.torch }}
           pr_id: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
           fail_on_error: 'false'
 
@@ -602,7 +687,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage-mthreads-gpu-torch.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-mthreads-gpu-torch
+          name: coverage-mthreads-gpu-torch-${{ matrix.torch }}
           path: coverage-mthreads-gpu-torch.json
           retention-days: 7
 
@@ -610,7 +695,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-mthreads-${{ github.run_attempt }}
+          name: attempts-torch-api-test-mthreads-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -618,10 +703,28 @@ jobs:
 
   torch-api-test-ascend:
     if: contains(fromJSON(inputs.platforms), 'ascend')
-    name: torch-api-test (ascend)
+    name: torch-api-test (ascend, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.9.0+cpu'
+            runtime: ascend-cann8.5.0-910c
+            providers: 'torch-npu==2.9.0'
+          - torch: '2.10.0+cpu'
+            runtime: ascend-cann9.0.0-910c
+            providers: 'torch-npu==2.10.0'
+          - torch: '2.13.0+cpu'
+            runtime: ascend-cann9.2.1-910c
+            providers: 'torch-npu==2.13.0'
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_runs_on) }}
     timeout-minutes: 65
+
+    env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
 
     steps:
       - name: Checkout Code
@@ -640,9 +743,9 @@ jobs:
       - name: Run torch-api-test (ascend) in configured container
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ascend_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ascend_ci_image }}
+          FLAGCX_CI_IMAGE: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ascend_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ascend_ignore_test }}
         run: >-
@@ -653,14 +756,14 @@ jobs:
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
+          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
       - name: Upload test attempt logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-ascend-${{ github.run_attempt }}
+          name: attempts-torch-api-test-ascend-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -668,14 +771,26 @@ jobs:
 
   torch-api-test-kunlunxin:
     if: contains(fromJSON(inputs.platforms), 'kunlunxin')
-    name: torch-api-test (kunlunxin)
+    name: torch-api-test (kunlunxin, Torch ${{ matrix.torch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - torch: '2.9.0+cu129'
+            runtime: kunlunxin-xre5.37.1
+            providers: 'torch_plugin==0.1.0 torch_xray==2.0.7'
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
     timeout-minutes: 65
     container:
-      image: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}
+      image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0
       options: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_container_options }}
       volumes: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_container_volumes) }}
+
+    env:
+      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
 
     steps:
       - name: Trust workspace and submodules for checkout
@@ -711,7 +826,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-torch-api-test-kunlunxin-${{ github.run_attempt }}
+          name: attempts-torch-api-test-kunlunxin-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore

@@ -752,6 +752,27 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             [step.get("name") for step in jobs["perf_complete"]["steps"]],
         )
 
+    def test_torch_hardware_matrix_matches_vendor_releases(self):
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text())["jobs"]
+        expected = {
+            "cuda": jobs["torch-lifecycle-contracts"]["strategy"]["matrix"]["torch"],
+            "ascend": ["2.9.0", "2.10.0", "2.13.0"],
+            "hygon": ["2.10.0", "2.13.0"],
+            "iluvatar": ["2.10.0", "2.13.0"],
+            "kunlunxin": ["2.9.0"],
+            "metax": ["2.10.0", "2.13.0"],
+            "mthreads": ["2.9.1", "2.13.0.post1"],
+            "ppu": ["2.10.0", "2.13.0"],
+        }
+        hardware = {job.removeprefix("torch-api-test-") for job in jobs if job.startswith("torch-api-test-")}
+        self.assertEqual(hardware, set(expected))
+        for platform, versions in expected.items():
+            job_id = f"torch-api-test-{platform}"
+            rows = jobs[job_id]["strategy"]["matrix"]["include"]
+            self.assertEqual([row["torch"].split("+")[0] for row in rows], versions)
+            self.assertTrue(all("+" in row["torch"] and row["runtime"] for row in rows))
+            self.assertIn(job_id, jobs["torch_api_complete"]["needs"])
+
     def test_kunlunxin_torch_api_job_uses_platform_config_and_hardware_runner(self):
         workflow = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text()
@@ -769,7 +790,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         run_step = steps["Run torch-api-test (kunlunxin) in job container"]
         self.assertEqual(
             job["container"]["image"],
-            "${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}",
+            "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-${{ matrix.runtime }}:2.3.0",
         )
         self.assertIn("kunlunxin torch-api", run_step["run"])
         self.assertIn("torch-api-test-kunlunxin", jobs["torch_api_complete"]["needs"])
@@ -799,7 +820,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 upload = steps["Upload coverage report to FlagCICD"]
                 self.assertTrue(upload["continue-on-error"])
                 self.assertEqual(upload["with"]["file_type"], "coverage")
-                self.assertEqual(upload["with"]["job_name"], report.removesuffix(".json"))
+                self.assertEqual(upload["with"]["job_name"], report.removesuffix(".json") + "-${{ matrix.torch }}")
                 self.assertEqual(upload["with"]["report_path"], report)
                 self.assertEqual(upload["with"]["fail_on_error"], "false")
                 self.assertIn("FLAGCICD_TOKEN_SET == 'true'", upload["if"])

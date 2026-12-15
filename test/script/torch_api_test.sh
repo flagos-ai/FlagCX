@@ -48,6 +48,25 @@ if [[ -z "$PYTHON_BIN" ]]; then
     fi
 fi
 
+if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+    "$PYTHON_BIN" - <<'PYTHON'
+import os
+from importlib.metadata import version
+import torch
+from flagcx import _C
+
+for pin in ["torch==" + os.environ["FLAGCX_EXPECT_TORCH"],
+            *os.environ.get("FLAGCX_EXPECT_PROVIDERS", "").split()]:
+    name, expected = pin.split("==")
+    actual = version(name)
+    if actual != expected:
+        raise RuntimeError(f"{name}: expected {expected}, installed {actual}")
+if _C._torch_backend != "vendor":
+    raise RuntimeError(f"Hardware matrix loaded {_C._torch_backend} extension")
+print(f"Hardware runtime verified: {torch.__version__}, extension={_C.__file__}", flush=True)
+PYTHON
+fi
+
 readonly HETERO_USE_HETERO_COMM=${FLAGCX_USE_HETERO_COMM-}
 readonly HETERO_CLUSTER_SPLIT_LIST=${FLAGCX_CLUSTER_SPLIT_LIST:-2}
 readonly HETERO_MEM_ENABLE=${FLAGCX_MEM_ENABLE:-1}

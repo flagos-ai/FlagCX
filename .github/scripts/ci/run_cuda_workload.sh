@@ -46,10 +46,17 @@ case "$workload" in
     export FLAGCX_DEBUG_SUBSYS=ALL
 
     flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" USE_NVIDIA=1
-    export PATH="/root/miniconda3/bin:$PATH"
-    eval "$(/root/miniconda3/bin/conda shell.bash hook)"
-    conda activate flagscale-train
-    export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
+    if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      PYTHON_BIN=$(command -v python3)
+      export PYTHON_BIN
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install "torch==$FLAGCX_EXPECT_TORCH" \
+        --index-url "https://download.pytorch.org/whl/${FLAGCX_EXPECT_TORCH##*+}"
+    else
+      export PATH="/root/miniconda3/bin:$PATH"
+      eval "$(/root/miniconda3/bin/conda shell.bash hook)"
+      conda activate flagscale-train
+      export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
+    fi
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (
       cd "$project_root"

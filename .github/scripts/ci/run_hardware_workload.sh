@@ -37,6 +37,9 @@ case "$workload" in
       "$set_env" "$suite"
     ;;
   torch-api|perf|perf-test-experimental)
+    if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      export PATH="/flagos/bin:$PATH"
+    fi
     handler="$project_root/.github/scripts/ci/run_${platform}_workload.sh"
     if [[ ! -f "$handler" ]]; then
       echo "No $platform handler is available for the $workload workload: $handler" >&2

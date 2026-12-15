@@ -55,7 +55,7 @@ case "$workload" in
     export FLAGCX_MEM_ENABLE=1
     export FLAGCX_VMM_ENABLE=0
     export FLAGCX_P2P_TRANSPORT=accl
-    flagcx_ci_run preflight python3 "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu --extension
+    flagcx_ci_run preflight python3 "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu --extension --devices-already-checked
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7

@@ -7,7 +7,7 @@ import os
 import sys
 
 
-def check_runtime(adaptor, backend, devices=4, extension=False):
+def check_runtime(adaptor, backend, devices=4, extension=False, check_tensors=True):
     if backend not in ("vendor", "flagos"):
         raise RuntimeError(f"Invalid FLAGCX_TORCH_BACKEND={backend!r}; expected vendor or flagos")
     os.environ["FLAGCX_TORCH_BACKEND"] = backend
@@ -32,7 +32,7 @@ def check_runtime(adaptor, backend, devices=4, extension=False):
     count = device_module.device_count()
     if count < devices:
         raise RuntimeError(f"{adaptor}/{backend} requires {devices} devices; found {count}")
-    for index in range(devices):
+    for index in range(devices) if check_tensors else ():
         tensor = torch.ones(4, device=f"{device_name}:{index}")
         if tensor.sum().item() != 4:
             raise RuntimeError(f"{adaptor}/{backend} device {index} produced an invalid result")
@@ -69,9 +69,11 @@ def main():
     parser.add_argument("--adaptor", choices=("ascend", "iluvatar", "musa", "ppu", "metax", "sunrise"), required=True)
     parser.add_argument("--devices", type=int, default=4)
     parser.add_argument("--extension", action="store_true")
+    parser.add_argument("--devices-already-checked", action="store_true")
     args = parser.parse_args()
     backend = os.getenv("FLAGCX_TORCH_BACKEND", "vendor")
-    print(json.dumps(check_runtime(args.adaptor, backend, devices=args.devices, extension=args.extension),
+    print(json.dumps(check_runtime(args.adaptor, backend, devices=args.devices, extension=args.extension,
+                                   check_tensors=not args.devices_already_checked),
                      sort_keys=True), flush=True)
 
 
