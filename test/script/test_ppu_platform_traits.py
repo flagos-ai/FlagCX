@@ -493,6 +493,9 @@ int main() {
   {
     Barrier<PpuPcclBackend, flagcxTeamTagIntra, flagcxCoopAny> inactive;
     Barrier<PpuPcclBackend, flagcxTeamTagInter, flagcxCoopAny> noPeers;
+    noPeers.arrive();
+    noPeers.wait();
+    noPeers.sync();
   }
   assert(events.empty());
   for (unsigned tid : {32u, 47u}) {

@@ -625,8 +625,13 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
       // 5. Write trd with valid bit (release ensures payload visible before
       // control)
+#if defined(USE_PPU_ADAPTOR)
+      (void)Atomic::exchange(slotTrd, trdVal | flagcxDeviceTriggerValidMask,
+                             flagcxDeviceMemoryOrderRelease);
+#else
       Atomic::store(slotTrd, trdVal | flagcxDeviceTriggerValidMask,
                     flagcxDeviceMemoryOrderRelease);
+#endif
 
       flagcxFifoProducerLeave<Atomic>(producerState);
       return flagcxSuccess;
