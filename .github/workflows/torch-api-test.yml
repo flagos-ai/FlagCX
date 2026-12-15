@@ -231,7 +231,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install --yes \
-            --no-install-recommends libgflags-dev
+            --no-install-recommends libgflags-dev libgoogle-glog-dev
           rm -rf /var/lib/apt/lists/*
 
       - name: Run Hygon Torch API tests

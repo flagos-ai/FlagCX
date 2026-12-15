@@ -15,7 +15,7 @@ RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install --yes \
       --no-install-recommends file ibverbs-utils libibverbs-dev \
-      libgflags-dev openmpi-bin libopenmpi-dev zlib1g-dev; \
+      libgflags-dev libgoogle-glog-dev openmpi-bin libopenmpi-dev zlib1g-dev; \
     rm -rf /var/lib/apt/lists/*
 
 # Use the runtime's DTK 26.04 environment and its matching FlagCX wheel.
