@@ -506,6 +506,80 @@ void testHealthQuerySupport(
   ready = false;
 }
 
+void testPrefixOutcome(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
+  using namespace c10d;
+  using Result = flagcxExecutionResult;
+  ready = true;
+  for (bool drained : {false, true}) {
+    for (auto outcome : {Result::Success, Result::Timeout, Result::Error}) {
+      auto first = std::make_shared<flagcxExecutionState>(slot);
+      auto next = std::make_shared<flagcxExecutionState>(slot);
+      next->predecessor = first;
+      next->event->record(slot->wrapped(), slot->device().index());
+      next->submitted = true;
+      if (drained)
+        assert(next->recordDrained()); // shutdown verified its own fence
+      auto work = c10::make_intrusive<flagcxWork>(
+          OpType::COALESCED, next, std::make_shared<flagcxWorkCompletion>());
+      auto status = work->getFutureResult();
+      auto error = outcome == Result::Success
+                       ? nullptr
+                       : std::make_exception_ptr(
+                             std::runtime_error("earlier prefix failed"));
+      std::promise<void> polled;
+      auto producer = std::async(std::launch::async, [&] {
+        polled.get_future().wait();
+        first->finish(outcome, error, outcome != Result::Success);
+      });
+      assert(!work->isCompleted() && !status->completed());
+      polled.set_value();
+      producer.get();
+      assert(work->isCompleted() &&
+             work->isSuccess() == (outcome == Result::Success));
+      assert(work->exception() == error);
+      assert(status->value().toInt() ==
+             static_cast<int64_t>(outcome == Result::Success ? Result::Success
+                                                             : Result::Error));
+      assert(!drained || next->snapshot().deviceComplete);
+      try {
+        work->wait();
+        assert(!error);
+      } catch (...) {
+        assert(error && std::current_exception() == error);
+      }
+    }
+  }
+  // Shutdown merges untracked batches before the watchdog list. A successor
+  // may therefore drain before its predecessor's result has been published.
+  struct Backend : flagcxBackend {
+    using flagcxBackend::flagcxBackend;
+    using flagcxBackend::inflightTensorBatches_;
+    using flagcxBackend::watchdog_;
+  };
+  for (auto outcome : {Result::Success, Result::Timeout, Result::Error}) {
+    auto pg =
+        c10::make_intrusive<Backend>(c10::make_intrusive<HashStore>(), 0, 1);
+    auto first = std::make_shared<flagcxExecutionState>(slot, 1);
+    auto next = std::make_shared<flagcxExecutionState>(slot, 2);
+    next->predecessor = first;
+    for (auto state : {first, next}) {
+      state->event->record(slot->wrapped(), slot->device().index());
+      state->submitted = true;
+    }
+    auto error = std::make_exception_ptr(std::runtime_error("failed prefix"));
+    if (outcome != Result::Success)
+      first->finish(outcome, error, outcome == Result::Timeout);
+    pg->watchdog_->batches.push_back({first});
+    pg->inflightTensorBatches_.push_back({next});
+    pg->shutdown();
+    assert(first->status() == outcome && next->snapshot().deviceComplete);
+    assert(next->status() ==
+           (outcome == Result::Success ? Result::Success : Result::Error));
+    assert(next->getResultFuture()->completed());
+    assert(outcome == Result::Success || next->savedException() == error);
+  }
+}
+
 void testExecutionTransitions() {
   using namespace c10d;
   using Result = flagcxExecutionResult;
@@ -583,6 +657,7 @@ void testExecutionTransitions() {
   assert(drainableError->snapshot().deviceComplete &&
          drainableError->status() == Result::Error);
   assert(drainableError->savedException() == savedError);
+  testPrefixOutcome(slot);
   testIdleWatchdog(slot);
   testHealthQuerySupport(slot);
 }

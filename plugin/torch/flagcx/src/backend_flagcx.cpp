@@ -400,26 +400,33 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
                      std::chrono::steady_clock::time_point callerDeadline =
                          std::chrono::steady_clock::time_point::max()) {
   const auto observed = state->snapshot();
-  if (observed.deviceComplete) {
-    state->finish(flagcxExecutionResult::Success);
-    return;
-  }
-  if (observed.completionUncertain || !state->submitted)
+  if (observed.result != flagcxExecutionResult::Pending ||
+      (!observed.deviceComplete && !state->submitted))
     return;
   try {
+    bool predecessorPending = false;
+    if (state->predecessor) {
+      const auto prefix = state->predecessor->snapshot();
+      predecessorPending = prefix.result == flagcxExecutionResult::Pending;
+      if (!predecessorPending &&
+          prefix.result != flagcxExecutionResult::Success) {
+        state->finish(flagcxExecutionResult::Error, prefix.exception, true,
+                      flagcxExecutionState::Fence::FailedPredecessor);
+        return;
+      }
+    }
+    if (observed.deviceComplete) {
+      if (!predecessorPending)
+        state->finish(flagcxExecutionResult::Success);
+      return;
+    }
     const bool fenceReady = observed.fenceReady || state->event->query();
     if (fenceReady && !observed.fenceReady)
       state->noteReadyFence();
     auto health = queryFlagcxHealth(state, lifetime);
-    bool canComplete = health == CommHealth::Ready;
-    bool healthDeferred = health == CommHealth::Deferred;
-    if (state->predecessor) {
-      state->predecessor->rethrow();
-      if (state->predecessor->status() == flagcxExecutionResult::Pending) {
-        canComplete = false;
-        healthDeferred = true;
-      }
-    }
+    const bool canComplete = health == CommHealth::Ready && !predecessorPending;
+    const bool healthDeferred =
+        health == CommHealth::Deferred || predecessorPending;
     if (fenceReady && canComplete) {
       state->finish(flagcxExecutionResult::Success);
     } else if (!(healthDeferred && fenceReady) &&
@@ -623,8 +630,14 @@ struct flagcxBackend::ShutdownState {
       if (result == flagcxSuccess)
         batches.clear();
     }
+    // In-flight and watchdog batches can arrive in different lists. Publish
+    // drained prefixes in submission order, after releasing the lifetime gate.
+    std::sort(completed.begin(), completed.end(),
+              [](const auto &a, const auto &b) {
+                return a->shelf->sequence < b->shelf->sequence;
+              });
     for (auto &state : completed)
-      state->finish(flagcxExecutionResult::Success);
+      pollFlagcxState(state, completion);
     return result;
   }
   flagcxResult_t release(CallerShelves::List &ready) {

@@ -73,7 +73,12 @@ struct flagcxExecutionState {
     return resultFuture;
   }
 
-  enum class Fence { Unspecified, RequirePending, RecordedOnRollback };
+  enum class Fence {
+    Unspecified,
+    RequirePending,
+    RecordedOnRollback,
+    FailedPredecessor
+  };
   bool finish(flagcxExecutionResult next, std::exception_ptr error = nullptr,
               bool uncertain = false, Fence fence = Fence::Unspecified) {
     {
@@ -85,7 +90,8 @@ struct flagcxExecutionState {
         return false;
       // Shutdown may already have proved the stream drained, while deferring
       // result publication until it releases its native lifetime gate.
-      if (deviceComplete && next != flagcxExecutionResult::Success)
+      if (deviceComplete && next != flagcxExecutionResult::Success &&
+          fence != Fence::FailedPredecessor)
         return false;
       if (uncertain && submissionGate)
         submissionGate->store(true);
@@ -98,7 +104,7 @@ struct flagcxExecutionState {
           (next == flagcxExecutionResult::Timeout && uncertain && submitted);
       result = next;
       exception = std::move(error);
-      deviceComplete = next == flagcxExecutionResult::Success;
+      deviceComplete |= next == flagcxExecutionResult::Success;
       completionUncertain = uncertain && !deviceComplete;
     }
     resultFuture->markCompleted(c10::IValue(static_cast<int64_t>(next)));
