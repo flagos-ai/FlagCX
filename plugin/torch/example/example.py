@@ -174,6 +174,11 @@ def test_sendrecv():
     op_recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
     op_list = [op_send, op_recv]
     reqs = dist.batch_isend_irecv(op_list)
+    # In the four-rank homogeneous ring each batch uses two pair communicators.
+    # Read through the aggregate Future before Work.wait can order the read.
+    for req in reqs:
+        req.get_future().wait()
+    torch.testing.assert_close(y.cpu(), torch.full(y.shape, PREV_RANK, dtype=y.dtype))
     for req in reqs:
         req.wait()
     print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")

@@ -67,6 +67,13 @@ struct BarrierProbe {
 };
 std::atomic<BarrierProbe *> barrierProbe{nullptr};
 void *lastAllreduceStream = nullptr;
+thread_local void *lastSendStream = nullptr, *lastRecvStream = nullptr;
+struct EventUse {
+  void *event;
+  c10::StreamId stream;
+  bool record;
+};
+thread_local std::vector<EventUse> *eventTrace = nullptr;
 thread_local const void *lastSendBuffer = nullptr;
 thread_local void *lastRecvBuffer = nullptr;
 thread_local size_t lastSendCount = 0, lastRecvCount = 0;
@@ -137,11 +144,15 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
                 "injected event record failure");
     if (!*e)
       *e = new int(recordingSend);
+    if (eventTrace)
+      eventTrace->push_back({*e, s.id(), true});
     if (modelSoftwareQueue)
       queuedEvents.insert(s.id());
     log("record:" + std::to_string(s.id()));
   }
-  void block(void *, const c10::Stream &s) const override {
+  void block(void *event, const c10::Stream &s) const override {
+    if (eventTrace)
+      eventTrace->push_back({event, s.id(), false});
     if (modelSoftwareQueue) {
       assert(queuedEvents.empty()); // producer record reached its native stream
       queuedEvents.insert(s.id());
@@ -1784,6 +1795,72 @@ void testCallbackShutdown(const c10::intrusive_ptr<c10d::HashStore> &store) {
   }
 }
 
+// Exercise normal P2P first, then the same keys inside a multi-peer batch.
+void testCommunicationKeys(bool aliasStreams) {
+  using namespace c10d;
+  ready = false;
+  auto pg = c10::make_intrusive<flagcxBackend>(c10::make_intrusive<HashStore>(),
+                                               0, 3);
+  std::vector<at::Tensor> values{tensor()};
+  std::vector<EventUse> trace;
+  eventTrace = &trace;
+  pg->send(values, 1, 0);
+  auto peer1Native = lastSendStream;
+  auto input1 = trace.at(0);
+  auto peer1 = trace.at(1);
+  assert(input1.record && input1.stream == currentStream);
+  assert(!peer1.record && peer1.event == input1.event);
+  trace.clear();
+  pg->recv(values, 1, 0);
+  assert(lastRecvStream == peer1Native && trace.at(0).event == input1.event);
+
+  // The mock pool cycles through four streams. Exercise pool wraparound
+  // while both communicator entries are live.
+  if (aliasStreams)
+    poolIndex += 3;
+  trace.clear();
+  pg->recv(values, 2, 0);
+  auto peer2Native = lastRecvStream;
+  auto peer2 = trace.at(1);
+  assert(!peer2.record && peer2.event != input1.event);
+  assert((peer2.stream == peer1.stream) == aliasStreams);
+  assert((peer2Native == peer1Native) == aliasStreams);
+
+  auto before = initCalls.load();
+  pg->startCoalescing();
+  pg->recv(values, 2, 0);
+  pg->send(values, 1, 0);
+  trace.clear();
+  auto batch = pg->endCoalescing();
+  assert(initCalls == before && lastSendStream == peer1Native &&
+         lastRecvStream == peer2Native);
+  if (!aliasStreams) {
+    assert(trace.at(0).record && trace[0].stream == peer2.stream);
+    assert(!trace.at(1).record && trace[1].event == trace[0].event &&
+           trace[1].stream == peer1.stream);
+  }
+  for (size_t i = aliasStreams ? 0 : 2; i < trace.size(); ++i)
+    assert(trace[i].record && trace[i].stream == peer1.stream);
+  assert(trace.size() >= (aliasStreams ? 2 : 4)); // Work and Future fences
+  auto workEvent = trace[trace.size() - 2].event;
+  auto futureEvent = trace.back().event;
+  trace.clear();
+  batch->wait();
+  assert(!trace.at(0).record && trace[0].event == workEvent &&
+         trace[0].stream == currentStream);
+  trace.clear();
+  batch->getFuture()->wait();
+  assert(!trace.at(0).record && trace[0].event == futureEvent &&
+         trace[0].stream == currentStream);
+  ready = true;
+  eventTrace = nullptr;
+
+  pg->allreduce(values);
+  assert(lastAllreduceStream != peer1Native &&
+         lastAllreduceStream != peer2Native);
+  pg->shutdown();
+}
+
 int main(int argc, char **argv) {
   using namespace c10d;
   applicationThread = true;
@@ -2114,6 +2191,8 @@ int main(int argc, char **argv) {
   assert(p2p->wait());
   p2p.reset();
   pair.reset();
+  testCommunicationKeys(false);
+  testCommunicationKeys(true);
 
   // Destroy failure retains the native owner and permits a caller-thread retry.
   auto retry = c10::make_intrusive<flagcxBackend>(store, 0, 1);
@@ -2191,10 +2270,13 @@ int main(int argc, char **argv) {
     auto heteroWork = hetero->endCoalescing();
     assert(groupDepth == 0 && heteroWork);
     heteroWork->wait();
+    hetero->allreduce(xs);
+    auto worldStream = lastAllreduceStream;
     hetero->startCoalescing();
     hetero->send(xs, 0, 0);
     hetero->recv(xs, 0, 0);
     auto heteroP2P = hetero->endCoalescing();
+    assert(lastSendStream == worldStream && lastRecvStream == worldStream);
     assert(groupDepth == 0 && heteroP2P);
     hetero->shutdown();
     heteroWork.reset();
@@ -2529,6 +2611,7 @@ flagcxAlltoAllv(const void *sendbuff, size_t *sendcounts, size_t *sdispls,
 extern "C" flagcxResult_t flagcxSend(const void *sendbuff, size_t count,
                                      flagcxDataType_t datatype, int peer,
                                      flagcxComm_t comm, flagcxStream_t stream) {
+  lastSendStream = stream->native;
   lastSendBuffer = sendbuff;
   lastSendCount = count;
   log("submit");
@@ -2537,6 +2620,7 @@ extern "C" flagcxResult_t flagcxSend(const void *sendbuff, size_t count,
 extern "C" flagcxResult_t flagcxRecv(void *recvbuff, size_t count,
                                      flagcxDataType_t datatype, int peer,
                                      flagcxComm_t comm, flagcxStream_t stream) {
+  lastRecvStream = stream->native;
   lastRecvBuffer = recvbuff;
   lastRecvCount = count;
   log("submit");

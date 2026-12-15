@@ -1,15 +1,18 @@
 # Torch backend lifecycle
 
 All vendor Torch and FlagOS integrations use one lifecycle. Torch owns the
-communication streams. Each single-device FlagCX PG caches one pool stream and uses
-streamCopy/streamFree for the native-handle wrapper only. It never creates or
+communication streams. Within each single-device PG, the world communicator
+uses the device index as its cache key. A dedicated P2P communicator uses the
+ordered pair of PG ranks. Each key caches a Torch pool stream and its input-ready
+event. Pool streams can be reused across keys. FlagCX uses streamCopy/streamFree
+for the native-handle wrapper only. It never creates or
 destroys the underlying stream and never substitutes the caller/default stream
 when a pool or native export API is unavailable.
 
 For PyTorch 2.9 through 2.15, ordinary synchronous collectives borrow the
 calling thread's current stream on the tensor device. In the c10d graph-input
 registration context, the backend also returns the Work used by `wait_tensor`. Asynchronous collectives
-and P2P borrow the cached pool stream. Both use the same submission, tracking
+and P2P borrow the pool stream for their communicator. Both use the same submission, tracking
 and cleanup code. A synchronous barrier waits for device completion before
 returning.
 
@@ -113,7 +116,10 @@ is deferred until GroupEnd succeeds. Its tensors remain on the shared shelf.
 Heterogeneous DAG/C2C collectives, which reject native collective grouping,
 use the same logical batch with individual submits and one final fence.
 Pair P2P keeps communicator initialization local to its participants; deferred
-tensors survive until each peer group submits. GroupEnd returning InProgress
+tensors survive until each peer group submits. A batch spanning several pairs
+submits each peer group on its own cached stream. After all groups close, the
+first peer's stream waits on the other participating streams before recording
+the aggregate Work and Future events. GroupEnd returning InProgress
 must resolve before a completion fence or result Future is published.
 
 Each coalescing region has a host thread owner. Foreign submissions and

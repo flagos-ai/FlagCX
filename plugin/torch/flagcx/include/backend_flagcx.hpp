@@ -21,12 +21,14 @@
 
 #include <c10/core/Storage.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,6 +37,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cleanup_flagcx.hpp"
@@ -291,15 +294,25 @@ public:
   }
 
 protected:
-  std::shared_ptr<flagcxStreamSlot> communicationStream();
+  using RankPair = flagcxPairComms::key_type;
+  using CommKey = std::variant<int, RankPair>; // Device index or PG rank pair.
+  struct CommunicationStream {
+    explicit CommunicationStream(std::shared_ptr<flagcxStreamSlot> slot)
+        : slot(std::move(slot)) {}
+    std::shared_ptr<flagcxStreamSlot> slot;
+    flagcxEvent inputReady;
+    flagcxEvent peerGroupEnd;
+    void waitForInput();
+  };
+  RankPair pairKey(int peer) const { return std::minmax(rank_, peer); }
+  CommunicationStream &communicationStream(const CommKey &key);
   void initComm(at::Device dev);
   void bindDevice(at::Device dev);
   void initComm();
-  void syncStream(const std::shared_ptr<flagcxStreamSlot> &slot);
   std::shared_ptr<flagcxStreamSlot> prepareCollectiveStream(at::Device device,
                                                             bool async);
-  std::shared_ptr<flagcxStreamSlot> selectCollectiveStream(at::Device,
-                                                           bool async);
+  std::shared_ptr<flagcxStreamSlot>
+  selectCollectiveStream(at::Device, std::shared_ptr<flagcxStreamSlot> slot);
   c10::intrusive_ptr<Work>
   collectiveResult(const c10::intrusive_ptr<flagcxWork> &,
                    const std::vector<at::Tensor> &outputs, bool async);
@@ -314,9 +327,8 @@ protected:
   std::optional<c10::Device> boundDevice_;
   int status_; // 0: allocated, 1: initialized
   uint64_t activeGroupCounter_;
-  std::shared_ptr<flagcxStreamSlot> communicationSlot_;
+  std::map<CommKey, CommunicationStream> communicationStreams_;
   std::shared_ptr<flagcxDeviceContext> deviceContext_;
-  std::unique_ptr<flagcxEvent> inputReadyEvent_;
   flagcxDeviceHandle_t devHandle_ = nullptr;
   flagcxComm_t comm_ = nullptr;
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
@@ -348,7 +360,7 @@ protected:
     struct PendingOp {
       int peer;
       flagcxTensorShelf::Entry buffer;
-      std::function<void()> submit;
+      std::function<void(flagcxComm_t)> submit;
     };
     std::vector<PendingOp> pendingOps;
   };

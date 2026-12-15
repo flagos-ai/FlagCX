@@ -588,8 +588,7 @@ struct flagcxBackend::ShutdownState {
   flagcxDeviceHandle_t handle = nullptr;
   flagcxComm_t comm = nullptr;
   flagcxPairComms pairs;
-  std::shared_ptr<flagcxStreamSlot> communicationSlot;
-  std::unique_ptr<flagcxEvent> inputReadyEvent;
+  std::map<CommKey, CommunicationStream> communicationStreams;
   std::list<inflightTensorBatch> batches;
   std::mutex drainMutex;
   std::chrono::milliseconds timeout{};
@@ -642,7 +641,7 @@ struct flagcxBackend::ShutdownState {
       return flagcxSuccess;
     // Device discovery can fail after handle init, before any device is usable.
     c10::OptionalDeviceGuard operationDeviceGuard;
-    if (comm || !pairs.empty() || communicationSlot || inputReadyEvent ||
+    if (comm || !pairs.empty() || !communicationStreams.empty() ||
         !batches.empty())
       operationDeviceGuard.reset_device(
           c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
@@ -704,10 +703,9 @@ struct flagcxBackend::ShutdownState {
         return result;
       comm = nullptr;
     }
-    inputReadyEvent.reset();
     // Works/events may still hold slots; their context leases keep SDK code
     // alive until the last wrapper has been streamFree'd.
-    communicationSlot.reset();
+    communicationStreams.clear();
     handle = nullptr;
     context.reset();
     return flagcxSuccess;
@@ -762,8 +760,7 @@ void flagcxBackend::shutdown() {
       state->context = std::move(deviceContext_);
       state->comm = comm_;
       state->pairs.swap(pairComms_);
-      state->communicationSlot = std::move(communicationSlot_);
-      state->inputReadyEvent = std::move(inputReadyEvent_);
+      state->communicationStreams.swap(communicationStreams_);
 
       devHandle_ = nullptr;
       comm_ = nullptr;
@@ -825,15 +822,17 @@ flagcxBackend::~flagcxBackend() {
   }
 }
 
-std::shared_ptr<flagcxStreamSlot> flagcxBackend::communicationStream() {
+flagcxBackend::CommunicationStream &
+flagcxBackend::communicationStream(const CommKey &key) {
   checkSubmissionHealthy();
-  if (!communicationSlot_) {
-    auto stream = flagcxTorchRuntime::pool(
-        c10::Device(flagcxTorchRuntime::deviceType(), deviceId_));
-    communicationSlot_ = flagcxStreamSlot::create(
-        stream, flagcxTorchRuntime::nativeHandle(stream), deviceContext_);
-  }
-  return communicationSlot_;
+  auto found = communicationStreams_.find(key);
+  if (found != communicationStreams_.end())
+    return found->second;
+  auto stream = flagcxTorchRuntime::pool(
+      c10::Device(flagcxTorchRuntime::deviceType(), deviceId_));
+  auto slot = flagcxStreamSlot::create(
+      stream, flagcxTorchRuntime::nativeHandle(stream), deviceContext_);
+  return communicationStreams_.try_emplace(key, std::move(slot)).first->second;
 }
 void flagcxBackend::closePrefix(FlagcxDeadline deadline) {
   auto prefix = endCoalescingUntil(deadline);
@@ -844,16 +843,20 @@ void flagcxBackend::closePrefix(FlagcxDeadline deadline) {
 std::shared_ptr<flagcxStreamSlot>
 flagcxBackend::prepareCollectiveStream(at::Device device, bool async) {
   initComm(device);
-  auto slot = selectCollectiveStream(device, async);
-  syncStream(slot);
+  auto channel = async ? &communicationStream(deviceId_) : nullptr;
+  auto slot = selectCollectiveStream(device, channel ? channel->slot : nullptr);
+  if (channel)
+    channel->waitForInput();
+  else
+    flagcxTorchRuntime::flush(device);
   return slot;
 }
 std::shared_ptr<flagcxStreamSlot>
-flagcxBackend::selectCollectiveStream(at::Device device, bool async) {
+flagcxBackend::selectCollectiveStream(at::Device device,
+                                      std::shared_ptr<flagcxStreamSlot> slot) {
   auto caller = flagcxTorchRuntime::current(device);
   TORCH_CHECK(caller.device() == device,
               "Torch current stream belongs to a different device");
-  auto slot = async ? communicationStream() : nullptr;
   auto selected = slot ? slot->torchStream() : caller;
   if (collectiveBatch_) {
     auto previous = (*collectiveBatch_)->state->slot;
@@ -968,35 +971,20 @@ void flagcxBackend::initComm() {
 
 flagcxComm_t flagcxBackend::getOrCreatePairComm(int peer) {
   checkSubmissionHealthy();
-  std::string key;
-  int numRanks;
-  int p2pRank;
-
-  if (peer == rank_) {
-    // Self-send/recv: dedicated 1-rank comm
-    key = "self:" + std::to_string(rank_);
-    numRanks = 1;
-    p2pRank = 0;
-  } else {
-    const int low = std::min(rank_, peer);
-    const int high = std::max(rank_, peer);
-    key = std::to_string(low) + ":" + std::to_string(high);
-    numRanks = 2;
-    p2pRank = (rank_ < peer) ? 0 : 1;
-  }
-
-  const auto pairKey =
-      std::make_pair(std::min(rank_, peer), std::max(rank_, peer));
-  if (auto it = pairComms_.find(pairKey); it != pairComms_.end()) {
+  const auto ranks = pairKey(peer);
+  if (auto it = pairComms_.find(ranks); it != pairComms_.end())
     return it->second;
-  }
 
+  const int numRanks = (rank_ == peer) ? 1 : 2;
+  const int p2pRank = (rank_ == ranks.first) ? 0 : 1;
   flagcxUniqueId uniqueId{};
   C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
 
   if (numRanks == 2) {
     // Exchange uniqueId via store_: lower rank (p2pRank 0) generates and
     // publishes; higher rank (p2pRank 1) reads.
+    const auto key =
+        std::to_string(ranks.first) + ":" + std::to_string(ranks.second);
     const std::string storeKey = "flagcx/p2p/" + key + "/uniqueId";
     if (p2pRank == 0) {
       auto vec = std::vector<uint8_t>(reinterpret_cast<uint8_t *>(&uniqueId),
@@ -1015,7 +1003,7 @@ flagcxComm_t flagcxBackend::getOrCreatePairComm(int peer) {
   // numRanks == 1 (self-comm): no store exchange needed, single participant.
 
   // Reserve the owner slot before InitRank can return a partial cleanup owner.
-  auto slot = pairComms_.emplace(pairKey, nullptr).first;
+  auto slot = pairComms_.emplace(ranks, nullptr).first;
   auto result = flagcxTorchCoreCall([&] {
     return flagcxCommInitRank(&slot->second, numRanks, &uniqueId, p2pRank);
   });
@@ -1031,16 +1019,14 @@ flagcxComm_t flagcxBackend::getOrCreatePairComm(int peer) {
   return pairComm;
 }
 
-void flagcxBackend::syncStream(const std::shared_ptr<flagcxStreamSlot> &slot) {
+void flagcxBackend::CommunicationStream::waitForInput() {
   auto device = slot->device();
   if (flagcxTorchRuntime::current(device) == slot->torchStream()) {
     flagcxTorchRuntime::flush(device);
     return;
   }
-  if (!inputReadyEvent_)
-    inputReadyEvent_ = std::make_unique<flagcxEvent>();
-  inputReadyEvent_->record(device.index());
-  inputReadyEvent_->block(slot);
+  inputReady.record(device.index());
+  inputReady.block(slot);
 }
 
 void flagcxBackend::groupEnd(bool waitForSubmission,
@@ -1559,8 +1545,6 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
   if (batchKind_ == BatchKind::PairP2P && pairCoalesce_.pendingOps.empty())
     return nullptr;
   c10::OptionalDeviceGuard operationDeviceGuard(boundDevice_);
-  auto slot = collectiveBatch_ ? (*collectiveBatch_)->state->slot
-                               : communicationStream();
   c10::intrusive_ptr<flagcxWork> work;
   if (batchKind_ == BatchKind::Collective) {
     if (collectiveGroupOpen_) {
@@ -1580,6 +1564,12 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
     std::stable_sort(
         pairCoalesce_.pendingOps.begin(), pairCoalesce_.pendingOps.end(),
         [](const auto &a, const auto &b) { return a.peer < b.peer; });
+    // Join the peer groups on the first participating stream. This never
+    // requires a world communicator, even when the batch spans several peers.
+    auto slot =
+        communicationStreams_.at(pairKey(pairCoalesce_.pendingOps.front().peer))
+            .slot;
+    std::vector<flagcxEvent *> peerEnds;
     auto batch = prepareTensorBatch(slot);
     batch->state->healthComms.clear();
     bool submitted = false, finished = false;
@@ -1597,13 +1587,22 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
       flagcxGroupGuard group(comm);
       submitted = true;
       do {
-        pairCoalesce_.pendingOps[i++].submit();
+        pairCoalesce_.pendingOps[i++].submit(comm);
       } while (i < pairCoalesce_.pendingOps.size() &&
                pairCoalesce_.pendingOps[i].peer == peer);
       auto submission = awaitFlagcxSubmission(group.close(), comm,
                                               batch->state->started + timeout_);
       C10D_FLAGCX_CHECK(submission, std::nullopt);
+      auto &channel = communicationStreams_.at(pairKey(peer));
+      if (channel.slot->torchStream() != slot->torchStream()) {
+        channel.peerGroupEnd.record(channel.slot);
+        peerEnds.push_back(&channel.peerGroupEnd);
+      }
     }
+    // Enqueue waits after every native group has submitted. Different keys
+    // can borrow the same underlying Torch pool stream.
+    for (auto end : peerEnds)
+      end->block(slot);
     finished = true;
     finishTensorBatch(batch, true);
   } else {
@@ -2472,8 +2471,10 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
     TORCH_CHECK(status_ == 1 && deviceId_ == tensor.device().index(),
                 "P2P tensor device differs from the initialized communicator");
   }
-  auto slot = communicationStream();
-  syncStream(slot);
+  auto &channel = communicationStream(usePairComm_ ? CommKey(pairKey(peer))
+                                                   : CommKey(deviceId_));
+  auto slot = channel.slot;
+  channel.waitForInput();
   flagcxTorchRuntime::record(tensor.storage().data_ptr(), slot->torchStream());
 
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
@@ -2496,9 +2497,9 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
   const int commPeer = usePairComm_ ? static_cast<int>(rank_ < peer) : peer;
   if (inPairBatch) {
     pairCoalesce_.pendingOps.push_back(
-        {peer, {tensor, tensor.storage()}, [this, peer, commPeer, submit] {
-           submit(getOrCreatePairComm(peer), commPeer);
-         }});
+        {peer,
+         {tensor, tensor.storage()},
+         [commPeer, submit](flagcxComm_t comm) { submit(comm, commPeer); }});
     pairCoalesce_.deviceId = deviceId_;
     return nullptr;
   }
