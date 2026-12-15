@@ -96,6 +96,7 @@ public:
   }
 
 private:
+  void ensureGroupedResultPublished();
   void waitOnCurrentStream(FlagcxDeadline deadline = FlagcxDeadline::max());
   void synchronizeUntil(FlagcxDeadline deadline);
   const std::shared_ptr<flagcxExecutionState> state_;
@@ -105,6 +106,8 @@ private:
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void(FlagcxDeadline)> submitPrefix_;
+  std::atomic<bool> publicationFinished_{false};
+  std::exception_ptr publicationError_;
   std::function<void()> releaseBeforeBarrier_;
 };
 

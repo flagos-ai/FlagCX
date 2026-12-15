@@ -86,6 +86,7 @@ thread_local c10::StreamId currentStream = 17;
 #ifndef FLAGCX_TEST_PRODUCTION_RUNTIME
 thread_local bool exportNullHandle = false;
 #endif
+thread_local int recordsUntilFailure = 0;
 thread_local bool modelSoftwareQueue = false;
 thread_local std::set<c10::StreamId> queuedEvents;
 std::atomic<int> poolIndex{0};
@@ -130,7 +131,8 @@ struct FakeGuard final : c10::impl::DeviceGuardImplInterface {
   c10::DeviceIndex deviceCount() const noexcept override { return 2; }
   void record(void **e, const c10::Stream &s, c10::DeviceIndex,
               c10::EventFlag) const override {
-    TORCH_CHECK(!failEventRecord.exchange(false),
+    TORCH_CHECK(!failEventRecord.exchange(false) &&
+                    !(recordsUntilFailure && --recordsUntilFailure == 0),
                 "injected event record failure");
     if (!*e)
       *e = new int(recordingSend);
@@ -822,6 +824,8 @@ void testCoalescingOwnerAndPrefix(
     assert(rejected([&] { pg->allreduce(inputs); }));
     assert(rejected([&] { pg->endCoalescing(); }));
     assert(rejected([&] { gathered->wait(); }));
+    assert(rejected([&] { gathered->getFuture(); }));
+    assert(rejected([&] { gathered->result(); }));
     assert(rejected(
         [&] { static_cast<flagcxWork *>(gathered.get())->getFutureResult(); }));
     assert(rejected([&] { pg->shutdown(); }));
@@ -1224,6 +1228,41 @@ void testSubmittedChildWait(const c10::intrusive_ptr<c10d::HashStore> &store) {
     assert(waiter.wait_for(std::chrono::seconds(2)) ==
            std::future_status::ready);
     assert(waiter.get());
+  }
+  {
+    std::lock_guard lock(pg->submissionMutex_);
+    auto reader = std::async(std::launch::async, [&] {
+      auto future = child->getFuture();
+      assert(future == child->getFuture());
+      assert(future->value().toTensorVector().at(0).is_same(outputs[0][0]));
+      assert(child->result().at(0).is_same(outputs[0][0]));
+    });
+    assert(reader.wait_for(std::chrono::seconds(2)) ==
+           std::future_status::ready);
+    reader.get();
+  }
+
+  pg->startCoalescing();
+  auto published = pg->allgather(outputs, inputs);
+  auto failed = pg->allgather(outputs, inputs);
+  auto skipped = pg->allgather(outputs, inputs);
+  // One Work fence, the aggregate Future, then the first and second child
+  // Futures.
+  recordsUntilFailure = 4;
+  auto expectRecordError = [](auto read) {
+    try {
+      read();
+      assert(false);
+    } catch (const std::exception &error) {
+      assert(std::string(error.what()).find("injected event record failure") !=
+             std::string::npos);
+    }
+  };
+  expectRecordError([&] { pg->endCoalescing(); });
+  assert(published->getFuture()->completed());
+  for (auto child : {failed, skipped}) {
+    expectRecordError([&] { child->getFuture(); });
+    expectRecordError([&] { child->result(); });
   }
   pg->shutdown();
 }

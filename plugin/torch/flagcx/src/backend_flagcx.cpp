@@ -458,9 +458,18 @@ std::exception_ptr flagcxWork::exception() const {
   pollFlagcxState(state_, completion_);
   return state_->savedException();
 }
+void flagcxWork::ensureGroupedResultPublished() {
+  if (!publicationFinished_.load(std::memory_order_acquire)) {
+    submitPrefix_(FlagcxDeadline::max());
+    TORCH_CHECK(publicationFinished_.load(std::memory_order_acquire),
+                "FlagCX grouped result was never published");
+  }
+  if (publicationError_)
+    std::rethrow_exception(publicationError_);
+}
 std::vector<at::Tensor> flagcxWork::result() {
   if (submitPrefix_)
-    submitPrefix_(FlagcxDeadline::max());
+    ensureGroupedResultPublished();
   state_->rethrow();
   return outputs_;
 }
@@ -514,8 +523,10 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   return true;
 }
 c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
-  if (submitPrefix_)
-    submitPrefix_(FlagcxDeadline::max());
+  if (submitPrefix_) {
+    ensureGroupedResultPublished();
+    state_->rethrow();
+  }
   TORCH_CHECK(future_, "Future is available only after the batch is submitted");
   return future_;
 }
@@ -1636,24 +1647,40 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline) {
   // All groups are closed before publication. Turn off deferred publication
   // while retaining the scope cleanup for exception paths.
   coalescingActive_ = false;
-  publishWorkFuture(work, {});
-  for (auto &[child, views] : groupedChildren_) {
-    // Preserve Tensor identity (including autograd metadata) for ordinary
-    // results. Use the saved view only if the caller changed the destination.
-    for (const auto i : c10::irange(views.size())) {
-      auto &output = child->outputs_[i];
-      const auto &view = views[i];
-      if (output.storage().unsafeGetStorageImpl() !=
-              view.storage().unsafeGetStorageImpl() ||
-          output.scalar_type() != view.scalar_type() ||
-          output.storage_offset() != view.storage_offset() ||
-          !output.sizes().equals(view.sizes()) ||
-          !output.strides().equals(view.strides()) ||
-          output.is_conj() != view.is_conj() ||
-          output.is_neg() != view.is_neg())
-        output = view;
+  try {
+    publishWorkFuture(work, {});
+    for (auto &[child, views] : groupedChildren_) {
+      // Preserve Tensor identity (including autograd metadata) for ordinary
+      // results. Use the saved view only if the caller changed the destination.
+      for (const auto i : c10::irange(views.size())) {
+        auto &output = child->outputs_[i];
+        const auto &view = views[i];
+        if (output.storage().unsafeGetStorageImpl() !=
+                view.storage().unsafeGetStorageImpl() ||
+            output.scalar_type() != view.scalar_type() ||
+            output.storage_offset() != view.storage_offset() ||
+            !output.sizes().equals(view.sizes()) ||
+            !output.strides().equals(view.strides()) ||
+            output.is_conj() != view.is_conj() ||
+            output.is_neg() != view.is_neg())
+          output = view;
+      }
+      publishWorkFuture(child, child->outputs_);
+      child->publicationFinished_.store(true, std::memory_order_release);
     }
-    publishWorkFuture(child, child->outputs_);
+  } catch (...) {
+    // Publication can fail after the device work was successfully submitted.
+    // Preserve previously published children and the cause for every remaining
+    // reader.
+    const auto error = std::current_exception();
+    for (auto &entry : groupedChildren_) {
+      auto &child = entry.work;
+      if (!child->publicationFinished_.load(std::memory_order_relaxed)) {
+        child->publicationError_ = error;
+        child->publicationFinished_.store(true, std::memory_order_release);
+      }
+    }
+    throw;
   }
   return work;
 }
