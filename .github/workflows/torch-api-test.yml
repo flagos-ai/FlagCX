@@ -215,9 +215,24 @@ jobs:
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          bash .github/scripts/ci/checkout_submodules.sh 2>&1 \
+            | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Install PyTorch extension headers
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes \
+            --no-install-recommends libgflags-dev
+          rm -rf /var/lib/apt/lists/*
 
       - name: Run Hygon Torch API tests
         env:
