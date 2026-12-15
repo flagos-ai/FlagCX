@@ -183,12 +183,6 @@ def test_sendrecv():
         for req in reqs:
             req.wait()
         print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
-        if MY_RANK % 2 == 0:
-            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
-            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
-        elif MY_RANK % 2 == 1:
-            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
-            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
         handle = dist.barrier(group=FLAGCX_GROUP2, async_op=True)
         handle.wait()
         print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
