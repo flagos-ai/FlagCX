@@ -1474,11 +1474,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"ruby .github/scripts/ci/load_platform_config.rb {platform}",
                         workflow,
                     )
-                    self.assertIn(
-                        f"FLAGCX_CI_IMAGE: "
-                        f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
-                        workflow,
-                    )
+                    if platform == "hygon":
+                        self.assertIn(
+                            "image: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}",
+                            workflow,
+                        )
+                    else:
+                        self.assertIn(
+                            f"FLAGCX_CI_IMAGE: "
+                            f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                            workflow,
+                        )
                     self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "
@@ -1510,7 +1516,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 65", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 240", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]

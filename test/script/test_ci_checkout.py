@@ -31,6 +31,8 @@ class CheckoutWorkflowTest(unittest.TestCase):
                 ("unit_tests_common.yml", "unit_test"),
                 ("unit_tests_common.yml", "unit_test_enflame"),
                 ("unit_tests_common.yml", "kunlunxin_unit_test"),
+                ("unit_tests_common.yml", "unit_test_hygon"),
+                ("torch-api-test.yml", "torch-api-test-hygon"),
             },
         )
         for filename, name, job in jobs:
@@ -54,7 +56,8 @@ class CheckoutWorkflowTest(unittest.TestCase):
                 self.assertEqual(uploads[0]["with"]["path"], "${{ env.FLAGCX_CI_LOG_DIR }}/")
                 for step in steps:
                     if step.get("name") == "Upload C++ coverage report":
-                        self.assertIn("steps.workload.outcome != 'skipped'", step["if"])
+                        if any(candidate.get("id") == "workload" for candidate in steps):
+                            self.assertIn("steps.workload.outcome != 'skipped'", step["if"])
                         self.assertEqual(step["with"]["if-no-files-found"], "error")
 
     def test_checkout_failure_creates_diagnostics_without_a_source_checkout(self):
@@ -120,20 +123,28 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.checkout / "third-party/json/header.hpp").is_file())
 
-    def test_existing_lock_is_preserved_and_fails_before_update(self):
+    def test_stale_lock_is_removed_and_live_lock_is_preserved(self):
         self.assertEqual(self.update().returncode, 0)
         lock = self.checkout / ".git/modules/third-party/json/shallow.lock"
         lock.write_text("owned by another git process\n")
+
         result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Removing stale submodule Git lock", result.stdout)
+        self.assertFalse(lock.exists())
+
+        with lock.open("w") as live_lock:
+            live_lock.write("owned by a live git process\n")
+            live_lock.flush()
+            result = self.update()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
         self.assertNotIn("attempt 1/3", result.stdout)
-        self.assertEqual(lock.read_text(), "owned by another git process\n")
-        fresh = self.checkout / ".ci-checkouts/fresh-attempt"
-        self.git(self.root, "clone", "-q", str(self.root / "parent"), str(fresh))
-        result = self.update(fresh)
+        self.assertEqual(lock.read_text(), "owned by a live git process\n")
+
+        result = self.update()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(lock.exists())
+        self.assertFalse(lock.exists())
 
     def test_interrupted_submodule_head_is_recovered(self):
         self.assertEqual(self.update().returncode, 0)

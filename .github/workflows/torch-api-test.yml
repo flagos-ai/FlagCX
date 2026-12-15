@@ -211,6 +211,7 @@ jobs:
 
     steps:
       - name: Checkout Code
+        id: checkout
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository }}
@@ -220,12 +221,25 @@ jobs:
           set-safe-directory: true
 
       - name: Checkout submodules with retries
+        id: submodules
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$FLAGCX_CI_LOG_DIR"
           bash .github/scripts/ci/checkout_submodules.sh 2>&1 \
             | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Record checkout outcome
+        if: always()
+        shell: bash
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SUBMODULE_OUTCOME: ${{ steps.submodules.outcome }}
+        run: |
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          printf 'checkout=%s submodules=%s\n' \
+            "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" \
+            >> "$FLAGCX_CI_LOG_DIR/checkout.log"
 
       - name: Install PyTorch extension headers
         run: |

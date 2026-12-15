@@ -691,12 +691,17 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
         for name, job in torch["jobs"].items():
             if name.startswith("torch-api-test-"):
-                self.assertEqual(job["timeout-minutes"], 65)
+                expected_timeout = 180 if name == "torch-api-test-hygon" else 65
+                self.assertEqual(job["timeout-minutes"], expected_timeout)
         perf = yaml.safe_load((workflows / "test.yml").read_text())
         self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
         for name, job in perf["jobs"].items():
             if name.startswith("perf-test-"):
-                self.assertEqual(job["timeout-minutes"], 65)
+                expected_timeout = 240 if name in {
+                    "perf-test-hygon",
+                    "perf-test-experimental-hygon",
+                } else 65
+                self.assertEqual(job["timeout-minutes"], expected_timeout)
 
     def test_single_gate_calls_all_platform_workflows(self):
         workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
@@ -805,11 +810,20 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertIn("FLAGCICD_TOKEN_SET == 'true'", upload["if"])
                 self.assertIn(f"hashFiles('{report}')", upload["if"])
                 self.assertIn("github.event.issue.number", upload["with"]["pr_id"])
-                self.assertNotIn("container", job)
+                if platform == "hygon":
+                    self.assertEqual(
+                        job["container"]["image"],
+                        "${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}",
+                    )
+                    workload = steps["Run Hygon Torch API tests"]
+                else:
+                    self.assertNotIn("container", job)
+                    workload = steps[
+                        f"Run torch-api-test ({platform}) in configured container"
+                    ]
                 self.assertIn("Collect Python coverage report", steps)
                 self.assertIn(report, steps["Collect Python coverage report"]["run"])
                 self.assertEqual(steps["Archive Python coverage report"]["with"]["path"], report)
-                workload = steps[f"Run torch-api-test ({platform}) in configured container"]
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
                 runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
                 self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)

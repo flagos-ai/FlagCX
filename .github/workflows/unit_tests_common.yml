@@ -392,6 +392,7 @@ jobs:
       FLAGCX_CI_MPI_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
     steps:
       - name: Checkout code
+        id: checkout
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -408,6 +409,18 @@ jobs:
           mkdir -p "$FLAGCX_CI_LOG_DIR"
           bash .github/scripts/ci/checkout_submodules.sh 2>&1 \
             | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Record checkout outcome
+        if: always()
+        shell: bash
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SUBMODULE_OUTCOME: ${{ steps.submodules.outcome }}
+        run: |
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          printf 'checkout=%s submodules=%s\n' \
+            "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" \
+            >> "$FLAGCX_CI_LOG_DIR/checkout.log"
 
       - name: Run unit-test suite in Hygon container
         run: >-
