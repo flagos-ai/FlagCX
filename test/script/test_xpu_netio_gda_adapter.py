@@ -35,44 +35,47 @@ enum { flagcxDevNetResourceSharingThread, flagcxDevNetResourceSharingBlock,
 enum { XPU_NETIO_SHARING_THREAD = 1, XPU_NETIO_SHARING_CTA = 2 };
 enum { XPU_NETIO_OP_FLAG_SHARING_THREAD = 1, XPU_NETIO_OP_FLAG_SHARING_CTA = 2,
        XPU_NETIO_OP_FLAG_SHARING_GPU = 4, XPU_NETIO_OP_FLAG_RELEASE_SYSTEM = 8 };
-enum { XPU_NETIO_QUEUE_HINT_NONE, XPU_NETIO_ATOMIC_OPCODE_ADD };
+enum { XPU_NETIO_ATOMIC_OPCODE_ADD };
 enum { XPU_NETIO_INLINE_VALUE_CAPACITY = 16 };
 enum xpu_netio_status_t { XPU_NETIO_SUCCESS, XPU_NETIO_INVALID_ARGUMENT,
                         XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT,
-                        XPU_NETIO_PROVIDER_ERROR };
-enum class xpu_netio_batch_scope { warp, block };
+                        XPU_NETIO_PROVIDER_ERROR, XPU_NETIO_UNSUPPORTED };
+enum class xpu_netio_write_scope { thread, warp, block };
 struct Region { uint64_t address = 1, length = 4096; };
 struct DeviceContext { uint64_t sharing_bits = 0, max_transfer_bytes = 128; };
-struct WaitControl { uint64_t timeout_ns = 0; const uint32_t *abort_flag = nullptr; };
+struct xpu_netio_wait_control_t {
+  uint64_t timeout_ns = 0;
+  const uint32_t *abort_flag = nullptr;
+};
 struct xpu_netio_write_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0;
   Region local, remote;
   uint64_t local_offset = 0, remote_offset = 0, bytes = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_atomic_op_t {
-  int peer = 0, queue_hint = 0, opcode = 0, operand_size = 0, fetch = 0;
+  int peer = 0, opcode = 0, operand_size = 0, fetch = 0;
   unsigned flags = 0;
   Region remote, result;
   uint64_t remote_offset = 0, operand = 0, result_offset = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_inline_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0, value_size = 0;
   Region remote;
   uint64_t remote_offset = 0;
   uint8_t value[XPU_NETIO_INLINE_VALUE_CAPACITY]{};
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_flush_async_op_t {
-  int peer = 0, queue_hint = 0;
+  int peer = 0;
   unsigned flags = 0;
-  WaitControl wait;
+  xpu_netio_wait_control_t wait;
 };
 struct xpu_netio_request_t { int peer = 0; uint64_t end = 0; };
-using xpu_netio_request_wait_op_t = WaitControl;
+using xpu_netio_request_wait_op_t = xpu_netio_wait_control_t;
 struct flagcxXpuNetioDeviceWindow { Region local; const Region *remote; uint64_t bytes; };
 struct flagcxXpuNetioDeviceContext {
   const DeviceContext *contexts;
@@ -144,15 +147,32 @@ struct Group {
 };
 thread_local Group *group = nullptr;
 thread_local unsigned lane = 0;
-unsigned __activemask() { return group->count == 32 ? ~0u : (1u << group->count) - 1; }
+unsigned warpMembership() {
+  return group->count == 32 ? ~0u : (1u << group->count) - 1;
+}
+unsigned __ballot_sync(unsigned mask, bool predicate) {
+  assert(mask == ~0u && predicate);
+  return warpMembership();
+}
 struct CoopBlock {
   unsigned threadRank() const { return lane; }
   void sync() { group->all(true); }
 };
 struct CoopWarp : CoopBlock {};
-struct TestApi { using CoopWarp = ::CoopWarp; using CoopBlock = ::CoopBlock; };
+struct CoopThread {
+  unsigned threadRank() const { return 0; }
+  void sync() {}
+};
+struct TestApi {
+  using CoopWarp = ::CoopWarp;
+  using CoopBlock = ::CoopBlock;
+  using CoopThread = ::CoopThread;
+};
 struct xpu_netio_device_platform {
-  static bool warpAll(bool valid, unsigned) { return group->all(valid); }
+  static bool warpAll(bool valid, unsigned mask) {
+    assert(mask == warpMembership());
+    return group->all(valid);
+  }
   static bool blockAll(bool valid) { return group->all(valid); }
 };
 struct Queue {
@@ -160,13 +180,24 @@ struct Queue {
   std::atomic<uint64_t> signalValue{0};
 } queues[2];
 std::atomic<unsigned> waits{0};
+unsigned pendingPolls = 0;
+bool stallCompletion = false, abortAfterPoll = false;
+std::mutex pendingMutex;
+std::condition_variable pendingChanged;
 xpu_netio_status_t postStatus = XPU_NETIO_SUCCESS, waitStatus = XPU_NETIO_SUCCESS;
-template<class Coop>
-xpu_netio_status_t xpu_netio_post_write_cooperative(
+bool validRange(const Region &region, uint64_t offset, uint64_t bytes) {
+  return offset <= region.length && bytes <= region.length - offset &&
+      offset <= UINT64_MAX - region.address &&
+      bytes <= UINT64_MAX - (region.address + offset);
+}
+xpu_netio_status_t testPostWrite(
     const DeviceContext *ctx, const xpu_netio_write_op_t *op,
-    xpu_netio_request_t *, Coop) {
+    xpu_netio_request_t *) {
   if (postStatus != XPU_NETIO_SUCCESS) return postStatus;
   if (op->bytes > ctx->max_transfer_bytes) return XPU_NETIO_INVALID_ARGUMENT;
+  if (!validRange(op->local, op->local_offset, op->bytes) ||
+      !validRange(op->remote, op->remote_offset, op->bytes))
+    return XPU_NETIO_INVALID_ARGUMENT;
   ++queues[op->peer].writes;
   ++queues[op->peer].posted;
   return XPU_NETIO_SUCCESS;
@@ -186,36 +217,57 @@ xpu_netio_status_t xpu_netio_post_inline_cooperative(
     const DeviceContext *, const xpu_netio_inline_op_t *op,
     xpu_netio_request_t *, Coop) {
   if (postStatus != XPU_NETIO_SUCCESS) return postStatus;
+  if (!validRange(op->remote, op->remote_offset, op->value_size))
+    return XPU_NETIO_INVALID_ARGUMENT;
   ++queues[op->peer].inlines;
   ++queues[op->peer].posted;
   return XPU_NETIO_SUCCESS;
 }
-template<xpu_netio_batch_scope Scope>
-xpu_netio_status_t xpu_netio_post_write_batch(
+template<xpu_netio_write_scope Scope>
+xpu_netio_status_t xpu_netio_post_write(
     const DeviceContext *ctx, const xpu_netio_write_op_t *op,
-    const xpu_netio_atomic_op_t *signal) {
-  if (!group->all(op->bytes <= ctx->max_transfer_bytes))
-    return XPU_NETIO_INVALID_ARGUMENT;
-  xpu_netio_request_t request;
-  auto status = xpu_netio_post_write_cooperative(ctx, op, &request, 0);
+    xpu_netio_request_t *request, const xpu_netio_atomic_op_t *signal) {
+  if constexpr (Scope != xpu_netio_write_scope::thread)
+    if (!group->all(op->bytes <= ctx->max_transfer_bytes))
+      return XPU_NETIO_INVALID_ARGUMENT;
+  auto status = testPostWrite(ctx, op, request);
   if (status == XPU_NETIO_SUCCESS && signal)
-    status = xpu_netio_post_atomic_cooperative(ctx, signal, &request, 0);
+    status = xpu_netio_post_atomic_cooperative(ctx, signal, request, 0);
   return status;
 }
 xpu_netio_status_t xpu_netio_flush_async(
     const DeviceContext *, const xpu_netio_flush_async_op_t *op,
     xpu_netio_request_t *request) {
+  assert(op->wait.timeout_ns != 0 && op->wait.abort_flag != nullptr);
   request->peer = op->peer;
   request->end = queues[op->peer].posted;
   return XPU_NETIO_SUCCESS;
 }
 xpu_netio_status_t xpu_netio_request_wait(
     const DeviceContext *, xpu_netio_request_t *request,
-    const xpu_netio_request_wait_op_t *) {
+    const xpu_netio_request_wait_op_t *control) {
   ++waits;
-  if (waitStatus == XPU_NETIO_SUCCESS)
-    queues[request->peer].completed = request->end;
-  return waitStatus;
+  if (waitStatus != XPU_NETIO_SUCCESS) return waitStatus;
+  assert(control->timeout_ns != 0 && control->abort_flag != nullptr);
+  if (stallCompletion) {
+    for (uint64_t elapsed = 0; elapsed < control->timeout_ns; ++elapsed) {
+      {
+        std::unique_lock<std::mutex> lock(pendingMutex);
+        ++pendingPolls;
+        if (abortAfterPoll && pendingPolls == 1) {
+          pendingChanged.notify_one();
+          pendingChanged.wait(lock, [&] {
+            return __atomic_load_n(control->abort_flag, __ATOMIC_ACQUIRE) != 0;
+          });
+        }
+      }
+      if (__atomic_load_n(control->abort_flag, __ATOMIC_ACQUIRE))
+        return XPU_NETIO_ABORTED;
+    }
+    return XPU_NETIO_TIMEOUT;
+  }
+  queues[request->peer].completed = request->end;
+  return XPU_NETIO_SUCCESS;
 }
 struct Adapter {
   using Api = TestApi;
@@ -242,6 +294,8 @@ struct Fixture {
       q.signalValue = 0;
     }
     waits = 0;
+    pendingPolls = 0;
+    stallCompletion = abortAfterPoll = false;
     postStatus = waitStatus = XPU_NETIO_SUCCESS;
   }
   template<class F> void run(unsigned count, F call) {
@@ -259,18 +313,18 @@ struct Fixture {
                  ra, la, Coop{}, flagcxDevNet_None{}, 0, 0);
   }
 };
-void collective() {
+void independent() {
   for (unsigned n : {17u, 32u, 64u}) {
     Fixture f;
-    f.run(n, [&](unsigned) { f.put(f.win, f.win); });
-    assert(!f.error && queues[1].writes == 1 && queues[1].signals == 1);
-    assert(queues[1].signalValue == 1 && waits == 0);
-    f.run(n, [&](unsigned) { f.put(f.win, f.win); });
-    assert(queues[1].writes == 2 && queues[1].signalValue == 2);
+    f.run(n, [&](unsigned i) { f.put(f.win, f.win, 1, i * 16, i * 16); });
+    assert(!f.error && queues[1].writes == n && queues[1].signals == n);
+    assert(queues[1].signalValue == n && waits == 0);
+    f.run(n, [&](unsigned i) { f.put(f.win, f.win, 1, i * 16, i * 16); });
+    assert(queues[1].writes == 2 * n && queues[1].signalValue == 2 * n);
   }
   Fixture f;
-  f.run(32, [&](unsigned) { f.put<CoopWarp>(f.win, f.win); });
-  assert(!f.error && queues[1].writes == 1 && queues[1].signalValue == 1);
+  f.run(32, [&](unsigned i) { f.put<CoopWarp>(f.win, f.win, 1, i * 16, i * 16); });
+  assert(!f.error && queues[1].writes == 32 && queues[1].signalValue == 32);
 }
 void invalid() {
   for (int test = 0; test < 12; ++test) {
@@ -321,8 +375,9 @@ template<class Coop> void batchCases(unsigned n) {
         if (test == 7) bytes = 129; // Rejected by the SDK, after the adapter vote.
         if (test == 8) peer = -1;
       }
-      Adapter::putBatch(f.ctx, f.net, f.team, peer, dst, offset, src, offset,
-                        bytes, flagcxDevNet_SignalInc{signal}, Coop{});
+      Adapter::put(f.ctx, f.net, f.team, peer, dst, offset, src, offset,
+                   bytes, flagcxDevNet_SignalInc{signal}, flagcxDevNet_None{},
+                   Coop{}, flagcxDevNet_None{}, 0, 0);
     });
     if (test == 0) {
       assert(!f.error && queues[1].writes == n && queues[1].signals == n);
@@ -334,13 +389,28 @@ template<class Coop> void batchCases(unsigned n) {
   }
 }
 void batch() { batchCases<CoopBlock>(17); batchCases<CoopWarp>(32); batchCases<CoopWarp>(16); }
+template<class Coop> void executionScope() {
+  Fixture f;
+  f.run(32, [&](unsigned i) {
+    Adapter::put(f.ctx, f.net, f.team, 1, f.win, i * 16, f.win, i * 16,
+                 16, flagcxDevNet_SignalInc{0}, flagcxDevNet_None{},
+                 Coop{}, flagcxDevNet_None{}, 0, 0);
+  });
+  assert(!f.error && queues[1].writes == 32 && queues[1].signals == 32);
+  assert(queues[1].signalValue == 32 && waits == 0);
+}
+void executionScopes() {
+  executionScope<CoopThread>();
+  executionScope<CoopWarp>();
+  executionScope<CoopBlock>();
+}
 void selfFlush() {
   for (unsigned rank : {0u, 1u}) {
     Fixture f;
     f.state.rank = f.net.rank = rank;
     f.team.rank = rank;
     f.run(32, [&](unsigned) {
-      f.put(f.win, f.win, rank);
+      if (lane == 0) f.put<CoopThread>(f.win, f.win, rank);
       Adapter::putValue(f.ctx, f.net, f.team, rank, f.win, 16, uint64_t{42},
                         flagcxDevNet_SignalInc{0}, CoopBlock{},
                         flagcxDevNet_None{}, 0, 0);
@@ -354,6 +424,22 @@ void selfFlush() {
   }
 }
 void errors() {
+  for (uint64_t offset : {uint64_t{4090}, UINT64_MAX}) {
+    Fixture f;
+    f.run(17, [&](unsigned) {
+      Adapter::putValue(f.ctx, f.net, f.team, 1, f.win, offset, uint64_t{42},
+                        flagcxDevNet_SignalInc{0}, CoopBlock{},
+                        flagcxDevNet_None{}, 0, 0);
+    });
+    assert(f.error == XPU_NETIO_INVALID_ARGUMENT && queues[1].posted == 0);
+  }
+  {
+    Fixture f;
+    // FlagCX's logical Window may be smaller than the SDK's registered MR.
+    f.window.bytes = 8;
+    f.run(17, [&](unsigned) { f.put(f.win, f.win); });
+    assert(f.error == XPU_NETIO_INVALID_ARGUMENT && queues[1].posted == 0);
+  }
   for (auto status : {XPU_NETIO_TIMEOUT, XPU_NETIO_PROVIDER_ERROR}) {
     Fixture f;
     f.run(17, [&](unsigned) { f.put(f.win, f.win, 0); });
@@ -366,13 +452,38 @@ void errors() {
   f.run(17, [&](unsigned) { f.put(f.win, f.win); });
   assert(f.error == XPU_NETIO_PROVIDER_ERROR && queues[1].signals == 0);
 }
+void stalledFlush(bool abort) {
+  Fixture f;
+  f.state.abortFlag = &f.abort;
+  f.state.timeoutNs = 3;
+  f.put<CoopThread>(f.win, f.win, 0);
+  stallCompletion = true;
+  abortAfterPoll = abort;
+  std::thread aborter;
+  if (abort) {
+    aborter = std::thread([&] {
+      std::unique_lock<std::mutex> lock(pendingMutex);
+      pendingChanged.wait(lock, [] { return pendingPolls != 0; });
+      __atomic_store_n(&f.abort, 1u, __ATOMIC_RELEASE);
+      pendingChanged.notify_one();
+    });
+  }
+  f.run(17, [&](unsigned) { Adapter::flush(f.ctx, f.net, CoopBlock{}, 0); });
+  if (abort) aborter.join();
+  assert(f.error == (abort ? XPU_NETIO_ABORTED : XPU_NETIO_TIMEOUT));
+  assert(pendingPolls == (abort ? 1 : f.state.timeoutNs));
+  assert(waits == 1 && queues[0].completed == 0);
+}
 int main(int argc, char **argv) {
   assert(argc == 2);
-  if (!std::strcmp(argv[1], "collective")) collective();
+  if (!std::strcmp(argv[1], "independent")) independent();
   else if (!std::strcmp(argv[1], "invalid")) invalid();
   else if (!std::strcmp(argv[1], "batch")) batch();
+  else if (!std::strcmp(argv[1], "scopes")) executionScopes();
   else if (!std::strcmp(argv[1], "self-flush")) selfFlush();
   else if (!std::strcmp(argv[1], "errors")) errors();
+  else if (!std::strcmp(argv[1], "abort-wait")) stalledFlush(true);
+  else if (!std::strcmp(argv[1], "timeout-wait")) stalledFlush(false);
   else assert(false);
 }
 """
@@ -387,14 +498,12 @@ class GdaAdapterRegression(unittest.TestCase):
         directory = Path(cls.directory.name)
         header = (ROOT / "flagcx/adaptor/include/device_api/devnet/"
                   "nvidia_xpu_netio_gda.h").read_text()
-        batch = header[header.index("  // Internal independent-request path"):
-                       header.index("#endif\n\nprivate:")]
         methods = header[header.index("  // Sharing describes all callers"):
                          header.index("  template <typename Coop, typename Desc>\n"
                                       "  FLAGCX_DEVICE_INLINE_DECORATOR static void\n"
                                       "  signal(")]
         source = directory / "adapter.cpp"
-        source.write_text(HARNESS.replace("// ACTUAL_ADAPTER_METHODS", batch + methods))
+        source.write_text(HARNESS.replace("// ACTUAL_ADAPTER_METHODS", methods))
         cls.binary = directory / "adapter"
         subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-pthread", str(source),
@@ -406,8 +515,8 @@ class GdaAdapterRegression(unittest.TestCase):
                                 text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_collective_put_posts_once(self):
-        self.run_case("collective")
+    def test_each_caller_posts_its_own_write_and_signal(self):
+        self.run_case("independent")
 
     def test_invalid_descriptors_and_actions_do_not_post(self):
         self.run_case("invalid")
@@ -415,11 +524,20 @@ class GdaAdapterRegression(unittest.TestCase):
     def test_independent_batch_and_invalid_lane_participation(self):
         self.run_case("batch")
 
+    def test_thread_and_warp_put_scopes(self):
+        self.run_case("scopes")
+
     def test_self_put_inline_and_signal_are_drained(self):
         self.run_case("self-flush")
 
     def test_post_and_completion_errors(self):
         self.run_case("errors")
+
+    def test_flush_observes_abort_raised_during_wait(self):
+        self.run_case("abort-wait")
+
+    def test_flush_times_out_if_completion_never_arrives(self):
+        self.run_case("timeout-wait")
 
 
 if __name__ == "__main__":

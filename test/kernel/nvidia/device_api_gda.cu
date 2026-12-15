@@ -6,6 +6,34 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+
+#include "device_api/platform_traits.h"
+#define XPU_NETIO_DEVICE_PLATFORM_HEADER "device_api/devnet/nvidia_xpu_netio_platform.cuh"
+#include <xpu_netio/device_provider.cuh>
+#undef XPU_NETIO_DEVICE_PLATFORM_HEADER
+
+// Instrument this test translation unit at the SDK CQ polling boundary.
+#define xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at testPollOneCqAt
+#include <xpu_netio/providers/mlx5/doca_gpunetio/device/doca_gpunetio_dev_verbs_cq.cuh>
+#undef xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at
+
+namespace {
+__device__ uint32_t *pendingCqNotification;
+}
+
+template <xpu_netio_mlx5_doca_gpu_dev_verbs_resource_sharing_mode SharingMode,
+          xpu_netio_mlx5_doca_gpu_dev_verbs_qp_type QpType =
+              XPU_NETIO_MLX5_DOCA_GPUNETIO_VERBS_QP_SQ>
+XPU_NETIO_DEVICE_INLINE int xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at(
+    xpu_netio_mlx5_doca_gpu_dev_verbs_cq *cq, uint64_t ticket) {
+  const int status = testPollOneCqAt<SharingMode, QpType>(cq, ticket);
+  if (status == EBUSY && pendingCqNotification) {
+    xpu_netio_device_platform::storeSystem(pendingCqNotification, uint32_t{1});
+    pendingCqNotification = nullptr;
+  }
+  return status;
+}
+
 #include "device_api/flagcx_device.h"
 #include "device_api/devnet/xpu_netio_gda_host.h"
 #include "flagcx_kernel.h"
@@ -29,6 +57,13 @@ using NativeWqe = xpu_netio_mlx5_doca_gpu_dev_verbs_wqe;
 using NativeCqe = xpu_netio_mlx5_doca_gpunetio_ib_mlx5_cqe64;
 constexpr int capacity = 1024;
 constexpr unsigned warpSize = DeviceAPI::Intrin::simtWidth;
+
+// Both backend branches must instantiate when compiling the public Proxy API.
+__global__ void compileProxyTilePut(flagcxDevComm comm, flagcxDevMem window) {
+  flagcxDevNet net(comm, 0);
+  net.put(flagcxTeamWorld(comm), 1, window, 0, window, 0, 16,
+          flagcxDevNet_None{}, flagcxDevNet_None{}, flagcxCoopTile<8>{});
+}
 
 __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
                               flagcxXpuNetioDeviceWindow *window, int phase,
@@ -88,21 +123,21 @@ __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
   const DeviceAPI::CoopBlock block{};
   const flagcxDevNet_None none{};
   if (useWarp)
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, 16,
-        flagcxDevNet_SignalInc{0}, DeviceAPI::CoopWarp{});
+    net.put(team, 1, win, offset, win, offset, 16,
+            flagcxDevNet_SignalInc{0}, none, DeviceAPI::CoopWarp{}, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
   else if (notify)
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, 16,
-        flagcxDevNet_SignalInc{0}, block);
+    net.put(team, 1, win, offset, win, offset, 16,
+            flagcxDevNet_SignalInc{0}, none, block, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
   else
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, 1, win, offset, win, offset, bytes, none, block);
+    net.put(team, 1, win, offset, win, offset, bytes, none, none, block, none,
+            flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
 }
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                          flagcxXpuNetioDeviceWindow *window, int phase,
-                         uint64_t *observed) {
+                         uint64_t *observed, uint32_t *cqPending = nullptr) {
   DeviceAPI::Comm comm{};
   comm.rank = 0;
   comm.nRanks = 2;
@@ -137,7 +172,11 @@ __global__ void exercise(flagcxXpuNetioDeviceContext *state,
                flagcxDevNet_None{}, flagcxDeviceScopeThread,
                flagcxDeviceScopeDevice);
   } else if (phase == 19) {
-    net.flush(DeviceAPI::CoopThread{}, flagcxDeviceMemoryOrderAcqRel);
+    if (threadIdx.x == 0)
+      pendingCqNotification = cqPending;
+    net.flush(DeviceAPI::CoopBlock{}, flagcxDeviceMemoryOrderAcqRel);
+    if (threadIdx.x == 0)
+      pendingCqNotification = nullptr;
   } else if (phase >= 16) {
     // The CQ has no completions. These calls must return after posting all
     // six WQEs, rather than waiting for the first Write/inline/atomic CQE.
@@ -207,8 +246,9 @@ __global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
     return;
   }
   if (phase == 12) {
-    net.put(team, 0, dst, 0, src, 0, 16, flagcxDevNet_SignalInc{0}, none,
-            block, none, ar, es);
+    if (threadIdx.x == 0)
+      net.put(team, 0, dst, 0, src, 0, 16, flagcxDevNet_SignalInc{0}, none,
+              DeviceAPI::CoopThread{}, none, ar, es);
     net.putValue(team, 0, dst, 16, uint64_t{42}, flagcxDevNet_SignalInc{0},
                  block, none, ar, es);
     net.signal(team, 0, flagcxDevNet_SignalInc{0}, block, none, ar, es);
@@ -234,14 +274,20 @@ __global__ void exerciseAdapter(flagcxXpuNetioDeviceContext *state,
       if (phase == 11)
         offset = SIZE_MAX;
     }
-    DefaultNetProvider<NvidiaPlatform>::putBatch(
-        net.context(), net, team, peer, dst, offset, src, offset, 16,
-        signal, block);
+    if (phase == 11)
+      net.put(team, peer, dst, offset, src, offset, 16, signal, none,
+              DeviceAPI::CoopWarp{}, none, ar, es);
+    else
+      net.put(team, peer, dst, offset, src, offset, 16, signal, none, block,
+              none, ar, es);
   } else if (phase == 1) {
-    net.put(team, peer, dst, 0, src, 0, 16, signal, none,
+    const size_t offset = threadIdx.x * 16;
+    net.put(team, peer, dst, offset, src, offset, 16, signal, none,
             DeviceAPI::CoopWarp{}, none, ar, es);
   } else {
-    net.put(team, peer, dst, 0, src, 0, 16, signal, none, block, none, ar, es);
+    const size_t offset = threadIdx.x * 16;
+    net.put(team, peer, dst, offset, src, offset, 16, signal, none, block, none,
+            ar, es);
   }
 }
 
@@ -367,10 +413,32 @@ void run() {
           cq[5].op_own =
               XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ_ERR << 4;
       }
-      exercise<<<1, 1>>>(state, window, 19, observed);
+      exercise<<<1, 32>>>(state, window, 19, observed);
       assert(cudaDeviceSynchronize() == cudaSuccess);
       if (phase == 16) {
         assert(*error == XPU_NETIO_TIMEOUT && qp->cq_sq.cqe_ci == 0);
+        uint32_t *hostControl, *gpuControl;
+        assert(cudaHostAlloc(&hostControl, 2 * sizeof(uint32_t),
+                             cudaHostAllocMapped) == cudaSuccess);
+        assert(cudaHostGetDevicePointer(&gpuControl, hostControl, 0) ==
+               cudaSuccess);
+        hostControl[0] = hostControl[1] = *error = 0;
+        state->abortFlag = gpuControl;
+        state->timeoutNs = 5000000000ULL;
+        exercise<<<1, 32>>>(state, window, 19, observed, gpuControl + 1);
+        assert(cudaGetLastError() == cudaSuccess);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (__atomic_load_n(hostControl + 1, __ATOMIC_ACQUIRE) == 0) {
+          assert(std::chrono::steady_clock::now() < deadline);
+          std::this_thread::yield();
+        }
+        __atomic_store_n(hostControl, 1u, __ATOMIC_RELEASE);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(*error == XPU_NETIO_ABORTED && qp->cq_sq.cqe_ci == 0);
+        state->abortFlag = nullptr;
+        state->timeoutNs = 5000000;
+        assert(cudaFreeHost(hostControl) == cudaSuccess);
       } else if (phase == 17) {
         assert(*error == 0 && qp->cq_sq.cqe_ci == 6);
       } else {
@@ -490,7 +558,7 @@ void run() {
     }
   }
   state->abortFlag = nullptr;
-  // Public collective calls issue one write/signal, while a bad batch lane
+  // Every public put caller issues one write/signal, while an invalid lane
   // must reject the whole group without dereferencing an invalid descriptor.
   for (int phase = 0; phase <= 12; ++phase) {
     *fatal = *error = 0;
@@ -501,10 +569,10 @@ void run() {
     std::memset(sq, 0, capacity * sizeof(*sq));
     for (int i = 0; i < capacity; ++i)
       cq[i].op_own = (XPU_NETIO_MLX5_DOCA_GPUNETIO_IB_MLX5_CQE_REQ << 4) | 1;
-    exerciseAdapter<<<1, 32>>>(state, window, phase);
+    exerciseAdapter<<<1, phase == 11 ? 17 : 32>>>(state, window, phase);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     if (phase < 2) {
-      assert(*error == 0 && qp->sq_wqe_pi == 2 && qp->cq_sq.cqe_ci == 0);
+      assert(*error == 0 && qp->sq_wqe_pi == 64 && qp->cq_sq.cqe_ci == 0);
       assert((__builtin_bswap32(sq[0].rw_cseg.opmod_idx_opcode) & 0xff) == 0x08);
       assert((__builtin_bswap32(sq[1].rw_cseg.opmod_idx_opcode) & 0xff) == 0x12);
       assert(__builtin_bswap64(sq[1].at_seg.swap_add) == 1);
@@ -516,7 +584,8 @@ void run() {
       assert(cudaDeviceSynchronize() == cudaSuccess);
       assert(*error == 0 && qp->cq_sq.cqe_ci == 5);
     } else {
-      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_wqe_pi == 0);
+      assert(*error == XPU_NETIO_INVALID_ARGUMENT && qp->sq_rsvd_index == 0 &&
+             qp->sq_wqe_pi == 0);
     }
   }
   for (void *p : std::initializer_list<void *>{ctx, qps, qp, sq, cq, fatal,
@@ -531,7 +600,7 @@ void run() {
   std::puts("MOCK PASS: 512 per-thread SDK writes with and without signals, "
             "17-thread and 2D blocks, independent full and partial warps, "
             "abort, transfer limit, SQ wrap credit success/timeout; no NIC DMA");
-  std::puts("MOCK PASS: collective block/warp put posts once, invalid handles "
+  std::puts("MOCK PASS: thread/warp/block put posts once per caller, invalid handles "
             "and peers, invalid batch lane, self put/inline/signal flush; "
             "no NIC DMA");
 }
