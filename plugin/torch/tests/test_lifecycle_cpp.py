@@ -47,10 +47,9 @@ class LifecycleCppTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("flagcx_build_config", config_path)
         config = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(config)
-        torch_flag = config.detect_torch_flag()
         torch_dir = Path(torch.__file__).parent
-        config_args = [config.torch_cxx_standard(torch.__version__), torch_flag]
-        if torch_flag == "-DTORCH_VER_GE_250" and adaptor in ("METAX", "NVIDIA"):
+        config_args = [config.torch_cxx_standard(torch.__version__)]
+        if adaptor in ("METAX", "NVIDIA"):
             json_headers = Path(os.environ.get("JSON_INCLUDE_DIR") or
                                 ROOT / "third-party/json/single_include")
             if not (json_headers / "nlohmann/json.hpp").is_file():

@@ -14,8 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 #include <nlohmann/json.hpp>
 #endif
 #include <optional>
@@ -223,8 +222,7 @@ int64_t check_gpu_tensors_same_device(const std::vector<at::Tensor> &tensors) {
   }
   return totalNumel;
 }
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 std::string commOpToString(flagcxCommOp_t commOp) {
   switch (commOp) {
     case flagcxCommOpSend:
@@ -324,16 +322,6 @@ void recordFlagcxTuneObject(const flagcxBackend::TuneObjectKey &key,
 
 namespace {
 thread_local flagcxBackend *nativeGroupOwner = nullptr;
-
-template <class Options>
-bool asyncCollective(const Options &opts) {
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
-  return opts.asyncOp;
-#else
-  // These older Python wrappers require a Work even on synchronous calls.
-  return true;
-#endif
-}
 
 class FlagcxSubmissionTimeout : public c10::Error {
   using c10::Error::Error;
@@ -482,9 +470,7 @@ void flagcxWork::waitOnCurrentStream(FlagcxDeadline deadline) {
   if (!state_->snapshot().deviceComplete)
     state_->event->block(state_->slot->device().index());
 }
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
 void flagcxWork::blockCurrentStream() { waitOnCurrentStream(); }
-#endif
 void flagcxWork::synchronize() { synchronizeUntil(FlagcxDeadline::max()); }
 void flagcxWork::synchronizeUntil(FlagcxDeadline deadline) {
   waitOnCurrentStream(deadline);
@@ -532,8 +518,7 @@ c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
 
 // If necessary, pass store/rank/size to the ctor and exchange connection
 // information here
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 flagcxBackend::flagcxBackend(const c10::intrusive_ptr<::c10d::Store> &store,
                              int rank, int size,
                              c10::intrusive_ptr<Options> options)
@@ -893,18 +878,12 @@ c10::intrusive_ptr<Work>
 flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
                                 const std::vector<at::Tensor> &outputs,
                                 bool async) {
-  bool returnWork = async;
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
-  returnWork |= c10d::allow_inflight_collective_as_graph_input();
-#endif
+  const bool returnWork =
+      async || c10d::allow_inflight_collective_as_graph_input();
   if (returnWork || coalescingActive_)
     publishWorkFuture(work, outputs);
   if (coalescingActive_) {
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
     return work;
-#else
-    return work->submitPrefix_ ? work : nullptr;
-#endif
   }
   if (!async && work->isBarrierOp_)
     work->wait();
@@ -1364,10 +1343,6 @@ void flagcxBackend::publishWorkFuture(
     const c10::intrusive_ptr<flagcxWork> &work,
     const std::vector<at::Tensor> &outputs) {
   if (coalescingActive_ && batchKind_ == BatchKind::Collective) {
-#ifndef FLAGCX_TORCH_MODERN_WORK_API
-    if (work->opType_ != OpType::ALLGATHER && work->opType_ != OpType::BARRIER)
-      return;
-#endif
     // Child results are published only after GroupEnd. Preserve the submitted
     // views just as the deferred post-copies do, even across a caller set_().
     work->outputs_ = outputs;
@@ -1739,7 +1714,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
   check_device(inputTensor.device(), outputTensorsTmp[0].device());
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -1766,8 +1741,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
     retained.add(outputFlattened);
     retained.markSubmitted();
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
     if (needRecording()) {
       recordTuneObject(flagcxCommOpAllGather, flagcxDataType,
                        inputTensor.numel());
@@ -1802,7 +1776,7 @@ flagcxBackend::_allgather_base(at::Tensor &outputTensor,
   check_device(inputTensor.device(), outputTensor.device());
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(inputTensor.device());
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(inputTensor.device(), async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -1810,8 +1784,7 @@ flagcxBackend::_allgather_base(at::Tensor &outputTensor,
   retained.add(inputTensor);
   retained.add(outputTensor);
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpAllGather, flagcxDataType,
                      inputTensor.numel());
@@ -1844,8 +1817,7 @@ flagcxBackend::allgather_into_tensor_coalesced(std::vector<at::Tensor> &outputs,
       inputs, outputs,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
         if (options_->enableTuner && !recordingEnded) {
           recordTuneObject(flagcxCommOpAllGather, flagcxDataType,
                            input.numel());
@@ -1855,7 +1827,7 @@ flagcxBackend::allgather_into_tensor_coalesced(std::vector<at::Tensor> &outputs,
         return flagcxAllGather(input.data_ptr(), output.data_ptr(),
                                input.numel(), flagcxDataType, comm, stream);
       },
-      OpType::COALESCED, asyncCollective(opts));
+      OpType::COALESCED, opts.asyncOp);
 }
 
 c10::intrusive_ptr<Work>
@@ -1869,15 +1841,14 @@ flagcxBackend::allreduce(std::vector<at::Tensor> &tensors,
       getFlagcxReduceOp(opts.reduceOp, tensor, flagcxDataType);
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
   auto work = retained.makeWork(OpType::ALLREDUCE);
   retained.add(tensor);
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpAllReduce, flagcxDataType, tensor.numel());
   }
@@ -1913,8 +1884,7 @@ flagcxBackend::allreduce_coalesced(std::vector<at::Tensor> &tensors,
       tensors, tensors,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
         if (needRecording()) {
           recordTuneObject(flagcxCommOpAllReduce, flagcxDataType,
                            input.numel());
@@ -1925,7 +1895,7 @@ flagcxBackend::allreduce_coalesced(std::vector<at::Tensor> &tensors,
                                input.numel(), flagcxDataType, flagcxReduceOp,
                                comm, stream);
       },
-      OpType::COALESCED, asyncCollective(opts));
+      OpType::COALESCED, opts.asyncOp);
 }
 
 c10::intrusive_ptr<Work>
@@ -1955,7 +1925,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
   }
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
 
@@ -1979,8 +1949,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
     }
   }
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpAlltoAll, flagcxDataType, count);
   }
@@ -2036,7 +2005,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
   }
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
 
@@ -2046,8 +2015,7 @@ flagcxBackend::alltoall_base(at::Tensor &outputTensor, at::Tensor &inputTensor,
   retained.add(outputTensor);
 
   if (isEqualSize) {
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
     if (needRecording()) {
       recordTuneObject(flagcxCommOpAlltoAll, flagcxDataType, count);
     }
@@ -2084,7 +2052,7 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
                     : c10::Device(flagcxTorchRuntime::deviceType(),
                                   opts.device_ids.front());
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2119,7 +2087,7 @@ flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2127,8 +2095,7 @@ flagcxBackend::broadcast(std::vector<at::Tensor> &tensors,
   retained.add(tensor);
 
   const auto root = opts.rootRank + opts.rootTensor;
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpBroadcast, flagcxDataType, tensor.numel());
   }
@@ -2154,7 +2121,7 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
   auto flagcxDataType = getFlagcxDataType(inputTensor.scalar_type());
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2184,8 +2151,7 @@ flagcxBackend::gather(std::vector<std::vector<at::Tensor>> &outputTensors,
 #endif
   retained.add(outputFlattened);
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpGather, flagcxDataType, inputTensor.numel());
   }
@@ -2229,7 +2195,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
       getFlagcxReduceOp(opts.reduceOp, tensor, flagcxDataType);
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(tensor.device(), async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2238,8 +2204,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce(std::vector<at::Tensor> &tensors,
 
   const auto root = opts.rootRank + opts.rootTensor;
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpReduce, flagcxDataType, tensor.numel());
   }
@@ -2274,7 +2239,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   }
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2295,8 +2260,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
     }
   }
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
                      outputTensor.numel());
@@ -2329,7 +2293,7 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
         "Input size must equal output size times world size");
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(outputTensor.device());
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(outputTensor.device(), async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2337,8 +2301,7 @@ flagcxBackend::_reduce_scatter_base(at::Tensor &outputTensor,
   retained.add(inputTensor);
   retained.add(outputTensor);
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
                      outputTensor.numel());
@@ -2375,8 +2338,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter_tensor_coalesced(
       inputs, outputs,
       [&](at::Tensor &input, at::Tensor &output, flagcxComm_t comm,
           flagcxStream_t stream) {
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
         if (needRecording()) {
           recordTuneObject(flagcxCommOpReduceScatter, flagcxDataType,
                            output.numel());
@@ -2387,7 +2349,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter_tensor_coalesced(
                                    output.numel(), flagcxDataType,
                                    flagcxReduceOp, comm, stream);
       },
-      OpType::COALESCED, asyncCollective(opts));
+      OpType::COALESCED, opts.asyncOp);
 }
 
 c10::intrusive_ptr<Work>
@@ -2401,7 +2363,7 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
   auto flagcxDataType = getFlagcxDataType(outputTensor.scalar_type());
   region.beginSubmission();
   c10::OptionalDeviceGuard operationDeviceGuard(device);
-  const bool async = asyncCollective(opts);
+  const bool async = opts.asyncOp;
   auto slot = prepareCollectiveStream(device, async);
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot);
@@ -2440,8 +2402,7 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
     }
   }
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(flagcxCommOpScatter, flagcxDataType, outputTensor.numel());
   }
@@ -2515,8 +2476,7 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
   syncStream(slot);
   flagcxTorchRuntime::record(tensor.storage().data_ptr(), slot->torchStream());
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   if (needRecording()) {
     recordTuneObject(type == OpType::SEND ? flagcxCommOpSend : flagcxCommOpRecv,
                      flagcxDataType, tensor.numel());
@@ -2581,8 +2541,7 @@ flagcxBackend::recvAnysource(std::vector<at::Tensor> &tensors, int tag) {
   throw std::runtime_error("flagcxBackend does not support recvAnysource");
 }
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 void flagcxBackend::checkRecordingEnded() {
   const char *configIdEnv = std::getenv("FLAGCX_TUNER_CONFIG_ID");
   const int configId = (configIdEnv != NULL) ? std::atoi(configIdEnv) : -1;
@@ -2703,8 +2662,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return (int)flagcxPendingBackendCleanup::instance().retry();
   });
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   py::object dist = py::module::import("torch._C._distributed_c10d");
   auto pg_flagcx = intrusive_ptr_class_<flagcxBackend>(
       m, "ProcessGroupFlagCX",

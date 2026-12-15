@@ -23,7 +23,6 @@ from _build_config import (
     ADAPTOR_MAP,
     ADAPTOR_TO_MAKE_FLAG,
     detect_adaptor,
-    detect_torch_flag,
     torch_cxx_standard,
     get_device_config,
     get_device_rpath_dirs,
@@ -50,7 +49,6 @@ print(f"[flagcx] Using {adaptor} adaptor")
 
 adaptor_flag = ADAPTOR_MAP[adaptor]
 adaptor_make_flag = ADAPTOR_TO_MAKE_FLAG[adaptor]
-torch_flag = detect_torch_flag()
 torch_backend = resolve_torch_backend(adaptor)
 torch_backend_flags = list(torch_backend.compile_flags)
 print(f"[flagcx] Using {torch_backend.name} torch backend")
@@ -298,7 +296,7 @@ if CppExtension is not None:
         sources=sources,
         include_dirs=include_dirs,
         extra_compile_args={
-            "cxx": [adaptor_flag, torch_flag, torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
+            "cxx": [adaptor_flag, torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
             + torch_backend_flags
         },
         extra_link_args=[],

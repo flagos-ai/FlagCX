@@ -121,8 +121,7 @@ Each coalescing region has a host thread owner. Foreign submissions and
 attempts to close that region raise an error. A child exception rolls back
 the region on its owner. The FlagCX batched P2P Python entry dispatches directly
 through the device PG and also rolls back Python-side submission errors.
-Torch 2.4's synchronous list all-gather and barrier call the child Work's
-`wait()` before the outer manager exits. That wait commits the prefix,
+Waiting on a child Work before the outer manager exits commits its prefix,
 including post-copies, then resumes batching. A stream change fences the previous prefix before the next submission. If the
 remaining region is empty its final Work represents the last submitted prefix.
 
@@ -217,7 +216,7 @@ PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
 ```
 
 `test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
-with controlled CUDA and PrivateUse1 DeviceGuards. The host CI runs the NVIDIA fixture on each listed libtorch version,
+with controlled CUDA and PrivateUse1 DeviceGuards. The Torch plugin requires PyTorch 2.9 or later. The host CI runs the NVIDIA fixture on each listed libtorch version,
 the Iluvatar and MetaX fixtures on 2.10 and 2.13, and the Sunrise fixture on
 2.11. Static source checks run once. The hardware workflow expands the eight
 existing vendor runners into 24 versioned jobs. CUDA runs all ten versions;

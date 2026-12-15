@@ -723,11 +723,7 @@ void testLateTimeout(const c10::intrusive_ptr<c10d::HashStore> &store) {
 }
 
 void checkGroupedChild(const c10::intrusive_ptr<c10d::Work> &child) {
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   assert(child);
-#else
-  assert(!child);
-#endif
 }
 void testGroupedBarriers(const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
@@ -865,8 +861,7 @@ void testCoalescingOwnerAndPrefix(
 c10::intrusive_ptr<c10d::Backend>
 backendWithTimeout(const c10::intrusive_ptr<c10d::HashStore> &store,
                    int milliseconds) {
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   c10d::DistributedBackendOptions opts{};
   opts.store = store;
   opts.group_rank = 0;
@@ -1289,12 +1284,10 @@ void testShutdownOpenCollective(
   assert(copy != end && std::any_of(copy + 1, end, [](const std::string &s) {
            return s.rfind("record:", 0) == 0;
          }));
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   for (auto child : {reduced, gathered}) {
     assert(child->wait() && child->isSuccess());
     assert(child->getFuture()->value().toTensorVector().size() == 1);
   }
-#endif
   pg->shutdown();
 
   auto pair = c10::make_intrusive<flagcxBackend>(store, 0, 2);
@@ -1529,16 +1522,7 @@ void testPythonShutdown() {
   std::promise<void> entering;
   status->addCallback([&](c10::ivalue::Future &) { entering.set_value(); });
   auto wrappedWork = py::cast(work);
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   auto pythonStatus = wrappedWork.attr("get_future_result")();
-#else
-  // Older Torch versions expose the Python Future wrapper but lack this Work
-  // method. Use exactly the wrapper the newer Work binding returns.
-  auto pythonStatus =
-      py::hasattr(wrappedWork, "get_future_result")
-          ? wrappedWork.attr("get_future_result")()
-          : py::cast(std::make_shared<torch::jit::PythonFutureWrapper>(status));
-#endif
   auto callback =
       py::module_::import("builtins")
           .attr("eval")("lambda completed: completed.value()", py::dict());
@@ -1816,7 +1800,6 @@ int main(int argc, char **argv) {
   }
   assert(rejectedPool && copies == 0 && currentDevice == 0);
   defaultPool = false;
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   {
     ready = true;
     auto pg = c10::make_intrusive<flagcxBackend>(
@@ -1908,7 +1891,6 @@ int main(int argc, char **argv) {
     currentStream = 17;
     ready = false;
   }
-#endif
   testExecutionTransitions();
   poolIndex = 0;
   auto store = c10::make_intrusive<HashStore>();
@@ -1923,7 +1905,6 @@ int main(int argc, char **argv) {
   assert(!work->isCompleted());
   assert(currentStream == 17);
   assert(work->result().size() == 1);
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   currentStream = 31;
   work->blockCurrentStream();
   assert(currentStream == 31 && !work->isCompleted());
@@ -1932,7 +1913,6 @@ int main(int argc, char **argv) {
     assert(logEntries.back() == "block:31");
   }
   currentStream = 17;
-#endif
   work->synchronize();
   assert(!work->isCompleted());
   auto chained =

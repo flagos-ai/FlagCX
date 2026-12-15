@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools", "wheel", "torch", "packaging", "setuptools_scm>=8"]
+requires = ["setuptools", "wheel", "torch>=2.9", "packaging", "setuptools_scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]

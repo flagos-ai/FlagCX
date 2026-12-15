@@ -14,9 +14,9 @@
 #include <torch/csrc/distributed/c10d/Work.hpp>
 #include <torch/python.h>
 #include <torch/version.h>
-#if TORCH_VERSION_MAJOR > 2 ||                                                 \
-    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9)
-#define FLAGCX_TORCH_MODERN_WORK_API
+#if TORCH_VERSION_MAJOR < 2 ||                                                 \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR < 9)
+#error "The FlagCX Torch backend requires PyTorch 2.9 or later"
 #endif
 
 #include <c10/core/Storage.h>
@@ -69,17 +69,11 @@ public:
   std::exception_ptr exception() const override;
   std::vector<at::Tensor> result() override;
   void synchronize() override;
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   void blockCurrentStream() override;
-#endif
   bool wait(std::chrono::milliseconds timeout =
                 std::chrono::milliseconds(0)) override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
-  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult()
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
-      override
-#endif
-  {
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
     if (submitPrefix_ && !state_->submitted &&
         state_->status() == flagcxExecutionResult::Pending) {
       try {
@@ -114,8 +108,7 @@ class flagcxBackend : public Backend {
 public:
 // TODO: check with all vendors to make sure their torch implementation support
 // backend options
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   struct TuneObjectKey {
     std::string commOp;
     size_t nBytes;
@@ -149,12 +142,8 @@ public:
 #endif
 
   ~flagcxBackend() override;
-#ifdef FLAGCX_TORCH_MODERN_WORK_API
   bool supportsCoalescing() const override { return true; }
   void shutdown() override;
-#else
-  void shutdown();
-#endif
 
   void startCoalescing() override;
   void abortCoalescing();
@@ -245,8 +234,7 @@ public:
   c10::intrusive_ptr<Work> recvAnysource(std::vector<at::Tensor> &tensors,
                                          int tag) override;
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   void checkRecordingEnded();
   void recordTuneObject(flagcxCommOp_t commOp, flagcxDataType_t dataType,
                         size_t count);
@@ -292,8 +280,7 @@ public:
     py::object module = py::module::import("torch.distributed");
     py::object registerBackend =
         module.attr("Backend").attr("register_backend");
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
     registerBackend("flagcx", py::cpp_function(createFlagcxBackend),
                     py::arg("extended_api") = true,
                     py::arg("devices") = py::make_tuple(devName));
@@ -332,8 +319,7 @@ protected:
   std::unique_ptr<flagcxEvent> inputReadyEvent_;
   flagcxDeviceHandle_t devHandle_ = nullptr;
   flagcxComm_t comm_ = nullptr;
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   const c10::intrusive_ptr<Options> options_;
   std::set<TuneObjectKey> tuneObjectSet_;
   // whether we finished recording tuning objects

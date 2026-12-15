@@ -26,6 +26,12 @@ BACKEND_ENV_VARS = {
 
 
 class TorchBackendConfigTest(unittest.TestCase):
+    def test_torch_version_floor_and_compiler_standard(self):
+        with self.assertRaisesRegex(RuntimeError, "PyTorch >= 2.9"):
+            build_config.torch_cxx_standard("2.8.1+vendor")
+        self.assertEqual(build_config.torch_cxx_standard("2.9.0+cu130"), "-std=c++17")
+        self.assertEqual(build_config.torch_cxx_standard("2.13.0.post1+musa20261110"), "-std=c++20")
+
     def clean_environment(self, **values):
         environment = {
             key: value

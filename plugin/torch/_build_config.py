@@ -10,7 +10,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 
-from packaging.version import Version, parse as vparse
+from packaging.version import Version
 
 # ---------------------------------------------------------------------------
 # Adaptor name -> C++ define flag
@@ -201,21 +201,10 @@ def detect_adaptor():
 
 
 def torch_cxx_standard(version):
-    return "-std=c++20" if vparse(version.split("+")[0]).release[:2] >= (2, 12) else "-std=c++17"
-
-
-def detect_torch_flag():
-    """Detect the torch version flag for conditional compilation."""
-    torch_flag = "-DTORCH_VER_LT_250"
-    try:
-        import torch
-        torch_version = vparse(torch.__version__.split("+")[0])
-        if torch_version >= Version("2.5.0"):
-            print("torch version >= 2.5.0, set TORCH_VER_GE_250 flag")
-            torch_flag = "-DTORCH_VER_GE_250"
-    except ImportError:
-        print("Warning: torch not found.")
-    return torch_flag
+    release = Version(version.split("+")[0]).release[:2]
+    if release < (2, 9):
+        raise RuntimeError(f"The FlagCX Torch backend requires PyTorch >= 2.9, found {version}")
+    return "-std=c++20" if release >= (2, 12) else "-std=c++17"
 
 
 def _get_flagos_config():
