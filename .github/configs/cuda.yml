@@ -7,6 +7,7 @@ paths_watch:
   - .github/configs/cuda.yml
   - .github/scripts/set_env/cuda.sh
   - .github/scripts/ci/run_cuda_workload.sh
+  - .github/scripts/ci/run_cuda_traits_toolkits.sh
   - .github/scripts/ci/run_cuda_perf_experimental.sh
   - flagcx/adaptor/device/cuda_adaptor.cc
   - flagcx/adaptor/kernel/nvidia/**/*
@@ -49,7 +50,7 @@ unit_test_suites:
   - device_api
   - device_api_host
   - device_api_unified_ir
-  - device_traits
+  - device_api_traits
   - p2p
   - rma
   - runner

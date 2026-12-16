@@ -54,7 +54,8 @@ flagcxStoreVolatile64Internal(Ptr ptr, uint64_t value) {
 #endif
 }
 
-// Prefer a platform's optimized cooperative copy when available.
+#if !defined(USE_NVIDIA_ADAPTOR)
+// Other platforms use their Intrin entry or the byte-copy baseline.
 template <typename Intrin, typename DstPtr, typename SrcPtr>
 static FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxCoopCopyBytesInternal(DstPtr dst, SrcPtr src, size_t bytes, int rank,
@@ -74,14 +75,21 @@ flagcxCoopCopyBytesInternal(DstPtr dstIn, SrcPtr srcIn, size_t bytes, int rank,
   for (size_t i = (size_t)rank; i < bytes; i += (size_t)size)
     dst[i] = src[i];
 }
+#endif
 
 template <typename DstPtr, typename SrcPtr>
 static FLAGCX_DEVICE_INLINE_DECORATOR void
 flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
                  size_t bytes) {
   flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
+#if defined(USE_NVIDIA_ADAPTOR)
+  DeviceAPI::CoopOps::copyBytes<flagcxDeviceMemoryGlobal,
+                                flagcxDeviceMemoryGlobal>(coop, dst, src,
+                                                          bytes);
+#else
   flagcxCoopCopyBytesInternal<DeviceAPI::Intrin>(
       dst, src, bytes, coop.threadRank(), coop.size(), 0);
+#endif
 }
 
 // DefaultBackend owns the completion-word width.  Other backends retain their

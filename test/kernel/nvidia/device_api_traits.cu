@@ -1,14 +1,16 @@
 /*************************************************************************
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
- * Single-GPU PlatformTraits smoke test. Build with FLAGCX_FORCE_DEFAULT_PATH;
+ * Single-GPU PlatformTraits and unified IR copy test. Uses FLAGCX_FORCE_DEFAULT_PATH;
  * no communicator, network provider, or NIC mapping is used here.
  ************************************************************************/
-#include "device_api/comm_traits.h"
+#include "device_api/flagcx_device_internal.h"
+#include "flagcx_device_wrapper_impl.h"
 
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <string>
 #include <type_traits>
 
 using NvidiaTraits = PlatformTraits<NvidiaPlatform>;
@@ -71,7 +73,7 @@ struct Sum {
 
 FLAGCX_GLOBAL_DECORATOR void
 testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
-           uint32_t *dstSingle, uint32_t *dstLegacy, uint32_t *results,
+           uint32_t *dstSingle, uint32_t *dstBytes, uint32_t *results,
            uint32_t *atomicWord, uint64_t *elapsed) {
   const int lane = NvidiaTraits::Intrin::lane();
   NvidiaTraits::CoopBlock block;
@@ -130,8 +132,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   Ops::copy<uint32_t, Vector4, Vector4, flagcxDeviceMemoryGlobal,
             flagcxDeviceMemoryGlobal>(block, dst, src, 67u);
   Ops::copy(warp, dstWarp, src, 67u);
-  NvidiaTraits::Intrin::coopCopyBytes(dstLegacy, src, 67u * sizeof(uint32_t),
-                                      lane, 32);
+  Ops::copyBytes(warp, dstBytes, src, 67u * sizeof(uint32_t));
   if (lane == 0) {
     Ops::copy(thread, dstThread, src, 67u);
     NvidiaTraits::Intrin::copyBytes(dstSingle, src, 67u * sizeof(uint32_t));
@@ -140,7 +141,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   if (lane < 32 &&
       (dst[lane] != src[lane] || dstWarp[lane] != src[lane] ||
        dstThread[lane] != src[lane] || dstSingle[lane] != src[lane] ||
-       dstLegacy[lane] != src[lane]))
+       dstBytes[lane] != src[lane]))
     results[lane] |= 32u;
 
   uint32_t localCopy = src[lane];
@@ -149,6 +150,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   if (dstThread[lane] != src[lane])
     results[lane] |= 64u;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   FLAGCX_SHARED_DECORATOR uint32_t scratch[32];
   scratch[lane] = uint32_t(lane);
   block.sync();
@@ -166,16 +168,19 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
       Ops::load<uint32_t, Scalar, flagcxDeviceMemoryScratchpad,
                 flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeBlock>(
           thread, &scratch[lane]);
-  uint32_t privateValue = local;
+  if (scratch[lane] != uint32_t(lane + 1) ||
+      sharedAcquire != uint32_t(lane + 1))
+    results[lane] |= 64u;
+#endif
+  uint32_t privateValue = uint32_t(lane);
   Ops::store<uint32_t, Scalar, flagcxDeviceMemoryLocal,
              flagcxDeviceMemoryOrderWeak, flagcxDeviceScopeThread>(
-      thread, &privateValue, local + 2);
+      thread, &privateValue, uint32_t(lane + 2));
   const uint32_t privateRead =
       Ops::load<uint32_t, Scalar, flagcxDeviceMemoryLocal,
                 flagcxDeviceMemoryOrderWeak, flagcxDeviceScopeThread>(
           thread, &privateValue);
-  if (scratch[lane] != uint32_t(lane + 1) ||
-      sharedAcquire != uint32_t(lane + 1) || privateRead != uint32_t(lane + 2))
+  if (privateRead != uint32_t(lane + 2))
     results[lane] |= 64u;
 
   if (lane == 0) {
@@ -202,20 +207,29 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
                   flagcxDeviceLoadIntentImmutable>(thread, src);
     const uint32_t vectorBytes =
         Ops::load<uint32_t, Vector4, flagcxDeviceMemoryGlobal>(thread, src);
+    if (immutable != src[0] || vectorBytes != src[0])
+      results[0] |= 256u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && CUDART_VERSION >= 11040
     const uint32_t noAllocate =
         Ops::load<uint32_t, Scalar, flagcxDeviceMemoryGlobal,
                   flagcxDeviceMemoryOrderRelaxed, flagcxDeviceScopeSystem,
                   flagcxDeviceMemoryAccessKindNormal,
                   flagcxDeviceLoadIntentOrdinary,
                   flagcxDeviceCacheHintNoAllocate>(thread, src);
-    if (immutable != src[0] || vectorBytes != src[0] || noAllocate != src[0])
+    if (noAllocate != src[0])
       results[0] |= 256u;
+#endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     Ops::store<uint32_t, Scalar, flagcxDeviceMemoryGlobal,
                flagcxDeviceMemoryOrderRelaxed>(thread, atomicWord, uint32_t{1});
     if (Ops::load<uint32_t, Scalar, flagcxDeviceMemoryGlobal,
                   flagcxDeviceMemoryOrderAcquire>(thread, atomicWord) != 1u)
       results[0] |= 512u;
+#else
+    *atomicWord = 1u;
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && CUDART_VERSION >= 11040
     Ops::store<uint32_t, Scalar, flagcxDeviceMemoryGlobal,
                flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem,
                flagcxDeviceMemoryAccessKindNormal,
@@ -224,6 +238,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
     if (Ops::load<uint32_t, Scalar, flagcxDeviceMemoryGlobal,
                   flagcxDeviceMemoryOrderAcquire>(thread, atomicWord) != 1u)
       results[0] |= 512u;
+#endif
     if (DeviceAPI::Atomic::fetchAdd(atomicWord, uint32_t{2},
                                     flagcxDeviceMemoryOrderAcqRel) != 1u ||
         DeviceAPI::Atomic::fetchSub(atomicWord, uint32_t{1},
@@ -256,25 +271,175 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   }
 }
 
+enum CopyTestStatus { CopyFailed = -1, CopySkipped = 0, CopyPassed = 1 };
+
+FLAGCX_GLOBAL_DECORATOR void reportCompiledArch(int *arch) {
+#ifdef __CUDA_ARCH__
+  *arch = __CUDA_ARCH__;
+#endif
+}
+
+static bool checkCopyStatus(const char *direction, int status, int arch,
+                            int required, int minToolkit = 0) {
+  if (CUDART_VERSION < minToolkit && status == CopySkipped) {
+    std::printf("SKIP %s: CUDA %d requires %d\n", direction, CUDART_VERSION,
+                minToolkit);
+    return true;
+  }
+  if (status == CopySkipped && arch < required) {
+    std::printf("SKIP %s: compiled arch %d requires %d\n", direction, arch,
+                required);
+    return true;
+  }
+  if (status != CopyPassed || arch < required || CUDART_VERSION < minToolkit) {
+    std::fprintf(stderr, "FAIL %s: status %d compiled arch %d requires %d\n",
+                 direction, status, arch, required);
+    return false;
+  }
+  std::printf("PASS %s (compiled arch %d)\n", direction, arch);
+  return true;
+}
+
 FLAGCX_GLOBAL_DECORATOR void testBulkCopy(uint32_t *dst, int *ran) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
   alignas(16) FLAGCX_SHARED_DECORATOR uint32_t scratch[64];
   const int lane = threadIdx.x;
-  scratch[lane] = uint32_t(lane + 1);
-  scratch[lane + 32] = uint32_t(lane + 33);
+  scratch[lane] = uint32_t(lane + 1001);
+  scratch[lane + 32] = uint32_t(lane + 1033);
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   NvidiaTraits::CoopBlock block;
   block.sync();
-  Ops::AsyncCopyBatch batch;
-  Ops::copyAsync(block, batch, dst, scratch, 64u);
-  Ops::commitAsync(block, batch);
-  Ops::waitAsync(block, batch);
+  if (lane == 0) {
+    // Two requests share one committed group; a zero-byte request is a no-op.
+    NvidiaTraits::Intrin::copyBytesAsync<flagcxDeviceMemoryScratchpad,
+                                         flagcxDeviceMemoryGlobal>(
+        static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), 0);
+    NvidiaTraits::Intrin::copyBytesAsync<flagcxDeviceMemoryScratchpad,
+                                         flagcxDeviceMemoryGlobal>(dst, scratch,
+                                                                   64);
+    NvidiaTraits::Intrin::copyBytesAsync<flagcxDeviceMemoryScratchpad,
+                                         flagcxDeviceMemoryGlobal>(
+        dst + 16, scratch + 16, sizeof(scratch) - 64);
+    NvidiaTraits::Intrin::commitAsync<flagcxDeviceMemoryScratchpad,
+                                      flagcxDeviceMemoryGlobal>();
+    NvidiaTraits::Intrin::waitAsync<flagcxDeviceMemoryScratchpad,
+                                    flagcxDeviceMemoryGlobal>();
+  }
   block.sync();
-  if (threadIdx.x == 0)
-    *ran = 1;
+  const bool firstBatchOk = dst[lane] == uint32_t(lane + 1001) &&
+                            dst[lane + 32] == uint32_t(lane + 1033);
+  if (!__syncthreads_and(firstBatchOk)) {
+    if (lane == 0)
+      *ran = CopyFailed;
+    return;
+  }
+  // Reload the completed output using ordinary async groups, then reuse it as
+  // a bulk-copy source. Each engine has its own commit/wait sequence.
+  scratch[lane] = scratch[lane + 32] = 0;
+  block.sync();
+  Ops::copyBytesAsync<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad>(
+      block, scratch, dst, sizeof(scratch));
+  NvidiaTraits::Intrin::commitAsync<flagcxDeviceMemoryGlobal,
+                                    flagcxDeviceMemoryScratchpad>();
+  NvidiaTraits::Intrin::waitAsync<flagcxDeviceMemoryGlobal,
+                                  flagcxDeviceMemoryScratchpad>();
+  block.sync();
+  const bool reloadOk = scratch[lane] == uint32_t(lane + 1001) &&
+                        scratch[lane + 32] == uint32_t(lane + 1033);
+  if (!__syncthreads_and(reloadOk)) {
+    if (lane == 0)
+      *ran = CopyFailed;
+    return;
+  }
+  scratch[lane] -= 1000;
+  scratch[lane + 32] -= 1000;
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  block.sync();
+  Ops::copyBytesAsync<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal>(
+      block, dst, scratch, sizeof(scratch));
+  if (lane == 0) {
+    NvidiaTraits::Intrin::commitAsync<flagcxDeviceMemoryScratchpad,
+                                      flagcxDeviceMemoryGlobal>();
+    NvidiaTraits::Intrin::waitAsync<flagcxDeviceMemoryScratchpad,
+                                    flagcxDeviceMemoryGlobal>();
+  }
+  block.sync();
+  if (lane == 0)
+    *ran = CopyPassed;
 #else
   (void)dst;
   if (threadIdx.x == 0)
-    *ran = 0;
+    *ran = CopySkipped;
+#endif
+}
+
+constexpr size_t kAsyncLoadMaxBytes = 4112;
+constexpr size_t kAsyncLoadStride = kAsyncLoadMaxBytes + 32;
+
+FLAGCX_GLOBAL_DECORATOR void testAsyncGlobalToShared(const uint8_t *src,
+                                                     int *status,
+                                                     size_t bytes, int mode) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ __align__(16) uint8_t scratch[kAsyncLoadStride];
+  const unsigned rank = threadIdx.x;
+  if (rank == 0)
+    *status = CopyPassed;
+  __syncthreads();
+  for (int phase = 0; phase < 3; ++phase) {
+    for (size_t i = rank; i < kAsyncLoadStride; i += blockDim.x)
+      scratch[i] = 0xa5;
+    __syncthreads();
+    const auto *in =
+        bytes ? src + size_t(phase) * kAsyncLoadStride + 16 : nullptr;
+    auto *out = bytes ? scratch + 16 : nullptr;
+    const bool active = mode < 2 ? rank == 0 : mode == 2 ? rank < 32 : true;
+    if (active) {
+      if (mode == 0) {
+        // Multiple requests share one group; zero bytes permits null pointers.
+        const size_t first = bytes < 16 ? bytes : 16;
+        NvidiaTraits::Intrin::copyBytesAsync<flagcxDeviceMemoryGlobal,
+                                             flagcxDeviceMemoryScratchpad>(
+            out, in, first);
+        if (bytes > first)
+          NvidiaTraits::Intrin::copyBytesAsync<flagcxDeviceMemoryGlobal,
+                                               flagcxDeviceMemoryScratchpad>(
+              out + first, in + first, bytes - first);
+      } else if (mode == 1) {
+        Ops::copyBytesAsync<flagcxDeviceMemoryGlobal,
+                            flagcxDeviceMemoryScratchpad>(
+            NvidiaTraits::CoopThread{}, out, in, bytes);
+      } else if (mode == 2) {
+        Ops::copyBytesAsync<flagcxDeviceMemoryGlobal,
+                            flagcxDeviceMemoryScratchpad>(
+            NvidiaTraits::CoopWarp{}, out, in, bytes);
+      } else {
+        Ops::copyBytesAsync<flagcxDeviceMemoryGlobal,
+                            flagcxDeviceMemoryScratchpad>(
+            NvidiaTraits::CoopBlock{}, out, in, bytes);
+      }
+      // Includes empty groups on ranks with no assigned units.
+      NvidiaTraits::Intrin::commitAsync<flagcxDeviceMemoryGlobal,
+                                        flagcxDeviceMemoryScratchpad>();
+      NvidiaTraits::Intrin::waitAsync<flagcxDeviceMemoryGlobal,
+                                      flagcxDeviceMemoryScratchpad>();
+    }
+    __syncthreads();
+    for (size_t i = rank; i < kAsyncLoadStride; i += blockDim.x) {
+      const uint8_t expected = i >= 16 && i - 16 < bytes
+                                   ? src[size_t(phase) * kAsyncLoadStride + i]
+                                   : uint8_t{0xa5};
+      if (scratch[i] != expected)
+        atomicExch(status, int(CopyFailed));
+    }
+    // Readers finish before the next phase reuses the shared destination.
+    __syncthreads();
+  }
+#else
+  (void)src;
+  (void)bytes;
+  (void)mode;
+  if (threadIdx.x == 0)
+    *status = CopySkipped;
 #endif
 }
 
@@ -424,7 +589,404 @@ static bool cudaOk(cudaError_t result, const char *operation) {
   return false;
 }
 
-int main() {
+// Exercise every pair of address residues, all width boundaries, and strided
+// copies across several CTA iterations. Each case owns a guarded output slot.
+constexpr int kByteCopyStride = 4160;
+constexpr int kByteCopyLengthCount = 21;
+enum ByteCopyMode {
+  ByteCopySingle,
+  ByteCopyThread,
+  ByteCopyWarp,
+  ByteCopyBlock,
+  ByteCopyTile,
+  ByteCopySpan,
+  ByteCopyLanes,
+  ByteCopyAny,
+  ByteCopyElements,
+  ByteCopyWords,
+  ByteCopyExplicitWords,
+  ByteCopyIrThread,
+  ByteCopyIrWarp,
+  ByteCopyIrBlock,
+  ByteCopyModeCount
+};
+constexpr int kByteCopyCases = 16 * 16 * kByteCopyLengthCount;
+
+FLAGCX_GLOBAL_DECORATOR void testByteCopyRanges(const uint8_t *src,
+                                               uint8_t *dst,
+                                               uint32_t *failures,
+                                               ByteCopyMode mode) {
+  const size_t lengths[kByteCopyLengthCount] = {
+      0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 127, 255, 256,
+      257, 1023, 1024, 1031, 4097};
+  int index = blockIdx.x;
+  const int srcOffset = 16 + index % 16;
+  index /= 16;
+  const int dstOffset = 16 + index % 16;
+  index /= 16;
+  const size_t requestedBytes = lengths[index];
+  const size_t bytes =
+      (mode == ByteCopyWords || mode == ByteCopyExplicitWords)
+          ? requestedBytes / sizeof(uint32_t) * sizeof(uint32_t)
+          : requestedBytes;
+  uint8_t *slot = dst + size_t(blockIdx.x) * kByteCopyStride;
+  uint8_t *out = bytes ? slot + dstOffset : nullptr;
+  const uint8_t *in = bytes ? src + srcOffset : nullptr;
+  if (threadIdx.x == 0)
+    failures[blockIdx.x] = 0;
+
+  switch (mode) {
+    case ByteCopySingle:
+      if (threadIdx.x == 0)
+        NvidiaTraits::Intrin::copyBytes(out, in, bytes);
+      break;
+    case ByteCopyThread:
+      if (threadIdx.x == 0)
+        Ops::copyBytes(NvidiaTraits::CoopThread{}, out, in, bytes);
+      break;
+    case ByteCopyWarp:
+      if (threadIdx.x < 32)
+        Ops::copyBytes(NvidiaTraits::CoopWarp{}, out, in, bytes);
+      break;
+    case ByteCopyBlock:
+      Ops::copyBytes(NvidiaTraits::CoopBlock{}, out, in, bytes);
+      break;
+    case ByteCopyTile:
+      if (threadIdx.x < 8)
+        Ops::copyBytes(NvidiaTraits::CoopTile<8>{}, out, in, bytes);
+      break;
+    case ByteCopySpan:
+      if (threadIdx.x < 64)
+        Ops::copyBytes(NvidiaTraits::CoopTileSpan{0, 2, 0}, out, in, bytes);
+      break;
+    case ByteCopyLanes:
+      if (threadIdx.x < 32 && (threadIdx.x & 1) == 0)
+        Ops::copyBytes(NvidiaTraits::CoopLanes{0x55555555u}, out, in, bytes);
+      break;
+    case ByteCopyAny:
+      Ops::copyBytes(NvidiaTraits::CoopAny{NvidiaTraits::CoopBlock{}}, out, in,
+                     bytes);
+      break;
+    case ByteCopyElements:
+      Ops::copy(NvidiaTraits::CoopBlock{}, out, in, bytes);
+      break;
+    case ByteCopyWords:
+      Ops::copy(NvidiaTraits::CoopBlock{}, reinterpret_cast<uint32_t *>(out),
+                reinterpret_cast<const uint32_t *>(in),
+                bytes / sizeof(uint32_t));
+      break;
+    case ByteCopyExplicitWords:
+      Ops::copy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+          NvidiaTraits::CoopBlock{}, reinterpret_cast<uint32_t *>(out),
+          reinterpret_cast<const uint32_t *>(in), bytes / sizeof(uint32_t));
+      break;
+    case ByteCopyIrThread:
+      if (threadIdx.x == 0)
+        flagcxCoopMemcpy(FLAGCX_COOP_THREAD, out, in, bytes);
+      break;
+    case ByteCopyIrWarp:
+      if (threadIdx.x < 32)
+        flagcxCoopMemcpy(FLAGCX_COOP_WARP, out, in, bytes);
+      break;
+    case ByteCopyIrBlock:
+      flagcxCoopMemcpy(FLAGCX_COOP_BLOCK, out, in, bytes);
+      break;
+    default:
+      __trap();
+  }
+  __syncthreads();
+
+  for (size_t i = threadIdx.x; i < kByteCopyStride; i += blockDim.x) {
+    const uint8_t expected =
+        i >= size_t(dstOffset) && i - dstOffset < bytes
+            ? src[srcOffset + i - dstOffset]
+            : uint8_t{0xa5};
+    if (slot[i] != expected)
+      atomicOr(failures + blockIdx.x, 1u);
+  }
+}
+
+static bool checkByteCopyRanges() {
+  uint8_t *src = nullptr, *dst = nullptr;
+  uint32_t *failures = nullptr;
+  if (!cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&src),
+                                kByteCopyStride), "byte-copy source") ||
+      !cudaOk(cudaMalloc(reinterpret_cast<void **>(&dst),
+                         size_t(kByteCopyCases) * kByteCopyStride),
+              "byte-copy destination") ||
+      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&failures),
+                                kByteCopyCases * sizeof(uint32_t)),
+              "byte-copy results")) {
+    cudaFree(src);
+    cudaFree(dst);
+    cudaFree(failures);
+    return false;
+  }
+  for (int i = 0; i < kByteCopyStride; ++i)
+    src[i] = uint8_t(i * 37 + 11);
+  bool ok = true;
+  // Reuse the output allocation across modes to keep peak device memory bounded.
+  for (int mode = 0; mode < ByteCopyModeCount && ok; ++mode) {
+    ok = cudaOk(cudaMemset(dst, 0xa5,
+                           size_t(kByteCopyCases) * kByteCopyStride),
+                "byte-copy sentinels");
+    if (!ok)
+      break;
+    testByteCopyRanges<<<kByteCopyCases, 128>>>(
+        src, dst, failures, static_cast<ByteCopyMode>(mode));
+    ok = cudaOk(cudaDeviceSynchronize(), "testByteCopyRanges");
+    if (!ok)
+      break;
+    for (int i = 0; i < kByteCopyCases; ++i) {
+      if (failures[i]) {
+        std::fprintf(stderr,
+                     "byte copy failed: mode=%d srcOffset=%d dstOffset=%d "
+                     "lengthIndex=%d\n",
+                     mode, 16 + i % 16, 16 + i / 16 % 16, i / 256);
+        ok = false;
+        break;
+      }
+    }
+  }
+  cudaFree(src);
+  cudaFree(dst);
+  cudaFree(failures);
+  return ok;
+}
+
+constexpr int kSpaceCopyStride = 320;
+constexpr int kSpaceCopyLengthCount = 21;
+constexpr int kSpaceCopyCases = 16 * 16 * kSpaceCopyLengthCount;
+
+template <flagcxDeviceMemorySpace_t SrcSpace,
+          flagcxDeviceMemorySpace_t DstSpace, bool Cooperative>
+FLAGCX_GLOBAL_DECORATOR void testSpaceCopies(uint8_t *globalSrc,
+                                             uint8_t *globalDst,
+                                             uint32_t *failures, int mode) {
+  const size_t lengths[kSpaceCopyLengthCount] = {
+      0,  1,  2,  3,  7,  8,   9,   15,  16,  17, 31,
+      32, 33, 63, 64, 65, 127, 128, 129, 255, 257};
+  __shared__ __align__(16) uint8_t sharedSrc[kSpaceCopyStride];
+  __shared__ __align__(16) uint8_t sharedDst[kSpaceCopyStride];
+  alignas(16) uint8_t localSrc[kSpaceCopyStride];
+  alignas(16) uint8_t localDst[kSpaceCopyStride];
+  uint8_t *src = SrcSpace == flagcxDeviceMemoryGlobal
+                     ? globalSrc + size_t(blockIdx.x) * kSpaceCopyStride
+                 : SrcSpace == flagcxDeviceMemoryScratchpad ? sharedSrc
+                                                            : localSrc;
+  uint8_t *dst = DstSpace == flagcxDeviceMemoryGlobal
+                     ? globalDst + size_t(blockIdx.x) * kSpaceCopyStride
+                 : DstSpace == flagcxDeviceMemoryScratchpad ? sharedDst
+                                                            : localDst;
+  const size_t srcOffset = 16 + blockIdx.x % 16;
+  const size_t dstOffset = 16 + blockIdx.x / 16 % 16;
+  const size_t bytes = lengths[blockIdx.x / 256];
+  for (size_t i = threadIdx.x; i < kSpaceCopyStride; i += blockDim.x) {
+    src[i] = uint8_t(i * 37 + 11);
+    dst[i] = 0xa5;
+  }
+  if (threadIdx.x == 0)
+    failures[blockIdx.x] = 0;
+  __syncthreads();
+  auto out = bytes ? dst + dstOffset : nullptr;
+  const auto in = bytes ? src + srcOffset : nullptr;
+  using Group = typename std::conditional<Cooperative, NvidiaTraits::CoopBlock,
+                                          NvidiaTraits::CoopThread>::type;
+  if (Cooperative) {
+    if (mode == 0)
+      Ops::copyBytes<SrcSpace, DstSpace>(Group{}, out, in, bytes);
+    else
+      Ops::copyBytes(Group{}, out, in, bytes);
+  } else {
+    switch (mode) {
+      case 0:
+        NvidiaTraits::Intrin::copyBytes<SrcSpace, DstSpace>(out, in, bytes);
+        break;
+      case 1:
+        NvidiaTraits::Intrin::copyBytes(out, in, bytes);
+        break;
+      case 2:
+        Ops::copyBytes<SrcSpace, DstSpace>(NvidiaTraits::CoopThread{}, out, in,
+                                           bytes);
+        break;
+      case 3:
+        Ops::copyBytes(NvidiaTraits::CoopThread{}, out, in, bytes);
+        break;
+      case 4:
+        Ops::copy<SrcSpace, DstSpace>(NvidiaTraits::CoopThread{}, out, in,
+                                      bytes);
+        break;
+      case 5:
+        Ops::copy(NvidiaTraits::CoopThread{}, out, in, bytes);
+        break;
+    }
+  }
+  __syncthreads();
+  for (size_t i = threadIdx.x; i < kSpaceCopyStride; i += blockDim.x) {
+    const uint8_t expected =
+        i >= dstOffset && i - dstOffset < bytes
+            ? uint8_t((srcOffset + i - dstOffset) * 37 + 11)
+            : uint8_t{0xa5};
+    if (dst[i] != expected || src[i] != uint8_t(i * 37 + 11))
+      atomicOr(failures + blockIdx.x, 1u);
+  }
+}
+
+template <flagcxDeviceMemorySpace_t SrcSpace,
+          flagcxDeviceMemorySpace_t DstSpace>
+static bool checkSpacePair(uint8_t *src, uint8_t *dst, uint32_t *failures) {
+  constexpr bool blockCopy = SrcSpace != flagcxDeviceMemoryLocal &&
+                             DstSpace != flagcxDeviceMemoryLocal;
+  for (int mode = 0; mode < (blockCopy ? 8 : 6); ++mode) {
+    if (mode < 6) {
+      testSpaceCopies<SrcSpace, DstSpace, false>
+          <<<kSpaceCopyCases, 1>>>(src, dst, failures, mode);
+    } else {
+      testSpaceCopies<SrcSpace, DstSpace, blockCopy>
+          <<<kSpaceCopyCases, 128>>>(src, dst, failures, mode - 6);
+    }
+    if (!cudaOk(cudaDeviceSynchronize(), "testSpaceCopies"))
+      return false;
+    for (int i = 0; i < kSpaceCopyCases; ++i) {
+      if (failures[i]) {
+        std::fprintf(stderr,
+                     "space copy failed: src=%d dst=%d mode=%d case=%d\n",
+                     int(SrcSpace), int(DstSpace), mode, i);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool checkMemorySpaceCopies() {
+  uint8_t *src = nullptr, *dst = nullptr;
+  uint32_t *failures = nullptr;
+  const size_t bytes = size_t(kSpaceCopyCases) * kSpaceCopyStride;
+  bool ok = cudaOk(cudaMalloc(reinterpret_cast<void **>(&src), bytes),
+                   "space-copy source") &&
+            cudaOk(cudaMalloc(reinterpret_cast<void **>(&dst), bytes),
+                   "space-copy destination") &&
+            cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&failures),
+                                     kSpaceCopyCases * sizeof(uint32_t)),
+                   "space-copy results");
+  if (ok) {
+    ok = ok && checkSpacePair<flagcxDeviceMemoryLocal, flagcxDeviceMemoryLocal>(
+                   src, dst, failures);
+    ok = ok &&
+         checkSpacePair<flagcxDeviceMemoryLocal, flagcxDeviceMemoryScratchpad>(
+             src, dst, failures);
+    ok =
+        ok && checkSpacePair<flagcxDeviceMemoryLocal, flagcxDeviceMemoryGlobal>(
+                  src, dst, failures);
+    ok = ok &&
+         checkSpacePair<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryLocal>(
+             src, dst, failures);
+    ok = ok && checkSpacePair<flagcxDeviceMemoryScratchpad,
+                              flagcxDeviceMemoryScratchpad>(src, dst, failures);
+    ok = ok &&
+         checkSpacePair<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal>(
+             src, dst, failures);
+    ok =
+        ok && checkSpacePair<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryLocal>(
+                  src, dst, failures);
+    ok = ok &&
+         checkSpacePair<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad>(
+             src, dst, failures);
+    ok = ok &&
+         checkSpacePair<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+             src, dst, failures);
+  }
+  cudaFree(src);
+  cudaFree(dst);
+  cudaFree(failures);
+  return ok;
+}
+
+static bool checkAsyncGlobalToShared(int arch) {
+  uint8_t *src = nullptr;
+  int *status = nullptr;
+  const size_t allocation = 3 * kAsyncLoadStride;
+  bool ok =
+      cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&src), allocation),
+             "async-load source") &&
+      cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&status),
+                               sizeof(int)),
+             "async-load results");
+  if (ok) {
+    for (size_t i = 0; i < allocation; ++i)
+      src[i] = uint8_t(i * 37 + i / kAsyncLoadStride * 19 + 11);
+    const size_t lengths[] = {0,   16,   32,   64,
+                              256, 2048, 4096, kAsyncLoadMaxBytes};
+    for (int mode = 0; mode < 4 && ok; ++mode) {
+      for (const size_t bytes : lengths) {
+        *status = CopyFailed;
+        testAsyncGlobalToShared<<<1, 128>>>(src, status, bytes, mode);
+        ok = cudaOk(cudaDeviceSynchronize(), "testAsyncGlobalToShared");
+        if (ok && (*status != CopyPassed || arch < 800)) {
+          if (*status == CopySkipped && arch < 800) {
+            cudaFree(src);
+            cudaFree(status);
+            return checkCopyStatus("Global -> Scratchpad", CopySkipped, arch,
+                                   800);
+          }
+          std::fprintf(stderr, "async load failed: mode=%d bytes=%zu\n", mode,
+                       bytes);
+          ok = false;
+        }
+        if (!ok)
+          break;
+      }
+    }
+    for (size_t i = 0; i < allocation && ok; ++i)
+      ok = src[i] == uint8_t(i * 37 + i / kAsyncLoadStride * 19 + 11);
+  }
+  cudaFree(src);
+  cudaFree(status);
+  return ok && checkCopyStatus("Global -> Scratchpad", CopyPassed, arch, 800);
+}
+
+// Use the same group type with one or multiple participants. Each thread owns
+// its local value and a distinct global slot, even in the rejection case.
+__global__ void localBlockCopy(uint32_t *words, bool shaped) {
+  const unsigned rank = threadIdx.x;
+  constexpr auto local = flagcxDeviceMemoryLocal;
+  constexpr auto global = flagcxDeviceMemoryGlobal;
+  uint32_t value = 17;
+  if (shaped) {
+    Ops::copy<uint32_t, Scalar, Scalar, global, local>(
+        NvidiaTraits::CoopBlock{}, &value, words + rank, 1);
+    words[rank] = value + 1;
+  } else {
+    Ops::copyBytes<local, global>(NvidiaTraits::CoopBlock{}, words + rank,
+                                  &value, sizeof(value));
+  }
+}
+
+static bool checkLocalBlockRejection(bool shaped) {
+  uint32_t *words = nullptr;
+  if (!cudaOk(cudaMallocManaged(&words, 32 * sizeof(*words)),
+              "local copy buffer"))
+    return false;
+  for (int i = 0; i < 32; ++i)
+    words[i] = 42;
+  localBlockCopy<<<1, 1>>>(words, shaped);
+  if (!cudaOk(cudaDeviceSynchronize(), "single-thread local copy") ||
+      words[0] != (shaped ? 43u : 17u))
+    return false;
+
+  localBlockCopy<<<1, 32>>>(words, shaped);
+  if (!cudaOk(cudaGetLastError(), "multi-thread local copy launch"))
+    return false;
+  const cudaError_t status = cudaDeviceSynchronize();
+  if (status == cudaErrorIllegalInstruction || status == cudaErrorLaunchFailure)
+    return true;
+  std::fprintf(stderr, "Expected local copy to trap, got %s\n",
+               cudaGetErrorString(status));
+  return false;
+}
+
+int main(int argc, char **argv) {
   int count = 0;
   if (!cudaOk(cudaGetDeviceCount(&count), "cudaGetDeviceCount") || count == 0)
     return 77;
@@ -432,9 +994,34 @@ int main() {
   if (!cudaOk(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties"))
     return 1;
 
+  if (argc == 2 && std::strcmp(argv[1], "--device-cc") == 0) {
+    std::printf("%d\n", prop.major * 10 + prop.minor);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--reject-local-bytes") == 0)
+    return checkLocalBlockRejection(false) ? 0 : 1;
+  if (argc == 2 && std::strcmp(argv[1], "--reject-local-shaped") == 0)
+    return checkLocalBlockRejection(true) ? 0 : 1;
+  int *arch = nullptr;
+  if (!cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&arch), sizeof(int)),
+              "compiled arch"))
+    return 1;
+  reportCompiledArch<<<1, 1>>>(arch);
+  if (!cudaOk(cudaDeviceSynchronize(), "reportCompiledArch"))
+    return 1;
+  const int compiledArch = *arch;
+  cudaFree(arch);
+  std::printf("GPU %s sm_%d%d, kernel __CUDA_ARCH__=%d\n", prop.name,
+              prop.major, prop.minor, compiledArch);
+  if (argc == 2 && std::to_string(compiledArch) != argv[1])
+    return 1;
+  if (!checkAsyncGlobalToShared(compiledArch) || !checkByteCopyRanges() ||
+      !checkMemorySpaceCopies())
+    return 1;
+
   uint32_t *src = nullptr, *dst = nullptr, *dstWarp = nullptr;
   uint32_t *dstThread = nullptr, *dstSingle = nullptr;
-  uint32_t *dstLegacy = nullptr, *results = nullptr, *atomicWord = nullptr;
+  uint32_t *dstBytes = nullptr, *results = nullptr, *atomicWord = nullptr;
   uint64_t *elapsed = nullptr;
   int *bulkRan = nullptr;
   uint8_t *bytes8 = nullptr;
@@ -455,7 +1042,7 @@ int main() {
               "thread allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstSingle), bytes),
               "single allocation") ||
-      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstLegacy), bytes),
+      !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstBytes), bytes),
               "legacy allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&results),
                                 32 * sizeof(uint32_t)),
@@ -498,7 +1085,7 @@ int main() {
   std::memset(dstWarp, 0, bytes);
   std::memset(dstThread, 0, bytes);
   std::memset(dstSingle, 0, bytes);
-  std::memset(dstLegacy, 0, bytes);
+  std::memset(dstBytes, 0, bytes);
   std::memset(results, 0, 32 * sizeof(uint32_t));
   *atomicWord = 0;
   *elapsed = 0;
@@ -519,7 +1106,7 @@ int main() {
     blocks32[0].words[i] = uint32_t(0x01020304u + i * 0x10101010u);
   formatRan[0] = formatRan[1] = 0;
 
-  testTraits<<<1, 32>>>(src, dst, dstWarp, dstThread, dstSingle, dstLegacy,
+  testTraits<<<1, 32>>>(src, dst, dstWarp, dstThread, dstSingle, dstBytes,
                         results, atomicWord, elapsed);
   if (!cudaOk(cudaDeviceSynchronize(), "testTraits"))
     return 1;
@@ -531,7 +1118,7 @@ int main() {
   }
   for (int i = 0; i < 67; ++i) {
     if (dst[i] != src[i] || dstWarp[i] != src[i] || dstThread[i] != src[i] ||
-        dstSingle[i] != src[i] || dstLegacy[i] != src[i]) {
+        dstSingle[i] != src[i] || dstBytes[i] != src[i]) {
       std::fprintf(stderr, "copy failed at element %d\n", i);
       return 1;
     }
@@ -561,7 +1148,7 @@ int main() {
   }
 #if __CUDACC_VER_MAJOR__ > 12 ||                                               \
     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 3)
-  if (prop.major >= 7 && !formatRan[0]) {
+  if (compiledArch >= 700 && !formatRan[0]) {
     std::fputs("Bulk16 PTX path unexpectedly skipped\n", stderr);
     return 1;
   }
@@ -579,7 +1166,7 @@ int main() {
   }
 #if __CUDACC_VER_MAJOR__ > 12 ||                                               \
     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9)
-  if (prop.major >= 10 && !formatRan[1]) {
+  if (compiledArch >= 1000 && !formatRan[1]) {
     std::fputs("Bulk32 PTX path unexpectedly skipped\n", stderr);
     return 1;
   }
@@ -596,18 +1183,20 @@ int main() {
     std::puts("Bulk32 PTX test skipped: target or toolkit lacks 32B vectors");
   }
 
-#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 12
-  if (prop.major >= 9) {
-    testBulkCopy<<<1, 32>>>(dst, bulkRan);
-    if (!cudaOk(cudaDeviceSynchronize(), "testBulkCopy"))
-      return 1;
-    if (*bulkRan) {
-      for (int i = 0; i < 64; ++i)
-        if (dst[i] != uint32_t(i + 1))
-          return 1;
-    }
+  *bulkRan = CopyFailed;
+  testBulkCopy<<<1, 32>>>(dst, bulkRan);
+  if (!cudaOk(cudaDeviceSynchronize(), "testBulkCopy"))
+    return 1;
+  if (*bulkRan == CopyPassed) {
+    for (int i = 0; i < 64; ++i)
+      if (dst[i] != uint32_t(i + 1))
+        *bulkRan = CopyFailed;
   }
-  if (prop.major >= 10) {
+  if (!checkCopyStatus("Scratchpad -> Global", *bulkRan, compiledArch, 900,
+                       12000))
+    return 1;
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 12
+  if (compiledArch >= 1000) {
     *bulkRan = 0;
     testAsyncStore<<<1, 32>>>(atomicWord, bulkRan);
     if (!cudaOk(cudaDeviceSynchronize(), "testAsyncStore"))
@@ -622,7 +1211,7 @@ int main() {
   cudaFree(dstWarp);
   cudaFree(dstThread);
   cudaFree(dstSingle);
-  cudaFree(dstLegacy);
+  cudaFree(dstBytes);
   cudaFree(results);
   cudaFree(atomicWord);
   cudaFree(elapsed);

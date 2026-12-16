@@ -58,7 +58,8 @@ jobs:
     name: ${{ needs.load_config.outputs.display_name }} / ${{ matrix.suite }}
     needs: load_config
     if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'
-    timeout-minutes: ${{ inputs.cpp_coverage && 65 || 50 }}
+    # Allow the normal suite budget plus four sequential 30-minute toolkit checks.
+    timeout-minutes: ${{ inputs.cpp_coverage && 65 || (inputs.platform == 'cuda' && matrix.suite == 'device_api_traits' && 170) || 50 }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,6 +128,7 @@ jobs:
           printf 'checkout=%s submodules=%s\n' "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" >> "$FLAGCX_CI_LOG_DIR/checkout.log"
 
       - name: Check Docker
+        id: docker
         shell: bash
         run: |
           docker version
@@ -152,6 +154,20 @@ jobs:
           FLAGCX_CI_CONTAINER_NAME: flagcx-unit-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.platform }}-${{ matrix.suite }}
         run: |
           docker container rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+
+      - name: Compile CUDA toolkit variants
+        id: toolkits
+        if: ${{ !cancelled() && inputs.platform == 'cuda' && matrix.suite == 'device_api_traits' && !inputs.cpp_coverage && steps.docker.outcome == 'success' }}
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_cuda_traits_toolkits.sh"
+
+      - name: Cleanup CUDA toolkit containers
+        if: ${{ always() && steps.toolkits.outcome && steps.toolkits.outcome != 'skipped' }}
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_cuda_traits_toolkits.sh" cleanup
 
       - name: Upload test attempt logs
         if: always()
