@@ -40,6 +40,9 @@ export FLAGCX_CI_PLATFORM="${FLAGCX_CI_PLATFORM:-$platform_from_script}"
 # hook functions without unsafe string evaluation.
 # shellcheck source=/dev/null
 source "$SET_ENV_SCRIPT"
+if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == cuda ]]; then
+  FLAGCX_CI_BUILD_TEST_TIMEOUT=${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:-$FLAGCX_CI_BUILD_TEST_TIMEOUT}
+fi
 
 # Keep one complete transcript per suite. Individual timeout wrappers also
 # write attempt logs; this aggregate captures direct MPI/runner invocations

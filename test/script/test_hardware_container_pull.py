@@ -3,9 +3,11 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -15,13 +17,27 @@ REGISTRY_TIMEOUT = (
     "net/http: request canceled while waiting for connection "
     "(Client.Timeout exceeded while awaiting headers)"
 )
-FAKE_COMMAND = """import json, os, pathlib, signal, sys
+FAKE_COMMAND = """import json, os, pathlib, signal, subprocess, sys, time
 root = pathlib.Path(os.environ['FAKE_ROOT'])
 command = pathlib.Path(sys.argv[0]).name
 with (root / 'calls.jsonl').open('a') as log:
     log.write(json.dumps([command, *sys.argv[1:]]) + '\\n')
 if command == 'sleep':
     sys.exit(0)
+if command == 'timeout':
+    arguments = sys.argv[1:]
+    if arguments[-3:-1] == ['docker', 'pull']:
+        docker = pathlib.Path(sys.argv[0]).with_name('docker')
+        result = subprocess.run([str(docker), *arguments[-2:]])
+        counter = root / 'timeout-pull-count'
+        attempt = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(attempt + 1))
+        statuses = json.loads(os.environ['TIMEOUT_PULL_STATUSES'])
+        if attempt < len(statuses):
+            time.sleep(float(os.environ['TIMEOUT_PULL_DELAY']))
+            sys.exit(statuses[attempt])
+        sys.exit(result.returncode)
+    os.execv(os.environ['REAL_TIMEOUT'], [os.environ['REAL_TIMEOUT'], *arguments])
 if command == 'id':
     print(os.environ['LOG_TEST_UID' if sys.argv[1] == '-u' else 'LOG_TEST_GID'])
     sys.exit(0)
@@ -50,7 +66,8 @@ elif sys.argv[1:3] == ['container', 'ls'] and os.environ['CONTAINER_PRESENT'] ==
 
 
 class HardwareContainerPullTest(unittest.TestCase):
-    def run_container(self, errors=(), workload_status=0, *, restore_status=0,
+    def run_container(self, errors=(), workload_status=0, *, timeout_pull_statuses=(),
+                      workload_deadline=None, timeout_pull_delay=0, restore_status=0,
                       cleanup_status=0, container_present=True, owner=None,
                       workload_signal="", log_directory=None, workload="unittest",
                       environment_overrides=None):
@@ -58,15 +75,18 @@ class HardwareContainerPullTest(unittest.TestCase):
             root = Path(directory)
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            for name in ("docker", "sleep", "id"):
+            for name in ("docker", "sleep", "id", "timeout"):
                 command = bin_dir / name
                 command.write_text(f"#!{sys.executable}\n" + FAKE_COMMAND)
                 command.chmod(0o755)
             environment = os.environ.copy()
             environment.update(
                 PATH=f"{bin_dir}:{environment['PATH']}",
+                REAL_TIMEOUT=shutil.which("timeout"),
                 FAKE_ROOT=str(root),
                 PULL_ERRORS=json.dumps(errors),
+                TIMEOUT_PULL_STATUSES=json.dumps(timeout_pull_statuses),
+                TIMEOUT_PULL_DELAY=str(timeout_pull_delay),
                 WORKLOAD_STATUS=str(workload_status),
                 RESTORE_STATUS=str(restore_status),
                 CLEANUP_STATUS=str(cleanup_status),
@@ -82,6 +102,8 @@ class HardwareContainerPullTest(unittest.TestCase):
             )
             environment.update(environment_overrides or {})
             workload_args = [workload, "device_api"] if workload == "unittest" else [workload]
+            if workload_deadline is not None:
+                environment["FLAGCX_CI_WORKLOAD_DEADLINE"] = str(workload_deadline)
             result = subprocess.run(
                 ["bash", "-c", 'export TEST_CONTAINER_LAUNCHER_PID=$$; exec bash "$@"',
                  "container-launcher", str(SCRIPT), "cuda", *workload_args],
@@ -128,6 +150,33 @@ class HardwareContainerPullTest(unittest.TestCase):
         self.assertEqual(sum(call[:3] == ["docker", "container", "run"] for call in calls), 1)
         self.assertIn("::warning::Image pull attempt 1/3 failed", result.stderr)
         self.assertIn("succeeded on attempt 2/3", summary)
+
+    def test_silent_timeout_retries_and_succeeds(self):
+        result, calls, logs, summary = self.run_container(timeout_pull_statuses=[124])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(logs["image-pull-attempt-1.log"], "")
+        self.assertIn(["sleep", "5"], calls)
+        self.assertIn("succeeded on attempt 2/3", summary)
+
+    def test_deadline_limited_timeout_records_summary_without_sleeping(self):
+        result, calls, logs, summary = self.run_container(
+            timeout_pull_statuses=[124], workload_deadline=time.time() + 3)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(len(logs), 1)
+        self.assertFalse(any(call[0] == "sleep" for call in calls))
+        self.assertNotIn("retrying in", result.stderr)
+        self.assertIn("workload budget too short to retry", summary)
+
+    def test_pull_consumes_remaining_budget(self):
+        result, calls, logs, summary = self.run_container(
+            timeout_pull_statuses=[124], workload_deadline=time.time() + 3,
+            timeout_pull_delay=3)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(len(logs), 1)
+        self.assertFalse(any(call[0] == "sleep" for call in calls))
+        self.assertNotIn("retrying in", result.stderr)
+        self.assertIn("workload budget exhausted", summary)
 
     def test_persistent_registry_outage_fails_without_starting_a_container(self):
         result, calls, logs, summary = self.run_container([REGISTRY_TIMEOUT] * 3)
