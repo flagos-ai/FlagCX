@@ -9,6 +9,10 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=nvidia
 
+# CUDA 13 compiles several device API targets for every supported architecture.
+: "${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:=20m}"
+export FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT
+
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
 # The FlagScale training image ships a launcher wrapper that passes "$@" as a
