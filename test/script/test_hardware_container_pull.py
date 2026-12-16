@@ -127,6 +127,7 @@ class HardwareContainerPullTest(unittest.TestCase):
         controls = {"FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES": "128M"}
         controls.update({f"FLAGCX_CI_{name}_SLICED_AR_MAX_BYTES": "32M"
                          for name in ("CUDA", "HYGON", "PPU", "MUSA", "METAX")})
+        controls["FLAGCX_CI_METAX_SLICED_AR_MPI_TIMEOUT"] = "45m"
         for workload in ("unittest", "perf", "perf-test-experimental"):
             with self.subTest(workload=workload):
                 result, calls, logs, summary = self.run_container(

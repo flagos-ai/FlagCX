@@ -138,8 +138,12 @@ jobs:
               comment:$comment, is_pull_request:$is_pull_request, selection:$selection,
               repository:$repository, ref:$ref, level:$level}' > "$context_file"
 
-          ruby .github/scripts/common/resolve_ci_matrix.rb \
-            .github/configs "$context_file"
+          resolver=.github/scripts/common/resolve_ci_matrix.rb
+          if [[ -f "$resolver" ]]; then
+            ruby "$resolver" .github/configs "$context_file"
+          else
+            ruby .github/scripts/ci/resolve_ci_matrix.rb .github/configs "$context_file"
+          fi
 
       - name: Archive CI plan
         if: always()

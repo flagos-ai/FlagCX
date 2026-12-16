@@ -29,6 +29,14 @@ def enabled_platform_or_matrix(platform):
 
 
 class CiMatrixRoutingTest(unittest.TestCase):
+    def test_flagcicd_catalog_tracks_service_group_and_partial_gates(self):
+        catalog = yaml.safe_load((REPO_ROOT / ".flagcicd/project.yaml").read_text())
+        groups = {group["name"]: group for group in catalog["test_groups"]}
+        self.assertEqual(groups["service"]["execution_group"], "service")
+        self.assertIn("test/unittest/service/", groups["service"]["paths"])
+        for stage in ("branch", "nightly", "manual"):
+            self.assertIn("partial", catalog["gate_policy"][stage]["required_plan_status"])
+
     def test_musa_alias_routes_to_mthreads(self):
         for context in (
             {"event_name": "pull_request", "labels": ["platform:musa"]},

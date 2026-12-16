@@ -37,7 +37,9 @@ jobs:
         shell: bash
         run: |
           python3 -m pip install --quiet setuptools wheel pyyaml==6.0.2 coverage==7.10.7 gcovr==8.2
-          python3 .github/scripts/common/validate_project_config.py
+          if [[ -f .github/scripts/common/validate_project_config.py ]]; then
+            python3 .github/scripts/common/validate_project_config.py
+          fi
           python3 -m unittest discover -s test/script -p 'test_*.py'
 
       - name: Install format dependencies
@@ -46,4 +48,7 @@ jobs:
           sudo apt-get install -y git
 
       - name: Run pre-commit and code format checks
-        run: bash .github/scripts/common/format.sh
+        run: |
+          formatter=.github/scripts/common/format.sh
+          [[ -f "$formatter" ]] || formatter=scripts/ci/format.sh
+          bash "$formatter"

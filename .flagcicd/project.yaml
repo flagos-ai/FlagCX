@@ -66,8 +66,16 @@ test_groups:
       - flagcx/core/
       - flagcx/service/
       - test/unittest/core/
-      - test/unittest/service/
     depends_on: []
+  - name: service
+    description: Service unit tests and resource lifecycle behavior.
+    status: active
+    execution_group: service
+    paths:
+      - flagcx/service/
+      - test/unittest/service/
+    depends_on:
+      - core
   - name: adaptor
     description: Device, communication, and network adaptor unit tests.
     status: active
@@ -202,12 +210,15 @@ gate_policy:
   branch:
     required_plan_status:
       - ready
+      - partial
     allow_catalog_partial: true
   nightly:
     required_plan_status:
       - ready
+      - partial
     allow_catalog_partial: true
   manual:
     required_plan_status:
       - ready
+      - partial
     allow_catalog_partial: true

@@ -81,35 +81,59 @@ jobs:
 
       - name: Load CUDA configuration
         id: cuda
-        run: ruby .github/scripts/common/load_platform_config.rb cuda
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" cuda
 
       - name: Load MetaX configuration
         id: metax
-        run: ruby .github/scripts/common/load_platform_config.rb metax
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" metax
 
       - name: Load Iluvatar configuration
         id: iluvatar
-        run: ruby .github/scripts/common/load_platform_config.rb iluvatar
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" iluvatar
 
       - name: Load Hygon configuration
         id: hygon
-        run: ruby .github/scripts/common/load_platform_config.rb hygon
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" hygon
 
       - name: Load PPU configuration
         id: ppu
-        run: ruby .github/scripts/common/load_platform_config.rb ppu
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" ppu
 
       - name: Load Mthreads configuration
         id: mthreads
-        run: ruby .github/scripts/common/load_platform_config.rb mthreads
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" mthreads
 
       - name: Load Ascend configuration
         id: ascend
-        run: ruby .github/scripts/common/load_platform_config.rb ascend
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" ascend
 
       - name: Load KunlunXin configuration
         id: kunlunxin
-        run: ruby .github/scripts/common/load_platform_config.rb kunlunxin
+        run: |
+          loader=.github/scripts/common/load_platform_config.rb
+          [[ -f "$loader" ]] || loader=.github/scripts/ci/load_platform_config.rb
+          ruby "$loader" kunlunxin
 
   perf-test-experimental-cuda:
     if: contains(fromJSON(inputs.platforms), 'cuda')

@@ -68,7 +68,8 @@ if [[ "$workload" == perf-test-experimental ]]; then
   for sweep_var in FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES \
       FLAGCX_CI_CUDA_SLICED_AR_MAX_BYTES FLAGCX_CI_HYGON_SLICED_AR_MAX_BYTES \
       FLAGCX_CI_PPU_SLICED_AR_MAX_BYTES FLAGCX_CI_MUSA_SLICED_AR_MAX_BYTES \
-      FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES; do
+      FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES \
+      FLAGCX_CI_METAX_SLICED_AR_MPI_TIMEOUT; do
     if [[ -n "${!sweep_var:-}" ]]; then
       docker_args+=(--env "$sweep_var")
     fi

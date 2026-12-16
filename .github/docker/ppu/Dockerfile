@@ -1,4 +1,4 @@
-ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0@sha256:ae1efdf687406f859ced6828662e5105f8ce4423283acb7d57000831130d1ff5
+ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-dev/flagcx-thead-ppu2.2.1:2.3.0-20261202-unicm-ea7ad245@sha256:ea7ad245e2e7c4f9dd2f1bfaedaec910b5a033691b0b73cbbe55255aeda2dc34
 FROM ${BUILD_BASE_IMAGE} AS base
 ENV PYTHONPATH=/opt/triton
 ARG FLAGCX_REVISION=unknown
