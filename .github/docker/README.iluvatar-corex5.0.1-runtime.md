@@ -20,5 +20,8 @@ configuration: adaptor, core, device_api, device_api_host,
 device_api_unified_ir, p2p, rma, runner, service and symmem. Each suite compiles
 and tests the checked-out C++ source; the installed Python wheel is retained.
 The existing CI filters and capability skips remain in effect.
-The hardware configuration selects four idle devices after bounded context probes and requires
-an active RDMA HCA and the device access specified in the platform YAML.
+The hardware configuration preserves the runner's four-device
+`CUDA_VISIBLE_DEVICES` allocation, defaulting to `4,5,14,15` only when unset.
+The first two and last two devices form the simulated MPI nodes; PXN uses the
+full allocation. No device health selector substitutes other GPUs. An active
+RDMA HCA and the device access specified in the platform YAML are required.

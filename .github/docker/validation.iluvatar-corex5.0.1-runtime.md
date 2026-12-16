@@ -74,13 +74,13 @@ on a compatible driver and is not claimed fixed by the version check.
 
 
 
-## Verified selection fix (2026-12-07)
+## Historical selection experiment (2026-12-07; removed 2026-12-16)
 
 The hardcoded 4,5,14,15 selection and the unconditional rejection of host
 5.0.0 have been removed. The earlier claim that a driver upgrade was required
 was too broad: on u121, the same image and host driver run healthy devices.
-Preparation now selects four idle devices after bounded context and allocation
-probes, and carries those indices into MPI node pairs and PXN.
+At that time, preparation selected four idle devices after bounded context and
+allocation probes, carrying those indices into MPI node pairs and PXN.
 
 On u121, with the unchanged 5.0.0 host driver, the final script was tested with
 candidate scope 4,8,9,10,11. Physical GPU 4 failed its context probe; selection
@@ -97,3 +97,13 @@ Evidence on u121: /data/flagcx-runtime-fix-20261207/selection-skip4.log and
 selection-skip4.exit (0). This validates the initialization/configuration fix.
 A full GitHub hardware CI run, including heterogeneous performance and Torch
 communication, remains required; these are not claimed passed by this follow-up.
+
+## Review correction (2026-12-16)
+
+The dynamic selector and its driver-version helper have been removed. The runner's
+explicit four-device allocation is passed into Docker and used unchanged by all
+workloads, MPI node pairs and PXN. When unset, the original `4,5,14,15` topology
+is retained. Empty or malformed allocations fail instead of selecting other GPUs.
+The original workload assertions, all ten unit suites, and Perf/Torch filters
+are preserved. The earlier selection experiment is historical evidence only;
+it does not validate this revision or prove PXN relay coverage.
