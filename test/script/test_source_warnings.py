@@ -1031,6 +1031,7 @@ int main() {
 #include <stdexcept>
 #include <cassert>
 enum flagcxResult_t { flagcxSuccess = 0, flagcxRemoteError = 6 };
+template <class F> auto flagcxTorchCoreCall(F fn) -> decltype(fn()) { return fn(); }
 static int seenError = -1, reasonCalls = 0, commandCalls = 0;
 std::string getFlagcxErrorDetailStr(flagcxResult_t value, int reason) {
   seenError = value; assert(reason == 42); return "failure";

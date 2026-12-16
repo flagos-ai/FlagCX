@@ -1,0 +1,26 @@
+# The build context is docker/vendor/mtml. Only the MUSA stage uses that library.
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-nvidia-cuda13.0.3:2.3.0
+FROM ${BASE_IMAGE} AS common
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git ibverbs-providers iproute2 \
+        libibverbs-dev libnuma-dev libopenmpi-dev librdmacm-dev \
+        nlohmann-json3-dev openmpi-bin pkg-config python3-venv && \
+    rm -rf /var/lib/apt/lists/*
+# Platform builds consume a prefix containing bin, lib and include.
+RUN mkdir -p /opt/flagcx-ci-mpi && \
+    ln -s "$(dirname "$(command -v mpirun)")" /opt/flagcx-ci-mpi/bin && \
+    ln -s "$(mpicxx --showme:libdirs | cut -d' ' -f1)" /opt/flagcx-ci-mpi/lib && \
+    ln -s "$(mpicxx --showme:incdirs | cut -d' ' -f1)" /opt/flagcx-ci-mpi/include
+ENV MPI_HOME=/opt/flagcx-ci-mpi
+
+FROM common AS mthreads
+COPY usr/lib/libmtml.so /usr/lib/libmtml.so
+RUN ldconfig
+
+FROM common AS cuda
+ARG CUDA_TOOLKIT
+# Keep the NCCL headers at the exact version of the runtime library.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        "cuda-toolkit-${CUDA_TOOLKIT}" "libnccl-dev=$(dpkg-query -W -f='${Version}' libnccl2)" && \
+    rm -rf /var/lib/apt/lists/*
+ENV CCL_HOME=/usr

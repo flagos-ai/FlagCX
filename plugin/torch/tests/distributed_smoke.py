@@ -6,28 +6,23 @@ and backend. It intentionally uses the same collective workflow in both modes.
 
 import argparse
 import gc
-import importlib
+import json
 import os
 import time
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from distributed_lifecycle import submit_allreduce
+from runtime_contract_probe import ADAPTORS, load_runtime
 
 
 _retained_groups = []
 
 
-VENDOR_PACKAGES = {
-    "ascend": ("torch_npu", "npu"),
-    "enflame": ("torch_gcu", "gcu"),
-    "tsm": ("torch_txda", "txda"),
-}
-
-
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--adaptor", choices=VENDOR_PACKAGES, required=True)
+    parser.add_argument("--adaptor", choices=ADAPTORS, default="auto")
     parser.add_argument(
         "--p2p-retention",
         action="store_true",
@@ -41,7 +36,12 @@ def parse_args():
     parser.add_argument(
         "--work-completion",
         action="store_true",
-        help="check Ascend/FlagOS device completion before the peer submits",
+        help="check the result and Work completion after a bounded wait",
+    )
+    parser.add_argument(
+        "--submission-mode", choices=("coordinated", "delayed-peer"), default="coordinated",
+        help="With --work-completion, use delayed-peer to check for premature completion "
+             "on a verified host-asynchronous path",
     )
     parser.add_argument(
         "--retain-group-at-exit",
@@ -53,15 +53,11 @@ def parse_args():
 
 def resolve_device_type(adaptor):
     backend = os.environ.get("FLAGCX_TORCH_BACKEND", "vendor").strip().lower()
-    if backend == "flagos":
-        importlib.import_module("torch_fl")
-        return "flagos"
-    if backend != "vendor":
+    if backend not in ("vendor", "flagos"):
         raise RuntimeError(f"Unsupported FLAGCX_TORCH_BACKEND={backend!r}")
-
-    package, device_type = VENDOR_PACKAGES[adaptor]
-    importlib.import_module(package)
-    return device_type
+    _, extension = load_runtime(backend, adaptor)
+    metadata = extension._pool_stream_info(int(os.environ.get("LOCAL_RANK", "0")))
+    return torch.device(metadata["device"]).type
 
 
 def assert_tensor_equal(actual, expected):
@@ -148,35 +144,25 @@ def check_collective_retention(rank, device, device_module, world_size):
         assert_tensor_equal(output, torch.full((numel,), peer + 31))
 
 
-def check_work_completion(rank, device):
-    """Separate host submission from device completion with a CPU rendezvous."""
+def check_work_completion(rank, device, submission_mode="coordinated"):
     control = dist.new_group(backend="gloo", timeout=timedelta(seconds=60))
     try:
-        # Warm the HCCL communicator before holding back one rank.
+        # Warm the communicator before exercising the selected submission protocol.
         warmup = torch.tensor([rank + 1.0], device=device)
         dist.all_reduce(warmup)
         dist.barrier(group=control)
         value = torch.tensor([rank + 1.0], device=device)
-        token = torch.ones(1, dtype=torch.int64)
-        if rank == 0:
-            work = dist.all_reduce(value, async_op=True)
-            # Rank one cannot enter HCCL until this observation is sent.
-            completed_early = work.is_completed()
-            token.fill_(int(completed_early))
-            dist.send(token, dst=1, group=control)
-        else:
-            dist.recv(token, src=0, group=control)
-            work = dist.all_reduce(value, async_op=True)
+        work, report = submit_allreduce(torch, dist, value, rank, control, submission_mode)
         work.get_future().wait()
         assert_tensor_equal(value, torch.tensor([3.0]))
-        if token.item():
-            raise AssertionError("Work reported completion before its peer submitted")
+        work.wait(timedelta(seconds=60))
         if not work.is_completed():
-            raise AssertionError("Work remained incomplete after get_future().wait()")
+            raise AssertionError("Work remained incomplete after bounded host wait")
         barrier = dist.barrier(async_op=True)
         barrier.wait()
         if not barrier.is_completed():
             raise AssertionError("Barrier remained incomplete after wait()")
+        return report
     finally:
         dist.destroy_process_group(control)
 
@@ -197,7 +183,7 @@ def main():
     device_module.set_device(local_rank)
     device = torch.device(device_type, local_rank)
     dist.init_process_group(
-        f"cpu:gloo,{device_type}:flagcx",
+        f"{device_type}:flagcx",
         rank=rank,
         world_size=world_size,
     )
@@ -336,9 +322,8 @@ def main():
         barrier = dist.barrier(async_op=True)
         barrier.wait()
         if args.work_completion:
-            if args.adaptor != "ascend" or device_type != "flagos":
-                raise RuntimeError("--work-completion requires Ascend/FlagOS")
-            check_work_completion(rank, device)
+            report = check_work_completion(rank, device, args.submission_mode)
+            print(json.dumps({"rank": rank, **report}), flush=True)
         if args.p2p_retention:
             check_p2p_retention(rank, device, device_module)
         if args.tensor_retention:

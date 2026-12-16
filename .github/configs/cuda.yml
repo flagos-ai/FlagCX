@@ -59,3 +59,22 @@ unit_test_suites:
 
 # Platform exclusions; every entry must document its reason.
 ignore_test: {}
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: nvidia-cuda13.0.3
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-nvidia-cuda13.0.3:2.3.0@sha256:a1f5fb257b658ec818f463b6922ba07b67c3ff786fef13cbd7a8cae7104e62f8
+    wheels:
+      - '2.9.0+cu130'
+      - '2.9.1+cu130'
+      - '2.10.0+cu130'
+      - '2.11.0+cu130'
+      - '2.12.0+cu130'
+      - '2.12.1+cu130'
+      - '2.13.0+cu130'
+      - '2.14.0+cu130'
+      - '2.14.1+cu130'
+  - runtime: nvidia-cuda13.3
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-nvidia-cuda13.3:2.3.0@sha256:3de8719b9561a9f823ecc2a9730fce856ea3555b238e497fee9d8ff07b8af9c3
+    wheels:
+      - '2.15.0+cu132'

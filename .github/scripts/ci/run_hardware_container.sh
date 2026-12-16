@@ -176,6 +176,27 @@ pull_image() {
 
 cleanup
 pull_image
+if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" &&
+      "$image" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  # Published runtime images need the headers and MPI tools used by this checkout.
+  target=common
+  build_args=()
+  case "$platform" in
+    cuda)
+      target=cuda
+      case "${FLAGCX_EXPECT_TORCH##*+}" in
+        cu130) build_args+=(--build-arg CUDA_TOOLKIT=13-0) ;;
+        cu132) build_args+=(--build-arg CUDA_TOOLKIT=13-3) ;;
+        *) echo "Unconfigured CUDA toolkit for $FLAGCX_EXPECT_TORCH" >&2; exit 2 ;;
+      esac ;;
+    mthreads) target=mthreads ;;
+  esac
+  iid=$(mktemp "$log_dir/torch-ci-image.XXXXXX")
+  docker build --iidfile "$iid" --target "$target" --build-arg "BASE_IMAGE=$image" \
+    "${build_args[@]}" -f "$project_root/.github/docker/Dockerfile.torch-api" \
+    "$project_root/docker/vendor/mtml"
+  image=$(<"$iid")
+fi
 
 # Ascend devices are host-global and cannot be safely shared by concurrent
 # containers. Serialize Ascend jobs even when they come from different
@@ -210,11 +231,15 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env FLAGCX_CI_WORKLOAD_DEADLINE="$FLAGCX_CI_WORKLOAD_DEADLINE" \
   --env FLAGCX_CI_TEST_MAX_ATTEMPTS=1 \
   --env FLAGCX_CI_TORCH_COVERAGE="${FLAGCX_CI_TORCH_COVERAGE:-0}" \
+  --env FLAGCX_CI_TORCH_LIFECYCLE="${FLAGCX_CI_TORCH_LIFECYCLE:-0}" \
+  --env FLAGCX_TORCH_BACKEND="${FLAGCX_TORCH_BACKEND:-vendor}" \
   --env FLAGCX_CI_COVERAGE_REPORT="/ci-logs/coverage-${platform}-gpu-torch.json" \
   --env FLAGCX_CI_COVERAGE="${FLAGCX_CI_COVERAGE:-0}" \
   --env FLAGCX_CI_CPP_COVERAGE_REPORT="${FLAGCX_CI_CPP_COVERAGE_REPORT:-/ci-logs/cpp-coverage}" \
   --env GITHUB_STEP_SUMMARY="/ci-logs/$(basename "$summary_file")" \
   --env FLAGCX_CI_PLATFORM="$platform" \
+  --env FLAGCX_EXPECT_TORCH \
+  --env FLAGCX_EXPECT_PROVIDERS \
   --env FLAGCX_CI_IGNORE_TEST \
   --env FLAGCX_CI_WORKLOAD="$workload" \
   --env FLAGCX_CI_SUITE="$suite" \

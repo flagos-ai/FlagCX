@@ -1,0 +1,374 @@
+# Torch backend lifecycle
+
+All vendor Torch and FlagOS integrations use one lifecycle. Torch owns the
+communication streams. Within each single-device PG, the world communicator
+uses the device index as its cache key. A dedicated P2P communicator uses the
+ordered pair of PG ranks. Each key caches a Torch pool stream and its input-ready
+event. Pool streams can be reused across keys. FlagCX uses streamCopy/streamFree
+for the native-handle wrapper only. It never creates or
+destroys the underlying stream and never substitutes the caller/default stream
+when a pool or native export API is unavailable.
+
+For PyTorch 2.9 through 2.15, ordinary synchronous collectives borrow the
+calling thread's current stream on the tensor device. In the c10d graph-input
+registration context, the backend also returns the Work used by `wait_tensor`. Asynchronous collectives
+and P2P borrow the pool stream for their communicator. Both use the same submission, tracking
+and cleanup code. A synchronous barrier waits for device completion before
+returning.
+
+Producer events order the caller stream before communication. Completion fences
+cover group submission and all post-copies. Device Futures are published under
+the guard of the actual submission stream, with TensorList values and storage coverage
+even for empty aggregate results.
+
+Work and the in-flight tracker share execution state. Host Future completion is
+not device completion. Errors and deadlines terminate the logical operation but
+do not prove that device accesses have stopped. Uncertain owners remain retained
+for explicit cleanup/retry.
+
+Work and the tracker share a TensorShelf that pins each submitted Storage even
+when the caller rebinds its Tensor. Deferred pair operations retain the original
+view pointer and count. Work.wait
+inserts a consumer-stream dependency. A live or dropped Work remains
+tracked. Completed shelves are transferred to a caller-thread release queue.
+P2P registers the actual use stream with the allocator and retains deferred
+submission tensors through device completion. Future WeakStorage
+entries perform event/allocator bookkeeping and do not replace strong references.
+
+Torch-FL/vendor Tensor reference behavior and allocator registration are assumed
+correct. No runtime source changes are made. Pool/native/event interfaces still
+must be real, supported APIs. Hardware conformance and capture support are
+reported separately from CPU/mock tests.
+
+## Object ownership and operation boundaries
+
+```text
+Torch pool -> original c10::Stream S (Torch lifetime)
+                  |
+             StreamSlot -----> DeviceContext -> SDK handle
+                  |                (shared leases)
+                  +-> streamCopy wrapper -> streamFree only
+                  ^
+Work -------- ExecutionState -------- in-flight tracker
+ |            |   |     |
+outputs       E   shelf result Future (0=success, 1=timeout, 2=error)
+ |                |
+ +-> Tensor       +-> strong input/output/temporary Tensors
+
+result Future F -> TensorList value + WeakStorage + Torch Future events FE
+```
+
+ExecutionState has three independent properties: whether submission has a
+recorded fence, the sticky logical result, and whether resource completion is
+known. Timeout/error never authorize resource release. The result Future F is
+published on the host after submission and may already be completed while the
+device is still running. `getFutureResult()` carries the separate execution
+result on Torch versions exposing that Work API.
+
+The logical result, exception and device-complete/uncertain flags are committed
+under one state mutex. `finish()` returns whether its terminal transition won;
+a losing timeout/error does not change safety flags. Readers use one snapshot.
+Each execution state creates its status Future during construction. Work and
+the PG watchdog share it. A PG starts one watchdog on first tracked submission.
+Subscribing to pending Work only returns its existing Future. The winning
+poller, normally the watchdog, publishes the terminal status outside the state
+and watchdog locks. Registered callbacks run on the publishing thread. Keep
+watchdog callbacks short: a blocking wait on a pending Future whose progress
+requires this watchdog can deadlock. Chain a continuation or wait on an
+application thread.
+
+Python shutdown releases the GIL. An ordinary caller waits for the native
+drain. On its own watchdog (including destruction of the last backend owner in
+a callback), shutdown transfers the thread and resources to a close owner and
+returns after requesting close. A helper joins that watchdog after its callback
+returns, then drains native resources. Shelves completed on this helper transfer
+to a process-wide caller queue. The next PG entry, application-thread shutdown
+or explicit cleanup retry releases those Tensors. An external shutdown shares
+the same drain.
+Failures retain the close owner for retry.
+A winning uncertain transition closes PG admission before publishing the
+status Future. Native error queries try the core mutex without blocking.
+Device event and deadline checks continue while another PG holds it.
+When the owner shuts down a healthy open collective batch, it finishes the
+group and deferred copies, records the fence and publishes the child Futures
+before draining the backend. Queued pair P2P descriptions are discarded.
+During shutdown the watchdog polls every accepted Work to a terminal outcome.
+A timeout leaves its communicator, stream wrapper and tensors owned by cleanup.
+
+```text
+caller C: produce -> record(R)
+                             \-> S wait(R)
+S: pre-copy -> native operation(s) -> actual GroupEnd -> post-copy -> record(E)
+                                                                     |
+                                            guard(original S): publish F/FE
+
+Work.wait/synchronize: consumer D waits(E) -> host may return
+Future.wait/then:      Torch waits(FE) and registers storage on consumer stream
+isCompleted:          event/error/deadline checks, never F.completed()
+tracker:              poll state -> transfer completed shelf to caller queue
+blocking caller wait: release this shelf after confirmed success
+caller PG entry:      drain remaining completed shelves
+```
+
+All input, output and temporary DataPtrs are registered on the selected Torch
+stream before their uses. A post-copy belonging to a native collective group
+is deferred until GroupEnd succeeds. Its tensors remain on the shared shelf.
+Heterogeneous DAG/C2C collectives, which reject native collective grouping,
+use the same logical batch with individual submits and one final fence.
+Pair P2P keeps communicator initialization local to its participants; deferred
+tensors survive until each peer group submits. A batch spanning several pairs
+submits each peer group on its own cached stream. After all groups close, the
+first peer's stream waits on the other participating streams before recording
+the aggregate Work and Future events. GroupEnd returning InProgress
+must resolve before a completion fence or result Future is published.
+
+Each coalescing region has a host thread owner. Foreign submissions and
+attempts to close that region raise an error. A child exception rolls back
+the region on its owner. The FlagCX batched P2P Python entry dispatches directly
+through the device PG and also rolls back Python-side submission errors.
+Waiting on a child Work before the outer manager exits commits its prefix,
+including post-copies, then resumes batching. A stream change fences the previous prefix before the next submission. If the
+remaining region is empty its final Work represents the last submitted prefix.
+
+Ordinary `Work.wait()` orders the consumer stream without waiting on the host.
+An explicit positive timeout, barrier, or `FLAGCX_BLOCKING_WAIT=1` enables host
+polling using the same state machine. The PG timeout supplies each Work's
+deadline. Exceptions remain available through `Work.exception()`/`wait()`;
+an already published output Future is not completed a second time on failure.
+
+Shutdown rejects new submissions, rolls back an open batch on its owning thread,
+drains the plugin completion fences, joins the tracker, destroys communicators in stable rank order,
+and releases wrappers through their last leases. Cleanup failures preserve
+owners for caller-thread `flagcx.retry_pending_cleanup()`. An uncertain device
+execution stays retained: retry alone cannot prove that accesses have stopped.
+Known device completion still publishes Work status if communicator destruction
+needs another attempt. No cleanup callback destroys a Torch pool stream.
+
+## Runtime adapter and compatibility
+
+The common runtime uses DeviceGuard's pool, current-stream, event and allocator
+interfaces. Native export uses `getStreamNativeHandle` when provided. Older
+Torch ABIs use the following existing public bridge, under the exact saved
+stream's guard:
+
+| Build | Device type | Older-ABI native export |
+|---|---|---|
+| FlagOS, any of the 13 adaptors | PrivateUse1/flagos | `GetCurrentStreamForDevice` from flagos.h |
+| NVIDIA, Iluvatar, Kunlunxin, PPU vendor | CUDA | current CUDA stream's native handle |
+| Ascend vendor | PrivateUse1/npu | current NPU stream with `stream(true)` |
+| Cambricon vendor | PrivateUse1/mlu | current MLU stream's native handle |
+| MUSA vendor | PrivateUse1/musa | current MUSA stream's native handle |
+| DU, AMD vendor | CUDA-compatible HIP | version-appropriate current HIP stream |
+| TSM vendor | PrivateUse1/txda | current TXDA stream's native handle |
+| Enflame vendor | PrivateUse1/gcu | current GCU stream's native handle |
+| MetaX vendor | CUDA | MACA cu-bridge `c10::cuda::getCurrentCUDAStream` |
+| Sunrise vendor | PrivateUse1/ptpu | installed PTPUStream wrapper with a typed TANG handle accessor |
+
+These two vendor builds check the installed header capabilities. An older ABI
+needs a native bridge to compile. When the generic method exists but the provider
+does not implement it, the plugin tries the bridge. Run
+`torch_runtime_preflight.py --adaptor sunrise --devices 2 --extension` (or
+`--adaptor metax`) and the two-rank lifecycle driver on each deployed wheel. No raw pointer is fabricated from a pool
+StreamId. Wrong-device pools, default-stream ID 0 placeholders and null native
+handles from the pool are rejected. NVIDIA, Iluvatar, AMD and DU vendor builds
+accept a null native handle for the current default stream. Guard never acquires
+a second pool stream.
+
+| Deployed build to qualify | Default native handle policy | Hardware check |
+|---|---|---|
+| NVIDIA, AMD, DU, Iluvatar vendor | Null allowed for the c10 default | Verify default and side-stream sums |
+| Kunlunxin, PPU vendor | Non-null required | Prioritize the CUDA-compatible exporter and native CCL |
+| MUSA vendor | Non-null required | Prioritize the deployed MUSA default encoding and MCCL |
+| Ascend, Cambricon, Enflame, TSM vendor | Non-null required | Inspect the runtime-specific stream or queue export |
+| MetaX, Sunrise vendor | Non-null required | Verify the deployed generic or vendor export |
+| FlagOS on each of the 13 adaptors | Non-null required | Verify Torch-FL and its linked device/CCL adaptor together |
+
+The standalone probe records the selected build, c10 default identity, exported
+native handle and current acceptance policy. Device CI runs a synchronous
+all-reduce on that default and on a distinct caller stream and checks the sums.
+If an unqualified build exports zero, record the probe result and verify that
+its native CCL accepts zero on the actual device before changing its policy.
+Use an isolated two-rank native test on a homogeneous communicator: wrap the
+measured handle with `streamCopy`, all-reduce the rank values 1 and 2, synchronize
+the wrapped stream, and check that both ranks read 3. Free the wrapper with
+`streamFree`. Record the Torch, runtime and CCL versions alongside the result.
+A successful test with a nonzero default validates only that encoding. A pool
+stream must always supply a nonzero handle.
+
+Ascend vendor
+software queues are flushed before recording producer/completion events and
+between Torch copies and direct native submission.
+
+FlagOS builds link flagos.h/libflagos and do not import/link a vendor Torch
+package. Vendor headers and version compatibility are confined to the runtime
+adapter. Native FlagCX adaptor selection remains independent of the Torch
+integration selection (`FLAGCX_TORCH_BACKEND=vendor|flagos`).
+
+Asynchronous native error queries returning NotSupported produce a warning and
+leave event/deadline monitoring active. They do not provide full native error
+diagnostics. This capability must be recorded for each deployed CCL. This
+refactor does not add CUDA Graph/capture support; capture and performance
+measurements remain separate acceptance work.
+
+## Validation and reproducible entry points
+
+From the repository root:
+
+```bash
+FLAGCX_TORCH_BACKEND=vendor python3 -m unittest discover -s plugin/torch/tests -p 'test_*.py' -v
+PYTHONPATH=test/script:src:plugin/torch python3 -m unittest \
+  test_torch_lifecycle test_torch_api_test test_ci_routing.CiWorkflowWiringTest -v
+```
+
+`test_lifecycle_cpp.py` compiles the actual backend against libtorch and runs it
+with controlled CUDA and PrivateUse1 DeviceGuards. The Torch plugin requires
+PyTorch 2.9 or later. The host CI runs the NVIDIA fixture on each listed libtorch version,
+the Iluvatar and MetaX fixtures on 2.10 and 2.13, and the Sunrise fixture on
+2.11. Static source checks run once. The hardware workflow expands the eight
+existing vendor runners into 24 versioned jobs. CUDA runs all ten versions;
+the other seven runners use their published FlagOS runtime images and vendor
+wheels. The Ascend runner is a 910C. The hardware entry point checks the exact
+installed wheel and companion packages before running the four-rank API suite
+and the applicable lifecycle tests. Jobs reuse the matching CI image where it
+carries required vendor SDK components, including Kunlunxin peer memory and
+PPU 2.2.1 BAREX. Other release images receive a cached build layer for MPI
+and development headers.
+For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
+command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX and Sunrise vendor
+fixtures and both local FlagOS fixtures compile the production runtime adapter
+against test SDK headers. Device CI is required to qualify actual SDKs and
+wheel ABIs.
+The fixture has no device/network; fake tensor allocation/copy only checks
+ownership, ordering and callback behavior. Native stream create/destroy abort
+the test. It covers cached wrappers, caller restoration, dropped Work, shelf
+destruction on the caller, post-copy/group order, empty barrier Future, real
+execution state, concurrent queries, late Work, InProgress, partial failure,
+blocking wait, timeout, errors, destroy/free failure and cleanup retries. It
+also forces stale pending observations to arrive after successful completion,
+checks one-shot callbacks, continued submissions and shutdown, and covers
+timeout/error winners and shutdown drain proofs without clearing saved errors.
+
+On each actual target image, after building the selected plugin:
+
+```bash
+python3 plugin/torch/tests/runtime_contract_probe.py --backend flagos --adaptor ascend
+python3 -m torch.distributed.run --standalone --nproc_per_node=2 \
+  plugin/torch/tests/distributed_lifecycle.py --backend flagos --adaptor ascend --ddp \
+  --submission-mode coordinated
+# Repeat with the target adaptor and backend=vendor, then with supported
+# heterogeneous configuration. Existing distributed_smoke.py accepts all adaptors.
+```
+
+The hardware driver defaults to coordinated submission: both ranks may enter
+the collective even when the core blocks the host before returning. It records
+`submission_mode`, `pending_observed` and `delayed_peer_check`; completion before
+return is allowed and does not establish coverage of a genuinely pending device
+operation. Explicit `--submission-mode delayed-peer` is reserved for a verified
+host-asynchronous path and is rejected for forced UniRunner. CI explicitly uses
+coordinated mode in both homogeneous and heterogeneous jobs. The driver consumes
+outputs via Future.then/wait on a separate stream without Work.wait/device-wide sync first,
+churns the allocator after dropping references, and checks batching, P2P, DDP
+comm hooks and barrier. CI runs host contracts separately and invokes this
+driver from Torch API workloads in homogeneous and supported heterogeneous
+modes. The reusable Torch API workflow takes `platforms`, `repository` and
+`ref`. It sets `FLAGCX_TORCH_BACKEND=vendor` for the host fixture matrix and
+hardware jobs. Each hardware image must provide its platform's vendor runtime.
+Skipped modes are logged as unvalidated.
+The default PG registers only the device FlagCX backend, so the tested barrier
+routes to FlagCX. A separate Gloo group handles every CPU control rendezvous;
+barrier device routing is checked with the real public Torch API and backend
+config parser for CUDA and renamed PrivateUse1 device names.
+
+In the Ascend, Iluvatar, PPU and Mthreads hardware jobs, the shared preflight
+loads the vendor provider and checks the visible devices and a small computation.
+After the build it verifies that the extension reports
+`_torch_backend == "vendor"`.
+The API example allocates on the accelerator registered by the compiled plugin.
+The heterogeneous lifecycle job inherits the platform transport, VMM and runner
+selection, with a default two-cluster split. The lifecycle driver receives the
+comma-separated operation exclusions resolved by the Torch API test script.
+Under a two-rank split the reduction can use HostRunner because each subcluster
+has just one member. A forced
+UniRunner run is labelled separately. With four visible devices CI also runs
+coordinated all-reduce, all-gather and reduce-scatter with a 2+2 split. Each
+rank checks its native all-reduce log before reporting runner coverage. The
+four-rank job skips two-rank-only P2P and delayed-peer protocols.
+
+The coalesced all-reduce check consumes the public API's returned Future
+directly. Grouped scatter is covered by the device driver and controlled
+Enflame tests: non-root temporaries use the full output shape, post-copies run
+after successful group submission, and both Work/Future fences follow them.
+Failed GroupEnd performs no post-copy and publishes no completion fence.
+
+### PyTorch release compatibility
+
+The plugin implements the Backend virtuals `allgather_into_tensor_coalesced`
+and `reduce_scatter_tensor_coalesced` for all ten releases. PyTorch 2.13 uses
+new Python names and dispatches to those two virtuals. Starting in 2.14 the
+Backend provides forwarding between the names. The embedded Python regression
+uses the public collective wrappers and the installed coalescing manager for
+synchronous and asynchronous AG/RS. Native counters check both operations.
+
+In 2.9.0, 2.9.1, 2.10.0 and 2.11.0, the Python manager prepares AllgatherOptions
+but omits it from its coalesced AG call. FlagCX receives the default async flag,
+submits on the cached pool stream and returns Work. In a synchronous region
+the manager waits on Work to order consumption. Starting in 2.12 the manager
+passes the options. The same FlagCX virtual handles both cases.
+
+The following table records a local macOS arm64 run with CPython 3.12,
+Apple Clang and separately installed release wheels. The SHA in the build log
+comes from the wheel itself.
+The tag column identifies the checkout used for source comparison. The ten release
+wheels each passed all 37 plugin tests. Each wheel built and ran the native
+fixture with NVIDIA, Iluvatar, MetaX and Sunrise vendor configurations and
+MetaX and Enflame FlagOS configurations.
+
+| PyTorch | Wheel SHA | Local release tag | C++ standard |
+|---|---|---|---|
+| 2.9.0 | `0fabc3ba44` | `0fabc3ba44` | C++17 |
+| 2.9.1 | `5811a8d7da` | `d38164a545` | C++17 |
+| 2.10.0 | `449b176841` | `449b176841` | C++17 |
+| 2.11.0 | `70d99e998b` | `70d99e998b` | C++17 |
+| 2.12.0 | `7661cd9c6b` | `0d62256a2b` | C++20 |
+| 2.12.1 | `7269437d65` | `7269437d65` | C++20 |
+| 2.13.0 | `cf30153c4c` | `cf30153c4c` | C++20 |
+| 2.14.0 | `08187d9e0f` | `2b3ec34829` | C++20 |
+| 2.14.1 | `5c48869085` | `5c48869085` | C++20 |
+| 2.15.0 | `d0f2af8b66` | `31a77fc9c0` | C++20 |
+
+The controlled device implements allocation, streams, events, registration of
+storage and native submission. On wheels that delegate AutogradPrivateUse1
+registration to the provider, the test device supplies a fallthrough. Real
+vendor and Torch-FL validation still requires device ordering, allocator reuse
+and cross-rank progress on the deployed runtime. Each CI version builds with
+the ABI, standard and headers of its own wheel.
+
+Coalesced barriers use a one-element FP32 SUM all-reduce rather than the core
+barrier API, which rejects an open group. The plugin first orders the selected
+Torch stream after the producer stream when they differ, then allocates, registers and
+initializes the marker on that same stream. Vendor software queues are flushed
+before native submission. The shared TensorShelf retains the marker; aggregate
+Work/Future fences remain deferred until successful GroupEnd and post-copies.
+The aggregate returns an empty TensorList, with the marker's WeakStorage
+providing Future event coverage. Barrier's host-wait flag propagates to the
+aggregate. Standalone barriers still use the core API; the core group-open guard
+is unchanged.
+
+Controlled C++ tests exercise barrier-only and both collective/barrier orders,
+using native groups and heterogeneous logical batches, pool/native handle
+identity, allocator registration before initialization, marker lifetime, aggregate
+host wait, subsequent submission and shutdown, and uncertain retention after
+failed GroupEnd. The device driver includes all three batch orders. A test using
+the real Python coalescing manager, barrier and all-gather wrappers checks those
+orders and aggregate Future consumption on CPU; it does not validate hardware.
+
+A ready event with a temporarily unavailable communicator query stays pending. A blocking caller (including barrier) uses the earlier of the Work's PG deadline
+and any explicit wait deadline. A ready event with deferred health may outlive
+the caller's budget; the watchdog retains the query owner. A successful blocking
+barrier also reclaims earlier verified shelves from its own PG on the caller. The shutdown deadline covers plugin completion polling. Returning from a native
+SDK call that already blocks its caller still depends on the SDK. The private
+PyTorch coalescing manager owns its Python capture state. An
+application-body exception may bypass GroupEnd. The controlled test exercises
+this path, explicitly aborts the device backend, clears the manager's capture
+entry, and submits another batch. The FlagCX batched P2P wrapper provides
+native rollback and uses group-relative peers on runtimes exposing them.

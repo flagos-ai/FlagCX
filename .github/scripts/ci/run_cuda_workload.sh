@@ -46,11 +46,20 @@ case "$workload" in
     export FLAGCX_DEBUG_SUBSYS=ALL
 
     flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" USE_NVIDIA=1
-    export PATH="/root/miniconda3/bin:$PATH"
-    eval "$(/root/miniconda3/bin/conda shell.bash hook)"
-    conda activate flagscale-train
-    export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
-    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
+    if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      # Give this wheel its own Python environment in the disposable container.
+      python3 -m venv /tmp/flagcx-torch-api
+      export PATH="/tmp/flagcx-torch-api/bin:$PATH"
+      export PYTHON_BIN=/tmp/flagcx-torch-api/bin/python
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install "torch==$FLAGCX_EXPECT_TORCH" \
+        --index-url "https://download.pytorch.org/whl/${FLAGCX_EXPECT_TORCH##*+}"
+    else
+      export PATH="/root/miniconda3/bin:$PATH"
+      eval "$(/root/miniconda3/bin/conda shell.bash hook)"
+      conda activate flagscale-train
+      export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
+    fi
+    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install setuptools wheel packaging pyyaml 'setuptools_scm>=8'
     (
       cd "$project_root"
       export TORCH_DEVICE_BACKEND_AUTOLOAD=0

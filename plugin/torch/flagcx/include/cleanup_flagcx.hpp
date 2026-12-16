@@ -1,10 +1,23 @@
 #pragma once
 #include "flagcx.h"
+#include <exception>
 #include <functional>
 #include <list>
 #include <map>
 #include <mutex>
 #include <utility>
+
+// Core supports one rank per process, not concurrent host API mutation.
+// Keep background error queries serialized with submit/lifecycle calls.
+inline std::recursive_mutex &flagcxTorchCoreMutex() {
+  static auto *mutex = new std::recursive_mutex;
+  return *mutex;
+}
+template <typename Fn>
+auto flagcxTorchCoreCall(Fn &&fn) -> decltype(fn()) {
+  std::lock_guard<std::recursive_mutex> lock(flagcxTorchCoreMutex());
+  return fn();
+}
 
 using flagcxPairComms = std::map<std::pair<int, int>, flagcxComm_t>;
 
@@ -20,38 +33,65 @@ public:
   }
   void retain(std::function<flagcxResult_t()> cleanup) {
     std::lock_guard<std::mutex> lock(mutex_);
-    pending_.push_back(std::move(cleanup));
+    pending_.push_back({std::move(cleanup), false});
+  }
+  void retainBackend(std::function<flagcxResult_t()> cleanup) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_.push_back({std::move(cleanup), true});
   }
   flagcxResult_t retry() {
-    std::list<std::function<flagcxResult_t()>> work;
+    std::list<Entry> work;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (retrying_)
+        return flagcxInProgress;
+      retrying_ = true;
       work.splice(work.end(), pending_);
     }
     flagcxResult_t first = flagcxSuccess;
-    while (!work.empty()) {
+    std::exception_ptr error;
+    bool backendBlocked = false;
+    for (auto it = work.begin(); it != work.end();) {
+      auto entry = it++;
+      // Keep cross-rank communicator destruction ordered. Independent local
+      // stream wrappers and device handles can still be released on this pass.
+      if (entry->backend && backendBlocked)
+        continue;
       flagcxResult_t result;
       try {
-        result = work.front()();
+        result = entry->cleanup();
       } catch (...) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        pending_.splice(pending_.begin(), work);
-        throw;
+        if (first == flagcxSuccess)
+          error = std::current_exception();
+        result = flagcxInternalError;
       }
-      if (result != flagcxSuccess) {
-        first = result;
-        break;
+      if (result == flagcxSuccess) {
+        work.erase(entry);
+      } else {
+        backendBlocked |= entry->backend;
+        if (first == flagcxSuccess)
+          first = result;
       }
-      work.pop_front();
     }
-    if (!work.empty()) {
+    {
       std::lock_guard<std::mutex> lock(mutex_);
       pending_.splice(pending_.begin(), work);
+      // Destroying a completed callback may have queued a dependent cleanup.
+      if (first == flagcxSuccess && !pending_.empty())
+        first = flagcxInProgress;
+      retrying_ = false;
     }
+    if (error)
+      std::rethrow_exception(error);
     return first;
   }
 
 private:
+  struct Entry {
+    std::function<flagcxResult_t()> cleanup;
+    bool backend;
+  };
+  bool retrying_ = false;
   std::mutex mutex_;
-  std::list<std::function<flagcxResult_t()>> pending_;
+  std::list<Entry> pending_;
 };

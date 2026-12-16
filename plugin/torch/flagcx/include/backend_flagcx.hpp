@@ -7,18 +7,28 @@
 
 #include <c10/core/DeviceGuard.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Types.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 #include <torch/python.h>
+#include <torch/version.h>
+#if TORCH_VERSION_MAJOR < 2 ||                                                 \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR < 9)
+#error "The FlagCX Torch backend requires PyTorch 2.9 or later"
+#endif
 
 #include <c10/core/Storage.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,107 +37,81 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cleanup_flagcx.hpp"
-#include "event_flagcx.hpp"
-#include "stream_guard_flagcx.hpp"
+#include "execution_flagcx.hpp"
 #include "utils_flagcx.hpp"
 
 namespace c10d {
 
+using FlagcxDeadline = std::chrono::steady_clock::time_point;
+
 constexpr const char *FLAGCX_BACKEND_NAME = "flagcx";
 
-// Work methods and shutdown share this lock until SDK resources are drained.
+// Work and shutdown share submission admission and native-handle lifetime.
 struct flagcxWorkCompletion {
-  std::mutex mutex;
-  bool completed = false;
+  std::atomic<bool> unsafe{false};
+  bool retired = false; // Protected by flagcxTorchCoreMutex().
 };
 
 class flagcxWork : public Work {
   friend class flagcxBackend;
 
 public:
-  flagcxWork(OpType opType, flagcxStream_t stream,
-             flagcxDeviceHandle_t devHandle,
-             std::shared_ptr<flagcxWorkCompletion> completion,
-             c10::intrusive_ptr<c10::ivalue::Future> future =
-                 nullptr, // future of the output
-             int deviceId = 0)
-      : Work(-1, // rank, only used by recvAnySource, irrelevant in this
-                 // implementation
-             opType),
-        stream_(stream), devHandle_(devHandle),
-        completion_(std::move(completion)), future_(std::move(future)),
-        deviceId_(deviceId), isBarrierOp_(false) {
-#if USE_NVIDIA_ADAPTOR
-    event_ = std::make_unique<flagcxCudaEvent>();
-#elif USE_PPU_ADAPTOR
-    event_ = std::make_unique<flagcxPpuEvent>();
-#elif USE_ASCEND_ADAPTOR
-    event_ = std::make_unique<flagcxCannEvent>();
-#elif USE_ILUVATAR_ADAPTOR
-    event_ = std::make_unique<flagcxIxcudaEvent>();
-#elif USE_CAMBRICON_ADAPTOR
-    event_ = std::make_unique<flagcxMluEvent>();
-#elif USE_METAX_ADAPTOR
-    event_ = std::make_unique<flagcxMacaEvent>();
-#elif USE_MUSA_ADAPTOR
-    event_ = std::make_unique<flagcxMusaEvent>();
-#elif USE_DU_ADAPTOR
-    event_ = std::make_unique<flagcxDuEvent>();
-#elif USE_KUNLUNXIN_ADAPTOR
-    event_ = std::make_unique<flagcxXpuEvent>();
-#elif USE_AMD_ADAPTOR
-    event_ = std::make_unique<flagcxHipEvent>();
-#elif USE_TSM_ADAPTOR
-    event_ = std::make_unique<flagcxTxdaEvent>();
-#elif USE_ENFLAME_ADAPTOR
-    event_ = std::make_unique<flagcxTopsEvent>();
-#elif USE_SUNRISE_ADAPTOR
-    event_ = std::make_unique<flagcxPtpuEvent>();
-#endif
-#if defined(USE_ASCEND_ADAPTOR) && !defined(FLAGCX_TORCH_BACKEND_FLAGOS)
-    // Keep a private copy of the stream handle.
-    //
-    // On this path flagcxStream_t points into the backend's aclStreams_ slot,
-    // which the next getStreamByIndex() call overwrites. A Work outlives the
-    // call that created it, so without this copy an asynchronous Work
-    // submitted on one stream could observe another one by the time wait()
-    // runs, and streamSynchronize() would then synchronize the wrong stream
-    // for isBarrierOp_ Works.
-    if (stream != nullptr) {
-      ownedStream_ = *reinterpret_cast<aclrtStream *>(stream);
-      stream_ = reinterpret_cast<flagcxStream_t>(&ownedStream_);
-    }
-#endif
+  flagcxWork(OpType type, std::shared_ptr<flagcxExecutionState> state,
+             std::shared_ptr<flagcxWorkCompletion> completion)
+      : Work(-1, type), state_(std::move(state)),
+        completion_(std::move(completion)) {
+    const char *value = std::getenv("FLAGCX_BLOCKING_WAIT");
+    blockingWait_ = value && std::strcmp(value, "1") == 0;
   }
   bool isCompleted() override;
   bool isSuccess() const override;
-  bool wait(std::chrono::milliseconds timeout = kUnsetTimeout) override;
+  std::exception_ptr exception() const override;
+  std::vector<at::Tensor> result() override;
+  void synchronize() override;
+  void blockCurrentStream() override;
+  bool wait(std::chrono::milliseconds timeout =
+                std::chrono::milliseconds(0)) override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
+    if (submitPrefix_ && !state_->submitted &&
+        state_->status() == flagcxExecutionResult::Pending) {
+      try {
+        submitPrefix_(FlagcxDeadline::max());
+      } catch (...) {
+        // A raced or failed submission can already have published its status.
+        // Keep owner/usage errors visible while the operation is still pending.
+        if (state_->status() == flagcxExecutionResult::Pending)
+          throw;
+      }
+    }
+    return state_->getResultFuture();
+  }
 
 private:
-#if defined(USE_ASCEND_ADAPTOR) && !defined(FLAGCX_TORCH_BACKEND_FLAGOS)
-  // Storage behind stream_; never rewritten for the lifetime of this Work.
-  aclrtStream ownedStream_ = nullptr;
-#endif
-  flagcxStream_t stream_;
-  flagcxDeviceHandle_t devHandle_;
+  void ensureGroupedResultPublished();
+  void waitOnCurrentStream(FlagcxDeadline deadline = FlagcxDeadline::max());
+  void synchronizeUntil(FlagcxDeadline deadline);
+  const std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
-  std::vector<at::Tensor> stashedTensors_;
-  int deviceId_;
-  bool isBarrierOp_;
-  std::unique_ptr<flagcxEvent> event_;
+  std::vector<at::Tensor> outputs_;
+  bool isBarrierOp_ = false;
+  bool blockingWait_ = false;
+  std::function<void(FlagcxDeadline)> submitPrefix_;
+  std::atomic<bool> publicationFinished_{false};
+  std::exception_ptr publicationError_;
+  std::function<void()> releaseBeforeBarrier_;
 };
 
 class flagcxBackend : public Backend {
 public:
 // TODO: check with all vendors to make sure their torch implementation support
 // backend options
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   struct TuneObjectKey {
     std::string commOp;
     size_t nBytes;
@@ -161,9 +145,11 @@ public:
 #endif
 
   ~flagcxBackend() override;
-  void shutdown();
+  bool supportsCoalescing() const override { return true; }
+  void shutdown() override;
 
   void startCoalescing() override;
+  void abortCoalescing();
 
   c10::intrusive_ptr<Work> endCoalescing() override;
 
@@ -251,8 +237,7 @@ public:
   c10::intrusive_ptr<Work> recvAnysource(std::vector<at::Tensor> &tensors,
                                          int tag) override;
 
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   void checkRecordingEnded();
   void recordTuneObject(flagcxCommOp_t commOp, flagcxDataType_t dataType,
                         size_t count);
@@ -266,16 +251,14 @@ public:
                       int size, const std::chrono::duration<float> &timeout);
 #endif
 
-  static void flagcxBackendConstructor() __attribute__((constructor)) {
+  static void flagcxBackendConstructor() {
     std::string devName = "cuda";
-#ifdef USE_NVIDIA_ADAPTOR
-    devName = "cuda";
-#elif USE_ASCEND_ADAPTOR
 #ifdef FLAGCX_TORCH_BACKEND_FLAGOS
     devName = "flagos";
-#else
+#elif USE_NVIDIA_ADAPTOR
+    devName = "cuda";
+#elif USE_ASCEND_ADAPTOR
     devName = "npu";
-#endif
 #elif USE_ILUVATAR_ADAPTOR
     devName = "cuda";
 #elif USE_CAMBRICON_ADAPTOR
@@ -291,25 +274,16 @@ public:
 #elif USE_KUNLUNXIN_ADAPTOR
     devName = "cuda";
 #elif USE_TSM_ADAPTOR
-#ifdef FLAGCX_TORCH_BACKEND_FLAGOS
-    devName = "flagos";
-#else
     devName = "txda";
-#endif
 #elif USE_ENFLAME_ADAPTOR
-#ifdef FLAGCX_TORCH_BACKEND_FLAGOS
-    devName = "flagos";
-#else
     devName = "gcu";
-#endif
 #elif USE_SUNRISE_ADAPTOR
     devName = "ptpu";
 #endif
     py::object module = py::module::import("torch.distributed");
     py::object registerBackend =
         module.attr("Backend").attr("register_backend");
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
     registerBackend("flagcx", py::cpp_function(createFlagcxBackend),
                     py::arg("extended_api") = true,
                     py::arg("devices") = py::make_tuple(devName));
@@ -320,25 +294,44 @@ public:
   }
 
 protected:
-  flagcxStream_t getStreamByIndex(int streamId);
-  std::unique_ptr<flagcxEvent> &getEventByIndex(int eventId);
+  using RankPair = flagcxPairComms::key_type;
+  using CommKey = std::variant<int, RankPair>; // Device index or PG rank pair.
+  struct CommunicationStream {
+    explicit CommunicationStream(std::shared_ptr<flagcxStreamSlot> slot)
+        : slot(std::move(slot)) {}
+    std::shared_ptr<flagcxStreamSlot> slot;
+    flagcxEvent inputReady;
+    flagcxEvent peerGroupEnd;
+    void waitForInput();
+  };
+  RankPair pairKey(int peer) const { return std::minmax(rank_, peer); }
+  CommunicationStream &communicationStream(const CommKey &key);
   void initComm(at::Device dev);
+  void bindDevice(at::Device dev);
   void initComm();
-  void syncStream(at::Device device, int index = 0);
-  void groupStart();
-  void groupEnd();
+  std::shared_ptr<flagcxStreamSlot> prepareCollectiveStream(at::Device device,
+                                                            bool async);
+  std::shared_ptr<flagcxStreamSlot>
+  selectCollectiveStream(at::Device, std::shared_ptr<flagcxStreamSlot> slot);
+  c10::intrusive_ptr<Work>
+  collectiveResult(const c10::intrusive_ptr<flagcxWork> &,
+                   const std::vector<at::Tensor> &outputs, bool async);
+  void closePrefix(FlagcxDeadline deadline = FlagcxDeadline::max());
+  c10::intrusive_ptr<Work> endCoalescingUntil(FlagcxDeadline deadline);
+  void groupEnd(bool waitForSubmission = true,
+                FlagcxDeadline deadline = FlagcxDeadline::max());
 
   c10::intrusive_ptr<::c10d::Store> store_;
   int nDevs_;
   int deviceId_;
+  std::optional<c10::Device> boundDevice_;
   int status_; // 0: allocated, 1: initialized
   uint64_t activeGroupCounter_;
-  std::unordered_map<int, flagcxStream_t> flagcxStreams_;
-  std::unordered_map<int, std::unique_ptr<flagcxEvent>> flagcxEvents_;
+  std::map<CommKey, CommunicationStream> communicationStreams_;
+  std::shared_ptr<flagcxDeviceContext> deviceContext_;
   flagcxDeviceHandle_t devHandle_ = nullptr;
   flagcxComm_t comm_ = nullptr;
-#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&             \
-    defined(TORCH_VER_GE_250)
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   const c10::intrusive_ptr<Options> options_;
   std::set<TuneObjectKey> tuneObjectSet_;
   // whether we finished recording tuning objects
@@ -347,15 +340,6 @@ protected:
   // flagcxTuner knows which communicator it is tuning
   bool recordingEnded = false;
 #endif
-#if defined(USE_ASCEND_ADAPTOR) && !defined(FLAGCX_TORCH_BACKEND_FLAGOS)
-  // One slot per stream id. This used to be a single aclrtStream member while
-  // flagcxStreams_ stored a pointer to it, so different stream ids aliased the
-  // same storage.
-  std::unordered_map<int, aclrtStream> aclStreams_;
-  // Set while any coalesced P2P batch is open, so that getStreamByIndex()
-  // keeps returning the stream the batch started on.
-  bool coalescedStreamPinned_ = false;
-#endif
 
   // Heterogeneous P2P uses the process-group communicator. Homogeneous P2P
   // uses dedicated pair communicators so that only the two peers need to
@@ -363,8 +347,11 @@ protected:
   bool usePairComm_ = true;
   flagcxPairComms pairComms_;
   void retainFailedShutdown();
+  std::recursive_timed_mutex submissionMutex_;
+  bool shutdownStarted_ = false;
   struct ShutdownState;
-  std::shared_ptr<ShutdownState> shutdownState_;
+  static std::shared_ptr<ShutdownState> makeShutdownState();
+  std::shared_ptr<ShutdownState> shutdownState_ = makeShutdownState();
   std::shared_ptr<flagcxWorkCompletion> workCompletion_ =
       std::make_shared<flagcxWorkCompletion>();
   struct pairCoalesceCtx {
@@ -372,32 +359,77 @@ protected:
     int deviceId = -1;
     struct PendingOp {
       int peer;
-      at::Tensor tensor;
-      std::function<void()> submit;
+      flagcxTensorShelf::Entry buffer;
+      std::function<void(flagcxComm_t)> submit;
     };
     std::vector<PendingOp> pendingOps;
   };
   pairCoalesceCtx pairCoalesce_;
   struct inflightTensorBatch {
-    flagcxEvent_t event = nullptr;
-    flagcxStream_t stream = nullptr;
-    int deviceId = -1;
-    bool recorded = false;
-    bool completed = false;
-    bool completionUncertain = false;
-    bool ownsStreamWrapper = false;
-    // Storage keeps queued buffers alive without retaining Python Tensor
-    // wrappers that would need the GIL when released by the reaper.
-    std::vector<c10::Storage> storages;
+    std::shared_ptr<flagcxExecutionState> state;
   };
   std::list<inflightTensorBatch> inflightTensorBatches_;
-  std::list<inflightTensorBatch> reapingTensorBatches_;
-  std::mutex tensorReaperMutex_;
-  std::condition_variable tensorReaperCv_;
-  std::thread tensorReaperThread_;
-  bool stopTensorReaper_ = false;
-  std::atomic<bool> submissionUnsafe_{false};
+  uint64_t nextBatchSequence_ = 1; // Protected by submissionMutex_.
+  struct WatchdogState {
+    std::list<inflightTensorBatch> batches;
+    std::list<std::shared_ptr<flagcxTensorShelf>> shelves;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    bool exited = false;
+    void
+    releaseBeforeBarrier(uint64_t sequence,
+                         const std::shared_ptr<flagcxWorkCompletion> &lifetime);
+    void run(std::shared_ptr<flagcxWorkCompletion> lifetime) noexcept;
+  };
+  const std::shared_ptr<WatchdogState> watchdog_ =
+      std::make_shared<WatchdogState>();
+  std::thread watchdogThread_;
+  void releaseCompletedShelves();
+  void publishWorkFuture(const c10::intrusive_ptr<flagcxWork> &,
+                         const std::vector<at::Tensor> &);
+
   using inflightTensorIter = std::list<inflightTensorBatch>::iterator;
+  c10::intrusive_ptr<flagcxWork> makeWork(OpType type,
+                                          inflightTensorIter batch);
+  enum class BatchKind { None, Collective, PairP2P, HeteroP2P };
+  bool coalescingActive_ = false;
+  std::thread::id coalescingOwner_;
+  c10::intrusive_ptr<Work> lastPrefix_;
+  struct GroupedChild {
+    c10::intrusive_ptr<flagcxWork> work;
+    std::vector<at::Tensor> submittedViews;
+  };
+  std::vector<GroupedChild> groupedChildren_;
+  void resetCoalescing(bool fenceAcceptedPrefix = false) noexcept;
+  void checkCoalescingOwner() const;
+  class ChildGuard {
+  public:
+    explicit ChildGuard(flagcxBackend &backend);
+    ~ChildGuard() noexcept;
+    ChildGuard(const ChildGuard &) = delete;
+    ChildGuard &operator=(const ChildGuard &) = delete;
+    // Finish host-only validation before any runtime call or batch retention.
+    void beginSubmission() noexcept { validating_ = false; }
+
+  private:
+    flagcxBackend &backend_;
+    const int exceptions_ = std::uncaught_exceptions();
+    bool validating_ = true;
+  };
+
+  BatchKind batchKind_ = BatchKind::None;
+  bool collectiveGroupOpen_ = false;
+  std::vector<std::function<void()>> collectivePostCopies_;
+  void copyAfterCollective(at::Tensor dst, at::Tensor src,
+                           const std::shared_ptr<flagcxStreamSlot> &slot);
+  std::optional<inflightTensorIter> collectiveBatch_;
+  c10::intrusive_ptr<Work> submitP2P(std::vector<at::Tensor> &tensors, int peer,
+                                     OpType type);
+  void beginP2PBatch(ChildGuard &child);
+  void abortCollectiveCoalescing(bool fenceAcceptedPrefix) noexcept;
+  std::chrono::milliseconds timeout_{std::chrono::minutes(30)};
+
   struct heteroCoalesceCtx {
     bool active = false;
     bool groupOpen = false;
@@ -406,29 +438,33 @@ protected:
     std::optional<inflightTensorIter> batch;
   };
   heteroCoalesceCtx heteroCoalesce_;
-  inflightTensorIter prepareTensorBatch(int deviceId, flagcxStream_t stream);
+  inflightTensorIter
+  prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot);
   void checkSubmissionHealthy();
-  void runTensorReaper() noexcept;
   void discardTensorBatch(inflightTensorIter batch) noexcept;
-  void finishTensorBatch(inflightTensorIter batch);
+  void finishTensorBatch(inflightTensorIter batch, bool force = false);
   void finishTensorBatchOnError(inflightTensorIter batch,
                                 bool mayHaveSubmitted) noexcept;
   class retainedTensorBatch {
   public:
-    retainedTensorBatch(flagcxBackend &backend, int deviceId,
-                        flagcxStream_t stream);
+    retainedTensorBatch(flagcxBackend &backend,
+                        const std::shared_ptr<flagcxStreamSlot> &slot);
     ~retainedTensorBatch() noexcept;
     retainedTensorBatch(const retainedTensorBatch &) = delete;
     retainedTensorBatch &operator=(const retainedTensorBatch &) = delete;
     void add(const at::Tensor &tensor);
     void add(const std::vector<at::Tensor> &tensors);
-    void markSubmitted() noexcept { mayHaveSubmitted_ = true; }
-    void finish();
+    void markSubmitted() noexcept { batch_->state->submissionStarted = true; }
+    c10::intrusive_ptr<flagcxWork> makeWork(OpType type) {
+      return backend_.makeWork(type, batch_);
+    }
+    c10::intrusive_ptr<Work> finish(const c10::intrusive_ptr<flagcxWork> &work,
+                                    const std::vector<at::Tensor> &outputs,
+                                    bool async);
 
   private:
     flagcxBackend &backend_;
     inflightTensorIter batch_;
-    bool mayHaveSubmitted_ = false;
     bool finished_ = false;
   };
   void abortPairCoalescing() noexcept;
@@ -444,7 +480,8 @@ private:
   template <typename Fn>
   c10::intrusive_ptr<Work> collectiveCoalesced(std::vector<at::Tensor> &input,
                                                std::vector<at::Tensor> &output,
-                                               Fn fn, OpType opType);
+                                               Fn fn, OpType opType,
+                                               bool async);
 };
 
 } // namespace c10d

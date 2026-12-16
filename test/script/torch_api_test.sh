@@ -11,6 +11,10 @@ if [[ "${FLAGCX_TORCH_USE_INSTALLED_PACKAGE:-0}" != "1" ]]; then
     export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+if [[ "${FLAGCX_ADAPTOR:-}" == "sunrise" ]]; then
+    python3 "$REPO_ROOT/test/script/test_adaptor_contracts.py" SdkCompileTest.test_sunrise_async_error
+fi
+
 torch_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch homogeneous)
 if [[ " $torch_ignored_operations " == *" gather "* ]]; then
     export FLAGCX_TORCH_SKIP_GATHER=1
@@ -44,15 +48,18 @@ if [[ -z "$PYTHON_BIN" ]]; then
     fi
 fi
 
+if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+    "$PYTHON_BIN" "$REPO_ROOT/.github/scripts/ci/torch_runtime_preflight.py" --verify-matrix
+fi
+
 readonly HETERO_USE_HETERO_COMM=${FLAGCX_USE_HETERO_COMM-}
 readonly HETERO_CLUSTER_SPLIT_LIST=${FLAGCX_CLUSTER_SPLIT_LIST:-2}
 readonly HETERO_MEM_ENABLE=${FLAGCX_MEM_ENABLE:-1}
 readonly HETERO_VMM_ENABLE=${FLAGCX_VMM_ENABLE-}
 readonly HETERO_P2P_TRANSPORT=${FLAGCX_P2P_TRANSPORT-}
 readonly HETERO_P2P_DISABLE=${FLAGCX_P2P_DISABLE-}
-torch_hetero_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" \
-    torch heterogeneous)
-readonly HETERO_SKIP_OPS=${FLAGCX_TORCH_HETERO_SKIP_OPS:-${torch_hetero_ignored_operations// /,}}
+HETERO_SKIP_OPS=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch-hetero-skip-ops)
+readonly HETERO_SKIP_OPS
 
 # Always remove mode-selecting variables before constructing either child
 # environment. This prevents a platform setup script (PPU in particular) from
@@ -117,6 +124,10 @@ run_torch_api_test() {
 }
 
 run_torch_api_test homogeneous
+
+if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 ]]; then
+    PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh" "$HETERO_SKIP_OPS"
+fi
 
 if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
     echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"

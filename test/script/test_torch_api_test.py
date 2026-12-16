@@ -1,6 +1,9 @@
 import ast
 import json
 import os
+import runpy
+import sys
+import types
 import subprocess
 import tempfile
 import textwrap
@@ -14,6 +17,31 @@ SCRIPT = Path(__file__).with_name("torch_api_test.sh")
 
 
 class TorchApiEnvironmentTest(unittest.TestCase):
+    def test_flagos_driver_uses_registered_provider_and_local_device(self):
+        example = SCRIPT.resolve().parents[2] / "plugin/torch/example/example.py"
+        torch = types.ModuleType("torch")
+        torch.device = lambda name, rank: f"{name}:{rank}"
+        torch.flagos = mock.Mock()
+        torch.rand = mock.Mock()
+        dist = types.ModuleType("torch.distributed")
+        dist.Backend = types.SimpleNamespace(backend_capability={"flagcx": ["flagos"]})
+        dist.broadcast = mock.Mock()
+        torch.distributed = dist
+        plugin = types.SimpleNamespace(_C=types.SimpleNamespace(_torch_backend="flagos"))
+        modules = {"flagcx": plugin, "torch": torch, "torch.distributed": dist,
+                   "torch_npu": None, "torch_fl": None}
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(
+                os.environ, FLAGCX_TORCH_BACKEND="flagos", LOCAL_RANK="2"):
+            driver = runpy.run_path(str(example))
+            torch.flagos.is_available.return_value = True
+            self.assertFalse(driver["skip_if_accelerator_unavailable"]())
+            driver["test_broadcast"]()
+            self.assertEqual(torch.rand.call_args.kwargs["device"], "flagos:2")
+            dist.broadcast.assert_called_once()
+            torch.flagos.is_available.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "FlagOS accelerator"):
+                driver["skip_if_accelerator_unavailable"]()
+
     def test_pair_teardown_allocates_on_the_selected_local_device(self):
         example = SCRIPT.resolve().parents[2] / "plugin/torch/example/example.py"
         tree = ast.parse(example.read_text())
@@ -86,6 +114,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                     "PYTHON_BIN": str(python_path),
                     "FLAGCX_TORCH_TEST_RUNNER": "/usr/bin/env",
                     "FLAGCX_TORCH_TEST_INTER_MODE_DELAY": "0",
+                    "FLAGCX_CI_TORCH_LIFECYCLE": "0",
                     "FLAGCX_TEST_ENV_LOG": str(log_path),
                     "FLAGCX_USE_HETERO_COMM": "1",
                     "FLAGCX_CLUSTER_SPLIT_LIST": "2",
@@ -114,6 +143,57 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             )
             lines = log_path.read_text().splitlines()
             return result, lines
+
+    def test_lifecycle_uses_resolved_interpreter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ci = root / ".github/scripts/ci"
+            ci.mkdir(parents=True)
+            (ci / "run_with_timeout.sh").symlink_to("/usr/bin/env")
+            (ci / "ignore_test.py").symlink_to(SCRIPT.resolve().parents[2] / ".github/scripts/ci/ignore_test.py")
+            # python3 can run CI helpers but cannot run Torch.
+            python3 = root / "python3"
+            python3.write_text(
+                '#!/bin/sh\ncase "$1" in -c|-m) exit 1;; esac\n'
+                'exec "$TEST_HOST_PYTHON" "$@"\n'
+            )
+            python3.chmod(0o755)
+            python = root / "python"
+            python.write_text(
+                '#!/bin/sh\ncase "$1" in\n'
+                '  -c) echo 29500;;\n'
+                '  -m) echo "${FLAGCX_TORCH_SKIP_OPS-}|$*" >> "$TEST_TORCH_CALLS";;\n'
+                '  */ignore_test.py) exec "$TEST_HOST_PYTHON" "$@";;\n'
+                'esac\n'
+            )
+            python.chmod(0o755)
+            calls = root / "torch-calls"
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    calls.write_text("")
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                               GITHUB_WORKSPACE=str(root), TEST_HOST_PYTHON=sys.executable,
+                               TEST_TORCH_CALLS=str(calls), FLAGCX_CI_IGNORE_TEST="{}",
+                               FLAGCX_TORCH_TEST_RUNNER="/usr/bin/env",
+                               FLAGCX_CI_TORCH_LIFECYCLE="1", FLAGCX_SKIP_HETERO="0",
+                               FLAGCX_TORCH_TEST_INTER_MODE_DELAY="0",
+                               FLAGCX_TORCH_HETERO_SKIP_OPS="reduce, AllReduce ")
+                    if explicit:
+                        env["PYTHON_BIN"] = str(python)
+                    else:
+                        env.pop("PYTHON_BIN", None)
+                    result = subprocess.run(["bash", str(SCRIPT)], env=env,
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    launches = calls.read_text().splitlines()
+                    self.assertEqual(len(launches), 3)
+                    self.assertTrue(launches[0].startswith("|"))
+                    self.assertIn("example.py", launches[0])
+                    self.assertTrue(launches[1].startswith("|"))
+                    self.assertIn("distributed_lifecycle.py", launches[1])
+                    self.assertIn("configured operation exclusions (reduce,allreduce)", result.stdout)
+                    self.assertTrue(launches[2].startswith("reduce,allreduce|"))
+                    self.assertIn("example.py", launches[2])
 
     def test_homogeneous_and_heterogeneous_environments_are_isolated(self):
         result, lines = self.run_script()

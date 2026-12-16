@@ -8,6 +8,14 @@ if [[ $# -ne 1 || ( "$1" != perf && "$1" != torch-api ) ]]; then
 fi
 
 workload=$1
+if [[ "$workload" == torch-api ]]; then
+  export FLAGCX_TORCH_BACKEND=${FLAGCX_TORCH_BACKEND:-vendor}
+  case "$FLAGCX_TORCH_BACKEND" in
+    vendor|flagos) ;;
+    *) echo "Invalid FLAGCX_TORCH_BACKEND=$FLAGCX_TORCH_BACKEND" >&2; exit 2 ;;
+  esac
+  echo "[INFO] Iluvatar Torch backend: $FLAGCX_TORCH_BACKEND"
+fi
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
 : "${FLAGCX_CI_SET_ENV:?The platform configuration must provide set_env}"
@@ -22,24 +30,10 @@ export FLAGCX_DEBUG_SUBSYS=${FLAGCX_DEBUG_SUBSYS:-INIT,NET,P2P,PROXY}
 
 if [[ "$workload" == torch-api ]]; then
   export PYTHON_BIN=${PYTHON_BIN:-python3}
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   FLAGCX_CI_TEST_LABEL="Iluvatar Torch preflight" \
-    flagcx_ci_run preflight "$PYTHON_BIN" -c '
-import sys
-import torch
-
-print(f"Iluvatar Torch: Python={sys.executable}", flush=True)
-print(f"Iluvatar Torch: version={torch.__version__} path={torch.__file__}", flush=True)
-print(f"Iluvatar Torch: devices={torch.cuda.device_count()}", flush=True)
-if not torch.cuda.is_available():
-    raise RuntimeError("CoreX PyTorch cannot access the accelerator")
-if torch.cuda.device_count() < 4:
-    raise RuntimeError("Iluvatar Torch tests require four devices")
-for device in range(4):
-    tensor = torch.ones(4, device=f"cuda:{device}")
-    if tensor.sum().item() != 4:
-        raise RuntimeError(f"CoreX device {device} produced an invalid result")
-    torch.cuda.synchronize(device)
-'
+    flagcx_ci_run preflight "$PYTHON_BIN" \
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar
 fi
 
 # Build failures are deterministic; retain logs without rebuilding on retry.
@@ -69,15 +63,14 @@ case "$workload" in
     fi
     (
       cd "$project_root"
-      export FLAGCX_TORCH_BACKEND=vendor
       FLAGCX_CI_TEST_LABEL="Iluvatar build Torch extension" \
         flagcx_ci_run torch-build "$PYTHON_BIN" setup.py build_ext --inplace
     )
 
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
-    export FLAGCX_TORCH_BACKEND=vendor
     FLAGCX_CI_TEST_LABEL="Iluvatar import Torch extension" \
-      flagcx_ci_run import "$PYTHON_BIN" -c 'import flagcx, flagcx._C; print("Iluvatar extension:", flagcx._C.__file__, flush=True)'
+      flagcx_ci_run import "$PYTHON_BIN" \
+      "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar --extension --devices-already-checked
     result=0
     bash "$project_root/test/script/torch_api_test.sh" || result=$?
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
