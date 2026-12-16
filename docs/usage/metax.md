@@ -22,5 +22,13 @@ and the published image digest is available.
 
 MetaX unit suites keep the existing CI signal and HCA settings. The CI setup
 does not force `FLAGCX_SIGNAL_HOST_ENABLE` or narrow the default
-`FLAGCX_IB_HCA` list; both variables can still be supplied by the runner
-environment when needed for diagnosis.
+`FLAGCX_IB_HCA` list. Setting either variable on the self-hosted runner does
+not pass it into managed unit-test containers. For CI diagnosis, set the
+override inside the workload container; when reproducing locally, pass it
+explicitly to Docker, for example:
+
+```bash
+docker run --env FLAGCX_SIGNAL_HOST_ENABLE=1 \
+  --env FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce1 \
+  <image> <command>
+```
