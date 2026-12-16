@@ -29,6 +29,28 @@ def load_platform_ignore_config(platform):
 
 
 class PlatformCiRegressionTest(unittest.TestCase):
+    def test_hygon_docker_dependency_checks_fail_on_missing_or_invalid_libraries(self):
+        for dockerfile in (".github/docker/Dockerfile.hygon-ci", "docker/dockerfile.hygon"):
+            source = (REPO_ROOT / dockerfile).read_text().replace("\\\n", "")
+            for library, output in (("/usr/lib/x86_64-linux-gnu/libshca.so", "libshca.ldd"),
+                                    ("/opt/dtk-26.04/lib/dushmem/libdushmem_host.so", "libdushmem_host.ldd")):
+                start = source.index(f"ldd {library} >")
+                end = source.index("fi;", start) + len("fi;")
+                for status, diagnostic, expected in ((0, "libmissing.so => not found", 1),
+                                                      (1, "invalid ELF file", 1),
+                                                      (0, "libc.so => /lib/libc.so", 0)):
+                    with self.subTest(file=dockerfile, library=library, status=status,
+                                      diagnostic=diagnostic), tempfile.TemporaryDirectory() as temp:
+                        check = source[start:end].replace(f"/tmp/{output}", f"{temp}/{output}")
+                        result = subprocess.run(
+                            ["sh", "-ec", '''ldd() { echo "$DIAGNOSTIC"; return "$LDD_STATUS"; }
+''' + check + "\necho reached-end"],
+                            env=dict(os.environ, DIAGNOSTIC=diagnostic, LDD_STATUS=str(status)),
+                            text=True, capture_output=True,
+                        )
+                        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                        self.assertEqual("reached-end" in result.stdout, expected == 0)
+
     def test_platform_ignore_lists_live_in_yaml_configs(self):
         for platform in (
             "ascend", "hygon", "iluvatar", "kunlunxin", "metax", "ppu",

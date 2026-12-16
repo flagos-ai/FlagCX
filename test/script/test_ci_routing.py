@@ -703,6 +703,88 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 } else 65
                 self.assertEqual(job["timeout-minutes"], expected_timeout)
 
+    def test_hygon_effective_deadlines_allow_configured_test_limits(self):
+        workflows = REPO_ROOT / ".github/workflows"
+        unit = yaml.safe_load((workflows / "unit_tests_common.yml").read_text())["jobs"]["unit_test_hygon"]
+        self.assertEqual(unit["env"]["FLAGCX_CI_WORKLOAD_TIMEOUT"], "110m")
+        self.assertEqual(unit["env"]["FLAGCX_CI_SUITE_TEST_BUDGET"],
+                         "${{ inputs.cpp_coverage && '80m' || '20m' }}")
+        for coverage in ("0", "1"):
+            limit = "80m" if coverage == "1" else "20m"
+            with self.subTest(job=unit["name"], coverage=coverage):
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", '''source "$1"
+flagcx_ci_now() { echo 1000; }
+flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$FLAGCX_CI_WORKLOAD_TIMEOUT"
+# The test budget starts after the build has completed.
+flagcx_ci_now() { echo 2500; }
+flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$2"
+flagcx_ci_limit_timeout "$3" details
+echo
+''', "bash", str(TIMEOUT_SCRIPT.parent / "timeouts.sh"),
+                     "80m" if coverage == "1" else "20m", limit],
+                    env=dict(os.environ, FLAGCX_CI_WORKLOAD_TIMEOUT="110m",
+                             FLAGCX_CI_COVERAGE=coverage),
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout, f"{int(limit[:-1]) * 60}.000000s invocation\n")
+                self.assertGreater(unit["timeout-minutes"], 110)
+
+        torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())["jobs"]["torch-api-test-hygon"]
+        self.assertEqual(torch["env"]["FLAGCX_CI_WORKLOAD_TIMEOUT"], "120m")
+        torch_result = subprocess.run(
+            ["bash", "-eu", "-c", '''source "$1"
+flagcx_ci_now() { echo 1000; }
+flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$FLAGCX_CI_WORKLOAD_TIMEOUT"
+# Run a 20-minute test stage after the 60-minute build and import phases.
+flagcx_ci_now() { echo 4600; }
+flagcx_ci_limit_timeout "$2" details
+echo
+# Near the outer deadline, the workload deadline must shorten the stage.
+flagcx_ci_now() { echo 7900; }
+flagcx_ci_limit_timeout "$2" details
+echo
+''', "bash", str(TIMEOUT_SCRIPT.parent / "timeouts.sh"), "20m"],
+            env=dict(os.environ, FLAGCX_CI_WORKLOAD_TIMEOUT="120m"),
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(torch_result.stdout.splitlines(), [
+            "1200.000000s invocation", "300.000000s workload",
+        ])
+        self.assertGreater(torch["timeout-minutes"], 120)
+
+        perf_jobs = yaml.safe_load((workflows / "test.yml").read_text())["jobs"]
+        for name in ("perf-test-hygon", "perf-test-experimental-hygon"):
+            self.assertEqual(perf_jobs[name]["env"]["FLAGCX_CI_WORKLOAD_TIMEOUT"], "180m")
+            with self.subTest(job=name):
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", '''source "$1"
+flagcx_ci_now() { echo 1000; }
+flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$FLAGCX_CI_WORKLOAD_TIMEOUT"
+# The heterogeneous mode starts after the homogeneous mode and build.
+flagcx_ci_now() { echo 5500; }
+flagcx_ci_start_budget FLAGCX_CI_MODE_DEADLINE "$FLAGCX_CI_PERF_MODE_BUDGET"
+flagcx_ci_limit_timeout "$2" details
+echo
+# A second 15-minute operation is bounded by the remaining mode budget.
+flagcx_ci_now() { echo 6400; }
+flagcx_ci_limit_timeout "$2" details
+echo
+# The mode's work remains well inside the job and workload limits.
+flagcx_ci_now() { echo 6700; }
+flagcx_ci_limit_timeout "$2" details
+echo
+''', "bash", str(TIMEOUT_SCRIPT.parent / "timeouts.sh"), "15m"],
+                    env=dict(os.environ, FLAGCX_CI_WORKLOAD_TIMEOUT="180m",
+                             FLAGCX_CI_PERF_MODE_BUDGET="25m",
+                             FLAGCX_CI_PERF_TIMEOUT="15m"),
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [
+                    "900.000000s invocation", "600.000000s mode", "300.000000s mode",
+                ])
+                self.assertGreater(perf_jobs[name]["timeout-minutes"], 180)
+
     def test_single_gate_calls_all_platform_workflows(self):
         workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
         self.assertIn("name: FlagCX CI", workflow)

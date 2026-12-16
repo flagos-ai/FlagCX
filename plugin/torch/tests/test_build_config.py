@@ -22,6 +22,8 @@ BACKEND_ENV_VARS = {
     "ASCEND_HOME_PATH",
     "DEVICE_HOME",
     "CCL_HOME",
+    "CUDA_HOME",
+    "CUDA_PATH",
 }
 
 
@@ -120,6 +122,50 @@ class TorchBackendConfigTest(unittest.TestCase):
         self.assertNotIn("flagos", ascend[2])
         self.assertNotIn("flagos", enflame[2])
         self.assertNotIn("flagos", tsm[2])
+
+    def test_du_cuda_library_search_paths_support_split_sdk_layout(self):
+        for driver_in_sdk in (False, True):
+            with self.subTest(driver_in_sdk=driver_in_sdk), tempfile.TemporaryDirectory() as temp_dir:
+                cuda_home = Path(temp_dir)
+                lib64 = cuda_home / "lib64"
+                lib = cuda_home / "lib"
+                lib64.mkdir()
+                (lib64 / "libcudart.so").touch()
+                if driver_in_sdk:
+                    lib.mkdir()
+                    (lib / "libcuda.so").touch()
+                # Otherwise libcuda is supplied by the system driver, outside
+                # CUDA_HOME, and the SDK has only its runtime in lib64.
+                torch = types.ModuleType("torch")
+                torch.__file__ = "/opt/torch/__init__.py"
+
+                with self.clean_environment(CUDA_HOME=str(cuda_home)), mock.patch.dict(
+                    sys.modules, {"torch": torch}
+                ):
+                    _, library_dirs, _ = build_config.get_device_config(
+                        build_config.ADAPTOR_MAP["du"]
+                    )
+
+                self.assertEqual(library_dirs[:2], [str(lib64), str(lib)])
+
+    def test_du_cuda_library_search_paths_include_dtk_lib_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cuda_home = Path(temp_dir)
+            lib = cuda_home / "lib"
+            lib.mkdir()
+            (lib / "libcuda.so").touch()
+            (lib / "libcudart.so").touch()
+            torch = types.ModuleType("torch")
+            torch.__file__ = "/opt/torch/__init__.py"
+
+            with self.clean_environment(CUDA_HOME=str(cuda_home)), mock.patch.dict(
+                sys.modules, {"torch": torch}
+            ):
+                _, library_dirs, _ = build_config.get_device_config(
+                    build_config.ADAPTOR_MAP["du"]
+                )
+
+        self.assertEqual(library_dirs[:2], [str(cuda_home / "lib64"), str(lib)])
 
     def test_flagos_device_configs_do_not_load_vendor_packages(self):
         with tempfile.TemporaryDirectory() as temp_dir:

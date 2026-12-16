@@ -123,16 +123,19 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.checkout / "third-party/json/header.hpp").is_file())
 
-    def test_stale_lock_is_removed_and_live_lock_is_preserved(self):
+    def test_closed_and_open_locks_are_preserved_and_fail_before_update(self):
         self.assertEqual(self.update().returncode, 0)
-        lock = self.checkout / ".git/modules/third-party/json/shallow.lock"
-        lock.write_text("owned by another git process\n")
+        lock = self.checkout / ".git/modules/third-party/json/index.lock"
+        lock_contents = "owned by a writer whose descriptor is closed\n"
+        lock.write_text(lock_contents)
 
         result = self.update()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Removing stale submodule Git lock", result.stdout)
-        self.assertFalse(lock.exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
+        self.assertNotIn("attempt 1/3", result.stdout)
+        self.assertEqual(lock.read_text(), lock_contents)
 
+        lock.unlink()
         with lock.open("w") as live_lock:
             live_lock.write("owned by a live git process\n")
             live_lock.flush()
@@ -141,10 +144,12 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
         self.assertNotIn("attempt 1/3", result.stdout)
         self.assertEqual(lock.read_text(), "owned by a live git process\n")
-
-        result = self.update()
+        fresh = self.root / "isolated-checkout"
+        self.git(self.root, "clone", "-q", str(self.root / "parent"), str(fresh))
+        result = self.update(fresh)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(lock.exists())
+        self.assertTrue((fresh / "third-party/json/header.hpp").is_file())
+        self.assertEqual(lock.read_text(), "owned by a live git process\n")
 
     def test_interrupted_submodule_head_is_recovered(self):
         self.assertEqual(self.update().returncode, 0)

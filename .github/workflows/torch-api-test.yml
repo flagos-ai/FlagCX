@@ -204,6 +204,7 @@ jobs:
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
       FLAGCX_CI_PLATFORM: hygon
       FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: 120m
     container:
       image: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
       options: ${{ needs.load-hardware-container-configs.outputs.hygon_container_options }}

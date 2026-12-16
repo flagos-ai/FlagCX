@@ -230,6 +230,7 @@ jobs:
       FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
       FLAGCX_CI_PLATFORM: hygon
       FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: 180m
 
     steps:
       - name: Checkout Code
@@ -269,6 +270,7 @@ jobs:
       FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
       FLAGCX_CI_PLATFORM: hygon
       FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: 180m
 
     steps:
       - name: Checkout Code

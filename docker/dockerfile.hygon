@@ -55,14 +55,18 @@ RUN set -eux; \
       /usr/lib/x86_64-linux-gnu/libshca-rdmav34.so; \
     install -D -m 0644 /tmp/shca.driver /usr/etc/libibverbs.d/shca.driver; \
     ldconfig; \
-    ldd /usr/lib/x86_64-linux-gnu/libshca.so | \
-      tee /tmp/libshca.ldd; \
-    ! grep -q 'not found' /tmp/libshca.ldd; \
+    ldd /usr/lib/x86_64-linux-gnu/libshca.so > /tmp/libshca.ldd; \
+    cat /tmp/libshca.ldd; \
+    if grep -q 'not found' /tmp/libshca.ldd; then \
+      echo 'Unresolved dependency in libshca.so' >&2; exit 1; \
+    fi; \
     readlink -e /opt/dtk-26.04/lib/dushmem/libdushmem_host.so; \
     sha256sum /opt/dtk-26.04/lib/dushmem/libdushmem_host.so; \
-    ldd /opt/dtk-26.04/lib/dushmem/libdushmem_host.so | \
-      tee /tmp/libdushmem_host.ldd; \
-    ! grep -q 'not found' /tmp/libdushmem_host.ldd; \
+    ldd /opt/dtk-26.04/lib/dushmem/libdushmem_host.so > /tmp/libdushmem_host.ldd; \
+    cat /tmp/libdushmem_host.ldd; \
+    if grep -q 'not found' /tmp/libdushmem_host.ldd; then \
+      echo 'Unresolved dependency in libdushmem_host.so' >&2; exit 1; \
+    fi; \
     rm -f /tmp/libdushmem_host.ldd \
       /tmp/shca-verbs.h /tmp/shca-khash.h /tmp/shca_17b_types.h \
       /tmp/libibverbs.so.1.14.44.0 \

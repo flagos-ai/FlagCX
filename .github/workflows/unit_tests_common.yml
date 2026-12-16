@@ -388,7 +388,9 @@ jobs:
       FLAGCX_CI_SET_ENV: ${{ needs.load_config.outputs.set_env }}
       FLAGCX_CI_COVERAGE: ${{ inputs.cpp_coverage && '1' || '0' }}
       FLAGCX_CI_CPP_COVERAGE_REPORT: ${{ github.workspace }}/.ci-logs/cpp-coverage/hygon/${{ matrix.suite }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: 110m
       FLAGCX_CI_TEST_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
+      FLAGCX_CI_SUITE_TEST_BUDGET: ${{ inputs.cpp_coverage && '80m' || '20m' }}
       FLAGCX_CI_MPI_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
     steps:
       - name: Checkout code

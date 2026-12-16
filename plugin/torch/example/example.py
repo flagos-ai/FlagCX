@@ -183,6 +183,19 @@ def test_sendrecv():
         for req in reqs:
             req.wait()
         print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
+
+        # Exercise the blocking send/recv API independently from the batched
+        # path above. Reset the receive buffer so the result check cannot pass
+        # using data from the previous operation.
+        y.zero_()
+        if MY_RANK % 2 == 0:
+            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
+            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+        else:
+            dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+            dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
+        torch.testing.assert_close(y, torch.full_like(y, PREV_RANK))
+
         handle = dist.barrier(group=FLAGCX_GROUP2, async_op=True)
         handle.wait()
         print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
