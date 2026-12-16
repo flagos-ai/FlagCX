@@ -10,7 +10,7 @@ paths_watch:
   - .github/scripts/ci/run_ascend_diagnostics.sh
   - .github/scripts/ci/run_ascend_runner_mpi.sh
   - .github/workflows/unit_tests_common.yml
-  - Dockerfile.ascend-ci
+  - .github/docker/Dockerfile.ascend-ci
   - flagcx/adaptor/device/cann_adaptor.cc
   - flagcx/adaptor/device/cann_vmm.h
   - flagcx/adaptor/include/ascend_adaptor.h
