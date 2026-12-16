@@ -47,8 +47,8 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 else:
                     self.assertTrue(ignore_config)
         for filename in (
-            "test.yml",
-            "torch-api-test.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
             "unit_tests_common.yml",
         ):
             workflow = (REPO_ROOT / ".github/workflows" / filename).read_text()
@@ -62,8 +62,8 @@ class PlatformCiRegressionTest(unittest.TestCase):
 
     def test_kunlunxin_workloads_use_job_containers(self):
         for filename, job_name, workload in (
-            ("test.yml", "perf-test-kunlunxin", "perf"),
-            ("torch-api-test.yml", "torch-api-test-kunlunxin", "torch-api"),
+            ("performance_tests_common.yml", "perf-test-kunlunxin", "perf"),
+            ("torch_api_tests_common.yml", "torch-api-test-kunlunxin", "torch-api"),
         ):
             with self.subTest(job=job_name):
                 workflow = yaml.safe_load(
@@ -81,8 +81,8 @@ class PlatformCiRegressionTest(unittest.TestCase):
     def test_kunlunxin_checkout_trusts_workspace_before_checkout(self):
         for filename, job in (
             ("unit_tests_common.yml", "kunlunxin_unit_test"),
-            ("test.yml", "perf-test-kunlunxin"),
-            ("torch-api-test.yml", "torch-api-test-kunlunxin"),
+            ("performance_tests_common.yml", "perf-test-kunlunxin"),
+            ("torch_api_tests_common.yml", "torch-api-test-kunlunxin"),
         ):
             with self.subTest(job=job):
                 workflow = yaml.safe_load(
@@ -108,9 +108,9 @@ class PlatformCiRegressionTest(unittest.TestCase):
     def test_platform_submodule_checkouts_use_retry_script(self):
         cases = (
             ("unit_tests_common.yml", "unit_test", "Checkout code"),
-            ("test.yml", "perf-test-experimental-cuda", "Checkout Code"),
-            ("test.yml", "perf-test-cuda", "Checkout Code"),
-            ("torch-api-test.yml", "torch-api-test-cuda", "Checkout Code"),
+            ("performance_tests_common.yml", "perf-test-experimental-cuda", "Checkout Code"),
+            ("performance_tests_common.yml", "perf-test-cuda", "Checkout Code"),
+            ("torch_api_tests_common.yml", "torch-api-test-cuda", "Checkout Code"),
         )
         for filename, job_name, checkout_name in cases:
             with self.subTest(job=job_name):
@@ -351,7 +351,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn('    kernel)', runner)
         self.assertIn('"$MPI_RUNNER" --allow-run-as-root', runner)
 
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         self.assertIn("perf-test-kunlunxin:", perf_workflow)
         self.assertIn("kunlunxin perf", perf_workflow)
         handler = (
@@ -371,7 +371,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 self.assertIn("FLAGCX_CI_RUNNER_NP=4", source)
                 self.assertIn("export NP=4", source)
 
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_script = (REPO_ROOT / "test/script/torch_api_test.sh").read_text()
         device_makefile = (
             REPO_ROOT / "test/unittest/device_api/Makefile"
@@ -784,7 +784,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             )
 
     def test_main_unit_tests_have_one_automatic_entry_point(self):
-        unit_workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
+        unit_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         unit_trigger = unit_workflow[: unit_workflow.index("\njobs:")]
 
         self.assertIn("      - main", unit_trigger)
@@ -1167,7 +1167,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 [platform],
             )
         unit_workflow = (
-            REPO_ROOT / ".github/workflows/unit-test.yml"
+            REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text()
         common_unit_workflow = (
             REPO_ROOT / ".github/workflows/unit_tests_common.yml"
@@ -1371,9 +1371,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('run_ascend_runner_mpi.sh', shared_runner)
 
         for workflow_name in (
-            "test.yml",
-            "torch-api-test.yml",
-            "format-check.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
+            "lint.yml",
         ):
             workflow = (
                 REPO_ROOT / f".github/workflows/{workflow_name}"
@@ -1384,9 +1384,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             self.assertNotIn("pull_request.number != 658", workflow)
 
     def test_reference_platform_coverage_is_explicit(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_workflow = (
-            REPO_ROOT / ".github/workflows/torch-api-test.yml"
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml"
         ).read_text()
         hygon_handler = (
             REPO_ROOT / ".github/scripts/ci/run_hygon_workload.sh"
@@ -1459,9 +1459,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("HcclGetCommAsyncError(comm->base, &hcclAsyncError)", hccl_adaptor)
 
     def test_perf_and_torch_jobs_use_platform_configured_images(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         torch_workflow = (
-            REPO_ROOT / ".github/workflows/torch-api-test.yml"
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml"
         ).read_text()
         for workflow, workload in (
             (perf_workflow, "perf"),
@@ -1539,7 +1539,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         )
 
     def test_experimental_p2p_perf_keeps_write_and_runs_shared_read(self):
-        perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
+        perf_workflow = (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         experimental_perf = (
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
         ).read_text()

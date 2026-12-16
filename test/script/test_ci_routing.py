@@ -86,7 +86,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve(context)
                 self.assertIn("metax", outputs["platforms"])
                 self.assertIn("metax", [p["platform"] for p in outputs["matrix"]["include"]])
-        workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/unit-test.yml').read_text())
+        workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/ci.yml').read_text())
         for job in ('performance_tests', 'torch_api_tests'):
             self.assertEqual(workflow['jobs'][job]['with']['platforms'],
                              '${{ needs.prepare.outputs.platforms }}')
@@ -699,19 +699,19 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 if job == "unit_test" else "${{ inputs.cpp_coverage && 65 || 50 }}"
             )
             self.assertEqual(settings["timeout-minutes"], expected_timeout)
-        torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())
+        torch = yaml.safe_load((workflows / "torch_api_tests_common.yml").read_text())
         self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
         for name, job in torch["jobs"].items():
             if name.startswith("torch-api-test-"):
                 self.assertEqual(job["timeout-minutes"], 65)
-        perf = yaml.safe_load((workflows / "test.yml").read_text())
+        perf = yaml.safe_load((workflows / "performance_tests_common.yml").read_text())
         self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
         for name, job in perf["jobs"].items():
             if name.startswith("perf-test-"):
                 self.assertEqual(job["timeout-minutes"], 65)
 
     def test_single_gate_calls_all_platform_workflows(self):
-        workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("name: FlagCX CI", workflow)
         self.assertIn("  ci_complete:\n    name: ci-complete", workflow)
         self.assertIn(
@@ -720,16 +720,16 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         )
         for reusable in (
             "unit_tests_common.yml",
-            "test.yml",
-            "torch-api-test.yml",
-            "format-check.yml",
+            "performance_tests_common.yml",
+            "torch_api_tests_common.yml",
+            "lint.yml",
         ):
             self.assertIn(reusable, workflow)
 
     def test_platform_specific_jobs_are_conditioned_on_matrix_selection(self):
         for path in (
-            REPO_ROOT / ".github/workflows/test.yml",
-            REPO_ROOT / ".github/workflows/torch-api-test.yml",
+            REPO_ROOT / ".github/workflows/performance_tests_common.yml",
+            REPO_ROOT / ".github/workflows/torch_api_tests_common.yml",
         ):
             source = path.read_text()
             self.assertIn("workflow_call:", source)
@@ -740,7 +740,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
 
     def test_kunlunxin_performance_job_uses_platform_config_and_gate(self):
         workflow = yaml.safe_load(
-            (REPO_ROOT / ".github/workflows/test.yml").read_text()
+            (REPO_ROOT / ".github/workflows/performance_tests_common.yml").read_text()
         )
         jobs = workflow["jobs"]
         job = jobs["perf-test-kunlunxin"]
@@ -766,7 +766,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
 
     def test_kunlunxin_torch_api_job_uses_platform_config_and_hardware_runner(self):
         workflow = yaml.safe_load(
-            (REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text()
+            (REPO_ROOT / ".github/workflows/torch_api_tests_common.yml").read_text()
         )
         jobs = workflow["jobs"]
         job = jobs["torch-api-test-kunlunxin"]
@@ -799,8 +799,8 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("test/script/torch_api_test.sh", handler)
 
     def test_torch_coverage_upload_is_optional_and_uses_flagcicd_contract(self):
-        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text())
-        caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/torch_api_tests_common.yml").read_text())
+        caller = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
         for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar"):
@@ -832,7 +832,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("-m coverage run -m unittest discover", runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
-        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         self.assertIn("github.event_name == 'issue_comment' && github.run_id", workflow["concurrency"]["group"])
         self.assertIn("startsWith(github.event.comment.body, '/test')", workflow["jobs"]["prepare"]["if"])
 
