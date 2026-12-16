@@ -395,8 +395,12 @@ flagcxResult_t ppuAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
   if (handle == NULL || devPtr == NULL) {
     return flagcxInvalidArgument;
   }
-  HGGCCHECK(hggcIpcGetMemHandle(&handle->base, devPtr));
-  return flagcxSuccess;
+  const hggcError_t err = hggcIpcGetMemHandle(&handle->base, devPtr);
+  if (err == hggcErrorInvalidValue) {
+    // VMM may reject legacy IPC; do not leak this probe error into a launch.
+    hggcGetLastError();
+  }
+  return hggcResultToFlagcx(err);
 }
 
 flagcxResult_t ppuAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,

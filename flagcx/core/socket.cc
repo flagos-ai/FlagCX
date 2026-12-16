@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -497,6 +498,9 @@ flagcxResult_t flagcxSocketGetAddr(struct flagcxSocket *sock,
   return flagcxSuccess;
 }
 
+// A change to the abort flag alone does not signal socket readiness.
+static constexpr int kBootstrapAbortCheckIntervalMs = 10;
+
 static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
   if (socketAbortRequested(sock))
     return flagcxInProgress;
@@ -510,6 +514,25 @@ static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
       return flagcxInProgress;
     WARN("socketTryAccept: Accept failed: %s", strerror(errno));
     return flagcxSystemError;
+  } else if (!sock->asyncFlag && sock->abortFlag != nullptr &&
+             sock->type == flagcxSocketTypeBootstrap) {
+    // Only wait after an empty accept. A queued peer takes the fast path,
+    // while an idle listener wakes on readiness or rechecks cancellation at
+    // the next timeout. The caller retries, including after a racing accept.
+    struct pollfd pfd = {sock->acceptFd, POLLIN, 0};
+    int rc = poll(&pfd, 1, kBootstrapAbortCheckIntervalMs);
+    int savedErrno = errno;
+    if (socketAbortRequested(sock))
+      return flagcxInProgress;
+    if (rc < 0 && savedErrno != EINTR) {
+      WARN("socketTryAccept: listener poll failed: %s", strerror(savedErrno));
+      return flagcxSystemError;
+    }
+    if (rc > 0 && !(pfd.revents & POLLIN) &&
+        (pfd.revents & (POLLNVAL | POLLERR | POLLHUP))) {
+      WARN("socketTryAccept: listener poll events: %d", int(pfd.revents));
+      return flagcxSystemError;
+    }
   }
   return flagcxSuccess;
 }
