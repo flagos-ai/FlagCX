@@ -56,8 +56,7 @@ class CheckoutWorkflowTest(unittest.TestCase):
                 self.assertEqual(uploads[0]["with"]["path"], "${{ env.FLAGCX_CI_LOG_DIR }}/")
                 for step in steps:
                     if step.get("name") == "Upload C++ coverage report":
-                        if any(candidate.get("id") == "workload" for candidate in steps):
-                            self.assertIn("steps.workload.outcome != 'skipped'", step["if"])
+                        self.assertIn("steps.workload.outcome != 'skipped'", step["if"])
                         self.assertEqual(step["with"]["if-no-files-found"], "error")
 
     def test_checkout_failure_creates_diagnostics_without_a_source_checkout(self):
@@ -125,25 +124,29 @@ class SubmoduleCheckoutTest(unittest.TestCase):
 
     def test_closed_and_open_locks_are_preserved_and_fail_before_update(self):
         self.assertEqual(self.update().returncode, 0)
+        for lock_name in ("shallow.lock", "index.lock"):
+            with self.subTest(lock=lock_name):
+                lock = self.checkout / ".git/modules/third-party/json" / lock_name
+                lock_contents = "owned by a writer whose descriptor is closed\n"
+                lock.write_text(lock_contents)
+
+                result = self.update()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
+                self.assertNotIn("attempt 1/3", result.stdout)
+                self.assertEqual(lock.read_text(), lock_contents)
+
+                with lock.open("w") as live_lock:
+                    live_lock.write("owned by a live git process\n")
+                    live_lock.flush()
+                    result = self.update()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
+                    self.assertNotIn("attempt 1/3", result.stdout)
+                    self.assertEqual(lock.read_text(), "owned by a live git process\n")
+                lock.unlink()
         lock = self.checkout / ".git/modules/third-party/json/index.lock"
-        lock_contents = "owned by a writer whose descriptor is closed\n"
-        lock.write_text(lock_contents)
-
-        result = self.update()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
-        self.assertNotIn("attempt 1/3", result.stdout)
-        self.assertEqual(lock.read_text(), lock_contents)
-
-        lock.unlink()
-        with lock.open("w") as live_lock:
-            live_lock.write("owned by a live git process\n")
-            live_lock.flush()
-            result = self.update()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
-        self.assertNotIn("attempt 1/3", result.stdout)
-        self.assertEqual(lock.read_text(), "owned by a live git process\n")
+        lock.write_text("owned by a live git process\n")
         fresh = self.root / "isolated-checkout"
         self.git(self.root, "clone", "-q", str(self.root / "parent"), str(fresh))
         result = self.update(fresh)

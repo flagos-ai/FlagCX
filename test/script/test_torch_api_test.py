@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import yaml
@@ -23,15 +24,28 @@ class TorchApiEnvironmentTest(unittest.TestCase):
         for rank in range(4):
             with self.subTest(rank=rank):
                 torch, dist = mock.Mock(), mock.Mock()
-                torch.testing.assert_close = mock.Mock()
+                torch.testing.assert_close = mock.Mock(
+                    side_effect=lambda actual, expected: self.assertEqual(
+                        actual.value, expected.value
+                    )
+                )
+                expected_payload = SimpleNamespace(value=None)
+                torch.full_like.side_effect = lambda tensor, value: setattr(
+                    expected_payload, "value", value
+                ) or expected_payload
                 send, recv = mock.MagicMock(), mock.MagicMock()
                 torch.rand.side_effect = [send, recv]
                 send.cuda.return_value = send
                 recv.cuda.return_value = recv
+                recv.value = -1
+                recv.fill_.side_effect = lambda value: setattr(recv, "value", value)
                 work = mock.Mock()
                 dist.batch_isend_irecv.return_value = [work]
+                dist.recv.side_effect = lambda tensor, peer, group: setattr(
+                    tensor, "value", peer
+                )
                 calls = mock.Mock()
-                calls.attach_mock(recv.zero_, "reset")
+                calls.attach_mock(recv.fill_, "reset")
                 calls.attach_mock(dist.send, "send")
                 calls.attach_mock(dist.recv, "recv")
                 calls.attach_mock(torch.testing.assert_close, "verify")
@@ -47,12 +61,18 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                             mock.call.recv(recv, previous, group=group)]
                 if rank % 2:
                     exchange.reverse()
-                self.assertEqual(calls.mock_calls, [mock.call.reset(), *exchange,
-                    mock.call.verify(recv, torch.full_like.return_value),
+                self.assertEqual(calls.mock_calls, [mock.call.reset(-1), *exchange,
+                    mock.call.verify(recv, expected_payload),
                     mock.call.barrier(group=group, async_op=True),
                     mock.call.barrier().wait()])
                 torch.full_like.assert_called_once_with(recv, previous)
                 work.wait.assert_called_once_with()
+
+                recv.value = previous
+                torch.testing.assert_close(recv, expected_payload)
+                recv.value = -1
+                with self.assertRaises(AssertionError):
+                    torch.testing.assert_close(recv, expected_payload)
 
     def test_pair_teardown_allocates_on_the_selected_local_device(self):
         example = SCRIPT.resolve().parents[2] / "plugin/torch/example/example.py"

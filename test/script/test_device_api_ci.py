@@ -42,6 +42,87 @@ def result_log(binary, ranks, sizes):
 
 
 class DeviceApiCiTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_dushmem_state_object_rebuilds_when_sdk_config_changes(self):
+        source = (ROOT / "test/unittest/device_api/Makefile").read_text()
+        self.assertIn("$(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC) $(DEVICE_TEST_CONFIG_STAMP)", source)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            makefile = root / "Makefile"
+            makefile.write_text("""\
+DEVICE_TEST_CONFIG_STAMP := build/.device_test_config
+SHMEM_SYNC_OBJ := build/dushmem_state_sync.o
+SHMEM_SYNC_SRC := dushmem_state_sync.cc
+CONFIG ?= dushmem-3.2.5
+.PHONY: unit_config_force
+unit_config_force:
+$(DEVICE_TEST_CONFIG_STAMP): unit_config_force
+\t@mkdir -p build
+\t@printf '%s\\n' '$(CONFIG)' | cmp -s - $@ || printf '%s\\n' '$(CONFIG)' > $@
+$(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC) $(DEVICE_TEST_CONFIG_STAMP)
+\t@echo 'compile $(CONFIG)' >> build/compile.log
+\t@touch $@
+""")
+            (root / "dushmem_state_sync.cc").write_text("// config dependent\\n")
+            for config in ("dushmem-3.2.5", "dushmem-new-sdk"):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-f", str(makefile),
+                     f"CONFIG={config}", "build/dushmem_state_sync.o"],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            self.assertEqual((root / "build/compile.log").read_text().splitlines(), [
+                "compile dushmem-3.2.5", "compile dushmem-new-sdk",
+            ])
+
+    @unittest.skipUnless(shutil.which("c++") and shutil.which("readelf"),
+                         "C++ compiler and readelf are required")
+    def test_du_shmem_symbol_map_preserves_flagcx_copy_relocations(self):
+        source = (ROOT / "makefiles/du_dushmem.map").read_text()
+        self.assertIn("dushmemi_*;", source)
+        self.assertIn("dushmemx_*;", source)
+        self.assertNotIn("-Bsymbolic", (ROOT / "makefiles/du.mk").read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "library.cpp").write_text(
+                'struct Backend { int value; };\n'
+                'Backend *devApiBackend = nullptr;\n'
+                'extern "C" int dushmemi_device_state = 7;\n'
+                'extern "C" int public_flagcx_api() { return devApiBackend != nullptr; }\n'
+            )
+            (root / "consumer.cpp").write_text(
+                'struct Backend { int value; };\n'
+                'extern Backend *devApiBackend;\n'
+                'extern "C" int dushmemi_device_state;\n'
+                'extern "C" int public_flagcx_api();\n'
+                'int main() { Backend replacement{1}; devApiBackend = &replacement; '
+                'return public_flagcx_api() == 1 ? 0 : 1; }\n'
+            )
+            library = root / "libflagcx_fixture.so"
+            result = subprocess.run(
+                ["c++", "-fPIC", "-shared", str(root / "library.cpp"),
+                 f"-Wl,--version-script={ROOT / 'makefiles/du_dushmem.map'}",
+                 "-o", str(library)], capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            executable = root / "consumer"
+            result = subprocess.run(
+                ["c++", str(root / "consumer.cpp"), "-L", str(root), "-lflagcx_fixture",
+                 f"-Wl,-rpath,{root}", "-o", str(executable)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            relocations = subprocess.run(
+                ["readelf", "-rW", str(executable)], capture_output=True, text=True,
+                check=True,
+            ).stdout
+            self.assertIn("COPY", relocations)
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     @unittest.skipUnless(shutil.which("g++"), "C++ compiler is required")
     def test_stress_round_reports_are_unique_and_keep_earlier_failures(self):
         with tempfile.TemporaryDirectory() as directory:

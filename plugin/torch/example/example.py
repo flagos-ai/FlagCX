@@ -187,7 +187,7 @@ def test_sendrecv():
         # Exercise the blocking send/recv API independently from the batched
         # path above. Reset the receive buffer so the result check cannot pass
         # using data from the previous operation.
-        y.zero_()
+        y.fill_(-1)
         if MY_RANK % 2 == 0:
             dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
             dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)

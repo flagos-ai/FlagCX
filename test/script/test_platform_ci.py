@@ -1537,7 +1537,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 240", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 100", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]

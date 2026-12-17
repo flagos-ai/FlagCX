@@ -404,7 +404,7 @@ jobs:
       FLAGCX_CI_SET_ENV: ${{ needs.load_config.outputs.set_env }}
       FLAGCX_CI_COVERAGE: ${{ inputs.cpp_coverage && '1' || '0' }}
       FLAGCX_CI_CPP_COVERAGE_REPORT: ${{ github.workspace }}/.ci-logs/cpp-coverage/hygon/${{ matrix.suite }}
-      FLAGCX_CI_WORKLOAD_TIMEOUT: 110m
+      FLAGCX_CI_WORKLOAD_TIMEOUT: ${{ inputs.cpp_coverage && '110m' || '45m' }}
       FLAGCX_CI_TEST_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
       FLAGCX_CI_SUITE_TEST_BUDGET: ${{ inputs.cpp_coverage && '80m' || '20m' }}
       FLAGCX_CI_MPI_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
@@ -441,6 +441,7 @@ jobs:
             >> "$FLAGCX_CI_LOG_DIR/checkout.log"
 
       - name: Run unit-test suite in Hygon container
+        id: workload
         run: >-
           bash .github/scripts/ci/run_hardware_workload.sh
           hygon unittest "$FLAGCX_CI_SET_ENV" "${{ matrix.suite }}"
@@ -456,7 +457,7 @@ jobs:
           retention-days: 7
 
       - name: Upload C++ coverage report
-        if: ${{ always() && inputs.cpp_coverage }}
+        if: ${{ always() && inputs.cpp_coverage && steps.workload.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: cpp-coverage-hygon-${{ matrix.suite }}

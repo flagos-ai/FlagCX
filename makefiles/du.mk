@@ -85,10 +85,11 @@ ifeq ($(USE_SHMEM), 1)
     DEVICE_COMPILE_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
     DEVICE_LINK_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
   endif
-  # HIP extracts archive objects before the host link, so --exclude-libs alone
-  # cannot isolate the DUSHMEM callbacks and device-state shadows. Bind the
-  # library's internal references locally; each consumer registers its state.
-  DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a -Wl,-Bsymbolic
+  # Hide only DUSHMEM's callbacks and mutable device-state objects. Binding all
+  # symbols locally breaks ELF COPY relocations for FlagCX globals used by
+  # host tests. The map is applied to the final shared-library host link.
+  DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a
+  DU_SHMEM_SYMBOL_MAP := -Wl,--version-script=$(PROJECT_ROOT)/makefiles/du_dushmem.map
   DEVICE_LINK  += -L$(SHMEM_HOME)/lib -ldushmem_host \
                   $(SHMEM_HOME)/lib/libdushmem_device.a
   # Compile ONLY the dushmem host adaptor — do NOT use a shmem/*.cc wildcard,
