@@ -6,12 +6,12 @@ MPIRUN ?= mpirun
 IPC_XML_DIR ?=
 IPC_TEST_CMD = $(MPI_TARGET)
 ifneq ($(strip $(IPC_XML_DIR)),)
-IPC_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/ci/run_gtest_rank_xml.sh $(IPC_XML_DIR) $(MPI_TARGET)
+IPC_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/common/run_gtest_rank_xml.sh $(IPC_XML_DIR) $(MPI_TARGET)
 endif
 NET_XML_DIR ?=
 NET_TEST_CMD = $(MPI_TARGET)
 ifneq ($(strip $(NET_XML_DIR)),)
-NET_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/ci/run_gtest_rank_xml.sh $(NET_XML_DIR) $(MPI_TARGET)
+NET_TEST_CMD = bash $(PROJECT_ROOT)/.github/scripts/common/run_gtest_rank_xml.sh $(NET_XML_DIR) $(MPI_TARGET)
 endif
 
 # Local include directory for RMA test fixtures

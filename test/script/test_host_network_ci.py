@@ -10,7 +10,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / ".github/scripts/ci/run_in_host_network.sh"
+SCRIPT = ROOT / ".github/scripts/common/run_in_host_network.sh"
 
 
 class HostNetworkCiTest(unittest.TestCase):
@@ -18,9 +18,9 @@ class HostNetworkCiTest(unittest.TestCase):
         for workflow, job, step in (
             ("unit_tests_common.yml", "kunlunxin_unit_test",
              "Run unit-test suite in job container"),
-            ("test.yml", "perf-test-kunlunxin",
+            ("performance_tests_common.yml", "perf-test-kunlunxin",
              "Run perf-test (kunlunxin) in job container"),
-            ("torch-api-test.yml", "torch-api-test-kunlunxin",
+            ("torch_api_tests_common.yml", "torch-api-test-kunlunxin",
              "Run torch-api-test (kunlunxin) in job container"),
         ):
             with self.subTest(workflow=workflow):

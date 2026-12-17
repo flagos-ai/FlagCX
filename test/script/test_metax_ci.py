@@ -14,9 +14,9 @@ from unittest import mock
 import yaml
 
 
-PREFLIGHT = Path(__file__).resolve().parents[2] / ".github/scripts/ci/check_metax_devices.py"
-PERF_SUITE = Path(__file__).resolve().parents[2] / ".github/scripts/ci/run_host_perf_suite.sh"
-METAX_ENV = PREFLIGHT.parent.parent / "set_env/metax.sh"
+PREFLIGHT = Path(__file__).resolve().parents[2] / ".github/scripts/platform_support/metax/check_metax_devices.py"
+PERF_SUITE = Path(__file__).resolve().parents[2] / ".github/scripts/common/run_host_perf_suite.sh"
+METAX_ENV = PREFLIGHT.parents[2] / "set_env/metax.sh"
 
 
 def load_preflight():

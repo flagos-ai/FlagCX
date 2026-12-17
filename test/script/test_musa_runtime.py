@@ -10,7 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CHECK = ROOT / ".github/scripts/ci/check_musa_runtime.py"
+CHECK = ROOT / ".github/scripts/platform_support/mthreads/check_musa_runtime.py"
 ENVIRONMENT = ROOT / ".github/scripts/set_env/mthreads.sh"
 
 

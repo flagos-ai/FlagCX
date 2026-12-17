@@ -1,0 +1,26 @@
+# Copy this file to <platform>.yml when adding a hardware platform.
+hardware_name: platform
+display_name: Platform Tests
+setup_script: .github/scripts/set_env/platform.sh
+device_types:
+  - platform
+
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:platform-ci
+
+runner_labels:
+  - self-hosted
+  - linux
+  - platform-runner
+
+container_volumes: []
+container_options: >-
+  --privileged --ipc=host
+
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+ignore_test: {}

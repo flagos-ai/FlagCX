@@ -11,7 +11,7 @@ import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh"
+SCRIPT = REPO_ROOT / ".github/scripts/common/run_hardware_container.sh"
 REGISTRY_TIMEOUT = (
     'Error response from daemon: Get "https://harbor.baai.ac.cn/v2/": '
     "net/http: request canceled while waiting for connection "
@@ -127,6 +127,7 @@ class HardwareContainerPullTest(unittest.TestCase):
         controls = {"FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES": "128M"}
         controls.update({f"FLAGCX_CI_{name}_SLICED_AR_MAX_BYTES": "32M"
                          for name in ("CUDA", "HYGON", "PPU", "MUSA", "METAX")})
+        controls["FLAGCX_CI_METAX_SLICED_AR_MPI_TIMEOUT"] = "45m"
         for workload in ("unittest", "perf", "perf-test-experimental"):
             with self.subTest(workload=workload):
                 result, calls, logs, summary = self.run_container(

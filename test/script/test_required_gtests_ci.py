@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CHECKER = ROOT / ".github/scripts/ci/check_required_gtests.py"
+CHECKER = ROOT / ".github/scripts/common/check_required_gtests.py"
 SPEC = importlib.util.spec_from_file_location("check_required_gtests", CHECKER)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)

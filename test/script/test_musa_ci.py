@@ -15,12 +15,19 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CI = ROOT / ".github/scripts/ci"
+CI = ROOT / ".github/scripts/common"
+
+
+def ci_script(name):
+    common = CI / name
+    if common.is_file():
+        return common
+    return next((candidate for parent in (CI.parent / "ci", CI.parent / "platform_support") for candidate in parent.glob("*/" + name)))
 
 
 def copy_timeout_scripts(directory):
     for name in ("timeouts.sh", "run_with_timeout.sh", "collect_process_stacks.py"):
-        shutil.copy2(CI / name, directory / name)
+        shutil.copy2(ci_script(name), directory / name)
 
 
 class MusaCiTest(unittest.TestCase):
@@ -44,10 +51,10 @@ class MusaCiTest(unittest.TestCase):
     def test_shared_handler_runs_both_perf_modes_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            scripts = root / ".github/scripts/ci"
+            scripts = root / ".github/scripts/common"
             scripts.mkdir(parents=True)
             handler = scripts / "run_mthreads_workload.sh"
-            handler.write_text((CI / handler.name).read_text())
+            handler.write_text((ci_script(handler.name)).read_text())
             copy_timeout_scripts(scripts)
             environment = root / "environment.sh"
             environment.write_text('''export MPI_HOME=/fake/mpi
@@ -99,10 +106,10 @@ sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
         for selection, failure in cases:
             with self.subTest(selection=selection, failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                scripts = root / ".github/scripts/ci"
+                scripts = root / ".github/scripts/common"
                 scripts.mkdir(parents=True)
                 handler = scripts / "run_mthreads_workload.sh"
-                handler.write_text((CI / handler.name).read_text())
+                handler.write_text((ci_script(handler.name)).read_text())
                 copy_timeout_scripts(scripts)
                 environment = root / "environment.sh"
                 environment.write_text("""export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
@@ -208,11 +215,14 @@ sys.exit(29)
         self.assertEqual(config["set_env"], ".github/scripts/set_env/mthreads.sh")
         self.assertEqual(config["ci_image"],
                          "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80")
-        dockerfile = (ROOT / ".github/docker/Dockerfile.mthreads-ci").read_text()
-        self.assertEqual(dockerfile.splitlines()[0],
-                         "FROM harbor.baai.ac.cn/flagos-runtime/"
-                         "flagos-runtime-mthreads-musa5.2.0@sha256:"
-                         "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27")
+        dockerfile = (ROOT / ".github/docker/mthreads/Dockerfile").read_text()
+        self.assertEqual(
+            dockerfile.splitlines()[0],
+            "ARG BUILD_BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/"
+            "flagos-runtime-mthreads-musa5.2.0@sha256:"
+            "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27",
+        )
+        self.assertEqual(dockerfile.splitlines()[1], "FROM ${BUILD_BASE_IMAGE} AS base")
         self.assertIn("'flagcx==0.14.1+musa5.2.0'", dockerfile)
         self.assertIn("COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so",
                       dockerfile)
@@ -220,20 +230,22 @@ sys.exit(29)
         registry = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())["platforms"]
         self.assertIn("mthreads", registry)
         self.assertNotIn("musa", registry)
-        for name in ("configs/musa.yml", "scripts/set_env/musa.sh", "scripts/ci/run_musa_workload.sh"):
+        for name in ("configs/musa.yml", "scripts/set_env/musa.sh", "scripts/ci/musa"):
             self.assertFalse((ROOT / ".github" / name).exists(), name)
         self.assertIn("--runtime=mthreads", config["docker_args"])
-        self.assertEqual(json.loads(config["unit_test_suites"]),
-                         ["adaptor", "core", "device_api", "device_api_host",
-                          "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
+        self.assertEqual([group["name"] for group in yaml.safe_load(
+            (ROOT / ".github/configs/mthreads.yml").read_text()
+        )["test_matrix"]["unit"]["groups"]],
+            ["adaptor", "core", "device_api", "device_api_host",
+             "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
                          "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
         self.assertEqual(unit_jobs["unit_test_enflame"]["if"], "inputs.platform == 'enflame'")
         self.assertEqual(unit_jobs["kunlunxin_unit_test"]["if"], "inputs.platform == 'kunlunxin'")
         for filename, prefix, workloads, completion in (
-            ("test.yml", "perf-test", ("perf", "perf-test-experimental"), "perf_complete"),
-            ("torch-api-test.yml", "torch-api-test", ("torch-api",), "torch_api_complete"),
+            ("performance_tests_common.yml", "perf-test", ("perf", "perf-test-experimental"), "perf_complete"),
+            ("torch_api_tests_common.yml", "torch-api-test", ("torch-api",), "torch_api_complete"),
         ):
             jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
             self.assertEqual(
@@ -289,8 +301,10 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                     calls = [json.loads(line) for line in capture.read_text().splitlines()]
                     run = next(args for args in calls if args[:2] == ["container", "run"])
                     options = run[:run.index(config["ci_image"])]
-                    self.assertIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
+                    self.assertNotIn("--env=MTHREADS_VISIBLE_DEVICES=0,1,2,3", options)
                     self.assertIn("--env=MTHREADS_DRIVER_CAPABILITIES=compute,utility", options)
+                    setup = (ROOT / config["set_env"]).read_text()
+                    self.assertIn("export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES", setup)
     def test_exported_ignore_policy_needs_no_yaml_or_ruby(self):
         config = self.load_mthreads_config()
         policy = json.loads(config["ignore_test"])
@@ -335,7 +349,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
 
     def test_completion_gates_require_musa_standard_and_experimental_success(self):
         for experimental in (False, True):
-            filename = "test.yml" if experimental else "torch-api-test.yml"
+            filename = "performance_tests_common.yml" if experimental else "torch_api_tests_common.yml"
             completion = "perf_complete" if experimental else "torch_api_complete"
             jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
             gate = next(step["run"] for step in jobs[completion]["steps"]
@@ -395,12 +409,12 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
 
     def run_experimental(self, directory, *, fail_label="", fail_project_build=False):
         root = Path(directory)
-        scripts = root / ".github/scripts/ci"
+        scripts = root / ".github/scripts/common"
         scripts.mkdir(parents=True, exist_ok=True)
         copy_timeout_scripts(scripts)
         # Execute the real workload with build/launcher shims.
         for name in ("run_mthreads_perf_experimental.sh", "run_unirunner_perf_experimental.sh"):
-            (scripts / name).write_text((CI / name).read_text())
+            (scripts / name).write_text((ci_script(name)).read_text())
         for name in ("run_mpi_with_timeout.sh",):
             path = scripts / name
             path.write_text('#!/usr/bin/env bash\nexec ' + shlex.quote(sys.executable)
@@ -436,7 +450,7 @@ nproc() { echo 2; }
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 COMPILE_KERNEL=1)
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
 FLAGCX_CI_MUSA_DEVICES=0,1,2,3
-source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
+source "$GITHUB_WORKSPACE/.github/scripts/common/run_mthreads_perf_experimental.sh"
 '''
         result = subprocess.run(
             ["bash", "-c", command],

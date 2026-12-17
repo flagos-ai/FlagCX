@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RESTORE = ROOT / ".github/scripts/ci/restore_ci_log_owner.sh"
+RESTORE = ROOT / ".github/scripts/common/restore_ci_log_owner.sh"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,

@@ -6,9 +6,8 @@ display_name: MetaX Tests
 paths_watch:
   - .github/configs/metax.yml
   - .github/scripts/set_env/metax.sh
-  - .github/scripts/ci/run_metax_workload.sh
-  - .github/scripts/ci/run_metax_perf_experimental.sh
-  - .github/scripts/ci/check_metax_devices.py
+  - .github/scripts/ci/metax/**
+  - .github/scripts/platform_support/metax/**
   - flagcx/adaptor/device/maca_adaptor.cc
   - makefiles/metax.mk
   - flagcx/adaptor/kernel/metax/**/*
@@ -22,39 +21,55 @@ paths_watch:
 # TODO(metax-torch): Provide a CI image with working mcPyTorch before enabling Torch API jobs.
 ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:3016346-metax-dev
 
+device_types:
+  - metax
+
 runner_labels:
   - mx-8g-cicd-flagcx
 
-docker_volumes:
+container_volumes:
   - /opt/mxdriver:/opt/mxdriver:ro
 
-docker_options:
-  - --network=host
-  - --hostname=te-cicd
-  - --ipc=host
-  - --privileged=true
-  - --shm-size=500g
-  - --ulimit=memlock=-1
-  - --ulimit=stack=67108864
-  - --ulimit=nofile=65535:65535
-  - --group-add=video
-  - --env=PLATFORM=metax
-  - --env=TORCH_DISTRIBUTED_BACKEND=mccl
+container_options: >-
+  --network=host --hostname=te-cicd --ipc=host --privileged=true --shm-size=500g --ulimit=memlock=-1 --ulimit=stack=67108864 --ulimit=nofile=65535:65535 --group-add=video --env=PLATFORM=metax --env=TORCH_DISTRIBUTED_BACKEND=mccl
 
-set_env: .github/scripts/set_env/metax.sh
+setup_script: .github/scripts/set_env/metax.sh
 
 # Regular MetaX hardware coverage.
-unit_test_suites:
-  - adaptor
-  - core
-  - device_api
-  - device_api_host
-  - device_api_unified_ir
-  - p2p
-  - rma
-  - runner
-  - service
-  - symmem
+test_matrix:
+  unit:
+    nproc_per_node: 4
+    groups:
+      - name: adaptor
+        path: test/unittest/adaptor/
+        description: Adaptor unit tests
+      - name: core
+        path: test/unittest/core/
+        description: Core unit tests
+      - name: device_api
+        path: test/unittest/device_api/
+        description: Device api unit tests
+      - name: device_api_host
+        path: test/unittest/device_api/
+        description: Device api host unit tests
+      - name: device_api_unified_ir
+        path: test/unittest/device_api/
+        description: Device api unified ir unit tests
+      - name: p2p
+        path: test/unittest/p2p/
+        description: P2p unit tests
+      - name: rma
+        path: test/unittest/rma/
+        description: Rma unit tests
+      - name: runner
+        path: test/unittest/runner/
+        description: Runner unit tests
+      - name: service
+        path: test/unittest/service/
+        description: Service unit tests
+      - name: symmem
+        path: test/unittest/symmem/
+        description: Symmem unit tests
 
 # Platform exclusions; every entry must document its reason.
 ignore_test:

@@ -17,9 +17,9 @@ class TorchCoverageReportTest(unittest.TestCase):
     def run_fixture(self, root, *, fail=False, report_path=None, platform="cuda"):
         for relative in (
             ".github/configs/coverage.ini",
-            ".github/scripts/ci/run_torch_coverage.sh",
-            ".github/scripts/ci/run_with_timeout.sh",
-                ".github/scripts/ci/timeouts.sh",
+            ".github/scripts/common/run_torch_coverage.sh",
+            ".github/scripts/common/run_with_timeout.sh",
+                ".github/scripts/common/timeouts.sh",
         ):
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +52,7 @@ class TorchCoverageReportTest(unittest.TestCase):
         if report_path is not None:
             env["FLAGCX_CI_COVERAGE_REPORT"] = str(report_path)
         return subprocess.run(
-            ["bash", str(root / ".github/scripts/ci/run_torch_coverage.sh")],
+            ["bash", str(root / ".github/scripts/common/run_torch_coverage.sh")],
             capture_output=True, text=True, env=env, timeout=15,
         )
 

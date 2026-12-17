@@ -4,7 +4,7 @@
 
 FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
+source "$FLAGCX_CI_ENV_DIR/../common/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=ppu
 
@@ -20,10 +20,6 @@ else
 fi
 export PATH="$DEVICE_HOME/bin:${PATH}"
 export LD_LIBRARY_PATH="$CCL_HOME/lib:$HGGC_LIB:$DEVICE_HOME/CUDA_SDK/lib64:${LD_LIBRARY_PATH:-}"
-FLAGCX_CI_PPU_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-FLAGCX_CI_PPU_DLOPEN_SHIM_SOURCE="$FLAGCX_CI_PPU_ENV_DIR/../ci/ppu_pccl_dlopen_shim.c"
-FLAGCX_CI_PPU_DLOPEN_SHIM_DIR="${RUNNER_TEMP:-/tmp}/flagcx-ci-ppu"
-FLAGCX_CI_PPU_DLOPEN_SHIM="$FLAGCX_CI_PPU_DLOPEN_SHIM_DIR/libflagcx-ppu-pccl-deepbind.so"
 
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
@@ -119,7 +115,7 @@ flagcx_ci_run_suite_override() {
       "$TEST_RUNNER" "$suite_dir/build/bin/adaptor_unit_tests" \
         --gtest_filter=PpuPcclLoading.NativeCommBeforeBarexHostMrRegistration \
         --gtest_output="xml:$pccl_mr_xml" || return $?
-    python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
+    python3 "$PROJECT_ROOT/.github/scripts/common/check_required_gtests.py" \
       --case PpuPcclLoading.NativeCommBeforeBarexHostMrRegistration \
       "$pccl_mr_xml" || return $?
   fi
@@ -223,16 +219,6 @@ flagcx_ci_prepare() {
   rm -rf "$project_root/build" \
     "$project_root/third-party/googletest/build"
 
-  # Deep-bind the vendor collective library to avoid symbol interposition.
-  mkdir -p "$FLAGCX_CI_PPU_DLOPEN_SHIM_DIR"
-  "${CC:-cc}" -shared -fPIC -O2 -Wall -Wextra \
-    "$FLAGCX_CI_PPU_DLOPEN_SHIM_SOURCE" \
-    -o "$FLAGCX_CI_PPU_DLOPEN_SHIM" -ldl
-  case ":${LD_PRELOAD:-}:" in
-    *":$FLAGCX_CI_PPU_DLOPEN_SHIM:"*) ;;
-    *) export LD_PRELOAD="$FLAGCX_CI_PPU_DLOPEN_SHIM${LD_PRELOAD:+:$LD_PRELOAD}" ;;
-  esac
-  echo "PPU deep-bind shim: $FLAGCX_CI_PPU_DLOPEN_SHIM"
   command -v hgcc
   command -v mpirun
   mpirun --version
