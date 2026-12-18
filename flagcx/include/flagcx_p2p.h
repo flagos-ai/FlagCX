@@ -362,6 +362,8 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
 
 /**
  * One-sided vectored read (non-blocking).
+ * The engine borrows the vectors only during this call. Keep the registered
+ * buffers valid until the transfer completes.
  * Dispatches to RDMA, same-process IPC, or cross-process IPC based on
  * connection type and whether ipcBufs is provided.
  *
@@ -376,12 +378,12 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
  * @return              0 on success, non-zero on failure.
  */
 int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
-                              std::vector<FlagcxP2pMr> mrIds,
-                              std::vector<void *> dstVec,
-                              std::vector<size_t> sizeVec,
-                              std::vector<FlagcxP2pRdmaDesc> descs, int numIovs,
-                              uint64_t *transferId,
-                              std::vector<char *> ipcBufs = {});
+                              const std::vector<FlagcxP2pMr> &mrIds,
+                              const std::vector<void *> &dstVec,
+                              const std::vector<size_t> &sizeVec,
+                              const std::vector<FlagcxP2pRdmaDesc> &descs,
+                              int numIovs, uint64_t *transferId,
+                              const std::vector<char *> &ipcBufs = {});
 
 /* ================================================================== */
 /*  One-sided WRITE (RDMA PUT)                                        */

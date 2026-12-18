@@ -3644,12 +3644,12 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
 }
 
 int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
-                              std::vector<FlagcxP2pMr> mrIds,
-                              std::vector<void *> dstVec,
-                              std::vector<size_t> sizeVec,
-                              std::vector<FlagcxP2pRdmaDesc> descs, int numIovs,
-                              uint64_t *transferId,
-                              std::vector<char *> ipcBufs) {
+                              const std::vector<FlagcxP2pMr> &mrIds,
+                              const std::vector<void *> &dstVec,
+                              const std::vector<size_t> &sizeVec,
+                              const std::vector<FlagcxP2pRdmaDesc> &descs,
+                              int numIovs, uint64_t *transferId,
+                              const std::vector<char *> &ipcBufs) {
   if (conn == NULL || numIovs <= 0 || transferId == NULL) {
     WARN("P2P ReadVector invalid arguments: conn=%p numIovs=%d "
          "transferId=%p",

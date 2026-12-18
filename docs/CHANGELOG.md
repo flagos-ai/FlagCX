@@ -1,3 +1,7 @@
+## Unreleased
+
+- **P2P vectored reads** — `flagcxP2pEngineReadVector` now borrows its vector arguments by const reference. Existing binaries keep the original by-value entry point. Rebuild consumers with the matching library to avoid copies, and update explicitly typed function pointers to use the new signature.
+
 ## Release History
 
 - **Unreleased — Device API build options**

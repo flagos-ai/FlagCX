@@ -25,6 +25,15 @@ namespace {
 using EngineCreateSignature = FlagcxP2pEngine *(*)();
 using EngineReadSignature = int (*)(FlagcxP2pConn *, FlagcxP2pMr, const void *,
                                     size_t, FlagcxP2pRdmaDesc, uint64_t *);
+using ReadVectorSignature = int (*)(FlagcxP2pConn *,
+                                    const std::vector<FlagcxP2pMr> &,
+                                    const std::vector<void *> &,
+                                    const std::vector<size_t> &,
+                                    const std::vector<FlagcxP2pRdmaDesc> &, int,
+                                    uint64_t *, const std::vector<char *> &);
+static_assert(std::is_same<decltype(&flagcxP2pEngineReadVector),
+                           ReadVectorSignature>::value,
+              "ReadVector must expose only the const-reference signature");
 using EngineWriteSignature = int (*)(FlagcxP2pConn *, FlagcxP2pMr, const void *,
                                      size_t, FlagcxP2pRdmaDesc, uint64_t *);
 using EngineStatusSignature = bool (*)(FlagcxP2pConn *, uint64_t);
@@ -64,6 +73,28 @@ static_assert(offsetof(FlagcxP2pRdmaDesc, padding) == 32,
               "FlagcxP2pRdmaDesc.padding offset changed");
 
 } // namespace
+
+TEST(P2pPublicContractTest, ReadVectorAcceptsExistingVectors) {
+  const std::vector<FlagcxP2pMr> ids{1};
+  const std::vector<void *> data{nullptr};
+  const std::vector<size_t> sizes{1};
+  const std::vector<FlagcxP2pRdmaDesc> descs(1);
+  uint64_t id = 0;
+  EXPECT_NE(flagcxP2pEngineReadVector(nullptr, ids, data, sizes, descs, 1, &id),
+            0);
+}
+
+TEST(P2pPublicContractTest, ReadVectorPreservesByValueSymbol) {
+  // Simulate a translation unit compiled against the old public declaration.
+  extern int flagcxP2pEngineReadVector(
+      FlagcxP2pConn *, std::vector<FlagcxP2pMr>, std::vector<void *>,
+      std::vector<size_t>, std::vector<FlagcxP2pRdmaDesc>, int, uint64_t *,
+      std::vector<char *>);
+  uint64_t id = 0;
+  EXPECT_NE(
+      flagcxP2pEngineReadVector(nullptr, {1}, {nullptr}, {1}, {{}}, 1, &id, {}),
+      0);
+}
 
 TEST(P2pPublicContractTest, EngineTestRejectsNullArguments) {
   int done = 0;
