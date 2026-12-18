@@ -48,27 +48,12 @@ ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
     endif
   endif
   override COMPILE_KERNEL := 1
-  # Device bitcode requires the ECCL Device API backend. Force it before the
-  # platform mk is evaluated so enflame.mk selects eccl_dev_api_backend.cc,
-  # the platform kernel sources, and -DFLAGCX_ENFLAME_DEVICE_API.
-  ifeq ($(USE_ENFLAME),1)
-    override ENFLAME_DEVICE_API := 1
-  endif
-  # KunlunXin IR requires XSHMEM and matching native host helpers.
-  ifeq ($(USE_KUNLUNXIN),1)
-    ifneq ($(origin USE_SHMEM),undefined)
-      ifneq ($(USE_SHMEM),1)
-        $(error KunlunXin device_bitcode requires USE_SHMEM=1)
-      endif
-    endif
-    USE_SHMEM := 1
-  endif
 else
   COMPILE_KERNEL ?= 0
 endif
 
 # Device API backend selection
-USE_SHMEM ?= 0
+DEVICE_API_BACKEND ?= default
 SHMEM_HOME ?= /usr/local/nvshmem
 
 # set to empty if not provided
@@ -231,6 +216,9 @@ else
   USE_NVIDIA := 1
 endif
 
+override DEVICE_API_IR :=
+include makefiles/device_api_backend.mk
+
 ifeq ($(USE_GLOO), 1)
 	HOST_CCL_LIB = $(HOST_CCL_HOME)/lib
 	HOST_CCL_INCLUDE = $(HOST_CCL_HOME)/include
@@ -338,17 +326,19 @@ INCLUDEDIR := \
 	$(JSON_INCLUDE_DIR)
 
 # Append NVSHMEM include path (must come after INCLUDEDIR := assignment)
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
 INCLUDEDIR += $(SHMEM_HOME)/include
 ifeq ($(USE_ASCEND), 1)
 # cann-shmem's headers include each other from two source roots (see
 # test/make.inc); the installed tree keeps them under device/ and src/.
 INCLUDEDIR += $(SHMEM_HOME)/include/device $(SHMEM_HOME)/src/device \
 	$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
 # The 1.6.0 pip wheel omits src/host_device, which the shipped udma .hpp
 # includes through ../host_device/; the compat tree supplies that one header.
 # After the vendor roots, so a source install's own copy still wins.
 INCLUDEDIR += $(abspath flagcx/adaptor/shmem/shmem_compat/src/device)
+endif
 endif
 endif
 
@@ -421,7 +411,7 @@ endif
 endif
 BUILD_CONFIG_SIGNATURE = \
   TOOLCHAIN_SIGNATURE=$(NATIVE_TOOLCHAIN_SIGNATURE) \
-  USE_SHMEM=$(USE_SHMEM) \
+  DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) \
   SHMEM_HOME=$(SHMEM_HOME) \
   PLATFORM_EXTRA_SRCS=$(PLATFORM_EXTRA_SRCS) \
   COMPILE_KERNEL=$(COMPILE_KERNEL) \
@@ -540,11 +530,11 @@ endif
 
 .PHONY: device_bitcode
 device_bitcode: all
-	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) $(if $(XTDK_HOME),XTDK_HOME='$(XTDK_HOME)') IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
+	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) $(if $(XTDK_HOME),XTDK_HOME='$(XTDK_HOME)') IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
 
 print_var:
 	@echo "USE_KUNLUNXIN : $(USE_KUNLUNXIN)"
-	@echo "USE_SHMEM: $(USE_SHMEM)"
+	@echo "DEVICE_API_BACKEND: $(DEVICE_API_BACKEND)"
 	@echo "SHMEM_HOME: $(SHMEM_HOME)"
 	@echo "PLATFORM_EXTRA_SRCS: $(PLATFORM_EXTRA_SRCS)"
 	@echo "DEVICE_HOME: $(DEVICE_HOME)"

@@ -42,10 +42,10 @@ LLVM_IR_FILE := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC := $(LIBDIR)/libflagcx_device.bc
 
 # Export only the headers used by the selected Device API backend.
-# The standalone default must select the ECCL backend (-DFLAGCX_ENFLAME_DEVICE_API)
-# so that comm_traits.h picks EcclBackend, matching the root Makefile's
-# device_bitcode override (ENFLAME_DEVICE_API=1).
-ADAPTOR_FLAG ?= -DUSE_ENFLAME_ADAPTOR -DFLAGCX_COMM_TRAITS_CCL -DFLAGCX_ENFLAME_DEVICE_API
+ADAPTOR_FLAG ?= -DUSE_ENFLAME_ADAPTOR
+override DEVICE_API_PLATFORM := ENFLAME
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := enflame_platform_traits.h enflame_comm_traits.h \
 	eccl_comm_traits.h
 include ../device_ir_headers.mk

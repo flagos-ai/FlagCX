@@ -27,7 +27,6 @@
 // ============================================================
 // PPU Vendor Backend (pccl device API)
 // ============================================================
-#if !defined(FLAGCX_FORCE_DEFAULT_PATH)
 
 #include "pccl_device.h"
 
@@ -786,13 +785,5 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagWorld, Coop> {
 
 #define FLAGCX_DEVICE_API_VENDOR 1
 using DeviceAPI = CommTraits<PpuPcclBackend>;
-
-#else
-// Vendor path forced off — fall back to the IPC/FIFO default backend.
-#include "default_comm_traits.h"
-#undef FLAGCX_DEVICE_API_VENDOR
-using DeviceAPI = CommTraits<DefaultBackend<PpuPlatform>>;
-
-#endif // FLAGCX_FORCE_DEFAULT_PATH
 
 #endif // FLAGCX_PPU_PCCL_COMM_TRAITS_H_

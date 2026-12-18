@@ -2,7 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * ACLSHMEM Device API backend for flagcxDevComm lifecycle (Ascend 910B/910C).
- * Linked instead of default_dev_api_backend.cc when USE_SHMEM=1.
+ * Linked instead of default_dev_api_backend.cc when DEVICE_API_BACKEND=shmem.
  ************************************************************************/
 
 #include "aclshmem_adaptor.h"

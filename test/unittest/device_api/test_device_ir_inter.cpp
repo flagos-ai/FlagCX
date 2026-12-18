@@ -9,12 +9,12 @@
  *   S3:  PutSignalInc (PutS_RSigInc + WaitSignalS + FlushS)
  *   S4:  PutSignalAdd (PutS_RSigAdd + WaitSignalS + FlushS)
  *   S5:  CounterPipeline (PutS_RSigInc_LCtrInc + WaitSignalS + WaitCounterS)
- *   S6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   S6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   S7:  PutValue (PutValueS None+Signal, then PutValueS_RSigInc)
  *   S8:  Get (GetS + FlushS)
  *   S9:  Signal (SignalSigIncS + SignalSigAddS)
  *   S10: Shadow (commented — MeetShadowS)
- *   S11: WaitSignal + Flush (standalone)
+ *   S11: WaitSignal + Flush (composite)
  *   S12: Inter Barrier (InterBarrierStress)
  *   S13: World Barrier (WorldBarrierSyncS + SplitS)
  *   S14: AlltoAll (one-sided composite)
@@ -411,7 +411,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
-    // --- S6: Put(None) + Flush + Signal (FlushDecouple) ---
+    // --- S6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
     if (!s1Skip) {
       initSend(countPerPeer);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -423,7 +423,8 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(devHandle->streamSynchronize(stream));
 
       bool s6Ok = verifyAlltoAll(countPerPeer);
-      printf("[rank %d] S6  FlushDecouple: %s\n", proc, s6Ok ? "PASS" : "FAIL");
+      printf("[rank %d] S6  PutFlushSignalComposite: %s\n", proc,
+             s6Ok ? "PASS" : "FAIL");
       fflush(stdout);
       allInterPass &= s6Ok;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -497,7 +498,7 @@ static int runDeviceApiTest(int argc, char *argv[],
 
     // --- S10: Shadow (commented — MeetShadowS) ---
 
-    // --- S11: WaitSignal + Flush (standalone) ---
+    // --- S11: WaitSignal + Flush (composite) ---
     if (!s1Skip) {
       MPI_Barrier(MPI_COMM_WORLD);
       bool s11Ok = true, sawOverlap = false;
@@ -519,7 +520,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       s11Ok &=
           flagcxSignalOverlapResult(sawOverlap, signalOptions.skew, splitComm);
       allInterPass &= s11Ok;
-      printf("[rank %d] S11 WaitSignal+Flush: %s\n", proc,
+      printf("[rank %d] S11 WaitSignalComposite: %s\n", proc,
              s11Ok ? "PASS" : "FAIL");
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);

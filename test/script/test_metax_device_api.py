@@ -328,7 +328,7 @@ class MetaxBuildTest(unittest.TestCase):
 
     def test_unirunner_experimental_target_has_required_sources(self):
         build = self.make("USE_METAX=1", "COMPILE_KERNEL=1",
-                          "FORCE_DEFAULT_PATH=1", "unirunner-experimental",
+                          "DEVICE_API_BACKEND=default", "unirunner-experimental",
                           directory=ROOT / "test/unittest/runner").stdout
         self.assertIn("runner_unirunner_experimental_mpi_tests", build)
         for source in ("main_mpi.cpp", "coll_allgather_gemm.cpp",
@@ -337,7 +337,7 @@ class MetaxBuildTest(unittest.TestCase):
 
     def test_experimental_host_perf_target_excludes_device_benchmarks(self):
         build = self.make("USE_METAX=1", "COMPILE_KERNEL=1",
-                          "FORCE_DEFAULT_PATH=1", "host_api",
+                          "DEVICE_API_BACKEND=default", "host_api",
                           directory=ROOT / "test/perf").stdout
         for binary in ("perf_allreduce", "perf_allgather", "perf_ipc_rebind"):
             self.assertIn(f"/host_api/build/bin/{binary} ", build)
@@ -522,7 +522,7 @@ exec "$@"
                         if label == "make":
                             self.assertIn("COMPILE_KERNEL=" + (
                                 "0" if suite == "device_api_host" else "1"), arguments)
-                            self.assertIn("FORCE_DEFAULT_PATH=1", arguments)
+                            self.assertIn("DEVICE_API_BACKEND=default", arguments)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records
                                      if label == "unified IR intra")

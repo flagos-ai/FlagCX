@@ -8,6 +8,9 @@ RUN apt-get update && \
         ibverbs-providers \
         ibverbs-utils \
         gdb \
+        git \
+        g++ \
+        ca-certificates \
         libc6-dbg \
         libibverbs-dev \
         libibverbs1 \
@@ -18,3 +21,11 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 RUN /flagos/bin/python3 -m pip install --no-cache-dir flagcx==0.14.1+cann9.0.0.910c
+
+COPY .github/docker/repair_cann_shmem.py /tmp/repair_cann_shmem.py
+COPY .github/scripts/ci/check_shmem.sh /tmp/check_shmem.sh
+RUN /flagos/bin/python3 /tmp/repair_cann_shmem.py && \
+    SHMEM_HOME="$(/flagos/bin/python3 -c 'from importlib.metadata import distribution; print(distribution("cann-shmem").locate_file("shmem"))')" && \
+    SHMEM_HOME="$SHMEM_HOME" FLAGCX_SHMEM_STRICT=1 \
+    DEVICE_HOME="${DEVICE_HOME:-/usr/local/Ascend/ascend-toolkit/latest}" bash /tmp/check_shmem.sh
+ENV FLAGCX_SHMEM_STRICT=1

@@ -30,9 +30,9 @@ export LD_LIBRARY_PATH="$project_root/build/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:
 case "$workload" in
   perf)
     flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
-      USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
+      USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
-      USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
+      USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
 
     export FLAGCX_CI_PERF_PLATFORM=CUDA
     perf_bin="$project_root/test/perf/host_api/build/bin"

@@ -114,7 +114,7 @@ int main() {
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(root / "test")], check=True)
 
-    def test_nccl_fallback_defines_complete_default_traits(self):
+    def test_nccl_rejects_old_sdk_and_forced_default(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in ("comm_traits.h", "flagcx_device_enums.h",
@@ -142,17 +142,7 @@ template <typename P> struct CommTraits<DefaultBackend<P>> {
             for name in ("flagcx.h", "nvidia_adaptor.h", "sym_heap.h"):
                 (root / name).write_text("#pragma once\n")
             source = root / "test.cpp"
-            source.write_text("""
-#define FLAGCX_DEVICE_API_VENDOR 1
-#include "comm_traits.h"
-#include <type_traits>
-#ifdef FLAGCX_DEVICE_API_VENDOR
-#error "NCCL fallback must clear the vendor selection"
-#endif
-static_assert(std::is_same<DeviceAPI,
-    CommTraits<DefaultBackend<NvidiaPlatform>>>::value, "incorrect fallback");
-static_assert(sizeof(DeviceAPI::Comm) > 0, "fallback traits must be complete");
-""")
+            source.write_text('#include "comm_traits.h"\\n')
             for version, force in ((22800, False), (22900, True)):
                 with self.subTest(version=version, force_default=force):
                     command = [CXX, "-std=c++17", "-fsyntax-only", str(source),
@@ -162,7 +152,9 @@ static_assert(sizeof(DeviceAPI::Comm) > 0, "fallback traits must be complete");
                         command.append("-DFLAGCX_FORCE_DEFAULT_PATH")
                     result = subprocess.run(command, capture_output=True,
                                             text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("was removed" if force else "requires NCCL >= 2.29",
+                                  result.stderr)
 
     def test_backend_selection_preserves_enflame_host_and_device_modes(self):
         with tempfile.TemporaryDirectory() as directory:

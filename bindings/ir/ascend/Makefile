@@ -3,7 +3,7 @@
 # LLVM IR generation for FlagCX Device API — Huawei Ascend platform.
 #
 # Usage (the root Makefile passes the platform selection through):
-#   make USE_ASCEND=1 USE_SHMEM=1 COMPILE_KERNEL=1 \
+#   make USE_ASCEND=1 DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1 \
 #        DEVICE_BITCODE_ARCH=Ascend910_9382 \
 #        SHMEM_HOME=/usr/local/Ascend/shmem/latest device_bitcode
 #
@@ -46,6 +46,9 @@ COMPILE_STAMP := $(OBJDIR)/.compiled
 
 # Export only the headers used by the selected Device API backend.
 ADAPTOR_FLAG ?= -DUSE_ASCEND_ADAPTOR
+override DEVICE_API_PLATFORM := ASCEND
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := ascend_platform_traits.h ascend_comm_traits.h
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 IR_PLATFORM_HEADERS += aclshmem_comm_traits.h aclshmem_state_layout.h
@@ -93,9 +96,11 @@ SHMEM_INCLUDES :=
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 SHMEM_INCLUDES += -I$(SHMEM_HOME)/include -I$(SHMEM_HOME)/include/device \
 	-I$(SHMEM_HOME)/src/device -I$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
 # Wheel fallback for the host-device constants, after the vendor roots (see
 # flagcx/adaptor/shmem/shmem_compat). Source installs keep their own copy.
 SHMEM_INCLUDES += -I$(FLAGCX_ROOT)/flagcx/adaptor/shmem/shmem_compat/src/device
+endif
 endif
 
 # -O2 matches the native Ascend device build (makefiles/ascend.mk). -NDEBUG is

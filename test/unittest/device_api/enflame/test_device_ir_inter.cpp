@@ -9,12 +9,12 @@
  *   S3:  PutSignalInc (PutS_RSigInc + WaitSignalS + FlushS)
  *   S4:  PutSignalAdd (PutS_RSigAdd + WaitSignalS + FlushS)
  *   S5:  CounterPipeline (PutS_RSigInc_LCtrInc + WaitSignalS + WaitCounterS)
- *   S6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   S6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   S7:  PutValue (PutValueS None+Signal, then PutValueS_RSigInc)
  *   S8:  Get (GetS + FlushS)
  *   S9:  Signal (SignalSigIncS + SignalSigAddS)
  *   S10: Shadow (commented — MeetShadowS)
- *   S11: WaitSignal + Flush (standalone)
+ *   S11: WaitSignal + Flush (smoke)
  *   S12: Inter Barrier (InterBarrierStress)
  *   S13: World Barrier (WorldBarrierSyncS + SplitS)
  *   S14: AlltoAll (one-sided composite)
@@ -365,7 +365,7 @@ int main(int argc, char *argv[]) {
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
-    // --- S6: Put(None) + Flush + Signal (FlushDecouple) ---
+    // --- S6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
     if (!s1Skip) {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -377,7 +377,8 @@ int main(int argc, char *argv[]) {
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
 
       bool s6Ok = verifyAlltoAll(countPerPeer);
-      printf("[rank %d] S6  FlushDecouple: %s\n", proc, s6Ok ? "PASS" : "FAIL");
+      printf("[rank %d] S6  PutFlushSignalComposite: %s\n", proc,
+             s6Ok ? "PASS" : "FAIL");
       fflush(stdout);
       allInterPass &= s6Ok;
       MPI_Barrier(MPI_COMM_WORLD);
@@ -450,12 +451,12 @@ int main(int argc, char *argv[]) {
 
     // --- S10: Shadow (commented — MeetShadowS) ---
 
-    // --- S11: WaitSignal + Flush (standalone) ---
+    // --- S11: WaitSignal + Flush (smoke) ---
     if (!s1Skip) {
       MPI_Barrier(MPI_COMM_WORLD);
       launchKernelNetWaitSignalFlushS(devCommPtr, stream, nullptr, 0);
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
-      printf("[rank %d] S11 WaitSignal+Flush: PASS\n", proc);
+      printf("[rank %d] S11 WaitSignalFlushSmoke: PASS\n", proc);
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);
     }

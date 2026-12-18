@@ -70,7 +70,10 @@ FLAGCX_INCLUDES := \
 	-I$(FLAGCX_ROOT)/flagcx/runner/include \
 	-I$(DEVICE_HOME)/include
 
-ADAPTOR_FLAG ?= -DUSE_MUSA_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG ?= -DUSE_MUSA_ADAPTOR
+override DEVICE_API_PLATFORM := MUSA
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 COMMON_CLANG_FLAGS := \
 	-std=c++17 -x musa \
 	--musa-path=$(DEVICE_HOME) --cuda-device-only \

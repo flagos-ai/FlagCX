@@ -2,7 +2,8 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * DUSHMEM Device API backend for flagcxDevComm / flagcxDevMem lifecycle
- * on the DU (HIP/DTK) platform. Linked when USE_DU_ADAPTOR + USE_SHMEM=1.
+ * on the DU (HIP/DTK) platform. Linked when USE_DU_ADAPTOR +
+ *DEVICE_API_BACKEND=shmem.
  *
  * DUSHMEM traits provide host parsing shims, matching the NVSHMEM backend,
  * so this file constructs the real public Device API value types on the host.

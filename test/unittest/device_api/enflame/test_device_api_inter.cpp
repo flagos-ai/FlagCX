@@ -10,12 +10,12 @@
  *   K4:  Put + SigAdd (putSignalAddDecoupled)
  *   K4b: Multi-context Put + standalone release
  *   K5:  Put + SigInc + CtrInc (CounterPipeline)
- *   K6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   K6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   K7:  PutValue
  *   K8:  Get
  *   K9:  Signal (SigInc + SigAdd, standalone)
  *   K10: Shadow (commented — FollowShadow + MeetShadow)
- *   K11: WaitSignal + Flush (standalone)
+ *   K11: WaitSignal + Flush (smoke)
  *   K12: Inter Barrier
  *   K13: World Barrier
  *   K14: AlltoAll (one-sided composite)
@@ -32,7 +32,7 @@
  *   -R 2          flagcxMemAlloc + CommWindowRegister
  *
  * Signal/counter slot assignments:
- *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(FlushDecouple),
+ *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(PutFlushSignalComposite),
  *K14(OneSided) slot 1: K7(PutValue), K9(Signal) slot 2: K4b(MultiContext),
  *K10(Shadow) counter 0: K5(CounterInc)
  *
@@ -239,8 +239,9 @@ int main(int argc, char *argv[]) {
     printf("# nRanks: %d, regMode: window\n", totalProcs);
     FLAGCXCHECK(deviceApiReportWindowMode(comm, winFlags));
     printf("# K1=DevNetGetFromComm  K2=Reset  K3=PutSigInc  K4=PutSigAdd\n");
-    printf("# K5=CounterPipeline  K6=FlushDecouple  K7=PutValue  K8=Get\n");
-    printf("# K9=Signal  K10=Shadow(commented)  K11=WaitSignal+Flush\n");
+    printf("# K5=CounterPipeline  K6=PutFlushSignalComposite  K7=PutValue  "
+           "K8=Get\n");
+    printf("# K9=Signal  K10=Shadow(commented)  K11=WaitSignalFlushSmoke\n");
     printf("# K12=InterBarrier  K13=WorldBarrier  K14=OneSidedAlltoAll\n");
     printf("# K15=TwoSidedAlltoAll(commented)\n#\n");
   }
@@ -373,7 +374,7 @@ int main(int argc, char *argv[]) {
     allPass &= k5Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K6: Put(None) + Flush + Signal (FlushDecouple) ---
+    // --- K6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
     FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize, flagcxMemDevice,
@@ -385,7 +386,7 @@ int main(int argc, char *argv[]) {
                                         flagcxMemcpyDeviceToHost, stream));
     bool k6Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
-    printResult("K6 FlushDecouple", k6Ok, proc);
+    printResult("K6 PutFlushSignalComposite", k6Ok, proc);
     allPass &= k6Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
@@ -439,10 +440,10 @@ int main(int argc, char *argv[]) {
     // printResult("K10b MeetShadow", true, proc);
     // MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K11: WaitSignal + Flush (standalone) ---
+    // --- K11: WaitSignal + Flush (smoke) ---
     FLAGCXCHECK(launchKernelNetWaitSignalFlush(devComm, stream, nullptr, 0));
     FLAGCXCHECK(devHandle->streamSynchronize(stream));
-    printResult("K11 WaitSignal+Flush", true, proc); // hang-free = PASS
+    printResult("K11 WaitSignalFlushSmoke", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K12: Inter Barrier ---

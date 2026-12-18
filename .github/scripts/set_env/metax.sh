@@ -63,12 +63,17 @@ flagcx_ci_configure_suite() {
 
   case "$suite" in
     device_api_host)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
       ;;
-    device_api|device_api_unified_ir|perf-test-experimental)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+    device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      ;;
+    perf-test-experimental)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
       ;;
     symmem)
       # Restore the GPU set used by the previously passing IPC + NET tests.

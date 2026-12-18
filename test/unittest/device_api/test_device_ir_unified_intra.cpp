@@ -14,7 +14,7 @@
  *   S22: DevPut_RSig — INTRA + WORLD
  *   S23: DevPutCounter — INTRA + WORLD
  *   S24: DevPutValue_RSig — INTRA + WORLD
- *   S25: DevSignalShadowFlush — INTRA + WORLD
+ *   S25: SignalShadowWithFlush — INTRA + WORLD
  *
  * Requirements:
  *   - Single-node with 2+ GPUs (P2P path)
@@ -28,6 +28,9 @@
 #include "device_api_report.h"
 #include "device_api_test_buffer.h"
 #include "device_api_test_session.hpp"
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+#include "flush_completion.hpp"
+#endif
 #include "device_ir.h"
 #include "device_signal_test.h"
 #include "flagcx.h"
@@ -42,6 +45,13 @@
 #include <cstring>
 #include <iostream>
 #include <unistd.h>
+#include <vector>
+
+#ifdef USE_KUNLUNXIN_ADAPTOR
+flagcxResult_t launchXshmemFlushDelivery(const void *dc, const void *dst,
+                                         const void *src, int *result,
+                                         bool unified, flagcxStream_t stream);
+#endif
 
 #if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
 extern "C" void flagcxDushmemSyncDeviceState();
@@ -679,7 +689,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       RPRINTF("S24 DevPutValue_RSig(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S24", size, "SKIP");
-      RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): SKIP (no RMW "
+      RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S25", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
@@ -891,7 +901,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
 
         bool s25Pass = flagcxUnifiedSignalResults(hostRes);
-        RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): %s\n",
+        RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): %s\n",
                 s25Pass ? "PASS" : "FAIL");
         reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
         gradedCases++;
@@ -900,6 +910,80 @@ static int runDeviceApiTest(int argc, char *argv[],
       }
 #endif
 
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+      // Stay on this suite's existing IPC route. A delivered payload is
+      // useful coverage, but cannot distinguish a fence from a no-op.
+      {
+        const char *status =
+            totalProcs < 2
+                ? "SKIP"
+                : checkFlushCompletion(
+                      resources, proc, totalProcs, intraSize, sizeof(uint32_t),
+                      unsigned(size) + unsigned(iteration), devResults,
+                      [&](int peer, bool) {
+                        launchPpuIpcFlushDelivery(devCommPtr, recvMemPtr,
+                                                  sendMemPtr, peer, devResults,
+                                                  stream);
+                      },
+                      true);
+        RPRINTF(
+            "S26 DevFlushCompletion: %s (IPC, no NET completion sequence)\n",
+            status);
+        reporter.report("S26", size, status);
+        allPass &= std::strcmp(status, "FAIL") != 0;
+      }
+#endif
+#ifdef USE_KUNLUNXIN_ADAPTOR
+      // Observe delivery separately from the host model's completion proof.
+      for (int unified = 0; unified < 2; ++unified) {
+        const char *name =
+            unified ? "S26 DevFlushCompletion" : "K16 NetFlushCompletion";
+        const int previous = (proc + totalProcs - 1) % totalProcs;
+        const int base = 1 + (iteration * 2 + unified) * totalProcs;
+        float value = float(base + proc), received = 0;
+        int posted = 0;
+        resources.check(devHandle->deviceMemcpy(
+            sendBuff, &value, sizeof(value), flagcxMemcpyHostToDevice, stream));
+        resources.check(devHandle->deviceMemset(recvBuff, 0, sizeof(received),
+                                                flagcxMemDevice, stream));
+        resources.check(devHandle->deviceMemset(devResults, 0, sizeof(posted),
+                                                flagcxMemDevice, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        MPI_Barrier(splitComm);
+        resources.check(launchXshmemFlushDelivery(
+            devCommPtr, recvMemPtr, sendMemPtr, devResults, unified, stream));
+        resources.check(
+            devHandle->deviceMemcpy(&posted, devResults, sizeof(posted),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        MPI_Barrier(splitComm);
+        resources.check(
+            devHandle->deviceMemcpy(&received, recvBuff, sizeof(received),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        // Only the receiver of an unrepresentable transfer may omit its
+        // data check. Still fail the group if any other transfer is lost.
+        std::vector<int> sent(totalProcs);
+        MPI_Allgather(&posted, 1, MPI_INT, sent.data(), 1, MPI_INT, splitComm);
+        int local = sent[previous] == -1 ? 0
+                    : sent[previous] == 1 && received == float(base + previous)
+                        ? 1
+                        : -1;
+        int delivery = -1;
+        MPI_Allreduce(&local, &delivery, 1, MPI_INT, MPI_MIN, splitComm);
+        const bool ok = delivery >= 0, skip = delivery == 0;
+        const char *independent = ok ? "SKIP" : "FAIL";
+        RPRINTF("%s XSHMEM NBI delivery=%s, independent=%s (%s)\n", name,
+                !ok    ? "FAIL"
+                : skip ? "SKIP"
+                       : "PASS",
+                independent,
+                skip ? "symmetric offset exceeds 31 bits"
+                     : "no peer read or completion sequence");
+        reporter.report(unified ? "S26" : "K16", size, independent);
+        allPass &= ok;
+      }
+#endif
       if (proc == 0)
         printf("\n");
     }

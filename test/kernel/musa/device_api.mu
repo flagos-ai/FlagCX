@@ -1741,3 +1741,6 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
   musaError_t err = musaGetLastError();
   return err == musaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
+
+using FlushStream = musaStream_t;
+#include "flush_completion_kernel.h"

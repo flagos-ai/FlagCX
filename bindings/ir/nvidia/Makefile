@@ -31,8 +31,10 @@ FINAL_BC       := $(LIBDIR)/libflagcx_device.bc
 
 # Export only the headers used by the selected Device API backend.
 ADAPTOR_FLAG ?= -DUSE_NVIDIA_ADAPTOR
+override DEVICE_API_PLATFORM := NVIDIA
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := nvidia_platform_traits.h nvidia_ptx_memory.h nvidia_comm_traits.h
-# The provider header is also needed by NCCL's default-backend fallback.
 IR_PLATFORM_HEADERS += devnet/nvidia_net_provider.h
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_CCL,$(ADAPTOR_FLAG)),)
 IR_PLATFORM_HEADERS += nccl_comm_traits.h

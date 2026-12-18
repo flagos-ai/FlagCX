@@ -89,7 +89,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         build_platform = {"cuda": "NVIDIA", "hygon": "DU", "ppu": "PPU",
                           "mthreads": "MUSA", "metax": "METAX"}[platform]
         command = (
-            f'FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_{build_platform}=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1); '
+            f'FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_{build_platform}=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default); '
             'FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"); '
             'FLAGCX_CI_NODE1_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=0,1 -x FLAGCX_HOSTID=node0); '
             'FLAGCX_CI_NODE2_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=2,3 -x FLAGCX_HOSTID=node1); '
@@ -150,7 +150,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                                           ("MAX_BLOCKS", "64"), ("MAX_THREADS", "512")):
                         self.assertEqual(common[8]["env"]["FLAGCX_UNIRUNNER_" + key], expected)
                     builds = (project / "builds.log").read_text()
-                    self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
+                    self.assertIn("COMPILE_KERNEL=1 DEVICE_API_BACKEND=default", builds)
                     self.assertIn("unirunner-experimental", builds)
                     self.assertFalse(list(project.rglob("rank-*.xml")))
                     self.assertFalse(list(project.rglob("results.tsv")))

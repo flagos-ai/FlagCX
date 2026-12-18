@@ -55,19 +55,11 @@ FLAGCX_CI_DEVICE_IR_INTER=0
 FLAGCX_CI_UNIFIED_IR_INTER=1
 FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=1
 
-# The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep
-# the original capability-gated Device API smoke usable without cann-shmem.
-# Enable the SHMEM communication cases when the runtime is available.
+# The two device suites require cann-shmem for cross-rank communication.
+# Keep other suites on the default backend even when the SDK is available.
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
 
-# Probe the headers, device headers and runtime once per job.  The device_api
-# suites select USE_SHMEM=1 from this result in flagcx_ci_configure_suite;
-# every other suite keeps the default backend.  USE_SHMEM=1 replaces
-# default_dev_api_backend.cc, and those suites grade default-backend contracts
-# (CANN-tracked interior IPC, asymmetric VMM=0 windows, default DevComm
-# rollback, the symmem VMM cases).  Missing SHMEM retains the IPC-gated build;
-# the warning makes the unavailable communication coverage visible.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
@@ -81,11 +73,6 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     export UNIFIED_IR_NP
     # The device_api* suites hard-require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
-    # The device_api suites are built with FLAGCX_COMM_TRAITS_SHMEM, so their
-    # runner must apply the device_api Makefile's COMM_TRAITS contract (homo
-    # comm, symmetric windows, VMM enabled); flagcxCommWindowRegister otherwise
-    # rejects the shmem backend with NotSupported.
-    export FLAGCX_CI_DEVICE_API_SHMEM_BACKEND=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
@@ -109,12 +96,7 @@ flagcx_ci_configure_suite() {
         echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
         return 1
       fi
-      # The shmem backend replaces the default device_api backend
-      # (makefiles/ascend.mk), so the library and this suite's tests both build
-      # with USE_SHMEM=1. No other suite may: the default-backend contracts
-      # they grade do not exist behind the shmem backend.
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+      FLAGCX_CI_DEVICE_API_BACKEND=shmem
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
@@ -128,13 +110,13 @@ flagcx_ci_configure_suite() {
 
 flagcx_ci_configure_device_library_build() {
   # The device suite also checks the default backend in an isolated build.
-  FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=0 COMPILE_KERNEL=1)
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default COMPILE_KERNEL=1)
   FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
 }
 
 flagcx_ci_before_build_project() {
   # Run once in the device_api matrix entry; the normal library/test build
-  # below still uses SHMEM=1. Keep the former compile-only coverage without
+  # below still uses DEVICE_API_BACKEND=shmem. Keep the former compile-only coverage without
   # another CI job or allowing its objects to satisfy the SHMEM build.
   if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
     env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \

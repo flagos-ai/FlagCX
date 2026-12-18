@@ -337,7 +337,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(splitComm);
 
     if (payloadSupported) {
-      // --- K6: Put(None) + Flush + Signal (FlushDecouple) ---
+      // --- K6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -350,11 +350,11 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(synchronizeGdaTest(devHandle, stream, devComm));
       bool k6Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                  totalProcs, proc);
-      printResult("K6 FlushDecouple", k6Ok, proc);
+      printResult("K6 PutFlushSignalComposite", k6Ok, proc);
       allPass &= k6Ok;
     } else {
-      printSkip("K6 FlushDecouple", "public standalone signal unavailable",
-                proc);
+      printSkip("K6 PutFlushSignalComposite",
+                "public standalone signal unavailable", proc);
     }
     MPI_Barrier(splitComm);
 
@@ -391,12 +391,13 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(splitComm);
 
     if (supportsSignal) {
-      // --- K11: WaitSignal + Flush (standalone) ---
+      // --- K11: WaitSignal + Flush (smoke) ---
       resources.check(launchKernelGdaWaitSignalFlush(devComm, stream));
       resources.check(synchronizeGdaTest(devHandle, stream, devComm));
-      printResult("K11 WaitSignal+Flush", true, proc); // hang-free = PASS
+      printResult("K11 WaitSignalFlushSmoke", true, proc); // hang-free = PASS
     } else {
-      printSkip("K11 WaitSignal+Flush", "public signal wait unavailable", proc);
+      printSkip("K11 WaitSignalFlushSmoke", "public signal wait unavailable",
+                proc);
     }
     MPI_Barrier(splitComm);
 

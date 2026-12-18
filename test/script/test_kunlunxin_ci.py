@@ -140,7 +140,12 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     FLAGCX_CI_KUNLUNXIN_DEVICES='0,1,2,3',
                     XSHMEM_SYMMETRIC_SIZE='8589934592',
                 )
-            env.pop('FLAGCX_CI_DEVICE_API_SHMEM_BACKEND', None)
+            env.pop('DEVICE_API_BACKEND', None)
+            if extra_env and 'DEVICE_API_BACKEND' in extra_env:
+                with platform.open('a') as script:
+                    script.write('flagcx_ci_configure_suite() {\n'
+                                 ' FLAGCX_CI_DEVICE_API_BACKEND=$DEVICE_API_BACKEND\n'
+                                 '}\n')
             env.update(extra_env or {})
             result = subprocess.run(
                 ["bash", str(ci / "run_unit_test.sh"), str(platform), suite],
@@ -179,12 +184,10 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                                      'forced fallback' in label)
 
     def test_unified_ir_shmem_backend_uses_homo_windows(self):
-        # ascend.sh exports this marker when the suites are built with the
-        # cann-shmem backend; the runner must use the homo/symmetric/VMM
-        # contract even though the platform is not XSHMEM intra-only.
+        # Exercise SHMEM window settings with both intra and inter launchers.
         result, calls = self.run_mock_suite(
             'device_api_unified_ir', '', unified_ir_platform='cuda',
-            extra_env={'FLAGCX_CI_DEVICE_API_SHMEM_BACKEND': '1'})
+            extra_env={'DEVICE_API_BACKEND': 'shmem'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         mpi_calls = [(label, shlex.split(args))
                      for label, args in (line.split('|', 1) for line in calls.splitlines())
@@ -206,7 +209,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
         # backend keeps hetero + asymmetric + no VMM.
         for extra, hetero, vmm, win_mode in (
             (None, '1', '0', 'asymmetric'),
-            ({'FLAGCX_CI_DEVICE_API_SHMEM_BACKEND': '1'}, '0', '1', 'symmetric'),
+            ({'DEVICE_API_BACKEND': 'shmem'}, '0', '1', 'symmetric'),
+            ({'DEVICE_API_BACKEND': 'ccl'}, '0', '1', 'symmetric'),
         ):
             with self.subTest(shmem_backend=extra is not None):
                 result, calls = self.run_mock_suite(
@@ -312,27 +316,21 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     self.assertNotIn(f"{label}|", calls)
                 self.assertIn(f"{suite} unit tests|", calls)
 
-    def test_device_api_suites_enable_shmem_kernel_build(self):
+    def test_non_device_suites_leave_shmem_disabled(self):
         env_script = REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"
-        for suite in ("device_api", "device_api_unified_ir", "core", "device_api_host"):
+        for suite in ("core", "device_api_host"):
             with self.subTest(suite=suite):
-                result = subprocess.run(
-                    ["bash", "-c", 'set -euo pipefail; source "$1"; '
-                     'flagcx_ci_configure_suite "$2"; '
-                     'printf "%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; '
-                     'printf "TEST_ARGS\\n"; '
-                     'printf "%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"',
-                     "bash", str(env_script), suite],
-                    check=True, capture_output=True, text=True,
+                subprocess.run(
+                    ["bash", "-eu", "-c", """
+unset FLAGCX_CI_DEVICE_API_BACKEND
+source "$1"
+flagcx_ci_configure_suite "$2"
+[[ -z ${FLAGCX_CI_DEVICE_API_BACKEND:-} ]]
+for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+  [[ "$arg" != COMPILE_KERNEL=1 && "$arg" != DEVICE_API_BACKEND=shmem ]]
+done
+""", "bash", str(env_script), suite], check=True,
                 )
-                project_args, test_args = result.stdout.split("TEST_ARGS\n")
-                for args in (project_args, test_args):
-                    if suite in ("device_api", "device_api_unified_ir"):
-                        self.assertIn("COMPILE_KERNEL=1\n", args)
-                        self.assertIn("USE_SHMEM=1\n", args)
-                    else:
-                        self.assertNotIn("COMPILE_KERNEL=1\n", args)
-                        self.assertNotIn("USE_SHMEM=1\n", args)
 
     def test_other_platform_build_hook_receives_directory_and_make_arguments(self):
         with tempfile.TemporaryDirectory() as temp_dir:

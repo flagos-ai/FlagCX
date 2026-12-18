@@ -2,7 +2,8 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * XSHMEM Device API backend for flagcxDevComm / flagcxDevMem lifecycle
- * on Kunlunxin (P800). Linked when USE_KUNLUNXIN_ADAPTOR + USE_SHMEM=1.
+ * on Kunlunxin (P800). Linked when USE_KUNLUNXIN_ADAPTOR +
+ *DEVICE_API_BACKEND=shmem.
  *
  * XSHMEM traits provide host parsing shims, matching the NVSHMEM backend, so
  * this file constructs the real public Device API value types on the host.

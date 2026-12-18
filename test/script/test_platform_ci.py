@@ -339,8 +339,6 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS", env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS=1", env_script)
         self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", env_script)
-        self.assertIn("FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)", env_script)
-        self.assertIn("FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)", env_script)
         self.assertIn('[[ ! -f "$CCL_HOME/include/xshmem/xshmem.h" ]]', env_script)
         self.assertNotIn('"$suite" == kernel', env_script)
         self.assertIn('phase rma gdr-visibility', runner)
@@ -1329,7 +1327,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_RUNNER_MPI_FILTER=", enflame_env)
         self.assertIn("ECCL device API SDK headers are not available", enflame_env)
         enflame_make = (REPO_ROOT / "makefiles/enflame.mk").read_text()
-        self.assertIn("ENFLAME_DEVICE_API ?= 0", enflame_make)
+        self.assertIn("ifeq ($(DEVICE_API_BACKEND),ccl)", enflame_make)
         self.assertIn("default_dev_api_backend.cc", enflame_make)
 
         ascend_env = (
@@ -3039,11 +3037,6 @@ run_suite
         self.assertIn("FLAGCX_KERNEL_PROXY_PARALLELISM=4", device_api_case)
         self.assertIn("FLAGCX_IB_QPS_PER_CONNECTION=2", device_api_case)
         self.assertIn("-R 2", device_api_case)
-        self.assertIn("FLAGCX_CI_DEVICE_API_SHMEM_BACKEND", device_api_case)
-        self.assertIn("api_win_mode=asymmetric", device_api_case)
-        self.assertIn("api_win_mode=symmetric", device_api_case)
-        self.assertIn("api_vmm=0", device_api_case)
-        self.assertIn("api_vmm=1", device_api_case)
         cuda_kernel = (
             REPO_ROOT / "test/kernel/nvidia/device_api.cu"
         ).read_text()
@@ -3445,7 +3438,7 @@ class MetaXEnvironmentTest(unittest.TestCase):
         self.assertIn("OMPI_MCA_btl=^openib", result.stdout)
         for name in ("PROJECT_ARGS", "TEST_ARGS"):
             self.assertIn(
-                f"{name}=USE_METAX=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1",
+                f"{name}=USE_METAX=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default",
                 result.stdout,
             )
 

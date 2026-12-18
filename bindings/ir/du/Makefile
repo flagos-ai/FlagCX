@@ -27,6 +27,9 @@ LLVM_IR_FILE := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC := $(LIBDIR)/libflagcx_device.bc
 
 ADAPTOR_FLAG ?= -DUSE_DU_ADAPTOR -D__HIP_PLATFORM_AMD__
+override DEVICE_API_PLATFORM := DU
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := du_platform_traits.h du_comm_traits.h
 SHMEM_INCLUDES :=
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)

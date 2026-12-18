@@ -14,7 +14,7 @@
  *   S22: DevPut_RSig — INTRA + WORLD
  *   S23: DevPutCounter — INTRA + WORLD
  *   S24: DevPutValue_RSig — INTRA + WORLD
- *   S25: DevSignalShadowFlush — INTRA + WORLD
+ *   S25: SignalShadowWithFlush — INTRA + WORLD
  *
  * Requirements:
  *   - Single-node with 2+ GPUs (P2P path)
@@ -51,7 +51,7 @@
  *      * S22: DevPut_RSig — SKIP
  *      * S23: DevPutCounter — SKIP
  *      * S24: DevPutValue_RSig — SKIP
- *      * S25: DevSignalShadowFlush — SKIP
+ *      * S25: SignalShadowWithFlush — SKIP
  *
  * Summary: S16/S17/S18 PASS, S19 SKIP, S20-S25 SKIP
  *
@@ -732,7 +732,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       RPRINTF("S24 DevPutValue_RSig(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S24", size, "SKIP");
-      RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): SKIP (no RMW "
+      RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S25", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
@@ -953,7 +953,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
 
         bool s25Pass = flagcxUnifiedSignalResults(hostRes);
-        RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): %s\n",
+        RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): %s\n",
                 s25Pass ? "PASS" : "FAIL");
         reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
         gradedCases++;

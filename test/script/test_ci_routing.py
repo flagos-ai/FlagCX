@@ -103,20 +103,21 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve({"event_name": event_name})
                 self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
-    def test_shared_comm_traits_header_runs_full_matrix(self):
-        outputs, _ = self.resolve(
-            {"event_name": "pull_request", "files": ["flagcx/adaptor/include/device_api/comm_traits.h"]}
-        )
-        self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
-
     def test_common_changes_select_all_platforms(self):
-        outputs, _ = self.resolve(
-            {"event_name": "pull_request", "files": ["flagcx/core/group.cc"]}
-        )
-        self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
+        for path in ("flagcx/core/group.cc", "flagcx/adaptor/include/device_api/comm_traits.h",
+                     "flagcx/adaptor/include/device_api/flagcx_device_core.h",
+                     "test/kernel/include/flush_completion.h"):
+            with self.subTest(path=path):
+                outputs, _ = self.resolve({"event_name": "pull_request", "files": [path]})
+                self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
     def test_platform_specific_changes_select_only_matching_platform(self):
         for path, expected in (
+            ("flagcx/adaptor/include/device_api/musa_proxy_sync.h", enabled_platform_or_matrix("mthreads")),
+            ("flagcx/adaptor/include/device_api/ppu_platform_traits.h", enabled_platform_or_matrix("ppu")),
+            ("flagcx/adaptor/include/device_api/nvidia_comm_traits.h", enabled_platform_or_matrix("cuda")),
+            ("test/kernel/include/nvshmem_adaptor_kernel.h", enabled_platform_or_matrix("cuda")),
+            (".github/docker/repair_cann_shmem.py", enabled_platform_or_matrix("ascend")),
             (
                 "test/kernel/maca/device_api_host_helpers.cu",
                 enabled_platform_or_matrix("metax"),

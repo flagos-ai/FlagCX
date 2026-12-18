@@ -86,7 +86,7 @@ __global__ __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA) void alltoall(
       const size_t offset = (first + tid) * chunkBytes;
       putChunk(net, team, peer, send, recv, size_t(peer) * peerBytes + offset,
                rankOffset + offset, chunkBytes, signalEveryChunk, Coop{});
-      if constexpr (!std::is_same_v<Coop, flagcxCoopBlock>)
+      if (!std::is_same<Coop, flagcxCoopBlock>::value)
         block.sync();
     }
     if (fullWaveChunks != chunks) {

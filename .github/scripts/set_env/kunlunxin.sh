@@ -45,8 +45,7 @@ FLAGCX_CI_NODE2_MPI_ARGS=(-x FLAGCX_HOSTID=node1)
 flagcx_ci_configure_suite() {
   local suite=$1
   if [[ "$suite" == device_api || "$suite" == device_api_unified_ir ]]; then
-    FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-    FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+    FLAGCX_CI_DEVICE_API_BACKEND=shmem
     FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
     FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
   fi

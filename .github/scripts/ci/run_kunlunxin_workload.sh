@@ -33,9 +33,9 @@ case "$workload" in
     export FLAGCX_CI_MPI_TIMEOUT=$FLAGCX_CI_PERF_TIMEOUT
     rm -f "$project_root/test/kernel/klx/build/obj/device_ir.o" \
       "$project_root/build/obj/flagcx/adaptor/kernel/kunlunxin/device_api_host_helpers.o"
-    build_flagcx USE_SHMEM=1 COMPILE_KERNEL=1
+    build_flagcx DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1
     flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" --jobs="$(nproc)" \
-      "${FLAGCX_CI_TEST_MAKE_ARGS[@]}" USE_SHMEM=1
+      "${FLAGCX_CI_TEST_MAKE_ARGS[@]}" DEVICE_API_BACKEND=shmem
     export FLAGCX_CI_PERF_PLATFORM=KunlunXin
     export XPU_VISIBLE_DEVICES="$FLAGCX_CI_KUNLUNXIN_DEVICES"
     perf_bin="$project_root/test/perf/host_api/build/bin"

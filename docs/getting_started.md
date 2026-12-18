@@ -39,6 +39,48 @@ Supported adaptors are `nvidia`, `iluvatar`, `du`, `musa`, `ppu`, `metax`, `enfl
 CommTraits flags to the BC build. Without this variable, the wheel contains only
 the ordinary library. Explicit `COMPILE_KERNEL=0` is incompatible with bitcode builds.
 
+### Choosing a Device API backend
+
+Pass the same `DEVICE_API_BACKEND` to the library, kernel tests, standalone
+Device IR builds and Python wheel builds. Omitting it selects `default`,
+regardless of the installed CCL version. This option affects Device API
+dispatch only. Host collectives keep using the platform's collective library.
+
+| Platform | Additional backends |
+| --- | --- |
+| NVIDIA | `ccl` with NCCL 2.29 or newer, `shmem` with NVSHMEM |
+| PPU | `ccl` with PCCL device headers |
+| Enflame | `ccl` with ECCL device headers, required for device kernels and IR |
+| Ascend, DU, KunlunXin | `shmem` with ACLSHMEM, DUSHMEM or XSHMEM respectively |
+| Other platforms | None |
+
+Replace `USE_SHMEM=1` with `DEVICE_API_BACKEND=shmem`. Replace
+`PPU_VENDOR_DEVICE_API=1` and `ENFLAME_DEVICE_API=1` with
+`DEVICE_API_BACKEND=ccl`. Remove these three options even when set to zero.
+
+`FORCE_DEFAULT_PATH` is deprecated. Replace `FORCE_DEFAULT_PATH=1` with
+`DEVICE_API_BACKEND=default`. Setting `FORCE_DEFAULT_PATH=1` conflicts with
+`ccl` and `shmem`. Remove `FORCE_DEFAULT_PATH=0` to keep the selected backend.
+Empty values and values other than `0` or `1` fail the build.
+
+XPU NetIO requires NVIDIA and the default backend.
+
+Native library and test builds derive `ADAPTOR_FLAG` from the selected
+platform. Setting it on the command line or overriding it with `make -e`
+stops the build. Standalone Device IR builds accept additional
+`ADAPTOR_FLAG` arguments consistent with their platform and backend.
+
+Test builds accept extra definitions through `ADAPTOR_DEFINE` and host-only
+definitions through `HOST_ADAPTOR_DEFINE`. The selected platform and backend
+remain in effect. Conflicting definitions or attempts to undefine selection
+macros stop the build. Host launchers use the SHMEM allocator without
+selecting device-only SHMEM traits.
+
+```shell
+make USE_PPU=1 DEVICE_API_BACKEND=ccl COMPILE_KERNEL=1
+make -C test/unittest/device_api USE_PPU=1 DEVICE_API_BACKEND=ccl COMPILE_KERNEL=1 mpi
+```
+
 For Ascend, use the CANN toolkit and its bisheng compiler:
 
 ```shell
@@ -48,26 +90,33 @@ pip wheel . -v --no-deps --no-build-isolation -w dist
 ```
 
 The default Ascend backend does not require SHMEM. To select ACLSHMEM, also set
-`USE_SHMEM=1` and `SHMEM_HOME=/path/to/ascend/shmem`; native helpers and IR then use
+`DEVICE_API_BACKEND=shmem` and `SHMEM_HOME=/path/to/ascend/shmem`; native helpers and IR then use
 the same backend and SoC.
+
+For a cann-shmem 1.6.0 wheel missing the UDMA constants header, run
+`python3 .github/docker/repair_cann_shmem.py` with the interpreter that
+installed the wheel. It checks the installed consumer and restores the
+pinned upstream file. A complete development installation also works.
+Check the selected tree with `FLAGCX_SHMEM_STRICT=1 SHMEM_HOME=/path/to/shmem
+bash .github/scripts/ci/check_shmem.sh` in a configured Ascend environment.
 
 For KunlunXin, provide matching XTDK, XRE and XCCL installations:
 
 ```shell
-FLAGCX_ADAPTOR=klx FLAGCX_BITCODE_ARCH=xpu3 \
+FLAGCX_ADAPTOR=klx DEVICE_API_BACKEND=shmem FLAGCX_BITCODE_ARCH=xpu3 \
 XTDK_HOME=/usr/local/xtdk DEVICE_HOME=/usr/local/xpu CCL_HOME=/usr/local/xccl \
 pip wheel . -v --no-deps --no-build-isolation -w dist
 ```
 
-KunlunXin bitcode builds default to `USE_SHMEM=1` because IR requires XSHMEM from
-XCCL; an explicit `USE_SHMEM=0` is rejected. Ordinary native builds retain their
+KunlunXin bitcode builds require `DEVICE_API_BACKEND=shmem` because IR requires XSHMEM from
+XCCL. An explicit `DEVICE_API_BACKEND=default` is rejected. Ordinary native builds retain their
 existing backend default. `DEVICE_BITCODE_ARCH` selects the native and IR
 architecture; a conflicting explicit `XPU_ARCH` is rejected. The default XTDK root
 is `/usr/local/xtdk` for both build paths. These settings do not certify additional
 XPU architectures beyond the toolchain/device being tested.
 
-For Hygon (`FLAGCX_ADAPTOR=du`), `USE_SHMEM=0` selects the default backend.
-`USE_SHMEM=1` selects DUSHMEM; set `SHMEM_HOME` to its SDK root, or let the root
+For Hygon (`FLAGCX_ADAPTOR=du`), `DEVICE_API_BACKEND=default` selects the default backend.
+`DEVICE_API_BACKEND=shmem` selects DUSHMEM. Set `SHMEM_HOME` to its SDK root, or let the root
 Makefile detect the DTK-bundled install. The IR build uses the same backend and
 SDK root as the native library. Only SHMEM builds add the DUSHMEM include path
 and package `dushmem_comm_traits.h`; vendor SDK headers/libraries remain external.

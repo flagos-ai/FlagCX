@@ -4610,3 +4610,6 @@ void launchKernelSignalTestContextCountS(const void *ptr, int *result,
   launchKernelSignalTestContextCountS((const void FLAGCX_IR_GLOBAL_PTR *)ptr,
                                       result, stream);
 }
+
+#define FLAGCX_TEST_FLUSH_IR
+#include "flush_completion_kernel.h"

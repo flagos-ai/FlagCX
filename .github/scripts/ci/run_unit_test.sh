@@ -38,6 +38,7 @@ export FLAGCX_CI_PLATFORM="${FLAGCX_CI_PLATFORM:-$platform_from_script}"
 # The platform script owns accelerator-specific compiler flags and device
 # topology. It is sourced (rather than executed) so it can provide arrays and
 # hook functions without unsafe string evaluation.
+unset FLAGCX_CI_DEVICE_API_BACKEND
 # shellcheck source=/dev/null
 source "$SET_ENV_SCRIPT"
 
@@ -205,6 +206,42 @@ declare -p FLAGCX_CI_TEST_MAKE_ARGS >/dev/null 2>&1 || {
   echo "The platform set_env script must define FLAGCX_CI_TEST_MAKE_ARGS" >&2
   exit 1
 }
+# Pin the platform choice on the make command line so it takes precedence
+# over inherited MAKEFLAGS without parsing or discarding unrelated options.
+flagcx_ci_backend() {
+  local arg backend=${FLAGCX_CI_DEVICE_API_BACKEND:-}
+  case "$backend" in
+    default)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_TEST_WIN_MODE=asymmetric)
+      ;;
+    ccl|shmem)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=0 -x FLAGCX_VMM_ENABLE=1 -x FLAGCX_TEST_WIN_MODE=symmetric)
+      ;;
+    *)
+      echo "Missing or invalid FLAGCX_CI_DEVICE_API_BACKEND for $SUITE: $backend" >&2
+      return 1
+      ;;
+  esac
+  if [[ ( "$SUITE" == *_shmem && "$backend" != shmem ) ||
+        ( "$SUITE" == device_api_traits && "$backend" != default ) ]]; then
+    echo "Inconsistent DEVICE_API_BACKEND for $SUITE: $backend" >&2
+    return 1
+  fi
+  for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+    if [[ "$arg" =~ ^[[:space:]]*(DEVICE_API_BACKEND|FORCE_DEFAULT_PATH)[[:space:]:+?!]*= ]]; then
+      echo "Unexpected backend assignment in Make arguments for $SUITE: $arg" >&2
+      return 1
+    fi
+  done
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  FLAGCX_CI_TEST_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  echo "Device API suite $SUITE uses DEVICE_API_BACKEND=$backend"
+}
+case "$SUITE" in
+  device_api|device_api_unified_ir|device_api_shmem|device_api_unified_ir_shmem|device_api_traits)
+    flagcx_ci_backend
+    ;;
+esac
 if ! declare -p FLAGCX_CI_IBUC_ENV >/dev/null 2>&1; then
   FLAGCX_CI_IBUC_ENV=()
 fi
@@ -382,30 +419,10 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
-  # The default backend pairs a hetero comm with asymmetric windows and no
-  # VMM. A build with the shmem backend registers symmetric windows over the
-  # homo comm, matching the device_api Makefile's COMM_TRAITS env; VMM_ENABLE
-  # permits that window mode. DUSHMEM is such a symmetric-heap, one-sided
-  # SHMEM backend: it requires homo comm + symmetric windows + VMM, otherwise
-  # flagcxValidateWindowRegistration returns flagcxNotSupported (flagcx.cc).
-  # The plain `device_api` suite exercises the Default/CCL backend with
-  # asymmetric windows, so keep its historical settings there.
-  # Two ways select the SHMEM path:
-  #   - the dedicated DUSHMEM suite added by the DU platform (by SUITE name);
-  #   - the generic flag used by other SHMEM backends (Ascend/KunlunXin).
-  local api_hetero=1 api_vmm=0 api_win_mode=asymmetric
-  if [[ "$SUITE" == device_api_shmem ||
-        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
-    api_hetero=0
-    api_vmm=1
-    api_win_mode=symmetric
-  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM="$api_hetero"
+    "${api_mpi_env[@]}"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE="$api_vmm"
-    -x FLAGCX_TEST_WIN_MODE="$api_win_mode"
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -478,20 +495,9 @@ run_device_api_unified_ir() {
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16=1
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON="$s16_skip_reason"
   fi
-  local unified_ir_use_hetero=1
-  local unified_ir_vmm_enable=0
-  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ||
-        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
-    # Shmem backends use the homo comm and symmetric windows. VMM_ENABLE
-    # permits that window mode; the buffers still come from the SHMEM
-    # allocator. XSHMEM is intra-node only; Ascend keeps the full matrix.
-    unified_ir_use_hetero=0
-    unified_ir_vmm_enable=1
-  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM="$unified_ir_use_hetero"
-    -x FLAGCX_VMM_ENABLE="$unified_ir_vmm_enable"
+    "${api_mpi_env[@]}"
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
@@ -611,14 +617,8 @@ run_device_api_unified_ir() {
 
 run_device_api_unified_ir_shmem() {
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
-  # Same DUSHMEM requirement as run_device_api(): homo + symmetric + VMM.
-  # Note the Unified IR tests derive the window mode from
-  # flagcxTestWindowFlags(), which returns SYMMETRIC for the SHMEM allocator,
-  # so an explicit hetero/VMM=0 setting here would still yield result=9.
   local -a common_env=(
-    -x FLAGCX_USE_HETERO_COMM=0
-    -x FLAGCX_VMM_ENABLE=1
-    -x FLAGCX_TEST_WIN_MODE=symmetric
+    "${api_mpi_env[@]}"
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
