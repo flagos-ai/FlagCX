@@ -85,6 +85,7 @@ flagcx_ci_configure_suite() {
   esac
   case "$1" in
     device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
       export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"

@@ -64,15 +64,14 @@ KLX_SHMEM_KERNEL_SRCS := $(PLATFORM_KERNEL_DIR)/device_api_host_helpers.$(DEVICE
 PLATFORM_KERNEL_SRCS := $(filter-out $(KLX_UNSUPPORTED_KERNEL_SRCS) $(KLX_SHMEM_KERNEL_SRCS),$(PLATFORM_KERNEL_SRCS))
 
 # --- Device API backend selection ---
-# USE_SHMEM is the repository-wide one-sided selector; on KunlunXin it selects
+# DEVICE_API_BACKEND is the repository-wide one-sided selector; on KunlunXin it selects
 # xccl's XSHMEM and the corresponding CommTraits, just as it selects NVSHMEM
 # and NvshmemBackend on NVIDIA.
 # xshmem host symbols (xshmem_init/malloc/free/my_pe/n_pes) live in libbkcl
 # (already linked via CCL_LINK); its headers sit under $(CCL_HOME)/include/xshmem,
 # already on the include path via CCL_INCLUDE.
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
   SHMEM_HOME := $(CCL_HOME)
-  ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
   PLATFORM_KERNEL_SRCS += $(KLX_SHMEM_KERNEL_SRCS)
   # Compile ONLY the xshmem host adaptor — do NOT use the shmem/*.cc wildcard
   # the way nvidia.mk does, since that would also pull in nvshmem_adaptor.cc

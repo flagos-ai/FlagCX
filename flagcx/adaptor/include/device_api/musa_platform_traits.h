@@ -229,7 +229,7 @@ struct PlatformTraits<MusaPlatform> {
       //
       // Cost: one full system fence per release/seq_cst store. Kept opt-out
       // via FLAGCX_MUSA_SYSTEM_RELEASE_FENCE for performance experiments.
-      if constexpr (Scope == flagcxDeviceScopeSystem) {
+      if (Scope == flagcxDeviceScopeSystem) {
         // Only system-scope memory is shared with the host; device/block
         // scoped stores do not need cross-side ordering.
         if (order == flagcxDeviceMemoryOrderRelease ||

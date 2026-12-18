@@ -4,8 +4,9 @@
  * Du Device Traits — macro-based backend dispatch.
  *
  * Selects the active CommTraits specialization based on build-time macros:
- *   FLAGCX_COMM_TRAITS_SHMEM   → DushmemBackend (DUSHMEM, USE_SHMEM=1)
- *   FLAGCX_COMM_TRAITS_DEFAULT → DefaultBackend<DuPlatform> (IPC + one-sided)
+ *   FLAGCX_COMM_TRAITS_SHMEM   → DushmemBackend (DUSHMEM,
+ *DEVICE_API_BACKEND=shmem) FLAGCX_COMM_TRAITS_DEFAULT →
+ *DefaultBackend<DuPlatform> (IPC + one-sided)
  ************************************************************************/
 
 #ifndef FLAGCX_DU_COMM_TRAITS_H_

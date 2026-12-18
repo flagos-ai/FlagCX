@@ -604,7 +604,7 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
         self.root = Path(self.sandbox.name)
         self.project = self.root / "project"
         for name in (
-            "test/make.inc", "makefiles/ppu.mk", "test/kernel/Makefile",
+            "test/make.inc", "makefiles/ppu.mk", "makefiles/device_api_backend.mk", "test/kernel/Makefile",
             "test/kernel/ppu/Makefile", "test/unittest/device_api/Makefile",
         ):
             target = self.project / name
@@ -616,11 +616,14 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/ppu/gdr_visibility.cu",
             "test/kernel/include/device_api.h", "test/kernel/include/device_ir.h",
             "test/kernel/include/device_signal_test_layout.h",
+            "test/kernel/include/flush_completion.h",
+            "test/kernel/include/flush_completion_kernel.h",
             "test/kernel/include/gdr_visibility_test.h",
             "test/kernel/include/gdr_visibility_test_kernel.cuh",
             "test/include/device_signal_test.h",
             "test/unittest/device_api/device_api_report.h",
             "test/unittest/device_api/device_api_test_buffer.h",
+            "test/unittest/device_api/flush_completion.hpp",
             "flagcx/adaptor/include/device_utils.h",
         ] + ["test/unittest/device_api/" + name + ".cpp" for name in self.launchers]
         for name in sources:
@@ -663,7 +666,7 @@ output.write_text(json.dumps(entry))
         self.env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("USE_") and key not in (
-                "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "PPU_VENDOR_DEVICE_API",
+                "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "DEVICE_API_BACKEND",
                 "PPU_HGCC_ARCH", "DEVICE_BITCODE_ARCH", "FORCE_DEFAULT_PATH",
             )
         }
@@ -682,7 +685,7 @@ output.write_text(json.dumps(entry))
         # 父级自定义 BUILDDIR 不得泄漏到共享 kernel 的输出路径。
         kernel_build = self.project / "test/kernel/ppu/build"
         values = {
-            "USE_PPU": "1", "COMPILE_KERNEL": "1", "PPU_VENDOR_DEVICE_API": "0",
+            "USE_PPU": "1", "COMPILE_KERNEL": "1", "DEVICE_API_BACKEND": "default",
             "PPU_HGCC_ARCH": "ppu_10", "HGGC_BIN": str(self.compiler),
             "CXX": str(self.compiler), "PCCL_HOME": str(self.root / "pccl"),
             "PPU_SDK_ROOT": str(self.root / "sdk"),
@@ -729,7 +732,7 @@ output.write_text(json.dumps(entry))
     def test_leaf_backend_round_trip(self):
         targets = ["all", "gdr_visibility.o", self._traits_target()]
         for vendor in (0, 1, 0):
-            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            config = {"DEVICE_API_BACKEND": "ccl" if vendor else "default"}
             entries = self._build("leaf", config, targets)
             self._assert_outputs(entries, ["device_api.o", "device_ir.o", "gdr_visibility.o",
                                            "test_device_api_traits"])
@@ -756,7 +759,7 @@ output.write_text(json.dumps(entry))
         targets = [self._traits_target()]
         self._build("leaf", targets=targets)
         for config in (
-            {"PPU_VENDOR_DEVICE_API": "1"}, {"PPU_HGCC_ARCH": "ppu_15"},
+            {"DEVICE_API_BACKEND": "ccl"}, {"PPU_HGCC_ARCH": "ppu_15"},
             {"HGGC_BIN": str(self.alternate_compiler)},
             {"FLAGCX_INCLUDES": "-I/ppu-test-extra-include"},
             {"DEVICE_COMPILER_GENCODE": "-arch=ppu_15"},
@@ -777,14 +780,14 @@ output.write_text(json.dumps(entry))
 
     def test_partial_leaf_build_preserves_each_object_configuration(self):
         self._build("leaf")
-        self._assert_outputs(self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}, ["device_api.o"]),
+        self._assert_outputs(self._build("leaf", {"DEVICE_API_BACKEND": "ccl"}, ["device_api.o"]),
                              ["device_api.o"])
         self._assert_outputs(self._build("leaf"), ["device_api.o"])
         self.assertEqual(self._build("leaf"), [])
 
     def test_parent_backend_round_trip(self):
         for vendor in (0, 1, 0):
-            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            config = {"DEVICE_API_BACKEND": "ccl" if vendor else "default"}
             entries = self._build("parent", config)
             self._assert_outputs(entries, self._parent_outputs())
             self._assert_backend(entries, vendor)
@@ -809,7 +812,7 @@ output.write_text(json.dumps(entry))
 
     def test_parent_rechecks_standalone_kernel_configuration(self):
         self._build("parent")
-        self._assert_outputs(self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}),
+        self._assert_outputs(self._build("leaf", {"DEVICE_API_BACKEND": "ccl"}),
                              ["device_api.o", "device_ir.o"])
         entries = self._build("parent")
         self._assert_outputs(entries, ["device_api.o", "device_ir.o"] + list(self.launchers))
@@ -826,7 +829,7 @@ output.write_text(json.dumps(entry))
 
     def test_failed_kernel_compilation_is_retried_without_delay(self):
         self._build("leaf", delay=False)
-        config = {"PPU_VENDOR_DEVICE_API": "1"}
+        config = {"DEVICE_API_BACKEND": "ccl"}
         self.env["PPU_FAKE_COMPILER_FAIL"] = "device_api.o"
         self._build("leaf", config, success=False, delay=False)
         self.env.pop("PPU_FAKE_COMPILER_FAIL")
@@ -836,7 +839,7 @@ output.write_text(json.dumps(entry))
     def test_failed_traits_build_is_retried_without_delay(self):
         targets = [self._traits_target()]
         self._build("leaf", targets=targets, delay=False)
-        config = {"PPU_VENDOR_DEVICE_API": "1"}
+        config = {"DEVICE_API_BACKEND": "ccl"}
         self.env["PPU_FAKE_COMPILER_FAIL"] = "test_device_api_traits"
         self._build("leaf", config, targets, success=False, delay=False)
         self.env.pop("PPU_FAKE_COMPILER_FAIL")
@@ -849,7 +852,7 @@ output.write_text(json.dumps(entry))
             with self.subTest(target=target):
                 self._build("leaf", targets=[target], delay=False)
                 self.env["PPU_FAKE_COMPILER_FAIL"] = name
-                self._build("leaf", {"PPU_VENDOR_DEVICE_API": "1"}, [target],
+                self._build("leaf", {"DEVICE_API_BACKEND": "ccl"}, [target],
                             success=False, delay=False)
                 self.env.pop("PPU_FAKE_COMPILER_FAIL")
                 self._assert_outputs(self._build("leaf", targets=[target], delay=False), [name])
@@ -867,7 +870,7 @@ output.write_text(json.dumps(entry))
 
     def test_parent_fast_backend_switch_relinks_without_config_inputs(self):
         for vendor in (0, 1, 0):
-            config = {"PPU_VENDOR_DEVICE_API": str(vendor)}
+            config = {"DEVICE_API_BACKEND": "ccl" if vendor else "default"}
             entries = self._build("parent", config, delay=False)
             self._assert_outputs(entries, self._parent_outputs())
             self._assert_backend(entries, vendor)

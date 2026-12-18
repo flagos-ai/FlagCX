@@ -23,8 +23,7 @@
 // ============================================================
 // NVIDIA Vendor Backend (NCCL device API)
 // ============================================================
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0) &&                             \
-    !defined(FLAGCX_FORCE_DEFAULT_PATH)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
 
 #include "nccl_device.h"
 
@@ -799,12 +798,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
 using DeviceAPI = CommTraits<NcclBackend>;
 
 #else
-// NCCL version too old or default path explicitly requested.
-#include "default_comm_traits.h"
-#include "devnet/nvidia_net_provider.h"
-#undef FLAGCX_DEVICE_API_VENDOR
-using DeviceAPI = CommTraits<DefaultBackend<NvidiaPlatform>>;
-
+#error "DEVICE_API_BACKEND=ccl requires NCCL >= 2.29"
 #endif // NCCL version check
 
 #endif // FLAGCX_NCCL_COMM_TRAITS_H_

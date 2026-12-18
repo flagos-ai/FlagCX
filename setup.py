@@ -146,7 +146,8 @@ if BuildExtension is not None:
             # Forward additional env vars to make
             env_to_make = [
                 "DEVICE_HOME", "CCL_HOME", "HOST_CCL_HOME", "MPI_HOME", "UCX_HOME",
-                "XTDK_HOME", "SHMEM_HOME", "GDA_PROVIDER_HOME", "USE_SHMEM",
+                "XTDK_HOME", "SHMEM_HOME", "GDA_PROVIDER_HOME", "USE_XPUNETIO",
+                "DEVICE_API_BACKEND", "FORCE_DEFAULT_PATH",
                 "USE_GLOO", "USE_BOOTSTRAP", "USE_MPI", "USE_UCX", "USE_IBUC",
             ]
             for var in env_to_make:

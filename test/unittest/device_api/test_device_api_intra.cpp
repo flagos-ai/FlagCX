@@ -196,6 +196,15 @@ static int runDeviceApiTest(int argc, char *argv[],
                 (hostResults[4] == totalProcs);   // size
     printResult("K1 CommQueries", k1Ok, proc);
     allPass &= k1Ok;
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+    // This suite registers an IPC window only. K1 verifies the entire team
+    // is local. An empty net.flush() cannot establish NET completion.
+    const char *netStatus = k1Ok ? "SKIP" : "FAIL";
+    printf("[rank %d] K16 NetFlushCompletion: %s (intra=%d world=%d, "
+           "no inter peer)\n",
+           proc, netStatus, hostResults[2], hostResults[4]);
+    reporter.report("K16", size, netStatus);
+#endif
 
     // -----------------------------------------------------------------------
     // K2: Coop Groups

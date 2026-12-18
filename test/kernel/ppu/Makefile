@@ -19,9 +19,9 @@ all: $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
 
 # 每个成功产物保存自己的配置，避免失败后将旧对象误记为新配置。
 PPU_KERNEL_OBJECTS := $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o $(OBJDIR)/gdr_visibility.o
-PPU_KERNEL_CONFIG = $(PPU_VENDOR_DEVICE_API) $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) \
+PPU_KERNEL_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) \
     $(ALL_INCLUDES) $(ADAPTOR_DEFINE)
-PPU_TRAITS_CONFIG = $(PPU_VENDOR_DEVICE_API) $(DEVICE_COMPILER) -x hg -std=c++17 \
+PPU_TRAITS_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) -x hg -std=c++17 \
     $(DEVICE_COMPILER_GENCODE) $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) \
     -L$(DEVICE_LIB) $(DEVICE_LINK)
 ppu_config_quote = '$(subst ','"'"',$(1))'
@@ -106,3 +106,5 @@ endif
 ifneq ($(PPU_TRAITS_CONFIG_CHANGED),)
 $(BINDIR)/test_device_api_traits: ppu_config_force
 endif
+
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: ../include/flush_completion.h ../include/flush_completion_kernel.h

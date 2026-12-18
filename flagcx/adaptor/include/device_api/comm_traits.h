@@ -13,16 +13,21 @@
  * functions. The DefaultBackend partial specialization provides IPC-based
  * types that work with any platform.
  *
- * Selection:
- *   NVIDIA + NCCL > 2.28:    DeviceAPI = CommTraits<NcclBackend>
- *   NVIDIA + fallback:       DeviceAPI =
- *CommTraits<DefaultBackend<NvidiaPlatform>>
+ * DEVICE_API_BACKEND selects one backend at build time.
  *
  * Kernel code uses DeviceAPI::* exclusively, no #ifdef branches.
  ************************************************************************/
 
 #ifndef FLAGCX_COMM_TRAITS_H_
 #define FLAGCX_COMM_TRAITS_H_
+
+#if defined(FLAGCX_FORCE_DEFAULT_PATH)
+#error "FLAGCX_FORCE_DEFAULT_PATH was removed. Set DEVICE_API_BACKEND=default"
+#endif
+#if (defined(FLAGCX_COMM_TRAITS_DEFAULT) + defined(FLAGCX_COMM_TRAITS_CCL) +   \
+     defined(FLAGCX_COMM_TRAITS_SHMEM)) > 1
+#error "Conflicting Device API backend macros"
+#endif
 
 #include "flagcx_device_enums.h"
 #include "platform_traits.h"

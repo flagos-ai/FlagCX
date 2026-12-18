@@ -157,6 +157,13 @@ class DeviceIrCacheTest(unittest.TestCase):
                   "MUSA_HOST_CXX_INCLUDES": "", "MUSA_CXX_WRAPPER_DIR": "/fixture/wrappers",
                   "IR_NATIVE_CONFIG": str(self.build / ".build-config")}
         values.update(overrides or {})
+        flags = values.get("ADAPTOR_FLAG", "")
+        if "FLAGCX_COMM_TRAITS_SHMEM" in flags or platform == "kunlunxin":
+            values["DEVICE_API_BACKEND"] = "shmem"
+        elif "FLAGCX_COMM_TRAITS_CCL" in flags or platform == "enflame":
+            values["DEVICE_API_BACKEND"] = "ccl"
+        if "FLAGCX_USE_XPU_NETIO" in flags:
+            values["USE_XPUNETIO"] = "1"
         result = subprocess.run(
             ["make", "--no-print-directory", "-j4", "-C", str(ROOT / "bindings/ir" / platform),
              target] + (["-W", str(newer)] if newer else []) +
@@ -390,7 +397,6 @@ class DeviceIrCacheTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("c++"), "C++ preprocessor required")
     def test_nvidia_exports_resolve_all_backend_project_headers(self):
         variants = ("-DFLAGCX_COMM_TRAITS_DEFAULT", "-DFLAGCX_COMM_TRAITS_CCL",
-                    "-DFLAGCX_COMM_TRAITS_CCL -DNCCL_VERSION_CODE=22800",
                     "-DFLAGCX_COMM_TRAITS_SHMEM",
                     "-DFLAGCX_COMM_TRAITS_DEFAULT -DFLAGCX_USE_XPU_NETIO")
         for index, flags in enumerate(variants):
@@ -436,11 +442,13 @@ class DeviceIrCacheTest(unittest.TestCase):
                 commands = []
                 builder = self.wheel_builder("du", commands.append)
                 with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH="gfx906",
-                                     COMPILE_KERNEL="1", USE_SHMEM="1" if install else "0",
+                                     COMPILE_KERNEL="1", DEVICE_API_BACKEND="shmem" if install else "default",
+                                     FORCE_DEFAULT_PATH="0" if install else "1",
                                      SHMEM_HOME=values["SHMEM_HOME"]), \
                         contextlib.redirect_stdout(io.StringIO()):
                     builder.build_extensions()
-                self.assertEqual(commands[0].count("USE_SHMEM=" + ("1" if install else "0")), 1)
+                self.assertEqual(commands[0].count("DEVICE_API_BACKEND=" + ("shmem" if install else "default")), 1)
+                self.assertEqual(commands[0].count("FORCE_DEFAULT_PATH=" + ("0" if install else "1")), 1)
                 self.assertEqual(commands[0].count("SHMEM_HOME=" + values["SHMEM_HOME"]), 1)
                 for target in (self.build, self.directory / "src/flagcx", self.directory / "wheel/flagcx"):
                     manifest = json.loads((target / "lib/.flagcx_device_build.json").read_text())
@@ -488,13 +496,13 @@ class DeviceIrCacheTest(unittest.TestCase):
 
         def configure(backend, install, *extra):
             command = ["make", "--no-print-directory", "-C", str(ROOT), str(state),
-                       "USE_DU=1", f"USE_SHMEM={backend}", f"SHMEM_HOME={install}",
+                       "USE_DU=1", "DEVICE_API_BACKEND=" + ("shmem" if backend else "default"), f"SHMEM_HOME={install}",
                        f"BUILDDIR={self.build}", f"DEVICE_HOME={self.directory / 'sdk'}",
                        f"HOST_COMPILER={self.tool}", f"DEVICE_COMPILER={self.tool}", *extra]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             content = state.read_text()
-            for field in ("TOOLCHAIN_SIGNATURE=", f"USE_SHMEM={backend}",
+            for field in ("TOOLCHAIN_SIGNATURE=", "DEVICE_API_BACKEND=" + ("shmem" if backend else "default"),
                           f"SHMEM_HOME={install}", "PLATFORM_EXTRA_SRCS="):
                 self.assertIn(field, content)
             return state.read_bytes(), state.stat().st_mtime_ns
@@ -514,8 +522,7 @@ class DeviceIrCacheTest(unittest.TestCase):
 
     def test_kunlunxin_root_bitcode_route_selects_xshmem(self):
         for target, extra, shmem in (("all", (), False),
-                                     ("device_bitcode", (), True),
-                                     ("device_bitcode", ("USE_SHMEM=1",), True)):
+                                     ("device_bitcode", ("DEVICE_API_BACKEND=shmem",), True)):
             with self.subTest(target=target, extra=extra):
                 result = subprocess.run(
                     ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
@@ -531,10 +538,10 @@ class DeviceIrCacheTest(unittest.TestCase):
                 self.assertIn("DEVICE_BITCODE_DIR := kunlunxin", result.stdout)
                 self.assertIn("DEVICE_BITCODE_ARCH_ARG := XPU_ARCH=xpu3", result.stdout)
         rejected = subprocess.run(
-            ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1", "USE_SHMEM=0",
+            ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1", "DEVICE_API_BACKEND=default",
              "DEVICE_BITCODE_ARCH=xpu3", "device_bitcode"], capture_output=True, text=True)
         self.assertEqual(rejected.returncode, 2)
-        self.assertIn("requires USE_SHMEM=1", rejected.stderr)
+        self.assertIn("requires DEVICE_API_BACKEND=shmem", rejected.stderr)
 
     def test_kunlunxin_native_and_ir_share_architecture_and_sdk(self):
         for extra, arch in (((), "xpu3"), (("DEVICE_BITCODE_ARCH=xpu2",), "xpu2"),
@@ -543,7 +550,7 @@ class DeviceIrCacheTest(unittest.TestCase):
                 target = "device_bitcode" if any(arg.startswith("DEVICE_BITCODE_ARCH=")
                                                for arg in extra) else "all"
                 result = subprocess.run(
-                    ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
+                    ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1", "DEVICE_API_BACKEND=shmem",
                      f"BUILDDIR={self.build}", "XTDK_HOME=/fixture/xtdk", *extra, target],
                     capture_output=True, text=True)
                 self.assertIn(result.returncode, (0, 1), result.stderr)
@@ -555,7 +562,7 @@ class DeviceIrCacheTest(unittest.TestCase):
         for extra in (("XPU_ARCH=xpu2",), ("XPU_ARCH=",),
                       ("DEVICE_BITCODE_ARCH=xpu2 xpu3",)):
             result = subprocess.run(
-                ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1",
+                ["make", "-qp", "-C", str(ROOT), "USE_KUNLUNXIN=1", "DEVICE_API_BACKEND=shmem",
                  "DEVICE_BITCODE_ARCH=xpu3", *extra, "device_bitcode"],
                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 2, result.stdout)
@@ -569,7 +576,7 @@ class DeviceIrCacheTest(unittest.TestCase):
             (xtdk / "bin" / name).symlink_to(self.tool)
         result = subprocess.run(
             ["make", "--no-print-directory", "-j4", "-C", str(ROOT), "-o", "all",
-             "USE_KUNLUNXIN=1", "DEVICE_BITCODE_ARCH=xpu3",
+             "USE_KUNLUNXIN=1", "DEVICE_API_BACKEND=shmem", "DEVICE_BITCODE_ARCH=xpu3",
              f"BUILDDIR={self.build}", f"XTDK_HOME={xtdk}",
              "DEVICE_HOME=/fixture/xre", "CCL_HOME=/fixture/xccl", "device_bitcode"],
             env={**os.environ, "TEST_PLATFORM": "kunlunxin", "CALL_LOG": str(self.log),
@@ -598,7 +605,7 @@ class DeviceIrCacheTest(unittest.TestCase):
                                      if arg.startswith("DEVICE_BITCODE_ARCH=")), None)
                 target = "device_bitcode" if bitcode_arch else "all"
                 result = subprocess.run(
-                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1",
+                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1", "DEVICE_API_BACKEND=ccl",
                      f"BUILDDIR={self.build}", *arguments, target],
                     capture_output=True, text=True,
                 )
@@ -621,7 +628,7 @@ class DeviceIrCacheTest(unittest.TestCase):
                 (("DEVICE_BITCODE_ARCH=gcu400 gcu410",), "must select a single")):
             with self.subTest(rejected=arguments):
                 result = subprocess.run(
-                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1",
+                    ["make", "-qp", "-C", str(ROOT), "USE_ENFLAME=1", "DEVICE_API_BACKEND=ccl",
                      f"BUILDDIR={self.build}", "DEVICE_BITCODE_ARCH=gcu400",
                      *arguments, "device_bitcode"], capture_output=True, text=True,
                 )
@@ -645,6 +652,10 @@ class DeviceIrCacheTest(unittest.TestCase):
 
         original = configure()
         self.assertEqual(configure(), original)
+        # The deprecated option selects the same backend and must reuse the cache.
+        command.append("FORCE_DEFAULT_PATH=1")
+        self.assertEqual(configure(), original)
+        command.pop()
         (sdk / "VERSION").write_text("new SDK")
         changed = configure()
         self.assertNotEqual(changed[0], original[0])
@@ -791,12 +802,12 @@ fi
                 (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
                 with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch,
                                      XTDK_HOME="/fixture/xtdk", SHMEM_HOME="/fixture/shmem",
-                                     USE_SHMEM="1"), contextlib.redirect_stdout(io.StringIO()):
+                                     DEVICE_API_BACKEND="shmem"), contextlib.redirect_stdout(io.StringIO()):
                     builder.build_extensions()
                 self.assertIn("device_bitcode", commands[0])
                 self.assertIn("USE_" + ("KUNLUNXIN" if adaptor == "klx" else "ASCEND") + "=1", commands[0])
                 self.assertIn("DEVICE_BITCODE_ARCH=" + arch, commands[0])
-                for value in ("XTDK_HOME=/fixture/xtdk", "SHMEM_HOME=/fixture/shmem", "USE_SHMEM=1"):
+                for value in ("XTDK_HOME=/fixture/xtdk", "SHMEM_HOME=/fixture/shmem", "DEVICE_API_BACKEND=shmem"):
                     self.assertIn(value, commands[0])
                 for base in (self.directory / "wheel", self.directory / "src"):
                     package = base / "flagcx"

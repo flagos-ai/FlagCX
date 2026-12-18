@@ -19,6 +19,7 @@
 #include "flagcx_kernel_core.h"
 #include <dushmem.h>
 #include <dushmemx.h>
+#include <type_traits>
 
 // dushmem_uint64_wait_until and dushmem_putmem_signal are device-only (only
 // declared under __HIPCC__ in DUSHMEM headers). Provide inline no-op stubs so
@@ -313,6 +314,42 @@ struct CommTraits<DushmemBackend> {
       coop.sync();
     }
 
+    template <typename T>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    putInline(void *dst, const T &value, int pe,
+              std::integral_constant<size_t, 8>) {
+      uint64_t bits;
+      __builtin_memcpy(&bits, &value, sizeof(bits));
+      dushmem_uint64_p(static_cast<uint64_t *>(dst), bits, pe);
+    }
+
+    template <typename T>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    putInline(void *dst, const T &value, int pe,
+              std::integral_constant<size_t, 4>) {
+      uint32_t bits;
+      __builtin_memcpy(&bits, &value, sizeof(bits));
+      dushmem_uint32_p(static_cast<uint32_t *>(dst), bits, pe);
+    }
+
+    template <typename T>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    putInline(void *dst, const T &value, int pe,
+              std::integral_constant<size_t, 2>) {
+      uint16_t bits;
+      __builtin_memcpy(&bits, &value, sizeof(bits));
+      dushmem_uint16_p(static_cast<uint16_t *>(dst), bits, pe);
+    }
+
+    template <typename T, size_t Size>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    putInline(void *dst, const T &value, int pe,
+              std::integral_constant<size_t, Size>) {
+      const unsigned char *bytes = (const unsigned char *)&value;
+      for (size_t i = 0; i < Size; ++i)
+        dushmem_uchar_p((unsigned char *)dst + i, bytes[i], pe);
+    }
+
     // ---- One-sided: putValue ----
     template <typename T, typename RA, typename Coop, typename Desc>
     FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -328,23 +365,8 @@ struct CommTraits<DushmemBackend> {
         void *dstPtr = (char *)dst.symBase + dstOff;
         // The source value lives in thread-private memory, which the remote
         // transport cannot register or read with DMA. Send its bits inline.
-        if constexpr (sizeof(T) == 8) {
-          uint64_t bits;
-          __builtin_memcpy(&bits, &value, sizeof(bits));
-          dushmem_uint64_p((uint64_t *)dstPtr, bits, pe);
-        } else if constexpr (sizeof(T) == 4) {
-          uint32_t bits;
-          __builtin_memcpy(&bits, &value, sizeof(bits));
-          dushmem_uint32_p((uint32_t *)dstPtr, bits, pe);
-        } else if constexpr (sizeof(T) == 2) {
-          uint16_t bits;
-          __builtin_memcpy(&bits, &value, sizeof(bits));
-          dushmem_uint16_p((uint16_t *)dstPtr, bits, pe);
-        } else {
-          const unsigned char *bytes = (const unsigned char *)&value;
-          for (size_t i = 0; i < sizeof(T); ++i)
-            dushmem_uchar_p((unsigned char *)dstPtr + i, bytes[i], pe);
-        }
+        putInline(dstPtr, value, pe,
+                  std::integral_constant<size_t, sizeof(T)>{});
         // Order the value before the following remote signal.
         dushmem_fence();
         signalImpl(pe, ra);

@@ -1,7 +1,7 @@
 /*************************************************************************
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
- * Single-GPU PlatformTraits and unified IR copy test. Uses FLAGCX_FORCE_DEFAULT_PATH;
+ * Single-GPU PlatformTraits and unified IR copy test. Uses the default backend;
  * no communicator, network provider, or NIC mapping is used here.
  ************************************************************************/
 #include "device_api/flagcx_device_internal.h"

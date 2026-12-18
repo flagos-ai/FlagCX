@@ -83,6 +83,7 @@ flagcx_ci_configure_suite() {
       export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-2}
       ;;
     device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       # BAREX has no remote signal atomic for Device API inter tests yet.

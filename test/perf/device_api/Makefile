@@ -1,5 +1,6 @@
 include ../../make.inc
 .DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
 
 # Each test_*.cpp becomes its own binary: $(BINDIR)/perf_<name>
 SRCS := $(wildcard test_*.cpp)
@@ -15,14 +16,10 @@ TOOLS_OBJ   := $(OBJDIR)/tools.o
 
 # Shared device kernel object (built in test/kernel/[platform]/)
 DEVICE_API_OBJ := $(KERNEL_OBJ_DIR)/device_api.o
+PERF_KERNEL_BUILD := $(abspath $(KERNEL_OBJ_DIR)/..)
 
-# Device-link object (only needed for NVSHMEM). KLX selects xccl xshmem with the
-# same USE_SHMEM switch, but its device code is linked into device_api.o and it
-# needs no nvshmem_state_sync.o (device state is passed as a kernel argument).
-ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1klx)
-DLINK_OBJ :=
-SHMEM_SYNC_OBJ :=
-else ifeq ($(USE_SHMEM), 1)
+# Only NVSHMEM needs the extra device link and host state synchronization.
+ifeq ($(DEVICE_API_BACKEND)/$(KERNEL_PLATFORM),shmem/nvidia)
 DLINK_OBJ := $(KERNEL_OBJ_DIR)/dlink_api.o
 SHMEM_ADAPTOR_DIR := $(PROJECT_ROOT)/test/unittest/shmem_adaptor
 SHMEM_SYNC_OBJ := $(OBJDIR)/nvshmem_state_sync.o
@@ -55,8 +52,10 @@ endif
 
 ifeq ($(USE_XPUNETIO)$(USE_NVIDIA),11)
 GDA_PROXY_OBJ := $(KERNEL_OBJ_DIR)/gda_proxy_benchmark.o
-$(GDA_PROXY_OBJ): $(KERNEL_DIR)/nvidia/gda_proxy_benchmark.cu $(KERNEL_DIR)/include/gda_proxy_benchmark.h
-	@$(MAKE) -C $(KERNEL_DIR)/nvidia gda_proxy_benchmark.o
+.PHONY: perf-gda-check
+perf-gda-check: | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR)/nvidia BUILDDIR=$(PERF_KERNEL_BUILD) gda_proxy_benchmark.o
+$(GDA_PROXY_OBJ): perf-gda-check
 
 $(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
     $(KERNEL_DIR)/include/gda_proxy_benchmark.h \
@@ -66,6 +65,7 @@ $(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) 
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ \
 	    $< $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
 	    $(ALL_INCLUDES) $(FIXTURE_INCLUDE) $(ALL_LINK)
+	@$(call test_config_save,$(PERF_LINK_CONFIG))
 
 -include $(GDA_PROXY_OBJ).d
 
@@ -82,14 +82,21 @@ require-compile-kernel:
 
 $(BINS) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ): | require-compile-kernel
 
-# Build kernel objects via dispatcher
-KERNEL_TARGETS := device_api.o
-ifneq ($(DLINK_OBJ),)
-KERNEL_TARGETS += dlink_api.o
-endif
+# Recheck the leaf's configuration even if another target has already
+# built these files. NVIDIA dlink_api.o depends on device_api.o, so one
+# dispatch is sufficient even with parallel consumers.
+.PHONY: perf-kernel-check perf-config-force
+perf-kernel-check: | require-compile-kernel
+	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(PERF_KERNEL_BUILD) $(if $(DLINK_OBJ),dlink_api.o,device_api.o)
 
-$(DEVICE_API_OBJ) $(DLINK_OBJ):
-	@$(MAKE) -C $(KERNEL_DIR) $(KERNEL_TARGETS)
+$(DEVICE_API_OBJ) $(DLINK_OBJ): perf-kernel-check
+
+# Command changes do not affect source timestamps. Keep link-only changes
+# separate so that DU host objects and the NVSHMEM helper can be reused.
+PERF_COMPILE_CONFIG := $(DEVICE_API_BACKEND) $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(FIXTURE_INCLUDE)
+PERF_LINK_CONFIG := $(PERF_COMPILE_CONFIG) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE) \
+    $(ADAPTOR_DEFINE) $(CCL_INCLUDE) $(SHMEM_HOME) \
+    $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ) $(ALL_LINK)
 
 # Build nvshmem_state_sync.o only for NVSHMEM. XSHMEM passes its device state
 # through the DevComm value and has no consumer-binary constant to synchronize.
@@ -100,31 +107,42 @@ $(SHMEM_SYNC_OBJ): $(SHMEM_ADAPTOR_DIR)/nvshmem_state_sync.cc
 	@$(CXX) -std=c++17 -c -o $@ $< \
 		$(SHMEM_INCLUDE) $(FLAGCX_INCLUDES) \
 		-I$(PROJECT_ROOT)/flagcx/adaptor/include/device_api $(DEVICE_INCLUDE)
+	@$(call test_config_save,$(PERF_COMPILE_CONFIG))
 endif
 
 ifeq ($(USE_DU), 1)
 # Compile host sources separately. DU's HIP linker needs object-only inputs
 # when it performs the final device link for the relocatable kernel object.
-PERF_HOST_OBJS := $(SRCS:test_%.cpp=$(OBJDIR)/perf_%.o)
+PERF_HOST_OBJS := $(SRCS:test_%.cpp=$(OBJDIR)/perf_%.o) $(TOOLS_OBJ)
 .SECONDARY: $(PERF_HOST_OBJS)
 
 $(TOOLS_OBJ): $(TOOLS_SRC)
 	@mkdir -p $(OBJDIR)
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(PERF_COMPILE_CONFIG))
 
 $(OBJDIR)/perf_%.o: test_%.cpp | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(PERF_COMPILE_CONFIG))
 
 $(BINDIR)/perf_%: $(OBJDIR)/perf_%.o $(TOOLS_OBJ) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking $@"
-	@$(DEVICE_COMPILER) -fgpu-rdc -no-pie -o $@ $^ $(ALL_LINK)
+	@$(DEVICE_COMPILER) -fgpu-rdc -no-pie -o $@ $(filter-out perf-config-force,$^) $(ALL_LINK)
+	@$(call test_config_save,$(PERF_LINK_CONFIG))
 else
 $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ $< $(COMMON_SRCS) $(DEVICE_API_OBJ) $(SHMEM_SYNC_OBJ) $(DLINK_OBJ) $(ALL_INCLUDES) $(ALL_LINK)
+	@$(call test_config_save,$(PERF_LINK_CONFIG))
+endif
+
+PERF_CHANGED := $(strip $(call test_config_changed,$(BINS),$(PERF_LINK_CONFIG)) \
+    $(call test_config_changed,$(PERF_HOST_OBJS) $(SHMEM_SYNC_OBJ),$(PERF_COMPILE_CONFIG)))
+ifneq ($(PERF_CHANGED),)
+$(PERF_CHANGED): perf-config-force
 endif
 
 clean:

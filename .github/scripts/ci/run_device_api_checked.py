@@ -14,11 +14,18 @@ import tempfile
 
 REQUIRED = {
     "test_device_api_intra": ("K10",),
-    "test_device_api_inter": ("K14",),
+    "test_device_api_inter": ("K14", "K16"),
     "test_device_ir_intra": ("S10",),
     "test_device_ir_inter": ("S14",),
     "test_device_ir_unified_intra": tuple(f"S{i}" for i in range(16, 26)),
-    "test_device_ir_unified_inter": tuple(f"S{i}" for i in range(16, 26)),
+    "test_device_ir_unified_inter": tuple(f"S{i}" for i in range(16, 27)),
+}
+
+# These inter cases still owe one record per rank and size. The common
+# Proxy test reports SKIP only after exhausting its observation attempts.
+FLUSH_SKIP = {
+    "test_device_api_inter": "K16",
+    "test_device_ir_unified_inter": "S26",
 }
 
 
@@ -72,9 +79,15 @@ def invocation(args):
 
 def check_results(text, binary, ranks, sizes):
     errors = []
+
+    def failed(case, status):
+        if status == "SKIP":
+            return case in REQUIRED[binary] and case != FLUSH_SKIP.get(binary)
+        return status == "FAIL"
+
     records = re.findall(r"\[rank (\d+)\]\s+([KS]\d+[ab]?)\b[^\n]*?\b(PASS|FAIL|SKIP)\b", text)
     for rank, case, result in records:
-        if result == "FAIL" or (case in REQUIRED[binary] and result == "SKIP"):
+        if failed(case, result):
             errors.append(f"rank {rank}: {case} {result}")
     # MPI stdout may interleave ranks and sizes. Each final case result must
     # carry its own size; rank-0 banners cannot identify another rank's case.
@@ -101,7 +114,7 @@ def check_results(text, binary, ranks, sizes):
             continue
         key = (record["rank"], record["case"], record["size_bytes"])
         observed[key] += 1
-        if record["status"] != "PASS":
+        if failed(record["case"], record["status"]):
             errors.append(f"Result {key}: {record['status']}")
     expected = Counter((rank, case, size) for rank in range(ranks)
                        for case in REQUIRED[binary] for size in sizes)

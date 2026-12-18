@@ -4,7 +4,7 @@
  * Device IR Unified Inter Suite Tests — INTER + WORLD teams
  * Tests one-sided operations with inter-node communication.
  *
- * Tests S16–S25 (INTER + WORLD teams across cooperative variants):
+ * Tests S16–S26 (INTER + WORLD teams across cooperative variants):
  *   S16: DevBarrier — INTER + WORLD (merged)
  *   S17: DevTeamResolution — INTER + WORLD
  *   S18: DevPut — INTER + WORLD
@@ -14,7 +14,8 @@
  *   S22: DevPut_RSig — INTER + WORLD
  *   S23: DevPutCounter — INTER + WORLD
  *   S24: DevPutValue_RSig — INTER + WORLD
- *   S25: DevSignalShadowFlush — INTER + WORLD
+ *   S25: SignalShadowWithFlush — INTER + WORLD
+ *   S26: DevFlushCompletion — Proxy or SHMEM, WORLD
  *
  * Requirements:
  *   - Multi-node with 2+ nodes (requires INTER team)
@@ -32,6 +33,7 @@
 #include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "flush_completion.hpp"
 #include "global_comm.h"
 #include "tools.h"
 
@@ -736,12 +738,37 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
 
         bool s25Pass = flagcxUnifiedSignalResults(hostRes);
-        RPRINTF("S25 DevSignalShadowFlush(INTER+WORLD): %s\n",
+        RPRINTF("S25 SignalShadowWithFlush(INTER+WORLD): %s\n",
                 s25Pass ? "PASS" : "FAIL");
         reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
         allPass &= s25Pass;
         MPI_Barrier(MPI_COMM_WORLD);
       }
+#ifdef FLAGCX_TEST_PROXY_FLUSH
+      {
+        const char *status = checkFlushCompletion(
+            resources, proc, totalProcs, intraSize, bytes,
+            unsigned(size) + unsigned(iteration), devResults,
+            [&](int peer, bool bypass) {
+              launchDevFlushCompletion(devCommPtr, recvMemPtr, sendMemPtr,
+                                       bytes, peer, bypass, devResults, stream);
+            });
+        RPRINTF("S26 DevFlushCompletion (proxy, context 0, %zu bytes): %s\n",
+                bytes, status);
+        reporter.report("S26", size, status);
+        allPass &= std::strcmp(status, "FAIL") != 0;
+      }
+#elif defined(FLAGCX_TEST_SHMEM_FLUSH)
+      {
+        const char *status = checkShmemFlushCompletion(
+            resources, proc, totalProcs, intraSize,
+            unsigned(size) + unsigned(iteration), devResults, devCommPtr,
+            recvMemPtr, sendMemPtr, launchDevShmemFlush);
+        RPRINTF("S26 DevFlushCompletion (SHMEM, 4 bytes): %s\n", status);
+        reporter.report("S26", size, status);
+        allPass &= std::strcmp(status, "FAIL") != 0;
+      }
+#endif
 
       if (proc == 0)
         printf("\n");

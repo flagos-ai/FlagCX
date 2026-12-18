@@ -2,7 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * NVSHMEM Device API backend for flagcxDevComm lifecycle.
- * Linked when USE_SHMEM=1.
+ * Linked when DEVICE_API_BACKEND=shmem.
  ************************************************************************/
 
 #include "adaptor.h"

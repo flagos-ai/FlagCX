@@ -1321,3 +1321,54 @@ void launchKernelSignalTestContextCountS(const void *ptr, int *result,
 }
 
 #endif
+
+// K16 and S26 share the launch geometry, but exercise different public calls.
+// The normal XSHMEM putImpl already calls quietCluster. Post one NBI directly
+// on cluster zero so the tested call owns the first drain. P800 cannot read
+// peer memory, so final delivery is a companion check only.
+__global__ void kernelXshmemFlushDelivery(const flagcxDevComm *gComm,
+                                         const flagcxDevMem *gDst,
+                                         const flagcxDevMem *gSrc,
+                                         int *result, bool unified) {
+  FLAGCX_IR_PROLOGUE(gComm);
+  if (cluster_id() != 0)
+    return;
+  flagcxDevMem dst, src;
+  GM2LM(gDst, &dst, sizeof(dst));
+  GM2LM(gSrc, &src, sizeof(src));
+  auto *out = (_global_ptr_ float *)dst._winBase.symBase;
+  auto *in = (_global_ptr_ float *)src._winBase.rawPtr;
+  if (nContexts <= 0 || comm.getIntraSize() < 2 || !out || !in)
+    return;
+  // The cluster primitive translates a signed 32-bit symmetric offset.
+  if (flagcxXshmemDevice::symmetricOffset(out) >= 0x80000000ULL) {
+    if (core_id() == 0)
+      result[0] = -1;
+    return;
+  }
+  const int peer = (comm.getIntraRank() + 1) % comm.getIntraSize();
+  const int pe = DeviceAPI::Net::resolvePE(
+      comm._commBase, flagcxTeamIntra(comm)._teamBase, peer);
+  flagcxXshmemDevice::putFloatCluster(out, in, 1, pe);
+  if (unified) {
+    flagcxDevFlush(&comm, contextId, FLAGCX_COOP_BLOCK,
+                   flagcxDeviceMemoryOrderAcqRel);
+  } else {
+    flagcxDevNet net(comm, contextId);
+    net.flush(flagcxCoopBlock{}, flagcxDeviceMemoryOrderAcqRel);
+  }
+  if (core_id() == 0)
+    result[0] = 1;
+}
+
+#if defined(__xpu_on_host__) || !defined(__xpu__)
+flagcxResult_t launchXshmemFlushDelivery(const void *dc, const void *dst,
+                                         const void *src, int *result,
+                                         bool unified, flagcxStream_t stream) {
+  XPUStream cs = (XPUStream)(*(void **)stream);
+  kernelXshmemFlushDelivery<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES, cs>>>(
+      (const flagcxDevComm *)dc, (const flagcxDevMem *)dst,
+      (const flagcxDevMem *)src, result, unified);
+  return irWait(cs, unified ? "S26 XSHMEM delivery" : "K16 XSHMEM delivery");
+}
+#endif

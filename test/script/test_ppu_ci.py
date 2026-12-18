@@ -67,7 +67,7 @@ class PpuCiRegressionTest(unittest.TestCase):
                             ['make', '-n', '-B', '-C', str(REPO_ROOT / 'test/kernel/ppu'),
                              'all', 'gdr_visibility.o', str(root / 'build/bin/test_device_api_traits'),
                              'USE_PPU=1', f'CCL_HOME={root}', f'BUILDDIR={root / "build"}',
-                             f'PPU_VENDOR_DEVICE_API={vendor}', *extra],
+                             ('DEVICE_API_BACKEND=ccl' if vendor else 'DEVICE_API_BACKEND=default'), *extra],
                             check=True, capture_output=True, text=True,
                         )
                         commands = [line for line in result.stdout.replace('\\\n', ' ').splitlines()

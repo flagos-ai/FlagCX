@@ -42,6 +42,249 @@ def result_log(binary, ranks, sizes):
 
 
 class DeviceApiCiTest(unittest.TestCase):
+    def test_flush_completion_models(self):
+        script = ROOT / "test/unittest/device_api/check_flush_completion.py"
+        subprocess.run([sys.executable, str(script), "--cxx", os.environ.get("CXX") or "c++"],
+                       check=True, timeout=180)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler is required")
+    def test_musa_flush_observes_unmodified_proxy_fifo(self):
+        # Compile both kernel bodies against the real Put and Flush headers.
+        # The CPU stands in for the proxy and refuses to advance an unpublished
+        # slot. Drop just the target Flush once to exercise failure cleanup.
+        harness = r"""
+#include "flagcx.h"
+#include "device_api/flagcx_device_enums.h"
+#include "device_api/platform_traits.h"
+#include "flagcx_kernel_core.h"
+#include <cassert>
+#include <initializer_list>
+
+static uint64_t fifo[flagcxFifoIdxData + 3];
+static int polls, completeAt;
+struct MusaPlatform {};
+template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static void threadfenceSystem() {}
+    static void threadfenceDevice() {}
+    static void spinBackoff(int i) {
+      assert(i < 3);
+      assert(fifo[flagcxFifoIdxData + 2] & flagcxDeviceTriggerValidMask);
+      assert(!fifo[flagcxFifoIdxProducerState]);
+      ++polls;
+      if (i == completeAt) {
+        fifo[flagcxFifoIdxCompleted] = fifo[flagcxFifoIdxProduced];
+        fifo[flagcxFifoIdxConsumed] = fifo[flagcxFifoIdxCompleted];
+        fifo[flagcxFifoIdxData + 2] = 0;
+      }
+    }
+  };
+};
+#define USE_MUSA_ADAPTOR
+#define __device__
+#define __global__
+#include "device_api/comm_traits.h"
+// Only the device view is needed. GCC rejects deprecation attributes
+// before extern "C" in the bitcode-only exported declarations.
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#include "flagcx_device_wrapper_impl.h"
+static bool dropTarget;
+#include "observe.inc"
+
+int main() {
+  flagcxDevComm dc;
+  dc._commBase.nRanks = 2;
+  dc._commBase.intraSize = 1;
+  dc._commBase.contextCount = dc._contextCount = 1;
+  dc._commBase.fifoBuffers[0] = fifo;
+  dc._commBase.netOneSidedReady = 1;
+  flagcxDevNet net(dc, 0);
+  dc._netContexts = &net;
+  flagcxDevMem dst{}, src{};
+  fifo[flagcxFifoIdxCapacity] = 1;
+  // The regular enqueue publishes the slot immediately.
+  assert(DeviceAPI::ProxyProvider::fifoEnqueue(fifo, 1, 2, 3) == flagcxSuccess);
+  assert(fifo[flagcxFifoIdxData + 2] == (3 | flagcxDeviceTriggerValidMask));
+  assert(!fifo[flagcxFifoIdxProducerState]);
+  fifo[flagcxFifoIdxData + 2] = 0;
+  fifo[flagcxFifoIdxCompleted] = fifo[flagcxFifoIdxConsumed] = 1;
+  // Complete on the first poll or require another poll. Neither timing
+  // may change the result, including after cleanup of a missing Flush.
+  for (int delay : {0, 1}) {
+    completeAt = delay;
+    for (int scenario : {0, 1, 2, 0}) {
+      bool bypass = scenario == 1;
+      dropTarget = scenario == 2;
+      int result = -1;
+      polls = 0;
+#ifdef FLAGCX_TEST_FLUSH_IR
+      devFlushCompletion(&dc, &dst, &src, 4, 1, bypass, &result);
+#else
+      netFlushCompletion(dc, dst, src, 4, 1, bypass, &result);
+#endif
+      assert(result == (dropTarget || bypass ? FlushStillPending : FlushCompleted));
+      assert(polls == 1 + delay);
+      assert(fifo[flagcxFifoIdxCompleted] == fifo[flagcxFifoIdxProduced]);
+    }
+  }
+}
+"""
+        api = ROOT / "flagcx/adaptor/include/device_api"
+        kernel = ROOT / "test/kernel/include"
+        body = (kernel / "flush_completion_kernel.h").read_text()
+        body = body[:body.index("#ifdef FLAGCX_TEST_FLUSH_IR\nvoid launchDevFlushCompletion")]
+        self.assertEqual(body.count("if (!bypass) {"), 1)
+        body = body.replace("if (!bypass) {", "if (!bypass && !dropTarget) {")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "observe.inc").write_text(body + "\n#endif\n")
+            paths = (work, ROOT / "flagcx/include", api.parent, api, kernel,
+                     ROOT / "bindings/ir")
+            for case in ("K16", "S26"):
+                with self.subTest(case=case):
+                    flags = ["-DFLAGCX_TEST_FLUSH_IR"] if case == "S26" else []
+                    exe = work / case
+                    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-",
+                                    "-DFLAGCX_DEVICE_COMPILE=1", "-D__clang_llvm_bitcode_lib__",
+                                    "-DFLAGCX_COMM_TRAITS_DEFAULT", *flags,
+                                    *[f"-I{path}" for path in paths], "-o", str(exe)],
+                                   input=harness, text=True, check=True)
+                    subprocess.run([str(exe)], check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler is required")
+    def test_shmem_first_observation_precedes_cleanup(self):
+        # Run the actual device body with one pending word. Even a broken
+        # target can deliver the right payload during the later cleanup.
+        include = ROOT / "test/kernel/include"
+        harness = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+using flagcxStream_t = void *;
+#define FLAGCX_DEVICE_INLINE_DECORATOR inline
+#define FLAGCX_ACLSHMEM_GM
+enum { flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
+       FLAGCX_COOP_THREAD, flagcxDeviceMemoryAccessIntentReadOnly };
+struct flagcxDevComm {
+  struct Base { bool isOneSidedTransportReady() const { return true; } } _commBase;
+  int getRank() const { return 0; }
+  int getIntraRank() const { return 0; }
+  int getIntraSize() const { return 1; }
+  int getSize() const { return 2; }
+};
+struct flagcxDevMem { struct { void *symBase, *rawPtr; } _winBase; };
+bool flagcxDevCommHasNetContexts(const flagcxDevComm &) { return true; }
+struct flagcxCoopThread {};
+struct flagcxDevNet_None {};
+static uint32_t value, remote;
+static bool readable, early, broken;
+static int cppCalls, irCalls, firstOrder;
+void post(uint32_t x) { value = x; if (early) remote = x; }
+void drain(int order) {
+  if (cppCalls + irCalls == 1) {
+    firstOrder = order;
+    if (broken) return;
+  }
+  remote = value;
+}
+int flagcxTeamWorld(const flagcxDevComm &) { return 0; }
+void *flagcxGetPeerPointerWithAccess(const flagcxDevMem &, int, int, int, int) {
+  return readable ? &remote : nullptr;
+}
+struct flagcxDevNet {
+  flagcxDevNet(const flagcxDevComm &, int) {}
+  void putValue(int, int, const flagcxDevMem &, int, uint32_t word,
+                flagcxDevNet_None, flagcxCoopThread) { post(word); }
+  void flush(flagcxCoopThread, int order) { ++cppCalls; drain(order); }
+};
+void flagcxDevFlush(const void *, int, int, int order) { ++irCalls; drain(order); }
+uint32_t *aclshmemPeerWord(uint32_t *, int) { return readable ? &remote : nullptr; }
+uint32_t aclshmemGmLoad32(uint32_t *p) { return *p; }
+void aclshmemPutMemNbi(uint32_t *, uint32_t *p, size_t bytes, int peer) {
+  assert(bytes == sizeof(*p) && peer == 1);
+  post(*p);
+}
+#include "shmem_flush_completion.h"
+int main() {
+  flagcxDevComm dc;
+  uint32_t payload = 42;
+  flagcxDevMem mem{{&remote, &payload}};
+  const int expected[] = {FlushCompleted, FlushStillPending, FlushStillPending,
+                          FlushTooEarly, FlushUnobservable, FlushInvalid};
+  for (int mode = 0; mode < 6; ++mode) {
+    remote = value = cppCalls = irCalls = 0;
+    broken = mode == 2;
+    early = mode == 3;
+    readable = mode != 4;
+    int result = -1;
+    ShmemFlushArgs a{&dc, &mem, &mem, &result, mode == 5 ? 0 : 1, mode == 1, 0, 0};
+#ifdef USE_DU_ADAPTOR
+    a.acquire = 1;
+#endif
+    checkShmemFlushWord(a);
+    assert(result == expected[mode]);
+    if (mode == 5) { assert(!value && !cppCalls && !irCalls); continue; }
+    assert(remote == payload);
+    assert(cppCalls + irCalls == 1 + broken);
+#ifdef FLAGCX_TEST_FLUSH_IR
+    assert(irCalls == !a.bypass);
+#else
+    assert(irCalls == 0);
+#endif
+    assert(firstOrder == (a.acquire && !a.bypass ? flagcxDeviceMemoryOrderAcquire
+                                                 : flagcxDeviceMemoryOrderAcqRel));
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "probe"
+            for platform in ("DU", "ASCEND"):
+                for ir in (False, True):
+                    with self.subTest(platform=platform, ir=ir):
+                        flags = ["-DFLAGCX_TEST_FLUSH_IR"] if ir else []
+                        subprocess.run(["c++", "-std=c++11", "-x", "c++", "-",
+                                        "-I", str(include), "-DFLAGCX_COMM_TRAITS_SHMEM",
+                                        f"-DUSE_{platform}_ADAPTOR", *flags, "-o", str(exe)],
+                                       input=harness, text=True, check=True)
+                        subprocess.run([str(exe)], timeout=10, check=True)
+
+    @unittest.skipUnless(shutil.which("clang++"), "Clang address spaces are required")
+    def test_corex_flush_ir_address_spaces(self):
+        # Check the actual S26 calls against the exported IR pointer types.
+        kernel = (ROOT / "test/kernel/include/flush_completion_kernel.h").read_text()
+        ir = (ROOT / "bindings/ir/flagcx_device_unified_ir.h").read_text()
+
+        def statement(source, name):
+            start = source.index(name + "(")
+            return source[start:source.index(";", start) + 1]
+
+        names = ("flagcxDevPut", "flagcxDevFlush")
+        source = """
+#include <stddef.h>
+#include "device_utils.h"
+using flagcxDevTeamKind_t = int;
+using flagcxDevContext_t = int;
+using flagcxDevCoopKind_t = int;
+using flagcxDevMemoryScope_t = int;
+using flagcxDevMemoryOrder_t = int;
+enum { FLAGCX_TEAM_WORLD, FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem,
+       flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcqRel };
+""" + "\n".join("void " + statement(ir, name) for name in names) + """
+void probe(const void *comm, const void *dst, const void *src, size_t bytes, int peer) {
+""" + "\n".join(statement(kernel, name) for name in names) + "\n}"
+        with tempfile.TemporaryDirectory() as tmp:
+            for header in ("cuda.h", "cuda_runtime.h"):
+                (Path(tmp) / header).touch()
+            check = subprocess.run([
+                "clang++", "-std=c++11", "-fsyntax-only", "-x", "c++", "-",
+                "-I", tmp, "-I", str(ROOT / "flagcx/adaptor/include"),
+                "-DUSE_ILUVATAR_ADAPTOR", "-DFLAGCX_ILUVATAR_DEVICE_COMPILE"],
+                input=source, text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
     @unittest.skipUnless(shutil.which("g++"), "C++ compiler is required")
     def test_stress_round_reports_are_unique_and_keep_earlier_failures(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -233,6 +476,29 @@ flagcx_ci_prepare device_api
                         continue
                     self.assertTrue(CHECK.check_results(bad, binary, 4, [1024, 2048]))
 
+    def test_independent_flush_results_are_required_only_inter(self):
+        for binary, case in (("test_device_api_inter", "K16"),
+                             ("test_device_ir_unified_inter", "S26")):
+            self.assertIn(case, CHECK.REQUIRED[binary])
+            self.assertNotIn(case, CHECK.REQUIRED[binary.replace("inter", "intra")])
+            good = result_log(binary, 2, [1024])
+            record = result_record(binary, 1, case, 1024)
+            skipped = good.replace(record, record.replace("PASS", "SKIP"))
+            skipped = skipped.replace(f"[rank 1] {case} operation: PASS",
+                                      f"[rank 1] {case} operation: SKIP")
+            self.assertEqual(CHECK.check_results(skipped, binary, 2, [1024]), [])
+            for replacement in ("", record * 2, record.replace("PASS", "FAIL"),
+                                record.replace("PASS", "UNKNOWN")):
+                bad = good.replace(record, replacement, 1)
+                self.assertTrue(CHECK.check_results(bad, binary, 2, [1024]))
+            for other in CHECK.REQUIRED[binary]:
+                if other != case:
+                    original = result_record(binary, 1, other, 1024)
+                    bad = skipped.replace(original, original.replace("PASS", "SKIP"))
+                    self.assertTrue(CHECK.check_results(bad, binary, 2, [1024]))
+            self.assertTrue(CHECK.check_results(
+                skipped + f"[rank 0] {case} operation: FAIL\n", binary, 2, [1024]))
+
     def test_missing_size_cannot_be_masked_by_another_size(self):
         for binary, cases in CHECK.REQUIRED.items():
             with self.subTest(binary=binary):
@@ -350,7 +616,9 @@ sys.exit(int(os.environ.get("MPI_STATUS", "0")))
 
     def test_musa_shared_runner_uses_native_programs_and_four_ranks(self):
         source = (CI / "run_unit_test.sh").read_text()
-        functions = source[source.index("flagcx_ci_device_api_intra_only() {"):source.index("run_suite() {")]
+        functions = source[source.index("flagcx_ci_backend() {"):
+                           source.index("if ! declare -p FLAGCX_CI_IBUC_ENV")]
+        functions += source[source.index("flagcx_ci_device_api_intra_only() {"):source.index("run_suite() {")]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / ".github/scripts/ci"
