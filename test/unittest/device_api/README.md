@@ -96,6 +96,14 @@ a broken index masked by another index that correctly blocks the kernel.
 Scheduling or message delivery delays can exceed the observation window and
 hide an error. The MPI watchdog bounds hangs.
 
+On Ascend a rejected kernel launch can leave the result buffer untouched
+even when stream synchronization succeeds. Before sending or waiting for
+DONE, each active rank reads the four gathered slots and verifies that
+every selected index completed. A failed readback or missing marker aborts
+the MPI job immediately because a peer may still be blocked in the device
+barrier. Grading reuses that snapshot after DONE and checks unselected
+slots for stray writes. Inactive rails still check for four zeros.
+
 On the first S16 INTER round, each rail (the same local rank across
 nodes) also runs all four indices while other rails do not launch a kernel.
 Only the active rail runs the same late-member protocol and must write four

@@ -12,6 +12,8 @@
 
 struct MockDevice {
   std::function<void()> pending;
+  int reads = 0;
+  flagcxResult_t copyStatus = flagcxSuccess, drainStatus = flagcxSuccess;
 
   flagcxResult_t deviceMemset(void *dst, int value, size_t bytes, int, void *) {
     std::memset(dst, value, bytes);
@@ -19,6 +21,9 @@ struct MockDevice {
   }
   flagcxResult_t deviceMemcpy(void *dst, void *src, size_t bytes, int, void *) {
     assert(!pending);
+    ++reads;
+    if (copyStatus != flagcxSuccess)
+      return copyStatus;
     assert(bytes == 4 * sizeof(int));
     for (int i = 0; i < 4; ++i)
       assert(static_cast<int *>(dst)[i] == -1);
@@ -29,6 +34,7 @@ struct MockDevice {
     if (pending) {
       pending();
       pending = nullptr;
+      return drainStatus;
     }
     return flagcxSuccess;
   }
@@ -134,6 +140,50 @@ static void testInterIsolation(Resources &resources, int rank, int size,
   MPI_Comm_free(&hardware);
 }
 
+#ifdef USE_ASCEND_ADAPTOR
+static void testAscendCompletion(Resources &resources, int rank, int size,
+                                 const char *fault) {
+  if (std::strcmp(fault, "rails") == 0) {
+    assert(size == 4);
+    testInterIsolation(resources, rank, size, {});
+    // Five regular probes per round plus both rails in the first round.
+    assert(resources.devHandle->reads == 12);
+    return;
+  }
+  assert(size == 2);
+  MPI_Comm hardware;
+  MPI_Comm_dup(resources.group, &hardware);
+  DeviceApiBarrierReporter reporter;
+  auto launch = [&](int index) {
+    // In round zero, member zero is late for both -1 and 2. Only the
+    // rejected rank returns success without entering the device barrier.
+    if ((rank == 0 && index == -1 && std::strcmp(fault, "late") == 0) ||
+        (rank == 1 && index == 2 && std::strcmp(fault, "early") == 0))
+      return flagcxSuccess;
+    MPI_Barrier(hardware);
+    for (int i = 0; i < 4; ++i)
+      resources.devResults[i] = index < 0 || index == i;
+    if (rank == 0 && index == -1) {
+      if (std::strcmp(fault, "gather") == 0)
+        resources.devResults[3] = 0;
+      if (std::strcmp(fault, "copy") == 0)
+        resources.devHandle->copyStatus = flagcxSystemError;
+      if (std::strcmp(fault, "drain") == 0)
+        resources.devHandle->drainStatus = flagcxSystemError;
+    }
+    if (rank == 0 && index == 1 && std::strcmp(fault, "extra") == 0)
+      resources.devResults[3] = 1;
+    return flagcxSuccess;
+  };
+  const bool ok = flagcxTestBarrierCase(resources, reporter, "S16_WORLD_SYNC",
+                                        rank, 0, {0, rank, size}, launch);
+  // A stray write is a normal grading error. All other faults must abort.
+  assert(std::strcmp(fault, "extra") == 0 && !ok);
+  assert(resources.devHandle->reads == 5);
+  MPI_Comm_free(&hardware);
+}
+#endif
+
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
   int rank, size;
@@ -142,6 +192,13 @@ int main(int argc, char **argv) {
   MockDevice device;
   int results[64] = {};
   Resources resources{&device, results};
+#ifdef USE_ASCEND_ADAPTOR
+  if (argc == 3 && std::strcmp(argv[1], "ascend") == 0) {
+    testAscendCompletion(resources, rank, size, argv[2]);
+    MPI_Finalize();
+    return 0;
+  }
+#endif
   const bool mismatch =
       argc > 1 && std::strcmp(argv[1], "mismatched-skip") == 0;
   if (mismatch) {

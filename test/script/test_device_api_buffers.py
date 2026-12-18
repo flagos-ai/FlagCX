@@ -209,19 +209,56 @@ int main() {
 }
 ''', "-I", str(ROOT / "test/kernel/include"))
 
-    @unittest.skipUnless(shutil.which("mpic++") and shutil.which("mpirun"),
-                         "MPI compiler and launcher are required")
+    def build_barrier_mpi(self, directory, *flags):
+        if not (shutil.which("mpic++") and shutil.which("mpirun")):
+            self.skipTest("MPI compiler and launcher are required")
+        binary = Path(directory) / "barrier_mpi"
+        subprocess.run(["mpic++", "-std=c++17", "-DOMPI_SKIP_MPICXX",
+                        "-DMPICH_SKIP_MPICXX", *flags, "-I", str(ROOT / "flagcx/include"),
+                        str(TESTS / "test_barrier_mpi.cpp"), "-o", str(binary)],
+                       check=True, timeout=30)
+        env = {**os.environ, "OMPI_ALLOW_RUN_AS_ROOT": "1",
+               "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+               "OMPI_MCA_rmaps_base_oversubscribe": "1",
+               "CUDA_LAUNCH_BLOCKING": "1"}
+        return binary, env
+
+    def test_ascend_s16_completion_before_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary, env = self.build_barrier_mpi(directory, "-DUSE_ASCEND_ADAPTOR")
+
+            def run(fault, ranks=2):
+                return subprocess.run(["mpirun", "-np", str(ranks), str(binary), "ascend", fault],
+                                      capture_output=True, text=True, env=env, timeout=30)
+
+            missing = "completion marker missing before DONE"
+            for fault, rank, index, reason in (
+                    ("late", 0, -1, missing + " slots=[0,0,0,0] slot=0 expected=1 actual=0"),
+                    ("early", 1, 2, missing + " slots=[0,0,0,0] slot=2 expected=1 actual=0"),
+                    ("gather", 0, -1, missing + " slots=[1,1,1,0] slot=3 expected=1 actual=0"),
+                    ("copy", 0, -1, "readback failed before DONE"),
+                    ("drain", 0, -1, "readback failed before DONE")):
+                with self.subTest(fault=fault):
+                    result = run(fault)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"[rank {rank}] S16_WORLD_SYNC index={index} round=0 "
+                                  f"active_rail=-1 {reason}", result.stderr)
+                    self.assertNotIn("FLAGCX_DEVICE_API_RESULT", result.stdout)
+            extra = run("extra")
+            self.assertEqual(extra.returncode, 0, extra.stdout + extra.stderr)
+            self.assertIn("slot=3 expected=0 actual=1", extra.stderr)
+            rails = run("rails", 4)
+            self.assertEqual(rails.returncode, 0, rails.stdout + rails.stderr)
+            for rail in (0, 1):
+                self.assertIn(f"rail isolation active_rail={rail} PASS", rails.stdout)
+            schedule = subprocess.run(["mpirun", "-np", "2", str(binary), "schedule"],
+                                      capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(schedule.returncode, 0, schedule.stdout + schedule.stderr)
+            self.assertEqual(schedule.stdout.count('"case":"S16"'), 4)
+
     def test_s16_synchronous_launch_and_per_index_completion(self):
         with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "barrier_mpi"
-            subprocess.run(["mpic++", "-std=c++17", "-DOMPI_SKIP_MPICXX",
-                            "-DMPICH_SKIP_MPICXX", "-I", str(ROOT / "flagcx/include"),
-                            str(TESTS / "test_barrier_mpi.cpp"), "-o", str(binary)],
-                           check=True, timeout=30)
-            env = {**os.environ, "OMPI_ALLOW_RUN_AS_ROOT": "1",
-                   "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
-                   "OMPI_MCA_rmaps_base_oversubscribe": "1",
-                   "CUDA_LAUNCH_BLOCKING": "1"}
+            binary, env = self.build_barrier_mpi(directory)
             mismatch = subprocess.run(["mpirun", "-np", "2", str(binary), "mismatched-skip"],
                                       capture_output=True, text=True, env=env, timeout=30)
             self.assertNotEqual(mismatch.returncode, 0)

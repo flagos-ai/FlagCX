@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -954,8 +955,8 @@ int main(int argc, char **argv) {
 
     def test_mpi_app_contexts_must_match(self):
         first = ["-np", "2", "build/bin/test_device_api_inter", "-b", "1K", "-e", "16M", "-f", "2", "-R", "2"]
-        binary, ranks, sizes = CHECK.invocation([*first, ":", *first])
-        self.assertEqual((binary, ranks, len(sizes)), ("test_device_api_inter", 4, 15))
+        binary, ranks, sizes, repeats = CHECK.invocation([*first, ":", *first])
+        self.assertEqual((binary, ranks, len(sizes), repeats), ("test_device_api_inter", 4, 15, 1))
         enflame = ["-np", "2", "test_device_ir_unified_intra_enflame", *first[3:]]
         self.assertEqual(CHECK.invocation(enflame)[0], "test_device_ir_unified_intra")
         for args in ([], first[:-4], [*first, ":", *first[:-1], "1" , "-b", "2K"],
@@ -963,6 +964,35 @@ int main(int argc, char **argv) {
                      ["-np", "0", *first[2:]], [x if x != "16M" else "1" for x in first]):
             with self.subTest(args=args), self.assertRaises((ValueError, IndexError)):
                 CHECK.invocation(args)
+
+    def test_s16_repeats_per_mpi_app_context(self):
+        name = "FLAGCX_TEST_SIGNAL_REPEATS"
+
+        def app(*options):
+            return ["-np", "2", *options, "test_device_ir_unified_inter",
+                    "-b", "1K", "-e", "2K", "-f", "2"]
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(CHECK.invocation(app())[-1], 1)
+            twice = app("-x", "OTHER=1", "-x", name + "=2")
+            self.assertEqual(CHECK.invocation(twice)[-1], 2)
+            with self.assertRaisesRegex(ValueError, name):
+                CHECK.invocation(app("-x", name + "=2", "-x", name + "=3"))
+            os.environ[name] = "3"
+            self.assertEqual(CHECK.invocation(app("-x", name))[-1], 3)
+            self.assertEqual(CHECK.invocation([*twice, ":", *twice])[-1], 2)
+            self.assertEqual(CHECK.invocation([*app(), ":", *app("-x", name + "=3")])[-1], 3)
+            for other in (app(), app("-x", name + "=4")):
+                with self.assertRaisesRegex(ValueError, name):
+                    CHECK.invocation([*twice, ":", *other])
+            self.assertEqual(CHECK.invocation(app("-x", name + "=10000"))[-1], 10000)
+            for value in ("", "0", "-1", "10001", "1_0", "2x"):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
+                    CHECK.invocation(app("-x", name + "=" + value))
+            os.environ[name] = "invalid"
+            self.assertEqual(CHECK.invocation(twice)[-1], 2)
+            with self.assertRaisesRegex(ValueError, name):
+                CHECK.invocation(app())
 
     def test_checked_runner_rounds_and_mpi_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1002,6 +1032,22 @@ sys.exit(int(os.environ.get("MPI_STATUS", "0")))
                     self.assertEqual(result.returncode, expected, result.stderr)
                     calls = capture.read_text().splitlines()
                     self.assertEqual(calls, ["1"] * (0 if rounds == 0 else 1 if status or missing else rounds))
+
+            # MPI overrides the parent's repeat count for both logical nodes.
+            repeated = ["-x", "FLAGCX_TEST_SIGNAL_REPEATS=2", *app]
+            env = dict(os.environ, CAPTURE=str(capture), RESULT_LOG=str(log),
+                       FLAGCX_CI_LOG_DIR=str(root / "logs"), FLAGCX_TEST_SIGNAL_REPEATS="1",
+                       FLAGCX_CI_DEVICE_API_ROUNDS="1", FLAGCX_CI_DEVICE_API_CHECK="s16",
+                       FLAGCX_CI_TEST_MAX_ATTEMPTS="1")
+            for second, rounds, expected in ((repeated, 8, 0), (repeated, 7, 1), (app, 8, 2)):
+                with self.subTest(rounds=rounds, expected=expected):
+                    log.write_text("\n".join(result_record(binary, rank, "S16", 0, rounds=rounds)
+                                             for rank in range(4)) + "\n=== Final Result: ALL PASS ===\n")
+                    capture.write_text("")
+                    result = subprocess.run([sys.executable, str(runner), *repeated, ":", *second],
+                                            env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(capture.read_text().splitlines(), [] if expected == 2 else ["1"])
 
             # A complete first attempt must not mask a partial retry.
             log.write_text(result_log(binary, 4, [1024, 2048]))
@@ -1064,7 +1110,7 @@ mock_fifo() {
                         self.assertEqual(len(calls), 4)
                         binaries = []
                         for call in calls:
-                            binary, ranks, sizes = CHECK.invocation(call["args"])
+                            binary, ranks, sizes, _ = CHECK.invocation(call["args"])
                             for name in ("FLAGCX_TEST_SIGNAL_DEBUG", "FLAGCX_TEST_CONTEXTS",
                                          "FLAGCX_TEST_SIGNAL_REPEATS", "FLAGCX_TEST_SIGNAL_SKEW"):
                                 self.assertFalse(any(arg.startswith(name + "=")

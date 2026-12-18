@@ -77,11 +77,11 @@ void flagcxTestBarrierLaunchSync(Resources &resources, Launch launch,
   }
 }
 
-// check() can throw on a peer's error. Drain the local stream first, and
-// keep the destination in the session through cleanup if that drain fails.
+// No collective agreement here. A peer may still be in the device barrier.
+// Keep the destination in the session through cleanup if the drain fails.
 template <size_t Count, class Resources>
-const int *flagcxTestReadBarrierResults(Resources &resources, const char *name,
-                                        int rank) {
+flagcxResult_t flagcxTestReadBarrierResultsLocal(Resources &resources,
+                                                 const char *name, int rank) {
   auto &results = resources.barrierResults;
   static_assert(Count <= sizeof(results) / sizeof(results[0]),
                 "Barrier result buffer too small");
@@ -102,9 +102,51 @@ const int *flagcxTestReadBarrierResults(Resources &resources, const char *name,
   if (copy == flagcxSuccess ||
       (copy == flagcxInProgress && sync != flagcxSuccess))
     status = sync;
-  resources.check(status);
-  return results;
+  return status;
 }
+
+template <size_t Count, class Resources>
+const int *flagcxTestReadBarrierResults(Resources &resources, const char *name,
+                                        int rank) {
+  resources.check(
+      flagcxTestReadBarrierResultsLocal<Count>(resources, name, rank));
+  return resources.barrierResults;
+}
+
+#ifdef USE_ASCEND_ADAPTOR
+// Bisheng can reject a launch without reporting a stream error. Check the
+// gathered slots before sending or waiting for DONE, while peers may block.
+template <class Resources>
+void flagcxTestAscendBarrierCompletion(Resources &resources, const char *name,
+                                       int rank, int round, int index,
+                                       int activeRail) {
+  const auto status =
+      flagcxTestReadBarrierResultsLocal<4>(resources, name, rank);
+  if (status != flagcxSuccess) {
+    std::fprintf(stderr,
+                 "[rank %d] %s index=%d round=%d active_rail=%d "
+                 "readback failed before DONE status=%d\n",
+                 rank, name, index, round, activeRail, int(status));
+  } else {
+    const auto *slots = resources.barrierResults;
+    int missing = index < 0 ? 0 : index;
+    const int end = index < 0 ? 4 : index + 1;
+    while (missing < end && slots[missing] == 1)
+      ++missing;
+    if (missing == end)
+      return;
+    std::fprintf(stderr,
+                 "[rank %d] %s index=%d round=%d active_rail=%d "
+                 "completion marker missing before DONE "
+                 "slots=[%d,%d,%d,%d] slot=%d expected=1 actual=%d\n",
+                 rank, name, index, round, activeRail, slots[0], slots[1],
+                 slots[2], slots[3], missing, slots[missing]);
+  }
+  std::fflush(stderr);
+  MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+  std::_Exit(EXIT_FAILURE);
+}
+#endif
 
 // Hardware probes must release the late member after a bounded observation
 // window. A correctly blocked peer cannot send DONE until then.
@@ -200,16 +242,26 @@ bool flagcxTestBarrierCase(Resources &resources,
     MPI_Barrier(activeRail < 0 ? team : group);
     // Only launch and synchronize on the active rail. Session checks below
     // are collective across all ranks, including those that did not launch.
+    const int *hostResults = nullptr;
     if (active) {
       auto run = [&] {
         flagcxTestBarrierLaunchSync(resources, launch, name, rank, round,
                                     selected);
+#ifdef USE_ASCEND_ADAPTOR
+        flagcxTestAscendBarrierCompletion(resources, name, rank, round,
+                                          selected, activeRail);
+        hostResults = resources.barrierResults;
+#endif
       };
       probePass = flagcxTestBarrierIndex(team, t, late, run, name, rank, round,
                                          selected, activeRail, observe);
     }
-    const int *hostResults =
-        flagcxTestReadBarrierResults<4>(resources, name, rank);
+    // Reuse the early snapshot. All ranks still join exactly one status
+    // agreement, including inactive rails that must read back four zeros.
+    if (hostResults)
+      resources.check(flagcxSuccess);
+    else
+      hostResults = flagcxTestReadBarrierResults<4>(resources, name, rank);
     for (int i = 0; i < 4; ++i) {
       const int expected = active && (selected < 0 || selected == i);
       if (hostResults[i] != expected) {

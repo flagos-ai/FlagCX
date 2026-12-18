@@ -49,6 +49,24 @@ def binary_name(path):
     return name
 
 
+def signal_repeats(mpi_args):
+    """Resolve the per-rank count used by flagcxSignalTestOptions."""
+    name = "FLAGCX_TEST_SIGNAL_REPEATS"
+    # A bare -x NAME exports the parent value. Only -x NAME=value overrides it.
+    overrides = [arg.split("=", 1)[1] for flag, arg in zip(mpi_args, mpi_args[1:])
+                 if flag == "-x" and arg.startswith(name + "=")]
+    counts = set()
+    for value in overrides or [os.environ.get(name, "1")]:
+        # Match the base-10 strtol syntax and bounds in device_signal_test.h.
+        count = int(value) if re.fullmatch(r"\s*\+?[0-9]+", value, re.ASCII) else 0
+        if not 1 <= count <= 10000:
+            raise ValueError(f"{name} must be an integer from 1 to 10000, got {value!r}")
+        counts.add(count)
+    if len(counts) != 1:
+        raise ValueError(f"Conflicting -x assignments for {name}")
+    return counts.pop()
+
+
 def invocation(args):
     """Read the actual MPI app contexts, including the two logical nodes."""
     apps = [[]]
@@ -75,19 +93,22 @@ def invocation(args):
             if flags.count(name) != 1:
                 raise ValueError(f"Expected one {name} test option")
             return flags[flags.index(name) + 1]
-        current = (binary_name(app[index]), byte_count(option("-b")),
-                   byte_count(option("-e")), int(option("-f")))
+        binary = binary_name(app[index])
+        repeats = signal_repeats(app[:index]) if binary in BARRIER_OPS else 1
+        current = (binary, byte_count(option("-b")), byte_count(option("-e")),
+                   int(option("-f")), repeats)
         if signature is not None and current != signature:
-            raise ValueError("MPI app contexts must run the same binary and size sweep")
+            raise ValueError("MPI app contexts must agree on binary, size sweep "
+                             "and FLAGCX_TEST_SIGNAL_REPEATS")
         signature = current
-    binary, low, high, factor = signature
+    binary, low, high, factor, repeats = signature
     if factor <= 1 or high < low:
         raise ValueError("Invalid size sweep")
     sizes = []
     while low <= high:
         sizes.append(low)
         low *= factor
-    return binary, ranks, sizes
+    return binary, ranks, sizes, repeats
 
 
 def check_results(text, binary, ranks, sizes, *, s16_only=False, skip="", repeats=1):
@@ -184,12 +205,9 @@ def check_results(text, binary, ranks, sizes, *, s16_only=False, skip="", repeat
 
 def main():
     try:
-        binary, ranks, sizes = invocation(sys.argv[1:])
+        binary, ranks, sizes, repeats = invocation(sys.argv[1:])
         s16_only = os.environ.get("FLAGCX_CI_DEVICE_API_CHECK") == "s16"
         skip = os.environ.get("FLAGCX_CI_S16_SKIP", "")
-        repeats = int(os.environ.get("FLAGCX_TEST_SIGNAL_REPEATS", "1")) if "unified" in binary else 1
-        if repeats <= 0:
-            raise ValueError("FLAGCX_TEST_SIGNAL_REPEATS must be positive")
         rounds = int(os.environ.get("FLAGCX_CI_DEVICE_API_ROUNDS", "1"))
         if rounds <= 0:
             raise ValueError("FLAGCX_CI_DEVICE_API_ROUNDS must be positive")
