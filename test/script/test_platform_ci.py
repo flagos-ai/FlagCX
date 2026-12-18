@@ -287,6 +287,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "MPI_HOME=/tmp\n"
                 "FLAGCX_CI_PROJECT_MAKE_ARGS=()\n"
                 "FLAGCX_CI_TEST_MAKE_ARGS=()\n"
+                "FLAGCX_CI_DEVICE_API_BACKEND=shmem\n"
                 "flagcx_ci_prepare() { :; }\n"
                 "flagcx_ci_build_suite_override() {\n"
                 "  FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1\n"
