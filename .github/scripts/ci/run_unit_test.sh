@@ -231,7 +231,7 @@ flagcx_ci_backend() {
     return 1
   fi
   for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
-    if [[ "$arg" =~ ^[[:space:]]*(DEVICE_API_BACKEND|FORCE_DEFAULT_PATH)[[:space:]:+?!]*= ]]; then
+    if [[ "$arg" =~ ^[[:space:]]*(DEVICE_API_BACKEND|FORCE_DEFAULT_PATH|USE_SHMEM|PPU_VENDOR_DEVICE_API|ENFLAME_DEVICE_API)[[:space:]:+?!]*= ]]; then
       echo "Unexpected backend assignment in Make arguments for $SUITE: $arg" >&2
       return 1
     fi

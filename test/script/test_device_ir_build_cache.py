@@ -258,6 +258,15 @@ class DeviceIrCacheTest(unittest.TestCase):
                 self.assertEqual(len(self.calls("compile")), count)
                 self.verify(platform, arch)
 
+    def test_deprecated_backend_alias_reuses_canonical_ir(self):
+        self.make("nvidia", {"USE_SHMEM": "1"})
+        self.assertIn("-DFLAGCX_COMM_TRAITS_SHMEM", self.metadata()["args"])
+        self.make("nvidia", {"DEVICE_API_BACKEND": "shmem"})
+        self.assertEqual(len(self.calls("compile")), 1)
+        self.make("nvidia", {"USE_SHMEM": "0"})
+        self.assertEqual(len(self.calls("compile")), 2)
+        self.assertIn("-DFLAGCX_COMM_TRAITS_DEFAULT", self.metadata()["args"])
+
     def test_sdk_version_symlink_and_tool_replacement(self):
         sdk_a, sdk_b = self.directory / "sdk-a", self.directory / "sdk-b"
         sdk_a.mkdir()

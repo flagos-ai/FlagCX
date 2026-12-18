@@ -53,7 +53,7 @@ else
 endif
 
 # Device API backend selection
-DEVICE_API_BACKEND ?= default
+include makefiles/device_api_backend_compat.mk
 SHMEM_HOME ?= /usr/local/nvshmem
 
 # set to empty if not provided

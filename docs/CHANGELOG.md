@@ -1,5 +1,9 @@
 ## Release History
 
+- **Unreleased — Device API build options**
+
+  - `USE_SHMEM`, `PPU_VENDOR_DEVICE_API` and `ENFLAME_DEVICE_API` remain available with deprecation warnings. Migrate to [`DEVICE_API_BACKEND`](getting_started.md) before these options are removed.
+
 - **Unreleased — Device IR ABI v2 (breaking change)**
 
   - Rebuild caller code and device bitcode together. Check `FLAGCX_DEVICE_IR_ABI_VERSION` in `flagcx_device_enums.h` when targeting multiple versions.

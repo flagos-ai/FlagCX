@@ -602,7 +602,8 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
         self.root = Path(self.sandbox.name)
         self.project = self.root / "project"
         for name in (
-            "test/make.inc", "makefiles/ppu.mk", "makefiles/device_api_backend.mk", "test/kernel/Makefile",
+            "test/make.inc", "makefiles/ppu.mk", "makefiles/device_api_backend.mk",
+            "makefiles/device_api_backend_compat.mk", "test/kernel/Makefile",
             "test/kernel/ppu/Makefile", "test/unittest/device_api/Makefile",
             "test/kernel/include/device_kernel_dependencies.mk",
         ):

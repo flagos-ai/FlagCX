@@ -337,7 +337,8 @@ flagcx_ci_configure_suite() {
         for stage in ("PROJECT", "TEST"):
             for arg in ("DEVICE_API_BACKEND=default", "DEVICE_API_BACKEND:=shmem",
                         " DEVICE_API_BACKEND +=ccl", "DEVICE_API_BACKEND?=default",
-                        "FORCE_DEFAULT_PATH=0", "FORCE_DEFAULT_PATH=1"):
+                        "FORCE_DEFAULT_PATH=0", "FORCE_DEFAULT_PATH=1", "USE_SHMEM=0",
+                        "PPU_VENDOR_DEVICE_API=1", "ENFLAME_DEVICE_API=1"):
                 cases.append(("device_api", "default",
                               f'FLAGCX_CI_{stage}_MAKE_ARGS+=("{arg}")', "Unexpected"))
         for suite, backend, extra, error in cases:

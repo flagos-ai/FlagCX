@@ -102,7 +102,7 @@ USE_PPU            ?= 0
 # ---------------------------------------------------------------------------
 # Device platform resolution — include platform .mk from library build.
 # ---------------------------------------------------------------------------
-DEVICE_API_BACKEND ?= default
+include $(PROJECT_ROOT)/makefiles/device_api_backend_compat.mk
 SHMEM_HOME ?= /usr/local/nvshmem
 
 ifeq ($(USE_NVIDIA), 1)
