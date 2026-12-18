@@ -12,6 +12,59 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 
 
 class GdaTestIsolation(unittest.TestCase):
+    def test_cuda_traits_use_selected_net_provider(self):
+        for gda in ("0", "1"):
+            for standard in ("c++11", "c++17"):
+                with self.subTest(gda=gda, standard=standard):
+                    result = subprocess.run(
+                        ["make", "-nB", "device_api_public_header", "device_api_traits_build",
+                         "device_api.o", "USE_NVIDIA=1", "DEVICE_API_BACKEND=default",
+                         f"USE_XPUNETIO={gda}", f"TRAITS_CXX_STD={standard}",
+                         "GDA_PROVIDER_HOME=/fixture/xpu-netio", "DEVICE_COMPILER=nvcc"],
+                        cwd=ROOT / "test/kernel/nvidia", text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = result.stdout.replace("\\\n", " ").splitlines()
+                    for source in ("device_api_public_header.cu", "device_api_traits.cu",
+                                   "device_api.cu"):
+                        matches = [c.split() for c in commands if c.startswith("nvcc ")
+                                   and source in c.split()]
+                        self.assertEqual(len(matches), 1, result.stdout)
+                        args = matches[0]
+                        self.assertEqual(args.count("-DUSE_NVIDIA_ADAPTOR"), 1)
+                        self.assertEqual(args.count("-DFLAGCX_COMM_TRAITS_DEFAULT"), 1)
+                        self.assertEqual(args.count("-DFLAGCX_USE_XPU_NETIO"), int(gda))
+                        if source != "device_api.cu":
+                            self.assertEqual([a for a in args if a.startswith("-std=")],
+                                             ["-std=" + standard])
+                            self.assertEqual("-DFLAGCX_CHECK_CXX11" in args, standard == "c++11")
+
+    def test_traits_rebuild_when_net_provider_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "bin/test_device_api_traits"
+            log = root / "builds"
+            compiler = root / "nvcc"
+            compiler.write_text("""#!/bin/sh
+set -eu
+args="$*"
+while [ "$1" != -o ]; do shift; done
+echo "$args" >> "$BUILD_LOG"
+touch "$2"
+""")
+            compiler.chmod(0o755)
+            for gda, count in ((0, 1), (0, 1), (1, 2), (1, 2), (0, 3)):
+                with self.subTest(gda=gda, builds=count):
+                    result = subprocess.run(
+                        ["make", str(binary), "USE_NVIDIA=1", "DEVICE_API_BACKEND=default",
+                         f"BUILDDIR={root}", f"DEVICE_COMPILER={compiler}",
+                         f"USE_XPUNETIO={gda}", "DEVICE_COMPILER_GENCODE=-arch=sm_80"],
+                        cwd=ROOT / "test/kernel/nvidia", text=True, capture_output=True,
+                        env={**os.environ, "BUILD_LOG": str(log)})
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    builds = log.read_text().splitlines()
+                    self.assertEqual(len(builds), count)
+                    self.assertEqual("-DFLAGCX_USE_XPU_NETIO" in builds[-1].split(), bool(gda))
+
     def make_preview(self, target):
         result = subprocess.run(
             ["make", "-n", "-B", "-C", str(ROOT / "test/unittest/device_api"),

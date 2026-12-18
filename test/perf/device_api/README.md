@@ -3,6 +3,11 @@
 These benchmarks use Window registration (`-R 2`), which is also the default.
 Explicit `-R 0` and `-R 1` are unsupported.
 
+Build the library and benchmarks with the same `DEVICE_API_BACKEND`.
+Each benchmark build asks the platform Makefile to check the shared kernel.
+NVIDIA and DU record the configuration of each successful build so that
+switching backends or retrying a failed build does not require `make clean`.
+
 Select the Window mode before launching the ranks:
 
 | Communication path / backend | `FLAGCX_TEST_WIN_MODE` | Allocation setting |

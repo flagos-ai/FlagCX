@@ -29,13 +29,13 @@ DEVICE_API_OBJ := $(KERNEL_OBJ_DIR)/device_api.o
 DEVICE_IR_OBJ  := $(KERNEL_OBJ_DIR)/device_ir.o
 
 # Device-link objects (only needed for NVSHMEM). KLX selects xccl xshmem with the
-# same USE_SHMEM switch, but its device code is linked into device_api.o; on
+# same DEVICE_API_BACKEND switch, but its device code is linked into device_api.o; on
 # Ascend bisheng embeds the device image inside -c (makefiles/ascend.mk:179),
 # so there is no device-link product either.
-ifneq ($(filter 1klx 1ascend,$(USE_SHMEM)$(KERNEL_PLATFORM)),)
+ifneq ($(filter shmemklx shmemascend,$(DEVICE_API_BACKEND)$(KERNEL_PLATFORM)),)
 DLINK_API_OBJ :=
 DLINK_IR_OBJ  :=
-else ifeq ($(USE_SHMEM), 1)
+else ifeq ($(DEVICE_API_BACKEND),shmem)
 DLINK_API_OBJ := $(KERNEL_OBJ_DIR)/dlink_api.o
 DLINK_IR_OBJ  := $(KERNEL_OBJ_DIR)/dlink_ir.o
 else
@@ -50,10 +50,10 @@ TOOLS_OBJ := $(OBJDIR)/tools.o
 # A SHMEM consumer executable owns a device-state symbol in its final device
 # image. Register that state after libflagcx has initialized the host runtime.
 SHMEM_SYNC_OBJ :=
-ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1nvidia)
+ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM), shmemnvidia)
 SHMEM_SYNC_SRC := $(PROJECT_ROOT)/test/unittest/shmem_adaptor/nvshmem_state_sync.cc
 SHMEM_SYNC_OBJ := $(OBJDIR)/nvshmem_state_sync.o
-else ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1du)
+else ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM), shmemdu)
 SHMEM_SYNC_SRC := $(PROJECT_ROOT)/test/unittest/shmem_adaptor/dushmem_state_sync.cc
 SHMEM_SYNC_OBJ := $(OBJDIR)/dushmem_state_sync.o
 endif
@@ -72,7 +72,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) $(FIXTURE_INCLUDE) $(SHMEM_INCLUDE) \
 
 ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
 DEVICE_TEST_CONFIG_STAMP := $(OBJDIR)/.device_test_config
-DEVICE_TEST_CONFIG = $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(ALL_LINK) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE)
+DEVICE_TEST_CONFIG = $(DEVICE_API_BACKEND) $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(ALL_LINK) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE)
 
 # TEST_LINK_DEPS (Makefiles + the SHMEM archive) are rebuild prerequisites
 # only. Keep them out of the linker input list: Makefiles are text, not ELF,
@@ -99,7 +99,7 @@ endif
 # DUSHMEM device code is embedded in the executable at the final HIP link.
 # Re-link when the archive or the Makefiles selecting link flags change.
 TEST_LINK_DEPS := $(MAKEFILE_LIST)
-ifeq ($(USE_DU)$(USE_SHMEM), 11)
+ifeq ($(USE_DU)$(DEVICE_API_BACKEND), 1shmem)
 TEST_LINK_DEPS += $(SHMEM_HOME)/lib/libdushmem_device.a
 endif
 
@@ -144,13 +144,16 @@ $(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h 
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
 		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<
 
-.PHONY: signal-layout-test signal-kernel-test fifo-completion-test
+.PHONY: signal-layout-test signal-kernel-test fifo-completion-test flush-completion-test
 signal-layout-test: $(SIGNAL_LAYOUT_TARGET) $(SIGNAL_LAYOUT_ASCEND_TARGET)
 	@$(SIGNAL_LAYOUT_TARGET)
 	@$(SIGNAL_LAYOUT_ASCEND_TARGET)
 
 signal-kernel-test:
 	@python3 check_signal_kernels.py --cxx "$(HOST_CXX)"
+
+flush-completion-test:
+	@python3 check_flush_completion.py --cxx "$(HOST_CXX)"
 
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
@@ -250,15 +253,15 @@ endif
 # in test/kernel/ascend/device_api.asc and the switches that compile out the
 # cases the selected backend cannot satisfy: the legacy peer pointers on both
 # passes (their Window overloads stay null; the access-aware read-only cases
-# are compiled in only under USE_SHMEM), the intra barrier only on the IPC
+# are compiled in only under DEVICE_API_BACKEND=shmem), the intra barrier only on the IPC
 # build (cann-shmem has the transport for it).  K2 runs on both passes as the
 # platform's one-lane contract (device_api.asc).
 # test_device_ir_unified_intra is the Device IR suite: its
 # launchers live in test/kernel/ascend/device_ir.asc (S16-S25; the net half
-# only under USE_SHMEM=1), which is
+# only under DEVICE_API_BACKEND=shmem), which is
 # build-gated by the in--c device link - an undefined trap reference fails
 # the object, not the test.  The two leg-across suites (test_device_api_inter
-# and test_device_ir_unified_inter) build only under USE_SHMEM=1, where the
+# and test_device_ir_unified_inter) build only under DEVICE_API_BACKEND=shmem, where the
 # net transport exists; the IPC build declares their launchers absent.
 # NO_REMOTE_READ compiles the S19 call sites out in the IPC build (read-back
 # of peer GM is not a measured path there; the reference file itself states
@@ -280,7 +283,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
   # The leg-across suites build only on the cann-shmem backend: they need the
   # net transport (aclshmem MTE puts + signal tickets) that the IPC build
   # declares absent.  Must be added before SKIPPED_TARGETS is computed.
-  ifeq ($(USE_SHMEM),1)
+  ifeq ($(DEVICE_API_BACKEND),shmem)
     ASCEND_API_TARGETS += $(BINDIR)/test_device_api_inter
     ASCEND_IR_TARGETS  += $(BINDIR)/test_device_ir_unified_inter
   endif
@@ -301,7 +304,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
   # P1).  PUTVALUE_LINE_STRIDE keeps the S18 oracle aligned with the
   # 910C kernel's 128-byte line-isolated slots (the stride the shmem
   # kernel writes; every other platform keeps the packed 8-byte default).
-  ifeq ($(USE_SHMEM),1)
+  ifeq ($(DEVICE_API_BACKEND),shmem)
     # cann-shmem supplies the cross-rank transport (MTE puts, MTE gets and
     # local polling) that the peer-VA path cannot: S16-S25 are runnable,
     # and so are K8/K9/K10 (device_api.asc: the INTRA barrier plus peer
@@ -329,6 +332,11 @@ MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
         run-mpi-unified-intra run-mpi-unified-inter run
 
 all: require-compile-kernel unit mpi
+
+$(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_unified_inter.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
+ifeq ($(KERNEL_PLATFORM),ppu)
+$(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
+endif
 
 unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
       $(SIGNAL_LAYOUT_ASCEND_TARGET) fifo-completion-test

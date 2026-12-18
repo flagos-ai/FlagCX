@@ -30,7 +30,7 @@ CCL_HOME    ?= /usr/local/musa
 CCL_LIB     := $(CCL_HOME)/lib
 CCL_INCLUDE := $(CCL_HOME)/include
 CCL_LINK    := -lmccl -lmusa
-ADAPTOR_FLAG := -DUSE_MUSA_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG := -DUSE_MUSA_ADAPTOR
 
 # Main-library DevNet construction and persistent collective launcher.
 PLATFORM_KERNEL_DIR  := flagcx/adaptor/kernel/musa

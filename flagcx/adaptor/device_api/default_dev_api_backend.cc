@@ -2,8 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * Default Device API backend for flagcxDevComm/DevMem lifecycle.
- * Linked when FLAGCX_COMM_TRAITS_DEFAULT is defined (NCCL < 2.29 or
- * FORCE_DEFAULT_PATH=1).
+ * Linked when DEVICE_API_BACKEND=default.
  *
  * Uses IPC barriers + inter-node signal relay + one-sided buffers.
  * Absorbs all default-path-specific code previously in flagcx_device.cc.

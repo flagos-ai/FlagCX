@@ -4346,3 +4346,9 @@ void launchKernelSignalTestContextCountS(const void FLAGCX_IR_GLOBAL_PTR *ptr,
   kernelSignalTestContextCountS<<<kFlagcxTestUnifiedCtas, 128, 0,
                                   stream->base>>>(ptr, result);
 }
+
+#define FLAGCX_TEST_FLUSH_IR
+#include "flush_completion_kernel.h"
+#ifdef FLAGCX_COMM_TRAITS_SHMEM
+#include "shmem_flush_completion.h"
+#endif

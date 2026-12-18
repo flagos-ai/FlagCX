@@ -1687,3 +1687,6 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
   cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
+
+using FlushStream = cudaStream_t;
+#include "flush_completion_kernel.h"

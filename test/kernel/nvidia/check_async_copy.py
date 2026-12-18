@@ -46,7 +46,7 @@ def main():
     print("Virtual targets:", " ".join(sorted(virtual)), flush=True)
     print("Native targets:", " ".join(sorted(real)), flush=True)
     common_flags = ["-DUSE_NVIDIA_ADAPTOR", "-DFLAGCX_COMM_TRAITS_DEFAULT",
-                     "-DFLAGCX_FORCE_DEFAULT_PATH", "-DCOMPILE_KERNEL"] + flags
+                     "-DCOMPILE_KERNEL"] + flags
     common = nvcc + ["-std=c++17"] + common_flags
     ordinary = ("cp.async.ca.shared.global", "cp.async.commit_group;", "cp.async.wait_group 0;")
     bulk = ("cp.async.bulk.global.shared::cta.bulk_group", "cp.async.bulk.commit_group;",

@@ -4354,3 +4354,35 @@ void launchKernelSignalTestContextCountS(const void FLAGCX_IR_GLOBAL_PTR *ptr,
   kernelSignalTestContextCountS<<<kFlagcxTestUnifiedCtas, 128, 0,
                                   stream->base>>>(ptr, result);
 }
+
+#define FLAGCX_TEST_FLUSH_IR
+#include "flush_completion_kernel.h"
+
+#ifdef FLAGCX_TEST_PROXY_FLUSH
+// The PPU intra suite has IPC access only. Do not fall back to NET when
+// the mapping is missing, and never grade final delivery as a Flush proof.
+static __global__ void ppuIpcFlushDelivery(const void *comm, const void *dst,
+                                           const void *src, int peer,
+                                           int *result) {
+  const auto &dc = *static_cast<const flagcxDevComm *>(comm);
+  const auto &mem = *static_cast<const flagcxDevMem *>(dst);
+  if (dc.getSize() != dc.getIntraSize() || peer < 0 || peer >= dc.getSize() ||
+      peer == dc.getRank() ||
+      !flagcxGetPeerPointerWithAccess(mem, 0, flagcxTeamIntra(dc), peer,
+                                     flagcxDeviceMemoryAccessIntentWriteOnly)) {
+    *result = FlushInvalid;
+    return;
+  }
+  flagcxDevPut(comm, dst, 0, src, 0, sizeof(uint32_t), FLAGCX_TEAM_INTRA, peer,
+               0, FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem,
+               flagcxDeviceMemoryOrderRelease);
+  flagcxDevFlush(comm, 0, FLAGCX_COOP_THREAD, flagcxDeviceMemoryOrderAcqRel);
+  *result = FlushUnobservable;
+}
+
+void launchPpuIpcFlushDelivery(const void *comm, const void *dst,
+                               const void *src, int peer, int *result,
+                               flagcxStream_t stream) {
+  ppuIpcFlushDelivery<<<1, 1, 0, stream->base>>>(comm, dst, src, peer, result);
+}
+#endif

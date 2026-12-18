@@ -79,3 +79,55 @@ transport timeout, abort or provider error, all ranks must destroy the GDA
 DevComm and retire its QPs before releasing MRs or backing allocations. A
 failed teardown retains its handle for cleanup-only retries; it cannot publish
 new device views. GDA tests are run manually; the existing CI suites are unchanged.
+
+## Flush coverage
+
+K16 NetFlushCompletion calls the C++ Net method. S26 DevFlushCompletion
+calls the Unified IR entry point. Both request AcqRel. DUSHMEM also tests
+Acquire. K15 remains reserved.
+Use `make -C test/unittest/device_api USE_NVIDIA=1 flush-completion-test`
+to run the C++11 host model without a device. The shared Python regression runs it
+once per `format-check` job. Platform host suites run separately.
+
+| Transport | Host model | Device observation |
+| --- | --- | --- |
+| Default Proxy on CUDA, DU, MUSA, MetaX, Iluvatar and PPU | FIFO snapshot, wait and collective synchronization | K16 and S26 on the inter binaries. In PPU's intra-only suites K16 reports SKIP after checking topology and S26 checks IPC delivery. Neither establishes NET completion. |
+| CUDA XPU NetIO GDA | Per-peer flush submission and wait | GDA has its own suite. A GDA context cannot satisfy a Proxy probe. |
+| NCCL, PCCL, ECCL | GIN flush, cooperative group and memory order | Existing operations exercise delivery where the SDK supports it. |
+| NVSHMEM, XSHMEM | Acquire orders only. AcqRel drains. XSHMEM covers core and cluster scopes. | The P800 intra driver separately issues a cluster NBI write for each API and checks delivery. A signed offset outside the supported range skips delivery. |
+| DUSHMEM | Acquire and AcqRel both drain | K16 and S26 submit one inline word without a signal. Both memory orders must supply independent evidence for PASS. |
+| ACLSHMEM | Cache maintenance precedes quiet | K16 and S26 use a test-only NBI write on the same AI core as Flush. The ordinary Put already calls quiet. |
+| Unified IPC | Device fence without NET, system fence with NET, including missing contexts and an unready transport | IPC-only traffic cannot demonstrate FIFO completion. |
+
+The model compiles the production wrappers and provider methods against
+controlled transports. It checks successful completion and runs each
+fault in a fresh process. Bypassing the target or disabling the drain must
+leave work pending. Omitting the IR fence must fail the ordering check.
+A timeout, crash or wrong diagnostic fails the test. Model results do not
+establish hardware completion for an opaque transport.
+
+The Proxy device probes use one producer on context 0 and a WORLD peer on
+another logical node. They record the sequence before a signal-free Put,
+require a new request, and sample completed immediately before and after
+the target. Cleanup happens after the verdict is stored. Each rank must also
+observe an outstanding request when a separate trial bypasses the target.
+
+All Proxy platforms, including MUSA, use the original FIFO implementation.
+Each trial allows up to four fresh transfers if completion happens too
+early to observe pending work. If any rank still lacks evidence, the case
+reports SKIP. A premature normal return with work pending, an invalid route
+or a wrong payload fails immediately. Cleanup cannot turn a failure into
+a pass.
+
+The SHMEM inter probes transfer exactly four bytes at each selected size.
+They sample the entire word through a readable peer mapping before and
+after the target and apply the same bypass and retry rules. Missing peer
+access limits this check to delivery. PPU IPC and P800 cluster writes also
+report delivery separately. A delivery error fails the test. Successful
+delivery without independent completion evidence yields SKIP.
+
+K6 and legacy S6 PutFlushSignalComposite validate a combined sequence.
+K11 and S11 WaitSignalComposite validate the wait results where available.
+WaitSignalFlushSmoke checks termination only. S25 SignalShadowWithFlush
+grades the shadow and signal before Flush. None of these cases independently
+establishes completion at the first Flush.

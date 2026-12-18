@@ -81,3 +81,5 @@ clean:
 -include $(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d)
 
 $(DEVICE_OBJECTS) $(KERNEL_OBJECTS): ../include/device_signal_test_layout.h
+
+$(KERNEL_OBJECTS) $(DEVICE_OBJECTS): ../include/flush_completion.h ../include/flush_completion_kernel.h

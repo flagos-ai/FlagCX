@@ -1711,3 +1711,6 @@ __global__ void flagcxIluvatarUnsupportedCoopKernel() {
   flagcxCoopLanes partial(flagcxLaneMask_t{3});
   partial.sync();
 }
+
+using FlushStream = cudaStream_t;
+#include "flush_completion_kernel.h"

@@ -14,7 +14,7 @@
  *   S22: DevPut_RSig — INTER + WORLD
  *   S23: DevPutCounter — INTER + WORLD
  *   S24: DevPutValue_RSig — INTER + WORLD
- *   S25: DevSignalShadowFlush — INTER + WORLD
+ *   S25: SignalShadowWithFlush — INTER + WORLD
  *
  * Requirements:
  *   - Multi-node with 2+ nodes (requires INTER team)
@@ -58,7 +58,7 @@
  *      * S22: DevPut_RSig — SKIP
  *      * S23: DevPutCounter — SKIP
  *      * S24: DevPutValue_RSig — SKIP
- *      * S25: DevSignalShadowFlush — SKIP
+ *      * S25: SignalShadowWithFlush — SKIP
  *
  * Summary: S16-S18 PASS, S19 SKIP, S20-S25 SKIP
  *
@@ -625,7 +625,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       RPRINTF("S24 DevPutValue_RSig(INTER+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S24", size, "SKIP");
-      RPRINTF("S25 DevSignalShadowFlush(INTER+WORLD): SKIP (no RMW "
+      RPRINTF("S25 SignalShadowWithFlush(INTER+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S25", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
@@ -850,7 +850,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
 
         bool s25Pass = flagcxUnifiedSignalResults(hostRes);
-        RPRINTF("S25 DevSignalShadowFlush(INTER+WORLD): %s\n",
+        RPRINTF("S25 SignalShadowWithFlush(INTER+WORLD): %s\n",
                 s25Pass ? "PASS" : "FAIL");
         reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
         allPass &= s25Pass;

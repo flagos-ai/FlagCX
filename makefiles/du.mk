@@ -26,11 +26,11 @@ PLATFORM_KERNEL_DIR  := flagcx/adaptor/kernel/du
 PLATFORM_KERNEL_SRCS := $(wildcard $(PLATFORM_KERNEL_DIR)/*.$(DEVICE_FILE_EXTENSION))
 
 # --- Device API backend selection ---
-# USE_SHMEM is the repository-wide one-sided selector; on DU it selects
+# DEVICE_API_BACKEND is the repository-wide one-sided selector; on DU it selects
 # DUSHMEM (Sugon HIP SHMEM, DTK) and the corresponding CommTraits, just as it
 # selects NVSHMEM and NvshmemBackend on NVIDIA.
 # DUSHMEM headers sit under $(SHMEM_HOME)/include (added to INCLUDEDIR by the
-# top-level Makefile when USE_SHMEM=1). Host entry points (dushmemx_init,
+# top-level Makefile when DEVICE_API_BACKEND=shmem). Host entry points (dushmemx_init,
 # dushmemx_malloc, ...) come from the shared libdushmem_host.
 #
 # Device-side symbols need the static archive, passed as a plain input file:
@@ -51,14 +51,14 @@ PLATFORM_KERNEL_SRCS := $(wildcard $(PLATFORM_KERNEL_DIR)/*.$(DEVICE_FILE_EXTENS
 # SHMEM_HOME defaults to /usr/local/nvshmem (top-level Makefile / test
 # make.inc), which is wrong on DU. When the user did not set it explicitly,
 # auto-detect the DTK-bundled DUSHMEM so a plain
-#   source $DTKROOT/env.sh && make USE_DU=1 USE_SHMEM=1
+#   source $DTKROOT/env.sh && make USE_DU=1 DEVICE_API_BACKEND=shmem
 # works out of the box. Required layout (used by the link line below):
 #   $(SHMEM_HOME)/lib/libdushmem_device.a + libdushmem_host.so
 #   $(SHMEM_HOME)/include/dushmem.h
 # Known-good locations:
 #   DTK-bundled:  $DTKROOT/dushmem   (lib/ and include/ are symlinks)
 #   self-built:   <dushmem-hip>/build/src
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
   ifeq ($(filter environment command line,$(origin SHMEM_HOME)),)
     DU_SHMEM_AUTODETECT := $(firstword $(foreach d,\
         $(DTKROOT)/dushmem $(ROCM_PATH)/dushmem $(HIP_PATH)/../dushmem,\
@@ -71,11 +71,11 @@ ifeq ($(USE_SHMEM), 1)
     endif
   endif
   ifeq ($(wildcard $(SHMEM_HOME)/lib/libdushmem_device.a),)
-    $(error USE_SHMEM=1 on DU requires DUSHMEM, but $(SHMEM_HOME)/lib/libdushmem_device.a was not found. Export SHMEM_HOME to a DUSHMEM install, e.g. $$DTKROOT/dushmem (DTK-bundled) or <dushmem-hip>/build/src (self-built))
+    $(error DEVICE_API_BACKEND=shmem on DU requires DUSHMEM, but $(SHMEM_HOME)/lib/libdushmem_device.a was not found. Export SHMEM_HOME to a DUSHMEM install, e.g. $$DTKROOT/dushmem (DTK-bundled) or <dushmem-hip>/build/src (self-built))
   endif
 endif
 
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
   ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
   # DTK 26.04 gates the warp-sync intrinsics used by DUSHMEM headers.
   ADAPTOR_FLAG += -DHIP_ENABLE_WARP_SYNC_BUILTINS

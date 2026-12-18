@@ -8,6 +8,7 @@
 # --npu-arch and --cce-soc-version spellings are rejected by this toolchain.
 
 include ../../make.inc
+.DELETE_ON_ERROR:
 
 ALL_INCLUDES := $(FLAGCX_INCLUDES) \
 	-I$(PROJECT_ROOT)/flagcx/adaptor/include/device_api \
@@ -33,27 +34,40 @@ ASCEND_TEST_FLAGS := -x asc --npu-soc=$(ASCEND_SOC) \
 .PHONY: all clean device_api.o device_ir.o gdr_visibility.o dlink.o \
 	dlink_api.o dlink_ir.o
 
-all: $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
+ASCEND_OBJECTS := $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
+all: $(ASCEND_OBJECTS)
+
+ifeq ($(DEVICE_API_BACKEND),shmem)
+$(ASCEND_OBJECTS): ../include/flush_completion.h ../include/shmem_flush_completion.h
+endif
 
 device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 
-$(OBJDIR)/device_api.o: device_api.asc
-	@mkdir -p $(OBJDIR)
-	@echo "Compiling device_api.asc (Ascend/CANN)"
-	@$(DEVICE_COMPILER) $(ASCEND_TEST_FLAGS) -o $@ $< $(ALL_INCLUDES) \
-		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+# The IPC and SHMEM passes share filenames. Each object can be requested
+# independently, so compare it against its own last successful build.
+ASCEND_CONFIG := $(DEVICE_COMPILER) $(ASCEND_TEST_FLAGS) $(ALL_INCLUDES) \
+	-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+ASCEND_CHANGED := $(call test_config_changed,$(ASCEND_OBJECTS),$(ASCEND_CONFIG))
+.PHONY: ascend_config_force
+ifneq ($(ASCEND_CHANGED),)
+$(ASCEND_CHANGED): ascend_config_force
+endif
 
 # Device IR launchers for test_device_ir_unified_intra (S16-S25 under the
 # cann-shmem build; the file itself records why S19-S25 stay undefined on
 # the IPC pass). Same flags as the device_api
 # object: the bisheng pass links the device image inside -c, so an
 # undefined trap reference fails HERE, not at test link.
-$(OBJDIR)/device_ir.o: device_ir.asc ../include/device_signal_test_layout.h
+$(OBJDIR)/device_ir.o: ../include/device_signal_test_layout.h
+
+$(ASCEND_OBJECTS): $(OBJDIR)/%.o: %.asc Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/ascend.mk
 	@mkdir -p $(OBJDIR)
-	@echo "Compiling device_ir.asc (Ascend/CANN)"
+	@echo "Compiling $< (Ascend/CANN)"
+	@rm -f $@.config
 	@$(DEVICE_COMPILER) $(ASCEND_TEST_FLAGS) -o $@ $< $(ALL_INCLUDES) \
-		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE) || { status=$$?; rm -f $@; exit $$status; }
+	@$(call test_config_save,$(ASCEND_CONFIG))
 
 # Not implemented on Ascend yet, and requested only by suites that this
 # platform does not run. Fail loudly instead of producing an empty object.

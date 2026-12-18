@@ -13,14 +13,14 @@ runner_bin="$project_root/test/unittest/runner/build/bin/runner_unirunner_experi
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
 
 flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
 flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
 flagcx_ci_run build-tests cmake -S "$project_root/third-party/googletest" \
   -B "$project_root/third-party/googletest/build"
 flagcx_ci_run build-tests cmake --build "$project_root/third-party/googletest/build" --parallel "$(nproc)"
 flagcx_ci_run build-tests make -C "$project_root/test/unittest/runner" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 unirunner-experimental
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default unirunner-experimental
 
 source "$project_root/test/script/_gpu_check.sh"
 wait_for_gpu
@@ -101,10 +101,10 @@ FLAGCX_P2P_PERF_OP=write \
 shared_project_build="$project_root/build-p2p-shared"
 shared_test_build="$project_root/test/perf/host_api/build-p2p-shared"
 flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 \
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
   USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_project_build"
 flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1 \
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
   USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_test_build" \
   FLAGCX_LIB="$shared_project_build/lib" \
   "$shared_test_build/bin/perf_p2p_engine"

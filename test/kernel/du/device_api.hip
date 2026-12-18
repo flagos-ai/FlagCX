@@ -1700,3 +1700,9 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
   hipError_t err = hipGetLastError();
   return err == hipSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
+
+using FlushStream = hipStream_t;
+#include "flush_completion_kernel.h"
+#ifdef FLAGCX_COMM_TRAITS_SHMEM
+#include "shmem_flush_completion.h"
+#endif

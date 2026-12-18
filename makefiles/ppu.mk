@@ -36,18 +36,13 @@ CCL_INCLUDE := $(CCL_HOME)/include
 # its private U2MM pointer symbols to BAREX's function relocations.
 CCL_LINK :=
 ADAPTOR_FLAG := -DUSE_PPU_ADAPTOR
-PPU_VENDOR_DEVICE_API ?= 0
-ifeq ($(PPU_VENDOR_DEVICE_API),1)
+ifeq ($(DEVICE_API_BACKEND),ccl)
 ifeq ($(wildcard $(CCL_INCLUDE)/pccl_device.h),)
-$(error PPU_VENDOR_DEVICE_API=1 requires $(CCL_INCLUDE)/pccl_device.h)
+$(error DEVICE_API_BACKEND=ccl requires $(CCL_INCLUDE)/pccl_device.h)
 endif
-ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_CCL
 PLATFORM_EXTRA_SRCS := flagcx/adaptor/device_api/ppu_pccl_dev_api_backend.cc
-else ifeq ($(PPU_VENDOR_DEVICE_API),0)
-ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_DEFAULT
-PLATFORM_EXTRA_SRCS := flagcx/adaptor/device_api/default_dev_api_backend.cc
 else
-$(error PPU_VENDOR_DEVICE_API must be 0 or 1)
+PLATFORM_EXTRA_SRCS := flagcx/adaptor/device_api/default_dev_api_backend.cc
 endif
 
 PLATFORM_KERNEL_DIR := flagcx/adaptor/kernel/ppu

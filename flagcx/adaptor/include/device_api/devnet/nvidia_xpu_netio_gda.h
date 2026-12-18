@@ -80,25 +80,8 @@ struct DefaultNetProvider<NvidiaPlatform> {
       -> decltype(DefaultNetProxyApi<Operation>::call(
           ctx, static_cast<Args &&>(args)...)) {
 #if defined(__CUDACC__)
-    if constexpr (std::is_same<Operation, typename Net::PutOp>::value)
-      return put(ctx, static_cast<Args &&>(args)...);
-    else if constexpr (std::is_same<Operation, typename Net::PutValueOp>::value)
-      return putValue(ctx, static_cast<Args &&>(args)...);
-    else if constexpr (std::is_same<Operation, typename Net::FlushOp>::value)
-      return flush(ctx, static_cast<Args &&>(args)...);
-    else if constexpr (std::is_same<Operation, typename Net::SignalOp>::value)
-      return signal(ctx, static_cast<Args &&>(args)...);
-    else if constexpr (std::is_same<Operation,
-                                    typename Net::WaitSignalOp>::value)
-      return waitSignal(ctx, static_cast<Args &&>(args)...);
-    else if constexpr (std::is_same<Operation,
-                                    typename Net::ReadSignalOp>::value)
-      return readSignal(ctx, static_cast<Args &&>(args)...);
-    else {
-      typedef decltype(DefaultNetProxyApi<Operation>::call(
-          ctx, static_cast<Args &&>(args)...)) Result;
-      return Unsupported<Result>::run();
-    }
+    return dispatch(static_cast<Operation *>(nullptr), ctx,
+                    static_cast<Args &&>(args)...);
 #else
     typedef decltype(DefaultNetProxyApi<Operation>::call(
         ctx, static_cast<Args &&>(args)...)) Result;
@@ -116,6 +99,52 @@ private:
   };
 
 #if defined(__CUDACC__)
+  template <typename Operation, typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static auto
+  dispatch(Operation *, DefaultNetContext ctx, Args &&...args)
+      -> decltype(DefaultNetProxyApi<Operation>::call(
+          ctx, static_cast<Args &&>(args)...)) {
+    using Result = decltype(DefaultNetProxyApi<Operation>::call(
+        ctx, static_cast<Args &&>(args)...));
+    return Unsupported<Result>::run();
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  dispatch(Net::PutOp *, DefaultNetContext ctx, Args &&...args) {
+    return put(ctx, static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  dispatch(Net::PutValueOp *, DefaultNetContext ctx, Args &&...args) {
+    return putValue(ctx, static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  dispatch(Net::FlushOp *, DefaultNetContext ctx, Args &&...args) {
+    return flush(ctx, static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  dispatch(Net::SignalOp *, DefaultNetContext ctx, Args &&...args) {
+    return signal(ctx, static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  dispatch(Net::WaitSignalOp *, DefaultNetContext ctx, Args &&...args) {
+    return waitSignal(ctx, static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_DECORATOR static uint64_t
+  dispatch(Net::ReadSignalOp *, DefaultNetContext ctx, Args &&...args) {
+    return readSignal(ctx, static_cast<Args &&>(args)...);
+  }
+
   // Sharing describes all callers of this QP, independently of the Coop
   // executing one operation. Unsupported narrow modes keep GPU protection.
   FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t
@@ -247,13 +276,13 @@ private:
     constexpr bool isWarp = std::is_same<Coop, typename Api::CoopWarp>::value;
     constexpr bool isBlock = std::is_same<Coop, typename Api::CoopBlock>::value;
     const auto &state = view(ctx);
-    if constexpr (!(isThread || isWarp || isBlock)) {
+    if (!(isThread || isWarp || isBlock)) {
       fail(state, XPU_NETIO_UNSUPPORTED);
     } else {
       // Establish physical warp membership before descriptor validation
       // diverges.
       uint32_t warpMask = 0;
-      if constexpr (isWarp)
+      if (isWarp)
         warpMask = __ballot_sync(0xffffffffu, true);
       xpu_netio_write_op_t write{};
       const bool valid =
@@ -261,9 +290,9 @@ private:
           prepareWrite(ctx, net, team, peer, dst, dstOff, src, srcOff, bytes,
                        remoteAction, localAction, write);
       bool allValid = valid;
-      if constexpr (isWarp)
+      if (isWarp)
         allValid = xpu_netio_device_platform::warpAll(valid, warpMask);
-      else if constexpr (!isThread)
+      else if (!isThread)
         allValid = xpu_netio_device_platform::blockAll(valid);
       if (!allValid) {
         fail(state, XPU_NETIO_INVALID_ARGUMENT);

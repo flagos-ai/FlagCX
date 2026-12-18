@@ -9,6 +9,10 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=nvidia
 
+# CUDA 13 compiles several device API targets for every supported architecture.
+: "${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:=20m}"
+export FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT
+
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
 # The FlagScale training image ships a launcher wrapper that passes "$@" as a
@@ -80,12 +84,13 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;
     device_api_host)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(FORCE_DEFAULT_PATH=1)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
       ;;
     device_api|device_api_unified_ir|device_api_traits)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;
   esac
 }

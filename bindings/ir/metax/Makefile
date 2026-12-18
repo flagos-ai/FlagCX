@@ -51,7 +51,10 @@ MACA_SDK_INCLUDES := \
 	-I$(DEVICE_HOME)/include/mcr \
 	-I$(CCL_HOME)/include/mccl
 
-ADAPTOR_FLAG ?= -DUSE_METAX_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG ?= -DUSE_METAX_ADAPTOR
+override DEVICE_API_PLATFORM := METAX
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 COMMON_CLANG_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x maca -maca-device-only \
 	--maca-path=$(DEVICE_HOME) -offload-arch=$(BITCODE_LIB_ARCH) \

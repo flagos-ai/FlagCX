@@ -51,6 +51,145 @@ double MPI_Wtime();
 @unittest.skipUnless(shutil.which("mpic++") and shutil.which("mpirun"),
                      "MPI compiler and launcher are required")
 class DeviceApiSessionMpiTest(unittest.TestCase):
+    def test_flush_first_observation_and_negative_control(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "observe.cpp"
+            source.write_text('''
+#include <mpi.h>
+#include <cstdio>
+#include <cstring>
+#include <cassert>
+using flagcxDevComm_t = void *;
+using flagcxDevMem_t = void *;
+using flagcxStream_t = void *;
+enum {flagcxMemcpyHostToDevice, flagcxMemcpyDeviceToHost, flagcxMemDevice};
+struct DeviceApiTestSession {
+  unsigned char sendBuff[64], recvBuff[64];
+  DeviceApiTestSession *devHandle = this;
+  MPI_Comm group = MPI_COMM_WORLD;
+  void *stream = nullptr;
+  void check(int rc) { assert(rc == 0); }
+  int streamSynchronize(void *) { return 0; }
+  int deviceMemcpy(void *dst, const void *src, size_t bytes, int, void *) {
+    std::memcpy(dst, src, bytes);
+    return 0;
+  }
+  int deviceMemset(void *dst, int value, size_t bytes, int, void *) {
+    std::memset(dst, value, bytes);
+    return 0;
+  }
+};
+#include "flush_completion.hpp"
+#ifdef FLAGCX_TEST_SHMEM_FLUSH
+static DeviceApiTestSession *active;
+static int calls[2][2];
+static int fault;
+void simulate(ShmemFlushArgs a, flagcxStream_t) {
+  ++calls[a.acquire][a.bypass];
+  MPI_Sendrecv(active->sendBuff, 4, MPI_BYTE, a.peer, 0,
+               active->recvBuff, 4, MPI_BYTE, a.peer, 0,
+               active->group, MPI_STATUS_IGNORE);
+  *a.result = a.bypass ? FlushStillPending : FlushCompleted;
+  if (a.peer == 0) {
+    if (fault == 1) *a.result = FlushUnobservable;
+    if (fault == 2) *a.result = FlushStillPending;
+    if (fault == 3) *a.result = FlushCompleted;
+    if (fault == 4) active->recvBuff[0] ^= 1;
+    if (fault == 5 && a.acquire) *a.result = FlushStillPending;
+  }
+}
+#endif
+int main(int argc, char **argv) {
+  MPI_Init(&argc, &argv);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  DeviceApiTestSession session;
+  const char *expected[] = {"PASS", "FAIL", "SKIP", "SKIP", "FAIL", "FAIL",
+                            "FAIL", "PASS"};
+  int scenario = 0;
+  for (auto status : expected) {
+    int slot, posts = 0;
+    auto observed = checkFlushCompletion(
+        session, rank, 2, 1, 64, scenario, &slot, [&](int peer, bool bypass) {
+          assert(peer == 1 - rank);
+          MPI_Sendrecv(session.sendBuff, 64, MPI_BYTE, peer, 0,
+                       session.recvBuff, 64, MPI_BYTE, peer, 0,
+                       session.group, MPI_STATUS_IGNORE);
+          slot = bypass ? FlushStillPending : FlushCompleted;
+          if (rank == 1) {
+            switch (scenario) {
+              case 1: slot = FlushStillPending; break;
+              case 2: slot = FlushTooEarly; break;
+              case 3: slot = FlushCompleted; break;
+              case 4: slot = FlushInvalid; break;
+              case 5: slot = FlushOtherProvider; break;
+              case 6: session.recvBuff[63] ^= 1; break;
+              case 7: if (!posts) slot = FlushTooEarly; break;
+            }
+          }
+          ++posts;
+        });
+    assert(std::strcmp(observed, status) == 0);
+    assert(posts == (scenario == 2 ? 4 : scenario == 3 ? 5 :
+                     scenario == 7 ? 3 : scenario == 0 ? 2 : 1));
+    ++scenario;
+  }
+#ifdef FLAGCX_TEST_SHMEM_FLUSH
+  active = &session;
+  int slot = 0;
+  const char *results[] = {"PASS", "SKIP", "FAIL", "SKIP", "FAIL", "FAIL"};
+  for (auto status : results) {
+    const char *actual = checkShmemFlushCompletion(
+        session, rank, 2, 1, fault, &slot, nullptr, nullptr, nullptr, simulate);
+    assert(std::strcmp(actual, status) == 0);
+    if (!fault) {
+      assert(calls[0][0] == 1 && calls[0][1] == 1);
+#ifdef USE_DU_ADAPTOR
+      assert(calls[1][0] == 1 && calls[1][1] == 1);
+#else
+      assert(!calls[1][0] && !calls[1][1]);
+#endif
+    }
+    ++fault;
+#ifdef USE_ASCEND_ADAPTOR
+    if (fault == 5) break;
+#endif
+  }
+#endif
+#ifdef USE_PPU_ADAPTOR
+  int slot = 0;
+  auto delivery = [&](int peer, bool bypass) {
+    assert(!bypass);
+    MPI_Sendrecv(session.sendBuff, 4, MPI_BYTE, peer, 0,
+                 session.recvBuff, 4, MPI_BYTE, peer, 0,
+                 session.group, MPI_STATUS_IGNORE);
+    slot = FlushUnobservable;
+  };
+  assert(!std::strcmp(checkFlushCompletion(session, rank, 2, 2, 4, 0, &slot,
+                                           delivery, true), "SKIP"));
+#endif
+  MPI_Finalize();
+}
+''')
+            for platform in ("NVIDIA", "MUSA", "DU", "ASCEND", "PPU"):
+                with self.subTest(platform=platform):
+                    exe = Path(directory) / "observe"
+                    macro = ("FLAGCX_TEST_ALLOCATOR_SHMEM" if platform in ("DU", "ASCEND")
+                             else "FLAGCX_COMM_TRAITS_DEFAULT")
+                    subprocess.run(
+                        ["mpic++", "-std=c++11", "-D" + macro, f"-DUSE_{platform}_ADAPTOR",
+                         "-DOMPI_SKIP_MPICXX", "-DMPICH_SKIP_MPICXX",
+                         f"-I{ROOT / 'test/kernel/include'}",
+                         f"-I{ROOT / 'test/unittest/device_api'}",
+                         str(source), "-o", str(exe)], timeout=30, check=True)
+                    result = subprocess.run(
+                        ["mpirun", "-np", "2", str(exe)], timeout=20,
+                        env={**os.environ, "OMPI_ALLOW_RUN_AS_ROOT": "1",
+                             "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+                             "OMPI_MCA_rmaps_base_oversubscribe": "1"},
+                        text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_explicit_devcomm_destroy_saves_local_progress_before_agreement(self):
         original = (ROOT / "test/unittest/device_api/test_device_api_intra.cpp").read_text()
         start = original.index("  auto &interOnlyComm = resources.interOnlyComm;")

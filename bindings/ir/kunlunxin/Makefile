@@ -99,7 +99,10 @@ FLAGCX_INCLUDES := \
 
 # Adaptor flag. XSHMEM is the only backend with a usable cluster barrier on
 # KunlunXin; the DefaultBackend maps FLAGCX_DEVICE_SYNC_THREADS() to a trap.
-ADAPTOR_FLAG ?= -DUSE_KUNLUNXIN_ADAPTOR -DFLAGCX_COMM_TRAITS_SHMEM
+ADAPTOR_FLAG ?= -DUSE_KUNLUNXIN_ADAPTOR
+override DEVICE_API_PLATFORM := KUNLUNXIN
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 
 COMMON_CLANG_FLAGS := \
 	-std=c++17 -x xpu \

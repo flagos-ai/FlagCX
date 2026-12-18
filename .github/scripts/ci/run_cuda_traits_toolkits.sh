@@ -80,6 +80,8 @@ mkdir -p "$log_dir"
 printf '### CUDA toolkit compilation\n\n| Toolkit | Result |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
 status=0
 for toolkit in "${toolkits[@]}"; do
+  standard=c++17
+  if [[ "$toolkit" == 12.8.1-* ]]; then standard=c++11; fi
   active_container="$prefix-${toolkit//./-}"
   echo "::group::CUDA $toolkit"
   # Keep tee separate so wait returns the timeout/Docker exit status.
@@ -88,10 +90,10 @@ for toolkit in "${toolkits[@]}"; do
   # Waiting on a background command lets Bash handle cancellation immediately.
   launching_monitor=1
   timeout --kill-after=30s 30m docker run "${docker_args[@]}" --name "$active_container" \
-    -v "$GITHUB_WORKSPACE:/src:ro" "nvidia/cuda:$toolkit" \
+    --env TRAITS_CXX_STD="$standard" -v "$GITHUB_WORKSPACE:/src:ro" "nvidia/cuda:$toolkit" \
     bash -ec 'apt-get update -qq
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends make python3
-      make -C /src/test/kernel/nvidia device_api_traits_build USE_NVIDIA=1 FORCE_DEFAULT_PATH=1 DEVICE_HOME=/usr/local/cuda BUILDDIR=/tmp/traits-build' \
+      make -C /src/test/kernel/nvidia device_api_public_header device_api_traits_build USE_NVIDIA=1 DEVICE_API_BACKEND=default DEVICE_HOME=/usr/local/cuda BUILDDIR="/tmp/traits-$TRAITS_CXX_STD"' \
     >&3 2>&1 3>&- &
   monitor_pid=$!
   launching_monitor=0

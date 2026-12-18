@@ -150,7 +150,16 @@ pull_image() {
   local attempt pull_log pull_timeout status
   for attempt in 1 2 3; do
     pull_log="$log_dir/image-pull-attempt-$attempt.log"
-    pull_timeout=$(flagcx_ci_limit_timeout 5m) || return $?
+    # A cold pull of the CUDA runtime can exceed five minutes on CI runners.
+    # Keep the per-attempt limit bounded by the remaining workload budget.
+    if pull_timeout=$(flagcx_ci_limit_timeout "${FLAGCX_CI_IMAGE_PULL_TIMEOUT:-15m}"); then
+      :
+    else
+      status=$?
+      printf -- '- **Image pull:** could not start attempt %s/3 (exit=%s, budget exhausted or invalid timeout)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return "$status"
+    fi
     if timeout --signal=TERM --kill-after=10s "$pull_timeout" docker pull "$image" >"$pull_log" 2>&1; then
       cat "$pull_log"
       printf -- '- **Image pull:** succeeded on attempt %s/3\n' "$attempt" >> "$summary_file"
@@ -163,14 +172,28 @@ pull_image() {
     # unknown errors still fail immediately. Never substitute a cached image.
     if [[ "$attempt" == 3 ]] || grep -Eiq \
         'unauthorized|authentication required|no basic auth credentials|pull access denied|manifest unknown|invalid reference format' \
-        "$pull_log" || ! grep -Eiq \
+        "$pull_log" || { [[ "$status" != 124 ]] && ! grep -Eiq \
         'timeout|timed out|connection reset|connection refused|temporary failure|no such host|network is unreachable|unexpected (HTTP )?status.*50[0-9]|service unavailable|bad gateway|internal server error' \
-        "$pull_log"; then
+        "$pull_log"; }; then
       printf -- '- **Image pull:** failed on attempt %s/3 (exit=%s)\n' "$attempt" "$status" >> "$summary_file"
       return "$status"
     fi
-    echo "::warning::Image pull attempt $attempt/3 failed; retrying in $((attempt * 5)) seconds. Log: $pull_log" >&2
-    sleep "$((attempt * 5))"
+    local retry_delay=$((attempt * 5))
+    if ! pull_timeout=$(flagcx_ci_limit_timeout "${FLAGCX_CI_IMAGE_PULL_TIMEOUT:-15m}"); then
+      printf -- '- **Image pull:** workload budget exhausted after attempt %s/3 (exit=%s)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return 124
+    fi
+    local retry_budget
+    retry_budget=$(flagcx_ci_seconds "$pull_timeout") || return $?
+    if ! awk -v remaining="$retry_budget" -v delay="$retry_delay" \
+        'BEGIN { exit !(remaining > delay) }'; then
+      printf -- '- **Image pull:** workload budget too short to retry after attempt %s/3 (exit=%s)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return 124
+    fi
+    echo "::warning::Image pull attempt $attempt/3 failed; retrying in $retry_delay seconds. Log: $pull_log" >&2
+    sleep "$retry_delay"
   done
 }
 

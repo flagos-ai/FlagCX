@@ -437,22 +437,31 @@ struct PlatformTraits<PpuPlatform> {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       ref_t ref{*ptr};
       const auto nativeOrder = toOrder(order);
-      if constexpr (Scope == flagcxDeviceScopeSystem) {
-        // Native bitwise RMWs are not available on every PPU system-memory
-        // path. Use scoped CAS, including for mapped host memory. A successful
-        // CAS preserves RMW ordering even when the value is unchanged.
-        T old = ref.load(hggc::memory_order_relaxed);
-        for (;;) {
-          const T desired = IsOr ? T(old | val) : T(old & val);
-          if (ref.compare_exchange_weak(old, desired, nativeOrder,
-                                        hggc::memory_order_relaxed))
-            return old;
-        }
-      } else if constexpr (IsOr) {
-        return ref.fetch_or(val, nativeOrder);
-      } else {
-        return ref.fetch_and(val, nativeOrder);
+      return bitwiseImpl<IsOr>(
+          ref, val, nativeOrder,
+          std::integral_constant<bool, Scope == flagcxDeviceScopeSystem>{});
+    }
+
+    template <bool IsOr, typename Ref, typename T>
+    static FLAGCX_DEVICE_INLINE_DECORATOR T bitwiseImpl(
+        Ref &ref, T val, hggc::memory_order nativeOrder, std::true_type) {
+      // Native bitwise RMWs are not available on every PPU system-memory
+      // path. Use scoped CAS, including for mapped host memory. A successful
+      // CAS preserves RMW ordering even when the value is unchanged.
+      T old = ref.load(hggc::memory_order_relaxed);
+      for (;;) {
+        const T desired = IsOr ? T(old | val) : T(old & val);
+        if (ref.compare_exchange_weak(old, desired, nativeOrder,
+                                      hggc::memory_order_relaxed))
+          return old;
       }
+    }
+
+    template <bool IsOr, typename Ref, typename T>
+    static FLAGCX_DEVICE_INLINE_DECORATOR T bitwiseImpl(
+        Ref &ref, T val, hggc::memory_order nativeOrder, std::false_type) {
+      return IsOr ? ref.fetch_or(val, nativeOrder)
+                  : ref.fetch_and(val, nativeOrder);
     }
 
     static FLAGCX_DEVICE_INLINE_DECORATOR hggc::memory_order

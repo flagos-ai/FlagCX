@@ -21,7 +21,7 @@ using DeviceAPI = CommTraits<NvshmemBackend>;
 #elif defined(FLAGCX_COMM_TRAITS_CCL)
 #include "nccl_comm_traits.h"
 // nccl_comm_traits.h defines FLAGCX_DEVICE_API_VENDOR and DeviceAPI
-// if NCCL version is sufficient; otherwise falls back to default internally.
+// and rejects unsupported NCCL versions.
 
 #else // FLAGCX_COMM_TRAITS_DEFAULT
 #include "default_comm_traits.h"

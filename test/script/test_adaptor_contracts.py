@@ -1500,7 +1500,7 @@ int main() {
         target = ROOT / "build/obj/flagcx/adaptor/device/ppu_adaptor.o"
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("USE_") and key not in
-                       ("CCL_HOME", "PCCL_HOME", "PPU_SDK_ROOT", "PPU_VENDOR_DEVICE_API")}
+                       ("CCL_HOME", "PCCL_HOME", "PPU_SDK_ROOT", "DEVICE_API_BACKEND")}
         result = subprocess.run(["make", "-B", "-n", "USE_PPU=1",
                                  "DEVICE_HOME=/opt/ppu",
                                  f"BUILDDIR={ROOT / 'build'}", str(target)],

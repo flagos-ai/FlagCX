@@ -1,0 +1,33 @@
+# CUDA runtime plus dependencies required by the CUDA CI unit-test matrix.
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-nvidia-cuda13.0.3:2.3.0@sha256:cf421375ef9e1f0dbe3c9222b7fe80442eeec1c53daa91f01c14af127a3bce3c
+FROM ${BASE_IMAGE}
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake git pkg-config ninja-build \
+    libnuma-dev libibverbs-dev ibverbs-providers librdmacm-dev rdma-core \
+    openmpi-bin libopenmpi-dev \
+    cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 cuda-cccl-13-0 \
+    libnccl-dev=2.28.3-1+cuda13.0 \
+    && rm -rf /var/lib/apt/lists/*
+# Match the MPI layout used by the CI scripts, using the distribution launcher.
+RUN mkdir -p /usr/local/mpi/bin \
+    && ln -s /usr/bin/mpirun /usr/local/mpi/bin/mpirun \
+    && ln -s /usr/bin/mpicxx /usr/local/mpi/bin/mpicxx \
+    && ln -s /usr/bin/mpicc /usr/local/mpi/bin/mpicc \
+    && ln -s /usr/lib/x86_64-linux-gnu/openmpi/include /usr/local/mpi/include \
+    && ln -s /usr/lib/x86_64-linux-gnu /usr/local/mpi/lib
+ENV MPI_HOME=/usr/local/mpi CCL_HOME=/usr
+ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
+RUN /flagos/bin/python -m pip install --no-cache-dir \
+    --index-url https://resource.flagos.net/repository/flagos-pypi-nvidia/simple \
+    'flagcx==0.14.1+cuda13.0.3' \
+    && /flagos/bin/python -c "from importlib.metadata import version; assert version('flagcx') == '0.14.1+cuda13.0.3'"
+RUN /flagos/bin/python -m pip install --no-cache-dir \
+    --index-url https://mirrors.cloud.tencent.com/pypi/simple \
+    gcovr==8.2 coverage==7.10.7
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libcublas-dev-13-0=13.1.1.3-1 libcusparse-dev-13-0=12.6.3.3-1 \
+    libcusolver-dev-13-0 libcurand-dev-13-0 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
