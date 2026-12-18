@@ -350,6 +350,13 @@ mpi: require-compile-kernel $(MPI_TARGETS)
 .PHONY: fifo-publish-build fifo-publish-test
 FIFO_PUBLISH_TARGET := $(BINDIR)/test_device_api_fifo_publish
 FIFO_PUBLISH_OBJ := $(OBJDIR)/test_device_api_fifo_publish.o
+# Reject explicit vendor requests even if a Default executable still exists.
+ifneq ($(DEVICE_API_BACKEND),default)
+ifneq ($(filter fifo-publish-build fifo-publish-test $(notdir $(FIFO_PUBLISH_TARGET)),$(notdir $(MAKECMDGOALS))),)
+$(error FIFO publication requires DEVICE_API_BACKEND=default, selected $(DEVICE_API_BACKEND))
+endif
+endif
+
 fifo-publish-build: require-compile-kernel $(FIFO_PUBLISH_TARGET)
 
 fifo-publish-test: fifo-publish-build

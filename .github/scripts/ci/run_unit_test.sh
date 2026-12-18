@@ -361,7 +361,7 @@ build_project() {
 
 # Only the plain Device API jobs below build a device-side Default FIFO.
 flagcx_ci_fifo_publish_enabled() {
-  [[ "$SUITE" == device_api ]] || return 1
+  [[ "$SUITE" == device_api && "$FLAGCX_CI_DEVICE_API_BACKEND" == default ]] || return 1
   case "$platform_from_script" in
     cuda|hygon|iluvatar|metax|mthreads|ppu) return 0 ;;
     *) return 1 ;;

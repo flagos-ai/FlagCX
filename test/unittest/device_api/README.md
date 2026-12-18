@@ -3,7 +3,10 @@
 ## Single-device Default Proxy FIFO
 
 The existing `device_api` jobs on CUDA, Hygon, Iluvatar, MetaX, MThreads and
-PPU run this executable before MPI. The `device_api_host` suite stays
+PPU run this executable before MPI only for the Default backend. CI uses
+the suite's DEVICE_API_BACKEND selection for both the build and the run.
+Explicit FIFO targets reject CCL and SHMEM builds even if a previous
+Default build left an executable. The `device_api_host` suite stays
 host-only. To reproduce on a CUDA machine with the normal build environment,
 run the following commands from the repository root.
 

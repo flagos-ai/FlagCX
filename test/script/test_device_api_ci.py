@@ -639,7 +639,8 @@ flagcx_ci_prepare device_api
                           "device_api_unified_ir", "device_api_unified_ir_shmem"):
                 result = subprocess.run(["bash", "-eu", "-c", function + "\nflagcx_ci_fifo_publish_enabled"],
                                         env={**os.environ, "SUITE": suite,
-                                             "platform_from_script": platform})
+                                             "platform_from_script": platform,
+                                             "FLAGCX_CI_DEVICE_API_BACKEND": "default"})
                 enabled = suite == "device_api" and platform not in ("ascend", "kunlunxin", "enflame")
                 self.assertEqual(result.returncode, 0 if enabled else 1, (platform, suite))
 

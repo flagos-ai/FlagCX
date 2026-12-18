@@ -217,7 +217,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                 result, calls = self.run_mock_suite(
                     'device_api', '', unified_ir_platform='cuda', extra_env=extra)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("Default Proxy FIFO publication|", calls)
+                self.assertEqual("Default Proxy FIFO publication|" in calls, extra is None)
+                self.assertEqual("fifo-publish-build" in calls, extra is None)
                 mpi_calls = [(label, shlex.split(args))
                              for label, args in (line.split('|', 1) for line in calls.splitlines())
                              if label.startswith('device_api ')]
