@@ -22,6 +22,8 @@
   </a>
 </div>
 
+Have a FlagCX question or want to contribute? [Join the FlagOS Community Slack](https://github.com/flagos-ai/community/blob/main/README.md#slack) and ask in **#community** in English or Chinese.
+
 ## About
 
 FlagCX is part of [FlagOS](https://flagos.io/), a fully open-source system software stack
