@@ -1105,21 +1105,6 @@ struct flagcxDevBarrier<flagcxTeamTagInter, Coop> {
                    uint32_t index)
       : _impl(coop, net, net._dc, team._teamBase, index, net._nInterPeers) {}
 
-  // Legacy split barrier: only Relaxed is supported. Use sync for Put/Get.
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for inter-node barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.arrive(order, fence);
-  }
-
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for inter-node barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.wait(order, fence);
-  }
-
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
@@ -1151,21 +1136,6 @@ struct flagcxDevBarrier<flagcxTeamTagWorld, Coop> {
                    uint32_t index, bool multimem = false)
       : _impl(coop, flagcxTeamTagInter{}, net, net._dc, index, multimem,
               net._nInterPeers) {}
-
-  // Legacy split barrier: only Relaxed is supported. Use sync for Put/Get.
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for world barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.arrive(order, fence);
-  }
-
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for world barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.wait(order, fence);
-  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

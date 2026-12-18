@@ -88,6 +88,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             )
             for executable in (binaries / "make", binaries / "cmake",
                                ci / "run_mpi_with_timeout.sh",
+                               ci / "run_device_api_checked.py",
                                ci / "run_runner_mpi.sh",
                                root / "test/unittest/device_api/build/bin/test_device_api_fifo_publish",
                                root / "test/unittest/symmem/build/bin/symmem_unit_tests"):

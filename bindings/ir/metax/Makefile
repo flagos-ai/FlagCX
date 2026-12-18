@@ -95,25 +95,15 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	$(IR_RUN) $(LLVM_AS) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol[(]" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
-
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = ".+"' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = ".+"' $(FINAL_LL) || { \
 		echo "MACA Device IR has no native target triple"; exit 1; \
 	}
-	@if grep -Eq '^target triple = "(x86|aarch64|arm|nvptx|amdgcn|spir)' $(LLVM_IR_FILE); then \
+	@if grep -Eq '^target triple = "(x86|aarch64|arm|nvptx|amdgcn|spir)' $(FINAL_LL); then \
 		echo "MACA Device IR targets a host or foreign GPU"; exit 1; \
 	fi
-	@if grep -Eq '^[[:space:]]*declare .*@__atomic_' $(LLVM_IR_FILE); then \
+	@if grep -Eq '^[[:space:]]*declare .*@__atomic_' $(FINAL_LL); then \
 		echo "MACA Device IR contains unsupported atomic library calls"; exit 1; \
 	fi
 

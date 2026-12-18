@@ -22,11 +22,20 @@
  ************************************************************************/
 
 #include "device_api/flagcx_device.h"
+#include "device_barrier_probe.h"
 #include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
 #include "nvidia_adaptor.h"
 #include <cuda_runtime.h>
+
+bool flagcxTestApiIntraSplit() {
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+  return false;
+#else
+  return true;
+#endif
+}
 
 // Datatype size helper (moved from flagcx/kernels/flagcx_kernel_device.cu)
 FLAGCX_DEVICE_DECORATOR size_t
@@ -1237,6 +1246,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   // Post-barrier
   bar.sync(flagcxDeviceMemoryOrderRelease);
+#if !defined(FLAGCX_COMM_TRAITS_SHMEM) // NVSHMEM sync requires the full grid.
+  flagcxTestIntraSyncProbe(devMem, bar, myRank, nRanks, output, count);
+#endif
 }
 
 flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
@@ -1283,6 +1295,9 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   // Post-barrier
   bar.sync(flagcxDeviceMemoryOrderRelease);
+#if !defined(FLAGCX_COMM_TRAITS_SHMEM) // NVSHMEM sync requires the full grid.
+  flagcxTestIntraSplitProbe(devMem, bar, myRank, nRanks, output, count);
+#endif
 }
 
 flagcxResult_t launchKernelIntraBarrierArriveWait(flagcxDevMem_t devMem,
@@ -1617,7 +1632,7 @@ flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm,
 }
 
 // ---------------------------------------------------------------------------
-// K13: World Barrier — sync + arrive/wait split
+// K13: World Barrier — sync
 // ---------------------------------------------------------------------------
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestWorldBarrierKernel(flagcxDevComm devComm, int *results) {
@@ -1629,10 +1644,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     // Test sync
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
 
-    // Test arrive + wait (split)
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
-
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1; // success
   } else {
@@ -1642,8 +1653,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
         flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
 
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
 
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1;

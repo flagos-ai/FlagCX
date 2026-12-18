@@ -71,6 +71,40 @@ ir_prepare:
 	$(if $(IR_OBSOLETE_ARTIFACTS),@rm -f $(foreach file,$(IR_OBSOLETE_ARTIFACTS),$(call ir_quote,$(file))))
 
 $(IR_PIPELINE_TARGETS): $(IR_CONFIG_FILE) | ir_prepare
+# Under -j, ordering only the aggregate headers target would let its individual
+# exports change while the previous success manifest was still present.
+$(IR_HEADER_TARGETS): | ir_prepare
+
+# Validate the published images, even if a cache restored them with their
+# original timestamps. Force only disassembly, never compilation or assembly.
+# Ascend already disassembles the final vector and cube images separately.
+ifeq ($(strip $(FINAL_VEC_BC)),)
+FINAL_LL := $(OBJDIR)/libflagcx_device.verify.ll
+IR_DISASSEMBLE ?= $(LLVM_DIS)
+$(FINAL_LL): $(FINAL_BC)
+	$(IR_RUN) $(IR_DISASSEMBLE) $< -o $@
+endif
+.PHONY: ir_validation_force
+ir_validation_force:
+$(FINAL_LL) $(FINAL_CUBE_LL): ir_validation_force
+$(IR_CHECK_TARGETS) check_public_symbols: $(FINAL_LL) $(FINAL_CUBE_LL)
+
+# Validate each published image against its own required names. Keep the
+# platform's ABI checks in check_public_symbols or check_ir.
+ir_check_exports = LC_ALL=C awk -v platform=$(IR_PLATFORM) -v image=$(notdir $(1)) \
+  -v suffix=$(2) -f ../check_public_symbols.awk
+
+.PHONY: ir_check_public_exports
+check_public_symbols: ir_check_public_exports
+ir_check_public_exports: $(FINAL_LL) $(FINAL_CUBE_LL)
+ifneq ($(strip $(FINAL_VEC_BC)),)
+	@$(call ir_check_exports,$(FINAL_VEC_BC),.vector) $(SYMBOLS_FILE) $(FINAL_LL)
+	@$(call ir_check_exports,$(FINAL_CUBE_BC),.cube) $(SYMBOLS_FILE) $(FINAL_CUBE_LL)
+else ifeq ($(IR_PLATFORM),kunlunxin)
+	@printf '%s\n' $(KLX_PUBLIC_SYMBOLS) | $(call ir_check_exports,$(FINAL_BC)) - $(FINAL_LL)
+else
+	@$(call ir_check_exports,$(FINAL_BC)) $(SYMBOLS_FILE) $(FINAL_LL)
+endif
 
 ir_publish: $(IR_ARTIFACTS) headers check_public_symbols $(IR_CHECK_TARGETS)
 	@$(IR_STATE) publish --state $(call ir_quote,$(IR_CONFIG_FILE)) \

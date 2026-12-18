@@ -466,6 +466,7 @@ class MetaxCiTest(unittest.TestCase):
 printf '%s|%s\n' "$FLAGCX_CI_MPI_LABEL" "$*" >> "$METAX_TEST_LOG"
 if [[ "$FLAGCX_CI_MPI_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
 ''')
+            shutil.copy2(scripts / "run_mpi_with_timeout.sh", scripts / "run_device_api_checked.py")
             executable(scripts / "run_with_timeout.sh", r'''
 printf '%s|%s\n' "$FLAGCX_CI_TEST_LABEL" "$*" >> "$METAX_TEST_LOG"
 if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi

@@ -308,37 +308,10 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
 }
 
 /* ================================================================
- * Category 7: Scalar Barrier — Inter (3)
+ * Category 7: Scalar Barrier — Inter (1)
  *
  * Inter barriers take a flagcxDevNet (which contains the full comm).
- * Live epoch for inter = epochBuffer[CTA_COUNT + index].
  * ================================================================ */
-
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxInterBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
-                          flagcxCoopKind_t coopKind, uint32_t index,
-                          flagcxDeviceMemoryOrder_t order,
-                          flagcxDevNetFenceLevel fence) {
-  const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  flagcxTeam team = flagcxMakeInterTeamFromNet(*net);
-  flagcxDevBarrier<flagcxTeamTagInter, flagcxCoopAny> bar(coop, *net, team,
-                                                          index);
-  bar.arrive(order, fence);
-}
-
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxInterBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
-                        flagcxCoopKind_t coopKind, uint32_t index,
-                        flagcxDeviceMemoryOrder_t order,
-                        flagcxDevNetFenceLevel fence) {
-  const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  flagcxTeam team = flagcxMakeInterTeamFromNet(*net);
-  flagcxDevBarrier<flagcxTeamTagInter, flagcxCoopAny> bar(coop, *net, team,
-                                                          index);
-  bar.wait(order, fence);
-}
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
 flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
@@ -354,35 +327,10 @@ flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
 }
 
 /* ================================================================
- * Category 8: Scalar Barrier — World (3)
+ * Category 8: Scalar Barrier — World (1)
  *
  * World barriers use flagcxTeamTagWorld tag dispatch.
- * Reads live epochs directly from epochBuffer.
  * ================================================================ */
-
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxWorldBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
-                          flagcxCoopKind_t coopKind, uint32_t index,
-                          bool multimem, flagcxDeviceMemoryOrder_t order,
-                          flagcxDevNetFenceLevel fence) {
-  const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopAny> bar(
-      coop, flagcxTeamTagWorld{}, *net, index, multimem);
-  bar.arrive(order, fence);
-}
-
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxWorldBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
-                        flagcxCoopKind_t coopKind, uint32_t index,
-                        bool multimem, flagcxDeviceMemoryOrder_t order,
-                        flagcxDevNetFenceLevel fence) {
-  const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopAny> bar(
-      coop, flagcxTeamTagWorld{}, *net, index, multimem);
-  bar.wait(order, fence);
-}
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
 flagcxWorldBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,

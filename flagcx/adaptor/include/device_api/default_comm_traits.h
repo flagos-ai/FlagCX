@@ -1731,6 +1731,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagInter, Coop>
       FLAGCX_DEVICE_TRAP();
   }
 
+private:
   // Internal phases for sync(). The fence is passed to both phases in the
   // same call; no state is kept in the Barrier object between calls.
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -1789,7 +1790,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagInter, Coop>
           (int)CommTraits<DefaultBackend<P>>::completionBits,
           flagcxDeviceMemoryOrderAcquire);
     }
-    // Flush: ensure all signal FIFO entries from arrive() completed on wire
+    // Flush: ensure all signal FIFO entries from arriveImpl() completed on wire
     if (_coop.threadRank() == 0) {
       DefaultNetDispatch<P>::template call<FlushOp>(
           context(), *this, typename PlatformTraits<P>::CoopThread{},
@@ -1798,24 +1799,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagInter, Coop>
     _coop.sync();
   }
 
-  // Legacy split operations are kept for existing Relaxed callers. Strong
-  // fences require sync() so their pre/post completion phases stay together.
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    arriveImpl(order, fence);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    waitImpl(order, fence);
-  }
-
+public:
   // Strong fences apply to this barrier's one selected Net context.
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
@@ -1831,7 +1815,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagInter, Coop>
 
 // ---- Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> ----
 // Composes intra + inter barriers.
-// Three-phase pattern for multi-node: intra → inter → intra.
+// Multi-node: inter sync followed by intra sync.
 // Single-node: just one intra sync.
 template <typename P, typename Coop>
 struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
@@ -1870,46 +1854,20 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
         _nInterPeers(nInterPeers) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_nInterPeers > 0) {
-      _inter.arrive(order, fence);
-    } else {
-      _intra.arrive(order);
-    }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_nInterPeers > 0) {
-      _inter.wait(order, fence);
-      _intra.arrive(flagcxDeviceMemoryOrderAcquire);
-      _intra.wait(flagcxDeviceMemoryOrderAcquire);
-    } else {
-      _intra.wait(order);
-    }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
       // Phase 1: inter signal+wait (rank-to-rank across nodes)
       _inter.sync(order, fence);
       // Phase 2: intra sync (broadcast inter completion to local ranks)
-      _intra.arrive(flagcxDeviceMemoryOrderAcquire);
-      _intra.wait(flagcxDeviceMemoryOrderAcquire);
+      if (_intra._nRanks > 0)
+        _intra.sync(flagcxDeviceMemoryOrderAcquire);
     } else {
       // Single-node: one intra sync
       if (fence != flagcxDevNetFenceLevel::Relaxed)
         FLAGCX_DEVICE_TRAP();
-      _intra.arrive(order);
-      _intra.wait(order);
+      if (_intra._nRanks > 0)
+        _intra.sync(order);
     }
   }
 };

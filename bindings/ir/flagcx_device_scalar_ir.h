@@ -179,8 +179,8 @@ flagcxDataTypeSizeDevice(flagcxDataType_t dt);
 /* ================================================================
  * Category 6: Scalar Barrier — Intra-Node (3)
  *
- * Split arrive/wait: ArriveS signals peers, WaitS waits for peers.
- * SyncS combines both into a single call.
+ * Use SyncS for portable synchronization. Only backends with two-phase
+ * INTRA support can notify peers from ArriveS before WaitS.
  *
  * @param comm      Opaque pointer to flagcxDevComm.
  * @param coopKind  Cooperation level for the barrier operation.
@@ -190,14 +190,14 @@ flagcxDataTypeSizeDevice(flagcxDataType_t dt);
  * ================================================================ */
 
 /** @brief Signal arrival at intra-node barrier. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierArrive with FLAGCX_TEAM_INTRA")
+FLAGCX_DEPRECATED("use flagcxDevIntraBarrierArrive")
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxIntraBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                           flagcxCoopKind_t coopKind, uint32_t index,
                           bool multimem, flagcxDeviceMemoryOrder_t order);
 
 /** @brief Wait for all peers at intra-node barrier. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierWait with FLAGCX_TEAM_INTRA")
+FLAGCX_DEPRECATED("use flagcxDevIntraBarrierWait")
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxIntraBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                         flagcxCoopKind_t coopKind, uint32_t index,
@@ -211,7 +211,7 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                         bool multimem, flagcxDeviceMemoryOrder_t order);
 
 /* ================================================================
- * Category 7: Scalar Barrier — Inter-Node (3)
+ * Category 7: Scalar Barrier — Inter-Node (1)
  *
  * @param net       Opaque pointer to flagcxDevNet (transport handle).
  * @param coopKind  Cooperation level for the barrier operation.
@@ -220,23 +220,7 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *comm,
  * @param fence     Network fence level (controls DMA visibility).
  * ================================================================ */
 
-/** @brief Legacy Relaxed-only split arrival; use SyncS for Put/Get. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_INTER")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxInterBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                          flagcxCoopKind_t coopKind, uint32_t index,
-                          flagcxDeviceMemoryOrder_t order,
-                          flagcxDevNetFenceLevel fence);
-
-/** @brief Legacy Relaxed-only split wait; use SyncS for Put/Get. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_INTER")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxInterBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                        flagcxCoopKind_t coopKind, uint32_t index,
-                        flagcxDeviceMemoryOrder_t order,
-                        flagcxDevNetFenceLevel fence);
-
-/** @brief Arrive + wait (full sync) at inter-node barrier. */
+/** @brief Synchronize at inter-node barrier. */
 FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_INTER")
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
@@ -245,7 +229,7 @@ flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
                         flagcxDevNetFenceLevel fence);
 
 /* ================================================================
- * Category 8: Scalar Barrier — World (3)
+ * Category 8: Scalar Barrier — World (1)
  *
  * Combines intra-node + inter-node barrier into a single world-level
  * synchronization.
@@ -258,23 +242,7 @@ flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
  * @param fence     Network fence level (controls DMA visibility).
  * ================================================================ */
 
-/** @brief Legacy Relaxed-only split arrival; use SyncS for Put/Get. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_WORLD")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxWorldBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                          flagcxCoopKind_t coopKind, uint32_t index,
-                          bool multimem, flagcxDeviceMemoryOrder_t order,
-                          flagcxDevNetFenceLevel fence);
-
-/** @brief Legacy Relaxed-only split wait; use SyncS for Put/Get. */
-FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_WORLD")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxWorldBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                        flagcxCoopKind_t coopKind, uint32_t index,
-                        bool multimem, flagcxDeviceMemoryOrder_t order,
-                        flagcxDevNetFenceLevel fence);
-
-/** @brief Arrive + wait (full sync) at world barrier (intra + inter). */
+/** @brief Synchronize at world barrier (intra + inter). */
 FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_WORLD")
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxWorldBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,

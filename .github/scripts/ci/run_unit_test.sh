@@ -392,7 +392,7 @@ build_suite() {
   fi
 
   if [[ "$SUITE" == device_api_host ]]; then
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit-build "${args[@]}"
   elif [[ "$SUITE" == device_api ||
         "$SUITE" == device_api_shmem ||
         "$SUITE" == device_api_unified_ir ||
@@ -508,12 +508,28 @@ run_device_api() {
 }
 
 run_device_api_unified_ir() {
-  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$MPI_RUNNER}
+  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py}
+  local -x FLAGCX_CI_DEVICE_API_CHECK=${FLAGCX_CI_DEVICE_API_CHECK:-s16}
+  local -x FLAGCX_CI_S16_SKIP=
+  local suffix=
+  case "$(basename "$SET_ENV_SCRIPT" .sh)" in
+    cuda)
+      if [[ "$FLAGCX_CI_DEVICE_API_BACKEND" == shmem ]]; then
+        FLAGCX_CI_S16_SKIP=nvshmem_local_arrival
+      fi ;;
+    ascend)
+      if [[ $FLAGCX_CI_DEVICE_API_BACKEND != shmem ]]; then
+        FLAGCX_CI_S16_SKIP=no_peer
+      fi ;;
+    enflame) suffix=_enflame ;;
+  esac
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local s16_skip_reason
   s16_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
     case "$SUITE" S16)
+  unset FLAGCX_CI_UNIFIED_IR_SKIP_S16 FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON
   if [[ -n "$s16_skip_reason" ]]; then
+    FLAGCX_CI_S16_SKIP=ci_ignore
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16=1
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON="$s16_skip_reason"
   fi
@@ -586,13 +602,13 @@ run_device_api_unified_ir() {
     echo "Skipping unified IR inter and forced NET fallback: KunlunXin XSHMEM supports intra-node communication only"
     FLAGCX_CI_MPI_LABEL="unified IR intra" \
       "$MPI_RUNNER" -np "$FLAGCX_CI_INTRA_NP" --allow-run-as-root "${intra_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
     return
   fi
 
   FLAGCX_CI_MPI_LABEL="unified IR intra" \
     "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root "${intra_env[@]}" \
-    build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+    build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
 
   if flagcx_ci_device_api_intra_only; then
     echo "Skipping PPU unified IR inter and forced-Net runs: BAREX remote signal atomic is unavailable"
@@ -608,9 +624,9 @@ run_device_api_unified_ir() {
     FLAGCX_CI_MPI_LABEL="unified IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}"
   fi
 
   # Force one-sided data/signal operations through Net. Barriers retain their
@@ -622,7 +638,7 @@ run_device_api_unified_ir() {
     FLAGCX_CI_MPI_LABEL="unified IR intra forced fallback" \
       "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root \
       "${intra_fallback_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${fallback_flags[@]}"
   fi
 
   if [[ "${FLAGCX_CI_UNIFIED_IR_INTER:-1}" == 1 ]]; then
@@ -630,14 +646,16 @@ run_device_api_unified_ir() {
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}"
   fi
 }
 
 run_device_api_unified_ir_shmem() {
+  local MPI_RUNNER=$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py
+  local -x FLAGCX_CI_DEVICE_API_CHECK=s16 FLAGCX_CI_S16_SKIP=
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local -a common_env=(
     "${api_mpi_env[@]}"

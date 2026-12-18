@@ -391,7 +391,7 @@ void launchKernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 }
 
 // ---------------------------------------------------------------------------
-// S9: Intra Barrier Sync Split (Release + read + Acquire)
+// S9: Two full INTRA syncs (Release + read + Acquire)
 // ---------------------------------------------------------------------------
 
 FLAGCX_GLOBAL_DECORATOR void
@@ -1413,35 +1413,22 @@ void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// S13: WorldBarrierS — sync + arrive/wait split in one kernel
-// ---------------------------------------------------------------------------
-
+// S13: WORLD sync, one verdict per block.
 FLAGCX_GLOBAL_DECORATOR void
-kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
+kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                         int *result) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-  if (!net) {
-    return;
-  }
-
-  // Test sync mode
+  if (!net) return;
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderAcqRel,
                           flagcxDevNetFenceLevel::Relaxed);
-
-  // Test arrive + wait (split) mode
-  flagcxWorldBarrierArriveS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                            flagcxDeviceMemoryOrderRelease,
-                            flagcxDevNetFenceLevel::Relaxed);
-
-  flagcxWorldBarrierWaitS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderAcquire,
-                          flagcxDevNetFenceLevel::Relaxed);
+  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
 void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                               flagcxStream_t stream) {
+                               int *result, flagcxStream_t stream) {
   if (!devCommPtr) return;
-  launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelWorldBarrierS, stream, devCommPtr);
+  launchKernelExC<ECCL_INTER_GRID_DIM, ECCL_INTER_BLOCK_DIM, ECCL_INTER_THREAD_DIM>(kernelWorldBarrierS, stream, devCommPtr, result);
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,83 +1857,7 @@ void launchKernelDevGetIntraWorldS(
       kernelDevGetIntraWorldS, stream, devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
 
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierSync — INTRA + WORLD
-// 2 combos: BLOCK coop × 2 teams. The barrier currently supports CTA-scoped
-// cooperation only.
-// ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
-kernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                           int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTRA,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_WORLD,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream) {
-  if (!devCommPtr) return;
-  launchKernelExC<4, 1, 8>(
-      kernelDevBarrierIntraWorldS, stream, devCommPtr, devResult);
-}
-
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierArrive + flagcxDevBarrierWait — INTRA + WORLD
-// 2 combos: BLOCK coop × 2 teams.
-// ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
-kernelDevBarrierArriveWaitIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId =
-      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_INTRA, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTRA, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierArriveWaitIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream) {
-  if (!devCommPtr) return;
-  launchKernelExC<4, 1, 8>(
-      kernelDevBarrierArriveWaitIntraWorldS, stream, devCommPtr, devResult);
-}
+#include "device_ir_barrier.cuh"
 
 // ---------------------------------------------------------------------------
 // S20: flagcxDevSignalInc + flagcxDevSignalAdd + flagcxDevWaitSignal +
@@ -3200,84 +3111,8 @@ void launchKernelDevGetInterWorldS(
       kernelDevGetInterWorldS, stream, devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
 
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierSync — INTER + WORLD
-// 2 coop kinds × 2 teams = 4 combinations (BLOCK only, no THREAD/WARP)
-// ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
-kernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                            int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTER,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_WORLD,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream) {
-  if (!devCommPtr) return;
-  launchKernelExC<4, 1, 8>(
-      kernelDevBarrierInterWorldS, stream, devCommPtr, devResult);
-}
 
 // ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierArrive + flagcxDevBarrierWait — INTER + WORLD
-// 2 coop kinds × 2 teams = 4 combinations (BLOCK only, no THREAD/WARP)
-// Split barrier: arrive first, then wait
-// ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
-kernelDevBarrierArriveWaitInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId =
-      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_INTER, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTER, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierArriveWaitInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream) {
-  if (!devCommPtr) return;
-  launchKernelExC<4, 1, 8>(
-      kernelDevBarrierArriveWaitInterWorldS, stream, devCommPtr, devResult);
-}
-
 // ---------------------------------------------------------------------------
 // S20: signal-only suite — INTER + WORLD (12 combos)
 // 3 coop kinds × 2 signal variants × 2 teams = 12 combinations

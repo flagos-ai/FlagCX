@@ -20,10 +20,16 @@ CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 
 
-def result_record(binary, rank, case, size, status="PASS"):
+def result_record(binary, rank, case, size, status="PASS", rounds=2, reason=""):
+    executed = sorted(CHECK.BARRIER_OPS.get(binary, ()))
+    if reason == "nvshmem_local_arrival":
+        executed.remove("S16_INTRA_SPLIT")
+    if status == "SKIP":
+        executed = []
     return "FLAGCX_DEVICE_API_RESULT " + json.dumps({
         "version": 1, "binary": binary, "rank": rank, "case": case,
         "size_bytes": size, "status": status,
+        **({"rounds": rounds, "reason": reason, "executed": executed} if case == "S16" else {}),
     })
 
 
@@ -33,6 +39,10 @@ def result_log(binary, ranks, sizes):
         lines.append(f"# Size = {size} bytes, count = {size // 4}")
         for rank in range(ranks):
             for case in CHECK.REQUIRED[binary]:
+                if case.startswith("S16"):
+                    if size == sizes[0]:
+                        lines.append(result_record(binary, rank, case, 0, rounds=max(2, ranks)))
+                    continue
                 lines.append(f"[rank {rank}] {case} operation: PASS")
                 lines.append(result_record(binary, rank, case, size))
     if "unified" in binary:
@@ -299,11 +309,18 @@ int main(int argc, char **argv) {
   DeviceApiRepeatedReporter reporters[] = {
     {"test_device_ir_unified_intra", 0, 3},
     {"test_device_ir_unified_intra", 1, 3}};
+  for (int rank = 0; rank < 2; ++rank) {
+    DeviceApiBarrierReporter barriers;
+    for (int round = 0; round < 2; ++round)
+      for (auto name : {"S16_INTRA_SYNC", "S16_WORLD_SYNC", "S16_INTRA_SPLIT"})
+        barriers.record(name, round, !(round == 0 && injected == 3));
+    barriers.finish("test_device_ir_unified_intra", rank, 2);
+  }
   for (int round = 0; round < 3; ++round)
     for (size_t bytes : {size_t(1024), size_t(2048)}) {
       if (round == 0) std::printf("# Size = %zu bytes\\n", bytes);
       for (auto &reporter : reporters)
-        for (int c = 16; c <= 25; ++c) {
+        for (int c = 17; c <= 25; ++c) {
           char name[8]; std::snprintf(name, sizeof(name), "S%d", c);
           const char *status = round == 0 && c == 21 && bytes == 1024
               ? injected == 1 ? "FAIL" : injected == 2 ? "SKIP" : "PASS"
@@ -318,13 +335,13 @@ int main(int argc, char **argv) {
             subprocess.run(["g++", "-std=c++11", "-I" + str(
                 ROOT / "test/unittest/device_api"), str(source), "-o", str(binary)],
                 check=True, capture_output=True, text=True)
-            for injected in (0, 1, 2):
+            for injected in (0, 1, 2, 3):
                 log = subprocess.run([str(binary), str(injected)], check=True,
                                      capture_output=True, text=True).stdout
                 records = [json.loads(line.split(" ", 1)[1])
                            for line in log.splitlines()
                            if line.startswith("FLAGCX_DEVICE_API_RESULT ")]
-                self.assertEqual(len(records), 40)
+                self.assertEqual(len(records), 38)
                 errors = CHECK.check_results(log, "test_device_ir_unified_intra",
                                              2, [1024, 2048])
                 self.assertEqual(bool(errors), injected != 0, errors)
@@ -527,6 +544,99 @@ else:
             run([])
 
     @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_unified_ir_relinks_on_first_incremental_build(self):
+        for shmem in (0, 1):
+            with self.subTest(shmem=shmem), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                kernels = root / "test/kernel"
+                (kernels / "nvidia").mkdir(parents=True)
+                for path in ("../make.inc", "Makefile", "nvidia/Makefile", "nvidia/device_ir.cu"):
+                    shutil.copy(ROOT / "test/kernel" / path, kernels / path)
+                shutil.copytree(ROOT / "test/kernel/include", kernels / "include")
+                header = kernels / "include/device_ir_barrier.cuh"
+                header.write_text("v1")
+                # Let the real recursive Make rules drive compilation and both
+                # links. Carry the input versions through to the two binaries.
+                tool = root / "compiler"
+                tool.write_text(r'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if "-o" not in sys.argv:
+    sys.exit(0)
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+root = Path(__file__).parent
+if out.name in ("device_ir.o", "dlink_ir.o"):
+    if os.environ.get("OMIT_OUTPUT") == out.name:
+        sys.exit(0)
+    if os.environ.get("FAIL_OUTPUT") == out.name:
+        sys.exit(1)
+    if out.name == "device_ir.o":
+        data = (root / "test/kernel/include/device_ir_barrier.cuh").read_text()
+    else:
+        data = "dlink-" + (out.parent / "device_ir.o").read_text()
+elif out.name in ("test_device_ir_unified_intra", "test_device_ir_unified_inter"):
+    data = " ".join(Path(a).read_text() for a in sys.argv if a.endswith(("/device_ir.o", "/dlink_ir.o")))
+else:
+    out.touch()
+    sys.exit(0)
+with (root / "calls").open("a") as log:
+    log.write(out.name + "\n")
+out.write_text(data)
+''')
+                tool.chmod(0o755)
+                build = root / "build"
+                objects = build / "obj"
+                programs = [build / "bin" / ("test_device_ir_unified_" + team)
+                            for team in ("intra", "inter")]
+                cmd = ["make", "--no-print-directory", "-j4", "-C", str(ROOT / "test/unittest/device_api"),
+                       "USE_NVIDIA=1", "COMPILE_KERNEL=1", "DEVICE_API_BACKEND=" + ("shmem" if shmem else "default"),
+                       f"PROJECT_ROOT={ROOT}", f"KERNEL_DIR={kernels}", f"KERNEL_OBJ_DIR={objects}",
+                       f"BUILDDIR={build}", f"CXX={tool}", f"DEVICE_COMPILER={tool}"]
+                log = root / "calls"
+                links = [p.name for p in programs]
+                outputs = ["device_ir.o"] + (["dlink_ir.o"] if shmem else [])
+
+                def run(expected):
+                    log.write_text("")
+                    result = subprocess.run(cmd + list(map(str, programs)), capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertCountEqual(log.read_text().splitlines(), expected)
+                    version = header.read_text()
+                    for program in programs:
+                        self.assertEqual(program.read_text(), version + (" dlink-" + version if shmem else ""))
+
+                def next_second():
+                    # GNU Make 3.81 compares mtimes at one-second resolution.
+                    stamp = max(p.stat().st_mtime for p in programs)
+                    time.sleep(max(0, int(stamp) + 1.05 - time.time()))
+
+                run(outputs + links)
+                run([])
+                next_second()
+                header.write_text("v2")
+                run(outputs + links)
+                run([])
+                if shmem:
+                    # Force only the device link to run inside the submake.
+                    next_second()
+                    os.utime(objects / "dlink_ir.o", (1, 1))
+                    run(["dlink_ir.o"] + links)
+                    run([])
+
+                # A successful submake that leaves no output must fail in
+                # the parent, even when no consumer link was requested.
+                missing = objects / outputs[-1]
+                missing.unlink()
+                for fault in ("OMIT_OUTPUT", "FAIL_OUTPUT"):
+                    result = subprocess.run(cmd + [str(missing)], capture_output=True, text=True,
+                                            env={**os.environ, fault: missing.name}, timeout=30)
+                    self.assertNotEqual(result.returncode, 0)
+                next_second()
+                run([missing.name] + links)
+                run([])
+
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
     def test_shmem_kernel_pairs_share_coordinator_under_parallel_make(self):
         source = (ROOT / "test/unittest/device_api/Makefile").read_text()
         start = source.index("# Always enter the kernel submake")
@@ -623,11 +733,118 @@ flagcx_ci_prepare device_api
                 self.assertTrue(CHECK.check_results(bad, binary, 2, [1024]))
             for other in CHECK.REQUIRED[binary]:
                 if other != case:
-                    original = result_record(binary, 1, other, 1024)
+                    original = result_record(binary, 1, other, 0 if other == "S16" else 1024)
+                    self.assertIn(original, skipped)
                     bad = skipped.replace(original, original.replace("PASS", "SKIP"))
                     self.assertTrue(CHECK.check_results(bad, binary, 2, [1024]))
             self.assertTrue(CHECK.check_results(
                 skipped + f"[rank 0] {case} operation: FAIL\n", binary, 2, [1024]))
+
+    def test_barrier_subcases_are_required_and_inter_world_split_is_forbidden(self):
+        for team in ("intra", "inter"):
+            binary = "test_device_ir_unified_" + team
+            log = result_log(binary, 2, [1024])
+            item = result_record(binary, 0, "S16", 0)
+            self.assertIn(item, log)
+            for op in CHECK.BARRIER_OPS[binary]:
+                for bad in ("S16_WORLD_SPLIT", "S16_INTER_SPLIT", "S16_WORLD_SYNC", ""):
+                    if bad != op:
+                        self.assertTrue(CHECK.check_results(log.replace(op, bad), binary, 2, [1024]))
+            for bad in ([], ["S16_WORLD_SYNC"], None, [1], {}):
+                record = json.loads(item.split(" ", 1)[1])
+                record["executed"] = bad
+                replacement = "FLAGCX_DEVICE_API_RESULT " + json.dumps(record)
+                self.assertTrue(CHECK.check_results(log.replace(item, replacement), binary, 2, [1024]))
+
+    def test_intra_delivery_probes_are_not_required_for_s16(self):
+        binary = "test_device_ir_unified_intra"
+        good = result_log(binary, 2, [1024])
+        for case in ("K16", "S26"):
+            for status in ("SKIP", "FAIL"):
+                row = result_record(binary, 0, case, 1024, status)
+                errors = CHECK.check_results(good + row, binary, 2, [1024], s16_only=True)
+                self.assertEqual(bool(errors), status == "FAIL", errors)
+        unknown = result_record(binary, 0, "S999", 1024, "SKIP")
+        self.assertTrue(CHECK.check_results(good + unknown, binary, 2, [1024], s16_only=True))
+
+    def test_s16_independent_of_sweep_and_capability_gates(self):
+        binary = "test_device_ir_unified_intra"
+        for ranks in (2, 4):
+            log = result_log(binary, ranks, [1024, 2048])
+            def check(text, skip=""):
+                return CHECK.check_results(text, binary, ranks, [1024, 2048],
+                                           s16_only=True, skip=skip)
+            self.assertFalse(check(log))
+            item = result_record(binary, 0, "S16", 0, rounds=ranks)
+            for bad in ("", item + "\n" + item, item.replace('"size_bytes": 0', '"size_bytes": 1024'),
+                        item.replace(f'"rounds": {ranks}', '"rounds": 1'), item.replace("PASS", "FAIL")):
+                self.assertTrue(check(log.replace(item, bad)))
+            split = log
+            for rank in range(ranks):
+                before = result_record(binary, rank, "S16", 0, rounds=ranks)
+                after = result_record(binary, rank, "S16", 0, "PASS", ranks, "nvshmem_local_arrival")
+                split = split.replace(before, after)
+            self.assertFalse(check(split, "nvshmem_local_arrival"))
+            self.assertTrue(check(split))
+            self.assertTrue(check(split.replace(after, before), "nvshmem_local_arrival"))
+            self.assertTrue(check(split.replace("nvshmem_local_arrival", "wrong"), "nvshmem_local_arrival"))
+            self.assertTrue(check(split.replace("S16_INTRA_SYNC", "S16_INTER_SPLIT"), "nvshmem_local_arrival"))
+            isolated = [result_record(binary, rank, "S16", 0, "SKIP", 0, "ci_ignore")
+                        for rank in range(ranks)]
+            isolated += [result_record(binary, 0, "S19", 1024, "SKIP"), "=== Final Result: ALL PASS ==="]
+            self.assertFalse(check("\n".join(isolated), "ci_ignore"))
+            self.assertTrue(check("\n".join(isolated)))
+            self.assertTrue(check("\n".join(isolated[1:]), "ci_ignore"))
+            self.assertTrue(check(log, "ci_ignore"))
+            no_peer = "\n".join(isolated).replace("ci_ignore", "no_peer").replace(
+                "ALL PASS", "NO CASES GRADED (all capability-gated SKIP)")
+            self.assertFalse(check(no_peer, "no_peer"))
+            self.assertTrue(check(no_peer, "ci_ignore"))
+
+    def test_single_rail_diagnostic_does_not_skip_inter_sync(self):
+        binary = "test_device_ir_unified_inter"
+        log = result_log(binary, 2, [1024])
+        log += "[rank 0] INTER rail isolation SKIP reason=single_rail\n"
+        self.assertFalse(CHECK.check_results(log, binary, 2, [1024]))
+        inter = result_record(binary, 0, "S16", 0)
+        self.assertIn(inter, log)
+        for status in ("FAIL", "SKIP"):
+            self.assertTrue(CHECK.check_results(
+                log.replace(inter, inter.replace("PASS", status)), binary, 2, [1024]))
+
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_fifo_rejects_non_default_backends_without_blocking_mpi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "include").mkdir()
+            (root / "include/pccl_device.h").touch()
+            (root / "include/nccl_device.h").touch()
+            (root / "include/nccl.h").write_text("#define NCCL_MAJOR 2\n#define NCCL_MINOR 29\n")
+            (root / "lib").mkdir()
+            (root / "lib/libdushmem_device.a").touch()
+            # A previous Default build must not satisfy a vendor FIFO request.
+            binary = root / "build/bin/test_device_api_fifo_publish"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            common = ["make", "-C", str(ROOT / "test/unittest/device_api"),
+                      "COMPILE_KERNEL=1", f"BUILDDIR={root / 'build'}",
+                      f"DEVICE_HOME={root}", f"CCL_HOME={root}", f"SHMEM_HOME={root}"]
+            for platform, backend in (("NVIDIA", "shmem"), ("DU", "shmem"),
+                                      ("NVIDIA", "ccl"), ("PPU", "ccl")):
+                flags = [f"USE_{platform}=1", f"DEVICE_API_BACKEND={backend}"]
+                with self.subTest(flags=flags):
+                    def run(*targets):
+                        return subprocess.run(common + flags + list(targets), text=True,
+                                              capture_output=True, timeout=15,
+                                              env={"PATH": os.environ["PATH"]})
+                    mpi = run("-n", "-B", "mpi")
+                    self.assertEqual(mpi.returncode, 0, mpi.stdout + mpi.stderr)
+                    self.assertNotIn(binary.name, mpi.stdout)
+                    for goal in ("fifo-publish-build", "fifo-publish-test", str(binary)):
+                        result = run(goal)
+                        self.assertNotEqual(result.returncode, 0, goal)
+                        self.assertIn("requires DEVICE_API_BACKEND=default", result.stderr)
+                        self.assertIn("selected " + backend, result.stderr)
 
     def test_fifo_is_limited_to_the_six_default_device_jobs(self):
         script = (CI / "run_unit_test.sh").read_text()
@@ -698,8 +915,25 @@ int main(int argc, char **argv) {
     for (int rank = 0; rank < 4; ++rank) {
       const DeviceApiReporter reporter(argv[1], rank);
       // Repetitions belong inside each case; report only its final grade.
-      for (int caseIndex = 3; caseIndex < argc; ++caseIndex)
-        reporter.report(argv[caseIndex], size, argv[2]);
+      for (int caseIndex = 3; caseIndex < argc; ++caseIndex) {
+        const bool barrier = std::string(argv[caseIndex]).find("S16") == 0;
+        if (!barrier) {
+          reporter.report(argv[caseIndex], size, argv[2]);
+        } else if (size == 1024) {
+          DeviceApiBarrierReporter s16;
+          for (int r = 0; r < 4; ++r) {
+            const bool pass = std::string(argv[2]) == "PASS";
+            s16.record("S16_WORLD_SYNC", r, pass);
+            if (std::string(argv[1]).find("intra") != std::string::npos) {
+              s16.record("S16_INTRA_SYNC", r, pass);
+              s16.record("S16_INTRA_SPLIT", r, pass);
+            } else {
+              s16.record("S16_INTER_SYNC", r, pass);
+            }
+          }
+          s16.finish(argv[1], rank, 4);
+        }
+      }
     }
   }
 }
@@ -722,6 +956,8 @@ int main(int argc, char **argv) {
         first = ["-np", "2", "build/bin/test_device_api_inter", "-b", "1K", "-e", "16M", "-f", "2", "-R", "2"]
         binary, ranks, sizes = CHECK.invocation([*first, ":", *first])
         self.assertEqual((binary, ranks, len(sizes)), ("test_device_api_inter", 4, 15))
+        enflame = ["-np", "2", "test_device_ir_unified_intra_enflame", *first[3:]]
+        self.assertEqual(CHECK.invocation(enflame)[0], "test_device_ir_unified_intra")
         for args in ([], first[:-4], [*first, ":", *first[:-1], "1" , "-b", "2K"],
                      [*first, ":", *["test_device_api_intra" if x.endswith("test_device_api_inter") else x for x in first]],
                      ["-np", "0", *first[2:]], [x if x != "16M" else "1" for x in first]):
@@ -737,7 +973,15 @@ int main(int argc, char **argv) {
             mpi.write_text(f"#!{sys.executable}\n" + '''import os, pathlib, sys
 with open(os.environ["CAPTURE"], "a") as out:
     out.write(os.environ["FLAGCX_CI_TEST_MAX_ATTEMPTS"] + "\\n")
-print(pathlib.Path(os.environ["RESULT_LOG"]).read_text(), end="")
+text = pathlib.Path(os.environ["RESULT_LOG"]).read_text()
+print(text, end="")
+if os.environ["FLAGCX_CI_TEST_MAX_ATTEMPTS"] == "2":
+    directory = pathlib.Path(os.environ["FLAGCX_CI_LOG_DIR"]) / "mpi.test"
+    directory.mkdir(parents=True)
+    (directory / "attempt-1.log").write_text(text)
+    if os.environ["PARTIAL"] == "1":
+        text = "".join(line for line in text.splitlines(True) if "S16_WORLD_SYNC" not in line)
+    (directory / "attempt-2.log").write_text(text)
 sys.exit(int(os.environ.get("MPI_STATUS", "0")))
 ''')
             mpi.chmod(0o755)
@@ -758,6 +1002,18 @@ sys.exit(int(os.environ.get("MPI_STATUS", "0")))
                     self.assertEqual(result.returncode, expected, result.stderr)
                     calls = capture.read_text().splitlines()
                     self.assertEqual(calls, ["1"] * (0 if rounds == 0 else 1 if status or missing else rounds))
+
+            # A complete first attempt must not mask a partial retry.
+            log.write_text(result_log(binary, 4, [1024, 2048]))
+            for partial in (0, 1):
+                env = dict(os.environ, CAPTURE=str(capture), RESULT_LOG=str(log),
+                           FLAGCX_CI_LOG_DIR=str(root / "logs"), PARTIAL=str(partial),
+                           FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_DEVICE_API_CHECK="s16")
+                result = subprocess.run([sys.executable, str(runner), *app, ":", *app],
+                                        env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, partial, result.stderr)
+                if partial:
+                    self.assertIn("S16", result.stderr)
 
     def test_musa_shared_runner_uses_native_programs_and_four_ranks(self):
         source = (CI / "run_unit_test.sh").read_text()

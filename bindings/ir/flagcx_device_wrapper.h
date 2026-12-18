@@ -209,7 +209,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxInterBarrierSessionInit(void *session, const void *coop,
                               const void FLAGCX_IR_GLOBAL_PTR *trans,
                               const void *team, uint32_t index);
-/** @brief Arrive + wait (full sync) at inter-node barrier. */
+/** @brief Synchronize at inter-node barrier. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxInterBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
                               flagcxDevNetFenceLevel fence);
@@ -231,7 +231,7 @@ flagcxInterBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxWorldBarrierSessionInit(
     void *session, const void *coop, flagcxTeamTagWorld tag,
     const void FLAGCX_IR_GLOBAL_PTR *trans, uint32_t index, bool multimem);
-/** @brief Arrive + wait (full sync) at world barrier. */
+/** @brief Synchronize at world barrier. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxWorldBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
                               flagcxDevNetFenceLevel fence);

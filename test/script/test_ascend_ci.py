@@ -25,7 +25,7 @@ class AscendCiTest(unittest.TestCase):
 set -euo pipefail
 source "$1/timeouts.sh"
 for phase in build build-tests preflight import torch-build torch-coverage; do
-  flagcx_ci_run "$phase" /bin/true
+  flagcx_ci_run "$phase" true
 done
 [[ "$FLAGCX_CI_REQUIRE_GTEST_PASS" == 1 ]]
 ''', "bash", str(CI)], env=env, capture_output=True, text=True, timeout=20)
@@ -200,7 +200,7 @@ flagcx_ci_configure_suite "$SUITE"
                    PROJECT_ROOT=str(tmp), SUITE="device_api_unified_ir",
                    FLAGCX_CI_ASCEND_SHMEM="1",
                    FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY="0",
-                   FLAGCX_CI_IGNORE_TEST="{}", MPI_RUNNER=str(mpi),
+                   FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_DEVICE_API_MPI_RUNNER=str(mpi),
                    CAPTURE=str(capture), FAIL_LABEL=failed_label)
         result = subprocess.run(["bash", "-c", command], env=env,
                                 capture_output=True, text=True, timeout=15)

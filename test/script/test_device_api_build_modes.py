@@ -65,7 +65,10 @@ class PerfBackendBuildTest(unittest.TestCase):
             compiler = root / "compiler"
             compiler.write_text("""#!/bin/sh
 set -eu
-while [ "$1" != -o ]; do shift; done
+while [ "$1" != -o ]; do
+  if [ "$1" = -MF ]; then : > "$2"; fi
+  shift
+done
 name=${2##*/}
 echo "$name" >> "$BUILD_LOG"
 echo partial > "$2"
@@ -200,7 +203,8 @@ class DeviceApiBuildModesTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 records = self.records()
                 self.assertEqual(len(records), 4, records)
-                self.assertIn("unit", records[1]["args"])
+                self.assertIn("unit-build", records[1]["args"])
+                self.assertNotIn("unit", records[1]["args"])
                 self.assertIn("run-unit", records[2]["args"])
                 self.assertIn("signal-kernel-test", records[3]["args"])
                 for record in records:
@@ -271,13 +275,15 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
         self.executable(self.tools / "make", 'exec "$REAL_MAKE" "$@"\n')
         for directory in (self.root, suite_dir):
             (directory / "Makefile").write_text(
-                'all mpi kernel:\n'
+                'all mpi kernel fifo-publish-build:\n'
                 '\t@echo "$@ $(origin DEVICE_API_BACKEND) $(DEVICE_API_BACKEND) $(CI_KEEP)" >> "$(BUILD_MODE_LOG)"\n'
                 'mpi: kernel-build\n'
                 'kernel-build:\n'
                 '\t@$(MAKE) kernel\n')
-        self.executable(self.scripts / "run_mpi_with_timeout.sh",
-                        'echo "$@" >> "$MPI_LOG"\n')
+        for runner in ("run_mpi_with_timeout.sh", "run_device_api_checked.py"):
+            self.executable(self.scripts / runner, 'echo "$@" >> "$MPI_LOG"\n')
+        (suite_dir / "build/bin").mkdir(parents=True)
+        self.executable(suite_dir / "build/bin/test_device_api_fifo_publish", 'exit 0\n')
         mpi_log = self.root / "mpi.log"
         for suite in ("device_api", "device_api_unified_ir"):
             for backend in ("default", "shmem", "ccl"):
@@ -302,9 +308,12 @@ flagcx_ci_configure_suite() {
                         MPI_LOG=str(mpi_log),
                         MAKEFLAGS=f"-s -- DEVICE_API_BACKEND={inherited} CI_KEEP=yes")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(self.log.read_text().splitlines(),
-                                     [f"{target} command line {backend} yes"
-                                      for target in ("all", "kernel", "mpi")])
+                    targets = ["all", "kernel", "mpi"]
+                    if entry == "device_api" and backend == "default":
+                        targets.append("fifo-publish-build")
+                    self.assertCountEqual(self.log.read_text().splitlines(),
+                                          [f"{target} command line {backend} yes"
+                                           for target in targets])
                     calls = mpi_log.read_text().splitlines()
                     self.assertTrue(calls)
                     expected = ("1", "0", "asymmetric") if backend == "default" else (

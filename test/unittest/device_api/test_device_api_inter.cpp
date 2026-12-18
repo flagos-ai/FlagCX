@@ -42,6 +42,7 @@
 
 #include "check.h"
 #include "device_api.h"
+#include "device_api_inter_topology.h"
 #include "device_api_report.h"
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
@@ -58,11 +59,6 @@
 #include <unistd.h>
 
 #define DATATYPE flagcxFloat
-
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-extern "C" void flagcxDushmemSyncDeviceState();
-extern "C" void flagcxDushmemFinalizeDeviceState();
-#endif
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -181,16 +177,8 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
 
-  int intraSize = comm->localRanks;
-  int nNodes = 0;
-  if (intraSize > 0 && totalProcs % intraSize == 0)
-    nNodes = totalProcs / intraSize;
-  if (nNodes < 2) {
-    if (proc == 0) {
-      printf("ERROR: inter test requires at least two logical nodes; "
-             "totalRanks=%d intraSize=%d\n",
-             totalProcs, intraSize);
-    }
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank)) {
     return 1;
   }
 
@@ -230,9 +218,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = FLAGCX_DEVICE_CTA_COUNT;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemSyncDeviceState();
-#endif
+  resources.initDeviceState();
 
 #ifdef FLAGCX_TEST_ALLOCATOR_SHMEM
   resources.memAllocator = flagcxMemSHMEM;
@@ -706,9 +692,6 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // One checked cleanup path serves successful and failed runs.
   resources.check(resources.finish());
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemFinalizeDeviceState();
-#endif
   return globalPass ? 0 : 1;
 }
 

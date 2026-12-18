@@ -226,9 +226,9 @@ void launchKernelInterBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                int *devResults, int nIters,
                                flagcxStream_t stream);
 
-// S13: World Barrier — sync + arrive/wait split
+// S13: World Barrier — sync
 void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                               flagcxStream_t stream);
+                               int *result, flagcxStream_t stream);
 
 // S14: AlltoAll (one-sided composite) — put + signal + wait + flush + world
 // barrier
@@ -273,14 +273,16 @@ void launchKernelDevPutSignalWaitIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
     flagcxStream_t stream, unsigned skew, int selectedVariant);
 
-// S16: DevBarrier — INTRA + WORLD
-void launchKernelDevBarrierIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
+// S16 launchers select all four indices (-1) or a single index (0..3).
+// DevBarrier — INTRA + WORLD
+flagcxResult_t
+launchKernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  int *devResult, bool world, int selected,
+                                  flagcxStream_t stream);
 
-// S16: DevBarrierArriveWait — INTRA + WORLD
-void launchKernelDevBarrierArriveWaitIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+// S16: DevBarrierArriveWait — INTRA only
+flagcxResult_t launchKernelDevBarrierArriveWaitIntraS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult, int selected,
     flagcxStream_t stream);
 
 // S18: DevPutValue — INTRA + WORLD
@@ -328,14 +330,10 @@ void launchKernelDevPutSignalWaitInterWorldS(
     flagcxStream_t stream, unsigned skew, int selectedVariant);
 
 // S16: DevBarrier — INTER + WORLD
-void launchKernelDevBarrierInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
-
-// S16: DevBarrierArriveWait — INTER + WORLD
-void launchKernelDevBarrierArriveWaitInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
+flagcxResult_t
+launchKernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  int *devResult, bool world, int selected,
+                                  flagcxStream_t stream);
 
 // S18: DevPutValue — INTER + WORLD
 void launchKernelDevPutValueInterWorldS(

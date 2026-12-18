@@ -397,6 +397,108 @@ void testConcurrentPublish() {
   assert(f.fifo[flagcxFifoIdxData + 2] == 0);
 }
 
+// Four ranks model two nodes with two rails. Only the transport is simulated:
+// the Default barriers publish real FIFO requests and wait on real signal and
+// shadow buffers. The proxy must send each signal to the same rail.
+void testProxyBarriers() {
+  constexpr int ranks = 4, rounds = 16;
+  uint64_t fifo[ranks][2][flagcxFifoIdxData + 3] = {};
+  uint64_t signals[ranks][8] = {}, shadows[ranks][8] = {};
+  uint64_t inbox[ranks][4] = {}, epochs[ranks][2] = {};
+  uint64_t *peers[ranks] = {inbox[0], inbox[1], inbox[2], inbox[3]};
+  uint64_t tickets[rounds][ranks] = {};
+  int entered[rounds] = {};
+  std::thread workers[ranks];
+  using Coop = ThreadApi::CoopThread;
+  using Inter = ThreadApi::Barrier<flagcxTeamTagInter, Coop>;
+  using World = ThreadApi::Barrier<flagcxTeamTagWorld, Coop>;
+  for (auto &pair : fifo)
+    for (auto &queue : pair)
+      queue[flagcxFifoIdxCapacity] = 1;
+
+  for (int rank = 0; rank < ranks; ++rank) {
+    workers[rank] = std::thread([&, rank] {
+      ThreadApi::Comm dc{};
+      dc.nRanks = ranks;
+      dc.rank = rank;
+      dc.intraSize = dc.nTeamRanks = dc.nBarriers = dc.interBarrierCount = 2;
+      dc.intraRank = rank % 2;
+      dc.teamRank = rank / 2;
+      dc.nInterPeers = 1;
+      dc.barrierPeers = peers + (rank / 2) * 2;
+      dc.epochBuffer = epochs[rank];
+      dc.signalBuffer = signals[rank];
+      dc.shadowBuffer = shadows[rank];
+      dc.signalCount = 4;
+      dc.contextCount = 2;
+      for (int c = 0; c < 2; ++c)
+        dc.fifoBuffers[c] = fifo[rank][c];
+      for (int r = 0; r < rounds; ++r) {
+        const int index = r % 2, context = (r / 2) % 2;
+        const bool world = (r / 4) % 2;
+        const int late = (r + r / 4) % ranks;
+        if (rank == late) {
+          while (__atomic_load_n(&entered[r], __ATOMIC_ACQUIRE) < ranks - 1)
+            std::this_thread::yield();
+        }
+        const uint64_t tag = uint64_t(r + 1) << 32;
+        __atomic_store_n(&tickets[r][rank], tag + rank, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&entered[r], 1, __ATOMIC_RELEASE);
+        ThreadApi::Net net(dc, context);
+        if (world) {
+          World(Coop{}, flagcxTeamTagWorld{}, net, dc, index, false, 1).sync();
+        } else {
+          Inter(Coop{}, net, dc, ThreadApi::Team{2, rank / 2, 2}, index, 1)
+              .sync();
+        }
+        for (int peer = 0; peer < ranks; ++peer) {
+          if (!world && peer % 2 != rank % 2)
+            continue;
+          auto actual = __atomic_load_n(&tickets[r][peer], __ATOMIC_ACQUIRE);
+          if (actual != tag + peer)
+            fprintf(stderr,
+                    "rank=%d peer=%d world=%d round=%d index=%d context=%d "
+                    "expected=%" PRIu64 " actual=%" PRIu64 "\n",
+                    rank, peer, world, r, index, context, tag + peer, actual);
+          assert(actual == tag + peer);
+        }
+      }
+    });
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int posted = 0; posted < ranks * rounds;) {
+    assert(std::chrono::steady_clock::now() < deadline);
+    for (int rank = 0; rank < ranks; ++rank) {
+      for (int c = 0; c < 2; ++c) {
+        auto *queue = fifo[rank][c];
+        flagcxDeviceTrigger msg{};
+        auto status = dequeue(queue, &msg);
+        if (status == flagcxInProgress)
+          continue;
+        assert(status == flagcxSuccess &&
+               msg.getPrim() == flagcxDevicePrimSignal);
+        assert(msg.getPeerRank() == unsigned(rank ^ 2));
+        assert(msg.getSignalIdx() < 4 && msg.getSignalValue() == 1);
+        __atomic_fetch_add(&signals[rank ^ 2][4 * c + msg.getSignalIdx()], 1,
+                           __ATOMIC_RELEASE);
+        flagcxFifoReleaseConsumed(queue);
+        __atomic_fetch_add(flagcxFifoControlPtr(queue, flagcxFifoIdxCompleted),
+                           1, __ATOMIC_RELEASE);
+        ++posted;
+      }
+    }
+  }
+  for (auto &worker : workers)
+    worker.join();
+  for (int rank = 0; rank < ranks; ++rank) {
+    for (int slot = 0; slot < 8; ++slot)
+      assert(shadows[rank][slot] == (slot % 2 == rank / 2 ? 0u : 4u));
+    assert(epochs[rank][0] == 4 && epochs[rank][1] == 4);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--inject") == 0) {
     Fixture f;
@@ -419,7 +521,8 @@ int main(int argc, char **argv) {
   testTransfersAndUnchangedPrimitives();
   testCapacityAndRejections();
   testConcurrentPublish();
+  testProxyBarriers();
   std::printf("FIFO v1: 24-bit IDs, 36 contexts, bounds/isolation, %zu-bit "
-              "controls, concurrent publication PASS\n",
+              "controls, concurrent publication and 2x2 barriers PASS\n",
               sizeof(API::CompletionWord) * 8);
 }

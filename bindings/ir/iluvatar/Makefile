@@ -95,36 +95,26 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	$(IR_RUN) $(LLVM_AS) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol[(]" $<; then \
-			echo "Missing public Device IR symbol: $$symbol"; missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
-
-check_ir: $(OPTIMIZED_BC) $(LLVM_IR_FILE)
-	$(OPT) --passes=verify $(OPTIMIZED_BC) -disable-output
-	@if grep -Eq 'PlatformCoop|VTable' $(LLVM_IR_FILE); then \
+check_ir: $(FINAL_BC)
+	$(OPT) --passes=verify $(FINAL_BC) -disable-output
+	@if grep -Eq 'PlatformCoop|VTable' $(FINAL_LL); then \
 		echo "Iluvatar Device IR contains PlatformCoop/vtable state"; exit 1; \
 	fi
-	@if grep -Eq 'call[[:space:]].*%[A-Za-z0-9_.-]+[(]' $(LLVM_IR_FILE); then \
+	@if grep -Eq 'call[[:space:]].*%[A-Za-z0-9_.-]+[(]' $(FINAL_LL); then \
 		echo "Iluvatar Device IR contains an indirect device call"; exit 1; \
 	fi
-	@if ! grep -Eq 'define .*@flagcxCoopAnyInitLanes[(].*i64' $(LLVM_IR_FILE); then \
+	@if ! grep -Eq 'define .*@flagcxCoopAnyInitLanes[(].*i64' $(FINAL_LL); then \
 		echo "Iluvatar lane-mask ABI is not i64"; exit 1; \
 	fi
-	@if ! grep -Eq 'define .*@flagcxDevCommGetRank[(].*addrspace[(]1[)]' $(LLVM_IR_FILE); then \
+	@if ! grep -Eq 'define .*@flagcxDevCommGetRank[(].*addrspace[(]1[)]' $(FINAL_LL); then \
 		echo "Iluvatar comm pointer ABI is not addrspace(1)"; exit 1; \
 	fi
-	@if grep -Eq '(atomicrmw|cmpxchg).*i64' $(LLVM_IR_FILE); then \
+	@if grep -Eq '(atomicrmw|cmpxchg).*i64' $(FINAL_LL); then \
 		echo "Iluvatar Device IR contains unsupported 64-bit RMW"; exit 1; \
 	fi
-	@if $(LLVM_NM) --undefined-only $(OPTIMIZED_BC) | grep -Ev '^[[:space:]]*$$' | grep -q .; then \
+	@if $(LLVM_NM) --undefined-only $(FINAL_BC) | grep -Ev '^[[:space:]]*$$' | grep -q .; then \
 		echo "Iluvatar Device IR contains unresolved external symbols"; \
-		$(LLVM_NM) --undefined-only $(OPTIMIZED_BC); exit 1; \
+		$(LLVM_NM) --undefined-only $(FINAL_BC); exit 1; \
 	fi
 
 llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir

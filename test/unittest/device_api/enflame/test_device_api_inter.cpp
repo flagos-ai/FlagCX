@@ -41,6 +41,7 @@
 
 #include "check.h"
 #include "device_api.h"
+#include "device_api_inter_topology.h"
 #include "device_api_window.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
@@ -173,16 +174,8 @@ int main(int argc, char *argv[]) {
 
   FLAGCXCHECK(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
 
-  int intraSize = comm->localRanks;
-  int nNodes = 0;
-  if (intraSize > 0 && totalProcs % intraSize == 0)
-    nNodes = totalProcs / intraSize;
-  if (nNodes < 2) {
-    if (proc == 0) {
-      printf("ERROR: inter test requires at least two logical nodes; "
-             "totalRanks=%d intraSize=%d\n",
-             totalProcs, intraSize);
-    }
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank)) {
     FLAGCXCHECK(flagcxCommFinalize(comm));
     FLAGCXCHECK(flagcxCommFinalize(comm));
     FLAGCXCHECK(flagcxCommDestroy(comm));

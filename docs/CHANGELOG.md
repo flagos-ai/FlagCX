@@ -1,4 +1,12 @@
 ## Release History
+
+- **Unreleased — Device IR ABI v2 (breaking change)**
+
+  - Rebuild caller code and device bitcode together. Check `FLAGCX_DEVICE_IR_ABI_VERSION` in `flagcx_device_enums.h` when targeting multiple versions.
+  - Only INTRA supports split barriers. In Scalar IR, replace `flagcxInterBarrierArriveS` / `flagcxInterBarrierWaitS` with `flagcxInterBarrierSyncS` and `flagcxWorldBarrierArriveS` / `flagcxWorldBarrierWaitS` with `flagcxWorldBarrierSyncS`.
+  - In Unified IR, use `flagcxDevBarrierSync` for INTER and WORLD. For INTRA, replace `flagcxDevBarrierArrive` and `flagcxDevBarrierWait` with `flagcxDevIntraBarrierArrive` and `flagcxDevIntraBarrierWait` and drop the team argument.
+  - Combine adjacent Release and Acquire calls into an AcqRel sync with the same Net fence. If peers depend on work between the calls, use an explicit notification protocol first. See the [barrier migration guide](../test/unittest/device_api/README.md#barrier-contract-and-migration).
+
 - **[2026/06]** Released [v0.13](https://github.com/flagos-ai/FlagCX/releases/tag/v0.13.0):
 
   - Extends the Device API with symmetric memory, multicast, IR bindings, and an intra-node P2P transport based on the window API.

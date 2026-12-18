@@ -641,7 +641,8 @@ nvshmemGridWait(Coop &coop, nvshmem_team_t team, volatile uint64_t *arrive,
 }
 
 // ============================================================
-// Signal-based split-phase barriers using nvshmemx_signal_op.
+// Grid-wide rendezvous. INTRA arrive collects local CTAs only. The PE
+// barrier runs in wait, so arrive cannot independently notify a peer.
 // ============================================================
 
 // ---- Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> ----
@@ -718,22 +719,6 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
                                              2 * FLAGCX_DEVICE_CTA_COUNT)) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxNvshmemRequireRelaxedFence(fence);
@@ -783,22 +768,6 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
       : _coop(coop), _team(dc.interTeam),
         _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
                                              2 * FLAGCX_DEVICE_CTA_COUNT)) {}
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

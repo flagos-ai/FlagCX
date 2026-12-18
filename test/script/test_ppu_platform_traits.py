@@ -463,25 +463,25 @@ template <typename G> void checkGroup(G group, int size, int rank) {
   checkEvents(0, {0, 1, 2, 3, 4}, size, rank, expected);
   {
     Barrier<PpuPcclBackend, flagcxTeamTagInter, G> b(group, net, comm, team, 0, 3);
-    b.arrive(); b.wait(); b.sync();
+    b.sync();
   }
   checkEvents(1, {0, 3, 4}, size, rank, expected);
   {
     Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
         group, flagcxTeamTagWorld{}, net, comm, 0, false, 3);
-    b.arrive(); b.wait(); b.sync();
+    b.sync();
   }
   checkEvents(2, {0, 3, 4}, size, rank, expected);
   {
     Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
         group, flagcxTeamTagIntra{}, net, comm, 0, false, 0);
-    b.arrive(); b.wait(); b.sync();
+    b.sync();
   }
-  checkEvents(0, {0, 1, 2, 3, 4}, size, rank, expected);
+  checkEvents(0, {0, 3, 4}, size, rank, expected);
   {
     Barrier<PpuPcclBackend, flagcxTeamTagWorld, G> b(
         group, flagcxTeamTagInter{}, net, comm, 0, false, 3);
-    b.arrive(); b.wait(); b.sync();
+    b.sync();
   }
   checkEvents(2, {0, 3, 4}, size, rank, expected);
 }
@@ -493,8 +493,6 @@ int main() {
   {
     Barrier<PpuPcclBackend, flagcxTeamTagIntra, flagcxCoopAny> inactive;
     Barrier<PpuPcclBackend, flagcxTeamTagInter, flagcxCoopAny> noPeers;
-    noPeers.arrive();
-    noPeers.wait();
     noPeers.sync();
   }
   assert(events.empty());
@@ -621,8 +619,13 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/include/flush_completion_kernel.h",
             "test/kernel/include/device_fifo_publish.h",
             "flagcx/include/flagcx_kernel_core.h",
+            "test/kernel/include/device_barrier_probe.h",
             "test/kernel/include/device_launch_status.h",
+            "test/kernel/include/device_ir_barrier.cuh",
+            "test/fixtures/device_api_test_session.hpp",
             "test/kernel/include/device_fifo_publish_kernel.cuh",
+            "test/unittest/device_api/device_api_barrier.h",
+            "test/unittest/device_api/device_api_inter_topology.h",
             "test/kernel/include/gdr_visibility_test.h",
             "test/kernel/include/gdr_visibility_test_kernel.cuh",
             "test/include/device_signal_test.h",

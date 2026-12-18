@@ -28,10 +28,13 @@
 /* ================================================================
  * Device IR ABI
  *
+ * Version 2 removes INTER/WORLD split barriers. Unified split calls
+ * use INTRA-specific entry points without a team argument.
+ *
  * Lane masks are part of the public C++ and LLVM IR interfaces. Keep a
  * fixed-width type so platforms with up to 64 hardware lanes share one ABI.
  * ================================================================ */
-#define FLAGCX_DEVICE_IR_ABI_VERSION 1
+#define FLAGCX_DEVICE_IR_ABI_VERSION 2
 typedef uint64_t flagcxLaneMask_t;
 
 #if defined(__cplusplus)

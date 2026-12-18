@@ -157,6 +157,13 @@ flush-completion-test:
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
 
+.PHONY: barrier-contract-test
+barrier-contract-test: test_barrier_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++14 -pthread -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+		-I$(KERNEL_DIR)/include $< -o $(BINDIR)/test_barrier_contract
+	@$(BINDIR)/test_barrier_contract
+
 # Provider dispatch is host-testable without a GPU or a FlagCX library link.
 PROVIDER_TEST_TARGET := $(BINDIR)/test_default_net_provider
 .PHONY: provider_test
@@ -327,7 +334,7 @@ endif
 
 MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
 
-.PHONY: all unit mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
+.PHONY: all unit unit-build mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
         run-mpi-unified-intra run-mpi-unified-inter run
 
 all: require-compile-kernel unit mpi
@@ -337,8 +344,10 @@ ifeq ($(KERNEL_PLATFORM),ppu)
 $(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
 endif
 
-unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
-      $(SIGNAL_LAYOUT_ASCEND_TARGET) fifo-completion-test
+unit: unit-build fifo-completion-test barrier-contract-test
+
+unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
+      $(SIGNAL_LAYOUT_ASCEND_TARGET)
 
 require-compile-kernel:
 	$(REQUIRE_COMPILE_KERNEL)
@@ -442,8 +451,9 @@ endif
 
 $(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
 $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
-# Recheck the producer after the submake before deciding whether to relink.
-$(DEVICE_API_OBJ):
+# Give Make a recipe so it re-stats the submake's outputs before deciding
+# whether to relink consumers, including when only the IR device link ran.
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ):
 	@test -f $@
 endif
 
@@ -493,10 +503,20 @@ $(UNIT_TARGET): $(UNIT_OBJ)
 	@echo "Linking   $@"
 	@$(HOST_CXX) $(filter-out $(TEST_LINK_DEPS),$^) -o $@ $(FLAGCX_LINK) $(DEVICE_LINK) $(UNIT_RPATH) $(GTEST_LINK)
 
+$(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_inter.o $(OBJDIR)/test_device_api_inter_enflame.o \
+    $(OBJDIR)/test_device_ir_inter_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_inter_topology.h
+
+$(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_barrier.h $(KERNEL_DIR)/include/device_ir.h
+
 # HIPCC treats object files as HIP source when a .cpp input is present in the
 # same link invocation. Compile each test entry point first so links receive
 # object files only. This also keeps the host sources out of device linking.
-$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h ../../fixtures/device_api_test_session.hpp $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
@@ -557,7 +577,8 @@ $(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp dev
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
-$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp device_api_report.h | require-compile-kernel
+$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp \
+    device_api_report.h $(KERNEL_DIR)/include/device_ir.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)

@@ -252,7 +252,7 @@ void launchKernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 }
 
 // ---------------------------------------------------------------------------
-// S9: Intra Barrier Sync Split (Release + read + Acquire)
+// S9: Two full INTRA syncs (Release + read + Acquire)
 // ---------------------------------------------------------------------------
 
 __global__ void kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
@@ -672,27 +672,23 @@ void launchKernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCo
 
 __global__ void kernelInterBarrierStress(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                          int *devResults, int nIters) {
-  int myRank = flagcxDevCommGetRank(devCommPtr);
-
-
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
-    if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
-      devResults[0] = -1; // no net context
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      devResults[FLAGCX_BLOCK_IDX_X] = -1; // no net context
     }
     return;
   }
 
-
-  // Inter barrier loop (aligned with K12:1461-1463)
+  // Inter barrier loop
   for (int i = 0; i < nIters; i++) {
     flagcxInterBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X,
                             flagcxDeviceMemoryOrderAcqRel,
                             flagcxDevNetFenceLevel::Relaxed);
   }
 
-  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
-    devResults[0] = 1; // success (aligned with K12:1466)
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    devResults[FLAGCX_BLOCK_IDX_X] = 1;
   }
 }
 
@@ -1448,44 +1444,23 @@ void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, const void
 // }
 
 // ---------------------------------------------------------------------------
-// S13: WorldBarrierS — sync + arrive/wait split in one kernel
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// S13: WorldBarrierS — sync + arrive/wait split in one kernel
-// Tests world barrier synchronization in both sync and split (arrive/wait) modes.
-// ---------------------------------------------------------------------------
-
-__global__ void kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
-  int myRank = flagcxDevCommGetRank(devCommPtr);
-
-
+// S13: WORLD sync, one verdict per block.
+__global__ void kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                    int *result) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
-  if (!net) {
+  if (!net)
     return;
-  }
-
-
-  // Test sync (aligned with K13:1496)
   flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
                           flagcxDeviceMemoryOrderAcqRel,
                           flagcxDevNetFenceLevel::Relaxed);
-
-
-  // Test arrive + wait (split) (aligned with K13:1499-1500)
-  flagcxWorldBarrierArriveS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                            flagcxDeviceMemoryOrderRelease,
-                            flagcxDevNetFenceLevel::Relaxed);
-
-
-  flagcxWorldBarrierWaitS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderAcquire,
-                          flagcxDevNetFenceLevel::Relaxed);
-
+  if (FLAGCX_THREAD_IDX_X == 0)
+    result[FLAGCX_BLOCK_IDX_X] = 1;
 }
 
-void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, flagcxStream_t stream) {
-  kernelWorldBarrierS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(devCommPtr);
+void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                               int *result, flagcxStream_t stream) {
+  kernelWorldBarrierS<<<FLAGCX_DEVICE_CTA_COUNT, 128, 0, stream->base>>>(
+      devCommPtr, result);
 }
 
 // ---------------------------------------------------------------------------
@@ -1906,78 +1881,7 @@ void launchKernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
       devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
 
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierSync — INTRA + WORLD
-// 2 combos: BLOCK cooperation × 2 teams.
-// Barrier currently supports CTA-scoped cooperation only.
-// ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTRA,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_WORLD,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                        flagcxStream_t stream) {
-  kernelDevBarrierIntraWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
-}
-
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierArrive + flagcxDevBarrierWait — INTRA + WORLD
-// 2 combos: BLOCK cooperation × 2 teams.
-// Barrier currently supports CTA-scoped cooperation only.
-// ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId =
-      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_INTRA, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTRA, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierArriveWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
-  kernelDevBarrierArriveWaitIntraWorldS<<<4, 128, 0,
-                                         stream->base>>>(devCommPtr, devResult);
-}
+#include "device_ir_barrier.cuh"
 
 // ---------------------------------------------------------------------------
 // S20: flagcxDevSignalInc + flagcxDevSignalAdd + flagcxDevWaitSignal +
@@ -3275,79 +3179,8 @@ void launchKernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
       devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
 
-// ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierSync — INTER + WORLD
-// 2 combos: BLOCK cooperation × 2 teams.
-// Barrier currently supports CTA-scoped cooperation only.
-// ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_INTER,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierSync(devCommPtr, FLAGCX_TEAM_WORLD,
-                       /*index=*/FLAGCX_BLOCK_IDX_X, contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-                                       flagcxStream_t stream) {
-  kernelDevBarrierInterWorldS<<<4, 128, 0, stream->base>>>(
-      devCommPtr, devResult);
-}
 
 // ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierArrive + flagcxDevBarrierWait — INTER + WORLD
-// 2 combos: BLOCK cooperation × 2 teams.
-// Barrier currently supports CTA-scoped cooperation only.
-// ---------------------------------------------------------------------------
-__global__ void kernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                      int *result) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId =
-      nContexts > 0 ? FLAGCX_BLOCK_IDX_X % nContexts : 0;
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_INTER, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_INTER, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierArrive(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                         contextId, FLAGCX_COOP_BLOCK,
-                         flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(devCommPtr, FLAGCX_TEAM_WORLD, FLAGCX_BLOCK_IDX_X,
-                       contextId, FLAGCX_COOP_BLOCK,
-                       flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  if (FLAGCX_THREAD_IDX_X == 0) result[FLAGCX_BLOCK_IDX_X] = 1;
-}
-
-void launchKernelDevBarrierArriveWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
-  kernelDevBarrierArriveWaitInterWorldS<<<4, 128, 0,
-                                         stream->base>>>(devCommPtr, devResult);
-}
-
 // ---------------------------------------------------------------------------
 // S20: flagcxDevSignalInc + flagcxDevSignalAdd + flagcxDevWaitSignal +
 //      flagcxDevReadSignal + flagcxDevResetSignal — INTER + WORLD (signal-only)
@@ -4425,8 +4258,10 @@ void launchKernelNetWaitSignalFlushS(const void *devCommPtr,
 void launchKernelInterBarrierS(const void *devCommPtr, int *devResults, int nIters, flagcxStream_t stream) {
   launchKernelInterBarrierS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResults, nIters, stream);
 }
-void launchKernelWorldBarrierS(const void *devCommPtr, flagcxStream_t stream) {
-  launchKernelWorldBarrierS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, stream);
+void launchKernelWorldBarrierS(const void *devCommPtr, int *result,
+                               flagcxStream_t stream) {
+  launchKernelWorldBarrierS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr,
+                            result, stream);
 }
 void launchKernelNetOneSidedAlltoAllS(const void *devCommPtr, const void *sendMemPtr, const void *recvMemPtr, size_t countPerPeer, flagcxStream_t stream) {
   launchKernelNetOneSidedAlltoAllS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, (const void FLAGCX_IR_GLOBAL_PTR *)sendMemPtr, (const void FLAGCX_IR_GLOBAL_PTR *)recvMemPtr, countPerPeer, stream);
@@ -4447,8 +4282,13 @@ void launchKernelDevPutSignalWaitIntraWorldS(
       (const void FLAGCX_IR_GLOBAL_PTR *)srcMemPtr, devResult, bytes, stream,
       skew, selectedVariant);
 }
-void launchKernelDevBarrierIntraWorldS(const void *devCommPtr, int *devResult, flagcxStream_t stream) {
-  launchKernelDevBarrierIntraWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, stream);
+flagcxResult_t launchKernelDevBarrierIntraWorldS(const void *devCommPtr,
+                                                 int *devResult, bool world,
+                                                 int selected,
+                                                 flagcxStream_t stream) {
+  return launchKernelDevBarrierIntraWorldS(
+      (const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, world, selected,
+      stream);
 }
 void launchKernelDevPutInterWorldS(const void *devCommPtr, const void *dstMemPtr, const void *srcMemPtr, int *devResult, size_t bytes, flagcxStream_t stream) {
   launchKernelDevPutInterWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, (const void FLAGCX_IR_GLOBAL_PTR *)dstMemPtr, (const void FLAGCX_IR_GLOBAL_PTR *)srcMemPtr, devResult, bytes, stream);
@@ -4466,8 +4306,13 @@ void launchKernelDevPutSignalWaitInterWorldS(
       (const void FLAGCX_IR_GLOBAL_PTR *)srcMemPtr, devResult, bytes, stream,
       skew, selectedVariant);
 }
-void launchKernelDevBarrierInterWorldS(const void *devCommPtr, int *devResult, flagcxStream_t stream) {
-  launchKernelDevBarrierInterWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, stream);
+flagcxResult_t launchKernelDevBarrierInterWorldS(const void *devCommPtr,
+                                                 int *devResult, bool world,
+                                                 int selected,
+                                                 flagcxStream_t stream) {
+  return launchKernelDevBarrierInterWorldS(
+      (const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, world, selected,
+      stream);
 }
 void launchKernelDevPutRSigIntraWorldS(const void *devCommPtr,
                                        const void *dstMemPtr,
@@ -4567,11 +4412,13 @@ void launchKernelDevSignalShadowFlushInterWorldS(const void *devCommPtr,
   launchKernelDevSignalShadowFlushInterWorldS(
       (const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, stream, skew);
 }
-void launchKernelDevBarrierArriveWaitIntraWorldS(const void *devCommPtr, int *devResult, flagcxStream_t stream) {
-  launchKernelDevBarrierArriveWaitIntraWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, stream);
-}
-void launchKernelDevBarrierArriveWaitInterWorldS(const void *devCommPtr, int *devResult, flagcxStream_t stream) {
-  launchKernelDevBarrierArriveWaitInterWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, stream);
+flagcxResult_t launchKernelDevBarrierArriveWaitIntraS(const void *devCommPtr,
+                                                      int *devResult,
+                                                      int selected,
+                                                      flagcxStream_t stream) {
+  return launchKernelDevBarrierArriveWaitIntraS(
+      (const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, devResult, selected,
+      stream);
 }
 void launchKernelDevTeamResolutionIntraWorldS(const void *devCommPtr, const void *dstMemPtr, const void *srcMemPtr, int *devResult, flagcxStream_t stream) {
   launchKernelDevTeamResolutionIntraWorldS((const void FLAGCX_IR_GLOBAL_PTR *)devCommPtr, (const void FLAGCX_IR_GLOBAL_PTR *)dstMemPtr, (const void FLAGCX_IR_GLOBAL_PTR *)srcMemPtr, devResult, stream);
