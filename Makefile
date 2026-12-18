@@ -634,7 +634,8 @@ $(BUILD_CONFIG_FILE): build_config_force
 $(LIBOBJ) $(DEVOBJ): build_config_force
 endif
 
-$(LIBDIR)/$(TARGET): $(LIBOBJ) $(DEVOBJS) $(MUSA_FATBIN_EXPORT_MAP) p2p_engine_mode_force
+$(LIBDIR)/$(TARGET): $(LIBOBJ) $(DEVOBJS) $(MUSA_FATBIN_EXPORT_MAP) \
+	$(DU_SHMEM_SYMBOL_MAP_FILE) p2p_engine_mode_force
 	@mkdir -p `dirname $@`
 	@mode=$$(test -f $(P2P_ENGINE_MODE_FILE) && sed -n '1p' $(P2P_ENGINE_MODE_FILE)); \
 	  if [ ! -f $@ ] || [ "$$mode" != "$(USE_SHARED_P2P_ENGINE)" ] || \

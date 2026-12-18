@@ -89,7 +89,8 @@ ifeq ($(USE_SHMEM), 1)
   # symbols locally breaks ELF COPY relocations for FlagCX globals used by
   # host tests. The map is applied to the final shared-library host link.
   DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a
-  DU_SHMEM_SYMBOL_MAP := -Wl,--version-script=$(PROJECT_ROOT)/makefiles/du_dushmem.map
+  DU_SHMEM_SYMBOL_MAP_FILE := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))du_dushmem.map)
+  DU_SHMEM_SYMBOL_MAP := -Wl,--version-script=$(DU_SHMEM_SYMBOL_MAP_FILE)
   DEVICE_LINK  += -L$(SHMEM_HOME)/lib -ldushmem_host \
                   $(SHMEM_HOME)/lib/libdushmem_device.a
   # Compile ONLY the dushmem host adaptor — do NOT use a shmem/*.cc wildcard,

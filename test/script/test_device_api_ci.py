@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -77,49 +78,105 @@ $(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC) $(DEVICE_TEST_CONFIG_STAMP)
                 "compile dushmem-3.2.5", "compile dushmem-new-sdk",
             ])
 
-    @unittest.skipUnless(shutil.which("c++") and shutil.which("readelf"),
-                         "C++ compiler and readelf are required")
+    @unittest.skipUnless(shutil.which("c++") and shutil.which("readelf")
+                         and shutil.which("nm") and shutil.which("make"),
+                         "C++, binutils and GNU make are required")
     def test_du_shmem_symbol_map_preserves_flagcx_copy_relocations(self):
-        source = (ROOT / "makefiles/du_dushmem.map").read_text()
-        self.assertIn("dushmemi_*;", source)
-        self.assertIn("dushmemx_*;", source)
-        self.assertNotIn("-Bsymbolic", (ROOT / "makefiles/du.mk").read_text())
+        makefile = ROOT / "Makefile"
+        map_file = ROOT / "makefiles/du_dushmem.map"
+        source = (ROOT / "makefiles/du.mk").read_text()
+        self.assertIn("dushmemi_*;", map_file.read_text())
+        self.assertIn("dushmemx_*;", map_file.read_text())
+        self.assertNotIn("-Bsymbolic", source)
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "library.cpp").write_text(
+            sdk = Path(directory)
+            (sdk / "lib").mkdir()
+            (sdk / "include").mkdir()
+            (sdk / "lib/libdushmem_device.a").touch()
+            (sdk / "lib/libdushmem_host.so.3.2.5").touch()
+            environment = dict(os.environ)
+            environment.pop("PROJECT_ROOT", None)
+            result = subprocess.run(
+                ["make", "-C", str(ROOT), "-pn", "USE_DU=1", "USE_SHMEM=1",
+                 f"SHMEM_HOME={sdk}", "DEVICE_HOME=/opt/dtk", "CCL_HOME=/opt/dtk"],
+                env=environment, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected_map = str(map_file.resolve())
+            self.assertIn(f"DU_SHMEM_SYMBOL_MAP_FILE := {expected_map}", result.stdout)
+            self.assertIn(f"-Wl,--version-script={expected_map}", result.stdout)
+            library_rule = next(
+                line for line in result.stdout.splitlines()
+                if line.startswith(str(ROOT / "build/lib/libflagcx.so") + ":")
+            )
+            self.assertIn(expected_map, library_rule)
+
+            # A link target with the same prerequisite filtering as the top-level
+            # shared-library rule must relink when only the map changes.
+            fixture_map = sdk / "du_dushmem.map"
+            fixture_map.write_text(map_file.read_text())
+            fixture_makefile = sdk / "Makefile"
+            fixture_makefile.write_text(f"""\
+MAP := {fixture_map}
+TARGET := libflagcx.so
+.PHONY: p2p_engine_mode_force
+$(TARGET): $(MAP) p2p_engine_mode_force
+\t@if [ -n "$(filter-out p2p_engine_mode_force,$?)" ]; then echo relink; touch $@; fi
+""")
+            (sdk / "libflagcx.so").touch()
+            future = time.time_ns() + 2_000_000_000
+            os.utime(fixture_map, ns=(future, future))
+            result = subprocess.run(
+                ["make", "--no-print-directory", "-f", str(fixture_makefile), "libflagcx.so"],
+                cwd=sdk, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["relink"])
+
+            (sdk / "library.cpp").write_text(
                 'struct Backend { int value; };\n'
                 'Backend *devApiBackend = nullptr;\n'
                 'extern "C" int dushmemi_device_state = 7;\n'
-                'extern "C" int public_flagcx_api() { return devApiBackend != nullptr; }\n'
+                'extern "C" int public_flagcx_api() { return devApiBackend != nullptr && dushmemi_device_state == 7; }\n'
             )
-            (root / "consumer.cpp").write_text(
+            (sdk / "consumer.cpp").write_text(
                 'struct Backend { int value; };\n'
                 'extern Backend *devApiBackend;\n'
-                'extern "C" int dushmemi_device_state;\n'
                 'extern "C" int public_flagcx_api();\n'
                 'int main() { Backend replacement{1}; devApiBackend = &replacement; '
                 'return public_flagcx_api() == 1 ? 0 : 1; }\n'
             )
-            library = root / "libflagcx_fixture.so"
+            library = sdk / "libflagcx_fixture.so"
             result = subprocess.run(
-                ["c++", "-fPIC", "-shared", str(root / "library.cpp"),
-                 f"-Wl,--version-script={ROOT / 'makefiles/du_dushmem.map'}",
-                 "-o", str(library)], capture_output=True, text=True,
+                ["c++", "-fPIC", "-shared", str(sdk / "library.cpp"),
+                 f"-Wl,--version-script={expected_map}", "-o", str(library)],
+                capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            executable = root / "consumer"
+            dynamic_symbols = subprocess.run(
+                ["nm", "-D", "--defined-only", str(library)],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn("devApiBackend", dynamic_symbols)
+            self.assertNotIn("dushmemi_device_state", dynamic_symbols)
+
+            executable = sdk / "consumer"
             result = subprocess.run(
-                ["c++", str(root / "consumer.cpp"), "-L", str(root), "-lflagcx_fixture",
-                 f"-Wl,-rpath,{root}", "-o", str(executable)],
+                ["c++", str(sdk / "consumer.cpp"), "-L", str(sdk), "-lflagcx_fixture",
+                 f"-Wl,-rpath,{sdk}", "-o", str(executable)],
                 capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             relocations = subprocess.run(
                 ["readelf", "-rW", str(executable)], capture_output=True, text=True,
                 check=True,
-            ).stdout
-            self.assertIn("COPY", relocations)
+            ).stdout.splitlines()
+            self.assertTrue(
+                any("R_X86_64_COPY" in line and "devApiBackend + 0" in line
+                    for line in relocations),
+                relocations,
+            )
             result = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
