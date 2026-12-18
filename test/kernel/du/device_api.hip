@@ -1706,3 +1706,4 @@ using FlushStream = hipStream_t;
 #ifdef FLAGCX_COMM_TRAITS_SHMEM
 #include "shmem_flush_completion.h"
 #endif
+#include "device_fifo_publish_kernel.cuh"

@@ -30,8 +30,19 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 $(OBJDIR)/device_api.o: device_api.cu
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling device_api.cu (Iluvatar/CoreX)"
-	@$(DEVICE_COMPILER) $(COREX_TEST_FLAGS) -o $@ $< $(ALL_INCLUDES) \
+	@rm -f $@.d $@.d.tmp
+	@$(DEVICE_COMPILER) $(COREX_TEST_FLAGS) \
+		-MF $@.d.tmp -MT $@ -o $@ $< $(ALL_INCLUDES) \
 		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@mv -f $@.d.tmp $@.d
+
+# Also upgrade objects built before depfile tracking. Failed compiles leave
+# the depfile absent, so the next invocation retries the producer.
+ifeq ($(wildcard $(OBJDIR)/device_api.o.d),)
+.PHONY: device_api_dep_force
+$(OBJDIR)/device_api.o: device_api_dep_force
+endif
+-include $(OBJDIR)/device_api.o.d
 
 $(OBJDIR)/device_ir.o: device_ir.cu
 	@mkdir -p $(OBJDIR)
@@ -48,4 +59,4 @@ clean:
 $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
     ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
 
-$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: ../include/flush_completion.h ../include/flush_completion_kernel.h
+include ../include/device_kernel_dependencies.mk

@@ -345,6 +345,41 @@ require-compile-kernel:
 
 mpi: require-compile-kernel $(MPI_TARGETS)
 
+# Standalone, single-device test. CI requests this alongside mpi only for
+# the six Default Proxy backends. Never inherit its one-slot FIFO in MPI.
+.PHONY: fifo-publish-build fifo-publish-test
+FIFO_PUBLISH_TARGET := $(BINDIR)/test_device_api_fifo_publish
+FIFO_PUBLISH_OBJ := $(OBJDIR)/test_device_api_fifo_publish.o
+fifo-publish-build: require-compile-kernel $(FIFO_PUBLISH_TARGET)
+
+fifo-publish-test: fifo-publish-build
+	FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1 $(FIFO_PUBLISH_TARGET)
+
+# Track the same FIFO layout and control-word types as the device producer.
+# An old object or an interrupted compilation may have no usable depfile.
+ifeq ($(wildcard $(FIFO_PUBLISH_OBJ).d),)
+.PHONY: fifo_consumer_dep_force
+$(FIFO_PUBLISH_OBJ): fifo_consumer_dep_force
+endif
+
+$(FIFO_PUBLISH_OBJ): test_device_api_fifo_publish.cpp fifo_publish_consumer.h \
+    $(KERNEL_DIR)/include/device_fifo_publish.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/completion_word.h \
+    $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@mkdir -p $(OBJDIR)
+	@echo "Compiling $<"
+	@set -e; rm -f $@.d $@.d.tmp; \
+	    trap 'rm -f $@.d.tmp $@' 0; \
+	    trap 'exit 1' 1 2 3 15; \
+	    $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES) \
+	        -MMD -MP -MF $@.d.tmp -MT $@; \
+	    mv -f $@.d.tmp $@.d; \
+	    trap - 0
+
+$(FIFO_PUBLISH_TARGET): $(FIFO_PUBLISH_OBJ) $(DEVICE_API_OBJ) $(TEST_LINK_DEPS)
+	@mkdir -p $(BINDIR)
+	$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK) -pthread
+
 $(ALL_DEVICE_TEST_TARGETS) $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) \
     $(DLINK_API_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ): | require-compile-kernel
 
@@ -378,7 +413,7 @@ ppu_kernel_check: | require-compile-kernel
 $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
 	@test -f $@
 
-PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
+PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(FIFO_PUBLISH_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
 DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS) ppu_test_config_force,$^)
 device_test_config_quote = '$(subst ','"'"',$(1))'
 PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
@@ -400,6 +435,9 @@ endif
 
 $(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
 $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
+# Recheck the producer after the submake before deciding whether to relink.
+$(DEVICE_API_OBJ):
+	@test -f $@
 endif
 
 ifeq ($(USE_DU), 1)
@@ -773,6 +811,9 @@ $(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)
 .PHONY: ppu_test_config_force
 ifneq ($(PPU_TEST_CONFIG_CHANGED),)
 # 显式重编译和重链接，避免快速配置切换被低精度时间戳遗漏。
-$(PPU_HOST_OBJECTS) $(MPI_TARGETS): ppu_test_config_force
+$(PPU_HOST_OBJECTS) $(MPI_TARGETS) $(FIFO_PUBLISH_TARGET): ppu_test_config_force
 endif
 endif
+
+# Keep the consumer's generated dependencies out of PPU's MAKEFILE_LIST above.
+-include $(FIFO_PUBLISH_OBJ).d

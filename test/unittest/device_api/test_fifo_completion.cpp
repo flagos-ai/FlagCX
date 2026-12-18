@@ -2,31 +2,34 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  ************************************************************************/
 
-#include "device_api/comm_traits.h"
+#include "device_api/platform_traits.h"
+#ifdef FLAGCX_FIFO_TEST_WORD32
+template <>
+struct PlatformCompletionWord<DefaultPlatform> {
+  using type = uint32_t;
+};
+#endif
+#include "device_api/completion_word.h"
 #include "device_api/flagcx_device_internal.h"
 #include "kernel_proxy_completion.h"
 #include "trigger_accessors.inc"
-
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
-#ifdef FLAGCX_FIFO_TEST_WORD32
-struct FifoWord32Platform {};
-template <>
-struct PlatformTraits<FifoWord32Platform> : PlatformTraits<DefaultPlatform> {};
-template <>
-struct PlatformCompletionWord<FifoWord32Platform> {
-  using type = uint32_t;
-};
-using API = CommTraits<DefaultBackend<FifoWord32Platform>>;
-#else
-using API = CommTraits<DefaultBackend<DefaultPlatform>>;
-#endif
+#define TRACE(...) ((void)0)
+#include "fifo_dequeue.inc"
+#undef TRACE
+#include "fifo_publish_consumer.h"
+
+using API = DeviceAPI;
 
 struct flagcxHeteroComm {
   int rank;
@@ -103,13 +106,12 @@ struct Fixture {
   }
   flagcxDeviceTrigger take() {
     assert(fifo[flagcxFifoIdxProduced] == fifo[flagcxFifoIdxConsumed] + 1);
-    flagcxDeviceTrigger trigger = {fifo[flagcxFifoIdxData],
-                                   fifo[flagcxFifoIdxData + 1],
-                                   fifo[flagcxFifoIdxData + 2]};
-    assert(trigger.trd & flagcxDeviceTriggerValidMask);
-    ++fifo[flagcxFifoIdxConsumed];
+    flagcxDeviceTrigger trigger{};
+    assert(dequeue(fifo.data(), &trigger) == flagcxSuccess);
+    assert((trigger.trd & flagcxDeviceTriggerValidMask) == 0);
+    assert(fifo[flagcxFifoIdxData + 2] == 0);
+    flagcxFifoReleaseConsumed(fifo.data());
     ++fifo[flagcxFifoIdxCompleted];
-    fifo[flagcxFifoIdxData + 2] = 0;
     return trigger;
   }
 };
@@ -356,13 +358,68 @@ void testCapacityAndRejections() {
   rejectsProducer([&] { net.enqueueFifoPut(0, 0, 4, 1, 128, 0); });
 }
 
-int main() {
+// Use the production host atomics. Only the platform's device sleep
+// instruction needs a CPU equivalent while the single slot is occupied.
+struct ThreadPlatform {};
+template <>
+struct PlatformTraits<ThreadPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static void spinBackoff(int) { std::this_thread::yield(); }
+  };
+};
+template <>
+struct PlatformCompletionWord<ThreadPlatform>
+    : PlatformCompletionWord<DefaultPlatform> {};
+using ThreadApi = CommTraits<DefaultBackend<ThreadPlatform>>;
+
+void testConcurrentPublish() {
+  Fixture f;
+  FifoPublishResult result{};
+  uint64_t last = 0;
+  for (uint32_t i = 0; i < kFifoPublishRounds; ++i) {
+    const auto entry = fifoPublishPattern(i);
+    assert(!(entry.trd & flagcxDeviceTriggerValidMask));
+    assert((entry.trd >> 32) != (last >> 32));
+    assert(uint32_t(entry.trd) != uint32_t(last));
+    last = entry.trd;
+  }
+
+  std::atomic<bool> failed{false};
+  std::thread producer(
+      [&] { fifoPublishEntries<ThreadApi>(f.fifo.data(), &result); });
+  assert(fifo_test::consume(f.fifo.data(), failed, dequeue));
+  producer.join();
+  assert(result.status == flagcxSuccess && !result.useGda);
+  assert(result.controlBits == API::completionBits);
+  assert(result.published == kFifoPublishRounds);
+  assert(f.fifo[flagcxFifoIdxConsumed] == kFifoPublishRounds);
+  assert(f.fifo[flagcxFifoIdxProduced] == kFifoPublishRounds);
+  assert(f.fifo[flagcxFifoIdxData + 2] == 0);
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--inject") == 0) {
+    Fixture f;
+    std::atomic<bool> failed{false};
+    // Reservation without publication, then a complete but stale entry.
+    f.fifo[flagcxFifoIdxProduced] = 1;
+    assert(!fifo_test::consume(f.fifo.data(), failed, dequeue,
+                               std::chrono::milliseconds(2)));
+    const auto wrong = fifoPublishPattern(1);
+    f.fifo[flagcxFifoIdxData] = wrong.fst;
+    f.fifo[flagcxFifoIdxData + 1] = wrong.snd;
+    f.fifo[flagcxFifoIdxData + 2] = wrong.trd | flagcxDeviceTriggerValidMask;
+    assert(!fifo_test::consume(f.fifo.data(), failed, dequeue));
+    assert(f.fifo[flagcxFifoIdxConsumed] == 0);
+    return 0;
+  }
   static_assert(sizeof(flagcxDeviceTrigger) == 24,
                 "FIFO entry must stay 24 bytes");
   testWireAndContextIsolation();
   testTransfersAndUnchangedPrimitives();
   testCapacityAndRejections();
+  testConcurrentPublish();
   std::printf("FIFO v1: 24-bit IDs, 36 contexts, bounds/isolation, %zu-bit "
-              "controls PASS\n",
+              "controls, concurrent publication PASS\n",
               sizeof(API::CompletionWord) * 8);
 }

@@ -1714,3 +1714,4 @@ __global__ void flagcxIluvatarUnsupportedCoopKernel() {
 
 using FlushStream = cudaStream_t;
 #include "flush_completion_kernel.h"
+#include "device_fifo_publish_kernel.cuh"

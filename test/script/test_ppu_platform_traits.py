@@ -606,6 +606,7 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
         for name in (
             "test/make.inc", "makefiles/ppu.mk", "makefiles/device_api_backend.mk", "test/kernel/Makefile",
             "test/kernel/ppu/Makefile", "test/unittest/device_api/Makefile",
+            "test/kernel/include/device_kernel_dependencies.mk",
         ):
             target = self.project / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -618,6 +619,10 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/include/device_signal_test_layout.h",
             "test/kernel/include/flush_completion.h",
             "test/kernel/include/flush_completion_kernel.h",
+            "test/kernel/include/device_fifo_publish.h",
+            "flagcx/include/flagcx_kernel_core.h",
+            "test/kernel/include/device_launch_status.h",
+            "test/kernel/include/device_fifo_publish_kernel.cuh",
             "test/kernel/include/gdr_visibility_test.h",
             "test/kernel/include/gdr_visibility_test_kernel.cuh",
             "test/include/device_signal_test.h",

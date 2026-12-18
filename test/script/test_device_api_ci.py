@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -396,6 +397,135 @@ int main(int argc, char **argv) {
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(target.read_text(), version)
 
+    @unittest.skipUnless(shutil.which("make") and shutil.which("c++"), "Make and C++ required")
+    def test_fifo_build_tracks_producer_and_consumer_headers(self):
+        for platform in ("NVIDIA", "ILUVATAR", "DU", "METAX", "MUSA", "PPU"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+                self.check_fifo_incremental_build(platform, Path(directory).resolve())
+
+    def check_fifo_incremental_build(self, platform, root):
+        # Use the real parent, dispatcher and platform Makefiles. Provide a
+        # private include tree so changing layout never touches project files.
+        (root / "makefiles").symlink_to(ROOT / "makefiles", target_is_directory=True)
+        (root / "test").mkdir()
+        shutil.copy(ROOT / "test/make.inc", root / "test")
+        api = root / "flagcx/adaptor/include/device_api"
+        api.mkdir(parents=True)
+        (api.parent / "device_utils.h").touch()
+        layout = root / "flagcx/include/flagcx_kernel_core.h"
+        layout.parent.mkdir()
+        layout.write_text("layout_one\n")
+        word = api / "platform_traits.h"
+        word.write_text("word32_one\n" if platform == "ILUVATAR" else "word64_one\n")
+        traits = api / "default_comm_traits.h"
+        gate = api / "fifo_producer_gate.h"
+        traits.write_text('#include "fifo_producer_gate.h"\ntraits_one\n')
+        gate.write_text("gate_one\n")
+        shared = '#include "platform_traits.h"\n#include "../../../include/flagcx_kernel_core.h"\n'
+        (api / "completion_word.h").write_text(shared)
+        host = root / "host.h"
+        host.write_text("host_one\n")
+        (api / "consumer.cpp").write_text(f'#include "{host}"\n#include "completion_word.h"\n')
+        (api / "producer.cpp").write_text('#include "default_comm_traits.h"\n' + shared)
+
+        # Let the real preprocessor generate dependencies from the flags of
+        # each compiler invocation. Carry both versions through the mock link.
+        tool = root / "compiler"
+        tool.write_text(r'''#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "-o" not in args:
+    sys.exit(0)
+root = Path(__file__).parent
+out = Path(args[args.index("-o") + 1])
+with (root / "calls").open("a") as log:
+    log.write(out.name + "\n")
+if out.name in ("device_api.o", "device_api.device.o", "test_device_api_fifo_publish.o"):
+    side = "consumer" if out.name.startswith("test_") else "producer"
+    flags = [a for a in args if a in ("-MMD", "-MP")]
+    for flag in ("-MF", "-MT"):
+        if flag in args:
+            flags.extend([flag, args[args.index(flag) + 1]])
+    # GCC -E defaults to the fixture source basename, unlike the -c builds
+    # used by the device compilers. Reproduce their implicit object target.
+    if side == "producer" and "-MMD" in flags and "-MT" not in flags:
+        flags.extend(["-MT", str(out)])
+    source = root / "flagcx/adaptor/include/device_api" / (side + ".cpp")
+    subprocess.run(["c++", "-E", "-P", *flags, source, "-o", out], check=True)
+    if os.environ.get("FAIL_SIDE") == side:
+        out.write_text("partial")
+        sys.exit(1)
+elif out.name == "test_device_api_fifo_publish":
+    out.write_text(" ".join(Path(a).read_text() for a in args
+                            if a.endswith(("/device_api.o", "/test_device_api_fifo_publish.o"))))
+else:
+    out.touch()
+''')
+        tool.chmod(0o755)
+        build = root / "build"
+        binary = build / "bin/test_device_api_fifo_publish"
+        objects = build / "obj"
+        consumer = "test_device_api_fifo_publish.o"
+        producer = "device_api.o"
+        host_dep = objects / (consumer + ".d")
+        other = "test_device_api_intra.o"
+        cmd = ["make", "--no-print-directory", "-j4", "-C", str(ROOT / "test/unittest/device_api"),
+               "fifo-publish-build", "USE_" + platform + "=1", "DEVICE_API_BACKEND=default",
+               "COMPILE_KERNEL=1", f"BUILDDIR={build}",
+               f"PROJECT_ROOT={root}", f"KERNEL_DIR={ROOT / 'test/kernel'}",
+               f"KERNEL_OBJ_DIR={objects}", f"CXX={tool}", f"DEVICE_COMPILER={tool}",
+               f"MUSA_DEVICE_LD={tool}", f"MUSA_TRAP_HANDLER={tool}"]
+        if platform == "PPU":
+            cmd.append(str(objects / other))
+
+        def run(expected, fail=""):
+            log = root / "calls"
+            log.write_text("")
+            result = subprocess.run(cmd, env={**os.environ, "FAIL_SIDE": fail},
+                                    capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode == 0, not fail, result.stdout + result.stderr)
+            calls = log.read_text().splitlines()
+            tracked = (consumer, producer, binary.name, other)
+            self.assertCountEqual([c for c in calls if c in tracked], expected, calls)
+            if not fail:
+                common = [word.read_text().strip(), layout.read_text().strip()]
+                self.assertEqual(binary.read_text().split(),
+                                 [host.read_text().strip(), *common, gate.read_text().strip(),
+                                  traits.read_text().splitlines()[-1], *common])
+
+        def advance_clock():
+            # GNU Make 3.81 compares timestamps at one-second resolution.
+            time.sleep(max(0, int(binary.stat().st_mtime) + 1.05 - time.time()))
+
+        run([consumer, producer, binary.name] + ([other] if platform == "PPU" else []))
+        (root / "unrelated.h").touch()
+        run([])
+        for header, affected in [(layout, [consumer, producer]), (word, [consumer, producer]),
+                                 (host, [consumer]), (traits, [producer]), (gate, [producer])]:
+            advance_clock()
+            header.write_text(header.read_text().replace("_one", "_two"))
+            run(affected + [binary.name])
+            run([])
+
+        # Upgrade old objects. A failed compiler may leave both outputs behind.
+        cases = [(host_dep, consumer, "consumer", host)]
+        if platform in ("NVIDIA", "ILUVATAR"):
+            cases.append((objects / "device_api.o.d", producer, "producer", gate))
+        for dep, obj, side, header in cases:
+            advance_clock()
+            dep.unlink()
+            run([obj, binary.name])
+            run([])
+            advance_clock()
+            header.write_text(header.read_text().replace("_two", "_three"))
+            run([obj], fail=side)
+            self.assertFalse(dep.exists())
+            if side == "consumer":
+                self.assertFalse(Path(str(dep) + ".tmp").exists())
+            run([obj, binary.name])
+            run([])
+
     @unittest.skipUnless(shutil.which("make"), "GNU make is required")
     def test_shmem_kernel_pairs_share_coordinator_under_parallel_make(self):
         source = (ROOT / "test/unittest/device_api/Makefile").read_text()
@@ -498,6 +628,20 @@ flagcx_ci_prepare device_api
                     self.assertTrue(CHECK.check_results(bad, binary, 2, [1024]))
             self.assertTrue(CHECK.check_results(
                 skipped + f"[rank 0] {case} operation: FAIL\n", binary, 2, [1024]))
+
+    def test_fifo_is_limited_to_the_six_default_device_jobs(self):
+        script = (CI / "run_unit_test.sh").read_text()
+        function = script[script.index("flagcx_ci_fifo_publish_enabled() {"):
+                          script.index("build_suite() {")]
+        for platform in ("cuda", "hygon", "iluvatar", "metax", "mthreads", "ppu",
+                         "ascend", "kunlunxin", "enflame"):
+            for suite in ("device_api", "device_api_host", "device_api_shmem",
+                          "device_api_unified_ir", "device_api_unified_ir_shmem"):
+                result = subprocess.run(["bash", "-eu", "-c", function + "\nflagcx_ci_fifo_publish_enabled"],
+                                        env={**os.environ, "SUITE": suite,
+                                             "platform_from_script": platform})
+                enabled = suite == "device_api" and platform not in ("ascend", "kunlunxin", "enflame")
+                self.assertEqual(result.returncode, 0 if enabled else 1, (platform, suite))
 
     def test_missing_size_cannot_be_masked_by_another_size(self):
         for binary, cases in CHECK.REQUIRED.items():
@@ -618,6 +762,7 @@ sys.exit(int(os.environ.get("MPI_STATUS", "0")))
         source = (CI / "run_unit_test.sh").read_text()
         functions = source[source.index("flagcx_ci_backend() {"):
                            source.index("if ! declare -p FLAGCX_CI_IBUC_ENV")]
+        functions += source[source.index("flagcx_ci_fifo_publish_enabled() {"):source.index("build_suite() {")]
         functions += source[source.index("flagcx_ci_device_api_intra_only() {"):source.index("run_suite() {")]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -642,6 +787,13 @@ flagcx_ci_configure_suite "$SUITE"
 MPI_RUNNER=/must-not-run
 FLAGCX_CI_DEVICE_API_MPI_RUNNER=$MOCK_MPI
 SET_ENV_SCRIPT=mthreads.sh
+platform_from_script=mthreads
+TEST_RUNNER=mock_fifo
+mock_fifo() {
+  [[ "$1" == env && "$2" == FLAGCX_GDA_ENABLE=0 && "$3" == FLAGCX_KERNEL_FIFO_CAPACITY=1 ]]
+  [[ "$4" == */test_device_api_fifo_publish && ! -s "$CAPTURE" ]]
+  echo fifo-publish
+}
 ''' + functions + '\nrun_' + suite
                         env = {k: v for k, v in os.environ.items()
                                if k not in ("FLAGCX_CI_DEVICE_API_ROUNDS", "UNIFIED_IR_NP")}
@@ -650,6 +802,7 @@ SET_ENV_SCRIPT=mthreads.sh
                                    CAPTURE=str(capture), FLAGCX_CI_MUSA_DEVICES=",".join(map(str, range(count))))
                         result = subprocess.run(["bash", "-c", command], env=env, text=True, capture_output=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.count("fifo-publish"), int(suite == "device_api"))
                         calls = [json.loads(line) for line in capture.read_text().splitlines()]
                         self.assertEqual(len(calls), 4)
                         binaries = []

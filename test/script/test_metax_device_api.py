@@ -468,8 +468,8 @@ if [[ "$FLAGCX_CI_MPI_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
 ''')
             executable(scripts / "run_with_timeout.sh", r'''
 printf '%s|%s\n' "$FLAGCX_CI_TEST_LABEL" "$*" >> "$METAX_TEST_LOG"
-if [[ "$FLAGCX_CI_TEST_LABEL" == "device_api_host unit tests" &&
-      "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
+if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
+if [[ "$FLAGCX_CI_TEST_LABEL" == "Default Proxy FIFO publication" ]]; then exit 0; fi
 exec "$@"
 ''')
             env_script = directory / "metax.sh"
@@ -493,7 +493,8 @@ exec "$@"
                 environment.pop(key, None)
             host_labels = {"device_api_host unit tests"}
             cases = [
-                ("device_api", "", {"device_api intra", "device_api inter",
+                ("device_api", "Default Proxy FIFO publication", {"Default Proxy FIFO publication"}),
+                ("device_api", "", {"Default Proxy FIFO publication", "device_api intra", "device_api inter",
                                       "device IR intra", "device IR inter"}),
                 ("device_api_host", "", host_labels),
                 ("device_api_host", "device_api_host unit tests", host_labels),
@@ -523,6 +524,14 @@ exec "$@"
                             self.assertIn("COMPILE_KERNEL=" + (
                                 "0" if suite == "device_api_host" else "1"), arguments)
                             self.assertIn("DEVICE_API_BACKEND=default", arguments)
+                    fifo = [args for label, args in records if label == "Default Proxy FIFO publication"]
+                    self.assertEqual(len(fifo), int(suite == "device_api"))
+                    if fifo:
+                        self.assertIn("FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1", fifo[0])
+                        self.assertTrue(fifo[0].endswith("/test_device_api_fifo_publish"))
+                        self.assertTrue(any("fifo-publish-build" in args for _, args in records))
+                        if failed_label:
+                            self.assertNotIn("device_api intra", labels)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records
                                      if label == "unified IR intra")
