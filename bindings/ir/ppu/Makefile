@@ -173,3 +173,22 @@ IR_COMPILER := $(PPU_CLANG)
 IR_COMPILE_FLAGS := $(CLANG_FLAGS)
 IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk
+
+# The SDK driver resolves __ppukernel_* builtins before emitting optimized BC.
+# The plain clang -emit-llvm path used by the generic library does not.
+.PHONY: ppu_bulk
+ppu_bulk: bulk.cu bulk_ir.h bulk_symbols.txt
+	@test '$(PPU_BITCODE_ARCH)' = ppu001 || { echo 'ppu_bulk requires ppu_10'; exit 1; }
+	@mkdir -p $(LIBDIR)
+	@tmp=$$(mktemp -d $(LIBDIR)/.ppu-bulk.XXXXXXXX); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(PPU_LLVM_BIN)/hgcc -x hg -arch=ppu_10 -std=c++17 -rdc=true -c bulk.cu \
+	  -D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG) $(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES) \
+	  -keep -keep-dir "$$tmp" -o "$$tmp/bulk.o"; \
+	$(LLVM_DIS) "$$tmp"/*-opt-ppu001.bc -o "$$tmp/bulk.ll"; \
+	sed -E 's/ "target-(cpu|features)"="[^"]*"//g' "$$tmp/bulk.ll" > "$$tmp/inline.ll"; \
+	while read -r sym; do grep -Eq "^define .*@$$sym\\(" "$$tmp/inline.ll" || exit 1; done < bulk_symbols.txt; \
+	grep -Fq '@llvm.ppu.remote.store.bulk.ncp.b32x4' "$$tmp/inline.ll"; \
+	$(LLVM_AS) "$$tmp/inline.ll" -o "$$tmp/bulk.bc"; \
+	$(OPT) --passes=verify "$$tmp/bulk.bc" -disable-output; \
+	mv "$$tmp/bulk.bc" $(LIBDIR)/libflagcx_ppu_bulk.bc
