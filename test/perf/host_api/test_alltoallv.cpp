@@ -76,6 +76,10 @@ static void dataInitFn(PerfContext &ctx, size_t size, size_t count) {
   size_t perPeer = count / ctx.totalProcs;
   AlltoallvData *d = (AlltoallvData *)ctx.userData;
   computeCounts(ctx, perPeer);
+  ctx.sendcounts = d->hSendcounts;
+  ctx.recvcounts = d->hRecvcounts;
+  ctx.sdispls = d->hSdispls;
+  ctx.rdispls = d->hRdispls;
 
   memset(ctx.hello, 0, size);
   for (int i = 0; i < ctx.totalProcs; i++) {
@@ -128,7 +132,7 @@ static void postIterFn(PerfContext &ctx, size_t size, size_t count) {
 
 int main(int argc, char *argv[]) {
   PerfContext ctx;
-  perfSetup(ctx, argc, argv);
+  perfSetup(ctx, argc, argv, nullptr, "alltoallv");
 
   AlltoallvData data;
   data.hSendcounts = (size_t *)malloc(ctx.totalProcs * sizeof(size_t));

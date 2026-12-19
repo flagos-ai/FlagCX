@@ -50,7 +50,7 @@ static void postIterFn(PerfContext &ctx, size_t size, size_t count) {
 
 int main(int argc, char *argv[]) {
   PerfContext ctx;
-  perfSetup(ctx, argc, argv);
+  perfSetup(ctx, argc, argv, nullptr, "alltoall");
   perfWarmup(ctx, collFn);
   perfBenchmarkLoop(ctx, collFn, bwFactorFn, dataInitFn, postIterFn, false);
   perfTeardown(ctx);
