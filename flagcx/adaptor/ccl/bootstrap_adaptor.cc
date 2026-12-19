@@ -362,6 +362,8 @@ struct flagcxCCLAdaptor bootstrapAdaptor = {
     bootstrapAdaptorGroupStart, bootstrapAdaptorGroupEnd,
     // Device API
     bootstrapAdaptorDevCommReqsInit, bootstrapAdaptorDevCommCreate,
-    bootstrapAdaptorDevCommDestroy};
+    bootstrapAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_BOOTSTRAP_ADAPTOR

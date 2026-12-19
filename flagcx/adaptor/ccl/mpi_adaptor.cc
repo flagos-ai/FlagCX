@@ -474,6 +474,8 @@ struct flagcxCCLAdaptor mpiAdaptor = {
     mpiAdaptorGroupStart, mpiAdaptorGroupEnd,
     // Device API
     mpiAdaptorDevCommReqsInit, mpiAdaptorDevCommCreate,
-    mpiAdaptorDevCommDestroy};
+    mpiAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_MPI_ADAPTOR

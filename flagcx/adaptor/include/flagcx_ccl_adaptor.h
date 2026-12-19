@@ -38,7 +38,7 @@ typedef flagcxInnerUniqueId *flagcxInnerUniqueId_t;
 //         allReduce, reduceScatter, allGather, alltoAll, alltoAllv,
 //         send, recv, groupStart, groupEnd
 //   latest — v1 + devCommReqsInit, devCommCreate, devCommDestroy
-//            (Device API host-side management)
+//            (Device API host-side management), optional commGetName
 struct flagcxCCLAdaptor_v1 {
   const char *name;
   // Basic functions
@@ -123,7 +123,7 @@ struct flagcxCCLAdaptor_v1 {
   flagcxResult_t (*groupEnd)();
 };
 
-// Latest version — extends v1 with Device API host-side management pointers.
+// Latest version — extends v1 with Device API management and optional queries.
 // All v1 fields must stay layout-compatible (same order, same offsets).
 struct flagcxCCLAdaptor_latest {
   const char *name;
@@ -215,13 +215,16 @@ struct flagcxCCLAdaptor_latest {
                                   flagcxInnerDevComm_t *devComm);
   flagcxResult_t (*devCommDestroy)(flagcxInnerComm_t comm,
                                    flagcxInnerDevComm_t devComm);
+
+  // Optional native communicator-name query; NULL on upgraded v1 plugins.
+  flagcxResult_t (*commGetName)(flagcxInnerComm_t comm, char *name,
+                                size_t capacity);
 };
 
 #define flagcxCCLAdaptor flagcxCCLAdaptor_latest
 
 // Upgrade a v1 plugin struct to latest in-place into dst.
-// Fields added beyond v1 (devCommReqsInit, devCommCreate, devCommDestroy) are
-// zeroed (NULL).
+// All fields added beyond v1 are zeroed (NULL).
 static inline void
 flagcxCCLAdaptorUpgradeV1(const struct flagcxCCLAdaptor_v1 *src,
                           struct flagcxCCLAdaptor_latest *dst) {
@@ -229,7 +232,16 @@ flagcxCCLAdaptorUpgradeV1(const struct flagcxCCLAdaptor_v1 *src,
   memcpy(dst, src, sizeof(struct flagcxCCLAdaptor_v1));
 }
 
-// Versioned export symbol names
+static inline flagcxResult_t
+flagcxCCLAdaptorUnsupportedCommGetName(flagcxInnerComm_t comm, char *name,
+                                       size_t capacity) {
+  (void)comm;
+  (void)name;
+  (void)capacity;
+  return flagcxNotSupported;
+}
+
+// Versioned export symbol name
 #define FLAGCX_CCL_ADAPTOR_PLUGIN_SYMBOL_V1 flagcxCCLAdaptorPlugin_v1
 
 #ifdef __cplusplus

@@ -358,6 +358,8 @@ struct flagcxCCLAdaptor musa_mcclAdaptor = {
     mcclAdaptorGroupStart, mcclAdaptorGroupEnd,
     // Device API
     mcclAdaptorDevCommReqsInit, mcclAdaptorDevCommCreate,
-    mcclAdaptorDevCommDestroy};
+    mcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_MUSA_ADAPTOR

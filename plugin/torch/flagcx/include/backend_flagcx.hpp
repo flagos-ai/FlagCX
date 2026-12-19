@@ -322,7 +322,7 @@ public:
 protected:
   flagcxStream_t getStreamByIndex(int streamId);
   std::unique_ptr<flagcxEvent> &getEventByIndex(int eventId);
-  void initComm(at::Device dev);
+  void initComm(at::Device dev, bool groupedP2p = false);
   void initComm();
   void syncStream(at::Device device, int index = 0);
   void groupStart();
@@ -332,7 +332,6 @@ protected:
   int nDevs_;
   int deviceId_;
   int status_; // 0: allocated, 1: initialized
-  uint64_t activeGroupCounter_;
   std::unordered_map<int, flagcxStream_t> flagcxStreams_;
   std::unordered_map<int, std::unique_ptr<flagcxEvent>> flagcxEvents_;
   flagcxDeviceHandle_t devHandle_ = nullptr;
@@ -352,16 +351,16 @@ protected:
   // flagcxStreams_ stored a pointer to it, so different stream ids aliased the
   // same storage.
   std::unordered_map<int, aclrtStream> aclStreams_;
-  // Set while any coalesced P2P batch is open, so that getStreamByIndex()
-  // keeps returning the stream the batch started on.
-  bool coalescedStreamPinned_ = false;
 #endif
+  // Keep the Torch identity of the submission stream while a group is open.
+  std::optional<c10::Stream> coalescedStream_;
 
   // Heterogeneous P2P uses the process-group communicator. Homogeneous P2P
   // uses dedicated pair communicators so that only the two peers need to
   // participate in communicator initialization.
   bool usePairComm_ = true;
   flagcxPairComms pairComms_;
+  void stopTensorReaper() noexcept;
   void retainFailedShutdown();
   struct ShutdownState;
   std::shared_ptr<ShutdownState> shutdownState_;
@@ -403,9 +402,25 @@ protected:
     bool groupOpen = false;
     bool mayHaveSubmitted = false;
     int deviceId = -1;
+    std::optional<at::Device> device;
     std::optional<inflightTensorIter> batch;
   };
   heteroCoalesceCtx heteroCoalesce_;
+  struct collectiveCoalesceCtx {
+    bool active = false;
+    bool groupOpen = false;
+    bool mayHaveSubmitted = false;
+    int deviceId = -1;
+    std::optional<at::Device> device;
+    std::optional<inflightTensorIter> batch;
+  };
+  collectiveCoalesceCtx collectiveCoalesce_;
+  // Ordinary collectives submit immediately inside a device-bound Torch group.
+  std::vector<c10::Storage> immediateStorages_;
+  c10::intrusive_ptr<Work> immediateBarrier_;
+  bool isCoalescing() const noexcept {
+    return pairCoalesce_.active || heteroCoalesce_.active;
+  }
   inflightTensorIter prepareTensorBatch(int deviceId, flagcxStream_t stream);
   void checkSubmissionHealthy();
   void runTensorReaper() noexcept;
@@ -413,6 +428,10 @@ protected:
   void finishTensorBatch(inflightTensorIter batch);
   void finishTensorBatchOnError(inflightTensorIter batch,
                                 bool mayHaveSubmitted) noexcept;
+  void publishWorkFuture(const c10::intrusive_ptr<flagcxWork> &work,
+                         flagcxStream_t stream, at::Device device,
+                         c10::IValue value,
+                         const std::vector<c10::Storage> &storages);
   class retainedTensorBatch {
   public:
     retainedTensorBatch(flagcxBackend &backend, int deviceId,
@@ -422,6 +441,9 @@ protected:
     retainedTensorBatch &operator=(const retainedTensorBatch &) = delete;
     void add(const at::Tensor &tensor);
     void add(const std::vector<at::Tensor> &tensors);
+    const std::vector<c10::Storage> &storages() const noexcept {
+      return batch_->storages;
+    }
     void markSubmitted() noexcept { mayHaveSubmitted_ = true; }
     void finish();
 
@@ -431,8 +453,10 @@ protected:
     bool mayHaveSubmitted_ = false;
     bool finished_ = false;
   };
+  flagcxStream_t ensureCollectiveCoalesce(at::Device device);
   void abortPairCoalescing() noexcept;
   void abortHeteroCoalescing() noexcept;
+  void abortCollectiveCoalescing() noexcept;
   flagcxComm_t getOrCreatePairComm(int peer);
 
 private:

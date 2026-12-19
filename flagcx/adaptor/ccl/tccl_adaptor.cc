@@ -435,6 +435,8 @@ struct flagcxCCLAdaptor tcclAdaptor = {
     tcclAdaptorGroupStart, tcclAdaptorGroupEnd,
     // Device API
     tcclAdaptorDevCommReqsInit, tcclAdaptorDevCommCreate,
-    tcclAdaptorDevCommDestroy};
+    tcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_TSM_ADAPTOR

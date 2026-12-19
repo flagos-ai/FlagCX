@@ -538,6 +538,8 @@ struct flagcxCCLAdaptor glooAdaptor = {
     glooAdaptorGroupStart, glooAdaptorGroupEnd,
     // Device API
     glooAdaptorDevCommReqsInit, glooAdaptorDevCommCreate,
-    glooAdaptorDevCommDestroy};
+    glooAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_GLOO_ADAPTOR

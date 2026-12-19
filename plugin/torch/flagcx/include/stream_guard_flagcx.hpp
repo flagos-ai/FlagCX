@@ -5,7 +5,11 @@
  ************************************************************************/
 #pragma once
 
+#include "event_flagcx.hpp"
 #include "flagcx.h"
+
+#include <c10/core/StreamGuard.h>
+#include <optional>
 
 #ifdef FLAGCX_TORCH_BACKEND_FLAGOS
 #if !defined(USE_ASCEND_ADAPTOR) && !defined(USE_ENFLAME_ADAPTOR) &&           \
@@ -282,5 +286,39 @@ private:
   torchpt::PTPUStream guard_;
 #endif
 };
+
+// Publish on the communication stream, or on a Torch stream ordered after
+// its completion event when the backend cannot wrap the native stream.
+template <typename Fn>
+void onFlagcxCompletionStream(flagcxStream_t stream, int deviceId,
+                              [[maybe_unused]] const std::optional<c10::Stream>
+                                  &pinnedStream,
+                              [[maybe_unused]] flagcxEvent &event, Fn publish) {
+#if defined(USE_ASCEND_ADAPTOR) && !defined(FLAGCX_TORCH_BACKEND_FLAGOS)
+  // An external ACL wrapper does not have the original Torch stream's task
+  // queue. Use the managed stream that supplied this native handle.
+  auto current = c10_npu::getCurrentNPUStream(deviceId);
+  auto submission = pinnedStream ? c10_npu::NPUStream(*pinnedStream) : current;
+  if (submission.device_index() == deviceId &&
+      submission.stream(false) == *reinterpret_cast<aclrtStream *>(stream)) {
+    c10::StreamGuard guard(submission.unwrap());
+    publish();
+    return;
+  }
+  auto bridge = c10_npu::getNPUStreamFromPool(deviceId);
+  if (bridge == current) {
+    bridge = c10_npu::getNPUStreamFromPool(deviceId);
+  }
+  c10::StreamGuard guard(bridge.unwrap());
+  event.block(deviceId);
+#else
+  flagcxStreamGuard guard(stream, deviceId);
+#if defined(USE_SUNRISE_ADAPTOR)
+  // torch_ptpu's guard uses a pool stream instead of wrapping native streams.
+  event.block(deviceId);
+#endif
+#endif
+  publish();
+}
 
 } // namespace c10d
