@@ -160,6 +160,7 @@ ignore_entries = selected.flat_map do |entry|
     (value.is_a?(Array) ? value : [value]).map do |item|
       next unless item.is_a?(Hash)
       name = item["name"] || item["test"] || item["phase"] || item["suite"] || section
+      name = "#{item["mode"]}/#{Array(item["operations"]).join(",")}" if section == "perf"
       {"platform" => entry.fetch("platform"), "kind" => section}.merge(item).merge(
         "name" => name,
         "reason" => item["reason"] || "configured platform exclusion"
@@ -181,7 +182,9 @@ plan = {
   "event" => event_name,
   "level" => level,
   "status" => plan_status,
-  "blocked" => [],
+  "blocked" => ignore_entries.select do |item|
+    planned_groups.include?("performance") && item["kind"] == "perf" && item["status"] == "BLOCKED"
+  end,
   "platforms" => selected.map { |entry| entry.fetch("platform") },
   "unit_suites" => unit_suites,
   "planned_groups" => planned_groups,
@@ -232,7 +235,10 @@ if summary_path && !summary_path.empty?
     summary.puts
     summary.puts "### Blocked work"
     summary.puts
-    summary.puts "- None. If a workload is unavailable at runtime, record it as blocked and continue other planned tests."
+    summary.puts "- None" if plan["blocked"].empty?
+    plan["blocked"].each do |item|
+      summary.puts "- **#{item["platform"]}/perf/#{item["name"]}** #{item["reason"]}"
+    end
   end
 end
 

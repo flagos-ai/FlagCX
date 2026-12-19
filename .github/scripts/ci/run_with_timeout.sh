@@ -12,8 +12,21 @@ diagnostics_after="${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-auto}"
 log_root="${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flagcx-ci-attempts}"
 safe_label=$(printf '%s' "$test_label" | tr -c 'A-Za-z0-9_.-' '_')
 
+attempts_dir=
+retry_report=
+if [[ "${1:-}" == --isolate-attempts || "${1:-}" == --defer-retry-report ]]; then
+  if [[ -z "${2:-}" ]]; then
+    echo "$1 requires a path" >&2
+    exit 2
+  fi
+  case "$1" in
+    --isolate-attempts) attempts_dir=$2 ;;
+    --defer-retry-report) retry_report=$2 ;;
+  esac
+  shift 2
+fi
 if [[ $# -eq 0 ]]; then
-  echo "Usage: $0 <command> [arguments...]" >&2
+  echo "Usage: $0 [--isolate-attempts DIR | --defer-retry-report FILE] <command> [arguments...]" >&2
   exit 2
 fi
 if [[ "$max_attempts" != 1 && "$max_attempts" != 2 ]]; then
@@ -25,8 +38,12 @@ if ! command -v timeout >/dev/null 2>&1; then
   exit 1
 fi
 mkdir -p "$log_root"
-log_dir=$(mktemp -d "$log_root/$safe_label.XXXXXX")
-chmod 755 "$log_dir"
+if [[ -n "$attempts_dir" ]]; then
+  mkdir "$attempts_dir"
+else
+  log_dir=$(mktemp -d "$log_root/$safe_label.XXXXXX")
+  chmod 755 "$log_dir"
+fi
 
 active_pid=
 diagnostic_pid=
@@ -100,11 +117,25 @@ trap cleanup_workload EXIT
 trap 'cancel_workload 130' INT
 trap 'cancel_workload 143' TERM
 
+# Callers can bind the attempt and deadline logs to the same invocation.
+attempt_context=${FLAGCX_CI_ATTEMPT_CONTEXT:-}
+unset FLAGCX_CI_ATTEMPT_CONTEXT
+
 attempt=1
 while ((attempt <= max_attempts)); do
-  timeout_info=$(flagcx_ci_limit_timeout "$test_timeout" details) || {
+  if [[ -n "$attempts_dir" ]]; then log_dir=$attempts_dir; fi
+  checked_at=$(flagcx_ci_now)
+  deadline_record="checked_at=$checked_at workload=${FLAGCX_CI_WORKLOAD_DEADLINE:--}"
+  deadline_record+=" suite=${FLAGCX_CI_TEST_DEADLINE:--} mode=${FLAGCX_CI_MODE_DEADLINE:--}"
+  timeout_info=$(flagcx_ci_limit_timeout "$test_timeout" details "$checked_at") || {
     status=$?
     if [[ "$status" == 124 ]]; then
+      if [[ -n "$attempt_context" ]]; then
+        marker="$log_dir/budget-exhausted-$attempt.log"
+        printf 'status=NOT_RUN reason=budget_exhausted source=%s %s %s\n' \
+          "$timeout_info" "$deadline_record" "$attempt_context" >"$marker.tmp"
+        mv "$marker.tmp" "$marker"
+      fi
       echo "$test_label: $timeout_info cumulative budget exhausted; invocation not run" >&2
     else
       echo "$test_label: invalid timeout or deadline; invocation not run" >&2
@@ -112,11 +143,35 @@ while ((attempt <= max_attempts)); do
     exit "$status"
   }
   read -r effective_timeout timeout_source <<< "$timeout_info"
-  attempt_log="$log_dir/attempt-$attempt.log"
-  watchdog_log="$log_dir/watchdog-attempt-$attempt.log"
+  log_index=$attempt
+  if [[ -n "$attempts_dir" ]]; then
+    # A separate mount holds one local watchdog and its workload logs.
+    export FLAGCX_CI_LOG_DIR="$attempts_dir/attempt-$attempt"
+    mkdir "$FLAGCX_CI_LOG_DIR"
+    log_dir=$(mktemp -d "$FLAGCX_CI_LOG_DIR/$safe_label.XXXXXX")
+    chmod 755 "$log_dir"
+    log_index=1
+    echo "$attempt" >"$attempts_dir/last-attempt"
+    echo "$test_label attempt $attempt logs: $FLAGCX_CI_LOG_DIR"
+  fi
+  printf -v timeout_record 'configured=%s effective=%s source=%s kill_after=%s' \
+    "$test_timeout" "$effective_timeout" "$timeout_source" "$test_kill_after"
+  if [[ -n "${FLAGCX_CI_WORKLOAD_DEADLINE:-}${FLAGCX_CI_TEST_DEADLINE:-}${FLAGCX_CI_MODE_DEADLINE:-}" ]]; then
+    timeout_record+=" $deadline_record"
+  fi
+  if [[ -n "$attempt_context" ]]; then
+    timeout_record+=" $attempt_context"
+    printf '%s\n' "$timeout_record" >"$log_dir/timeout.log"
+  fi
+  attempt_log="$log_dir/attempt-$log_index.log"
+  if ((attempt == 1)); then first_log=$attempt_log; fi
+  watchdog_log="$log_dir/watchdog-attempt-$log_index.log"
   echo "Starting $test_label (attempt $attempt/$max_attempts, timeout=$test_timeout, kill-after=$test_kill_after, effective-timeout=$effective_timeout, limit-source=$timeout_source)"
   exec {log_fd}> >(tee "$attempt_log")
   log_pid=$!
+  if [[ -n "$attempt_context" ]]; then
+    printf '[ATTEMPT] %s\n' "$attempt_context" >&"$log_fd"
+  fi
   # Preserve heredoc input for Python preflights launched in the background.
   exec {input_fd}<&0
   # Only timeout writes to watchdog_log. The child keeps both output streams
@@ -151,20 +206,19 @@ while ((attempt <= max_attempts)); do
   fi
   if [[ "$status" == 0 ]]; then
     if ((attempt > 1)); then
-      echo "::warning title=Flaky CI test::$test_label passed on retry $((attempt - 1))"
-      echo "$test_label passed on retry $((attempt - 1)); classify as flaky"
-      if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-        {
-          echo "### Flaky CI test"
-          echo "- **Test:** $test_label"
-          echo "- **Result:** passed on retry $((attempt - 1))"
-          printf '%s\n' "- **First attempt log:** $log_dir/attempt-1.log"
-        } >> "$GITHUB_STEP_SUMMARY"
+      if [[ -n "$retry_report" ]]; then
+        # The caller still needs to validate the command's output.
+        printf '%s %s\n' "$((attempt - 1))" "$first_log" >"$retry_report"
+      else
+        flagcx_ci_report_retry "$test_label" "$((attempt - 1))" "$first_log"
       fi
     fi
     exit 0
   fi
   if [[ ( "$status" == 124 || "$status" == 137 ) && -s "$watchdog_log" ]]; then
+    # GNU timeout also logs signals forwarded during cancellation. Leave a
+    # separate confirmation only after wait reports the watchdog exit status.
+    printf '%s\n' "$timeout_record" >"$log_dir/timeout-expired-$log_index.log" || echo "Could not save watchdog evidence" >&2
     echo "$test_label watchdog expired on attempt $attempt (effective-timeout=$effective_timeout, limit-source=$timeout_source, configured-timeout=$test_timeout)" >&2
   elif [[ "$status" == 124 || "$status" == 137 ]]; then
     echo "$test_label command exited with status=$status; this invocation's watchdog did not expire" >&2

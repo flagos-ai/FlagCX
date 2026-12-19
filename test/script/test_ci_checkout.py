@@ -28,6 +28,7 @@ class CheckoutWorkflowTest(unittest.TestCase):
         self.assertSetEqual(
             {(filename, name) for filename, name, _ in jobs},
             {
+                ("test.yml", "perf-test-enflame"),
                 ("unit_tests_common.yml", "unit_test"),
                 ("unit_tests_common.yml", "unit_test_enflame"),
                 ("unit_tests_common.yml", "kunlunxin_unit_test"),
