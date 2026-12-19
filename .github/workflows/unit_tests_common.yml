@@ -210,19 +210,28 @@ jobs:
       - name: Install Git for repository checkout
         shell: bash
         run: |
-          git_version="$(git --version 2>/dev/null | sed -E 's/.* ([0-9]+)\.([0-9]+).*/\1 \2/')"
-          read -r git_major git_minor <<< "$git_version"
-          if [[ -z "$git_version" ]] || ((git_major < 2 || (git_major == 2 && git_minor < 18))); then
-            if command -v dnf >/dev/null 2>&1; then
+          # This runs before checkout, so repository helpers are not available yet.
+          git_version_supported() {
+            local version
+            version=$(git --version 2>/dev/null) || return 1
+            [[ "$version" =~ ^git[[:space:]]version[[:space:]]([0-9]+)\.([0-9]+) ]] || return 1
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 18) ))
+          }
+          if ! git_version_supported; then
+            if command -v apt-get >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y git
+            elif command -v dnf >/dev/null 2>&1; then
               dnf install -y git
             elif command -v yum >/dev/null 2>&1; then
               yum install -y git
             else
-              echo "Git is missing and no supported package manager is available" >&2
+              echo "Git 2.18+ required and no supported package manager is available" >&2
               exit 1
             fi
+            git_version_supported || { echo "Git 2.18+ required after installation" >&2; exit 1; }
           fi
-          git version
+          git --version
       - name: Checkout code
         id: checkout
         uses: actions/checkout@v7
