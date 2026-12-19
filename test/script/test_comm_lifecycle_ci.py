@@ -78,15 +78,23 @@ if os.getenv('TEST_XML_MODE') == 'fail':
                        "-np", "4" if experimental else "2", str(binary), "--gtest_filter=" + selected]
             if strict_umask:
                 command = ["bash", "-c", 'umask 077; exec "$@"', "bash"] + command
+            summary = root / "summary.md"
             result = subprocess.run(
                 command,
-                env={**os.environ, "FLAGCX_CI_MPIRUN": str(launcher),
+                env={**os.environ, "FLAGCX_CI_MPIRUN": str(launcher), "GITHUB_STEP_SUMMARY": str(summary),
                      "FLAGCX_CI_LOG_DIR": str(root / "logs"),
                      "FLAGCX_CI_TEST_DIAGNOSTICS_AFTER": "off",
                      "FLAGCX_CI_TEST_MAX_ATTEMPTS": "2" if retry else "1",
                      "GTEST_FILTER": inherited, "TEST_XML_MODE": mode},
                 text=True, capture_output=True, timeout=20,
             )
+            report = summary.read_text() if summary.exists() else ""
+            recovered = retry and result.returncode == 0
+            self.assertEqual("passed on retry" in result.stdout, recovered)
+            self.assertEqual("passed on retry" in report, recovered)
+            if recovered:
+                first_log, = (root / "logs").glob("*/attempt-1.log")
+                self.assertIn(f"First attempt log:** {first_log}", report)
             if strict_umask:
                 kind = "runner-experimental" if experimental else "runner-lifecycle"
                 reports = list((root / "logs" / kind).glob("results.*/attempt-*/rank-*.xml"))
@@ -114,8 +122,6 @@ if os.getenv('TEST_XML_MODE') == 'fail':
                     result = self.run_wrapper(mode, selected="FlagCXCollTest.FinalizeThenDestroy",
                                               experimental=experimental, strict_umask=True, retry=True)
                     self.assertEqual(result.returncode, expected, result.stderr)
-                    if expected == 0:
-                        self.assertIn("passed on retry", result.stdout)
 
     def test_experimental_requires_all_selected_cases_on_four_ranks(self):
         case = "FlagCXCollTest.FinalizeThenDestroy"

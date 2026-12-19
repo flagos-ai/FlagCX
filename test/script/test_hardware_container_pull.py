@@ -51,6 +51,27 @@ if sys.argv[1] == 'pull':
         sys.exit(17)
 elif sys.argv[1:3] == ['container', 'run']:
     (root / 'workload-started').touch()
+    if os.environ.get('TEST_PERF_PLAN'):
+        assert 'FLAGCX_CI_IGNORE_TEST' in sys.argv
+        os.environ.pop('FLAGCX_CI_CONFIG_DIR', None)
+        mount = next(arg for arg in sys.argv if arg.endswith(':/ci-logs'))
+        assert mount == os.environ['FLAGCX_CI_LOG_DIR'] + ':/ci-logs'
+        command = [sys.executable, '-B', os.environ['TEST_PERF_PLAN'], 'cuda']
+        if 'TEST_FIRST_FAILURE' not in os.environ:
+            os.execv(sys.executable, command)
+        logs = pathlib.Path(os.environ['FLAGCX_CI_LOG_DIR'])
+        first = logs.name == 'attempt-1'
+        failure = os.environ['TEST_FIRST_FAILURE']
+        if first and failure == 'before':
+            sys.exit(17)
+        status = subprocess.call(command)
+        if status:
+            sys.exit(status)
+        if first and failure == 'partial':
+            report = logs / 'perf/cuda/homo/default/allgather/rank-0.jsonl'
+            report.parent.mkdir(parents=True)
+            report.write_text('partial')
+        sys.exit(17 if first and failure else int(os.environ['WORKLOAD_STATUS']))
     if os.environ.get('WORKLOAD_SIGNAL'):
         # The direct parent is GNU timeout, not the container launcher.
         os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']),
@@ -99,7 +120,10 @@ class HardwareContainerPullTest(unittest.TestCase):
                 FLAGCX_CI_SET_ENV=".github/scripts/set_env/cuda.sh",
                 FLAGCX_CI_LOG_DIR=str(log_directory or root / "logs"),
                 GITHUB_STEP_SUMMARY=str(root / "summary.md"),
+                GITHUB_OUTPUT=str(root / "output"),
             )
+            environment.pop("FLAGCX_CI_IGNORE_TEST", None)
+            environment.pop("FLAGCX_CI_CONFIG_DIR", None)
             environment.update(environment_overrides or {})
             workload_args = [workload, "device_api"] if workload == "unittest" else [workload]
             if workload_deadline is not None:
@@ -114,7 +138,7 @@ class HardwareContainerPullTest(unittest.TestCase):
             )
             calls = [
                 json.loads(line)
-                for line in (root / "calls.jsonl").read_text().splitlines()
+                for path in root.glob("calls.jsonl") for line in path.read_text().splitlines()
             ]
             logs = {
                 path.name: path.read_text()
@@ -127,19 +151,140 @@ class HardwareContainerPullTest(unittest.TestCase):
         controls = {"FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES": "128M"}
         controls.update({f"FLAGCX_CI_{name}_SLICED_AR_MAX_BYTES": "32M"
                          for name in ("CUDA", "HYGON", "PPU", "MUSA", "METAX")})
+        timeouts = dict(FLAGCX_CI_PERF_TIMEOUT="20m", FLAGCX_CI_PERF_MODE_BUDGET="22m",
+                        FLAGCX_CI_MPI_KILL_AFTER="8s", FLAGCX_CI_TEST_KILL_AFTER="12s")
         for workload in ("unittest", "perf", "perf-test-experimental"):
             with self.subTest(workload=workload):
                 result, calls, logs, summary = self.run_container(
-                    workload=workload, environment_overrides=controls)
+                    workload=workload, environment_overrides={**controls, **timeouts})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(sum(call[:2] == ["docker", "pull"] for call in calls), 1)
                 runs = [call for call in calls if call[:3] == ["docker", "container", "run"]]
                 self.assertEqual(len(runs), 1)
+                for name in ("FLAGCX_CI_CHECKOUT_SHA", "FLAGCX_CI_REQUESTED_REF",
+                             "FLAGCX_CI_RUNNER_IP", "FLAGCX_CI_IP_SOURCE"):
+                    self.assertEqual(name in runs[0], workload == "perf")
+                for name, value in timeouts.items():
+                    self.assertEqual(f"{name}={value}" in runs[0], workload == "perf")
                 for name in controls:
                     self.assertEqual(name in runs[0], workload == "perf-test-experimental")
                 self.assertFalse(any(call[0] == "sleep" for call in calls))
                 self.assertEqual(len(logs), 1)
                 self.assertIn("succeeded on attempt 1/3", summary)
+
+    def test_perf_publishes_host_address_even_if_image_pull_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(GITHUB_OUTPUT=str(output), GITHUB_ACTIONS="true", RUNNER_NAME="192.0.2.31",
+                       FLAGCX_CI_RUNNER_IP="")
+            result, calls, _, _ = self.run_container(errors=["unauthorized"], workload="perf",
+                                                     environment_overrides=env)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertFalse(any(call[:3] == ["docker", "container", "run"] for call in calls))
+            self.assertEqual(output.read_text().splitlines(), ["runner_ip=192.0.2.31", "ip_source=runner-name"])
+
+    def test_local_perf_passes_selected_config_as_json(self):
+        with tempfile.TemporaryDirectory(prefix="custom perf ") as tmp:
+            root = Path(tmp)
+            policy = {"perf": [
+                dict(mode="hybrid", operations=["*"], status="BLOCKED", reason="no hardware",
+                     evidence="fixture", restore_when="available"),
+                dict(mode="homo", operations=["sendrecv"], status="TEMP_SKIP", reason="test",
+                     evidence="fixture", restore_when="fixed", owner="test", expires="2099-01-01")]}
+            (root / "cuda.yml").write_text(json.dumps({"ignore_test": policy}))
+            env = dict(FLAGCX_CI_CONFIG_DIR=tmp, FLAGCX_CI_RUNNER_IP="192.0.2.31", GITHUB_ACTIONS="false",
+                       FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
+                       TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
+            for name, expected in (("custom", 11), ("explicit", 0)):
+                if name == "explicit":
+                    env["FLAGCX_CI_IGNORE_TEST"] = "{}"
+                logs = root / name
+                result, _, _, _ = self.run_container(workload="perf", log_directory=logs, environment_overrides=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                cases = json.loads((logs / "perf/cuda/plan.json").read_text())["cases"]
+                self.assertEqual(sum(bool(c["exclusion"]) for c in cases.values()), expected)
+
+    def test_invalid_perf_config_stops_before_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(FLAGCX_CI_CONFIG_DIR=tmp, FLAGCX_CI_RUNNER_IP="192.0.2.31")
+            for raw, yaml in ((None, None), (None, "{"), (None, "ignore_test: []"),
+                              (None, "ignore_test: {perf: [invalid]}"), ("", "{}"), ("{", "{}")):
+                with self.subTest(raw=raw, yaml=yaml):
+                    if yaml is not None:
+                        (Path(tmp) / "cuda.yml").write_text(yaml)
+                    if raw is not None:
+                        env["FLAGCX_CI_IGNORE_TEST"] = raw
+                    result, calls, _, _ = self.run_container(workload="perf", environment_overrides=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("docker", [call[0] for call in calls])
+
+    def test_local_perf_uses_new_log_roots_but_rejects_explicit_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(RUNNER_TEMP=tmp, FLAGCX_CI_LOG_DIR="", GITHUB_ACTIONS="false",
+                       FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
+                       FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_RUNNER_IP="192.0.2.30",
+                       TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
+            roots = []
+            for _ in range(2):
+                result, calls, _, _ = self.run_container(workload="perf", environment_overrides=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                run = next(c for c in calls if c[:3] == ["docker", "container", "run"])
+                directory = Path(next(a for a in run if a.endswith(":/ci-logs")).split(":")[0])
+                self.assertEqual(directory.parent, Path(tmp).resolve() / "flagcx-ci-attempts")
+                self.assertIn(f"Perf results directory: {directory}", result.stdout)
+                self.assertTrue(list(directory.glob("*/attempt-1.log")))
+                roots.append(directory)
+            self.assertNotEqual(*roots)
+            for directory in roots:
+                self.assertTrue((directory / "perf/cuda/plan.json").is_file())
+            env["FLAGCX_CI_LOG_DIR"] = str(roots[0])
+            evidence = roots[0] / "perf/cuda/plan.json"
+            original = evidence.read_bytes()
+            result, _, _, _ = self.run_container(workload="perf", environment_overrides=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FileExistsError", result.stdout + result.stderr)
+            self.assertEqual(evidence.read_bytes(), original)
+
+    def test_manual_perf_retries_isolate_containers_and_keep_first_evidence(self):
+        for failure, status in (("", 0), ("before", 0), ("partial", 0), ("after", 23)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(prefix="perf retry ") as tmp:
+                logs = Path(tmp).resolve()
+                env = dict(GITHUB_ACTIONS="false", FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
+                           FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_IGNORE_TEST="{}",
+                           FLAGCX_CI_RUNNER_IP="192.0.2.30", TEST_FIRST_FAILURE=failure,
+                           TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
+                result, calls, _, summary = self.run_container(
+                    workload="perf", log_directory=logs, workload_status=status, environment_overrides=env)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                runs = [c for c in calls if c[:3] == ["docker", "container", "run"]]
+                count = 2 if failure else 1
+                self.assertEqual(len(runs), count)
+                attempts = logs / "cuda-perf-attempts"
+                self.assertEqual((attempts / "last-attempt").read_text().strip(), str(count))
+                deadlines = set()
+                for number, run in enumerate(runs, 1):
+                    child = attempts / f"attempt-{number}"
+                    self.assertIn(f"{child}:/ci-logs", run)
+                    self.assertIn("FLAGCX_CI_TEST_MAX_ATTEMPTS=1", run)
+                    deadlines.add(next(v for v in run if v.startswith("FLAGCX_CI_WORKLOAD_DEADLINE=")))
+                    self.assertEqual(len(list(child.glob("cuda_container.*/attempt-1.log"))), 1)
+                self.assertEqual(len(deadlines), 1)
+                first = attempts / "attempt-1/perf/cuda"
+                second = attempts / "attempt-2/perf/cuda"
+                self.assertEqual((second / "plan.json").exists(), bool(failure))
+                if failure and not status:
+                    self.assertIn("passed on retry 1", summary)
+                    self.assertIn(str(next((attempts / "attempt-1").glob("cuda_container.*/attempt-1.log"))), summary)
+                if failure == "partial":
+                    self.assertNotEqual(json.loads((first / "plan.json").read_text())["plan_id"],
+                                        json.loads((second / "plan.json").read_text())["plan_id"])
+                    self.assertEqual(next(first.rglob("rank-0.jsonl")).read_text(), "partial")
+                    self.assertFalse(list(second.rglob("rank-*.jsonl")))
+                    again, calls, _, _ = self.run_container(workload="perf", log_directory=logs,
+                                                           environment_overrides=env)
+                    self.assertNotEqual(again.returncode, 0)
+                    self.assertIn("Refusing to reuse existing perf attempts", again.stderr)
+                    self.assertFalse(any(call[0] == "docker" for call in calls))
 
     def test_observed_harbor_timeout_retries_and_preserves_the_failure_log(self):
         result, calls, logs, summary = self.run_container([REGISTRY_TIMEOUT])
@@ -268,6 +413,12 @@ class HardwareContainerPullTest(unittest.TestCase):
                                      for c in calls), 1)
                 self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
                 self.assertNotIn("watchdog expired", result.stderr)
+
+    def test_cancelled_manual_perf_does_not_retry(self):
+        result, calls, _, _ = self.run_container(
+            workload="perf", workload_signal="TERM", environment_overrides={"FLAGCX_CI_TEST_MAX_ATTEMPTS": "2"})
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertEqual(sum(c[:3] == ["docker", "container", "run"] for c in calls), 1)
 
     def test_workspace_and_ancestor_log_roots_are_rejected(self):
         for path in (REPO_ROOT, REPO_ROOT.parent, Path("/")):

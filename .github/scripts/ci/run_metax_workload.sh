@@ -32,19 +32,8 @@ case "$workload" in
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
       USE_METAX=1 MPI_HOME="$MPI_HOME" CCL_HOME=/opt/maca
 
-    export FLAGCX_CI_PERF_PLATFORM=MetaX
-    # Collect all operation results while preserving a failing suite status.
-    export FLAGCX_CI_PERF_CONTINUE_ON_FAILURE=1
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    perf_result=0
-    if ! MCCL_DEBUG=TRACE MCCL_DEBUG_SUBSYS=ALL \
-      "$project_root/.github/scripts/ci/run_host_perf_suite.sh" homogeneous "$perf_bin"; then
-      perf_result=1
-    fi
-    if ! "$project_root/.github/scripts/ci/run_host_perf_suite.sh" heterogeneous "$perf_bin"; then
-      perf_result=1
-    fi
-    exit "$perf_result"
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     export CUDA_VISIBLE_DEVICES=$MACA_VISIBLE_DEVICES

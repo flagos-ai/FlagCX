@@ -36,31 +36,9 @@ case "$workload" in
     build_flagcx DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1
     flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" --jobs="$(nproc)" \
       "${FLAGCX_CI_TEST_MAKE_ARGS[@]}" DEVICE_API_BACKEND=shmem
-    export FLAGCX_CI_PERF_PLATFORM=KunlunXin
     export XPU_VISIBLE_DEVICES="$FLAGCX_CI_KUNLUNXIN_DEVICES"
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    perf_status=0
-    for operation in allreduce alltoall; do
-      FLAGCX_CI_MPI_LABEL="KunlunXin documented perf: $operation" \
-        "$project_root/.github/scripts/ci/run_mpi_with_timeout.sh" \
-        -np 4 --allow-run-as-root \
-        -x LD_LIBRARY_PATH -x XPU_VISIBLE_DEVICES \
-        "$perf_bin/perf_$operation" -b 1M -e 1G -f 2 -n 5 -w 2 || perf_status=1
-    done
-    "$project_root/.github/scripts/ci/run_host_perf_suite.sh" homogeneous "$perf_bin" \
-      -x LD_LIBRARY_PATH -x XPU_VISIBLE_DEVICES || perf_status=1
-    hetero_skip_reason=$(python3 "$project_root/.github/scripts/ci/ignore_test.py" \
-      phase perf heterogeneous)
-    if [[ -n "$hetero_skip_reason" ]]; then
-      echo "::warning title=KunlunXin heterogeneous perf skipped::$hetero_skip_reason"
-      if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-        echo "- **KunlunXin heterogeneous perf skipped:** $hetero_skip_reason" >> "$GITHUB_STEP_SUMMARY"
-      fi
-    else
-      "$project_root/.github/scripts/ci/run_host_perf_suite.sh" heterogeneous "$perf_bin" \
-        -x LD_LIBRARY_PATH -x XPU_VISIBLE_DEVICES || perf_status=1
-    fi
-    exit "$perf_status"
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     # Keep Torch, XRE and FlagCX on the same physical four-XPU group. The

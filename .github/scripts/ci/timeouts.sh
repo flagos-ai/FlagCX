@@ -24,8 +24,26 @@ fi
 : "${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:=20m}"
 : "${FLAGCX_CI_PERF_TIMEOUT:=15m}"
 : "${FLAGCX_CI_PERF_MODE_BUDGET:=25m}"
+: "${FLAGCX_CI_MPI_KILL_AFTER:=30s}"
+: "${FLAGCX_CI_TEST_KILL_AFTER:=30s}"
 export FLAGCX_CI_TEST_TIMEOUT FLAGCX_CI_MPI_TIMEOUT
+export FLAGCX_CI_PERF_TIMEOUT FLAGCX_CI_PERF_MODE_BUDGET
+export FLAGCX_CI_MPI_KILL_AFTER FLAGCX_CI_TEST_KILL_AFTER
 export FLAGCX_CI_RUNNER_PER_TEST_TIMEOUT FLAGCX_CI_RUNNER_STAGE_BUDGET
+
+flagcx_ci_workload_limit() {
+  local limit=60m
+  case "$1" in
+    unittest) if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then limit=45m; fi ;;
+    perf)
+      case "$2" in
+        ascend|kunlunxin) limit=155m ;;
+        *) limit=130m ;;
+      esac
+      ;;
+  esac
+  printf '%s\n' "${FLAGCX_CI_WORKLOAD_TIMEOUT:-$limit}"
+}
 
 flagcx_ci_seconds() {
   awk -v duration="$1" 'BEGIN {
@@ -58,7 +76,7 @@ flagcx_ci_start_budget() {
 flagcx_ci_limit_timeout() {
   local seconds
   seconds=$(flagcx_ci_seconds "$1") || return 2
-  awk -v seconds="$seconds" -v now="$(flagcx_ci_now)" -v details="${2:-}" \
+  awk -v seconds="$seconds" -v now="${3:-$(flagcx_ci_now)}" -v details="${2:-}" \
     -v workload="${FLAGCX_CI_WORKLOAD_DEADLINE:-}" \
     -v suite="${FLAGCX_CI_TEST_DEADLINE:-}" \
     -v mode="${FLAGCX_CI_MODE_DEADLINE:-}" \
@@ -84,6 +102,20 @@ flagcx_ci_limit_timeout() {
       printf "%.6fs", seconds;
       if (details == "details") printf " %s", source;
     }'
+}
+
+flagcx_ci_report_retry() {
+  local test_label=$1 retry=$2 first_log=$3
+  echo "::warning title=Flaky CI test::$test_label passed on retry $retry"
+  echo "$test_label passed on retry $retry; classify as flaky"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    {
+      echo "### Flaky CI test"
+      echo "- **Test:** $test_label"
+      echo "- **Result:** passed on retry $retry"
+      printf '%s\n' "- **First attempt log:** $first_log"
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
 }
 
 flagcx_ci_run() {

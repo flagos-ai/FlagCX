@@ -419,64 +419,10 @@ if label == os.environ["FAIL_LABEL"]:
             self.assertIn(f"-u {variable}", default_runner)
         self.assertNotIn("-u FLAGCX_VMM_ENABLE", default_runner)
 
-    def test_ppu_perf_uses_supported_collectives_for_each_runner(self):
-        ppu_source = (
-            REPO_ROOT / ".github/scripts/ci/run_ppu_workload.sh"
-        ).read_text()
-        source = (
-            REPO_ROOT / ".github/scripts/ci/run_host_perf_suite.sh"
-        ).read_text()
-        homogeneous_operations = (
-            "alltoall",
-            "alltoallv",
-            "sendrecv",
-            "allreduce",
-            "allgather",
-            "reducescatter",
-            "broadcast",
-            "gather",
-            "scatter",
-            "reduce",
-        )
-        heterogeneous_operations = (
-            "alltoall",
-            "alltoallv",
-            "sendrecv",
-            "allgather",
-            "broadcast",
-            "gather",
-            "scatter",
-        )
-
-        homogeneous_suite = source[source.index("homogeneous)\n"):]
-        homogeneous_suite = homogeneous_suite[:homogeneous_suite.index(";;")]
-        heterogeneous_suite = source[source.index("heterogeneous)\n"):]
-        heterogeneous_suite = heterogeneous_suite[:heterogeneous_suite.index(";;")]
-        for operation in homogeneous_operations:
-            self.assertIn(operation, homogeneous_suite)
-        for operation in heterogeneous_operations:
-            self.assertIn(operation, heterogeneous_suite)
-        for operation in ("allreduce", "reducescatter", "reduce"):
-            self.assertNotIn(operation, heterogeneous_suite)
-        self.assertIn('"$perf_runner" homogeneous "$perf_bin"', ppu_source)
-        self.assertIn('"$perf_runner" heterogeneous "$perf_bin"', ppu_source)
-        self.assertIn("FLAGCX_USE_HETERO_COMM=1", source)
-        self.assertIn("FLAGCX_P2P_TRANSPORT=accl", ppu_source)
-
-        self.assertIn("FLAGCX_MEM_ENABLE=1", heterogeneous_suite)
-        self.assertNotIn("FLAGCX_CLUSTER_SPLIT_LIST", heterogeneous_suite)
-
-        clean_mode = source[source.index("clean_mode_env=("):]
-        clean_mode = clean_mode[:clean_mode.index("mpi_args=(")]
-        for variable in (
-            "FLAGCX_USE_HETERO_COMM",
-            "FLAGCX_CLUSTER_SPLIT_LIST",
-            "FLAGCX_MEM_ENABLE",
-            "FLAGCX_VMM_ENABLE",
-            "FLAGCX_P2P_TRANSPORT",
-            "FLAGCX_P2P_DISABLE",
-        ):
-            self.assertIn(f"-u {variable}", clean_mode)
+    def test_ppu_perf_uses_shared_modes(self):
+        handler = (REPO_ROOT / ".github/scripts/ci/run_ppu_workload.sh").read_text()
+        self.assertIn("run_perf_modes.sh", handler)
+        self.assertIn("USE_PPU=1 USE_ACCL_BAREX=1", handler)
 
     def test_ppu_torch_heterogeneous_mode_uses_hybrid_runner(self):
         source = (
@@ -505,7 +451,7 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn("ppu perf", perf_workflow)
         self.assertIn("perf-test-experimental-ppu:", perf_workflow)
         self.assertIn("ppu perf-test-experimental", perf_workflow)
-        self.assertIn("PPU_EXPERIMENTAL_RESULT:", perf_workflow)
+        self.assertIn("PERF_NEEDS:", perf_workflow)
         self.assertIn("torch-api-test-ppu:", torch_workflow)
         self.assertIn("name: torch-api-test (ppu)", torch_workflow)
         self.assertIn("run_hardware_container.sh\"", torch_workflow)

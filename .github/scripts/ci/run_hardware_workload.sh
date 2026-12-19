@@ -14,13 +14,23 @@ suite=$4
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 export FLAGCX_CI_PLATFORM="$platform"
 source "$project_root/.github/scripts/ci/timeouts.sh"
-workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
-if [[ "$workload" == unittest && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
-fi
+workload_timeout=$(flagcx_ci_workload_limit "$workload" "$platform")
 flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
 export FLAGCX_CI_WORKLOAD_BOUNDED=1
 export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
+
+if [[ "$workload" == perf ]]; then
+  export FLAGCX_CI_LOG_DIR=${FLAGCX_CI_LOG_DIR:-$(mktemp -d)}
+  plan_script="$project_root/.github/scripts/ci/perf_plan.py"
+  # Docker jobs already received the host IP. KunlunXin has now entered
+  # the host network and Enflame has the workflow's runner mapping.
+  if [[ "$platform" == kunlunxin || "$platform" == enflame ]]; then
+    address=$(python3 -B "$plan_script" --runner-ip "$platform")
+    read -r FLAGCX_CI_RUNNER_IP FLAGCX_CI_IP_SOURCE <<< "$address"
+    export FLAGCX_CI_RUNNER_IP FLAGCX_CI_IP_SOURCE
+  fi
+  python3 -B "$plan_script" "$platform"
+fi
 
 case "$workload" in
   device-library-build)

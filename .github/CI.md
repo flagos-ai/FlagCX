@@ -187,6 +187,343 @@ Perf, Torch and PXN use the same four-device selection. Torch also sets
 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
 `0..3`.
 
+## Regular host API performance tests
+
+At L2 and L3, each selected platform builds once and reports all three
+modes. Each required operation starts a separate four-rank MPI job.
+The common list is
+AlltoAll, AlltoAllv, SendRecv, AllGather, Broadcast, Gather and Scatter.
+Homo and Hybrid also run AllReduce, ReduceScatter and Reduce.
+
+| Mode | FLAGCX_USE_HETERO_COMM | FLAGCX_CLUSTER_SPLIT_LIST | Group sizes | Configured runner | Cases before exclusions |
+|---|---|---|---|---|---:|
+| homo | 0 | unset | 4 | HomoRunner | 10 |
+| hybrid | 0 | 2 | 2 + 2 | HybridRunner | 10 |
+| unirunner | 1 | 2 | 2 + 2 | UniRunner | 7 |
+
+The full inventory has 243 baseline cases across nine platforms. Ascend
+also runs the seven UniRunner operations with forced NET. KunlunXin retains
+two documented Homo sweeps starting at 1 MiB. Default sweeps use 128 MiB
+through 1 GiB, doubling at each step, FP32, five warmups, 20 timed calls and
+data verification. Rooted collectives use rank zero. The optional
+`FLAGCX_CI_HETERO_SENDRECV_MAX_BYTES` sets the UniRunner SendRecv upper
+bound between 128 MiB and 1 GiB. The plan records the chosen sizes.
+
+KunlunXin runs nine Homo operations and the two documented sweeps.
+XCCL Gather is UNSUPPORTED in Homo. Both Hybrid and UniRunner are BLOCKED
+because the four-rank cross-cluster paths require cudaLaunchHostFunc on
+the current XRE build. Each blocked operation gets a result without an MPI
+launch. MetaX temporarily skips Homo AllReduce and ReduceScatter pending
+FP32 SUM verification fixes.
+
+Ascend temporarily skips Hybrid AllReduce, ReduceScatter and Reduce because
+the heterogeneous runner and Torch suites report C2C refresh deviceMemset
+failures. Restore each operation after four ranks in two groups pass FP32
+SUM verification through HybridRunner at every baseline size on the CI image.
+The other seven Hybrid operations, all ten Homo operations and both sets
+of seven UniRunner operations remain required.
+
+Enflame runs eight Homo operations on S60. They are AllReduce,
+ReduceScatter, Reduce, AllGather, AlltoAll, AlltoAllv, Broadcast and
+SendRecv. Gather and Scatter are TEMP_SKIP until each passes four-rank
+FP32 verification at all baseline sizes. Hybrid and UniRunner are BLOCKED
+for this rollout. Hybrid needs a check of the reported initialization hang.
+UniRunner needs independent four-rank validation. RDMA availability is
+logged for diagnostics. Neither deferred mode launches MPI, including
+initialization or small-message probes. The job requires all eight Homo
+results and 19 explicit exception records. Coverage remains PARTIAL.
+
+| Mode | Baseline | Required | BLOCKED | TEMP_SKIP | UNSUPPORTED |
+|---|---:|---:|---:|---:|---:|
+| Homo | 90 | 85 | 0 | 4 | 1 |
+| Hybrid | 90 | 67 | 20 | 3 | 0 |
+| UniRunner | 63 | 49 | 14 | 0 | 0 |
+| Total | 243 | 201 | 34 | 7 | 1 |
+
+The nine extra sweeps bring the total to 210 required runs.
+
+Regular perf uses the standard library build. The launcher removes inherited
+runner selectors and transport overrides, including `FLAGCX_C2C_*`,
+`FLAGCX_UNIRUNNER_*`, `FLAGCX_CI_EXPECT_*`, `FLAGCX_CI_PXN_RANKS_PER_NODE`,
+`FLAGCX_PXN_DISABLE`, `FLAGCX_FORCE_NET_SOCKET` and `FLAGCX_IB_DISABLE`.
+It also clears `FLAGCX_DEVICE_ADAPTOR_PLUGIN`, `FLAGCX_CCL_ADAPTOR_PLUGIN`
+and `FLAGCX_NET_ADAPTOR_PLUGIN`. Each MPI rank repeats the
+cleanup in `run_perf_rank.py` and applies its planned settings. PPU sets
+`FLAGCX_IB_DISABLE=0` in all three modes and `FLAGCX_P2P_TRANSPORT=accl`
+only in Hybrid and UniRunner. The benchmark loads the normal FlagCX
+configuration and rejects controlled keys that were meant to stay unset.
+Before and after communicator initialization, regular perf allows only
+`FLAGCX_CI_EXPECT_API_RUNNER` and `FLAGCX_CI_EXPECT_ASYNC_POLICY` among
+the `FLAGCX_CI_EXPECT_*` keys. Ascend `forced-net` also requires
+`FLAGCX_CI_EXPECT_PEER_TRANSPORT=NET`. Any other expectation key fails
+the run even if its value is empty or zero. Unrelated settings such as
+the socket interface still apply.
+
+Each regular host benchmark supplies a fixed operation name from its source.
+Before initialization the rank checks that name against the planned operation,
+operation key and executable basename. Samples use the compiled operation.
+
+Each rank checks the effective selectors before and after communicator
+initialization, then validates its logical device, communicator type and
+cluster membership. The report records `configured_runner`, `use_hetero_comm`,
+`cluster_split` and `p2p_disabled`. This verifies configuration and topology.
+There is no per-call tracing in the benchmark. The experimental suite
+retains its own algorithm settings.
+
+To check API dispatch separately, build the standard library and run
+`make -C test/perf/host_api check-dispatch` with the same platform options.
+This standalone process replaces runner callbacks with test doubles and
+calls the public APIs with synthetic communicators. It checks selection
+and fallback rules without performing device communication.
+
+Plan version 7 requires a unique plan ID and a timeout policy. Each sample
+describes the benchmark's logical payload and iteration count. SendRecv
+reports GroupStart, Send, Recv and GroupEnd using one timing measurement.
+For AlltoAllv the benchmark records all four send and receive counts and
+displacements in elements, including the reserved slot for self. The
+validator independently recomputes counts, bytes and peer layout from
+the operation, size, rank and planned root.
+
+After timing and data verification, each rank calls
+`flagcxCommGetAsyncError` for each size and root.
+The four SendRecv API rows share one check. Pending queries and operations
+retry under the MPI watchdog. All ranks synchronize before writing samples.
+An error aborts the invocation. The validator requires `async_check=PASS`,
+`async_query_result=0` and `async_error=0` across ranks, sizes and APIs.
+
+Only KunlunXin Homo (including documented sweeps) may report the XCCL
+query itself as unsupported. These samples record `NOT_SUPPORTED`, query
+code 9 and a null async error. They still require data and configuration
+verification. A successful query reporting an error always fails.
+
+For Ascend's `unirunner/forced-net` cases, each rank checks
+`FLAGCX_P2P_DISABLE=1`, `FLAGCX_IB_PCI_RELAXED_ORDERING=1` and
+`FLAGCX_CI_EXPECT_PEER_TRANSPORT=NET` before and after communicator
+initialization. A mismatch stops the benchmark before it writes samples.
+These checks do not observe which connector carries each transfer.
+
+The mode driver uses the same ordered groups as the inventory via
+`perf_plan.py --groups <platform>`. Each group runs in a separate process
+with its own deadline. The final validator requires a single mode deadline
+per mode and variant. Workload and suite deadlines must be consistent across
+the entire platform run, including whether either deadline was set.
+Before each group, the launcher reads `perf/<platform>/plan.json`
+and rebuilds the complete inventory from the selected platform configuration.
+It checks every operation and exclusion, including later modes, together with
+the timeout policy, runner IP, checkout and workflow run and attempt IDs.
+A mismatch stops the driver with exit code 78 before it creates operation
+directories or starts MPI for that mode. This also applies if a local YAML
+policy becomes unreadable, malformed or has a non-mapping root. Both PyYAML
+and the Ruby fallback require a mapping for `ignore_test` when present.
+The final validator independently reloads the plan, reports the failure
+in the step summary and preserves existing evidence if verification fails.
+A failed benchmark keeps its exit code in `result.json`. Even child exits
+78, 130 and 143 allow later operations and modes to run. The driver reserves
+those codes for plan rejection and cancellation by SIGINT or SIGTERM.
+
+Regular Perf jobs publish the resolved runner IP and its source before
+starting the workload. Docker jobs resolve the address on the host,
+KunlunXin resolves it after entering the host network, and Enflame uses
+a configured address, the runner mapping or an IP-valued runner name.
+The final validator consumes these step outputs and rejects a missing or
+mismatched address before recovering any results. It runs after workload
+failures only when checkout and HEAD verification both succeeded. Log upload
+remains unconditional. Local runs validate the address before creating
+the platform directory. If resolution fails, correct the address and retry
+with the same log root. An existing plan is never overwritten.
+
+Plan format v7 includes a fresh 128-bit `nonce` on every initialization,
+including local runs. The `plan_id` is the SHA-256 digest of the complete
+plan excluding `plan_id` itself, serialized as compact JSON with sorted keys.
+This binds evidence to the checkout, workflow run and attempt, host,
+inventory and time limits. The driver and final validator recompute it.
+Older formats require a fresh run. This check detects accidental reuse of
+artifacts and provides no authentication against deliberate rewriting.
+
+Evidence format v2 adds an `invocation_id` for each planned operation.
+It is the SHA-256 digest of a compact, sorted JSON object containing
+`plan_id`, `platform` and `key`. The key includes the mode, variant and
+operation. The driver passes `FLAGCX_CI_PERF_PLAN_ID`,
+`FLAGCX_CI_PERF_INVOCATION_ID` and `FLAGCX_CI_PERF_OPERATION_KEY` to each
+rank after clearing inherited settings. Both IDs must match the arguments,
+launch and result records, MPI timeout records and every API sample.
+The wrapper writes the platform, key and both IDs in the first line of
+`attempt-1.log` before launching MPI. This prevents reuse of another
+operation's log even when its deadlines and message sizes match.
+
+The launcher and validator check `evidence_version` in `launch.json` and
+`result.json`. The validator includes this version, plan ID, run ID and
+attempt in `summary.json` and publishes only coverage as a step output.
+Evidence predating v3 requires a fresh run.
+
+The recorded `checkout_sha` comes from HEAD after checkout and must match
+the full commit ID requested by the caller. A PR's `event_sha` can differ
+from the tested head commit. The artifact includes `summary.json` and a
+directory for each `<mode>/<variant>/<operation>` with its `result.json`.
+The validator rejects unplanned operation directories, even if empty or
+left behind by an interrupted launch. Every `result.json` must be in a
+planned operation directory.
+The launcher and final job validator both require the following evidence
+before counting a case as passed.
+
+- A `PASS` record must match the planned key, runner IP and runner
+  (both `expected` and `configured_runner`). It requires an integer exit code of zero,
+  an empty `reason`, and an absent or boolean-false `recovered` field.
+  The launcher checks the candidate record and all evidence before saving
+  the successful result. The final gate repeats these checks and compares
+  `last_stage` and integer `last_bytes` with the final stage in `attempt-1.log`.
+  Zero bytes is valid when the log reports zero. After verifying all four rank
+  reports, the gate requires `rank_reports_present` to be the integer list
+  `[0, 1, 2, 3]`.
+- `argv.json` must identify the four-rank MPI wrapper, rank entry point,
+  variant, runner settings, benchmark and arguments specified by the plan.
+- `launch.json` records the key, runner IP, expected runner, deadlines and start time
+  after the launcher process has been created. Rank reports verify the
+  effective configuration, topology, payload and measurements.
+- A single attempt directory must contain `timeout.log`, `attempt-1.log`
+  and an empty `watchdog-attempt-1.log`. The wrapper records its check time
+  and active deadlines. The validator matches these deadlines to the launch,
+  recomputes the effective timeout and limiting source, and checks that
+  `result.json` agrees with the wrapper. The attempt log must start with
+  its only invocation header and contain exactly one measurement stage
+  per planned size. Stack traces are optional.
+- Four rank JSONL reports must agree on elapsed time and both bandwidths
+  for each size and root, including all four API records of SendRecv.
+  The relative tolerance is `1e-8`.
+
+For `BLOCKED`, `TEMP_SKIP` and `UNSUPPORTED`, the operation directory must
+contain only `result.json`. The allowed fields are the evidence version,
+plan ID, invocation ID, planned key, runner IP, expected runner, status
+and reason. Missing exceptions fail the gate.
+
+When an executable case lacks a final result, validation always fails.
+The validator saves a diagnostic result marked `recovered=true` when the
+available evidence can be attributed to the planned operation. A conflicting
+plan or invocation ID prevents recovery and leaves the files intact.
+An unconfirmed launch with only arguments or no evidence is `NOT_RUN`.
+An interrupted launcher, partial rank reports or even complete reports
+without a final result yield `FAIL`. The last observed phase, byte count
+and ranks with report files are retained when available.
+
+During recovery and saved timeout validation, a rank report can end with
+an incomplete JSON object without a newline. The validator checks every
+complete record and the visible prefix of the final record's IDs. It leaves
+the raw file intact and reports the rank, line number and count of complete
+records in `truncated_rank_reports`. This allows independent watchdog evidence
+to establish `TIMEOUT`. A malformed interior line, a terminated invalid line
+or conflicting IDs prevent recovery. A truncated sample can never pass.
+
+For a pass or a confirmed MPI timeout, the recorded launcher start must
+precede the effective MPI expiry, including all active budget limits.
+The parent records the start after process creation, so the wrapper may
+already have checked its budget by then. An interrupted attempt can
+retain partial measurement logs for diagnostics.
+
+If a cumulative deadline expires after the driver's preflight and before MPI
+starts, the regular Perf wrapper atomically writes `budget-exhausted-1.log`.
+For this case, the driver records `NOT_RUN` when the wrapper returns 124 and the
+marker matches both IDs, platform, key, launch deadlines, check time and limiting
+budget, with no evidence of MPI execution. A recovered marker does not
+imply an observed exit code. A benchmark returning 124 or 137 on its own
+is a failure. Both `NOT_RUN` and `FAIL` block the gate.
+
+For both saved and recovered `TIMEOUT` results, the validator requires a
+watchdog signal log and the wrapper's `timeout-expired-1.log` confirmation
+after the watchdog exits with 124 or 137. The MPI confirmation must match
+`timeout.log` and the plan and launch settings. If the scope, logs or
+deadline details disagree, the gate reports a validation error and
+preserves the original result. A manual cancellation can also produce a signal log.
+An outer workload or container timeout applies only to the active
+`[PERF START]` with matching plan and invocation IDs, key, IP and launch timestamp.
+The launch must fall between the watchdog check (inclusive) and expiry
+(exclusive). Both wrappers must match the launch's workload deadline.
+The perf wrapper also shares the suite deadline with MPI. A host suite
+deadline can apply only to the container, so the validator compares it
+when the launch includes a suite deadline. The mode driver can start a
+new budget or shorten an inherited one. If outer evidence fails these
+checks, recovery uses confirmed MPI evidence or reports an interruption.
+Completed and subsequent cases retain their own outcomes.
+The summary and result record show which wrapper expired in
+`watchdog_scope` (`mpi`, `perf` or `container`) and which limit set its
+deadline in `timeout_source` (`invocation`, `mode`, `suite` or `workload`).
+For example, an outer container watchdog can expire on an inherited suite
+deadline. Recovery preserves both values.
+
+Sample byte sizes describe the logical benchmark payload.
+Input and output bytes describe each rank's buffers per call, including the
+actual nonzero counts for AlltoAllv. These values exclude protocol overhead.
+Validation checks the logical ordinal read from the device adaptor on each
+rank, FP32 counts, input and output sizes, positive elapsed time and bandwidth
+derived from logical size and time. SendRecv group markers have zero payload.
+There is no minimum throughput requirement.
+
+For four-rank AlltoAllv, the nominal rates in GB/s are
+`alg_bw = bytes / elapsed / 1e9` and `bus_bw = 0.75 * alg_bw`.
+Each rank sends half the logical buffer to the other rank of the same parity
+and receives the same amount. Its effective send rate is
+`input_bytes / elapsed / 1e9` GB/s, half of `alg_bw`. These rates do not
+measure physical link throughput.
+
+Host-managed containers receive the runner address from the host. KunlunXin
+resolves it inside the host network namespace. For Enflame's bridge-network
+job container inject the host address as `FLAGCX_CI_RUNNER_IP` through the
+runner setup, or configure the Actions variable `FLAGCX_RUNNER_IPS` as a JSON
+object mapping runner names to their host IPs. The injected address takes
+precedence over the map. Missing host identity,
+missing rank reports, invalid results, unexpected skips, timeouts and
+unstarted operations fail validation.
+
+For local `run_hardware_container.sh <platform> perf` runs without a log
+override, the wrapper prints a fresh directory under
+`${RUNNER_TEMP:-/tmp}/flagcx-ci-attempts` for each invocation. Explicit
+`FLAGCX_CI_LOG_DIR` paths are preserved. The planner rejects an existing
+`perf/<platform>` directory to keep previous evidence intact.
+For a manual run use the platform
+environment in its CI image, set a fresh `FLAGCX_CI_LOG_DIR`, then run
+
+```bash
+export FLAGCX_CI_LOG_DIR="$(mktemp -d)"
+bash .github/scripts/ci/run_hardware_workload.sh cuda perf .github/scripts/set_env/cuda.sh ''
+python3 .github/scripts/ci/check_perf_results.py cuda
+```
+
+The planner and validator first use `FLAGCX_CI_IGNORE_TEST` when supplied,
+including an explicit `{}`. Invalid JSON fails the command. Otherwise both
+read the YAML for the platform specified on the command line and fail if
+that file is missing. `FLAGCX_CI_CONFIG_DIR` overrides the config directory.
+For local Docker Perf runs the host calls `ignore_test.py export <platform>`
+to load and validate the policy before pulling the image. It passes the
+resolved JSON to Docker, so custom YAML paths only need to exist on the host.
+With no injected JSON the host needs PyYAML or Ruby for YAML parsing.
+Callers that omit the platform argument to the shared configuration helper
+still fall back to `FLAGCX_CI_PLATFORM` and then `FLAGCX_ADAPTOR`.
+
+Configure exceptions under `ignore_test.perf` in the platform YAML. Each
+entry specifies `mode`, `operations`, `status`, `reason`, `evidence` and
+`restore_when`. Use UNSUPPORTED for missing capability, BLOCKED for a
+prerequisite failure, and TEMP_SKIP for a temporary regression. TEMP_SKIP
+requires a nonblank string `owner` and a quoted ISO expiry date.
+Only BLOCKED can specify `operations: ["*"]`.
+A registered exception produces PARTIAL coverage. An entire blocked mode
+has zero measured cases. The completion gate requires successful jobs and
+complete evidence for all executable cases.
+
+CUDA, Hygon, MetaX, MUSA and PPU retain separate required experimental jobs,
+including UniRunner reductions and fused operations. Each selected GTest
+case must complete on all four ranks. The exact positive selection defines
+the required XML records even when GTEST_FILTER excludes some cases.
+The MPI wrapper creates a separate `results.*/attempt-N/` directory
+before each launch of a required runner lifecycle or experimental test.
+Only the last attempt's rank reports count, even when it produces no XML.
+The console and Step Summary report a successful retry only after the MPI
+command succeeds, all required rank reports pass validation and their file
+permissions are set for upload. Earlier attempts remain available in the logs.
+Both `run_gtest_rank_xml.sh` and `check_required_gtests.py` are shared CI
+paths. Changing either helper selects all enabled platforms under default
+L2 routing. Experimental runs contribute no regular host API coverage.
+
+## Time limits and diagnostics
+
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
 by the remaining suite, mode, and workload budgets. The default single MPI
@@ -196,12 +533,22 @@ coverage. Perf workloads use a fifteen-minute MPI limit.
 Unit-test suites have a 20-minute aggregate test budget (30 with coverage).
 Runner stages allow ten minutes (fifteen with coverage), perf modes allow
 25 minutes, and Torch modes and coverage collection allow 20 minutes each.
-The complete workload budget is 45 minutes for ordinary unit tests and
-60 minutes for coverage, perf and Torch. Unit jobs allow 50 minutes (65 with
-coverage); perf and Torch jobs, including MUSA Torch, allow 65 minutes. The
-workload deadline leaves time for cleanup and artifacts, and inherited deadlines
-cannot be extended by nested wrappers.
+Ordinary unit tests have a 45-minute workload and a 50-minute job limit.
+Coverage, Torch and experimental perf use 60 and 65 minutes respectively.
+Regular perf uses 130 and 140 minutes, increased to 155 and 165 minutes for
+Ascend and KunlunXin to cover the extra variant. Each variant has its own
+25-minute budget. Nested deadlines can only shorten a workload. The remaining
+job time covers cleanup and artifact upload.
 Image pulls retain their existing three attempts.
+
+Regular perf records `timeout_policy` in seconds in the plan. Both the
+launcher and final validator resolve the policy from `timeouts.sh` and
+the job environment. The default MPI limit is 15 minutes. The MPI and
+workload watchdogs each allow 30 seconds between TERM and KILL.
+Overrides use `FLAGCX_CI_PERF_TIMEOUT`, `FLAGCX_CI_PERF_MODE_BUDGET`,
+`FLAGCX_CI_WORKLOAD_TIMEOUT`, `FLAGCX_CI_MPI_KILL_AFTER` and
+`FLAGCX_CI_TEST_KILL_AFTER`. Equivalent duration units are accepted.
+Each MPI expiry marker must match the invocation's timeout log.
 
 Invocation logs report the effective timeout and its limiting source:
 `invocation`, `mode`, `suite`, or `workload`. Each attempt saves the local GNU
@@ -213,6 +560,17 @@ A manual invocation may set `FLAGCX_CI_TEST_MAX_ATTEMPTS=2` to retry a test once
 Cancellation and missing/non-executable commands do not retry. Recovered tests
 emit a flaky warning and Step Summary entry. The `attempts-*` artifacts preserve
 invocation logs for seven days, including tests in managed Docker containers.
+
+For manual regular Perf Docker runs with two attempts enabled, the host creates
+`<platform>-perf-attempts/attempt-1/` and, only on retry, `attempt-2/` under
+the log root. Each container sees its own directory at `/ci-logs`. Each
+directory holds one container watchdog log (`attempt-1.log`), the workload
+logs and an independent `perf/<platform>/plan.json`. Both attempts share the
+original workload deadline. Keep `FLAGCX_CI_LOG_DIR` set to the original root
+when running `check_perf_results.py`. The validator reads `last-attempt` in
+`<platform>-perf-attempts/` and checks only that attempt. Missing or conflicting
+markers and incomplete final results fail validation. Use a fresh log root for
+each new invocation. Single-attempt runs retain their usual directory layout.
 
 After a host-managed workload container stops, the wrapper returns the log
 tree to the invoking runner's UID/GID so artifact upload and workspace cleanup

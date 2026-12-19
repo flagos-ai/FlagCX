@@ -41,7 +41,7 @@ class MusaCiTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), expected)
 
-    def test_shared_handler_runs_both_perf_modes_and_preserves_failures(self):
+    def test_shared_handler_runs_three_perf_modes_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / ".github/scripts/ci"
@@ -67,13 +67,15 @@ with open(os.environ["CAPTURE"], "a") as out:
     out.write(json.dumps(kind) + "\\n")
 sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
 '''
-            for target in (fake_bin / "make", scripts / "run_host_perf_suite.sh"):
+            for target in (fake_bin / "make", scripts / "run_perf.py"):
                 target.write_text(recorder)
                 target.chmod(0o755)
             (fake_bin / "nproc").write_text("#!/bin/sh\necho 2\n")
             (fake_bin / "nproc").chmod(0o755)
             capture = root / "calls"
-            for failure in ("", "homogeneous", "heterogeneous"):
+            for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py", "ignore_test.py"):
+                shutil.copy(CI / name, scripts)
+            for failure in ("", "homo", "hybrid", "unirunner"):
                 with self.subTest(failure=failure):
                     capture.write_text("")
                     result = subprocess.run(
@@ -82,14 +84,12 @@ sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
                              "FLAGCX_CI_SET_ENV": environment.name,
                              "FLAGCX_CI_LOG_DIR": str(root / "logs"),
                              "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                             "CAPTURE": str(capture), "FAIL_MODE": failure},
+                             "CAPTURE": str(capture), "FAIL_MODE": failure, "FLAGCX_CI_PLATFORM": "mthreads"},
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
                     calls = [json.loads(line) for line in capture.read_text().splitlines()]
-                    expected = ["make", "make", "homogeneous"]
-                    if failure != "homogeneous":
-                        expected.append("heterogeneous")
+                    expected = ["make", "make", "homo", "hybrid", "unirunner"]
                     self.assertEqual(calls, expected)
 
     def test_torch_handler_uses_one_interpreter_and_preserves_failures(self):
@@ -253,10 +253,10 @@ sys.exit(29)
                 run_step = next(step for step in job["steps"]
                                 if "run_hardware_container.sh" in step.get("run", ""))
                 self.assertEqual(
-                    run_step["env"]["FLAGCX_CI_IGNORE_TEST"],
+                    {**job.get("env", {}), **run_step["env"]}["FLAGCX_CI_IGNORE_TEST"],
                     "${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}")
                 self.assertTrue(any(step.get("if") == "always()" and "upload-artifact" in step.get("uses", "") for step in job["steps"]))
-            self.assertIn("MTHREADS_RESULT", jobs[completion]["env"])
+            self.assertIn("PERF_NEEDS" if prefix == "perf-test" else "MTHREADS_RESULT", jobs[completion]["env"])
 
     def test_mtml_injection_arguments_reach_docker_creation(self):
         config = self.load_mthreads_config()
@@ -277,6 +277,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                            if key not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
                     env.update(PATH=f"{root}:{os.environ['PATH']}",
                                MUSA_DOCKER_CAPTURE=str(capture),
+                               FLAGCX_CI_RUNNER_IP="192.0.2.4",
                                FLAGCX_CI_IMAGE=config["ci_image"],
                                FLAGCX_CI_DOCKER_ARGS=config["docker_args"],
                                FLAGCX_CI_SET_ENV=config["set_env"],
@@ -333,25 +334,18 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
             capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), policy)
 
-    def test_completion_gates_require_musa_standard_and_experimental_success(self):
-        for experimental in (False, True):
-            filename = "test.yml" if experimental else "torch-api-test.yml"
-            completion = "perf_complete" if experimental else "torch_api_complete"
-            jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
-            gate = next(step["run"] for step in jobs[completion]["steps"]
-                        if step.get("name", "").startswith("Validate selected Mthreads"))
-            for config in ("success", "failure", "skipped", "cancelled"):
-                for regular in ("success", "failure", "skipped", "cancelled"):
-                    for extra in ("success", "failure", "skipped", "cancelled", ""):
-                        env = {**os.environ, "PLATFORMS": '["mthreads"]',
-                               "CONFIG_RESULT": config, "MTHREADS_RESULT": regular,
-                               "MTHREADS_EXPERIMENTAL_RESULT": extra}
-                        result = subprocess.run(
-                            ["bash", "-eu", "-c", gate],
-                            env=env, capture_output=True, text=True,
-                        )
-                        expected = config == "success" and regular == "success" and (not experimental or extra == "success")
-                        self.assertEqual(result.returncode == 0, expected, result.stderr)
+    def test_torch_gate_requires_musa_success(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/torch-api-test.yml").read_text())["jobs"]
+        gate = next(step["run"] for step in jobs["torch_api_complete"]["steps"]
+                    if step.get("name", "").startswith("Validate selected Mthreads"))
+        for config in ("success", "failure", "skipped", "cancelled"):
+            for regular in ("success", "failure", "skipped", "cancelled"):
+                env = {**os.environ, "PLATFORMS": '["mthreads"]',
+                       "CONFIG_RESULT": config, "MTHREADS_RESULT": regular}
+                result = subprocess.run(["bash", "-eu", "-c", gate], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0,
+                                 config == "success" and regular == "success", result.stderr)
         # A missing result must fail closed; unselected MUSA is irrelevant.
         env = {k: v for k, v in os.environ.items() if not k.startswith("MTHREADS_")}
         for selection, expected in (("[]", True), ('["mthreads"]', False)):

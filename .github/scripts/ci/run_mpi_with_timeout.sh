@@ -82,6 +82,7 @@ if ((require_lifecycle || experimental_index >= 0)); then
   # The container runs as root, while upload-artifact runs as the host user.
   # mktemp -d always starts at 0700, independently of the caller's umask.
   chmod 0755 "$lifecycle_log_root" "$result_root" "$result_dir"
+  retry_report="$result_dir/retry.txt"
   publish_lifecycle_xml() {
     local original_status=$? permission_status=0 report
     trap - EXIT
@@ -92,6 +93,12 @@ if ((require_lifecycle || experimental_index >= 0)); then
     if ((original_status != 0)); then
       exit "$original_status"
     fi
+    # A zero MPI exit alone does not prove the required cases ran.
+    if ((permission_status == 0)) && [[ -f "$retry_report" ]]; then
+      local retry first_log
+      read -r retry first_log <"$retry_report"
+      flagcx_ci_report_retry "$mpi_label" "$retry" "$first_log"
+    fi
     exit "$permission_status"
   }
   trap publish_lifecycle_xml EXIT
@@ -100,7 +107,8 @@ if ((require_lifecycle || experimental_index >= 0)); then
     FLAGCX_CI_TEST_KILL_AFTER="$mpi_kill_after" \
     FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-}}" \
     FLAGCX_CI_TEST_LABEL="$mpi_label" \
-    "$test_runner" bash "$script_dir/run_gtest_rank_xml.sh" --launch \
+    "$test_runner" --defer-retry-report "$retry_report" \
+      bash "$script_dir/run_gtest_rank_xml.sh" --launch \
       "$result_dir" "$runner_index" "$mpi_launcher" "${args[@]}" || status=$?
   # run_with_timeout.sh allows at most one retry. Select by launch, never by
   # the presence or completeness of the rank reports.

@@ -11,7 +11,10 @@ paths_watch:
   - flagcx/adaptor/include/enflame_adaptor.h
   - makefiles/enflame.mk
   - .github/scripts/ci/run_unit_test.sh
+  - .github/scripts/ci/run_enflame_workload.sh
 
+# PR #758 published a TOPS 1.9.10 image for the S60 driver (1.10.6).
+# The Harbor repository name still contains tops4.1.6.
 ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:latest
 
 runner_labels:
@@ -81,3 +84,24 @@ ignore_test:
     when:
       FLAGCX_CI_HAS_RDMA: '0'
     reason: No active RDMA HCA is available; this two-node route test requires network MR registration
+  perf:
+    - mode: homo
+      operations: [gather, scatter]
+      status: TEMP_SKIP
+      owner: FlagCX test maintainers
+      expires: "2027-03-31"
+      reason: S60 runner tests reported incorrect Gather and Scatter data
+      evidence: ".github/scripts/set_env/enflame.sh#L62"
+      restore_when: Restore each operation after four-rank FP32 verification at all baseline sizes
+    - mode: hybrid
+      operations: ["*"]
+      status: BLOCKED
+      reason: Deferred in this rollout pending verification of the S60 Hybrid initialization hang
+      evidence: ".github/scripts/set_env/enflame.sh#L63"
+      restore_when: Four-rank split initialization and actual HybridRunner calls pass on the target image
+    - mode: unirunner
+      operations: ["*"]
+      status: BLOCKED
+      reason: Deferred in this rollout pending independent four-rank UniRunner qualification
+      evidence: "Enflame Homo-only rollout decision, 2026-12-17"
+      restore_when: Four-rank split initialization and actual UniRunner calls pass on the target image

@@ -398,10 +398,8 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             )
             # Deliberately provide no XTDK compiler or toolchain finder.
             # These host workloads must reach their build/test commands.
-            (scripts / "run_host_perf_suite.sh").write_text(
-                '#!/bin/bash\nprintf "perf %s\\n" "$1" >> "$CALL_LOG"\n'
-            )
-            (scripts / "run_host_perf_suite.sh").chmod(0o755)
+            for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py"):
+                shutil.copyfile(REPO_ROOT / ".github/scripts/ci" / name, scripts / name)
             (scripts / "run_mpi_with_timeout.sh").write_text(
                 '#!/bin/bash\nprintf "mpi %s\\n" "$*" >> "$CALL_LOG"\n'
             )
@@ -426,6 +424,8 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             (binaries / "python3").write_text(
                 '#!/bin/bash\n'
                 f'if [[ "${{1:-}}" == */ignore_test.py ]]; then exec "{sys.executable}" "$@"; fi\n'
+                f'if [[ "$2" == */perf_plan.py ]]; then exec "{sys.executable}" "$@"; fi\n'
+                'if [[ "$2" == */run_perf.py ]]; then echo "perf $3 $4" >> "$CALL_LOG"; exit 0; fi\n'
                 'printf "python %s\\n" "$*" >> "$CALL_LOG"\n'
                 'printf "CPATH=%s\\nLIBRARY_PATH=%s\\nHOST_CXXFLAGS=%s\\n" '
                 '"${CPATH:-}" "${LIBRARY_PATH:-}" "${HOST_CXXFLAGS:-}" '
@@ -445,7 +445,7 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 GITHUB_WORKSPACE=str(root),
-                FLAGCX_CI_SET_ENV="platform.sh",
+                FLAGCX_CI_SET_ENV="platform.sh", FLAGCX_CI_PLATFORM="kunlunxin",
                 CUDA_HOME=str(root / "cuda"),
                 PATH=f"{binaries}:{env['PATH']}",
                 CALL_LOG=str(log),
@@ -474,15 +474,17 @@ class KunlunXinWorkloadTest(unittest.TestCase):
     def test_host_perf_does_not_require_xtdk(self):
         result, calls, _ = self.run_workload("perf", sdk=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.count("make "), 2)
-        self.assertIn("perf homogeneous\n", calls)
-        self.assertNotIn("perf heterogeneous", calls)
-        self.assertIn("heterogeneous perf skipped", result.stdout)
+        builds = [line for line in calls.splitlines() if line.startswith("make ")]
+        self.assertEqual(len(builds), 2)
+        for build in builds:
+            self.assertIn("DEVICE_API_BACKEND=shmem", build.split())
+        self.assertEqual([line for line in calls.splitlines() if line.startswith("perf ")],
+                         ["perf homo default", "perf hybrid default", "perf unirunner default", "perf homo documented"])
 
     def test_perf_build_failure_is_not_hidden(self):
         result, calls, _ = self.run_workload("perf", make_status=23)
         self.assertEqual(result.returncode, 23)
-        self.assertNotIn("perf homogeneous", calls)
+        self.assertNotIn("perf homo", calls)
 
     def test_torch_build_uses_sdk_and_compatibility_runtime_without_xtdk(self):
         result, calls, root = self.run_workload("torch-api")

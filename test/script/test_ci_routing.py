@@ -103,6 +103,20 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve({"event_name": event_name})
                 self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
+    def test_shared_gtest_and_perf_helpers_run_full_matrix(self):
+        shared = yaml.safe_load((CONFIG_DIR / "platforms.yml").read_text())["shared_paths_watch"]
+        iluvatar = yaml.safe_load((CONFIG_DIR / "iluvatar.yml").read_text())["paths_watch"]
+        for name in ("run_gtest_rank_xml.sh", "check_required_gtests.py", "run_perf_modes.sh",
+                     "perf_plan.py", "perf_execution.py", "run_perf_rank.py"):
+            path = ".github/scripts/ci/" + name
+            with self.subTest(path=path):
+                outputs, _ = self.resolve({"event_name": "pull_request", "files": [path]})
+                self.assertEqual(outputs["level"], "L2")
+                self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
+                # Unmapped paths also select all platforms, so check ownership explicitly.
+                self.assertIn(path, shared)
+                self.assertNotIn(path, iluvatar)
+
     def test_common_changes_select_all_platforms(self):
         for path in ("flagcx/core/group.cc", "flagcx/adaptor/include/device_api/comm_traits.h",
                      "flagcx/adaptor/include/device_api/flagcx_device_core.h",
@@ -286,7 +300,11 @@ class CiMatrixRoutingTest(unittest.TestCase):
             plan = json.loads(plan_path.read_text())
             summary = summary_path.read_text()
             self.assertEqual(plan["platforms"], ALL_ENABLED_PLATFORMS)
-            self.assertEqual(plan["blocked"], [])
+            blocked = [(platform, mode + "/*") for platform in ("kunlunxin", "enflame")
+                       for mode in ("hybrid", "unirunner")]
+            self.assertCountEqual([(item["platform"], item["name"]) for item in plan["blocked"]], blocked)
+            for platform, selector in blocked:
+                self.assertIn(f"{platform}/perf/{selector}", summary.split("### Blocked work")[1])
             self.assertIn("Unmapped path", " ".join(plan["routing_reason"]))
             self.assertIn("Blocked work", summary)
             self.assertIn("full platform matrix", summary)
@@ -348,10 +366,11 @@ class CiMatrixRoutingTest(unittest.TestCase):
             ]
             self.assertEqual(len(perf_entries), 1)
             entry = perf_entries[0]
-            self.assertEqual(entry["modes"], ["homogeneous"])
+            self.assertEqual(entry["mode"], "homo")
+            self.assertEqual(entry["status"], "TEMP_SKIP")
             self.assertEqual(entry["operations"], ["allreduce", "reducescatter"])
             summary = summary_path.read_text()
-            self.assertIn('"modes":["homogeneous"]', summary)
+            self.assertIn('"mode":"homo"', summary)
 
             expected_gtest = yaml.safe_load(
                 (CONFIG_DIR / "metax.yml").read_text()
@@ -702,8 +721,11 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         perf = yaml.safe_load((workflows / "test.yml").read_text())
         self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
         for name, job in perf["jobs"].items():
-            if name.startswith("perf-test-"):
+            if name.startswith("perf-test-experimental-"):
                 self.assertEqual(job["timeout-minutes"], 65)
+            elif name.startswith("perf-test-"):
+                self.assertEqual(job["timeout-minutes"], 165 if name.endswith(("ascend", "kunlunxin")) else 140)
+                self.assertIn("coverage", job["outputs"])
 
     def test_single_gate_calls_all_platform_workflows(self):
         workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
@@ -731,7 +753,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             for platform in ("cuda", "hygon", "metax", "ppu", "kunlunxin", "iluvatar"):
                 self.assertIn(f"contains(fromJSON(inputs.platforms), '{platform}')", source)
             self.assertIn("if: always()", source)
-            self.assertIn("check_platform_workflow.sh", source)
+            self.assertIn("check_perf_results.py gate" if path.name == "test.yml" else "check_platform_workflow.sh", source)
 
     def test_kunlunxin_performance_job_uses_platform_config_and_gate(self):
         workflow = yaml.safe_load(
@@ -755,7 +777,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("kunlunxin perf", run_step["run"])
         self.assertIn("perf-test-kunlunxin", jobs["perf_complete"]["needs"])
         self.assertIn(
-            "Validate selected KunlunXin performance job",
+            "Validate selected performance jobs",
             [step.get("name") for step in jobs["perf_complete"]["steps"]],
         )
 

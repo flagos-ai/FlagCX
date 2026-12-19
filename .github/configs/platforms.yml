@@ -44,7 +44,18 @@ shared_paths_watch:
   - .github/scripts/ci/collect_cpp_coverage.py
   - .github/scripts/ci/aggregate_cpp_coverage.py
   - .github/scripts/ci/run_with_timeout.sh
-  - .github/scripts/ci/run_host_perf_suite.sh
+  - .github/scripts/ci/run_perf_modes.sh
+  - .github/scripts/ci/run_perf.py
+  - .github/scripts/ci/run_perf_rank.py
+  - .github/scripts/ci/perf_execution.py
+  - .github/scripts/ci/perf_plan.py
+  - .github/scripts/ci/check_perf_results.py
+  - .github/scripts/ci/ignore_test.py
+  - .github/scripts/ci/timeouts.sh
+  - .github/scripts/ci/run_unirunner_perf_experimental.sh
+  - test/perf_common.cc
+  - test/include/perf*.h
+  - flagcx/runner/**
   - .gitmodules
   - Makefile
   - make.inc

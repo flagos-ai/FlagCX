@@ -33,14 +33,11 @@ esac
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 project_root=$(cd "$script_dir/../../.." && pwd -P)
 source "$script_dir/timeouts.sh"
-workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
-if [[ "$workload" == unittest && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
-fi
+workload_timeout=$(flagcx_ci_workload_limit "$workload" "$platform")
 flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
 
 # Parse platform YAML on a standard GitHub-hosted runner and pass these values
-# into the hardware job. Accelerator hosts only need Bash and Docker.
+# into the hardware job. Perf jobs also use Python on the host to check the evidence.
 : "${FLAGCX_CI_IMAGE:?FLAGCX_CI_IMAGE must be provided by the workflow}"
 : "${FLAGCX_CI_DOCKER_ARGS:?FLAGCX_CI_DOCKER_ARGS must be provided by the workflow}"
 : "${FLAGCX_CI_SET_ENV:?FLAGCX_CI_SET_ENV must be provided by the workflow}"
@@ -51,6 +48,7 @@ set_env=$FLAGCX_CI_SET_ENV
 container_name=${FLAGCX_CI_CONTAINER_NAME:-flagcx-${platform}-${workload//-/_}-${suite:-job}-$$}
 
 docker_args=()
+container_actions=true
 while IFS= read -r argument; do
   if [[ -n "$argument" ]]; then
     docker_args+=("$argument")
@@ -62,6 +60,27 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
     docker_args+=(--env "$proxy_var")
   fi
 done
+
+if [[ "$workload" == perf ]]; then
+  # A local Docker launch has no Actions checkout step or event metadata.
+  container_actions=${GITHUB_ACTIONS:-false}
+  # Resolve local YAML overrides where the path exists. Explicit JSON wins,
+  # including an empty object. Do not expose host configuration paths to Docker.
+  FLAGCX_CI_IGNORE_TEST=$(python3 -B "$script_dir/ignore_test.py" export "$platform")
+  export FLAGCX_CI_IGNORE_TEST
+  # Publish the host IP to the validation step before entering Docker.
+  address=$(python3 -B "$script_dir/perf_plan.py" --runner-ip "$platform")
+  read -r FLAGCX_CI_RUNNER_IP FLAGCX_CI_IP_SOURCE <<< "$address"
+  export FLAGCX_CI_RUNNER_IP FLAGCX_CI_IP_SOURCE
+  docker_args+=(--env FLAGCX_CI_RUNNER_IP --env FLAGCX_CI_IP_SOURCE --env RUNNER_NAME --env GITHUB_SHA
+    --env FLAGCX_CI_CHECKOUT_SHA --env FLAGCX_CI_REQUESTED_REF
+    --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env FLAGCX_CI_HETERO_SENDRECV_MAX_BYTES
+    --env FLAGCX_CI_WORKLOAD_TIMEOUT="$workload_timeout"
+    --env FLAGCX_CI_PERF_TIMEOUT="$FLAGCX_CI_PERF_TIMEOUT"
+    --env FLAGCX_CI_MPI_KILL_AFTER="$FLAGCX_CI_MPI_KILL_AFTER"
+    --env FLAGCX_CI_TEST_KILL_AFTER="$FLAGCX_CI_TEST_KILL_AFTER"
+    --env FLAGCX_CI_PERF_MODE_BUDGET="$FLAGCX_CI_PERF_MODE_BUDGET")
+fi
 
 # These controls affect the shared UniRunner sweep inside the managed container.
 if [[ "$workload" == perf-test-experimental ]]; then
@@ -96,6 +115,10 @@ log_owner_uid=$(id -u)
 log_owner_gid=$(id -g)
 workload_attempted=0
 log_dir=${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-/tmp}/flagcx-ci-attempts}
+if [[ "$workload" == perf && -z "${FLAGCX_CI_LOG_DIR:-}" ]]; then
+  mkdir -p "$log_dir"
+  log_dir=$(mktemp -d "$log_dir/${platform}-perf.XXXXXX")
+fi
 mkdir -p "$log_dir"
 log_dir=$(cd "$log_dir" && pwd -P)
 if [[ "$log_dir" == / || "$log_dir" == "$project_root" ||
@@ -103,7 +126,33 @@ if [[ "$log_dir" == / || "$log_dir" == "$project_root" ||
   echo "CI logs must use a dedicated directory, not the workspace or its ancestors" >&2
   exit 2
 fi
+if [[ "$workload" == perf ]]; then
+  export FLAGCX_CI_LOG_DIR="$log_dir"
+  echo "Perf results directory: $log_dir"
+fi
 summary_file=$(mktemp "$log_dir/summary.XXXXXX.md")
+summary_path="/ci-logs/$(basename "$summary_file")"
+container_command=(docker container run --rm --volume "$log_dir:/ci-logs")
+if [[ "$workload" == perf ]]; then
+  attempts_dir="$log_dir/$platform-perf-attempts"
+  if [[ -e "$attempts_dir" || -L "$attempts_dir" ]]; then
+    echo "Refusing to reuse existing perf attempts: $attempts_dir" >&2
+    exit 1
+  fi
+  if [[ "${FLAGCX_CI_TEST_MAX_ATTEMPTS:-1}" == 2 ]]; then
+    if [[ -e "$log_dir/perf/$platform" || -L "$log_dir/perf/$platform" ]]; then
+      echo "Refusing to reuse existing perf evidence: $log_dir/perf/$platform" >&2
+      exit 1
+    fi
+    # Expand the bind mount inside each attempt. Keep the shared summary
+    # outside the per-attempt mounts so finish() can publish both runs.
+    summary_path=/ci-summary.md
+    docker_args+=(--volume "$summary_file:$summary_path")
+    container_command=(--isolate-attempts "$attempts_dir" bash -c '
+      exec docker container run --rm --volume "$FLAGCX_CI_LOG_DIR:/ci-logs" "$@"
+    ' bash)
+  fi
+fi
 restore_log_owner() {
   # Use the image already pulled for this workload, with no hardware runtime.
   docker run --rm --pull=never --runtime=runc --network=none --user=root \
@@ -216,16 +265,15 @@ fi
 
 workload_attempted=1
 FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform container" \
-  bash "$script_dir/run_with_timeout.sh" docker container run --rm \
+  bash "$script_dir/run_with_timeout.sh" "${container_command[@]}" \
   --name "$container_name" \
   "${docker_args[@]}" \
   --user=root \
   --volume "$project_root:/workspace-src:ro" \
-  --volume "$log_dir:/ci-logs" \
   --workdir /workspace \
   --env HOME=/tmp/flagcx-ci-home \
   --env GITHUB_WORKSPACE=/workspace \
-  --env GITHUB_ACTIONS=true \
+  --env GITHUB_ACTIONS="$container_actions" \
   --env CI=true \
   --env FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
   --env FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_MPI_TIMEOUT" \
@@ -236,7 +284,7 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env FLAGCX_CI_COVERAGE_REPORT="/ci-logs/coverage-${platform}-gpu-torch.json" \
   --env FLAGCX_CI_COVERAGE="${FLAGCX_CI_COVERAGE:-0}" \
   --env FLAGCX_CI_CPP_COVERAGE_REPORT="${FLAGCX_CI_CPP_COVERAGE_REPORT:-/ci-logs/cpp-coverage}" \
-  --env GITHUB_STEP_SUMMARY="/ci-logs/$(basename "$summary_file")" \
+  --env GITHUB_STEP_SUMMARY="$summary_path" \
   --env FLAGCX_CI_PLATFORM="$platform" \
   --env FLAGCX_CI_IGNORE_TEST \
   --env FLAGCX_CI_WORKLOAD="$workload" \

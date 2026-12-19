@@ -94,9 +94,6 @@ ignore_test:
     name: p2p-write-mpi
     reason: KunlunXin P2P WRITE MPI tests fail on both ranks while allocating the GPU test buffer; restore
       after the device allocation path is validated.
-  - suite: perf
-    name: heterogeneous
-    reason: XRE cudaLaunchHostFunc is unsupported
   - suite: rma
     name: gdr-visibility
     reason: No validated KunlunXin XPU consumer route for GDR visibility
@@ -129,12 +126,24 @@ ignore_test:
       in run 44002251935, artifact 14297650820. Barrier/PE mapping/state lifecycle diagnosis is pending;
       no runtime stack was captured. This is skipped coverage, not a passing test.
   perf:
-    operations:
-    - gather
-    modes:
-    - homogeneous
-    - heterogeneous
-    reason: XCCL Gather adaptor returns flagcxNotSupported
+    - mode: homo
+      operations: [gather]
+      status: UNSUPPORTED
+      reason: XCCL Gather adaptor returns flagcxNotSupported
+      evidence: flagcx/adaptor/ccl/xccl_adaptor.cc#L207
+      restore_when: XCCL implements Gather and four-rank verification passes
+    - mode: hybrid
+      operations: ["*"]
+      status: BLOCKED
+      reason: Four-rank split Hybrid communication requires cudaLaunchHostFunc, unsupported by XRE
+      evidence: "flagcx/core/group.cc#L733, makefiles/kunlunxin.mk#L53"
+      restore_when: Four-rank Hybrid passes with host callbacks or a supported completion mechanism
+    - mode: unirunner
+      operations: ["*"]
+      status: BLOCKED
+      reason: XRE cudaLaunchHostFunc is unsupported
+      evidence: "Existing KunlunXin heterogeneous perf phase (1bfb9eb6, kunlunxin.yml)"
+      restore_when: XRE supports host callbacks or UniRunner runs without them
   torch:
     operations:
     - gather
