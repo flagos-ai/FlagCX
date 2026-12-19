@@ -1,6 +1,8 @@
 #include "perf_common.h"
 #include "comm.h"
 #include "global_comm.h"
+#include "param.h"
+#include "perf_ci.h"
 #include "transport.h"
 #include <algorithm>
 #include <cmath>
@@ -417,8 +419,9 @@ void perfPrintBuffer(const PerfContext &ctx, size_t count, const char *label) {
   printf("\n");
 }
 
-void perfSetup(PerfContext &ctx, int argc, char **argv,
-               PerfBufSizeFn bufSizeFn) {
+void perfSetup(PerfContext &ctx, int argc, char **argv, PerfBufSizeFn bufSizeFn,
+               const char *benchmark) {
+  preparePerfCI(argc, argv, benchmark);
   // Parse arguments
   ctx.args = new parser(argc, argv);
   ctx.minBytes = ctx.args->getMinBytes();
@@ -469,9 +472,11 @@ void perfSetup(PerfContext &ctx, int argc, char **argv,
             ctx.splitComm);
   MPI_Barrier(MPI_COMM_WORLD);
 
+  perfStage(ctx, "init", 0);
   // Initialize communicator
   PERF_CHECK(
       flagcxCommInitRank(&ctx.comm, ctx.totalProcs, &uniqueId, ctx.proc));
+  checkPerfSetup(ctx, nGpu);
   if (const char *expected = getenv("FLAGCX_CI_EXPECT_RUNNER_MODE")) {
     const bool matches = (strcmp(expected, "HYBRID") == 0 &&
                           ctx.comm->commType == flagcxCommunicatorHybrid) ||
@@ -544,6 +549,10 @@ void perfSetup(PerfContext &ctx, int argc, char **argv,
 }
 
 void perfTeardown(PerfContext &ctx) {
+  perfStage(ctx, "teardown", 0);
+  if (report && fclose(report))
+    perfAbort("failed closing rank report", __FILE__, __LINE__);
+  report = nullptr;
   if (ctx.localRegister) {
     PERF_CHECK(flagcxCommDeregister(ctx.comm, ctx.sendHandle));
     PERF_CHECK(flagcxCommDeregister(ctx.comm, ctx.recvHandle));
@@ -565,6 +574,7 @@ void perfTeardown(PerfContext &ctx) {
 void perfWarmup(PerfContext &ctx, PerfCollFn fn) {
   const size_t elementSize = ctx.typeSize;
   // Warmup for large size
+  perfStage(ctx, "warmup-large", ctx.maxBytes);
   size_t largeCount = ctx.maxBytes / elementSize;
   for (int i = 0; i < ctx.numWarmupIters; i++) {
     fn(ctx, largeCount);
@@ -572,6 +582,7 @@ void perfWarmup(PerfContext &ctx, PerfCollFn fn) {
   PERF_CHECK(ctx.devHandle->streamSynchronize(ctx.stream));
 
   // Warmup for small size
+  perfStage(ctx, "warmup-small", ctx.minBytes);
   size_t smallCount = ctx.minBytes / elementSize;
   for (int i = 0; i < ctx.numWarmupIters; i++) {
     fn(ctx, smallCount);
@@ -631,9 +642,9 @@ void perfBenchmarkLoop(PerfContext &ctx, PerfCollFn collFn,
         dataInitFn(ctx, actualSize, count);
       }
 
+      // Rank zero flushes the stage log before all ranks start timing.
+      perfStage(ctx, "measure", actualSize);
       MPI_Barrier(MPI_COMM_WORLD);
-
-      // Timed loop
       ctx.tim.reset();
       for (int i = 0; i < ctx.numIters; i++) {
         collFn(ctx, count);
@@ -661,9 +672,12 @@ void perfBenchmarkLoop(PerfContext &ctx, PerfCollFn collFn,
       MPI_Barrier(MPI_COMM_WORLD);
 
       // Optional post-iteration callback
+      perfStage(ctx, "verify", actualSize);
       if (ctx.verifyData && postIterFn) {
         postIterFn(ctx, actualSize, count);
       }
+      writePerfSample(ctx, actualSize, -1, elapsedTime, algBw, busBw,
+                      ctx.verifyData && postIterFn);
     }
   });
 }
@@ -701,8 +715,8 @@ void perfRootBenchmarkLoop(PerfContext &ctx, PerfRootCollFn collFn,
           dataInitFn(ctx, actualSize, count, r);
         }
 
+        perfStage(ctx, "measure", actualSize);
         MPI_Barrier(MPI_COMM_WORLD);
-
         ctx.tim.reset();
         for (int i = 0; i < ctx.numIters; i++) {
           collFn(ctx, count, r);
@@ -725,9 +739,12 @@ void perfRootBenchmarkLoop(PerfContext &ctx, PerfRootCollFn collFn,
         sumTime += elapsedTime;
         testCount++;
 
+        perfStage(ctx, "verify", actualSize);
         if (ctx.verifyData && postIterFn) {
           postIterFn(ctx, actualSize, count, r);
         }
+        writePerfSample(ctx, actualSize, r, elapsedTime, algBw, busBw,
+                        ctx.verifyData && postIterFn);
       }
 
       if (ctx.proc == 0 && ctx.color == 0) {

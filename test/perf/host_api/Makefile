@@ -35,10 +35,17 @@ PERF_REDUCE_CHECK_BINS := $(addprefix $(BINDIR)/perf_,\
     allreduce reduce reducescatter)
 $(PERF_REDUCE_CHECK_BINS): perf_reduce_check.h
 
-$(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS)
+$(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS) $(PROJECT_ROOT)/test/include/perf_ci.h $(PROJECT_ROOT)/test/include/perf_common.h
 	@mkdir -p $(BINDIR)
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $< $(COMMON_SRCS) $(ALL_INCLUDES) $(ALL_LINK)
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+# Separate process with stub callbacks. Never substitute callbacks in a timed run.
+.PHONY: check-dispatch
+check-dispatch:
+	@mkdir -p $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $(BINDIR)/check_dispatch check_dispatch.cpp $(ALL_INCLUDES) $(ALL_LINK)
+	$(BINDIR)/check_dispatch
