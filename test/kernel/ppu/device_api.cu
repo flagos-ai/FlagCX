@@ -22,6 +22,7 @@
  ************************************************************************/
 
 #include "device_api/flagcx_device.h"
+#include "device_barrier_probe.h"
 #include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
@@ -1237,6 +1238,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   // Post-barrier
   bar.sync(flagcxDeviceMemoryOrderRelease);
+  flagcxTestIntraSyncProbe(devMem, bar, myRank, nRanks, output, count);
 }
 
 flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
@@ -1283,6 +1285,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
   // Post-barrier
   bar.sync(flagcxDeviceMemoryOrderRelease);
+  flagcxTestIntraSplitProbe(devMem, bar, myRank, nRanks, output, count);
 }
 
 flagcxResult_t launchKernelIntraBarrierArriveWait(flagcxDevMem_t devMem,
@@ -1617,7 +1620,7 @@ flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm,
 }
 
 // ---------------------------------------------------------------------------
-// K13: World Barrier — sync + arrive/wait split
+// K13: World Barrier — sync
 // ---------------------------------------------------------------------------
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestWorldBarrierKernel(flagcxDevComm devComm, int *results) {
@@ -1629,10 +1632,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     // Test sync
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
 
-    // Test arrive + wait (split)
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
-
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1; // success
   } else {
@@ -1642,8 +1641,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
         flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
 
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
 
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1;
@@ -1690,3 +1687,4 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
 
 using FlushStream = hggcStream_t;
 #include "flush_completion_kernel.h"
+#include "device_fifo_publish_kernel.cuh"

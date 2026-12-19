@@ -15,7 +15,8 @@ class BackendSelection(unittest.TestCase):
         self.sdk = Path(tmp.name)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("USE_")
                     and k not in ("DEVICE_API_BACKEND", "MAKEFLAGS", "MAKEOVERRIDES",
-                                  "FORCE_DEFAULT_PATH")}
+                                  "FORCE_DEFAULT_PATH", "FLAGCX_FORCE_DEFAULT_PATH",
+                                  "PPU_VENDOR_DEVICE_API", "ENFLAME_DEVICE_API")}
         (self.sdk / "include").mkdir()
         for name in ("nccl_device.h", "pccl_device.h", "eccl_device.h"):
             (self.sdk / "include" / name).touch()
@@ -59,9 +60,7 @@ class BackendSelection(unittest.TestCase):
     def test_invalid_and_legacy_selectors(self):
         for option in ("", "auto", "CCL", "default ccl", "shmem"):
             self.query("PPU", "DEVICE_API_BACKEND=" + option, error="DEVICE_API_BACKEND")
-        for old in ("USE_SHMEM", "PPU_VENDOR_DEVICE_API",
-                    "FLAGCX_FORCE_DEFAULT_PATH", "ENFLAME_DEVICE_API"):
-            self.query("PPU", old + "=0", "DEVICE_API_BACKEND=default", error=old)
+        self.query("PPU", "FLAGCX_FORCE_DEFAULT_PATH=0", error="FLAGCX_FORCE_DEFAULT_PATH")
         self.query("NVIDIA", "DEVICE_API_BACKEND=ccl", "USE_XPUNETIO=1", error="USE_XPUNETIO")
         self.query("MUSA", "DEVICE_API_BACKEND=ccl", error="Unsupported")
         self.query("PPU", "DEVICE_API_BACKEND=shmem", cwd=ROOT / "test/kernel/ppu",
@@ -76,6 +75,42 @@ class BackendSelection(unittest.TestCase):
                    cwd=ROOT / "bindings/ir/nvidia", target="headers")
         self.query("PPU", "ADAPTOR_FLAG=-D FLAGCX_COMM_TRAITS_CCL",
                    cwd=ROOT / "bindings/ir/ppu", target="headers", error="conflicts")
+
+    def test_deprecated_backend_aliases(self):
+        for platform, old, backend, source in (
+                ("NVIDIA", "USE_SHMEM", "shmem", "nvshmem"),
+                ("PPU", "PPU_VENDOR_DEVICE_API", "ccl", "ppu_pccl"),
+                ("ENFLAME", "ENFLAME_DEVICE_API", "ccl", "eccl")):
+            with self.subTest(platform=platform, old=old):
+                warning = old + " deprecated"
+                selected = "DEVICE_API_BACKEND=" + backend
+                trait = "-DFLAGCX_COMM_TRAITS_" + backend.upper()
+                native = self.query(platform, old + "=1", warning=warning)
+                self.assertIn("/" + source + "_dev_api_backend.cc", native)
+                self.assertIn(trait, native)
+                test = self.query(platform, "-e", cwd=ROOT / "test/unittest/device_api",
+                                  env={old: "1"}, target="unit-build", warning=warning)
+                self.assertIn(trait, test)
+                ir = ROOT / "bindings/ir" / platform.lower()
+                for extra in ([], [selected]):
+                    flags = self.query(platform, old + "=1", *extra, cwd=ir,
+                                       target="headers", warning=warning)
+                    self.assertIn(trait, flags)
+                default = self.query(platform, old + "=0", warning=warning)
+                self.assertIn("/default_dev_api_backend.cc", default)
+                self.assertIn("-DFLAGCX_COMM_TRAITS_DEFAULT", default)
+                self.query(platform, old + "=0", selected, error="conflicts")
+                self.query(platform, old + "=1", "DEVICE_API_BACKEND=default",
+                           error="requires DEVICE_API_BACKEND")
+                for value in ("", "2", "true", "0 1"):
+                    self.query(platform, old + "=" + value, error=old + " must be 0 or 1")
+        self.query("NVIDIA", "USE_SHMEM=0", "DEVICE_API_BACKEND=ccl",
+                   warning="USE_SHMEM deprecated")
+        self.query("NVIDIA", "USE_SHMEM=1", "FORCE_DEFAULT_PATH=1",
+                   error="requires DEVICE_API_BACKEND=default")
+        for option in ("PPU_VENDOR_DEVICE_API", "ENFLAME_DEVICE_API"):
+            self.query("NVIDIA", option + "=1", error=option + "=1 requires")
+            self.query("NVIDIA", "USE_SHMEM=1", option + "=1", error="requires DEVICE_API_BACKEND")
 
     def test_deprecated_force_default_path(self):
         warning = "FORCE_DEFAULT_PATH deprecated"

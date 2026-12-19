@@ -1138,8 +1138,8 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
         _teamRank(team.rank), _stride(team.stride) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
     if (_teamSize <= 1)
       return;
@@ -1149,15 +1149,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
     uint32_t gen = aclshmemGmLoad32(_state) + 1u;
     aclshmemGmStore32(_state, gen);
     aclshmemGmStore32(_state + 1 + _teamRank, gen);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxAclshmemRequireRelaxedFence(fence);
-    if (_teamSize <= 1)
-      return;
-    uint32_t gen = aclshmemGmLoad32(_state);
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
@@ -1167,13 +1158,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
         Intrin::spinBackoff(iter < 1000 ? iter : 1000), ++iter;
     }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order, fence);
-    wait(order, fence);
   }
 };
 
@@ -1218,8 +1202,8 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
     if (_teamSize <= 1)
       return;
@@ -1229,15 +1213,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
     uint32_t gen = aclshmemGmLoad32(_state) + 1u;
     aclshmemGmStore32(_state, gen);
     aclshmemGmStore32(_state + 1 + _teamRank, gen);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxAclshmemRequireRelaxedFence(fence);
-    if (_teamSize <= 1)
-      return;
-    uint32_t gen = aclshmemGmLoad32(_state);
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
@@ -1247,13 +1222,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
         Intrin::spinBackoff(iter < 1000 ? iter : 1000), ++iter;
     }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order, fence);
-    wait(order, fence);
   }
 };
 

@@ -171,21 +171,9 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@echo "Generating final bitcode from cleaned LLVM IR..."
 	$(IR_RUN) $(LLVM_AS) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@echo "Checking public Device IR symbols..."
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; \
-			missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
-
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "nvptx64-nvidia-cuda' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = "nvptx64-nvidia-cuda' $(FINAL_LL) || { \
 		echo "NVIDIA Device IR does not target NVPTX"; exit 1; \
 	}
 

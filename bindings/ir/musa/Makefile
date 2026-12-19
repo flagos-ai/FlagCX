@@ -123,22 +123,12 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	$(IR_RUN) $(LLVM_AS) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol[(]" $<; then \
-			echo "Missing public Device IR symbol: $$symbol"; missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
-
-check_ir: $(FINAL_BC) $(LLVM_IR_FILE)
+check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "mtgpu' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = "mtgpu' $(FINAL_LL) || { \
 		echo "MUSA Device IR does not target mtgpu"; exit 1; \
 	}
-	@if grep -Eq 'PlatformCoop|VTable' $(LLVM_IR_FILE); then \
+	@if grep -Eq 'PlatformCoop|VTable' $(FINAL_LL); then \
 		echo "MUSA Device IR contains PlatformCoop/vtable state"; exit 1; \
 	fi
 

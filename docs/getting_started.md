@@ -54,9 +54,18 @@ dispatch only. Host collectives keep using the platform's collective library.
 | Ascend, DU, KunlunXin | `shmem` with ACLSHMEM, DUSHMEM or XSHMEM respectively |
 | Other platforms | None |
 
-Replace `USE_SHMEM=1` with `DEVICE_API_BACKEND=shmem`. Replace
-`PPU_VENDOR_DEVICE_API=1` and `ENFLAME_DEVICE_API=1` with
-`DEVICE_API_BACKEND=ccl`. Remove these three options even when set to zero.
+The following Make options are deprecated. Native builds, tests and
+standalone Device IR builds still accept them with a warning during migration.
+
+| Deprecated option | Replacement |
+| --- | --- |
+| `USE_SHMEM=1` | `DEVICE_API_BACKEND=shmem` |
+| `PPU_VENDOR_DEVICE_API=1` on PPU | `DEVICE_API_BACKEND=ccl` |
+| `ENFLAME_DEVICE_API=1` on Enflame | `DEVICE_API_BACKEND=ccl` |
+
+A zero value disables that option's backend on the corresponding platform.
+Remove zero-valued options when migrating. The default remains `default`.
+Conflicting selections, unsupported backends and invalid values stop the build.
 
 `FORCE_DEFAULT_PATH` is deprecated. Replace `FORCE_DEFAULT_PATH=1` with
 `DEVICE_API_BACKEND=default`. Setting `FORCE_DEFAULT_PATH=1` conflicts with

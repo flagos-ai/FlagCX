@@ -3442,15 +3442,7 @@ static flagcxResult_t flagcxKernelWorkerProgressOnce(void *state, bool stopping,
     return flagcxSuccess;
   }
 
-  // Mark item as consumed AFTER processing.
-  // Release ensures the GPU's fifoEnqueue space-check (acquire load of
-  // consumed) observes all prior CPU writes (slot clear, etc.).
-  flagcxCompletionWord_t nextCons =
-      __atomic_load_n(flagcxFifoControlPtr(fifo->buffer, flagcxFifoIdxConsumed),
-                      __ATOMIC_RELAXED) +
-      1;
-  __atomic_store_n(flagcxFifoControlPtr(fifo->buffer, flagcxFifoIdxConsumed),
-                   nextCons, __ATOMIC_RELEASE);
+  flagcxFifoReleaseConsumed(fifo->buffer);
   if (!postedIB) {
     uint32_t advanced = 0;
     flagcxResult_t completeResult = flagcxKernelProxyCompleteImmediate(

@@ -157,6 +157,13 @@ flush-completion-test:
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
 
+.PHONY: barrier-contract-test
+barrier-contract-test: test_barrier_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++14 -pthread -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+		-I$(KERNEL_DIR)/include $< -o $(BINDIR)/test_barrier_contract
+	@$(BINDIR)/test_barrier_contract
+
 # Provider dispatch is host-testable without a GPU or a FlagCX library link.
 PROVIDER_TEST_TARGET := $(BINDIR)/test_default_net_provider
 .PHONY: provider_test
@@ -327,7 +334,7 @@ endif
 
 MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
 
-.PHONY: all unit mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
+.PHONY: all unit unit-build mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
         run-mpi-unified-intra run-mpi-unified-inter run
 
 all: require-compile-kernel unit mpi
@@ -337,13 +344,57 @@ ifeq ($(KERNEL_PLATFORM),ppu)
 $(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
 endif
 
-unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
-      $(SIGNAL_LAYOUT_ASCEND_TARGET) fifo-completion-test
+unit: unit-build fifo-completion-test barrier-contract-test
+
+unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
+      $(SIGNAL_LAYOUT_ASCEND_TARGET)
 
 require-compile-kernel:
 	$(REQUIRE_COMPILE_KERNEL)
 
 mpi: require-compile-kernel $(MPI_TARGETS)
+
+# Standalone, single-device test. CI requests this alongside mpi only for
+# the six Default Proxy backends. Never inherit its one-slot FIFO in MPI.
+.PHONY: fifo-publish-build fifo-publish-test
+FIFO_PUBLISH_TARGET := $(BINDIR)/test_device_api_fifo_publish
+FIFO_PUBLISH_OBJ := $(OBJDIR)/test_device_api_fifo_publish.o
+# Reject explicit vendor requests even if a Default executable still exists.
+ifneq ($(DEVICE_API_BACKEND),default)
+ifneq ($(filter fifo-publish-build fifo-publish-test $(notdir $(FIFO_PUBLISH_TARGET)),$(notdir $(MAKECMDGOALS))),)
+$(error FIFO publication requires DEVICE_API_BACKEND=default, selected $(DEVICE_API_BACKEND))
+endif
+endif
+
+fifo-publish-build: require-compile-kernel $(FIFO_PUBLISH_TARGET)
+
+fifo-publish-test: fifo-publish-build
+	FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1 $(FIFO_PUBLISH_TARGET)
+
+# Track the same FIFO layout and control-word types as the device producer.
+# An old object or an interrupted compilation may have no usable depfile.
+ifeq ($(wildcard $(FIFO_PUBLISH_OBJ).d),)
+.PHONY: fifo_consumer_dep_force
+$(FIFO_PUBLISH_OBJ): fifo_consumer_dep_force
+endif
+
+$(FIFO_PUBLISH_OBJ): test_device_api_fifo_publish.cpp fifo_publish_consumer.h \
+    $(KERNEL_DIR)/include/device_fifo_publish.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/completion_word.h \
+    $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+	@mkdir -p $(OBJDIR)
+	@echo "Compiling $<"
+	@set -e; rm -f $@.d $@.d.tmp; \
+	    trap 'rm -f $@.d.tmp $@' 0; \
+	    trap 'exit 1' 1 2 3 15; \
+	    $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES) \
+	        -MMD -MP -MF $@.d.tmp -MT $@; \
+	    mv -f $@.d.tmp $@.d; \
+	    trap - 0
+
+$(FIFO_PUBLISH_TARGET): $(FIFO_PUBLISH_OBJ) $(DEVICE_API_OBJ) $(TEST_LINK_DEPS)
+	@mkdir -p $(BINDIR)
+	$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK) -lpthread
 
 $(ALL_DEVICE_TEST_TARGETS) $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) \
     $(DLINK_API_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ): | require-compile-kernel
@@ -378,7 +429,7 @@ ppu_kernel_check: | require-compile-kernel
 $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
 	@test -f $@
 
-PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
+PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(FIFO_PUBLISH_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
 DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS) ppu_test_config_force,$^)
 device_test_config_quote = '$(subst ','"'"',$(1))'
 PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
@@ -400,6 +451,10 @@ endif
 
 $(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
 $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
+# Give Make a recipe so it re-stats the submake's outputs before deciding
+# whether to relink consumers, including when only the IR device link ran.
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ):
+	@test -f $@
 endif
 
 ifeq ($(USE_DU), 1)
@@ -448,10 +503,20 @@ $(UNIT_TARGET): $(UNIT_OBJ)
 	@echo "Linking   $@"
 	@$(HOST_CXX) $(filter-out $(TEST_LINK_DEPS),$^) -o $@ $(FLAGCX_LINK) $(DEVICE_LINK) $(UNIT_RPATH) $(GTEST_LINK)
 
+$(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_inter.o $(OBJDIR)/test_device_api_inter_enflame.o \
+    $(OBJDIR)/test_device_ir_inter_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_inter_topology.h
+
+$(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_barrier.h $(KERNEL_DIR)/include/device_ir.h
+
 # HIPCC treats object files as HIP source when a .cpp input is present in the
 # same link invocation. Compile each test entry point first so links receive
 # object files only. This also keeps the host sources out of device linking.
-$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h ../../fixtures/device_api_test_session.hpp $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
@@ -512,7 +577,8 @@ $(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp dev
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
-$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp device_api_report.h | require-compile-kernel
+$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp \
+    device_api_report.h $(KERNEL_DIR)/include/device_ir.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
@@ -773,6 +839,9 @@ $(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)
 .PHONY: ppu_test_config_force
 ifneq ($(PPU_TEST_CONFIG_CHANGED),)
 # 显式重编译和重链接，避免快速配置切换被低精度时间戳遗漏。
-$(PPU_HOST_OBJECTS) $(MPI_TARGETS): ppu_test_config_force
+$(PPU_HOST_OBJECTS) $(MPI_TARGETS) $(FIFO_PUBLISH_TARGET): ppu_test_config_force
 endif
 endif
+
+# Keep the consumer's generated dependencies out of PPU's MAKEFILE_LIST above.
+-include $(FIFO_PUBLISH_OBJ).d

@@ -39,15 +39,36 @@ IR_HEADER_ROOTS := \
 # Use explicit sources so relative subdirectories and .cuh files retain their
 # layout. The same basename can also be exported through an SDK include alias.
 ir_header_source = $(firstword $(wildcard $(addsuffix /$(1),$(IR_HEADER_ROOTS))))
-define ir_header_rule
-$(INCLUDEDIR)/$(1): $(call ir_header_source,$(1))
-	@mkdir -p $$(@D)
-	cp -f $$< $$@
-endef
 $(foreach header,$(IR_HEADER_NAMES),$(if $(call ir_header_source,$(header)),,$(error Missing Device IR header: $(header))))
-$(foreach header,$(IR_HEADER_NAMES),$(eval $(call ir_header_rule,$(header))))
+$(foreach header,$(IR_HEADER_NAMES),$(eval $(INCLUDEDIR)/$(header): $(call ir_header_source,$(header)) ir_header_force))
 
-headers: $(IR_HEADER_TARGETS)
-	@printf '%s\n' $(IR_HEADER_NAMES) > $(IR_HEADER_MANIFEST)
+# Stage next to the destination for atomic replacement. A temporary directory
+# lets cp and printf create files with their normal permissions.
+define ir_write_export
+mkdir -p "$(@D)"; \
+tmp=$$(mktemp -d "$(@D)/.device-ir.XXXXXXXX"); \
+trap 'rm -rf "$$tmp"' 0; \
+trap 'exit 1' 1 2 3 15; \
+$(1) "$$tmp/export"; \
+mv -f "$$tmp/export" "$@"
+endef
 
-.PHONY: headers
+# A restored header may be as new as its source but belong to a different ABI.
+# Only cmp status 1 means different contents. Fail on comparison errors.
+$(IR_HEADER_TARGETS):
+	@set -e; \
+	if [ -f "$@" ] && [ ! -L "$@" ]; then \
+		cmp -s "$<" "$@" && exit 0; \
+		test $$? -eq 1 || { echo "Cannot compare $< and $@" >&2; exit 1; }; \
+	fi; \
+	test ! -d "$@"; \
+	$(call ir_write_export,cp "$<")
+
+$(IR_HEADER_MANIFEST): $(IR_HEADER_TARGETS) ir_header_force
+	@set -e; test ! -d "$@"; \
+	$(call ir_write_export,printf '%s\n' $(IR_HEADER_NAMES) >)
+
+headers: $(IR_HEADER_MANIFEST)
+
+.PHONY: headers ir_header_force
+ir_header_force:

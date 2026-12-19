@@ -299,7 +299,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevWaitSignalMeetShadow(
  *   WORLD → Inter sync → Intra sync (or Intra sync on one node)
  *
  * @param comm      Opaque pointer to flagcxDevComm.
- * @param teamKind  Barrier scope (INTRA/INTER/WORLD).
+ * @param teamKind  Sync only (INTRA/INTER/WORLD). Split calls are INTRA.
  * @param index     Barrier channel index, unique for each simultaneously
  *                  active Coop group on a rank. Corresponding groups on peer
  *                  ranks use the same index. blockIdx.x works when each CTA
@@ -310,19 +310,19 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevWaitSignalMeetShadow(
  * @param scope     Memory fence scope.
  * ================================================================ */
 
-/** @brief Signal arrival at barrier. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevBarrierArrive(
-    const void FLAGCX_IR_GLOBAL_PTR *comm, flagcxDevTeamKind_t teamKind,
-    uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
+/** @brief Signal arrival at an INTRA barrier. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevIntraBarrierArrive(
+    const void FLAGCX_IR_GLOBAL_PTR *comm, uint32_t index,
+    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope);
 
-/** @brief Wait for all peers at barrier. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevBarrierWait(
-    const void FLAGCX_IR_GLOBAL_PTR *comm, flagcxDevTeamKind_t teamKind,
-    uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
+/** @brief Wait for INTRA peers. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevIntraBarrierWait(
+    const void FLAGCX_IR_GLOBAL_PTR *comm, uint32_t index,
+    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope);
 
-/** @brief Arrive + wait (full synchronization). */
+/** @brief Synchronize an INTRA, INTER or WORLD team. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevBarrierSync(
     const void FLAGCX_IR_GLOBAL_PTR *comm, flagcxDevTeamKind_t teamKind,
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,

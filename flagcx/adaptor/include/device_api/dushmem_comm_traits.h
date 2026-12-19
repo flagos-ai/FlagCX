@@ -797,24 +797,12 @@ struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
     dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
                          _nPes);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
     dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
                        _nPes);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order);
-    wait(order);
   }
 };
 
@@ -880,24 +868,12 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
     dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
                          _nPes);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
                        _nPes);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order);
-    wait(order);
   }
 };
 

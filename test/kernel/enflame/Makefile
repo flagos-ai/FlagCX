@@ -75,3 +75,5 @@ dlink.o dlink_api.o dlink_ir.o dlink_shmem_test.o nvshmem_adaptor_kernel.o:
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+$(OBJDIR)/device_ir.o: ../include/device_ir_barrier.cuh

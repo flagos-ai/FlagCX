@@ -893,7 +893,8 @@ int main() {
         utils = (ROOT / "flagcx/adaptor/include/device_utils.h").read_text()
         macros = utils[utils.index("#if FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR"):
                        utils.index("// IR extern")]
-        names = ["flagcxDevBarrier" + op for op in ("Arrive", "Wait", "Sync")]
+        names = ["flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait",
+                 "flagcxDevBarrierSync"]
         legacy = "\n".join(
             f"__attribute__((deprecated)) void flagcx{team}Barrier{op}S(...);"
             for team in ("Intra", "Inter", "World") for op in ("Arrive", "Wait", "Sync"))
@@ -953,7 +954,6 @@ struct Backend {
   }
 };
 template <typename Tag, typename Coop> struct flagcxDevBarrier {
-  Backend _impl;
   flagcxDevBarrier(Coop coop, const flagcxDevNet &net, flagcxTeam team, uint32_t index) {
     assert((int)Tag::kind == FLAGCX_TEAM_INTER);
     record(Tag::kind, coop.kind, net.context, index, team, false);
@@ -963,13 +963,9 @@ template <typename Tag, typename Coop> struct flagcxDevBarrier {
     assert((int)Tag::kind == FLAGCX_TEAM_WORLD);
     record(Tag::kind, coop.kind, net.context, index, {{16, 9, 1}}, multi);
   }
-  __attribute__((deprecated)) void arrive(int order, flagcxDevNetFenceLevel fence) {
-    _impl.arrive(order, fence);
+  void sync(int order, flagcxDevNetFenceLevel fence) {
+    seen.op = 2; seen.order = order; seen.fence = fence;
   }
-  __attribute__((deprecated)) void wait(int order, flagcxDevNetFenceLevel fence) {
-    _impl.wait(order, fence);
-  }
-  void sync(int order, flagcxDevNetFenceLevel fence) { _impl.sync(order, fence); }
 };
 template <typename Coop> struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
   Backend _impl;
@@ -985,11 +981,12 @@ template <typename Coop> struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
         main = r"""
 int main() {
   flagcxDevComm comm;
-  void (*ops[])(const void *, int, uint32_t, int, int, int, int) = {
-      flagcxDevBarrierArrive, flagcxDevBarrierWait, flagcxDevBarrierSync};
-  for (int op = 0; op < 3; ++op) for (int team = 0; team < 3; ++team)
+  for (int team = 0; team < 3; ++team)
+    for (int op = team == FLAGCX_TEAM_INTRA ? 0 : 2; op < 3; ++op)
     for (int coop = 0; coop < 3; ++coop) for (int scope = 0; scope < 4; ++scope) {
-      ops[op](&comm, team, 7, 5, coop, 4, scope);
+      if (op == 0) flagcxDevIntraBarrierArrive(&comm, 7, 5, coop, 4, scope);
+      if (op == 1) flagcxDevIntraBarrierWait(&comm, 7, 5, coop, 4, scope);
+      if (op == 2) flagcxDevBarrierSync(&comm, team, 7, 5, coop, 4, scope);
       assert(seen.team == team && seen.coop == coop && seen.op == op);
       assert(seen.context == (team == FLAGCX_TEAM_INTRA ? -1 : 5));
       assert(seen.index == 7 && !seen.multimem && seen.order == 4);
@@ -1000,6 +997,9 @@ int main() {
     }
 }
 """
+        # A long IR signature can wrap immediately after its return type.
+        source = source.replace("FLAGCX_DEVICE_INLINE_DECORATOR void\n",
+                                "FLAGCX_DEVICE_INLINE_DECORATOR void ")
         bodies = "\n".join(function(source, name) for name in names)
         helper = "\nflagcxTeam " + function(scalar, "flagcxMakeInterTeamFromNet")
         for local in (0, 1):

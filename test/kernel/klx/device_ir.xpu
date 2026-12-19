@@ -120,101 +120,90 @@ static flagcxResult_t irWait(XPUStream cs, const char *where) {
 // device pointers into local memory, bring up the xshmem device state, and pick
 // this cluster's net context. Contexts may be shared; completion slots are per
 // cluster.
-#define FLAGCX_IR_PROLOGUE(gComm)                                              \
+#define FLAGCX_IR_PROLOGUE(gComm) FLAGCX_IR_PROLOGUE_INDEX(gComm, cluster_id())
+#define FLAGCX_IR_PROLOGUE_INDEX(gComm, index)                                 \
   flagcxDevComm comm;                                                          \
   GM2LM(gComm, &comm, sizeof(comm));                                           \
   XSHMEM_DEVICE_INIT(comm._commBase.devStateHandle);                           \
   XSHMEM_DEVICE_SET_FLOW_CONTROL_THRESHOLD(cluster_num());                     \
   const int nContexts = comm.getContextCount();                                \
   const flagcxDevContext_t contextId =                                         \
-      nContexts > 0 ? (flagcxDevContext_t)(cluster_id() % nContexts) : 0
+      nContexts > 0 ? (flagcxDevContext_t)((index) % nContexts) : 0
 
 // ---------------------------------------------------------------------------
-// S16: flagcxDevBarrierSync — primary team then WORLD
+// S16: flagcxDevBarrierSync — primary team or WORLD
 // ---------------------------------------------------------------------------
 __global__ void kernelDevBarrierUnifiedS(const flagcxDevComm *gComm,
-                                         int *result, bool useInter) {
-  FLAGCX_IR_PROLOGUE(gComm);
+                                         int *result, bool useInter, bool world,
+                                         int selected) {
+  // The xSHMEM grid advances every physical cluster in lockstep even
+  // when probing one logical index. Only cluster zero publishes that slot.
+  const uint32_t index = selected < 0 ? cluster_id() : selected;
+  FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
   const IrPrimaryTeam primary = irPrimaryTeam(comm, useInter);
-  flagcxDevBarrierSync(&comm, primary.kind, cluster_id(), contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  flagcxDevBarrierSync(&comm, FLAGCX_TEAM_WORLD, cluster_id(), contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
-                       flagcxDeviceScopeSystem);
+  flagcxDevBarrierSync(&comm, world ? FLAGCX_TEAM_WORLD : primary.kind, index,
+                       contextId, FLAGCX_COOP_BLOCK,
+                       flagcxDeviceMemoryOrderAcqRel, flagcxDeviceScopeSystem);
 
-  if (core_id() == 0)
-    result[cluster_id()] = 1;
+  if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
+    result[index] = 1;
 }
 
 #if defined(__xpu_on_host__) || !defined(__xpu__)
-void launchKernelDevBarrierIntraWorldS(const void *devCommPtr, int *devResult,
-                                       flagcxStream_t stream) {
+flagcxResult_t launchKernelDevBarrierIntraWorldS(const void *devCommPtr,
+                                                 int *devResult, bool world,
+                                                 int selected,
+                                                 flagcxStream_t stream) {
   XPUStream cs = (XPUStream)(*(void **)stream);
   kernelDevBarrierUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES, cs>>>(
-      (const flagcxDevComm *)devCommPtr, devResult, false);
-  irWait(cs, "S16 DevBarrierSync");
+      (const flagcxDevComm *)devCommPtr, devResult, false, world, selected);
+  return irWait(cs, "S16 DevBarrierSync");
 }
 
-void launchKernelDevBarrierInterWorldS(const void *devCommPtr, int *devResult,
-                                       flagcxStream_t stream) {
+flagcxResult_t launchKernelDevBarrierInterWorldS(const void *devCommPtr,
+                                                 int *devResult, bool world,
+                                                 int selected,
+                                                 flagcxStream_t stream) {
   XPUStream cs = (XPUStream)(*(void **)stream);
   kernelDevBarrierUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES, cs>>>(
-      (const flagcxDevComm *)devCommPtr, devResult, true);
-  irWait(cs, "S16 DevBarrierSync INTER");
+      (const flagcxDevComm *)devCommPtr, devResult, true, world, selected);
+  return irWait(cs, "S16 DevBarrierSync INTER");
 }
 #endif
 
 // ---------------------------------------------------------------------------
-// S16 sub-block: flagcxDevBarrierArrive + flagcxDevBarrierWait
+// S16 sub-block: INTRA split
 // ---------------------------------------------------------------------------
 __global__ void kernelDevBarrierArriveWaitUnifiedS(const flagcxDevComm *gComm,
-                                                   int *result,
-                                                   bool useInter) {
-  FLAGCX_IR_PROLOGUE(gComm);
-  const IrPrimaryTeam primary = irPrimaryTeam(comm, useInter);
+                                                   int *result, int selected) {
+  // The xSHMEM grid advances every physical cluster in lockstep even
+  // when probing one logical index. Only cluster zero publishes that slot.
+  const uint32_t index = selected < 0 ? cluster_id() : selected;
+  FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
 
-  flagcxDevBarrierArrive(&comm, primary.kind, cluster_id(), contextId,
-                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(&comm, primary.kind, cluster_id(), contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
+  flagcxDevIntraBarrierArrive(&comm, index, contextId, FLAGCX_COOP_BLOCK,
+                              flagcxDeviceMemoryOrderRelease,
+                              flagcxDeviceScopeSystem);
+  flagcxDevIntraBarrierWait(&comm, index, contextId, FLAGCX_COOP_BLOCK,
+                            flagcxDeviceMemoryOrderAcquire,
+                            flagcxDeviceScopeSystem);
 
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-
-  flagcxDevBarrierArrive(&comm, FLAGCX_TEAM_WORLD, cluster_id(), contextId,
-                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelease,
-                         flagcxDeviceScopeSystem);
-  flagcxDevBarrierWait(&comm, FLAGCX_TEAM_WORLD, cluster_id(), contextId,
-                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire,
-                       flagcxDeviceScopeSystem);
-
-  if (core_id() == 0)
-    result[cluster_id()] = 1;
+  if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
+    result[index] = 1;
 }
 
 #if defined(__xpu_on_host__) || !defined(__xpu__)
-void launchKernelDevBarrierArriveWaitIntraWorldS(const void *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
+flagcxResult_t launchKernelDevBarrierArriveWaitIntraS(const void *devCommPtr,
+                                                      int *devResult,
+                                                      int selected,
+                                                      flagcxStream_t stream) {
   XPUStream cs = (XPUStream)(*(void **)stream);
   kernelDevBarrierArriveWaitUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES,
-                                       cs>>>(
-      (const flagcxDevComm *)devCommPtr, devResult, false);
-  irWait(cs, "S16 DevBarrierArriveWait");
+                                       cs>>>((const flagcxDevComm *)devCommPtr,
+                                             devResult, selected);
+  return irWait(cs, "S16 DevBarrierArriveWait");
 }
 
-void launchKernelDevBarrierArriveWaitInterWorldS(const void *devCommPtr,
-                                                 int *devResult,
-                                                 flagcxStream_t stream) {
-  XPUStream cs = (XPUStream)(*(void **)stream);
-  kernelDevBarrierArriveWaitUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES,
-                                       cs>>>(
-      (const flagcxDevComm *)devCommPtr, devResult, true);
-  irWait(cs, "S16 DevBarrierArriveWait INTER");
-}
 #endif
 
 // ---------------------------------------------------------------------------
