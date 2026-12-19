@@ -202,7 +202,10 @@ jobs:
     container:
       image: ${{ needs.load_config.outputs.ci_image }}
       options: ${{ needs.load_config.outputs.container_options }}
-      volumes: ${{ fromJSON(needs.load_config.outputs.container_volumes) }}
+      volumes:
+        - ${{ fromJSON(needs.load_config.outputs.container_volumes)[0] }}
+        - ${{ fromJSON(needs.load_config.outputs.container_volumes)[1] }}
+        - ${{ fromJSON(needs.load_config.outputs.container_volumes)[2] }}
     defaults:
       run:
         shell: bash
@@ -312,7 +315,8 @@ jobs:
     container:
       image: ${{ needs.load_config.outputs.ci_image }}
       options: ${{ needs.load_config.outputs.container_options }}
-      volumes: ${{ fromJSON(needs.load_config.outputs.container_volumes) }}
+      volumes:
+        - ${{ fromJSON(needs.load_config.outputs.container_volumes)[0] }}
     defaults:
       run:
         shell: bash
