@@ -168,24 +168,25 @@ Build its CI image with
 `docker build -f .github/docker/Dockerfile.mthreads-ci .`.
 
 Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
-`docker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
-by that Dockerfile. Build the configured CI image with
-`docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
-and publish it before using the updated platform configuration. The container
-uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
-libraries are mounted. The image's documented host-driver version is 5.0.1;
-compatibility with a host running 5.0.0 must be confirmed before rollout.
-Workload logs include the full `ixsmi` report and resolved CoreX library paths.
-Iluvatar CI currently selects physical devices `4,5,14,15` to investigate the
-context-initialization stalls observed with the previous device selection.
-Tests retain logical device indices `0..3`; simulated node groups select physical
-devices `4,5` and `14,15`.
-All Iluvatar workloads set `COREX_VISIBLE_DEVICES=all` and select GPUs through
-`CUDA_VISIBLE_DEVICES`, including simulated node groups and PXN.
-Perf, Torch and PXN use the same four-device selection. Torch also sets
-`CUDA_DEVICE_MAX_CONNECTIONS=1` and
-`TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
-`0..3`.
+`.github/docker/Dockerfile.iluvatar-corex5.0.1-runtime`. The image retains
+its `/flagos` Python environment, installs `flagcx==0.14.1+corex5.0.1`, and adds
+the MPI, RDMA, build and debugging tools. Build the configured image with
+`docker build --network host -f .github/docker/Dockerfile.iluvatar-corex5.0.1-runtime -t harbor.baai.ac.cn/flagos-dev/flagcx-iluvatar-corex5.0.1:0.14.1-runtime-20261203 .`
+and publish it before updating the platform configuration. The container uses
+its SDK and userspace driver from `/usr/local/corex/lib`; host CoreX libraries
+are not mounted. Workload logs retain the full `ixsmi` report and resolved
+CoreX library paths. Host-driver compatibility must be verified on the runner.
+
+Docker passes through the runner's `CUDA_VISIBLE_DEVICES` assignment. When it
+is unset, CI retains the original physical devices `4,5,14,15`; an explicitly
+empty, invalid or duplicate allocation fails before testing. An explicit
+allocation must contain four physical indices. CI uses that exact order for
+the four-rank workloads and PXN, splitting the first two and last two indices
+between the simulated MPI nodes. Tests retain logical device indices `0..3`.
+`COREX_VISIBLE_DEVICES=all` remains unchanged. No health-based device selection
+or substitution takes place. Torch retains `CUDA_DEVICE_MAX_CONNECTIONS=1` and
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0`. The existing unit suites, Perf/Torch filters,
+and topology capability checks remain unchanged.
 
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped

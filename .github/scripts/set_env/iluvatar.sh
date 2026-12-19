@@ -9,7 +9,23 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 export MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 export FLAGCX_ADAPTOR=iluvatar
 export COREX_VISIBLE_DEVICES=all
-export CUDA_VISIBLE_DEVICES=4,5,14,15
+# Preserve the runner allocation, including its physical-device order. When the
+# runner supplies no allocation, retain the original four-device CI topology.
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-4,5,14,15}
+if [[ ! "$CUDA_VISIBLE_DEVICES" =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]]; then
+  echo "Iluvatar CI requires four distinct physical indices in CUDA_VISIBLE_DEVICES; an empty allocation is invalid." >&2
+  return 1
+fi
+IFS=, read -r -a FLAGCX_CI_PHYSICAL_DEVICES <<< "$CUDA_VISIBLE_DEVICES"
+for ((i = 0; i < 4; i++)); do
+  for ((j = 0; j < i; j++)); do
+    if ((10#${FLAGCX_CI_PHYSICAL_DEVICES[i]} == 10#${FLAGCX_CI_PHYSICAL_DEVICES[j]})); then
+      echo "Iluvatar CI requires four distinct physical indices in CUDA_VISIBLE_DEVICES." >&2
+      return 1
+    fi
+  done
+done
+unset i j
 
 export PATH="$MPI_HOME/bin:/usr/local/corex/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/corex/lib:$MPI_HOME/lib:${LD_LIBRARY_PATH:-}"
@@ -21,18 +37,18 @@ FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
 FLAGCX_CI_RUNNER_NP=4
-FLAGCX_CI_PXN_VISIBLE_DEVICES=4,5,14,15
+FLAGCX_CI_PXN_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES
 export NP=4
 
 FLAGCX_CI_NODE1_MPI_ARGS=(
   -x COREX_VISIBLE_DEVICES=all
-  -x CUDA_VISIBLE_DEVICES=4,5
+  -x CUDA_VISIBLE_DEVICES="${FLAGCX_CI_PHYSICAL_DEVICES[0]},${FLAGCX_CI_PHYSICAL_DEVICES[1]}"
   -x FLAGCX_HOSTID=node0
   -x NCCL_HOSTID=node0
 )
 FLAGCX_CI_NODE2_MPI_ARGS=(
   -x COREX_VISIBLE_DEVICES=all
-  -x CUDA_VISIBLE_DEVICES=14,15
+  -x CUDA_VISIBLE_DEVICES="${FLAGCX_CI_PHYSICAL_DEVICES[2]},${FLAGCX_CI_PHYSICAL_DEVICES[3]}"
   -x FLAGCX_HOSTID=node1
   -x NCCL_HOSTID=node1
 )
