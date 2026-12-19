@@ -78,9 +78,9 @@ select_paths = lambda do
   end
   selected_names = []
   files.each do |path|
-    affected = platforms.filter_map do |entry|
+    affected = platforms.map do |entry|
       entry.fetch("platform") if match_paths.call(entry.fetch("patterns"), [path])
-    end
+    end.compact
     if affected.empty?
       routing_reason << "Unmapped path #{path} selected the full platform matrix"
       selected_names = platform_names
@@ -100,7 +100,7 @@ parse_selection = lambda do |value|
 end
 
 level = normalise_level.call(context.fetch("level", "L2"))
-level_labels = labels.filter_map { |label| label.delete_prefix("level:") if label.start_with?("level:") }
+level_labels = labels.grep(/\Alevel:/).map { |label| label.delete_prefix("level:") }
 level = normalise_level.call(level_labels.max_by { |value| level_number.call(value) }) unless level_labels.empty?
 
 case event_name
@@ -157,14 +157,14 @@ end
 selected = platforms.select { |entry| selection.include?(entry.fetch("platform")) }
 ignore_entries = selected.flat_map do |entry|
   entry.fetch("ignore_test").flat_map do |section, value|
-    (value.is_a?(Array) ? value : [value]).filter_map do |item|
+    (value.is_a?(Array) ? value : [value]).map do |item|
       next unless item.is_a?(Hash)
       name = item["name"] || item["test"] || item["phase"] || item["suite"] || section
       {"platform" => entry.fetch("platform"), "kind" => section}.merge(item).merge(
         "name" => name,
         "reason" => item["reason"] || "configured platform exclusion"
       )
-    end
+    end.compact
   end
 end
 plan_status = ignore_entries.empty? ? "ready" : "partial"
