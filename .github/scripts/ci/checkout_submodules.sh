@@ -12,8 +12,6 @@ safe_git=(git -c "safe.directory=$project_root"
 network_git=("${safe_git[@]}" -c http.version=HTTP/1.1
   -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60)
 
-# A lock may belong to a live Git process. Never delete it or repeatedly fetch
-# against it; isolated job checkouts avoid inheriting another job's metadata.
 check_submodule_locks() {
   local entry path metadata lock
   while IFS=$'\t' read -r -d '' entry path; do

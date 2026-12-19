@@ -15,7 +15,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) \
     $(DEVICE_INCLUDE) \
     $(SHMEM_INCLUDE)
 
-DU_HIP_COMPILE_FLAGS := -c -fgpu-rdc -fPIC -MMD -MP
+DU_HIP_COMPILE_FLAGS := -c -fgpu-rdc -fPIC -MMD -MP $(DU_SHMEM_CODE_OBJECT_FLAG)
 
 KERNEL_BUILD_DEPS := Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/du.mk
 

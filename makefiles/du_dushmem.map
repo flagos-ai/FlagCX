@@ -1,0 +1,9 @@
+{
+  global:
+    *;
+  local:
+    dushmemi_*;
+    dushmemx_*;
+    _Z*dushmemi_*;
+    _Z*dushmemx_*;
+};

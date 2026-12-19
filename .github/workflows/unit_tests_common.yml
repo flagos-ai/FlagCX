@@ -57,7 +57,7 @@ jobs:
   unit_test:
     name: ${{ needs.load_config.outputs.display_name }} / ${{ matrix.suite }}
     needs: load_config
-    if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'
+    if: inputs.platform != 'enflame' && inputs.platform != 'kunlunxin' && inputs.platform != 'hygon'
     # Allow the normal suite budget plus four sequential 30-minute toolkit checks.
     timeout-minutes: ${{ inputs.cpp_coverage && 65 || (inputs.platform == 'cuda' && matrix.suite == 'device_api_traits' && 170) || 50 }}
     strategy:
@@ -379,6 +379,89 @@ jobs:
         with:
           name: cpp-coverage-kunlunxin-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_CPP_COVERAGE_REPORT }}/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  unit_test_hygon:
+    if: inputs.platform == 'hygon'
+    name: ${{ needs.load_config.outputs.display_name }} / ${{ matrix.suite }}
+    needs: load_config
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.load_config.outputs.unit_test_suites) }}
+    runs-on: ${{ fromJSON(needs.load_config.outputs.runs_on) }}
+    container:
+      image: ${{ needs.load_config.outputs.ci_image }}
+      options: ${{ needs.load_config.outputs.container_options }}
+      volumes: ${{ fromJSON(needs.load_config.outputs.container_volumes) }}
+    env:
+      FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
+      FLAGCX_CI_PLATFORM: hygon
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load_config.outputs.ignore_test }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load_config.outputs.set_env }}
+      FLAGCX_CI_COVERAGE: ${{ inputs.cpp_coverage && '1' || '0' }}
+      FLAGCX_CI_CPP_COVERAGE_REPORT: ${{ github.workspace }}/.ci-logs/cpp-coverage/hygon/${{ matrix.suite }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: ${{ inputs.cpp_coverage && '110m' || '45m' }}
+      FLAGCX_CI_TEST_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
+      FLAGCX_CI_SUITE_TEST_BUDGET: ${{ inputs.cpp_coverage && '80m' || '20m' }}
+      FLAGCX_CI_MPI_TIMEOUT: ${{ inputs.cpp_coverage && '80m' || '20m' }}
+    steps:
+      - name: Checkout code
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: false
+          persist-credentials: false
+          set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        id: submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          bash .github/scripts/ci/checkout_submodules.sh 2>&1 \
+            | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Record checkout outcome
+        if: always()
+        shell: bash
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SUBMODULE_OUTCOME: ${{ steps.submodules.outcome }}
+        run: |
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          printf 'checkout=%s submodules=%s\n' \
+            "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" \
+            >> "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Run unit-test suite in Hygon container
+        id: workload
+        run: >-
+          bash .github/scripts/ci/run_hardware_workload.sh
+          hygon unittest "$FLAGCX_CI_SET_ENV" "${{ matrix.suite }}"
+
+      - name: Upload test attempt logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: attempts-unit_test-${{ github.run_attempt }}-hygon-${{ matrix.suite }}
+          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload C++ coverage report
+        if: ${{ always() && inputs.cpp_coverage && steps.workload.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cpp-coverage-hygon-${{ matrix.suite }}
+          path: ${{ env.FLAGCX_CI_LOG_DIR }}/cpp-coverage/hygon/${{ matrix.suite }}/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

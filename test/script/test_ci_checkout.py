@@ -31,6 +31,8 @@ class CheckoutWorkflowTest(unittest.TestCase):
                 ("unit_tests_common.yml", "unit_test"),
                 ("unit_tests_common.yml", "unit_test_enflame"),
                 ("unit_tests_common.yml", "kunlunxin_unit_test"),
+                ("unit_tests_common.yml", "unit_test_hygon"),
+                ("torch-api-test.yml", "torch-api-test-hygon"),
             },
         )
         for filename, name, job in jobs:
@@ -120,20 +122,37 @@ class SubmoduleCheckoutTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.checkout / "third-party/json/header.hpp").is_file())
 
-    def test_existing_lock_is_preserved_and_fails_before_update(self):
+    def test_closed_and_open_locks_are_preserved_and_fail_before_update(self):
         self.assertEqual(self.update().returncode, 0)
-        lock = self.checkout / ".git/modules/third-party/json/shallow.lock"
-        lock.write_text("owned by another git process\n")
-        result = self.update()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
-        self.assertNotIn("attempt 1/3", result.stdout)
-        self.assertEqual(lock.read_text(), "owned by another git process\n")
-        fresh = self.checkout / ".ci-checkouts/fresh-attempt"
+        for lock_name in ("shallow.lock", "index.lock"):
+            with self.subTest(lock=lock_name):
+                lock = self.checkout / ".git/modules/third-party/json" / lock_name
+                lock_contents = "owned by a writer whose descriptor is closed\n"
+                lock.write_text(lock_contents)
+
+                result = self.update()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
+                self.assertNotIn("attempt 1/3", result.stdout)
+                self.assertEqual(lock.read_text(), lock_contents)
+
+                with lock.open("w") as live_lock:
+                    live_lock.write("owned by a live git process\n")
+                    live_lock.flush()
+                    result = self.update()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(lock.relative_to(self.checkout)), result.stderr)
+                    self.assertNotIn("attempt 1/3", result.stdout)
+                    self.assertEqual(lock.read_text(), "owned by a live git process\n")
+                lock.unlink()
+        lock = self.checkout / ".git/modules/third-party/json/index.lock"
+        lock.write_text("owned by a live git process\n")
+        fresh = self.root / "isolated-checkout"
         self.git(self.root, "clone", "-q", str(self.root / "parent"), str(fresh))
         result = self.update(fresh)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(lock.exists())
+        self.assertTrue((fresh / "third-party/json/header.hpp").is_file())
+        self.assertEqual(lock.read_text(), "owned by a live git process\n")
 
     def test_interrupted_submodule_head_is_recovered(self):
         self.assertEqual(self.update().returncode, 0)

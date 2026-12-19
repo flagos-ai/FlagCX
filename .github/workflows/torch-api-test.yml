@@ -45,6 +45,8 @@ jobs:
       iluvatar_runs_on: ${{ steps.iluvatar.outputs.runs_on }}
       hygon_ci_image: ${{ steps.hygon.outputs.ci_image }}
       hygon_docker_args: ${{ steps.hygon.outputs.docker_args }}
+      hygon_container_options: ${{ steps.hygon.outputs.container_options }}
+      hygon_container_volumes: ${{ steps.hygon.outputs.container_volumes }}
       hygon_set_env: ${{ steps.hygon.outputs.set_env }}
       hygon_ignore_test: ${{ steps.hygon.outputs.ignore_test }}
       hygon_runs_on: ${{ steps.hygon.outputs.runs_on }}
@@ -196,43 +198,61 @@ jobs:
     name: torch-api-test (hygon)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 110
     env:
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
+      FLAGCX_CI_PLATFORM: hygon
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
+      FLAGCX_CI_WORKLOAD_TIMEOUT: 100m
+    container:
+      image: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
+      options: ${{ needs.load-hardware-container-configs.outputs.hygon_container_options }}
+      volumes: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_container_volumes) }}
 
     steps:
       - name: Checkout Code
+        id: checkout
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
 
-      - name: Check Docker
+      - name: Checkout submodules with retries
+        id: submodules
         shell: bash
-        run: docker version
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          bash .github/scripts/ci/checkout_submodules.sh 2>&1 \
+            | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
 
-      - name: Run torch-api-test (hygon) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_TORCH_COVERAGE: '1'
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.hygon_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          hygon torch-api
-
-      - name: Cleanup torch-api-test (hygon) container
+      - name: Record checkout outcome
         if: always()
         shell: bash
         env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SUBMODULE_OUTCOME: ${{ steps.submodules.outcome }}
+        run: |
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          printf 'checkout=%s submodules=%s\n' \
+            "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" \
+            >> "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Install PyTorch extension headers
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes \
+            --no-install-recommends libgflags-dev libgoogle-glog-dev
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Run Hygon Torch API tests
+        env:
+          FLAGCX_CI_TORCH_COVERAGE: '1'
+        run: bash .github/scripts/ci/run_hardware_workload.sh hygon torch-api "$FLAGCX_CI_SET_ENV" ""
 
       - name: Collect Python coverage report
         if: ${{ !cancelled() && hashFiles('.ci-logs/coverage-hygon-gpu-torch.json') != '' }}
