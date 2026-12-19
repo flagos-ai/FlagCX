@@ -264,6 +264,15 @@ class CiMatrixRoutingTest(unittest.TestCase):
         )
         self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
+    def test_shared_unirunner_performance_script_runs_full_matrix(self):
+        outputs, _ = self.resolve(
+            {
+                "event_name": "pull_request",
+                "files": [".github/scripts/ci/run_unirunner_perf_experimental.sh"],
+            }
+        )
+        self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
+
     def test_unmapped_path_fallback_is_visible_and_never_blocks_planning(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             context_path = Path(temp_dir) / "context.json"

@@ -157,6 +157,17 @@ mounted namespace must expose the physical RDMA interfaces; an isolated DinD
 network still needs runner-side network provisioning. This check establishes
 visibility only; the adaptor Host MR and SendRecv tests verify connectivity.
 
+MetaX runtime image builds use docker/metax/Dockerfile, with the pinned
+MACA 3.10.1.11 FlagOS Runtime as BUILD_BASE_IMAGE. Build the development
+image with:
+
+    docker build --target dev -f docker/metax/Dockerfile .
+
+The base stage is the runtime layer, dev adds build and CI tools, and test
+remains a minimal runtime stage. Keep the currently configured MetaX CI image
+until the candidate passes UT, FT, E2E, and benchmark validation and is
+published with an immutable digest.
+
 Mthreads CI uses `mt-8g-cicd-flagcx` and the image configured in
 `.github/configs/mthreads.yml`. MUSA hardware CI runs all ten configured unit
 suites, `perf-test (musa)`, `perf-test-experimental (musa)` and Torch on four GPUs
