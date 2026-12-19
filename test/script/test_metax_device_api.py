@@ -300,7 +300,7 @@ class MetaxBuildTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def test_library_and_all_six_mpi_binaries_use_native_device_link(self):
+    def test_library_mpi_and_fifo_binaries_use_native_device_link(self):
         library = self.make("USE_METAX=1", "COMPILE_KERNEL=1").stdout
         self.assertIn("/kernel/metax/device_api_host_helpers.cu", library)
         self.assertIn("/kernel/metax/flagcx_reduce_kernel_device.cu", library)
@@ -309,17 +309,22 @@ class MetaxBuildTest(unittest.TestCase):
         self.assertIn("-maca-host-input", library)
         self.assertNotIn(" -dlink ", library)
         suite = ROOT / "test/unittest/device_api"
-        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1", "mpi",
-                          directory=suite).stdout
+        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1", "DEVICE_API_BACKEND=default",
+                          "mpi", "fifo-publish-build", directory=suite).stdout
         for target in ("test_device_api_intra", "test_device_api_inter",
                        "test_device_ir_intra", "test_device_ir_inter",
-                       "test_device_ir_unified_intra", "test_device_ir_unified_inter"):
+                       "test_device_ir_unified_intra", "test_device_ir_unified_inter",
+                       "test_device_api_fifo_publish"):
             link = next(line for line in build.splitlines()
                         if f"/bin/{target} " in line)
             self.assertTrue(link.startswith("/opt/maca/mxgpu_llvm/bin/mxcc "), link)
             self.assertIn(" -maca-link ", link)
             self.assertIn("-maca-host-input", link)
             self.assertIn("/kernel/maca/build/obj/device_", link)
+            if target == "test_device_api_fifo_publish":
+                args = shlex.split(link)
+                self.assertIn("-lpthread", args)
+                self.assertNotIn("-pthread", args)
         unit = self.make("USE_METAX=1", "unit", directory=suite).stdout
         link = next(line for line in unit.splitlines()
                     if "/bin/test_dev_comm_cleanup " in line)

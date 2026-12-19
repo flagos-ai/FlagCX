@@ -394,7 +394,7 @@ $(FIFO_PUBLISH_OBJ): test_device_api_fifo_publish.cpp fifo_publish_consumer.h \
 
 $(FIFO_PUBLISH_TARGET): $(FIFO_PUBLISH_OBJ) $(DEVICE_API_OBJ) $(TEST_LINK_DEPS)
 	@mkdir -p $(BINDIR)
-	$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK) -pthread
+	$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK) -lpthread
 
 $(ALL_DEVICE_TEST_TARGETS) $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) \
     $(DLINK_API_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ): | require-compile-kernel

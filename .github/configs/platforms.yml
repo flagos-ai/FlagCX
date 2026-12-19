@@ -55,7 +55,6 @@ shared_paths_watch:
   - flagcx/adaptor/include/device_api/default_comm_traits.h
   - flagcx/adaptor/include/device_api/completion_word.h
   - flagcx/adaptor/include/device_api/fifo_producer_gate.h
-  - test/kernel/include/**
   - flagcx/adaptor/*.cc
   - flagcx/include/**
   - include/**
