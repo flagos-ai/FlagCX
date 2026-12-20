@@ -325,8 +325,11 @@ flagcxResult_t glooAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
   auto context = std::make_shared<flagcxGlooContext>(rank, nranks, bootstrap);
   context->connectFullMesh(dev);
   if (!*comm) {
-    FLAGCXCHECK(flagcxCalloc(comm, 1));
-    new (*comm) flagcxInnerComm{};
+    // Compute the size here because flagcxInnerComm varies by adaptor.
+    void *storage = malloc(sizeof(**comm));
+    if (!storage)
+      return flagcxSystemError;
+    *comm = new (storage) flagcxInnerComm{};
   }
   (*comm)->sendUncertain = false;
   (*comm)->recvUncertain = false;

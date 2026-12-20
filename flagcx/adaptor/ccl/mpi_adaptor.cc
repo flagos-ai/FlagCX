@@ -109,8 +109,11 @@ flagcxResult_t mpiAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
   }
 
   if (!*comm) {
-    FLAGCXCHECK(flagcxCalloc(comm, 1));
-    new (*comm) flagcxInnerComm{};
+    // Compute the size here because flagcxInnerComm varies by adaptor.
+    void *storage = malloc(sizeof(**comm));
+    if (!storage)
+      return flagcxSystemError;
+    *comm = new (storage) flagcxInnerComm{};
   }
   (*comm)->base = std::move(context);
   return flagcxSuccess;

@@ -45,8 +45,11 @@ flagcxResult_t bootstrapAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                             int rank,
                                             struct bootstrapState *bootstrap) {
   if (*comm == NULL) {
-    FLAGCXCHECK(flagcxCalloc(comm, 1));
-    new (*comm) flagcxInnerComm{};
+    // Compute the size here because flagcxInnerComm varies by adaptor.
+    void *storage = malloc(sizeof(**comm));
+    if (!storage)
+      return flagcxSystemError;
+    *comm = new (storage) flagcxInnerComm{};
   } else if ((*comm)->staging) {
     return flagcxInvalidUsage;
   }
@@ -63,6 +66,7 @@ flagcxResult_t bootstrapAdaptorCommDestroy(flagcxInnerComm_t comm) {
   flagcxResult_t result = bootstrapCleanupOwner(comm);
   if (result != flagcxSuccess)
     return result;
+  comm->~flagcxInnerComm();
   free(comm);
   return flagcxSuccess;
 }
