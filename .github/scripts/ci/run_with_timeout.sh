@@ -33,7 +33,7 @@ if [[ "$max_attempts" != 1 && "$max_attempts" != 2 ]]; then
   echo "FLAGCX_CI_TEST_MAX_ATTEMPTS must be 1 or 2" >&2
   exit 2
 fi
-if ! command -v timeout >/dev/null 2>&1; then
+if ! timeout_program=$(type -P timeout); then
   echo "GNU timeout is required to run CI tests" >&2
   exit 1
 fi
@@ -176,8 +176,11 @@ with open(os.fsencode(sys.argv[1]), "wb", buffering=0) as log:
     config = sys.stdin.buffer.readline()
     if not config:
         sys.exit(1)
-    start, limit = config.split()
+    # Relay the launch sample to the parent. Only subsequent lines are
+    # diagnostics from GNU timeout.
+    start, checked, limit, source = config.decode("ascii").split()
     deadline = float(start) + float(limit)
+    print(checked, limit, source, flush=True)
     first_term = None
     for line in sys.stdin.buffer:
         observed = time.monotonic()
@@ -192,26 +195,74 @@ sys.exit(0 if first_term is not None and first_term >= deadline else 1)
     echo "$test_label: watchdog initialization failed" >&2
     exit 1
   fi
-  # Sample the wall clock and the monitor clock together after all setup.
-  read -r checked_at monotonic_start < <(python3 -c 'import time; print(time.time(), time.monotonic())')
+  # Parse durations and prepare descriptors before the final clock sample.
+  bounds=$(flagcx_ci_limit_timeout "$test_timeout" bounds 0) || {
+    echo "$test_label: invalid timeout or deadline; invocation not run" >&2
+    exit 2
+  }
+  read -r seconds source cutoff <<< "$bounds"
+  # Preserve heredoc input. Bash closes coprocess descriptors for background
+  # commands and can release them as soon as the monitor finishes.
+  exec {input_fd}<&0 {sample_fd}<&"${WATCHDOG[0]}"
+  watchdog_in=${WATCHDOG[1]}
+  exec {watchdog_fd}>&"$watchdog_in" {watchdog_in}>&-
+  # Replace the launcher in place so shell scheduling and command preparation
+  # cannot grant extra time. The monitor and evidence use the same sample.
+  python3 -c '
+import os
+import signal
+import sys
+import time
+
+seconds, source, cutoff, context = sys.argv[1:5]
+command = sys.argv[5:]
+limit = float(seconds)
+end = float(cutoff) if cutoff != "-" else float("inf")
+header = ("[ATTEMPT] " + context + "\n").encode() if context else b""
+# Preserve normal shell pipeline behavior across the Python exec.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+now, start = time.time(), time.monotonic()
+remaining = end - now
+if remaining < limit:
+    limit = remaining
+else:
+    source = "invocation"
+# GNU timeout interprets a rounded zero as unlimited.
+duration = "0" if limit <= 0 else format(limit, ".6f" if limit >= 1e-6 else ".9f")
+os.write(2, f"{start} {now} {duration} {source}\n".encode())
+if limit <= 0:
+    sys.exit(124)
+if header:
+    os.write(1, header)
+command[command.index("DURATION")] = duration + "s"
+os.execv(command[0], command)
+' "$seconds" "$source" "$cutoff" "$attempt_context" \
+    "$timeout_program" --verbose --signal=TERM --kill-after="$test_kill_after" \
+    DURATION bash -c 'exec "$@" 2>&1' bash "$@" \
+    <&"$input_fd" >&"$log_fd" 2>&"$watchdog_fd" {watchdog_fd}>&- &
+  active_pid=$!
+  exec {watchdog_fd}>&- {input_fd}<&-
+  if ! read -r checked_at duration timeout_source <&"$sample_fd"; then
+    echo "$test_label: could not obtain watchdog launch time" >&2
+    exit 1
+  fi
+  exec {sample_fd}<&-
   deadline_record="checked_at=$checked_at workload=${FLAGCX_CI_WORKLOAD_DEADLINE:--}"
   deadline_record+=" suite=${FLAGCX_CI_TEST_DEADLINE:--} mode=${FLAGCX_CI_MODE_DEADLINE:--}"
-  timeout_info=$(flagcx_ci_limit_timeout "$test_timeout" details "$checked_at") || {
-    status=$?
-    if [[ "$status" == 124 ]]; then
-      if [[ -n "$attempt_context" ]]; then
-        marker="${attempts_dir:-$log_dir}/budget-exhausted-$attempt.log"
-        printf 'status=NOT_RUN reason=budget_exhausted source=%s %s %s\n' \
-          "$timeout_info" "$deadline_record" "$attempt_context" >"$marker.tmp"
-        mv "$marker.tmp" "$marker"
-      fi
-      echo "$test_label: $timeout_info cumulative budget exhausted; invocation not run" >&2
-    else
-      echo "$test_label: invalid timeout or deadline; invocation not run" >&2
+  if [[ "$duration" == 0 ]]; then
+    wait "$active_pid" || true
+    active_pid=
+    if [[ -n "$attempt_context" ]]; then
+      marker="${attempts_dir:-$log_dir}/budget-exhausted-$attempt.log"
+      printf 'status=NOT_RUN reason=budget_exhausted source=%s %s %s\n' \
+        "$timeout_source" "$deadline_record" "$attempt_context" >"$marker.tmp"
+      mv "$marker.tmp" "$marker"
     fi
-    exit "$status"
-  }
-  read -r effective_timeout timeout_source <<< "$timeout_info"
+    echo "$test_label: $timeout_source cumulative budget exhausted; invocation not run" >&2
+    exit 124
+  fi
+  preparing=0
+  effective_timeout="${duration}s"
   printf -v timeout_record 'configured=%s effective=%s source=%s kill_after=%s' \
     "$test_timeout" "$effective_timeout" "$timeout_source" "$test_kill_after"
   if [[ -n "${FLAGCX_CI_WORKLOAD_DEADLINE:-}${FLAGCX_CI_TEST_DEADLINE:-}${FLAGCX_CI_MODE_DEADLINE:-}" ]]; then
@@ -219,20 +270,7 @@ sys.exit(0 if first_term is not None and first_term >= deadline else 1)
   fi
   if [[ -n "$attempt_context" ]]; then
     timeout_record+=" $attempt_context"
-    printf '[ATTEMPT] %s\n' "$attempt_context" >&"$log_fd"
   fi
-  # Preserve heredoc input. Bash closes coprocess descriptors in background
-  # commands, so duplicate the pipe before handing it to GNU timeout.
-  exec {input_fd}<&0
-  watchdog_in=${WATCHDOG[1]}
-  exec {watchdog_fd}>&"$watchdog_in" {watchdog_in}>&-
-  printf '%s %s\n' "$monotonic_start" "${effective_timeout%s}" >&"$watchdog_fd"
-  timeout --verbose --signal=TERM --kill-after="$test_kill_after" \
-    "$effective_timeout" bash -c 'exec "$@" 2>&1' bash "$@" \
-    <&"$input_fd" >&"$log_fd" 2>&"$watchdog_fd" {watchdog_fd}>&- &
-  active_pid=$!
-  preparing=0
-  exec {watchdog_fd}>&- {input_fd}<&-
   if [[ -n "$attempts_dir" ]]; then
     echo "$attempt" >"$attempts_dir/last-attempt"
     echo "$test_label attempt $attempt logs: $FLAGCX_CI_LOG_DIR"

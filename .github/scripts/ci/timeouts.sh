@@ -89,11 +89,16 @@ flagcx_ci_limit_timeout() {
       for (i = 1; i <= 3; i++) {
         if (limits[i] == "") continue;
         if (limits[i] !~ /^[0-9]+([.][0-9]+)?$/) exit 2;
-        remaining = limits[i] - now;
-        if (remaining < seconds) {
-          seconds = remaining;
-          source = names[i];
-        }
+        if (!first || limits[i] + 0 < limits[first] + 0) first = i;
+      }
+      # The launcher samples the clock after all duration parsing and setup.
+      if (details == "bounds") {
+        printf "%s %s %s", seconds, first ? names[first] : source, first ? limits[first] : "-";
+        exit;
+      }
+      if (first && limits[first] - now < seconds) {
+        seconds = limits[first] - now;
+        source = names[first];
       }
       if (seconds <= 0) {
         if (details == "details") print source;

@@ -195,10 +195,13 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
             with self.subTest(log=name), self.assertRaises(ValueError):
                 self.check_attempt()
             path.write_text(original)
-        (attempt / "attempt-2.log").touch()
-        with self.assertRaisesRegex(ValueError, "retry"):
-            self.check_attempt()
-        (attempt / "attempt-2.log").unlink()
+        for name in ("attempt-2.log", "watchdog-attempt-2.log", "timeout-expired-2.log",
+                     "attempt-2-stacks.log", "diagnostics-attempt-2.log"):
+            extra = attempt / name
+            extra.write_text("[ATTEMPT] foreign invocation\n")
+            with self.subTest(log=name), self.assertRaisesRegex(ValueError, "retry"):
+                self.check_attempt()
+            extra.unlink()
         second = self.folder / "attempt.other"
         second.mkdir()
         (attempt / "timeout.log").rename(second / "timeout.log")
@@ -298,6 +301,9 @@ time.sleep(10)
         self.assertEqual(result["watchdog_scope"], "mpi")
         self.assertEqual(result["configured_timeout"], "15m")
         self.assertEqual(result["effective_timeout"], "900.000000s")
+        (attempt / "attempt-1.log").write_bytes(b"")
+        self.assertEqual(self.recover()["status"], "FAIL")
+        (attempt / "attempt-1.log").write_text(self.header)
         (attempt / "timeout-expired-1.log").write_text(
             "configured=60m effective=3600s source=invocation kill_after=30s")
         self.assertEqual(self.recover()["status"], "FAIL")
@@ -412,6 +418,12 @@ time.sleep(10)
             self.load_result()
         self.assertFalse(result.exists())
 
+        # The wrapper reserves the log before the launch header is written.
+        path.write_bytes(b"")
+        self.assertEqual(self.recover()["watchdog_scope"], "perf")
+        path.write_text("[ATTEMPT] truncated")
+        with self.assertRaisesRegex(ValueError, "invocation"):
+            self.recover()
         path.write_text(original)
         with tempfile.TemporaryDirectory(dir=self.folder) as second:
             (Path(second) / "attempt-1.log").write_text(original + self.header)
@@ -422,6 +434,23 @@ time.sleep(10)
         saved = result.read_bytes()
         path.write_text(original.rstrip() + f"[PERF ATTEMPT] {self.invocation.label}\n")
         with self.assertRaisesRegex(ValueError, "invocation"):
+            self.load_result()
+        self.assertEqual(result.read_bytes(), saved)
+
+    def test_retry_artifacts_prevent_timeout_recovery(self):
+        attempt = self.timeout_logs()
+        result = self.folder / "result.json"
+        for name in ("attempt-2.log", "watchdog-attempt-2.log", "timeout-expired-2.log"):
+            extra = attempt / name
+            extra.write_text("[ATTEMPT] foreign invocation\n")
+            with self.subTest(log=name), self.assertRaisesRegex(ValueError, "retry"):
+                self.load_result()
+            self.assertFalse(result.exists())
+            extra.unlink()
+        self.assertEqual(self.load_result()["watchdog_scope"], "mpi")
+        saved = result.read_bytes()
+        (attempt / "attempt-2.log").write_text(self.header)
+        with self.assertRaisesRegex(ValueError, "retry"):
             self.load_result()
         self.assertEqual(result.read_bytes(), saved)
 
