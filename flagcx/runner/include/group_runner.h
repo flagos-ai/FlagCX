@@ -11,12 +11,6 @@
 #define flagcxHybridRunner 2
 #define flagcxUniRunner 3
 
-// Internal routing shared by GroupStart, GroupEnd and Torch cleanup.
-bool flagcxGroupIsOpen(void);
-bool useHeteroComm(void);
-bool useHomoComm(flagcxComm_t comm);
-bool useHostComm(void);
-
 // Internal, scoped to a synchronous GroupEnd call. Keep the slot in libflagcx
 // so the Torch extension and the host adaptor share the same per-thread value.
 struct flagcxGroupWait {
@@ -29,10 +23,22 @@ struct flagcxGroupWait {
   bool isolationOnly;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 struct flagcxGroupWait *flagcxGroupWaitGet(void);
 struct flagcxGroupWait *flagcxGroupWaitBegin(struct flagcxGroupWait *wait,
                                              uint64_t budgetNs);
 void flagcxGroupWaitEnd(struct flagcxGroupWait *previous);
+
+#ifdef __cplusplus
+} // extern "C"
+
+// Internal routing shared by GroupStart, GroupEnd and Torch cleanup.
+bool flagcxGroupIsOpen(void);
+bool useHeteroComm(void);
+bool useHomoComm(flagcxComm_t comm);
+bool useHostComm(void);
 
 static inline int flagcxGroupRunnerIndex(flagcxComm_t comm) {
   if (useHeteroComm())
@@ -43,5 +49,6 @@ static inline int flagcxGroupRunnerIndex(flagcxComm_t comm) {
     return flagcxHostRunner;
   return flagcxHybridRunner;
 }
+#endif // __cplusplus
 
 #endif
