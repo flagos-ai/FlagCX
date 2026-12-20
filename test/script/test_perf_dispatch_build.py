@@ -17,7 +17,8 @@ class PerfDispatchBuildTest(unittest.TestCase):
             host = root / "test/perf/host_api"
             host.mkdir(parents=True)
             for name in ("test/perf/host_api/Makefile", "test/make.inc",
-                         "makefiles/enflame.mk", "makefiles/device_api_backend.mk"):
+                         "makefiles/enflame.mk", "makefiles/device_api_backend.mk",
+                         "makefiles/device_api_backend_compat.mk"):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, root / name)
             for name in ("test/tools.cc", "test/perf_common.cc", "test/include/perf_ci.h",
