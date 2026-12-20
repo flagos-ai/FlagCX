@@ -4705,6 +4705,10 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
       return flagcxNotSupported;
     if (!owner->accepted) {
       FLAGCXCHECKGOTO(adaptor->commFinalize(owner->handle), result, fail);
+      // The last owner (host) retries local staging cleanup in commFinalize.
+      // No asynchronous SDK operation was accepted for us to poll.
+      if (owner->host && result == flagcxInProgress)
+        return result;
       owner->accepted = true;
       owner->pending = result == flagcxInProgress;
     }

@@ -1,6 +1,49 @@
+#include "adaptor.h"
 #include "global_comm.h"
 #include "mpi_adaptor.h"
+#include <cstdlib>
 #include <gtest/gtest.h>
+#include <set>
+
+namespace {
+// Exercise the real MPI adaptor without requiring a device runtime to pin
+// host memory. Each rank tracks the buffers owned by its communicators.
+std::set<void *> liveBuffers;
+
+class HostMpiEnvironment : public testing::Environment {
+public:
+  void SetUp() override {
+    saved_ = deviceAdaptor;
+    device_.deviceMalloc = [](void **ptr, size_t size, flagcxMemType_t type,
+                              flagcxStream_t stream) {
+      if (type != flagcxMemHost || stream != nullptr)
+        return flagcxInvalidArgument;
+      *ptr = std::malloc(size);
+      if (!*ptr)
+        return flagcxSystemError;
+      liveBuffers.insert(*ptr);
+      return flagcxSuccess;
+    };
+    device_.deviceFree = [](void *ptr, flagcxMemType_t type,
+                            flagcxStream_t stream) {
+      if (type != flagcxMemHost || stream != nullptr || !liveBuffers.erase(ptr))
+        return flagcxInvalidArgument;
+      std::free(ptr);
+      return flagcxSuccess;
+    };
+    deviceAdaptor = &device_;
+  }
+
+  void TearDown() override {
+    deviceAdaptor = saved_;
+    EXPECT_TRUE(liveBuffers.empty());
+  }
+
+private:
+  flagcxDeviceAdaptor device_{};
+  flagcxDeviceAdaptor *saved_ = nullptr;
+};
+} // namespace
 
 TEST(HostMpiCleanup, EmptyAndStagedOwnersDestroyIndependently) {
   int rank, size;
@@ -21,12 +64,15 @@ TEST(HostMpiCleanup, EmptyAndStagedOwnersDestroyIndependently) {
   ASSERT_EQ(mpiAdaptor.getStagedBuffer(b, &bs, 64, 0), flagcxSuccess);
   ASSERT_EQ(mpiAdaptor.getStagedBuffer(b, &br, 64, 1), flagcxSuccess);
   ASSERT_NE(as, bs);
+  EXPECT_EQ(liveBuffers.size(), 3u);
   EXPECT_EQ(mpiAdaptor.commDestroy(a), flagcxSuccess);
+  ASSERT_EQ(liveBuffers, (std::set<void *>{bs, br}));
   *(int *)bs = rank + 1;
   EXPECT_EQ(mpiAdaptor.allReduce(bs, br, 1, flagcxInt, flagcxSum, b, nullptr),
             flagcxSuccess);
   EXPECT_EQ(*(int *)br, size * (size + 1) / 2);
   EXPECT_EQ(mpiAdaptor.commDestroy(b), flagcxSuccess);
+  EXPECT_TRUE(liveBuffers.empty());
 }
 
 TEST(HostMpiCleanup, AutomaticFallbackOwnerDestroysWhilePeersWait) {
@@ -72,6 +118,7 @@ int main(int argc, char **argv) {
   unsetenv("FLAGCX_USE_HOST_COMM");
   unsetenv("FLAGCX_USE_HETERO_COMM");
   ::testing::InitGoogleTest(&argc, argv);
+  ::testing::AddGlobalTestEnvironment(new HostMpiEnvironment);
   int result = RUN_ALL_TESTS();
   MPI_Finalize();
   return result;

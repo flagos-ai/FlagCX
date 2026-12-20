@@ -2,6 +2,7 @@
 #include <functional>
 
 #ifdef USE_MPI_ADAPTOR
+#include "host_staging.h"
 
 static int groupDepth = 0;
 static std::vector<stagedBuffer_t> sendStagedBufferList;
@@ -32,72 +33,47 @@ flagcxResult_t mpiAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
 }
 
 // Internal; requires the adaptor staging types and containers.
-static void mpiReleaseStagedBuffers(std::vector<stagedBuffer_t> *buffers,
-                                    flagcxInnerComm_t owner) {
+static flagcxResult_t
+mpiReleaseStagedBuffers(std::vector<stagedBuffer_t> *buffers,
+                        flagcxInnerComm_t owner) {
   for (auto it = buffers->begin(); it != buffers->end();) {
     stagedBuffer_t buffer = *it;
     if (buffer->owner != owner) {
       ++it;
       continue;
     }
-    free(buffer->buffer);
+    auto status =
+        deviceAdaptor->deviceFree(buffer->buffer, flagcxMemHost, nullptr);
+    if (status != flagcxSuccess)
+      return status;
     free(buffer);
     it = buffers->erase(it);
   }
+  return flagcxSuccess;
 }
 
 static flagcxResult_t mpiCleanupOwner(flagcxInnerComm_t comm) {
   if (comm == NULL)
     return flagcxInvalidArgument;
-  mpiReleaseStagedBuffers(&sendStagedBufferList, comm);
-  mpiReleaseStagedBuffers(&recvStagedBufferList, comm);
+  auto status = mpiReleaseStagedBuffers(&sendStagedBufferList, comm);
+  if (status != flagcxSuccess)
+    return status;
+  status = mpiReleaseStagedBuffers(&recvStagedBufferList, comm);
+  if (status != flagcxSuccess)
+    return status;
   return flagcxSuccess;
 }
 
 flagcxResult_t mpiAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
-                                         void **buff, size_t size, int isRecv) {
+                                         void **buff, size_t size,
+                                         int stageKind) {
   if (comm == NULL || comm->base == nullptr || buff == NULL)
     return flagcxInvalidArgument;
-  stagedBuffer *sbuff = NULL;
-  if (isRecv) {
-    for (auto it = recvStagedBufferList.begin();
-         it != recvStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  } else {
-    for (auto it = sendStagedBufferList.begin();
-         it != sendStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  }
-  if (sbuff == NULL) {
-    FLAGCXCHECK(flagcxCalloc(&sbuff, 1));
-    sbuff->owner = comm;
-    sbuff->offset = 0;
-    int newSize = MPI_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-    while (newSize < size) {
-      newSize *= 2;
-    }
-    sbuff->buffer = malloc(newSize);
-    if (sbuff->buffer == NULL) {
-      free(sbuff);
-      return flagcxSystemError;
-    }
-    sbuff->size = newSize;
-    if (isRecv) {
-      recvStagedBufferList.push_back(sbuff);
-    } else {
-      sendStagedBufferList.push_back(sbuff);
-    }
-  }
-  *buff = (void *)((char *)sbuff->buffer + sbuff->offset);
-  return flagcxSuccess;
+  auto &buffers = stageKind == flagcxHostStageSend ? sendStagedBufferList
+                                                   : recvStagedBufferList;
+  return hostAcquireStaging(buffers, comm, size,
+                            stageKind == flagcxHostStageRecv && groupDepth,
+                            buff);
 }
 
 const char *mpiAdaptorGetErrorString(flagcxResult_t result) {

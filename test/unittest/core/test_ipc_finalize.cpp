@@ -376,6 +376,29 @@ TEST_F(IpcLifecycleMock,
   EXPECT_EQ(std::count(frees.begin(), frees.end(), buffer), 1);
 }
 
+TEST_F(IpcLifecycleMock, PendingHostCleanupRetriesOnlyTheHostFinalizer) {
+  comm->homoComm = (flagcxInnerComm_t)0x9000;
+  comm->hostComm = (flagcxInnerComm_t)0xb000;
+  sdk.commFinalize = [](flagcxInnerComm_t) {
+    ++active->finalizeCalls;
+    return flagcxSuccess;
+  };
+  host.commGetAsyncError = [](flagcxInnerComm_t, flagcxResult_t *) {
+    ++active->asyncPolls;
+    return flagcxNotSupported;
+  };
+  nativeResult = flagcxInProgress;
+  EXPECT_EQ(flagcxCommFinalize(comm), flagcxInProgress);
+  EXPECT_FALSE(comm->finalized);
+  EXPECT_EQ(finalizeCalls, 2);
+  nativeResult = flagcxSuccess;
+  ASSERT_EQ(flagcxCommFinalize(comm), flagcxSuccess);
+  EXPECT_EQ(finalizeCalls, 3);
+  EXPECT_EQ(asyncPolls, 0);
+  destroySuccessfully();
+  EXPECT_EQ(destroyCalls, 2);
+}
+
 TEST_F(IpcLifecycleMock, NativePendingWithoutPollerNeverInventsCompletion) {
   comm->homoComm = (flagcxInnerComm_t)0x9000;
   nativeResult = flagcxInProgress;

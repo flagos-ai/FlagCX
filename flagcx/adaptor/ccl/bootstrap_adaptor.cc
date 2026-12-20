@@ -2,6 +2,7 @@
 #include "bootstrap.h"
 
 #ifdef USE_BOOTSTRAP_ADAPTOR
+#include "host_staging.h"
 
 static int groupDepth = 0;
 static std::vector<stagedBuffer_t> sendStagedBufferList;
@@ -19,7 +20,10 @@ static flagcxResult_t bootstrapCleanupOwner(flagcxInnerComm_t comm) {
         ++it;
         continue;
       }
-      free(buffer->buffer);
+      auto status =
+          deviceAdaptor->deviceFree(buffer->buffer, flagcxMemHost, nullptr);
+      if (status != flagcxSuccess)
+        return status;
       free(buffer);
       it = lists[i]->erase(it);
     }
@@ -39,49 +43,14 @@ flagcxResult_t bootstrapAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
 
 flagcxResult_t bootstrapAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
                                                void **buff, size_t size,
-                                               int isRecv) {
+                                               int stageKind) {
   if (comm == NULL || comm->base == NULL || buff == NULL)
     return flagcxInvalidArgument;
-  stagedBuffer *sbuff = NULL;
-  if (isRecv) {
-    for (auto it = recvStagedBufferList.begin();
-         it != recvStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  } else {
-    for (auto it = sendStagedBufferList.begin();
-         it != sendStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  }
-  if (sbuff == NULL) {
-    FLAGCXCHECK(flagcxCalloc(&sbuff, 1));
-    sbuff->owner = comm;
-    sbuff->offset = 0;
-    int newSize = BOOTSTRAP_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-    while (newSize < size) {
-      newSize *= 2;
-    }
-    sbuff->buffer = malloc(newSize);
-    if (sbuff->buffer == NULL) {
-      free(sbuff);
-      return flagcxSystemError;
-    }
-    sbuff->size = newSize;
-    if (isRecv) {
-      recvStagedBufferList.push_back(sbuff);
-    } else {
-      sendStagedBufferList.push_back(sbuff);
-    }
-  }
-  *buff = (void *)((char *)sbuff->buffer + sbuff->offset);
-  return flagcxSuccess;
+  auto &buffers = stageKind == flagcxHostStageSend ? sendStagedBufferList
+                                                   : recvStagedBufferList;
+  return hostAcquireStaging(buffers, comm, size,
+                            stageKind == flagcxHostStageRecv && groupDepth,
+                            buff);
 }
 
 // TODO: unsupported

@@ -123,11 +123,19 @@ def generate_host_contracts(output):
                  vendor + 'AdaptorCommFinalize', vendor + 'AdaptorCommDestroy']
         if vendor != 'bootstrap':
             names.insert(0, vendor + 'ReleaseStagedBuffers')
+        if vendor != 'gloo':
+            names += [vendor + 'AdaptorGroupStart', vendor + 'AdaptorGroupEnd']
         if vendor == 'gloo':
             names.insert(2, 'glooFindStagedBuffer')
             names += ['glooAdaptorSend', 'glooAdaptorRecv']
         text = '// Exact production host allocation and lifecycle functions.\n'
+        if vendor in ('mpi', 'bootstrap'):
+            staging = (INCLUDE / 'host_staging.h').read_text()
+            text += production_function(staging, 'hostAcquireStaging') + '\n'
         text += '\n'.join(production_function(source, name) for name in names)
+        if vendor == 'bootstrap':
+            service = (ROOT / 'flagcx/service/bootstrap.cc').read_text()
+            text += '\n' + production_function(service, 'BroadcastBootstrap')
         (Path(output) / (vendor + '_staging.h')).write_text(text + '\n')
 
 

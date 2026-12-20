@@ -1133,18 +1133,13 @@ flagcxResult_t BroadcastBootstrap(struct bootstrapState *state,
   }
 
   if (rank == root) {
-    size_t rootOffset = root * count * getFlagcxDataTypeSize(datatype);
-    if ((char *)sendbuff + rootOffset != recvbuff) {
-      memcpy(recvbuff, (const char *)sendbuff + rootOffset,
-             getFlagcxDataTypeSize(datatype) * count);
-    }
+    const size_t bytes = count * getFlagcxDataTypeSize(datatype);
+    if (sendbuff != recvbuff)
+      memcpy(recvbuff, sendbuff, bytes);
     for (int i = 0; i < nranks; ++i) {
-      if (i != root) {
-        size_t offset = i * count * getFlagcxDataTypeSize(datatype);
+      if (i != root)
         FLAGCXCHECK(bootstrapSend(state, i, bootstrapTag,
-                                  (char *)sendbuff + offset,
-                                  count * getFlagcxDataTypeSize(datatype)));
-      }
+                                  const_cast<void *>(sendbuff), bytes));
     }
   } else {
     FLAGCXCHECK(bootstrapRecv(state, root, bootstrapTag, recvbuff,
@@ -1179,7 +1174,7 @@ flagcxResult_t GatherBootstrap(struct bootstrapState *state,
     }
     for (int i = 0; i < nranks; ++i) {
       if (i != root) {
-        int offset = i * count * getFlagcxDataTypeSize(datatype);
+        size_t offset = i * count * getFlagcxDataTypeSize(datatype);
         FLAGCXCHECK(bootstrapRecv(state, i, bootstrapTag,
                                   (char *)recvbuff + offset,
                                   count * getFlagcxDataTypeSize(datatype)));

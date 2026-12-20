@@ -238,11 +238,10 @@ inline bool flagcxMpiContext::validateMpiEnvironment() {
   return true;
 }
 
-#define MPI_ADAPTOR_MAX_STAGED_BUFFER_SIZE (8 * 1024 * 1024) // 8MB
 struct stagedBuffer {
   flagcxInnerComm_t owner;
-  int offset;
-  int size;
+  size_t offset;
+  size_t size;
   void *buffer;
 };
 typedef struct stagedBuffer *stagedBuffer_t;

@@ -28,6 +28,14 @@ typedef union {
 } flagcxInnerUniqueId;
 typedef flagcxInnerUniqueId *flagcxInnerUniqueId_t;
 
+// Keep getStagedBuffer's int ABI. Only deferred P2P receives must reserve
+// their slice until GroupEnd. Collective outputs use the same receive pool.
+typedef enum {
+  flagcxHostStageSend = 0,
+  flagcxHostStageRecv = 1,
+  flagcxHostStageCollectiveOutput = 2
+} flagcxHostStageKind_t;
+
 // Version history:
 //   v1 — 34 function pointers: getVersion, getUniqueId, getErrorString,
 //         getLastError, getStagedBuffer, commInitRank, commFinalize,
@@ -47,7 +55,7 @@ struct flagcxCCLAdaptor_v1 {
   const char *(*getErrorString)(flagcxResult_t result);
   const char *(*getLastError)(flagcxInnerComm_t comm);
   flagcxResult_t (*getStagedBuffer)(const flagcxInnerComm_t comm, void **buff,
-                                    size_t size, int isRecv);
+                                    size_t size, int stageKind);
 
   // Communicator functions
   flagcxResult_t (*commInitRank)(flagcxInnerComm_t *comm, int nranks,
@@ -133,7 +141,7 @@ struct flagcxCCLAdaptor_latest {
   const char *(*getErrorString)(flagcxResult_t result);
   const char *(*getLastError)(flagcxInnerComm_t comm);
   flagcxResult_t (*getStagedBuffer)(const flagcxInnerComm_t comm, void **buff,
-                                    size_t size, int isRecv);
+                                    size_t size, int stageKind);
 
   // Communicator functions
   flagcxResult_t (*commInitRank)(flagcxInnerComm_t *comm, int nranks,

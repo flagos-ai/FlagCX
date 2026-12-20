@@ -1,13 +1,22 @@
+#include "adaptor.h"
 #include "alloc.h"
 #include "flagcx.h"
+#include "flagcx_ccl_adaptor.h"
+#include "global_comm.h"
 #include "utils.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <map>
 #include <memory>
 #include <new>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace HostCleanupProbe {
@@ -25,6 +34,45 @@ static void release(void *p) {
     wrappersFreed++;
   std::free(p);
 }
+template <typename T>
+struct StagingList : std::vector<T> {
+  bool failGrowth = false;
+  void reserve(size_t n) {
+    if (failGrowth && n > this->capacity())
+      throw std::bad_alloc();
+    std::vector<T>::reserve(n);
+  }
+  void push_back(T value) {
+    if (failGrowth && this->size() == this->capacity())
+      throw std::bad_alloc();
+    std::vector<T>::push_back(std::move(value));
+  }
+};
+struct Device {
+  int allocations = 0;
+  bool failAfterAlloc = false;
+  bool failAlloc = false;
+  flagcxResult_t freeResult = flagcxSuccess;
+  flagcxResult_t deviceMalloc(void **ptr, size_t size, flagcxMemType_t type,
+                              flagcxStream_t stream) {
+    EXPECT_EQ(type, flagcxMemHost);
+    EXPECT_EQ(stream, nullptr);
+    ++allocations;
+    *ptr = failAlloc ? nullptr : allocateBacking(size);
+    return *ptr && !failAfterAlloc ? flagcxSuccess : flagcxSystemError;
+  }
+  flagcxResult_t deviceFree(void *ptr, flagcxMemType_t type,
+                            flagcxStream_t stream) {
+    EXPECT_EQ(type, flagcxMemHost);
+    EXPECT_EQ(stream, nullptr);
+    EXPECT_EQ(backing.count(ptr), 1u);
+    if (freeResult != flagcxSuccess)
+      return freeResult;
+    release(ptr);
+    return flagcxSuccess;
+  }
+};
+static Device device;
 struct NativeBuffer {
   void *allocation;
   int sends = 0, receives = 0;
@@ -67,19 +115,18 @@ static Owner *makeOwner() {
 } // namespace HostCleanupProbe
 
 namespace MpiStagingContract {
+static int groupDepth;
 using flagcxInnerComm_t = HostCleanupProbe::Owner *;
+static auto *deviceAdaptor = &HostCleanupProbe::device;
 struct stagedBuffer {
   flagcxInnerComm_t owner;
-  int offset, size;
+  size_t offset, size;
   void *buffer;
 };
 using stagedBuffer_t = stagedBuffer *;
-static std::vector<stagedBuffer_t> sendStagedBufferList, recvStagedBufferList;
-static void *malloc(size_t size) {
-  return HostCleanupProbe::allocateBacking(size);
-}
+using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
+static hostStagingList sendStagedBufferList, recvStagedBufferList;
 static void free(void *p) { HostCleanupProbe::release(p); }
-#define MPI_ADAPTOR_MAX_STAGED_BUFFER_SIZE (8 * 1024 * 1024)
 #include "adaptor-contracts/mpi_staging.h"
 } // namespace MpiStagingContract
 
@@ -223,32 +270,75 @@ TEST_F(HostStagingCleanup, GlooPeerTagsAndSendRecvSelectionArePerOwner) {
 }
 
 namespace BootstrapStagingContract {
+static int groupDepth;
 struct flagcxInnerComm {
   void *base;
 };
 using flagcxInnerComm_t = flagcxInnerComm *;
+static auto *deviceAdaptor = &HostCleanupProbe::device;
 struct stagedBuffer {
   flagcxInnerComm_t owner;
-  int offset, size;
+  size_t offset, size;
   void *buffer;
 };
 using stagedBuffer_t = stagedBuffer *;
-static std::vector<stagedBuffer_t> sendStagedBufferList, recvStagedBufferList;
-#define BOOTSTRAP_ADAPTOR_MAX_STAGED_BUFFER_SIZE 1024
+using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
+static hostStagingList sendStagedBufferList, recvStagedBufferList;
+struct bootstrapCollState {
+  int rank, nranks;
+};
+struct bootstrapState {
+  bootstrapCollState coll;
+  int received[3];
+};
+static bootstrapCollState *unwrapCollState(bootstrapState *s) {
+  return &s->coll;
+}
+static constexpr int BOOTSTRAP_TAG_BROADCAST = 7;
+static flagcxResult_t bootstrapSend(bootstrapState *s, int peer, int,
+                                    void *data, size_t bytes) {
+  if (bytes != sizeof(int))
+    return flagcxInvalidArgument;
+  memcpy(&s->received[peer], data, bytes);
+  return flagcxSuccess;
+}
+static flagcxResult_t bootstrapRecv(bootstrapState *, int, int, void *,
+                                    size_t) {
+  return flagcxInvalidUsage;
+}
 #include "adaptor-contracts/bootstrap_staging.h"
 } // namespace BootstrapStagingContract
 
+TEST(BootstrapHostStaging, BroadcastUsesOneRootInputForEveryPeer) {
+  for (int root : {0, 2}) {
+    BootstrapStagingContract::bootstrapState state{{root, 3}, {}};
+    int input[] = {7, 98, 99};
+    ASSERT_EQ(BootstrapStagingContract::BroadcastBootstrap(
+                  &state, input, &state.received[root], 1, flagcxInt, root),
+              flagcxSuccess);
+    for (int value : state.received)
+      EXPECT_EQ(value, 7);
+  }
+}
+
 TEST(BootstrapHostStaging, OwnerIsolationKeepsBorrowedBootstrapAlive) {
   using namespace BootstrapStagingContract;
-  auto *a = (flagcxInnerComm_t)calloc(1, sizeof(flagcxInnerComm));
-  auto *b = (flagcxInnerComm_t)calloc(1, sizeof(flagcxInnerComm));
+  auto *a = (BootstrapStagingContract::flagcxInnerComm_t)calloc(
+      1, sizeof(BootstrapStagingContract::flagcxInnerComm));
+  auto *b = (BootstrapStagingContract::flagcxInnerComm_t)calloc(
+      1, sizeof(BootstrapStagingContract::flagcxInnerComm));
   int bootstrap = 42;
   a->base = b->base = &bootstrap;
   void *pa, *pb, *again;
   ASSERT_EQ(bootstrapAdaptorGetStagedBuffer(a, &pa, 64, 0), flagcxSuccess);
   ASSERT_EQ(bootstrapAdaptorGetStagedBuffer(b, &pb, 64, 0), flagcxSuccess);
   EXPECT_NE(pa, pb);
+  HostCleanupProbe::device.freeResult = flagcxInProgress;
+  EXPECT_EQ(bootstrapAdaptorCommFinalize(a), flagcxInProgress);
+  HostCleanupProbe::device.freeResult = flagcxSuccess;
+  EXPECT_EQ(HostCleanupProbe::backing.count(pa), 1u);
   EXPECT_EQ(bootstrapAdaptorCommFinalize(a), flagcxSuccess);
+  EXPECT_EQ(HostCleanupProbe::backing.count(pa), 0u);
   EXPECT_EQ(a->base, &bootstrap);
   EXPECT_EQ(bootstrapAdaptorCommDestroy(a), flagcxSuccess);
   ASSERT_EQ(sendStagedBufferList.size(), 1u);
@@ -257,4 +347,129 @@ TEST(BootstrapHostStaging, OwnerIsolationKeepsBorrowedBootstrapAlive) {
   EXPECT_EQ(bootstrapAdaptorCommDestroy(b), flagcxSuccess);
   EXPECT_TRUE(sendStagedBufferList.empty());
   EXPECT_EQ(bootstrap, 42);
+}
+
+template <class Owner, class Stage>
+static void checkGroupedSlots(Owner owner, Stage stage,
+                              flagcxResult_t (*start)(),
+                              flagcxResult_t (*end)()) {
+  void *first, *second, *reused;
+  ASSERT_EQ(start(), flagcxSuccess);
+  ASSERT_EQ(stage(owner, &first, 4, flagcxHostStageRecv), flagcxSuccess);
+  memset(first, 1, 4);
+  ASSERT_EQ(start(), flagcxSuccess);
+  void *scratch = nullptr;
+  for (int i = 0; i < 32; ++i) {
+    void *output;
+    ASSERT_EQ(stage(owner, &output, 4, flagcxHostStageCollectiveOutput),
+              flagcxSuccess);
+    if (i == 0)
+      scratch = output;
+    EXPECT_EQ(output, scratch);
+    memset(output, 3, 4);
+  }
+  ASSERT_EQ(end(), flagcxSuccess);
+  ASSERT_EQ(stage(owner, &second, 4, flagcxHostStageRecv), flagcxSuccess);
+  EXPECT_EQ(second, scratch);
+  memset(second, 2, 4);
+  ASSERT_EQ(stage(owner, &scratch, 4, flagcxHostStageCollectiveOutput),
+            flagcxSuccess);
+  memset(scratch, 4, 4);
+  EXPECT_EQ(*static_cast<char *>(first), 1);
+  EXPECT_EQ(*static_cast<char *>(second), 2);
+  ASSERT_EQ(end(), flagcxSuccess);
+  ASSERT_EQ(stage(owner, &reused, 4, 1), flagcxSuccess);
+  EXPECT_EQ(first, reused);
+}
+
+TEST_F(HostStagingCleanup, MpiReservesDistinctGroupedReceives) {
+  using namespace MpiStagingContract;
+  auto *owner = HostCleanupProbe::makeOwner();
+  checkGroupedSlots(owner, mpiAdaptorGetStagedBuffer, mpiAdaptorGroupStart,
+                    mpiAdaptorGroupEnd);
+  EXPECT_EQ(mpiAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+TEST(BootstrapHostStaging, ReservesDistinctGroupedReceives) {
+  using namespace BootstrapStagingContract;
+  auto *owner = (BootstrapStagingContract::flagcxInnerComm_t)calloc(
+      1, sizeof(BootstrapStagingContract::flagcxInnerComm));
+  int state;
+  owner->base = &state;
+  checkGroupedSlots(owner, bootstrapAdaptorGetStagedBuffer,
+                    bootstrapAdaptorGroupStart, bootstrapAdaptorGroupEnd);
+  EXPECT_EQ(bootstrapAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+template <typename Owner, typename List, typename Stage>
+static void checkHostAllocationFailure(Owner *owner, List &buffers, Stage stage,
+                                       int kind) {
+  auto &device = HostCleanupProbe::device;
+  const int before = device.allocations;
+  ASSERT_TRUE(buffers.empty());
+  List().swap(buffers);
+  void *ptr = nullptr;
+  buffers.failGrowth = true;
+  EXPECT_EQ(stage(owner, &ptr, 64, kind), flagcxSystemError);
+  buffers.failGrowth = false;
+  EXPECT_EQ(device.allocations, before);
+  EXPECT_TRUE(buffers.empty());
+  EXPECT_EQ(ptr, nullptr);
+
+  device.failAlloc = true;
+  EXPECT_EQ(stage(owner, &ptr, 64, kind), flagcxSystemError);
+  device.failAlloc = false;
+  EXPECT_TRUE(buffers.empty());
+
+  device.failAfterAlloc = true;
+  EXPECT_EQ(stage(owner, &ptr, 64, kind), flagcxSystemError);
+  EXPECT_TRUE(HostCleanupProbe::backing.empty());
+  EXPECT_TRUE(buffers.empty());
+  // Failed rollback must retain the allocation for cleanup only.
+  device.freeResult = flagcxInProgress;
+  EXPECT_EQ(stage(owner, &ptr, 64, kind), flagcxSystemError);
+  device.freeResult = flagcxSuccess;
+  device.failAfterAlloc = false;
+  EXPECT_EQ(ptr, nullptr);
+  ASSERT_EQ(buffers.size(), 1u);
+  auto *retained = buffers.front()->buffer;
+  EXPECT_EQ(HostCleanupProbe::backing.count(retained), 1u);
+
+  ASSERT_EQ(stage(owner, &ptr, 64, kind), flagcxSuccess);
+  EXPECT_NE(ptr, retained);
+  const int acquired = device.allocations;
+  void *again = nullptr;
+  EXPECT_EQ(stage(owner, &again, 64, kind), flagcxSuccess);
+  EXPECT_EQ(again, ptr);
+  EXPECT_EQ(device.allocations, acquired);
+}
+
+TEST_F(HostStagingCleanup, MpiStagingAllocationFailure) {
+  using namespace MpiStagingContract;
+  for (int kind : {flagcxHostStageSend, flagcxHostStageRecv}) {
+    auto *owner = HostCleanupProbe::makeOwner();
+    auto &buffers = kind == flagcxHostStageSend ? sendStagedBufferList
+                                                : recvStagedBufferList;
+    checkHostAllocationFailure(owner, buffers, mpiAdaptorGetStagedBuffer, kind);
+    EXPECT_EQ(mpiAdaptorCommDestroy(owner), flagcxSuccess);
+    EXPECT_TRUE(buffers.empty());
+    EXPECT_TRUE(HostCleanupProbe::backing.empty());
+  }
+}
+
+TEST_F(HostStagingCleanup, BootstrapStagingAllocationFailure) {
+  using namespace BootstrapStagingContract;
+  for (int kind : {flagcxHostStageSend, flagcxHostStageRecv}) {
+    int state;
+    auto *owner = (BootstrapStagingContract::flagcxInnerComm_t)calloc(
+        1, sizeof(BootstrapStagingContract::flagcxInnerComm));
+    owner->base = &state;
+    auto &buffers = kind == flagcxHostStageSend ? sendStagedBufferList
+                                                : recvStagedBufferList;
+    checkHostAllocationFailure(owner, buffers, bootstrapAdaptorGetStagedBuffer,
+                               kind);
+    EXPECT_EQ(bootstrapAdaptorCommDestroy(owner), flagcxSuccess);
+    EXPECT_TRUE(buffers.empty());
+    EXPECT_TRUE(HostCleanupProbe::backing.empty());
+  }
 }

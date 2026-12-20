@@ -22,9 +22,9 @@ flagcxResult_t hostRunnerReduce(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -80,9 +80,9 @@ flagcxResult_t hostRunnerGather(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -136,9 +136,9 @@ flagcxResult_t hostRunnerScatter(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, totalSize, 0));
+      comm->hostComm, &buffIn, totalSize, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -191,9 +191,9 @@ flagcxResult_t hostRunnerBroadcast(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -246,9 +246,9 @@ flagcxResult_t hostRunnerAllReduce(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -303,9 +303,9 @@ flagcxResult_t hostRunnerReduceScatter(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, sendSize, 0));
+      comm->hostComm, &buffIn, sendSize, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, recvSize, 1));
+      comm->hostComm, &buffOut, recvSize, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -358,9 +358,9 @@ flagcxResult_t hostRunnerAllGather(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, totalSize, 1));
+      comm->hostComm, &buffOut, totalSize, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -412,9 +412,9 @@ flagcxResult_t hostRunnerAlltoAll(const void *sendbuff, void *recvbuff,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -477,9 +477,9 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, maxSendSize, 0));
+      comm->hostComm, &buffIn, maxSendSize, flagcxHostStageSend));
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, maxRecvSize, 1));
+      comm->hostComm, &buffOut, maxRecvSize, flagcxHostStageCollectiveOutput));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -530,7 +530,7 @@ flagcxResult_t hostRunnerSend(const void *sendbuff, size_t count,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffIn, size, 0));
+      comm->hostComm, &buffIn, size, flagcxHostStageSend));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: memcpy d2h
@@ -573,7 +573,7 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
   // step 1: get staged buffer
   timers[TIMER_COLL_ALLOC] = clockNano();
   FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, 1));
+      comm->hostComm, &buffOut, size, flagcxHostStageRecv));
   timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
 
   // step 2: recv
