@@ -102,8 +102,9 @@ TEST_F(HostRunnerStatus, GatherReservesFullOutputOnlyOnRoot) {
                                   flagcxUint8, root, &comm, nullptr),
                 flagcxSuccess);
       EXPECT_EQ(copies, rank == root ? 2 : 1);
-      if (rank == root)
+      if (rank == root) {
         EXPECT_EQ(result.back(), 9);
+      }
     }
   }
 }
@@ -350,8 +351,9 @@ TEST_F(HostGroupStatus, NestedAndMixedGroupsCannotDetach) {
   host.groupEnd = [] {
     auto *wait = flagcxGroupWaitGet();
     EXPECT_NE(wait, nullptr);
-    if (wait)
+    if (wait) {
       EXPECT_EQ(wait->detachOwner, nullptr);
+    }
     return flagcxSuccess;
   };
   ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);

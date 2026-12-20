@@ -7,6 +7,7 @@
 #include "utils.h"
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -19,6 +20,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace MpiStagingContract {
+struct hostStagingPool;
+}
 
 namespace HostCleanupProbe {
 static std::set<void *> backing, wrappers;
@@ -119,6 +124,7 @@ struct stagedBuffer {
 };
 using glooBufferList = StagingList<std::unique_ptr<stagedBuffer>>;
 struct Context {
+  MpiStagingContract::hostStagingPool *staging = nullptr;
   glooBufferList sendBuffers, recvBuffers;
   std::map<int, uint32_t> sendTags, recvTags;
   bool failAfterRegistration = false;
@@ -149,22 +155,21 @@ static Owner *makeOwner() {
 } // namespace HostCleanupProbe
 
 namespace MpiStagingContract {
-static int groupDepth;
+using flagcxInnerComm = HostCleanupProbe::Owner;
 using flagcxInnerComm_t = HostCleanupProbe::Owner *;
 static auto *deviceAdaptor = &HostCleanupProbe::device;
 struct stagedBuffer {
-  flagcxInnerComm_t owner;
   size_t offset, size;
   void *buffer;
 };
 using stagedBuffer_t = stagedBuffer *;
 using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
-static hostStagingList sendStagedBufferList, recvStagedBufferList;
 static void free(void *p) { HostCleanupProbe::release(p); }
 #include "adaptor-contracts/mpi_staging.h"
 } // namespace MpiStagingContract
 
 namespace GlooStagingContract {
+using flagcxInnerComm = HostCleanupProbe::Owner;
 using flagcxInnerComm_t = HostCleanupProbe::Owner *;
 static HostCleanupProbe::StagingList<flagcxInnerComm_t> groupParticipants;
 static auto *deviceAdaptor = &HostCleanupProbe::device;
@@ -407,11 +412,13 @@ TEST_F(NativeGlooGroup, FailedReceiveCanDetachAfterSendCopyDrains) {
             flagcxRemoteError);
   for (bool grouped : {true, false}) {
     int value = -1;
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(flagcxGroupStart(&b), flagcxSuccess);
+    }
     ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
+    }
     EXPECT_EQ(value, 42);
   }
   EXPECT_EQ(output, -1);
@@ -453,8 +460,9 @@ TEST_P(NativeGlooPost, FailedPostLeavesNextCommunicatorUsable) {
       host.getStagedBuffer(a.hostComm, &ptr, sizeof(int),
                            recv ? flagcxHostStageRecv : flagcxHostStageSend),
       flagcxSuccess);
-  if (prior)
+  if (prior) {
     ASSERT_EQ(post(), flagcxSuccess);
+  }
   auto &buffer =
       *(recv ? first->base->recvBuffers : first->base->sendBuffers).front();
   buffer.unboundBuffer->failRecv = buffer.unboundBuffer->failSend = true;
@@ -472,11 +480,13 @@ TEST_P(NativeGlooPost, FailedPostLeavesNextCommunicatorUsable) {
 
   for (bool grouped : {true, false}) {
     int out = -1;
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(flagcxGroupStart(&b), flagcxSuccess);
+    }
     ASSERT_EQ(flagcxRecv(&out, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
+    }
     EXPECT_EQ(out, 42);
     EXPECT_EQ(value, -1);
     EXPECT_EQ(buffer.cnt, prior ? 1 : 0);
@@ -984,8 +994,9 @@ TEST_F(HostStagingCleanup, GlooQuarantinesAnUnconfirmedReceive) {
     EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxRemoteError);
     // Only the fake transport can prove the failing call posted nothing.
     owner->recvUncertain = false;
-    if (prior)
+    if (prior) {
       EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    }
     EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
   }
 }
@@ -994,11 +1005,13 @@ TEST_F(HostStagingCleanup, GlooPeerTagsSurviveAsymmetricGroups) {
   using namespace GlooStagingContract;
   auto *owner = HostCleanupProbe::makeOwner();
   auto submit = [&](bool recv, bool grouped, uint32_t first) {
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    }
     for (uint32_t i = 0; i < 2; ++i) {
-      if (!grouped)
+      if (!grouped) {
         ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+      }
       void *ptr;
       ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), recv),
                 flagcxSuccess);
@@ -1009,11 +1022,13 @@ TEST_F(HostStagingCleanup, GlooPeerTagsSurviveAsymmetricGroups) {
       auto &buffers =
           recv ? owner->base->recvBuffers : owner->base->sendBuffers;
       EXPECT_EQ(buffers.at(0)->unboundBuffer->tag, first + i);
-      if (!grouped)
+      if (!grouped) {
         ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+      }
     }
-    if (grouped)
+    if (grouped) {
       ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    }
   };
   submit(false, false, 0);
   submit(true, true, 0);
@@ -1049,20 +1064,18 @@ TEST_F(HostStagingCleanup, GlooPeerTagsAndSendRecvSelectionArePerOwner) {
 }
 
 namespace BootstrapStagingContract {
-static int groupDepth;
 struct flagcxInnerComm {
   void *base;
+  struct hostStagingPool *staging;
 };
 using flagcxInnerComm_t = flagcxInnerComm *;
 static auto *deviceAdaptor = &HostCleanupProbe::device;
 struct stagedBuffer {
-  flagcxInnerComm_t owner;
   size_t offset, size;
   void *buffer;
 };
 using stagedBuffer_t = stagedBuffer *;
 using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
-static hostStagingList sendStagedBufferList, recvStagedBufferList;
 struct bootstrapCollState {
   int rank, nranks;
 };
@@ -1120,16 +1133,17 @@ TEST(BootstrapHostStaging, OwnerIsolationKeepsBorrowedBootstrapAlive) {
   EXPECT_EQ(HostCleanupProbe::backing.count(pa), 0u);
   EXPECT_EQ(a->base, &bootstrap);
   EXPECT_EQ(bootstrapAdaptorCommDestroy(a), flagcxSuccess);
-  ASSERT_EQ(sendStagedBufferList.size(), 1u);
+  ASSERT_EQ(b->staging->sendBuffers.size(), 1u);
   EXPECT_EQ(bootstrapAdaptorGetStagedBuffer(b, &again, 64, 0), flagcxSuccess);
   EXPECT_EQ(again, pb);
   EXPECT_EQ(bootstrapAdaptorCommDestroy(b), flagcxSuccess);
-  EXPECT_TRUE(sendStagedBufferList.empty());
+  EXPECT_TRUE(HostCleanupProbe::backing.empty());
   EXPECT_EQ(bootstrap, 42);
 }
 
 template <class Owner, class Stage>
-static void checkGroupedSlots(Owner owner, Stage stage,
+static void checkGroupedSlots(Owner owner, Owner other, Stage stage,
+                              flagcxResult_t (*finalize)(Owner),
                               flagcxResult_t (*start)(),
                               flagcxResult_t (*end)()) {
   void *first, *second, *reused;
@@ -1137,6 +1151,10 @@ static void checkGroupedSlots(Owner owner, Stage stage,
   ASSERT_EQ(stage(owner, &first, 4, flagcxHostStageRecv), flagcxSuccess);
   memset(first, 1, 4);
   ASSERT_EQ(start(), flagcxSuccess);
+  void *otherFirst = nullptr;
+  ASSERT_EQ(stage(other, &otherFirst, 4, flagcxHostStageRecv), flagcxSuccess);
+  ASSERT_NE(first, otherFirst);
+  memset(otherFirst, 5, 4);
   void *scratch = nullptr;
   for (int i = 0; i < 32; ++i) {
     void *output;
@@ -1148,6 +1166,8 @@ static void checkGroupedSlots(Owner owner, Stage stage,
     memset(output, 3, 4);
   }
   ASSERT_EQ(end(), flagcxSuccess);
+  EXPECT_EQ(finalize(owner), flagcxInProgress);
+  EXPECT_EQ(finalize(other), flagcxInProgress);
   ASSERT_EQ(stage(owner, &second, 4, flagcxHostStageRecv), flagcxSuccess);
   EXPECT_EQ(second, scratch);
   memset(second, 2, 4);
@@ -1159,13 +1179,20 @@ static void checkGroupedSlots(Owner owner, Stage stage,
   ASSERT_EQ(end(), flagcxSuccess);
   ASSERT_EQ(stage(owner, &reused, 4, 1), flagcxSuccess);
   EXPECT_EQ(first, reused);
+  EXPECT_EQ(*static_cast<char *>(otherFirst), 5);
+  ASSERT_EQ(stage(other, &reused, 4, flagcxHostStageRecv), flagcxSuccess);
+  EXPECT_EQ(otherFirst, reused);
+  EXPECT_EQ(end(), flagcxInvalidUsage);
 }
 
 TEST_F(HostStagingCleanup, MpiReservesDistinctGroupedReceives) {
   using namespace MpiStagingContract;
   auto *owner = HostCleanupProbe::makeOwner();
-  checkGroupedSlots(owner, mpiAdaptorGetStagedBuffer, mpiAdaptorGroupStart,
+  auto *other = HostCleanupProbe::makeOwner();
+  checkGroupedSlots(owner, other, mpiAdaptorGetStagedBuffer,
+                    mpiAdaptorCommFinalize, mpiAdaptorGroupStart,
                     mpiAdaptorGroupEnd);
+  EXPECT_EQ(mpiAdaptorCommDestroy(other), flagcxSuccess);
   EXPECT_EQ(mpiAdaptorCommDestroy(owner), flagcxSuccess);
 }
 
@@ -1175,8 +1202,13 @@ TEST(BootstrapHostStaging, ReservesDistinctGroupedReceives) {
       1, sizeof(BootstrapStagingContract::flagcxInnerComm));
   int state;
   owner->base = &state;
-  checkGroupedSlots(owner, bootstrapAdaptorGetStagedBuffer,
-                    bootstrapAdaptorGroupStart, bootstrapAdaptorGroupEnd);
+  auto *other =
+      (BootstrapStagingContract::flagcxInnerComm_t)calloc(1, sizeof(*owner));
+  other->base = &state;
+  checkGroupedSlots(owner, other, bootstrapAdaptorGetStagedBuffer,
+                    bootstrapAdaptorCommFinalize, bootstrapAdaptorGroupStart,
+                    bootstrapAdaptorGroupEnd);
+  EXPECT_EQ(bootstrapAdaptorCommDestroy(other), flagcxSuccess);
   EXPECT_EQ(bootstrapAdaptorCommDestroy(owner), flagcxSuccess);
 }
 
@@ -1227,11 +1259,14 @@ TEST_F(HostStagingCleanup, MpiStagingAllocationFailure) {
   using namespace MpiStagingContract;
   for (int kind : {flagcxHostStageSend, flagcxHostStageRecv}) {
     auto *owner = HostCleanupProbe::makeOwner();
-    auto &buffers = kind == flagcxHostStageSend ? sendStagedBufferList
-                                                : recvStagedBufferList;
+    auto *pool = new MpiStagingContract::hostStagingPool;
+    owner->base->staging = pool;
+    auto &buffers =
+        kind == flagcxHostStageSend ? pool->sendBuffers : pool->recvBuffers;
     checkHostAllocationFailure(owner, buffers, mpiAdaptorGetStagedBuffer, kind);
+    EXPECT_EQ(mpiAdaptorCommFinalize(owner), flagcxSuccess);
+    EXPECT_EQ(owner->base, nullptr);
     EXPECT_EQ(mpiAdaptorCommDestroy(owner), flagcxSuccess);
-    EXPECT_TRUE(buffers.empty());
     EXPECT_TRUE(HostCleanupProbe::backing.empty());
   }
 }
@@ -1243,12 +1278,15 @@ TEST_F(HostStagingCleanup, BootstrapStagingAllocationFailure) {
     auto *owner = (BootstrapStagingContract::flagcxInnerComm_t)calloc(
         1, sizeof(BootstrapStagingContract::flagcxInnerComm));
     owner->base = &state;
-    auto &buffers = kind == flagcxHostStageSend ? sendStagedBufferList
-                                                : recvStagedBufferList;
+    auto *pool = new BootstrapStagingContract::hostStagingPool;
+    owner->staging = pool;
+    auto &buffers =
+        kind == flagcxHostStageSend ? pool->sendBuffers : pool->recvBuffers;
     checkHostAllocationFailure(owner, buffers, bootstrapAdaptorGetStagedBuffer,
                                kind);
+    EXPECT_EQ(bootstrapAdaptorCommFinalize(owner), flagcxSuccess);
+    EXPECT_EQ(owner->staging, nullptr);
     EXPECT_EQ(bootstrapAdaptorCommDestroy(owner), flagcxSuccess);
-    EXPECT_TRUE(buffers.empty());
     EXPECT_TRUE(HostCleanupProbe::backing.empty());
   }
 }

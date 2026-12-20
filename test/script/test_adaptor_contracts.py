@@ -121,10 +121,9 @@ def generate_host_contracts(output):
         source = (ROOT / f'flagcx/adaptor/ccl/{vendor}_adaptor.cc').read_text()
         names = [vendor + 'CleanupOwner', vendor + 'AdaptorGetStagedBuffer',
                  vendor + 'AdaptorCommFinalize', vendor + 'AdaptorCommDestroy']
-        if vendor != 'bootstrap':
-            names.insert(0, vendor + 'ReleaseStagedBuffers')
         names += [vendor + 'AdaptorGroupStart', vendor + 'AdaptorGroupEnd']
         if vendor == 'gloo':
+            names.insert(0, 'glooReleaseStagedBuffers')
             names.insert(2, 'glooFindStagedBuffer')
             names[3:3] = ['glooDetachFailedGroup', 'glooWaitForBuffer']
             names[:0] = ['glooInGroup', 'glooHasPending', 'glooPreparePost']
@@ -132,7 +131,9 @@ def generate_host_contracts(output):
         text = '// Exact production host allocation and lifecycle functions.\n'
         if vendor in ('mpi', 'bootstrap'):
             staging = (INCLUDE / 'host_staging.h').read_text()
-            text += production_function(staging, 'hostAcquireStaging') + '\n'
+            # The fixture supplies a list with deterministic allocation failures.
+            text += staging[staging.index('struct hostStagingPool {'):]
+            text += '\nstatic hostStagingGroup stagingGroup;\n'
         text += '\n'.join(production_function(source, name) for name in names)
         if vendor == 'bootstrap':
             service = (ROOT / 'flagcx/service/bootstrap.cc').read_text()

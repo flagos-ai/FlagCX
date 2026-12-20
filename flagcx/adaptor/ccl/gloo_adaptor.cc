@@ -300,6 +300,8 @@ flagcxResult_t glooAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                        flagcxInnerUniqueId_t /*commId*/,
                                        int rank,
                                        struct bootstrapState *bootstrap) {
+  if (*comm && (*comm)->base)
+    return flagcxInvalidUsage;
   // Create gloo transport device
   std::shared_ptr<::gloo::transport::Device> dev;
   flagcxNetProperties_t *properties = bootstrapGetNetProperties();
@@ -320,15 +322,16 @@ flagcxResult_t glooAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
     }
     dev = ::gloo::transport::ibverbs::CreateDevice(attr);
   }
-  if (*comm == NULL) {
+  auto context = std::make_shared<flagcxGlooContext>(rank, nranks, bootstrap);
+  context->connectFullMesh(dev);
+  if (!*comm) {
     FLAGCXCHECK(flagcxCalloc(comm, 1));
+    new (*comm) flagcxInnerComm{};
   }
-  // Create gloo context
   (*comm)->sendUncertain = false;
   (*comm)->recvUncertain = false;
   (*comm)->detached = false;
-  (*comm)->base = std::make_shared<flagcxGlooContext>(rank, nranks, bootstrap);
-  (*comm)->base->connectFullMesh(dev);
+  (*comm)->base = std::move(context);
   return flagcxSuccess;
 }
 
@@ -344,6 +347,7 @@ flagcxResult_t glooAdaptorCommDestroy(flagcxInnerComm_t comm) {
   flagcxResult_t result = glooAdaptorCommFinalize(comm);
   if (result != flagcxSuccess)
     return result;
+  comm->~flagcxInnerComm();
   free(comm);
   return flagcxSuccess;
 }

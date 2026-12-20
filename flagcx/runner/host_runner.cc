@@ -171,6 +171,8 @@ static flagcxResult_t hostCopy(flagcxComm_t comm, flagcxStream_t stream,
 // returned error and stack unwinding must discard just this receive.
 struct hostReceiveReservation {
   explicit hostReceiveReservation(const hostReceive &item) {
+    if (!hostGroup.depth)
+      return;
     hostGroup.receives.push_back(item);
     try {
       hostGroup.pin(item.comm);
@@ -181,9 +183,14 @@ struct hostReceiveReservation {
   }
   hostReceiveReservation(const hostReceiveReservation &) = delete;
   hostReceiveReservation &operator=(const hostReceiveReservation &) = delete;
-  void commit() noexcept { committed = true; }
+  void commit(void *staging) noexcept {
+    if (hostGroup.depth) {
+      hostGroup.receives.back().staging = staging;
+      committed = true;
+    }
+  }
   ~hostReceiveReservation() {
-    if (!committed) {
+    if (hostGroup.depth && !committed) {
       hostGroup.cancel(hostGroup.receives.back().comm);
       hostGroup.receives.pop_back();
     }
@@ -548,12 +555,12 @@ flagcxResult_t hostRunnerAlltoAll(const void *sendbuff, void *recvbuff,
 
 // Gloo consumes packed buffers and ignores displacements. Give all host
 // transports the same packed layout, preserving holes on the device.
-struct HostLayout {
-  struct Span {
+struct hostLayout {
+  struct hostSpan {
     size_t deviceOffset, packedOffset, bytes;
   };
   std::vector<size_t> offsets;
-  std::vector<Span> spans;
+  std::vector<hostSpan> spans;
   size_t bytes = 0;
 
   flagcxResult_t build(const void *base, const size_t *counts,
@@ -623,7 +630,7 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
       !recvcounts || sendcounts[comm->rank] != recvcounts[comm->rank])
     return flagcxInvalidArgument;
   const auto width = getFlagcxDataTypeSize(datatype);
-  HostLayout send, recv;
+  hostLayout send, recv;
   HOST_CHECK(send.build(sendbuff, sendcounts, sdispls, width, comm->nranks));
   HOST_CHECK(recv.build(recvbuff, recvcounts, rdispls, width, comm->nranks));
 
@@ -704,27 +711,21 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
   size_t size;
   HOST_CHECK(hostBytes(count, datatype, &size));
 
-  // step 1: get staged buffer
-  timers[TIMER_COLL_ALLOC] = clockNano();
-  HOST_CHECK(cclAdaptors[flagcxCCLAdaptorHost]->getStagedBuffer(
-      comm->hostComm, &buffOut, size, flagcxHostStageRecv));
-  timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
-
-  // step 2: recv
-  timers[TIMER_COLL_COMM] = clockNano();
-  auto submit = [&] {
-    return cclAdaptors[flagcxCCLAdaptorHost]->recv(buffOut, count, datatype,
-                                                   peer, comm->hostComm, NULL);
-  };
   try {
-    if (hostGroup.depth) {
-      hostReceiveReservation reservation(
-          {comm, stream, recvbuff, buffOut, size, false});
-      HOST_CHECK(submit());
-      reservation.commit();
-    } else {
-      HOST_CHECK(submit());
-    }
+    // Reserve both queue entries before a blocking adaptor advances its
+    // receive offset. No allocation is needed after the transport accepts.
+    hostReceiveReservation reservation(
+        {comm, stream, recvbuff, nullptr, size, false});
+    auto *host = cclAdaptors[flagcxCCLAdaptorHost];
+    timers[TIMER_COLL_ALLOC] = clockNano();
+    HOST_CHECK(host->getStagedBuffer(comm->hostComm, &buffOut, size,
+                                     flagcxHostStageRecv));
+    timers[TIMER_COLL_ALLOC] = clockNano() - timers[TIMER_COLL_ALLOC];
+
+    timers[TIMER_COLL_COMM] = clockNano();
+    HOST_CHECK(
+        host->recv(buffOut, count, datatype, peer, comm->hostComm, NULL));
+    reservation.commit(buffOut);
   } catch (const std::bad_alloc &) {
     return flagcxSystemError;
   } catch (const std::exception &error) {

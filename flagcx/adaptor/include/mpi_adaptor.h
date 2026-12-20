@@ -140,6 +140,7 @@ class flagcxMpiContext {
 public:
   flagcxMpiContext(int rank, int nranks, struct bootstrapState *bootstrap);
   ~flagcxMpiContext();
+  struct hostStagingPool *staging = nullptr;
 
   // Getters
   MPI_Comm getMpiComm() const { return mpiComm_; }
@@ -237,14 +238,6 @@ inline bool flagcxMpiContext::validateMpiEnvironment() {
 
   return true;
 }
-
-struct stagedBuffer {
-  flagcxInnerComm_t owner;
-  size_t offset;
-  size_t size;
-  void *buffer;
-};
-typedef struct stagedBuffer *stagedBuffer_t;
 
 struct flagcxInnerDevComm {};
 
