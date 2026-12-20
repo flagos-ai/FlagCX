@@ -245,7 +245,8 @@ The nine extra sweeps bring the total to 210 required runs.
 Regular perf uses the standard library build. The launcher removes inherited
 runner selectors and transport overrides, including `FLAGCX_C2C_*`,
 `FLAGCX_UNIRUNNER_*`, `FLAGCX_CI_EXPECT_*`, `FLAGCX_CI_PXN_RANKS_PER_NODE`,
-`FLAGCX_PXN_DISABLE`, `FLAGCX_FORCE_NET_SOCKET` and `FLAGCX_IB_DISABLE`.
+`FLAGCX_PXN_DISABLE`, `FLAGCX_FORCE_NET_SOCKET`, `FLAGCX_IB_DISABLE`,
+`FLAGCX_IB_QPS_PER_CONNECTION` and `FLAGCX_IB_SPLIT_DATA_ON_QPS`.
 It also clears `FLAGCX_DEVICE_ADAPTOR_PLUGIN`, `FLAGCX_CCL_ADAPTOR_PLUGIN`
 and `FLAGCX_NET_ADAPTOR_PLUGIN`. Each MPI rank repeats the
 cleanup in `run_perf_rank.py` and applies its planned settings. PPU sets
@@ -550,11 +551,23 @@ Overrides use `FLAGCX_CI_PERF_TIMEOUT`, `FLAGCX_CI_PERF_MODE_BUDGET`,
 `FLAGCX_CI_TEST_KILL_AFTER`. Equivalent duration units are accepted.
 Each MPI expiry marker must match the invocation's timeout log.
 
+Each attempt prepares its logs and waits for the monitor to open the
+watchdog log. The wrapper then samples the wall and monotonic clocks together
+and applies the remaining budget to GNU timeout and the monitor. If the
+budget has expired, the wrapper discards the unlaunched attempt logs and
+returns 124 without advancing the retry directory. For regular MPI perf, the attempt directory
+then contains only `budget-exhausted-N.log` so live reporting and recovery
+both classify the operation as `NOT_RUN`.
+
 Invocation logs report the effective timeout and its limiting source:
 `invocation`, `mode`, `suite`, or `workload`. Each attempt saves the local GNU
-watchdog output in `watchdog-attempt-N.log`; a child returning 124 or 137 does
-not by itself mean the enclosing watchdog expired. Unit jobs upload the existing
-attempt, watchdog, suite, and stack logs even when tests fail.
+watchdog output in `watchdog-attempt-N.log`. The wrapper writes
+`timeout-expired-N.log` only for exit 124 or 137 when it first observes TERM
+from this watchdog at or after the effective deadline on a monotonic clock.
+An earlier forwarded TERM remains unconfirmed even if KILL arrives after the
+deadline. Regular perf reports such interruptions as failures both live and
+during recovery. Unit jobs upload the existing attempt, watchdog, suite, and
+stack logs even when tests fail.
 
 A manual invocation may set `FLAGCX_CI_TEST_MAX_ATTEMPTS=2` to retry a test once.
 Cancellation and missing/non-executable commands do not retry. Recovered tests
