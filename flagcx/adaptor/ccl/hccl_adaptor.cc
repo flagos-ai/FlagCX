@@ -72,6 +72,9 @@ struct HcclSendRecvItemEx {
   flagcxInnerComm_t comm;
   flagcxStream_t stream;
 };
+// Group state is shared across all communicators in this process. Even with
+// one NPU per rank, callers on different host threads must serialize the
+// entire group from GroupStart through the outermost GroupEnd.
 HcclSendRecvItemEx item;
 std::vector<HcclSendRecvItem> sendRecvInfo;
 static int groupDepth = 0;

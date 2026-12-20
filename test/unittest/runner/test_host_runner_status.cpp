@@ -1,6 +1,5 @@
 #include "adaptor.h"
 #include "global_comm.h"
-#include "group.h"
 #include "runner.h"
 #include <cstring>
 #include <functional>
@@ -294,6 +293,82 @@ protected:
     HostRunnerStatus::TearDown();
   }
 };
+
+TEST_F(HostGroupStatus, DetachedGroupDoesNotCopyIntoTheNextGroup) {
+  comm.hostComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  host.groupEnd = [] {
+    auto *wait = flagcxGroupWaitGet();
+    EXPECT_NE(wait, nullptr);
+    if (!wait)
+      return flagcxInternalError;
+    if (wait->detachOwner != active->comm.hostComm) {
+      EXPECT_TRUE(wait->isolationOnly);
+      EXPECT_NE(wait->detachOwner, nullptr);
+      return flagcxSuccess;
+    }
+    EXPECT_FALSE(wait->isolationOnly);
+    wait->groupDetached = true;
+    return flagcxRemoteError;
+  };
+  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
+  receive();
+  receive();
+  EXPECT_EQ(comm.hostPendingCopies, 2u);
+  flagcxGroupWait wait{};
+  auto *previous = flagcxGroupWaitBegin(&wait, UINT64_MAX);
+  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxRemoteError);
+  EXPECT_EQ(flagcxGroupWaitGet(), &wait);
+  flagcxGroupWaitEnd(previous);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(comm.hostPendingCopies, 0u);
+  EXPECT_EQ(copies, 0);
+
+  flagcxComm other{};
+  other.commType = flagcxCommunicatorHybrid;
+  other.hostComm = reinterpret_cast<flagcxInnerComm_t>(&other);
+  int value = 0;
+  ASSERT_EQ(flagcxGroupStart(&other), flagcxSuccess);
+  ASSERT_EQ(hostRunner.recv(&value, 1, flagcxInt, 0, &other, nullptr),
+            flagcxSuccess);
+  ASSERT_EQ(flagcxGroupEnd(&other), flagcxSuccess);
+  EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+  EXPECT_EQ(value, staged);
+  EXPECT_EQ(output, 0);
+  EXPECT_EQ(copies, 1);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  value = 0;
+  ASSERT_EQ(hostRunner.recv(&value, 1, flagcxInt, 0, &other, nullptr),
+            flagcxSuccess);
+  EXPECT_EQ(value, staged);
+}
+
+TEST_F(HostGroupStatus, NestedAndMixedGroupsCannotDetach) {
+  comm.hostComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  flagcxComm other{};
+  other.commType = flagcxCommunicatorHybrid;
+  other.hostComm = reinterpret_cast<flagcxInnerComm_t>(&other);
+  host.groupEnd = [] {
+    auto *wait = flagcxGroupWaitGet();
+    EXPECT_NE(wait, nullptr);
+    if (wait)
+      EXPECT_EQ(wait->detachOwner, nullptr);
+    return flagcxSuccess;
+  };
+  ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
+  ASSERT_EQ(flagcxGroupStart(&other), flagcxSuccess);
+  int value = 0;
+  ASSERT_EQ(hostRunner.recv(&value, 1, flagcxInt, 0, &other, nullptr),
+            flagcxSuccess);
+  flagcxGroupWait wait{};
+  auto *previous = flagcxGroupWaitBegin(&wait, UINT64_MAX);
+  EXPECT_EQ(flagcxGroupEnd(&other), flagcxSuccess);
+  EXPECT_TRUE(flagcxGroupIsOpen());
+  EXPECT_EQ(flagcxGroupEnd(&comm), flagcxSuccess);
+  flagcxGroupWaitEnd(previous);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(value, staged);
+}
+
 TEST_F(HostGroupStatus, CoreReportsOpenBoundaryUntilHostCopyCompletes) {
   deferCopies();
   host.groupEnd = [] {

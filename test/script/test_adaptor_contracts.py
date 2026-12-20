@@ -126,7 +126,7 @@ def generate_host_contracts(output):
         names += [vendor + 'AdaptorGroupStart', vendor + 'AdaptorGroupEnd']
         if vendor == 'gloo':
             names.insert(2, 'glooFindStagedBuffer')
-            names[3:3] = ['glooWaitForBuffer']
+            names[3:3] = ['glooDetachFailedGroup', 'glooWaitForBuffer']
             names[:0] = ['glooInGroup', 'glooHasPending', 'glooPreparePost']
             names += ['glooAdaptorSend', 'glooAdaptorRecv', 'glooAdaptorReduceScatter']
         text = '// Exact production host allocation and lifecycle functions.\n'
@@ -496,6 +496,20 @@ assert(kunlunAdaptorSetDevice(4) == flagcxSuccess && nativeSets == 7 && nativeDe
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class SdkCompileTest(unittest.TestCase):
+    def test_group_wait_header_is_c11_compatible(self):
+        source = """#include "group_runner.h"
+int main(void) {
+    struct flagcxGroupWait wait = {0};
+    struct flagcxGroupWait *previous = flagcxGroupWaitBegin(&wait, UINT64_MAX);
+    flagcxGroupWaitEnd(previous);
+    return wait.timedOut || wait.groupDetached;
+}
+"""
+        subprocess.run([CXX, "-x", "c", "-std=c11", "-fsyntax-only",
+                        "-I", str(ROOT / "flagcx/include"),
+                        "-I", str(ROOT / "flagcx/runner/include"), "-"],
+                       input=source, text=True, check=True)
+
     def test_musa_native_finalize_disables_compatibility_destroy(self):
         policy = production_function(
             (ROOT / "flagcx/flagcx.cc").read_text(),

@@ -4,6 +4,7 @@
 #include <memory>
 
 #ifdef USE_GLOO_ADAPTOR
+#include "group_runner.h"
 
 FLAGCX_PARAM(GlooIbDisable, "GLOO_IB_DISABLE", 0);
 
@@ -140,11 +141,56 @@ flagcxResult_t glooAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
   return status;
 }
 
-static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t, stagedBuffer_t buff,
-                                        bool recv) {
-  bool done = recv ? buff->unboundBuffer->waitRecv(flagcxGlooDefaultTimeout)
-                   : buff->unboundBuffer->waitSend(flagcxGlooDefaultTimeout);
-  return done ? flagcxSuccess : flagcxRemoteError;
+// The caller has checked deferred device copies. Do not detach a group
+// that also contains another owner's requests, even if some waits succeeded.
+static void glooDetachFailedGroup(struct flagcxGroupWait *scope,
+                                  flagcxInnerComm_t owner) {
+  if (!scope || !owner || groupDepth != 1 || scope->detachOwner != owner ||
+      groupParticipants.size() != 1 || groupParticipants.front() != owner)
+    return;
+
+  // Leave counts, offsets, registrations and backing allocations intact.
+  // Both uncertain flags prohibit reuse and owner cleanup.
+  owner->sendUncertain = owner->recvUncertain = true;
+  owner->detached = true;
+  groupParticipants.clear();
+  groupDepth = 0;
+  scope->groupDetached = true;
+}
+
+static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t owner,
+                                        stagedBuffer_t buff, bool recv) {
+  struct flagcxGroupWait *scope = flagcxGroupWaitGet();
+  // Native callers retry failed waits on the same group. Only managed
+  // waits have a deadline and treat a transport exception as terminal.
+  if (scope && scope->isolationOnly)
+    scope = nullptr;
+  uint64_t timeoutMs = flagcxGlooDefaultTimeout.count();
+  if (scope && scope->deadlineNs != UINT64_MAX) {
+    uint64_t now = clockNano();
+    if (now >= scope->deadlineNs) {
+      scope->timedOut = true;
+      return flagcxInProgress;
+    }
+    // Zero is a special timeout on some transports. Round up to milliseconds.
+    uint64_t remainingNs = scope->deadlineNs - now;
+    timeoutMs = remainingNs / 1000000 + (remainingNs % 1000000 != 0);
+  }
+  try {
+    std::chrono::milliseconds timeout(timeoutMs);
+    bool done = recv ? buff->unboundBuffer->waitRecv(timeout)
+                     : buff->unboundBuffer->waitSend(timeout);
+    return done ? flagcxSuccess : flagcxRemoteError;
+  } catch (...) {
+    if (scope) {
+      // A native timeout can invalidate the transport context. Do not poll
+      // it again or recycle memory still owned by outstanding requests.
+      scope->timedOut = clockNano() >= scope->deadlineNs;
+      owner->sendUncertain = owner->recvUncertain = true;
+      glooDetachFailedGroup(scope, owner);
+    }
+    throw;
+  }
 }
 
 // Allocate bookkeeping before posting. Even a first post that throws can
@@ -527,10 +573,14 @@ flagcxResult_t glooAdaptorGroupEnd() {
   // ambiguous post could satisfy an earlier request. Check both directions
   // before waiting, since the other direction may never make progress.
   // Preserve bare adaptor close after an uncounted first post failure.
-  for (auto *owner : groupParticipants)
+  struct flagcxGroupWait *scope = flagcxGroupWaitGet();
+  for (auto *owner : groupParticipants) {
     if ((owner->sendUncertain || owner->recvUncertain) &&
-        (groupParticipants.size() > 1 || glooHasPending(owner)))
+        (scope || groupParticipants.size() > 1 || glooHasPending(owner))) {
+      glooDetachFailedGroup(scope, owner);
       return flagcxRemoteError;
+    }
+  }
 
   // Drain sends for every participant before receives. Keep the outer
   // boundary and outstanding counts intact on retryable failures.

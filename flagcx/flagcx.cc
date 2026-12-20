@@ -43,6 +43,29 @@ flagcxRegPool globalRegPool;
 // Only nesting is tracked here; no work records or completion events are owned.
 static __thread int flagcxNativeGroupDepth = 0;
 
+static __thread struct flagcxGroupWait *groupWait = NULL;
+
+struct flagcxGroupWait *flagcxGroupWaitGet() {
+  return groupWait;
+}
+
+struct flagcxGroupWait *flagcxGroupWaitBegin(struct flagcxGroupWait *wait,
+                                             uint64_t budgetNs) {
+  struct flagcxGroupWait *previous = groupWait;
+  uint64_t now = clockNano();
+  wait->deadlineNs = budgetNs > UINT64_MAX - now ? UINT64_MAX : now + budgetNs;
+  wait->timedOut = false;
+  wait->detachOwner = NULL;
+  wait->groupDetached = false;
+  wait->isolationOnly = false;
+  groupWait = wait;
+  return previous;
+}
+
+void flagcxGroupWaitEnd(struct flagcxGroupWait *previous) {
+  groupWait = previous;
+}
+
 bool flagcxGroupIsOpen() {
   return flagcxNativeGroupDepth != 0 || flagcxGetGroupDepth() != 0;
 }
@@ -6054,16 +6077,6 @@ flagcxResult_t flagcxWaitCounter(flagcxComm_t comm, uint64_t target) {
   return flagcxHeteroWaitCounter(comm->heteroComm, target);
 }
 
-static int flagcxGroupRunnerIndex(flagcxComm_t comm) {
-  if (useHeteroComm())
-    return flagcxUniRunner;
-  if (comm == NULL || useHomoComm(comm))
-    return flagcxHomoRunner;
-  if (useHostComm())
-    return flagcxHostRunner;
-  return flagcxHybridRunner;
-}
-
 flagcxResult_t flagcxGroupStart(flagcxComm_t comm) {
   flagcxResult_t result = flagcxSuccess;
   int runnerIndex = flagcxGroupRunnerIndex(comm);
@@ -6099,10 +6112,28 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   if (comm == NULL && runnerIndex == flagcxHomoRunner)
     INFO(FLAGCX_COLL,
          "flagcxGroupEnd: comm is NULL, delegating to homo runner directly");
+  struct flagcxGroupWait localWait;
+  struct flagcxGroupWait *wait =
+      runnerIndex == flagcxHostRunner ? flagcxGroupWaitGet() : NULL;
+  bool outerHost = runnerIndex == flagcxHostRunner &&
+                   flagcxNativeGroupDepth == 1 && !flagcxGetGroupDepth();
+  if (outerHost && !wait) {
+    wait = &localWait;
+    flagcxGroupWaitBegin(wait, UINT64_MAX);
+    wait->isolationOnly = true;
+  }
+  if (wait) {
+    wait->groupDetached = false;
+    wait->detachOwner = outerHost ? comm->hostComm : NULL;
+  }
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupEnd(), result, exit);
 exit:
-  // A failed HostRunner close keeps its boundary for the caller to retry.
-  if (native && (runnerIndex != flagcxHostRunner || result == flagcxSuccess))
+  // A failed HostRunner close normally remains retryable. Only a fully
+  // isolated group consumes the boundary while returning an error.
+  if (native && (runnerIndex != flagcxHostRunner || result == flagcxSuccess ||
+                 (wait && wait->groupDetached)))
     --flagcxNativeGroupDepth;
+  if (wait == &localWait)
+    flagcxGroupWaitEnd(NULL);
   return result;
 }

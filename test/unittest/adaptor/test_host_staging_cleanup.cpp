@@ -3,6 +3,7 @@
 #include "flagcx.h"
 #include "flagcx_ccl_adaptor.h"
 #include "global_comm.h"
+#include "group_runner.h"
 #include "utils.h"
 #include <algorithm>
 #include <chrono>
@@ -253,6 +254,241 @@ TEST_F(HostStagingCleanup, GlooStagingAndRegistrationsFollowTheirOwner) {
                     GlooStagingContract::glooAdaptorCommDestroy);
   EXPECT_EQ(HostCleanupProbe::nativeFreed, 4);
 }
+// Exercise the public group boundary and HostRunner with the extracted Gloo
+// implementation. Only the device copies and native transport are simulated.
+class NativeGlooGroup : public HostStagingCleanup {
+protected:
+  flagcxCCLAdaptor host{}, *savedHost = cclAdaptors[flagcxCCLAdaptorHost];
+  flagcxDeviceAdaptor device{}, *savedDevice = deviceAdaptor;
+  const bool hadHost = getenv("FLAGCX_USE_HOST_COMM") != nullptr;
+  const bool hadHetero = getenv("FLAGCX_USE_HETERO_COMM") != nullptr;
+  const std::string oldHost = hadHost ? getenv("FLAGCX_USE_HOST_COMM") : "";
+  const std::string oldHetero =
+      hadHetero ? getenv("FLAGCX_USE_HETERO_COMM") : "";
+  flagcxComm a{}, b{};
+  Owner *first = nullptr, *second = nullptr;
+
+  void SetUp() override {
+    HostStagingCleanup::SetUp();
+    first = HostCleanupProbe::makeOwner();
+    second = HostCleanupProbe::makeOwner();
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    setenv("FLAGCX_USE_HOST_COMM", "1", 1);
+    setenv("FLAGCX_USE_HETERO_COMM", "0", 1);
+    a.commType = b.commType = flagcxCommunicatorHybrid;
+    a.nranks = b.nranks = 2;
+    a.hostComm = reinterpret_cast<flagcxInnerComm_t>(first);
+    b.hostComm = reinterpret_cast<flagcxInnerComm_t>(second);
+    ASSERT_EQ(flagcxGroupRunnerIndex(&a), flagcxHostRunner);
+    device.deviceMemcpy = [](void *dst, void *src, size_t bytes,
+                             flagcxMemcpyType_t, flagcxStream_t, void *) {
+      memcpy(dst, src, bytes);
+      return flagcxSuccess;
+    };
+    host.groupStart = GlooStagingContract::glooAdaptorGroupStart;
+    host.groupEnd = GlooStagingContract::glooAdaptorGroupEnd;
+    host.getStagedBuffer = [](flagcxInnerComm_t comm, void **ptr, size_t size,
+                              int kind) {
+      return GlooStagingContract::glooAdaptorGetStagedBuffer(
+          reinterpret_cast<Owner *>(comm), ptr, size, kind);
+    };
+    host.send = [](const void *p, size_t n, flagcxDataType_t type, int peer,
+                   flagcxInnerComm_t comm, flagcxStream_t stream) {
+      return GlooStagingContract::glooAdaptorSend(
+          p, n, type, peer, reinterpret_cast<Owner *>(comm), stream);
+    };
+    host.recv = [](void *p, size_t n, flagcxDataType_t type, int peer,
+                   flagcxInnerComm_t comm, flagcxStream_t stream) {
+      *static_cast<int *>(p) = 42;
+      return GlooStagingContract::glooAdaptorRecv(
+          p, n, type, peer, reinterpret_cast<Owner *>(comm), stream);
+    };
+    cclAdaptors[flagcxCCLAdaptorHost] = &host;
+    deviceAdaptor = &device;
+  }
+
+  void TearDown() override {
+    deviceAdaptor = savedDevice;
+    cclAdaptors[flagcxCCLAdaptorHost] = savedHost;
+    if (hadHost)
+      setenv("FLAGCX_USE_HOST_COMM", oldHost.c_str(), 1);
+    else
+      unsetenv("FLAGCX_USE_HOST_COMM");
+    if (hadHetero)
+      setenv("FLAGCX_USE_HETERO_COMM", oldHetero.c_str(), 1);
+    else
+      unsetenv("FLAGCX_USE_HETERO_COMM");
+    // Only after all assertions, retire requests owned by the fake transport.
+    for (auto *owner : {first, second}) {
+      if (!owner)
+        continue;
+      owner->sendUncertain = owner->recvUncertain = false;
+      for (auto *pool : {&owner->base->sendBuffers, &owner->base->recvBuffers})
+        for (auto &buffer : *pool)
+          buffer->cnt = 0;
+      EXPECT_EQ(GlooStagingContract::glooAdaptorCommDestroy(owner),
+                flagcxSuccess);
+    }
+    HostStagingCleanup::TearDown();
+  }
+};
+
+TEST_F(NativeGlooGroup, NativeWaitExceptionCanRetryWithoutDetaching) {
+  int value = -1;
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &a, nullptr), flagcxSuccess);
+  auto &native = *first->base->recvBuffers.front()->unboundBuffer;
+  native.throwAt = 1;
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+  EXPECT_TRUE(flagcxGroupIsOpen());
+  EXPECT_FALSE(first->detached);
+  EXPECT_EQ(value, -1);
+  EXPECT_EQ(native.lastTimeout, GlooStagingContract::flagcxGlooDefaultTimeout);
+  ASSERT_EQ(flagcxGroupEnd(&a), flagcxSuccess);
+  EXPECT_EQ(native.receives, 1);
+  EXPECT_EQ(native.waits, 2);
+  EXPECT_EQ(value, 42);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+}
+
+TEST_F(NativeGlooGroup, FailedReceiveCanDetachAfterSendCopyDrains) {
+  struct Copy {
+    flagcxResult_t status = flagcxUnhandledDeviceError;
+    int waits = 0;
+  } copy;
+  auto stream = reinterpret_cast<flagcxStream_t>(&copy);
+  device.streamSynchronize = [](flagcxStream_t stream) {
+    auto *copy = reinterpret_cast<Copy *>(stream);
+    ++copy->waits;
+    return copy->status;
+  };
+  int input = 7, output = -1;
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  ASSERT_EQ(flagcxRecv(&output, 1, flagcxInt, 1, &a, nullptr), flagcxSuccess);
+  ASSERT_EQ(flagcxSend(&input, 1, flagcxInt, 1, &a, stream),
+            flagcxUnhandledDeviceError);
+  auto &receiver = *first->base->recvBuffers.front()->unboundBuffer;
+  receiver.throwAt = 1;
+
+  // Torch-managed waits treat a native exception as terminal. The D2H
+  // reservation must still prevent detachment until its stream drains.
+  auto close = [&] {
+    flagcxGroupWait scope{};
+    auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+    auto status = flagcxGroupEnd(&a);
+    flagcxGroupWaitEnd(previous);
+    return status;
+  };
+  EXPECT_EQ(close(), flagcxRemoteError);
+  EXPECT_TRUE(first->recvUncertain);
+  EXPECT_EQ(receiver.waits, 1);
+  EXPECT_EQ(copy.waits, 1);
+  for (auto status : {flagcxUnhandledDeviceError, flagcxInProgress}) {
+    copy.status = status;
+    EXPECT_EQ(close(), status);
+    EXPECT_TRUE(flagcxGroupIsOpen());
+    EXPECT_FALSE(first->detached);
+    EXPECT_EQ(a.hostCopyStream, stream);
+    EXPECT_EQ(a.hostPendingCopies, 2u);
+    EXPECT_EQ(output, -1);
+  }
+
+  copy.status = flagcxSuccess;
+  EXPECT_EQ(close(), flagcxRemoteError);
+  EXPECT_EQ(copy.waits, 4);
+  EXPECT_EQ(a.hostCopyStream, nullptr);
+  EXPECT_EQ(a.hostPendingCopies, 0u);
+  EXPECT_TRUE(first->detached);
+  ASSERT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(GlooStagingContract::glooAdaptorCommFinalize(first),
+            flagcxRemoteError);
+  for (bool grouped : {true, false}) {
+    int value = -1;
+    if (grouped)
+      ASSERT_EQ(flagcxGroupStart(&b), flagcxSuccess);
+    ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
+    if (grouped)
+      ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
+    EXPECT_EQ(value, 42);
+  }
+  EXPECT_EQ(output, -1);
+  EXPECT_EQ(receiver.waits, 1);
+  EXPECT_EQ(first->base->sendBuffers.front()->unboundBuffer->sends, 0);
+}
+
+TEST_F(NativeGlooGroup, AllParticipantsSendBeforeReceiveWaits) {
+  int input = 9, output = -1;
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  ASSERT_EQ(flagcxRecv(&output, 1, flagcxInt, 1, &a, nullptr), flagcxSuccess);
+  ASSERT_EQ(flagcxSend(&input, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
+  auto &receiver = *first->base->recvBuffers.front()->unboundBuffer;
+  auto &sender = *second->base->sendBuffers.front()->unboundBuffer;
+  sender.throwAt = 1;
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  EXPECT_EQ(receiver.waits, 0);
+  EXPECT_EQ(output, -1);
+  ASSERT_EQ(flagcxGroupEnd(&a), flagcxSuccess);
+  EXPECT_EQ(sender.waits, 2);
+  EXPECT_EQ(receiver.waits, 1);
+  EXPECT_EQ(output, 42);
+}
+
+class NativeGlooPost
+    : public NativeGlooGroup,
+      public testing::WithParamInterface<std::pair<bool, bool>> {};
+
+TEST_P(NativeGlooPost, FailedPostLeavesNextCommunicatorUsable) {
+  const bool recv = GetParam().first, prior = GetParam().second;
+  int value = -1;
+  auto post = [&] {
+    return recv ? flagcxRecv(&value, 1, flagcxInt, 1, &a, nullptr)
+                : flagcxSend(&value, 1, flagcxInt, 1, &a, nullptr);
+  };
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  void *ptr;
+  ASSERT_EQ(
+      host.getStagedBuffer(a.hostComm, &ptr, sizeof(int),
+                           recv ? flagcxHostStageRecv : flagcxHostStageSend),
+      flagcxSuccess);
+  if (prior)
+    ASSERT_EQ(post(), flagcxSuccess);
+  auto &buffer =
+      *(recv ? first->base->recvBuffers : first->base->sendBuffers).front();
+  buffer.unboundBuffer->failRecv = buffer.unboundBuffer->failSend = true;
+  EXPECT_EQ(post(), flagcxRemoteError);
+  EXPECT_EQ(a.hostPendingCopies, recv && prior ? 1u : 0u);
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  EXPECT_TRUE(first->detached);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+  EXPECT_EQ(a.hostPendingCopies, 0u);
+  EXPECT_EQ(value, -1);
+  EXPECT_EQ(post(), flagcxRemoteError);
+  EXPECT_EQ(GlooStagingContract::glooAdaptorCommFinalize(first),
+            flagcxRemoteError);
+
+  for (bool grouped : {true, false}) {
+    int out = -1;
+    if (grouped)
+      ASSERT_EQ(flagcxGroupStart(&b), flagcxSuccess);
+    ASSERT_EQ(flagcxRecv(&out, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
+    if (grouped)
+      ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
+    EXPECT_EQ(out, 42);
+    EXPECT_EQ(value, -1);
+    EXPECT_EQ(buffer.cnt, prior ? 1 : 0);
+    EXPECT_EQ(buffer.unboundBuffer->waits, 0);
+    EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+  }
+}
+INSTANTIATE_TEST_SUITE_P(SendRecv, NativeGlooPost,
+                         testing::Values(std::make_pair(false, false),
+                                         std::make_pair(false, true),
+                                         std::make_pair(true, false),
+                                         std::make_pair(true, true)));
 
 TEST_F(HostStagingCleanup, GlooOnlyDrainsParticipatingContexts) {
   using namespace GlooStagingContract;
@@ -383,6 +619,375 @@ TEST_F(HostStagingCleanup, GlooGroupRetriesOnlyUnconfirmedWaits) {
   EXPECT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
   EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
   EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+TEST_F(HostStagingCleanup, GlooSharesOneDeadlineAcrossSendAndReceive) {
+  using namespace GlooStagingContract;
+  using namespace std::chrono;
+  auto *owner = HostCleanupProbe::makeOwner();
+  void *send, *recv;
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &send, 4, 0), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &recv, 4, 1), flagcxSuccess);
+  auto *sender = owner->base->sendBuffers.at(0)->unboundBuffer.get();
+  auto *receiver = owner->base->recvBuffers.at(0)->unboundBuffer.get();
+  ASSERT_EQ(glooAdaptorSend(send, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  EXPECT_EQ(sender->lastTimeout, flagcxGlooDefaultTimeout);
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(send, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  ASSERT_EQ(glooAdaptorRecv(recv, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  {
+    flagcxGroupWait outer{};
+    auto *outerPrev = flagcxGroupWaitBegin(&outer, 500ULL * 1000000);
+    {
+      flagcxGroupWait expired{};
+      auto *expiredPrev = flagcxGroupWaitBegin(&expired, 0);
+      EXPECT_EQ(glooAdaptorGroupEnd(), flagcxInProgress);
+      EXPECT_TRUE(expired.timedOut);
+      EXPECT_EQ(sender->waits, 1);
+      EXPECT_EQ(receiver->waits, 0);
+      EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxInProgress);
+      flagcxGroupWaitEnd(expiredPrev);
+    }
+    EXPECT_EQ(flagcxGroupWaitGet(), &outer);
+    sender->delay = milliseconds(5);
+    EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    EXPECT_FALSE(outer.timedOut);
+    EXPECT_LE(sender->lastTimeout, milliseconds(500));
+    EXPECT_GT(receiver->lastTimeout, milliseconds(0));
+    EXPECT_LT(receiver->lastTimeout, sender->lastTimeout);
+    EXPECT_EQ(sender->sends, 2);
+    EXPECT_EQ(receiver->receives, 1);
+    flagcxGroupWaitEnd(outerPrev);
+  }
+  EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+  EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+TEST_F(HostStagingCleanup, GlooDoesNotReenterFailedTransportOnRetry) {
+  using namespace GlooStagingContract;
+  using namespace std::chrono;
+  auto *owner = HostCleanupProbe::makeOwner();
+  void *send, *recv;
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &send, 4, 0), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &recv, 4, 1), flagcxSuccess);
+  auto *sender = owner->base->sendBuffers.at(0)->unboundBuffer.get();
+  auto *receiver = owner->base->recvBuffers.at(0)->unboundBuffer.get();
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(send, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  ASSERT_EQ(glooAdaptorRecv(recv, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  receiver->delay = milliseconds(30);
+  receiver->throwAt = 1;
+  {
+    flagcxGroupWait scope{};
+    auto *scopePrev = flagcxGroupWaitBegin(&scope, 20ULL * 1000000);
+    EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+    EXPECT_TRUE(scope.timedOut);
+    flagcxGroupWaitEnd(scopePrev);
+  }
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  EXPECT_EQ(sender->waits, 1);
+  EXPECT_EQ(receiver->waits, 1);
+  EXPECT_EQ(owner->base->sendBuffers.at(0)->cnt, 0);
+  EXPECT_EQ(owner->base->recvBuffers.at(0)->cnt, 1);
+  EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxRemoteError);
+  // Only the fake transport can certify that the posted receive is safe.
+  owner->sendUncertain = owner->recvUncertain = false;
+  receiver->delay = milliseconds(0);
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+TEST_F(HostStagingCleanup, GlooFailedWaitDoesNotReenterAnotherGroup) {
+  using namespace GlooStagingContract;
+  for (int recv : {0, 1}) {
+    auto *a = HostCleanupProbe::makeOwner();
+    auto *b = HostCleanupProbe::makeOwner();
+    auto buffers = [recv](HostCleanupProbe::Owner * owner) -> auto & {
+      return recv ? owner->base->recvBuffers : owner->base->sendBuffers;
+    };
+    auto submit = [&](HostCleanupProbe::Owner *owner) {
+      void *ptr = nullptr;
+      ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), recv),
+                flagcxSuccess);
+      ASSERT_EQ(recv ? glooAdaptorRecv(ptr, 1, flagcxInt, 1, owner, nullptr)
+                     : glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+                flagcxSuccess);
+    };
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    submit(a);
+    auto *failed = buffers(a).at(0).get();
+    failed->unboundBuffer->throwAt = 1;
+    flagcxGroupWait scope{};
+    auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+    scope.detachOwner = a;
+    EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+    flagcxGroupWaitEnd(previous);
+    ASSERT_TRUE(scope.groupDetached);
+    EXPECT_FALSE(scope.timedOut);
+    EXPECT_EQ(groupDepth, 0);
+    EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxRemoteError);
+    void *unused = nullptr;
+    EXPECT_EQ(glooAdaptorGetStagedBuffer(a, &unused, sizeof(int), recv),
+              flagcxRemoteError);
+
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    submit(b);
+    ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    EXPECT_EQ(buffers(b).at(0)->unboundBuffer->waits, 1);
+    EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
+    EXPECT_EQ(failed->unboundBuffer->waits, 1);
+    EXPECT_EQ(failed->cnt, 1);
+    EXPECT_EQ(failed->offset, sizeof(int));
+    EXPECT_EQ(HostCleanupProbe::backing.count(failed->buffer), 1u);
+    // Only the fake transport can certify completion for fixture teardown.
+    failed->cnt = 0;
+    a->sendUncertain = a->recvUncertain = a->detached = false;
+    EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
+  }
+}
+
+TEST_F(HostStagingCleanup, GlooIsolatesOnlyScopedFirstPostFailures) {
+  using namespace GlooStagingContract;
+  for (int recv : {0, 1}) {
+    for (bool scoped : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "recv=" << recv << " scoped=" << scoped);
+      auto *a = HostCleanupProbe::makeOwner();
+      auto *b = HostCleanupProbe::makeOwner();
+      auto buffers = [recv](HostCleanupProbe::Owner * owner) -> auto & {
+        return recv ? owner->base->recvBuffers : owner->base->sendBuffers;
+      };
+      auto post = [&](HostCleanupProbe::Owner *owner, bool fail) {
+        void *ptr = nullptr;
+        EXPECT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), recv),
+                  flagcxSuccess);
+        auto *native = buffers(owner).back()->unboundBuffer.get();
+        if (recv) {
+          native->failRecv = fail;
+          return glooAdaptorRecv(ptr, 1, flagcxInt, 1, owner, nullptr);
+        }
+        native->failSend = fail;
+        return glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr);
+      };
+      ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+      ASSERT_EQ(post(a, true), flagcxRemoteError);
+      auto *failed = buffers(a).at(0).get();
+      flagcxGroupWait scope{};
+      if (scoped) {
+        auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+        scope.detachOwner = a;
+        EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+        flagcxGroupWaitEnd(previous);
+        EXPECT_TRUE(scope.groupDetached);
+        EXPECT_FALSE(scope.timedOut);
+      } else {
+        EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+      }
+      EXPECT_EQ(a->detached, scoped);
+      EXPECT_EQ(groupDepth, 0);
+      EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxRemoteError);
+
+      // A zero-count failure left by a different owner must not poison B.
+      ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+      ASSERT_EQ(post(b, false), flagcxSuccess);
+      auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+      scope.detachOwner = b;
+      EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+      flagcxGroupWaitEnd(previous);
+      EXPECT_FALSE(scope.groupDetached);
+      EXPECT_EQ(buffers(b).at(0)->unboundBuffer->waits, 1);
+      EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
+      EXPECT_EQ(failed->cnt, 0);
+      EXPECT_EQ(failed->unboundBuffer->waits, 0);
+      EXPECT_EQ(HostCleanupProbe::backing.count(failed->buffer), 1u);
+      // Only the fake transport can prove that no request is outstanding.
+      a->sendUncertain = a->recvUncertain = a->detached = false;
+      EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
+    }
+  }
+}
+
+TEST_F(HostStagingCleanup, GlooIsolatesAmbiguousPostsBeforeEitherWait) {
+  using namespace GlooStagingContract;
+  for (int recv : {0, 1}) {
+    auto *a = HostCleanupProbe::makeOwner();
+    auto *b = HostCleanupProbe::makeOwner();
+    auto submit = [](HostCleanupProbe::Owner *owner, int direction) {
+      void *ptr = nullptr;
+      EXPECT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), direction),
+                flagcxSuccess);
+      return direction ? glooAdaptorRecv(ptr, 1, flagcxInt, 1, owner, nullptr)
+                       : glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr);
+    };
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    ASSERT_EQ(submit(a, 0), flagcxSuccess);
+    ASSERT_EQ(submit(a, 1), flagcxSuccess);
+    auto *sender = a->base->sendBuffers.at(0).get();
+    auto *receiver = a->base->recvBuffers.at(0).get();
+    if (recv)
+      receiver->unboundBuffer->failRecv = true;
+    else
+      sender->unboundBuffer->failSend = true;
+    ASSERT_EQ(submit(a, recv), flagcxRemoteError);
+
+    flagcxGroupWait scope{};
+    auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+    scope.detachOwner = a;
+    EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+    flagcxGroupWaitEnd(previous);
+    ASSERT_TRUE(scope.groupDetached);
+    EXPECT_FALSE(scope.timedOut);
+    EXPECT_EQ(groupDepth, 0);
+    EXPECT_TRUE(a->sendUncertain && a->recvUncertain);
+    EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxRemoteError);
+
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    ASSERT_EQ(submit(b, 0), flagcxSuccess);
+    ASSERT_EQ(submit(b, 1), flagcxSuccess);
+    ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    EXPECT_EQ(b->base->sendBuffers.at(0)->unboundBuffer->waits, 1);
+    EXPECT_EQ(b->base->recvBuffers.at(0)->unboundBuffer->waits, 1);
+    EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
+    for (auto *buff : {sender, receiver}) {
+      EXPECT_EQ(buff->unboundBuffer->waits, 0);
+      EXPECT_EQ(buff->cnt, 1);
+      EXPECT_EQ(buff->offset, sizeof(int));
+      EXPECT_EQ(HostCleanupProbe::backing.count(buff->buffer), 1u);
+    }
+    // Only the fake transport can certify completion for fixture teardown.
+    sender->cnt = receiver->cnt = 0;
+    a->sendUncertain = a->recvUncertain = a->detached = false;
+    EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
+  }
+}
+
+TEST_F(HostStagingCleanup, GlooDoesNotDetachMixedOwners) {
+  using namespace GlooStagingContract;
+  auto *a = HostCleanupProbe::makeOwner();
+  auto *b = HostCleanupProbe::makeOwner();
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  for (auto *owner : {a, b}) {
+    void *ptr = nullptr;
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 0),
+              flagcxSuccess);
+    ASSERT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+              flagcxSuccess);
+  }
+  b->base->sendBuffers.at(0)->unboundBuffer->throwAt = 1;
+  flagcxGroupWait scope{};
+  auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+  scope.detachOwner = b;
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  flagcxGroupWaitEnd(previous);
+  EXPECT_FALSE(scope.groupDetached);
+  EXPECT_EQ(groupDepth, 1);
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  b->sendUncertain = b->recvUncertain = false;
+  ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
+  EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
+}
+
+TEST_F(HostStagingCleanup, GlooQuarantinesOnlyTheFailedSender) {
+  using namespace GlooStagingContract;
+  for (int failure = 0; failure < 3; ++failure) {
+    auto *owner = HostCleanupProbe::makeOwner();
+    void *ptr;
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 0),
+              flagcxSuccess);
+    auto *sender = owner->base->sendBuffers.at(0)->unboundBuffer.get();
+    sender->interrupted = failure == 0;
+    sender->throwAt = failure == 1 ? 1 : 0;
+    sender->failSend = failure == 2;
+    EXPECT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+              flagcxRemoteError);
+    EXPECT_TRUE(owner->sendUncertain);
+    EXPECT_EQ(owner->base->sendTags.at(1), sender->failSend ? 0u : 1u);
+    EXPECT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+              flagcxRemoteError);
+    EXPECT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 0),
+              flagcxRemoteError);
+    ASSERT_EQ(glooAdaptorCommDestroy(owner), flagcxRemoteError);
+    EXPECT_EQ(HostCleanupProbe::backing.count(ptr), 1u);
+
+    auto *other = HostCleanupProbe::makeOwner();
+    void *first, *next;
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(other, &first, sizeof(int), 0),
+              flagcxSuccess);
+    ASSERT_EQ(glooAdaptorSend(first, 1, flagcxInt, 1, other, nullptr),
+              flagcxSuccess);
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(other, &next, sizeof(int), 0),
+              flagcxSuccess);
+    EXPECT_EQ(first, next);
+    EXPECT_EQ(glooAdaptorCommDestroy(other), flagcxSuccess);
+
+    // No real outstanding transport request in this fixture.
+    owner->sendUncertain = false;
+    EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+  }
+}
+
+TEST_F(HostStagingCleanup, GlooAmbiguousSendCannotCompletePriorRequest) {
+  using namespace GlooStagingContract;
+  auto *owner = HostCleanupProbe::makeOwner();
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  void *ptr;
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 0),
+            flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+            flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 0),
+            flagcxSuccess);
+  auto *buffer = owner->base->sendBuffers.at(0).get();
+  buffer->unboundBuffer->failSend = true;
+  EXPECT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, owner, nullptr),
+            flagcxRemoteError);
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  EXPECT_EQ(buffer->cnt, 1);
+  EXPECT_EQ(buffer->unboundBuffer->waits, 0);
+  EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxRemoteError);
+  // The fake send threw before posting the second request.
+  owner->sendUncertain = false;
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+}
+
+TEST_F(HostStagingCleanup, GlooQuarantinesAnUnconfirmedReceive) {
+  using namespace GlooStagingContract;
+  for (bool prior : {false, true}) {
+    auto *owner = HostCleanupProbe::makeOwner();
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    void *ptr;
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 1),
+              flagcxSuccess);
+    if (prior) {
+      ASSERT_EQ(glooAdaptorRecv(ptr, 1, flagcxInt, 1, owner, nullptr),
+                flagcxSuccess);
+      ASSERT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 1),
+                flagcxSuccess);
+    }
+    auto *buffer = owner->base->recvBuffers.at(0).get();
+    buffer->unboundBuffer->failRecv = true;
+    EXPECT_EQ(glooAdaptorRecv(ptr, 1, flagcxInt, 1, owner, nullptr),
+              flagcxRemoteError);
+    EXPECT_EQ(buffer->cnt, prior ? 1 : 0);
+    EXPECT_EQ(owner->base->recvTags.at(1), prior ? 1u : 0u);
+    EXPECT_EQ(glooAdaptorGroupEnd(), prior ? flagcxRemoteError : flagcxSuccess);
+    EXPECT_EQ(buffer->unboundBuffer->waits, 0);
+    EXPECT_EQ(glooAdaptorGetStagedBuffer(owner, &ptr, sizeof(int), 1),
+              flagcxRemoteError);
+    EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxRemoteError);
+    // Only the fake transport can prove the failing call posted nothing.
+    owner->recvUncertain = false;
+    if (prior)
+      EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    EXPECT_EQ(glooAdaptorCommDestroy(owner), flagcxSuccess);
+  }
 }
 
 TEST_F(HostStagingCleanup, GlooPeerTagsSurviveAsymmetricGroups) {

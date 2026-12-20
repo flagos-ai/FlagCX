@@ -738,7 +738,30 @@ flagcxResult_t hostRunnerGroupEnd() {
   }
   hostGroupClosing = true;
   if (hostRunnerGroupDepth) {
+    // Check before transport close: once detached we must be able to retire
+    // every reservation without allocating, waiting or touching device data.
+    struct flagcxGroupWait *wait = flagcxGroupWaitGet();
+    if (wait && wait->detachOwner) {
+      if (hostRunnerGroupDepth != 1 || !hostCopyDrains.empty() || nextReceive)
+        wait->detachOwner = NULL;
+      for (const auto &item : hostReceives) {
+        if (item.comm->hostComm != wait->detachOwner || item.enqueued ||
+            item.comm->hostCopyStream) {
+          wait->detachOwner = NULL;
+          break;
+        }
+      }
+    }
     auto status = cclAdaptors[flagcxCCLAdaptorHost]->groupEnd();
+    if (wait && wait->groupDetached) {
+      // The transport still owns its staging. No H2D copy has been posted.
+      for (const auto &item : hostReceives)
+        --item.comm->hostPendingCopies;
+      hostReceives.clear();
+      --hostRunnerGroupDepth;
+      hostGroupClosing = false;
+      return status;
+    }
     if (status != flagcxSuccess)
       return status;
     if (--hostRunnerGroupDepth) {
