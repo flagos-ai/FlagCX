@@ -263,80 +263,40 @@ flagcxDevWaitSignalMeetShadow(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
 /* ================================================================
  * Category U8: Unified Barrier (3)
  *
- * Keep the scalar sessions and their parameters. Inter/World split calls use
- * the backend directly because their public C++ wrappers are also deprecated.
+ * Only INTRA permits split operations. Encode this in the IR signature so
+ * targets without a device trap cannot silently accept a different team.
  * ================================================================ */
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevBarrierArrive(
-    const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxDevTeamKind_t teamKind,
-    uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
-    flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+flagcxDevIntraBarrierArrive(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
+                            uint32_t index, flagcxDevContext_t contextId,
+                            flagcxDevCoopKind_t coopKind,
+                            flagcxDevMemoryOrder_t order,
+                            flagcxDevMemoryScope_t scope) {
+  (void)contextId;
   (void)scope;
-  switch (teamKind) {
-    case FLAGCX_TEAM_INTRA: {
-      const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxTeam team = flagcxTeamIntra(*comm);
-      flagcxDevBarrier<flagcxTeamTagIntra, flagcxCoopAny> bar(
-          coop, *comm, team, index, /*multimem=*/false);
-      bar.arrive(order);
-      break;
-    }
-    case FLAGCX_TEAM_INTER: {
-      FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxTeam team = flagcxMakeInterTeamFromNet(FLAGCX_IR_NET_REF(net));
-      flagcxDevBarrier<flagcxTeamTagInter, flagcxCoopAny> bar(
-          coop, FLAGCX_IR_NET_REF(net), team, index);
-      bar._impl.arrive(order, flagcxDevNetFenceLevel::Relaxed);
-      break;
-    }
-    case FLAGCX_TEAM_WORLD: {
-      FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopAny> bar(
-          coop, flagcxTeamTagWorld{}, FLAGCX_IR_NET_REF(net), index,
-          /*multimem=*/false);
-      bar._impl.arrive(order, flagcxDevNetFenceLevel::Relaxed);
-      break;
-    }
-  }
+  const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
+  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
+  flagcxTeam team = flagcxTeamIntra(*comm);
+  flagcxDevBarrier<flagcxTeamTagIntra, flagcxCoopAny> bar(
+      coop, *comm, team, index, /*multimem=*/false);
+  bar.arrive(order);
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevBarrierWait(
-    const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxDevTeamKind_t teamKind,
-    uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
-    flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+flagcxDevIntraBarrierWait(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
+                          uint32_t index, flagcxDevContext_t contextId,
+                          flagcxDevCoopKind_t coopKind,
+                          flagcxDevMemoryOrder_t order,
+                          flagcxDevMemoryScope_t scope) {
+  (void)contextId;
   (void)scope;
-  switch (teamKind) {
-    case FLAGCX_TEAM_INTRA: {
-      const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxTeam team = flagcxTeamIntra(*comm);
-      flagcxDevBarrier<flagcxTeamTagIntra, flagcxCoopAny> bar(
-          coop, *comm, team, index, /*multimem=*/false);
-      bar.wait(order);
-      break;
-    }
-    case FLAGCX_TEAM_INTER: {
-      FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxTeam team = flagcxMakeInterTeamFromNet(FLAGCX_IR_NET_REF(net));
-      flagcxDevBarrier<flagcxTeamTagInter, flagcxCoopAny> bar(
-          coop, FLAGCX_IR_NET_REF(net), team, index);
-      bar._impl.wait(order, flagcxDevNetFenceLevel::Relaxed);
-      break;
-    }
-    case FLAGCX_TEAM_WORLD: {
-      FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-      flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-      flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopAny> bar(
-          coop, flagcxTeamTagWorld{}, FLAGCX_IR_NET_REF(net), index,
-          /*multimem=*/false);
-      bar._impl.wait(order, flagcxDevNetFenceLevel::Relaxed);
-      break;
-    }
-  }
+  const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
+  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
+  flagcxTeam team = flagcxTeamIntra(*comm);
+  flagcxDevBarrier<flagcxTeamTagIntra, flagcxCoopAny> bar(
+      coop, *comm, team, index, /*multimem=*/false);
+  bar.wait(order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevBarrierSync(

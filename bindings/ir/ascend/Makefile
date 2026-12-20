@@ -165,24 +165,6 @@ $(FINAL_LL): $(FINAL_VEC_BC)
 $(FINAL_CUBE_LL): $(FINAL_CUBE_BC)
 	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
-check_public_symbols: $(FINAL_LL) $(FINAL_CUBE_LL)
-	@echo "Checking public Device IR symbols..."
-	@missing=0; \
-	for core in vector cube; do \
-		if [ $$core = vector ]; then ir=$(FINAL_LL); else ir=$(FINAL_CUBE_LL); fi; \
-		while IFS= read -r symbol; do \
-			case "$$symbol" in ''|'#'*) continue ;; esac; \
-			if ! grep -Eq "^define .*@$$symbol\.$$core\\(" $$ir; then \
-				echo "Missing public Device IR symbol in $$ir: $$symbol.$$core"; \
-				missing=1; \
-			elif grep -Eq "^define [^@]*internal[^@]*@$$symbol\.$$core\\(" $$ir; then \
-				echo "Public Device IR symbol not exported in $$ir: $$symbol.$$core"; \
-				missing=1; \
-			fi; \
-		done < $(SYMBOLS_FILE); \
-	done; \
-	test $$missing -eq 0
-
 check_ir: $(FINAL_LL) $(FINAL_CUBE_LL)
 	@echo "Checking Ascend Device IR modules..."
 	@grep -Eq '^target triple = "aarch64-unknown-linux-gnu"' $(FINAL_LL) || { \

@@ -42,6 +42,8 @@ KLX_PUBLIC_SYMBOLS := \
 	flagcxIntraBarrierArriveS \
 	flagcxIntraBarrierWaitS \
 	flagcxIntraBarrierSyncS \
+	flagcxDevIntraBarrierArrive \
+	flagcxDevIntraBarrierWait \
 	flagcxDevSignalInc \
 	flagcxDevSignalAdd \
 	flagcxDevWaitSignal \
@@ -136,10 +138,6 @@ $(UNOPTIMIZED_BC): $(BUNDLE_BC)
 	@echo "Copying xpu-device-only bitcode..."
 	cp -f $< $@
 
-$(MERGED_SYMBOLS_FILE): $(SHARED_SYMBOLS_FILE) $(SPECIAL_SYMBOLS_FILE)
-	@mkdir -p $(OBJDIR)
-	cat $^ > $@
-
 $(OPTIMIZED_BC): $(UNOPTIMIZED_BC) $(MERGED_SYMBOLS_FILE)
 	@echo "Optimizing KunlunXin Device IR..."
 	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
@@ -152,24 +150,20 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@echo "Generating final bitcode..."
 	$(IR_RUN) $(LLVM_AS) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@echo "Checking public Device IR symbols and ABI..."
+check_public_symbols:
+	@echo "Checking KunlunXin Device IR ABI..."
 	@missing=0; \
 	for symbol in $(KLX_PUBLIC_SYMBOLS); do \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; \
-			missing=1; \
-		fi; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(ptr addrspace\\(1\\)" $(LLVM_IR_FILE); then \
+		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(ptr addrspace\\(1\\)" $(FINAL_LL); then \
 			echo "Missing AS1 descriptor parameter: $$symbol"; \
 			missing=1; \
 		fi; \
 	done; \
-	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,)]*\\)" $(LLVM_IR_FILE); then \
+	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,)]*\\)" $(FINAL_LL); then \
 		echo "Invalid FlagCX Device IR ABI: flagcxGetIntraPointerC"; \
 		missing=1; \
 	fi; \
-	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerWithAccessC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,]*, i32[^)]*\\)" $(LLVM_IR_FILE); then \
+	if ! grep -Eq "^[[:space:]]*define (hidden )?ptr addrspace\\(1\\) @flagcxGetIntraPointerWithAccessC\\(ptr addrspace\\(1\\)[^,]*, i64[^,]*, i32[^,]*, i32[^)]*\\)" $(FINAL_LL); then \
 		echo "Invalid FlagCX Device IR ABI: flagcxGetIntraPointerWithAccessC"; \
 		missing=1; \
 	fi; \
@@ -185,10 +179,36 @@ llvm_ir: $(FINAL_BC) $(OPTIMIZED_BC) $(WRAPPER_HEADER) check_public_symbols
 	@echo "  Wrapper Header:   $(WRAPPER_HEADER)"
 
 IR_PLATFORM := kunlunxin
+IR_DISASSEMBLE := $(OPT) -S
 IR_ARCH := $(XPU_ARCH)
 IR_COMPILER := $(XPU_CLANG)
 IR_COMPILE_FLAGS := $(CLANG_FLAGS)
 include ../device_ir_dependencies.mk
+
+ifneq ($(IR_SKIP_CONFIG),1)
+# A restored list and its optimized outputs can all be newer than the
+# sources. Decide which stages to force before Make compares timestamps.
+# Read both text files before cmp so a failed cat cannot look like a
+# matching prefix. The sentinel preserves trailing newlines in the shell.
+KLX_SYMBOL_INPUTS := $(call ir_quote,$(SHARED_SYMBOLS_FILE)) $(call ir_quote,$(SPECIAL_SYMBOLS_FILE))
+KLX_SYMBOLS_STATUS := $(shell \
+	if ! symbols=$$(cat $(KLX_SYMBOL_INPUTS) && printf .); then \
+	    echo 2; \
+	elif test ! -f "$(MERGED_SYMBOLS_FILE)" || test -L "$(MERGED_SYMBOLS_FILE)"; then \
+	    echo 1; \
+	else \
+	    printf '%s' "$${symbols%.}" | cmp -s - "$(MERGED_SYMBOLS_FILE)" && echo 0 || echo $$?; \
+	fi)
+
+ifneq ($(KLX_SYMBOLS_STATUS),0)
+$(MERGED_SYMBOLS_FILE) $(OPTIMIZED_BC) $(LLVM_IR_FILE) $(FINAL_BC): ir_config_force
+$(MERGED_SYMBOLS_FILE): | ir_prepare
+	@set -e; \
+	    test "$(KLX_SYMBOLS_STATUS)" = 1 && test ! -d "$@" || \
+	        { echo "Cannot refresh KunlunXin exports: $@" >&2; exit 1; }; \
+	    $(call ir_write_export,cat $(KLX_SYMBOL_INPUTS) >)
+endif
+endif
 
 else
 llvm_ir:

@@ -5,7 +5,7 @@
  * Tests one-sided operations with inter-node communication.
  *
  * Tests S16–S25 (INTER + WORLD teams across cooperative variants):
- *   S16: DevBarrier — INTER + WORLD (merged)
+ *   S16: DevBarrier — INTER + WORLD
  *   S17: DevTeamResolution — INTER + WORLD
  *   S18: DevPut — INTER + WORLD
  *   S19: DevGet — INTER + WORLD
@@ -68,7 +68,8 @@
  ************************************************************************/
 
 #include "check.h"
-#include "device_api_report.h"
+#include "device_api_barrier.h"
+#include "device_api_inter_topology.h"
 #include "device_api_test_buffer.h"
 #include "device_api_test_session.hpp"
 #include "device_ir.h"
@@ -136,6 +137,10 @@ static int runDeviceApiTest(int argc, char *argv[],
   MPI_Barrier(MPI_COMM_WORLD);
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
+
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank))
+    return 1;
 
   auto &stream = resources.stream;
   resources.check(devHandle->streamCreate(&stream));
@@ -228,7 +233,6 @@ static int runDeviceApiTest(int argc, char *argv[],
   hostRecv = new float[bufSize / sizeof(float)];
 
   // Team geometry
-  int intraSize = comm->localRanks;
   int intraRank = comm->localRank;
   int nNodes = totalProcs / intraSize;
   int nodeIdx = proc / intraSize;
@@ -251,14 +255,6 @@ static int runDeviceApiTest(int argc, char *argv[],
     }
   }
 
-  if (nNodes < 2) {
-    if (proc == 0) {
-      printf("ERROR: Inter suite requires multi-node setup (nNodes >= 2)\n");
-      printf("Current configuration: nNodes = %d\n", nNodes);
-    }
-    return 1;
-  }
-
   bool allPass = true;
   const uint32_t expectedPutCoopMask =
       FLAGCX_TEST_UNIFIED_INTER_PUT_COOP_EXPECTED_MASK;
@@ -272,6 +268,13 @@ static int runDeviceApiTest(int argc, char *argv[],
   // =========================================================================
   // Main test loop
   // =========================================================================
+  // S16: DevBarrier runs independently of the payload sweep.
+  MPI_Barrier(MPI_COMM_WORLD);
+  allPass &= flagcxTestInterBarriers(resources, devCommPtr, proc, totalProcs,
+                                     signalOptions.repeats,
+                                     {intraRank, nodeIdx, nNodes, intraSize},
+                                     launchKernelDevBarrierInterWorldS);
+
   DeviceApiRepeatedReporter reporter("test_device_ir_unified_inter", proc,
                                      signalOptions.repeats);
 
@@ -285,55 +288,6 @@ static int runDeviceApiTest(int argc, char *argv[],
                bytes, count);
 
       MPI_Barrier(MPI_COMM_WORLD);
-
-      // =======================================================================
-      // S16: DevBarrier — 3 coop kinds × 2 teams × 2 forms = 12 cases
-      // =======================================================================
-      {
-        int hostResults[4];
-        bool s16Pass = true;
-
-        // Sub-block A: BarrierSync
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierInterWorldS(devCommPtr, devResults, stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        // Sub-block B: BarrierArrive + BarrierWait (split)
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierArriveWaitInterWorldS(devCommPtr, devResults,
-                                                    stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-
-        RPRINTF("S16 DevBarrier(INTER+WORLD): %s\n", s16Pass ? "PASS" : "FAIL");
-        reporter.report("S16", size, s16Pass ? "PASS" : "FAIL");
-        allPass &= s16Pass;
-        MPI_Barrier(MPI_COMM_WORLD);
-      }
 
       // =======================================================================
       // S17: DevTeamResolution — 3 coop × INTER/WORLD/INTRA = 9 cases

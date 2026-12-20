@@ -129,21 +129,9 @@ $(FINAL_BC): $(LLVM_IR_FILE)
 	@echo "[FlagCX][Enflame] Generating final bitcode"
 	$(IR_RUN) $(OPT) $< -o $@
 
-check_public_symbols: $(LLVM_IR_FILE)
-	@echo "[FlagCX][Enflame] Checking public Device IR symbols"
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; \
-			missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
-
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "gcu-enflame-tops' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = "gcu-enflame-tops' $(FINAL_LL) || { \
 		echo "Enflame Device IR does not target GCU"; exit 1; \
 	}
 
@@ -159,6 +147,7 @@ llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir
 	@echo "  Public Headers:  $(INCLUDEDIR)"
 
 IR_PLATFORM := enflame
+IR_DISASSEMBLE := $(OPT) -S
 IR_ARCH := $(BITCODE_LIB_ARCH)
 IR_COMPILER := $(TOPSCC)
 IR_COMPILE_FLAGS := $(TOPSCC_FLAGS)

@@ -88,6 +88,7 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_DEVICE_API_BACKEND=default
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
+      export FLAGCX_CI_DEVICE_API_CHECK=full
       export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"
       # Capture stacks while the kernel is still live. MUSA may terminate a
       # stalled launch before the shared eight-minute MPI watchdog fires.

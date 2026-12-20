@@ -26,6 +26,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="flagcx-fifo-") as temporary:
         out = Path(temporary)
         (out / "trigger_accessors.inc").write_text(accessors)
+        (out / "fifo_dequeue.inc").write_text(
+            source[source.index("FLAGCX_HOST_DECORATOR flagcxResult_t dequeue("):])
         proxy = (root / "flagcx/core/proxy.cc").read_text()
         progress = proxy[proxy.index("static flagcxResult_t flagcxKernelWorkerProgressOnce") :]
         guard_start = progress.index("  if (res == flagcxSuccess) {\n    res = flagcxKernelProxyValidateFormat")
@@ -44,14 +46,14 @@ def main():
             + "      default: res = flagcxInvalidArgument; break;\n    }\n"
         )
         command = shlex.split(args.cxx) + [
-            "-std=c++11", "-DFLAGCX_DEVICE_COMPILE=1", "-Wall", "-Wextra", "-Wno-unused-parameter",
+            "-std=c++11", "-pthread", "-DFLAGCX_DEVICE_COMPILE=1", "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-Wno-unused-function", "-g", "-I" + str(out),
         ]
         # Use the real device view with host DefaultPlatform atomics. Skip only
         # host Window construction, which pulls in unrelated allocation code.
         if args.sanitize:
             command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        for directory in ("flagcx/include", "flagcx/adaptor/include",
+        for directory in ("test/kernel/include", "flagcx/include", "flagcx/adaptor/include",
                           "flagcx/core/include", "flagcx/runner/include",
                           "flagcx/service/include", "third-party/json/single_include"):
             command += ["-I" + str(root / directory)]
@@ -61,7 +63,14 @@ def main():
             build += [str(root / "test/unittest/device_api/test_fifo_completion.cpp"),
                       "-o", str(binary)]
             subprocess.run(build, check=True)
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=90)
+            negative = subprocess.run([str(binary), "--inject"], check=True,
+                                      text=True, capture_output=True, timeout=10)
+            expected = ["WAIT_VALID_TIMEOUT seq=0 slot=0"] + [
+                f"DATA_MISMATCH seq=0 slot=0 field={field} expected=0x"
+                for field in ("trd", "fst", "snd")]
+            if not all(negative.stderr.count(item) == 1 for item in expected):
+                raise RuntimeError(negative.stderr)
 
 
 if __name__ == "__main__":

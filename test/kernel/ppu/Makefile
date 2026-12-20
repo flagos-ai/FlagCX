@@ -107,4 +107,5 @@ ifneq ($(PPU_TRAITS_CONFIG_CHANGED),)
 $(BINDIR)/test_device_api_traits: ppu_config_force
 endif
 
-$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: ../include/flush_completion.h ../include/flush_completion_kernel.h
+$(OBJDIR)/device_api.o: $(PROJECT_ROOT)/flagcx/include/flagcx_kernel_core.h
+include ../include/device_kernel_dependencies.mk

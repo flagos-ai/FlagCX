@@ -15,7 +15,7 @@
 
 using NvidiaTraits = PlatformTraits<NvidiaPlatform>;
 using Ops = DeviceAPI::CoopOps;
-static_assert(FLAGCX_DEVICE_IR_ABI_VERSION == 1, "Device IR ABI version");
+static_assert(FLAGCX_DEVICE_IR_ABI_VERSION == 2, "Device IR ABI version");
 static_assert(flagcxDeviceMemoryOrderWeak == 0 &&
                   flagcxDeviceMemoryOrderRelaxed == 1,
               "Device memory order values");
@@ -61,8 +61,7 @@ compileDefaultNetProvider(DeviceAPI::Comm comm, DeviceAPI::Window window) {
   net.resetCounter((flagcxDevCounter_t)0);
   DeviceAPI::Barrier<flagcxTeamTagInter, NvidiaTraits::CoopBlock> barrier(
       NvidiaTraits::CoopBlock{}, net, comm, team, 0, 1);
-  barrier.arrive();
-  barrier.wait();
+  barrier.sync();
 }
 
 struct Sum {

@@ -2,7 +2,9 @@
 # Platform makefiles select their source lists before including this file.
 # Keep the build mode, platform and derived selection internal. Command-line
 # assignments and make -e must not change them after sources were selected.
-DEVICE_API_BACKEND ?= default
+ifeq ($(DEVICE_API_IR),1)
+include $(FLAGCX_ROOT)/makefiles/device_api_backend_compat.mk
+endif
 
 ifneq ($(origin FORCE_DEFAULT_PATH),undefined)
 ifeq ($(strip $(FORCE_DEFAULT_PATH)),1)
@@ -17,8 +19,9 @@ $(error FORCE_DEFAULT_PATH must be 0 or 1)
 endif
 endif
 
-override legacy_device_options := USE_SHMEM FLAGCX_FORCE_DEFAULT_PATH PPU_VENDOR_DEVICE_API ENFLAME_DEVICE_API
-$(foreach opt,$(legacy_device_options),$(if $(filter-out undefined,$(origin $(opt))),$(error $(opt) was removed. Set DEVICE_API_BACKEND=default, ccl or shmem)))
+ifneq ($(origin FLAGCX_FORCE_DEFAULT_PATH),undefined)
+$(error FLAGCX_FORCE_DEFAULT_PATH was removed. Set DEVICE_API_BACKEND=default)
+endif
 
 ifneq ($(DEVICE_API_IR),1)
 ifeq ($(origin ADAPTOR_FLAG),command line)
@@ -28,6 +31,22 @@ $(error Set DEVICE_API_BACKEND instead of overriding ADAPTOR_FLAG)
 endif
 override DEVICE_API_PLATFORM := $(patsubst -DUSE_%_ADAPTOR,%,$(filter -DUSE_%_ADAPTOR,$(ADAPTOR_FLAG)))
 endif
+# Check deprecated vendor options against the actual selected platform.
+ifeq ($(strip $(PPU_VENDOR_DEVICE_API)),1)
+ifneq ($(DEVICE_API_PLATFORM),PPU)
+$(error PPU_VENDOR_DEVICE_API=1 requires PPU)
+endif
+else ifeq ($(strip $(PPU_VENDOR_DEVICE_API))/$(DEVICE_API_PLATFORM)/$(DEVICE_API_BACKEND),0/PPU/ccl)
+$(error PPU_VENDOR_DEVICE_API=0 conflicts with DEVICE_API_BACKEND=ccl)
+endif
+ifeq ($(strip $(ENFLAME_DEVICE_API)),1)
+ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
+$(error ENFLAME_DEVICE_API=1 requires Enflame)
+endif
+else ifeq ($(strip $(ENFLAME_DEVICE_API))/$(DEVICE_API_PLATFORM)/$(DEVICE_API_BACKEND),0/ENFLAME/ccl)
+$(error ENFLAME_DEVICE_API=0 conflicts with DEVICE_API_BACKEND=ccl)
+endif
+
 override device_backends := default
 ifeq ($(strip $(DEVICE_API_PLATFORM))/$(MAKECMDGOALS),/clean)
 # The platform-free kernel dispatcher cleans several vendors. No device

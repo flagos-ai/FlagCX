@@ -38,4 +38,17 @@ flagcxFifoControlPtr(volatile uint64_t *buffer, flagcxFifoIndex index) {
   return reinterpret_cast<volatile flagcxCompletionWord_t *>(buffer + index);
 }
 
+// Single consumer only. dequeue() has cleared the slot, and the caller
+// has finished processing its private copy (including any retries).
+static inline void flagcxFifoReleaseConsumed(uint64_t *buffer) {
+  // Release ensures the GPU's fifoEnqueue space-check (acquire load of
+  // consumed) observes all prior CPU writes (slot clear, etc.).
+  flagcxCompletionWord_t nextCons =
+      __atomic_load_n(flagcxFifoControlPtr(buffer, flagcxFifoIdxConsumed),
+                      __ATOMIC_RELAXED) +
+      1;
+  __atomic_store_n(flagcxFifoControlPtr(buffer, flagcxFifoIdxConsumed),
+                   nextCons, __ATOMIC_RELEASE);
+}
+
 #endif // FLAGCX_COMPLETION_WORD_H_

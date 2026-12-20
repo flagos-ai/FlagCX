@@ -5,7 +5,7 @@
  * Tests one-sided operations with intra-node communication.
  *
  * Tests S16–S25 (INTRA + WORLD teams across cooperative variants):
- *   S16: DevBarrier — INTRA + WORLD (merged)
+ *   S16: DevBarrier — INTRA + WORLD
  *   S17: DevTeamResolution — INTRA + WORLD
  *   S18: DevPut — INTRA + WORLD
  *   S19: DevGet — INTRA + WORLD
@@ -61,13 +61,14 @@
  ************************************************************************/
 
 #include "check.h"
-#include "device_api_report.h"
+#include "device_api_barrier.h"
 #include "device_api_test_buffer.h"
 #include "device_api_test_session.hpp"
 #include "device_ir.h"
 #include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "global_comm.h"
 #include "tools.h"
 
 #include <algorithm>
@@ -274,6 +275,19 @@ static int runDeviceApiTest(int argc, char *argv[],
   int zeroResults[kFlagcxTestUnifiedCtas] = {};
 #endif
 
+  // S16: DevBarrier runs independently of the payload sweep.
+  MPI_Barrier(MPI_COMM_WORLD);
+#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
+  RPRINTF("S16 DevBarrier(INTRA+WORLD): SKIP (peer path not operable)\n");
+  DeviceApiReporter("test_device_ir_unified_intra", proc)
+      .report("S16", 0, "SKIP", 0, "no_peer");
+#else
+  allPass &= flagcxTestIntraBarriers(resources, devCommPtr, proc, totalProcs,
+                                     signalOptions.repeats, gradedCases,
+                                     launchKernelDevBarrierIntraWorldS,
+                                     launchKernelDevBarrierArriveWaitIntraS);
+#endif
+
   DeviceApiRepeatedReporter reporter("test_device_ir_unified_intra", proc,
                                      signalOptions.repeats);
 
@@ -287,76 +301,6 @@ static int runDeviceApiTest(int argc, char *argv[],
                bytes, count);
 
       MPI_Barrier(MPI_COMM_WORLD);
-
-      // S16: DevBarrier — 3 coop kinds × 2 teams × 2 forms = 12 cases
-#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
-      // No operable peer store/poll path on this backend: scalar stores into
-      // IPC-imported peer GM fault-freeze the AI core even with
-      // ENABLE_PEER_ACCESS (measured; see ascend.sh).  At world size 1 the
-      // barrier's arrive/wait peer loop iterates over zero peers, so a PASS
-      // here would certify nothing cross-rank - report SKIP instead.
-      RPRINTF("S16 DevBarrier(INTRA+WORLD): SKIP (peer path not operable)\n");
-      reporter.report("S16", size, "SKIP");
-      MPI_Barrier(MPI_COMM_WORLD);
-#else
-      const char *skipS16 = std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16");
-      if (skipS16 != nullptr && skipS16[0] != '\0' && skipS16[0] != '0') {
-        reporter.report("S16", size, "SKIP");
-        if (proc == 0) {
-          const char *reason =
-              std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON");
-          printf("S16 DevBarrier(INTRA+WORLD): SKIP (CI ignore_test: %s)\n",
-                 reason != nullptr ? reason : "temporarily blacklisted");
-          fflush(stdout);
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
-      } else {
-        int hostResults[4];
-        bool s16Pass = true;
-
-        // Sub-block A: BarrierSync
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierIntraWorldS(devCommPtr, devResults, stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        // Sub-block B: BarrierArrive + BarrierWait (split)
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierArriveWaitIntraWorldS(devCommPtr, devResults,
-                                                    stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-
-        RPRINTF("S16 DevBarrier(INTRA+WORLD): %s\n", s16Pass ? "PASS" : "FAIL");
-        reporter.report("S16", size, s16Pass ? "PASS" : "FAIL");
-        gradedCases++;
-        allPass &= s16Pass;
-        MPI_Barrier(MPI_COMM_WORLD);
-      }
-#endif
 
       // S17: DevTeamResolution — INTRA + WORLD (6 combinations)
 #ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM

@@ -746,22 +746,6 @@ struct Barrier<EcclBackend, flagcxTeamTagInter, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ecclGinBarrierSession only exposes sync; arrive is a no-op on vendor
-    (void)order;
-    (void)fence;
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ecclGinBarrierSession only exposes sync; wait is a no-op on vendor
-    (void)order;
-    (void)fence;
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
@@ -837,28 +821,6 @@ struct Barrier<EcclBackend, flagcxTeamTagWorld, Coop> {
     else
       reinterpret_cast<ecclBarrierSession<ecclCoopCta> *>(_implStorage)
           ->~ecclBarrierSession();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    (void)fence;
-    if (_intraOnly) {
-      reinterpret_cast<ecclLsaBarrierSession<ecclCoopCta> *>(_implStorage)
-          ->arrive(ecclCoopCta(), ecclLsaBarrierFenceRelease);
-    }
-    // ecclBarrierSession (World/Inter) only exposes sync; arrive is a no-op
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    (void)fence;
-    if (_intraOnly) {
-      reinterpret_cast<ecclLsaBarrierSession<ecclCoopCta> *>(_implStorage)
-          ->wait(ecclCoopCta());
-    }
-    // ecclBarrierSession (World/Inter) only exposes sync; wait is a no-op
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void

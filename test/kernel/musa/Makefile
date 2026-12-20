@@ -82,4 +82,4 @@ clean:
 
 $(DEVICE_OBJECTS) $(KERNEL_OBJECTS): ../include/device_signal_test_layout.h
 
-$(KERNEL_OBJECTS) $(DEVICE_OBJECTS): ../include/flush_completion.h ../include/flush_completion_kernel.h
+include ../include/device_kernel_dependencies.mk

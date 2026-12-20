@@ -113,8 +113,8 @@ struct flagcxDevNet_DescriptorSmem {
   flagcxDescriptorSmem smem;
 };
 
-// Put/Get are supported by Inter/World sync(), not their legacy split
-// arrive()/wait() calls. Intra barriers have no Net fence parameter.
+// Inter and World expose only sync(), which accepts a Net fence.
+// Intra also offers split arrival and wait, without a Net fence.
 // The fence covers one Net context supplied to the barrier. Team tags select
 // the participating ranks; they do not expand the fence to other contexts.
 // Put makes prior puts from participating ranks visible at this rank, while

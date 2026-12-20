@@ -5,6 +5,11 @@
 #include <cstdlib>
 #include <initializer_list>
 
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+extern "C" void flagcxDushmemSyncDeviceState();
+extern "C" void flagcxDushmemFinalizeDeviceState();
+#endif
+
 struct DeviceApiTestFailure {
   flagcxResult_t status;
 };
@@ -26,11 +31,23 @@ struct DeviceApiTestSession {
        *tailBuff = nullptr, *sendHandle = nullptr, *recvHandle = nullptr;
   uint64_t *dResultBuf = nullptr;
   int *devResults = nullptr;
+  // A failed stream sync can leave a D2H write pending until closePhase(0).
+  int barrierResults[FLAGCX_DEVICE_CTA_COUNT] = {};
   float *devOutput = nullptr, *hostSend = nullptr, *hostRecv = nullptr,
         *hostBuf = nullptr;
   void *hostBuff = nullptr;
   bool initialized = false;
   int phase = 0;
+  void (*finalizeDeviceState)() = nullptr;
+
+  // DU kernels use device state owned by the executable, separate from the
+  // library's DevComm. Register its cleanup only after successful setup.
+  void initDeviceState() {
+#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
+    flagcxDushmemSyncDeviceState();
+    finalizeDeviceState = flagcxDushmemFinalizeDeviceState;
+#endif
+  }
 
   void check(flagcxResult_t result) {
     int mpi = 0;
@@ -201,6 +218,11 @@ struct DeviceApiTestSession {
     while (result == flagcxInProgress && mpi && MPI_Wtime() < deadline) {
       std::this_thread::yield();
       result = close();
+    }
+    // Never tear down the runtime while any rank retains live resources.
+    if (result == flagcxSuccess && finalizeDeviceState) {
+      finalizeDeviceState();
+      finalizeDeviceState = nullptr;
     }
     return result;
   }

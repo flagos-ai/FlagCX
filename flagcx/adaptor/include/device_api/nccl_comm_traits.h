@@ -662,22 +662,6 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ncclGinBarrierSession only exposes sync; arrive is a no-op on vendor
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ncclGinBarrierSession only exposes sync; wait is a no-op on vendor
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
@@ -751,30 +735,6 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
     else
       reinterpret_cast<ncclBarrierSession<ncclCoopCta> *>(_implStorage)
           ->~ncclBarrierSession();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->arrive(ncclCoopCta(), Atomic::toNativeOrder(order));
-    }
-    // ncclBarrierSession (World/Inter) only exposes sync; arrive is a no-op
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->wait(ncclCoopCta(), Atomic::toNativeOrder(order));
-    }
-    // ncclBarrierSession (World/Inter) only exposes sync; wait is a no-op
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void

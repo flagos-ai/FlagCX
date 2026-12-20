@@ -646,24 +646,6 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagInter, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // pcclGinBarrierSession only exposes sync; arrive is a no-op on vendor
-    (void)order;
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // pcclGinBarrierSession only exposes sync; wait is a no-op on vendor
-    (void)order;
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
@@ -738,32 +720,6 @@ struct Barrier<PpuPcclBackend, flagcxTeamTagWorld, Coop> {
     else
       reinterpret_cast<pcclBarrierSession<NativeCoop> *>(_implStorage)
           ->~pcclBarrierSession();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<pcclLsaBarrierSession<NativeCoop> *>(_implStorage)
-          ->arrive(_coop._base._impl, Atomic::toNativeOrder(order));
-    }
-    // pcclBarrierSession (World/Inter) only exposes sync; arrive is a no-op
-    (void)fence;
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<pcclLsaBarrierSession<NativeCoop> *>(_implStorage)
-          ->wait(_coop._base._impl, Atomic::toNativeOrder(order));
-    }
-    // pcclBarrierSession (World/Inter) only exposes sync; wait is a no-op
-    (void)fence;
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void

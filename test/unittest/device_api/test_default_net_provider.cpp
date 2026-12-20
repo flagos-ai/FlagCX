@@ -367,15 +367,14 @@ int main() {
   assert(mockBarrierCallCount == 3);
   assert(*mockBarrierCalls[0].operation == typeid(MockGdaApi::Net::SignalOp));
 
-  // Scalar IR reconstructs the barrier for each split call. Relaxed must not
-  // depend on state kept in the first Barrier object.
+  // Reconstruct the session as Scalar IR does on each sync.
+  const int slot = 8 + relaxedBarrier._barrierSignal0 + 1;
+  const uint64_t previous = barrierShadows[slot];
   mockBarrierCallCount = 0;
-  MockBarrier splitArrive(MockGdaApi::CoopThread{}, barrierNet, barrierComm,
-                          MockGdaApi::Team{2, 0, 1}, 1, 1);
-  MockBarrier splitWait(MockGdaApi::CoopThread{}, barrierNet, barrierComm,
-                        MockGdaApi::Team{2, 0, 1}, 1, 1);
-  splitArrive.arrive();
-  splitWait.wait();
+  MockBarrier next(MockGdaApi::CoopThread{}, barrierNet, barrierComm,
+                   MockGdaApi::Team{2, 0, 1}, 1, 1);
+  next.sync();
+  assert(barrierShadows[slot] == previous + 1);
   assert(mockBarrierCallCount == 3);
   assert(*mockBarrierCalls[0].operation == typeid(MockGdaApi::Net::SignalOp));
   assert(*mockBarrierCalls[1].operation ==

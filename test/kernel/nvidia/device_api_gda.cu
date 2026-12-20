@@ -1155,10 +1155,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     // Test sync
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
 
-    // Test arrive + wait (split)
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
-
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1; // success
   } else {
@@ -1168,8 +1164,6 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
         flagcxCoopBlock(), flagcxTeamTagIntra{}, net, FLAGCX_BLOCK_IDX_X);
 
     bar.sync(flagcxDeviceMemoryOrderAcqRel);
-    bar.arrive(flagcxDeviceMemoryOrderRelease);
-    bar.wait(flagcxDeviceMemoryOrderAcquire);
 
     if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0)
       results[0] = 1;

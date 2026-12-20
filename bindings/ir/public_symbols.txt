@@ -13,9 +13,7 @@ flagcxCoopThreadRankC
 flagcxCoopThreadRankExS
 flagcxCoopThreadRankS
 flagcxDataTypeSizeDevice
-flagcxDevBarrierArrive
 flagcxDevBarrierSync
-flagcxDevBarrierWait
 flagcxDevCommGetIntraRank
 flagcxDevCommGetIntraSize
 flagcxDevCommGetRank
@@ -23,6 +21,8 @@ flagcxDevCommGetSize
 flagcxDevFlush
 flagcxDevGet
 flagcxDevIncreaseSignalShadow
+flagcxDevIntraBarrierArrive
+flagcxDevIntraBarrierWait
 flagcxDevNetFlush
 flagcxDevNetFlushS
 flagcxDevNetGet
@@ -129,11 +129,9 @@ flagcxGetPeerPointerWithAccessS
 flagcxGetTeamInter
 flagcxGetTeamIntra
 flagcxGetTeamWorld
-flagcxInterBarrierArriveS
 flagcxInterBarrierSessionInit
 flagcxInterBarrierSessionSync
 flagcxInterBarrierSyncS
-flagcxInterBarrierWaitS
 flagcxIntraBarrierArriveS
 flagcxIntraBarrierSessionArrive
 flagcxIntraBarrierSessionInit
@@ -145,8 +143,6 @@ flagcxTeamRankToIntraC
 flagcxTeamRankToIntraS
 flagcxTeamRankToWorldC
 flagcxTeamRankToWorldS
-flagcxWorldBarrierArriveS
 flagcxWorldBarrierSessionInit
 flagcxWorldBarrierSessionSync
 flagcxWorldBarrierSyncS
-flagcxWorldBarrierWaitS
