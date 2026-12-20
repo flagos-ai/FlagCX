@@ -981,6 +981,31 @@ sys.addaudithook(on_open)
                     self.assertIn(f"source={name} ", marker.read_text())
                     self.assertEqual(float(marker.read_text().split("checked_at=")[1].split()[0]), 102)
 
+            # Move the simulated clock during duration parsing, after the
+            # monitor is ready but before the command can start.
+            awk = root / "awk"
+            awk.write_text(f"""#!/usr/bin/env bash
+if [[ "$2" == duration=* ]]; then echo 104 >clock; fi
+exec "{shutil.which('awk')}" "$@"
+""")
+            awk.chmod(0o755)
+            original_path = env["PATH"]
+            env["PATH"] = tmp + os.pathsep + original_path
+            env["FLAGCX_CI_MODE_DEADLINE"] = "103"
+            proc = run("late")
+            self.assertEqual(proc.returncode, 124, proc.stderr)
+            self.assertFalse((root / "ran").exists())
+            attempt, = (root / "late").iterdir()
+            marker, = attempt.iterdir()
+            self.assertEqual(marker.name, "budget-exhausted-1.log")
+            env["FLAGCX_CI_MODE_DEADLINE"] = "107"
+            proc = run("shortened", command=("true",))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            log, = (root / "shortened").glob("*/timeout.log")
+            self.assertIn("effective=3.000000s source=mode", log.read_text())
+            self.assertEqual(float(log.read_text().split("checked_at=")[1].split()[0]), 104)
+            env["PATH"] = original_path
+
             env["FLAGCX_CI_MODE_DEADLINE"] = "101"
             context = env.pop("FLAGCX_CI_ATTEMPT_CONTEXT")
             proc = run("manual", "--isolate-attempts", "isolated")

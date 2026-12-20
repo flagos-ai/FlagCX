@@ -552,12 +552,18 @@ Overrides use `FLAGCX_CI_PERF_TIMEOUT`, `FLAGCX_CI_PERF_MODE_BUDGET`,
 Each MPI expiry marker must match the invocation's timeout log.
 
 Each attempt prepares its logs and waits for the monitor to open the
-watchdog log. The wrapper then samples the wall and monotonic clocks together
-and applies the remaining budget to GNU timeout and the monitor. If the
-budget has expired, the wrapper discards the unlaunched attempt logs and
+watchdog log. After parsing the limits and preparing the pipes, the launcher
+samples the wall and monotonic clocks together immediately before executing
+GNU timeout. The monitor and evidence use that same sample. If the budget
+has expired, the wrapper discards the unlaunched attempt logs and
 returns 124 without advancing the retry directory. For regular MPI perf, the attempt directory
 then contains only `budget-exhausted-N.log` so live reporting and recovery
 both classify the operation as `NOT_RUN`.
+
+Regular MPI perf rejects artifacts from additional attempts during both
+validation and recovery. A reserved, empty attempt log can accompany an
+independently confirmed outer timeout. A successful result or an MPI timeout
+requires the matching invocation header.
 
 Invocation logs report the effective timeout and its limiting source:
 `invocation`, `mode`, `suite`, or `workload`. Each attempt saves the local GNU

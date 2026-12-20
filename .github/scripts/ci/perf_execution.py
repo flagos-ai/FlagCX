@@ -175,6 +175,16 @@ def parse_timeout(text, policy, *, outer=None, deadlines=None, invocation=None, 
                 kill_after=kill_after)
 
 
+def check_single_attempt(attempt):
+    """Regular MPI perf uses one attempt, including during interrupted recovery."""
+    for path in attempt.iterdir():
+        match = re.fullmatch(
+            r"(?:(?:watchdog-|diagnostics-)?attempt|timeout-expired|budget-exhausted)-([0-9]+)(?:-stacks)?\.log",
+            path.name)
+        if match and match[1] != "1":
+            raise ValueError(f"unexpected retry logs for a single-attempt perf case: {path.name}")
+
+
 def check_attempt_header(stream, invocation):
     # Older v3 logs used a perf-specific prefix for the same identity.
     line = stream.readline().rstrip("\n")
@@ -230,10 +240,15 @@ def inspect_execution_evidence(folder, policy, deadlines=None, *, invocation, st
     info = {"rank_reports_present": [rank for rank in range(4)
                                      if (folder / f"rank-{rank}.jsonl").is_file()]}
     attempts = [p for p in folder.iterdir() if p.is_dir()] if folder.is_dir() else []
-    # A missing log is recoverable. Conflicting identities in any existing
-    # log must stop recovery before an outer watchdog can claim the launch.
-    logged = [attempt for attempt in attempts if (attempt / "attempt-1.log").is_file()]
-    for attempt in logged:
+    # A reserved empty log cannot confirm MPI expiry. An independent outer
+    # watchdog may still confirm the interruption. Reject any conflicting logs.
+    logged = False
+    for attempt in attempts:
+        check_single_attempt(attempt)
+        path = attempt / "attempt-1.log"
+        if not path.is_file() or not path.stat().st_size:
+            continue
+        logged = True
         for phase, size in stages(attempt, invocation):
             if len(attempts) == 1:
                 info.update(last_stage=phase, last_bytes=size)
@@ -244,7 +259,7 @@ def inspect_execution_evidence(folder, policy, deadlines=None, *, invocation, st
         text = (attempt / "timeout.log").read_text()
         info.update(parse_timeout(text, policy, deadlines=deadlines, invocation=invocation, started_at=started_at))
         # The marker must match the validated MPI timeout exactly.
-        return info, bool(logged) and watchdog_expiry(attempt) == text
+        return info, logged and watchdog_expiry(attempt) == text
     except (OSError, ValueError):
         return info, False
 

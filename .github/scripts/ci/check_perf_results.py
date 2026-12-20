@@ -5,11 +5,10 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sys
 
-from perf_execution import (DEADLINES, EVIDENCE_VERSION, Invocation, parse_timeout, read_launch,
-                            recover_result, stages, validate_timeout_result)
+from perf_execution import (DEADLINES, EVIDENCE_VERSION, Invocation, check_single_attempt, parse_timeout,
+                            read_launch, recover_result, stages, validate_timeout_result)
 from perf_plan import (EXPERIMENTAL, MPI_EXPORTS, OPERATIONS, PLATFORMS, REDUCTIONS,
                        benchmark_args, directory, inventory, load_verified_plan, rank_options, write_json)
 
@@ -158,9 +157,7 @@ def validate_attempt_logs(folder, case, policy, deadlines, invocation, *, starte
     if len(attempts) != 1:
         raise ValueError(f"expected one attempt directory, found {len(attempts)}")
     attempt = attempts[0]
-    logs = {p.name for p in attempt.iterdir() if re.fullmatch(r"(?:watchdog-)?attempt-[0-9]+\.log", p.name)}
-    if logs - {"attempt-1.log", "watchdog-attempt-1.log"}:
-        raise ValueError("unexpected retry logs for a single-attempt perf case")
+    check_single_attempt(attempt)
     if any(attempt.glob("budget-exhausted-*.log")):
         raise ValueError("unexpected budget exhaustion marker for successful invocation")
     timeout = parse_timeout((attempt / "timeout.log").read_text(), policy, deadlines=deadlines,
