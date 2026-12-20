@@ -5383,46 +5383,56 @@ flagcxCommQueryActiveAsyncError(flagcxComm_t comm, flagcxResult_t *asyncError) {
     }
   }
 
-  if (comm->heteroComm != nullptr && (!useHomoComm(comm) || useHeteroComm())) {
-    flagcxResult_t result = flagcxSuccess;
-
-    // Hybrid collectives also execute intra-cluster work on the device CCL.
-    // A healthy heterogeneous proxy must not hide an asynchronous CCL error.
-    flagcxInnerComm_t cclComms[] = {
-        comm->homoComm,
-        comm->homoInterComm != comm->homoComm ? comm->homoInterComm : nullptr};
-    for (flagcxInnerComm_t cclComm : cclComms) {
-      if (result != flagcxSuccess || cclComm == nullptr)
-        continue;
-      flagcxResult_t cclAsync = flagcxSuccess;
-      FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorDevice]->commGetAsyncError(
-          cclComm, &cclAsync));
-      result = cclAsync;
-    }
-    if (result == flagcxSuccess && comm->heteroComm->proxyState != nullptr) {
-      result = __atomic_load_n(&comm->heteroComm->proxyState->asyncResult,
-                               __ATOMIC_ACQUIRE);
-      if (result == flagcxSuccess) {
-        result = __atomic_load_n(
-            &comm->heteroComm->proxyState->kernelState.terminalResult,
-            __ATOMIC_ACQUIRE);
-      }
-    }
-    if (result == flagcxSuccess && comm->heteroComm->rmaProxy != nullptr &&
-        __atomic_load_n(&comm->heteroComm->rmaProxy->rmaError,
-                        __ATOMIC_ACQUIRE) != 0) {
-      result = flagcxInternalError;
-    }
-    *asyncError = result;
-    return flagcxSuccess;
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  auto query = adaptor ? adaptor->commGetAsyncError : nullptr;
+  if (!comm->heteroComm || (useHomoComm(comm) && !useHeteroComm())) {
+    if (!useHomoComm(comm) || !query)
+      return flagcxNotSupported;
+    return query(comm->homoComm, asyncError);
   }
 
-  if (useHomoComm(comm)) {
-    return cclAdaptors[flagcxCCLAdaptorDevice]->commGetAsyncError(
-        comm->homoComm, asyncError);
+  bool unsupported = false;
+  flagcxResult_t result = flagcxSuccess;
+  // Pending work on one transport must not hide another transport's error.
+  auto observe = [&](flagcxResult_t status) {
+    if (result == flagcxSuccess ||
+        (result == flagcxInProgress && status != flagcxSuccess))
+      result = status;
+  };
+  flagcxInnerComm_t handles[] = {
+      comm->homoComm,
+      comm->homoInterComm != comm->homoComm ? comm->homoInterComm : nullptr};
+  for (auto handle : handles) {
+    if (!handle)
+      continue;
+    flagcxResult_t status = flagcxSuccess;
+    const auto rc = query ? query(handle, &status) : flagcxNotSupported;
+    // Still check the remaining handles and the proxy for errors.
+    if (rc == flagcxNotSupported) {
+      unsupported = true;
+      continue;
+    }
+    if (rc != flagcxSuccess && rc != flagcxInProgress)
+      return rc;
+    // A pending query need not have written its output.
+    observe(rc == flagcxInProgress ? rc : status);
+    if (result != flagcxSuccess && result != flagcxInProgress)
+      break;
   }
-
-  return flagcxNotSupported;
+  if (auto *proxy = comm->heteroComm->proxyState) {
+    observe(__atomic_load_n(&proxy->asyncResult, __ATOMIC_ACQUIRE));
+    observe(
+        __atomic_load_n(&proxy->kernelState.terminalResult, __ATOMIC_ACQUIRE));
+  }
+  if (auto *rma = comm->heteroComm->rmaProxy)
+    observe(__atomic_load_n(&rma->rmaError, __ATOMIC_ACQUIRE) != 0
+                ? flagcxInternalError
+                : flagcxSuccess);
+  // A healthy proxy alone cannot confirm a pending device submission.
+  if (unsupported && result == flagcxSuccess)
+    return flagcxNotSupported;
+  *asyncError = result;
+  return flagcxSuccess;
 }
 
 flagcxResult_t flagcxCommGetAsyncError(flagcxComm_t comm,

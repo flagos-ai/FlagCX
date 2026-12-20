@@ -155,10 +155,43 @@ flagcxResult_t pcclAdaptorCommUserRank(const flagcxInnerComm_t comm,
   return (flagcxResult_t)p2f_ret_map[pcclCommUserRank(comm->base, rank)];
 }
 
+// Other adaptor calls can insert unknown codes into p2f_ret_map as success.
+// Async polling must only confirm completion for an explicit pcclSuccess.
+static flagcxResult_t pcclAsyncResultToFlagcx(pcclResult_t status) {
+  switch (status) {
+    case pcclSuccess:
+      return flagcxSuccess;
+    case pcclUnhandledTangError:
+    case pcclInvalidDeviceIndex:
+      return flagcxUnhandledDeviceError;
+    case pcclSystemError:
+      return flagcxSystemError;
+    case pcclInternalError:
+      return flagcxInternalError;
+    case pcclInvalidArgument:
+      return flagcxInvalidArgument;
+    case pcclInvalidUsage:
+      return flagcxInvalidUsage;
+    case pcclRemoteError:
+      return flagcxRemoteError;
+    case pcclInProgress:
+      return flagcxInProgress;
+    default:
+      return flagcxUnhandledDeviceError;
+  }
+}
+
 flagcxResult_t pcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
                                             flagcxResult_t *asyncError) {
-  return (flagcxResult_t)
-      p2f_ret_map[pcclCommGetAsyncError(comm->base, &f2p_ret_map[*asyncError])];
+  if (comm == nullptr || comm->base == nullptr || asyncError == nullptr)
+    return flagcxInvalidArgument;
+
+  pcclResult_t nativeError = pcclSuccess;
+  const auto result =
+      pcclAsyncResultToFlagcx(pcclCommGetAsyncError(comm->base, &nativeError));
+  if (result == flagcxSuccess)
+    *asyncError = pcclAsyncResultToFlagcx(nativeError);
+  return result;
 }
 
 // TODO: unsupported
