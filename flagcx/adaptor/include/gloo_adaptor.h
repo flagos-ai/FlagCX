@@ -35,16 +35,15 @@
 #include <string>
 #include <vector>
 
-#define GLOO_ADAPTOR_MAX_STAGED_BUFFER_SIZE (8 * 1024 * 1024) // 8MB
 using bufferPtr = std::unique_ptr<::gloo::transport::UnboundBuffer>;
 struct stagedBuffer {
-  flagcxInnerComm_t owner;
-  int offset;
-  int size = GLOO_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-  int cnt;
-  void *buffer;
-  gloo::transport::UnboundBuffer *unboundBuffer;
+  size_t offset = 0;
+  size_t size = 0;
+  int cnt = 0;
+  void *buffer = nullptr;
+  bufferPtr unboundBuffer;
 };
+using glooBufferList = std::vector<std::unique_ptr<stagedBuffer>>;
 typedef stagedBuffer *stagedBuffer_t;
 
 #define GENERATE_GLOO_TYPES(type, func, args...)                               \
@@ -148,6 +147,9 @@ struct MaxLengthData {
 
 class flagcxGlooContext : public ::gloo::Context {
 public:
+  glooBufferList sendBuffers, recvBuffers;
+  std::map<int, uint32_t> sendTags, recvTags;
+
   flagcxGlooContext(int rank, int nranks, struct bootstrapState *bootstrap)
       : ::gloo::Context(rank, nranks) {
     bootstrap_ = bootstrap;
@@ -225,6 +227,9 @@ struct flagcxInnerDevComm {};
 
 struct flagcxInnerComm {
   std::shared_ptr<flagcxGlooContext> base;
+  bool sendUncertain;
+  bool recvUncertain;
+  bool detached;
 };
 
 #endif // USE_GLOO_ADAPTOR

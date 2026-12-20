@@ -6089,9 +6089,8 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
          "flagcxGroupEnd: comm is NULL, delegating to homo runner directly");
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupEnd(), result, exit);
 exit:
-  // Keep the guard active until SDK GroupEnd returns, then consume its matched
-  // boundary on every result, as the native SDK does.
-  if (native)
+  // A failed HostRunner close keeps its boundary for the caller to retry.
+  if (native && (runnerIndex != flagcxHostRunner || result == flagcxSuccess))
     --flagcxNativeGroupDepth;
   return result;
 }

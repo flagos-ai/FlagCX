@@ -1,21 +1,17 @@
 #include "gloo_adaptor.h"
-#include <map>
+#include <algorithm>
+#include <exception>
+#include <memory>
 
 #ifdef USE_GLOO_ADAPTOR
 
 FLAGCX_PARAM(GlooIbDisable, "GLOO_IB_DISABLE", 0);
 
 static int groupDepth = 0;
+// Borrow each posting owner through the outermost close, including retries.
+static std::vector<flagcxInnerComm_t> groupParticipants;
 static constexpr std::chrono::milliseconds flagcxGlooDefaultTimeout =
     std::chrono::seconds(10000);
-static std::vector<stagedBuffer_t> sendStagedBufferList;
-static std::vector<stagedBuffer_t> recvStagedBufferList;
-static std::vector<bufferPtr> unboundBufferStorage;
-
-// key: owner and peer, value: tag
-static std::map<std::pair<flagcxInnerComm_t, int>, uint32_t> sendPeerTags;
-static std::map<std::pair<flagcxInnerComm_t, int>, uint32_t> recvPeerTags;
-
 // TODO: unsupported
 flagcxResult_t glooAdaptorGetVersion(int *version) {
   return flagcxNotSupported;
@@ -26,121 +22,147 @@ flagcxResult_t glooAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
   return flagcxNotSupported;
 }
 
-// Internal; requires the adaptor staging types and containers.
-static void glooReleaseStagedBuffers(std::vector<stagedBuffer_t> *buffers,
-                                     flagcxInnerComm_t owner) {
-  for (auto it = buffers->begin(); it != buffers->end();) {
-    stagedBuffer_t buffer = *it;
-    if (buffer->owner != owner) {
-      ++it;
-      continue;
-    }
-    // The native buffer can retain a registration of its backing allocation.
-    for (auto native = unboundBufferStorage.begin();
-         native != unboundBufferStorage.end(); ++native) {
-      if (native->get() == buffer->unboundBuffer) {
-        unboundBufferStorage.erase(native);
-        break;
-      }
-    }
-    free(buffer->buffer);
-    free(buffer);
-    it = buffers->erase(it);
+static flagcxResult_t glooReleaseStagedBuffers(glooBufferList &buffers) {
+  while (!buffers.empty()) {
+    auto &buffer = buffers.back();
+    // Deregister first. If free fails, keep the allocation for a later retry.
+    buffer->unboundBuffer.reset();
+    auto status =
+        deviceAdaptor->deviceFree(buffer->buffer, flagcxMemHost, nullptr);
+    if (status != flagcxSuccess)
+      return status;
+    buffers.pop_back();
   }
+  return flagcxSuccess;
+}
+
+static bool glooHasPending(flagcxInnerComm_t comm) {
+  for (const auto *pool : {&comm->base->sendBuffers, &comm->base->recvBuffers})
+    for (const auto &buffer : *pool)
+      if (buffer->cnt)
+        return true;
+  return false;
+}
+
+static bool glooInGroup(flagcxInnerComm_t comm) {
+  return std::find(groupParticipants.begin(), groupParticipants.end(), comm) !=
+         groupParticipants.end();
 }
 
 static flagcxResult_t glooCleanupOwner(flagcxInnerComm_t comm) {
   if (comm == NULL)
     return flagcxInvalidArgument;
-  for (auto *buffer : sendStagedBufferList)
-    if (buffer->owner == comm && buffer->cnt != 0)
-      return flagcxInProgress;
-  for (auto *buffer : recvStagedBufferList)
-    if (buffer->owner == comm && buffer->cnt != 0)
-      return flagcxInProgress;
-  glooReleaseStagedBuffers(&sendStagedBufferList, comm);
-  glooReleaseStagedBuffers(&recvStagedBufferList, comm);
-  for (auto it = sendPeerTags.begin(); it != sendPeerTags.end();)
-    if (it->first.first == comm)
-      it = sendPeerTags.erase(it);
-    else
-      ++it;
-  for (auto it = recvPeerTags.begin(); it != recvPeerTags.end();)
-    if (it->first.first == comm)
-      it = recvPeerTags.erase(it);
-    else
-      ++it;
-  return flagcxSuccess;
+  if (comm->sendUncertain || comm->recvUncertain)
+    return flagcxRemoteError;
+  if (!comm->base)
+    return flagcxSuccess;
+  if (glooInGroup(comm) || glooHasPending(comm))
+    return flagcxInProgress;
+  auto status = glooReleaseStagedBuffers(comm->base->sendBuffers);
+  if (status != flagcxSuccess)
+    return status;
+  return glooReleaseStagedBuffers(comm->base->recvBuffers);
 }
 
 static stagedBuffer_t glooFindStagedBuffer(flagcxInnerComm_t comm,
                                            const void *pointer, size_t size,
                                            int isRecv) {
-  const auto &buffers = isRecv ? recvStagedBufferList : sendStagedBufferList;
-  for (auto *buffer : buffers) {
+  const auto &buffers =
+      isRecv ? comm->base->recvBuffers : comm->base->sendBuffers;
+  for (const auto &buffer : buffers) {
     uintptr_t address = (uintptr_t)pointer;
     uintptr_t begin = (uintptr_t)buffer->buffer;
-    if (buffer->owner == comm && address >= begin &&
+    if (buffer->unboundBuffer && address >= begin &&
         address - begin <= (size_t)buffer->size &&
         size <= (size_t)buffer->size - (address - begin))
-      return buffer;
+      return buffer.get();
   }
   return NULL;
 }
 
 flagcxResult_t glooAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
                                           void **buff, size_t size,
-                                          int isRecv) {
+                                          int stageKind) {
   if (comm == NULL || comm->base == nullptr || buff == NULL)
     return flagcxInvalidArgument;
-  stagedBuffer *sbuff = NULL;
-  if (isRecv) {
-    for (auto it = recvStagedBufferList.begin();
-         it != recvStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  } else {
-    for (auto it = sendStagedBufferList.begin();
-         it != sendStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
+  if (comm->sendUncertain || comm->recvUncertain)
+    return flagcxRemoteError;
+  auto &buffers = stageKind == flagcxHostStageSend ? comm->base->sendBuffers
+                                                   : comm->base->recvBuffers;
+  for (const auto &buffer : buffers) {
+    // A failed free leaves an unregistered allocation for owner cleanup only.
+    if (buffer->unboundBuffer && buffer->size - buffer->offset >= size) {
+      *buff = static_cast<char *>(buffer->buffer) + buffer->offset;
+      return flagcxSuccess;
     }
   }
-  if (sbuff == NULL) {
-    FLAGCXCHECK(flagcxCalloc(&sbuff, 1));
-    sbuff->owner = comm;
-    sbuff->offset = 0;
-    sbuff->cnt = 0;
-    int newSize = GLOO_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-    while (newSize < size) {
-      newSize *= 2;
-    }
-    sbuff->buffer = malloc(newSize);
-    if (sbuff->buffer == NULL) {
-      free(sbuff);
-      return flagcxSystemError;
-    }
-    sbuff->size = newSize;
-    auto unboundBuffer = comm->base->createUnboundBuffer(
-        const_cast<void *>(sbuff->buffer), sbuff->size);
-    sbuff->unboundBuffer = unboundBuffer.get();
-    unboundBufferStorage.push_back(std::move(unboundBuffer));
-    if (isRecv) {
-      recvStagedBufferList.push_back(sbuff);
-    } else {
-      sendStagedBufferList.push_back(sbuff);
-    }
+
+  try {
+    // Commit the descriptor before pinning memory so rollback cannot allocate.
+    buffers.push_back(std::make_unique<stagedBuffer>());
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  } catch (...) {
+    return flagcxInternalError;
   }
-  *buff = (void *)((char *)sbuff->buffer + sbuff->offset);
-  return flagcxSuccess;
+
+  auto &entry = buffers.back();
+  size_t newSize = 4096;
+  while (newSize < size && newSize <= SIZE_MAX / 2)
+    newSize *= 2;
+  entry->size = std::max(newSize, size);
+  flagcxResult_t status;
+  try {
+    status = deviceAdaptor->deviceMalloc(&entry->buffer, entry->size,
+                                         flagcxMemHost, nullptr);
+    if (status == flagcxSuccess && !entry->buffer)
+      status = flagcxSystemError;
+    if (status == flagcxSuccess) {
+      entry->unboundBuffer =
+          comm->base->createUnboundBuffer(entry->buffer, entry->size);
+      if (entry->unboundBuffer) {
+        *buff = entry->buffer;
+        return flagcxSuccess;
+      }
+      status = flagcxInternalError;
+    }
+  } catch (const std::bad_alloc &) {
+    status = flagcxSystemError;
+  } catch (const std::exception &error) {
+    WARN("Gloo staging acquisition failed: %s", error.what());
+    status = flagcxInternalError;
+  } catch (...) {
+    status = flagcxInternalError;
+  }
+  if (!entry->buffer || deviceAdaptor->deviceFree(entry->buffer, flagcxMemHost,
+                                                  nullptr) == flagcxSuccess)
+    buffers.pop_back();
+  return status;
 }
 
-// TODO: unsupported
+static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t, stagedBuffer_t buff,
+                                        bool recv) {
+  bool done = recv ? buff->unboundBuffer->waitRecv(flagcxGlooDefaultTimeout)
+                   : buff->unboundBuffer->waitSend(flagcxGlooDefaultTimeout);
+  return done ? flagcxSuccess : flagcxRemoteError;
+}
+
+// Allocate bookkeeping before posting. Even a first post that throws can
+// leave a request in the transport without incrementing the buffer count.
+static flagcxResult_t glooPreparePost(flagcxInnerComm_t comm, int peer,
+                                      bool recv, uint32_t **tag) {
+  try {
+    auto &tags = recv ? comm->base->recvTags : comm->base->sendTags;
+    *tag = &tags[peer];
+    if (groupDepth && !glooInGroup(comm))
+      groupParticipants.push_back(comm);
+    return flagcxSuccess;
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  } catch (...) {
+    return flagcxInternalError;
+  }
+}
 
 flagcxResult_t glooAdaptorSend(const void *sendbuff, size_t count,
                                flagcxDataType_t datatype, int peer,
@@ -149,25 +171,33 @@ flagcxResult_t glooAdaptorSend(const void *sendbuff, size_t count,
   size_t size = count * getFlagcxDataTypeSize(datatype);
   if (comm == NULL || comm->base == nullptr)
     return flagcxInvalidArgument;
+  if (comm->sendUncertain || comm->recvUncertain)
+    return flagcxRemoteError;
   stagedBuffer_t buff = glooFindStagedBuffer(comm, sendbuff, size, 0);
   if (buff == NULL)
     return flagcxInvalidArgument;
   size_t offset = (uintptr_t)sendbuff - (uintptr_t)buff->buffer;
-  auto key = std::make_pair(comm, peer);
-  uint32_t utag;
-  if (sendPeerTags.find(key) != sendPeerTags.end()) {
-    utag = sendPeerTags[key];
-  } else {
-    utag = 0;
-    sendPeerTags[key] = 0;
-  }
-  buff->unboundBuffer->send(peer, utag, offset, size);
-  buff->offset = offset + size;
-  sendPeerTags[key] = utag + 1;
-  if (groupDepth == 0) {
-    buff->unboundBuffer->waitSend(flagcxGlooDefaultTimeout);
-  } else {
-    buff->cnt++;
+  uint32_t *tag = nullptr;
+  FLAGCXCHECK(glooPreparePost(comm, peer, false, &tag));
+  try {
+    buff->unboundBuffer->send(peer, *tag, offset, size);
+    ++*tag;
+    if (groupDepth == 0) {
+      if (glooWaitForBuffer(comm, buff, false) != flagcxSuccess) {
+        comm->sendUncertain = true;
+        return flagcxRemoteError;
+      }
+    } else {
+      buff->offset = offset + size;
+      ++buff->cnt;
+    }
+  } catch (const std::exception &error) {
+    comm->sendUncertain = true;
+    WARN("Gloo send failed: %s", error.what());
+    return flagcxRemoteError;
+  } catch (...) {
+    comm->sendUncertain = true;
+    return flagcxInternalError;
   }
   return flagcxSuccess;
 }
@@ -179,25 +209,33 @@ flagcxResult_t glooAdaptorRecv(void *recvbuff, size_t count,
   size_t size = count * getFlagcxDataTypeSize(datatype);
   if (comm == NULL || comm->base == nullptr)
     return flagcxInvalidArgument;
+  if (comm->sendUncertain || comm->recvUncertain)
+    return flagcxRemoteError;
   stagedBuffer_t buff = glooFindStagedBuffer(comm, recvbuff, size, 1);
   if (buff == NULL)
     return flagcxInvalidArgument;
   size_t offset = (uintptr_t)recvbuff - (uintptr_t)buff->buffer;
-  auto key = std::make_pair(comm, peer);
-  uint32_t utag;
-  if (recvPeerTags.find(key) != recvPeerTags.end()) {
-    utag = recvPeerTags[key];
-  } else {
-    utag = 0;
-    recvPeerTags[key] = 0;
-  }
-  buff->unboundBuffer->recv(peer, utag, offset, size);
-  buff->offset = offset + size;
-  recvPeerTags[key] = utag + 1;
-  if (groupDepth == 0) {
-    buff->unboundBuffer->waitRecv(flagcxGlooDefaultTimeout);
-  } else {
-    buff->cnt++;
+  uint32_t *tag = nullptr;
+  FLAGCXCHECK(glooPreparePost(comm, peer, true, &tag));
+  try {
+    buff->unboundBuffer->recv(peer, *tag, offset, size);
+    ++*tag;
+    if (groupDepth == 0) {
+      if (glooWaitForBuffer(comm, buff, true) != flagcxSuccess) {
+        comm->recvUncertain = true;
+        return flagcxRemoteError;
+      }
+    } else {
+      buff->offset = offset + size;
+      ++buff->cnt;
+    }
+  } catch (const std::exception &error) {
+    comm->recvUncertain = true;
+    WARN("Gloo receive failed: %s", error.what());
+    return flagcxRemoteError;
+  } catch (...) {
+    comm->recvUncertain = true;
+    return flagcxInternalError;
   }
   return flagcxSuccess;
 }
@@ -240,6 +278,9 @@ flagcxResult_t glooAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
     FLAGCXCHECK(flagcxCalloc(comm, 1));
   }
   // Create gloo context
+  (*comm)->sendUncertain = false;
+  (*comm)->recvUncertain = false;
+  (*comm)->detached = false;
   (*comm)->base = std::make_shared<flagcxGlooContext>(rank, nranks, bootstrap);
   (*comm)->base->connectFullMesh(dev);
   return flagcxSuccess;
@@ -367,15 +408,16 @@ flagcxResult_t glooAdaptorScatter(const void *sendbuff, void *recvbuff,
                                   int root, flagcxInnerComm_t comm,
                                   flagcxStream_t /*stream*/) {
   ::gloo::ScatterOptions opts(comm->base);
-  // one pointer per rank
-  std::vector<void *> sendPtrs(comm->base->size);
-  for (int i = 0; i < comm->base->size; ++i) {
-    sendPtrs[i] = static_cast<void *>(
-        (char *)sendbuff + i * count * getFlagcxDataTypeSize(datatype));
+  if (root == comm->base->rank) {
+    std::vector<void *> sendPtrs(comm->base->size);
+    for (int i = 0; i < comm->base->size; ++i) {
+      sendPtrs[i] = static_cast<void *>(
+          (char *)sendbuff + i * count * getFlagcxDataTypeSize(datatype));
+    }
+    GENERATE_GLOO_TYPES(datatype, setInputs, opts,
+                        const_cast<void **>(sendPtrs.data()), comm->base->size,
+                        count);
   }
-  GENERATE_GLOO_TYPES(datatype, setInputs, opts,
-                      const_cast<void **>(sendPtrs.data()), comm->base->size,
-                      count);
   GENERATE_GLOO_TYPES(datatype, setOutput, opts, recvbuff, count);
   opts.setRoot(root);
   ::gloo::scatter(opts);
@@ -474,27 +516,52 @@ flagcxResult_t glooAdaptorGroupStart() {
 }
 
 flagcxResult_t glooAdaptorGroupEnd() {
-  groupDepth--;
-  if (groupDepth == 0) {
-    for (size_t i = 0; i < sendStagedBufferList.size(); ++i) {
-      stagedBuffer *buff = sendStagedBufferList[i];
-      while (buff->cnt > 0) {
-        buff->unboundBuffer->waitSend(flagcxGlooDefaultTimeout);
-        buff->cnt--;
-      }
-      buff->offset = 0;
-    }
-    for (size_t i = 0; i < recvStagedBufferList.size(); ++i) {
-      stagedBuffer *buff = recvStagedBufferList[i];
-      while (buff->cnt > 0) {
-        buff->unboundBuffer->waitRecv(flagcxGlooDefaultTimeout);
-        buff->cnt--;
-      }
-      buff->offset = 0;
-    }
-    sendPeerTags.clear();
-    recvPeerTags.clear();
+  if (groupDepth <= 0)
+    return flagcxInvalidUsage;
+  if (groupDepth > 1) {
+    --groupDepth;
+    return flagcxSuccess;
   }
+
+  // Completions on one unbound buffer are counted, not tagged. An
+  // ambiguous post could satisfy an earlier request. Check both directions
+  // before waiting, since the other direction may never make progress.
+  // Preserve bare adaptor close after an uncounted first post failure.
+  for (auto *owner : groupParticipants)
+    if ((owner->sendUncertain || owner->recvUncertain) &&
+        (groupParticipants.size() > 1 || glooHasPending(owner)))
+      return flagcxRemoteError;
+
+  // Drain sends for every participant before receives. Keep the outer
+  // boundary and outstanding counts intact on retryable failures.
+  try {
+    for (bool recv : {false, true}) {
+      for (auto *owner : groupParticipants) {
+        auto &buffers =
+            recv ? owner->base->recvBuffers : owner->base->sendBuffers;
+        for (auto &buff : buffers) {
+          while (buff->cnt > 0) {
+            auto status = glooWaitForBuffer(owner, buff.get(), recv);
+            if (status != flagcxSuccess)
+              return status;
+            --buff->cnt;
+          }
+        }
+      }
+    }
+  } catch (const std::exception &error) {
+    WARN("Gloo group wait failed: %s", error.what());
+    return flagcxRemoteError;
+  } catch (...) {
+    return flagcxInternalError;
+  }
+  // Peer tags span groups because the two ranks can batch differently.
+  for (auto *owner : groupParticipants)
+    for (auto *pool : {&owner->base->sendBuffers, &owner->base->recvBuffers})
+      for (auto &buff : *pool)
+        buff->offset = 0;
+  groupParticipants.clear();
+  groupDepth = 0;
   return flagcxSuccess;
 }
 
