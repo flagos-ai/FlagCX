@@ -133,6 +133,11 @@ struct flagcxComm {
   int localRanks;       // number of ranks on this node
   int *localRankToRank; // mapping: local index -> global rank
   flagcxInnerComm_t hostComm;
+  // Grouped receive destinations and outstanding copy drains pin this owner.
+  size_t hostPendingCopies;
+  // Borrowed through the current call or open host group. After a failed
+  // ungrouped call only finalize may drain DMA, without using this wrapper.
+  flagcxStream_t hostCopyStream;
   flagcxInnerComm_t homoComm;
   flagcxHeteroComm_t heteroComm;
   flagcxInnerComm_t homoInterComm;

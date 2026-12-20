@@ -4003,6 +4003,8 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
   (*comm)->localRanks = 1;
   (*comm)->localRankToRank = NULL;
   (*comm)->hostComm = NULL;
+  (*comm)->hostCopyStream = nullptr;
+  (*comm)->hostPendingCopies = 0;
   (*comm)->homoComm = NULL;
   (*comm)->heteroComm = NULL;
   (*comm)->clusterIds = NULL;
@@ -4887,6 +4889,16 @@ exit:
 static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
   switch (phase) {
     case 0: {
+      if (comm->hostPendingCopies)
+        return flagcxInProgress;
+      // Only a failed HostRunner stream drain reaches teardown with DMA
+      // outstanding. The caller's stream wrapper may already be gone.
+      if (comm->hostCopyStream) {
+        auto status = deviceAdaptor->deviceSynchronize();
+        if (status != flagcxSuccess)
+          return status;
+        comm->hostCopyStream = nullptr;
+      }
       flagcxResult_t cleanupStatus =
           (flagcxGroupDrainRejected(comm->heteroComm));
       FLAGCXCHECK(cleanupStatus);
