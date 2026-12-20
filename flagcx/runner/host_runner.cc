@@ -57,8 +57,76 @@ static flagcxResult_t hostEnqueue(flagcxComm_t comm, flagcxStream_t stream,
                                      stream, nullptr);
 }
 
-static int hostRunnerGroupDepth = 0;
-static std::vector<flagcxComm_t> hostCopyDrains;
+// Groups use the host adaptor's serialized submission context. The caller
+// retains the stream wrapper and destination through the final GroupEnd.
+// The communicator pins its staging allocations for the same interval.
+struct hostReceive {
+  flagcxComm_t comm;
+  flagcxStream_t stream;
+  void *dst;
+  void *staging;
+  size_t bytes;
+  bool enqueued;
+};
+
+// One serialized host group may borrow several communicators. Track each
+// outstanding DMA owner once, but preserve every receive in submission order.
+struct hostGroupState {
+  int depth = 0;
+  bool closing = false;
+  std::vector<flagcxComm_t> participants;
+  std::vector<hostReceive> receives;
+  size_t nextReceive = 0;
+
+  void pin(flagcxComm_t comm) {
+    if (!comm->hostPendingCopies)
+      participants.push_back(comm);
+    ++comm->hostPendingCopies;
+  }
+
+  // A reservation is rolled back before the next submission can begin.
+  void cancel(flagcxComm_t comm) {
+    if (!--comm->hostPendingCopies)
+      participants.pop_back();
+  }
+
+  bool canDetach(const void *owner) const {
+    if (depth != 1 || nextReceive)
+      return false;
+    for (auto comm : participants)
+      if (comm && (comm->hostComm != owner || comm->hostCopyStream))
+        return false;
+    return true;
+  }
+
+  // Before copy-back begins, a non-null stream belongs to an immediate
+  // transfer whose drain failed. Release just that reservation on success.
+  flagcxResult_t drainCopies() {
+    for (auto it = participants.rbegin(); it != participants.rend(); ++it) {
+      auto &comm = *it;
+      if (!comm || !comm->hostCopyStream)
+        continue;
+      auto status = hostDrain(comm);
+      if (status != flagcxSuccess)
+        return status;
+      if (!--comm->hostPendingCopies)
+        comm = nullptr;
+    }
+    return flagcxSuccess;
+  }
+
+  void reset() {
+    participants.clear();
+    receives.clear();
+    nextReceive = 0;
+    depth = 0;
+    closing = false;
+  }
+
+  flagcxResult_t close();
+};
+
+static hostGroupState hostGroup;
 
 // Reserve once before a transfer can enqueue DMA, including packed spans.
 // A failed drain leaves the owner pinned for the outer GroupEnd to retry.
@@ -69,23 +137,20 @@ struct hostCopyReservation {
 
   flagcxResult_t reserve(flagcxComm_t comm, flagcxStream_t stream,
                          size_t bytes) {
-    if (!hostRunnerGroupDepth || !stream || !bytes)
+    if (!hostGroup.depth || !stream || !bytes)
       return flagcxSuccess;
     try {
-      hostCopyDrains.push_back(comm);
+      hostGroup.pin(comm);
     } catch (const std::bad_alloc &) {
       return flagcxSystemError;
     }
     owner = comm;
-    ++owner->hostPendingCopies;
     return flagcxSuccess;
   }
 
   ~hostCopyReservation() {
-    if (owner && !owner->hostCopyStream) {
-      --owner->hostPendingCopies;
-      hostCopyDrains.pop_back();
-    }
+    if (owner && !owner->hostCopyStream)
+      hostGroup.cancel(owner);
   }
 
 private:
@@ -102,41 +167,31 @@ static flagcxResult_t hostCopy(flagcxComm_t comm, flagcxStream_t stream,
   return status == flagcxSuccess ? drained : status;
 }
 
-// Groups use the host adaptor's serialized submission context. The caller
-// retains the stream wrapper and destination through the final GroupEnd.
-// The communicator pins its staging allocations for the same interval.
-struct HostReceive {
-  flagcxComm_t comm;
-  flagcxStream_t stream;
-  void *dst;
-  void *staging;
-  size_t bytes;
-  bool enqueued;
-};
-static std::vector<HostReceive> hostReceives;
 // Reserve queue capacity before the transport can accept a request. Both a
 // returned error and stack unwinding must discard just this receive.
 struct hostReceiveReservation {
-  explicit hostReceiveReservation(const HostReceive &item) {
-    hostReceives.push_back(item);
+  explicit hostReceiveReservation(const hostReceive &item) {
+    hostGroup.receives.push_back(item);
+    try {
+      hostGroup.pin(item.comm);
+    } catch (...) {
+      hostGroup.receives.pop_back();
+      throw;
+    }
   }
   hostReceiveReservation(const hostReceiveReservation &) = delete;
   hostReceiveReservation &operator=(const hostReceiveReservation &) = delete;
-  void commit() noexcept {
-    ++hostReceives.back().comm->hostPendingCopies;
-    committed = true;
-  }
+  void commit() noexcept { committed = true; }
   ~hostReceiveReservation() {
-    if (!committed)
-      hostReceives.pop_back();
+    if (!committed) {
+      hostGroup.cancel(hostGroup.receives.back().comm);
+      hostGroup.receives.pop_back();
+    }
   }
 
 private:
   bool committed = false;
 };
-
-static size_t nextReceive = 0;
-static bool hostGroupClosing = false;
 
 // Only Scatter on non-root ranks has no input buffer. A zero-byte
 // allocation on a participating rank still follows the adaptor contract.
@@ -173,7 +228,7 @@ flagcxResult_t hostRunnerReduce(const void *sendbuff, void *recvbuff,
                                 size_t count, flagcxDataType_t datatype,
                                 flagcxRedOp_t op, int root, flagcxComm_t comm,
                                 flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -213,7 +268,7 @@ flagcxResult_t hostRunnerGather(const void *sendbuff, void *recvbuff,
                                 size_t count, flagcxDataType_t datatype,
                                 int root, flagcxComm_t comm,
                                 flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -255,7 +310,7 @@ flagcxResult_t hostRunnerScatter(const void *sendbuff, void *recvbuff,
                                  size_t count, flagcxDataType_t datatype,
                                  int root, flagcxComm_t comm,
                                  flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -297,7 +352,7 @@ flagcxResult_t hostRunnerBroadcast(const void *sendbuff, void *recvbuff,
                                    size_t count, flagcxDataType_t datatype,
                                    int root, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -341,7 +396,7 @@ flagcxResult_t hostRunnerAllReduce(const void *sendbuff, void *recvbuff,
                                    size_t count, flagcxDataType_t datatype,
                                    flagcxRedOp_t op, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -380,7 +435,7 @@ flagcxResult_t hostRunnerReduceScatter(const void *sendbuff, void *recvbuff,
                                        flagcxDataType_t datatype,
                                        flagcxRedOp_t op, flagcxComm_t comm,
                                        flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -418,7 +473,7 @@ flagcxResult_t hostRunnerReduceScatter(const void *sendbuff, void *recvbuff,
 flagcxResult_t hostRunnerAllGather(const void *sendbuff, void *recvbuff,
                                    size_t sendcount, flagcxDataType_t datatype,
                                    flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -456,7 +511,7 @@ flagcxResult_t hostRunnerAllGather(const void *sendbuff, void *recvbuff,
 flagcxResult_t hostRunnerAlltoAll(const void *sendbuff, void *recvbuff,
                                   size_t count, flagcxDataType_t datatype,
                                   flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -558,7 +613,7 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
                                    size_t *recvcounts, size_t *rdispls,
                                    flagcxDataType_t datatype, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -601,7 +656,7 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
 flagcxResult_t hostRunnerSend(const void *sendbuff, size_t count,
                               flagcxDataType_t datatype, int peer,
                               flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -641,7 +696,7 @@ flagcxResult_t hostRunnerSend(const void *sendbuff, size_t count,
 flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
                               flagcxDataType_t datatype, int peer,
                               flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroupClosing || comm->hostCopyStream)
+  if (hostGroup.closing || comm->hostCopyStream)
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -662,7 +717,7 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
                                                    peer, comm->hostComm, NULL);
   };
   try {
-    if (hostRunnerGroupDepth) {
+    if (hostGroup.depth) {
       hostReceiveReservation reservation(
           {comm, stream, recvbuff, buffOut, size, false});
       HOST_CHECK(submit());
@@ -682,7 +737,7 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
 
   // step 3: memcpy h2d
   timers[TIMER_COLL_MEM_H2D] = clockNano();
-  if (hostRunnerGroupDepth == 0) {
+  if (hostGroup.depth == 0) {
     HOST_CHECK(hostCopy(comm, stream, recvbuff, buffOut, size,
                         flagcxMemcpyHostToDevice));
   }
@@ -701,82 +756,59 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
 }
 
 flagcxResult_t hostRunnerGroupStart() {
-  if (hostGroupClosing || hostRunnerGroupDepth == INT_MAX)
+  if (hostGroup.closing || hostGroup.depth == INT_MAX)
     return flagcxInvalidUsage;
   auto status = cclAdaptors[flagcxCCLAdaptorHost]->groupStart();
   if (status == flagcxSuccess) {
-    ++hostRunnerGroupDepth;
-    INFO(FLAGCX_COLL, "HostRunner GroupStart: depth %d", hostRunnerGroupDepth);
+    ++hostGroup.depth;
+    INFO(FLAGCX_COLL, "HostRunner GroupStart: depth %d", hostGroup.depth);
   }
   return status;
 }
 
-// A drain can resume on the next GroupEnd. Preserve InProgress and the
-// reservation until the original stream has completed the copy.
-static flagcxResult_t hostDrainPendingCopies() {
-  while (!hostCopyDrains.empty()) {
-    auto comm = hostCopyDrains.back();
-    auto status = hostDrain(comm);
-    if (status != flagcxSuccess)
-      return status;
-    --comm->hostPendingCopies;
-    hostCopyDrains.pop_back();
-  }
-  return flagcxSuccess;
-}
-
-flagcxResult_t hostRunnerGroupEnd() {
-  if (!hostRunnerGroupDepth && !hostGroupClosing)
+flagcxResult_t hostGroupState::close() {
+  if (!depth && !closing)
     return flagcxInvalidUsage;
   // A failed transport may need to detach, which requires all DMA to be
   // drained. On an outer close retry, make progress before testing eligibility.
-  if (hostGroupClosing && hostRunnerGroupDepth == 1 &&
-      !hostCopyDrains.empty()) {
-    auto status = hostDrainPendingCopies();
+  if (closing && depth == 1) {
+    auto status = drainCopies();
     if (status != flagcxSuccess)
       return status;
   }
-  hostGroupClosing = true;
-  if (hostRunnerGroupDepth) {
+  closing = true;
+  if (depth) {
     // Check before transport close: once detached we must be able to retire
     // every reservation without allocating, waiting or touching device data.
     struct flagcxGroupWait *wait = flagcxGroupWaitGet();
-    if (wait && wait->detachOwner) {
-      if (hostRunnerGroupDepth != 1 || !hostCopyDrains.empty() || nextReceive)
-        wait->detachOwner = NULL;
-      for (const auto &item : hostReceives) {
-        if (item.comm->hostComm != wait->detachOwner || item.enqueued ||
-            item.comm->hostCopyStream) {
-          wait->detachOwner = NULL;
-          break;
-        }
-      }
-    }
+    if (wait && wait->detachOwner && !canDetach(wait->detachOwner))
+      wait->detachOwner = nullptr;
     auto status = cclAdaptors[flagcxCCLAdaptorHost]->groupEnd();
     if (wait && wait->groupDetached) {
       // The transport still owns its staging. No H2D copy has been posted.
-      for (const auto &item : hostReceives)
+      for (const auto &item : receives)
         --item.comm->hostPendingCopies;
-      hostReceives.clear();
-      --hostRunnerGroupDepth;
-      hostGroupClosing = false;
+      reset();
       return status;
     }
     if (status != flagcxSuccess)
       return status;
-    if (--hostRunnerGroupDepth) {
-      hostGroupClosing = false;
+    if (--depth) {
+      closing = false;
       return flagcxSuccess;
     }
   }
 
   // The transport has closed the outer group and reset its offsets. Block
   // new staging acquisitions until every original stream has drained.
-  auto drainStatus = hostDrainPendingCopies();
+  auto drainStatus = drainCopies();
   if (drainStatus != flagcxSuccess)
     return drainStatus;
-  while (nextReceive < hostReceives.size()) {
-    auto &item = hostReceives[nextReceive];
+  // From here on, only the ordered receive queue owns reservations.
+  // Its drain retries must not be mistaken for immediate transfers.
+  participants.clear();
+  while (nextReceive < receives.size()) {
+    auto &item = receives[nextReceive];
     if (!item.enqueued) {
       // An earlier enqueue attempt may itself have left a pending copy.
       auto status = hostDrain(item.comm);
@@ -797,11 +829,11 @@ flagcxResult_t hostRunnerGroupEnd() {
     ++nextReceive;
   }
   INFO(FLAGCX_COLL, "HostRunner GroupEnd: %zu receives completed", nextReceive);
-  nextReceive = 0;
-  hostReceives.clear();
-  hostGroupClosing = false;
+  reset();
   return flagcxSuccess;
 }
+
+flagcxResult_t hostRunnerGroupEnd() { return hostGroup.close(); }
 
 #undef HOST_CHECK
 
