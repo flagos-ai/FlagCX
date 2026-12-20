@@ -119,6 +119,7 @@ class HardwareContainerPullTest(unittest.TestCase):
                 FLAGCX_CI_DOCKER_ARGS="--network=host",
                 FLAGCX_CI_SET_ENV=".github/scripts/set_env/cuda.sh",
                 FLAGCX_CI_LOG_DIR=str(log_directory or root / "logs"),
+                FLAGCX_CI_RUNNER_IP="192.0.2.30",
                 GITHUB_STEP_SUMMARY=str(root / "summary.md"),
                 GITHUB_OUTPUT=str(root / "output"),
             )

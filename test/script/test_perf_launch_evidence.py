@@ -6,8 +6,14 @@ import sys
 import subprocess
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+
+if __package__:
+    from .test_iluvatar_runner_ci import timeout_wrapper_unsupported
+else:
+    from test_iluvatar_runner_ci import timeout_wrapper_unsupported
 
 CI = Path(__file__).resolve().parents[2] / ".github/scripts/ci"
 sys.path.insert(0, str(CI))
@@ -207,6 +213,34 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
 
     def recover(self):
         return execution.recover_result("cuda", self.root, self.key, self.case, "192.0.2.4", self.policy, self.plan_id)
+
+    def test_forwarded_term_during_grace_is_not_an_mpi_timeout(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        # Force KILL after the original deadline, even though TERM arrived early.
+        launcher = self.root / "mpirun"
+        launcher.write_text(f"#!{sys.executable}\n" + """import os, signal, time
+pid = os.getppid()
+assert pid == os.getpgrp()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.kill(pid, signal.SIGTERM)
+time.sleep(10)
+""")
+        launcher.chmod(0o755)
+        result = self.invocation.record(self.case, "192.0.2.4")
+        with patch.dict(os.environ, FLAGCX_CI_MPIRUN=str(launcher), FLAGCX_CI_MPI_TIMEOUT="2s",
+                        FLAGCX_CI_PERF_TIMEOUT="2s", FLAGCX_CI_MPI_KILL_AFTER="2.2s",
+                        FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="off", FLAGCX_CI_MODE_DEADLINE=str(time.time() + 60),
+                        FLAGCX_CI_WORKLOAD_DEADLINE="", FLAGCX_CI_TEST_DEADLINE=""):
+            self.policy = plan.timeout_policy("cuda")
+            run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+            recovered = self.recover()
+        watchdog, = self.folder.glob("*/watchdog-attempt-1.log")
+        self.assertIn("TERM", watchdog.read_text())
+        self.assertIn("KILL", watchdog.read_text())
+        self.assertEqual((result["exit"], result["status"], recovered["status"]), (137, "FAIL", "FAIL"))
+        self.assertFalse((watchdog.parent / "timeout-expired-1.log").exists())
 
     def test_missing_launch_and_invalid_metadata(self):
         record = self.launch_record()
@@ -428,8 +462,9 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
                 path.write_bytes(before)
 
     def test_prelaunch_budget_marker_and_conflicting_evidence(self):
-        if not shutil.which("timeout"):
-            self.skipTest("requires GNU timeout")
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         # The driver has already passed its budget check. Use deadlines in
         # the past at the wrapper boundary so the test has no timing race.
         env = dict(os.environ, FLAGCX_CI_TEST_TIMEOUT="15m", FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
@@ -465,24 +500,27 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
                     path.unlink()
 
     def test_wrapper_expiration_at_launch_and_recovery(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         result = self.invocation.record(self.case, "192.0.2.4")
-        attempt = self.folder / "attempt"
-        attempt.mkdir()
-        marker = attempt / "budget-exhausted-1.log"
-        marker.write_text("status=NOT_RUN reason=budget_exhausted source=mode checked_at=131 "
-                          f"workload=- suite=- mode=130 {self.invocation.label}")
-        with patch.dict(os.environ, FLAGCX_CI_MPI_TIMEOUT="15m", FLAGCX_CI_MODE_DEADLINE="130",
-                        FLAGCX_CI_WORKLOAD_DEADLINE="", FLAGCX_CI_TEST_DEADLINE=""), \
-                patch.object(run_perf, "Popen") as launch:
-            launch.return_value.__enter__.return_value.wait.return_value = 124
+        launcher = self.root / "mpirun"
+        launcher.write_text('#!/bin/sh\ntouch "$0.ran"\nexit 9\n')
+        launcher.chmod(0o755)
+        with patch.dict(os.environ, FLAGCX_CI_MPIRUN=str(launcher), FLAGCX_CI_MPI_TIMEOUT="15m",
+                        FLAGCX_CI_MODE_DEADLINE="130", FLAGCX_CI_WORKLOAD_DEADLINE="",
+                        FLAGCX_CI_TEST_DEADLINE=""):
             run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+        self.assertFalse((self.root / "mpirun.ran").exists())
+        marker, = self.folder.glob("*/budget-exhausted-1.log")
         self.assertEqual((result["status"], result["timeout_source"], result["exit"]), ("NOT_RUN", "mode", 124))
         path = self.folder / "result.json"
         plan.write_json(path, result)
         self.assertEqual(self.load_result(), result)
         path.unlink()
         recovered = self.load_result()
-        self.assertEqual(recovered["status"], "NOT_RUN")
+        for field in ("status", "timeout_source", "budget_checked_at"):
+            self.assertEqual(recovered[field], result[field])
         self.assertTrue(recovered["recovered"])
         self.assertEqual(self.load_result(), recovered)
         marker.unlink()

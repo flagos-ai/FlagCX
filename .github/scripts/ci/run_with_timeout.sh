@@ -113,7 +113,28 @@ cancel_workload() {
   cleanup_workload
   exit "$1"
 }
-trap cleanup_workload EXIT
+watchdog_pid=
+preparing=0
+cleanup_on_exit() {
+  cleanup_workload
+  # Budget exhaustion, cancellation or a setup error can leave the monitor
+  # waiting for its configuration. Never leave it behind on an early exit.
+  if [[ -n "$watchdog_pid" ]]; then
+    kill -TERM "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
+  fi
+  if ((preparing)); then
+    # Only discard this unlaunched attempt. Keep a previous retry and any
+    # budget-exhausted marker intact.
+    exec {log_fd}>&-
+    wait "$log_pid" 2>/dev/null || true
+    rm -f -- "$attempt_log" "$watchdog_log"
+    if [[ -n "$attempts_dir" ]]; then
+      rmdir "$log_dir" "$FLAGCX_CI_LOG_DIR"
+    fi
+  fi
+}
+trap cleanup_on_exit EXIT
 trap 'cancel_workload 130' INT
 trap 'cancel_workload 143' TERM
 
@@ -123,15 +144,63 @@ unset FLAGCX_CI_ATTEMPT_CONTEXT
 
 attempt=1
 while ((attempt <= max_attempts)); do
-  if [[ -n "$attempts_dir" ]]; then log_dir=$attempts_dir; fi
-  checked_at=$(flagcx_ci_now)
+  log_index=$attempt
+  if [[ -n "$attempts_dir" ]]; then
+    # A separate mount holds one local watchdog and its workload logs.
+    export FLAGCX_CI_LOG_DIR="$attempts_dir/attempt-$attempt"
+    mkdir "$FLAGCX_CI_LOG_DIR"
+    log_dir=$(mktemp -d "$FLAGCX_CI_LOG_DIR/$safe_label.XXXXXX")
+    chmod 755 "$log_dir"
+    log_index=1
+  fi
+  attempt_log="$log_dir/attempt-$log_index.log"
+  if ((attempt == 1)); then first_log=$attempt_log; fi
+  watchdog_log="$log_dir/watchdog-attempt-$log_index.log"
+  # Reserve the log before sampling the budget. Drain tee before discarding
+  # it on a pre-launch exit, even if tee has not finished opening the file.
+  : >"$attempt_log"
+  exec {log_fd}> >(tee -a "$attempt_log")
+  log_pid=$!
+  preparing=1
+  # GNU timeout also reports forwarded TERM. Anchor the first signal to the
+  # same clock sample as the budget, even if the monitor reads the limit late.
+  coproc WATCHDOG {
+    exec python3 -c '
+import os
+import re
+import sys
+import time
+
+with open(os.fsencode(sys.argv[1]), "wb", buffering=0) as log:
+    print("ready", flush=True)
+    config = sys.stdin.buffer.readline()
+    if not config:
+        sys.exit(1)
+    start, limit = config.split()
+    deadline = float(start) + float(limit)
+    first_term = None
+    for line in sys.stdin.buffer:
+        observed = time.monotonic()
+        if first_term is None and re.search(rb"\bTERM\b", line):
+            first_term = observed
+        log.write(line)
+sys.exit(0 if first_term is not None and first_term >= deadline else 1)
+' "$watchdog_log"
+  }
+  watchdog_pid=$!
+  if [[ -z "${WATCHDOG[0]:-}" ]] || ! read -r state <&"${WATCHDOG[0]}" || [[ "$state" != ready ]]; then
+    echo "$test_label: watchdog initialization failed" >&2
+    exit 1
+  fi
+  # Sample the wall clock and the monitor clock together after all setup.
+  read -r checked_at monotonic_start < <(python3 -c 'import time; print(time.time(), time.monotonic())')
   deadline_record="checked_at=$checked_at workload=${FLAGCX_CI_WORKLOAD_DEADLINE:--}"
   deadline_record+=" suite=${FLAGCX_CI_TEST_DEADLINE:--} mode=${FLAGCX_CI_MODE_DEADLINE:--}"
   timeout_info=$(flagcx_ci_limit_timeout "$test_timeout" details "$checked_at") || {
     status=$?
     if [[ "$status" == 124 ]]; then
       if [[ -n "$attempt_context" ]]; then
-        marker="$log_dir/budget-exhausted-$attempt.log"
+        marker="${attempts_dir:-$log_dir}/budget-exhausted-$attempt.log"
         printf 'status=NOT_RUN reason=budget_exhausted source=%s %s %s\n' \
           "$timeout_info" "$deadline_record" "$attempt_context" >"$marker.tmp"
         mv "$marker.tmp" "$marker"
@@ -143,17 +212,6 @@ while ((attempt <= max_attempts)); do
     exit "$status"
   }
   read -r effective_timeout timeout_source <<< "$timeout_info"
-  log_index=$attempt
-  if [[ -n "$attempts_dir" ]]; then
-    # A separate mount holds one local watchdog and its workload logs.
-    export FLAGCX_CI_LOG_DIR="$attempts_dir/attempt-$attempt"
-    mkdir "$FLAGCX_CI_LOG_DIR"
-    log_dir=$(mktemp -d "$FLAGCX_CI_LOG_DIR/$safe_label.XXXXXX")
-    chmod 755 "$log_dir"
-    log_index=1
-    echo "$attempt" >"$attempts_dir/last-attempt"
-    echo "$test_label attempt $attempt logs: $FLAGCX_CI_LOG_DIR"
-  fi
   printf -v timeout_record 'configured=%s effective=%s source=%s kill_after=%s' \
     "$test_timeout" "$effective_timeout" "$timeout_source" "$test_kill_after"
   if [[ -n "${FLAGCX_CI_WORKLOAD_DEADLINE:-}${FLAGCX_CI_TEST_DEADLINE:-}${FLAGCX_CI_MODE_DEADLINE:-}" ]]; then
@@ -161,26 +219,28 @@ while ((attempt <= max_attempts)); do
   fi
   if [[ -n "$attempt_context" ]]; then
     timeout_record+=" $attempt_context"
-    printf '%s\n' "$timeout_record" >"$log_dir/timeout.log"
-  fi
-  attempt_log="$log_dir/attempt-$log_index.log"
-  if ((attempt == 1)); then first_log=$attempt_log; fi
-  watchdog_log="$log_dir/watchdog-attempt-$log_index.log"
-  echo "Starting $test_label (attempt $attempt/$max_attempts, timeout=$test_timeout, kill-after=$test_kill_after, effective-timeout=$effective_timeout, limit-source=$timeout_source)"
-  exec {log_fd}> >(tee "$attempt_log")
-  log_pid=$!
-  if [[ -n "$attempt_context" ]]; then
     printf '[ATTEMPT] %s\n' "$attempt_context" >&"$log_fd"
   fi
-  # Preserve heredoc input for Python preflights launched in the background.
+  # Preserve heredoc input. Bash closes coprocess descriptors in background
+  # commands, so duplicate the pipe before handing it to GNU timeout.
   exec {input_fd}<&0
-  # Only timeout writes to watchdog_log. The child keeps both output streams
-  # in attempt_log, so a nested timeout cannot claim this watchdog expired.
+  watchdog_in=${WATCHDOG[1]}
+  exec {watchdog_fd}>&"$watchdog_in" {watchdog_in}>&-
+  printf '%s %s\n' "$monotonic_start" "${effective_timeout%s}" >&"$watchdog_fd"
   timeout --verbose --signal=TERM --kill-after="$test_kill_after" \
     "$effective_timeout" bash -c 'exec "$@" 2>&1' bash "$@" \
-    <&"$input_fd" >&"$log_fd" 2>"$watchdog_log" &
+    <&"$input_fd" >&"$log_fd" 2>&"$watchdog_fd" {watchdog_fd}>&- &
   active_pid=$!
-  exec {input_fd}<&-
+  preparing=0
+  exec {watchdog_fd}>&- {input_fd}<&-
+  if [[ -n "$attempts_dir" ]]; then
+    echo "$attempt" >"$attempts_dir/last-attempt"
+    echo "$test_label attempt $attempt logs: $FLAGCX_CI_LOG_DIR"
+  fi
+  if [[ -n "$attempt_context" ]]; then
+    printf '%s\n' "$timeout_record" >"$log_dir/timeout.log"
+  fi
+  echo "Starting $test_label (attempt $attempt/$max_attempts, timeout=$test_timeout, kill-after=$test_kill_after, effective-timeout=$effective_timeout, limit-source=$timeout_source)"
   if [[ "$diagnostics_after" != off ]]; then
     if diagnostic_delay=$(awk -v requested="$diagnostics_after" -v limit="${effective_timeout%s}" \
       'BEGIN { ceiling = limit * 0.75; print ((requested == "auto" || requested + 0 > ceiling) ? ceiling : requested + 0) }') &&
@@ -196,6 +256,9 @@ while ((attempt <= max_attempts)); do
   status=0
   wait "$active_pid" || status=$?
   cleanup_workload
+  expired=0
+  if wait "$watchdog_pid"; then expired=1; fi
+  watchdog_pid=
   cat "$watchdog_log" >&"$log_fd"
   exec {log_fd}>&-
   wait "$log_pid"
@@ -215,13 +278,11 @@ while ((attempt <= max_attempts)); do
     fi
     exit 0
   fi
-  if [[ ( "$status" == 124 || "$status" == 137 ) && -s "$watchdog_log" ]]; then
-    # GNU timeout also logs signals forwarded during cancellation. Leave a
-    # separate confirmation only after wait reports the watchdog exit status.
+  if [[ ( "$status" == 124 || "$status" == 137 ) && "$expired" == 1 ]]; then
     printf '%s\n' "$timeout_record" >"$log_dir/timeout-expired-$log_index.log" || echo "Could not save watchdog evidence" >&2
     echo "$test_label watchdog expired on attempt $attempt (effective-timeout=$effective_timeout, limit-source=$timeout_source, configured-timeout=$test_timeout)" >&2
   elif [[ "$status" == 124 || "$status" == 137 ]]; then
-    echo "$test_label command exited with status=$status; this invocation's watchdog did not expire" >&2
+    echo "$test_label command exited with status=$status; watchdog expiry not confirmed" >&2
   fi
   echo "$test_label attempt $attempt failed with exit=$status; log saved to $attempt_log" >&2
   if [[ -n "${FLAGCX_CI_ATTEMPT_FAILURE_HOOK:-}" ]]; then

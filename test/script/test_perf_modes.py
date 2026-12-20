@@ -24,11 +24,13 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github/scripts/ci"
 PLAN_ID = "a" * 64
-ADAPTOR_AND_PXN_OVERRIDES = {
+TRANSPORT_OVERRIDES = {
     "FLAGCX_DEVICE_ADAPTOR_PLUGIN": "unused-device.so",
     "FLAGCX_CCL_ADAPTOR_PLUGIN": "unused-ccl.so",
     "FLAGCX_NET_ADAPTOR_PLUGIN": "unused-net.so",
     "FLAGCX_PXN_DISABLE": "0",
+    "FLAGCX_IB_QPS_PER_CONNECTION": "2",
+    "FLAGCX_IB_SPLIT_DATA_ON_QPS": "1",
 }
 sys.path.insert(0, str(CI))
 import perf_plan as plan
@@ -697,7 +699,7 @@ done
                 plan.inventory("cuda", {"perf": invalid})
 
     def test_rank_env_and_platform_parameters(self):
-        polluted = dict(ADAPTOR_AND_PXN_OVERRIDES,
+        polluted = dict(TRANSPORT_OVERRIDES,
                         FLAGCX_CI_PERF_PLAN_ID="stale", FLAGCX_CI_PERF_INVOCATION_ID="bad",
                         FLAGCX_CI_PERF_OPERATION_KEY="wrong", FLAGCX_USE_HOST_COMM="1", FLAGCX_USE_HETERO_COMM="1",
                         FLAGCX_CI_EXPECT_ASYNC_POLICY="allow_not_supported",
@@ -729,7 +731,7 @@ done
                     self.assertIn("FLAGCX_CI_PERF_VARIANT=" + variant, args)
                     self.assertEqual(env.get("FLAGCX_CI_EXPECT_PEER_TRANSPORT"),
                                      "NET" if variant == "forced-net" else None)
-                    for var in (*ADAPTOR_AND_PXN_OVERRIDES, "FLAGCX_UNIRUNNER_ALGO", "FLAGCX_UNIRUNNER_NSLICES",
+                    for var in (*TRANSPORT_OVERRIDES, "FLAGCX_UNIRUNNER_ALGO", "FLAGCX_UNIRUNNER_NSLICES",
                                 "FLAGCX_HOSTID", "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL",
                                 "FLAGCX_CI_PXN_RANKS_PER_NODE", "FLAGCX_FORCE_NET_SOCKET"):
                         self.assertNotIn(var, env)
@@ -748,7 +750,7 @@ done
 
     def test_rank_cleans_late_mpi_overrides_before_exec(self):
         controls = {"FLAGCX_C2C_ALGO": "XML_INPUT", "FLAGCX_UNIRUNNER_ALGO": "7"}
-        late = dict(controls, **ADAPTOR_AND_PXN_OVERRIDES,
+        late = dict(controls, **TRANSPORT_OVERRIDES,
                     FLAGCX_CI_PERF_PLAN_ID="stale", FLAGCX_CI_PERF_INVOCATION_ID="bad",
                     FLAGCX_CI_PERF_OPERATION_KEY="wrong", FLAGCX_C2C_ALGO_EXPORT_PATH="/external", FLAGCX_C2C_FUTURE="1",
                     FLAGCX_UNIRUNNER_GROUPSIZE="1", FLAGCX_UNIRUNNER_NSLICES="40",
@@ -929,19 +931,115 @@ done
                 self.assertEqual(report["last_stage"], "measure")
                 self.assertEqual(report["last_bytes"], 134217728)
 
+    def test_watchdog_startup_counts_against_deadlines(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulate a second of observer initialization and another opening
+            # the log. Retries share the original absolute deadline.
+            (root / "sitecustomize.py").write_text("""import os, sys, time
+from pathlib import Path
+clock = Path("clock")
+time.time = lambda: float(clock.read_text())
+def advance():
+    clock.write_text(str(int(clock.read_text()) + 1))
+if sys.argv[-1].endswith(".log"):
+    advance()
+def on_open(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes)) and "watchdog-attempt-" in os.fsdecode(args[0]):
+        if Path("fail-init").exists():
+            raise OSError("simulated monitor log failure")
+        advance()
+sys.addaudithook(on_open)
+""")
+            env = dict(os.environ, PYTHONPATH=tmp,
+                       FLAGCX_CI_TEST_TIMEOUT="10s", FLAGCX_CI_TEST_MAX_ATTEMPTS="2",
+                       FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off",
+                       FLAGCX_CI_ATTEMPT_CONTEXT=plan.Invocation("cuda", "homo/default/reduce", PLAN_ID).label)
+
+            def run(label, *options, command=("touch", "ran")):
+                (root / "clock").write_text("100")
+                env["FLAGCX_CI_LOG_DIR"] = str(root / label)
+                return subprocess.run(["bash", str(CI / "run_with_timeout.sh"), *options, *command],
+                                      cwd=root, env=env, text=True, capture_output=True, timeout=10)
+
+            deadlines = {"mode": "MODE", "suite": "TEST", "workload": "WORKLOAD"}
+            for field in deadlines.values():
+                env[f"FLAGCX_CI_{field}_DEADLINE"] = "120"
+            for name, field in deadlines.items():
+                with self.subTest(source=name):
+                    env[f"FLAGCX_CI_{field}_DEADLINE"] = "101.5"
+                    proc = run(name)
+                    env[f"FLAGCX_CI_{field}_DEADLINE"] = "120"
+                    self.assertEqual(proc.returncode, 124, proc.stderr)
+                    self.assertFalse((root / "ran").exists())
+                    attempt, = (root / name).iterdir()
+                    marker, = attempt.iterdir()
+                    self.assertEqual(marker.name, "budget-exhausted-1.log")
+                    self.assertIn(f"source={name} ", marker.read_text())
+                    self.assertEqual(float(marker.read_text().split("checked_at=")[1].split()[0]), 102)
+
+            env["FLAGCX_CI_MODE_DEADLINE"] = "101"
+            context = env.pop("FLAGCX_CI_ATTEMPT_CONTEXT")
+            proc = run("manual", "--isolate-attempts", "isolated")
+            self.assertEqual(proc.returncode, 124, proc.stderr)
+            self.assertFalse((root / "isolated/last-attempt").exists())
+            self.assertFalse((root / "isolated/attempt-1").exists())
+
+            env["FLAGCX_CI_MODE_DEADLINE"] = "103"
+            proc = run("retry", "--isolate-attempts", "retries",
+                       command=("bash", "-c", "echo first-failure; exit 9"))
+            self.assertEqual(proc.returncode, 124, proc.stderr)
+            self.assertEqual((root / "retries/last-attempt").read_text().strip(), "1")
+            self.assertFalse((root / "retries/attempt-2").exists())
+            first, = (root / "retries/attempt-1").glob("*/attempt-1.log")
+            self.assertEqual(first.read_text().strip(), "first-failure")
+
+            env["FLAGCX_CI_ATTEMPT_CONTEXT"] = context
+            env["FLAGCX_CI_MODE_DEADLINE"] = "105"
+            (root / "fail-init").touch()
+            proc = run("failed")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((root / "ran").exists())
+            self.assertFalse(list((root / "failed").glob("*/*.log")))
+            (root / "fail-init").unlink()
+
+            proc = run("partial")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((root / "ran").exists())
+            log, = (root / "partial").glob("*/timeout.log")
+            self.assertIn("effective=3.000000s source=mode", log.read_text())
+            self.assertEqual(float(log.read_text().split("checked_at=")[1].split()[0]), 102)
+
     def test_wrapper_confirms_only_real_timeout_after_wait(self):
         reason = timeout_wrapper_unsupported()
         if reason:
             self.skipTest(reason)
-        for command, expired in (("exit 124", False), ("exit 137", False), ("exec sleep 8", True)):
+        # The timeout process is the group leader and the direct parent.
+        interrupt = """import os, signal, time
+pid = os.getppid()
+assert pid == os.getpgrp()
+signal.signal(signal.SIGTERM, lambda *_: os._exit(124))
+os.kill(pid, signal.SIGTERM)
+time.sleep(8)
+"""
+        for command, limit, code, expired in (
+            (["bash", "-c", "exit 124"], "5s", 124, False),
+            (["bash", "-c", "exit 137"], "5s", 137, False),
+            ([sys.executable, "-c", interrupt], "5s", 124, False),
+            (["sleep", "8"], "0.5s", 124, True),
+            (["bash", "-c", "trap '' TERM; exec sleep 8"], "0.5s", 137, True),
+        ):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
-                env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT="0.5s",
-                           FLAGCX_CI_TEST_KILL_AFTER="1s", FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off",
+                env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT=limit,
+                           FLAGCX_CI_TEST_KILL_AFTER="0.3s", FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off",
                            FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
                            FLAGCX_CI_ATTEMPT_CONTEXT=plan.Invocation("cuda", "homo/default/reduce", PLAN_ID).label)
-                result = subprocess.run(["bash", str(CI / "run_with_timeout.sh"), "bash", "-c", command],
+                result = subprocess.run(["bash", str(CI / "run_with_timeout.sh"), *command],
                                         env=env, capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 137 if command == "exit 137" else 124, result.stderr)
+                self.assertEqual(result.returncode, code, result.stderr)
                 attempt, = Path(tmp).iterdir()
                 marker = attempt / "timeout-expired-1.log"
                 self.assertEqual(marker.exists(), expired)
@@ -1006,7 +1104,7 @@ done
             command = args[args.index("python3"):]
             for name, value in (("FLAGCX_CLUSTER_SPLIT_LIST", "2"), ("FLAGCX_CI_PXN_RANKS_PER_NODE", "3"),
                                 ("FLAGCX_FORCE_NET_SOCKET", "1"), ("FLAGCX_IB_DISABLE", "1"),
-                                *ADAPTOR_AND_PXN_OVERRIDES.items()):
+                                *TRANSPORT_OVERRIDES.items()):
                 with self.subTest(name=name):
                     injected = dict(env, CONFIG_OVERRIDE=name, OVERRIDE_VALUE=value)
                     proc = subprocess.run(command, env=injected, text=True, capture_output=True)
@@ -1207,16 +1305,18 @@ done
             key = "homo/default/sendrecv"
             case = plan.inventory("cuda", {})[key]
             _, env = run_perf.invocation("cuda", key, case, root, binary, PLAN_ID)
-            env.update(ASYNC_FAULT="pending", FLAGCX_CI_TEST_TIMEOUT="0.5s",
+            # Allow the newly compiled fixture to start before timing out the stuck query.
+            limit = 2
+            env.update(ASYNC_FAULT="pending", FLAGCX_CI_TEST_TIMEOUT=f"{limit}s",
                        FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off", FLAGCX_CI_TEST_KILL_AFTER="1s")
             proc = subprocess.run(["bash", str(CI / "run_with_timeout.sh"), str(binary)],
                                   env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 124, proc.stderr)
             info, expired = run_perf.inspect_execution_evidence(
-                root, dict(plan.timeout_policy("cuda"), invocation_seconds=.5, mpi_kill_after_seconds=1),
+                root, dict(plan.timeout_policy("cuda"), invocation_seconds=limit, mpi_kill_after_seconds=1),
                 invocation=plan.Invocation("cuda", key, PLAN_ID))
             self.assertTrue(expired)
-            self.assertEqual(info["last_stage"], "async-check")
+            self.assertEqual(info.get("last_stage"), "async-check", proc.stdout + proc.stderr)
             self.assertEqual((root / "rank-2.jsonl").read_text(), "")
 
     def test_local_plans_have_independent_identities(self):
