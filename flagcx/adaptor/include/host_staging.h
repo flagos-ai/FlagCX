@@ -1,6 +1,7 @@
 #pragma once
 
 #include <climits>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -82,6 +83,14 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
                                                 hostStagingGroup &group,
                                                 size_t size, int stageKind,
                                                 void **buff) {
+  // The staging API carries bytes, so the next operation may use any scalar.
+  constexpr size_t alignment =
+      alignof(double) > alignof(uint64_t) ? alignof(double) : alignof(uint64_t);
+  // Some std::align implementations add the padding to size before checking.
+  if (size > SIZE_MAX - (alignment - 1))
+    return flagcxInvalidArgument;
+  const size_t required = size + (alignment - 1);
+
   if (!pool) {
     pool = new (std::nothrow) hostStagingPool;
     if (!pool)
@@ -89,10 +98,22 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
   }
   auto &buffers =
       stageKind == flagcxHostStageSend ? pool->sendBuffers : pool->recvBuffers;
+  size_t offset = 0;
+  auto fits = [&](stagedBuffer_t buffer, size_t capacity) {
+    if (buffer->offset > capacity)
+      return false;
+    size_t space = capacity - buffer->offset;
+    void *ptr = static_cast<char *>(buffer->buffer) + buffer->offset;
+    if (size && !std::align(alignment, size, ptr, space))
+      return false;
+    offset = capacity - space;
+    return true;
+  };
+
   stagedBuffer_t entry = nullptr;
   for (auto *candidate : buffers) {
     // Zero capacity marks a failed allocation kept only for cleanup.
-    if (candidate->size && candidate->size - candidate->offset >= size) {
+    if (candidate->size && fits(candidate, candidate->size)) {
       entry = candidate;
       break;
     }
@@ -121,8 +142,9 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
     size_t capacity = 4096;
     while (capacity < size && capacity <= SIZE_MAX / 2)
       capacity *= 2;
-    if (capacity < size)
-      capacity = size;
+    // Leave room for initial padding even on an unaligned host allocation.
+    if (capacity < required)
+      capacity = required;
     flagcxResult_t status;
     try {
       status = deviceAdaptor->deviceMalloc(&entry->buffer, capacity,
@@ -132,7 +154,7 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
     } catch (...) {
       status = flagcxInternalError;
     }
-    if (status != flagcxSuccess || !entry->buffer) {
+    if (status != flagcxSuccess || !entry->buffer || !fits(entry, capacity)) {
       if (status == flagcxSuccess)
         status = flagcxSystemError;
       if (entry->buffer) {
@@ -151,11 +173,11 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
     entry->size = capacity;
   }
 
-  *buff = static_cast<char *>(entry->buffer) + entry->offset;
+  *buff = static_cast<char *>(entry->buffer) + offset;
   // HostRunner defers grouped receive copies until the outer group closes.
   if (stageKind == flagcxHostStageRecv && group.depth) {
     group.track(pool);
-    entry->offset += size;
+    entry->offset = offset + size;
   }
   return flagcxSuccess;
 }
