@@ -23,12 +23,20 @@ command = pathlib.Path(sys.argv[0]).name
 with (root / 'calls.jsonl').open('a') as log:
     log.write(json.dumps([command, *sys.argv[1:]]) + '\\n')
 if command == 'sleep':
+    if os.environ.get('CANCEL_STAGE') == 'backoff':
+        os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']), signal.SIGINT)
+        time.sleep(2)
+        print('backoff completed', flush=True)
     sys.exit(0)
 if command == 'timeout':
     arguments = sys.argv[1:]
     if arguments[-3:-1] == ['docker', 'pull']:
         docker = pathlib.Path(sys.argv[0]).with_name('docker')
         result = subprocess.run([str(docker), *arguments[-2:]])
+        if os.environ.get('CANCEL_STAGE') == 'pull':
+            os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']), signal.SIGTERM)
+            time.sleep(2)
+            print('pull completed', flush=True)
         counter = root / 'timeout-pull-count'
         attempt = int(counter.read_text()) if counter.exists() else 0
         counter.write_text(str(attempt + 1))
@@ -76,6 +84,10 @@ elif sys.argv[1:3] == ['container', 'run']:
         # The direct parent is GNU timeout, not the container launcher.
         os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']),
                 getattr(signal, 'SIG' + os.environ['WORKLOAD_SIGNAL']))
+        # Keep running until the parent actually forwards cancellation.
+        if os.getenv('KEEP_RUNNING'):
+            time.sleep(2)
+            print("workload finished after cancellation", flush=True)
     sys.exit(int(os.environ['WORKLOAD_STATUS']))
 elif sys.argv[1] == 'run':
     sys.exit(int(os.environ['RESTORE_STATUS']))
@@ -415,10 +427,26 @@ class HardwareContainerPullTest(unittest.TestCase):
                 self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
                 self.assertNotIn("watchdog expired", result.stderr)
 
+    def test_cancelled_pull_and_backoff_stop_before_container(self):
+        for stage, status in (("pull", 143), ("backoff", 130)):
+            with self.subTest(stage=stage):
+                result, calls, logs, _ = self.run_container(
+                    [REGISTRY_TIMEOUT], environment_overrides={"CANCEL_STAGE": stage})
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn(stage + " completed", result.stdout + "".join(logs.values()))
+                self.assertEqual(sum(c[:2] == ["docker", "pull"] for c in calls), 1)
+                self.assertFalse(any(c[:3] == ["docker", "container", "run"] for c in calls))
+                self.assertFalse(any(c[:2] == ["docker", "run"] for c in calls))
+
     def test_cancelled_manual_perf_does_not_retry(self):
         result, calls, _, _ = self.run_container(
-            workload="perf", workload_signal="TERM", environment_overrides={"FLAGCX_CI_TEST_MAX_ATTEMPTS": "2"})
+            workload="perf", workload_signal="TERM", workload_status=7,
+            environment_overrides={"FLAGCX_CI_TEST_MAX_ATTEMPTS": "2", "KEEP_RUNNING": "1",
+                                   "FLAGCX_CI_TEST_KILL_AFTER": "0.5s"})
         self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertNotIn("workload finished after cancellation", result.stdout)
+        self.assertNotIn("retrying once", result.stderr)
+        self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
         self.assertEqual(sum(c[:3] == ["docker", "container", "run"] for c in calls), 1)
 
     def test_workspace_and_ancestor_log_roots_are_rejected(self):

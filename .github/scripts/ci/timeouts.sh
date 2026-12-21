@@ -31,6 +31,53 @@ export FLAGCX_CI_PERF_TIMEOUT FLAGCX_CI_PERF_MODE_BUDGET
 export FLAGCX_CI_MPI_KILL_AFTER FLAGCX_CI_TEST_KILL_AFTER
 export FLAGCX_CI_RUNNER_PER_TEST_TIMEOUT FLAGCX_CI_RUNNER_STAGE_BUDGET
 
+# Bash defers traps while waiting for a foreground command. Callers that
+# own a watchdog install flagcx_ci_cancel_child for INT/TERM and use wait
+# so that even a signal sent only to the parent reaches the watchdog.
+flagcx_ci_child_pid=
+flagcx_ci_cancel_child() {
+  trap '' INT TERM
+  # coproc publishes COPROC_PID before the assignment from $!. Closing
+  # its input prevents launch even if the child has yet to reset traps.
+  flagcx_ci_child_pid=${flagcx_ci_child_pid:-${COPROC_PID:-}}
+  if [[ -n "${COPROC[1]:-}" ]]; then
+    local input=${COPROC[1]}
+    exec {input}>&-
+  fi
+  if [[ -n "$flagcx_ci_child_pid" ]]; then
+    # Async children may ignore INT. Always request TERM, preserving
+    # the first signal's status in the parent, and reap before EXIT.
+    kill -TERM "$flagcx_ci_child_pid" 2>/dev/null || true
+    wait "$flagcx_ci_child_pid" 2>/dev/null || true
+    flagcx_ci_child_pid=
+  fi
+  exit "$1"
+}
+
+flagcx_ci_wait_for_start() {
+  local input_fd=$1 output_fd=$2 start
+  shift 2
+  echo ready
+  read -r start && [[ "$start" == start ]] || exit 143
+  exec "$@" <&"$input_fd" >&"$output_fd" {input_fd}<&- {output_fd}>&-
+}
+
+flagcx_ci_run_interruptible() {
+  local child_status=0 ready input_fd output_fd
+  exec {input_fd}<&0 {output_fd}>&1
+  coproc flagcx_ci_wait_for_start "$input_fd" "$output_fd" "$@"
+  flagcx_ci_child_pid=$!
+  exec {input_fd}<&- {output_fd}>&-
+  if read -r ready <&"${COPROC[0]}" && [[ "$ready" == ready ]]; then
+    echo start >&"${COPROC[1]}"
+  else
+    flagcx_ci_cancel_child 1
+  fi
+  wait "$flagcx_ci_child_pid" || child_status=$?
+  flagcx_ci_child_pid=
+  return "$child_status"
+}
+
 flagcx_ci_workload_limit() {
   local limit=60m
   case "$1" in

@@ -62,9 +62,12 @@ printf '[  PASSED  ] 1 test.\\n'
             self.skipTest(reason)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # Exit as soon as the default sampler has run. A missing sampler
+            # must still fail the test via the real watchdog.
             result = subprocess.run(
-                ["bash", str(CI / "run_with_timeout.sh"), "bash", "-c", "sleep 1.4; exit 19"],
-                env={**os.environ, "FLAGCX_CI_TEST_TIMEOUT": "1.6s",
+                ["bash", str(CI / "run_with_timeout.sh"), "bash", "-c",
+                 'until compgen -G "$FLAGCX_CI_LOG_DIR/*/*-stacks.log" >/dev/null; do sleep 0.05; done; exit 19'],
+                env={**os.environ, "FLAGCX_CI_TEST_TIMEOUT": "4s",
                      "FLAGCX_CI_TEST_MAX_ATTEMPTS": "1",
                      "FLAGCX_CI_TEST_KILL_AFTER": "0.1s", "FLAGCX_CI_LOG_DIR": str(root / "logs")},
                 capture_output=True, text=True, timeout=10)

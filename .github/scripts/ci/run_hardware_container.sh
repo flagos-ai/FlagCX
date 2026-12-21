@@ -192,8 +192,8 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'flagcx_ci_cancel_child 130' INT
+trap 'flagcx_ci_cancel_child 143' TERM
 
 pull_image() {
   local attempt pull_log pull_timeout status
@@ -209,7 +209,8 @@ pull_image() {
         "$attempt" "$status" >> "$summary_file"
       return "$status"
     fi
-    if timeout --signal=TERM --kill-after=10s "$pull_timeout" docker pull "$image" >"$pull_log" 2>&1; then
+    if flagcx_ci_run_interruptible timeout --signal=TERM --kill-after=10s "$pull_timeout" \
+        docker pull "$image" >"$pull_log" 2>&1; then
       cat "$pull_log"
       printf -- '- **Image pull:** succeeded on attempt %s/3\n' "$attempt" >> "$summary_file"
       return 0
@@ -242,7 +243,7 @@ pull_image() {
       return 124
     fi
     echo "::warning::Image pull attempt $attempt/3 failed; retrying in $retry_delay seconds. Log: $pull_log" >&2
-    sleep "$retry_delay"
+    flagcx_ci_run_interruptible sleep "$retry_delay"
   done
 }
 
@@ -256,7 +257,7 @@ pull_image
 if [[ "$platform" == "ascend" ]]; then
   exec 9>/var/lock/flagcx-ascend-ci.lock
   lock_timeout=$(flagcx_ci_limit_timeout "$workload_timeout")
-  flock --exclusive --wait "${lock_timeout%s}" 9
+  flagcx_ci_run_interruptible flock --exclusive --wait "${lock_timeout%s}" 9
   if [[ "$workload" == "perf" ]]; then
     bash "$script_dir/ascend_rdma_host_inventory.sh" | \
       tee "$log_dir/ascend-rdma-host-inventory.log"
@@ -265,7 +266,7 @@ fi
 
 workload_attempted=1
 FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform container" \
-  bash "$script_dir/run_with_timeout.sh" "${container_command[@]}" \
+  flagcx_ci_run_interruptible bash "$script_dir/run_with_timeout.sh" "${container_command[@]}" \
   --name "$container_name" \
   "${docker_args[@]}" \
   --user=root \

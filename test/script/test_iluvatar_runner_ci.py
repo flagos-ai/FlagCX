@@ -195,7 +195,9 @@ esac
                 env={**os.environ, "BASH_ENV": "", "COMMAND_LOG": str(root / "calls"),
                      "FLAGCX_CI_MPIRUN": str(launcher),
                      "FLAGCX_CI_LOG_DIR": str(root / "logs"),
-                     "FLAGCX_CI_RUNNER_SENDRECV_TIMEOUT": "0.4s",
+                     # Allow the Python stack collector to start on busy hosts.
+                     # The fake SendRecv sleeps for 10s and must still time out.
+                     "FLAGCX_CI_RUNNER_SENDRECV_TIMEOUT": "2s",
                      "FLAGCX_CI_RUNNER_DIAGNOSTICS_AFTER": "0.03"},
                 capture_output=True, text=True, timeout=15,
             )

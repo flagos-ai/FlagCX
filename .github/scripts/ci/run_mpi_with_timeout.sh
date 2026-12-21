@@ -102,12 +102,14 @@ if ((require_lifecycle || experimental_index >= 0)); then
     exit "$permission_status"
   }
   trap publish_lifecycle_xml EXIT
+  trap 'flagcx_ci_cancel_child 130' INT
+  trap 'flagcx_ci_cancel_child 143' TERM
   status=0
   FLAGCX_CI_TEST_TIMEOUT="$mpi_timeout" \
     FLAGCX_CI_TEST_KILL_AFTER="$mpi_kill_after" \
     FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-}}" \
     FLAGCX_CI_TEST_LABEL="$mpi_label" \
-    "$test_runner" --defer-retry-report "$retry_report" \
+    flagcx_ci_run_interruptible "$test_runner" --defer-retry-report "$retry_report" \
       bash "$script_dir/run_gtest_rank_xml.sh" --launch \
       "$result_dir" "$runner_index" "$mpi_launcher" "${args[@]}" || status=$?
   # run_with_timeout.sh allows at most one retry. Select by launch, never by
@@ -125,7 +127,7 @@ if ((require_lifecycle || experimental_index >= 0)); then
     echo "$mpi_label: expected $np $report_type XML reports in $attempt_dir" >&2
     if ((status == 0)); then status=1; fi
   else
-    python3 "$script_dir/check_required_gtests.py" \
+    flagcx_ci_run_interruptible python3 "$script_dir/check_required_gtests.py" \
       "${required_cases[@]}" "${xml[@]}" || {
         if ((status == 0)); then status=1; fi
       }
