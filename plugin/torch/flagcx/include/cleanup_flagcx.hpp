@@ -2,6 +2,7 @@
 #include "flagcx.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <functional>
 #include <list>
@@ -76,10 +77,11 @@ public:
 #ifdef FLAGCX_TEST_LIFECYCLE
   inline static std::atomic<bool> failNextBackendRetention{false};
 #endif
+  using Clock = std::chrono::steady_clock;
   struct flagcxBackendCleanupEntry {
     const void *owner;
-    std::function<flagcxResult_t()> drainGroup;
-    std::function<flagcxResult_t()> release;
+    std::function<flagcxResult_t(Clock::time_point)> drainGroup;
+    std::function<flagcxResult_t(Clock::time_point)> release;
     // Owned by the state captured by both callbacks. Set only after join.
     const std::atomic<bool> *quarantined = nullptr;
     bool isolated() const { return quarantined && quarantined->load(); }
@@ -112,19 +114,26 @@ public:
       // An open group blocks finalize for every communicator on this thread.
       // Close just that boundary before ordered destruction. A live owner
       // outside this snapshot must finish its own shutdown first.
-      if (flagcxPendingGroupOwner) {
+      // Pre-draining the submitting thread's group and retiring that same
+      // backend later in this pass share one budget.
+      const auto *groupOwner = flagcxPendingGroupOwner;
+      const auto started = Clock::now();
+      if (groupOwner) {
         auto owner =
             std::find_if(work.begin(), work.end(), [](const auto &entry) {
               return entry.owner == flagcxPendingGroupOwner;
             });
-        first = owner == work.end() ? flagcxInProgress : owner->drainGroup();
+        first =
+            owner == work.end() ? flagcxInProgress : owner->drainGroup(started);
       }
       while (first == flagcxSuccess && !work.empty()) {
         if (flagcxPendingGroupOwner) {
           first = flagcxInProgress;
           break;
         }
-        first = work.front().release();
+        auto &entry = work.front();
+        first =
+            entry.release(entry.owner == groupOwner ? started : Clock::now());
         if (first == flagcxSuccess)
           work.pop_front();
       }

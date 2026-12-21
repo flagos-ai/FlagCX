@@ -46,8 +46,6 @@
 
 namespace c10d {
 
-using FlagcxDeadline = std::chrono::steady_clock::time_point;
-
 constexpr const char *FLAGCX_BACKEND_NAME = "flagcx";
 
 // Work and shutdown share submission admission and native-handle lifetime.
@@ -113,6 +111,7 @@ private:
     future_.reset();
     outputs_.clear();
   }
+  bool isP2PAggregate_ = false;
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void(FlagcxDeadline)> submitPrefix_;
@@ -122,6 +121,9 @@ private:
 };
 
 class flagcxBackend : public Backend {
+  static constexpr std::chrono::milliseconds kDefaultTimeout{
+      std::chrono::minutes(30)};
+
 public:
 // TODO: check with all vendors to make sure their torch implementation support
 // backend options
@@ -152,10 +154,12 @@ public:
 
   explicit flagcxBackend(
       const c10::intrusive_ptr<::c10d::Store> &store, int rank = -1,
-      int size = -1, c10::intrusive_ptr<Options> options = Options::create());
+      int size = -1, c10::intrusive_ptr<Options> options = Options::create(),
+      std::chrono::milliseconds timeout = kDefaultTimeout);
 #else
   explicit flagcxBackend(const c10::intrusive_ptr<::c10d::Store> &store,
-                         int rank = -1, int size = -1);
+                         int rank = -1, int size = -1,
+                         std::chrono::milliseconds timeout = kDefaultTimeout);
 #endif
 
   ~flagcxBackend() override;
@@ -432,7 +436,9 @@ protected:
     std::vector<at::Tensor> submittedViews;
   };
   std::vector<GroupedChild> groupedChildren_;
-  void resetCoalescing(bool fenceAcceptedPrefix = false) noexcept;
+  void
+  resetCoalescing(bool fenceAcceptedPrefix = false,
+                  FlagcxDeadline deadline = FlagcxDeadline::max()) noexcept;
   void checkCoalescingOwner() const;
   class ChildGuard {
   public:
@@ -462,8 +468,9 @@ protected:
   void beginP2PBatch(ChildGuard &child);
   void abortSubmittedGroup(bool &open,
                            std::optional<inflightTensorIter> &pending,
-                           bool fenceAcceptedPrefix) noexcept;
-  std::chrono::milliseconds timeout_{std::chrono::minutes(30)};
+                           bool fenceAcceptedPrefix,
+                           FlagcxDeadline deadline) noexcept;
+  const std::chrono::milliseconds timeout_;
 
   struct heteroCoalesceCtx {
     bool active = false;
@@ -473,7 +480,8 @@ protected:
   heteroCoalesceCtx heteroCoalesce_;
   std::optional<inflightTensorIter> p2pBatch_;
   inflightTensorIter
-  prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot);
+  prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot,
+                     std::chrono::milliseconds opTimeout = kUnsetTimeout);
   void checkSubmissionHealthy();
   void finishTensorBatch(inflightTensorIter batch, bool force = false);
   void finishTensorBatchOnError(inflightTensorIter batch,
@@ -481,7 +489,8 @@ protected:
   class retainedTensorBatch {
   public:
     retainedTensorBatch(flagcxBackend &backend,
-                        const std::shared_ptr<flagcxStreamSlot> &slot);
+                        const std::shared_ptr<flagcxStreamSlot> &slot,
+                        std::chrono::milliseconds opTimeout = kUnsetTimeout);
     ~retainedTensorBatch() noexcept;
     retainedTensorBatch(const retainedTensorBatch &) = delete;
     retainedTensorBatch &operator=(const retainedTensorBatch &) = delete;

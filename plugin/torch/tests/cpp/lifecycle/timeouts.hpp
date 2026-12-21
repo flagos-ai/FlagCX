@@ -4,6 +4,47 @@
 
 void testUnlimitedPgTimeout(const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
+  // Inspect the submitted deadline without shortening the PG shutdown budget.
+  struct Access : flagcxBackend {
+    using flagcxBackend::flagcxBackend;
+    auto pendingState() {
+      std::lock_guard<std::mutex> lock(watchdog_->mutex);
+      assert(watchdog_->batches.size() == 1);
+      return watchdog_->batches.front().state;
+    }
+  };
+  for (int order : {0, 1, 2}) {
+    auto pg = c10::make_intrusive<Access>(store, 0, 1);
+    std::vector<at::Tensor> values{tensor()};
+    ready = false;
+    if (order)
+      pg->startCoalescing();
+    if (order == 1)
+      pg->allreduce(values);
+    BarrierOptions opts;
+    opts.timeout = order ? std::chrono::seconds(30) : std::chrono::hours(1);
+    const auto before = std::chrono::steady_clock::now();
+    auto work = pg->barrier(opts);
+    const auto after = std::chrono::steady_clock::now();
+    if (order) {
+      pg->allreduce(values);
+      work = pg->endCoalescing();
+    }
+    auto state = pg->pendingState();
+    const auto deadline = state->deadline();
+    assert(deadline >= before + opts.timeout &&
+           deadline <= after + opts.timeout);
+    assert(!work->isCompleted());
+    if (order) {
+      state->tightenDeadline(std::chrono::steady_clock::now());
+      assert(work->isCompleted() && work->exception());
+    }
+    ready = true;
+    if (!order)
+      assert(work->wait());
+    pg->shutdown();
+    assert(bool(work->exception()) == bool(order));
+  }
   for (int pgMs : {0, -1}) {
     auto backend = backendWithTimeout(store, pgMs);
     auto pg = static_cast<flagcxBackend *>(backend.get());
@@ -145,11 +186,11 @@ void testCleanupRetryOrder() {
   flagcxPendingBackendCleanup registry;
   std::vector<int> calls;
   bool pending = true;
-  registry.retainBackend({nullptr, {}, [&] {
+  registry.retainBackend({nullptr, {}, [&](auto) {
                             calls.push_back(1);
                             return pending ? flagcxInProgress : flagcxSuccess;
                           }});
-  registry.retainBackend({nullptr, {}, [&] {
+  registry.retainBackend({nullptr, {}, [&](auto) {
                             calls.push_back(2);
                             return flagcxSuccess;
                           }});

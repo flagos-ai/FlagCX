@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fixture.hpp"
+#include <c10/util/ScopeExit.h>
 
 // A fresh process runs the actual extension binding against the mock SDK.
 extern "C" PyObject *PyInit__C();
@@ -210,6 +211,21 @@ void testPythonGroupedRegistrations() {
     scope["source"] = py::cast(input);
     input = at::Tensor();
     scope["pair"] = py::bool_(!hetero);
+    scope["wait_on_stream"] = py::cpp_function(
+        [](py::function wait, py::object result, c10::StreamId stream) {
+          std::vector<EventUse> uses;
+          const auto previous = std::exchange(currentStream, stream);
+          eventTrace = &uses;
+          auto restore = c10::make_scope_exit([&] {
+            eventTrace = nullptr;
+            currentStream = previous;
+          });
+          wait(result);
+          assert(!ready && !uses.empty() && !uses.back().record &&
+                 uses.back().stream == stream);
+          return reinterpret_cast<uintptr_t>(uses.back().event);
+        });
+    scope["set_ready"] = py::cpp_function([](bool value) { ready = value; });
     scope["invalid"] = py::cast(fakeTensor({4}, at::kShort, tensor().device()));
     scope["dest"] = py::cast(tensor());
     py::exec(R"PY(
@@ -324,6 +340,16 @@ if hasattr(ops, "batch_p2p_ops"):
             ops.wait_tensor(sent)
             ops.wait_tensor(source)
             assert c10d._get_work_registry_size() == before
+            set_ready(False)
+            try:
+                x, y = ops.batch_p2p_ops(
+                    ["irecv", "irecv"], [0, 0], [0, 0], [source, dest], name)
+                first = wait_on_stream(ops.wait_tensor, x, 41)
+                assert c10d._get_work_registry_size() > before
+                assert wait_on_stream(ops.wait_tensor, y, 42) == first
+                assert c10d._get_work_registry_size() == before
+            finally:
+                set_ready(True)
     finally:
         c10d._unregister_process_group(name)
 )PY",

@@ -533,6 +533,7 @@ struct Comm {
   void *activeDevMems, *internalBuffers;
   DevComm *devNetCommHandle, *pendingDevCommCleanup, *activeDevComms;
   DevComm *retiredDevComms;
+  struct { bool managed, active, postPending, ownerPending; } closeProgress;
 };
 typedef Comm *flagcxComm_t;
 // Match the production macro: InProgress needs an explicit return check.
@@ -622,7 +623,8 @@ flagcxResult_t flagcxCommAgreeIpcClose(Comm *, flagcxResult_t local) {
 }
 flagcxResult_t flagcxHeteroCommRollbackInit(Hetero **) { return flagcxSuccess; }
 flagcxResult_t flagcxCommCatalogNativeOwners(Comm *) { return flagcxSuccess; }
-""" + function(source, "flagcxCommFinalizeInternal") + "\n" + function(
+""" + function(source, "flagcxCommRunClosePhases") + "\n" + function(
+            source, "flagcxCommFinalizeInternal") + "\n" + function(
             source, "flagcxCommRollbackInit") + r"""
 flagcxResult_t drainBeforeDestroy(Comm *comm, DevComm *devComm) {
 """ + admission + r"""

@@ -33,6 +33,20 @@ struct flagcxGroupWait *flagcxGroupWaitBegin(struct flagcxGroupWait *wait,
                                              uint64_t budgetNs);
 void flagcxGroupWaitEnd(struct flagcxGroupWait *previous);
 
+// Internal Torch cleanup. All peers of a communicator must use this path.
+// InProgress retains the handle and its current close agreement for retry.
+// Only a broken close exchange sets error. An SDK can return the same
+// status without invalidating the agreement protocol.
+struct flagcxCloseStepInfo {
+  flagcxResult_t error;
+  int rank, phase;
+  bool afterLocal;
+  uint64_t round;
+  bool advanced; // A phase, ring hop or partial frame advanced.
+};
+flagcxResult_t flagcxCommDestroyStep(flagcxComm_t comm,
+                                     struct flagcxCloseStepInfo *step);
+
 #ifdef __cplusplus
 } // extern "C"
 

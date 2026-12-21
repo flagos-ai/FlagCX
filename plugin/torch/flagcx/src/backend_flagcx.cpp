@@ -390,7 +390,11 @@ private:
 // A nonpositive PG timeout leaves only the caller's explicit deadline.
 FlagcxDeadline flagcxDeadline(FlagcxDeadline start,
                               std::chrono::milliseconds timeout) {
-  return timeout.count() > 0 ? start + timeout : FlagcxDeadline::max();
+  if (timeout.count() <= 0 ||
+      timeout > std::chrono::duration_cast<std::chrono::milliseconds>(
+                    FlagcxDeadline::max() - start))
+    return FlagcxDeadline::max();
+  return start + timeout;
 }
 
 flagcxResult_t queryFlagcxSubmission(flagcxComm_t comm) {
@@ -601,11 +605,16 @@ void flagcxWork::synchronizeUntil(FlagcxDeadline deadline, bool hostWait) {
   unregisterGraphWorks();
 }
 void flagcxWork::unregisterGraphWorks() {
-  if (graphInput_)
-    c10d::unregister_work(
-        c10::intrusive_ptr<Work>::unsafe_reclaim_from_nonowning(this));
-  else
-    Work::synchronize();
+  // Functional batch_p2p_ops registers this aggregate on every result.
+  // wait_tensor already popped the current storage. A stream wait orders
+  // only that consumer, so leave the other results for their own waits.
+  if (!isP2PAggregate_ || state_->status() != flagcxExecutionResult::Pending) {
+    if (graphInput_)
+      c10d::unregister_work(
+          c10::intrusive_ptr<Work>::unsafe_reclaim_from_nonowning(this));
+    else
+      Work::synchronize();
+  }
   // Never pop unrelated Works registered on the same storage.
   for (const auto &weak : registeredChildren_) {
     if (auto child = weak.lock())
@@ -615,8 +624,7 @@ void flagcxWork::unregisterGraphWorks() {
 bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   const auto waitStarted = std::chrono::steady_clock::now();
   const auto deadline =
-      std::min(flagcxDeadline(state_->started, state_->timeout),
-               flagcxDeadline(waitStarted, timeout));
+      std::min(state_->deadline(), flagcxDeadline(waitStarted, timeout));
   const bool hostWait = timeout.count() > 0 || isBarrierOp_ || blockingWait_;
   synchronizeUntil(deadline, hostWait);
   if (hostWait) {
@@ -645,15 +653,18 @@ c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 flagcxBackend::flagcxBackend(const c10::intrusive_ptr<::c10d::Store> &store,
                              int rank, int size,
-                             c10::intrusive_ptr<Options> options)
+                             c10::intrusive_ptr<Options> options,
+                             std::chrono::milliseconds timeout)
     : Backend(rank, size), store_(store),
-      options_(options == nullptr ? Options::create() : std::move(options)) {
+      options_(options == nullptr ? Options::create() : std::move(options)),
+      timeout_(timeout) {
   initializeBackend();
 }
 #else
 flagcxBackend::flagcxBackend(const c10::intrusive_ptr<::c10d::Store> &store,
-                             int rank, int size)
-    : Backend(rank, size), store_(store) {
+                             int rank, int size,
+                             std::chrono::milliseconds timeout)
+    : Backend(rank, size), store_(store), timeout_(timeout) {
   initializeBackend();
 }
 #endif
@@ -697,8 +708,16 @@ struct flagcxBackend::ShutdownState {
       return;
     try {
       flagcxPendingBackendCleanup::instance().retainBackend(
-          {state.get(), [state] { return state->retryGroupClose(); },
-           [state] { return state->releaseAndNotify(); }, &state->quarantined});
+          {state.get(),
+           [state](auto start) {
+             return state->retryGroupClose(
+                 flagcxDeadline(start, state->timeout));
+           },
+           [state](auto start) {
+             return state->releaseAndNotify(
+                 flagcxDeadline(start, state->timeout));
+           },
+           &state->quarantined});
     } catch (...) {
       // A concurrent explicit shutdown may still finish successfully.
       std::atomic_store(&state->emergencyOwner, state);
@@ -733,7 +752,15 @@ struct flagcxBackend::ShutdownState {
   // own storage, so it must never receive a recovery fence or be replayed.
   bool groupDetached = false;
   std::atomic<bool> quarantined{false};
-  const char *isolationMessage() const {
+  flagcxCloseStepInfo closeFailure{};
+  std::string isolationMessage() const {
+    if (closeFailure.error != flagcxSuccess)
+      return c10::str("FlagCX isolated a failed close agreement on rank ",
+                      closeFailure.rank, ", phase ", closeFailure.phase,
+                      closeFailure.afterLocal ? " after" : " before",
+                      " local cleanup, round ", closeFailure.round, ", error ",
+                      static_cast<int>(closeFailure.error),
+                      ". Resources retained until process exit.");
     return groupDetached
                ? "FlagCX isolated a failed host transport. Its resources "
                  "will be retained until process exit."
@@ -749,7 +776,7 @@ struct flagcxBackend::ShutdownState {
   }
 
   // Both callers have joined the watchdog before any owner can leave retry.
-  flagcxResult_t drainGroup() {
+  flagcxResult_t drainGroup(FlagcxDeadline deadline) {
     if (groupDetached) {
       quarantined = true;
       return flagcxRemoteError;
@@ -761,10 +788,13 @@ struct flagcxBackend::ShutdownState {
                                              std::try_to_lock);
       if (!lock)
         return flagcxInProgress;
-      // A cleanup pass gets one bounded attempt on the submitting thread.
+      // Do not extend the existing per-call Core lock cap to the full PG
+      // timeout. A transport timeout can permanently invalidate a Gloo buffer.
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
+        return flagcxInProgress;
       flagcxGroupClose close(pendingGroupClose,
-                             std::chrono::steady_clock::now() +
-                                 std::chrono::seconds(1));
+                             std::min(deadline, now + std::chrono::seconds(1)));
       const auto result = close.attempt();
       if (close.detached()) {
         detachGroup();
@@ -788,6 +818,8 @@ struct flagcxBackend::ShutdownState {
       }
     }
     if (pendingSubmission) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        return flagcxInProgress;
       // A retry must not restart the full PG deadline or replay GroupEnd.
       auto result = queryFlagcxSubmission(pendingSubmission);
       if (result == flagcxInProgress)
@@ -835,38 +867,37 @@ struct flagcxBackend::ShutdownState {
   flagcxPairComms pairs;
   std::map<CommKey, CommunicationStream> communicationStreams;
   std::list<inflightTensorBatch> batches;
-  std::mutex drainMutex;
+  std::timed_mutex drainMutex;
   std::chrono::milliseconds timeout{};
   std::shared_ptr<WatchdogState> watchdog;
   std::thread thread;
 
   // Called under drainMutex, never on this PG's watchdog.
-  bool joinWatchdog() {
+  bool joinWatchdog(FlagcxDeadline deadline) {
     if (!thread.joinable())
       return true;
     std::unique_lock<std::mutex> lock(watchdog->mutex);
     const auto exited = [&] { return watchdog->exited; };
-    if (timeout.count() <= 0)
-      watchdog->cv.wait(lock, exited);
-    else if (!watchdog->cv.wait_for(lock, timeout, exited))
+    if (!watchdog->cv.wait_until(lock, deadline, exited))
       return false;
     lock.unlock();
     thread.join();
     return true;
   }
 
-  flagcxResult_t retryGroupClose() {
+  flagcxResult_t retryGroupClose(FlagcxDeadline deadline) {
     if (currentWatchdog || flagcxPendingGroupOwner != this)
       return flagcxInProgress;
-    std::lock_guard<std::mutex> drain(drainMutex);
-    if (!joinWatchdog())
+    std::unique_lock<std::timed_mutex> drain(drainMutex, std::defer_lock);
+    if (!drain.try_lock_until(deadline) || !joinWatchdog(deadline))
       return flagcxInProgress;
     c10::DeviceGuard guard(
         c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
-    return drainGroup();
+    return drainGroup(deadline);
   }
 
-  flagcxResult_t releaseAndNotify(bool background = false) {
+  flagcxResult_t releaseAndNotify(FlagcxDeadline deadline,
+                                  bool background = false) {
     if (currentWatchdog == watchdog.get())
       return flagcxInProgress; // A cleanup retry may itself run in a callback.
     std::vector<std::shared_ptr<flagcxExecutionState>> completed;
@@ -876,13 +907,13 @@ struct flagcxBackend::ShutdownState {
     });
     flagcxResult_t result;
     {
-      std::lock_guard<std::mutex> drain(drainMutex);
-      if (!joinWatchdog())
+      std::unique_lock<std::timed_mutex> drain(drainMutex, std::defer_lock);
+      if (!drain.try_lock_until(deadline) || !joinWatchdog(deadline))
         return flagcxInProgress;
       // Only the watchdog erases these entries; transfer them after join.
       batches.splice(batches.end(), watchdog->batches);
       ready.splice(ready.end(), watchdog->shelves);
-      result = release(ready);
+      result = release(ready, deadline);
       for (auto &batch : batches)
         if (batch.state->snapshot().deviceComplete)
           completed.push_back(batch.state);
@@ -902,20 +933,34 @@ struct flagcxBackend::ShutdownState {
       pollFlagcxState(state, completion);
     return result;
   }
-  flagcxResult_t release(CallerShelves::List &ready) {
-    // No background thread is running now. Work's native communicator queries
-    // share this lifetime gate; waiting on Torch events never takes it.
+
+  // Called under drainMutex after joining the watchdog.
+  flagcxResult_t release(CallerShelves::List &ready, FlagcxDeadline deadline) {
     if (!context || !context->handle)
       return flagcxSuccess;
-    if (quarantined)
+    if (quarantined) {
+      if (closeFailure.error != flagcxSuccess)
+        return closeFailure.error;
       return groupDetached ? flagcxRemoteError : flagcxInvalidUsage;
+    }
     // Device discovery can fail after handle init, before any device is usable.
     c10::OptionalDeviceGuard operationDeviceGuard;
     if (comm || !pairs.empty() || !communicationStreams.empty() ||
         !batches.empty())
       operationDeviceGuard.reset_device(
           c10::Device(flagcxTorchRuntime::deviceType(), deviceId));
-    auto groupStatus = drainGroup();
+
+    auto result = prepareLocalShutdown(ready, deadline);
+    if (result != flagcxSuccess)
+      return result;
+
+    return destroyCommunicators(deadline);
+  }
+
+private:
+  flagcxResult_t prepareLocalShutdown(CallerShelves::List &ready,
+                                      FlagcxDeadline deadline) {
+    auto groupStatus = drainGroup(deadline);
     if (groupStatus != flagcxSuccess)
       return groupStatus;
     // Only after join and group recovery can a missing fence be final.
@@ -960,43 +1005,72 @@ struct flagcxBackend::ShutdownState {
             return flagcxInvalidUsage;
           break;
         }
-        if (state->timedOut())
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline || state->timedOut())
           return flagcxInProgress;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_until(
+            std::min(deadline, now + std::chrono::milliseconds(1)));
       }
       ready.push_back(state->shelf);
     }
-    // Every submitted plugin access has a fence. Other users may keep
-    // submitting to the Torch pool stream after our final fence.
-    const auto deadline =
-        flagcxDeadline(std::chrono::steady_clock::now(), timeout);
-    std::unique_lock<flagcxCoreMutex> core(flagcxTorchCoreMutex(),
-                                           std::defer_lock);
-    while (!core.try_lock()) {
-      if (std::chrono::steady_clock::now() >= deadline)
-        return flagcxInProgress;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // Our fences cover the submitted work. Other users of the Torch pool
+    // stream can keep submitting after the last fence.
+    return flagcxSuccess;
+  }
+
+  // Once admitted, a native close can block. Record its outcome before
+  // checking the deadline again, even if the call exceeded the budget.
+  flagcxResult_t destroyCommunicators(FlagcxDeadline deadline) {
+    using namespace std::chrono;
+    while (steady_clock::now() < deadline) {
+      bool pending = true;
+      {
+        std::unique_lock<flagcxCoreMutex> core(flagcxTorchCoreMutex(),
+                                               std::try_to_lock);
+        if (core) {
+          // Fence outstanding health queries before retiring the first handle.
+          // No subsequent query may use it while the Core lock is released.
+          completion->retired = true;
+          const bool pair = !pairs.empty();
+          if (pair || comm) {
+            flagcxCloseStepInfo step{};
+            auto status = flagcxCommDestroyStep(
+                pair ? pairs.begin()->second : comm, &step);
+            if (step.error != flagcxSuccess) {
+              // A native SDK error alone does not invalidate the protocol.
+              closeFailure = step;
+              quarantined = true;
+              return step.error;
+            }
+            if (status == flagcxSuccess) {
+              if (pair)
+                pairs.erase(pairs.begin());
+              else
+                comm = nullptr;
+              pending = false;
+            } else if (status != flagcxInProgress) {
+              return status;
+            } else {
+              pending = !step.advanced;
+            }
+          }
+          if (pairs.empty() && !comm) {
+            releaseLocalResources();
+            return flagcxSuccess;
+          }
+        }
+      }
+      if (pending)
+        std::this_thread::sleep_until(
+            std::min(deadline, steady_clock::now() + milliseconds(1)));
     }
-    completion->retired = true;
-    while (!pairs.empty()) {
-      auto result = flagcxTorchCoreCall(
-          [&] { return flagcxCommDestroy(pairs.begin()->second); });
-      if (result != flagcxSuccess)
-        return result;
-      pairs.erase(pairs.begin());
-    }
-    if (comm) {
-      auto result =
-          flagcxTorchCoreCall([&] { return flagcxCommDestroy(comm); });
-      if (result != flagcxSuccess)
-        return result;
-      comm = nullptr;
-    }
-    // Works/events may still hold slots; their context leases keep SDK code
-    // alive until the last wrapper has been streamFree'd.
+    return flagcxInProgress;
+  }
+
+  void releaseLocalResources() {
+    // Live Works and events keep their slots and device context alive.
     communicationStreams.clear();
     context.reset();
-    return flagcxSuccess;
   }
 };
 
@@ -1006,13 +1080,21 @@ flagcxBackend::makeShutdownState() {
 }
 
 void flagcxBackend::shutdown() {
+  // Nonpositive timeouts leave ordinary Work waits unlimited. Cleanup still
+  // needs a finite budget even when the process group has no Work deadline.
+  const auto budget = timeout_.count() > 0 ? timeout_ : kDefaultTimeout;
+  const auto deadline =
+      flagcxDeadline(std::chrono::steady_clock::now(), budget);
   const bool onWatchdog = currentWatchdog == watchdog_.get();
   auto state = shutdownState_;
   std::exception_ptr groupError;
   {
     // Protect the handoff from submissions and other closers. Never join or
     // run exposed status callbacks under this mutex.
-    std::lock_guard closing(submissionMutex_);
+    std::unique_lock<std::recursive_timed_mutex> closing(submissionMutex_,
+                                                         std::defer_lock);
+    TORCH_CHECK(closing.try_lock_until(deadline),
+                "FlagCX shutdown timed out waiting for submissions");
     if (shutdownStarted_) {
       if (onWatchdog)
         return;
@@ -1021,18 +1103,18 @@ void flagcxBackend::shutdown() {
       shutdownStarted_ = true;
       state->watchdog = watchdog_;
       state->completion = workCompletion_;
-      state->timeout = timeout_;
+      state->timeout = budget;
       if (coalescingActive_) {
         if (batchKind_ == BatchKind::Collective && !workCompletion_->unsafe) {
           // Finish accepted operations and post-copies on the owner thread.
           // endCoalescing also publishes the outstanding children's Futures.
           try {
-            endCoalescing();
+            endCoalescingUntil(deadline);
           } catch (...) {
             groupError = std::current_exception();
           }
         } else {
-          resetCoalescing(batchKind_ == BatchKind::HeteroP2P);
+          resetCoalescing(batchKind_ == BatchKind::HeteroP2P, deadline);
         }
       }
       workCompletion_->unsafe = true;
@@ -1057,9 +1139,9 @@ void flagcxBackend::shutdown() {
     // Only a callback initiating shutdown needs a separate joiner. The thread
     // and every resource it touches have already moved out of the backend.
     try {
-      std::thread([state] {
+      std::thread([state, deadline] {
         try {
-          if (state->releaseAndNotify(true) == flagcxSuccess)
+          if (state->releaseAndNotify(deadline, true) == flagcxSuccess)
             return;
         } catch (...) {
         }
@@ -1072,7 +1154,7 @@ void flagcxBackend::shutdown() {
       std::rethrow_exception(groupError);
     return;
   }
-  auto result = state->releaseAndNotify();
+  auto result = state->releaseAndNotify(deadline);
   if (groupError)
     std::rethrow_exception(groupError);
   TORCH_CHECK(!state->quarantined, state->isolationMessage());
@@ -1350,8 +1432,8 @@ void flagcxBackend::closeNativeGroup(
     std::unique_lock<flagcxCoreMutex> core) {
   using Clock = std::chrono::steady_clock;
   const auto deadline =
-      std::min(callerDeadline,
-               flagcxDeadline(state ? state->started : Clock::now(), timeout_));
+      std::min(callerDeadline, state ? state->deadline()
+                                     : flagcxDeadline(Clock::now(), timeout_));
   flagcxResult_t failure = flagcxSuccess;
   auto retainOpenGroup = [&] {
     flagcxPendingGroupOwner = shutdownState_.get();
@@ -1626,16 +1708,22 @@ void flagcxBackend::WatchdogState::run(
   exited = true;
   cv.notify_all();
 }
-flagcxBackend::inflightTensorIter flagcxBackend::prepareTensorBatch(
-    const std::shared_ptr<flagcxStreamSlot> &slot) {
+flagcxBackend::inflightTensorIter
+flagcxBackend::prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot,
+                                  std::chrono::milliseconds opTimeout) {
   checkSubmissionHealthy();
-  if (batchKind_ == BatchKind::Collective && collectiveBatch_)
+  const auto deadline =
+      flagcxDeadline(std::chrono::steady_clock::now(),
+                     opTimeout == kUnsetTimeout ? timeout_ : opTimeout);
+  if (batchKind_ == BatchKind::Collective && collectiveBatch_) {
+    (*collectiveBatch_)->state->tightenDeadline(deadline);
     return *collectiveBatch_;
+  }
   auto state =
       std::make_shared<flagcxExecutionState>(slot, nextBatchSequence_++);
   state->submissionGate = std::shared_ptr<std::atomic<bool>>(
       workCompletion_, &workCompletion_->unsafe);
-  state->timeout = timeout_;
+  state->tightenDeadline(deadline);
   if (lastPrefix_) {
     state->predecessor = lastPrefix_->state_;
     state->isBarrier = state->predecessor->isBarrier;
@@ -1733,8 +1821,9 @@ void flagcxBackend::finishTensorBatchOnError(inflightTensorIter batch,
     state->shelf->unstash();
 }
 flagcxBackend::retainedTensorBatch::retainedTensorBatch(
-    flagcxBackend &backend, const std::shared_ptr<flagcxStreamSlot> &slot)
-    : backend_(backend), batch_(backend.prepareTensorBatch(slot)) {}
+    flagcxBackend &backend, const std::shared_ptr<flagcxStreamSlot> &slot,
+    std::chrono::milliseconds opTimeout)
+    : backend_(backend), batch_(backend.prepareTensorBatch(slot, opTimeout)) {}
 flagcxBackend::retainedTensorBatch::~retainedTensorBatch() noexcept {
   if (!finished_)
     backend_.finishTensorBatchOnError(batch_, false);
@@ -1878,7 +1967,8 @@ void flagcxBackend::checkCoalescingOwner() const {
                   coalescingOwner_ == std::this_thread::get_id(),
               "FlagCX coalescing region belongs to another thread");
 }
-void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix) noexcept {
+void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
+                                    FlagcxDeadline deadline) noexcept {
   c10::OptionalDeviceGuard rollbackDevice;
   if (collectiveGroupOpen_ || heteroCoalesce_.groupOpen) {
     try {
@@ -1901,11 +1991,11 @@ void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix) noexcept {
   abortPairCoalescing();
   if (heteroCoalesce_.active) {
     abortSubmittedGroup(heteroCoalesce_.groupOpen, p2pBatch_,
-                        fenceAcceptedPrefix);
+                        fenceAcceptedPrefix, deadline);
     heteroCoalesce_ = {};
   } else {
     abortSubmittedGroup(collectiveGroupOpen_, collectiveBatch_,
-                        fenceAcceptedPrefix);
+                        fenceAcceptedPrefix, deadline);
   }
   collectivePostCopies_.clear();
   if (nativeGroupOwner == this)
@@ -2013,11 +2103,11 @@ void flagcxBackend::beginP2PBatch(ChildGuard &child) {
 }
 void flagcxBackend::abortSubmittedGroup(
     bool &open, std::optional<inflightTensorIter> &pending,
-    bool fenceAcceptedPrefix) noexcept {
+    bool fenceAcceptedPrefix, FlagcxDeadline deadline) noexcept {
   if (std::exchange(open, false)) {
     try {
       // Verify a pending close only when every native submit returned.
-      groupEnd(fenceAcceptedPrefix && !workCompletion_->unsafe);
+      groupEnd(fenceAcceptedPrefix && !workCompletion_->unsafe, deadline);
     } catch (...) {
       workCompletion_->unsafe = true;
     }
@@ -2070,11 +2160,15 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
   // its owner can still close it, including all deferred copies and Futures.
   std::unique_lock<flagcxCoreMutex> core(flagcxTorchCoreMutex(),
                                          std::defer_lock);
-  if (collectiveGroupOpen_ && deadline != FlagcxDeadline::max()) {
+  // Shutdown must transfer a timed-out boundary to pendingGroupClose. Let
+  // closeNativeGroup do the timed acquisition in that case.
+  if (!shutdownStarted_ && collectiveGroupOpen_ &&
+      deadline != FlagcxDeadline::max()) {
     TORCH_CHECK(core.try_lock_until(deadline),
                 "FlagCX wait timed out acquiring the core lock for GroupEnd");
   }
-  auto cleanup = c10::make_scope_exit([&]() noexcept { resetCoalescing(); });
+  auto cleanup = c10::make_scope_exit(
+      [&]() noexcept { resetCoalescing(false, deadline); });
   if (batchKind_ == BatchKind::None) {
     // The last child wait may already have closed the final native group.
     if (lastPrefix_) {
@@ -2156,6 +2250,7 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     work = makeWork(OpType::COALESCED, batch);
     finishGroup(p2pBatch_);
   }
+  work->isP2PAggregate_ = batchKind_ != BatchKind::Collective;
   // All groups are closed before publication. Turn off deferred publication
   // while retaining the scope cleanup for exception paths.
   coalescingActive_ = false;
@@ -2621,7 +2716,7 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   const bool async = opts.asyncOp;
   auto slot = region.prepareCollective(device, async);
   auto stream = slot->wrapped();
-  retainedTensorBatch retained(*this, slot);
+  retainedTensorBatch retained(*this, slot, opts.timeout);
   auto work = retained.makeWork(OpType::BARRIER);
   if (coalescingActive_) {
     // Core barriers cannot run in an open native group. A zero-valued
@@ -3116,11 +3211,10 @@ c10::intrusive_ptr<Backend> flagcxBackend::createFlagcxBackend(
   const c10::intrusive_ptr<::c10d::Store> &store = backendOptions.store;
   int rank = backendOptions.group_rank;
   int size = backendOptions.group_size;
-  auto backend =
-      c10::make_intrusive<flagcxBackend>(store, rank, size, extraOptions);
-  backend->timeout_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-      backendOptions.timeout);
-  return backend;
+  return c10::make_intrusive<flagcxBackend>(
+      store, rank, size, extraOptions,
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          backendOptions.timeout));
 }
 
 flagcxBackend::Options::Options(bool enableTuner, int tuneGroupIdx)
@@ -3133,10 +3227,9 @@ using intrusive_ptr_class_ = py::class_<T, c10::intrusive_ptr<T>>;
 c10::intrusive_ptr<Backend> flagcxBackend::createFlagcxBackend(
     const c10::intrusive_ptr<::c10d::Store> &store, int rank, int size,
     const std::chrono::duration<float> &timeout) {
-  auto backend = c10::make_intrusive<flagcxBackend>(store, rank, size);
-  backend->timeout_ =
-      std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
-  return backend;
+  return c10::make_intrusive<flagcxBackend>(
+      store, rank, size,
+      std::chrono::duration_cast<std::chrono::milliseconds>(timeout));
 }
 #endif
 
