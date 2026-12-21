@@ -6,6 +6,10 @@ os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 import torch
 os.environ.pop('TORCH_DEVICE_BACKEND_AUTOLOAD')
 
+from ._torch_version import validate_torch_version as _validate_torch_version
+
+_validate_torch_version(torch.__version__)
+
 from ._backend_loader import load_torch_device_backend
 
 # Pre-import the device backend (if any) before loading _C.so.
