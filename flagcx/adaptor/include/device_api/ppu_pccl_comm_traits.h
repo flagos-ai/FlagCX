@@ -290,8 +290,12 @@ struct CommTraits<PpuPcclBackend> {
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
       return static_cast<flagcxLaneMask_t>(_impl.lmask);
+    }
+    FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+      return laneMask();
     }
   };
 
@@ -539,6 +543,13 @@ struct CommTraits<PpuPcclBackend> {
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 };
+
+#if FLAGCX_CHECK_DEVICE_CC
+template <int N>
+struct PlatformTileWidth<CommTraits<PpuPcclBackend>::CoopTile<N>> {
+  static constexpr int value = N;
+};
+#endif
 
 // PCCL 2.2.0 only supports Relaxed fences; reject stronger fences rather than
 // silently weakening their semantics.

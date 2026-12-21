@@ -24,7 +24,6 @@
 #include <hggc/atomic>
 #endif
 #include <type_traits>
-#include <utility>
 
 struct PpuPlatform {};
 
@@ -40,6 +39,19 @@ struct PlatformTraits<PpuPlatform> {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
     static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
       return 0xffffffffull;
+    }
+
+    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
+    shuffle(flagcxLaneMask_t mask, uint32_t word, int sourceLane) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE)
+      validateMask(mask);
+      return __shfl_sync(static_cast<uint32_t>(mask), word, sourceLane);
+#else
+      (void)mask;
+      (void)sourceLane;
+      assert(false && "shuffle() called on host");
+      return word;
+#endif
     }
 
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
@@ -634,8 +646,12 @@ struct PlatformTraits<PpuPlatform> {
       return Intrin::popc(lmask);
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() { Intrin::syncwarp(lmask); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
       return lmask;
+    }
+    FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+      return laneMask();
     }
   };
 
@@ -662,7 +678,7 @@ struct PlatformTraits<PpuPlatform> {
           mask_(0), firstTile_(group.t0), barrierId_(1 + group.id) {}
 
     FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopLanes group)
-        : kind_(Lanes), groupSize_(0), mask_(group.getLmask()), firstTile_(0),
+        : kind_(Lanes), groupSize_(0), mask_(group.laneMask()), firstTile_(0),
           barrierId_(0) {}
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -730,6 +746,11 @@ struct PlatformTraits<PpuPlatform> {
   };
 };
 
+template <int N>
+struct PlatformTileWidth<PlatformTraits<PpuPlatform>::CoopTile<N>> {
+  static constexpr int value = N;
+};
+
 static_assert(sizeof(PlatformTraits<PpuPlatform>::CoopAny) == 24 &&
                   alignof(PlatformTraits<PpuPlatform>::CoopAny) == 8,
               "PPU CoopAny must retain its opaque IR layout");
@@ -738,35 +759,6 @@ static_assert(sizeof(PlatformTraits<PpuPlatform>::CoopAny) ==
                   alignof(PlatformTraits<PpuPlatform>::CoopAny) ==
                       alignof(PlatformCoop),
               "PPU CoopAny must preserve the common CoopAny size/alignment");
-
-namespace flagcxPpuDetail {
-template <typename...>
-using FlagcxPpuVoidT = void;
-
-template <typename T, typename = void>
-struct FlagcxPpuHasLaneMask : std::false_type {};
-template <typename T>
-struct FlagcxPpuHasLaneMask<
-    T, FlagcxPpuVoidT<decltype(std::declval<const T &>().laneMask())>>
-    : std::true_type {};
-template <typename T, typename = void>
-struct FlagcxPpuHasLmask : std::false_type {};
-template <typename T>
-struct FlagcxPpuHasLmask<
-    T, FlagcxPpuVoidT<decltype(std::declval<const T &>().getLmask())>>
-    : std::true_type {};
-template <typename T>
-struct FlagcxPpuWarpCoop
-    : std::integral_constant<bool, FlagcxPpuHasLaneMask<T>::value ||
-                                       FlagcxPpuHasLmask<T>::value> {};
-
-template <typename Ptr>
-struct FlagcxPpuPointee {
-  using type =
-      typename std::remove_cv<typename std::remove_pointer<Ptr>::type>::type;
-};
-
-} // namespace flagcxPpuDetail
 
 // HGGC clock64() reports cycles. Callers supply the device clock rate (kHz)
 // explicitly for nanosecond conversion; never interpret PPU ticks as ns.
@@ -915,14 +907,12 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
                                                     int root) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "broadcast supports trivially copyable values up to 8 bytes");
-    return broadcastImpl(coop, value, root,
-                         flagcxPpuDetail::FlagcxPpuWarpCoop<Coop>());
+    return PlatformCoopOps<Platform::Intrin>::broadcast(&coop, value, root);
   }
 
   template <typename Coop, typename T, typename RedOp>
   static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop coop, T value, RedOp op) {
-    return reduceImpl(coop, value, op,
-                      flagcxPpuDetail::FlagcxPpuWarpCoop<Coop>());
+    return PlatformCoopOps<Platform::Intrin>::reduce(&coop, value, op);
   }
 
   template <typename Coop>
@@ -1003,84 +993,6 @@ private:
   template <typename Count>
   static FLAGCX_HOST_DEVICE_INLINE bool negativeCount(Count, std::false_type) {
     return false;
-  }
-
-  template <typename Coop, typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcastImpl(Coop coop, T value,
-                                                        int root,
-                                                        std::true_type) {
-    if (root < 0 || root >= coop.size())
-      reject();
-#if defined(FLAGCX_PPU_DEVICE_COMPILE)
-    const uint32_t mask = static_cast<uint32_t>(groupMask(coop));
-    const int sourceLane = laneAtRank(mask, root);
-    uint32_t words[2] = {0, 0};
-    __builtin_memcpy(words, &value, sizeof(T));
-    words[0] = __shfl_sync(mask, words[0], sourceLane);
-    if (sizeof(T) > 4)
-      words[1] = __shfl_sync(mask, words[1], sourceLane);
-    T result;
-    __builtin_memcpy(&result, words, sizeof(T));
-    return result;
-#else
-    reject();
-    return value;
-#endif
-  }
-
-  template <typename Coop, typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcastImpl(Coop, T value, int,
-                                                        std::false_type) {
-    // TODO: multi-warp register exchange needs caller-provided scratch.
-    // In particular, CoopAny exposes only rank, size and sync.
-    reject();
-    return value;
-  }
-
-  template <typename Coop, typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T reduceImpl(Coop coop, T value,
-                                                     RedOp op, std::true_type) {
-    T result = broadcast(coop, value, 0);
-    for (int root = 1; root < coop.size(); ++root)
-      result = op(result, broadcast(coop, value, root));
-    return result;
-  }
-
-  template <typename Coop, typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T reduceImpl(Coop, T value, RedOp,
-                                                     std::false_type) {
-    // TODO: implement an explicit-scratch overload for multi-warp groups.
-    reject();
-    return value;
-  }
-
-  template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t groupMask(Coop coop) {
-    return groupMaskImpl(coop, flagcxPpuDetail::FlagcxPpuHasLaneMask<Coop>());
-  }
-
-  template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
-  groupMaskImpl(Coop coop, std::true_type) {
-    return coop.laneMask();
-  }
-
-  template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
-  groupMaskImpl(Coop coop, std::false_type) {
-    return coop.getLmask();
-  }
-
-  static FLAGCX_DEVICE_INLINE_DECORATOR int laneAtRank(uint32_t mask,
-                                                       int rank) {
-    for (int lane = 0; lane < 32; ++lane) {
-      if (mask & (uint32_t{1} << lane)) {
-        if (rank-- == 0)
-          return lane;
-      }
-    }
-    reject();
-    return 0;
   }
 };
 

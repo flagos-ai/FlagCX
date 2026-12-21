@@ -23,6 +23,10 @@
 
 #include "device_utils.h"
 #include "flagcx_device_enums.h"
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+#include <cassert>
+#include <type_traits>
+#endif
 
 // Primary template — each platform provides a specialization
 template <typename Platform>
@@ -109,6 +113,150 @@ private:
     return &v;
   }
 };
+
+// Only exact, contiguous tile types specialize this width. Other groups
+// must use their actual mask, even if they inherit from a tile.
+template <typename Coop>
+struct PlatformTileWidth {
+  static constexpr int value = 0;
+};
+
+// Some backends and external groups still expose only getLmask().
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_DECORATOR auto platformLaneMask(const Coop &coop, int)
+    -> decltype(coop.laneMask()) {
+  return coop.laneMask();
+}
+
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_DECORATOR auto platformLaneMask(const Coop &coop, long)
+    -> decltype(coop.getLmask()) {
+  return coop.getLmask();
+}
+
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+template <typename Intrin>
+struct PlatformCoopOps {
+private:
+  template <typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T shuffleValue(flagcxLaneMask_t mask,
+                                                       T value, int source) {
+    uint32_t words[2] = {0, 0};
+    static_assert(sizeof(T) <= sizeof(words),
+                  "shuffle payload exceeds two words");
+    __builtin_memcpy(words, &value, sizeof(T));
+    words[0] = Intrin::shuffle(mask, words[0], source);
+    if (sizeof(T) > 4)
+      words[1] = Intrin::shuffle(mask, words[1], source);
+    __builtin_memcpy(&value, words, sizeof(T));
+    return value;
+  }
+
+  // A tile starts at an aligned lane. For sparse groups, advance one cursor
+  // through the mask so a reduction never rescans earlier members.
+  template <typename Coop>
+  struct Sources {
+    static constexpr int width = PlatformTileWidth<Coop>::value;
+    flagcxLaneMask_t mask;
+    int lane;
+
+    FLAGCX_DEVICE_INLINE_DECORATOR explicit Sources(const Coop &coop)
+        : mask(width == Intrin::simtWidth ? Intrin::fullMask()
+                                          : platformLaneMask(coop, 0)),
+          lane(width && width < Intrin::simtWidth ? Intrin::lane() & -width
+                                                  : 0) {
+      Intrin::validateMask(mask);
+    }
+
+    FLAGCX_DEVICE_INLINE_DECORATOR int next() {
+      if (width)
+        return lane++;
+      while (lane < Intrin::simtWidth) {
+        const int source = lane++;
+        if (mask & (flagcxLaneMask_t{1} << source))
+          return source;
+      }
+      FLAGCX_DEVICE_TRAP();
+      return 0;
+    }
+
+    FLAGCX_DEVICE_INLINE_DECORATOR int at(int rank) {
+      if (width)
+        return lane + rank;
+      for (int i = 0; i < rank; ++i)
+        next();
+      return next();
+    }
+  };
+
+  static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
+#if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
+    FLAGCX_DEVICE_TRAP();
+#else
+    assert(false && "unsupported host CoopOps operation");
+#endif
+  }
+
+public:
+  // A group without a mask (Block, Span, Any) only matches the void pointer
+  // overloads. Neither a shuffle nor a reduction operator is required there.
+  template <typename Coop, typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR auto broadcast(Coop *coop, T value,
+                                                       int root)
+      -> decltype(void(platformLaneMask(*coop, 0)), T(value)) {
+#if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
+    if (root < 0 || root >= coop->size())
+      reject();
+    if (PlatformTileWidth<Coop>::value == 1)
+      return value;
+    Sources<Coop> sources(*coop);
+    return shuffleValue(sources.mask, value, sources.at(root));
+#else
+    (void)root;
+    reject();
+    return value;
+#endif
+  }
+
+  template <typename Coop, typename T, typename RedOp>
+  static FLAGCX_DEVICE_INLINE_DECORATOR auto reduce(Coop *coop, T value,
+                                                    RedOp &op)
+      -> decltype(void(platformLaneMask(*coop, 0)), T(value)) {
+    static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
+                  "reduce supports trivially copyable values up to 8 bytes");
+#if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
+    if (PlatformTileWidth<Coop>::value == 1)
+      return value;
+    const int count = coop->size();
+    if (count <= 0)
+      reject();
+    Sources<Coop> sources(*coop);
+    T result = shuffleValue(sources.mask, value, sources.next());
+    for (int rank = 1; rank < count; ++rank)
+      result = op(result, shuffleValue(sources.mask, value, sources.next()));
+    return result;
+#else
+    (void)op;
+    reject();
+    return value;
+#endif
+  }
+
+  template <typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(const void *, T value,
+                                                    int) {
+    reject();
+    return value;
+  }
+
+  template <typename T, typename RedOp>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(const void *, T value,
+                                                 RedOp &) {
+    reject();
+    return value;
+  }
+};
+#endif
 
 // Include platform specializations
 #if defined(USE_NVIDIA_ADAPTOR)

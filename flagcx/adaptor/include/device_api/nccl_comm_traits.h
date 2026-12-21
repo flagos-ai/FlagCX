@@ -273,8 +273,12 @@ struct CommTraits<NcclBackend> {
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
       return static_cast<flagcxLaneMask_t>(_impl.lmask);
+    }
+    FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+      return laneMask();
     }
   };
 
@@ -532,6 +536,13 @@ struct CommTraits<NcclBackend> {
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 };
+
+#if FLAGCX_CHECK_DEVICE_CC
+template <int N>
+struct PlatformTileWidth<CommTraits<NcclBackend>::CoopTile<N>> {
+  static constexpr int value = N;
+};
+#endif
 
 // Put/Get entered NCCL's GIN fence API after 2.30.4. Older supported NCCL
 // releases only define Relaxed, so keep their existing build and reject a

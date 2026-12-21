@@ -442,6 +442,11 @@ struct flagcxCoopTile {
   FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _base.sync(); }
 };
 
+template <int N>
+struct PlatformTileWidth<flagcxCoopTile<N>> {
+  static constexpr int value = N;
+};
+
 // ---- 6c. flagcxCoopThread — single-thread alias ----
 typedef flagcxCoopTile<1> flagcxCoopThread;
 
@@ -475,8 +480,12 @@ struct flagcxCoopLanes {
   }
   FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _base.size(); }
   FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _base.sync(); }
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    return platformLaneMask(_base, 0);
+  }
+  FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
   FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
-    return _base.getLmask();
+    return laneMask();
   }
 };
 
@@ -518,7 +527,7 @@ flagcxCoopGetLaneMask(flagcxCoopBlock) {
 }
 FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
 flagcxCoopGetLaneMask(flagcxCoopLanes coop) {
-  return coop.getLmask();
+  return coop.laneMask();
 }
 FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
 flagcxCoopGetLaneMask(flagcxCoopTileSpan) {
