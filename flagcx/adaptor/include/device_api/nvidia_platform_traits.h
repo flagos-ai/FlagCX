@@ -723,12 +723,6 @@ struct FlagcxNvidiaWarpCoop
     : std::integral_constant<bool, FlagcxNvidiaHasLaneMask<T>::value ||
                                        FlagcxNvidiaHasLmask<T>::value> {};
 
-template <typename Ptr>
-struct FlagcxNvidiaPointee {
-  using type =
-      typename std::remove_cv<typename std::remove_pointer<Ptr>::type>::type;
-};
-
 } // namespace flagcxNvidiaDetail
 
 struct PlatformTraits<NvidiaPlatform>::Clock {

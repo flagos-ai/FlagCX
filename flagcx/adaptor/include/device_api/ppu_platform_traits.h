@@ -760,12 +760,6 @@ struct FlagcxPpuWarpCoop
     : std::integral_constant<bool, FlagcxPpuHasLaneMask<T>::value ||
                                        FlagcxPpuHasLmask<T>::value> {};
 
-template <typename Ptr>
-struct FlagcxPpuPointee {
-  using type =
-      typename std::remove_cv<typename std::remove_pointer<Ptr>::type>::type;
-};
-
 } // namespace flagcxPpuDetail
 
 // HGGC clock64() reports cycles. Callers supply the device clock rate (kHz)
