@@ -4951,11 +4951,19 @@ static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
   return p->result;
 }
 
+enum { flagcxNativeFinalizePhase = 7 };
+
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
-  if ((!comm->internalBuffersNeedPeerClose &&
-       !comm->nativeCloseNeedsAgreement) ||
-      comm->nranks <= 1)
+  // A blocking SDK Finalize can wait for a late peer while holding the Torch
+  // Core lock, even on homogeneous communicators without IPC buffers. Use
+  // the existing pre/post votes only at this phase for those communicators.
+  // The post vote keeps peers in the same round on an async Finalize retry.
+  const bool managedFinalize = comm->closeProgress.managed &&
+                               comm->finalizePhase == flagcxNativeFinalizePhase;
+  if (comm->nranks <= 1 ||
+      (!comm->internalBuffersNeedPeerClose &&
+       !comm->nativeCloseNeedsAgreement && !managedFinalize))
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
@@ -5109,7 +5117,7 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
       return flagcxCommCleanupIpcTable(comm);
     case 6:
       return flagcxCommPrepareNativeOwners(comm);
-    case 7:
+    case flagcxNativeFinalizePhase:
       return flagcxCommFinalizeNativeOwners(comm);
     default:
       return flagcxInternalError;
