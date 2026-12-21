@@ -66,6 +66,17 @@ $(BINDIR)/test_device_api_traits: device_api_traits.cu Makefile
 
 .PHONY: device_api_traits_build device_api_traits_run
 device_api_traits_build: $(BINDIR)/test_device_api_traits
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	printf '%s\n' '#include "device_api/flagcx_device.h"' \
+	  'static_assert(sizeof(flagcxCoopTile<TEST_WIDTH>) > 0, "tile");' > "$$dir/tile.cu"; \
+	for width in 8 0 3 64; do \
+	  if $(DEVICE_COMPILER) $(TRAITS_FLAGS) -c -DTEST_WIDTH=$$width \
+	      "$$dir/tile.cu" -o "$$dir/tile.o" > "$$dir/log" 2>&1; then \
+	    [ "$$width" = 8 ] || { echo "Unexpected success for Tile<$$width>"; exit 1; }; \
+	  elif [ "$$width" = 8 ] || ! grep -Fq 'N must be power of 2 and <= simtWidth' "$$dir/log"; then \
+	    cat "$$dir/log" >&2; exit 1; \
+	  fi; \
+	done
 	@python3 check_async_copy.py --compiler "$(DEVICE_COMPILER)" --gencode="$(DEVICE_COMPILER_GENCODE)" -- $(ALL_INCLUDES)
 
 device_api_traits: device_api_traits_build
@@ -77,6 +88,12 @@ device_api_traits: device_api_traits_build
 device_api_traits_local_rejection: $(BINDIR)/test_device_api_traits
 	@$< --reject-local-bytes
 	@$< --reject-local-shaped
+	@set -e; for group in mask low high block span any external $(if $(filter 1,$(USE_XPUNETIO)),missing negative past); do \
+	  timeout -k 10s 60s $< --reject-broadcast $$group; \
+	done; \
+	for group in block span any external; do \
+	  timeout -k 10s 60s $< --reject-reduce $$group; \
+	done
 
 device_api_traits_run: $(BINDIR)/test_device_api_traits
 ifeq ($(TRAITS_FORCE_JIT),1)

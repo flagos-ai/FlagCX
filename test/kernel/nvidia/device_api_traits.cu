@@ -26,6 +26,32 @@ static_assert(
 static_assert(std::is_same<Ops, NvidiaTraits::CoopOps>::value, "CoopOps alias");
 static_assert(std::is_same<DeviceAPI::Clock, NvidiaTraits::Clock>::value,
               "Clock alias");
+
+static_assert(FLAGCX_COOP_THREAD == 0 && FLAGCX_COOP_WARP == 1 &&
+                  FLAGCX_COOP_BLOCK == 2 && FLAGCX_COOP_TILE_SPAN == 3 &&
+                  FLAGCX_COOP_LANES == 4,
+              "Coop kind ABI");
+static_assert(std::is_same<flagcxLaneMask_t, uint64_t>::value &&
+                  DeviceAPI::Intrin::simtWidth == 32,
+              "Coop mask ABI");
+
+template <class Public, class Platform>
+constexpr bool coopLayout(size_t bytes, size_t alignment) {
+  return std::is_same<decltype(Public::_base), Platform>::value &&
+         sizeof(Platform) == bytes && alignof(Platform) == alignment &&
+         sizeof(Public) == bytes && alignof(Public) == alignment;
+}
+static_assert(
+    coopLayout<flagcxCoopThread, NvidiaTraits::CoopThread>(1, 1) &&
+        coopLayout<flagcxCoopTile<8>, NvidiaTraits::CoopTile<8>>(1, 1) &&
+        coopLayout<flagcxCoopTile<16>, NvidiaTraits::CoopTile<16>>(1, 1) &&
+        coopLayout<flagcxCoopWarp, NvidiaTraits::CoopWarp>(1, 1) &&
+        coopLayout<flagcxCoopBlock, NvidiaTraits::CoopBlock>(1, 1) &&
+        coopLayout<flagcxCoopTileSpan, NvidiaTraits::CoopTileSpan>(4, 4) &&
+        coopLayout<flagcxCoopLanes, NvidiaTraits::CoopLanes>(8, 8) &&
+        coopLayout<flagcxCoopAny, NvidiaTraits::CoopAny>(24, 8),
+    "Default Coop layout or alias changed");
+
 // Compile every NVIDIA default Net dispatch entry and the Inter Barrier
 // path without requiring an NIC in this single-GPU test executable.
 FLAGCX_GLOBAL_DECORATOR void
@@ -69,6 +95,201 @@ struct Sum {
     return a + b;
   }
 };
+
+struct Maximum {
+  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+    return a > b ? a : b;
+  }
+};
+
+// External groups exercise mask selection without depending on internal traits.
+struct NoMask {
+  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
+};
+struct CurrentMask : NoMask {
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    return 0x25;
+  }
+};
+struct LegacyMask : NoMask {
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    return 0x25;
+  }
+};
+struct BothMasks : CurrentMask {
+  bool *usedLegacy;
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    *usedLegacy = true;
+    return 0x25;
+  }
+};
+
+template <int N>
+FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
+  NvidiaTraits::CoopTile<N> tile;
+  const uint32_t first = lane / N * N, last = first + N - 1;
+  const int root = N == 1 ? 0 : (N == 32 ? 3 : 2);
+  const flagcxLaneMask_t mask = ((flagcxLaneMask_t{1} << N) - 1) << first;
+  bool ok = tile.threadRank() == int(lane - first) && tile.size() == N &&
+            tile.laneMask() == mask;
+  // Keep collectives out of short-circuit expressions even on failure.
+  ok &= Ops::broadcast(tile, lane, 0) == first;
+  ok &= Ops::broadcast(tile, lane, N - 1) == last;
+  ok &= Ops::broadcast(tile, lane, root) == first + root;
+  ok &= Ops::reduce(tile, lane, Sum{}) == N * (first + last) / 2;
+  ok &= Ops::reduce(tile, lane, Maximum{}) == last;
+  return ok;
+}
+
+// The caller selects members independently of the group's reported rank.
+FLAGCX_DEVICE_INLINE_DECORATOR bool
+checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
+  const int count = last == 5 ? 3 : 2;
+  const int rank = lane == 0 ? 0 : (lane == 2 ? 1 : count - 1);
+  NvidiaTraits::CoopAny any(lanes);
+  bool ok = lanes.threadRank() == rank && lanes.size() == count &&
+            any.threadRank() == rank && any.size() == count;
+  ok &= Ops::broadcast(lanes, lane, 0) == 0;
+  ok &= Ops::broadcast(lanes, lane, count - 1) == uint32_t(last);
+  ok &= Ops::reduce(lanes, lane + 1u, Sum{}) == (last == 5 ? 10u : 33u);
+  ok &= Ops::reduce(lanes, lane, Maximum{}) == uint32_t(last);
+  const uint64_t wide = (uint64_t(threadIdx.x + 1) << 32) | lane;
+  const uint64_t source = (threadIdx.x / 32) * 32 + last;
+  ok &= Ops::broadcast(lanes, wide, count - 1) == (((source + 1) << 32) | last);
+  if (last == 5) {
+    bool usedLegacy = false;
+    BothMasks both;
+    both.usedLegacy = &usedLegacy;
+    ok &= Ops::broadcast(CurrentMask{}, lane, 1) == 2;
+    ok &= Ops::broadcast(LegacyMask{}, lane, 1) == 2;
+    ok &= Ops::broadcast(both, lane, 1) == 2;
+    ok &= !usedLegacy;
+#ifdef FLAGCX_USE_XPU_NETIO
+    ok &= flagcxXpuNetioNvidiaPlatform::warpBroadcast(lane, 5, 0x25) == 5;
+    ok &= flagcxXpuNetioNvidiaPlatform::warpMax(lane, 0x25) == 5;
+#endif
+  }
+  return ok;
+}
+
+// Test-side preflight. Only complete groups may enter a collective. The
+// production width check alone accepts empty masks and missing members.
+FLAGCX_DEVICE_INLINE_DECORATOR bool canParticipate(flagcxLaneMask_t declared,
+                                                   flagcxLaneMask_t present,
+                                                   int caller) {
+  return declared == present && (declared & (flagcxLaneMask_t{1} << caller));
+}
+
+FLAGCX_DEVICE_INLINE_DECORATOR bool checkParticipation(int lane) {
+  NvidiaTraits::CoopLanes empty(0), sparse(0x25);
+  NvidiaTraits::CoopTile<8> tile;
+  const uint32_t partialTile = 0x7fu << (lane / 8 * 8);
+  const auto mask = sparse.getLmask();
+  const int partialBlock = int(blockDim.x) - 1;
+  return NvidiaTraits::CoopBlock{}.size() > partialBlock && empty.size() == 0 &&
+         !canParticipate(empty.getLmask(), 0, lane) &&
+         canParticipate(mask, 0x25, 2) && !canParticipate(mask, 0x25, 1) &&
+         !canParticipate(mask, 0x05, 2) && !canParticipate(mask, 0x27, 0) &&
+         !canParticipate(tile.laneMask(), partialTile, lane) &&
+         !canParticipate(NvidiaTraits::CoopWarp{}.laneMask(), 0x7fffffffu,
+                         lane);
+}
+
+enum class RejectGroup {
+  Mask,
+  RootLow,
+  RootHigh,
+  Block,
+  Span,
+  Any,
+  External,
+  GdaMissing,
+  GdaLow,
+  GdaHigh
+};
+
+template <class Group>
+FLAGCX_DEVICE_INLINE_DECORATOR uint32_t unsupportedExchange(Group group,
+                                                            bool reduce) {
+  return reduce ? Ops::reduce(group, 1u, Sum{}) : Ops::broadcast(group, 1u, 0);
+}
+
+// All 32 lanes participate. The successful launch checks the same kernel
+// before each isolated trap, so setup or launch errors cannot pass a case.
+FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
+                                        bool control, uint32_t *output) {
+  const uint32_t lane = threadIdx.x;
+  NvidiaTraits::CoopWarp warp;
+  uint32_t value = 0;
+  if (control) {
+    value =
+        reduce ? Ops::reduce(warp, lane, Sum{}) : Ops::broadcast(warp, lane, 5);
+  } else {
+    switch (test) {
+      case RejectGroup::Mask:
+        value = uint32_t(
+            NvidiaTraits::CoopLanes((uint64_t{1} << 32) | 0x25).getLmask());
+        break;
+      case RejectGroup::RootLow:
+      case RejectGroup::RootHigh:
+        value = Ops::broadcast(warp, lane,
+                               test == RejectGroup::RootLow ? -1 : warp.size());
+        break;
+      case RejectGroup::Block:
+        value = unsupportedExchange(NvidiaTraits::CoopBlock{}, reduce);
+        break;
+      case RejectGroup::Span:
+        value =
+            unsupportedExchange(NvidiaTraits::CoopTileSpan{0, 1, 0}, reduce);
+        break;
+      case RejectGroup::Any:
+        value = unsupportedExchange(NvidiaTraits::CoopAny{warp}, reduce);
+        break;
+      case RejectGroup::External:
+        value = unsupportedExchange(NoMask{}, reduce);
+        break;
+      case RejectGroup::GdaMissing:
+      case RejectGroup::GdaLow:
+      case RejectGroup::GdaHigh:
+#ifdef FLAGCX_USE_XPU_NETIO
+        if (0x25u & (1u << lane)) {
+          const int src = test == RejectGroup::GdaMissing
+                              ? 1
+                              : (test == RejectGroup::GdaLow ? -1 : 32);
+          value = flagcxXpuNetioNvidiaPlatform::warpBroadcast(lane, src, 0x25);
+        }
+#endif
+        break;
+    }
+  }
+  output[lane] = value;
+}
+
+FLAGCX_GLOBAL_DECORATOR void checkSpan(uint32_t *results) {
+  FLAGCX_SHARED_DECORATOR uint32_t values[128];
+  const int tid = threadIdx.x;
+  NvidiaTraits::CoopBlock block;
+  NvidiaTraits::CoopAny all(block);
+  values[tid] = tid;
+  all.sync();
+  bool ok = all.size() == 128 && all.threadRank() == tid &&
+            values[tid ^ 64] == uint32_t(tid ^ 64);
+  block.sync();
+  if (tid >= 32 && tid < 96) {
+    NvidiaTraits::CoopTileSpan span(1, 2, 3);
+    NvidiaTraits::CoopAny any(span);
+    ok &= any.threadRank() == tid - 32 && any.size() == 64;
+    const int peer = tid < 64 ? tid + 32 : tid - 32;
+    for (unsigned round = 1; round <= 2; ++round) {
+      values[tid] = 128 * round + tid;
+      any.sync();
+      ok &= values[peer] == 128 * round + peer;
+      span.sync();
+    }
+  }
+  if (!ok)
+    results[tid] |= 8192u;
+}
 
 FLAGCX_GLOBAL_DECORATOR void
 testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
@@ -115,17 +336,42 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
 
   const uint32_t bcast = Ops::broadcast(warp, uint32_t(lane + 1), 3);
   const uint32_t sum = Ops::reduce(warp, uint32_t(lane + 1), Sum{});
-  if (bcast != 4 || sum != 528 ||
-      Ops::broadcast(tile, uint32_t(lane), 0) != uint32_t(lane & ~7))
+  bool ok = bcast == 4 && sum == 528;
+  ok &= checkParticipation(lane);
+  ok &= checkTileOps<1>(lane);
+  ok &= checkTileOps<8>(lane);
+  ok &= checkTileOps<16>(lane);
+  ok &= checkTileOps<32>(lane);
+  if (!ok)
     results[lane] |= 8u;
-  if (lane < 16) {
-    NvidiaTraits::CoopLanes lanes(0xffffu);
-    if (lanes.threadRank() != lane || lanes.size() != 16 ||
-        lanes.getLmask() != 0xffffu ||
-        Ops::broadcast(lanes, uint32_t(lane), 5) != 5u ||
-        Ops::reduce(lanes, uint32_t(lane + 1), Sum{}) != 136u)
+
+  FLAGCX_SHARED_DECORATOR uint32_t values[32];
+  const uint32_t masks[] = {0xffffu, 0x25u, 0x80000001u};
+  for (unsigned i = 0; i < 3; ++i) {
+    const uint32_t mask = masks[i];
+    NvidiaTraits::CoopLanes lanes(mask);
+    const auto declared = lanes.getLmask();
+    if (declared != mask)
       results[lane] |= 16u;
-    lanes.sync();
+    if (canParticipate(declared, mask, lane)) {
+      NvidiaTraits::CoopAny erased(lanes);
+      const int last = i == 0 ? 15 : (i == 1 ? 5 : 31);
+      values[lane] = 32 * i + lane;
+      erased.sync();
+      bool valid = values[last] == 32 * i + last &&
+                   flagcxCoopGetLaneMask(flagcxCoopLanes(mask)) == mask;
+      lanes.sync();
+      if (i == 0) {
+        valid &= lanes.threadRank() == lane && lanes.size() == 16;
+        valid &= Ops::broadcast(lanes, uint32_t(lane), 5) == 5u;
+        valid &= Ops::reduce(lanes, uint32_t(lane + 1), Sum{}) == 136u;
+      } else {
+        valid &= checkSparseOps(lanes, lane, last);
+      }
+      if (!valid)
+        results[lane] |= 16u;
+    }
+    warp.sync();
   }
 
   Ops::copy<uint32_t, Vector4, Vector4, flagcxDeviceMemoryGlobal,
@@ -962,6 +1208,18 @@ __global__ void localBlockCopy(uint32_t *words, bool shaped) {
   }
 }
 
+static bool expectDeviceTrap(const char *operation) {
+  // CUDA_LAUNCH_BLOCKING can surface the trap at launch.
+  cudaError_t err = cudaGetLastError();
+  if (err == cudaSuccess)
+    err = cudaDeviceSynchronize();
+  if (err == cudaErrorIllegalInstruction || err == cudaErrorLaunchFailure)
+    return true;
+  std::fprintf(stderr, "Expected %s to trap, got %s\n", operation,
+               cudaGetErrorString(err));
+  return false;
+}
+
 static bool checkLocalBlockRejection(bool shaped) {
   uint32_t *words = nullptr;
   if (!cudaOk(cudaMallocManaged(&words, 32 * sizeof(*words)),
@@ -975,17 +1233,41 @@ static bool checkLocalBlockRejection(bool shaped) {
     return false;
 
   localBlockCopy<<<1, 32>>>(words, shaped);
-  if (!cudaOk(cudaGetLastError(), "multi-thread local copy launch"))
-    return false;
-  const cudaError_t status = cudaDeviceSynchronize();
-  if (status == cudaErrorIllegalInstruction || status == cudaErrorLaunchFailure)
-    return true;
-  std::fprintf(stderr, "Expected local copy to trap, got %s\n",
-               cudaGetErrorString(status));
-  return false;
+  return expectDeviceTrap("local copy");
+}
+
+static int checkCoopRejection(const char *name, bool reduce) {
+  const char *names[] = {"mask", "low",      "high",    "block",    "span",
+                         "any",  "external", "missing", "negative", "past"};
+  unsigned i = 0;
+  while (i < sizeof(names) / sizeof(names[0]) &&
+         std::strcmp(name, names[i]) != 0)
+    ++i;
+  if (i == sizeof(names) / sizeof(names[0]))
+    return 1;
+  const RejectGroup test = static_cast<RejectGroup>(i);
+  uint32_t *output = nullptr;
+  std::fprintf(stderr, "Coop rejection: %s %s\n", name,
+               reduce ? "reduce" : "broadcast");
+
+  if (!cudaOk(cudaMallocManaged(&output, 32 * sizeof(*output)), "Coop control"))
+    return 1;
+  std::memset(output, 0, 32 * sizeof(*output));
+  rejectCoop<<<1, 32>>>(test, reduce, true, output);
+  if (!cudaOk(cudaDeviceSynchronize(), "Coop control"))
+    return 1;
+  for (int lane = 0; lane < 32; ++lane)
+    if (output[lane] != (reduce ? 496u : 5u))
+      return 1;
+  rejectCoop<<<1, 32>>>(test, reduce, false, output);
+  return expectDeviceTrap("Coop") ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && (std::strcmp(argv[1], "--reject-broadcast") == 0 ||
+                    std::strcmp(argv[1], "--reject-reduce") == 0))
+    return checkCoopRejection(argv[2],
+                              std::strcmp(argv[1], "--reject-reduce") == 0);
   int count = 0;
   if (!cudaOk(cudaGetDeviceCount(&count), "cudaGetDeviceCount") || count == 0)
     return 77;
@@ -1044,7 +1326,7 @@ int main(int argc, char **argv) {
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&dstBytes), bytes),
               "legacy allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&results),
-                                32 * sizeof(uint32_t)),
+                                128 * sizeof(uint32_t)),
               "results allocation") ||
       !cudaOk(cudaMallocManaged(reinterpret_cast<void **>(&atomicWord),
                                 sizeof(uint32_t)),
@@ -1085,7 +1367,7 @@ int main(int argc, char **argv) {
   std::memset(dstThread, 0, bytes);
   std::memset(dstSingle, 0, bytes);
   std::memset(dstBytes, 0, bytes);
-  std::memset(results, 0, 32 * sizeof(uint32_t));
+  std::memset(results, 0, 128 * sizeof(uint32_t));
   *atomicWord = 0;
   *elapsed = 0;
   *bulkRan = 0;
@@ -1109,9 +1391,12 @@ int main(int argc, char **argv) {
                         results, atomicWord, elapsed);
   if (!cudaOk(cudaDeviceSynchronize(), "testTraits"))
     return 1;
-  for (int i = 0; i < 32; ++i) {
+  checkSpan<<<1, 128>>>(results);
+  if (!cudaOk(cudaDeviceSynchronize(), "checkSpan"))
+    return 1;
+  for (int i = 0; i < 128; ++i) {
     if (results[i] != 0) {
-      std::fprintf(stderr, "lane %d failed: 0x%x\n", i, results[i]);
+      std::fprintf(stderr, "thread %d failed: 0x%x\n", i, results[i]);
       return 1;
     }
   }

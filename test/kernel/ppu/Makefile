@@ -67,6 +67,17 @@ $(BINDIR)/test_device_api_traits: device_api_traits.cu $(PPU_TRAITS_HEADERS)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_TRAITS_CONFIG)) > $@.config
 
 device_traits: $(BINDIR)/test_device_api_traits
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	printf '%s\n' '#include "device_api/flagcx_device.h"' \
+	  'static_assert(sizeof(flagcxCoopTile<TEST_WIDTH>) > 0, "tile");' > "$$dir/tile.cu"; \
+	for width in 8 0 3 64; do \
+	  if $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) -DTEST_WIDTH=$$width \
+	      "$$dir/tile.cu" -o "$$dir/tile.o" > "$$dir/log" 2>&1; then \
+	    [ "$$width" = 8 ] || { echo "Unexpected success for Tile<$$width>"; exit 1; }; \
+	  elif [ "$$width" = 8 ] || ! grep -Fq 'N must be power of 2 and <= simtWidth' "$$dir/log"; then \
+	    cat "$$dir/log" >&2; exit 1; \
+	  fi; \
+	done
 	@status=0; \
 	for memory in device host; do \
 	  for bits in 32 64; do \
@@ -77,6 +88,18 @@ device_traits: $(BINDIR)/test_device_api_traits
 	done; \
 	$(BINDIR)/test_device_api_traits || status=1; \
 	exit $$status
+	@set -e; trap_code=$$(timeout -k 10s 60s $< --reject-broadcast trap); \
+	case "$$trap_code" in ''|0|*[!0-9]*) echo "Invalid HGGC trap status: $$trap_code"; exit 1;; esac; \
+	for op in broadcast reduce; do \
+	  groups="block span any external"; \
+	  if [ "$$op" = broadcast ]; then groups="mask low high $$groups"; fi; \
+	  for group in $$groups; do \
+	    code=$$(timeout -k 10s 60s $< --reject-$$op $$group); \
+	    if [ "$$code" != "$$trap_code" ]; then \
+	      echo "Expected HGGC trap $$trap_code, got $$code for $$op $$group"; exit 1; \
+	    fi; \
+	  done; \
+	done
 
 # Compatibility APIs are limited to the Torch boundary. No CUDA libraries are
 # linked into libflagcx or the native Device API kernels.
