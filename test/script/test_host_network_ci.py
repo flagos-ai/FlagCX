@@ -29,6 +29,7 @@ class HostNetworkCiTest(unittest.TestCase):
                 self.assertIn("container", job_config)
                 image_output = (
                     ".outputs.ci_image" if workflow == "unit_tests_common.yml"
+                    else "matrix.image" if workflow == "torch-api-test.yml"
                     else ".outputs.kunlunxin_ci_image"
                 )
                 self.assertIn(image_output, job_config["container"]["image"])
