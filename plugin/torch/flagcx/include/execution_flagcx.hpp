@@ -3,9 +3,11 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/core/ivalue.h>
 #include <ATen/core/ivalue_inl.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <vector>
 
 namespace c10d {
@@ -36,18 +38,36 @@ public:
       result.push_back(entry.storage.getWeakStorageImpl());
     return result;
   }
+  // A direct Work.wait and wait_tensor both call the same backend method.
+  // Defer whole-Work cleanup until all result storages are safe to consume.
+  bool deferUnregister(const c10::intrusive_ptr<Work> &work) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (entries_.empty())
+      return false; // A concurrent caller already drained this shelf.
+    c10::weak_intrusive_ptr<Work> weak(work);
+    if (std::find(waited_.begin(), waited_.end(), weak) == waited_.end())
+      waited_.push_back(std::move(weak));
+    return true;
+  }
   // Caller-thread operation. Never clear Tensor handles in the tracker.
   void unstash() {
     std::vector<Entry> release;
+    std::vector<c10::weak_intrusive_ptr<Work>> waited;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       release.swap(entries_);
+      waited.swap(waited_);
+    }
+    for (const auto &weak : waited) {
+      if (auto work = weak.lock())
+        c10d::unregister_work(work);
     }
   }
 
 private:
   mutable std::mutex mutex_;
   std::vector<Entry> entries_;
+  std::vector<c10::weak_intrusive_ptr<Work>> waited_;
 };
 
 enum class flagcxExecutionResult : int64_t {

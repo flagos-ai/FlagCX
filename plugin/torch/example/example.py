@@ -213,6 +213,9 @@ def test_pair_teardown():
             torch.testing.assert_close(recv.cpu(), torch.full((8,), peer, dtype=torch.int32))
         dist.barrier(group=control)
     backend = group._get_backend(device)
+    # Check rejection on the closed backend without running DETAIL collectives.
+    if type(backend) is getattr(dist.distributed_c10d, "_ProcessGroupWrapper", None):
+        backend = flagcx._unwrap_backend(backend)
     closed_input = torch.empty(8, device=device)
     flagcx.shutdown_backend(backend)
     for submit in (backend.barrier,
