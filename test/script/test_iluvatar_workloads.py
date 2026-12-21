@@ -221,12 +221,13 @@ class IluvatarWorkflowTest(unittest.TestCase):
                 steps = {step.get("name"): step for step in job["steps"]}
                 workload = "perf" if kind == "perf-test" else "torch-api"
                 run = steps[f"Run {kind} (iluvatar) in configured container"]
+                env = {**job.get("env", {}), **run.get("env", {})}
                 image = "needs.load-hardware-container-configs.outputs.iluvatar_ci_image"
-                self.assertEqual(run["env"]["FLAGCX_CI_IMAGE"], "${{ " + image + " }}")
+                self.assertEqual(env["FLAGCX_CI_IMAGE"], "${{ " + image + " }}")
                 self.assertIn("pipefail", run["run"])
                 self.assertIn(f"iluvatar {workload}", run["run"])
                 self.assertEqual(steps["Upload test attempt logs"]["if"], "always()")
-                cleanup = "Cleanup Torch container" if workload == "torch-api" else f"Cleanup {kind} (iluvatar) container"
+                cleanup = "Cleanup Torch container" if workload == "torch-api" else "Cleanup perf container"
                 self.assertEqual(steps[cleanup]["if"], "always()")
 
     def test_container_failure_survives_log_pipeline(self):
