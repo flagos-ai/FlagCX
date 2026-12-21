@@ -298,7 +298,7 @@ if CppExtension is not None:
         sources=sources,
         include_dirs=include_dirs,
         extra_compile_args={
-            "cxx": [adaptor_flag, "-DTORCH_VER_GE_250", torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
+            "cxx": [adaptor_flag, torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
             + torch_backend_flags
         },
         extra_link_args=[],
