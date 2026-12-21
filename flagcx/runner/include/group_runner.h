@@ -37,12 +37,25 @@ void flagcxGroupWaitEnd(struct flagcxGroupWait *previous);
 // InProgress retains the handle and its current close agreement for retry.
 // Only a broken close exchange sets error. An SDK can return the same
 // status without invalidating the agreement protocol.
+// Keep one zero-initialized step per closing communicator across retries.
+// Voting can still have partial ring frames. Only Ready accepts a decision
+// from the caller, for the same pre-vote round. Finishing must keep polling.
+typedef enum {
+  flagcxCloseIdle,
+  flagcxCloseVoting,
+  flagcxCloseReady,
+  flagcxCloseCommit,
+  flagcxCloseCancel,
+  flagcxCloseFinishing
+} flagcxCloseGate_t;
+
 struct flagcxCloseStepInfo {
   flagcxResult_t error;
   int rank, phase;
   bool afterLocal;
   uint64_t round;
   bool advanced; // A phase, ring hop or partial frame advanced.
+  flagcxCloseGate_t gate;
 };
 flagcxResult_t flagcxCommDestroyStep(flagcxComm_t comm,
                                      struct flagcxCloseStepInfo *step);

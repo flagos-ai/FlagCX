@@ -840,6 +840,9 @@ struct flagcxBackend::ShutdownState {
   bool groupDetached = false;
   std::atomic<bool> quarantined{false};
   flagcxCloseStepInfo closeFailure{};
+  flagcxCloseStepInfo closeStep{};
+  c10::intrusive_ptr<::c10d::Store> closeStore;
+  std::map<CommKey, std::string> closeKeys;
   std::string isolationMessage() const {
     if (closeFailure.error != flagcxSuccess)
       return c10::str("FlagCX isolated a failed close agreement on rank ",
@@ -1120,31 +1123,60 @@ private:
     return flagcxSuccess;
   }
 
-  // Once admitted, a native close can block. Record its outcome before
-  // checking the deadline again, even if the call exceeded the budget.
+  // The ring establishes readiness. CAS resolves the race between a peer
+  // completing that ring and another peer suspending a partial exchange.
+  flagcxCloseGate_t decideClose(bool cancel) {
+    const auto &prefix = closeKeys.at(
+        pairs.empty() ? CommKey(deviceId) : CommKey(pairs.begin()->first));
+    const auto key = prefix + std::to_string(closeStep.phase) + "/" +
+                     std::to_string(closeStep.round);
+    // Empty means undecided. A lost reply can hide an accepted commit.
+    // Resolve it once immediately. Cancel only if the key is still empty.
+    // A second failure leaves this step intact for an explicit retry.
+    std::string value;
+    try {
+      value = closeStore->compareSet(key, "", cancel ? "cancel" : "commit");
+    } catch (const std::exception &) {
+      value = closeStore->compareSet(key, "", "cancel");
+    }
+    TORCH_CHECK(value == "commit" || value == "cancel",
+                "Invalid FlagCX shutdown decision for ", key);
+    return value == "commit" ? flagcxCloseCommit : flagcxCloseCancel;
+  }
+
   flagcxResult_t destroyCommunicators(FlagcxDeadline deadline) {
     using namespace std::chrono;
-    while (steady_clock::now() < deadline) {
+    auto &step = closeStep;
+    for (;;) {
+      const bool expired = steady_clock::now() >= deadline;
+      // Store calls must not block other PGs behind the Core mutex. Even a
+      // partial vote needs cancellation: its outgoing frame may have arrived.
+      if (step.gate == flagcxCloseReady ||
+          (expired && step.gate == flagcxCloseVoting))
+        step.gate = decideClose(expired);
+      const bool committed =
+          step.gate == flagcxCloseCommit || step.gate == flagcxCloseFinishing;
+      if (expired && !committed)
+        return flagcxInProgress;
+
       bool pending = true;
       {
         std::unique_lock<flagcxCoreMutex> core(flagcxTorchCoreMutex(),
                                                std::try_to_lock);
         if (core) {
           // Fence outstanding health queries before retiring the first handle.
-          // No subsequent query may use it while the Core lock is released.
           completion->retired = true;
           const bool pair = !pairs.empty();
           if (pair || comm) {
-            flagcxCloseStepInfo step{};
             auto status = flagcxCommDestroyStep(
                 pair ? pairs.begin()->second : comm, &step);
             if (step.error != flagcxSuccess) {
-              // A native SDK error alone does not invalidate the protocol.
               closeFailure = step;
               quarantined = true;
               return step.error;
             }
             if (status == flagcxSuccess) {
+              step = {};
               if (pair)
                 pairs.erase(pairs.begin());
               else
@@ -1153,6 +1185,11 @@ private:
             } else if (status != flagcxInProgress) {
               return status;
             } else {
+              // A timeout can lose the CAS while our incoming vote is still
+              // partial. Finish that same ring without consulting Store again.
+              if (committed && (step.gate == flagcxCloseVoting ||
+                                step.gate == flagcxCloseReady))
+                step.gate = flagcxCloseCommit;
               pending = !step.advanced;
             }
           }
@@ -1162,11 +1199,12 @@ private:
           }
         }
       }
-      if (pending)
-        std::this_thread::sleep_until(
-            std::min(deadline, steady_clock::now() + milliseconds(1)));
+      if (pending) {
+        auto next = steady_clock::now() + milliseconds(1);
+        std::this_thread::sleep_until(committed ? next
+                                                : std::min(deadline, next));
+      }
     }
-    return flagcxInProgress;
   }
 
   void releaseLocalResources() {
@@ -1204,6 +1242,7 @@ void flagcxBackend::shutdown() {
       checkCoalescingOwner();
       shutdownStarted_ = true;
       state->watchdog = watchdog_;
+      state->closeStore = store_;
       state->completion = workCompletion_;
       state->timeout = budget;
       if (coalescingActive_) {
@@ -1445,6 +1484,25 @@ void flagcxBackend::bindDevice(at::Device dev) {
   C10D_FLAGCX_CHECK(deviceContext_->handle->setDevice(deviceId_), std::nullopt);
 }
 
+// Publish the generation together with the native ID. Bootstrap IDs can be
+// reused under FLAGCX_COMM_ID, and old decisions must never authorize a new PG.
+static std::string exchangeCommId(::c10d::Store &store, const std::string &key,
+                                  bool root, flagcxUniqueId &id) {
+  std::string generation;
+  if (root) {
+    generation = std::to_string(store.add("flagcx/close/generation", 1));
+    std::string payload(reinterpret_cast<const char *>(&id), sizeof(id));
+    store.set(key, payload + generation);
+  } else {
+    const auto payload = store.get(key);
+    TORCH_CHECK_WITH(DistBackendError, payload.size() > sizeof(id),
+                     "Missing FlagCX communicator generation for ", key);
+    std::memcpy(&id, payload.data(), sizeof(id));
+    generation.assign(payload.begin() + sizeof(id), payload.end());
+  }
+  return "flagcx/close/" + key + "/" + generation + "/";
+}
+
 void flagcxBackend::initComm(at::Device dev) {
   checkCoalescingOwner();
   checkSubmissionHealthy();
@@ -1452,27 +1510,11 @@ void flagcxBackend::initComm(at::Device dev) {
   if (status_ == 0) {
     // Get the unique id
     flagcxUniqueId uniqueId;
-    if (rank_ == 0) {
+    if (rank_ == 0)
       C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
-      auto vec = std::vector<uint8_t>(reinterpret_cast<uint8_t *>(&uniqueId),
-                                      reinterpret_cast<uint8_t *>(&uniqueId) +
-                                          sizeof(flagcxUniqueId));
-      store_->set("flagcx/unique_id", std::string(vec.begin(), vec.end()));
-    } else {
-      try {
-        auto vec = store_->get("flagcx/unique_id");
-        TORCH_CHECK_WITH(DistBackendError, vec.size() == sizeof(flagcxUniqueId),
-                         "Invalide size for flagcxUniqueId");
-        std::memcpy((uint8_t *)&uniqueId, vec.data(), sizeof(flagcxUniqueId));
-      } catch (const std::exception &e) {
-        throw std::runtime_error(
-            "Failed to retrieve the unique id from the store: " +
-            std::string(e.what()));
-      } catch (...) {
-        throw std::runtime_error("Unknown exception during the retrieving of "
-                                 "unique id from the store");
-      }
-    }
+    if (size_ > 1)
+      shutdownState_->closeKeys[deviceId_] =
+          exchangeCommId(*store_, "flagcx/unique_id", rank_ == 0, uniqueId);
     // Initialize the communicator
     C10D_FLAGCX_CHECK(flagcxCommInitRank(&comm_, size_, &uniqueId, rank_),
                       std::nullopt);
@@ -1513,19 +1555,8 @@ flagcxComm_t flagcxBackend::getOrCreatePairComm(int peer) {
     const auto key =
         std::to_string(ranks.first) + ":" + std::to_string(ranks.second);
     const std::string storeKey = "flagcx/p2p/" + key + "/uniqueId";
-    if (p2pRank == 0) {
-      auto vec = std::vector<uint8_t>(reinterpret_cast<uint8_t *>(&uniqueId),
-                                      reinterpret_cast<uint8_t *>(&uniqueId) +
-                                          sizeof(flagcxUniqueId));
-      store_->set(storeKey, std::string(vec.begin(), vec.end()));
-    } else {
-      auto vec = store_->get(storeKey);
-      TORCH_CHECK_WITH(DistBackendError, vec.size() == sizeof(flagcxUniqueId),
-                       "Invalid size for flagcxUniqueId on p2p key '", key,
-                       "'");
-      std::memcpy(reinterpret_cast<uint8_t *>(&uniqueId), vec.data(),
-                  sizeof(flagcxUniqueId));
-    }
+    shutdownState_->closeKeys[ranks] =
+        exchangeCommId(*store_, storeKey, p2pRank == 0, uniqueId);
   }
   // numRanks == 1 (self-comm): no store exchange needed, single participant.
 

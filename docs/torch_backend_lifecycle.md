@@ -193,12 +193,30 @@ such as HCCL share group state across host threads. The watchdog checks
 completion without submitting communication groups. Device execution can
 overlap where the native runtime and stream dependencies permit it.
 
-Native destruction runs under the process-wide Core lock. Some communicators
-require all ranks to participate in finalization. A late rank can delay
-unrelated PGs that need this lock. The plugin can bound lock acquisition
-and event polling, but it cannot interrupt a native close already in progress.
-Coordinate shutdown across the participating ranks. The owner-thread retry
-mechanism above only handles local group closure.
+For each multi-rank communicator, the Torch plugin exchanges a Store generation
+with the native ID. All peers must use the same plugin protocol and a Store
+that supports atomic `add` and `compareSet`. A pair uses only its two peers.
+Single-rank cleanup and direct calls to the native API skip this Store protocol.
+
+Before native finalization, ranks exchange readiness on the Bootstrap ring.
+A rank that completes the exchange can propose commit. A rank whose budget
+expires during the exchange proposes cancellation, even if its outgoing
+message was only partially sent. Both proposals use the same Store key for
+the communicator generation, phase and round. The first decision wins.
+
+- After cancellation, drain any remaining frames of that round on retry and
+  start a new vote. No rank may run native finalization for the cancelled round.
+- After commit, keep advancing until the device calls that peers may depend
+  on have been issued, even past the local deadline. Polling that can safely
+  pause still respects the deadline. A completed owner is never finalized twice.
+- If a Store reply is lost, retry the same key immediately. If the outcome
+  remains unknown, retain the owner and retry with the same Store and peers.
+
+The plugin releases the process-wide Core lock between ring polls and during
+Store arbitration. Native destruction still runs under that lock. Store calls
+have their own timeout. The PG deadline cannot interrupt a blocking SDK call,
+and loss of a peer after commit can still stall other PGs. Coordinate shutdown
+across participating ranks and keep the Store available through cleanup.
 
 Inside a device coalescing region, ordinary synchronous collectives return
 no child Work to the Python wrapper. The manager waits on the aggregate at
