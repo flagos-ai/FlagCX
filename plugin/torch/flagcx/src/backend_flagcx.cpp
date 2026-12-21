@@ -752,6 +752,29 @@ void flagcxBackend::initializeBackend() {
   }
 }
 
+// Keep an open native group on its owning thread through rollback, including
+// when the caller drops the PG or exits the thread without ending the region.
+struct FlagcxThreadRegions {
+  std::unordered_map<flagcxBackend *, std::function<void()>> regions;
+  // This sole strong reference survives rollback in the destructor, including
+  // a close that becomes pending during thread exit.
+  struct Lifetime {};
+  std::shared_ptr<Lifetime> lifetime;
+  void startGroup(flagcxComm_t comm) {
+    // Allocate before opening the group. Error paths only take weak refs.
+    if (!lifetime)
+      lifetime = std::make_shared<Lifetime>();
+    C10D_FLAGCX_CHECK(flagcxGroupStart(comm), std::nullopt);
+  }
+  ~FlagcxThreadRegions() {
+    while (!regions.empty()) {
+      auto entry = regions.extract(regions.begin());
+      entry.mapped()();
+    }
+  }
+};
+static thread_local FlagcxThreadRegions threadRegions;
+
 struct flagcxBackend::ShutdownState {
   // Last resort if registering a failed cleanup itself runs out of memory.
   std::shared_ptr<ShutdownState> emergencyOwner;
@@ -802,6 +825,7 @@ struct flagcxBackend::ShutdownState {
   }
 
   flagcxComm_t pendingGroupClose = nullptr;
+  std::weak_ptr<FlagcxThreadRegions::Lifetime> groupOwnerLifetime;
   flagcxComm_t pendingSubmission = nullptr;
   bool acceptedGroup = false;
   std::shared_ptr<flagcxExecutionState> failedGroupBatch;
@@ -819,6 +843,9 @@ struct flagcxBackend::ShutdownState {
                       " local cleanup, round ", closeFailure.round, ", error ",
                       static_cast<int>(closeFailure.error),
                       ". Resources retained until process exit.");
+    if (pendingGroupClose && groupOwnerLifetime.expired())
+      return "FlagCX cannot close a native group after its submitting thread "
+             "exited. Resources retained until process exit.";
     return groupDetached
                ? "FlagCX isolated a failed host transport. Its resources "
                  "will be retained until process exit."
@@ -826,10 +853,19 @@ struct flagcxBackend::ShutdownState {
                  "verified. Its process group resources will be retained "
                  "until process exit.";
   }
-  void detachGroup() noexcept {
+  void retainGroup(flagcxComm_t comm) noexcept {
+    flagcxPendingGroupOwner = this;
+    pendingGroupClose = comm;
+    groupOwnerLifetime = threadRegions.lifetime;
+  }
+  flagcxComm_t clearPendingGroup() noexcept {
     if (flagcxPendingGroupOwner == this)
       flagcxPendingGroupOwner = nullptr;
-    pendingGroupClose = nullptr;
+    groupOwnerLifetime.reset();
+    return std::exchange(pendingGroupClose, nullptr);
+  }
+  void detachGroup() noexcept {
+    clearPendingGroup();
     groupDetached = true;
   }
 
@@ -861,8 +897,7 @@ struct flagcxBackend::ShutdownState {
       }
       if (close.retryable(result))
         return result;
-      flagcxPendingGroupOwner = nullptr;
-      auto closed = std::exchange(pendingGroupClose, nullptr);
+      auto closed = clearPendingGroup();
       if (close.open) {
         failedGroupBatch.reset();
         return flagcxInvalidUsage;
@@ -996,6 +1031,10 @@ struct flagcxBackend::ShutdownState {
   flagcxResult_t release(CallerShelves::List &ready, FlagcxDeadline deadline) {
     if (!context || !context->handle)
       return flagcxSuccess;
+    // No other thread may replay GroupEnd. Isolate before device selection
+    // so even an unavailable device cannot strand later cleanup entries.
+    if (pendingGroupClose && groupOwnerLifetime.expired())
+      quarantined = true;
     if (quarantined) {
       if (closeFailure.error != flagcxSuccess)
         return closeFailure.error;
@@ -1408,7 +1447,7 @@ void flagcxBackend::initComm(at::Device dev) {
     // Heterogeneous DAG/C2C runners reject collectives inside native groups.
     // They still share the same logical batch/fence, with individual submits.
     if (isHomo && usePairComm_) {
-      C10D_FLAGCX_CHECK(flagcxGroupStart(comm_), std::nullopt);
+      threadRegions.startGroup(comm_);
       nativeGroupOwner = this;
       collectiveGroupOpen_ = true;
     }
@@ -1501,8 +1540,7 @@ void flagcxBackend::closeNativeGroup(
                                      : flagcxDeadline(Clock::now(), timeout_));
   flagcxResult_t failure = flagcxSuccess;
   auto retainOpenGroup = [&] {
-    flagcxPendingGroupOwner = shutdownState_.get();
-    shutdownState_->pendingGroupClose = comm;
+    shutdownState_->retainGroup(comm);
     shutdownState_->failedGroupBatch = state;
     shutdownState_->acceptedGroup = waitForSubmission;
   };
@@ -1538,8 +1576,7 @@ void flagcxBackend::closeNativeGroup(
         TORCH_CHECK(!close.open,
                     "An outer native group still owns FlagCX submissions");
         if (close.host && result == flagcxSuccess) {
-          flagcxPendingGroupOwner = nullptr;
-          shutdownState_->pendingGroupClose = nullptr;
+          shutdownState_->clearPendingGroup();
           shutdownState_->failedGroupBatch =
               (failure != flagcxSuccess || !waitForSubmission) ? state
                                                                : nullptr;
@@ -1605,7 +1642,7 @@ struct flagcxBackend::flagcxNativeGroup {
   flagcxNativeGroup(flagcxBackend &pg, flagcxComm_t comm,
                     std::shared_ptr<flagcxExecutionState> state)
       : pg_(pg), comm_(comm), state_(std::move(state)) {
-    C10D_FLAGCX_CHECK(flagcxGroupStart(comm_), std::nullopt);
+    threadRegions.startGroup(comm_);
   }
   flagcxNativeGroup(const flagcxNativeGroup &) = delete;
   flagcxNativeGroup &operator=(const flagcxNativeGroup &) = delete;
@@ -2013,19 +2050,6 @@ void flagcxBackend::publishWorkFuture(
     work->future_->value();
 }
 
-// Keep an open native group on its owning thread through rollback, including
-// when the caller drops the PG or exits the thread without ending the region.
-struct FlagcxThreadRegions {
-  std::unordered_map<flagcxBackend *, std::function<void()>> regions;
-  ~FlagcxThreadRegions() {
-    while (!regions.empty()) {
-      auto entry = regions.extract(regions.begin());
-      entry.mapped()();
-    }
-  }
-};
-static thread_local FlagcxThreadRegions threadRegions;
-
 void flagcxBackend::checkCoalescingOwner() const {
   TORCH_CHECK(!coalescingActive_ ||
                   coalescingOwner_ == std::this_thread::get_id(),
@@ -2040,8 +2064,7 @@ void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
     } catch (...) {
       // No native close was attempted. Transfer the boundary to shutdown
       // before failing the children, so callbacks cannot reuse this thread.
-      flagcxPendingGroupOwner = shutdownState_.get();
-      shutdownState_->pendingGroupClose = comm_;
+      shutdownState_->retainGroup(comm_);
       shutdownState_->acceptedGroup =
           fenceAcceptedPrefix && !workCompletion_->unsafe;
       auto batch = collectiveGroupOpen_ ? collectiveBatch_ : p2pBatch_;
@@ -2158,7 +2181,7 @@ void flagcxBackend::beginP2PBatch(ChildGuard &child) {
   } else {
     TORCH_CHECK(status_ == 1, "Heterogeneous communicator must be initialized");
     batchKind_ = BatchKind::HeteroP2P;
-    C10D_FLAGCX_CHECK(flagcxGroupStart(comm_), std::nullopt);
+    threadRegions.startGroup(comm_);
     heteroCoalesce_.active = true;
     nativeGroupOwner = this;
     heteroCoalesce_.groupOpen = true;
@@ -2787,9 +2810,9 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   auto stream = slot->wrapped();
   retainedTensorBatch retained(*this, slot, opts.timeout);
   auto work = retained.makeWork(OpType::BARRIER);
-  if (coalescingActive_) {
-    // Core barriers cannot run in an open native group. A zero-valued
-    // all-reduce provides the rendezvous and shares the batch's final fence.
+  {
+    // Keep the marker alive through the Work fence. The native barrier
+    // synchronizes its stream to free its own buffer under the Core lock.
     c10::StreamGuard guard(slot->torchStream());
     auto marker =
         at::empty({1}, at::TensorOptions().device(device).dtype(at::kFloat));
@@ -2800,9 +2823,6 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
     C10D_FLAGCX_CHECK(flagcxAllReduce(marker.data_ptr(), marker.data_ptr(), 1,
                                       flagcxFloat, flagcxSum, comm_, stream),
                       std::nullopt);
-  } else {
-    retained.markSubmitted();
-    C10D_FLAGCX_CHECK(flagcxBarrier(comm_, stream), std::nullopt);
   }
 
   return retained.finish(work, {}, async);
