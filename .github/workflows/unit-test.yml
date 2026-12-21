@@ -64,7 +64,7 @@ jobs:
         with:
           ruby-version: '3.2'
       - name: Checkout CI configuration
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -161,7 +161,7 @@ jobs:
 
       - name: Archive CI plan
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: flagcx-ci-plan-${{ github.run_attempt }}
           path: ${{ runner.temp }}/flagcx-ci-plan.json
@@ -240,7 +240,7 @@ jobs:
     needs: [prepare, unit_tests, runner_smoke, performance_tests, torch_api_tests, format-check]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Verify required CI results

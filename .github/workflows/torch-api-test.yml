@@ -72,7 +72,7 @@ jobs:
       kunlunxin_runs_on: ${{ steps.kunlunxin.outputs.runs_on }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -121,7 +121,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -175,7 +175,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-iluvatar-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-iluvatar-gpu-torch
           path: coverage-iluvatar-gpu-torch.json
@@ -183,7 +183,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-iluvatar-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -202,7 +202,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -258,7 +258,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-hygon-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-hygon-gpu-torch
           path: coverage-hygon-gpu-torch.json
@@ -266,7 +266,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-hygon-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -285,7 +285,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -341,7 +341,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-cuda-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-cuda-gpu-torch
           path: coverage-cuda-gpu-torch.json
@@ -349,7 +349,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-cuda-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -368,7 +368,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -424,7 +424,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-metax-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-metax-gpu-torch
           path: coverage-metax-gpu-torch.json
@@ -432,7 +432,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-metax-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -451,7 +451,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -507,7 +507,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-ppu-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-ppu-gpu-torch
           path: coverage-ppu-gpu-torch.json
@@ -515,7 +515,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-ppu-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -534,7 +534,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -586,7 +586,7 @@ jobs:
 
       - name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles('coverage-mthreads-gpu-torch.json') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-mthreads-gpu-torch
           path: coverage-mthreads-gpu-torch.json
@@ -594,7 +594,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-mthreads-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -611,7 +611,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -648,7 +648,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-ascend-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -676,7 +676,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
 
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -703,7 +703,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-torch-api-test-kunlunxin-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -739,7 +739,7 @@ jobs:
       ASCEND_RESULT: ${{ needs['torch-api-test-ascend'].result }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}

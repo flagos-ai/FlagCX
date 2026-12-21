@@ -24,7 +24,7 @@ jobs:
       display_name: ${{ steps.config.outputs.display_name }}
       runs_on: ${{ steps.config.outputs.runs_on }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}

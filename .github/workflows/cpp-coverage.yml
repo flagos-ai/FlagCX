@@ -27,7 +27,7 @@ jobs:
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ruby/setup-ruby@v1
@@ -59,7 +59,7 @@ jobs:
     needs: [coverage]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v7
@@ -75,7 +75,7 @@ jobs:
       - name: Publish summary
         run: cat coverage-reports/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Archive C++ coverage matrix
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: cpp-coverage-matrix
           path: coverage-reports/
