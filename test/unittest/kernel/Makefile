@@ -9,9 +9,9 @@ DEVICE_API_INCLUDE := $(KERNEL_INCLUDE)
 
 # Device-link object (only needed for NVSHMEM). KLX XSHMEM device code is
 # linked directly into device_api.o.
-ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1klx)
+ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM), shmemklx)
 DLINK_OBJ :=
-else ifeq ($(USE_SHMEM), 1)
+else ifeq ($(DEVICE_API_BACKEND),shmem)
 DLINK_OBJ := $(KERNEL_OBJ_DIR)/dlink_api.o
 else
 DLINK_OBJ :=
@@ -60,7 +60,7 @@ require-compile-kernel:
 
 $(MPI_TARGET) $(MPI_OBJS) device-api-obj run-mpi: | require-compile-kernel
 
-# Build device_api.o (and dlink_api.o if USE_SHMEM) from test/kernel/
+# Build device_api.o (and dlink_api.o if DEVICE_API_BACKEND=shmem) from test/kernel/
 DEVICE_API_TARGETS := device_api.o
 ifneq ($(DLINK_OBJ),)
 DEVICE_API_TARGETS += dlink_api.o

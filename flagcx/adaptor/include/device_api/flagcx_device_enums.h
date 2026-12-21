@@ -28,10 +28,13 @@
 /* ================================================================
  * Device IR ABI
  *
+ * Version 2 removes INTER/WORLD split barriers. Unified split calls
+ * use INTRA-specific entry points without a team argument.
+ *
  * Lane masks are part of the public C++ and LLVM IR interfaces. Keep a
  * fixed-width type so platforms with up to 64 hardware lanes share one ABI.
  * ================================================================ */
-#define FLAGCX_DEVICE_IR_ABI_VERSION 1
+#define FLAGCX_DEVICE_IR_ABI_VERSION 2
 typedef uint64_t flagcxLaneMask_t;
 
 #if defined(__cplusplus)
@@ -129,6 +132,16 @@ typedef flagcxMemoryScope_t flagcxDeviceScope_t;
 typedef uint32_t flagcxDevSignal_t;
 typedef uint32_t flagcxDevCounter_t;
 typedef uint32_t flagcxDevContext_t;
+
+/* Concurrent users of the same Net resources (QP/SQ/CQ), independent of the
+ * Coop participating in one call. Narrow modes are caller promises, not
+ * ownership assignment. A backend may use stronger synchronization.
+ * Device is the safe default, including zero-initialized storage. */
+typedef enum {
+  flagcxDevNetResourceSharingDevice = 0,
+  flagcxDevNetResourceSharingBlock = 1,
+  flagcxDevNetResourceSharingThread = 2,
+} flagcxDevNetResourceSharingMode_t;
 
 // Legacy one-sided IR slot names. Keep these aliases for source compatibility
 // while the deprecated flagcxDevNet* entry points remain exported.

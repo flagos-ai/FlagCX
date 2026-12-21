@@ -73,6 +73,7 @@ PRELUDE = r"""
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -80,6 +81,8 @@ PRELUDE = r"""
 #define FLAGCX_STEPS 8
 #define FLAGCX_SIMPLE_MAX_NTHREADS 512
 #define TRACE(...) ((void)0)
+// Evaluate the real log arguments, including format types and variable scope.
+#define INFO(flags, ...) std::printf(__VA_ARGS__)
 struct flagcxStream { musaStream_t base; };
 struct flagcxDevMemInternal {};
 using flagcxDevMem_t = flagcxDevMemInternal *;
@@ -104,6 +107,7 @@ class MusaUniRunnerTest(unittest.TestCase):
             ("MUSA", "USE_MUSA_ADAPTOR", True),
             ("DU", "USE_DU_ADAPTOR", True),
             ("PPU", "USE_PPU_ADAPTOR", True),
+            ("METAX", "USE_METAX_ADAPTOR", True),
             ("NVIDIA", "USE_NVIDIA_ADAPTOR", False),
         ):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
@@ -121,7 +125,10 @@ class MusaUniRunnerTest(unittest.TestCase):
                 command = commands[0]
                 self.assertIn(f"-D{macro}", command)
                 self.assertIn("-I/test/device-sdk/include", command)
-                self.assertIn("-I/test/ccl-sdk/include", command)
+                ccl_include = "-I/test/ccl-sdk/include"
+                if platform == "METAX":
+                    ccl_include += "/mccl"
+                self.assertIn(ccl_include, command)
                 defines = [argument for argument in command if argument.startswith("-D")]
                 result = subprocess.run(
                     [CXX, "-E", "-P", "-x", "c++", *defines, "-"],

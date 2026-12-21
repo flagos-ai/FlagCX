@@ -10,6 +10,7 @@ This document provides a comprehensive reference for all environment variables u
   - [Communication Mode](#communication-mode)
   - [Buffer and Memory](#buffer-and-memory)
   - [Proxy and Runtime](#proxy-and-runtime)
+  - [Device API Net](#device-api-net)
   - [Topology Configuration](#topology-configuration)
   - [Tuner Configuration](#tuner-configuration)
   - [HybridRunner Configuration](#hybridrunner-configuration)
@@ -82,6 +83,23 @@ This document provides a comprehensive reference for all environment variables u
 
 ---
 
+## Device API Net
+
+The default Device API backend always includes the existing Proxy FIFO path. The build may additionally bind one GDA implementation: `USE_XPUNETIO=1` supplies NVIDIA XPUNetIO GDA; the None binding supplies no GDA candidate. A DevComm selects Proxy or the compiled GDA during creation. Vendor Device API backends retain their own behavior. The CCL adaptor remains independent.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `FLAGCX_GDA_ENABLE` | 1 | `0` skips GDA initialization and uses Proxy. `1` attempts the compiled GDA when Net resources are requested; an unavailable candidate falls back to Proxy only after all ranks confirm successful cleanup. All ranks must agree. |
+| `FLAGCX_XPU_NETIO_PROVIDER` | `mlx5` | Internal XPU NetIO SDK provider passed to `xpu_netio_load_provider`. It does not select another FlagCX GDA implementation. |
+
+`FLAGCX_GDA_ENABLE` replaces `FLAGCX_DEVNET_ENABLE`; the old name is no longer read and has no compatibility alias. Replace existing `FLAGCX_DEVNET_ENABLE=0` settings with `FLAGCX_GDA_ENABLE=0` to keep GDA disabled. An unset or empty new variable retains the default `1`.
+
+`FLAGCX_DEVNET_TYPE` has been removed. The GDA implementation is fixed at build time. Missing or incompatible compiled GDA candidates across ranks select Proxy before GDA initialization. Configuration/argument errors and incomplete cleanup remain errors. A DevComm never switches paths after publication or retries an already submitted request through Proxy. An XPUNetIO build still requires its linked SDK shared libraries at process startup; runtime fallback cannot recover a dynamic-loader failure.
+
+The current XPUNetIO MLX5 adapter supports Put, PutValue, Flush, indexed SignalInc/Add and Relaxed Barrier operations. Get, counters, VA signals and multiple contexts remain unsupported. GDA does not offer two-sided `send`/`recv`/`term`/`wait`; unsupported requests do not use Proxy FIFOs. The independent `test_device_api_gda` suite runs its supported cases, including one K14 AlltoAll execution per message size. Ordinary Device API and unified IR test launchers explicitly set `FLAGCX_GDA_ENABLE=0`; `run-mpi-gda` sets it to `1`.
+
+---
+
 ## Topology Configuration
 
 | Variable | Default | Description |
@@ -134,6 +152,7 @@ This document provides a comprehensive reference for all environment variables u
 | `FLAGCX_UNIRUNNER_NIPCBLOCKS` | 0 | Legacy IPC block setting; DAG-derived static IPC launches override it |
 | `FLAGCX_UNIRUNNER_IPCCHUNKSIZE` | 262144 | IPC transfer chunk size in bytes; static IPC blocks own chunks by chunk index modulo the derived IPC block count |
 | `FLAGCX_UNIRUNNER_ALGO` | unset | Selects the algorithm for the benchmark collective. AllReduce: 0 RingAR, 1 GroupedAR, 2 IPC Ring AR, 3 LocRed, 4 RingAG, 5 hierarchical SlicedAR, 6 SlicedAR. AllGather: 7 GroupedAG, 8 P2P. AllGatherGemm: 9 built-in, 10 DSL. GemmReduceScatter: 11 built-in, 12 DSL. Unset preserves each operation's previous default (RingAR, GroupedAG, or built-in). A value for another operation is an error. |
+| `FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES` | 64M | Common CUDA/Hygon/PPU/MUSA/MetaX experimental SlicedAR upper bound; takes precedence over platform-specific CI overrides |
 | `FLAGCX_UNIRUNNER_NREDSLICES` | 0 | Number of reduction slices for uniRunner (0 = auto) |
 | `FLAGCX_UNIRUNNER_REDSLICESIZE` | 65536 | Reduction slice size in bytes for uniRunner |
 
@@ -142,8 +161,9 @@ select algorithms. `FLAGCX_UNIRUNNER_ALGO_PATH` still specifies the DSL cache
 directory independently of the numeric selector.
 
 UniRunner DAG execution, including the fused collectives and DSL algorithms,
-currently requires `USE_NVIDIA=1 COMPILE_KERNEL=1` on every rank. Other platforms
-return `flagcxNotSupported` for these execution paths. AllGather retains its
+requires a supported native executor built with `COMPILE_KERNEL=1` on every
+rank (CUDA, Hygon/DU, PPU, MUSA or MetaX). Other platforms return
+`flagcxNotSupported` for these execution paths. AllGather retains its
 ordinary P2P fallback when the GroupedAG execution requirements are unavailable;
 ordinary P2P operations and the other runners remain available.
 
@@ -151,12 +171,21 @@ When `FLAGCX_USE_HETERO_COMM=1`, UniRunner DAG algorithms reject calls made
 between `flagcxGroupStart` and `flagcxGroupEnd` with `flagcxInvalidUsage`.
 Use `FLAGCX_UNIRUNNER_ALGO=8` for AllGather inside a user group; the default
 GroupedAG algorithm (7) does not switch to P2P automatically in that case.
-UniRunner exchanges kernel and stream-value capabilities once during
-communicator initialization and uses the saved all-rank results when selecting
-an execution path. Stream-value group synchronization is limited to DAG-owned
-groups; ordinary groups retain their host/device semaphore selection. Algorithm
-settings and group depth are checked locally during collective calls; configure
-the same algorithm and group size on all ranks.
+UniRunner exchanges compiled kernel availability during communicator
+initialization. No new device-control self-test or first-use capability
+preparation is performed. MetaX shares the existing CUDA, Hygon/DU, PPU and MUSA
+initialization and host-semaphore stream-value check, as well as the same
+GroupedAG selection conditions.
+DAG-control allocation uses the internal `UNIRUNNER` purpose; MetaX maps
+synchronous device controls to `mcMalloc`, while ordinary device allocations keep
+their finegrained policy. Other platforms retain their existing allocator.
+Actual SDK errors propagate, and these allocation policies do not imply
+remote-write flush support. Explicit algorithm 7 returns an error if its
+execution requirements are absent, rather than passing through algorithm 8.
+Stream-value group synchronization remains limited to
+DAG-owned groups. Configure the same algorithm and group size on all ranks.
+See [common UniRunner CI](unirunner_ci.md) for the shared FP32 acceptance list
+and [MetaX UniRunner](metax_unirunner.md) for platform build details.
 
 ---
 

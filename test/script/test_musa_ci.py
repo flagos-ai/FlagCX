@@ -26,9 +26,9 @@ def copy_timeout_scripts(directory):
 class MusaCiTest(unittest.TestCase):
     def test_native_mccl_logging_is_exported_and_can_be_overridden(self):
         environment = ROOT / ".github/scripts/set_env/mthreads.sh"
-        for overrides, expected in (({}, ["TRACE", "ALL"]),
-                                    ({"MCCL_DEBUG": "INFO", "MCCL_DEBUG_SUBSYS": "INIT"},
-                                     ["INFO", "INIT"])):
+        for overrides, expected in (({}, ["INFO", "INIT,NET,ENV"]),
+                                    ({"MCCL_DEBUG": "TRACE", "MCCL_DEBUG_SUBSYS": "ALL"},
+                                     ["TRACE", "ALL"])):
             with self.subTest(overrides=overrides):
                 env = {k: v for k, v in os.environ.items()
                        if k not in ("MCCL_DEBUG", "MCCL_DEBUG_SUBSYS")}
@@ -206,7 +206,16 @@ sys.exit(29)
     def test_config_and_public_workflows_consume_musa(self):
         config = self.load_mthreads_config()
         self.assertEqual(config["set_env"], ".github/scripts/set_env/mthreads.sh")
-        self.assertEqual(config["ci_image"], "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27")
+        self.assertEqual(config["ci_image"],
+                         "harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80")
+        dockerfile = (ROOT / ".github/docker/Dockerfile.mthreads-ci").read_text()
+        self.assertEqual(dockerfile.splitlines()[0],
+                         "FROM harbor.baai.ac.cn/flagos-runtime/"
+                         "flagos-runtime-mthreads-musa5.2.0@sha256:"
+                         "1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27")
+        self.assertIn("'flagcx==0.14.1+musa5.2.0'", dockerfile)
+        self.assertIn("COPY docker/vendor/mtml/usr/lib/libmtml.so /usr/lib/libmtml.so",
+                      dockerfile)
         self.assertEqual(json.loads(config["runs_on"]), ["mt-8g-cicd-flagcx"])
         registry = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())["platforms"]
         self.assertIn("mthreads", registry)
@@ -234,10 +243,7 @@ sys.exit(29)
                 key = "perf-test-experimental-mthreads" if workload == "perf-test-experimental" else f"{prefix}-mthreads"
                 job = jobs[key]
                 self.assertIn("'mthreads'", job["if"])
-                expected_condition = ("${{ false && contains(fromJSON(inputs.platforms), 'mthreads') }}"
-                                      if workload == "perf-test-experimental"
-                                      else "contains(fromJSON(inputs.platforms), 'mthreads')")
-                self.assertEqual(job["if"], expected_condition)
+                self.assertEqual(job["if"], "contains(fromJSON(inputs.platforms), 'mthreads')")
                 self.assertIn("mthreads_runs_on", job["runs-on"])
                 display = "perf-test-experimental" if workload == "perf-test-experimental" else prefix
                 self.assertEqual(job["name"], f"{display} (musa)")
@@ -327,16 +333,16 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
             capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), policy)
 
-    def test_completion_gates_require_musa_standard_success_and_experimental_skipped(self):
+    def test_completion_gates_require_musa_standard_and_experimental_success(self):
         for experimental in (False, True):
             filename = "test.yml" if experimental else "torch-api-test.yml"
             completion = "perf_complete" if experimental else "torch_api_complete"
             jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
             gate = next(step["run"] for step in jobs[completion]["steps"]
                         if step.get("name", "").startswith("Validate selected Mthreads"))
-            for config in ("success", "failure"):
+            for config in ("success", "failure", "skipped", "cancelled"):
                 for regular in ("success", "failure", "skipped", "cancelled"):
-                    for extra in ("success", "failure", "skipped", "cancelled"):
+                    for extra in ("success", "failure", "skipped", "cancelled", ""):
                         env = {**os.environ, "PLATFORMS": '["mthreads"]',
                                "CONFIG_RESULT": config, "MTHREADS_RESULT": regular,
                                "MTHREADS_EXPERIMENTAL_RESULT": extra}
@@ -344,7 +350,7 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
                             ["bash", "-eu", "-c", gate],
                             env=env, capture_output=True, text=True,
                         )
-                        expected = config == "success" and regular == "success" and (not experimental or extra == "skipped")
+                        expected = config == "success" and regular == "success" and (not experimental or extra == "success")
                         self.assertEqual(result.returncode == 0, expected, result.stderr)
         # A missing result must fail closed; unselected MUSA is irrelevant.
         env = {k: v for k, v in os.environ.items() if not k.startswith("MTHREADS_")}
@@ -384,41 +390,27 @@ printf '%s\\n' "${FLAGCX_CI_DEVICE_API_MPI_ARGS[*]}" "${FLAGCX_CI_UNIFIED_IR_MPI
                     self.assertEqual(args.count("FLAGCX_DMABUF_ENABLE=0"), 1)
                     self.assertNotIn("FLAGCX_DMABUF_ENABLE=1", args)
                     self.assertIn("FLAGCX_IB_DISABLE=0", args)
+                    self.assertEqual(args.count("FLAGCX_SIGNAL_HOST_ENABLE=0"), 1)
+                    self.assertNotIn("FLAGCX_SIGNAL_HOST_ENABLE=1", args)
 
-    def run_experimental(self, directory, *, fail_label="", xml_mode="pass",
-                         fail_project_build=False, fail_after_reports=False, umask="022"):
+    def run_experimental(self, directory, *, fail_label="", fail_project_build=False):
         root = Path(directory)
         scripts = root / ".github/scripts/ci"
         scripts.mkdir(parents=True, exist_ok=True)
         copy_timeout_scripts(scripts)
-        # Execute the real workload with build/launcher shims. The real XML
-        # validator still checks all requested cases on all four ranks.
-        for name in ("run_mthreads_perf_experimental.sh", "check_required_gtests.py"):
+        # Execute the real workload with build/launcher shims.
+        for name in ("run_mthreads_perf_experimental.sh", "run_unirunner_perf_experimental.sh"):
             (scripts / name).write_text((CI / name).read_text())
         for name in ("run_mpi_with_timeout.sh",):
             path = scripts / name
             path.write_text('#!/usr/bin/env bash\nexec ' + shlex.quote(sys.executable)
                             + ' "$(dirname "$0")/recorder.py" "$@"\n')
             (scripts / "recorder.py").write_text(r'''#!/usr/bin/env python3
-import json, os, pathlib, sys, xml.etree.ElementTree as ET
+import json, os, sys
 args = sys.argv[1:]
 label = os.environ["FLAGCX_CI_MPI_LABEL"]
 with open(os.environ["CAPTURE"], "a") as out:
     out.write(json.dumps({"label": label, "args": args}) + "\n")
-if label == os.getenv("FAIL_LABEL") and os.getenv("FAIL_AFTER_REPORTS") != "1":
-    sys.exit(19)
-filter_arg = next((a for a in args if a.startswith("--gtest_filter=")), None)
-if filter_arg:
-    result_dir = pathlib.Path(args[args.index(next(a for a in args if a.endswith("run_gtest_rank_xml.sh"))) + 1])
-    for rank in range(4):
-        if rank == 3 and os.getenv("XML_MODE") == "missing":
-            continue
-        suite = ET.Element("testsuite", name="FlagCXCollTest")
-        for name in filter_arg.split("=", 1)[1].split(":"):
-            case = ET.SubElement(suite, "testcase", name=name.split(".")[1], status="run", result="completed")
-            if rank == 3 and os.getenv("XML_MODE") == "skip":
-                ET.SubElement(case, "skipped")
-        ET.ElementTree(suite).write(result_dir / f"rank-{rank}.xml")
 if label == os.getenv("FAIL_LABEL"):
     sys.exit(19)
 ''')
@@ -440,7 +432,6 @@ fi
         logs.mkdir(exist_ok=True)
         logs.chmod(0o755)
         command = r'''set -euo pipefail
-umask "$MUSA_TEST_UMASK"
 nproc() { echo 2; }
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 COMPILE_KERNEL=1)
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
@@ -451,10 +442,8 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             ["bash", "-c", command],
             env={**os.environ, "GITHUB_WORKSPACE": str(root), "CAPTURE": str(capture),
                  "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                 "FAIL_LABEL": fail_label, "XML_MODE": xml_mode,
+                 "FAIL_LABEL": fail_label,
                  "FAIL_PROJECT_BUILD": "1" if fail_project_build else "0",
-                 "FAIL_AFTER_REPORTS": "1" if fail_after_reports else "0",
-                 "MUSA_TEST_UMASK": umask,
                  "FLAGCX_CI_LOG_DIR": str(root / "logs")},
             capture_output=True, text=True, timeout=30,
         )
@@ -465,9 +454,20 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
         with tempfile.TemporaryDirectory() as directory:
             result, calls = self.run_experimental(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(calls), 61)  # 6 GTests, 55 perf runs.
-            lifecycle = next(call for call in calls if call["label"] == "MUSA experimental IPC lifecycle")
-            self.assertIn("--gtest_filter=FlagCXCollTest.UniRunnerIpcFinalizeThenDestroy:FlagCXCollTest.GroupedCommunicatorsFinalizeTheNonLaunchStreamFirst", lifecycle["args"])
+            self.assertEqual(len(calls), 9)  # 4 GTest invocations, 5 perf runs.
+            self.assertEqual([call["label"] for call in calls], [
+                "MUSA experimental AllGatherGemm",
+                "MUSA experimental GemmReduceScatter",
+                "MUSA experimental group and IPC errors",
+                "MUSA experimental P2pAG outer group",
+                "MUSA experimental IpcRingAR",
+                "MUSA experimental IPC buffer rebinding",
+                "MUSA experimental RingAG uneven count",
+                "MUSA experimental GroupedAG",
+                "MUSA experimental SlicedAR",
+            ])
+            errors = calls[2]["args"]
+            self.assertIn("--gtest_filter=FlagCXCollTest.UniRunnerDagAlgorithmsRejectOuterGroup:FlagCXCollTest.UniRunnerIpcPreparationErrorConverges", errors)
             for call in calls:
                 args = call["args"]
                 self.assertEqual(args[:3], ["-np", "4", "--allow-run-as-root"])
@@ -480,10 +480,9 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             sliced = calls[-1]["args"]
             self.assertIn("FLAGCX_UNIRUNNER_ALGO=6", sliced)
             self.assertEqual(sliced[sliced.index("-e") + 1], "64M")
-            self.assertEqual({c["label"].split()[-1] for c in calls if "RingAR int32" in c["label"]}, {"sum", "prod", "min", "max", "avg"})
 
     def test_experimental_preserves_launcher_failures(self):
-        for label in ("MUSA experimental AllGatherGemm", "MUSA experimental IPC lifecycle", "MUSA experimental IpcRingAR", "MUSA experimental SlicedAR"):
+        for label in ("MUSA experimental AllGatherGemm", "MUSA experimental group and IPC errors", "MUSA experimental IpcRingAR", "MUSA experimental SlicedAR"):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 result, calls = self.run_experimental(directory, fail_label=label)
                 self.assertEqual(result.returncode, 19, result.stderr)
@@ -494,43 +493,6 @@ source "$GITHUB_WORKSPACE/.github/scripts/ci/run_mthreads_perf_experimental.sh"
             result, calls = self.run_experimental(directory, fail_project_build=True)
             self.assertEqual(result.returncode, 23, result.stderr)
             self.assertEqual(calls, [])
-
-    def test_experimental_reports_readable_after_success_and_failure(self):
-        for failure in ("", "MUSA experimental AllGatherGemm"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                root.chmod(0o755)
-                result, _ = self.run_experimental(
-                    directory, fail_label=failure, fail_after_reports=True, umask="077")
-                self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
-                reports = list((root / "logs").glob("musa-*"))
-                self.assertEqual(len(reports), 1 if failure else 6)
-                for report in reports:
-                    self.assertEqual(report.stat().st_mode & 0o777, 0o755)
-                    files = list(report.glob("rank-*.xml"))
-                    self.assertEqual(len(files), 4)
-                    for path in files:
-                        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
-                    # Linux CI: root generates the artifacts; a different UID
-                    # must be able to enumerate directories and read every XML.
-                    read = subprocess.run(
-                        [sys.executable, "-c", '''import pathlib, sys
-files = list(pathlib.Path(sys.argv[1]).glob("musa-*/rank-*.xml"))
-assert len(files) == int(sys.argv[2])
-for path in files: path.read_bytes()
-''', str(root / "logs"), str(4 * len(reports))],
-                        user=65534, group=65534, extra_groups=(),
-                        capture_output=True, text=True)
-                    self.assertEqual(read.returncode, 0, read.stderr)
-
-    def test_experimental_rejects_missing_or_skipped_rank_tests(self):
-        for mode in ("missing", "skip"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                result, calls = self.run_experimental(directory, xml_mode=mode)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(calls[-1]["label"], "MUSA experimental AllGatherGemm")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,9 @@ Actual MACA code generation and peer visibility require the hardware suites.
 from pathlib import Path
 import ast
 import contextlib
+import hashlib
 import io
+import json
 import multiprocessing
 import os
 import re
@@ -298,29 +300,54 @@ class MetaxBuildTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def test_library_and_all_six_mpi_binaries_use_native_device_link(self):
+    def test_library_mpi_and_fifo_binaries_use_native_device_link(self):
         library = self.make("USE_METAX=1", "COMPILE_KERNEL=1").stdout
         self.assertIn("/kernel/metax/device_api_host_helpers.cu", library)
+        self.assertIn("/kernel/metax/flagcx_reduce_kernel_device.cu", library)
+        self.assertIn("/kernel/metax/flagcx_reduce_kernel_device.o", library)
         self.assertIn("-maca-link", library)
         self.assertIn("-maca-host-input", library)
         self.assertNotIn(" -dlink ", library)
         suite = ROOT / "test/unittest/device_api"
-        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1", "mpi",
-                          directory=suite).stdout
+        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1", "DEVICE_API_BACKEND=default",
+                          "mpi", "fifo-publish-build", directory=suite).stdout
         for target in ("test_device_api_intra", "test_device_api_inter",
                        "test_device_ir_intra", "test_device_ir_inter",
-                       "test_device_ir_unified_intra", "test_device_ir_unified_inter"):
+                       "test_device_ir_unified_intra", "test_device_ir_unified_inter",
+                       "test_device_api_fifo_publish"):
             link = next(line for line in build.splitlines()
                         if f"/bin/{target} " in line)
             self.assertTrue(link.startswith("/opt/maca/mxgpu_llvm/bin/mxcc "), link)
             self.assertIn(" -maca-link ", link)
             self.assertIn("-maca-host-input", link)
             self.assertIn("/kernel/maca/build/obj/device_", link)
+            if target == "test_device_api_fifo_publish":
+                args = shlex.split(link)
+                self.assertIn("-lpthread", args)
+                self.assertNotIn("-pthread", args)
         unit = self.make("USE_METAX=1", "unit", directory=suite).stdout
         link = next(line for line in unit.splitlines()
                     if "/bin/test_dev_comm_cleanup " in line)
         self.assertTrue(link.startswith("g++ "), link)
         self.assertNotIn(" -maca-link ", link)
+
+    def test_unirunner_experimental_target_has_required_sources(self):
+        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1",
+                          "DEVICE_API_BACKEND=default", "unirunner-experimental",
+                          directory=ROOT / "test/unittest/runner").stdout
+        self.assertIn("runner_unirunner_experimental_mpi_tests", build)
+        for source in ("main_mpi.cpp", "coll_allgather_gemm.cpp",
+                       "coll_gemm_reducescatter.cpp", "coll_uni_runner_group.cpp"):
+            self.assertIn(source, build)
+
+    def test_experimental_host_perf_target_excludes_device_benchmarks(self):
+        build = self.make("USE_METAX=1", "COMPILE_KERNEL=1",
+                          "DEVICE_API_BACKEND=default", "host_api",
+                          directory=ROOT / "test/perf").stdout
+        for binary in ("perf_allreduce", "perf_allgather", "perf_ipc_rebind"):
+            self.assertIn(f"/host_api/build/bin/{binary} ", build)
+        self.assertNotIn("/test/perf/device_api", build)
+        self.assertNotIn("/test/kernel/maca/build/obj/device_api.o", build)
 
     def test_bitcode_uses_matching_architecture_and_complete_exports(self):
         build = self.make("USE_METAX=1", "DEVICE_BITCODE_ARCH=xcore2000",
@@ -372,6 +399,16 @@ class MetaxBuildTest(unittest.TestCase):
             (build / "lib").mkdir()
             for filename in ("libflagcx.so", "libflagcx_device.bc"):
                 (build / "lib" / filename).write_bytes(b"test payload")
+            manifest = (build / "include/.flagcx_device_headers").read_text().splitlines()
+            files = ["lib/libflagcx_device.bc"] + ["include/" + name for name in manifest]
+            # Verification is stubbed below. Supply the JSON file set that
+            # packaging consumes, with hashes of the actual fixture files.
+            payload_manifest = {
+                "schema": 2,
+                "files": {name: hashlib.sha256((build / name).read_bytes()).hexdigest()
+                          for name in files},
+            }
+            (build / "lib/.flagcx_device_build.json").write_text(json.dumps(payload_manifest))
             json_dir = directory / "json"
             (json_dir / "nlohmann").mkdir(parents=True)
             (json_dir / "nlohmann/json.hpp").touch()
@@ -393,7 +430,7 @@ class MetaxBuildTest(unittest.TestCase):
             self.assertIn("USE_METAX=1", calls[0])
             self.assertIn("DEVICE_BITCODE_ARCH=xcore1000", calls[0])
             self.assertEqual(calls[0][-1], "device_bitcode")
-            manifest = (build / "include/.flagcx_device_headers").read_text().splitlines()
+            self.assertIn("verify", calls[1])
             self.assertIn("metax_platform_traits.h", manifest)
             for base in (directory / "wheel", directory / "src"):
                 package = base / "flagcx"
@@ -401,6 +438,11 @@ class MetaxBuildTest(unittest.TestCase):
                                  b"test payload")
                 self.assertEqual({p.name for p in (package / "include").iterdir()},
                                  set(manifest))
+                self.assertEqual(json.loads((package / "lib/.flagcx_device_build.json").read_text()),
+                                 payload_manifest)
+                for name, expected_hash in payload_manifest["files"].items():
+                    self.assertEqual(hashlib.sha256((package / name).read_bytes()).hexdigest(),
+                                     expected_hash)
 
 
 class MetaxCiTest(unittest.TestCase):
@@ -429,10 +471,11 @@ class MetaxCiTest(unittest.TestCase):
 printf '%s|%s\n' "$FLAGCX_CI_MPI_LABEL" "$*" >> "$METAX_TEST_LOG"
 if [[ "$FLAGCX_CI_MPI_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
 ''')
+            shutil.copy2(scripts / "run_mpi_with_timeout.sh", scripts / "run_device_api_checked.py")
             executable(scripts / "run_with_timeout.sh", r'''
 printf '%s|%s\n' "$FLAGCX_CI_TEST_LABEL" "$*" >> "$METAX_TEST_LOG"
-if [[ "$FLAGCX_CI_TEST_LABEL" == "device_api_host unit tests" &&
-      "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
+if [[ "$FLAGCX_CI_TEST_LABEL" == "${METAX_TEST_FAIL_LABEL:-}" ]]; then exit 7; fi
+if [[ "$FLAGCX_CI_TEST_LABEL" == "Default Proxy FIFO publication" ]]; then exit 0; fi
 exec "$@"
 ''')
             env_script = directory / "metax.sh"
@@ -456,7 +499,8 @@ exec "$@"
                 environment.pop(key, None)
             host_labels = {"device_api_host unit tests"}
             cases = [
-                ("device_api", "", {"device_api intra", "device_api inter",
+                ("device_api", "Default Proxy FIFO publication", {"Default Proxy FIFO publication"}),
+                ("device_api", "", {"Default Proxy FIFO publication", "device_api intra", "device_api inter",
                                       "device IR intra", "device IR inter"}),
                 ("device_api_host", "", host_labels),
                 ("device_api_host", "device_api_host unit tests", host_labels),
@@ -483,8 +527,17 @@ exec "$@"
                         self.assertIn("rdma", labels)
                     for label, arguments in records:
                         if label == "make":
-                            self.assertIn("COMPILE_KERNEL=1", arguments)
-                            self.assertIn("FORCE_DEFAULT_PATH=1", arguments)
+                            self.assertIn("COMPILE_KERNEL=" + (
+                                "0" if suite == "device_api_host" else "1"), arguments)
+                            self.assertIn("DEVICE_API_BACKEND=default", arguments)
+                    fifo = [args for label, args in records if label == "Default Proxy FIFO publication"]
+                    self.assertEqual(len(fifo), int(suite == "device_api"))
+                    if fifo:
+                        self.assertIn("FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1", fifo[0])
+                        self.assertTrue(fifo[0].endswith("/test_device_api_fifo_publish"))
+                        self.assertTrue(any("fifo-publish-build" in args for _, args in records))
+                        if failed_label:
+                            self.assertNotIn("device_api intra", labels)
                     if suite == "device_api_unified_ir" and not failed_label:
                         intra = next(args for label, args in records
                                      if label == "unified IR intra")

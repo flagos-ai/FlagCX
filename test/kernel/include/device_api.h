@@ -9,6 +9,7 @@
 #ifndef TEST_KERNEL_DEVICE_API_H_
 #define TEST_KERNEL_DEVICE_API_H_
 
+#include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 
 // Intra-node AllReduce using FlagCX Device API.
@@ -79,6 +80,17 @@ flagcxResult_t launchKernelNetFollowShadow(flagcxDevComm_t devComm,
 flagcxResult_t launchKernelNetMeetShadow(flagcxDevComm_t devComm,
                                          flagcxStream_t stream);
 
+// Ascend-only checked variants: the kernel reports the post-reset slot value
+// and the wait outputs to `results` so the host oracle can reject a wait that
+// a stale completion satisfied.
+flagcxResult_t launchKernelNetFollowShadowChecked(flagcxDevComm_t devComm,
+                                                  flagcxStream_t stream,
+                                                  uint64_t *results);
+
+flagcxResult_t launchKernelNetMeetShadowChecked(flagcxDevComm_t devComm,
+                                                flagcxStream_t stream,
+                                                uint64_t *results);
+
 flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
                                     flagcxStream_t stream, uint64_t *resultBuf);
 
@@ -122,6 +134,16 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
                                        flagcxDevComm_t devComm, float *output,
                                        size_t count, flagcxStream_t stream);
 #endif
+
+// K5r/K6r: read-only peer pointers.  The kernel reads the peer's bytes through
+// the Window's GM-typed accessors with ReadOnly, and checks that the same
+// entry points reject WriteOnly/ReadWrite.
+// results[0] = intra read pass, results[1] = team read pass,
+// results[2] = WriteOnly/ReadWrite rejected.
+flagcxResult_t launchKernelPeerAccessReadOnly(flagcxDevMem_t devMem,
+                                              flagcxDevComm_t devComm,
+                                              int *results, size_t count,
+                                              flagcxStream_t stream);
 
 // K5: Intra Barrier Sync — write local, barrier, read peer
 #if defined(USE_ENFLAME_ADAPTOR)
@@ -185,15 +207,17 @@ flagcxResult_t launchKernelTeam(flagcxDevComm_t devComm, int *results,
 flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
                                           flagcxStream_t stream);
 
-// K11: WaitSignal + Flush (standalone) — signal + waitSignal + flush
+// K11: per-CTA reset/signal/wait/flush. Each CTA writes four uint64_t
+// results: reset value, final value, execution marker, observed completed CTAs.
 flagcxResult_t launchKernelNetWaitSignalFlush(flagcxDevComm_t devComm,
-                                              flagcxStream_t stream);
+                                              flagcxStream_t stream,
+                                              uint64_t *results, unsigned skew);
 
 // K12: Inter Barrier — inter-node barrier stress test
 flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm, int *results,
                                         int nIters, flagcxStream_t stream);
 
-// K13: World Barrier — sync + arrive/wait split
+// K13: World Barrier — sync
 flagcxResult_t launchKernelWorldBarrier(flagcxDevComm_t devComm, int *results,
                                         flagcxStream_t stream);
 

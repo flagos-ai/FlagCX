@@ -317,6 +317,25 @@ protected:
               flagcxSuccess);
   }
 
+  void EnqueueIpcGet() {
+    mockIpcEventReady.store(false, std::memory_order_release);
+    savedDeviceAdaptor_ = deviceAdaptor;
+    mockDeviceAdaptor_.eventQuery = mockIpcEventQuery;
+    mockDeviceAdaptor_.eventDestroy = mockIpcEventDestroy;
+    deviceAdaptor = &mockDeviceAdaptor_;
+    proxy_.completionScoreboards = nullptr;
+
+    auto *desc = static_cast<flagcxRmaDesc *>(calloc(1, sizeof(flagcxRmaDesc)));
+    ASSERT_NE(desc, nullptr);
+    desc->type = FLAGCX_RMA_IPC_GET;
+    desc->streamEvent = reinterpret_cast<flagcxEvent_t>(&mockIpcEventToken);
+    desc->eventArmed = 1;
+    desc->opSeq = 1;
+    opSeq_ = desc->opSeq;
+    ring_[0] = desc;
+    __atomic_store_n(&pi_, 1, __ATOMIC_RELEASE);
+  }
+
   flagcxNetAdaptor_latest net_ = {};
   flagcxRmaProxyState proxy_ = {};
   flagcxHeteroComm comm_ = {};
@@ -937,6 +956,40 @@ TEST_F(RmaSharedTransportFixture, QuiesceRejectsNewSubmissions) {
 }
 
 TEST_F(RmaSharedTransportFixture,
+       ObservesSendCommsPublishedDuringProgressBeforePut) {
+  proxy_.fullSendComms = nullptr;
+  // Use the completion poll as a deterministic scheduling point between the
+  // start of the worker pass and its first look at the producer index.
+  struct Publication {
+    flagcxHeteroComm_t comm;
+    void **sendComms;
+  } publication{&comm_, sendComms_};
+  flagcxRmaDesc probe = {};
+  probe.request = &publication;
+  flagcxIntruQueueEnqueue(&inProgress_, &probe);
+  net_.test = [](void *request, int *done, int *) {
+    auto *pub = static_cast<Publication *>(request);
+    *done = 0; // The fixture owns the probe.
+    EXPECT_EQ(flagcxSuccess,
+              flagcxHeteroRmaProxyPublishSendComms(pub->comm, pub->sendComms));
+    EXPECT_EQ(flagcxSuccess, flagcxHeteroPut(pub->comm, 0, 0, 0, 8, 0, 0));
+    return flagcxSuccess;
+  };
+  Progress();
+  net_.test = mockTest;
+  ASSERT_EQ(&probe, flagcxIntruQueueDequeue(&inProgress_));
+  EXPECT_EQ(mockDataPosts, 1);
+  EXPECT_EQ(proxy_.pendingError, 0);
+  EXPECT_EQ(proxy_.rmaError, 0);
+
+  mockRequests[0].done = 1;
+  Progress();
+  EXPECT_EQ(doneSeq_, 1u);
+  EXPECT_EQ(proxy_.completionCount, 1u);
+  EXPECT_TRUE(flagcxIntruQueueEmpty(&inProgress_));
+}
+
+TEST_F(RmaSharedTransportFixture,
        MissingSendCommPoisonsProxyWithoutPostingAndDrainsRing) {
   sendComms_[0] = nullptr;
   ASSERT_EQ(flagcxHeteroPut(&comm_, 0, 0, 0, 8, 0, 0), flagcxSuccess);
@@ -961,24 +1014,23 @@ TEST_F(RmaSharedTransportFixture,
   EXPECT_TRUE(flagcxIntruQueueEmpty(&inProgress_));
 }
 
+TEST_F(RmaSharedTransportFixture, StopDrainsPutWithoutPublishedSendComms) {
+  proxy_.fullSendComms = nullptr;
+  ASSERT_EQ(flagcxSuccess, flagcxHeteroPut(&comm_, 0, 0, 0, 8, 0, 0));
+  int progressed = 0, outstanding = 0;
+  ASSERT_EQ(flagcxSuccess, flagcxHeteroRmaProxyProgressOnce(
+                               &proxy_, true, &progressed, &outstanding));
+  EXPECT_EQ(progressed, 1);
+  EXPECT_EQ(outstanding, 0);
+  EXPECT_EQ(mockDataPosts, 0);
+  EXPECT_NE(proxy_.rmaError, 0);
+  EXPECT_EQ(ci_, pi_);
+  EXPECT_EQ(proxy_.completionCount, 0u);
+}
+
 TEST_F(RmaSharedTransportFixture, IpcGetCompletesWithoutSendComm) {
   sendComms_[0] = nullptr;
-  mockIpcEventReady.store(false, std::memory_order_release);
-  savedDeviceAdaptor_ = deviceAdaptor;
-  mockDeviceAdaptor_.eventQuery = mockIpcEventQuery;
-  mockDeviceAdaptor_.eventDestroy = mockIpcEventDestroy;
-  deviceAdaptor = &mockDeviceAdaptor_;
-  proxy_.completionScoreboards = nullptr;
-
-  auto *desc = static_cast<flagcxRmaDesc *>(calloc(1, sizeof(flagcxRmaDesc)));
-  ASSERT_NE(desc, nullptr);
-  desc->type = FLAGCX_RMA_IPC_GET;
-  desc->streamEvent = reinterpret_cast<flagcxEvent_t>(&mockIpcEventToken);
-  desc->eventArmed = 1;
-  desc->opSeq = 1;
-  ring_[0] = desc;
-  __atomic_store_n(&pi_, 1, __ATOMIC_RELEASE);
-
+  EnqueueIpcGet();
   Progress();
   EXPECT_EQ(ci_, 0u);
   EXPECT_EQ(proxy_.pendingError, 0);
@@ -990,6 +1042,26 @@ TEST_F(RmaSharedTransportFixture, IpcGetCompletesWithoutSendComm) {
   EXPECT_EQ(proxy_.completionCount, 1u);
   EXPECT_EQ(mockDataPosts, 0);
   EXPECT_EQ(proxy_.pendingError, 0);
+  EXPECT_EQ(proxy_.rmaError, 0);
+}
+
+TEST_F(RmaSharedTransportFixture, IpcGetFollowedByNewlyRegisteredPut) {
+  proxy_.fullSendComms = nullptr;
+  EnqueueIpcGet();
+  Progress();
+  ASSERT_EQ(flagcxSuccess,
+            flagcxHeteroRmaProxyPublishSendComms(&comm_, sendComms_));
+  ASSERT_EQ(flagcxSuccess, flagcxHeteroPut(&comm_, 0, 0, 0, 8, 0, 0));
+  Progress();
+  EXPECT_EQ(mockDataPosts, 0);
+  mockIpcEventReady.store(true, std::memory_order_release);
+  Progress();
+  EXPECT_EQ(doneSeq_, 1u);
+  EXPECT_EQ(mockDataPosts, 1);
+  mockRequests[0].done = 1;
+  Progress();
+  EXPECT_EQ(doneSeq_, 2u);
+  EXPECT_EQ(proxy_.completionCount, 2u);
   EXPECT_EQ(proxy_.rmaError, 0);
 }
 

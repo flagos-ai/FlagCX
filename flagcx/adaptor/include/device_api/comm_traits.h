@@ -13,10 +13,7 @@
  * functions. The DefaultBackend partial specialization provides IPC-based
  * types that work with any platform.
  *
- * Selection:
- *   NVIDIA + NCCL > 2.28:    DeviceAPI = CommTraits<NcclBackend>
- *   NVIDIA + fallback:       DeviceAPI =
- *CommTraits<DefaultBackend<NvidiaPlatform>>
+ * DEVICE_API_BACKEND selects one backend at build time.
  *
  * Kernel code uses DeviceAPI::* exclusively, no #ifdef branches.
  ************************************************************************/
@@ -24,17 +21,34 @@
 #ifndef FLAGCX_COMM_TRAITS_H_
 #define FLAGCX_COMM_TRAITS_H_
 
+#if defined(FLAGCX_FORCE_DEFAULT_PATH)
+#error "FLAGCX_FORCE_DEFAULT_PATH was removed. Set DEVICE_API_BACKEND=default"
+#endif
+#if (defined(FLAGCX_COMM_TRAITS_DEFAULT) + defined(FLAGCX_COMM_TRAITS_CCL) +   \
+     defined(FLAGCX_COMM_TRAITS_SHMEM)) > 1
+#error "Conflicting Device API backend macros"
+#endif
+
 #include "flagcx_device_enums.h"
 #include "platform_traits.h"
 #include <cstddef>
 #include <cstdint>
+
+FLAGCX_HOST_DEVICE_INLINE constexpr bool
+flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
+  return mode == flagcxDevNetResourceSharingDevice ||
+         mode == flagcxDevNetResourceSharingBlock ||
+         mode == flagcxDevNetResourceSharingThread;
+}
 
 // Primary template — each backend provides a specialization.  Unified IR uses
 // only this backend-neutral contract:
 //   Comm: getRank(), getIntraRank(), getIntraSize(),
 //         isOneSidedTransportReady(), supportsDirectCounterAccess().
 //   Net:  signal/wait/read/reset completion semantics plus the transport
-//         operations. Internal completion word width belongs to the backend.
+//         operations, an optional resource sharing constructor argument and
+//         getResourceSharingMode(). Internal completion word width belongs
+//         to the backend.
 // The IR layer must not inspect backend storage fields or derive slot offsets.
 template <typename Impl>
 struct CommTraits;
@@ -99,8 +113,8 @@ struct flagcxDevNet_DescriptorSmem {
   flagcxDescriptorSmem smem;
 };
 
-// Put/Get are supported by Inter/World sync(), not their legacy split
-// arrive()/wait() calls. Intra barriers have no Net fence parameter.
+// Inter and World expose only sync(), which accepts a Net fence.
+// Intra also offers split arrival and wait, without a Net fence.
 // The fence covers one Net context supplied to the barrier. Team tags select
 // the participating ranks; they do not expand the fence to other contexts.
 // Put makes prior puts from participating ranks visible at this rank, while

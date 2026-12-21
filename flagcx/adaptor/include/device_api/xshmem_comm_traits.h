@@ -404,9 +404,23 @@ struct CommTraits<XshmemBackend> {
   struct Net {
     Comm _dc;
     int _contextId;
+    flagcxDevNetResourceSharingMode_t _sharingMode;
 
     XSHMEM_HOST_DEVICE_INLINE
-    Net(const Comm &dc, int contextIndex) : _dc(dc), _contextId(contextIndex) {}
+    Net(const Comm &dc, int contextIndex,
+        flagcxDevNetResourceSharingMode_t sharingMode =
+            flagcxDevNetResourceSharingDevice)
+        : _dc(dc), _contextId(contextIndex), _sharingMode(sharingMode) {
+      if (!flagcxDevNetResourceSharingModeValid(sharingMode))
+        FLAGCX_DEVICE_TRAP();
+      // Keep the native default protection, which also safely covers the
+      // narrower Block/Thread promises on SDKs without sharing controls.
+    }
+
+    XSHMEM_DEVICE_INLINE flagcxDevNetResourceSharingMode_t
+    getResourceSharingMode() const {
+      return _sharingMode;
+    }
 
     XSHMEM_DEVICE_INLINE bool isValid() const {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
@@ -1097,7 +1111,7 @@ struct Barrier<XshmemBackend, flagcxTeamTagIntra, Coop>
 
 template <typename Coop>
 struct Barrier<XshmemBackend, flagcxTeamTagInter, Coop>
-    : XshmemBarrierBase<Coop> {
+    : private XshmemBarrierBase<Coop> {
   using Base = XshmemBarrierBase<Coop>;
   using Comm = CommTraits<XshmemBackend>::Comm;
   using Team = CommTraits<XshmemBackend>::Team;
@@ -1114,18 +1128,6 @@ struct Barrier<XshmemBackend, flagcxTeamTagInter, Coop>
              team.rank) {}
 
   XSHMEM_DEVICE_INLINE void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxXshmemRequireRelaxedFence(fence);
-    Base::arrive(order);
-  }
-  XSHMEM_DEVICE_INLINE void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxXshmemRequireRelaxedFence(fence);
-    Base::wait(order);
-  }
-  XSHMEM_DEVICE_INLINE void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxXshmemRequireRelaxedFence(fence);
@@ -1135,7 +1137,7 @@ struct Barrier<XshmemBackend, flagcxTeamTagInter, Coop>
 
 template <typename Coop>
 struct Barrier<XshmemBackend, flagcxTeamTagWorld, Coop>
-    : XshmemBarrierBase<Coop> {
+    : private XshmemBarrierBase<Coop> {
   using Base = XshmemBarrierBase<Coop>;
   using Comm = CommTraits<XshmemBackend>::Comm;
   using Net = CommTraits<XshmemBackend>::Net;
@@ -1162,18 +1164,6 @@ struct Barrier<XshmemBackend, flagcxTeamTagWorld, Coop>
              dc.intraSize > 0 ? dc.intraSize : 1,
              dc.intraSize > 0 ? (dc.rank - dc.intraRank) / dc.intraSize : 0) {}
 
-  XSHMEM_DEVICE_INLINE void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxXshmemRequireRelaxedFence(fence);
-    Base::arrive(order);
-  }
-  XSHMEM_DEVICE_INLINE void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxXshmemRequireRelaxedFence(fence);
-    Base::wait(order);
-  }
   XSHMEM_DEVICE_INLINE void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {

@@ -111,8 +111,9 @@ public:
           *r = flagcxSuccess;
           return flagcxSuccess;
         };
-    if (comm)
+    if (comm) {
       EXPECT_EQ(flagcxCommDestroy(comm), flagcxSuccess);
+    }
     comm = nullptr;
     devApiBackend = savedBackend;
     deviceAdaptor = savedDevice;

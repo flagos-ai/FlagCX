@@ -9,6 +9,8 @@ paths_watch:
   - .github/scripts/ci/run_mthreads_perf_experimental.sh
   - .github/scripts/ci/check_musa_runtime.py
   - .github/scripts/set_env/mthreads.sh
+  - .github/docker/Dockerfile.mthreads-ci
+  - docker/vendor/mtml/usr/lib/libmtml.so
   - flagcx/adaptor/device/musa_adaptor.cc
   - flagcx/adaptor/ccl/musa_mccl_adaptor.cc
   - flagcx/adaptor/include/musa_adaptor.h
@@ -18,7 +20,7 @@ paths_watch:
   - test/kernel/musa/**/*
   - makefiles/musa.mk
 
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27
+ci_image: harbor.baai.ac.cn/flagos-dev/flagcx-mthreads-musa5.2.0:2.3.0@sha256:124cc98f2be9e58c77c4a72d2c9cd5819e36f8d31bb838e11669e9032e9e7e80
 
 runner_labels:
   - mt-8g-cicd-flagcx

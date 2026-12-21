@@ -2,7 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * NVSHMEM Device API backend for flagcxDevComm lifecycle.
- * Linked when USE_SHMEM=1.
+ * Linked when DEVICE_API_BACKEND=shmem.
  ************************************************************************/
 
 #include "adaptor.h"
@@ -165,7 +165,9 @@ static flagcxResult_t nvshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
   // Allocate + construct net context array on device.
   // flagcxDevNet is device-only (#ifdef FLAGCX_DEVICE_COMPILE), so we build the
   // equivalent bytes on the host.  NVSHMEM flagcxDevNet layout:
-  //   struct { Comm _dc; int _contextId; } (base: DeviceAPI::Net)
+  //   struct { Comm _dc; int _contextId;
+  //            flagcxDevNetResourceSharingMode_t _sharingMode; }
+  //     (base: DeviceAPI::Net)
   //   int _nInterPeers;
   //   unsigned int* _gridBarrierState;
   // The kernel-launch approach (flagcxDevNetLaunchConstruct) fails with
@@ -176,12 +178,17 @@ static flagcxResult_t nvshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
     struct HostNet {
       Comm _dc;
       int _contextId;
+      flagcxDevNetResourceSharingMode_t _sharingMode;
       int _nInterPeers;
       unsigned int *_gridBarrierState;
     };
     size_t netSize = flagcxDevNetSizeOf();
     if (netSize == 0)
       netSize = sizeof(HostNet);
+    if (netSize != sizeof(HostNet)) {
+      res = flagcxInternalError;
+      goto fail;
+    }
     size_t netArraySize = hostCopy._contextCount * netSize;
     FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&netDevPtr, netArraySize,
                                                 flagcxMemDevice, NULL),
@@ -195,6 +202,7 @@ static flagcxResult_t nvshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
       memset(&hn, 0, sizeof(hn));
       hn._dc = hostCopy._commBase;
       hn._contextId = i;
+      hn._sharingMode = flagcxDevNetResourceSharingDevice;
       hn._nInterPeers = hostCopy._nInterPeers;
       hn._gridBarrierState = nullptr;
       FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(

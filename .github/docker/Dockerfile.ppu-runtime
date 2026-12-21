@@ -1,0 +1,36 @@
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0@sha256:ae1efdf687406f859ced6828662e5105f8ce4423283acb7d57000831130d1ff5
+# BAREX is absent from PPU 2.2.1. Import only its SDK from a pinned donor.
+FROM harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0@sha256:35fcbd0c3777f0af1f936fc725a91be76279ea77849d192ea11d6f90c12172bc AS barex-donor
+
+# Keep the legacy UNICM ABI private to BAREX; do not shadow runtime UNICM.
+FROM $BASE_IMAGE AS barex-sdk
+RUN python3 -m pip install --no-cache-dir lief==0.17.6
+COPY --from=barex-donor /usr/lib/libaccl_barex.so.1.5.2 /tmp/libaccl_barex.so.1.5.2
+COPY --from=barex-donor /usr/lib64/libunicm.so /tmp/libunicm.so
+COPY .github/docker/isolate_ppu_barex.py /tmp/isolate_ppu_barex.py
+RUN python3 /tmp/isolate_ppu_barex.py --barex /tmp/libaccl_barex.so.1.5.2 --unicm /tmp/libunicm.so --output /opt/flagcx-barex
+
+FROM $BASE_IMAGE
+ARG FLAGCX_REVISION=unknown
+ARG FLAGCX_VERSION=0.0.0+ppu2.2.1
+ARG BUILD_JOBS=16
+LABEL org.opencontainers.image.source="https://github.com/BrianPei/FlagCX" org.opencontainers.image.revision="$FLAGCX_REVISION" org.opencontainers.image.description="FlagCX on PPU 2.2.1 / FlagOS runtime 2.3.0"
+COPY --from=barex-donor /usr/include/accl/ /usr/include/accl/
+COPY --from=barex-sdk /opt/flagcx-barex/libaccl_barex.so.1.5.2 /usr/lib/libaccl_barex.so.1.5.2
+COPY --from=barex-sdk /opt/flagcx-barex/libflagcx_barex_unicm.so /usr/local/lib/libflagcx_barex_unicm.so
+COPY --from=barex-sdk /opt/flagcx-barex/manifest.json /opt/flagcx-barex/manifest.json
+ENV DEVICE_HOME=/usr/local/PPU_SDK CCL_HOME=/usr/local/pccl MPI_HOME=/usr/local/mpi FLAGCX_ADAPTOR=ppu FLAGCX_P2P_TRANSPORT=accl FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0
+ENV PATH=/usr/local/mpi/bin:$PATH
+ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/mpi/lib:$LD_LIBRARY_PATH
+# The base already supplies compilers, CMake, OpenMPI, PyYAML and setuptools-scm.
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libibverbs-dev libnuma-dev && rm -rf /var/lib/apt/lists/* && ln -s libaccl_barex.so.1.5.2 /usr/lib/libaccl_barex.so.1 && ln -s libaccl_barex.so.1 /usr/lib/libaccl_barex.so && mkdir -p /usr/local/mpi && ln -s /usr/bin /usr/local/mpi/bin && ln -s /usr/lib/x86_64-linux-gnu/openmpi/include /usr/local/mpi/include && ln -s /usr/lib/x86_64-linux-gnu /usr/local/mpi/lib && ldconfig && test -r /usr/include/accl/barex/barex.h && test -r /usr/local/pccl/include/pccl.h && ! ldd /usr/lib/libaccl_barex.so.1.5.2 | grep 'not found'
+WORKDIR /workspace/FlagCX
+COPY . .
+RUN cmake -S third-party/googletest -B /tmp/flagcx-gtest -DCMAKE_INSTALL_PREFIX=/usr/local && cmake --build /tmp/flagcx-gtest --parallel "$BUILD_JOBS" && cmake --install /tmp/flagcx-gtest && rm -rf /tmp/flagcx-gtest
+# Isolate PCCL private symbols from the BAREX provider, as PPU CI does.
+RUN gcc -shared -fPIC -O2 .github/scripts/ci/ppu_pccl_dlopen_shim.c -o /usr/local/lib/libflagcx-ppu-pccl-deepbind.so -ldl
+ENV LD_PRELOAD=/usr/local/lib/libflagcx-ppu-pccl-deepbind.so
+RUN make -j"$BUILD_JOBS" USE_PPU=1 USE_ACCL_BAREX=1 COMPILE_KERNEL=1 && make install USE_PPU=1 USE_ACCL_BAREX=1 COMPILE_KERNEL=1
+# .git is deliberately excluded from the context; identify the local wheel.
+RUN SETUPTOOLS_SCM_PRETEND_VERSION="$FLAGCX_VERSION" TORCH_DEVICE_BACKEND_AUTOLOAD=0 USE_PPU=1 USE_ACCL_BAREX=1 COMPILE_KERNEL=1 MAX_JOBS="$BUILD_JOBS" python3 -m pip install --no-build-isolation --no-deps --no-cache-dir . && ldconfig && python3 -c "import flagcx; import torch; print('torch', torch.__version__, 'flagcx', flagcx.__file__)"
+CMD ["bash"]

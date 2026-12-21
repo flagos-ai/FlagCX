@@ -143,14 +143,14 @@ flagcxGetPeerPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *mem,
 /** @brief Get pointer to local memory at offset. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetLocalPointerC(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset);
-/** @brief Get pointer to intra-node peer's memory. */
+/** @brief Get pointer to intra-node peer's memory (write-only on KunlunXin). */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerC(const void FLAGCX_IR_GLOBAL_PTR *mem,
                        FLAGCX_IR_OFFSET_TYPE offset, int peer);
 /** @brief Get an intra-node peer pointer for an explicit access intent. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *mem,
-                                 size_t offset, int peer,
+                                 FLAGCX_IR_OFFSET_TYPE offset, int peer,
                                  flagcxDevPeerAccess_t access);
 /** @brief Get multicast pointer spanning all comm ranks. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
@@ -209,7 +209,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxInterBarrierSessionInit(void *session, const void *coop,
                               const void FLAGCX_IR_GLOBAL_PTR *trans,
                               const void *team, uint32_t index);
-/** @brief Arrive + wait (full sync) at inter-node barrier. */
+/** @brief Synchronize at inter-node barrier. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxInterBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
                               flagcxDevNetFenceLevel fence);
@@ -231,7 +231,7 @@ flagcxInterBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxWorldBarrierSessionInit(
     void *session, const void *coop, flagcxTeamTagWorld tag,
     const void FLAGCX_IR_GLOBAL_PTR *trans, uint32_t index, bool multimem);
-/** @brief Arrive + wait (full sync) at world barrier. */
+/** @brief Synchronize at world barrier. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
 flagcxWorldBarrierSessionSync(void *session, flagcxDeviceMemoryOrder_t order,
                               flagcxDevNetFenceLevel fence);

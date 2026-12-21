@@ -50,7 +50,7 @@ struct AclshmemBackend {};
 // ---- FFTS base address ----
 // A2/A3 kernels must install the FFTS base address before their first
 // aclshmem call: the vendor docs list a missing util_set_ffts_config as the
-// A2/A3 "barrier 异常" cause (docs/principles/init_finalize.md), and every
+// A2/A3 "barrier failure" cause (docs/principles/init_finalize.md), and every
 // vendor example does it at kernel entry.  The value is host state
 // (rtGetC2cCtrlAddr, cached by aclshmem init), so the launcher reads it and
 // the kernel installs it - the same two-step util_get/util_set the vendor's
@@ -66,6 +66,17 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemSetFftsConfig(uint64_t config) {
   pipe_barrier(PIPE_ALL);
 #else
   (void)config;
+#endif
+}
+
+// Index of the calling block; putValue staging is private per block. Only
+// the aicore pass executes this body (the host passes never run putValue
+// and the kernel's own get_block_idx() does not exist there).
+FLAGCX_DEVICE_INLINE_DECORATOR uint32_t aclshmemCallerBlock() {
+#if defined(__CCE_IS_AICORE__)
+  return (uint32_t)get_block_idx();
+#else
+  return 0;
 #endif
 }
 
@@ -298,9 +309,20 @@ struct CommTraits<AclshmemBackend> {
     size_t allocSize;
     FLAGCX_ACLSHMEM_GM void *rawPtr;
     void *localPtr; // plain copy of rawPtr for the shared IR's local path
+    int rank;       // world rank, for team->PE translation
+    int intraRank;  // rank within the node
+    int intraSize;  // ranks per node
 
-    // Peer access is MTE-only: a peer address is never published, so the
-    // unified dispatch falls through to the Net path.
+    FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(const Team &team,
+                                                 int peer) const {
+      return rank - team.rank * team.stride + peer * team.stride;
+    }
+
+    // Peer access is MTE-only: the generic dispatch never publishes a peer
+    // address, so it falls through to the Net path.  aicore forbids casting a
+    // GM address to generic void*, which is what these overloads would have
+    // to hand their callers, so they stay null; kernels read through the
+    // GM-typed accessor below instead (see aclshmemPeerWord).
     FLAGCX_DEVICE_INLINE_DECORATOR void *getPeerPointer(size_t, const Team &,
                                                         int) const {
       return nullptr;
@@ -309,6 +331,25 @@ struct CommTraits<AclshmemBackend> {
     getPeerPointer(size_t offset, const Team &team, int peer,
                    flagcxDevPeerAccess_t) const {
       return getPeerPointer(offset, team, peer);
+    }
+    // Read-only peer address for device kernels; write intents are rejected
+    // until measured.
+    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    getPeerGmPointer(size_t offset, const Team &team, int peer,
+                     flagcxDevPeerAccess_t access) const {
+#if defined(__CCE_IS_AICORE__)
+      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
+          peer >= 0 && peer < team.nRanks) {
+        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
+            (FLAGCX_ACLSHMEM_GM char *)symBase + offset, resolvePE(team, peer));
+      }
+#else
+      (void)offset;
+      (void)team;
+      (void)peer;
+      (void)access;
+#endif
+      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
       return (char *)localPtr + offset;
@@ -319,6 +360,24 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getIntraPointer(size_t offset, int peer, flagcxDevPeerAccess_t) const {
       return getIntraPointer(offset, peer);
+    }
+    // GM-typed twin of getIntraPointer, same read-only contract.
+    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    getIntraGmPointer(size_t offset, int peer,
+                      flagcxDevPeerAccess_t access) const {
+#if defined(__CCE_IS_AICORE__)
+      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
+          peer >= 0 && peer < intraSize) {
+        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
+            (FLAGCX_ACLSHMEM_GM char *)symBase + offset,
+            rank - intraRank + peer);
+      }
+#else
+      (void)offset;
+      (void)peer;
+      (void)access;
+#endif
+      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void *
     getMulticastPointer(size_t, const Multimem &) const {
@@ -352,8 +411,9 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_ACLSHMEM_GM uint64_t *shadowBuffer; // local device memory
 
     FLAGCX_ACLSHMEM_GM uint64_t *gridSyncState; // symmetric heap, 3 kinds
-    FLAGCX_ACLSHMEM_GM uint64_t *scratchBuffer; // symmetric putValue source
+    FLAGCX_ACLSHMEM_GM uint64_t *scratchBuffer; // symmetric putValue staging
     int barrierCapacity; // granted (kind, index) channels; set at creation
+    int stagingCapacity; // granted putValue staging lines; set at creation
 
     // Barrier plane for one channel; see the Barriers section comment.  The
     // planes are allocated to the capacity granted at communicator creation,
@@ -365,6 +425,22 @@ struct CommTraits<AclshmemBackend> {
       return (FLAGCX_ACLSHMEM_GM uint32_t *)gridSyncState +
              ((size_t)kind * (size_t)barrierCapacity + (size_t)index) *
                  FLAGCX_ACLSHMEM_BARRIER_SLOTS;
+    }
+
+    // putValue staging line for one calling block.  Every block needs its
+    // own line: a peer core's writeback can drop a neighbouring core's
+    // words in a shared 64B line (bip3/bip4), so blocks sharing a context
+    // (FLAGCX_TEST_CONTEXTS < 4) must not stage in one line - and the
+    // read-back retry loop re-sends exactly this staging copy (MC952
+    // review P1).  The pool is granted at creation to the wider of the
+    // barrier channels and the contexts; beyond it a caller traps instead
+    // of overwriting another block's in-flight value.
+    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM uint32_t *
+    putValueStaging(uint32_t blockIndex) const {
+      if (stagingCapacity <= 0 || blockIndex >= (uint32_t)stagingCapacity)
+        FLAGCX_DEVICE_TRAP();
+      return (FLAGCX_ACLSHMEM_GM uint32_t *)scratchBuffer +
+             (size_t)blockIndex * FLAGCX_ACLSHMEM_LINE_WORDS;
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR int getIntraRank() const {
@@ -427,6 +503,7 @@ struct CommTraits<AclshmemBackend> {
       dc.gridSyncState = nullptr;
       dc.scratchBuffer = nullptr;
       dc.barrierCapacity = FLAGCX_ACLSHMEM_BARRIER_INDICES;
+      dc.stagingCapacity = FLAGCX_ACLSHMEM_BARRIER_INDICES;
     }
   };
 
@@ -458,9 +535,23 @@ struct CommTraits<AclshmemBackend> {
   struct Net {
     Comm _dc;
     int _contextId;
+    flagcxDevNetResourceSharingMode_t _sharingMode;
 
     FLAGCX_HOST_DEVICE_INLINE
-    Net(const Comm &dc, int contextIndex) : _dc(dc), _contextId(contextIndex) {}
+    Net(const Comm &dc, int contextIndex,
+        flagcxDevNetResourceSharingMode_t sharingMode =
+            flagcxDevNetResourceSharingDevice)
+        : _dc(dc), _contextId(contextIndex), _sharingMode(sharingMode) {
+      if (!flagcxDevNetResourceSharingModeValid(sharingMode))
+        FLAGCX_DEVICE_TRAP();
+      // Sharing modes are caller promises. Keep the existing ACLSHMEM
+      // synchronization for every mode.
+    }
+
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxDevNetResourceSharingMode_t
+    getResourceSharingMode() const {
+      return _sharingMode;
+    }
 
     FLAGCX_DEVICE_INLINE_DECORATOR bool isValid() const {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
@@ -515,10 +606,13 @@ struct CommTraits<AclshmemBackend> {
         int pe = resolvePE(_dc, team, peer);
         uint64_t bits = aclshmemScalarBits(value);
         uint32_t bytes = (uint32_t)sizeof(T);
-        // MTE sources must be GM; the value arrives in a register.
+        // MTE sources must be GM; the value arrives in a register.  The
+        // staging line belongs to the calling block, so blocks sharing a
+        // context cannot overwrite each other's staged value and the retry
+        // below re-sends this call's own bytes (MC952 review P1).
         FLAGCX_ACLSHMEM_GM volatile uint32_t *scratch =
-            (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.scratchBuffer +
-            2 * _contextId;
+            (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.putValueStaging(
+                aclshmemCallerBlock());
         aclshmemGmStore32(scratch, (uint32_t)bits);
         aclshmemGmStore32(scratch + 1, (uint32_t)(bits >> 32));
         FLAGCX_ACLSHMEM_GM char *dstPtr =
@@ -597,15 +691,25 @@ struct CommTraits<AclshmemBackend> {
     }
 
     // ---- Ordering: flush ----
-    // Stronger than the caller may ask for: quiet() drains this PE's MTE
-    // queue, which is the only way a Relaxed flush can guarantee that the
-    // data written before it has left the core.
+    // The backend boundary owns both halves of the release: the dcci pair
+    // publishes this core's plain scalar stores (measured 2026-11-17, the
+    // same tail sweep as Intrin::coopCopyBytes; the public flagcxDevFlush
+    // applies the identical pair first, unified_ir_impl.h), and quiet()
+    // drains this PE's MTE queue.  Every Net transfer above is complete when
+    // it returns, so a flush issued right after one is legally a no-op;
+    // completion proof belongs to a caller that flushed genuinely
+    // outstanding work (test/kernel/ascend/device_api.asc K6).
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void flush(Coop coop,
                                               flagcxDeviceMemoryOrder_t) const {
       coop.sync();
-      if (coop.threadRank() == 0)
+      if (coop.threadRank() == 0) {
+#if defined(__CCE_IS_AICORE__)
+        asc_dcci_entire_out();
+        asc_dcci_entire_all();
+#endif
         aclshmemQuiet();
+      }
       coop.sync();
     }
 
@@ -755,14 +859,19 @@ struct CommTraits<AclshmemBackend> {
     }
     FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
     shadowWord(flagcxDevSignal_t signalId) const {
-      size_t idx =
-          (size_t)_contextId * (size_t)_dc.signalCount + (size_t)signalId;
+      // Line-padded per-context stride: blocks on different AI cores must
+      // not write one 64B line (bip3/bip4).
+      size_t idx = (size_t)_contextId *
+                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.signalCount) +
+                   (size_t)signalId;
       return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.shadowBuffer + idx;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
-      size_t idx =
-          (size_t)_contextId * (size_t)_dc.counterCount + (size_t)counterId;
+      // Same line-padded stride as shadowWord.
+      size_t idx = (size_t)_contextId *
+                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.counterCount) +
+                   (size_t)counterId;
       return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.counterBuffer + idx;
     }
 
@@ -1029,8 +1138,8 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
         _teamRank(team.rank), _stride(team.stride) {}
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
     if (_teamSize <= 1)
       return;
@@ -1040,15 +1149,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
     uint32_t gen = aclshmemGmLoad32(_state) + 1u;
     aclshmemGmStore32(_state, gen);
     aclshmemGmStore32(_state + 1 + _teamRank, gen);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxAclshmemRequireRelaxedFence(fence);
-    if (_teamSize <= 1)
-      return;
-    uint32_t gen = aclshmemGmLoad32(_state);
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
@@ -1058,13 +1158,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
         Intrin::spinBackoff(iter < 1000 ? iter : 1000), ++iter;
     }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order, fence);
-    wait(order, fence);
   }
 };
 
@@ -1109,8 +1202,8 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+  sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
     if (_teamSize <= 1)
       return;
@@ -1120,15 +1213,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
     uint32_t gen = aclshmemGmLoad32(_state) + 1u;
     aclshmemGmStore32(_state, gen);
     aclshmemGmStore32(_state + 1 + _teamRank, gen);
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    flagcxAclshmemRequireRelaxedFence(fence);
-    if (_teamSize <= 1)
-      return;
-    uint32_t gen = aclshmemGmLoad32(_state);
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
@@ -1138,13 +1222,6 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
         Intrin::spinBackoff(iter < 1000 ? iter : 1000), ++iter;
     }
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    arrive(order, fence);
-    wait(order, fence);
   }
 };
 

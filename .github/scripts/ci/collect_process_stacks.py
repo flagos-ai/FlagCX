@@ -78,7 +78,7 @@ def capture(root_pid):
                   f"wchan={read(thread / 'wchan')}\n{read(thread / 'stack')}", flush=True)
         if debugger is not None and (
             executable.endswith(("_tests", "_perf"))
-            or executable.startswith(("test_", "python"))
+            or executable.startswith(("test_", "perf_", "python"))
         ):
             # Bound each attach so diagnostics cannot consume the job budget.
             active_debugger = subprocess.Popen(

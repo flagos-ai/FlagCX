@@ -9,14 +9,12 @@
 
 #include "default_comm_traits.h"
 
-// Conservative Proxy completion for diagnostic acceptance runs: wraps every
-// DefaultNetDispatch proxy operation (Put/Get/PutValue/Signal/Reset) with a
-// synchronous FIFO flush so a call does not return before the host proxy has
-// completed it. MUSA-only; other vendors are untouched.
-// Default 1 (on). Override with -DFLAGCX_MUSA_PROXY_COMPLETION_SYNC=0 to
-// restore the plain asynchronous enqueue path for throughput runs.
+// Normal Net operations enqueue asynchronously; explicit flushes and barriers
+// provide completion. The conservative per-operation completion wrapper is
+// diagnostic-only: enabling it changes the concurrent producer schedule.
+// Keep it opt-in rather than imposing implicit flushes on every operation.
 #ifndef FLAGCX_MUSA_PROXY_COMPLETION_SYNC
-#define FLAGCX_MUSA_PROXY_COMPLETION_SYNC 1
+#define FLAGCX_MUSA_PROXY_COMPLETION_SYNC 0
 #endif
 #if FLAGCX_MUSA_PROXY_COMPLETION_SYNC
 // Must be included before the DeviceAPI alias below: the header carries the

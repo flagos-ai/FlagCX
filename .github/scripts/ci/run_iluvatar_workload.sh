@@ -22,7 +22,6 @@ export FLAGCX_DEBUG_SUBSYS=${FLAGCX_DEBUG_SUBSYS:-INIT,NET,P2P,PROXY}
 
 if [[ "$workload" == torch-api ]]; then
   export PYTHON_BIN=${PYTHON_BIN:-python3}
-  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   FLAGCX_CI_TEST_LABEL="Iluvatar Torch preflight" \
     flagcx_ci_run preflight "$PYTHON_BIN" -c '
 import sys

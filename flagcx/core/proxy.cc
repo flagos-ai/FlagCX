@@ -13,6 +13,7 @@
 #include "flagcx_hetero.h"
 #include "flagcx_kernel.h" // FLAGCX_DEVICE_CTA_COUNT
 #include "info.h"
+#include "kernel_proxy_completion.h"
 #include "kernel_proxy_transport.h"
 #include "net.h"
 #include "onesided.h"
@@ -194,8 +195,10 @@ static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
       flagcxResult_t result = net->test(request, &done, &sizes);
       if (done)
         request = NULL;
+      if (result != flagcxSuccess)
+        return result;
       if (!done)
-        return result == flagcxSuccess ? flagcxInProgress : result;
+        return flagcxInProgress;
     }
   }
   *retired = 1;
@@ -750,6 +753,31 @@ flagcxResult_t flagcxProxyRecordAsyncError(struct flagcxProxyState *proxyState,
   return res;
 }
 
+static void proxyRecordRetirementError(struct flagcxProxyState *state,
+                                       flagcxResult_t result) {
+  if (result == flagcxSuccess || result == flagcxInProgress)
+    return;
+  flagcxProxyRecordAsyncError(state, result);
+  flagcxResult_t expected = flagcxSuccess;
+  __atomic_compare_exchange_n(&state->workerCleanupResult, &expected, result,
+                              false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+static void proxyCheckNotificationError(struct flagcxProxyState *state,
+                                        flagcxProxyOp *op) {
+  auto &semaphore = op->args.semaphore;
+  if (semaphore == nullptr)
+    return;
+  // Another communicator may have cancelled this shared semaphore. Its error
+  // must still reach this proxy before the deferred notification is released.
+  const flagcxResult_t result = semaphore->getNotificationError();
+  if (result != flagcxSuccess && result != flagcxInProgress) {
+    proxyRecordRetirementError(state, result);
+    if (!semaphore->isCancelled())
+      semaphore->cancelNotifications(result);
+  }
+}
+
 static void flagcxProxyRetireOp(
     struct flagcxProxyState *proxyState,
     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,
@@ -765,10 +793,12 @@ static void flagcxProxyRetireOp(
   const bool gpuDone =
       notification == flagcxSuccess &&
       (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
+  proxyCheckNotificationError(proxyState, op);
   int retired = 0;
   flagcxResult_t cleanup =
       proxyRetireAccepted(op->connection, &op->args, &retired);
   flagcxIntruQueueDelete(queue, op);
+
   if (gpuDone && retired)
     cleanup = flagcxNetCancelRelaySendOp(op);
   if (gpuDone && retired && cleanup == flagcxSuccess)
@@ -776,16 +806,13 @@ static void flagcxProxyRetireOp(
   if (notification != flagcxSuccess && notification != flagcxInProgress)
     cleanup = notification;
   if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-    if (cleanup != flagcxSuccess && cleanup != flagcxInProgress) {
-      flagcxResult_t expected = flagcxSuccess;
-      __atomic_compare_exchange_n(&proxyState->workerCleanupResult, &expected,
-                                  cleanup, false, __ATOMIC_RELEASE,
-                                  __ATOMIC_RELAXED);
-    }
+    proxyRecordRetirementError(proxyState, cleanup);
+
     op->next = proxyState->deferredRelayOps;
     proxyState->deferredRelayOps = op;
     return;
   }
+
   proxyTransportRetired(proxyState, op);
   delete op;
 }
@@ -808,6 +835,11 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
   flagcxProxyOp **link = &state->deferredRelayOps;
   while (*link != NULL) {
     flagcxProxyOp *op = *link;
+    const flagcxResult_t asyncResult =
+        __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE);
+    if (asyncResult != flagcxSuccess && asyncResult != flagcxInProgress &&
+        op->args.semaphore != nullptr)
+      op->args.semaphore->cancelNotifications(asyncResult);
     flagcxResult_t notification =
         op->args.semaphore == nullptr
             ? flagcxSuccess
@@ -815,6 +847,7 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     const bool gpuDone =
         notification == flagcxSuccess &&
         (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
+    proxyCheckNotificationError(state, op);
     int retired = 0;
     flagcxResult_t cleanup =
         proxyRetireAccepted(op->connection, &op->args, &retired);
@@ -825,17 +858,13 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     if (notification != flagcxSuccess && notification != flagcxInProgress)
       cleanup = notification;
     if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-      if (cleanup != flagcxSuccess && cleanup != flagcxInProgress) {
-        flagcxResult_t expected = flagcxSuccess;
-        __atomic_compare_exchange_n(&state->workerCleanupResult, &expected,
-                                    cleanup, false, __ATOMIC_RELEASE,
-                                    __ATOMIC_RELAXED);
-      }
+      proxyRecordRetirementError(state, cleanup);
       *idle = 0;
       link = &op->next;
       continue;
     }
     *link = op->next;
+
     proxyTransportRetired(state, op);
     delete op;
   }
@@ -856,33 +885,23 @@ flagcxResult_t flagcxProxyFailProgressQueue(
   return result;
 }
 
-static bool proxyOpCompletionReady(flagcxProxyOp *op) {
+// Advancing a transport queue and reclaiming its notification resources have
+// different completion proofs. Waiting for the whole group's event here can
+// prevent later operations needed by that group from ever being progressed.
+static flagcxResult_t proxyOpTransportReady(flagcxProxyOp *op, bool *ready) {
+  *ready = false;
   if (op->args.done != 1)
-    return false;
-  // Reuse the one retirement query; diagnostics must not query the event again.
-  if (op->args.semaphore->pollEnd())
-    return true;
-  if (__atomic_load_n(&flagcxDebugLevel, __ATOMIC_ACQUIRE) >=
-          FLAGCX_LOG_TRACE &&
-      (flagcxDebugMask & FLAGCX_PROXY) != 0) {
-    const uint64_t now = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-    if (op->args.semaphoreTraceTimeNs == 0 ||
-        now - op->args.semaphoreTraceTimeNs >= 5000000000ULL) {
-      TRACE(FLAGCX_PROXY,
-            "proxy rank=%d peer=%d direction=%s op_id=%d step=%d "
-            "op_hash=%llu sem=%p stage=awaiting_semaphore counter=%d",
-            op->rank, op->root, op->connection->send ? "send" : "recv",
-            op->args.opId, op->args.step,
-            static_cast<unsigned long long>(op->args.p2pOpHash),
-            static_cast<void *>(op->args.semaphore.get()),
-            op->args.semaphore->getCounter());
-      op->args.semaphoreTraceTimeNs = now;
-    }
+    return flagcxSuccess;
+  int retired = 0;
+  const flagcxResult_t result =
+      proxyRetireAccepted(op->connection, &op->args, &retired);
+  if (result != flagcxSuccess && result != flagcxInProgress)
+    return result;
+  if (retired) {
+    *ready = true;
+    return flagcxSuccess;
   }
-  return false;
+  return flagcxInProgress;
 }
 
 // process all the ProxyOps in the consumer queue
@@ -890,8 +909,8 @@ static bool proxyOpCompletionReady(flagcxProxyOp *op) {
 // if idle is set to 0, it means there are pending operations
 // For simplicity, if these are any pending operations in queue, we set idle to
 // 0
-static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
-                                  int *idle) {
+flagcxResult_t flagcxProxyProgressOps(struct flagcxProxyState *proxyState,
+                                      int *idle) {
   *idle = 1;
   flagcxProxyDrainDeferredRelayOps(proxyState, idle);
   if (!flagcxConsProgChannelListEmpty(proxyState->consProgChannelHead)) {
@@ -932,8 +951,13 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && proxyOpCompletionReady(op)) {
-                flagcxProxyRetireOp(proxyState, queue, op);
+              if (op != NULL) {
+                bool ready = false;
+                res = proxyOpTransportReady(op, &ready);
+                if (res != flagcxSuccess && res != flagcxInProgress)
+                  flagcxProxyFailProgressQueue(proxyState, queue, res);
+                else if (ready)
+                  flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
           }
@@ -964,8 +988,13 @@ static flagcxResult_t progressOps(struct flagcxProxyState *proxyState,
                 flagcxProxyFailProgressQueue(proxyState, queue, res);
                 op = NULL;
               }
-              if (op != NULL && proxyOpCompletionReady(op)) {
-                flagcxProxyRetireOp(proxyState, queue, op);
+              if (op != NULL) {
+                bool ready = false;
+                res = proxyOpTransportReady(op, &ready);
+                if (res != flagcxSuccess && res != flagcxInProgress)
+                  flagcxProxyFailProgressQueue(proxyState, queue, res);
+                else if (ready)
+                  flagcxProxyRetireOp(proxyState, queue, op);
               }
             }
           }
@@ -1076,7 +1105,7 @@ static flagcxResult_t flagcxCollWorkerProgressOnce(void *state, bool stopping,
    * environment variable flagcxParamProgressAppendOpFreq(). If they are equal,
    * we will append proxy ops. This will decrease the frequency of calling
    * flagcxProxyGetPostedOps() and reduce the perf impact. */
-  progressOps(proxyState, &idle);
+  flagcxProxyProgressOps(proxyState, &idle);
   bool append =
       idle || (++progress->appendCounter == flagcxParamProgressAppendOpFreq());
   int added = 0;
@@ -3183,6 +3212,13 @@ static flagcxResult_t flagcxKernelWorkerProgressOnce(void *state, bool stopping,
     }
   }
 
+  if (res == flagcxSuccess) {
+    res = flagcxKernelProxyValidateFormat(pending);
+    if (res != flagcxSuccess)
+      WARN("rank=%d unsupported FIFO format=%llu prim=%llu", comm->rank,
+           (unsigned long long)pending.getFormatVersion(),
+           (unsigned long long)pending.getPrim());
+  }
   if (res == flagcxSuccess)
     switch (pending.getPrim()) {
       case flagcxDevicePrimSend:
@@ -3262,57 +3298,45 @@ static flagcxResult_t flagcxKernelWorkerProgressOnce(void *state, bool stopping,
       }
       case flagcxDevicePrimSignal:
       case flagcxDevicePrimSignalValue: {
-        uint64_t bufType = pending.getBufferType();
-        int signalIdx = (int)pending.getSignalIdx();
+        flagcxDevComm_t dc = comm->devCommHandle;
+        if (dc == NULL) {
+          res = flagcxInternalError;
+          break;
+        }
+        size_t completionOffset = 0;
+        res = flagcxKernelProxyCompletionOffset(
+            pending, contextId, dc->contextCount, dc->signalCount,
+            dc->counterCount, &completionOffset);
+        if (res != flagcxSuccess) {
+          WARN("rank=%d invalid completion context=%d type=%llu slot=%llu",
+               comm->rank, contextId,
+               (unsigned long long)pending.getBufferType(),
+               (unsigned long long)pending.getSignalIdx());
+          break;
+        }
         uint64_t signalValue = pending.getSignalValue();
-        size_t signalOff = (size_t)signalIdx * sizeof(uint64_t);
-
-        if (bufType == 0) {
-          // Signal buffer: RDMA FETCH_AND_ADD to peer's signalBuffer
+        if (pending.getBufferType() == 0) {
+          // Context-local ID is expanded only here, after consuming the FIFO.
           int peerRank = (int)pending.getPeerRank();
           res = flagcxKernelProxyValidatePeer(comm, peerRank, ctx);
-          if (res != flagcxSuccess) {
+          if (res != flagcxSuccess)
             break;
-          }
           if (comm->signalHandle == NULL) {
             res = flagcxInternalError;
             break;
           }
-          res = flagcxKernelProxyPost(
-              kproxyState, comm, &submit, peerRank, FLAGCX_RMA_PUT_SIGNAL,
-              contextId, 0, 0, 0, -1, -1, signalOff, signalValue, 0, &postedIB);
+          res = flagcxKernelProxyPost(kproxyState, comm, &submit, peerRank,
+                                      FLAGCX_RMA_PUT_SIGNAL, contextId, 0, 0, 0,
+                                      -1, -1, completionOffset, signalValue, 0,
+                                      &postedIB);
           retryPending = res == flagcxInProgress;
         } else {
-          flagcxDevComm_t dc = comm->devCommHandle;
-          if (dc == NULL || dc->counterBuffer == NULL) {
+          if (dc->counterBuffer == NULL) {
             res = flagcxInternalError;
             break;
           }
-          int contextCount = dc->contextCount > 0 ? dc->contextCount : 1;
-          size_t totalCounterCount =
-              (size_t)contextCount * (size_t)dc->counterCount;
-          if (dc->counterCount <= 0 || signalIdx < 0 ||
-              (size_t)signalIdx >= totalCounterCount) {
-            WARN("rank=%d invalid encoded counter index=%d count=%d "
-                 "contexts=%d",
-                 comm->rank, signalIdx, dc->counterCount, contextCount);
-            res = flagcxInvalidArgument;
-            break;
-          }
-          int encodedContext = signalIdx / dc->counterCount;
-          int counterId = signalIdx % dc->counterCount;
-          if (encodedContext != contextId) {
-            WARN("rank=%d counter context mismatch proxy=%d encoded=%d "
-                 "counter=%d",
-                 comm->rank, contextId, encodedContext, counterId);
-            res = flagcxInternalError;
-            break;
-          }
-          // enqueueFifoSignal has already flattened context and counter into
-          // signalIdx. Use that offset directly; applying the context stride
-          // here again would address the wrong slot.
-          size_t counterOffset = (size_t)signalIdx;
-          uint64_t *counterPtr = (uint64_t *)dc->counterBuffer + counterOffset;
+          uint64_t *counterPtr = (uint64_t *)dc->counterBuffer +
+                                 completionOffset / sizeof(uint64_t);
           __atomic_fetch_add(counterPtr, signalValue, __ATOMIC_RELEASE);
         }
         break;
@@ -3339,9 +3363,18 @@ static flagcxResult_t flagcxKernelWorkerProgressOnce(void *state, bool stopping,
         size_t srcOffset = (size_t)pending.getSrcOffset();
         size_t dstOffset = (size_t)pending.getDstOffset();
         size_t size = (size_t)pending.getSize();
-        int signalIdx = (int)pending.getSignalIdx();
+        flagcxDevComm_t dc = comm->devCommHandle;
+        if (dc == NULL) {
+          res = flagcxInternalError;
+          break;
+        }
+        size_t signalOff = 0;
+        res = flagcxKernelProxyCompletionOffset(
+            pending, contextId, dc->contextCount, dc->signalCount,
+            dc->counterCount, &signalOff);
+        if (res != flagcxSuccess)
+          break;
         uint64_t signalValue = pending.getSignalValue();
-        size_t signalOff = (size_t)signalIdx * sizeof(uint64_t);
         if (comm->signalHandle == NULL) {
           res = flagcxInternalError;
           break;
@@ -3409,15 +3442,7 @@ static flagcxResult_t flagcxKernelWorkerProgressOnce(void *state, bool stopping,
     return flagcxSuccess;
   }
 
-  // Mark item as consumed AFTER processing.
-  // Release ensures the GPU's fifoEnqueue space-check (acquire load of
-  // consumed) observes all prior CPU writes (slot clear, etc.).
-  flagcxCompletionWord_t nextCons =
-      __atomic_load_n(flagcxFifoControlPtr(fifo->buffer, flagcxFifoIdxConsumed),
-                      __ATOMIC_RELAXED) +
-      1;
-  __atomic_store_n(flagcxFifoControlPtr(fifo->buffer, flagcxFifoIdxConsumed),
-                   nextCons, __ATOMIC_RELEASE);
+  flagcxFifoReleaseConsumed(fifo->buffer);
   if (!postedIB) {
     uint32_t advanced = 0;
     flagcxResult_t completeResult = flagcxKernelProxyCompleteImmediate(

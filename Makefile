@@ -3,6 +3,7 @@
 # Modified by 2025 DU. All Rights Reserved.
 BUILDDIR ?= $(abspath ./build)
 .DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
 
 # USE_ILUVATAR_COREX is the pre-0.13 spelling of USE_ILUVATAR. It is honored
 # only when it comes from the command line or the environment, so the defaults
@@ -52,7 +53,7 @@ else
 endif
 
 # Device API backend selection
-USE_SHMEM ?= 0
+include makefiles/device_api_backend_compat.mk
 SHMEM_HOME ?= /usr/local/nvshmem
 
 # set to empty if not provided
@@ -89,7 +90,8 @@ ifeq ($(strip $(DEVICE_HOME)),)
 	else ifeq ($(USE_SUNRISE), 1)
 		DEVICE_HOME = /usr/local/tangrt
 	else ifeq ($(USE_PPU), 1)
-		DEVICE_HOME = /usr/local/PPU_SDK
+		PPU_SDK_ROOT ?= /usr/local/PPU_SDK
+		DEVICE_HOME = $(PPU_SDK_ROOT)
 	else
 		DEVICE_HOME = /usr/local/cuda
 	endif
@@ -121,7 +123,8 @@ ifeq ($(strip $(CCL_HOME)),)
 	else ifeq ($(USE_SUNRISE), 1)
 		CCL_HOME = /usr/local/pccl
 	else ifeq ($(USE_PPU), 1)
-		CCL_HOME = /usr/local/PPU_SDK
+		PCCL_HOME ?= /usr/local/pccl
+		CCL_HOME = $(PCCL_HOME)
 	else
 		CCL_HOME = /usr/local/nccl/build
 	endif
@@ -212,6 +215,9 @@ else
   include makefiles/nvidia.mk
   USE_NVIDIA := 1
 endif
+
+override DEVICE_API_IR :=
+include makefiles/device_api_backend.mk
 
 ifeq ($(USE_GLOO), 1)
 	HOST_CCL_LIB = $(HOST_CCL_HOME)/lib
@@ -320,13 +326,19 @@ INCLUDEDIR := \
 	$(JSON_INCLUDE_DIR)
 
 # Append NVSHMEM include path (must come after INCLUDEDIR := assignment)
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
 INCLUDEDIR += $(SHMEM_HOME)/include
 ifeq ($(USE_ASCEND), 1)
 # cann-shmem's headers include each other from two source roots (see
 # test/make.inc); the installed tree keeps them under device/ and src/.
 INCLUDEDIR += $(SHMEM_HOME)/include/device $(SHMEM_HOME)/src/device \
 	$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
+# The 1.6.0 pip wheel omits src/host_device, which the shipped udma .hpp
+# includes through ../host_device/; the compat tree supplies that one header.
+# After the vendor roots, so a source install's own copy still wins.
+INCLUDEDIR += $(abspath flagcx/adaptor/shmem/shmem_compat/src/device)
+endif
 endif
 endif
 
@@ -343,6 +355,14 @@ LIBSRCFILES:= \
 
 # Platform .mk provides extra sources (device_api backend, shmem adaptor)
 LIBSRCFILES += $(PLATFORM_EXTRA_SRCS)
+LIBSRCFILES += flagcx/adaptor/device_api/devnet/dev_net.cc
+ifeq ($(USE_XPUNETIO),1)
+ifneq ($(USE_NVIDIA),1)
+$(error USE_XPUNETIO=1 currently requires USE_NVIDIA=1)
+endif
+else
+LIBSRCFILES += flagcx/adaptor/device_api/devnet/dev_net_none.cc
+endif
 
 # The legacy and shared implementations export the same public flagcx_p2p.h
 # symbols and therefore must never be linked into one library together.
@@ -376,7 +396,24 @@ build_config_force:
 # Object filenames are shared by ordinary and bitcode-enabled builds. Compare
 # the current configuration before make checks object timestamps; a changed
 # configuration adds a phony prerequisite to force those objects to rebuild.
+build_state_quote = '$(subst ','"'"',$(1))'
+ifneq ($(filter-out clean print_var,$(or $(MAKECMDGOALS),all)),)
+NATIVE_TOOLCHAIN_SIGNATURE := $(shell sh tools/device_ir_build_state.sh signature \
+  --tool $(call build_state_quote,host=$(HOST_COMPILER)) \
+  --tool $(call build_state_quote,device=$(DEVICE_COMPILER)) \
+  --sdk $(call build_state_quote,device=$(DEVICE_HOME)) \
+  --sdk $(call build_state_quote,ccl=$(CCL_HOME)) \
+  --sdk $(call build_state_quote,shmem=$(SHMEM_HOME)) \
+  --field $(call build_state_quote,sdk_revision=$(DEVICE_IR_SDK_REVISION)))
+ifeq ($(strip $(NATIVE_TOOLCHAIN_SIGNATURE)),)
+$(error Failed to fingerprint the native toolchain)
+endif
+endif
 BUILD_CONFIG_SIGNATURE = \
+  TOOLCHAIN_SIGNATURE=$(NATIVE_TOOLCHAIN_SIGNATURE) \
+  DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) \
+  SHMEM_HOME=$(SHMEM_HOME) \
+  PLATFORM_EXTRA_SRCS=$(PLATFORM_EXTRA_SRCS) \
   COMPILE_KERNEL=$(COMPILE_KERNEL) \
   DEVICE_PLATFORM=$(DEVICE_PLATFORM) \
   DEVICE_BITCODE_ARCH=$(DEVICE_BITCODE_ARCH) \
@@ -421,7 +458,7 @@ $(LIBOBJ) $(DEVOBJ): $(BUILD_CONFIG_FILE)
 
 ifeq ($(USE_PPU), 1)
 HGGC_FEATURE_HEADER := $(BUILD_INCDIR)/hggc_sdk_features.h
-HGGC_SDK_PROBE_INPUTS := $(wildcard $(DEVICE_HOME)/include/hggc*.h \
+HGGC_SDK_PROBE_INPUTS := $(wildcard $(HGGC_INCLUDE)/hggc*.h \
     $(DEVICE_LIB)/libhggc_wrapper.so* $(DEVICE_LIB)/libhg_wrapper.so* \
     $(CCL_INCLUDE)/pccl.h $(CCL_LIB)/libpccl.so*)
 $(HGGC_FEATURE_HEADER): tools/probe_hggc_sdk.py $(BUILD_CONFIG_FILE) $(HGGC_SDK_PROBE_INPUTS)
@@ -430,7 +467,7 @@ $(HGGC_FEATURE_HEADER): tools/probe_hggc_sdk.py $(BUILD_CONFIG_FILE) $(HGGC_SDK_
 		$(foreach dir,$(DEVICE_INCLUDE),--include "$(dir)") \
 		--include "$(CCL_INCLUDE)" --library "$(DEVICE_LIB)" \
 		--library "$(CCL_LIB)" --output "$@"
-PPU_NATIVE_HOST_OBJECTS := $(OBJDIR)/flagcx/adaptor/device/hggc_adaptor.o \
+PPU_NATIVE_HOST_OBJECTS := $(OBJDIR)/flagcx/adaptor/device/ppu_adaptor.o \
     $(OBJDIR)/flagcx/core/flagcx_p2p_accl.o
 $(PPU_NATIVE_HOST_OBJECTS): $(HGGC_FEATURE_HEADER)
 INCLUDEDIR += $(BUILD_INCDIR)
@@ -474,6 +511,12 @@ else ifeq ($(USE_METAX),1)
 else ifeq ($(USE_ASCEND),1)
   DEVICE_BITCODE_DIR := ascend
   DEVICE_BITCODE_ARCH_ARG := ASCEND_SOC=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_ENFLAME),1)
+  DEVICE_BITCODE_DIR := enflame
+  DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_KUNLUNXIN),1)
+  DEVICE_BITCODE_DIR := kunlunxin
+  DEVICE_BITCODE_ARCH_ARG := XPU_ARCH=$(DEVICE_BITCODE_ARCH)
 endif
 
 ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
@@ -487,10 +530,13 @@ endif
 
 .PHONY: device_bitcode
 device_bitcode: all
-	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
+	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) $(if $(XTDK_HOME),XTDK_HOME='$(XTDK_HOME)') IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
 
 print_var:
 	@echo "USE_KUNLUNXIN : $(USE_KUNLUNXIN)"
+	@echo "DEVICE_API_BACKEND: $(DEVICE_API_BACKEND)"
+	@echo "SHMEM_HOME: $(SHMEM_HOME)"
+	@echo "PLATFORM_EXTRA_SRCS: $(PLATFORM_EXTRA_SRCS)"
 	@echo "DEVICE_HOME: $(DEVICE_HOME)"
 	@echo "CCL_HOME: $(CCL_HOME)"
 	@echo "HOST_CCL_HOME: $(HOST_CCL_HOME)"
@@ -547,6 +593,9 @@ LIB_LINK_INPUTS = $(LIBOBJ)
 ifeq ($(USE_DU),1)
   LINKER := $(DEVICE_LINKER)
   LINKER_FLAGS := $(DEVICE_LINK_FLAG)
+endif
+ifeq ($(USE_XPUNETIO),1)
+  LINKER_FLAGS += -Wl,-rpath,$(GDA_PROVIDER_HOME)/lib -Wl,-rpath,$(GDA_PROVIDER_HOME)/lib64
 endif
 
 # Native MACA relocatable objects are finalized by mxcc. Mark ordinary C++

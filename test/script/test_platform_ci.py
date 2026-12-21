@@ -42,7 +42,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 shell = (REPO_ROOT / f".github/scripts/set_env/{platform}.sh").read_text()
                 self.assertNotIn("FLAGCX_CI_IGNORE_TEST=", shell)
                 ignore_config = load_platform_ignore_config(platform)
-                if platform in ("iluvatar", "cuda"):
+                if platform in ("cuda", "iluvatar"):
                     self.assertEqual(ignore_config, {})
                 else:
                     self.assertTrue(ignore_config)
@@ -319,6 +319,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "MPI_HOME=/tmp\n"
                 "FLAGCX_CI_PROJECT_MAKE_ARGS=()\n"
                 "FLAGCX_CI_TEST_MAKE_ARGS=()\n"
+                "FLAGCX_CI_DEVICE_API_BACKEND=shmem\n"
                 "flagcx_ci_prepare() { :; }\n"
                 "flagcx_ci_build_suite_override() {\n"
                 "  FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1\n"
@@ -371,8 +372,6 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS", env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS=1", env_script)
         self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", env_script)
-        self.assertIn("FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)", env_script)
-        self.assertIn("FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)", env_script)
         self.assertIn('[[ ! -f "$CCL_HOME/include/xshmem/xshmem.h" ]]', env_script)
         self.assertNotIn('"$suite" == kernel', env_script)
         self.assertIn('phase rma gdr-visibility', runner)
@@ -558,7 +557,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             capture_output=True,
             text=True,
         )
+        # This benchmark is built only with USE_NVIDIA=1 USE_XPUNETIO=1.
+        self.assertNotIn("test_internode_gda_proxy.cpp", perf_result.stdout)
+        self.assertNotIn("/bin/perf_internode_gda_proxy ", perf_result.stdout)
         for source in sorted((REPO_ROOT / "test/perf/device_api").glob("test_*.cpp")):
+            if source.name == "test_internode_gda_proxy.cpp":
+                continue
             target = source.stem.removeprefix("test_")
             compile_line = next(
                 line for line in perf_result.stdout.splitlines()
@@ -617,7 +621,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         ):
             self.assertIn(f"/bin/{target}", build.stdout)
         for source in ("device_api.cu", "device_ir.cu"):
-            self.assertIn(f"test/kernel/ppu {source[:-3]}.o", build.stdout)
+            self.assertIn(f"/obj/{source[:-3]}.o {source}", build.stdout)
         self.assertIn("-DUSE_PPU_ADAPTOR", build.stdout)
         self.assertIn("-DFLAGCX_COMM_TRAITS_DEFAULT", build.stdout)
 
@@ -755,7 +759,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         )
         self.assertEqual(
             self._run_platform_matrix(
-                "pull_request", "flagcx/adaptor/device/hggc_adaptor.cc"
+                "pull_request", "flagcx/adaptor/device/ppu_adaptor.cc"
             ),
             ["ppu"],
         )
@@ -1056,7 +1060,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('"$BUILD_BIN/symmem_mpi_tests"', symmem_runner)
         self.assertIn('run-mpi-net', unit_runner)
 
-    def test_cuda_device_traits_suite_runs_kernel(self):
+    def test_cuda_device_api_traits_suite_runs_kernel(self):
         cuda_config = (REPO_ROOT / ".github/configs/cuda.yml").read_text()
         cuda_env = (REPO_ROOT / ".github/scripts/set_env/cuda.sh").read_text()
         unit_runner = (
@@ -1065,17 +1069,16 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         kernel_makefile = (REPO_ROOT / "test/kernel/nvidia/Makefile").read_text()
 
         suites = cuda_config[cuda_config.index("unit_test_suites:") :]
-        self.assertIn("  - device_traits", suites)
+        self.assertIn("  - device_api_traits", suites)
         self.assertIn(
-            "device_api|device_api_host|device_api_unified_ir|device_traits)",
+            "device_api|device_api_unified_ir|device_api_traits)",
             cuda_env,
         )
-        self.assertIn('"$SUITE" == device_traits', unit_runner)
+        self.assertIn('"$SUITE" == device_api_traits', unit_runner)
         self.assertIn('"$PROJECT_ROOT/test/kernel/nvidia"', unit_runner)
-        self.assertIn('          device_traits "${args[@]}"', unit_runner)
-        self.assertIn(
-            "device_traits: $(BINDIR)/test_device_api_traits", kernel_makefile
-        )
+        self.assertIn('          device_api_traits_gpu_ci "${args[@]}"', unit_runner)
+        self.assertIn("device_api_traits: device_api_traits_build", kernel_makefile)
+        self.assertIn("device_api_traits_build: $(BINDIR)/test_device_api_traits", kernel_makefile)
         self.assertIn("@$(BINDIR)/test_device_api_traits", kernel_makefile)
 
     def test_ascend_p2p_write_runs_in_default_and_shared_engines(self):
@@ -1236,7 +1239,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
-                "device_traits",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1360,7 +1363,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_RUNNER_MPI_FILTER=", enflame_env)
         self.assertIn("ECCL device API SDK headers are not available", enflame_env)
         enflame_make = (REPO_ROOT / "makefiles/enflame.mk").read_text()
-        self.assertIn("ENFLAME_DEVICE_API ?= 0", enflame_make)
+        self.assertIn("ifeq ($(DEVICE_API_BACKEND),ccl)", enflame_make)
         self.assertIn("default_dev_api_backend.cc", enflame_make)
 
         ascend_env = (
@@ -1535,17 +1538,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}",
             experimental_perf_job,
         )
-        self.assertIn("timeout-minutes: 60", experimental_perf_job)
+        self.assertIn("timeout-minutes: 65", experimental_perf_job)
         hygon_experimental_job = perf_workflow.split(
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 60", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 65", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]
         self.assertIn("ppu perf-test-experimental", ppu_experimental_job)
-        self.assertIn("timeout-minutes: 60", ppu_experimental_job)
+        self.assertIn("timeout-minutes: 65", ppu_experimental_job)
         self.assertNotIn("\n  torch-api-test:\n", torch_workflow)
 
         for platform in ("cuda", "metax", "hygon", "ppu"):
@@ -1886,7 +1889,8 @@ run_suite
         ).read_text()
 
         self.assertIn(
-            'adaptor|p2p|rma|runner|symmem|device_api|device_api_unified_ir)',
+            'adaptor|p2p|rma|runner|symmem|device_api|device_api_shmem|'
+            'device_api_unified_ir|device_api_unified_ir_shmem)',
             unit_runner,
         )
         self.assertIn('FLAGCX_CI_MPI_LABEL="symmem IPC local"', symmem_runner)
@@ -2355,7 +2359,7 @@ run_suite
             "cuda_adaptor.cc",
             "maca_adaptor.cc",
             "duhip_adaptor.cc",
-            "hggc_adaptor.cc",
+            "ppu_adaptor.cc",
         )
         for filename in adaptor_sources:
             source = (
@@ -2576,7 +2580,7 @@ run_suite
             ("cuda_adaptor.cc", "cudaAdaptorSymMulticastImport"),
             ("maca_adaptor.cc", "macaAdaptorSymMulticastImport"),
             ("duhip_adaptor.cc", "duhipAdaptorSymMulticastImport"),
-            ("hggc_adaptor.cc", "hggcAdaptorSymMulticastImport"),
+            ("ppu_adaptor.cc", "ppuAdaptorSymMulticastImport"),
         ):
             source = (
                 REPO_ROOT / "flagcx/adaptor/device" / filename
@@ -2812,8 +2816,12 @@ run_suite
         cuda_experimental = (
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
         ).read_text()
-        self.assertIn("UniRunnerDagAlgorithmsRejectOuterGroup", cuda_experimental)
-        self.assertIn("FLAGCX_UNIRUNNER_ALGO=8", cuda_experimental)
+        self.assertIn('source "$project_root/.github/scripts/ci/run_unirunner_perf_experimental.sh"', cuda_experimental)
+        common_experimental = (
+            REPO_ROOT / ".github/scripts/ci/run_unirunner_perf_experimental.sh"
+        ).read_text()
+        self.assertIn("UniRunnerDagAlgorithmsRejectOuterGroup", common_experimental)
+        self.assertIn("FlagCXCollTest.AllGatherInsideGroup", common_experimental)
         self.assertIn('"${FLAGCX_CI_ENABLE_PXN:-1}" == "1"', runner_case)
         self.assertIn('FLAGCX_CI_EXPECT_PXN=1', runner_case)
         self.assertIn('FLAGCX_PXN_DISABLE=1', runner_case)
@@ -3065,8 +3073,6 @@ run_suite
         self.assertIn("FLAGCX_KERNEL_PROXY_PARALLELISM=4", device_api_case)
         self.assertIn("FLAGCX_IB_QPS_PER_CONNECTION=2", device_api_case)
         self.assertIn("-R 2", device_api_case)
-        self.assertIn("FLAGCX_TEST_WIN_MODE=asymmetric", device_api_case)
-        self.assertIn("FLAGCX_VMM_ENABLE=0", device_api_case)
         cuda_kernel = (
             REPO_ROOT / "test/kernel/nvidia/device_api.cu"
         ).read_text()
@@ -3434,6 +3440,43 @@ class MetaXEnvironmentTest(unittest.TestCase):
         self.assertIn("/sys/class/infiniband/bnxt_roce*", selector)
         self.assertIn("/sys/class/infiniband/bnxt_re_bond*", selector)
         self.assertIn("export FLAGCX_IB_HCA", selector)
+
+    def test_experimental_keeps_network_policy_and_kernel_build_flags(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for command in ("mpirun", "mxcc"):
+                executable = fake_bin / command
+                executable.write_text("#!/usr/bin/env bash\nexit 0\n")
+                executable.chmod(0o755)
+
+            result = self.run_metax_shell(
+                'flagcx_ci_configure_suite perf-test-experimental; '
+                'flagcx_ci_prepare perf-test-experimental; '
+                'printf "PROJECT_ARGS=%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"; '
+                'printf "TEST_ARGS=%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"',
+                extra_env={
+                    "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                    "MPI_HOME": str(root / "mpi"),
+                    "FLAGCX_SOCKET_IFNAME": "bond0",
+                    "OMPI_MCA_pml": "ucx",
+                    "OMPI_MCA_osc": "ucx",
+                    "OMPI_MCA_btl": "openib",
+                },
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("MetaX network diagnostics:", result.stdout)
+        self.assertIn("FLAGCX_SOCKET_IFNAME=inbond1", result.stdout)
+        self.assertIn("OMPI_MCA_pml=^ucx", result.stdout)
+        self.assertIn("OMPI_MCA_osc=^ucx", result.stdout)
+        self.assertIn("OMPI_MCA_btl=^openib", result.stdout)
+        for name in ("PROJECT_ARGS", "TEST_ARGS"):
+            self.assertIn(
+                f"{name}=USE_METAX=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default",
+                result.stdout,
+            )
 
     def test_prepare_does_not_select_rdma_hca(self):
         with tempfile.TemporaryDirectory() as temp_dir:

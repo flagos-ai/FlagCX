@@ -155,7 +155,6 @@ struct flagcxProxyArgs {
   int p2pRecvEventQueryChunk = 0;
   uint64_t p2pRecvEventQueryTimeNs = 0;
   uint64_t p2pTraceTimeNs = 0;
-  uint64_t semaphoreTraceTimeNs = 0;
 
   // Element linking
   struct flagcxProxyArgs *next;
@@ -438,7 +437,8 @@ struct flagcxProxyState {
 
   // Queue of expected responses from the proxy
   struct flagcxExpectedProxyResponse *expectedResponses;
-  // Failed relay ops wait here until their GPU-side semaphore finishes.
+  // Transport-complete or cancelled ops retain notification/native owners here
+  // until final resource retirement, independently of active queue progress.
   struct flagcxProxyOp *deferredRelayOps;
   // Service-thread owned pools, and caller-side IPC imports of remote pools.
   struct flagcxNetRelayPool *relayPools;
@@ -514,6 +514,9 @@ flagcxResult_t flagcxProxyRecordCopy(struct flagcxProxyArgs *args,
                                      flagcxStream_t stream);
 flagcxResult_t flagcxProxyRecordAsyncError(struct flagcxProxyState *proxyState,
                                            flagcxResult_t result);
+// One bounded consumer-queue pass, also draining deferred resource owners.
+flagcxResult_t flagcxProxyProgressOps(struct flagcxProxyState *proxyState,
+                                      int *idle);
 flagcxResult_t flagcxProxyFailProgressQueue(
     struct flagcxProxyState *proxyState,
     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,

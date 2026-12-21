@@ -19,11 +19,12 @@
  * KunlunXin / XPU Device IR boundary.
  *
  * XTDK's C++ frontend cannot call generic-address-space member functions on
- * address-space-1 pointers, so the six FlagTree-linked entry points delegate
+ * address-space-1 pointers, so the FlagTree-linked entry points delegate
  * to KunlunXin-specific views that read the SHMEM Comm / Window fields
  * directly.  The full C++ wrapper is not compiled for this translation unit.
  * ================================================================ */
 
+#include "flagcx_device_unified_ir.h"
 #include "kunlunxin/ir_views.h"
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR int
@@ -74,6 +75,32 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   (void)order;
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   KlxCommView{static_cast<KlxCommPtr>(opaque)}.sync(coop);
+}
+
+// XSHMEM uses the communicator's grid barrier for INTRA, just like the
+// scalar entries above. Keep the standalone ABI definitions non-inline.
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevIntraBarrierArrive(
+    const void FLAGCX_IR_GLOBAL_PTR *opaque, uint32_t index,
+    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
+    flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
+  (void)index;
+  (void)contextId;
+  (void)order;
+  (void)scope;
+  flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}.arrive(coop);
+}
+
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevIntraBarrierWait(
+    const void FLAGCX_IR_GLOBAL_PTR *opaque, uint32_t index,
+    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
+    flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
+  (void)index;
+  (void)contextId;
+  (void)order;
+  (void)scope;
+  flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}.wait(coop);
 }
 
 #elif FLAGCX_CHECK_DEVICE_CC

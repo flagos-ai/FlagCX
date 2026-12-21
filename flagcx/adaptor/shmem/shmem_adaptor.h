@@ -45,7 +45,7 @@ struct flagcxShmemAdaptor {
 typedef struct flagcxShmemAdaptor flagcxShmemAdaptor_t;
 
 // Global adaptor instance (set at load time by nvshmem_adaptor.cc).
-// Defaults to nullptr when USE_SHMEM is not enabled.
+// Defaults to nullptr when DEVICE_API_BACKEND is not shmem.
 extern flagcxShmemAdaptor_t *shmemAdaptor __attribute__((weak));
 
 #ifdef __cplusplus

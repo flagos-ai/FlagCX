@@ -203,13 +203,24 @@ class CiMatrixRoutingTest(unittest.TestCase):
         self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
     def test_common_changes_select_all_platforms(self):
-        outputs, _ = self.resolve(
-            {"event_name": "pull_request", "files": ["flagcx/core/group.cc"]}
-        )
-        self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
+        for path in ("flagcx/core/group.cc", "flagcx/adaptor/include/device_api/comm_traits.h",
+                     "flagcx/adaptor/include/device_api/flagcx_device_core.h",
+                     "test/kernel/include/device_barrier_probe.h",
+                     "test/kernel/include/device_ir_barrier.cuh",
+                     "test/kernel/include/device_fifo_publish.h",
+                     "test/kernel/include/device_fifo_publish_kernel.cuh",
+                     "test/kernel/include/flush_completion.h"):
+            with self.subTest(path=path):
+                outputs, _ = self.resolve({"event_name": "pull_request", "files": [path]})
+                self.assertEqual(outputs["platforms"], ALL_ENABLED_PLATFORMS)
 
     def test_platform_specific_changes_select_only_matching_platform(self):
         for path, expected in (
+            ("flagcx/adaptor/include/device_api/musa_proxy_sync.h", enabled_platform_or_matrix("mthreads")),
+            ("flagcx/adaptor/include/device_api/ppu_platform_traits.h", enabled_platform_or_matrix("ppu")),
+            ("flagcx/adaptor/include/device_api/nvidia_comm_traits.h", enabled_platform_or_matrix("cuda")),
+            ("test/kernel/include/nvshmem_adaptor_kernel.h", enabled_platform_or_matrix("cuda")),
+            (".github/docker/repair_cann_shmem.py", enabled_platform_or_matrix("ascend")),
             (
                 "test/kernel/maca/device_api_host_helpers.cu",
                 enabled_platform_or_matrix("metax"),
@@ -223,7 +234,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
-                "docker/iluvatar-ci/Dockerfile",
+                "docker/iluvatar-ci.Dockerfile",
                 enabled_platform_or_matrix("iluvatar"),
             ),
             (
@@ -303,6 +314,10 @@ class CiMatrixRoutingTest(unittest.TestCase):
             ),
             (
                 ".github/scripts/ci/run_metax_workload.sh",
+                enabled_platform_or_matrix("metax"),
+            ),
+            (
+                ".github/scripts/ci/run_metax_perf_experimental.sh",
                 enabled_platform_or_matrix("metax"),
             ),
         ):
@@ -800,6 +815,62 @@ class CiWorkflowWiringTest(unittest.TestCase):
         )
         self.assertIn("$SUITE_FILTER_ACTIVE", gate["run"])
 
+    def test_mpi_limits_preserve_overrides_and_aggregate_budgets(self):
+        limits = {"FLAGCX_CI_MPI_TIMEOUT", "FLAGCX_CI_SUITE_TEST_BUDGET",
+                  "FLAGCX_CI_RUNNER_STAGE_BUDGET", "FLAGCX_CI_PERF_TIMEOUT",
+                  "FLAGCX_CI_PERF_MODE_BUDGET", "FLAGCX_CI_TORCH_MODE_TIMEOUT",
+                  "FLAGCX_CI_TORCH_COVERAGE_TIMEOUT"}
+        for coverage, override, expected in (("0", None, "8m"), ("1", None, "15m"),
+                                              ("0", "2m", "2m"), ("1", "12m", "12m")):
+            with self.subTest(coverage=coverage, override=override):
+                env = {key: value for key, value in os.environ.items()
+                       if key not in limits}
+                env["FLAGCX_CI_COVERAGE"] = coverage
+                if override is not None:
+                    env["FLAGCX_CI_MPI_TIMEOUT"] = override
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", '''source "$1"
+flagcx_ci_now() { echo 1000; }
+export FLAGCX_CI_WORKLOAD_DEADLINE=2000 FLAGCX_CI_TEST_DEADLINE=1030 FLAGCX_CI_MODE_DEADLINE=1060
+printf '%s\\n' "$FLAGCX_CI_MPI_TIMEOUT" "$FLAGCX_CI_SUITE_TEST_BUDGET" \
+  "$FLAGCX_CI_RUNNER_STAGE_BUDGET" "$FLAGCX_CI_PERF_TIMEOUT" \
+  "$FLAGCX_CI_PERF_MODE_BUDGET" "$FLAGCX_CI_TORCH_MODE_TIMEOUT" \
+  "$FLAGCX_CI_TORCH_COVERAGE_TIMEOUT"
+flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"
+flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
+''', "bash", str(TIMEOUT_SCRIPT.parent / "timeouts.sh")],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [
+                    expected, "30m" if coverage == "1" else "20m",
+                    "900" if coverage == "1" else "600",
+                    "15m", "25m", "20m", "20m", "30.000000s suite"])
+
+        workflows = REPO_ROOT / ".github/workflows"
+        unit = yaml.safe_load((workflows / "unit_tests_common.yml").read_text())
+        for job in ("unit_test", "unit_test_enflame", "kunlunxin_unit_test"):
+            settings = unit["jobs"][job]
+            environment = settings.get("env") or next(
+                step["env"] for step in settings["steps"] if step.get("id") == "workload")
+            self.assertEqual(environment["FLAGCX_CI_MPI_TIMEOUT"],
+                             "${{ inputs.cpp_coverage && '15m' || '8m' }}")
+            expected_timeout = (
+                "${{ inputs.cpp_coverage && 65 || (inputs.platform == 'cuda' && "
+                "matrix.suite == 'device_api_traits' && 170) || 50 }}"
+                if job == "unit_test" else "${{ inputs.cpp_coverage && 65 || 50 }}"
+            )
+            self.assertEqual(settings["timeout-minutes"], expected_timeout)
+        torch = yaml.safe_load((workflows / "torch-api-test.yml").read_text())
+        self.assertEqual(torch["env"]["FLAGCX_CI_MPI_TIMEOUT"], "8m")
+        for name, job in torch["jobs"].items():
+            if name.startswith("torch-api-test-"):
+                self.assertEqual(job["timeout-minutes"], 65)
+        perf = yaml.safe_load((workflows / "test.yml").read_text())
+        self.assertEqual(perf["env"]["FLAGCX_CI_MPI_TIMEOUT"], "15m")
+        for name, job in perf["jobs"].items():
+            if name.startswith("perf-test-"):
+                self.assertEqual(job["timeout-minutes"], 65)
+
     def test_single_gate_calls_all_platform_workflows(self):
         workflow = (REPO_ROOT / ".github/workflows/unit-test.yml").read_text()
         self.assertIn("name: FlagCX CI", workflow)
@@ -1099,6 +1170,35 @@ class PlatformWorkflowCompletionTest(unittest.TestCase):
         args[7] = "success"
         passed = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(passed.returncode, 0, passed.stderr)
+
+    def test_metax_experimental_perf_is_required(self):
+        script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")
+        args = ["bash", script, '["metax"]', "success", "skipped",
+                "skipped", "skipped", "skipped", "success", "skipped",
+                "skipped", "skipped"]
+        for result in (None, "", "success", "failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                env = os.environ.copy()
+                env.pop("METAX_EXPERIMENTAL_RESULT", None)
+                if result is not None:
+                    env["METAX_EXPERIMENTAL_RESULT"] = result
+                checked = subprocess.run(args, env=env, capture_output=True, text=True)
+                self.assertEqual(checked.returncode == 0, result == "success")
+                if result != "success":
+                    self.assertIn("MetaX experimental workload", checked.stderr)
+        args[2] = '[]'
+        env.pop("METAX_EXPERIMENTAL_RESULT", None)
+        checked = subprocess.run(args, env=env, capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_metax_torch_does_not_require_experimental_perf(self):
+        env = os.environ.copy()
+        env.pop("METAX_EXPERIMENTAL_RESULT", None)
+        args = ["bash", str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh"),
+                '["metax"]', "success", "skipped", "skipped", "skipped",
+                "success", "skipped", "skipped"]
+        checked = subprocess.run(args, env=env, capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_ppu_experimental_perf_is_required(self):
         script = str(REPO_ROOT / ".github/scripts/ci/check_platform_workflow.sh")

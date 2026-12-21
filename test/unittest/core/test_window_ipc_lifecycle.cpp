@@ -72,9 +72,10 @@ public:
     failedImport = nullptr;
     failure = flagcxSuccess;
     window.devMemRefs = 0;
-    if (window.defaultBase)
+    if (window.defaultBase) {
       EXPECT_EQ(flagcxCommWindowDeregister(&comm, &window, flagcxMemCCL),
                 flagcxSuccess);
+    }
     deviceAdaptor = saved;
   }
 };

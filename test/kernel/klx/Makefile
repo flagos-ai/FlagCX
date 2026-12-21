@@ -25,20 +25,20 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) \
 # xpu3 = P800. c++17 for the FlagCX headers. Device-link the xshmem static lib
 # so the __global__ kernel's xshmem device symbols resolve at compile time.
 XPU_CFLAGS := --xpu-arch=xpu3 -std=c++17 -O2 -fno-builtin \
-    --target=x86_64-linux-gnu -DUSE_KUNLUNXIN_ADAPTOR -DCOMPILE_KERNEL
+    --target=x86_64-linux-gnu $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
 XPU_DEVLINK := -xpu-L $(XCCL_HOME)/lib -xpu-l xshmem_device
 
 .PHONY: all clean device_api.o device_ir.o dlink.o dlink_api.o dlink_ir.o
 
-ifneq ($(USE_SHMEM),1)
+ifneq ($(DEVICE_API_BACKEND),shmem)
+all: device_api.o device_ir.o
 device_api.o:
-	@echo "KLX: device_api.xpu is the XSHMEM Device API implementation and requires USE_SHMEM=1." >&2
+	@echo "KLX: device_api.xpu is the XSHMEM Device API implementation and requires DEVICE_API_BACKEND=shmem." >&2
 	@false
 device_ir.o:
-	@echo "KLX: device_ir.xpu drives the Device IR through XSHMEM and requires USE_SHMEM=1." >&2
+	@echo "KLX: device_ir.xpu drives the Device IR through XSHMEM and requires DEVICE_API_BACKEND=shmem." >&2
 	@false
 else
-XPU_CFLAGS += -DFLAGCX_COMM_TRAITS_SHMEM
 all: $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
 
 device_api.o: $(OBJDIR)/device_api.o
@@ -69,3 +69,6 @@ dlink.o dlink_api.o dlink_ir.o:
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+$(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
+    ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h

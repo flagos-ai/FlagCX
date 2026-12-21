@@ -2,7 +2,8 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * XSHMEM Device API backend for flagcxDevComm / flagcxDevMem lifecycle
- * on Kunlunxin (P800). Linked when USE_KUNLUNXIN_ADAPTOR + USE_SHMEM=1.
+ * on Kunlunxin (P800). Linked when USE_KUNLUNXIN_ADAPTOR +
+ *DEVICE_API_BACKEND=shmem.
  *
  * XSHMEM traits provide host parsing shims, matching the NVSHMEM backend, so
  * this file constructs the real public Device API value types on the host.
@@ -220,6 +221,7 @@ static flagcxResult_t xshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
     struct HostNet {
       XshmemComm _dc;
       int _contextId;
+      flagcxDevNetResourceSharingMode_t _sharingMode;
       int _nInterPeers;
       unsigned int *_gridBarrierState;
     };
@@ -242,6 +244,7 @@ static flagcxResult_t xshmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
       memset(&net, 0, sizeof(net));
       net._dc = hostCopy._commBase;
       net._contextId = i;
+      net._sharingMode = flagcxDevNetResourceSharingDevice;
       net._nInterPeers = hostCopy._nInterPeers;
       FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(
                           (char *)netContexts + (size_t)i * netSize, &net,

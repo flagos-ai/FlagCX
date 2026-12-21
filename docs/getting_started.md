@@ -26,8 +26,7 @@ the flag and pip installs it for you.
 
 A wheel that will be an input to a Device API kernel build also carries the device bitcode and the
 headers a consumer compiles against. Both are opt-in because building bitcode needs a
-compiler and LLVM tools for the target GPU. CUDA, Iluvatar, Hygon, and PPU are supported; see
-[Device API bitcode](device_api_bitcode.md) for build commands. For CUDA:
+compiler and LLVM tools for the target platform. For CUDA:
 
 ```shell
 FLAGCX_ADAPTOR=nvidia FLAGCX_BITCODE_ARCH=sm_90 \
@@ -35,10 +34,168 @@ pip install . -v --no-build-isolation
 ```
 
 `FLAGCX_BITCODE_ARCH` (`sm_90`, `ivcore11`, `gfx906`, etc.) enables the BC build.
-The root Makefile passes its selected adaptor and CommTraits flags to the BC build.
-Without this variable, the wheel contains only the ordinary library.
+Supported adaptors are `nvidia`, `iluvatar`, `du`, `musa`, `ppu`, `metax`, `enflame`,
+`ascend`, and `klx` (KunlunXin). The root Makefile passes its selected adaptor and
+CommTraits flags to the BC build. Without this variable, the wheel contains only
+the ordinary library. Explicit `COMPILE_KERNEL=0` is incompatible with bitcode builds.
 
-The files land in the package as `flagcx/lib/libflagcx_device.bc` and `flagcx/include/*.h`.
+### Choosing a Device API backend
+
+Pass the same `DEVICE_API_BACKEND` to the library, kernel tests, standalone
+Device IR builds and Python wheel builds. Omitting it selects `default`,
+regardless of the installed CCL version. This option affects Device API
+dispatch only. Host collectives keep using the platform's collective library.
+
+| Platform | Additional backends |
+| --- | --- |
+| NVIDIA | `ccl` with NCCL 2.29 or newer, `shmem` with NVSHMEM |
+| PPU | `ccl` with PCCL device headers |
+| Enflame | `ccl` with ECCL device headers, required for device kernels and IR |
+| Ascend, DU, KunlunXin | `shmem` with ACLSHMEM, DUSHMEM or XSHMEM respectively |
+| Other platforms | None |
+
+The following Make options are deprecated. Native builds, tests and
+standalone Device IR builds still accept them with a warning during migration.
+
+| Deprecated option | Replacement |
+| --- | --- |
+| `USE_SHMEM=1` | `DEVICE_API_BACKEND=shmem` |
+| `PPU_VENDOR_DEVICE_API=1` on PPU | `DEVICE_API_BACKEND=ccl` |
+| `ENFLAME_DEVICE_API=1` on Enflame | `DEVICE_API_BACKEND=ccl` |
+
+A zero value disables that option's backend on the corresponding platform.
+Remove zero-valued options when migrating. The default remains `default`.
+Conflicting selections, unsupported backends and invalid values stop the build.
+
+`FORCE_DEFAULT_PATH` is deprecated. Replace `FORCE_DEFAULT_PATH=1` with
+`DEVICE_API_BACKEND=default`. Setting `FORCE_DEFAULT_PATH=1` conflicts with
+`ccl` and `shmem`. Remove `FORCE_DEFAULT_PATH=0` to keep the selected backend.
+Empty values and values other than `0` or `1` fail the build.
+
+XPU NetIO requires NVIDIA and the default backend.
+
+Native library and test builds derive `ADAPTOR_FLAG` from the selected
+platform. Setting it on the command line or overriding it with `make -e`
+stops the build. Standalone Device IR builds accept additional
+`ADAPTOR_FLAG` arguments consistent with their platform and backend.
+
+Test builds accept extra definitions through `ADAPTOR_DEFINE` and host-only
+definitions through `HOST_ADAPTOR_DEFINE`. The selected platform and backend
+remain in effect. Conflicting definitions or attempts to undefine selection
+macros stop the build. Host launchers use the SHMEM allocator without
+selecting device-only SHMEM traits.
+
+```shell
+make USE_PPU=1 DEVICE_API_BACKEND=ccl COMPILE_KERNEL=1
+make -C test/unittest/device_api USE_PPU=1 DEVICE_API_BACKEND=ccl COMPILE_KERNEL=1 mpi
+```
+
+For Ascend, use the CANN toolkit and its bisheng compiler:
+
+```shell
+FLAGCX_ADAPTOR=ascend FLAGCX_BITCODE_ARCH=Ascend910_9382 \
+DEVICE_HOME=/usr/local/Ascend/ascend-toolkit/latest \
+pip wheel . -v --no-deps --no-build-isolation -w dist
+```
+
+The default Ascend backend does not require SHMEM. To select ACLSHMEM, also set
+`DEVICE_API_BACKEND=shmem` and `SHMEM_HOME=/path/to/ascend/shmem`; native helpers and IR then use
+the same backend and SoC.
+
+For a cann-shmem 1.6.0 wheel missing the UDMA constants header, run
+`python3 .github/docker/repair_cann_shmem.py` with the interpreter that
+installed the wheel. It checks the installed consumer and restores the
+pinned upstream file. A complete development installation also works.
+Check the selected tree with `FLAGCX_SHMEM_STRICT=1 SHMEM_HOME=/path/to/shmem
+bash .github/scripts/ci/check_shmem.sh` in a configured Ascend environment.
+
+For KunlunXin, provide matching XTDK, XRE and XCCL installations:
+
+```shell
+FLAGCX_ADAPTOR=klx DEVICE_API_BACKEND=shmem FLAGCX_BITCODE_ARCH=xpu3 \
+XTDK_HOME=/usr/local/xtdk DEVICE_HOME=/usr/local/xpu CCL_HOME=/usr/local/xccl \
+pip wheel . -v --no-deps --no-build-isolation -w dist
+```
+
+KunlunXin bitcode builds require `DEVICE_API_BACKEND=shmem` because IR requires XSHMEM from
+XCCL. An explicit `DEVICE_API_BACKEND=default` is rejected. Ordinary native builds retain their
+existing backend default. `DEVICE_BITCODE_ARCH` selects the native and IR
+architecture; a conflicting explicit `XPU_ARCH` is rejected. The default XTDK root
+is `/usr/local/xtdk` for both build paths. These settings do not certify additional
+XPU architectures beyond the toolchain/device being tested.
+
+For Hygon (`FLAGCX_ADAPTOR=du`), `DEVICE_API_BACKEND=default` selects the default backend.
+`DEVICE_API_BACKEND=shmem` selects DUSHMEM. Set `SHMEM_HOME` to its SDK root, or let the root
+Makefile detect the DTK-bundled install. The IR build uses the same backend and
+SDK root as the native library. Only SHMEM builds add the DUSHMEM include path
+and package `dushmem_comm_traits.h`; vendor SDK headers/libraries remain external.
+Both backends use `libflagcx_device.bc`, rebuilt when the configuration changes.
+
+**DU SHMEM bitcode consumer support is unverified.** The DTK/HIP backend rejects
+`DUSHMEM_BUILD_BITCODE_LIBRARY`. FlagCX's hipcc rule emits wrapper IR; it does not
+build or embed DUSHMEM's device implementation, supplied by the vendor's
+`libdushmem_device.a`. A consumer must resolve the required DUSHMEM device symbols
+through a supported final device-link path. Do not assume TLE can consume that
+HIP offload archive as LLVM bitcode. Successful hipcc IR emission or a native-only
+link does not establish TLE support: validate the actual TLE loading/link path and
+run a multi-rank communication smoke test with matching DTK/DUSHMEM versions on
+target hardware. This validation requirement applies to the SHMEM backend.
+
+The files land in the package as `flagcx/lib/libflagcx_device.bc` and headers
+under `flagcx/include/`. Manifest-relative subdirectories and `.cuh` files are
+preserved, including NVIDIA provider/GDA headers and their SDK include aliases.
+Ascend also publishes both named core modules:
+
+```text
+build/lib/libflagcx_device.vec.bc                  # AIV
+build/lib/libflagcx_device.cube.bc                 # AIC
+build/lib/libflagcx_device.bc -> libflagcx_device.vec.bc
+```
+
+The build-tree default is a relative symlink. Wheels and editable-install payloads
+contain both named modules and a regular `libflagcx_device.bc` with identical vec
+contents, so installation does not depend on preserving symlinks. The default TLE
+path selects vec only; including cube does not imply TLE can load it. Validate the
+packaged headers, LLVM compatibility and loader/link path on the target CANN or
+XTDK environment before using them with a consumer.
+
+**Device bitcode cache and packaging:**
+
+The root `device_bitcode` target builds the native library and bitcode with the same
+backend and an explicit architecture. For example:
+
+```shell
+make USE_NVIDIA=1 DEVICE_BITCODE_ARCH=sm_90 device_bitcode
+```
+
+For Enflame, `DEVICE_BITCODE_ARCH` also selects the native helper-kernel architecture.
+An explicit `TOPSCC_ARCH` list must include that architecture; conflicting targets
+fail before compilation. Without a bitcode architecture, ordinary native builds
+keep the default `gcu400 gcu410` targets.
+
+A shared configuration signature tracks the platform, architecture, backend, compiler
+flags, SDK roots and versions, and compiler/LLVM tool identities. Unchanged configurations
+reuse their bitcode; switching configurations in the same build directory, including
+A -> B -> A, rebuilds the IR pipeline. Use separate `BUILDDIR` directories for concurrent
+builds of different configurations. These Make/POSIX shell cache rules require no Python
+interpreter. Native-library configuration also tracks SDK and compiler identity.
+
+Missing final bitcode is restored from retained intermediates. Ascend also repairs a
+missing or incorrect default-to-vec symlink, and regenerates both core modules if
+either required staging module is missing. Compiler/LLVM outputs and
+success records are published only after successful generation and validation, so failed
+pipelines retry on the next build. Included headers remain tracked by compiler dependency
+files. SDK symlinks are resolved to their actual paths; for an unversioned SDK replaced
+in place, change `DEVICE_IR_SDK_REVISION` or use a clean build.
+
+Successful `llvm_ir` builds publish `lib/.flagcx_device_build`, recording configuration
+identity and bitcode/header checksums. Root builds bind it to the native `.build-config`.
+Wheel packaging uses its existing Python interpreter to verify the requested platform,
+architecture, native configuration, consumer headers, and payload checksums, then packages
+`flagcx/lib/.flagcx_device_build.json` with SHA-256 checksums alongside the bitcode.
+Headers-only builds do not certify a wheel payload. Packaging reads the verified file
+list, checks both Ascend modules and the default alias, and removes obsolete optional
+payloads when switching platforms or building a plain wheel.
 
 **Option B — C++ library (make):**
 

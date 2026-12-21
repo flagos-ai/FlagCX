@@ -75,12 +75,25 @@ static int resolveUniRunnerHierarchicalSlicedARGroupSize(flagcxComm_t comm) {
 static flagcxResult_t
 ensureUniRunnerReduceTypeSupported(flagcxDataType_t datatype) {
 #if defined(USE_DU_ADAPTOR) || defined(USE_PPU_ADAPTOR) ||                     \
-    defined(USE_MUSA_ADAPTOR)
+    defined(USE_MUSA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
   // These static executors have no half or bfloat16 reduction specialization.
   if (datatype == flagcxFloat16 || datatype == flagcxBfloat16)
     return flagcxNotSupported;
 #endif
   return flagcxSuccess;
+}
+
+static flagcxResult_t
+convergeUniRunnerReduceTypeSupport(flagcxComm_t comm,
+                                   flagcxDataType_t datatype) {
+  const flagcxResult_t local = ensureUniRunnerReduceTypeSupported(datatype);
+  // Only half and bfloat16 have platform-dependent executor support.
+  if (comm->nranks == 1 ||
+      (datatype != flagcxFloat16 && datatype != flagcxBfloat16))
+    return local;
+  flagcxResult_t common = flagcxSuccess;
+  flagcxResult_t result = flagcxConvergeBootstrapStatus(comm, local, &common);
+  return result == flagcxSuccess ? common : result;
 }
 
 static flagcxResult_t
@@ -125,7 +138,9 @@ flagcxResult_t uniRunnerReduce(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   bool initialized = false;
   size_t scratchBytes = 0;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   FLAGCXCHECK(validateUniRunnerReduceArgs(count, datatype, op));
   FLAGCXCHECK(validateUniRunnerLaunchConfig(flagcxCommOpReduce));
   FLAGCXCHECK(checkedUniRunnerTypeBytes(count, 2, datatype, &scratchBytes));
@@ -240,7 +255,9 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   size_t scratchBytes = 0;
   UniRunnerAlgorithm algorithm = uniRunnerAlgorithmRingAR;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   flagcxResult_t selectionResult = resolveUniRunnerAlgorithm(
       uniRunnerAlgorithmRingAR, uniRunnerAlgorithmRingAR,
       uniRunnerAlgorithmSlicedAR, &algorithm);
@@ -262,6 +279,8 @@ flagcxResult_t uniRunnerAllReduce(const void *sendbuff, void *recvbuff,
     }
   }
   FLAGCXCHECK(selectionResult);
+  INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=%d",
+       static_cast<int>(algorithm));
   res = initUniRunner(comm, stream);
   if (res != flagcxSuccess)
     return res;
@@ -355,7 +374,9 @@ flagcxResult_t uniRunnerReduceScatter(const void *sendbuff, void *recvbuff,
   void *scratchbuff = nullptr;
   bool initialized = false;
   size_t scratchBytes = 0;
-  FLAGCXCHECK(ensureUniRunnerReduceTypeSupported(datatype));
+  res = convergeUniRunnerReduceTypeSupport(comm, datatype);
+  if (res != flagcxSuccess)
+    return res;
   FLAGCXCHECK(validateUniRunnerReduceArgs(recvcount, datatype, op));
   FLAGCXCHECK(validateUniRunnerLaunchConfig(flagcxCommOpReduceScatter));
   FLAGCXCHECK(checkedUniRunnerTypeBytes(recvcount, comm->nranks, datatype,
@@ -431,15 +452,35 @@ flagcxResult_t uniRunnerAllGather(const void *sendbuff, void *recvbuff,
     localResult = checkedUniRunnerTypeBytes(
         sendcount, static_cast<size_t>(comm->nranks), datatype, &totalSize);
 
-  const bool useGroupedAg = algorithm == uniRunnerAlgorithmGroupedAG &&
-                            comm->uniRunnerKernelSupported &&
-                            comm->streamValueSupported;
+  const bool groupedAgSupported =
+      comm->uniRunnerKernelSupported && comm->streamValueSupported;
+  if (algorithm == uniRunnerAlgorithmGroupedAG) {
+    if (localResult == flagcxSuccess && !groupedAgSupported) {
+      int64_t configured = -1;
+      localResult = flagcxReadUniRunnerAlgorithm(&configured);
+      if (localResult == flagcxSuccess && configured != -1)
+        localResult = flagcxNotSupported;
+    }
+    flagcxResult_t common = flagcxSuccess;
+    flagcxResult_t agreement =
+        flagcxConvergeBootstrapStatus(comm, localResult, &common);
+    if (agreement != flagcxSuccess)
+      return agreement;
+    if (common != flagcxSuccess)
+      return common;
+  }
+
+  const bool useGroupedAg =
+      algorithm == uniRunnerAlgorithmGroupedAG && groupedAgSupported;
   if (localResult == flagcxSuccess && useGroupedAg)
     localResult = validateUniRunnerLaunchConfig(flagcxCommOpAllGather);
   FLAGCXCHECK(localResult);
-  if (!useGroupedAg)
+  if (!useGroupedAg) {
+    INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=8 (P2pAG)");
     return submitUniRunnerP2pAllGather(sendbuff, recvbuff, sendcount, datatype,
                                        comm, stream, size);
+  }
+  INFO(FLAGCX_UNIRUNNER, "UniRunner actual algorithm=7 (GroupedAG)");
 
   const int groupSize = resolveUniRunnerGroupedAGGroupSize(comm);
   (void)totalSize;

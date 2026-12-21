@@ -10,6 +10,10 @@
 
 struct flagcxInnerDevComm {};
 
+struct flagcxInnerWindow {
+  void *base;
+};
+
 struct flagcxInnerComm {
   pcclComm_t base;
 };

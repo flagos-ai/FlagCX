@@ -148,6 +148,7 @@ flagcxEcclDevCommCreate(struct flagcxInnerComm *comm,
   // Enflame inter-node path still requires hardware validation.
   nativeReqs.ginContextCount = reqs->interContextCount;
   nativeReqs.railGinBarrierCount = reqs->interBarrierCount;
+  nativeReqs.ginSignalCount = reqs->interSignalCount;
   nativeReqs.ginCounterCount = reqs->interCounterCount;
   nativeReqs.ginConnectionType = ECCL_GIN_CONNECTION_FULL;
   return (flagcxResult_t)ecclDevCommCreate(comm->base, &nativeReqs,

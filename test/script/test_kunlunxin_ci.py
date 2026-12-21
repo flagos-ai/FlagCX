@@ -66,7 +66,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             ["klx", "8589934592", "-x", "XPU_VISIBLE_DEVICES=0,1,2,3"],
         )
 
-    def run_mock_suite(self, suite, failed_label, *, unified_ir_platform=None):
+    def run_mock_suite(self, suite, failed_label, *, unified_ir_platform=None,
+                       extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ci = root / ".github/scripts/ci"
@@ -87,7 +88,9 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             )
             for executable in (binaries / "make", binaries / "cmake",
                                ci / "run_mpi_with_timeout.sh",
+                               ci / "run_device_api_checked.py",
                                ci / "run_runner_mpi.sh",
+                               root / "test/unittest/device_api/build/bin/test_device_api_fifo_publish",
                                root / "test/unittest/symmem/build/bin/symmem_unit_tests"):
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 executable.write_text(probe)
@@ -120,7 +123,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     'flagcx_ci_build_suite_override() { FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=0; }\n'
                     'flagcx_ci_run_suite_override() { FLAGCX_CI_RUN_SUITE_OVERRIDE_HANDLED=0; }\n'
                 )
-                (root / 'test/unittest/device_api').mkdir(parents=True)
+                (root / 'test/unittest/device_api').mkdir(parents=True, exist_ok=True)
             config = load_kunlunxin_ignore_config()
             log = root / "calls"
             env = {**os.environ, "GITHUB_WORKSPACE": str(root),
@@ -139,6 +142,13 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     FLAGCX_CI_KUNLUNXIN_DEVICES='0,1,2,3',
                     XSHMEM_SYMMETRIC_SIZE='8589934592',
                 )
+            env.pop('DEVICE_API_BACKEND', None)
+            if extra_env and 'DEVICE_API_BACKEND' in extra_env:
+                with platform.open('a') as script:
+                    script.write('flagcx_ci_configure_suite() {\n'
+                                 ' FLAGCX_CI_DEVICE_API_BACKEND=$DEVICE_API_BACKEND\n'
+                                 '}\n')
+            env.update(extra_env or {})
             result = subprocess.run(
                 ["bash", str(ci / "run_unit_test.sh"), str(platform), suite],
                 cwd=root, env=env, capture_output=True, text=True, timeout=15,
@@ -174,6 +184,54 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         self.assertEqual(args[-8:], ['-b', '1M', '-e', '4M', '-f', '2', '-R', '1'])
                     self.assertEqual('FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1' in args,
                                      'forced fallback' in label)
+
+    def test_unified_ir_shmem_backend_uses_homo_windows(self):
+        # Exercise SHMEM window settings with both intra and inter launchers.
+        result, calls = self.run_mock_suite(
+            'device_api_unified_ir', '', unified_ir_platform='cuda',
+            extra_env={'DEVICE_API_BACKEND': 'shmem'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        mpi_calls = [(label, shlex.split(args))
+                     for label, args in (line.split('|', 1) for line in calls.splitlines())
+                     if label.startswith('unified IR ')]
+        self.assertEqual([label for label, _ in mpi_calls],
+                         ['unified IR intra', 'unified IR inter',
+                          'unified IR intra forced fallback',
+                          'unified IR inter forced fallback'])
+        for label, args in mpi_calls:
+            contexts = args.count(':') + 1
+            for name, value in (('FLAGCX_USE_HETERO_COMM', '0'),
+                                ('FLAGCX_VMM_ENABLE', '1')):
+                settings = [arg for arg in args if arg.startswith(name + '=')]
+                self.assertEqual(settings, [f'{name}={value}'] * contexts)
+
+    def test_device_api_shmem_backend_uses_homo_symmetric_windows(self):
+        # Same contract for the legacy device_api launchers: a shmem build
+        # requires the homo comm, symmetric windows and VMM; the default
+        # backend keeps hetero + asymmetric + no VMM.
+        for extra, hetero, vmm, win_mode in (
+            (None, '1', '0', 'asymmetric'),
+            ({'DEVICE_API_BACKEND': 'shmem'}, '0', '1', 'symmetric'),
+            ({'DEVICE_API_BACKEND': 'ccl'}, '0', '1', 'symmetric'),
+        ):
+            with self.subTest(shmem_backend=extra is not None):
+                result, calls = self.run_mock_suite(
+                    'device_api', '', unified_ir_platform='cuda', extra_env=extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("Default Proxy FIFO publication|" in calls, extra is None)
+                self.assertEqual("fifo-publish-build" in calls, extra is None)
+                mpi_calls = [(label, shlex.split(args))
+                             for label, args in (line.split('|', 1) for line in calls.splitlines())
+                             if label.startswith('device_api ')]
+                self.assertEqual([label for label, _ in mpi_calls],
+                                 ['device_api intra', 'device_api inter'])
+                for label, args in mpi_calls:
+                    contexts = args.count(':') + 1
+                    for name, value in (('FLAGCX_USE_HETERO_COMM', hetero),
+                                        ('FLAGCX_VMM_ENABLE', vmm),
+                                        ('FLAGCX_TEST_WIN_MODE', win_mode)):
+                        settings = [arg for arg in args if arg.startswith(name + '=')]
+                        self.assertEqual(settings, [f'{name}={value}'] * contexts)
 
     def test_unified_ir_failure_reaches_ci(self):
         for platform in ('kunlunxin', 'cuda'):
@@ -262,27 +320,21 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     self.assertNotIn(f"{label}|", calls)
                 self.assertIn(f"{suite} unit tests|", calls)
 
-    def test_device_api_suites_enable_shmem_kernel_build(self):
+    def test_non_device_suites_leave_shmem_disabled(self):
         env_script = REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"
-        for suite in ("device_api", "device_api_unified_ir", "core", "device_api_host"):
+        for suite in ("core", "device_api_host"):
             with self.subTest(suite=suite):
-                result = subprocess.run(
-                    ["bash", "-c", 'set -euo pipefail; source "$1"; '
-                     'flagcx_ci_configure_suite "$2"; '
-                     'printf "%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; '
-                     'printf "TEST_ARGS\\n"; '
-                     'printf "%s\\n" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"',
-                     "bash", str(env_script), suite],
-                    check=True, capture_output=True, text=True,
+                subprocess.run(
+                    ["bash", "-eu", "-c", """
+unset FLAGCX_CI_DEVICE_API_BACKEND
+source "$1"
+flagcx_ci_configure_suite "$2"
+[[ -z ${FLAGCX_CI_DEVICE_API_BACKEND:-} ]]
+for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+  [[ "$arg" != COMPILE_KERNEL=1 && "$arg" != DEVICE_API_BACKEND=shmem ]]
+done
+""", "bash", str(env_script), suite], check=True,
                 )
-                project_args, test_args = result.stdout.split("TEST_ARGS\n")
-                for args in (project_args, test_args):
-                    if suite in ("device_api", "device_api_unified_ir"):
-                        self.assertIn("COMPILE_KERNEL=1\n", args)
-                        self.assertIn("USE_SHMEM=1\n", args)
-                    else:
-                        self.assertNotIn("COMPILE_KERNEL=1\n", args)
-                        self.assertNotIn("USE_SHMEM=1\n", args)
 
     def test_other_platform_build_hook_receives_directory_and_make_arguments(self):
         with tempfile.TemporaryDirectory() as temp_dir:

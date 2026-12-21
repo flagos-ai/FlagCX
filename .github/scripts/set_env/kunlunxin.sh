@@ -8,7 +8,7 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 MPI_HOME=${MPI_HOME:-/usr/local/openmpi}
 CCL_HOME=${CCL_HOME:-/usr/local/xccl_Linux_x86_64}
-DEVICE_HOME=${DEVICE_HOME:-/opt/flagcx-sdk/xre}
+DEVICE_HOME=${DEVICE_HOME:-/opt/flagcx-sdk/xre-peermem}
 export XCCL_HOME="$CCL_HOME"
 export XRE_HOME="$DEVICE_HOME"
 export FLAGCX_ADAPTOR=klx
@@ -45,8 +45,7 @@ FLAGCX_CI_NODE2_MPI_ARGS=(-x FLAGCX_HOSTID=node1)
 flagcx_ci_configure_suite() {
   local suite=$1
   if [[ "$suite" == device_api || "$suite" == device_api_unified_ir ]]; then
-    FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-    FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+    FLAGCX_CI_DEVICE_API_BACKEND=shmem
     FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
     FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
   fi

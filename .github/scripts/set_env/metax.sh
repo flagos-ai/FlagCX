@@ -11,6 +11,13 @@ export FLAGCX_ADAPTOR=metax
 # from the runtime PCI bus IDs recorded by each suite.
 export MACA_VISIBLE_DEVICES=0,2,4,6
 
+# Use the runner's inbond1 interface for FlagCX bootstrap traffic.
+export FLAGCX_SOCKET_IFNAME=inbond1
+# Match the MPI transport selection used by the MCCL cluster tests.
+export OMPI_MCA_pml='^ucx'
+export OMPI_MCA_osc='^ucx'
+export OMPI_MCA_btl='^openib'
+
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
 # Use the real OpenMPI launcher if the image provides a wrapper.
@@ -55,9 +62,18 @@ flagcx_ci_configure_suite() {
   local suite=$1
 
   case "$suite" in
-    device_api|device_api_host|device_api_unified_ir)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+    device_api_host)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      ;;
+    device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      ;;
+    perf-test-experimental)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
       ;;
     symmem)
       # Restore the GPU set used by the previously passing IPC + NET tests.
@@ -77,7 +93,7 @@ flagcx_ci_prepare() {
   echo "Preparing MetaX environment for CI workload: $suite"
   echo "MACA_VISIBLE_DEVICES=$MACA_VISIBLE_DEVICES"
   if [[ "$suite" == adaptor || "$suite" == rma ]]; then
-    echo "MetaX CI temporary exclusions: native stream wait/write value operations reject finegrained allocations; see ignore_test.gtest in .github/configs/metax.yml."
+    echo "MetaX CI temporary exclusions: native stream wait/write value operations failed on the tested finegrained allocation path; see ignore_test.gtest in .github/configs/metax.yml."
   fi
   command -v mpirun
   command -v mxcc
@@ -86,18 +102,17 @@ flagcx_ci_prepare() {
         "$suite" == "rma" || "$suite" == "runner" ||
         "$suite" == "symmem" || "$suite" == "perf" ||
         "$suite" == "device_api" || "$suite" == "device_api_unified_ir" ||
-        "$suite" == "torch-api" ]]; then
-    if [[ -d /sys/class/net/bond0 ]]; then
-      export FLAGCX_SOCKET_IFNAME=${FLAGCX_SOCKET_IFNAME:-bond0}
-    fi
-
+        "$suite" == "torch-api" || "$suite" == "perf-test-experimental" ]]; then
     export FLAGCX_DEBUG=${FLAGCX_DEBUG:-INFO}
     export FLAGCX_DEBUG_SUBSYS=${FLAGCX_DEBUG_SUBSYS:-INIT,NET,P2P,ENV}
 
     echo "MetaX network diagnostics:"
     echo "FLAGCX_IB_HCA=${FLAGCX_IB_HCA:-<unset>}"
     echo "FLAGCX_IB_GID_INDEX=${FLAGCX_IB_GID_INDEX:-<unset>}"
-    echo "FLAGCX_SOCKET_IFNAME=${FLAGCX_SOCKET_IFNAME:-<unset>}"
+    echo "FLAGCX_SOCKET_IFNAME=${FLAGCX_SOCKET_IFNAME-<unset>}"
+    echo "OMPI_MCA_pml=$OMPI_MCA_pml"
+    echo "OMPI_MCA_osc=$OMPI_MCA_osc"
+    echo "OMPI_MCA_btl=$OMPI_MCA_btl"
     echo "Network interfaces visible inside the CI container:"
     ls /sys/class/net 2>/dev/null || true
     echo "RDMA devices visible inside the CI container:"
@@ -110,12 +125,10 @@ flagcx_ci_prepare() {
 flagcx_ci_select_rdma() {
   local suite=$1
   local -a hca_paths=()
-  local -a hca_names=()
-  local hca_path
 
   shopt -s nullglob
-  # Prefer the native RoCE devices while retaining compatibility with MetaX
-  # runners that expose the same links through the bonded RDMA driver.
+  # Discover the native or bonded RDMA inventory for static preflight.
+  # The runtime HCA filter below is configured separately.
   hca_paths=(/sys/class/infiniband/bnxt_roce*)
   FLAGCX_CI_METAX_RDMA_PATTERN="/sys/class/infiniband/bnxt_roce*"
   if [[ ${#hca_paths[@]} -eq 0 ]]; then
@@ -130,11 +143,7 @@ flagcx_ci_select_rdma() {
   fi
 
   if [[ -z "${FLAGCX_IB_HCA:-}" ]]; then
-    for hca_path in "${hca_paths[@]}"; do
-      hca_names+=("${hca_path##*/}")
-    done
-    local IFS=,
-    export FLAGCX_IB_HCA="${hca_names[*]}"
+    export FLAGCX_IB_HCA=bnxt_roce0,bnxt_roce1,bnxt_roce2,bnxt_roce3,bond0,bond1,bond2,bond3
   fi
 }
 

@@ -275,6 +275,8 @@ flagcxResult_t flagcxTopoGetNode(struct flagcxTopoServer *topoServer,
 flagcxResult_t flagcxTopoCreateNode(struct flagcxTopoServer *topoServer,
                                     struct flagcxTopoNode **node, int type,
                                     uint64_t id);
+flagcxResult_t
+flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer);
 flagcxResult_t flagcxTopoRemoveNode(struct flagcxTopoServer *topoServer,
                                     int type, int id);
 flagcxResult_t flagcxTopoConnectNodes(struct flagcxTopoNode *node,

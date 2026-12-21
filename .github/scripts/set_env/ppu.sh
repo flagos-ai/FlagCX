@@ -8,10 +8,18 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=ppu
 
-export DEVICE_HOME="${DEVICE_HOME:-/usr/local/PPU_SDK}"
-export CCL_HOME="${CCL_HOME:-/usr/local/PPU_SDK}"
+export PPU_SDK_ROOT="${PPU_SDK_ROOT:-/usr/local/PPU_SDK}"
+export DEVICE_HOME="${DEVICE_HOME:-$PPU_SDK_ROOT}"
+export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
+export CCL_HOME="${CCL_HOME:-$PCCL_HOME}"
+# 与 makefiles/ppu.mk 一致，兼容 SDK 的 targets 及扁平目录布局。
+if [[ -f "$DEVICE_HOME/targets/x86_64-linux/lib/libhggc_wrapper.so" ]]; then
+  export HGGC_LIB="${HGGC_LIB:-$DEVICE_HOME/targets/x86_64-linux/lib}"
+else
+  export HGGC_LIB="${HGGC_LIB:-$DEVICE_HOME/lib}"
+fi
 export PATH="$DEVICE_HOME/bin:${PATH}"
-export LD_LIBRARY_PATH="$CCL_HOME/lib:$DEVICE_HOME/lib:$DEVICE_HOME/CUDA_SDK/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$CCL_HOME/lib:$HGGC_LIB:$DEVICE_HOME/CUDA_SDK/lib64:${LD_LIBRARY_PATH:-}"
 FLAGCX_CI_PPU_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FLAGCX_CI_PPU_DLOPEN_SHIM_SOURCE="$FLAGCX_CI_PPU_ENV_DIR/../ci/ppu_pccl_dlopen_shim.c"
 FLAGCX_CI_PPU_DLOPEN_SHIM_DIR="${RUNNER_TEMP:-/tmp}/flagcx-ci-ppu"
@@ -71,20 +79,19 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"
       ;;
-    device_api|device_api_host|device_api_unified_ir)
+    device_api_host)
+      export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-2}
+      ;;
+    device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
-      if [[ "$suite" == device_api_host ]]; then
-        export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-2}
-      fi
-      if [[ "$suite" != device_api_host ]]; then
-        # BAREX has no remote signal atomic for Device API inter tests yet.
-        # Keep the normal intra runs; forced-Net intra also needs that atomic.
-        FLAGCX_CI_DEVICE_API_INTRA_ONLY=1
-        export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"
-        FLAGCX_CI_DEVICE_API_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
-        FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
-      fi
+      # BAREX has no remote signal atomic for Device API inter tests yet.
+      # Keep the normal intra runs; forced-Net intra also needs that atomic.
+      FLAGCX_CI_DEVICE_API_INTRA_ONLY=1
+      export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"
+      FLAGCX_CI_DEVICE_API_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
+      FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
       ;;
     adaptor)
       # Fail rather than silently falling back to IBRC/socket: this suite is

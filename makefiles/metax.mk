@@ -23,8 +23,9 @@ CCL_HOME    ?= /opt/maca
 CCL_LIB     := $(CCL_HOME)/lib64
 CCL_INCLUDE := $(CCL_HOME)/include/mccl
 CCL_LINK    := -lmccl
-ADAPTOR_FLAG := -DUSE_METAX_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG := -DUSE_METAX_ADAPTOR
 
 PLATFORM_KERNEL_DIR  := flagcx/adaptor/kernel/metax
-PLATFORM_KERNEL_SRCS := $(PLATFORM_KERNEL_DIR)/device_api_host_helpers.cu
+PLATFORM_KERNEL_SRCS := $(PLATFORM_KERNEL_DIR)/device_api_host_helpers.cu \
+                        $(PLATFORM_KERNEL_DIR)/flagcx_reduce_kernel_device.cu
 PLATFORM_EXTRA_SRCS  := flagcx/adaptor/device_api/default_dev_api_backend.cc

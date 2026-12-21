@@ -6,6 +6,7 @@
 
 #include "adaptor.h"
 #include "alloc.h"
+#include "bootstrap.h"
 #include "dev_api_backend.h"
 #include "device_api/completion_word.h"
 #include "device_api/flagcx_device.h"

@@ -12,7 +12,7 @@ paths_watch:
   - makefiles/enflame.mk
   - .github/scripts/ci/run_unit_test.sh
 
-ci_image: harbor.baai.ac.cn/flagos-dev/flagcx:enflame-dev-fixed-20261020
+ci_image: harbor.baai.ac.cn/flagos-dev/flagos-flagcx-enflame-tops4.1.6:latest
 
 runner_labels:
   - sy-8g-cicd-flagcx

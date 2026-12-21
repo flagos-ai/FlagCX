@@ -9,6 +9,7 @@
 #include "device_api/flagcx_device.h"
 #include "alloc.h"
 #include "comm.h"
+#include "device_api/devnet/flagcx_dev_net_adaptor.h"
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
 #include "mem_alloc_registry.h"
@@ -245,6 +246,8 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
   if (hetero != nullptr) {
     hetero->devCommHandle = handle;
   }
+  if (handle->netUseGda)
+    comm->devNetCommHandle = handle;
 
   return flagcxSuccess;
 }
@@ -268,6 +271,31 @@ flagcxDevCommCreateSized(flagcxComm_t comm,
   return flagcxDevCommCreateInternal(comm, reqs, reqsSize, devComm);
 }
 
+flagcxResult_t flagcxCommPrepareGdaDestroy(flagcxComm_t comm) {
+  // A failed drain has already revoked publication. Retained owners must
+  // remain discoverable until QP retirement has succeeded on every rank.
+  flagcxDevComm_t devComm = comm->devNetCommHandle;
+  if (devComm == nullptr && comm->pendingDevCommCleanup != nullptr &&
+      comm->pendingDevCommCleanup->gdaDraining)
+    devComm = comm->pendingDevCommCleanup;
+  for (flagcxDevComm_t active = comm->activeDevComms;
+       devComm == nullptr && active != nullptr; active = active->previousActive)
+    if (active->gdaHostOwner != nullptr && !active->gdaQuiesced)
+      devComm = active;
+  for (flagcxDevComm_t retired = comm->retiredDevComms;
+       devComm == nullptr && retired != nullptr; retired = retired->retiredNext)
+    if (retired->gdaHostOwner != nullptr && !retired->gdaQuiesced)
+      devComm = retired;
+  if (devComm == nullptr || devComm->gdaHostOwner == nullptr ||
+      devComm->gdaQuiesced)
+    return flagcxSuccess;
+
+  if (comm->devNetCommHandle == devComm)
+    comm->devNetCommHandle = nullptr;
+  // Keep the original LIFO order for the subsequent rank-local owner cleanup.
+  return devNetAdaptor.prepareCommDestroy(devComm);
+}
+
 extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
                                                flagcxDevComm_t devComm) {
   if (devComm == nullptr) {
@@ -282,6 +310,26 @@ extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
        comm->activeDevComms != devComm))
     return flagcxInvalidUsage;
   devComm->cleanupStarted = true;
+  // GDA retirement is collective, including when internal IPC ownership is
+  // transferred to the communicator below. Retire QPs before the first local
+  // cleanup step can fail independently on one rank.
+  const bool gdaPublished =
+      comm != nullptr && comm->devNetCommHandle == devComm;
+  if (gdaPublished)
+    comm->devNetCommHandle = nullptr;
+  if (devComm->gdaHostOwner != nullptr &&
+      (gdaPublished || devComm->gdaDraining)) {
+    if (comm != nullptr && comm->heteroComm != nullptr &&
+        comm->heteroComm->devCommHandle == devComm)
+      comm->heteroComm->devCommHandle = devComm->previousActive;
+    flagcxResult_t result = devComm->gdaQuiesced
+                                ? flagcxSuccess
+                                : devNetAdaptor.prepareCommDestroy(devComm);
+    if (comm != nullptr)
+      comm->pendingDevCommCleanup = devComm;
+    if (result != flagcxSuccess)
+      return result;
+  }
   const bool internalOwner =
       comm != nullptr &&
       (comm->internalBuffers != nullptr || devComm->myShmHandle != nullptr ||
@@ -290,6 +338,15 @@ extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
       !comm->ipcClosingImports) {
     if (devComm->retired)
       return flagcxInvalidUsage;
+    // QPs are now quiescent. Detach the GDA registrations locally so a new
+    // DevComm can register the same Windows; only internal IPC ownership is
+    // retained until communicator Finalize.
+    if (devComm->gdaHostOwner != nullptr) {
+      flagcxResult_t cleanupStatus = devNetAdaptor.destroyComm(devComm);
+      FLAGCXCHECK(cleanupStatus);
+      if (cleanupStatus == flagcxInProgress)
+        return cleanupStatus;
+    }
     for (int slot : {devComm->barrierIpcIndex, devComm->signalIpcSlot})
       if (slot >= 0) {
         flagcxResult_t cleanupStatus = (flagcxCommRetireIpcSlot(comm, slot));
@@ -328,12 +385,12 @@ extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
     devComm->retired = true;
     devComm->retiredNext = comm->retiredDevComms;
     comm->retiredDevComms = devComm;
+    if (comm->pendingDevCommCleanup == devComm)
+      comm->pendingDevCommCleanup = nullptr;
     return flagcxSuccess;
   }
 
-  // Stop the proxy from acquiring a new reference while the backend tears
-  // down fields reachable through DevComm. Restore publication on failure so
-  // the still-owned object remains retryable.
+  // Proxy publication follows the original local teardown path.
   const bool wasPublished = comm != nullptr && comm->heteroComm != nullptr &&
                             comm->heteroComm->devCommHandle == devComm;
   if (wasPublished)
@@ -342,8 +399,10 @@ extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
   if (!devComm->backendDestroyed) {
     flagcxResult_t result = devApiBackend->devCommDestroy(comm, devComm);
     if (result != flagcxSuccess) {
-      if (wasPublished)
+      if (wasPublished && !devComm->gdaDraining)
         comm->heteroComm->devCommHandle = devComm;
+      if (gdaPublished && !devComm->gdaDraining)
+        comm->devNetCommHandle = devComm;
       return result;
     }
     devComm->backendDestroyed = true;
@@ -386,6 +445,8 @@ extern "C" flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm,
     comm->activeDevComms = devComm->previousActive;
   if (devComm->retired)
     comm->retiredDevComms = devComm->retiredNext;
+  if (comm != nullptr && comm->pendingDevCommCleanup == devComm)
+    comm->pendingDevCommCleanup = nullptr;
   free(devComm);
   return flagcxSuccess;
 }
@@ -442,6 +503,7 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
   }
   if (localPrepare == flagcxSuccess) {
     handle->rawPtr = buff;
+    handle->viewSize = size;
     handle->ipcIndex = -1;
     handle->runnerOwned = preparedIpcSlot >= 0;
   }
@@ -522,6 +584,10 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
     }
   }
 
+  if (win != nullptr) {
+    handle->gdaWindowNext = win->devMemViews;
+    win->devMemViews = handle;
+  }
   *devMem = handle;
   return flagcxSuccess;
 }
@@ -584,6 +650,16 @@ extern "C" flagcxResult_t flagcxDevMemDestroy(flagcxComm_t comm,
         return cleanupStatus;
     }
     devMem->backendDestroyed = true;
+  }
+
+  flagcxWindow_t hostWindow = devMem->boundWindow;
+  if (hostWindow != nullptr) {
+    flagcxDevMem_t *link = &hostWindow->devMemViews;
+    while (*link != nullptr && *link != devMem)
+      link = &(*link)->gdaWindowNext;
+    if (*link == devMem)
+      *link = devMem->gdaWindowNext;
+    devMem->gdaWindowNext = nullptr;
   }
 
   if (devMem->ipcIndex >= 0) {

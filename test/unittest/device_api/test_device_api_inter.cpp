@@ -3,23 +3,24 @@
  *
  * API correctness test for FlagCX inter-node Device API (Net path).
  *
- * Aligned 1:1 with device_ir_inter S1–S15:
+ * Legacy cases align with device_ir_inter S1–S15.
  *   K1:  DevNetGetFromComm
  *   K2:  Signal/Counter Reset (resetSignal, resetCounter, readSignal, shadow)
  *   K3:  Put + SigInc (putSignalInc)
  *   K4:  Put + SigAdd (putSignalAddDecoupled)
  *   K4b: Multi-context Put + standalone release
  *   K5:  Put + SigInc + CtrInc (CounterPipeline)
- *   K6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   K6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   K7:  PutValue
  *   K8:  Get
  *   K9:  Signal (SigInc + SigAdd, standalone)
- *   K10: Shadow (commented — FollowShadow + MeetShadow)
- *   K11: WaitSignal + Flush (standalone)
+ *   K10: Shadow (Ascend — FollowShadow + MeetShadow)
+ *   K11: WaitSignal + Flush (composite)
  *   K12: Inter Barrier
  *   K13: World Barrier
  *   K14: AlltoAll (one-sided composite)
  *   K15: AlltoAll (two-sided, commented)
+ *   K16: NetFlushCompletion (Proxy or SHMEM)
  *
  * Requirements:
  *   - Multi-node, OR single-node with FLAGCX_P2P_DISABLE=1
@@ -32,7 +33,7 @@
  *   -R 2          flagcxMemAlloc + CommWindowRegister
  *
  * Signal/counter slot assignments:
- *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(FlushDecouple),
+ *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(PutFlushSignalComposite),
  *K14(OneSided) slot 1: K7(PutValue), K9(Signal) slot 2: K4b(MultiContext),
  *K10(Shadow) counter 0: K5(CounterInc)
  *
@@ -41,16 +42,20 @@
 
 #include "check.h"
 #include "device_api.h"
+#include "device_api_inter_topology.h"
 #include "device_api_report.h"
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
+#include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "flush_completion.hpp"
 #include "global_comm.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <unistd.h>
 
 #define DATATYPE flagcxFloat
@@ -84,7 +89,7 @@ static bool verifyAlltoAll(const float *buf, size_t countPerPeer, int nRanks,
   return true;
 }
 
-#ifdef USE_NVIDIA_ADAPTOR
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_ASCEND_ADAPTOR)
 static bool verifyInterAlltoAll(const float *buf, size_t countPerPeer,
                                 int nRanks, int myRank, int intraSize) {
   int myNode = myRank / intraSize;
@@ -100,17 +105,6 @@ static bool verifyInterAlltoAll(const float *buf, size_t countPerPeer,
   return true;
 }
 #endif
-
-static bool verifyCounterPipeline(const uint64_t *hResult, const float *buf,
-                                  size_t countPerPeer, int nRanks) {
-  uint64_t nInterRanks = hResult[1];
-  if (hResult[0] != 2 * nInterRanks)
-    return false;
-  for (int src = 0; src < nRanks; src++)
-    if (buf[(size_t)src * countPerPeer] != 999.0f)
-      return false;
-  return true;
-}
 
 static bool verifyPutValue(const void *buf, size_t putValBase, int nRanks,
                            int myRank) {
@@ -147,6 +141,10 @@ static int runDeviceApiTest(int argc, char *argv[],
   int numWarmupIters = args.getWarmupIters();
   uint64_t splitMask = args.getSplitMask();
 
+  if (minBytes == 0 || maxBytes < minBytes) {
+    fprintf(stderr, "Error: invalid message-size range\n");
+    return 1;
+  }
   if (stepFactor <= 1) {
     printf("Error: stepFactor must be > 1, got %d\n", stepFactor);
     return 1;
@@ -163,9 +161,11 @@ static int runDeviceApiTest(int argc, char *argv[],
   initMpiEnv(argc, argv, worldRank, worldSize, proc, totalProcs, color,
              splitComm, splitMask);
   resources.check(flagcxDeviceHandleInit(&devHandle));
+  const auto signalOptions = flagcxSignalTestOptions(splitComm);
 
   int nGpu;
   resources.check(devHandle->getDeviceCount(&nGpu));
+  resources.check(nGpu > 0 ? flagcxSuccess : flagcxInvalidArgument);
   resources.check(devHandle->setDevice(worldRank % nGpu));
 
   flagcxResult_t uniqueStatus = flagcxSuccess;
@@ -177,19 +177,17 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
 
-  int intraSize = comm->localRanks;
-  int nNodes = 0;
-  if (intraSize > 0 && totalProcs % intraSize == 0)
-    nNodes = totalProcs / intraSize;
-  if (nNodes < 2) {
-    if (proc == 0) {
-      printf("ERROR: inter test requires at least two logical nodes; "
-             "totalRanks=%d intraSize=%d\n",
-             totalProcs, intraSize);
-    }
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank)) {
     return 1;
   }
 
+  if (maxBytes < static_cast<size_t>(totalProcs) * sizeof(float) ||
+      maxBytes > std::numeric_limits<size_t>::max() -
+                     static_cast<size_t>(totalProcs) * sizeof(uint64_t)) {
+    fprintf(stderr, "Message buffers must hold at least one float per rank\n");
+    return 1;
+  }
   size_t recvBuffSize = maxBytes + (size_t)totalProcs * sizeof(uint64_t);
   const size_t putValBase = maxBytes;
 
@@ -203,20 +201,24 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   auto &hostBuff = resources.hostBuff;
   hostBuff = malloc(recvBuffSize);
+  resources.check(hostBuff ? flagcxSuccess : flagcxSystemError);
   memset(hostBuff, 0, recvBuffSize);
 
   auto &dResultBuf = resources.dResultBuf;
   resources.check(devHandle->deviceMalloc(
-      (void **)&dResultBuf, 4 * sizeof(uint64_t), flagcxMemDevice, NULL));
-  uint64_t hResultBuf[4] = {};
+      (void **)&dResultBuf, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+      flagcxMemDevice, NULL));
+  uint64_t hResultBuf[4 * FLAGCX_DEVICE_CTA_COUNT] = {};
 
   flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
   reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
-  reqs.interSignalCount = 3;
-  reqs.interCounterCount = 1;
+  reqs.interContextCount = signalOptions.contexts;
+  reqs.interSignalCount = legacySignalCount(FLAGCX_DEVICE_CTA_COUNT);
+  reqs.interCounterCount = FLAGCX_DEVICE_CTA_COUNT;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
+  resources.initDeviceState();
 
 #ifdef FLAGCX_TEST_ALLOCATOR_SHMEM
   resources.memAllocator = flagcxMemSHMEM;
@@ -239,6 +241,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       flagcxDevMemCreate(comm, sendBuff, maxBytes, sendWin, &sendMem));
   resources.check(
       flagcxDevMemCreate(comm, recvBuff, recvBuffSize, recvWin, &recvMem));
+#ifdef FLAGCX_TEST_SHMEM_FLUSH
+  void *commPtr = nullptr, *dstPtr = nullptr, *srcPtr = nullptr;
+  resources.check(flagcxDevCommGetDevicePtr(devComm, &commPtr));
+  resources.check(flagcxDevMemGetDevicePtr(recvMem, &dstPtr));
+  resources.check(flagcxDevMemGetDevicePtr(sendMem, &srcPtr));
+#endif
 
   flagcxResult_t reportStatus = flagcxSuccess;
   if (proc == 0 && color == 0) {
@@ -246,8 +254,9 @@ static int runDeviceApiTest(int argc, char *argv[],
     printf("# nRanks: %d, regMode: window\n", totalProcs);
     reportStatus = deviceApiReportWindowMode(comm, winFlags);
     printf("# K1=DevNetGetFromComm  K2=Reset  K3=PutSigInc  K4=PutSigAdd\n");
-    printf("# K5=CounterPipeline  K6=FlushDecouple  K7=PutValue  K8=Get\n");
-    printf("# K9=Signal  K10=Shadow(commented)  K11=WaitSignal+Flush\n");
+    printf("# K5=CounterPipeline  K6=PutFlushSignalComposite  K7=PutValue  "
+           "K8=Get\n");
+    printf("# K9=Signal  K10=Shadow(Ascend)  K11=WaitSignalComposite\n");
     printf("# K12=InterBarrier  K13=WorldBarrier  K14=OneSidedAlltoAll\n");
     printf("# K15=TwoSidedAlltoAll(commented)\n#\n");
   }
@@ -255,16 +264,20 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // --- K1: DevNetGetFromComm ---
   bool allPass = true;
-  resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
-                                          flagcxMemDevice, stream));
+  resources.check(devHandle->deviceMemset(
+      dResultBuf, 0, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+      flagcxMemDevice, stream));
   resources.check(
       launchKernelNetGetFromComm(devComm, (int *)dResultBuf, stream));
   resources.check(devHandle->streamSynchronize(stream));
   resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                          2 * sizeof(int),
+                                          3 * sizeof(int),
                                           flagcxMemcpyDeviceToHost, stream));
+  resources.check(devHandle->streamSynchronize(stream));
   {
     int *k1Res = (int *)hResultBuf;
+    resources.check(devHandle->streamSynchronize(stream));
+    flagcxSignalTestCheckContexts(k1Res[2], splitComm);
     bool k1Ok = (k1Res[0] == 1);
     allPass &= k1Ok;
     if (proc == 0 && color == 0)
@@ -303,10 +316,13 @@ static int runDeviceApiTest(int argc, char *argv[],
     // --- K2: Reset ---
     resources.check(launchKernelNetReset(devComm, stream, dResultBuf));
     resources.check(devHandle->streamSynchronize(stream));
-    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                            4 * sizeof(uint64_t),
-                                            flagcxMemcpyDeviceToHost, stream));
-    bool k2Ok = verifyReset(hResultBuf);
+    resources.check(devHandle->deviceMemcpy(
+        hResultBuf, dResultBuf, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+        flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k2Ok = true;
+    for (int b = 0; b < flagcxTestLegacyCtas(); ++b)
+      k2Ok &= verifyReset(hResultBuf + 4 * b);
     printResult("K2 Reset", k2Ok, proc);
     allPass &= k2Ok;
     MPI_Barrier(MPI_COMM_WORLD);
@@ -321,6 +337,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k3Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
     printResult("K3 PutSigInc", k3Ok, proc);
@@ -337,13 +354,14 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k4Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
     printResult("K4 PutSigAdd", k4Ok, proc);
     allPass &= k4Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
-#ifdef USE_NVIDIA_ADAPTOR
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_ASCEND_ADAPTOR)
     // --- K4b: multi-context data + standalone release ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
@@ -359,6 +377,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k4bOk = verifyInterAlltoAll((const float *)hostBuff, countPerPeer,
                                      totalProcs, proc, intraSize);
     printResult("K4b MultiContextPutRelease", k4bOk, proc);
@@ -374,18 +393,29 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(launchKernelNetCounterPipeline(
         sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream, dResultBuf));
     resources.check(devHandle->streamSynchronize(stream));
-    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
-                                            4 * sizeof(uint64_t),
-                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->deviceMemcpy(
+        hResultBuf, dResultBuf, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+        flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
-    bool k5Ok = verifyCounterPipeline(hResultBuf, (const float *)hostBuff,
-                                      countPerPeer, totalProcs);
+    resources.check(devHandle->streamSynchronize(stream));
+#if defined(USE_ASCEND_ADAPTOR)
+    // This native single-core pipeline sends to every other world rank.
+    bool k5Ok = hResultBuf[1] == uint64_t(totalProcs - 1) &&
+                hResultBuf[0] == 2 * uint64_t(totalProcs - 1);
+#else
+    bool k5Ok = flagcxPipelineResults(hResultBuf, FLAGCX_DEVICE_CTA_COUNT,
+                                      FLAGCX_DEVICE_THREADS_PER_CTA, totalProcs,
+                                      proc, proc - comm->localRank, intraSize);
+#endif
+    for (int src = 0; src < totalProcs; ++src)
+      k5Ok &= ((const float *)hostBuff)[(size_t)src * countPerPeer] == 999.0f;
     printResult("K5 CounterPipeline", k5Ok, proc);
     allPass &= k5Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K6: Put(None) + Flush + Signal (FlushDecouple) ---
+    // --- K6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
     resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -395,10 +425,33 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k6Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
-    printResult("K6 FlushDecouple", k6Ok, proc);
+    printResult("K6 PutFlushSignalComposite", k6Ok, proc);
     allPass &= k6Ok;
+#if defined(USE_ASCEND_ADAPTOR)
+    // The Ascend kernel checks a composite path: the scalar token is read
+    // back by node peers (aclshmem_ptr publishes the same-node read direction
+    // only), but the standalone SignalInc that doors it also flushes the
+    // sender cache, so the verdict covers put+flush+signal, not Flush in
+    // isolation.  Each rank's verdict lands in this rank's own slack word.  A
+    // rank with no node peer has no legal direct observer, so the case is
+    // reported as a skip rather than a pass.
+    if (intraSize > 1) {
+      uint32_t k6FlushVerdict = 0;
+      resources.check(devHandle->deviceMemcpy(
+          &k6FlushVerdict,
+          (char *)recvBuff + floatSize + (size_t)proc * sizeof(uint32_t),
+          sizeof(uint32_t), flagcxMemcpyDeviceToHost, stream));
+      bool k6FlushOk = (k6FlushVerdict == 1);
+      printResult("K6 FlushComposite", k6FlushOk, proc);
+      allPass &= k6FlushOk;
+    } else {
+      printf("[rank %d] %-30s SKIP (no same-node peer)\n", proc,
+             "K6 FlushComposite");
+    }
+#endif
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K7: PutValue ---
@@ -412,11 +465,29 @@ static int runDeviceApiTest(int argc, char *argv[],
         (char *)hostBuff + putValBase, (char *)recvBuff + putValBase,
         (size_t)totalProcs * sizeof(uint64_t), flagcxMemcpyDeviceToHost,
         stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k7Ok = verifyPutValue(hostBuff, putValBase, totalProcs, proc);
     printResult("K7 PutValue", k7Ok, proc);
     allPass &= k7Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
+#if defined(USE_ASCEND_ADAPTOR)
+    // --- K8: Get (net read; the direction cann-shmem translates) ---
+    initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
+                 hostBuff);
+    resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
+                                            flagcxMemDevice, stream));
+    resources.check(launchKernelNetGet(sendMem, recvMem, countPerPeer, DATATYPE,
+                                       devComm, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
+                                            flagcxMemcpyDeviceToHost, stream));
+    bool k8Ok =
+        verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
+    printResult("K8 Get", k8Ok, proc);
+    allPass &= k8Ok;
+    MPI_Barrier(MPI_COMM_WORLD);
+#else
     // --- K8: Get --- SKIPPED (get unsupported on vendor path)
     // initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
     //              hostBuff);
@@ -429,12 +500,14 @@ static int runDeviceApiTest(int argc, char *argv[],
     // resources.check(devHandle->streamSynchronize(stream));
     // resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
     //                                     flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     // bool k8Ok =
     //     verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs,
     //     proc);
     // printResult("K8 Get", k8Ok, proc);
     printResult("K8 Get (SKIP)", true, proc);
     MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
     // --- K9: Signal (standalone SigInc + SigAdd) ---
     resources.check(launchKernelNetSignal(devComm, stream));
@@ -442,32 +515,75 @@ static int runDeviceApiTest(int argc, char *argv[],
     printResult("K9 Signal", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K10: Shadow (commented — FollowShadow + MeetShadow) ---
-    // resources.check(launchKernelNetFollowShadow(devComm, stream));
-    // resources.check(devHandle->streamSynchronize(stream));
-    // printResult("K10a FollowShadow", true, proc);
-    // MPI_Barrier(MPI_COMM_WORLD);
-    //
-    // resources.check(launchKernelNetMeetShadow(devComm, stream));
-    // resources.check(devHandle->streamSynchronize(stream));
-    // printResult("K10b MeetShadow", true, proc);
-    // MPI_Barrier(MPI_COMM_WORLD);
-
-    // --- K11: WaitSignal + Flush (standalone) ---
-    resources.check(launchKernelNetWaitSignalFlush(devComm, stream));
+#if defined(USE_ASCEND_ADAPTOR)
+    // --- K10: Shadow (FollowShadow + MeetShadow) ---
+    // Both kernels reset slot 2 behind the entry barrier and report the
+    // post-reset value, the FollowShadow outputs and the post-wait value; the
+    // oracle rejects a wait satisfied by a stale completion (MC952 review P2).
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetFollowShadowChecked(devComm, stream, dResultBuf));
     resources.check(devHandle->streamSynchronize(stream));
-    printResult("K11 WaitSignal+Flush", true, proc); // hang-free = PASS
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10aOk = hResultBuf[0] == 0 && hResultBuf[1] == 0 &&
+                  hResultBuf[2] == uint64_t(totalProcs - 1) &&
+                  hResultBuf[3] == uint64_t(totalProcs - 1);
+    printResult("K10a FollowShadow", k10aOk, proc);
+    allPass &= k10aOk;
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                            flagcxMemDevice, stream));
+    resources.check(
+        launchKernelNetMeetShadowChecked(devComm, stream, dResultBuf));
+    resources.check(devHandle->streamSynchronize(stream));
+    resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
+                                            sizeof(hResultBuf),
+                                            flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k10bOk =
+        hResultBuf[0] == 0 && hResultBuf[1] == uint64_t(totalProcs - 1);
+    printResult("K10b MeetShadow", k10bOk, proc);
+    allPass &= k10bOk;
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
+
+    // --- K11: WaitSignal + Flush (composite) ---
+    bool k11Ok = true, sawOverlap = false;
+    for (int iteration = 0; iteration < signalOptions.repeats; ++iteration) {
+      resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
+                                              flagcxMemDevice, stream));
+      resources.check(launchKernelNetWaitSignalFlush(
+          devComm, stream, dResultBuf, signalOptions.skew));
+      resources.check(devHandle->streamSynchronize(stream));
+      resources.check(
+          devHandle->deviceMemcpy(hResultBuf, dResultBuf, sizeof(hResultBuf),
+                                  flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
+      k11Ok &= flagcxWaitSignalResults(hResultBuf, flagcxTestLegacyCtas(),
+                                       totalProcs - intraSize, &sawOverlap);
+    }
+    k11Ok &=
+        flagcxSignalOverlapResult(sawOverlap, signalOptions.skew, splitComm);
+    printResult("K11 WaitSignalComposite", k11Ok, proc);
+    allPass &= k11Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K12: Inter Barrier ---
-    resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
-                                            flagcxMemDevice, stream));
+    resources.check(devHandle->deviceMemset(
+        dResultBuf, 0, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+        flagcxMemDevice, stream));
     resources.check(
         launchKernelInterBarrier(devComm, (int *)dResultBuf, 3, stream));
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
                                             sizeof(uint64_t),
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     {
       int barResult = (int)hResultBuf[0];
       bool k12Ok = (barResult == 1);
@@ -477,14 +593,16 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K13: World Barrier ---
-    resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
-                                            flagcxMemDevice, stream));
+    resources.check(devHandle->deviceMemset(
+        dResultBuf, 0, 4 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t),
+        flagcxMemDevice, stream));
     resources.check(
         launchKernelWorldBarrier(devComm, (int *)dResultBuf, stream));
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hResultBuf, dResultBuf,
                                             sizeof(uint64_t),
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     {
       bool k13Ok = ((int)hResultBuf[0] == 1);
       printResult("K13 WorldBarrier", k13Ok, proc);
@@ -502,12 +620,42 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostBuff, recvBuff, floatSize,
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k14Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
     printResult("K14 OneSidedAlltoAll", k14Ok, proc);
     reporter.report("K14", size, k14Ok ? "PASS" : "FAIL");
     allPass &= k14Ok;
     MPI_Barrier(MPI_COMM_WORLD);
+
+#ifdef FLAGCX_TEST_PROXY_FLUSH
+    {
+      int *slot = reinterpret_cast<int *>(dResultBuf);
+      const size_t bytes = countPerPeer * sizeof(float);
+      const char *status = checkFlushCompletion(
+          resources, proc, totalProcs, intraSize, bytes, unsigned(size), slot,
+          [&](int peer, bool bypass) {
+            launchNetFlushCompletion(devComm, recvMem, sendMem, bytes, peer,
+                                     bypass, slot, stream);
+          });
+      printf("[rank %d] K16 NetFlushCompletion (proxy, context 0, %zu bytes): "
+             "%s\n",
+             proc, bytes, status);
+      reporter.report("K16", size, status);
+      allPass &= std::strcmp(status, "FAIL") != 0;
+    }
+#elif defined(FLAGCX_TEST_SHMEM_FLUSH)
+    {
+      const char *status = checkShmemFlushCompletion(
+          resources, proc, totalProcs, intraSize, unsigned(size),
+          reinterpret_cast<int *>(dResultBuf), commPtr, dstPtr, srcPtr,
+          launchNetShmemFlush);
+      printf("[rank %d] K16 NetFlushCompletion (SHMEM, 4 bytes): %s\n", proc,
+             status);
+      reporter.report("K16", size, status);
+      allPass &= std::strcmp(status, "FAIL") != 0;
+    }
+#endif
 
     // --- K15: AlltoAll (two-sided, commented) ---
     // initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
@@ -531,6 +679,8 @@ static int runDeviceApiTest(int argc, char *argv[],
       printf("#\n");
 
     MPI_Barrier(MPI_COMM_WORLD);
+    if (size > maxBytes / static_cast<size_t>(stepFactor))
+      break;
   }
 
   // Summary

@@ -178,7 +178,8 @@ static flagcxResult_t groupReadyStream(flagcxSemaphore *semaphore,
   if (*launchEvent == NULL) {
     *launchStream = (*operationStream);
     *launchEvent = readyEvent;
-  } else {
+  } else if (*launchStream != *operationStream) {
+    // Same-wrapper readiness is already ordered on the launch stream.
     {
       flagcxResult_t cleanupStatus =
           (deviceAdaptor->streamWaitEvent(*launchStream, readyEvent));
@@ -779,9 +780,12 @@ fail:
   semaphore->recordNotificationError(
       semaphore->captureCancellationCompletion(launchStream));
   if (published) {
+    // Cancellation records a terminal error even when a device operation
+    // returned InProgress, which the proxy would otherwise ignore.
+    const auto error = semaphore->getNotificationError();
     for (struct flagcxHeteroComm *comm = groupCommHeadMain; comm != NULL;
          comm = comm->groupNext)
-      flagcxProxyRecordAsyncError(comm->proxyState, ret);
+      flagcxProxyRecordAsyncError(comm->proxyState, error);
   }
   while (ownedTasks != NULL) {
     struct flagcxTaskP2p *task = ownedTasks;
@@ -872,10 +876,11 @@ flagcxResult_t flagcxGroupEndInternal(bool useStreamValue) {
     }
   }
 
-exit:
   return ret;
 fail:
   groupCleanup(&flagcxGroupJobMainPtr->base);
   groupResetJobState();
-  goto exit;
+  // The heterogeneous launch was discarded. No pending submission remains
+  // for GroupEnd callers to confirm via flagcxCommGetAsyncError.
+  return ret == flagcxInProgress ? flagcxUnhandledDeviceError : ret;
 }

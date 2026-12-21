@@ -164,6 +164,28 @@ TEST(KernelProxyTransportTest,
             0u);
 }
 
+TEST(KernelProxyTransportTest, ReleaseOnlyAfterDequeueClearsReusedSlot) {
+  uint64_t fifo[flagcxFifoIdxData + 3] = {};
+  fifo[flagcxFifoIdxCapacity] = 1;
+  auto *produced = flagcxFifoControlPtr(fifo, flagcxFifoIdxProduced);
+  auto *consumed = flagcxFifoControlPtr(fifo, flagcxFifoIdxConsumed);
+  auto &control = fifo[flagcxFifoIdxData + 2];
+  flagcxDeviceTrigger entry{};
+  for (unsigned i = 1; i <= 2; ++i) {
+    *produced = i;
+    ASSERT_EQ(dequeue(fifo, &entry), flagcxInProgress);
+    EXPECT_EQ(*consumed, i - 1);
+    control = flagcxDeviceTriggerValidMask | i;
+    ASSERT_EQ(dequeue(fifo, &entry), flagcxSuccess);
+    EXPECT_EQ(entry.trd, i);
+    EXPECT_EQ(control, 0u);
+    EXPECT_EQ(*consumed, i - 1);
+    flagcxFifoReleaseConsumed(fifo);
+    EXPECT_EQ(*consumed, i);
+    EXPECT_EQ(fifo[flagcxFifoIdxCompleted], 0u);
+  }
+}
+
 TEST(KernelProxyTransportTest, DequeueConsumesPublishedReservation) {
   std::array<uint64_t, flagcxFifoIdxData + 3> fifoBuffer = {};
   fifoBuffer[flagcxFifoIdxCapacity] = 1;

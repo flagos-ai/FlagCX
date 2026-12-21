@@ -3,7 +3,7 @@
 # LLVM IR generation for FlagCX Device API — Huawei Ascend platform.
 #
 # Usage (the root Makefile passes the platform selection through):
-#   make USE_ASCEND=1 USE_SHMEM=1 COMPILE_KERNEL=1 \
+#   make USE_ASCEND=1 DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1 \
 #        DEVICE_BITCODE_ARCH=Ascend910_9382 \
 #        SHMEM_HOME=/usr/local/Ascend/shmem/latest device_bitcode
 #
@@ -37,13 +37,18 @@ LIBDIR := $(BUILDDIR)/lib
 INCLUDEDIR := $(BUILDDIR)/include
 
 FINAL_BC      := $(LIBDIR)/libflagcx_device.bc
-FINAL_CUBE_BC := $(LIBDIR)/libflagcx_device-cube.bc
+FINAL_VEC_BC  := $(LIBDIR)/libflagcx_device.vec.bc
+FINAL_CUBE_BC := $(LIBDIR)/libflagcx_device.cube.bc
+IR_OBSOLETE_ARTIFACTS := $(LIBDIR)/libflagcx_device-vec.bc $(LIBDIR)/libflagcx_device-cube.bc
 FINAL_LL      := $(OBJDIR)/libflagcx_device.ll
 FINAL_CUBE_LL := $(OBJDIR)/libflagcx_device-cube.ll
 COMPILE_STAMP := $(OBJDIR)/.compiled
 
 # Export only the headers used by the selected Device API backend.
 ADAPTOR_FLAG ?= -DUSE_ASCEND_ADAPTOR
+override DEVICE_API_PLATFORM := ASCEND
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := ascend_platform_traits.h ascend_comm_traits.h
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 IR_PLATFORM_HEADERS += aclshmem_comm_traits.h aclshmem_state_layout.h
@@ -62,7 +67,9 @@ BISHENG ?= $(firstword $(wildcard \
 	$(DEVICE_HOME)/compiler/bin/bisheng) \
 	$(shell command -v bisheng 2>/dev/null))
 ifeq ($(strip $(BISHENG)),)
+ifneq ($(filter-out headers clean,$(or $(MAKECMDGOALS),all)),)
 $(error bisheng not found: set BISHENG=/path/to/bisheng or put it on PATH)
+endif
 endif
 
 # Absolute on purpose: the compile runs with CWD in the staging directory.
@@ -89,6 +96,11 @@ SHMEM_INCLUDES :=
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
 SHMEM_INCLUDES += -I$(SHMEM_HOME)/include -I$(SHMEM_HOME)/include/device \
 	-I$(SHMEM_HOME)/src/device -I$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
+# Wheel fallback for the host-device constants, after the vendor roots (see
+# flagcx/adaptor/shmem/shmem_compat). Source installs keep their own copy.
+SHMEM_INCLUDES += -I$(FLAGCX_ROOT)/flagcx/adaptor/shmem/shmem_compat/src/device
+endif
 endif
 
 # -O2 matches the native Ascend device build (makefiles/ascend.mk). -NDEBUG is
@@ -115,47 +127,43 @@ $(COMPILE_STAMP): Makefile $(LLVM_SRC) $(SYMBOLS_FILE) \
 		$(wildcard $(FLAGCX_ROOT)/flagcx/include/*.h) \
 		$(wildcard $(FLAGCX_ROOT)/flagcx/core/include/*.h) \
 		$(wildcard ../*.h)
-	@mkdir -p $(STAGE_DIR) $(LIBDIR)
-	@rm -rf $(STAGE_DIR)
-	@mkdir -p $(STAGE_DIR)
+	@mkdir -p $(OBJDIR) $(LIBDIR)
 	@echo "Generating LLVM bitcode (bisheng, $(ASCEND_SOC))..."
-	cd $(STAGE_DIR) && $(BISHENG) $(CLANG_FLAGS) $(abspath $(LLVM_SRC))
-	@touch $@
+	$(IR_STATE) ascend --output $@ --stage $(STAGE_DIR) -- \
+	  $(BISHENG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(abspath $(LLVM_SRC))
 
 # Each output carries its own recipe. A stamp-only prerequisite would leave a
 # deleted .bc target "up to date" (the stamp is still newer than nothing) with
 # no command to recreate it, and the disassembly checks would then fail on the
 # missing file. Both rules depend on the single stamp, so parallel builds
 # still run the compiler once.
-$(FINAL_BC): $(COMPILE_STAMP)
-	cp $(STAGE_DIR)/*-vec.bc $@
+$(FINAL_VEC_BC): $(COMPILE_STAMP)
+	cp $(STAGE_DIR)/device-vec.bc $@.tmp
+	mv -f $@.tmp $@
 
 $(FINAL_CUBE_BC): $(COMPILE_STAMP)
-	cp $(STAGE_DIR)/*-cube.bc $@
+	cp $(STAGE_DIR)/device-cube.bc $@.tmp
+	mv -f $@.tmp $@
 
-$(FINAL_LL): $(FINAL_BC)
-	$(BISHENG) -S -emit-llvm $< -o $@
+# Keep the default entry relocatable and repair wrong aliases regardless of
+# their timestamp. Disassembly depends on vec itself, not the alias.
+$(FINAL_BC): $(FINAL_VEC_BC)
+	rm -f $@.tmp
+	ln -s $(notdir $(FINAL_VEC_BC)) $@.tmp
+	@if [ -L $@ ] && [ -d $@ ]; then rm -f $@; fi
+	mv -f $@.tmp $@
+
+.PHONY: ascend_alias_force
+ascend_alias_force:
+ifneq ($(shell test -L '$(FINAL_BC)' && test "$$(readlink '$(FINAL_BC)')" = '$(notdir $(FINAL_VEC_BC))' && echo valid),valid)
+$(FINAL_BC): ascend_alias_force
+endif
+
+$(FINAL_LL): $(FINAL_VEC_BC)
+	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
 $(FINAL_CUBE_LL): $(FINAL_CUBE_BC)
-	$(BISHENG) -S -emit-llvm $< -o $@
-
-check_public_symbols: $(FINAL_LL) $(FINAL_CUBE_LL)
-	@echo "Checking public Device IR symbols..."
-	@missing=0; \
-	for core in vector cube; do \
-		if [ $$core = vector ]; then ir=$(FINAL_LL); else ir=$(FINAL_CUBE_LL); fi; \
-		while IFS= read -r symbol; do \
-			case "$$symbol" in ''|'#'*) continue ;; esac; \
-			if ! grep -Eq "^define .*@$$symbol\.$$core\\(" $$ir; then \
-				echo "Missing public Device IR symbol in $$ir: $$symbol.$$core"; \
-				missing=1; \
-			elif grep -Eq "^define [^@]*internal[^@]*@$$symbol\.$$core\\(" $$ir; then \
-				echo "Public Device IR symbol not exported in $$ir: $$symbol.$$core"; \
-				missing=1; \
-			fi; \
-		done < $(SYMBOLS_FILE); \
-	done; \
-	test $$missing -eq 0
+	$(IR_RUN) $(BISHENG) -S -emit-llvm $< -o $@
 
 check_ir: $(FINAL_LL) $(FINAL_CUBE_LL)
 	@echo "Checking Ascend Device IR modules..."
@@ -166,13 +174,27 @@ check_ir: $(FINAL_LL) $(FINAL_CUBE_LL)
 	@grep -q '__init_kfc_workspace_addr\.cube' $(FINAL_CUBE_LL) || { \
 		echo "Ascend Device IR cube module lacks the cube-core marker"; exit 1; }
 
-llvm_ir: $(FINAL_BC) $(FINAL_CUBE_BC) headers check_public_symbols check_ir
+llvm_ir: $(FINAL_BC) $(FINAL_VEC_BC) $(FINAL_CUBE_BC) headers check_public_symbols check_ir
 	@echo "LLVM IR and bitcode generated successfully:"
 	@echo "  SoC:               $(ASCEND_SOC)"
 	@echo "  Adaptor:           $(ADAPTOR_FLAG)"
-	@echo "  Final BC (AIV):    $(FINAL_BC)"
+	@echo "  Default BC (AIV):  $(FINAL_BC)"
+	@echo "  Final BC (AIV):    $(FINAL_VEC_BC)"
 	@echo "  Final BC (AIC):    $(FINAL_CUBE_BC)"
 	@echo "  Public Headers:    $(INCLUDEDIR)"
+
+IR_PLATFORM := ascend
+IR_ARCH := $(ASCEND_SOC)
+IR_COMPILER := $(BISHENG)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_INPUT_BC := $(COMPILE_STAMP)
+IR_CHECK_TARGETS := check_ir
+include ../device_ir_dependencies.mk
+
+# A retained stamp alone cannot restore modules removed from staging.
+ifneq ($(words $(wildcard $(STAGE_DIR)/device-vec.bc $(STAGE_DIR)/device-cube.bc)),2)
+$(COMPILE_STAMP): ir_config_force
+endif
 
 else
 llvm_ir:
@@ -182,7 +204,7 @@ endif
 build: llvm_ir
 
 clean:
-	rm -rf $(OBJDIR) $(FINAL_BC) $(FINAL_CUBE_BC)
+	rm -rf $(OBJDIR) $(FINAL_BC) $(FINAL_VEC_BC) $(FINAL_CUBE_BC) $(IR_OBSOLETE_ARTIFACTS)
 	rm -f $(INCLUDEDIR)/flagcx_device_wrapper.h \
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 

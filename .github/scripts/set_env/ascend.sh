@@ -40,65 +40,44 @@ FLAGCX_CI_NODE2_MPI_ARGS=(
   -x NCCL_HOSTID=node1
 )
 
-# Ascend builds only test_device_api_intra for now (test/unittest/device_api
-# compiles the IR and inter cases out until the device peer-memory and atomic
-# layers land), so the device_api suite runs the intra step only.
+# The C++ inter suite (test_device_api_inter, two logical nodes via MPMD) is
+# built with the cann-shmem backend and is part of the device_api matrix.  The
+# legacy scalar-IR binaries (test_device_ir_intra/test_device_ir_inter) are not
+# built on Ascend (SKIPPED_TARGETS); the unified IR suite has its own matrix
+# entry, so only the scalar-IR inter arm stays off (MC952 review P1).
 FLAGCX_CI_DEVICE_API_IR=0
-FLAGCX_CI_DEVICE_API_INTER=0
+FLAGCX_CI_DEVICE_API_INTER=1
+FLAGCX_CI_DEVICE_IR_INTER=0
 
-# The unified IR suite runs INTRA only on Ascend.  The Device IR bindings
-# declare the NET transport arm absent (FLAGCX_DEVICE_HAS_NET_TRANSPORT=0 in
-# the shared impl), so the inter product is not built and neither the inter
-# step nor the FORCE_NET fallback runs have a transport to exercise here;
-# cross-node unified IR is deferred to the T2 inter stage.  Both gates default
-# to 1 elsewhere, so this only narrows Ascend.
-FLAGCX_CI_UNIFIED_IR_INTER=0
-FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=0
+# Match the shared unified IR matrix: intra, inter, and both FORCE_NET runs.
+# These suites require cann-shmem, which builds the inter executable and
+# supplies the device NET path. Inter uses two logical nodes via MPI MPMD.
+FLAGCX_CI_UNIFIED_IR_INTER=1
+FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=1
 
-# 910C hardware contract (measured 2026-11-17): AI-core scalar stores into
-# IPC-imported peer GM fault-free the kernel even with
-# ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS set (bounded-wait probe:
-# the wait never runs; AICore idle while the stream stays active; the
-# import itself returns no error), so device-side cross-rank rendezvous
-# is NOT a supported capability on this backend.  Support policy
-# (MC952 review P1): the cross-rank cases S16-S18 are capability-gated to
-# SKIP at compile time (FLAGCX_TEST_NO_CROSS_RANK_COMM in the ascend block
-# of test/unittest/device_api/Makefile) - a world-size-1 barrier iterates
-# over zero peers and a world-size-1 put resolves to self, so PASS there
-# would fake a certification this hardware cannot give.  UNIFIED_IR_NP=1
-# (now honored by BOTH the runner and the Makefile recipe) runs the suite
-# end-to-end as launch/init + skip-contract smoke: every cross-rank,
-# remote-read and atomic case reports SKIP, and the final verdict says
-# "NO CASES GRADED" instead of an empty ALL PASS.  The four-rank
-# communication certification target stays open and needs a working peer
-# transport (MTE/SSLL track), tracked as follow-up outside this PR.
+# The two device suites require cann-shmem for cross-rank communication.
+# Keep other suites on the default backend even when the SDK is available.
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
 
-# cann-shmem (aclshmem) backend: when the runner carries the runtime the
-# Ascend suites build with USE_SHMEM=1 and the unified IR suite grades its
-# cross-rank cases at the same four-chip world the intra suite already runs
-# (UNIFIED_IR_NP follows FLAGCX_CI_INTRA_NP).  When it is absent the
-# IPC-gated build above stays and the lost shmem coverage is surfaced as a
-# warning - a missing runtime must never render as silently green coverage.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
     export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-$DEVICE_HOME}
-    export LD_LIBRARY_PATH="$SHMEM_HOME/lib:${LD_LIBRARY_PATH:-}"
-    FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-    FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+    export LD_LIBRARY_PATH="$SHMEM_HOME/lib:$SHMEM_HOME:${LD_LIBRARY_PATH:-}"
     # Do not flip FLAGCX_CI_DEVICE_API_IR here: that gate launches the legacy
     # build/bin/test_device_ir_intra, which the Ascend Makefile never builds
     # (SKIPPED_TARGETS).  The unified IR suite has its own matrix entry
     # (device_api_unified_ir) and its own runner path (MC952 review P1).
     UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
     export UNIFIED_IR_NP
+    # The device_api* suites hard-require this (flagcx_ci_configure_suite).
+    FLAGCX_CI_ASCEND_SHMEM_READY=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
   else
-    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; the IPC-gated build runs and the shmem cross-rank cases stay skipped" >&2
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and the device_api suites will fail" >&2
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
         >> "$GITHUB_STEP_SUMMARY"
@@ -109,15 +88,40 @@ fi
 flagcx_ci_configure_suite() {
   case "$1" in
     device_api|device_api_unified_ir)
+      # MC952 review P2: these suites exist to certify the cann-shmem backend.
+      # Without it the IPC-gated build grades only partial cases and the
+      # cross-rank certification silently disappears, so fail before the build
+      # instead of producing a green job with NO CASES GRADED.
+      if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
+        echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
+        return 1
+      fi
+      FLAGCX_CI_DEVICE_API_BACKEND=shmem
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
-      ;&
+      ;;
     core|adaptor|device_api_host|p2p|rma|runner|service|symmem|perf|torch-api) ;;
     *) echo "Ascend CI does not enable suite: $1" >&2; return 1 ;;
   esac
+}
+
+flagcx_ci_configure_device_library_build() {
+  # The device suite also checks the default backend in an isolated build.
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default COMPILE_KERNEL=1)
+  FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
+}
+
+flagcx_ci_before_build_project() {
+  # Run once in the device_api matrix entry; the normal library/test build
+  # below still uses DEVICE_API_BACKEND=shmem. Keep the former compile-only coverage without
+  # another CI job or allowing its objects to satisfy the SHMEM build.
+  if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+    env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \
+      bash "$PROJECT_ROOT/.github/scripts/ci/run_device_library_build.sh" "$2"
+  fi
 }
 
 flagcx_ci_prepare() {

@@ -627,7 +627,8 @@ struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
 // ============================================================
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetPeerPointer(const flagcxDevMem &mem, size_t offset, flagcxTeam team,
-                     int peer) {
+                     int peer)
+    -> decltype(mem._winBase.getPeerPointer(offset, team._teamBase, peer)) {
   return mem._winBase.getPeerPointer(offset, team._teamBase, peer);
 }
 
@@ -635,7 +636,10 @@ FLAGCX_DEVICE_API_DEPRECATED("use flagcxDeviceMemoryAccessIntent_t")
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset,
                                flagcxTeam team, int peer,
-                               flagcxDevPeerAccess_t access) {
+                               flagcxDevPeerAccess_t access)
+    -> decltype(flagcxGetPeerPointerWithAccessInternal(mem._winBase, offset,
+                                                       team._teamBase, peer,
+                                                       access, 0)) {
   return flagcxGetPeerPointerWithAccessInternal(
       mem._winBase, offset, team._teamBase, peer, access, 0);
 }
@@ -669,7 +673,8 @@ flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset,
 }
 
 FLAGCX_DEVICE_INLINE_DECORATOR auto
-flagcxGetLocalPointer(const flagcxDevMem &mem, size_t offset) {
+flagcxGetLocalPointer(const flagcxDevMem &mem, size_t offset)
+    -> decltype(mem._winBase.getLocalPointer(offset)) {
 #if !defined(__xpu__)
   if (!mem._winBase.hasAccess())
     return static_cast<void *>(static_cast<char *>(mem._rawPtr) + offset);
@@ -679,7 +684,9 @@ flagcxGetLocalPointer(const flagcxDevMem &mem, size_t offset) {
 
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetMulticastPointer(const flagcxDevMem &mem, size_t offset,
-                          const flagcxDevComm &devComm) {
+                          const flagcxDevComm &devComm)
+    -> decltype(mem._winBase.getMulticastPointer(
+        offset, devComm.getMulticastHandle())) {
   return mem._winBase.getMulticastPointer(offset, devComm.getMulticastHandle());
 }
 
@@ -687,7 +694,8 @@ flagcxGetMulticastPointer(const flagcxDevMem &mem, size_t offset,
 
 // Peer pointer without team parameter.
 FLAGCX_DEVICE_INLINE_DECORATOR auto
-flagcxGetPeerPointer(const flagcxDevMem &mem, size_t offset, int peer) {
+flagcxGetPeerPointer(const flagcxDevMem &mem, size_t offset, int peer)
+    -> decltype(mem._winBase.getIntraPointer(offset, peer)) {
   // Without team, treat as intra-node access
   return mem._winBase.getIntraPointer(offset, peer);
 }
@@ -695,7 +703,9 @@ flagcxGetPeerPointer(const flagcxDevMem &mem, size_t offset, int peer) {
 FLAGCX_DEVICE_API_DEPRECATED("use flagcxDeviceMemoryAccessIntent_t")
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset, int peer,
-                               flagcxDevPeerAccess_t access) {
+                               flagcxDevPeerAccess_t access)
+    -> decltype(flagcxGetIntraPointerWithAccessInternal(mem._winBase, offset,
+                                                        peer, access, 0)) {
   return flagcxGetIntraPointerWithAccessInternal(mem._winBase, offset, peer,
                                                  access, 0);
 }
@@ -711,14 +721,17 @@ flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset, int peer,
 
 // Intra-node rank pointer.
 FLAGCX_DEVICE_INLINE_DECORATOR auto
-flagcxGetIntraPointer(const flagcxDevMem &mem, size_t offset, int peer) {
+flagcxGetIntraPointer(const flagcxDevMem &mem, size_t offset, int peer)
+    -> decltype(mem._winBase.getIntraPointer(offset, peer)) {
   return mem._winBase.getIntraPointer(offset, peer);
 }
 
 FLAGCX_DEVICE_API_DEPRECATED("use flagcxDeviceMemoryAccessIntent_t")
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetIntraPointerWithAccess(const flagcxDevMem &mem, size_t offset,
-                                int peer, flagcxDevPeerAccess_t access) {
+                                int peer, flagcxDevPeerAccess_t access)
+    -> decltype(flagcxGetIntraPointerWithAccessInternal(mem._winBase, offset,
+                                                        peer, access, 0)) {
   return flagcxGetIntraPointerWithAccessInternal(mem._winBase, offset, peer,
                                                  access, 0);
 }
@@ -736,7 +749,9 @@ flagcxGetIntraPointerWithAccess(const flagcxDevMem &mem, size_t offset,
 // Multicast pointer with explicit MulticastHandle.
 FLAGCX_DEVICE_INLINE_DECORATOR auto
 flagcxGetMulticastPointer(const flagcxDevMem &mem, size_t offset,
-                          flagcxMulticastHandle_t mmHandle) {
+                          flagcxMulticastHandle_t mmHandle)
+    -> decltype(mem._winBase.getMulticastPointer(offset,
+                                                 mmHandle._multimemBase)) {
   return mem._winBase.getMulticastPointer(offset, mmHandle._multimemBase);
 }
 
@@ -901,11 +916,16 @@ struct flagcxDevNet : DeviceAPI::Net {
   int _nInterPeers;
   FLAGCX_DEVICE_GLOBAL_PTR unsigned int *_gridBarrierState;
 
+  // The default allows all callers on this device to share the Net resources.
+  // Block/Thread are caller ownership promises and do not select an owner.
   FLAGCX_DEVICE_INLINE_DECORATOR
-  flagcxDevNet(const flagcxDevComm &devComm, int idx)
-      : DeviceAPI::Net(devComm._commBase, devComm._contextCount > 0
-                                              ? idx % devComm._contextCount
-                                              : 0),
+  flagcxDevNet(const flagcxDevComm &devComm, int idx,
+               flagcxDevNetResourceSharingMode_t sharingMode =
+                   flagcxDevNetResourceSharingDevice)
+      : DeviceAPI::Net(devComm._commBase,
+                       devComm._contextCount > 0 ? idx % devComm._contextCount
+                                                 : 0,
+                       sharingMode),
         _nInterPeers(devComm._nInterPeers),
         _gridBarrierState(devComm._gridBarrierState) {
     // Guard against division by zero if contextCount is 0
@@ -1053,7 +1073,9 @@ struct flagcxDevNet : DeviceAPI::Net {
 // keeping the cast here lets callers write `auto nets = ...` and stay free of
 // platform spellings. Defined after flagcxDevNet because it names it.
 FLAGCX_DEVICE_INLINE_DECORATOR auto
-flagcxDevCommNetContexts(const flagcxDevComm &comm) {
+flagcxDevCommNetContexts(const flagcxDevComm &comm)
+    -> decltype((FLAGCX_DEVICE_GLOBAL_PTR const flagcxDevNet *)
+                    comm._netContexts) {
   return (FLAGCX_DEVICE_GLOBAL_PTR const flagcxDevNet *)comm._netContexts;
 }
 
@@ -1082,21 +1104,6 @@ struct flagcxDevBarrier<flagcxTeamTagInter, Coop> {
   flagcxDevBarrier(Coop coop, const flagcxDevNet &net, flagcxTeam team,
                    uint32_t index)
       : _impl(coop, net, net._dc, team._teamBase, index, net._nInterPeers) {}
-
-  // Legacy split barrier: only Relaxed is supported. Use sync for Put/Get.
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for inter-node barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.arrive(order, fence);
-  }
-
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for inter-node barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.wait(order, fence);
-  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
@@ -1129,21 +1136,6 @@ struct flagcxDevBarrier<flagcxTeamTagWorld, Coop> {
                    uint32_t index, bool multimem = false)
       : _impl(coop, flagcxTeamTagInter{}, net, net._dc, index, multimem,
               net._nInterPeers) {}
-
-  // Legacy split barrier: only Relaxed is supported. Use sync for Put/Get.
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for world barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.arrive(order, fence);
-  }
-
-  FLAGCX_DEVICE_API_DEPRECATED("use sync for world barriers")
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    _impl.wait(order, fence);
-  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

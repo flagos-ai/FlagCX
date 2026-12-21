@@ -140,6 +140,13 @@ Ascend backend limitations, required follow-up, and local verification results
 are tracked in [ASCEND_CI_ISSUES.md](ASCEND_CI_ISSUES.md). Ascend uses standard
 unit, perf, and Torch API jobs. Its runner launches collectives in separate MPI
 processes so one asynchronous failure cannot skip subsequent collectives.
+Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
+when its host headers, device headers and runtime are detected. Both the
+library and tests then build with `DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1`, and unified
+IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
+an installation inside the container. Without SHMEM, these two device suites
+fail before building; other suites retain their default backend.
+`FLAGCX_CI_ASCEND_SHMEM=0` explicitly disables automatic SHMEM detection.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;
@@ -164,6 +171,26 @@ phase exclusions emit workflow warnings and summary entries. With an active
 RDMA HCA these tests run normally. Other platforms retain their required RDMA
 preflight.
 
+## Device API Build Modes
+
+On all nine platforms, `device_api_host` explicitly passes `COMPILE_KERNEL=0`
+to both the library and test Makefiles, including test execution through make.
+The common runner rejects conflicting platform arguments and overrides an
+inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
+`DEVICE_API_BACKEND=default`. Existing device suites continue to use
+`COMPILE_KERNEL=1` with their platform backend settings.
+
+Ascend's ordinary `device_api` suite first compiles the default-backend library
+with `USE_ASCEND=1 DEVICE_API_BACKEND=default COMPILE_KERNEL=1` in a fresh output directory.
+The helper requires `device_api_host_helpers.asc`, its compiled object, and the
+linked library; a failure stops the suite. The normal library and device tests
+then build with `DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1` in their usual directories. This
+preserves both backend checks within the device-suite job, with no separate
+library-build job. Coverage runs omit the extra default build, as before.
+Enflame's device-source compilation gate remains deferred to a later PR that
+supplies the complete ECCL device SDK; its host suite still uses `0`, with its
+existing lifecycle-test exclusion.
+
 ## Retry Logs
 
 KunlunXin job containers retain the Actions-managed bridge for checkout and
@@ -187,19 +214,48 @@ visibility only; the adaptor Host MR and SendRecv tests verify connectivity.
 
 Mthreads CI uses `mt-8g-cicd-flagcx` and the image configured in
 `.github/configs/mthreads.yml`. MUSA hardware CI runs all ten configured unit
-suites, `perf-test (musa)` and Torch on four GPUs with a logical 2+2 split where
-applicable. The UniRunner `perf-test-experimental (musa)` job is temporarily
-disabled while its stream-value completion stall is investigated. Existing
-DMA-BUF and SymMem VMM exclusions remain in the platform configuration.
+suites, `perf-test (musa)`, `perf-test-experimental (musa)` and Torch on four GPUs
+with a logical 2+2 split where applicable. The single experimental job runs
+the common CUDA/Hygon UniRunner coverage. Existing DMA-BUF and SymMem VMM exclusions
+remain in the platform configuration.
 Other platforms retain their existing selection.
 Build its CI image with
-`docker build -f docker/mthreads-ci.Dockerfile .`.
+`docker build -f .github/docker/Dockerfile.mthreads-ci .`.
+
+Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
+`docker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
+by that Dockerfile. Build the configured CI image with
+`docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
+and publish it before using the updated platform configuration. The container
+uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
+libraries are mounted. The image's documented host-driver version is 5.0.1;
+compatibility with a host running 5.0.0 must be confirmed before rollout.
+Workload logs include the full `ixsmi` report and resolved CoreX library paths.
+Iluvatar CI currently selects physical devices `4,5,14,15` to investigate the
+context-initialization stalls observed with the previous device selection.
+Tests retain logical device indices `0..3`; simulated node groups select physical
+devices `4,5` and `14,15`.
+All Iluvatar workloads set `COREX_VISIBLE_DEVICES=all` and select GPUs through
+`CUDA_VISIBLE_DEVICES`, including simulated node groups and PXN.
+Perf, Torch and PXN use the same four-device selection. Torch also sets
+`CUDA_DEVICE_MAX_CONNECTIONS=1` and
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
+`0..3`.
 
 CI runs each build and test once by default. Individual commands are bounded
 by phase limits in `.github/scripts/ci/timeouts.sh`, and their timeout is capped
-by the remaining suite, mode, and workload budgets. Normal unit jobs have a
-45-minute job limit (60 minutes with coverage); perf and Torch jobs have a
-60-minute limit. Workloads stop earlier to leave time for cleanup and artifacts.
+by the remaining suite, mode, and workload budgets. The default single MPI
+invocation limit is eight minutes across platforms, or fifteen minutes with C++
+coverage. Perf workloads use a fifteen-minute MPI limit.
+
+Unit-test suites have a 20-minute aggregate test budget (30 with coverage).
+Runner stages allow ten minutes (fifteen with coverage), perf modes allow
+25 minutes, and Torch modes and coverage collection allow 20 minutes each.
+The complete workload budget is 45 minutes for ordinary unit tests and
+60 minutes for coverage, perf and Torch. Unit jobs allow 50 minutes (65 with
+coverage); perf and Torch jobs, including MUSA Torch, allow 65 minutes. The
+workload deadline leaves time for cleanup and artifacts, and inherited deadlines
+cannot be extended by nested wrappers.
 Image pulls retain their existing three attempts.
 
 Invocation logs report the effective timeout and its limiting source:
@@ -272,8 +328,58 @@ The Mthreads performance jobs display as `perf-test (musa)` and
 `perf-test-experimental (musa)`. Both select the same `mthreads` configuration
 and runner; the experimental workload adds `COMPILE_KERNEL=1` and runs the
 four-rank UniRunner correctness suite on the pinned MUSA 5.2.0 image.
-Ordinary MUSA perf and Torch are enabled and required to succeed. The
-experimental UniRunner job is temporarily disabled, and its completion gate
-requires a skipped result. Re-enable it together with its required-success
-gate after fixing the stream-value completion stall.
+Its UniRunner invocation list follows the existing CUDA/Hygon common coverage;
+additional in-place, lifecycle and reduction-type/operation sweeps are outside
+the MUSA experimental gate.
+Ordinary MUSA perf, experimental UniRunner, and Torch are enabled and required
+to succeed. The experimental completion gate rejects missing, skipped, failed,
+or cancelled results.
 See [MUSA UniRunner kernels](../docs/musa_unirunner.md) for validation details.
+
+## Device API checks
+
+Each platform sets `FLAGCX_CI_DEVICE_API_BACKEND` once per device suite
+to `default`, `ccl` or `shmem`. The runner passes `DEVICE_API_BACKEND` to
+both library and test builds. It rejects missing or invalid choices and
+extra backend assignments in either Make argument list. Explicit Make
+arguments take precedence over the environment and inherited `MAKEFLAGS`. The same selection configures
+MPI for C++ and Unified IR. The default backend uses
+heterogeneous communication and asymmetric windows. CCL and SHMEM use
+homogeneous communication, symmetric windows and VMM. Hygon schedules the
+default backend. Its DUSHMEM entry points `device_api_shmem` and
+`device_api_unified_ir_shmem` remain available for manual runs.
+
+CUDA 12.8.1 compiles the public header and links the complete traits test
+with C++11. CUDA 13.2 uses C++17 for CCCL. The shared Python regression in
+`format-check` runs the
+[Flush model and controls](../test/unittest/device_api/README.md#flush-coverage).
+The MUSA checker requires exactly one K16 result in the C++ inter binary
+and one S26 result in the Unified IR inter binary per rank and message size.
+These two cases may report SKIP when the common Proxy test cannot establish
+independent completion after four attempts in a trial. All other required
+cases must pass. Missing, duplicate or failed records still fail the job.
+
+In manual Hygon DUSHMEM runs and Ascend SHMEM inter tests, K16 and S26 use a
+four-byte transfer and a separate bypass trial when a peer read is possible.
+PPU intra and Kunlunxin cluster delivery checks cannot independently prove
+NET completion. See the coverage table for the meaning of SKIP on each path.
+
+### Ascend image rollout
+
+The strict link probe clears `LD_LIBRARY_PATH` before running `ldd`. It
+checks that the loader selects the same `libshmem.so` used for linking and
+that both SHMEM runtime paths resolve inside `SHMEM_HOME`. The wheel layout
+with `libshmem.so` at the package root must load `libshmem_utils.so`.
+Installations under `lib/` may provide the helpers in the main library.
+
+Build `.github/docker/Dockerfile.ascend-ci` from the repository root.
+The final dependency layer verifies the wheel consumer header and the
+upstream source revision before restoring the missing file. Run the strict
+device compilation and executable link probes inside the resulting image.
+Set `FLAGCX_SHMEM_STRICT=1` for the probe and clean builds of the library,
+test kernels and standalone Ascend IR. This excludes the repository fallback
+from all four include paths while retaining the SDK headers and libraries.
+
+After publishing the image, set `ci_image` in `configs/ascend.yml` to its
+pullable digest and run both `device_api` and `device_api_unified_ir` on
+910C. Keep the fallback until those suites pass with the verified image.

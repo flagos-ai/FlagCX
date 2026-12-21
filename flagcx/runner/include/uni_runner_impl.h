@@ -321,6 +321,8 @@ typedef struct {
   void **streamFlags;
   size_t streamFlagsSize;
   size_t streamFlagsCapacity;
+  // At most one failed rollback is retained; retire it before another growth.
+  void *streamFlagsPendingFree = nullptr;
 
   // Reused receive workspace for hierarchical AllReduce. At most one local
   // chunk slice is live; cleanupUniRunner drains it before the next call.
@@ -426,6 +428,8 @@ size_t getUniRunnerDagPatternHash(const uniRunnerDagCacheKey &key);
 uint64_t getUniRunnerDagAlgorithmHash(
     uniRunnerDagAlgoType algoType,
     const uniRunnerDagAlgorithmConfig &algorithmConfig);
+// Collective and lazy: called before submitting any UniRunner dependencies.
+
 flagcxResult_t initUniRunner(flagcxComm_t comm, flagcxStream_t stream);
 
 // Validate executor launch parameters before allocating per-invocation

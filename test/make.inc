@@ -102,7 +102,7 @@ USE_PPU            ?= 0
 # ---------------------------------------------------------------------------
 # Device platform resolution — include platform .mk from library build.
 # ---------------------------------------------------------------------------
-USE_SHMEM ?= 0
+include $(PROJECT_ROOT)/makefiles/device_api_backend_compat.mk
 SHMEM_HOME ?= /usr/local/nvshmem
 
 ifeq ($(USE_NVIDIA), 1)
@@ -131,6 +131,9 @@ else
   endif
 endif
 
+override DEVICE_API_IR :=
+include $(PROJECT_ROOT)/makefiles/device_api_backend.mk
+
 ifeq ($(USE_SHCA), 1)
 SHCA_HOME ?= /usr
 SHCA_INCLUDE ?= $(SHCA_HOME)/include
@@ -154,11 +157,30 @@ endif
 DEVICE_INCLUDE := $(addprefix -I,$(DEVICE_INCLUDE))
 CCL_INCLUDE    := -I$(CCL_INCLUDE)
 DEVICE_LINK    := -L$(DEVICE_LIB) -L$(DEVICE_HOME)/lib64/stubs $(DEVICE_LINK)
-ADAPTOR_DEFINE := $(ADAPTOR_FLAG)
+
+# Command-line definitions supplement the validated platform flags. Accept
+# redundant selections once, but reject conflicting -D and -U (also split).
+override test_selection_flags := -DUSE_%_ADAPTOR -DFLAGCX_COMM_TRAITS_% \
+    -DFLAGCX_USE_XPU_NETIO -DFLAGCX_ENFLAME_DEVICE_API \
+    -DFLAGCX_FORCE_DEFAULT_PATH -DFLAGCX_TEST_ALLOCATOR_SHMEM
+override test_define_name = $(firstword $(subst =, ,$(patsubst -U%,-D%,$(1))))
+# Ordinary assignments discard inherited values but preserve command-line
+# options and explicit environment overrides (make -e) for validation.
+ADAPTOR_DEFINE :=
+HOST_ADAPTOR_DEFINE :=
+override test_define_args = $(subst -U ,-U,$(subst -D ,-D,$(strip $($(1)))))
+# $(1) is the caller's variable name and $(2) the required compiler flags.
+override test_merge_defines = $(strip $(2) $(foreach opt,$(call test_define_args,$(1)),\
+    $(if $(filter $(test_selection_flags),$(call test_define_name,$(opt))),\
+        $(if $(filter $(2) $(addsuffix =1,$(2)),$(opt)),,\
+            $(error $(1) cannot override $(DEVICE_API_PLATFORM)/$(DEVICE_API_BACKEND) with $(opt))),\
+        $(opt))))
+override ADAPTOR_DEFINE := $(call test_merge_defines,ADAPTOR_DEFINE,$(ADAPTOR_FLAG))
 # Host-only test translation units must not select SHMEM CommTraits.  In
 # particular, a normal g++ compilation cannot consume the XPU implementation;
 # the platform device compiler selects those traits for the kernel object.
-HOST_ADAPTOR_DEFINE := $(filter-out -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_DEFINE))
+override HOST_ADAPTOR_DEFINE := $(call test_merge_defines,HOST_ADAPTOR_DEFINE,\
+    $(filter-out -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_DEFINE)))
 ifeq ($(USE_ILUVATAR), 1)
 # Define USE_ILUVATAR_ADAPTOR for every host translation unit and expose the
 # CoreX headers, so host tests see the same adaptor layout and control-word
@@ -178,12 +200,20 @@ endif
 # selected separately by each platform's ADAPTOR_DEFINE/device compiler flags;
 # host launchers use HOST_ADAPTOR_DEFINE.
 # This keeps generic g++ test translation units backend-neutral.
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
+SHMEM_INCLUDE := -I$(SHMEM_HOME)/include
+ifeq ($(USE_ASCEND),1)
 # cann-shmem's device headers live one level down and include each other as
 # "gm2gm/engine/..." (rooted at src/device) and "host_device/..." (rooted at
 # src), so both source roots go on the search path on the installed tree.
-SHMEM_INCLUDE := -I$(SHMEM_HOME)/include -I$(SHMEM_HOME)/include/device \
+SHMEM_INCLUDE += -I$(SHMEM_HOME)/include/device \
 	-I$(SHMEM_HOME)/src/device -I$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
+# Wheel fallback for the host-device constants, after the vendor roots (see
+# flagcx/adaptor/shmem/shmem_compat). Source installs keep their own copy.
+SHMEM_INCLUDE += -I$(PROJECT_ROOT)/flagcx/adaptor/shmem/shmem_compat/src/device
+endif
+endif
 CXXFLAGS += -DFLAGCX_TEST_ALLOCATOR_SHMEM
 else
 SHMEM_INCLUDE :=
@@ -225,6 +255,14 @@ ifeq ($(filter clean help info,$(MAKECMDGOALS)),)
   endif
 endif
 endif
+
+# Compare each output with the arguments of its last successful build.
+# A shared stamp can hide a partial build or two switches in the same second.
+test_config_quote = '$(subst ','"'"',$(1))'
+test_config_changed = $(strip $(foreach out,$(1),$(shell \
+    printf '%s\n' $(call test_config_quote,$(2)) | cmp -s - \
+    $(call test_config_quote,$(out).config) || printf '%s\n' $(call test_config_quote,$(out)))))
+test_config_save = printf '%s\n' $(call test_config_quote,$(1)) > $@.config
 
 # Debug helper — use 'make print-config' to verify paths.
 # NOTE: Do NOT define targets in make.inc (would override default target

@@ -23,8 +23,7 @@
 // ============================================================
 // NVIDIA Vendor Backend (NCCL device API)
 // ============================================================
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0) &&                             \
-    !defined(FLAGCX_FORCE_DEFAULT_PATH)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
 
 #include "nccl_device.h"
 
@@ -340,14 +339,28 @@ struct CommTraits<NcclBackend> {
     Comm _dc;
     ncclGin _gin;
     int _contextId;
+    flagcxDevNetResourceSharingMode_t _sharingMode;
 
     FLAGCX_DEVICE_INLINE_DECORATOR
-    Net(const Comm &dc, int contextIndex)
-        : _dc(dc), _gin(dc, contextIndex), _contextId(contextIndex) {}
+    Net(const Comm &dc, int contextIndex,
+        flagcxDevNetResourceSharingMode_t sharingMode =
+            flagcxDevNetResourceSharingDevice)
+        : _dc(dc), _gin(dc, contextIndex), _contextId(contextIndex),
+          _sharingMode(sharingMode) {
+      if (!flagcxDevNetResourceSharingModeValid(sharingMode))
+        FLAGCX_DEVICE_TRAP();
+      // Keep the native default protection, which also safely covers the
+      // narrower Block/Thread promises on SDKs without sharing controls.
+    }
 
     FLAGCX_DEVICE_INLINE_DECORATOR bool isIntraPeer(int peer) const {
       int intraBase = _dc.getRank() - _dc.getIntraRank();
       return peer >= intraBase && peer < intraBase + _dc.getIntraSize();
+    }
+
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxDevNetResourceSharingMode_t
+    getResourceSharingMode() const {
+      return _sharingMode;
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR bool isValid() const { return true; }
@@ -649,22 +662,6 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ncclGinBarrierSession only exposes sync; arrive is a no-op on vendor
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    // ncclGinBarrierSession only exposes sync; wait is a no-op on vendor
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
@@ -741,30 +738,6 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-         flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->arrive(ncclCoopCta(), Atomic::toNativeOrder(order));
-    }
-    // ncclBarrierSession (World/Inter) only exposes sync; arrive is a no-op
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (fence != flagcxDevNetFenceLevel::Relaxed)
-      FLAGCX_DEVICE_TRAP();
-    if (_intraOnly) {
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->wait(ncclCoopCta(), Atomic::toNativeOrder(order));
-    }
-    // ncclBarrierSession (World/Inter) only exposes sync; wait is a no-op
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_intraOnly) {
@@ -785,11 +758,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
 using DeviceAPI = CommTraits<NcclBackend>;
 
 #else
-// NCCL version too old — fall back to default
-#include "nvidia_net_provider.h"
-#undef FLAGCX_DEVICE_API_VENDOR
-using DeviceAPI = CommTraits<DefaultBackend<NvidiaPlatform>>;
-
+#error "DEVICE_API_BACKEND=ccl requires NCCL >= 2.29"
 #endif // NCCL version check
 
 #endif // FLAGCX_NCCL_COMM_TRAITS_H_

@@ -93,6 +93,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = 1;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
+  resources.initDeviceState();
 
   // Allocate test buffer sized to maxBytes
   size_t bufSize = maxBytes;

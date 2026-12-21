@@ -36,8 +36,12 @@ export LD_LIBRARY_PATH="$CCL_HOME/lib:$DEVICE_HOME/lib:$DEVICE_HOME/lib64:$MPI_H
 export FLAGCX_SOCKET_IFNAME="${FLAGCX_SOCKET_IFNAME:-^lo,docker,br-,veth}"
 # Capture native MCCL initialization/transport failures in every MUSA suite.
 # FLAGCX_DEBUG configures FlagCX only, not the underlying native collective.
-export MCCL_DEBUG="${MCCL_DEBUG:-TRACE}"
-export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-ALL}"
+export MCCL_DEBUG="${MCCL_DEBUG:-INFO}"
+export MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET,ENV}"
+# The runner's mlx5 DMA-BUF import path fails with ENOMEM in
+# ibv_reg_dmabuf_mr. Keep RDMA/GPU-MR coverage on the working ordinary MR
+# route until the host driver stack supports importing MUSA DMA-BUFs.
+export FLAGCX_DMABUF_ENABLE=0
 
 FLAGCX_CI_MUSA_DEVICES=${FLAGCX_CI_MUSA_DEVICES:-0,1,2,3}
 IFS=, read -r -a FLAGCX_CI_MUSA_DEVICE_IDS <<< "$FLAGCX_CI_MUSA_DEVICES"
@@ -49,10 +53,6 @@ export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES
 # Require GPU MR now that RDMA support is being revalidated. Unsupported
 # registration must fail the check rather than pass as a capability skip.
 export FLAGCX_CI_GPU_MR_POLICY=gpu-mr-required
-# Every wrapped unit/MPI invocation retains a delayed process-stack snapshot;
-# the suite transcript also captures direct runner invocations.
-export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=120
-export FLAGCX_CI_MPI_DIAGNOSTICS_AFTER=120
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 DEVICE_HOME="$DEVICE_HOME" CCL_HOME="$CCL_HOME" MPI_HOME="$MPI_HOME")
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
 FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
@@ -85,9 +85,14 @@ flagcx_ci_configure_suite() {
   esac
   case "$1" in
     device_api|device_api_unified_ir)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
+      export FLAGCX_CI_DEVICE_API_CHECK=full
       export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"
+      # Capture stacks while the kernel is still live. MUSA may terminate a
+      # stalled launch before the shared eight-minute MPI watchdog fires.
+      export FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-60s}"
       export FLAGCX_CI_DEVICE_API_ROUNDS=${FLAGCX_CI_DEVICE_API_ROUNDS:-1}
       export FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=0
       FLAGCX_CI_DEVICE_API_FLAGS=(-b 1K -e 16M -f 2 -R 2)
@@ -97,7 +102,8 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_DEVICE_API_MPI_ARGS=(
         -x FLAGCX_IB_HCA
         -x FLAGCX_IB_DISABLE=0 -x FLAGCX_DMABUF_ENABLE=0
-        -x FLAGCX_SIGNAL_HOST_ENABLE=1
+        # Match CUDA: GPU IPC barrier flags and GPU/GDR signal buffers.
+        -x FLAGCX_SIGNAL_HOST_ENABLE=0
         -x MCCL_IB_DISABLE=1 -x MCCL_TOPO_ENHANCE=0
       )
       FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(

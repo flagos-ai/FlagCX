@@ -36,6 +36,7 @@ shared_paths_watch:
   - .github/scripts/ci/rdma_static_preflight.sh
   - .github/scripts/ci/run_hardware_container.sh
   - .github/scripts/ci/run_hardware_workload.sh
+  - .github/scripts/ci/run_device_library_build.sh
   - .github/scripts/ci/run_mpi_with_timeout.sh
   - .github/scripts/ci/run_unit_test.sh
   - .github/scripts/ci/collect_cpp_coverage.py
@@ -50,6 +51,10 @@ shared_paths_watch:
   - flagcx/core/**
   - flagcx/*.cc
   - flagcx/*.h
+  - flagcx/adaptor/include/device_api/comm_traits.h
+  - flagcx/adaptor/include/device_api/default_comm_traits.h
+  - flagcx/adaptor/include/device_api/completion_word.h
+  - flagcx/adaptor/include/device_api/fifo_producer_gate.h
   - flagcx/adaptor/*.cc
   - flagcx/include/**
   - include/**

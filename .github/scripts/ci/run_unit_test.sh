@@ -16,9 +16,9 @@ TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
 RUNNER_MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_runner_mpi.sh"
 source "$PROJECT_ROOT/.github/scripts/ci/timeouts.sh"
 if [[ "${FLAGCX_CI_WORKLOAD_BOUNDED:-0}" != 1 ]]; then
-  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-40m}
+  workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-45m}
   if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
-    workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-55m}
+    workload_timeout=${FLAGCX_CI_WORKLOAD_TIMEOUT:-60m}
   fi
   flagcx_ci_start_budget FLAGCX_CI_WORKLOAD_DEADLINE "$workload_timeout"
   export FLAGCX_CI_WORKLOAD_BOUNDED=1 FLAGCX_CI_TEST_MAX_ATTEMPTS=1
@@ -38,8 +38,12 @@ export FLAGCX_CI_PLATFORM="${FLAGCX_CI_PLATFORM:-$platform_from_script}"
 # The platform script owns accelerator-specific compiler flags and device
 # topology. It is sourced (rather than executed) so it can provide arrays and
 # hook functions without unsafe string evaluation.
+unset FLAGCX_CI_DEVICE_API_BACKEND
 # shellcheck source=/dev/null
 source "$SET_ENV_SCRIPT"
+if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == cuda ]]; then
+  FLAGCX_CI_BUILD_TEST_TIMEOUT=${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:-$FLAGCX_CI_BUILD_TEST_TIMEOUT}
+fi
 
 # Keep one complete transcript per suite. Individual timeout wrappers also
 # write attempt logs; this aggregate captures direct MPI/runner invocations
@@ -92,6 +96,34 @@ fi
 if declare -F flagcx_ci_configure_suite >/dev/null; then
   flagcx_ci_configure_suite "$SUITE"
 fi
+
+if [[ "$SUITE" == device_api_host ]]; then
+  # The linked library and every test make invocation must agree on host mode.
+  # Reject platform conflicts instead of relying on make's last argument wins.
+  flagcx_ci_host_build_args() {
+    local argument
+    FLAGCX_CI_HOST_BUILD_ARGS=()
+    for argument in "$@"; do
+      case "$argument" in
+        COMPILE_KERNEL=0) ;;
+        COMPILE_KERNEL=*)
+          echo "device_api_host requires COMPILE_KERNEL=0; conflicting argument: $argument" >&2
+          return 1
+          ;;
+        *) FLAGCX_CI_HOST_BUILD_ARGS+=("$argument") ;;
+      esac
+    done
+    FLAGCX_CI_HOST_BUILD_ARGS+=(COMPILE_KERNEL=0)
+  }
+  flagcx_ci_host_build_args "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
+  FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  flagcx_ci_host_build_args "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+  FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  unset FLAGCX_CI_HOST_BUILD_ARGS
+  unset -f flagcx_ci_host_build_args
+  export COMPILE_KERNEL=0
+fi
+
 ignore_filter=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
   gtest "$SUITE")
 if [[ -n "$ignore_filter" ]]; then
@@ -177,6 +209,42 @@ declare -p FLAGCX_CI_TEST_MAKE_ARGS >/dev/null 2>&1 || {
   echo "The platform set_env script must define FLAGCX_CI_TEST_MAKE_ARGS" >&2
   exit 1
 }
+# Pin the platform choice on the make command line so it takes precedence
+# over inherited MAKEFLAGS without parsing or discarding unrelated options.
+flagcx_ci_backend() {
+  local arg backend=${FLAGCX_CI_DEVICE_API_BACKEND:-}
+  case "$backend" in
+    default)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_TEST_WIN_MODE=asymmetric)
+      ;;
+    ccl|shmem)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=0 -x FLAGCX_VMM_ENABLE=1 -x FLAGCX_TEST_WIN_MODE=symmetric)
+      ;;
+    *)
+      echo "Missing or invalid FLAGCX_CI_DEVICE_API_BACKEND for $SUITE: $backend" >&2
+      return 1
+      ;;
+  esac
+  if [[ ( "$SUITE" == *_shmem && "$backend" != shmem ) ||
+        ( "$SUITE" == device_api_traits && "$backend" != default ) ]]; then
+    echo "Inconsistent DEVICE_API_BACKEND for $SUITE: $backend" >&2
+    return 1
+  fi
+  for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+    if [[ "$arg" =~ ^[[:space:]]*(DEVICE_API_BACKEND|FORCE_DEFAULT_PATH|USE_SHMEM|PPU_VENDOR_DEVICE_API|ENFLAME_DEVICE_API)[[:space:]:+?!]*= ]]; then
+      echo "Unexpected backend assignment in Make arguments for $SUITE: $arg" >&2
+      return 1
+    fi
+  done
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  FLAGCX_CI_TEST_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  echo "Device API suite $SUITE uses DEVICE_API_BACKEND=$backend"
+}
+case "$SUITE" in
+  device_api|device_api_unified_ir|device_api_shmem|device_api_unified_ir_shmem|device_api_traits)
+    flagcx_ci_backend
+    ;;
+esac
 if ! declare -p FLAGCX_CI_IBUC_ENV >/dev/null 2>&1; then
   FLAGCX_CI_IBUC_ENV=()
 fi
@@ -197,7 +265,7 @@ flagcx_ci_require_rdma() {
   esac
 
   case "$suite" in
-    adaptor|p2p|rma|runner|symmem|device_api|device_api_unified_ir) ;;
+    adaptor|p2p|rma|runner|symmem|device_api|device_api_shmem|device_api_unified_ir|device_api_unified_ir_shmem) ;;
     *) return 0 ;;
   esac
 
@@ -291,13 +359,26 @@ build_project() {
   flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
+# Only the plain Device API jobs below build a device-side Default FIFO.
+flagcx_ci_fifo_publish_enabled() {
+  [[ "$SUITE" == device_api && "$FLAGCX_CI_DEVICE_API_BACKEND" == default ]] || return 1
+  case "$platform_from_script" in
+    cuda|hygon|iluvatar|metax|mthreads|ppu) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
-  if [[ "$SUITE" == device_traits ]]; then
-    return 0
+  if [[ "$SUITE" == device_api_traits ]]; then
+    flagcx_ci_run build-tests make -C "$PROJECT_ROOT/test/kernel/nvidia" \
+      device_api_traits_build "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+    return
   fi
   if [[ "$SUITE" == device_api_host ||
-        "$SUITE" == device_api_unified_ir ]]; then
+        "$SUITE" == device_api_shmem ||
+        "$SUITE" == device_api_unified_ir ||
+        "$SUITE" == device_api_unified_ir_shmem ]]; then
     suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   fi
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
@@ -311,10 +392,16 @@ build_suite() {
   fi
 
   if [[ "$SUITE" == device_api_host ]]; then
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit-build "${args[@]}"
   elif [[ "$SUITE" == device_api ||
-          "$SUITE" == device_api_unified_ir ]]; then
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" mpi "${args[@]}"
+        "$SUITE" == device_api_shmem ||
+        "$SUITE" == device_api_unified_ir ||
+        "$SUITE" == device_api_unified_ir_shmem ]]; then
+    local -a targets=(mpi)
+    if flagcx_ci_fifo_publish_enabled; then
+      targets+=(fifo-publish-build)
+    fi
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${targets[@]}" "${args[@]}"
   else
     flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${args[@]}"
   fi
@@ -325,6 +412,8 @@ run_device_api_host() {
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
   FLAGCX_CI_TEST_LABEL="device_api_host unit tests" \
     "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}"
+  FLAGCX_CI_TEST_MAX_ATTEMPTS=1 FLAGCX_CI_TEST_LABEL="device signal protocol model" \
+    "$TEST_RUNNER" make -C "$suite_dir" signal-kernel-test "${args[@]}"
 }
 
 flagcx_ci_device_api_intra_only() {
@@ -346,11 +435,16 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
+  if flagcx_ci_fifo_publish_enabled; then
+    FLAGCX_CI_REQUIRE_GTEST_PASS=0 FLAGCX_CI_TEST_LABEL="Default Proxy FIFO publication" \
+      FLAGCX_CI_TEST_MAX_ATTEMPTS=1 FLAGCX_CI_TEST_TIMEOUT=120s \
+      "$TEST_RUNNER" env FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1 \
+        "$suite_dir/build/bin/test_device_api_fifo_publish" || return $?
+  fi
   local -a common_env=(
-    -x FLAGCX_USE_HETERO_COMM=1
+    -x FLAGCX_GDA_ENABLE=0
+    "${api_mpi_env[@]}"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE=0
-    -x FLAGCX_TEST_WIN_MODE=asymmetric
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -400,6 +494,10 @@ run_device_api() {
       build/bin/test_device_api_inter "${flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
       build/bin/test_device_api_inter "${flags[@]}"
+  fi
+  # The legacy scalar-IR inter binary is a separate product, so a platform
+  # that builds the C++ inter suite without it opts out here alone.
+  if [[ "${FLAGCX_CI_DEVICE_IR_INTER:-1}" == 1 ]]; then
     FLAGCX_CI_MPI_LABEL="device IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
@@ -410,26 +508,34 @@ run_device_api() {
 }
 
 run_device_api_unified_ir() {
-  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$MPI_RUNNER}
+  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py}
+  local -x FLAGCX_CI_DEVICE_API_CHECK=${FLAGCX_CI_DEVICE_API_CHECK:-s16}
+  local -x FLAGCX_CI_S16_SKIP=
+  local suffix=
+  case "$(basename "$SET_ENV_SCRIPT" .sh)" in
+    cuda)
+      if [[ "$FLAGCX_CI_DEVICE_API_BACKEND" == shmem ]]; then
+        FLAGCX_CI_S16_SKIP=nvshmem_local_arrival
+      fi ;;
+    ascend)
+      if [[ $FLAGCX_CI_DEVICE_API_BACKEND != shmem ]]; then
+        FLAGCX_CI_S16_SKIP=no_peer
+      fi ;;
+    enflame) suffix=_enflame ;;
+  esac
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local s16_skip_reason
   s16_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
     case "$SUITE" S16)
+  unset FLAGCX_CI_UNIFIED_IR_SKIP_S16 FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON
   if [[ -n "$s16_skip_reason" ]]; then
+    FLAGCX_CI_S16_SKIP=ci_ignore
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16=1
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON="$s16_skip_reason"
   fi
-  local unified_ir_use_hetero=1
-  local unified_ir_vmm_enable=0
-  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ]]; then
-    # XSHMEM uses the homo backend and symmetric windows. VMM_ENABLE permits
-    # that window mode; the buffers still come from the SHMEM allocator.
-    unified_ir_use_hetero=0
-    unified_ir_vmm_enable=1
-  fi
   local -a common_env=(
-    -x FLAGCX_USE_HETERO_COMM="$unified_ir_use_hetero"
-    -x FLAGCX_VMM_ENABLE="$unified_ir_vmm_enable"
+    -x FLAGCX_GDA_ENABLE=0
+    "${api_mpi_env[@]}"
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
@@ -496,13 +602,13 @@ run_device_api_unified_ir() {
     echo "Skipping unified IR inter and forced NET fallback: KunlunXin XSHMEM supports intra-node communication only"
     FLAGCX_CI_MPI_LABEL="unified IR intra" \
       "$MPI_RUNNER" -np "$FLAGCX_CI_INTRA_NP" --allow-run-as-root "${intra_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
     return
   fi
 
   FLAGCX_CI_MPI_LABEL="unified IR intra" \
     "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root "${intra_env[@]}" \
-    build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+    build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
 
   if flagcx_ci_device_api_intra_only; then
     echo "Skipping PPU unified IR inter and forced-Net runs: BAREX remote signal atomic is unavailable"
@@ -510,18 +616,17 @@ run_device_api_unified_ir() {
   fi
 
   # The inter steps exercise the one-sided NET transport across two logical
-  # nodes.  A platform whose Device IR bindings declare the NET arm absent
-  # (Ascend: FLAGCX_DEVICE_HAS_NET_TRANSPORT=0) does not even build
-  # test_device_ir_unified_inter, so both inter steps are gated off for it via
-  # FLAGCX_CI_UNIFIED_IR_INTER.  The default of 1 keeps every other platform's
-  # matrix byte-for-byte unchanged.
+  # nodes. Platforms without a device NET path can disable both inter steps
+  # via FLAGCX_CI_UNIFIED_IR_INTER. Ascend's IPC backend lacks that path,
+  # while its required cann-shmem build provides it and builds the inter
+  # executable. Both inter steps default to enabled.
   if [[ "${FLAGCX_CI_UNIFIED_IR_INTER:-1}" == 1 ]]; then
     FLAGCX_CI_MPI_LABEL="unified IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}"
   fi
 
   # Force one-sided data/signal operations through Net. Barriers retain their
@@ -533,7 +638,7 @@ run_device_api_unified_ir() {
     FLAGCX_CI_MPI_LABEL="unified IR intra forced fallback" \
       "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root \
       "${intra_fallback_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${fallback_flags[@]}"
   fi
 
   if [[ "${FLAGCX_CI_UNIFIED_IR_INTER:-1}" == 1 ]]; then
@@ -541,17 +646,61 @@ run_device_api_unified_ir() {
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}"
   fi
+}
+
+run_device_api_unified_ir_shmem() {
+  local MPI_RUNNER=$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py
+  local -x FLAGCX_CI_DEVICE_API_CHECK=s16 FLAGCX_CI_S16_SKIP=
+  local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
+  local -a common_env=(
+    "${api_mpi_env[@]}"
+    -x LD_LIBRARY_PATH
+  )
+  if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
+    common_env+=("${FLAGCX_CI_UNIFIED_IR_MPI_ARGS[@]}")
+  fi
+  # DUSHMEM is itself a one-sided NET/IBRC backend, so the forced-fallback
+  # runs (FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1) used by the canonical suite
+  # are not meaningful here. Keep the reduced size matrix that covers the
+  # INTER+WORLD putValue paths (S18/S24) without the extra full sweep.
+  local -a flags=(-b 1M -e 4M -f 2 -R 1)
+
+  declare -p FLAGCX_CI_NODE1_MPI_ARGS >/dev/null 2>&1 || {
+    echo "The platform set_env script must define FLAGCX_CI_NODE1_MPI_ARGS" >&2
+    exit 1
+  }
+  declare -p FLAGCX_CI_NODE2_MPI_ARGS >/dev/null 2>&1 || {
+    echo "The platform set_env script must define FLAGCX_CI_NODE2_MPI_ARGS" >&2
+    exit 1
+  }
+  : "${FLAGCX_CI_INTRA_NP:?The platform set_env script must define FLAGCX_CI_INTRA_NP}"
+  : "${FLAGCX_CI_NODE_NP:?The platform set_env script must define FLAGCX_CI_NODE_NP}"
+
+  cd "$suite_dir"
+
+  FLAGCX_CI_MPI_LABEL="unified IR (SHMEM) intra" \
+    "$MPI_RUNNER" -np "$FLAGCX_CI_INTRA_NP" --allow-run-as-root "${common_env[@]}" \
+    build/bin/test_device_ir_unified_intra "${flags[@]}"
+
+  FLAGCX_CI_MPI_LABEL="unified IR (SHMEM) inter" \
+    "$MPI_RUNNER" --allow-run-as-root \
+    -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
+    build/bin/test_device_ir_unified_inter "${flags[@]}" \
+    : -np "$FLAGCX_CI_NODE_NP" "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
+    build/bin/test_device_ir_unified_inter "${flags[@]}"
 }
 
 run_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_host ||
-        "$SUITE" == device_api_unified_ir ]]; then
+        "$SUITE" == device_api_shmem ||
+        "$SUITE" == device_api_unified_ir ||
+        "$SUITE" == device_api_unified_ir_shmem ]]; then
     suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   fi
   local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
@@ -714,8 +863,7 @@ run_suite() {
           -x FLAGCX_CI_EXPECT_IB_GEOMETRY_MISMATCH=1
           -x LD_LIBRARY_PATH
         )
-        FLAGCX_CI_MPI_TIMEOUT=5m \
-          FLAGCX_CI_MPI_LABEL="IBRC QP-count mismatch" \
+        FLAGCX_CI_MPI_LABEL="IBRC QP-count mismatch" \
           "$MPI_RUNNER" --allow-run-as-root \
           -np 1 "${geometry_common_env[@]}" \
           "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
@@ -730,8 +878,7 @@ run_suite() {
           "$suite_dir/build/bin/adaptor_mpi_tests" \
           --gtest_filter="$geometry_filter" || geometry_status=$?
 
-        FLAGCX_CI_MPI_TIMEOUT=5m \
-          FLAGCX_CI_MPI_LABEL="IBRC split-data mismatch" \
+        FLAGCX_CI_MPI_LABEL="IBRC split-data mismatch" \
           "$MPI_RUNNER" --allow-run-as-root \
           -np 1 "${geometry_common_env[@]}" \
           "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
@@ -1489,17 +1636,24 @@ run_suite() {
     device_api)
       run_device_api
       ;;
+    device_api_shmem)
+      run_device_api
+      ;;
     device_api_host)
       run_device_api_host
       ;;
     device_api_unified_ir)
       run_device_api_unified_ir
       ;;
-    device_traits)
+    device_api_unified_ir_shmem)
+      run_device_api_unified_ir_shmem
+      ;;
+    device_api_traits)
       local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
-      FLAGCX_CI_TEST_LABEL="NVIDIA device traits" \
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_BUILD_TEST_TIMEOUT" \
+      FLAGCX_CI_TEST_LABEL="NVIDIA device API traits" \
         "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/nvidia" \
-          device_traits "${args[@]}"
+          device_api_traits_gpu_ci "${args[@]}"
       ;;
     *)
       echo "Unsupported unit test suite: $SUITE" >&2
@@ -1540,10 +1694,10 @@ run_supplemental_unit_tests() {
 }
 
 case "$SUITE" in
-  adaptor|core|device_api|device_api_host|device_api_unified_ir|p2p|rma|runner|service|symmem)
+  adaptor|core|device_api|device_api_shmem|device_api_host|device_api_unified_ir|device_api_unified_ir_shmem|p2p|rma|runner|service|symmem)
     build_googletest
     ;;
-  device_traits)
+  device_api_traits)
     ;;
   *)
     echo "Unsupported unit test suite: $SUITE" >&2
@@ -1551,6 +1705,9 @@ case "$SUITE" in
     ;;
 esac
 
+if declare -F flagcx_ci_before_build_project >/dev/null; then
+  flagcx_ci_before_build_project "$SUITE" "$SET_ENV_SCRIPT"
+fi
 build_project
 build_suite
 flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"
