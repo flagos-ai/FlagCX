@@ -112,8 +112,9 @@ if sys.argv[0].endswith("timeout_helper.py") and sys.argv[1:2] == ["launch"]:
         # the payload has started, including a silent isolated retry.
         inject = """
 set -T
-cancel_after_exec() {
-  if [[ $BASHPID == $$ && $BASH_COMMAND == 'read -r checked_at '* && $attempt == "$TARGET" ]]; then
+# Bash 4.3 loses BASH_SOURCE in a DEBUG trap that calls a function.
+trap '
+  if [[ $BASHPID == $$ && $BASH_COMMAND == "read -r checked_at "* && $attempt == "$TARGET" ]]; then
     trap - DEBUG
     for ((i=0; i<500; i++)); do
       [[ -e ran ]] && break
@@ -121,8 +122,7 @@ cancel_after_exec() {
     done
     kill -TERM "$BASHPID"
   fi
-}
-trap cancel_after_exec DEBUG
+' DEBUG
 source "$@"
 """
         payload = """
