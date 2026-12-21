@@ -1,12 +1,18 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
 import unittest
 
 import yaml
+
+if __package__:
+    from .test_iluvatar_runner_ci import timeout_wrapper_unsupported
+else:
+    from test_iluvatar_runner_ci import timeout_wrapper_unsupported
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -520,6 +526,12 @@ class CiMatrixRoutingTest(unittest.TestCase):
 
 
 class CiRetryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            raise unittest.SkipTest(reason)
+
     def run_wrapper(self, command, *, timeout="5s"):
         env = os.environ.copy()
         env.update(
@@ -639,6 +651,269 @@ class CiRetryTest(unittest.TestCase):
             self.assertEqual(len(logs), 2)
             self.assertEqual({log.read_text().strip() for log in logs},
                              {"first invocation", "second invocation"})
+
+    def test_cancellation_before_child_pid_registration(self):
+        # Deliver signals to the parent in the fork-to-assignment window.
+        # Capturing both pipes also checks that no writer keeps tee alive.
+        # Inline DEBUG handlers keep BASH_SOURCE intact on Bash 4.3.
+        inject = """
+set -T
+trap '
+  if [[ "$BASHPID" == "$$" && "$BASH_COMMAND" == "$POINT" ]]; then
+    trap - DEBUG
+    echo "$!" > child.pid
+    kill -"$FIRST" "$BASHPID"
+    kill -"$SECOND" "$BASHPID"
+  fi
+' DEBUG
+source "$@"
+if [[ "$POINT" == flagcx_ci_child_pid* ]]; then
+  trap 'flagcx_ci_cancel_child 130' INT
+  trap 'flagcx_ci_cancel_child 143' TERM
+  flagcx_ci_run_interruptible sleep 8
+fi
+"""
+        for role in ("mode", "log", "watchdog", "active", "diagnostic", "flagcx_ci_child"):
+            script = TIMEOUT_SCRIPT
+            args = ["sleep", "8"]
+            if role == "flagcx_ci_child":
+                script = script.with_name("timeouts.sh")
+            if role == "mode":
+                script = script.with_name("run_perf_modes.sh")
+                args = ["unused"]
+            for first, second, code in (("TERM", "INT", 143), ("INT", "TERM", 130)):
+                with self.subTest(role=role, first=first), tempfile.TemporaryDirectory() as tmp:
+                    env = dict(os.environ, POINT=role + "_pid=$!", FIRST=first, SECOND=second,
+                               FLAGCX_CI_PLATFORM="cuda", FLAGCX_CI_LOG_DIR=tmp,
+                               FLAGCX_CI_TEST_TIMEOUT="12s", FLAGCX_CI_TEST_KILL_AFTER="0.3s",
+                               FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="auto", FLAGCX_CI_TEST_MAX_ATTEMPTS="2")
+                    proc = subprocess.Popen(["bash", "-c", inject, "bash", str(script), *args],
+                                            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, start_new_session=True)
+                    try:
+                        out, err = proc.communicate(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.communicate(timeout=10)
+                        raise
+                    self.assertEqual(proc.returncode, code, out + err)
+                    self.assertNotIn("retrying once", err)
+                    self.assertNotIn("PERF PLAN ERROR", err)
+                    pid = int((Path(tmp) / "child.pid").read_text())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    def test_cancellation_during_launcher_startup(self):
+        for sig, grace in ((signal.SIGTERM, "1s"), (signal.SIGINT, "0.3s"), (signal.SIGINT, "5s")):
+            with self.subTest(sig=sig, grace=grace), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # Pause before exec of GNU timeout, while the launcher still
+                # shares the wrapper's group. Also exercise the KILL fallback.
+                (root / "sitecustomize.py").write_text("""import os, signal, sys, time
+if sys.argv[0] == "-c" and "DURATION" in sys.argv:
+    if os.path.exists("ignore-term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open("ready", "w") as stream:
+        print(os.getpid(), file=stream)
+    time.sleep(1.5)
+""")
+                if sig == signal.SIGINT:
+                    (root / "ignore-term").touch()
+                env = dict(os.environ, PYTHONPATH=tmp, FLAGCX_CI_LOG_DIR=tmp,
+                           FLAGCX_CI_TEST_TIMEOUT="10s", FLAGCX_CI_TEST_KILL_AFTER=grace,
+                           FLAGCX_CI_TEST_MAX_ATTEMPTS="2")
+                process = subprocess.Popen(
+                    ["bash", str(TIMEOUT_SCRIPT), "touch", "ran"], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                try:
+                    ready = root / "ready"
+                    deadline = time.monotonic() + 5
+                    while not (ready.exists() and ready.stat().st_size) and time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            self.fail(process.communicate(timeout=5)[1])
+                        time.sleep(0.01)
+                    pid = int(ready.read_text())
+                    process.send_signal(sig)
+                    stdout, stderr = process.communicate(timeout=6)
+                    self.assertEqual(process.returncode, 128 + sig, stdout + stderr)
+                    self.assertNotIn("retrying once", stderr)
+                    self.assertFalse((root / "ran").exists())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+
+    def test_bounded_log_drain_with_detached_writer(self):
+        # Double-fork so the writer is outside the workload's process tree.
+        payload = """
+import os, sys, time
+if not os.fork():
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    os.closerange(2 if sys.argv[1] == "keep" else 1, 2048)
+    with open("writer.pid", "w") as marker:
+        print(os.getpid(), file=marker)
+    time.sleep(15)
+    os._exit(0)
+os.wait()
+print("logged before cancellation", flush=True)
+if sys.argv[2] == "active":
+    time.sleep(12)
+"""
+        # Observe the exact wait being interrupted, including after the
+        # wrapper has already closed its own copy of the pipe writer.
+        observe = """
+set -T
+trap '
+  if [[ "$BASHPID" == "$$" && "$BASH_COMMAND" == "$POINT" &&
+        ( "$POINT" != *flagcx_ci_child_pid* || -z "$log_fd" ) ]]; then
+    trap - DEBUG
+    echo "$log_pid" > tee.pid
+  fi
+' DEBUG
+source "$@"
+"""
+        for phase, writer in (("active", "close"), ("active", "keep"), ("log", "keep")):
+            # None lets the watchdog expire without an external signal.
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if phase == "active" and writer == "keep":
+                signals.append(None)
+            for sig in signals:
+                with self.subTest(phase=phase, writer=writer, sig=sig), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    point = 'wait "$active_pid"' if phase == "active" else 'wait "$flagcx_ci_child_pid"'
+                    env = dict(os.environ, POINT=point, FLAGCX_CI_LOG_DIR=tmp,
+                               FLAGCX_CI_TEST_TIMEOUT="20s", FLAGCX_CI_TEST_MAX_ATTEMPTS="2",
+                               FLAGCX_CI_TEST_KILL_AFTER="0.4s" if writer == "keep" else "8s",
+                               FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off")
+                    if sig is None:
+                        env.update(FLAGCX_CI_TEST_TIMEOUT="2s", FLAGCX_CI_TEST_MAX_ATTEMPTS="1",
+                                   FLAGCX_CI_ATTEMPT_CONTEXT="detached-writer")
+                    proc = subprocess.Popen(
+                        ["bash", "-c", observe, "bash", str(TIMEOUT_SCRIPT),
+                         "python3", "-c", payload, writer, phase], cwd=tmp, env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                    detached, tee = root / "writer.pid", root / "tee.pid"
+                    try:
+                        deadline = time.monotonic() + 6
+                        while time.monotonic() < deadline:
+                            if (all(p.exists() and p.stat().st_size for p in (detached, tee))
+                                    and any("logged before" in p.read_text() for p in root.glob("*/attempt-1.log"))):
+                                break
+                            time.sleep(0.02)
+                        else:
+                            self.fail("workload did not reach the expected wait")
+                        if sig is not None:
+                            proc.send_signal(sig)
+                            if writer == "keep":
+                                time.sleep(0.08)
+                                proc.send_signal(signal.SIGINT if sig == signal.SIGTERM else signal.SIGTERM)
+                        out, err = proc.communicate(timeout=6)
+                        self.assertEqual(proc.returncode, 124 if sig is None else 128 + sig, out + err)
+                        self.assertNotIn("retrying once", err)
+                        logs = list(root.glob("*/attempt-*.log"))
+                        self.assertEqual(len(logs), 1)
+                        self.assertIn("logged before cancellation", logs[0].read_text())
+                        marker = logs[0].with_name("timeout-expired-1.log")
+                        if sig is None:
+                            self.assertEqual(marker.read_text(), logs[0].with_name("timeout.log").read_text())
+                        else:
+                            self.assertFalse(marker.exists())
+                        os.kill(int(detached.read_text()), 0)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(tee.read_text()), 0)
+                    finally:
+                        if detached.exists() and detached.stat().st_size:
+                            try:
+                                os.kill(int(detached.read_text()), signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+
+    def test_log_writers_after_command_exit(self):
+        payload = """
+import os, sys, time
+if not os.fork():
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    # Close only the standard streams. A leaked duplicate of stdout
+    # would still prevent tee from receiving EOF.
+    if sys.argv[1] == "closed":
+        os.close(1)
+    os.close(2)
+    with open("writer.pid", "w") as f:
+        print(os.getpid(), file=f)
+    time.sleep(12)
+    os._exit(0)
+os.wait()
+while not os.path.exists("writer.pid"):
+    time.sleep(0.01)
+print("before exit", flush=True)
+sys.exit(int(sys.argv[2]))
+"""
+        for writer, code in (("closed", 0), ("open", 0), ("open", 7), ("open", 124), ("open", 137)):
+            with self.subTest(writer=writer, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT="3s",
+                           FLAGCX_CI_TEST_KILL_AFTER="0.4s", FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off")
+                try:
+                    proc = subprocess.run(["bash", str(TIMEOUT_SCRIPT), "python3", "-c", payload, writer, str(code)],
+                                          env=env, cwd=tmp, capture_output=True, text=True, timeout=7)
+                    self.assertEqual(proc.returncode, code or int(writer == "open"), proc.stderr)
+                    self.assertEqual("log drain failed" in proc.stderr, writer == "open")
+                    self.assertIn("before exit", next(root.glob("*/attempt-1.log")).read_text())
+                    self.assertFalse(list(root.rglob("timeout-expired-*.log")))
+                finally:
+                    pid = root / "writer.pid"
+                    if pid.exists() and pid.stat().st_size:
+                        try:
+                            os.kill(int(pid.read_text()), signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+
+    def test_failure_hook_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hook = root / "hook.sh"
+            hook.write_text('kill -TERM "$WRAPPER_PID"\nsleep 2\ntouch finished\n')
+            env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT="8s",
+                       FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_TEST_KILL_AFTER="0.3s",
+                       FLAGCX_CI_ATTEMPT_FAILURE_HOOK=str(hook))
+            proc = subprocess.run(["bash", "-c", 'export WRAPPER_PID=$$; exec bash "$@"',
+                                   "wrapper", str(TIMEOUT_SCRIPT), "bash", "-c", "exit 7"],
+                                  env=env, cwd=tmp, capture_output=True, text=True, timeout=7)
+            self.assertEqual(proc.returncode, 143, proc.stderr)
+            self.assertFalse((root / "finished").exists())
+            self.assertNotIn("retrying once", proc.stderr)
+
+    def test_failure_hook_stops_retry_on_lost_rdma(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = Path(tmp) / "hook.sh"
+            hook.write_text('echo "attempt=$2 status=$3"\nexit 86\n')
+            env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_MAX_ATTEMPTS="2",
+                       FLAGCX_CI_ATTEMPT_FAILURE_HOOK=str(hook))
+            proc = subprocess.run(["bash", str(TIMEOUT_SCRIPT), "bash", "-c", "exit 7"],
+                                  env=env, capture_output=True, text=True, timeout=7)
+            self.assertEqual(proc.returncode, 7, proc.stderr)
+            self.assertIn("attempt=1 status=7", proc.stdout)
+            self.assertIn("RDMA devices disappeared", proc.stderr)
+            self.assertNotIn("retrying once", proc.stderr)
+
+    def test_normal_completion_drains_large_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT="10s",
+                       FLAGCX_CI_TEST_KILL_AFTER="0.01s")
+            result = subprocess.run(
+                ["bash", str(TIMEOUT_SCRIPT), "python3", "-c", 'print("x" * 1048576)'],
+                env=env, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(next(Path(tmp).glob("*/attempt-1.log")).read_bytes(), b"x" * 1048576 + b"\n")
 
     def test_cancellation_stops_workload_without_retrying(self):
         with tempfile.TemporaryDirectory() as temporary:

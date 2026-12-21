@@ -2,8 +2,10 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -74,7 +76,15 @@ if os.getenv('TEST_XML_MODE') == 'fail':
     sys.exit(7)
 '''.replace("report.removeprefix('xml:')", "report[4:]"))
             binary.chmod(0o755)
-            command = ["bash", str(ROOT / ".github/scripts/ci/run_mpi_with_timeout.sh"),
+            scripts = ROOT / ".github/scripts/ci"
+            if mode == "cancel-check":
+                for name in ("run_mpi_with_timeout.sh", "timeouts.sh", "run_with_timeout.sh", "run_gtest_rank_xml.sh"):
+                    (root / name).symlink_to(scripts / name)
+                (root / "check_required_gtests.py").write_text(
+                    "import os, signal, time\nos.kill(os.getppid(), signal.SIGTERM)\n"
+                    "time.sleep(2)\nprint('validator finished')\n")
+                scripts = root
+            command = ["bash", str(scripts / "run_mpi_with_timeout.sh"),
                        "-np", "4" if experimental else "2", str(binary), "--gtest_filter=" + selected]
             if strict_umask:
                 command = ["bash", "-c", 'umask 077; exec "$@"', "bash"] + command
@@ -113,6 +123,58 @@ if os.getenv('TEST_XML_MODE') == 'fail':
                     elif mode == "missing":
                         self.assertFalse((second / "rank-1.xml").exists())
             return result
+
+    def test_cancel_xml_runner_reaps_launcher_without_retry(self):
+        for experimental in (False, True):
+            for sig, group in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGTERM, True)):
+                with self.subTest(experimental=experimental, sig=sig, group=group), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    launcher = root / "mpirun"
+                    launcher.write_text("""#!/bin/bash
+echo $$ >> calls
+sleep 2
+exit 7
+""")
+                    launcher.chmod(0o755)
+                    name = "runner_unirunner_experimental_mpi_tests" if experimental else "runner_mpi_tests"
+                    case = "AllGatherInsideGroup" if experimental else "FinalizeThenDestroy"
+                    env = dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_MPIRUN=str(launcher),
+                               FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_MPI_KILL_AFTER="0.5s",
+                               FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="off", GTEST_FILTER="*")
+                    proc = subprocess.Popen(
+                        ["bash", str(ROOT / ".github/scripts/ci/run_mpi_with_timeout.sh"),
+                         "-np", "4", name, "--gtest_filter=FlagCXCollTest." + case],
+                        env=env, cwd=tmp, start_new_session=True, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True)
+                    calls = root / "calls"
+                    try:
+                        deadline = time.monotonic() + 6
+                        while not (calls.exists() and calls.stat().st_size):
+                            if proc.poll() is not None or time.monotonic() > deadline:
+                                self.fail("MPI launcher did not start")
+                            time.sleep(0.02)
+                        if group:
+                            os.killpg(proc.pid, sig)
+                        else:
+                            proc.send_signal(sig)
+                        output, _ = proc.communicate(timeout=7)
+                        self.assertEqual(proc.returncode, 128 + sig, output)
+                        self.assertNotIn("retrying once", output)
+                        self.assertNotIn("expected 4 runner-", output)
+                        self.assertNotIn("passed on retry", output)
+                        self.assertEqual(len(calls.read_text().splitlines()), 1)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(calls.read_text()), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate(timeout=6)
+
+    def test_cancel_xml_check_suppresses_retry_success_and_publishes_permissions(self):
+        result = self.run_wrapper("cancel-check", selected="FlagCXCollTest.FinalizeThenDestroy",
+                                  experimental=True, retry=True, strict_umask=True)
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertNotIn("validator finished", result.stdout)
 
     def test_retry_checks_only_last_attempt_xml(self):
         for experimental in (True, False):
