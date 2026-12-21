@@ -70,7 +70,10 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     (REPO_ROOT / ".github/workflows" / filename).read_text()
                 )
                 job = workflow["jobs"][job_name]
-                self.assertIn("kunlunxin_ci_image", job["container"]["image"])
+                if workload == "torch-api":
+                    self.assertEqual(job["container"]["image"], "${{ matrix.image }}")
+                else:
+                    self.assertIn("kunlunxin_ci_image", job["container"]["image"])
                 self.assertIn("kunlunxin_container_options", job["container"]["options"])
                 commands = "\n".join(step.get("run", "") for step in job["steps"])
                 self.assertIn(f"run_hardware_workload.sh kunlunxin {workload}", commands)
@@ -378,7 +381,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("mpirun -np 8", perf_workflow)
         self.assertNotIn("-n 8", device_makefile)
         self.assertNotIn("-n 4 $(INTER_ENV)", device_makefile)
-        self.assertIn("--nproc_per_node 4", torch_script)
+        self.assertIn('local_torchrun "$PYTHON_BIN" 4', torch_script)
         # Inter-node ranks default to 2 per logical node; the Ascend shmem
         # delivery overrides INTER_NP to 4 for its 2x4 world, so the assert
         # follows the variable instead of the old hard-coded count.
@@ -1421,7 +1424,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ascend_command,
         )
         self.assertIn("ascend torch-api", torch_workflow)
-        self.assertIn("import torch, torch_npu", ascend_handler)
+        self.assertIn('torch_runtime_preflight.py" --adaptor ascend', ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
                       ascend_handler)
         self.assertIn('export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1', ascend_handler)
@@ -1472,11 +1475,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"ruby .github/scripts/ci/load_platform_config.rb {platform}",
                         workflow,
                     )
-                    self.assertIn(
-                        f"FLAGCX_CI_IMAGE: "
-                        f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
-                        workflow,
-                    )
+                    if workload == "perf":
+                        self.assertIn(
+                            f"FLAGCX_CI_IMAGE: ${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                            workflow,
+                        )
+                    else:
+                        job = yaml.safe_load(workflow)["jobs"][f"torch-api-test-{platform}"]
+                        image = next(step["env"]["FLAGCX_CI_IMAGE"] for step in job["steps"]
+                                     if "FLAGCX_CI_IMAGE" in step.get("env", {}))
+                        self.assertEqual(image, "${{ matrix.image }}")
+                        self.assertIn(f"outputs.{platform}_torch_matrix", job["strategy"]["matrix"])
                     self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "
