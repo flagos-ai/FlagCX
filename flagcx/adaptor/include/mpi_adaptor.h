@@ -182,20 +182,8 @@ inline flagcxMpiContext::flagcxMpiContext(int rank, int nranks,
     return;
   }
 
+  // mpiAdaptorCommInitRank already validated the caller's mapping.
   mpiComm_ = MPI_COMM_WORLD;
-  ownsComm_ = false;
-
-  int mpi_rank, mpi_size;
-  MPI_Comm_rank(mpiComm_, &mpi_rank);
-  MPI_Comm_size(mpiComm_, &mpi_size);
-
-  if (rank_ != mpi_rank || size_ != mpi_size) {
-    printf("Warning: Context parameters (%d/%d) differ from MPI (%d/%d), using "
-           "MPI values\n",
-           rank_, size_, mpi_rank, mpi_size);
-    rank_ = mpi_rank;
-    size_ = mpi_size;
-  }
   isValid_ = true;
 }
 

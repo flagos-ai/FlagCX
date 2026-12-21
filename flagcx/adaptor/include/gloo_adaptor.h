@@ -5,6 +5,7 @@
 #include "check.h"
 #include "comm.h"
 #include "flagcx.h"
+#include "host_staging_buffer.h"
 #include "utils.h"
 
 #include "gloo/algorithm.h"
@@ -36,15 +37,13 @@
 #include <vector>
 
 using bufferPtr = std::unique_ptr<::gloo::transport::UnboundBuffer>;
-struct stagedBuffer {
-  size_t offset = 0;
-  size_t size = 0;
+struct glooStagedBuffer {
+  hostStagedBuffer staging{};
   int cnt = 0;
-  void *buffer = nullptr;
   bufferPtr unboundBuffer;
 };
-using glooBufferList = std::vector<std::unique_ptr<stagedBuffer>>;
-typedef stagedBuffer *stagedBuffer_t;
+using glooBufferList = std::vector<std::unique_ptr<glooStagedBuffer>>;
+using stagedBuffer_t = glooStagedBuffer *;
 
 #define GENERATE_GLOO_TYPES(type, func, args...)                               \
   switch (type) {                                                              \
@@ -141,86 +140,17 @@ void setOutput(O &opts, void *ptr, std::vector<int64_t> vec) {
   opts.setOutput(static_cast<T *>(ptr), vec);
 }
 
-struct MaxLengthData {
-  unsigned long maxLength;
-};
-
 class flagcxGlooContext : public ::gloo::Context {
 public:
   glooBufferList sendBuffers, recvBuffers;
+  hostStagingCursor sendCursor, recvCursor;
   std::map<int, uint32_t> sendTags, recvTags;
 
-  flagcxGlooContext(int rank, int nranks, struct bootstrapState *bootstrap)
-      : ::gloo::Context(rank, nranks) {
-    bootstrap_ = bootstrap;
-  }
+  flagcxGlooContext(int rank, int nranks) : ::gloo::Context(rank, nranks) {}
 
-  ~flagcxGlooContext() {}
-
-  void connectFullMesh(std::shared_ptr<::gloo::transport::Device> &dev) {
-    unsigned long maxLength = 0;
-    std::vector<std::vector<char>> addresses(size);
-    auto transportContext = dev->createContext(rank, size);
-    // transportContext->setTimeout(getTimeout());
-
-    for (int i = 0; i < size; i++) {
-      if (i == rank)
-        continue;
-
-      auto &pair = transportContext->createPair(i);
-
-      // Store address for pair for this rank
-      auto address = pair->address().bytes();
-      maxLength = std::max(maxLength, address.size());
-      addresses[i] = std::move(address);
-    }
-
-    // bootstrap allgather to get max length
-    MaxLengthData *maxLengthData;
-    flagcxCalloc(&maxLengthData, size);
-    maxLengthData[rank].maxLength = maxLength;
-    bootstrapCollAllGather(bootstrap_, (void *)maxLengthData,
-                           sizeof(MaxLengthData));
-    bootstrapCollBarrier(bootstrap_, rank, size, 0);
-    for (int i = 0; i < size; ++i) {
-      maxLength = std::max(maxLength, maxLengthData[i].maxLength);
-    }
-
-    // Prepare input and output
-    std::vector<char> addressData(size * size * maxLength);
-    for (int i = 0; i < size; ++i) {
-      if (i == rank) {
-        continue;
-      }
-
-      auto offset = (rank * size + i) * maxLength;
-      auto &address = addresses[i];
-      memcpy(addressData.data() + offset, address.data(), address.size());
-    }
-
-    // bootstrap allgather to get all addresses
-    bootstrapCollAllGather(bootstrap_, (void *)addressData.data(),
-                           size * maxLength);
-    bootstrapCollBarrier(bootstrap_, rank, size, 0);
-
-    // Connect every pair
-    for (int i = 0; i < size; ++i) {
-      if (i == rank) {
-        continue;
-      }
-
-      auto offset = (rank + i * size) * maxLength;
-      std::vector<char> address(maxLength);
-      memcpy(address.data(), addressData.data() + offset, maxLength);
-      transportContext->getPair(i)->connect(address);
-    }
-
-    device_ = dev;
-    transportContext_ = std::move(transportContext);
-  }
-
-public:
-  struct bootstrapState *bootstrap_;
+  static flagcxResult_t
+  connectFullMesh(std::shared_ptr<flagcxGlooContext> &context, int rank,
+                  int nranks, struct bootstrapState *bootstrap);
 };
 
 struct flagcxInnerDevComm {};

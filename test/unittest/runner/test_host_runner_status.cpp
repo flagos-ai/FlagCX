@@ -343,19 +343,12 @@ TEST_F(HostGroupStatus, DetachedGroupDoesNotCopyIntoTheNextGroup) {
   EXPECT_EQ(value, staged);
 }
 
-TEST_F(HostGroupStatus, NestedAndMixedGroupsCannotDetach) {
+TEST_F(HostGroupStatus, OnlyOuterCloseCanRequestDetachment) {
   comm.hostComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
   flagcxComm other{};
   other.commType = flagcxCommunicatorHybrid;
   other.hostComm = reinterpret_cast<flagcxInnerComm_t>(&other);
-  host.groupEnd = [] {
-    auto *wait = flagcxGroupWaitGet();
-    EXPECT_NE(wait, nullptr);
-    if (wait) {
-      EXPECT_EQ(wait->detachOwner, nullptr);
-    }
-    return flagcxSuccess;
-  };
+  host.groupEnd = [] { return flagcxSuccess; };
   ASSERT_EQ(flagcxGroupStart(&comm), flagcxSuccess);
   ASSERT_EQ(flagcxGroupStart(&other), flagcxSuccess);
   int value = 0;
@@ -364,8 +357,10 @@ TEST_F(HostGroupStatus, NestedAndMixedGroupsCannotDetach) {
   flagcxGroupWait wait{};
   auto *previous = flagcxGroupWaitBegin(&wait, UINT64_MAX);
   EXPECT_EQ(flagcxGroupEnd(&other), flagcxSuccess);
+  EXPECT_EQ(wait.detachOwner, nullptr);
   EXPECT_TRUE(flagcxGroupIsOpen());
   EXPECT_EQ(flagcxGroupEnd(&comm), flagcxSuccess);
+  EXPECT_EQ(wait.detachOwner, comm.hostComm);
   flagcxGroupWaitEnd(previous);
   EXPECT_FALSE(flagcxGroupIsOpen());
   EXPECT_EQ(value, staged);
@@ -513,11 +508,34 @@ TEST_F(HostRunnerStatus, FailedDrainQuarantinesStaging) {
   status = flagcxUnhandledDeviceError;
   auto stream = reinterpret_cast<flagcxStream_t>(&comm);
   EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, &comm, stream), status);
-  EXPECT_TRUE(comm.hostCopyStream);
+  EXPECT_EQ(comm.hostCopyStream, nullptr);
+  EXPECT_EQ(comm.hostCopyEvent, nullptr);
+  EXPECT_TRUE(comm.hostCopyUncertain);
   EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, &comm, stream),
             flagcxInvalidUsage);
   EXPECT_EQ(copies, 1);
   EXPECT_EQ(output, 0);
+
+  // Failure to record must never turn an unrecorded event into proof of
+  // completion, even when the event object itself was created successfully.
+  flagcxComm other{};
+  device.eventCreate = [](flagcxEvent_t *event, flagcxEventType_t) {
+    *event = reinterpret_cast<flagcxEvent_t>(&active->output);
+    return flagcxSuccess;
+  };
+  device.eventRecord = [](flagcxEvent_t, flagcxStream_t) {
+    return flagcxSystemError;
+  };
+  device.eventQuery = device.eventDestroy = [](flagcxEvent_t) {
+    ADD_FAILURE() << "Only Finalize may retire an unrecorded event";
+    return flagcxSuccess;
+  };
+  EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, &other, stream), status);
+  EXPECT_EQ(other.hostCopyStream, nullptr);
+  EXPECT_NE(other.hostCopyEvent, nullptr);
+  EXPECT_TRUE(other.hostCopyUncertain);
+  EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, &other, stream),
+            flagcxInvalidUsage);
 }
 
 TEST_F(HostRunnerStatus, MissingHostResultNeverTriggersCopyBack) {

@@ -747,6 +747,17 @@ flagcxResult_t flagcxGroupStart(flagcxComm_t comm);
  * Submit the operations batched since flagcxGroupStart. This does not
  * guarantee device completion; dependent stream operations must be submitted
  * after flagcxGroupEnd.
+ *
+ * For HostRunner, keep the communicators, buffers and stream wrappers alive
+ * through the outermost close. A failed transport wait or copy drain can
+ * leave that group open. Retry a pending close on the opening thread with
+ * the original communicator, without resubmitting operations or starting a
+ * new group. A successful drain does not undo an earlier operation error.
+ *
+ * An isolated transport failure can instead close the group and still
+ * return flagcxRemoteError. The error alone does not distinguish these
+ * cases. Do not blindly repeat GroupEnd or release resources while device
+ * access is uncertain.
  */
 flagcxResult_t flagcxGroupEnd(flagcxComm_t comm);
 

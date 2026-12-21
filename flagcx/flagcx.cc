@@ -40,8 +40,15 @@
 flagcxRegPool globalRegPool;
 
 // Public groups can route directly to a native SDK without a hetero group.
-// Only nesting is tracked here; no work records or completion events are owned.
 static __thread int flagcxNativeGroupDepth = 0;
+
+// Keep the Host API boundary through copy-back retries, even if the transport
+// has already closed. A surrounding device group owns a separate boundary.
+struct flagcxHostGroupBoundary {
+  flagcxComm_t owner;
+  int depth;
+};
+static __thread struct flagcxHostGroupBoundary hostBoundary;
 
 static __thread struct flagcxGroupWait *groupWait = NULL;
 
@@ -58,6 +65,7 @@ struct flagcxGroupWait *flagcxGroupWaitBegin(struct flagcxGroupWait *wait,
   wait->detachOwner = NULL;
   wait->groupDetached = false;
   wait->isolationOnly = false;
+  wait->outerOwnerMatched = false;
   groupWait = wait;
   return previous;
 }
@@ -3982,6 +3990,34 @@ static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
   return result;
 }
 
+static flagcxResult_t flagcxCommInitHost(flagcxComm_t comm) {
+  flagcxResult_t properties = flagcxSuccess;
+  if (!flagcxParamTopoDetectionDisable()) {
+    properties = comm->heteroComm->netAdaptor->getProperties(
+        comm->heteroComm->netDev, bootstrapGetNetProperties());
+  }
+  auto agree = [comm](flagcxResult_t local) {
+    flagcxResult_t common = local;
+    auto status = flagcxConvergeBootstrapStatus(comm, local, &common);
+    return status == flagcxSuccess ? common : status;
+  };
+#ifdef USE_GLOO_ADAPTOR
+  // All peers must be ready before any of them enters the mesh exchanges.
+  auto ready = agree(properties);
+  if (ready != flagcxSuccess)
+    return ready;
+#elif defined(USE_BOOTSTRAP_ADAPTOR)
+  // Bootstrap only creates a local wrapper. Join the same exit agreement.
+  if (properties != flagcxSuccess)
+    return agree(properties);
+#endif
+  // MPI startup must include even ranks with a local topology error.
+  flagcxInnerUniqueId hostCommId = {};
+  auto local = cclAdaptors[flagcxCCLAdaptorHost]->commInitRank(
+      &comm->hostComm, comm->nranks, &hostCommId, comm->rank, comm->bootstrap);
+  return agree(properties == flagcxSuccess ? local : properties);
+}
+
 static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
                                                  flagcxUniqueId_t commId,
                                                  int rank) {
@@ -4027,6 +4063,8 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
   (*comm)->localRankToRank = NULL;
   (*comm)->hostComm = NULL;
   (*comm)->hostCopyStream = nullptr;
+  (*comm)->hostCopyEvent = nullptr;
+  (*comm)->hostCopyUncertain = false;
   (*comm)->hostPendingCopies = 0;
   (*comm)->homoComm = NULL;
   (*comm)->heteroComm = NULL;
@@ -4314,15 +4352,17 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
     (*comm)->heteroComm->ipcTable = (*comm)->ipcTable;
     (*comm)->heteroComm->ipcTableSize = (*comm)->ipcTableCapacity;
 
-    // Init host cclAdaptor
-    if (useHostComm() || (*comm)->hasSingleRankHomoComm) {
-      if (!flagcxParamTopoDetectionDisable()) {
-        FLAGCXCHECK((*comm)->heteroComm->netAdaptor->getProperties(
-            (*comm)->heteroComm->netDev, bootstrapGetNetProperties()));
+    // UniRunner takes precedence over both explicit Host selection and the
+    // single-rank fallback. Its subgroups need not match MPI_COMM_WORLD.
+    if (!useHeteroComm() && (useHostComm() || (*comm)->hasSingleRankHomoComm)) {
+      auto hostResult = flagcxCommInitHost(*comm);
+      if (hostResult != flagcxSuccess) {
+        // Native owners, including a locally successful host communicator,
+        // remain attached for the existing initialization rollback path.
+        free(clusterInterRankData);
+        free(vendorData);
+        return hostResult;
       }
-      flagcxInnerUniqueId hostCommId = {};
-      FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->commInitRank(
-          &(*comm)->hostComm, nranks, &hostCommId, rank, state));
     }
   }
 
@@ -4914,14 +4954,21 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
     case 0: {
       if (comm->hostPendingCopies)
         return flagcxInProgress;
-      // Only a failed HostRunner stream drain reaches teardown with DMA
-      // outstanding. The caller's stream wrapper may already be gone.
-      if (comm->hostCopyStream) {
-        auto status = deviceAdaptor->deviceSynchronize();
+      // The caller may already have released its stream wrapper. Only a
+      // recorded event on that stream can confirm the failed copy drained.
+      if (comm->hostCopyEvent) {
+        if (!comm->hostCopyUncertain) {
+          auto status = deviceAdaptor->eventQuery(comm->hostCopyEvent);
+          if (status != flagcxSuccess)
+            return status;
+        }
+        auto status = deviceAdaptor->eventDestroy(comm->hostCopyEvent);
         if (status != flagcxSuccess)
           return status;
-        comm->hostCopyStream = nullptr;
+        comm->hostCopyEvent = nullptr;
       }
+      if (comm->hostCopyUncertain || comm->hostCopyStream)
+        return flagcxUnhandledDeviceError;
       flagcxResult_t cleanupStatus =
           (flagcxGroupDrainRejected(comm->heteroComm));
       FLAGCXCHECK(cleanupStatus);
@@ -6092,8 +6139,11 @@ flagcxResult_t flagcxGroupStart(flagcxComm_t comm) {
     INFO(FLAGCX_COLL,
          "flagcxGroupStart: comm is NULL, delegating to homo runner directly");
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupStart(), result, exit);
-  if (result == flagcxSuccess && native)
+  if (result == flagcxSuccess && native) {
     ++flagcxNativeGroupDepth;
+    if (runnerIndex == flagcxHostRunner && ++hostBoundary.depth == 1)
+      hostBoundary.owner = comm;
+  }
 exit:
   return result;
 }
@@ -6103,8 +6153,11 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   int runnerIndex = flagcxGroupRunnerIndex(comm);
   bool native =
       runnerIndex == flagcxHomoRunner || runnerIndex == flagcxHostRunner;
-  if (native) {
-    if (flagcxNativeGroupDepth == 0)
+  if (runnerIndex == flagcxHostRunner) {
+    if (!hostBoundary.depth)
+      return flagcxInvalidUsage;
+  } else if (runnerIndex == flagcxHomoRunner) {
+    if (flagcxNativeGroupDepth == hostBoundary.depth)
       return flagcxInvalidUsage;
   } else if (flagcxGetGroupDepth() == 0) {
     return flagcxInvalidUsage;
@@ -6115,8 +6168,7 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   struct flagcxGroupWait localWait;
   struct flagcxGroupWait *wait =
       runnerIndex == flagcxHostRunner ? flagcxGroupWaitGet() : NULL;
-  bool outerHost = runnerIndex == flagcxHostRunner &&
-                   flagcxNativeGroupDepth == 1 && !flagcxGetGroupDepth();
+  bool outerHost = runnerIndex == flagcxHostRunner && hostBoundary.depth == 1;
   if (outerHost && !wait) {
     wait = &localWait;
     flagcxGroupWaitBegin(wait, UINT64_MAX);
@@ -6124,15 +6176,21 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   }
   if (wait) {
     wait->groupDetached = false;
-    wait->detachOwner = outerHost ? comm->hostComm : NULL;
+    wait->outerOwnerMatched = outerHost && comm == hostBoundary.owner;
+    wait->detachOwner = wait->outerOwnerMatched ? comm->hostComm : NULL;
   }
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupEnd(), result, exit);
 exit:
   // A failed HostRunner close normally remains retryable. Only a fully
   // isolated group consumes the boundary while returning an error.
   if (native && (runnerIndex != flagcxHostRunner || result == flagcxSuccess ||
-                 (wait && wait->groupDetached)))
+                 (wait && wait->groupDetached))) {
     --flagcxNativeGroupDepth;
+    if (runnerIndex == flagcxHostRunner && --hostBoundary.depth == 0)
+      hostBoundary.owner = NULL;
+  }
+  if (wait)
+    wait->outerOwnerMatched = false;
   if (wait == &localWait)
     flagcxGroupWaitEnd(NULL);
   return result;

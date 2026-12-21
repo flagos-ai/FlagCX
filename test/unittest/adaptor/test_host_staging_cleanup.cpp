@@ -4,6 +4,7 @@
 #include "flagcx_ccl_adaptor.h"
 #include "global_comm.h"
 #include "group_runner.h"
+#include "host_staging_buffer.h"
 #include "utils.h"
 #include <algorithm>
 #include <chrono>
@@ -26,6 +27,9 @@ struct hostStagingPool;
 }
 
 namespace HostCleanupProbe {
+struct TransportError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 static std::set<void *> backing, wrappers;
 static int contextsFreed, wrappersFreed, nativeFreed;
 static void *allocateBacking(size_t size) {
@@ -79,6 +83,17 @@ struct Device {
   }
 };
 static Device device;
+static flagcxDeviceAdaptor stagingDevice = [] {
+  flagcxDeviceAdaptor mock{};
+  mock.deviceMalloc = [](void **p, size_t size, flagcxMemType_t type,
+                         flagcxStream_t stream) {
+    return device.deviceMalloc(p, size, type, stream);
+  };
+  mock.deviceFree = [](void *p, flagcxMemType_t type, flagcxStream_t stream) {
+    return device.deviceFree(p, type, stream);
+  };
+  return mock;
+}();
 struct NativeBuffer {
   void *allocation;
   int sends = 0, receives = 0;
@@ -103,29 +118,32 @@ struct NativeBuffer {
     tag = value;
   }
   int waits = 0, throwAt = 0;
-  bool interrupted = false;
+  bool interrupted = false, disconnected = false;
   std::chrono::milliseconds lastTimeout{0}, delay{0};
   bool wait(std::chrono::milliseconds timeout) {
     lastTimeout = timeout;
     if (delay.count())
       std::this_thread::sleep_for(delay);
-    if (++waits == throwAt)
+    ++waits;
+    if (disconnected)
+      throw TransportError("peer disconnected");
+    if (waits == throwAt)
       throw std::runtime_error("injected Gloo wait failure");
     return !interrupted;
   }
   bool waitSend(std::chrono::milliseconds timeout) { return wait(timeout); }
   bool waitRecv(std::chrono::milliseconds timeout) { return wait(timeout); }
 };
-struct stagedBuffer {
-  size_t offset = 0, size = 0;
+struct glooStagedBuffer {
+  hostStagedBuffer staging{};
   int cnt = 0;
-  void *buffer = nullptr;
   std::unique_ptr<NativeBuffer> unboundBuffer;
 };
-using glooBufferList = StagingList<std::unique_ptr<stagedBuffer>>;
+using glooBufferList = StagingList<std::unique_ptr<glooStagedBuffer>>;
 struct Context {
   MpiStagingContract::hostStagingPool *staging = nullptr;
   glooBufferList sendBuffers, recvBuffers;
+  hostStagingCursor sendCursor, recvCursor;
   std::map<int, uint32_t> sendTags, recvTags;
   bool failAfterRegistration = false;
   bool failRegistration = false;
@@ -157,24 +175,22 @@ static Owner *makeOwner() {
 namespace MpiStagingContract {
 using flagcxInnerComm = HostCleanupProbe::Owner;
 using flagcxInnerComm_t = HostCleanupProbe::Owner *;
-static auto *deviceAdaptor = &HostCleanupProbe::device;
-struct stagedBuffer {
-  size_t offset, size;
-  void *buffer;
-};
-using stagedBuffer_t = stagedBuffer *;
-using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
+static auto *deviceAdaptor = &HostCleanupProbe::stagingDevice;
+using hostStagingList = HostCleanupProbe::StagingList<hostStagedBuffer *>;
 static void free(void *p) { HostCleanupProbe::release(p); }
 #include "adaptor-contracts/mpi_staging.h"
 } // namespace MpiStagingContract
 
 namespace GlooStagingContract {
+namespace gloo {
+using IoException = HostCleanupProbe::TransportError;
+} // namespace gloo
 using flagcxInnerComm = HostCleanupProbe::Owner;
 using flagcxInnerComm_t = HostCleanupProbe::Owner *;
 static HostCleanupProbe::StagingList<flagcxInnerComm_t> groupParticipants;
-static auto *deviceAdaptor = &HostCleanupProbe::device;
-using stagedBuffer = HostCleanupProbe::stagedBuffer;
-using stagedBuffer_t = stagedBuffer *;
+static auto *deviceAdaptor = &HostCleanupProbe::stagingDevice;
+using glooStagedBuffer = HostCleanupProbe::glooStagedBuffer;
+using stagedBuffer_t = glooStagedBuffer *;
 using glooBufferList = HostCleanupProbe::glooBufferList;
 static int groupDepth;
 static constexpr std::chrono::milliseconds flagcxGlooDefaultTimeout(10);
@@ -234,6 +250,18 @@ protected:
     EXPECT_EQ(destroy(a), flagcxSuccess);
     EXPECT_EQ(stage(b, &again, 64, 0), flagcxSuccess);
     EXPECT_EQ(again, bSend);
+
+    // Increasing an ungrouped payload slightly should reuse the large block.
+    void *large = nullptr;
+    for (size_t i = 0; i < 32; ++i) {
+      ASSERT_EQ(
+          stage(b, &again, 9 * 1024 * 1024 + i * 4096, flagcxHostStageSend),
+          flagcxSuccess);
+      if (i == 0)
+        large = again;
+      EXPECT_EQ(again, large);
+    }
+    EXPECT_EQ(HostCleanupProbe::backing.size(), 3u);
     EXPECT_EQ(destroy(b), flagcxSuccess);
     EXPECT_EQ(HostCleanupProbe::contextsFreed, 2);
     EXPECT_EQ(HostCleanupProbe::wrappersFreed, 2);
@@ -257,7 +285,8 @@ TEST_F(HostStagingCleanup, GlooStagingAndRegistrationsFollowTheirOwner) {
   independentOwners(GlooStagingContract::glooAdaptorGetStagedBuffer,
                     GlooStagingContract::glooAdaptorCommFinalize,
                     GlooStagingContract::glooAdaptorCommDestroy);
-  EXPECT_EQ(HostCleanupProbe::nativeFreed, 4);
+  // Two send/recv pairs and one shared registration for the 32 large requests.
+  EXPECT_EQ(HostCleanupProbe::nativeFreed, 5);
 }
 // Exercise the public group boundary and HostRunner with the extracted Gloo
 // implementation. Only the device copies and native transport are simulated.
@@ -357,6 +386,29 @@ TEST_F(NativeGlooGroup, NativeWaitExceptionCanRetryWithoutDetaching) {
   EXPECT_EQ(value, 42);
   EXPECT_FALSE(flagcxGroupIsOpen());
   EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
+
+  // A owns the outer boundary, but only B has posted. Even B cannot detach
+  // the group in A's place. The matched retry must not wait on B again.
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  ASSERT_EQ(flagcxGroupStart(&b), flagcxSuccess);
+  value = -1;
+  ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &b, nullptr), flagcxSuccess);
+  auto &broken = *second->base->recvBuffers.front()->unboundBuffer;
+  broken.disconnected = true;
+  ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
+  EXPECT_EQ(flagcxGroupEnd(&b), flagcxRemoteError);
+  EXPECT_TRUE(flagcxGroupIsOpen());
+  EXPECT_FALSE(second->detached);
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_TRUE(second->detached);
+  EXPECT_EQ(broken.waits, 1);
+  EXPECT_EQ(b.hostPendingCopies, 0u);
+  EXPECT_EQ(value, -1);
+  ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
+  ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &a, nullptr), flagcxSuccess);
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxSuccess);
+  EXPECT_EQ(value, 42);
 }
 
 TEST_F(NativeGlooGroup, FailedReceiveCanDetachAfterSendCopyDrains) {
@@ -509,14 +561,63 @@ TEST_F(HostStagingCleanup, GlooOnlyDrainsParticipatingContexts) {
   // A sentinel in an idle context exposes both stray waits and offset resets.
   auto &idle = *b->base->recvBuffers.front();
   idle.cnt = 1;
-  idle.offset = 4;
+  idle.staging.offset = 4;
   ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
   ASSERT_EQ(glooAdaptorSend(send, 1, flagcxInt, 1, a, nullptr), flagcxSuccess);
   ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
   EXPECT_EQ(idle.unboundBuffer->waits, 0);
-  EXPECT_EQ(idle.offset, 4u);
+  EXPECT_EQ(idle.staging.offset, 4u);
   EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxInProgress);
   idle.cnt = 0;
+  // A typed collective may reuse the tail of the first receive block.
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  for (size_t bytes : {1, 4103}) {
+    ASSERT_EQ(glooAdaptorGetStagedBuffer(a, &recv, bytes, flagcxHostStageRecv),
+              flagcxSuccess);
+    ASSERT_EQ(glooAdaptorRecv(recv, bytes, flagcxUint8, 1, a, nullptr),
+              flagcxSuccess);
+  }
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(a, &recv, sizeof(double),
+                                       flagcxHostStageCollectiveOutput),
+            flagcxSuccess);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(recv) % alignof(double), 0u);
+  EXPECT_EQ(a->base->recvBuffers.front()->staging.offset, 1u);
+  EXPECT_EQ(glooAdaptorGetStagedBuffer(a, &recv, SIZE_MAX, flagcxHostStageRecv),
+            flagcxInvalidArgument);
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  constexpr size_t padding = hostStagingAlignment - 1;
+  constexpr size_t limit = hostStagingGrowthLimit;
+  size_t capacity = 0;
+  const hostStagingCursor cursor{};
+  ASSERT_EQ(hostStagingCapacity(cursor, limit, &capacity), flagcxSuccess);
+  EXPECT_EQ(capacity, limit + padding);
+  ASSERT_EQ(hostStagingCapacity(cursor, limit + 1, &capacity), flagcxSuccess);
+  EXPECT_EQ(capacity, 2 * limit + padding);
+  ASSERT_EQ(hostStagingCapacity(cursor, 2 * limit, &capacity), flagcxSuccess);
+  EXPECT_EQ(capacity, 2 * limit + padding);
+  ASSERT_EQ(hostStagingCapacity(cursor, SIZE_MAX - padding, &capacity),
+            flagcxSuccess);
+  EXPECT_EQ(capacity, SIZE_MAX);
+  EXPECT_EQ(hostStagingCapacity(cursor, SIZE_MAX, &capacity),
+            flagcxInvalidArgument);
+
+  // Repeated groups reuse the same registered slabs.
+  size_t blocks = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+    for (int i = 0; i < 1024; ++i) {
+      ASSERT_EQ(glooAdaptorGetStagedBuffer(a, &send, 4096, flagcxHostStageSend),
+                flagcxSuccess);
+      ASSERT_EQ(glooAdaptorSend(send, 4096, flagcxUint8, 1, a, nullptr),
+                flagcxSuccess);
+    }
+    ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+    if (pass == 0)
+      blocks = a->base->sendBuffers.size();
+    EXPECT_LE(blocks, 11u);
+    EXPECT_EQ(a->base->sendBuffers.size(), blocks);
+    EXPECT_EQ(a->base->sendCursor.index, 0u);
+  }
   EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
   EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
 }
@@ -608,8 +709,8 @@ TEST_F(HostStagingCleanup, GlooGroupRetriesOnlyUnconfirmedWaits) {
   EXPECT_EQ(out->cnt, 0);
   EXPECT_EQ(in->cnt, 1);
   EXPECT_EQ(sender->waits, 3);
-  EXPECT_EQ(out->offset, 2 * sizeof(int));
-  EXPECT_EQ(in->offset, 2 * sizeof(int));
+  EXPECT_EQ(out->staging.offset, hostStagingAlignment + sizeof(int));
+  EXPECT_EQ(in->staging.offset, hostStagingAlignment + sizeof(int));
   EXPECT_EQ(owner->base->sendTags.at(1), 2u);
   receiver->interrupted = true;
   for (int i = 0; i < 2; ++i) {
@@ -622,7 +723,7 @@ TEST_F(HostStagingCleanup, GlooGroupRetriesOnlyUnconfirmedWaits) {
   EXPECT_EQ(sender->waits, 3);
   EXPECT_EQ(receiver->waits, 5);
   EXPECT_EQ(groupDepth, 0);
-  EXPECT_EQ(in->offset + out->offset, 0u);
+  EXPECT_EQ(in->staging.offset + out->staging.offset, 0u);
   EXPECT_EQ(owner->base->sendTags.at(1), 2u);
   EXPECT_EQ(owner->base->recvTags.at(1), 2u);
   EXPECT_EQ(glooAdaptorGroupEnd(), flagcxInvalidUsage);
@@ -752,8 +853,8 @@ TEST_F(HostStagingCleanup, GlooFailedWaitDoesNotReenterAnotherGroup) {
     EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
     EXPECT_EQ(failed->unboundBuffer->waits, 1);
     EXPECT_EQ(failed->cnt, 1);
-    EXPECT_EQ(failed->offset, sizeof(int));
-    EXPECT_EQ(HostCleanupProbe::backing.count(failed->buffer), 1u);
+    EXPECT_EQ(failed->staging.offset, sizeof(int));
+    EXPECT_EQ(HostCleanupProbe::backing.count(failed->staging.buffer), 1u);
     // Only the fake transport can certify completion for fixture teardown.
     failed->cnt = 0;
     a->sendUncertain = a->recvUncertain = a->detached = false;
@@ -814,7 +915,7 @@ TEST_F(HostStagingCleanup, GlooIsolatesOnlyScopedFirstPostFailures) {
       EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
       EXPECT_EQ(failed->cnt, 0);
       EXPECT_EQ(failed->unboundBuffer->waits, 0);
-      EXPECT_EQ(HostCleanupProbe::backing.count(failed->buffer), 1u);
+      EXPECT_EQ(HostCleanupProbe::backing.count(failed->staging.buffer), 1u);
       // Only the fake transport can prove that no request is outstanding.
       a->sendUncertain = a->recvUncertain = a->detached = false;
       EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
@@ -866,8 +967,8 @@ TEST_F(HostStagingCleanup, GlooIsolatesAmbiguousPostsBeforeEitherWait) {
     for (auto *buff : {sender, receiver}) {
       EXPECT_EQ(buff->unboundBuffer->waits, 0);
       EXPECT_EQ(buff->cnt, 1);
-      EXPECT_EQ(buff->offset, sizeof(int));
-      EXPECT_EQ(HostCleanupProbe::backing.count(buff->buffer), 1u);
+      EXPECT_EQ(buff->staging.offset, sizeof(int));
+      EXPECT_EQ(HostCleanupProbe::backing.count(buff->staging.buffer), 1u);
     }
     // Only the fake transport can certify completion for fixture teardown.
     sender->cnt = receiver->cnt = 0;
@@ -876,7 +977,7 @@ TEST_F(HostStagingCleanup, GlooIsolatesAmbiguousPostsBeforeEitherWait) {
   }
 }
 
-TEST_F(HostStagingCleanup, GlooDoesNotDetachMixedOwners) {
+TEST_F(HostStagingCleanup, GlooIsolatesOnlyUnconfirmedParticipants) {
   using namespace GlooStagingContract;
   auto *a = HostCleanupProbe::makeOwner();
   auto *b = HostCleanupProbe::makeOwner();
@@ -891,15 +992,56 @@ TEST_F(HostStagingCleanup, GlooDoesNotDetachMixedOwners) {
   b->base->sendBuffers.at(0)->unboundBuffer->throwAt = 1;
   flagcxGroupWait scope{};
   auto *previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
-  scope.detachOwner = b;
+  scope.detachOwner = a;
   EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
   flagcxGroupWaitEnd(previous);
-  EXPECT_FALSE(scope.groupDetached);
-  EXPECT_EQ(groupDepth, 1);
-  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
-  b->sendUncertain = b->recvUncertain = false;
+  EXPECT_TRUE(scope.groupDetached);
+  EXPECT_EQ(groupDepth, 0);
+  EXPECT_TRUE(groupParticipants.empty());
+  EXPECT_FALSE(a->detached);
+  EXPECT_TRUE(b->detached);
+  EXPECT_EQ(a->base->sendBuffers.front()->staging.offset, 0u);
+  EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxRemoteError);
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  void *ptr = nullptr;
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(a, &ptr, sizeof(int), 0), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, a, nullptr), flagcxSuccess);
   ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  // A post failure can also leave another participant's sends pending.
+  auto *c = HostCleanupProbe::makeOwner(), *d = HostCleanupProbe::makeOwner();
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(a, &ptr, sizeof(int), 0), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, a, nullptr), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(c, &ptr, sizeof(int), 0), flagcxSuccess);
+  c->base->sendBuffers.front()->unboundBuffer->failSend = true;
+  EXPECT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, c, nullptr),
+            flagcxRemoteError);
+  previous = flagcxGroupWaitBegin(&scope, UINT64_MAX);
+  scope.isolationOnly = true;
+  scope.detachOwner = d;
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  EXPECT_FALSE(scope.groupDetached);
+  scope.detachOwner = a;
+  EXPECT_EQ(glooAdaptorGroupEnd(), flagcxRemoteError);
+  flagcxGroupWaitEnd(previous);
+  EXPECT_TRUE(scope.groupDetached);
+  EXPECT_TRUE(a->detached && c->detached);
+  EXPECT_EQ(a->base->sendBuffers.front()->cnt, 1);
+  EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxRemoteError);
+  ASSERT_EQ(glooAdaptorGroupStart(), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGetStagedBuffer(d, &ptr, sizeof(int), 0), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorSend(ptr, 1, flagcxInt, 1, d, nullptr), flagcxSuccess);
+  ASSERT_EQ(glooAdaptorGroupEnd(), flagcxSuccess);
+  EXPECT_EQ(glooAdaptorCommDestroy(d), flagcxSuccess);
+
+  // Only the fake transport can retire the quarantined requests.
+  a->base->sendBuffers.front()->cnt = 0;
+  a->sendUncertain = a->recvUncertain = false;
+  c->sendUncertain = c->recvUncertain = false;
+  EXPECT_EQ(glooAdaptorCommDestroy(c), flagcxSuccess);
   EXPECT_EQ(glooAdaptorCommDestroy(a), flagcxSuccess);
+  b->base->sendBuffers.front()->cnt = 0;
+  b->sendUncertain = b->recvUncertain = false;
   EXPECT_EQ(glooAdaptorCommDestroy(b), flagcxSuccess);
 }
 
@@ -1069,13 +1211,8 @@ struct flagcxInnerComm {
   struct hostStagingPool *staging;
 };
 using flagcxInnerComm_t = flagcxInnerComm *;
-static auto *deviceAdaptor = &HostCleanupProbe::device;
-struct stagedBuffer {
-  size_t offset, size;
-  void *buffer;
-};
-using stagedBuffer_t = stagedBuffer *;
-using hostStagingList = HostCleanupProbe::StagingList<stagedBuffer_t>;
+static auto *deviceAdaptor = &HostCleanupProbe::stagingDevice;
+using hostStagingList = HostCleanupProbe::StagingList<hostStagedBuffer *>;
 struct bootstrapCollState {
   int rank, nranks;
 };

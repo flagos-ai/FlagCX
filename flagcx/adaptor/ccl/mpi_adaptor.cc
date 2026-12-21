@@ -1,4 +1,5 @@
 #include "mpi_adaptor.h"
+#include <climits>
 #include <functional>
 
 #ifdef USE_MPI_ADAPTOR
@@ -67,8 +68,15 @@ flagcxResult_t mpiAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                       flagcxInnerUniqueId_t /*commId*/,
                                       int rank,
                                       struct bootstrapState *bootstrap) {
-  int initialized;
-  MPI_Initialized(&initialized);
+  if (!comm || nranks <= 0 || rank < 0 || rank >= nranks)
+    return flagcxInvalidArgument;
+
+  int initialized = 0, finalized = 0;
+  if (MPI_Initialized(&initialized) != MPI_SUCCESS ||
+      MPI_Finalized(&finalized) != MPI_SUCCESS)
+    return flagcxInternalError;
+  if (finalized)
+    return flagcxInvalidUsage;
 
   if (!initialized) {
     int provided;
@@ -82,24 +90,23 @@ flagcxResult_t mpiAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
     }
   }
 
-  int mpiRank, mpiSize;
-  MPI_Comm_rank(MPI_COMM_WORLD, &mpiRank);
-  MPI_Comm_size(MPI_COMM_WORLD, &mpiSize);
-
-  // validate parameters if bootstrap is provided
-  if (bootstrap != nullptr) {
-    if (rank != mpiRank || nranks != mpiSize) {
-      printf("Warning: Expected rank/size (%d/%d) differs from MPI (%d/%d), "
-             "using MPI values\n",
-             rank, nranks, mpiRank, mpiSize);
-    }
+  // HostRunner stages root buffers using FlagCX ranks. This adaptor uses
+  // MPI_COMM_WORLD directly, so neither ordering nor membership may differ.
+  int mpiRank = -1, mpiSize = 0;
+  if (MPI_Comm_rank(MPI_COMM_WORLD, &mpiRank) != MPI_SUCCESS ||
+      MPI_Comm_size(MPI_COMM_WORLD, &mpiSize) != MPI_SUCCESS)
+    return flagcxInternalError;
+  if (rank != mpiRank || nranks != mpiSize) {
+    WARN("FlagCX rank/size %d/%d does not match MPI_COMM_WORLD %d/%d", rank,
+         nranks, mpiRank, mpiSize);
+    return flagcxInvalidUsage;
   }
 
   if (*comm && (*comm)->base)
     return flagcxInvalidUsage;
   std::shared_ptr<flagcxMpiContext> context;
   try {
-    context = std::make_shared<flagcxMpiContext>(mpiRank, mpiSize, bootstrap);
+    context = std::make_shared<flagcxMpiContext>(rank, nranks, bootstrap);
   } catch (const std::bad_alloc &) {
     return flagcxSystemError;
   }
@@ -312,10 +319,14 @@ flagcxResult_t mpiAdaptorAlltoAllv(const void *sendbuff, size_t *sendcounts,
   std::vector<int> mpiSdispls(size), mpiRdispls(size);
 
   for (int i = 0; i < size; i++) {
+    if (sendcounts[i] > INT_MAX || recvcounts[i] > INT_MAX ||
+        (sendcounts[i] && sdispls[i] > INT_MAX) ||
+        (recvcounts[i] && rdispls[i] > INT_MAX))
+      return flagcxInvalidArgument;
     mpiSendcounts[i] = static_cast<int>(sendcounts[i]);
     mpiRecvcounts[i] = static_cast<int>(recvcounts[i]);
-    mpiSdispls[i] = static_cast<int>(sdispls[i]);
-    mpiRdispls[i] = static_cast<int>(rdispls[i]);
+    mpiSdispls[i] = sendcounts[i] ? static_cast<int>(sdispls[i]) : 0;
+    mpiRdispls[i] = recvcounts[i] ? static_cast<int>(rdispls[i]) : 0;
   }
 
   int result =

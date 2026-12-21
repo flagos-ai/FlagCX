@@ -3,6 +3,7 @@
  ************************************************************************/
 
 #include "runner.h"
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <exception>
@@ -90,11 +91,11 @@ struct hostGroupState {
       participants.pop_back();
   }
 
-  bool canDetach(const void *owner) const {
+  bool canDetach() const {
     if (depth != 1 || nextReceive)
       return false;
     for (auto comm : participants)
-      if (comm && (comm->hostComm != owner || comm->hostCopyStream))
+      if (comm && comm->hostCopyStream)
         return false;
     return true;
   }
@@ -127,6 +128,33 @@ struct hostGroupState {
 };
 
 static hostGroupState hostGroup;
+
+static bool hostSubmissionBlocked(flagcxComm_t comm) {
+  return hostGroup.closing || comm->hostCopyStream || comm->hostCopyEvent ||
+         comm->hostCopyUncertain;
+}
+
+// The caller still owns the stream here. Grouped copies can retry the drain
+// in GroupEnd. For an ungrouped failure, retain only an event on that stream.
+static flagcxResult_t hostFinishCopy(flagcxComm_t comm, flagcxResult_t status) {
+  auto drained = hostDrain(comm);
+  if (drained != flagcxSuccess && !hostGroup.depth) {
+    auto stream = comm->hostCopyStream;
+    comm->hostCopyStream = nullptr;
+    comm->hostCopyUncertain = true;
+    flagcxEvent_t event = nullptr;
+    if (deviceAdaptor->eventCreate && deviceAdaptor->eventRecord &&
+        deviceAdaptor->eventQuery && deviceAdaptor->eventDestroy &&
+        deviceAdaptor->eventCreate(&event, flagcxEventDisableTiming) ==
+            flagcxSuccess &&
+        event) {
+      comm->hostCopyEvent = event;
+      comm->hostCopyUncertain =
+          deviceAdaptor->eventRecord(event, stream) != flagcxSuccess;
+    }
+  }
+  return status == flagcxSuccess ? drained : status;
+}
 
 // Reserve once before a transfer can enqueue DMA, including packed spans.
 // A failed drain leaves the owner pinned for the outer GroupEnd to retry.
@@ -163,8 +191,7 @@ static flagcxResult_t hostCopy(flagcxComm_t comm, flagcxStream_t stream,
   hostCopyReservation reservation;
   HOST_CHECK(reservation.reserve(comm, stream, size));
   auto status = hostEnqueue(comm, stream, dst, src, size, kind);
-  auto drained = hostDrain(comm);
-  return status == flagcxSuccess ? drained : status;
+  return hostFinishCopy(comm, status);
 }
 
 // Reserve queue capacity before the transport can accept a request. Both a
@@ -235,7 +262,7 @@ flagcxResult_t hostRunnerReduce(const void *sendbuff, void *recvbuff,
                                 size_t count, flagcxDataType_t datatype,
                                 flagcxRedOp_t op, int root, flagcxComm_t comm,
                                 flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -275,7 +302,7 @@ flagcxResult_t hostRunnerGather(const void *sendbuff, void *recvbuff,
                                 size_t count, flagcxDataType_t datatype,
                                 int root, flagcxComm_t comm,
                                 flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -317,7 +344,7 @@ flagcxResult_t hostRunnerScatter(const void *sendbuff, void *recvbuff,
                                  size_t count, flagcxDataType_t datatype,
                                  int root, flagcxComm_t comm,
                                  flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -359,7 +386,7 @@ flagcxResult_t hostRunnerBroadcast(const void *sendbuff, void *recvbuff,
                                    size_t count, flagcxDataType_t datatype,
                                    int root, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -403,7 +430,7 @@ flagcxResult_t hostRunnerAllReduce(const void *sendbuff, void *recvbuff,
                                    size_t count, flagcxDataType_t datatype,
                                    flagcxRedOp_t op, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -442,7 +469,7 @@ flagcxResult_t hostRunnerReduceScatter(const void *sendbuff, void *recvbuff,
                                        flagcxDataType_t datatype,
                                        flagcxRedOp_t op, flagcxComm_t comm,
                                        flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -480,7 +507,7 @@ flagcxResult_t hostRunnerReduceScatter(const void *sendbuff, void *recvbuff,
 flagcxResult_t hostRunnerAllGather(const void *sendbuff, void *recvbuff,
                                    size_t sendcount, flagcxDataType_t datatype,
                                    flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -518,7 +545,7 @@ flagcxResult_t hostRunnerAllGather(const void *sendbuff, void *recvbuff,
 flagcxResult_t hostRunnerAlltoAll(const void *sendbuff, void *recvbuff,
                                   size_t count, flagcxDataType_t datatype,
                                   flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -553,8 +580,8 @@ flagcxResult_t hostRunnerAlltoAll(const void *sendbuff, void *recvbuff,
   return flagcxSuccess;
 }
 
-// Gloo consumes packed buffers and ignores displacements. Give all host
-// transports the same packed layout, preserving holes on the device.
+// Gloo requires rank order. MPI and Bootstrap can address slices of a
+// shared send span and can pack sparse layouts in device address order.
 struct hostLayout {
   struct hostSpan {
     size_t deviceOffset, packedOffset, bytes;
@@ -563,37 +590,88 @@ struct hostLayout {
   std::vector<hostSpan> spans;
   size_t bytes = 0;
 
+  // Inputs have already been checked in elements. Only the DMA spans use
+  // byte offsets. An overlapping send reuses the previous span's prefix.
+  void append(int peer, size_t offset, size_t count, size_t width,
+              size_t overlap = 0) {
+    offsets[peer] = bytes / width - overlap;
+    const size_t extra = (count > overlap ? count - overlap : 0) * width;
+    if (!spans.empty() && spans.back().deviceOffset + spans.back().bytes ==
+                              (offset + overlap) * width)
+      spans.back().bytes += extra;
+    else
+      spans.push_back({offset * width, bytes, extra});
+    bytes += extra;
+  }
+
   flagcxResult_t build(const void *base, const size_t *counts,
-                       const size_t *displs, size_t width, int ranks) {
-    if (!counts || !displs || !width)
+                       const size_t *displs, size_t width, int ranks,
+                       bool send) {
+    if (!counts || !displs || !width || ranks <= 0)
       return flagcxInvalidArgument;
+#if defined(USE_GLOO_ADAPTOR)
+    const size_t maxCount = INT64_MAX, maxOffset = SIZE_MAX;
+    send = false; // Gloo ignores both displacement arrays.
+#elif defined(USE_MPI_ADAPTOR)
+    const size_t maxCount = INT_MAX, maxOffset = INT_MAX;
+#else
+    const size_t maxCount = INT_MAX / width, maxOffset = SIZE_MAX;
+#endif
     const size_t available =
         (UINTPTR_MAX - reinterpret_cast<uintptr_t>(base)) / width;
-    size_t packed = 0;
     try {
       offsets.resize(ranks);
+      bool fits = true, checkOverlap = false;
+      size_t end = 0;
       for (int i = 0; i < ranks; ++i) {
         const size_t count = counts[i];
         if (!count)
           continue; // Even the displacement can be undefined.
         const size_t offset = displs[i];
         if (!base || offset > available || count > available - offset ||
-            count > INT_MAX / width || packed > INT_MAX ||
-            count > SIZE_MAX / width - packed)
+            count > maxCount)
           return flagcxInvalidArgument;
-        offsets[i] = packed;
-        if (!spans.empty() &&
-            spans.back().deviceOffset + spans.back().bytes == offset * width)
-          spans.back().bytes += count * width;
-        else
-          spans.push_back({offset * width, packed * width, count * width});
-        packed += count;
+        checkOverlap |= send && offset < end;
+        end = offset + count;
+        fits = fits && bytes / width <= maxOffset &&
+               count <= (SIZE_MAX - bytes) / width;
+        if (fits)
+          append(i, offset, count, width);
       }
+      if (fits && !checkOverlap)
+        return flagcxSuccess;
+#ifdef USE_GLOO_ADAPTOR
+      return flagcxInvalidArgument;
+#else
+      std::vector<int> peers;
+      for (int i = 0; i < ranks; ++i)
+        if (counts[i])
+          peers.push_back(i);
+      std::sort(peers.begin(), peers.end(),
+                [&](int a, int b) { return displs[a] < displs[b]; });
+
+      // Removing holes cannot increase a device displacement. Keep the
+      // original rank order when it already fits and saves just as much.
+      hostLayout compact;
+      compact.offsets.resize(ranks);
+      end = 0;
+      for (int i : peers) {
+        const size_t offset = displs[i];
+        if (!send && offset < end)
+          return flagcxInvalidArgument;
+        const size_t overlap = offset < end ? end - offset : 0;
+        compact.append(i, offset, counts[i], width, overlap);
+        if (compact.offsets[i] > maxOffset)
+          return fits ? flagcxSuccess : flagcxInvalidArgument;
+        end = std::max(end, offset + counts[i]);
+      }
+      if (!fits || compact.bytes < bytes)
+        *this = std::move(compact);
+      return flagcxSuccess;
+#endif
     } catch (const std::bad_alloc &) {
       return flagcxSystemError;
     }
-    bytes = packed * width;
-    return flagcxSuccess;
   }
 
   flagcxResult_t transfer(flagcxComm_t comm, flagcxStream_t stream, void *host,
@@ -610,8 +688,7 @@ struct hostLayout {
       if (status != flagcxSuccess)
         break;
     }
-    auto drained = hostDrain(comm);
-    return status == flagcxSuccess ? drained : status;
+    return hostFinishCopy(comm, status);
   }
 };
 
@@ -620,7 +697,7 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
                                    size_t *recvcounts, size_t *rdispls,
                                    flagcxDataType_t datatype, flagcxComm_t comm,
                                    flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -631,8 +708,10 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
     return flagcxInvalidArgument;
   const auto width = getFlagcxDataTypeSize(datatype);
   hostLayout send, recv;
-  HOST_CHECK(send.build(sendbuff, sendcounts, sdispls, width, comm->nranks));
-  HOST_CHECK(recv.build(recvbuff, recvcounts, rdispls, width, comm->nranks));
+  HOST_CHECK(
+      send.build(sendbuff, sendcounts, sdispls, width, comm->nranks, true));
+  HOST_CHECK(
+      recv.build(recvbuff, recvcounts, rdispls, width, comm->nranks, false));
 
   HOST_CHECK(hostCollectiveBuffers(comm, &buffIn, send.bytes, &buffOut,
                                    recv.bytes, timers));
@@ -663,7 +742,7 @@ flagcxResult_t hostRunnerAlltoAllv(const void *sendbuff, size_t *sendcounts,
 flagcxResult_t hostRunnerSend(const void *sendbuff, size_t count,
                               flagcxDataType_t datatype, int peer,
                               flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -703,7 +782,7 @@ flagcxResult_t hostRunnerSend(const void *sendbuff, size_t count,
 flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
                               flagcxDataType_t datatype, int peer,
                               flagcxComm_t comm, flagcxStream_t stream) {
-  if (hostGroup.closing || comm->hostCopyStream)
+  if (hostSubmissionBlocked(comm))
     return flagcxInvalidUsage;
   uint64_t timers[TIMERS_COLL_COUNT] = {0};
   timers[TIMER_COLL_TOTAL] = clockNano();
@@ -782,7 +861,7 @@ flagcxResult_t hostGroupState::close() {
     // Check before transport close: once detached we must be able to retire
     // every reservation without allocating, waiting or touching device data.
     struct flagcxGroupWait *wait = flagcxGroupWaitGet();
-    if (wait && wait->detachOwner && !canDetach(wait->detachOwner))
+    if (wait && wait->detachOwner && !canDetach())
       wait->detachOwner = nullptr;
     auto status = cclAdaptors[flagcxCCLAdaptorHost]->groupEnd();
     if (wait && wait->groupDetached) {

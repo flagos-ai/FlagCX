@@ -16,11 +16,13 @@
 struct flagcxGroupWait {
   uint64_t deadlineNs;
   bool timedOut;
-  // Only the outer HostRunner close may isolate this single host owner.
+  // HostRunner clears this authorization while a DMA drain is pending.
   const void *detachOwner;
   bool groupDetached;
   // Native closes may isolate failed posts but keep retryable wait errors.
   bool isolationOnly;
+  // The outer Host caller may own the group without posting any P2P.
+  bool outerOwnerMatched;
 };
 
 #ifdef __cplusplus

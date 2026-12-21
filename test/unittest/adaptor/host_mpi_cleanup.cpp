@@ -50,6 +50,15 @@ TEST(HostMpiCleanup, EmptyAndStagedOwnersDestroyIndependently) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &size);
   flagcxInnerComm_t empty = nullptr, a = nullptr, b = nullptr;
+  EXPECT_EQ(mpiAdaptor.commInitRank(&empty, size + 1, nullptr, rank, nullptr),
+            flagcxInvalidUsage);
+  ASSERT_EQ(empty, nullptr);
+  if (size > 1) {
+    EXPECT_EQ(mpiAdaptor.commInitRank(&empty, size, nullptr, (rank + 1) % size,
+                                      nullptr),
+              flagcxInvalidUsage);
+    ASSERT_EQ(empty, nullptr);
+  }
   ASSERT_EQ(mpiAdaptor.commInitRank(&empty, size, nullptr, rank, nullptr),
             flagcxSuccess);
   ASSERT_EQ(mpiAdaptor.commFinalize(empty), flagcxSuccess);

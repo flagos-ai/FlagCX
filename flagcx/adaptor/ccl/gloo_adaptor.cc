@@ -4,7 +4,10 @@
 #include <memory>
 
 #ifdef USE_GLOO_ADAPTOR
+#include "bootstrap_status.h"
+#include "gloo/common/error.h"
 #include "group_runner.h"
+#include <climits>
 
 FLAGCX_PARAM(GlooIbDisable, "GLOO_IB_DISABLE", 0);
 
@@ -28,8 +31,7 @@ static flagcxResult_t glooReleaseStagedBuffers(glooBufferList &buffers) {
     auto &buffer = buffers.back();
     // Deregister first. If free fails, keep the allocation for a later retry.
     buffer->unboundBuffer.reset();
-    auto status =
-        deviceAdaptor->deviceFree(buffer->buffer, flagcxMemHost, nullptr);
+    auto status = hostStagingFree(deviceAdaptor, buffer->staging);
     if (status != flagcxSuccess)
       return status;
     buffers.pop_back();
@@ -70,12 +72,14 @@ static stagedBuffer_t glooFindStagedBuffer(flagcxInnerComm_t comm,
                                            int isRecv) {
   const auto &buffers =
       isRecv ? comm->base->recvBuffers : comm->base->sendBuffers;
-  for (const auto &buffer : buffers) {
-    uintptr_t address = (uintptr_t)pointer;
-    uintptr_t begin = (uintptr_t)buffer->buffer;
+  const auto &cursor = isRecv ? comm->base->recvCursor : comm->base->sendCursor;
+  uintptr_t address = (uintptr_t)pointer;
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    const auto &buffer = buffers[(cursor.index + i) % buffers.size()];
+    uintptr_t begin = (uintptr_t)buffer->staging.buffer;
     if (buffer->unboundBuffer && address >= begin &&
-        address - begin <= (size_t)buffer->size &&
-        size <= (size_t)buffer->size - (address - begin))
+        address - begin <= (size_t)buffer->staging.size &&
+        size <= (size_t)buffer->staging.size - (address - begin))
       return buffer.get();
   }
   return NULL;
@@ -90,17 +94,21 @@ flagcxResult_t glooAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
     return flagcxRemoteError;
   auto &buffers = stageKind == flagcxHostStageSend ? comm->base->sendBuffers
                                                    : comm->base->recvBuffers;
-  for (const auto &buffer : buffers) {
+  auto &cursor = stageKind == flagcxHostStageSend ? comm->base->sendCursor
+                                                  : comm->base->recvCursor;
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    size_t index = (cursor.index + i) % buffers.size();
+    const auto &buffer = buffers[index];
     // A failed free leaves an unregistered allocation for owner cleanup only.
-    if (buffer->unboundBuffer && buffer->size - buffer->offset >= size) {
-      *buff = static_cast<char *>(buffer->buffer) + buffer->offset;
+    if (buffer->unboundBuffer && hostStagingFits(buffer->staging, size, buff)) {
+      cursor.index = index;
       return flagcxSuccess;
     }
   }
 
   try {
     // Commit the descriptor before pinning memory so rollback cannot allocate.
-    buffers.push_back(std::make_unique<stagedBuffer>());
+    buffers.push_back(std::make_unique<glooStagedBuffer>());
   } catch (const std::bad_alloc &) {
     return flagcxSystemError;
   } catch (...) {
@@ -108,51 +116,60 @@ flagcxResult_t glooAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
   }
 
   auto &entry = buffers.back();
-  size_t newSize = 4096;
-  while (newSize < size && newSize <= SIZE_MAX / 2)
-    newSize *= 2;
-  entry->size = std::max(newSize, size);
-  flagcxResult_t status;
-  try {
-    status = deviceAdaptor->deviceMalloc(&entry->buffer, entry->size,
-                                         flagcxMemHost, nullptr);
-    if (status == flagcxSuccess && !entry->buffer)
-      status = flagcxSystemError;
-    if (status == flagcxSuccess) {
-      entry->unboundBuffer =
-          comm->base->createUnboundBuffer(entry->buffer, entry->size);
+  void *slice = nullptr;
+  auto status =
+      hostStagingAlloc(deviceAdaptor, entry->staging, cursor, size, &slice);
+  if (status == flagcxSuccess) {
+    try {
+      entry->unboundBuffer = comm->base->createUnboundBuffer(
+          entry->staging.buffer, entry->staging.size);
       if (entry->unboundBuffer) {
-        *buff = entry->buffer;
+        hostStagingAllocated(cursor, buffers.size() - 1, size);
+        *buff = slice;
         return flagcxSuccess;
       }
       status = flagcxInternalError;
+    } catch (const std::bad_alloc &) {
+      status = flagcxSystemError;
+    } catch (const std::exception &error) {
+      WARN("Gloo staging acquisition failed: %s", error.what());
+      status = flagcxInternalError;
+    } catch (...) {
+      status = flagcxInternalError;
     }
-  } catch (const std::bad_alloc &) {
-    status = flagcxSystemError;
-  } catch (const std::exception &error) {
-    WARN("Gloo staging acquisition failed: %s", error.what());
-    status = flagcxInternalError;
-  } catch (...) {
-    status = flagcxInternalError;
   }
-  if (!entry->buffer || deviceAdaptor->deviceFree(entry->buffer, flagcxMemHost,
-                                                  nullptr) == flagcxSuccess)
+  if (hostStagingFree(deviceAdaptor, entry->staging) == flagcxSuccess)
     buffers.pop_back();
   return status;
 }
 
-// The caller has checked deferred device copies. Do not detach a group
-// that also contains another owner's requests, even if some waits succeeded.
+// Core validates the outer Host caller, which need not post a request.
+// Direct adaptor scopes without that proof must name a posting participant.
 static void glooDetachFailedGroup(struct flagcxGroupWait *scope,
                                   flagcxInnerComm_t owner) {
-  if (!scope || !owner || groupDepth != 1 || scope->detachOwner != owner ||
-      groupParticipants.size() != 1 || groupParticipants.front() != owner)
+  if (!scope || !owner || groupDepth != 1 || !scope->detachOwner)
+    return;
+  if (!scope->outerOwnerMatched &&
+      std::find(groupParticipants.begin(), groupParticipants.end(),
+                scope->detachOwner) == groupParticipants.end())
     return;
 
-  // Leave counts, offsets, registrations and backing allocations intact.
-  // Both uncertain flags prohibit reuse and owner cleanup.
-  owner->sendUncertain = owner->recvUncertain = true;
-  owner->detached = true;
+  // A failed post may have reached the transport without incrementing cnt.
+  // Do not wait on other outstanding requests or reuse their registrations.
+  for (auto *participant : groupParticipants) {
+    if (participant == owner || participant->sendUncertain ||
+        participant->recvUncertain || glooHasPending(participant)) {
+      participant->sendUncertain = participant->recvUncertain = true;
+      participant->detached = true;
+    } else {
+      participant->base->sendCursor.index =
+          participant->base->recvCursor.index = 0;
+      for (auto *pool :
+           {&participant->base->sendBuffers, &participant->base->recvBuffers})
+        for (auto &buffer : *pool)
+          buffer->staging.offset = 0;
+    }
+  }
   groupParticipants.clear();
   groupDepth = 0;
   scope->groupDetached = true;
@@ -161,12 +178,11 @@ static void glooDetachFailedGroup(struct flagcxGroupWait *scope,
 static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t owner,
                                         stagedBuffer_t buff, bool recv) {
   struct flagcxGroupWait *scope = flagcxGroupWaitGet();
-  // Native callers retry failed waits on the same group. Only managed
-  // waits have a deadline and treat a transport exception as terminal.
-  if (scope && scope->isolationOnly)
-    scope = nullptr;
+  // A native close uses the transport timeout but can still isolate a
+  // broken connection. Only a managed wait consumes a caller deadline.
+  const bool managed = scope && !scope->isolationOnly;
   uint64_t timeoutMs = flagcxGlooDefaultTimeout.count();
-  if (scope && scope->deadlineNs != UINT64_MAX) {
+  if (managed && scope->deadlineNs != UINT64_MAX) {
     uint64_t now = clockNano();
     if (now >= scope->deadlineNs) {
       scope->timedOut = true;
@@ -176,19 +192,26 @@ static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t owner,
     uint64_t remainingNs = scope->deadlineNs - now;
     timeoutMs = remainingNs / 1000000 + (remainingNs % 1000000 != 0);
   }
+  auto isolate = [&] {
+    if (managed)
+      scope->timedOut = clockNano() >= scope->deadlineNs;
+    owner->sendUncertain = owner->recvUncertain = true;
+    glooDetachFailedGroup(scope, owner);
+  };
   try {
     std::chrono::milliseconds timeout(timeoutMs);
     bool done = recv ? buff->unboundBuffer->waitRecv(timeout)
                      : buff->unboundBuffer->waitSend(timeout);
     return done ? flagcxSuccess : flagcxRemoteError;
+  } catch (const gloo::IoException &) {
+    // Gloo stores terminal I/O failures on the buffer. Waiting again would
+    // rethrow the same error, even after the outstanding DMA has drained.
+    isolate();
+    throw;
   } catch (...) {
-    if (scope) {
-      // A native timeout can invalidate the transport context. Do not poll
-      // it again or recycle memory still owned by outstanding requests.
-      scope->timedOut = clockNano() >= scope->deadlineNs;
-      owner->sendUncertain = owner->recvUncertain = true;
-      glooDetachFailedGroup(scope, owner);
-    }
+    // Keep the managed error policy and allow transient native wait retries.
+    if (managed)
+      isolate();
     throw;
   }
 }
@@ -222,7 +245,7 @@ flagcxResult_t glooAdaptorSend(const void *sendbuff, size_t count,
   stagedBuffer_t buff = glooFindStagedBuffer(comm, sendbuff, size, 0);
   if (buff == NULL)
     return flagcxInvalidArgument;
-  size_t offset = (uintptr_t)sendbuff - (uintptr_t)buff->buffer;
+  size_t offset = (uintptr_t)sendbuff - (uintptr_t)buff->staging.buffer;
   uint32_t *tag = nullptr;
   FLAGCXCHECK(glooPreparePost(comm, peer, false, &tag));
   try {
@@ -234,7 +257,7 @@ flagcxResult_t glooAdaptorSend(const void *sendbuff, size_t count,
         return flagcxRemoteError;
       }
     } else {
-      buff->offset = offset + size;
+      hostStagingCommit(buff->staging, sendbuff, size);
       ++buff->cnt;
     }
   } catch (const std::exception &error) {
@@ -260,7 +283,7 @@ flagcxResult_t glooAdaptorRecv(void *recvbuff, size_t count,
   stagedBuffer_t buff = glooFindStagedBuffer(comm, recvbuff, size, 1);
   if (buff == NULL)
     return flagcxInvalidArgument;
-  size_t offset = (uintptr_t)recvbuff - (uintptr_t)buff->buffer;
+  size_t offset = (uintptr_t)recvbuff - (uintptr_t)buff->staging.buffer;
   uint32_t *tag = nullptr;
   FLAGCXCHECK(glooPreparePost(comm, peer, true, &tag));
   try {
@@ -272,7 +295,7 @@ flagcxResult_t glooAdaptorRecv(void *recvbuff, size_t count,
         return flagcxRemoteError;
       }
     } else {
-      buff->offset = offset + size;
+      hostStagingCommit(buff->staging, recvbuff, size);
       ++buff->cnt;
     }
   } catch (const std::exception &error) {
@@ -296,34 +319,125 @@ const char *glooAdaptorGetLastError(flagcxInnerComm_t comm) {
   return "Not Implemented";
 }
 
+static std::shared_ptr<::gloo::transport::Device> glooCreateDevice() {
+  if (flagcxParamGlooIbDisable() || flagcxParamTopoDetectionDisable()) {
+    ::gloo::transport::tcp::attr attr;
+    attr.iface = std::string(bootstrapGetNetIfName());
+    return ::gloo::transport::tcp::CreateDevice(attr);
+  }
+  auto *properties = bootstrapGetNetProperties();
+  ::gloo::transport::ibverbs::attr attr;
+  attr.name = properties->name;
+  attr.port = properties->port;
+  const char *ibGidIndex = flagcxGetEnv("FLAGCX_IB_GID_INDEX");
+  attr.index = ibGidIndex ? std::stoi(ibGidIndex) : 3;
+  return ::gloo::transport::ibverbs::CreateDevice(attr);
+}
+
+template <typename F>
+static flagcxResult_t glooInitStep(F step) {
+  try {
+    return step();
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
+  } catch (const std::exception &error) {
+    WARN("Gloo initialization failed: %s", error.what());
+    return flagcxRemoteError;
+  } catch (...) {
+    return flagcxInternalError;
+  }
+}
+
+flagcxResult_t
+flagcxGlooContext::connectFullMesh(std::shared_ptr<flagcxGlooContext> &context,
+                                   int rank, int nranks,
+                                   bootstrapState *bootstrap) {
+  // Keep all ranks at the same exchange even when one cannot prepare its
+  // local buffers. The final connection result is agreed by the caller.
+  auto agree = [&](flagcxResult_t local) {
+    flagcxResult_t common = local;
+    auto status =
+        bootstrapConvergeStatus(bootstrap, rank, nranks, local, &common);
+    return status == flagcxSuccess ? common : status;
+  };
+  auto exchange = [&](void *data, int bytes) {
+    auto status = agree(bootstrapCollAllGather(bootstrap, data, bytes));
+    if (status != flagcxSuccess)
+      return status;
+    return agree(bootstrapCollBarrier(bootstrap, rank, nranks, 0));
+  };
+
+  std::vector<std::vector<char>> addresses;
+  std::vector<size_t> lengths;
+  auto status = agree(glooInitStep([&] {
+    auto dev = glooCreateDevice();
+    context = std::make_shared<flagcxGlooContext>(rank, nranks);
+    context->device_ = dev;
+    context->transportContext_ = dev->createContext(rank, nranks);
+    // TCP pairs capture the transport timeout at creation.
+    context->transportContext_->setTimeout(context->getTimeout());
+    addresses.resize(nranks);
+    lengths.resize(nranks);
+    for (int i = 0; i < nranks; ++i) {
+      if (i == rank)
+        continue;
+      auto &pair = context->transportContext_->createPair(i);
+      addresses[i] = pair->address().bytes();
+      lengths[rank] = std::max(lengths[rank], addresses[i].size());
+    }
+    return flagcxSuccess;
+  }));
+  if (status != flagcxSuccess)
+    return status;
+  status = exchange(lengths.data(), sizeof(size_t));
+  if (status != flagcxSuccess)
+    return status;
+
+  const size_t width = *std::max_element(lengths.begin(), lengths.end());
+  const size_t n = nranks;
+  size_t row = 0;
+  std::vector<char> data, address;
+  status = agree(glooInitStep([&] {
+    if ((n > 1 && !width) || width > INT_MAX / n || width * n > SIZE_MAX / n)
+      return flagcxInvalidArgument;
+    row = n * width;
+    data.resize(n * row);
+    address.resize(width);
+    for (int i = 0; i < nranks; ++i) {
+      if (i != rank)
+        memcpy(data.data() + rank * row + i * width, addresses[i].data(),
+               addresses[i].size());
+    }
+    return flagcxSuccess;
+  }));
+  if (status != flagcxSuccess)
+    return status;
+  status = exchange(data.data(), static_cast<int>(row));
+  if (status != flagcxSuccess)
+    return status;
+
+  return glooInitStep([&] {
+    for (int i = 0; i < nranks; ++i) {
+      if (i == rank)
+        continue;
+      memcpy(address.data(), data.data() + i * row + rank * width, width);
+      context->getPair(i)->connect(address);
+    }
+    return flagcxSuccess;
+  });
+}
+
 flagcxResult_t glooAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                        flagcxInnerUniqueId_t /*commId*/,
                                        int rank,
                                        struct bootstrapState *bootstrap) {
   if (*comm && (*comm)->base)
     return flagcxInvalidUsage;
-  // Create gloo transport device
-  std::shared_ptr<::gloo::transport::Device> dev;
-  flagcxNetProperties_t *properties = bootstrapGetNetProperties();
-  if (flagcxParamGlooIbDisable() || flagcxParamTopoDetectionDisable()) {
-    // Use transport tcp
-    ::gloo::transport::tcp::attr attr;
-    attr.iface = std::string(bootstrapGetNetIfName());
-    dev = ::gloo::transport::tcp::CreateDevice(attr);
-  } else {
-    // Use transport ibverbs
-    ::gloo::transport::ibverbs::attr attr;
-    attr.name = properties->name;
-    attr.port = properties->port;
-    attr.index = 3; // default index
-    const char *ibGidIndex = flagcxGetEnv("FLAGCX_IB_GID_INDEX");
-    if (ibGidIndex != NULL) {
-      attr.index = std::stoi(ibGidIndex);
-    }
-    dev = ::gloo::transport::ibverbs::CreateDevice(attr);
-  }
-  auto context = std::make_shared<flagcxGlooContext>(rank, nranks, bootstrap);
-  context->connectFullMesh(dev);
+  std::shared_ptr<flagcxGlooContext> context;
+  auto status =
+      flagcxGlooContext::connectFullMesh(context, rank, nranks, bootstrap);
+  if (status != flagcxSuccess)
+    return status;
   if (!*comm) {
     // Compute the size here because flagcxInnerComm varies by adaptor.
     void *storage = malloc(sizeof(**comm));
@@ -613,10 +727,12 @@ flagcxResult_t glooAdaptorGroupEnd() {
     return flagcxInternalError;
   }
   // Peer tags span groups because the two ranks can batch differently.
-  for (auto *owner : groupParticipants)
+  for (auto *owner : groupParticipants) {
+    owner->base->sendCursor.index = owner->base->recvCursor.index = 0;
     for (auto *pool : {&owner->base->sendBuffers, &owner->base->recvBuffers})
       for (auto &buff : *pool)
-        buff->offset = 0;
+        buff->staging.offset = 0;
+  }
   groupParticipants.clear();
   groupDepth = 0;
   return flagcxSuccess;
