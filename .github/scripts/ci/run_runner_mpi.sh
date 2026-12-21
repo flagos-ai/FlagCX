@@ -7,9 +7,8 @@ source "$script_dir/timeouts.sh"
 binary=
 filter=${GTEST_FILTER:-*}
 args=()
-mpi_env=()
 if [[ -n "${FLAGCX_CI_SENDRECV_SYNC_BEFORE_D2H:-}" ]]; then
-  mpi_env+=(
+  args+=(
     -x "FLAGCX_CI_SENDRECV_SYNC_BEFORE_D2H=$FLAGCX_CI_SENDRECV_SYNC_BEFORE_D2H"
   )
 fi
@@ -128,7 +127,7 @@ for index in "${!tests[@]}"; do
     FLAGCX_CI_REQUIRE_GTEST_PASS="$require_pass" \
     FLAGCX_CI_LIFECYCLE_CASE="$test" \
     FLAGCX_CI_MPI_LABEL="$label $test" \
-    "$script_dir/run_mpi_with_timeout.sh" "${mpi_env[@]}" "${args[@]}" \
+    "$script_dir/run_mpi_with_timeout.sh" "${args[@]}" \
     --gtest_filter="$test" || test_status=$?
 
   echo "$label $test result=$test_status"

@@ -113,7 +113,8 @@ class CiMatrixRoutingTest(unittest.TestCase):
         shared = yaml.safe_load((CONFIG_DIR / "platforms.yml").read_text())["shared_paths_watch"]
         iluvatar = yaml.safe_load((CONFIG_DIR / "iluvatar.yml").read_text())["paths_watch"]
         for name in ("run_gtest_rank_xml.sh", "check_required_gtests.py", "run_perf_modes.sh",
-                     "perf_plan.py", "perf_execution.py", "run_perf_rank.py"):
+                     "perf_plan.py", "perf_execution.py", "perf_evidence.py", "run_perf_rank.py",
+                     "run_runner_mpi.sh", "timeout_helper.py"):
             path = ".github/scripts/ci/" + name
             with self.subTest(path=path):
                 outputs, _ = self.resolve({"event_name": "pull_request", "files": [path]})
