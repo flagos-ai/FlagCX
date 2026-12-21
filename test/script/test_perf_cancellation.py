@@ -307,7 +307,7 @@ time.sleep(8)
             binary = build_report_writer(root, "sendrecv")
             key = "homo/default/sendrecv"
             case = plan.inventory("cuda", {})[key]
-            _, env = run_perf.invocation("cuda", key, case, root, binary, PLAN_ID)
+            _, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, root, binary)
             # Allow the newly compiled fixture to start before timing out the stuck query.
             limit = 2
             env.update(ASYNC_FAULT="pending", FLAGCX_CI_TEST_TIMEOUT=f"{limit}s",
@@ -357,7 +357,7 @@ time.sleep(8)
 
                     try:
                         with patch.object(run_perf, "Popen", start), self.assertRaises(SystemExit) as stopped:
-                            run_perf.execute("cuda", Path(tmp), key, case, Path("binary"),
+                            run_perf.execute(plan.Invocation("cuda", key, PLAN_ID), Path(tmp), case, Path("binary"),
                                              {"plan_id": PLAN_ID}, {"invocation_seconds": 900})
                         self.assertEqual(stopped.exception.code, 128 + sig)
                         self.assertFalse(run_perf.starting_mpi)

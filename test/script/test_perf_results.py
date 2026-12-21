@@ -13,11 +13,13 @@ from unittest.mock import patch
 
 if __package__:
     from .perf_test_common import (
+        perf_evidence,
         PLAN_ID, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
         planned_driver, results, run_perf
     )
 else:
     from perf_test_common import (
+        perf_evidence,
         PLAN_ID, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
         planned_driver, results, run_perf
     )
@@ -203,7 +205,7 @@ class PerfResultsTest(PerfTestCase):
                             elapsed = (i + 1) * .01 + rank * 1e-13
                             bw = size / 1e9 / elapsed
                             for api in apis:
-                                sent, received, count = results.payload(api, size, rank, case["root"])
+                                sent, received, count = perf_evidence.payload(api, size, rank, case["root"])
                                 row = dict(plan_id=PLAN_ID, invocation_id=plan.Invocation("cuda", key, PLAN_ID).id,
                                            operation=op, api=api, rank=rank, device=rank, device_valid=True,
                                            configured_runner="HOMO", variant="default", clusters=1, cluster_id=0,
@@ -215,7 +217,7 @@ class PerfResultsTest(PerfTestCase):
                                            verified=True, root=case["root"], bytes=size, input_bytes=sent,
                                            output_bytes=received, count=count, elapsed=elapsed, alg_bw=bw, bus_bw=bw)
                                 print(json.dumps(row), file=out)
-                results.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
+                perf_evidence.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
                 path = folder / "rank-2.jsonl"
                 original = path.read_text()
                 for changed in (None, *apis):
@@ -225,11 +227,11 @@ class PerfResultsTest(PerfTestCase):
                             row["elapsed"] *= 2
                             row["alg_bw"] /= 2
                             row["bus_bw"] /= 2
-                            self.assertTrue(results.valid_metrics(row, op))
+                            self.assertTrue(perf_evidence.valid_metrics(row, op))
                     path.write_text("\n".join(json.dumps(row) for row in rows))
                     with self.subTest(op=op, api=changed), self.assertRaisesRegex(
                             ValueError, "rank=2 api=.*inconsistent elapsed"):
-                        results.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
+                        perf_evidence.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
 
     def test_renamed_binary_cannot_claim_another_operation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +239,7 @@ class PerfResultsTest(PerfTestCase):
             binary = build_report_writer(root, "allgather").rename(root / "perf_alltoall")
             key = "homo/default/alltoall"
             case = plan.inventory("cuda", {})[key]
-            args, env = run_perf.invocation("cuda", key, case, root, binary, PLAN_ID)
+            args, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, root, binary)
             proc = subprocess.run(args[args.index("python3"):], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("compiled=allgather requested=alltoall", proc.stderr)
@@ -252,16 +254,16 @@ class PerfResultsTest(PerfTestCase):
                     folder = Path(tmp) / key
                     folder.mkdir(parents=True)
                     binary = build_report_writer(Path(tmp), key.split("/")[-1])
-                    _, env = run_perf.invocation("cuda", key, case, folder, binary, PLAN_ID)
+                    _, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, folder, binary)
                     subprocess.run([str(binary)], env=env, check=True, capture_output=True)
-                    results.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
+                    perf_evidence.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
 
     def test_cpp_rejects_missing_or_invalid_invocation_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = build_report_writer(root, "sendrecv")
             key = "homo/default/sendrecv"
-            _, env = run_perf.invocation("cuda", key, plan.inventory("cuda", {})[key], root, binary, PLAN_ID)
+            _, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), plan.inventory("cuda", {})[key], root, binary)
             for field, message in (("FLAGCX_CI_PERF_PLAN_ID", "plan_id"),
                                    ("FLAGCX_CI_PERF_INVOCATION_ID", "invocation_id"),
                                    ("FLAGCX_CI_PERF_OPERATION_KEY", "operation key")):
@@ -283,9 +285,9 @@ class PerfResultsTest(PerfTestCase):
             binary = build_report_writer(folder, "sendrecv")
             key = "hybrid/default/sendrecv"
             case = plan.inventory("cuda", {})[key]
-            _, env = run_perf.invocation("cuda", key, case, folder, binary, PLAN_ID)
+            _, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, folder, binary)
             subprocess.run([str(binary)], env=env, check=True, capture_output=True)
-            results.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
+            perf_evidence.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
             for fault in ("INVALID_DEVICE", "DUPLICATE_DEVICE"):
                 out = folder / fault
                 out.mkdir()
@@ -301,9 +303,9 @@ class PerfResultsTest(PerfTestCase):
             case = plan.inventory("ascend", config("ascend"))[key]
             net = folder / "forced-net"
             net.mkdir()
-            _, env = run_perf.invocation("ascend", key, case, net, binary, PLAN_ID)
+            _, env = run_perf.build_command(plan.Invocation("ascend", key, PLAN_ID), case, net, binary)
             subprocess.run([str(binary)], env=env, check=True, capture_output=True)
-            results.samples(net, case, plan.Invocation("ascend", key, PLAN_ID))
+            perf_evidence.samples(net, case, plan.Invocation("ascend", key, PLAN_ID))
             for fault, message in (("FLAGCX_USE_HOST_COMM", b"unexpected effective perf environment"),
                                    ("FLAGCX_CLUSTER_SPLIT_LIST", b"unexpected effective perf environment"),
                                    ("FLAGCX_CI_EXPECT_ASYNC_POLICY", b"invalid async check policy"),
@@ -343,13 +345,13 @@ class PerfResultsTest(PerfTestCase):
                     with self.subTest(platform=platform, fault=fault):
                         folder = root / (platform + "-" + fault)
                         folder.mkdir()
-                        _, env = run_perf.invocation(platform, key, case, folder, binary, PLAN_ID)
+                        _, env = run_perf.build_command(plan.Invocation(platform, key, PLAN_ID), case, folder, binary)
                         proc = subprocess.run([str(binary)], env={**env, "ASYNC_FAULT": fault}, timeout=5,
                                               capture_output=True, text=True)
                         unsupported = platform == "kunlunxin" and fault == "unsupported"
                         if fault in ("success", "progress") or unsupported:
                             self.assertEqual(proc.returncode, 0, proc.stderr)
-                            results.samples(folder, case, plan.Invocation(platform, key, PLAN_ID))
+                            perf_evidence.samples(folder, case, plan.Invocation(platform, key, PLAN_ID))
                             self.assertIn("phase=async-check", proc.stdout)
                             row = json.loads((folder / "rank-0.jsonl").read_text().splitlines()[0])
                             self.assertEqual(row["async_check"], "NOT_SUPPORTED" if unsupported else "PASS")
@@ -363,7 +365,7 @@ class PerfResultsTest(PerfTestCase):
             folder = root / "kunlunxin-unsupported"
             case = plan.inventory("kunlunxin", config("kunlunxin"))[key]
             with self.assertRaises(ValueError):
-                results.samples(folder, plan.inventory("cuda", {})[key], plan.Invocation("kunlunxin", key, PLAN_ID))
+                perf_evidence.samples(folder, plan.inventory("cuda", {})[key], plan.Invocation("kunlunxin", key, PLAN_ID))
             path = folder / "rank-2.jsonl"
             lines = path.read_text().splitlines()
             for field in ("async_check", "async_query_result", "async_error"):
@@ -371,12 +373,12 @@ class PerfResultsTest(PerfTestCase):
                 del row[field]
                 path.write_text("\n".join([json.dumps(row), *lines[1:]]))
                 with self.subTest(missing=field), self.assertRaises(ValueError):
-                    results.samples(folder, case, plan.Invocation("kunlunxin", key, PLAN_ID))
+                    perf_evidence.samples(folder, case, plan.Invocation("kunlunxin", key, PLAN_ID))
             passed = (root / "kunlunxin-success/rank-2.jsonl").read_text().splitlines()
             for count in (1, 4, len(lines)):
                 path.write_text("\n".join(passed[:count] + lines[count:]))
                 with self.subTest(mixed=count), self.assertRaises(ValueError):
-                    results.samples(folder, case, plan.Invocation("kunlunxin", key, PLAN_ID))
+                    perf_evidence.samples(folder, case, plan.Invocation("kunlunxin", key, PLAN_ID))
 
     def test_local_plans_have_independent_identities(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True, PATH=os.environ["PATH"],
@@ -503,7 +505,7 @@ class PerfResultsTest(PerfTestCase):
                 row = dict(first, **bad)
                 path.write_text("\n".join([json.dumps(row)] + lines[1:]))
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
-                    results.samples(path.parent, cases[key], plan.Invocation("ascend", key, plan_id))
+                    perf_evidence.samples(path.parent, cases[key], plan.Invocation("ascend", key, plan_id))
             path.write_text(originals[path])
             self.assertEqual(results.validate("ascend"), 0)
 
@@ -562,7 +564,7 @@ class PerfResultsTest(PerfTestCase):
                 rows[0] = json.dumps({**json.loads(rows[0]), **changes})
                 path.write_text("\n".join(rows))
                 with self.subTest(op=op, changes=changes), self.assertRaises(ValueError):
-                    results.samples(path.parent, plan.inventory("metax", config("metax"))[key],
+                    perf_evidence.samples(path.parent, plan.inventory("metax", config("metax"))[key],
                                     plan.Invocation("metax", key, plan_id))
                 path.write_text(original)
             target = base / "hybrid/default/sendrecv/rank-2.jsonl"

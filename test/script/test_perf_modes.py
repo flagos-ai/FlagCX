@@ -13,12 +13,14 @@ from unittest.mock import patch
 
 if __package__:
     from .perf_test_common import (
+        perf_evidence,
         CI, PLAN_ID, PerfTestCase, TRANSPORT_OVERRIDES, build_report_writer, config,
         ignore_test, plan, planned_driver, results, run_perf, run_perf_rank,
         timeout_wrapper_unsupported
     )
 else:
     from perf_test_common import (
+        perf_evidence,
         CI, PLAN_ID, PerfTestCase, TRANSPORT_OVERRIDES, build_report_writer, config,
         ignore_test, plan, planned_driver, results, run_perf, run_perf_rank,
         timeout_wrapper_unsupported
@@ -248,7 +250,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             for platform in plan.PLATFORMS:
                 for key, case in plan.inventory(platform, config(platform)).items():
                     mode, variant, op = key.split("/")
-                    args, env = run_perf.invocation(platform, key, case, Path("/tmp/dir"), Path("binary"), PLAN_ID)
+                    args, env = run_perf.build_command(plan.Invocation(platform, key, PLAN_ID), case, Path("/tmp/dir"), Path("binary"))
                     self.assertEqual(args[1:4], ["-np", "4", "--allow-run-as-root"])
                     self.assertEqual(env["FLAGCX_CI_PERF_PLAN_ID"], PLAN_ID)
                     self.assertEqual(env["FLAGCX_CI_PERF_OPERATION_KEY"], key)
@@ -306,7 +308,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             case = plan.inventory(platform, {})[key]
             with self.subTest(platform=platform, key=key), patch.dict(
                     os.environ, controls, PATH=os.environ["PATH"], clear=True):
-                args, env = run_perf.invocation(platform, key, case, Path("/tmp/test"), Path(sys.executable), PLAN_ID)
+                args, env = run_perf.build_command(plan.Invocation(platform, key, PLAN_ID), case, Path("/tmp/test"), Path(sys.executable))
                 self.assertTrue(controls.keys().isdisjoint(env))
                 self.assertNotIn("FLAGCX_CI_EXPECT_RUNNER_MODE", env)
                 command = args[args.index("python3"):args.index("--") + 2]
@@ -332,7 +334,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             binary = build_report_writer(root, "allgather")
             key = "homo/default/allgather"
             case = plan.inventory("cuda", {})[key]
-            args, env = run_perf.invocation("cuda", key, case, root, binary, PLAN_ID)
+            args, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, root, binary)
             command = args[args.index("python3"):]
             for name, value in (("FLAGCX_CLUSTER_SPLIT_LIST", "2"), ("FLAGCX_CI_PXN_RANKS_PER_NODE", "3"),
                                 ("FLAGCX_FORCE_NET_SOCKET", "1"), ("FLAGCX_IB_DISABLE", "1"),
@@ -349,7 +351,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             self.assertFalse(list(root.glob("rank-*.jsonl")))
             inherited = dict(env, FLAGCX_CLUSTER_SPLIT_LIST="2", FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL="1")
             subprocess.run(command, env=inherited, check=True, capture_output=True)
-            results.samples(root, case, plan.Invocation("cuda", key, PLAN_ID))
+            perf_evidence.samples(root, case, plan.Invocation("cuda", key, PLAN_ID))
 
     def test_regular_perf_rejects_unplanned_expectations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,7 +365,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
                 name = "FLAGCX_CI_EXPECT_" + suffix
                 key = mode + "/default/allgather"
                 case = plan.inventory("cuda", {})[key]
-                args, env = run_perf.invocation("cuda", key, case, root, binary, PLAN_ID)
+                args, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, root, binary)
                 command = args[args.index("python3"):]
                 for stage in ("CONFIG_OVERRIDE", "INIT_OVERRIDE"):
                     with self.subTest(mode=mode, name=name, stage=stage):

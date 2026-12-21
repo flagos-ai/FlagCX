@@ -48,6 +48,7 @@ shared_paths_watch:
   - .github/scripts/ci/run_perf.py
   - .github/scripts/ci/run_perf_rank.py
   - .github/scripts/ci/perf_execution.py
+  - .github/scripts/ci/perf_evidence.py
   - .github/scripts/ci/perf_plan.py
   - .github/scripts/ci/check_perf_results.py
   - .github/scripts/ci/ignore_test.py
