@@ -448,7 +448,8 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn("perf-test-ppu:", perf_workflow)
         self.assertIn("name: perf-test (ppu)", perf_workflow)
         self.assertIn("run_hardware_container.sh\"", perf_workflow)
-        self.assertIn("ppu perf", perf_workflow)
+        job = yaml.safe_load(perf_workflow)["jobs"]["perf-test-ppu"]
+        self.assertEqual(job["env"]["FLAGCX_CI_PLATFORM"], "ppu")
         self.assertIn("perf-test-experimental-ppu:", perf_workflow)
         self.assertIn("ppu perf-test-experimental", perf_workflow)
         self.assertIn("PERF_NEEDS:", perf_workflow)

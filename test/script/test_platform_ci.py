@@ -1395,7 +1395,8 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         metax_handler = (
             REPO_ROOT / ".github/scripts/ci/run_metax_workload.sh"
         ).read_text()
-        self.assertIn("hygon perf", perf_workflow)
+        perf_jobs = yaml.safe_load(perf_workflow)["jobs"]
+        self.assertEqual(perf_jobs["perf-test-hygon"]["env"]["FLAGCX_CI_PLATFORM"], "hygon")
         mthreads_handler = (REPO_ROOT / ".github/scripts/ci/run_mthreads_workload.sh").read_text()
         for handler in (hygon_handler, metax_handler, mthreads_handler, ascend_handler):
             self.assertIn("run_perf_modes.sh", handler)
@@ -1404,7 +1405,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("unset FLAGCX_SKIP_HETERO", hygon_handler)
         self.assertIn("metax torch-api", torch_workflow)
         self.assertNotIn("export FLAGCX_USE_HETERO_COMM", metax_handler)
-        self.assertIn("ascend perf", perf_workflow)
+        self.assertEqual(perf_jobs["perf-test-ascend"]["env"]["FLAGCX_CI_PLATFORM"], "ascend")
         self.assertIn("ascend torch-api", torch_workflow)
         self.assertIn("import torch, torch_npu", ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
@@ -1462,7 +1463,13 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
                         workflow,
                     )
-                    self.assertIn(f"{platform} {workload}", workflow)
+                    if workload == "perf":
+                        job = yaml.safe_load(workflow)["jobs"]["perf-test-" + platform]
+                        self.assertEqual(job["env"]["FLAGCX_CI_PLATFORM"], platform)
+                        run = next(step for step in job["steps"] if step.get("id") == "perf_run")
+                        self.assertIn('"$FLAGCX_CI_PLATFORM" perf', run["run"])
+                    else:
+                        self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "
                         f"${{{{ fromJSON(needs.load-hardware-container-configs.outputs.{platform}_runs_on) }}}}",
