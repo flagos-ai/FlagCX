@@ -100,7 +100,7 @@ struct flagcxCloseFrame {
 };
 
 struct flagcxCloseProgress {
-  bool managed, active, postPending, ownerPending;
+  bool managed, active, postPending, ownerPending, awaitingDecision;
   int sent, received, hop, failedRank;
   uint64_t round;
   flagcxResult_t result, failure;

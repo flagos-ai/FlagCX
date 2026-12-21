@@ -4967,8 +4967,19 @@ static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
-  if (comm->closeProgress.managed)
-    return flagcxCommProgressClose(comm, local);
+  if (comm->closeProgress.managed) {
+    auto &progress = comm->closeProgress;
+    if (progress.awaitingDecision)
+      return flagcxInProgress;
+    auto status = flagcxCommProgressClose(comm, local);
+    // A peer may have sent its vote and then exhausted its local deadline.
+    // Complete the ring first, then let Torch arbitrate outside the Core lock.
+    if (managedFinalize && !progress.postPending && status == flagcxSuccess) {
+      progress.awaitingDecision = true;
+      return flagcxInProgress;
+    }
+    return status;
+  }
   flagcxResult_t common = local;
   {
     flagcxResult_t cleanupStatus =
@@ -5313,12 +5324,22 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
     return flagcxInProgress;
   // Keep the selected protocol across retries, including async status polls.
   const int phase = comm->finalizePhase;
-  const auto &ring = comm->closeProgress;
+  auto &ring = comm->closeProgress;
   const auto round = ring.round;
   const int hop = ring.hop, sent = ring.sent, received = ring.received;
   const bool postPending = ring.postPending;
-  if (step)
-    comm->closeProgress.managed = true;
+  if (step) {
+    ring.managed = true;
+    if (ring.awaitingDecision && step->phase == phase &&
+        step->round + 1 == round &&
+        (step->gate == flagcxCloseCommit || step->gate == flagcxCloseCancel)) {
+      // A cancelled vote consumed its whole round. Start a fresh pre-vote.
+      // A committed vote resumes at the native owner, without voting twice.
+      ring.awaitingDecision = false;
+      ring.ownerPending = step->gate == flagcxCloseCommit;
+    }
+    *step = {};
+  }
   flagcxResult_t result = comm->initRollbackPending
                               ? flagcxCommRollbackInit(comm)
                               : flagcxCommFinalizeInternal(comm);
@@ -5328,14 +5349,39 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
     // Snapshot under lifecycleRunning, before another closer can resume.
     const struct flagcxCloseProgress *progress = &comm->closeProgress;
     // A full hop resets both offsets. A completed vote also resets the hop.
-    if (step && result == flagcxInProgress)
+    if (step && result == flagcxInProgress) {
       step->advanced = comm->finalizePhase != phase || ring.round != round ||
                        ring.hop != hop || ring.sent != sent ||
                        ring.received != received ||
                        ring.postPending != postPending;
+      if (comm->finalizePhase == flagcxNativeFinalizePhase &&
+          !ring.postPending) {
+        step->phase = comm->finalizePhase;
+        // Completing the last ring hop increments round before we yield.
+        step->round = ring.awaitingDecision ? ring.round - 1 : ring.round;
+        if (ring.awaitingDecision)
+          step->gate = flagcxCloseReady;
+        else if (ring.active)
+          step->gate = flagcxCloseVoting;
+        else if (ring.ownerPending) {
+          // A peer can already be inside the next device collective. A
+          // trailing Host owner only drains local staging, so polling the
+          // last device owner can still yield to the caller's deadline.
+          for (unsigned int i = comm->nativeFinalizeIndex + 1;
+               i < comm->nativeOwnerCount; ++i) {
+            const auto &owner = comm->nativeOwners[i];
+            if (owner.handle && !owner.host && !owner.aborted) {
+              step->gate = flagcxCloseFinishing;
+              break;
+            }
+          }
+        }
+      }
+    }
     if (step && progress->failure != flagcxSuccess) {
       *step = {progress->failure,     comm->rank,      comm->finalizePhase,
-               progress->postPending, progress->round, false};
+               progress->postPending, progress->round, false,
+               flagcxCloseIdle};
       WARN("Close agreement failed on comm %p rank %d phase %d (%s), "
            "round %llu, error %d",
            (void *)comm, step->rank, step->phase,
@@ -5377,7 +5423,6 @@ flagcxResult_t flagcxCommDestroyStep(flagcxComm_t comm,
                                      struct flagcxCloseStepInfo *step) {
   if (!step)
     return flagcxInvalidArgument;
-  *step = {};
   return flagcxCommDestroyImpl(comm, step);
 }
 
