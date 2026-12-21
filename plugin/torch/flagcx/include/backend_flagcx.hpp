@@ -71,6 +71,9 @@ public:
   std::vector<at::Tensor> result() override;
   void synchronize() override;
   void blockCurrentStream() override;
+  // The Python batch API exposes one aggregate, while functional P2P
+  // registers that same aggregate against each result tensor.
+  void markExplicitBatch() { registration_ = Registration::ExplicitP2P; }
   bool wait(std::chrono::milliseconds timeout =
                 std::chrono::milliseconds(0)) override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
@@ -102,7 +105,7 @@ private:
   // Capture this before c10d registers the returned Work. A wait can run
   // outside the graph-input context, including after a watchdog failure.
   const bool graphInput_ = c10d::allow_inflight_collective_as_graph_input();
-  std::vector<c10::weak_intrusive_ptr<Work>> registeredChildren_;
+  std::vector<c10::weak_intrusive_ptr<flagcxWork>> registeredChildren_;
   template <class T, class NullType>
   friend class c10::intrusive_ptr;
   // A weak intrusive reference delays the destructor. Drop tensor owners as
@@ -110,8 +113,10 @@ private:
   void release_resources() noexcept override {
     future_.reset();
     outputs_.clear();
+    submitPrefix_ = nullptr;
   }
-  bool multipleResultStorages_ = false;
+  enum class Registration { Single, MultiOutput, ExplicitP2P };
+  Registration registration_ = Registration::Single;
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void(FlagcxDeadline)> submitPrefix_;
@@ -381,6 +386,10 @@ protected:
   void retainFailedShutdown() noexcept;
   std::recursive_timed_mutex submissionMutex_;
   bool shutdownStarted_ = false;
+  void trackGraphOutputs(const c10::intrusive_ptr<flagcxWork> &work);
+  // A failed collective or P2P batch can have unconsumed registry entries.
+  // Never keep the Work alive solely to clean up those entries at PG exit.
+  std::vector<c10::weak_intrusive_ptr<flagcxWork>> graphOutputs_;
   struct ShutdownState;
   static std::shared_ptr<ShutdownState> makeShutdownState();
   std::shared_ptr<ShutdownState> shutdownState_ = makeShutdownState();

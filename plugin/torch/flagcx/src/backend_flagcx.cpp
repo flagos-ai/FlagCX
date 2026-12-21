@@ -662,10 +662,15 @@ void flagcxWork::synchronizeUntil(FlagcxDeadline deadline, bool hostWait) {
   unregisterGraphWorks();
 }
 void flagcxWork::unregisterGraphWorks() {
-  // wait_tensor popped only the current storage. Other consumers may
-  // still need to order their own streams, including functional P2P.
-  const bool pending = multipleResultStorages_ &&
-                       state_->status() == flagcxExecutionResult::Pending;
+  // wait_tensor pops one storage. Other outputs still need the original
+  // error, or their own stream dependency if the device is still busy.
+  const auto status = state_->status();
+  if (registration_ == Registration::MultiOutput &&
+      (status == flagcxExecutionResult::Timeout ||
+       status == flagcxExecutionResult::Error))
+    return;
+  const bool pending = registration_ != Registration::Single &&
+                       status == flagcxExecutionResult::Pending;
   if (graphInput_) {
     auto self = c10::intrusive_ptr<Work>::unsafe_reclaim_from_nonowning(this);
     if (!pending || !state_->shelf->deferUnregister(self))
@@ -676,7 +681,7 @@ void flagcxWork::unregisterGraphWorks() {
   // Never pop unrelated Works registered on the same storage.
   for (const auto &weak : registeredChildren_) {
     if (auto child = weak.lock())
-      c10d::unregister_work(child);
+      child->unregisterGraphWorks();
   }
 }
 bool flagcxWork::wait(std::chrono::milliseconds timeout) {
@@ -1232,6 +1237,23 @@ void flagcxBackend::shutdown() {
       status_ = 0;
     }
   }
+  // The list is immutable once submissions stop. Every caller can retire
+  // its own rank-local registrations, including on a later shutdown retry.
+  // Unregister outside locks because tensor deleters can reenter shutdown.
+  auto retireRegistrations = c10::make_scope_exit([&]() noexcept {
+    if (currentWatchdog)
+      return;
+    for (const auto &weak : graphOutputs_) {
+      if (auto work = weak.lock()) {
+        try {
+          if (work->state_->status() != flagcxExecutionResult::Pending)
+            c10d::unregister_work(work);
+        } catch (...) {
+          // Do not replace a native shutdown error.
+        }
+      }
+    }
+  });
   if (onWatchdog) {
     // Only a callback initiating shutdown needs a separate joiner. The thread
     // and every resource it touches have already moved out of the backend.
@@ -1365,6 +1387,19 @@ flagcxBackend::selectCollectiveStream(c10::Stream caller, void *native,
   return slot;
 }
 
+void flagcxBackend::trackGraphOutputs(
+    const c10::intrusive_ptr<flagcxWork> &work) {
+  if (!work->graphInput_)
+    return;
+  if (graphOutputs_.size() == graphOutputs_.capacity()) {
+    graphOutputs_.erase(
+        std::remove_if(graphOutputs_.begin(), graphOutputs_.end(),
+                       [](const auto &weak) { return weak.expired(); }),
+        graphOutputs_.end());
+  }
+  graphOutputs_.emplace_back(work);
+}
+
 c10::intrusive_ptr<Work>
 flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
                                 const std::vector<at::Tensor> &outputs,
@@ -1372,10 +1407,13 @@ flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
   const bool returnWork = async || work->graphInput_;
   if (returnWork && outputs.size() > 1) {
     auto *first = outputs.front().storage().unsafeGetStorageImpl();
-    work->multipleResultStorages_ = std::any_of(
-        outputs.begin() + 1, outputs.end(), [first](const at::Tensor &t) {
-          return t.storage().unsafeGetStorageImpl() != first;
-        });
+    if (std::any_of(outputs.begin() + 1, outputs.end(),
+                    [first](const at::Tensor &t) {
+                      return t.storage().unsafeGetStorageImpl() != first;
+                    })) {
+      work->registration_ = flagcxWork::Registration::MultiOutput;
+      trackGraphOutputs(work);
+    }
   }
   if (returnWork || coalescingActive_)
     publishWorkFuture(work, outputs);
@@ -2090,9 +2128,9 @@ void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
   // Successful publication transfers these registrations to the aggregate.
   // Any children still here have no aggregate wait to retire them. This is
   // independent of retaining device resources after a partial submission.
-  auto abandon = [](const c10::intrusive_ptr<Work> &child) noexcept {
+  auto abandon = [](const c10::intrusive_ptr<flagcxWork> &child) noexcept {
     try {
-      c10d::unregister_work(child);
+      child->unregisterGraphWorks();
     } catch (...) {
       // Registry cleanup must not replace the original submission error.
     }
@@ -2337,7 +2375,10 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     work = makeWork(OpType::COALESCED, batch);
     finishGroup(p2pBatch_);
   }
-  work->multipleResultStorages_ = batchKind_ != BatchKind::Collective;
+  if (batchKind_ != BatchKind::Collective) {
+    work->registration_ = flagcxWork::Registration::MultiOutput;
+    trackGraphOutputs(work);
+  }
   // All groups are closed before publication. Turn off deferred publication
   // while retaining the scope cleanup for exception paths.
   coalescingActive_ = false;
@@ -3253,6 +3294,7 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
     if (!c10d::allow_inflight_collective_as_graph_input())
       return nullptr;
     auto child = makeWork(type, batch);
+    trackGraphOutputs(child);
     publishWorkFuture(child, tensors);
     return child;
   }
@@ -3386,6 +3428,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       },
       py::arg("device") = 0);
   m.def("createFlagcxBackend", &flagcxBackend::createFlagcxBackend);
+  m.def("_mark_explicit_batch", [](const c10::intrusive_ptr<Work> &work) {
+    if (auto *batch = dynamic_cast<flagcxWork *>(work.get()))
+      batch->markExplicitBatch();
+  });
   m.def("_abort_coalescing", [](c10::intrusive_ptr<Backend> backend) {
     auto *pg = dynamic_cast<flagcxBackend *>(backend.get());
     TORCH_CHECK(pg, "Expected a FlagCX backend");

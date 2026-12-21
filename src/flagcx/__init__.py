@@ -123,7 +123,10 @@ def _batch_isend_irecv(p2p_op_list):
                 op.op(op.tensor, group=op.group, tag=op.tag, **{peer_key: op.group_peer})
             else:
                 op.op(op.tensor, op.peer, op.group, op.tag)
-        return [pg._end_coalescing(device)]
+        work = pg._end_coalescing(device)
+        # Only this entry point knows that wait() consumes the entire batch.
+        _C._mark_explicit_batch(work)
+        return [work]
     except BaseException as error:
         _rollback_coalescing(backend, error)
         raise
