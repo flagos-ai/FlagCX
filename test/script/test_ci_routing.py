@@ -678,12 +678,13 @@ fi
             args = ["sleep", "8"]
             if role == "flagcx_ci_child":
                 script = script.with_name("timeouts.sh")
+            pid_name = "flagcx_ci_child" if role == "mode" else role
             if role == "mode":
                 script = script.with_name("run_perf_modes.sh")
                 args = ["unused"]
             for first, second, code in (("TERM", "INT", 143), ("INT", "TERM", 130)):
                 with self.subTest(role=role, first=first), tempfile.TemporaryDirectory() as tmp:
-                    env = dict(os.environ, POINT=role + "_pid=$!", FIRST=first, SECOND=second,
+                    env = dict(os.environ, POINT=pid_name + "_pid=$!", FIRST=first, SECOND=second,
                                FLAGCX_CI_PLATFORM="cuda", FLAGCX_CI_LOG_DIR=tmp,
                                FLAGCX_CI_TEST_TIMEOUT="12s", FLAGCX_CI_TEST_KILL_AFTER="0.3s",
                                FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="auto", FLAGCX_CI_TEST_MAX_ATTEMPTS="2")
