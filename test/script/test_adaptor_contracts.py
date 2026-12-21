@@ -511,6 +511,39 @@ int main(void) {
                         "-I", str(ROOT / "flagcx/runner/include"), "-"],
                        input=source, text=True, check=True)
 
+    def test_sunrise_async_error(self):
+        tests = ROOT / "test/unittest/adaptor"
+        sdk = tests / "fixtures/sunrise_sdk"
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            # Only the query is driven by the test. Supply the other PCCL
+            # entry points so the production adaptor descriptor links intact.
+            signatures = dict(
+                PCCL_SIGNATURES,
+                pcclCommInitAll="pcclComm_t *, int, const int *",
+                pcclAllReduce=("const void *, void *, size_t, pcclDataType_t, "
+                               "pcclRedOp_t, pcclComm_t, tangStream_t"),
+            )
+            stubs = [
+                f'#include "{sdk / "pccl.h"}"', '#include "tang.h"',
+                'inline const char *pcclGetErrorString(pcclResult_t) { return ""; }',
+                'inline const char *pcclGetLastError(pcclComm_t) { return ""; }',
+            ]
+            for name, args in signatures.items():
+                args = args.replace("hggcStream_t", "tangStream_t")
+                stubs.append(f"inline pcclResult_t {name}({args}) {{ return pcclSuccess; }}")
+            (tmp / "pccl.h").write_text("#pragma once\n" + "\n".join(stubs) + "\n")
+            shutil.copy(INCLUDE / "sunrise_adaptor.h", tmp)
+            (tmp / "adaptor.h").write_text(PROJECT + "\nextern flagcxCCLAdaptor pcclAdaptor;\n")
+            (tmp / "alloc.h").write_text('#include "adaptor.h"\n')
+            (tmp / "comm.h").touch()
+            binary = tmp / "sunrise_async_error"
+            subprocess.run([CXX, "-std=c++11", "-DUSE_SUNRISE_ADAPTOR",
+                            f"-I{tmp}", f"-I{sdk}", f"-I{INCLUDE}", f"-I{ROOT / 'flagcx/include'}",
+                            str(ROOT / "flagcx/adaptor/ccl/pccl_adaptor.cc"),
+                            str(tests / "sunrise_async_error.cpp"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, cwd=tmp)
+
     def test_musa_native_finalize_disables_compatibility_destroy(self):
         policy = production_function(
             (ROOT / "flagcx/flagcx.cc").read_text(),
