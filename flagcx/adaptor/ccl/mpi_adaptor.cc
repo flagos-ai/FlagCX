@@ -5,7 +5,7 @@
 #ifdef USE_MPI_ADAPTOR
 #include "host_staging.h"
 
-static hostStagingGroup stagingGroup;
+static thread_local hostStagingGroup stagingGroup;
 
 static flagcxResult_t validateComm(flagcxInnerComm_t comm) {
   if (!comm || !comm->base) {

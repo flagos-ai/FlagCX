@@ -57,6 +57,9 @@ static constexpr size_t hostStagingGrowthLimit = 8 * 1024 * 1024;
 struct hostStagingCursor {
   size_t index = 0;
   size_t nextCapacity = 4096;
+  // Gloo reserves both directions together, including partially drained
+  // groups with no remaining requests on this communicator.
+  bool grouped = false;
 };
 
 static inline void hostStagingAllocated(hostStagingCursor &cursor, size_t index,
