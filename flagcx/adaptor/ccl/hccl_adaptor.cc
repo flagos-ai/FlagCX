@@ -6,7 +6,10 @@
 #include "alloc.h"
 #include "comm.h"
 #include "debug.h"
+#include <climits>
 #include <map>
+#include <memory>
+#include <new>
 #include <stdint.h>
 #include <vector>
 
@@ -68,16 +71,37 @@ std::map<flagcxResult_t, HcclResult> f2h_ret_map = {
     {flagcxRemoteError, HCCL_E_REMOTE},
     {flagcxUnhandledDeviceError, HCCL_E_RESERVED}};
 
-struct HcclSendRecvItemEx {
-  flagcxInnerComm_t comm;
-  flagcxStream_t stream;
+// Match Core's thread-local nesting. An abandoned batch has not been
+// submitted to HCCL and must never be inherited by the next caller.
+struct hcclGroupState {
+  int depth = 0;
+  flagcxInnerComm_t comm = nullptr;
+  flagcxStream_t stream = nullptr;
+  std::vector<HcclSendRecvItem> items;
+
+  flagcxResult_t append(flagcxInnerComm_t owner, flagcxStream_t queue,
+                        HcclSendRecvItem entry) {
+    // One HcclBatchSendRecv can address only one communicator and stream.
+    if (!items.empty() && (comm != owner || stream->base != queue->base))
+      return flagcxInvalidUsage;
+    if (items.size() == UINT32_MAX)
+      return flagcxInvalidUsage;
+    try {
+      items.push_back(entry);
+    } catch (const std::bad_alloc &) {
+      return flagcxSystemError;
+    } catch (...) {
+      return flagcxInternalError;
+    }
+    comm = owner;
+    stream = queue;
+    return flagcxSuccess;
+  }
 };
-// Group state is shared across all communicators in this process. Even with
-// one NPU per rank, callers on different host threads must serialize the
-// entire group from GroupStart through the outermost GroupEnd.
-HcclSendRecvItemEx item;
-std::vector<HcclSendRecvItem> sendRecvInfo;
-static int groupDepth = 0;
+
+// Torch may call GroupEnd from a TLS destructor. Keep the batch alive
+// through that call regardless of TLS destructor order.
+static thread_local hcclGroupState *hcclGroup = nullptr;
 
 // TODO: unsupported
 flagcxResult_t hcclAdaptorGetVersion(int *version) {
@@ -379,56 +403,61 @@ flagcxResult_t hcclAdaptorSend(const void *sendbuff, size_t count,
                                flagcxInnerComm_t comm, flagcxStream_t stream) {
   void *sendbuffptr = (void *)sendbuff;
   HcclDataType hcclDatatype = (HcclDataType)f2h_datatype_map[datatype];
-  if (groupDepth == 0) {
+  if (!hcclGroup) {
     return (flagcxResult_t)
         h2f_ret_map[HcclSend(sendbuffptr, count, hcclDatatype, (uint32_t)peer,
                              comm->base, stream->base)];
   }
 
-  item.comm = comm;
-  item.stream = stream;
-  sendRecvInfo.emplace_back(HcclSendRecvItem{HcclSendRecvType::HCCL_SEND,
-                                             sendbuffptr, count, hcclDatatype,
-                                             (uint32_t)peer});
-  return flagcxSuccess;
+  return hcclGroup->append(comm, stream,
+                           HcclSendRecvItem{HcclSendRecvType::HCCL_SEND,
+                                            sendbuffptr, count, hcclDatatype,
+                                            (uint32_t)peer});
 }
 
 flagcxResult_t hcclAdaptorRecv(void *recvbuff, size_t count,
                                flagcxDataType_t datatype, int peer,
                                flagcxInnerComm_t comm, flagcxStream_t stream) {
   HcclDataType hcclDatatype = (HcclDataType)f2h_datatype_map[datatype];
-  if (groupDepth == 0) {
+  if (!hcclGroup) {
     return (flagcxResult_t)
         h2f_ret_map[HcclRecv(recvbuff, count, hcclDatatype, (uint32_t)peer,
                              comm->base, stream->base)];
   }
 
-  item.comm = comm;
-  item.stream = stream;
-  sendRecvInfo.emplace_back(HcclSendRecvItem{HcclSendRecvType::HCCL_RECV,
-                                             recvbuff, count, hcclDatatype,
-                                             (uint32_t)peer});
-  return flagcxSuccess;
+  return hcclGroup->append(comm, stream,
+                           HcclSendRecvItem{HcclSendRecvType::HCCL_RECV,
+                                            recvbuff, count, hcclDatatype,
+                                            (uint32_t)peer});
 }
 
 flagcxResult_t hcclAdaptorGroupStart() {
-  if (groupDepth == 0) {
-    sendRecvInfo.clear();
+  if (!hcclGroup) {
+    hcclGroup = new (std::nothrow) hcclGroupState;
+    if (!hcclGroup)
+      return flagcxSystemError;
   }
-  groupDepth++;
+  if (hcclGroup->depth == INT_MAX)
+    return flagcxInvalidUsage;
+  ++hcclGroup->depth;
   return flagcxSuccess;
 }
 
 flagcxResult_t hcclAdaptorGroupEnd() {
-  groupDepth--;
-  if (groupDepth == 0) {
-    uint32_t itemNum = sendRecvInfo.size();
-    if (itemNum > 0) {
-      return (flagcxResult_t)h2f_ret_map[HcclBatchSendRecv(
-          sendRecvInfo.data(), itemNum, item.comm->base, item.stream->base)];
-    }
-  }
-  return flagcxSuccess;
+  if (!hcclGroup)
+    return flagcxInvalidUsage;
+  if (--hcclGroup->depth)
+    return flagcxSuccess;
+  std::unique_ptr<hcclGroupState> batch(hcclGroup);
+  hcclGroup = nullptr;
+  if (batch->items.empty())
+    return flagcxSuccess;
+  auto result = HcclBatchSendRecv(batch->items.data(),
+                                  static_cast<uint32_t>(batch->items.size()),
+                                  batch->comm->base, batch->stream->base);
+  auto mapped = h2f_ret_map.find(result);
+  return mapped == h2f_ret_map.end() ? flagcxUnhandledDeviceError
+                                     : mapped->second;
 }
 
 flagcxResult_t
