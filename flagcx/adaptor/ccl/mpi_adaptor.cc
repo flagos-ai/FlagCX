@@ -1,11 +1,11 @@
 #include "mpi_adaptor.h"
+#include <climits>
 #include <functional>
 
 #ifdef USE_MPI_ADAPTOR
+#include "host_staging.h"
 
-static int groupDepth = 0;
-static std::vector<stagedBuffer_t> sendStagedBufferList;
-static std::vector<stagedBuffer_t> recvStagedBufferList;
+static hostStagingGroup stagingGroup;
 
 static flagcxResult_t validateComm(flagcxInnerComm_t comm) {
   if (!comm || !comm->base) {
@@ -31,73 +31,21 @@ flagcxResult_t mpiAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
   return flagcxSuccess;
 }
 
-// Internal; requires the adaptor staging types and containers.
-static void mpiReleaseStagedBuffers(std::vector<stagedBuffer_t> *buffers,
-                                    flagcxInnerComm_t owner) {
-  for (auto it = buffers->begin(); it != buffers->end();) {
-    stagedBuffer_t buffer = *it;
-    if (buffer->owner != owner) {
-      ++it;
-      continue;
-    }
-    free(buffer->buffer);
-    free(buffer);
-    it = buffers->erase(it);
-  }
-}
-
 static flagcxResult_t mpiCleanupOwner(flagcxInnerComm_t comm) {
-  if (comm == NULL)
+  if (!comm)
     return flagcxInvalidArgument;
-  mpiReleaseStagedBuffers(&sendStagedBufferList, comm);
-  mpiReleaseStagedBuffers(&recvStagedBufferList, comm);
-  return flagcxSuccess;
+  if (!comm->base)
+    return flagcxSuccess;
+  return hostReleaseStaging(comm->base->staging);
 }
 
 flagcxResult_t mpiAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
-                                         void **buff, size_t size, int isRecv) {
+                                         void **buff, size_t size,
+                                         int stageKind) {
   if (comm == NULL || comm->base == nullptr || buff == NULL)
     return flagcxInvalidArgument;
-  stagedBuffer *sbuff = NULL;
-  if (isRecv) {
-    for (auto it = recvStagedBufferList.begin();
-         it != recvStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  } else {
-    for (auto it = sendStagedBufferList.begin();
-         it != sendStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  }
-  if (sbuff == NULL) {
-    FLAGCXCHECK(flagcxCalloc(&sbuff, 1));
-    sbuff->owner = comm;
-    sbuff->offset = 0;
-    int newSize = MPI_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-    while (newSize < size) {
-      newSize *= 2;
-    }
-    sbuff->buffer = malloc(newSize);
-    if (sbuff->buffer == NULL) {
-      free(sbuff);
-      return flagcxSystemError;
-    }
-    sbuff->size = newSize;
-    if (isRecv) {
-      recvStagedBufferList.push_back(sbuff);
-    } else {
-      sendStagedBufferList.push_back(sbuff);
-    }
-  }
-  *buff = (void *)((char *)sbuff->buffer + sbuff->offset);
-  return flagcxSuccess;
+  return hostAcquireStaging(comm->base->staging, stagingGroup, size, stageKind,
+                            buff);
 }
 
 const char *mpiAdaptorGetErrorString(flagcxResult_t result) {
@@ -120,8 +68,15 @@ flagcxResult_t mpiAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                       flagcxInnerUniqueId_t /*commId*/,
                                       int rank,
                                       struct bootstrapState *bootstrap) {
-  int initialized;
-  MPI_Initialized(&initialized);
+  if (!comm || nranks <= 0 || rank < 0 || rank >= nranks)
+    return flagcxInvalidArgument;
+
+  int initialized = 0, finalized = 0;
+  if (MPI_Initialized(&initialized) != MPI_SUCCESS ||
+      MPI_Finalized(&finalized) != MPI_SUCCESS)
+    return flagcxInternalError;
+  if (finalized)
+    return flagcxInvalidUsage;
 
   if (!initialized) {
     int provided;
@@ -135,34 +90,39 @@ flagcxResult_t mpiAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
     }
   }
 
-  int mpiRank, mpiSize;
-  MPI_Comm_rank(MPI_COMM_WORLD, &mpiRank);
-  MPI_Comm_size(MPI_COMM_WORLD, &mpiSize);
-
-  // validate parameters if bootstrap is provided
-  if (bootstrap != nullptr) {
-    if (rank != mpiRank || nranks != mpiSize) {
-      printf("Warning: Expected rank/size (%d/%d) differs from MPI (%d/%d), "
-             "using MPI values\n",
-             rank, nranks, mpiRank, mpiSize);
-    }
+  // HostRunner stages root buffers using FlagCX ranks. This adaptor uses
+  // MPI_COMM_WORLD directly, so neither ordering nor membership may differ.
+  int mpiRank = -1, mpiSize = 0;
+  if (MPI_Comm_rank(MPI_COMM_WORLD, &mpiRank) != MPI_SUCCESS ||
+      MPI_Comm_size(MPI_COMM_WORLD, &mpiSize) != MPI_SUCCESS)
+    return flagcxInternalError;
+  if (rank != mpiRank || nranks != mpiSize) {
+    WARN("FlagCX rank/size %d/%d does not match MPI_COMM_WORLD %d/%d", rank,
+         nranks, mpiRank, mpiSize);
+    return flagcxInvalidUsage;
   }
 
-  if (*comm == NULL) {
-    FLAGCXCHECK(flagcxCalloc(comm, 1));
+  if (*comm && (*comm)->base)
+    return flagcxInvalidUsage;
+  std::shared_ptr<flagcxMpiContext> context;
+  try {
+    context = std::make_shared<flagcxMpiContext>(rank, nranks, bootstrap);
+  } catch (const std::bad_alloc &) {
+    return flagcxSystemError;
   }
-
-  // use actual MPI rank and size to create context
-  (*comm)->base =
-      std::make_shared<flagcxMpiContext>(mpiRank, mpiSize, bootstrap);
-
-  // check if context is created successfully
-  if (!(*comm)->base || !(*comm)->base->isValidContext()) {
-    printf("Error: Failed to create MPI context: %s\n",
-           (*comm)->base ? (*comm)->base->getLastError().c_str()
-                         : "Unknown error");
+  if (!context->isValidContext()) {
+    WARN("Failed to create MPI context: %s", context->getLastError().c_str());
     return flagcxInternalError;
   }
+
+  if (!*comm) {
+    // Compute the size here because flagcxInnerComm varies by adaptor.
+    void *storage = malloc(sizeof(**comm));
+    if (!storage)
+      return flagcxSystemError;
+    *comm = new (storage) flagcxInnerComm{};
+  }
+  (*comm)->base = std::move(context);
   return flagcxSuccess;
 }
 
@@ -178,6 +138,7 @@ flagcxResult_t mpiAdaptorCommDestroy(flagcxInnerComm_t comm) {
   flagcxResult_t result = mpiAdaptorCommFinalize(comm);
   if (result != flagcxSuccess)
     return result;
+  comm->~flagcxInnerComm();
   free(comm);
   return flagcxSuccess;
 }
@@ -358,10 +319,14 @@ flagcxResult_t mpiAdaptorAlltoAllv(const void *sendbuff, size_t *sendcounts,
   std::vector<int> mpiSdispls(size), mpiRdispls(size);
 
   for (int i = 0; i < size; i++) {
+    if (sendcounts[i] > INT_MAX || recvcounts[i] > INT_MAX ||
+        (sendcounts[i] && sdispls[i] > INT_MAX) ||
+        (recvcounts[i] && rdispls[i] > INT_MAX))
+      return flagcxInvalidArgument;
     mpiSendcounts[i] = static_cast<int>(sendcounts[i]);
     mpiRecvcounts[i] = static_cast<int>(recvcounts[i]);
-    mpiSdispls[i] = static_cast<int>(sdispls[i]);
-    mpiRdispls[i] = static_cast<int>(rdispls[i]);
+    mpiSdispls[i] = sendcounts[i] ? static_cast<int>(sdispls[i]) : 0;
+    mpiRdispls[i] = recvcounts[i] ? static_cast<int>(rdispls[i]) : 0;
   }
 
   int result =
@@ -418,23 +383,9 @@ flagcxResult_t mpiAdaptorRecv(void *recvbuff, size_t count,
   return (result == MPI_SUCCESS) ? flagcxSuccess : flagcxSystemError;
 }
 
-flagcxResult_t mpiAdaptorGroupStart() {
-  groupDepth++;
-  return flagcxSuccess;
-}
+flagcxResult_t mpiAdaptorGroupStart() { return stagingGroup.start(); }
 
-flagcxResult_t mpiAdaptorGroupEnd() {
-  groupDepth--;
-  if (groupDepth == 0) {
-    for (size_t i = 0; i < sendStagedBufferList.size(); ++i) {
-      sendStagedBufferList[i]->offset = 0;
-    }
-    for (size_t i = 0; i < recvStagedBufferList.size(); ++i) {
-      recvStagedBufferList[i]->offset = 0;
-    }
-  }
-  return flagcxSuccess;
-}
+flagcxResult_t mpiAdaptorGroupEnd() { return stagingGroup.end(); }
 
 flagcxResult_t mpiAdaptorDevCommReqsInit(flagcxInnerComm_t /*comm*/,
                                          flagcxDevCommRequirements * /*reqs*/) {

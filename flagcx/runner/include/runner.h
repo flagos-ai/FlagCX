@@ -8,16 +8,11 @@
 #include "adaptor.h"
 #include "flagcx.h"
 #include "global_comm.h"
+#include "group_runner.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define NRUNNERS 4
-#define flagcxHomoRunner 0
-#define flagcxHostRunner 1
-#define flagcxHybridRunner 2
-#define flagcxUniRunner 3
 
 extern struct flagcxRunner homoRunner;
 extern struct flagcxRunner hostRunner;

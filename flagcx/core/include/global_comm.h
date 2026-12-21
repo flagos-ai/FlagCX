@@ -133,6 +133,14 @@ struct flagcxComm {
   int localRanks;       // number of ranks on this node
   int *localRankToRank; // mapping: local index -> global rank
   flagcxInnerComm_t hostComm;
+  // Grouped receive destinations and outstanding copy drains pin this owner.
+  size_t hostPendingCopies;
+  // Borrowed only through the current call or open host group.
+  flagcxStream_t hostCopyStream;
+  // Only failed ungrouped drains need a completion event. An uncertain
+  // transfer cannot be retired by querying an unrecorded event.
+  flagcxEvent_t hostCopyEvent;
+  bool hostCopyUncertain;
   flagcxInnerComm_t homoComm;
   flagcxHeteroComm_t heteroComm;
   flagcxInnerComm_t homoInterComm;

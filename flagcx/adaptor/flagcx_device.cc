@@ -8,6 +8,7 @@
 #define FLAGCX_DISABLE_DEV_COMM_CREATE_SIZE_DISPATCH
 #include "device_api/flagcx_device.h"
 #include "alloc.h"
+#include "bootstrap_status.h"
 #include "comm.h"
 #include "device_api/devnet/flagcx_dev_net_adaptor.h"
 #include "flagcx_hetero.h"
@@ -933,30 +934,8 @@ flagcxResult_t flagcxConvergeBootstrapStatus(flagcxComm_t comm,
       comm->rank < 0 || comm->rank >= comm->nranks || comm->nranks <= 0)
     return flagcxInvalidArgument;
 
-  constexpr int root = 0;
-  constexpr int gatherTag = 0x5960;
-  constexpr int broadcastTag = 0x5961;
-  int value = static_cast<int>(local);
-  int result = value;
-  if (comm->rank == root) {
-    for (int peer = 1; peer < comm->nranks; peer++) {
-      int peerValue = static_cast<int>(flagcxSuccess);
-      FLAGCXCHECK(bootstrapRecv(comm->bootstrap, peer, gatherTag, &peerValue,
-                                sizeof(peerValue)));
-      if (result == flagcxSuccess && peerValue != flagcxSuccess)
-        result = peerValue;
-    }
-    for (int peer = 1; peer < comm->nranks; peer++)
-      FLAGCXCHECK(bootstrapSend(comm->bootstrap, peer, broadcastTag, &result,
-                                sizeof(result)));
-  } else {
-    FLAGCXCHECK(
-        bootstrapSend(comm->bootstrap, root, gatherTag, &value, sizeof(value)));
-    FLAGCXCHECK(bootstrapRecv(comm->bootstrap, root, broadcastTag, &result,
-                              sizeof(result)));
-  }
-  *common = static_cast<flagcxResult_t>(result);
-  return flagcxSuccess;
+  return bootstrapConvergeStatus(comm->bootstrap, comm->rank, comm->nranks,
+                                 local, common);
 }
 
 static flagcxResult_t flagcxGrowIpcTable(flagcxComm_t comm) {

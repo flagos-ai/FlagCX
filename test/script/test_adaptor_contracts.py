@@ -121,13 +121,23 @@ def generate_host_contracts(output):
         source = (ROOT / f'flagcx/adaptor/ccl/{vendor}_adaptor.cc').read_text()
         names = [vendor + 'CleanupOwner', vendor + 'AdaptorGetStagedBuffer',
                  vendor + 'AdaptorCommFinalize', vendor + 'AdaptorCommDestroy']
-        if vendor != 'bootstrap':
-            names.insert(0, vendor + 'ReleaseStagedBuffers')
+        names += [vendor + 'AdaptorGroupStart', vendor + 'AdaptorGroupEnd']
         if vendor == 'gloo':
+            names.insert(0, 'glooReleaseStagedBuffers')
             names.insert(2, 'glooFindStagedBuffer')
-            names += ['glooAdaptorSend', 'glooAdaptorRecv']
+            names[3:3] = ['glooDetachFailedGroup', 'glooWaitForBuffer']
+            names[:0] = ['glooInGroup', 'glooHasPending', 'glooPreparePost']
+            names += ['glooAdaptorSend', 'glooAdaptorRecv', 'glooAdaptorReduceScatter']
         text = '// Exact production host allocation and lifecycle functions.\n'
+        if vendor in ('mpi', 'bootstrap'):
+            staging = (INCLUDE / 'host_staging.h').read_text()
+            # The fixture supplies a list with deterministic allocation failures.
+            text += staging[staging.index('struct hostStagingPool {'):]
+            text += '\nstatic hostStagingGroup stagingGroup;\n'
         text += '\n'.join(production_function(source, name) for name in names)
+        if vendor == 'bootstrap':
+            service = (ROOT / 'flagcx/service/bootstrap.cc').read_text()
+            text += '\n' + production_function(service, 'BroadcastBootstrap')
         (Path(output) / (vendor + '_staging.h')).write_text(text + '\n')
 
 
@@ -487,6 +497,20 @@ assert(kunlunAdaptorSetDevice(4) == flagcxSuccess && nativeSets == 7 && nativeDe
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class SdkCompileTest(unittest.TestCase):
+    def test_group_wait_header_is_c11_compatible(self):
+        source = """#include "group_runner.h"
+int main(void) {
+    struct flagcxGroupWait wait = {0};
+    struct flagcxGroupWait *previous = flagcxGroupWaitBegin(&wait, UINT64_MAX);
+    flagcxGroupWaitEnd(previous);
+    return wait.timedOut || wait.groupDetached;
+}
+"""
+        subprocess.run([CXX, "-x", "c", "-std=c11", "-fsyntax-only",
+                        "-I", str(ROOT / "flagcx/include"),
+                        "-I", str(ROOT / "flagcx/runner/include"), "-"],
+                       input=source, text=True, check=True)
+
     def test_musa_native_finalize_disables_compatibility_destroy(self):
         policy = production_function(
             (ROOT / "flagcx/flagcx.cc").read_text(),

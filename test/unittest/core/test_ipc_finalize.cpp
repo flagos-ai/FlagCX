@@ -1,6 +1,7 @@
 #include "ipc_lifecycle_mock.hpp"
 #include "launch_kernel.h"
 #include "reg_pool.h"
+#include "runner.h"
 #include "sym_heap.h"
 #include <algorithm>
 
@@ -374,6 +375,86 @@ TEST_F(IpcLifecycleMock,
   EXPECT_EQ(comm->pendingBarrierResources, nullptr);
   EXPECT_EQ(syncs, 1);
   EXPECT_EQ(std::count(frees.begin(), frees.end(), buffer), 1);
+}
+
+TEST_F(IpcLifecycleMock, PendingHostCleanupRetriesOnlyTheHostFinalizer) {
+  comm->homoComm = (flagcxInnerComm_t)0x9000;
+  comm->hostComm = (flagcxInnerComm_t)0xb000;
+  sdk.commFinalize = [](flagcxInnerComm_t) {
+    ++active->finalizeCalls;
+    return flagcxSuccess;
+  };
+  host.commGetAsyncError = [](flagcxInnerComm_t, flagcxResult_t *) {
+    ++active->asyncPolls;
+    return flagcxNotSupported;
+  };
+  // Fail the initial ungrouped drain, then drop the borrowed wrapper.
+  host.getStagedBuffer = [](flagcxInnerComm_t, void **p, size_t, int) {
+    *p = &active->pendingPolls;
+    return flagcxSuccess;
+  };
+  host.recv = [](void *, size_t, flagcxDataType_t, int, flagcxInnerComm_t,
+                 flagcxStream_t) { return flagcxSuccess; };
+  device.deviceMemcpy = [](void *, void *, size_t, flagcxMemcpyType_t,
+                           flagcxStream_t, void *) { return flagcxSuccess; };
+  device.streamSynchronize = [](flagcxStream_t) {
+    return flagcxUnhandledDeviceError;
+  };
+  device.eventCreate = [](flagcxEvent_t *event, flagcxEventType_t type) {
+    EXPECT_EQ(type, flagcxEventDisableTiming);
+    *event = reinterpret_cast<flagcxEvent_t>(active);
+    return flagcxSuccess;
+  };
+  static flagcxStream_t expectedStream;
+  device.eventRecord = [](flagcxEvent_t event, flagcxStream_t stream) {
+    EXPECT_EQ(event, reinterpret_cast<flagcxEvent_t>(active));
+    EXPECT_EQ(stream, expectedStream);
+    return flagcxSuccess;
+  };
+  device.eventQuery = [](flagcxEvent_t event) {
+    EXPECT_EQ(event, reinterpret_cast<flagcxEvent_t>(active));
+    return active->asyncResult;
+  };
+  device.eventDestroy = [](flagcxEvent_t) {
+    return active->failFree ? flagcxSystemError : flagcxSuccess;
+  };
+  int output = 0;
+  {
+    int wrapper = 0;
+    auto stream = reinterpret_cast<flagcxStream_t>(&wrapper);
+    expectedStream = stream;
+    EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, comm, stream),
+              flagcxUnhandledDeviceError);
+    EXPECT_EQ(hostRunner.recv(&output, 1, flagcxInt, 0, comm, stream),
+              flagcxInvalidUsage);
+  }
+  expectedStream = nullptr;
+  ASSERT_NE(comm->hostCopyEvent, nullptr);
+  EXPECT_EQ(comm->hostCopyStream, nullptr);
+  for (auto status : {flagcxInProgress, flagcxUnhandledDeviceError}) {
+    asyncResult = status;
+    EXPECT_EQ(flagcxCommFinalize(comm), status);
+    EXPECT_NE(comm->hostCopyEvent, nullptr);
+    EXPECT_EQ(finalizeCalls, 0);
+  }
+  asyncResult = flagcxSuccess;
+  failFree = true;
+  EXPECT_EQ(flagcxCommFinalize(comm), flagcxSystemError);
+  EXPECT_NE(comm->hostCopyEvent, nullptr);
+  EXPECT_EQ(finalizeCalls, 0);
+  failFree = false;
+  nativeResult = flagcxInProgress;
+  EXPECT_EQ(flagcxCommFinalize(comm), flagcxInProgress);
+  EXPECT_FALSE(comm->finalized);
+  EXPECT_EQ(finalizeCalls, 2);
+  EXPECT_EQ(comm->hostCopyEvent, nullptr);
+  EXPECT_EQ(syncs, 0);
+  nativeResult = flagcxSuccess;
+  ASSERT_EQ(flagcxCommFinalize(comm), flagcxSuccess);
+  EXPECT_EQ(finalizeCalls, 3);
+  EXPECT_EQ(asyncPolls, 0);
+  destroySuccessfully();
+  EXPECT_EQ(destroyCalls, 2);
 }
 
 TEST_F(IpcLifecycleMock, NativePendingWithoutPollerNeverInventsCompletion) {

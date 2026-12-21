@@ -2,29 +2,14 @@
 #include "bootstrap.h"
 
 #ifdef USE_BOOTSTRAP_ADAPTOR
+#include "host_staging.h"
 
-static int groupDepth = 0;
-static std::vector<stagedBuffer_t> sendStagedBufferList;
-static std::vector<stagedBuffer_t> recvStagedBufferList;
+static hostStagingGroup stagingGroup;
 
 static flagcxResult_t bootstrapCleanupOwner(flagcxInnerComm_t comm) {
-  if (comm == NULL)
+  if (!comm)
     return flagcxInvalidArgument;
-  std::vector<stagedBuffer_t> *lists[] = {&sendStagedBufferList,
-                                          &recvStagedBufferList};
-  for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
-    for (auto it = lists[i]->begin(); it != lists[i]->end();) {
-      stagedBuffer_t buffer = *it;
-      if (buffer->owner != comm) {
-        ++it;
-        continue;
-      }
-      free(buffer->buffer);
-      free(buffer);
-      it = lists[i]->erase(it);
-    }
-  }
-  return flagcxSuccess;
+  return hostReleaseStaging(comm->staging);
 }
 
 // TODO: unsupported
@@ -39,49 +24,10 @@ flagcxResult_t bootstrapAdaptorGetUniqueId(flagcxInnerUniqueId_t *uniqueId) {
 
 flagcxResult_t bootstrapAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
                                                void **buff, size_t size,
-                                               int isRecv) {
+                                               int stageKind) {
   if (comm == NULL || comm->base == NULL || buff == NULL)
     return flagcxInvalidArgument;
-  stagedBuffer *sbuff = NULL;
-  if (isRecv) {
-    for (auto it = recvStagedBufferList.begin();
-         it != recvStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  } else {
-    for (auto it = sendStagedBufferList.begin();
-         it != sendStagedBufferList.end(); it++) {
-      if ((*it)->owner == comm && (*it)->size - (*it)->offset >= size) {
-        sbuff = (*it);
-        break;
-      }
-    }
-  }
-  if (sbuff == NULL) {
-    FLAGCXCHECK(flagcxCalloc(&sbuff, 1));
-    sbuff->owner = comm;
-    sbuff->offset = 0;
-    int newSize = BOOTSTRAP_ADAPTOR_MAX_STAGED_BUFFER_SIZE;
-    while (newSize < size) {
-      newSize *= 2;
-    }
-    sbuff->buffer = malloc(newSize);
-    if (sbuff->buffer == NULL) {
-      free(sbuff);
-      return flagcxSystemError;
-    }
-    sbuff->size = newSize;
-    if (isRecv) {
-      recvStagedBufferList.push_back(sbuff);
-    } else {
-      sendStagedBufferList.push_back(sbuff);
-    }
-  }
-  *buff = (void *)((char *)sbuff->buffer + sbuff->offset);
-  return flagcxSuccess;
+  return hostAcquireStaging(comm->staging, stagingGroup, size, stageKind, buff);
 }
 
 // TODO: unsupported
@@ -99,7 +45,13 @@ flagcxResult_t bootstrapAdaptorCommInitRank(flagcxInnerComm_t *comm, int nranks,
                                             int rank,
                                             struct bootstrapState *bootstrap) {
   if (*comm == NULL) {
-    FLAGCXCHECK(flagcxCalloc(comm, 1));
+    // Compute the size here because flagcxInnerComm varies by adaptor.
+    void *storage = malloc(sizeof(**comm));
+    if (!storage)
+      return flagcxSystemError;
+    *comm = new (storage) flagcxInnerComm{};
+  } else if ((*comm)->staging) {
+    return flagcxInvalidUsage;
   }
   (*comm)->base = bootstrap;
 
@@ -114,6 +66,7 @@ flagcxResult_t bootstrapAdaptorCommDestroy(flagcxInnerComm_t comm) {
   flagcxResult_t result = bootstrapCleanupOwner(comm);
   if (result != flagcxSuccess)
     return result;
+  comm->~flagcxInnerComm();
   free(comm);
   return flagcxSuccess;
 }
@@ -297,25 +250,9 @@ flagcxResult_t bootstrapAdaptorRecv(void *recvbuff, size_t count,
   return flagcxSuccess;
 }
 
-flagcxResult_t bootstrapAdaptorGroupStart() {
-  groupDepth++;
-  return flagcxSuccess;
-}
+flagcxResult_t bootstrapAdaptorGroupStart() { return stagingGroup.start(); }
 
-flagcxResult_t bootstrapAdaptorGroupEnd() {
-  groupDepth--;
-  if (groupDepth == 0) {
-    for (size_t i = 0; i < sendStagedBufferList.size(); ++i) {
-      stagedBuffer *buff = sendStagedBufferList[i];
-      buff->offset = 0;
-    }
-    for (size_t i = 0; i < recvStagedBufferList.size(); ++i) {
-      stagedBuffer *buff = recvStagedBufferList[i];
-      buff->offset = 0;
-    }
-  }
-  return flagcxSuccess;
-}
+flagcxResult_t bootstrapAdaptorGroupEnd() { return stagingGroup.end(); }
 
 flagcxResult_t
 bootstrapAdaptorDevCommReqsInit(flagcxInnerComm_t /*comm*/,
