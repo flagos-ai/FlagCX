@@ -440,8 +440,10 @@ The launch must fall between the watchdog check (inclusive) and expiry
 (exclusive). Both wrappers must match the launch's workload deadline.
 The perf wrapper also shares the suite deadline with MPI. A host suite
 deadline can apply only to the container, so the validator compares it
-when the launch includes a suite deadline. The mode driver can start a
-new budget or shorten an inherited one. If outer evidence fails these
+when the launch includes a suite deadline. A workload or container can
+inherit a mode deadline before a mode starts. The outer watchdog uses that
+original deadline. The mode driver then caps the remaining time at the
+per-mode budget, which the validator enforces on MPI records. If outer evidence fails these
 checks, recovery uses confirmed MPI evidence or reports an interruption.
 Completed and subsequent cases retain their own outcomes.
 The summary and result record show which wrapper expired in
@@ -574,6 +576,14 @@ An earlier forwarded TERM remains unconfirmed even if KILL arrives after the
 deadline. Regular perf reports such interruptions as failures both live and
 during recovery. Unit jobs upload the existing attempt, watchdog, suite, and
 stack logs even when tests fail.
+
+The host container launcher, MPI XML checks and failure diagnostics forward
+cancellation to their active child and wait for it before cleanup. The parent
+preserves the first cancellation status (130 for INT, 143 for TERM). Failure
+diagnostics share the remaining cumulative budgets. If another process keeps
+stdout open after the command exits, the wrapper bounds log draining by the
+kill grace period. An incomplete log prevents success and retry, preserves
+an existing command failure, and cannot establish watchdog expiry.
 
 A manual invocation may set `FLAGCX_CI_TEST_MAX_ATTEMPTS=2` to retry a test once.
 Cancellation and missing/non-executable commands do not retry. Recovered tests

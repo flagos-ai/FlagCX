@@ -252,8 +252,12 @@ def load_result(folder, plan, key, case, *, root=None):
         return evidence
     if saved["status"] == "TIMEOUT":
         validate_timeout_result(saved, evidence)
-        if "truncated_rank_reports" in evidence:
-            return dict(saved, truncated_rank_reports=evidence["truncated_rank_reports"])
+        # Report only diagnostics supported by the collected artifacts. The
+        # saved file and its verified exit status remain untouched.
+        for name in ("last_stage", "last_bytes", "rank_reports_present", "truncated_rank_reports"):
+            saved.pop(name, None)
+            if name in evidence:
+                saved[name] = evidence[name]
         return saved
     if saved.get("recovered") is not True:
         evidence.pop("recovered")

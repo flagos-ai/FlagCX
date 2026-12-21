@@ -29,8 +29,21 @@ TRANSPORT_OVERRIDES = {
     "FLAGCX_CCL_ADAPTOR_PLUGIN": "unused-ccl.so",
     "FLAGCX_NET_ADAPTOR_PLUGIN": "unused-net.so",
     "FLAGCX_PXN_DISABLE": "0",
+    "FLAGCX_TOPO_DETECTION_DISABLE": "1",
+    "FLAGCX_TOPO_FILE": "/tmp/foreign-topology.xml",
+    "FLAGCX_INTERSERVER_ROUTE_FILE": "/tmp/foreign-routes.xml",
+    "FLAGCX_NET_CHUNK_SIZE": "8388608",
+    "FLAGCX_NET_BUFFER_SIZE": "16777216",
+    "FLAGCX_P2P_CHUNK_SIZE": "8388608",
+    "FLAGCX_P2P_BUFFER_SIZE": "16777216",
+    "FLAGCX_RUNTIME_PROXY": "1",
     "FLAGCX_IB_QPS_PER_CONNECTION": "2",
     "FLAGCX_IB_SPLIT_DATA_ON_QPS": "1",
+    "FLAGCX_GDR_READ_REQUIRES_FLUSH": "1",
+    "FLAGCX_GDR_WRITE_REQUIRES_FLUSH": "0",
+    "FLAGCX_GDR_FLUSH_DISABLE": "1",
+    "FLAGCX_P2P_SCHEDULE_DISABLE": "1",
+    "FLAGCX_IBUC_SPLIT_DATA_ON_QPS": "1",
 }
 sys.path.insert(0, str(CI))
 import perf_plan as plan
@@ -268,6 +281,9 @@ class PerfModesTest(unittest.TestCase):
                 self.assertEqual(list(base.iterdir()), [path])
 
     def test_driver_uses_plan_groups_and_resets_each_budget(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("perf_plan.py", "run_perf_modes.sh", "perf_execution.py", "ignore_test.py", "timeouts.sh"):
@@ -277,6 +293,7 @@ class PerfModesTest(unittest.TestCase):
                 f.write('\nflagcx_ci_now() { cat clock; }\n')
             (root / "run_perf.py").write_text("""import os, sys
 from pathlib import Path
+assert sys.stdin.read() == "", "mode inherited the remaining perf groups"
 clock = Path("clock")
 print(*sys.argv[1:3], os.environ["FLAGCX_CI_MPI_TIMEOUT"], os.environ["FLAGCX_CI_MODE_DEADLINE"])
 clock.write_text(str(int(clock.read_text()) + 1))
@@ -297,6 +314,9 @@ clock.write_text(str(int(clock.read_text()) + 1))
                     f"{group.replace('/', ' ')} 7s {110+i}.000000" for i, group in enumerate(groups)])
 
     def test_invalid_later_mode_prevents_first_launch_and_stops_driver(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, FLAGCX_CI_PLATFORM="enflame", FLAGCX_CI_LOG_DIR=tmp,
                 FLAGCX_CI_IGNORE_TEST=json.dumps(config("enflame")), FLAGCX_CI_RUNNER_IP="192.0.2.4"):
@@ -315,6 +335,9 @@ clock.write_text(str(int(clock.read_text()) + 1))
             self.assertEqual(list(base.iterdir()), [path])
 
     def test_broken_local_yaml_stops_driver_and_preserves_evidence(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, FLAGCX_CI_PLATFORM="cuda", FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_CONFIG_DIR=tmp,
                 GITHUB_STEP_SUMMARY=str(Path(tmp) / "step.md"), GITHUB_OUTPUT=""):
@@ -464,6 +487,22 @@ clock.write_text(str(int(clock.read_text()) + 1))
                 self.assertEqual(plan.load_verified_plan(platform)["runner_ip"], "192.0.2.4")
                 with self.assertRaises(FileExistsError):
                     plan.initialize(platform)
+
+    def test_local_perf_log_creation_failure_stops_before_planning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / ".github/scripts/ci"
+            scripts.mkdir(parents=True)
+            shutil.copy(CI / "timeouts.sh", scripts)
+            (scripts / "perf_plan.py").write_text("from pathlib import Path\nPath('planned').touch()\n")
+            mktemp = Path(tmp) / "mktemp"
+            mktemp.write_text("#!/bin/sh\nexit 17\n")
+            mktemp.chmod(0o755)
+            env = dict(os.environ, GITHUB_WORKSPACE=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
+            env.pop("FLAGCX_CI_LOG_DIR", None)
+            proc = subprocess.run(["bash", str(CI / "run_hardware_workload.sh"), "cuda", "perf", "", ""],
+                                  env=env, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 17, proc.stderr)
+            self.assertFalse((Path(tmp) / "planned").exists())
 
     def test_job_container_publishes_ip_before_workload_failure(self):
         for platform, name, mapped, source in (("kunlunxin", "192.0.2.7", "", "runner-name"),
@@ -750,7 +789,8 @@ done
 
     def test_rank_cleans_late_mpi_overrides_before_exec(self):
         controls = {"FLAGCX_C2C_ALGO": "XML_INPUT", "FLAGCX_UNIRUNNER_ALGO": "7"}
-        late = dict(controls, **TRANSPORT_OVERRIDES,
+        platform_env = dict(FLAGCX_DMABUF_ENABLE="0", FLAGCX_IB_HCA="mlx5_0", FLAGCX_SOCKET_IFNAME="eth0")
+        late = dict(controls, **TRANSPORT_OVERRIDES, **platform_env,
                     FLAGCX_CI_PERF_PLAN_ID="stale", FLAGCX_CI_PERF_INVOCATION_ID="bad",
                     FLAGCX_CI_PERF_OPERATION_KEY="wrong", FLAGCX_C2C_ALGO_EXPORT_PATH="/external", FLAGCX_C2C_FUTURE="1",
                     FLAGCX_UNIRUNNER_GROUPSIZE="1", FLAGCX_UNIRUNNER_NSLICES="40",
@@ -776,8 +816,18 @@ done
                 command = args[args.index("python3"):args.index("--") + 2]
                 output = subprocess.check_output(command + ["-c", probe], env={**env, **late}, text=True)
                 expected = {k: env.get(k) for k in late}
-                expected.update(OMPI_COMM_WORLD_RANK="2", XPU_VISIBLE_DEVICES="4,5,6,7")
+                expected.update(platform_env, OMPI_COMM_WORLD_RANK="2", XPU_VISIBLE_DEVICES="4,5,6,7")
                 self.assertEqual(json.loads(output), expected)
+
+    def test_transport_overrides_are_unset_for_both_boolean_values(self):
+        for value in ("0", "1"):
+            with self.subTest(value=value), patch.dict(os.environ, dict.fromkeys(TRANSPORT_OVERRIDES, value)), \
+                    patch.object(run_perf_rank.os, "execve") as execute:
+                self.assertTrue(TRANSPORT_OVERRIDES.keys().isdisjoint(run_perf_rank.clean_environment()))
+                run_perf_rank.main(["--", "perf_allgather"])
+                env = execute.call_args[0][2]
+                self.assertTrue(TRANSPORT_OVERRIDES.keys().isdisjoint(env))
+                self.assertTrue(TRANSPORT_OVERRIDES.keys() <= set(env["FLAGCX_CI_PERF_UNSET"].split(",")))
 
     def test_gate_requires_every_selected_job_and_mode(self):
         configs = {p + "_ignore_test": json.dumps(config(p)) for p in plan.PLATFORMS}
@@ -930,6 +980,82 @@ done
                     self.assertNotIn("watchdog_scope", report)
                 self.assertEqual(report["last_stage"], "measure")
                 self.assertEqual(report["last_bytes"], 134217728)
+
+    def test_launcher_stderr_is_not_watchdog_input(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sitecustomize.py").write_text("""import sys
+if sys.argv[0] == "-c" and "DURATION" in sys.argv:
+    print("launcher diagnostic with TERM", file=sys.stderr, flush=True)
+""")
+            env = dict(os.environ, PYTHONPROFILEIMPORTTIME="1", PYTHONPATH=tmp,
+                       FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_TEST_TIMEOUT="5s",
+                       FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off")
+            proc = subprocess.run(["bash", str(CI / "run_with_timeout.sh"), "cat"],
+                                  input="payload\n", env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+            self.assertIn("launcher diagnostic with TERM", proc.stderr)
+            log, = root.glob("*/watchdog-attempt-1.log")
+            self.assertEqual(log.read_bytes(), b"")
+            self.assertEqual((log.parent / "attempt-1.log").read_text(), "payload\n")
+            self.assertFalse((log.parent / "timeout-expired-1.log").exists())
+
+    def test_cancel_after_exec_before_parent_reads_launch_sample(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        # Hold the parent just before it reads the sample. Only cancel after
+        # the payload has started, including a silent isolated retry.
+        inject = """
+set -T
+cancel_after_exec() {
+  if [[ $BASHPID == $$ && $BASH_COMMAND == 'read -r checked_at '* && $attempt == "$TARGET" ]]; then
+    trap - DEBUG
+    for ((i=0; i<500; i++)); do
+      [[ -e ran ]] && break
+      sleep 0.01
+    done
+    kill -TERM "$BASHPID"
+  fi
+}
+trap cancel_after_exec DEBUG
+source "$@"
+"""
+        payload = """
+if [[ $TARGET == 2 && ! -f first ]]; then
+  echo first-failure
+  touch first
+  exit 9
+fi
+if [[ $TARGET == 1 ]]; then echo started; fi
+touch ran
+exec sleep 10
+"""
+        for target in ("1", "2"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = dict(os.environ, TARGET=target, FLAGCX_CI_LOG_DIR=tmp,
+                           FLAGCX_CI_TEST_TIMEOUT="15s", FLAGCX_CI_TEST_MAX_ATTEMPTS=target,
+                           FLAGCX_CI_TEST_KILL_AFTER="0.2s")
+                args = ["bash", "-c", inject, "bash", str(CI / "run_with_timeout.sh")]
+                if target == "2":
+                    args.extend(["--isolate-attempts", "cuda-perf-attempts"])
+                proc = subprocess.run(args + ["bash", "-c", payload], env=env, cwd=root,
+                                      capture_output=True, text=True, timeout=12)
+                self.assertEqual(proc.returncode, 143, proc.stderr)
+                self.assertTrue((root / "ran").exists(), proc.stderr)
+                with patch.dict(os.environ, env):
+                    selected = results.validation_root("cuda")
+                if target == "2":
+                    self.assertEqual(selected, root / "cuda-perf-attempts/attempt-2")
+                    first, = selected.parent.glob("attempt-1/*/attempt-1.log")
+                    self.assertEqual(first.read_text().strip(), "first-failure")
+                log, = selected.glob("*/attempt-1.log")
+                self.assertEqual(log.read_text().strip(), "started" if target == "1" else "")
+                self.assertTrue(log.with_name("watchdog-attempt-1.log").is_file())
 
     def test_watchdog_startup_counts_against_deadlines(self):
         reason = timeout_wrapper_unsupported()
@@ -1618,6 +1744,41 @@ time.sleep(8)
             self.assertEqual(sum(json.loads(p.read_text())["status"] == "PASS"
                                  for p in base.rglob("result.json")), 26)
 
+    def test_cancel_during_mpi_creation(self):
+        key = "homo/default/allgather"
+        case = plan.inventory("cuda", {})[key]
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            for fail in (False, True):
+                with self.subTest(sig=sig, fail=fail), tempfile.TemporaryDirectory() as tmp, \
+                        patch.dict(os.environ, FLAGCX_CI_MPI_TIMEOUT="15m",
+                                   FLAGCX_CI_MODE_DEADLINE=str(time.time() + 60)), \
+                        patch.object(run_perf, "cancel_status", None):
+                    children = []
+
+                    def start(*args, **kwargs):
+                        if not fail:
+                            children.append(subprocess.Popen(["sleep", "5"]))
+                        run_perf.cancel(sig, None)
+                        run_perf.cancel(signal.SIGTERM if sig == signal.SIGINT else signal.SIGINT, None)
+                        if fail:
+                            raise OSError("creation failed")
+                        return children[0]
+
+                    try:
+                        with patch.object(run_perf, "Popen", start), self.assertRaises(SystemExit) as stopped:
+                            run_perf.execute("cuda", Path(tmp), key, case, Path("binary"),
+                                             {"plan_id": PLAN_ID}, {"invocation_seconds": 900})
+                        self.assertEqual(stopped.exception.code, 128 + sig)
+                        self.assertFalse(run_perf.starting_mpi)
+                        self.assertFalse((Path(tmp) / "launch.json").exists())
+                        if not fail:
+                            self.assertEqual(children[0].returncode, -signal.SIGTERM)
+                    finally:
+                        for child in children:
+                            if child.poll() is None:
+                                child.kill()
+                                child.wait()
+
     def test_driver_cancellation_stops_active_mpi(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
@@ -1626,7 +1787,7 @@ time.sleep(8)
                 ready = root / "launched"
                 Path(env["FLAGCX_CI_MPIRUN"]).write_text(
                     """#!/bin/bash
-trap 'echo stopped >> "$LAUNCH_LOG"; exit 0' TERM
+trap 'trap "" TERM; echo stopped >> "$LAUNCH_LOG"; exit 0' TERM
 echo ready >> "$LAUNCH_LOG"
 while true; do sleep 0.1; done
 """)
@@ -1745,6 +1906,8 @@ set -eu
 [[ "$1 $2 $3" == "-np 4 --allow-run-as-root" ]]
 shift 3
 while [[ "$1" == -x ]]; do shift 2; done
+# Open MPI can consume stdin to forward it to rank zero.
+cat >/dev/null
 export FLAGCX_UNIRUNNER_GROUPSIZE=1 FLAGCX_C2C_LATE_OPTION=1
 exec "$@"
 """)

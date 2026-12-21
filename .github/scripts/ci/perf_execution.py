@@ -41,9 +41,12 @@ class Invocation(NamedTuple):
 
     def strip_label(self, line, path):
         suffix = " " + self.label
-        if not line.endswith(suffix):
+        if len(line.splitlines()) != 1 or not line.endswith(suffix):
             raise ValueError(f"{path}: missing or mismatched invocation identity")
-        return line[:-len(suffix)]
+        payload = line[:-len(suffix)]
+        if re.search(r"(?:platform|key|plan_id|invocation_id)=", payload):
+            raise ValueError(f"{path}: duplicate invocation identity")
+        return payload
 
 
 def read_launch(folder, invocation, case, ip):
@@ -157,7 +160,10 @@ def parse_timeout(text, policy, *, outer=None, deadlines=None, invocation=None, 
         now = timestamp(checked_at)
         for name, deadline in observed.items():
             remaining = timestamp(deadline) - now
-            maximum = {"workload": policy["workload_seconds"], "mode": policy["mode_budget_seconds"]}.get(name)
+            # The mode driver shortens an inherited deadline only when it
+            # starts a mode. The outer watchdog still uses its original value.
+            maximum = {"workload": policy["workload_seconds"],
+                       "mode": None if outer else policy["mode_budget_seconds"]}.get(name)
             if maximum is not None and remaining > maximum + 1e-6:
                 raise ValueError(f"{name} deadline exceeds timeout policy")
             if remaining < expected:
@@ -240,21 +246,19 @@ def inspect_execution_evidence(folder, policy, deadlines=None, *, invocation, st
     info = {"rank_reports_present": [rank for rank in range(4)
                                      if (folder / f"rank-{rank}.jsonl").is_file()]}
     attempts = [p for p in folder.iterdir() if p.is_dir()] if folder.is_dir() else []
-    # A reserved empty log cannot confirm MPI expiry. An independent outer
-    # watchdog may still confirm the interruption. Reject any conflicting logs.
-    logged = False
-    for attempt in attempts:
-        check_single_attempt(attempt)
-        path = attempt / "attempt-1.log"
-        if not path.is_file() or not path.stat().st_size:
-            continue
-        logged = True
-        for phase, size in stages(attempt, invocation):
-            if len(attempts) == 1:
-                info.update(last_stage=phase, last_bytes=size)
-    if len(attempts) != 1:
+    if len(attempts) > 1:
+        raise ValueError(f"expected at most one attempt directory, found {len(attempts)}")
+    if not attempts:
         return info, False
     attempt = attempts[0]
+    check_single_attempt(attempt)
+    # A reserved empty log cannot confirm MPI expiry. An independent outer
+    # watchdog may still confirm the interruption.
+    path = attempt / "attempt-1.log"
+    logged = path.is_file() and path.stat().st_size > 0
+    if logged:
+        for phase, size in stages(attempt, invocation):
+            info.update(last_stage=phase, last_bytes=size)
     try:
         text = (attempt / "timeout.log").read_text()
         info.update(parse_timeout(text, policy, deadlines=deadlines, invocation=invocation, started_at=started_at))

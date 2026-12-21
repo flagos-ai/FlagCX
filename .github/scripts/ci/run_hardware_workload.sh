@@ -20,7 +20,8 @@ export FLAGCX_CI_WORKLOAD_BOUNDED=1
 export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
 
 if [[ "$workload" == perf ]]; then
-  export FLAGCX_CI_LOG_DIR=${FLAGCX_CI_LOG_DIR:-$(mktemp -d)}
+  FLAGCX_CI_LOG_DIR=${FLAGCX_CI_LOG_DIR:-$(mktemp -d)}
+  export FLAGCX_CI_LOG_DIR
   plan_script="$project_root/.github/scripts/ci/perf_plan.py"
   # Docker jobs already received the host IP. KunlunXin has now entered
   # the host network and Enflame has the workflow's runner mapping.

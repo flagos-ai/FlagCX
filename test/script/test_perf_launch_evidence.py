@@ -426,12 +426,29 @@ time.sleep(10)
             self.recover()
         path.write_text(original)
         with tempfile.TemporaryDirectory(dir=self.folder) as second:
-            (Path(second) / "attempt-1.log").write_text(original + self.header)
-            with self.assertRaisesRegex(ValueError, "invocation"):
-                self.load_result()
-            self.assertFalse(result.exists())
+            for header in (original, f"[ATTEMPT] {other.label}\n"):
+                (Path(second) / "attempt-1.log").write_text(header)
+                with self.subTest(header=header), self.assertRaisesRegex(ValueError, "one attempt directory"):
+                    self.load_result()
+                self.assertFalse(result.exists())
         self.assertEqual(self.load_result()["watchdog_scope"], "perf")
         saved = result.read_bytes()
+        # An independent outer timeout must not hide mixed inner identities.
+        timeout = path.with_name("timeout.log")
+        good = timeout.read_text()
+        foreign = good.replace(self.invocation.label, other.label)
+        for record in (good + foreign, foreign + good, good + good,
+                       foreign.rstrip() + good, good.rstrip() + good):
+            timeout.write_text(record)
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "invocation"):
+                self.load_result()
+            self.assertEqual(result.read_bytes(), saved)
+        timeout.write_text(good)
+        with tempfile.TemporaryDirectory(dir=self.folder) as second:
+            (Path(second) / "attempt-1.log").write_text(original)
+            with self.assertRaisesRegex(ValueError, "one attempt directory"):
+                self.load_result()
+            self.assertEqual(result.read_bytes(), saved)
         path.write_text(original.rstrip() + f"[PERF ATTEMPT] {self.invocation.label}\n")
         with self.assertRaisesRegex(ValueError, "invocation"):
             self.load_result()
@@ -467,6 +484,18 @@ time.sleep(10)
         del saved["recovered"]
         plan.write_json(result_path, saved)
         self.assertEqual(self.load_result(), saved)
+        stale = dict(saved, last_stage="stale", last_bytes=1, rank_reports_present=[0],
+                     truncated_rank_reports=[dict(rank=0, line=1, complete_records=0)])
+        plan.write_json(result_path, stale)
+        self.assertEqual(self.load_result(), saved)
+        self.assertEqual(json.loads(result_path.read_text()), stale)
+        log = attempt / "attempt-1.log"
+        original_log = log.read_bytes()
+        log.write_text(self.header)
+        current = self.load_result()
+        self.assertNotIn("last_stage", current)
+        self.assertNotIn("last_bytes", current)
+        log.write_bytes(original_log)
         for update in (dict(exit=7), dict(watchdog_scope="container"), dict(timeout_source="mode"),
                        dict(invocation_id="c" * 64), dict(evidence_version=1),
                        dict(effective_timeout="1s"), dict(plan_id="a" * 64)):
@@ -649,6 +678,34 @@ time.sleep(10)
             later = execution.recover_result("cuda", self.root, next_key,
                                              plan.inventory("cuda", {})[next_key], "192.0.2.4", self.policy, self.plan_id)
             self.assertEqual(later["status"], "NOT_RUN")
+
+    def test_outer_mode_deadline_precedes_mode_initialization(self):
+        launch = dict(self.launch_record(), deadlines=dict(workload="150", mode="1300"))
+        plan.write_json(self.folder / "launch.json", launch)
+        for label in ("container", "perf"):
+            outer = self.root / f"cuda_{label}.abcdef"
+            outer.mkdir()
+            (outer / "watchdog-attempt-1.log").write_text("timeout: sending signal TERM")
+            (outer / "attempt-1.log").write_text(
+                f"[PERF START] cuda 192.0.2.4 {self.key} started_at=123.45 "
+                f"plan_id={self.plan_id} invocation_id={self.invocation.id} expected=HYBRID\n")
+            marker = outer / "timeout-expired-1.log"
+            for mode in ("1600", "1601", "3700"):
+                with self.subTest(label=label, mode=mode):
+                    suffix = f"effective=50s source=workload kill_after=30s checked_at=100 workload=150 suite=- mode={mode}"
+                    marker.write_text("configured=130m " + suffix)
+                    recovered = self.load_result()
+                    self.assertEqual(recovered["status"], "TIMEOUT")
+                    self.assertEqual(recovered["watchdog_scope"], label)
+                    self.assertEqual(self.load_result(), recovered)
+                    (self.folder / "result.json").unlink()
+                    mpi = f"configured=15m {suffix} {self.invocation.label}"
+                    if mode == "1600":
+                        execution.parse_timeout(mpi, self.policy, invocation=self.invocation)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "mode deadline exceeds"):
+                            execution.parse_timeout(mpi, self.policy, invocation=self.invocation)
+            marker.unlink()
 
     def test_outer_timeout_requires_matching_budgets_and_active_window(self):
         launch = self.launch_record()
