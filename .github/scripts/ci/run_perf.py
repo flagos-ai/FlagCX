@@ -13,6 +13,24 @@ from perf_plan import MPI_EXPORTS, benchmark_args, directory, load_verified_plan
 from run_perf_rank import clean_environment
 
 CI = Path(__file__).resolve().parent
+starting_mpi = False
+cancel_status = None
+
+
+def cancel(signum, frame):
+    global cancel_status
+    if cancel_status is not None:
+        return  # Allow the first cancellation to finish reaping the wrapper.
+    cancel_status = 128 + signum
+    if not starting_mpi:
+        sys.exit(cancel_status)
+
+
+def finish_startup():
+    global starting_mpi
+    starting_mpi = False
+    if cancel_status is not None:
+        sys.exit(cancel_status)
 
 
 def invocation(platform, key, case, folder, binary, plan_id):
@@ -36,6 +54,7 @@ def invocation(platform, key, case, folder, binary, plan_id):
 
 
 def execute(platform, folder, key, case, binary, result, policy):
+    global starting_mpi
     plan_id = result["plan_id"]
     identity = Invocation(platform, key, plan_id)
     args, env = invocation(platform, key, case, folder, binary, plan_id)
@@ -45,8 +64,17 @@ def execute(platform, folder, key, case, binary, result, policy):
     if "mode" not in deadlines:
         raise ValueError("missing perf mode deadline")
     write_json(folder / "argv.json", args)
-    with Popen(args, env=env) as process:
+    # Defer cancellation until the wrapper is owned by the cleanup handler.
+    # Blocking signals at the OS level would also mask them in the child.
+    starting_mpi = True
+    try:
+        wrapper = Popen(args, env=env)
+    except BaseException:
+        finish_startup()
+        raise
+    with wrapper as process:
         try:
+            finish_startup()
             started = time.time()
             write_json(folder / "launch.json", dict(result, launcher_started=True, started_at=started,
                                                    deadlines=deadlines))
@@ -127,10 +155,6 @@ def run(platform, mode, variant, binaries):
     print(f"[PERF SUMMARY] {platform} {ip} {mode}/{variant} {statuses}", flush=True)
     # Only the driver may abort the suite. Preserve child codes in result.json.
     return 1 if failed in (os.EX_CONFIG, 130, 143) else failed
-
-
-def cancel(signum, frame):
-    sys.exit(128 + signum)
 
 
 if __name__ == "__main__":
