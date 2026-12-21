@@ -225,7 +225,6 @@ struct CommTraits<NcclBackend> {
   // ---- CoopTile<N>: wraps ncclCoopTile<N> ----
   template <int N>
   struct CoopTile {
-    using FlagcxExchange = flagcxCoopDetail::Tile<N>;
     ncclCoopTile<N> _impl;
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -537,6 +536,13 @@ struct CommTraits<NcclBackend> {
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 };
+
+#if FLAGCX_CHECK_DEVICE_CC
+template <int N>
+struct PlatformTileWidth<CommTraits<NcclBackend>::CoopTile<N>> {
+  static constexpr int value = N;
+};
+#endif
 
 // Put/Get entered NCCL's GIN fence API after 2.30.4. Older supported NCCL
 // releases only define Relaxed, so keep their existing build and reject a

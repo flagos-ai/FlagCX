@@ -242,7 +242,6 @@ struct CommTraits<PpuPcclBackend> {
   // ---- CoopTile<N>: wraps pcclCoopTile<N> ----
   template <int N>
   struct CoopTile {
-    using FlagcxExchange = flagcxCoopDetail::Tile<N>;
     pcclCoopTile<N> _impl;
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -544,6 +543,13 @@ struct CommTraits<PpuPcclBackend> {
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 };
+
+#if FLAGCX_CHECK_DEVICE_CC
+template <int N>
+struct PlatformTileWidth<CommTraits<PpuPcclBackend>::CoopTile<N>> {
+  static constexpr int value = N;
+};
+#endif
 
 // PCCL 2.2.0 only supports Relaxed fences; reject stronger fences rather than
 // silently weakening their semantics.

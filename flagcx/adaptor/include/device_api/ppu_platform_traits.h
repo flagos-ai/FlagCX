@@ -588,7 +588,6 @@ struct PlatformTraits<PpuPlatform> {
   // ==============================================================
 
   struct CoopBlock {
-    using FlagcxExchange = flagcxCoopDetail::Unsupported;
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return FLAGCX_THREAD_IDX_X;
     }
@@ -600,7 +599,6 @@ struct PlatformTraits<PpuPlatform> {
 
   template <int N>
   struct CoopTile {
-    using FlagcxExchange = flagcxCoopDetail::Tile<N>;
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be power of 2 and <= simtWidth");
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -621,7 +619,6 @@ struct PlatformTraits<PpuPlatform> {
   using CoopWarp = CoopTile<Intrin::simtWidth>;
 
   struct CoopTileSpan {
-    using FlagcxExchange = flagcxCoopDetail::Unsupported;
     uint32_t t0 : 8, nTiles : 8, id : 8;
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
         : t0(t0), nTiles(nTiles), id(id) {}
@@ -637,7 +634,6 @@ struct PlatformTraits<PpuPlatform> {
   };
 
   struct CoopLanes {
-    using FlagcxExchange = flagcxCoopDetail::Masked;
     flagcxLaneMask_t lmask;
     FLAGCX_DEVICE_INLINE_DECORATOR
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
@@ -663,7 +659,6 @@ struct PlatformTraits<PpuPlatform> {
   // relocation and indirect calls. Resolve rank/size on the calling thread,
   // as the concrete groups do, rather than caching the constructor's rank.
   struct CoopAny {
-    using FlagcxExchange = flagcxCoopDetail::Unsupported;
     FLAGCX_DEVICE_INLINE_DECORATOR CoopAny()
         : kind_(Thread), groupSize_(1), mask_(0), firstTile_(0), barrierId_(0) {
     }
@@ -749,6 +744,11 @@ struct PlatformTraits<PpuPlatform> {
     int firstTile_;
     int barrierId_;
   };
+};
+
+template <int N>
+struct PlatformTileWidth<PlatformTraits<PpuPlatform>::CoopTile<N>> {
+  static constexpr int value = N;
 };
 
 static_assert(sizeof(PlatformTraits<PpuPlatform>::CoopAny) == 24 &&
@@ -907,29 +907,12 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
                                                     int root) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "broadcast supports trivially copyable values up to 8 bytes");
-#if defined(FLAGCX_PPU_DEVICE_COMPILE)
-    return flagcxCoopDetail::Exchange<Coop>::template broadcast<
-        Platform::Intrin>(coop, value, root);
-#else
-    (void)coop;
-    (void)root;
-    reject();
-    return value;
-#endif
+    return PlatformCoopOps<Platform::Intrin>::broadcast(&coop, value, root);
   }
 
   template <typename Coop, typename T, typename RedOp>
   static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop coop, T value, RedOp op) {
-    flagcxCoopDetail::checkReduction<Coop, T>();
-#if defined(FLAGCX_PPU_DEVICE_COMPILE)
-    return flagcxCoopDetail::Exchange<Coop>::template reduce<Platform::Intrin>(
-        coop, value, op);
-#else
-    (void)coop;
-    (void)op;
-    reject();
-    return value;
-#endif
+    return PlatformCoopOps<Platform::Intrin>::reduce(&coop, value, op);
   }
 
   template <typename Coop>

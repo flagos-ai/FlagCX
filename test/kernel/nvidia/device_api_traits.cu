@@ -118,6 +118,18 @@ struct CurrentMask : NoMask {
     return 0x25;
   }
 };
+#ifdef COMPILE_KERNEL
+// Regression only: a base type cannot guarantee the layout of another group.
+struct SparseWarp : flagcxCoopWarp {
+  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    return 0x25;
+  }
+};
+static_assert(PlatformTileWidth<flagcxCoopWarp>::value == 32 &&
+                  PlatformTileWidth<SparseWarp>::value == 0,
+              "Only an exact Warp may use the full-warp mask");
+#endif
 struct LegacyMask : NoMask {
   FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
     return 0x25;
@@ -184,6 +196,9 @@ checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
 #ifdef COMPILE_KERNEL
     ok &=
         Ops::reduce(flagcxCoopLanes(0x25), lane + 1u, OrderedReduce{}) == 136u;
+    ok &= Ops::broadcast(SparseWarp{}, lane, 1) == 2;
+    ok &= Ops::broadcast<SparseWarp>(SparseWarp{}, lane, 2) == 5;
+    ok &= Ops::reduce(SparseWarp{}, lane + 1u, OrderedReduce{}) == 136u;
 #endif
     bool usedLegacy = false;
     int reads = 0;

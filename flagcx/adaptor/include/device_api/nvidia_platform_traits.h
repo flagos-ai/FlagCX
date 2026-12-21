@@ -648,7 +648,6 @@ struct PlatformTraits<NvidiaPlatform> {
   // ==============================================================
 
   struct CoopBlock {
-    using FlagcxExchange = flagcxCoopDetail::Unsupported;
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return FLAGCX_THREAD_IDX_X;
     }
@@ -660,7 +659,6 @@ struct PlatformTraits<NvidiaPlatform> {
 
   template <int N>
   struct CoopTile {
-    using FlagcxExchange = flagcxCoopDetail::Tile<N>;
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be power of 2 and <= simtWidth");
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -681,7 +679,6 @@ struct PlatformTraits<NvidiaPlatform> {
   using CoopWarp = CoopTile<Intrin::simtWidth>;
 
   struct CoopTileSpan {
-    using FlagcxExchange = flagcxCoopDetail::Unsupported;
     uint32_t t0 : 8, nTiles : 8, id : 8;
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
         : t0(t0), nTiles(nTiles), id(id) {}
@@ -697,7 +694,6 @@ struct PlatformTraits<NvidiaPlatform> {
   };
 
   struct CoopLanes {
-    using FlagcxExchange = flagcxCoopDetail::Masked;
     flagcxLaneMask_t lmask;
     FLAGCX_DEVICE_INLINE_DECORATOR
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
@@ -720,6 +716,11 @@ struct PlatformTraits<NvidiaPlatform> {
   };
 
   using CoopAny = PlatformCoop;
+};
+
+template <int N>
+struct PlatformTileWidth<PlatformTraits<NvidiaPlatform>::CoopTile<N>> {
+  static constexpr int value = N;
 };
 
 struct PlatformTraits<NvidiaPlatform>::Clock {
@@ -907,29 +908,12 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
                                                     int root) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "broadcast supports trivially copyable values up to 8 bytes");
-#if defined(__CUDA_ARCH__)
-    return flagcxCoopDetail::Exchange<Coop>::template broadcast<
-        Platform::Intrin>(coop, value, root);
-#else
-    (void)coop;
-    (void)root;
-    reject();
-    return value;
-#endif
+    return PlatformCoopOps<Platform::Intrin>::broadcast(&coop, value, root);
   }
 
   template <typename Coop, typename T, typename RedOp>
   static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop coop, T value, RedOp op) {
-    flagcxCoopDetail::checkReduction<Coop, T>();
-#if defined(__CUDA_ARCH__)
-    return flagcxCoopDetail::Exchange<Coop>::template reduce<Platform::Intrin>(
-        coop, value, op);
-#else
-    (void)coop;
-    (void)op;
-    reject();
-    return value;
-#endif
+    return PlatformCoopOps<Platform::Intrin>::reduce(&coop, value, op);
   }
 
   template <typename Coop>
