@@ -711,7 +711,7 @@ fi
                 # Pause before exec of GNU timeout, while the launcher still
                 # shares the wrapper's group. Also exercise the KILL fallback.
                 (root / "sitecustomize.py").write_text("""import os, signal, sys, time
-if sys.argv[0] == "-c" and "DURATION" in sys.argv:
+if sys.argv[0].endswith("timeout_helper.py") and sys.argv[1:2] == ["launch"]:
     if os.path.exists("ignore-term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open("ready", "w") as stream:
