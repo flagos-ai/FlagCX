@@ -7,7 +7,7 @@ from subprocess import Popen
 import sys
 import time
 
-from check_perf_results import validate_pass_evidence
+from perf_evidence import validate_pass_evidence
 from perf_execution import Invocation, inspect_execution_evidence, launch_deadlines, read_budget_exhaustion, seconds
 from perf_plan import MPI_EXPORTS, benchmark_args, directory, load_verified_plan, rank_options, write_json
 from run_perf_rank import clean_environment
@@ -33,13 +33,14 @@ def finish_startup():
         sys.exit(cancel_status)
 
 
-def invocation(platform, key, case, folder, binary, plan_id):
+def build_command(identity, case, folder, binary):
+    platform, key, plan_id = identity
     env = clean_environment()
     options = rank_options(platform, key, case, folder, plan_id)
     if case["variant"] == "forced-net":
         env["FLAGCX_CI_ATTEMPT_FAILURE_HOOK"] = str(CI / "ascend_rdma_attempt_inventory.sh")
     env.update(options)
-    env.update(FLAGCX_CI_ATTEMPT_CONTEXT=Invocation(platform, key, plan_id).label,
+    env.update(FLAGCX_CI_ATTEMPT_CONTEXT=identity.label,
                FLAGCX_CI_LOG_DIR=str(folder), FLAGCX_CI_MPI_LABEL=f"{platform} {key}",
                FLAGCX_CI_TEST_MAX_ATTEMPTS="1")
     # Clean twice: Open MPI may import external -x settings from its own configuration.
@@ -53,11 +54,10 @@ def invocation(platform, key, case, folder, binary, plan_id):
     return args, env
 
 
-def execute(platform, folder, key, case, binary, result, policy):
+def execute(identity, folder, case, binary, result, policy):
     global starting_mpi
-    plan_id = result["plan_id"]
-    identity = Invocation(platform, key, plan_id)
-    args, env = invocation(platform, key, case, folder, binary, plan_id)
+    platform, key, plan_id = identity
+    args, env = build_command(identity, case, folder, binary)
     if seconds(env.get("FLAGCX_CI_MPI_TIMEOUT", "")) != policy["invocation_seconds"]:
         raise ValueError("MPI timeout disagrees with perf plan")
     deadlines = launch_deadlines(env)
@@ -132,7 +132,8 @@ def run(platform, mode, variant, binaries):
         folder = base / key
         folder.mkdir(parents=True)
         binary = binaries / ("perf_" + key.split("/")[-1])
-        result = Invocation(platform, key, plan["plan_id"]).record(case, ip)
+        identity = Invocation(platform, key, plan["plan_id"])
+        result = identity.record(case, ip)
         deadlines = launch_deadlines(os.environ)
         source = min(deadlines, key=lambda k: float(deadlines[k]), default=None)
         if case["exclusion"]:
@@ -144,7 +145,7 @@ def run(platform, mode, variant, binaries):
             result.update(status="FAIL", reason=f"missing executable {binary}", exit=1)
         else:
             try:
-                execute(platform, folder, key, case, binary, result, policy)
+                execute(identity, folder, case, binary, result, policy)
             except (ValueError, OSError, TypeError, KeyError) as error:
                 result.update(status="FAIL", reason=str(error))
         if not case["exclusion"] and result["status"] != "PASS":

@@ -18,6 +18,7 @@ else:
 CI = Path(__file__).resolve().parents[2] / ".github/scripts/ci"
 sys.path.insert(0, str(CI))
 import check_perf_results as results
+import perf_evidence
 import perf_execution as execution
 import perf_plan as plan
 import run_perf
@@ -38,11 +39,11 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
         self.folder = self.root / "perf/cuda" / self.key
         self.folder.mkdir(parents=True)
         self.binary = self.root / "perf_reduce"
-        self.args, _ = run_perf.invocation("cuda", self.key, self.case, self.folder, self.binary, self.plan_id)
+        self.args, _ = run_perf.build_command(self.invocation, self.case, self.folder, self.binary)
 
     def check_command(self, args):
         (self.folder / "argv.json").write_text(json.dumps(args))
-        results.validate_argv("cuda", self.folder, self.key, self.case, self.plan_id)
+        perf_evidence.validate_argv(self.folder, self.invocation, self.case)
 
     def test_invocation_id_separates_platform_mode_variant_and_operation(self):
         self.assertEqual(self.invocation.id, execution.Invocation("cuda", self.key, self.plan_id).id)
@@ -55,8 +56,7 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
     def test_container_paths_and_optional_exports(self):
         self.check_command(self.args)
         with patch.dict(os.environ, LD_LIBRARY_PATH="/workspace/build/lib", FLAGCX_DEBUG="INFO"):
-            args, _ = run_perf.invocation("cuda", self.key, self.case,
-                                          Path("/ci-logs/perf/cuda") / self.key, self.binary, self.plan_id)
+            args, _ = run_perf.build_command(self.invocation, self.case, Path("/ci-logs/perf/cuda") / self.key, self.binary)
         self.check_command(args)
 
     def test_wrong_or_duplicate_arguments(self):
@@ -113,7 +113,7 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
                 results.check_shared_deadlines(seen, "homo/default", changed)
 
     def check_attempt(self, deadlines=None, policy=None):
-        return results.validate_attempt_logs(self.folder, self.case, policy or self.policy,
+        return perf_evidence.validate_attempt_logs(self.folder, self.case, policy or self.policy,
                                              deadlines or {}, self.invocation)
 
     def test_timeout_fields_and_budget_clipping(self):
@@ -237,7 +237,7 @@ time.sleep(10)
                         FLAGCX_CI_MPI_DIAGNOSTICS_AFTER="off", FLAGCX_CI_MODE_DEADLINE=str(time.time() + 60),
                         FLAGCX_CI_WORKLOAD_DEADLINE="", FLAGCX_CI_TEST_DEADLINE=""):
             self.policy = plan.timeout_policy("cuda")
-            run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+            run_perf.execute(self.invocation, self.folder, self.case, self.binary, result, self.policy)
             recovered = self.recover()
         watchdog, = self.folder.glob("*/watchdog-attempt-1.log")
         self.assertIn("TERM", watchdog.read_text())
@@ -568,7 +568,7 @@ time.sleep(10)
         with patch.dict(os.environ, FLAGCX_CI_MPIRUN=str(launcher), FLAGCX_CI_MPI_TIMEOUT="15m",
                         FLAGCX_CI_MODE_DEADLINE="130", FLAGCX_CI_WORKLOAD_DEADLINE="",
                         FLAGCX_CI_TEST_DEADLINE=""):
-            run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+            run_perf.execute(self.invocation, self.folder, self.case, self.binary, result, self.policy)
         self.assertFalse((self.root / "mpirun.ran").exists())
         marker, = self.folder.glob("*/budget-exhausted-1.log")
         self.assertEqual((result["status"], result["timeout_source"], result["exit"]), ("NOT_RUN", "mode", 124))
@@ -620,7 +620,7 @@ time.sleep(10)
                         FLAGCX_CI_WORKLOAD_DEADLINE="", FLAGCX_CI_TEST_DEADLINE=""), \
                 patch.object(run_perf.time, "time", return_value=1100), patch.object(run_perf, "Popen") as proc:
             proc.return_value.__enter__.return_value.wait.return_value = 124
-            run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+            run_perf.execute(self.invocation, self.folder, self.case, self.binary, result, self.policy)
         self.assertEqual(result["status"], "FAIL")
 
     def test_recovery_rejects_unrelated_mode_deadline(self):
@@ -761,7 +761,7 @@ time.sleep(10)
                 patch.object(run_perf.time, "time", return_value=101), patch.object(run_perf, "Popen") as launch:
             launch.return_value.__enter__.return_value.wait.return_value = 0
             with self.assertRaisesRegex(ValueError, "expected four rank reports"):
-                run_perf.execute("cuda", self.folder, self.key, self.case, self.binary, result, self.policy)
+                run_perf.execute(self.invocation, self.folder, self.case, self.binary, result, self.policy)
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["rank_reports_present"], [0, 1, 2])
         self.assertNotIn("actual", result)
@@ -773,7 +773,7 @@ time.sleep(10)
                         FLAGCX_CI_CHECKOUT_SHA="a" * 40, FLAGCX_CI_REQUESTED_REF="a" * 40,
                         FLAGCX_CI_MODE_DEADLINE="9999999999"), \
                 patch.object(run_perf, "Popen") as launch, \
-                patch.object(results, "samples") as samples:
+                patch.object(perf_evidence, "samples") as samples:
             plan.initialize("cuda")
             launch.return_value.__enter__.return_value.wait.return_value = 0
             self.assertEqual(run_perf.run("cuda", "hybrid", "default", self.root), 1)

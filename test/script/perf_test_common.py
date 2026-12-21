@@ -44,6 +44,7 @@ TRANSPORT_OVERRIDES = {
 sys.path.insert(0, str(CI))
 import perf_plan as plan
 import check_perf_results as results
+import perf_evidence
 import ignore_test
 import run_perf
 import run_perf_rank
