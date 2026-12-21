@@ -58,9 +58,11 @@ def replace_prefix(arg):
 def replace_device_args(fn):
     @wraps(fn)
     def wrapper_fn(*args, **kwargs):
-        if args:
+        if len(args) > 1:
             args = list(args)
-            args[1]=replace_prefix(args[1])
+            args[1] = replace_prefix(args[1])
+        elif "prefix" in kwargs:
+            kwargs["prefix"] = replace_prefix(kwargs["prefix"])
         return fn(*args, **kwargs)
     return wrapper_fn
 
@@ -72,21 +74,24 @@ def replace_device(module, fn_name):
         setattr(module, fn_name, wrapper)
 
 
+def _unwrap_backend(backend):
+    # DETAIL forwards ordinary calls, but native bindings need the actual PG.
+    wrapper = getattr(dist.distributed_c10d, "_ProcessGroupWrapper", ())
+    while isinstance(backend, wrapper):
+        backend = backend.wrapped_pg
+    return backend
+
+
+def shutdown_backend(backend):
+    return _C.shutdown_backend(_unwrap_backend(backend))
+
+
 def _rollback_coalescing(backend, error):
     try:
-        # DETAIL forwards normal operations, but the native rollback binding
-        # needs the concrete FlagCX backend. Gloo builds expose the wrapper.
-        wrapper = getattr(dist.distributed_c10d, "_ProcessGroupWrapper", ())
-        while isinstance(backend, wrapper):
-            backend = backend.wrapped_pg
-        _C._abort_coalescing(backend)
+        _C._abort_coalescing(_unwrap_backend(backend))
     except BaseException as cleanup_error:
         if hasattr(error, "add_note"):
             error.add_note(f"FlagCX coalescing rollback failed: {cleanup_error}")
-
-
-class _PendingCollectivesError(ValueError):
-    pass
 
 
 def _batch_isend_irecv(p2p_op_list):
@@ -106,7 +111,7 @@ def _batch_isend_irecv(p2p_op_list):
 
     # Direct native grouping bypasses the equivalent check in c10d's manager.
     if dist.distributed_c10d._world.pg_coalesce_state.get(pg):
-        raise _PendingCollectivesError(
+        raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
 
@@ -129,22 +134,8 @@ def _batch_isend_irecv(p2p_op_list):
 def _coalescing_manager(group=None, device=None, async_ops=False):
     manager = _original_coalescing_manager(group, device, async_ops)
     pg = group if group is not None else dist.distributed_c10d._get_default_group()
-    if device is None:
-        captures = dist.distributed_c10d._world.pg_coalesce_state
-        owns_capture = pg not in captures
-        with manager as batch:
-            capture = captures.get(pg) if owns_capture else None
-            try:
-                yield batch
-            except _PendingCollectivesError:
-                # c10d skips its pop on exceptional exit. Each unwinding
-                # manager can only discard the capture created at its entry.
-                if capture is not None and captures.get(pg) is capture:
-                    captures.pop(pg, None)
-                raise
-        return
-    backend = pg._get_backend(device)
-    if backend is None or backend.name() != "flagcx":
+    backend = pg._get_backend(device) if device is not None else None
+    if device is not None and (backend is None or backend.name() != "flagcx"):
         with manager as batch:
             yield batch
         return
@@ -161,9 +152,9 @@ def _coalescing_manager(group=None, device=None, async_ops=False):
             yield batch
     except BaseException as error:
         current = captures.get(pg)
-        if entered and (current is capture or current is None):
+        if backend is not None and entered and (current is capture or current is None):
             _rollback_coalescing(backend, error)
-        if (entered or capture is new_capture) and captures.get(pg) is capture:
+        if capture is new_capture and captures.get(pg) is capture:
             captures.pop(pg, None)
         raise
 

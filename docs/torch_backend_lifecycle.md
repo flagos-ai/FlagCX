@@ -29,6 +29,17 @@ The c10d graph-input registration context also receives the Work used by
 `wait_tensor`. Asynchronous collectives and P2P use the corresponding pool
 stream and leave consumer ordering to Work or Future.
 
+For multi-storage results, `wait_tensor` consumes one storage registration.
+While the event is pending, other results can still order their own streams.
+A direct wait also leaves the remaining registrations in place until the
+caller drains the completed shelf or a subsequent wait observes completion.
+
+The backend validates buffer sizes, device, dtype and split sizes before
+submitting a collective. It packs strided inputs on the selected stream and
+copies staged results back to the submitted views after native group closure,
+before recording the completion event. P2P requires contiguous buffers with
+no pending conjugate or negative view transformations.
+
 Producer events order the caller stream before communication. Completion fences
 cover group submission and all post-copies. Device Futures are published under
 the guard of the actual submission stream, with TensorList values and storage coverage
@@ -230,7 +241,9 @@ Ordinary synchronous collectives returning no Work do not call `Work.wait()`.
 They preserve ordering on the caller stream by submitting there directly or
 by inserting a wait for the pool stream's completion event. In a synchronous
 coalescing region the manager calls `wait()` on the aggregate, so the option
-applies there. The PG timeout supplies each Work's deadline.
+applies there. Each collective uses the operation timeout passed by c10d,
+falling back to the PG timeout when unset. Operations sharing a batch use
+the earliest absolute deadline in that batch.
 Exceptions remain available through `Work.exception()`/`wait()`.
 An already published output Future is not completed a second time on failure.
 

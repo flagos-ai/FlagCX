@@ -111,7 +111,7 @@ private:
     future_.reset();
     outputs_.clear();
   }
-  bool isP2PAggregate_ = false;
+  bool multipleResultStorages_ = false;
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void(FlagcxDeadline)> submitPrefix_;
@@ -490,7 +490,7 @@ protected:
   public:
     retainedTensorBatch(flagcxBackend &backend,
                         const std::shared_ptr<flagcxStreamSlot> &slot,
-                        std::chrono::milliseconds opTimeout = kUnsetTimeout);
+                        std::chrono::milliseconds opTimeout);
     ~retainedTensorBatch() noexcept;
     retainedTensorBatch(const retainedTensorBatch &) = delete;
     retainedTensorBatch &operator=(const retainedTensorBatch &) = delete;
@@ -520,22 +520,17 @@ private:
   friend class c10::intrusive_ptr;
   void release_resources() noexcept override;
   void initializeBackend();
-  template <typename Fn>
+  template <typename OpOptions, typename Fn>
   c10::intrusive_ptr<Work>
   collectiveInPlace(ChildGuard &region, std::vector<at::Tensor> &tensors,
-                    bool async, OpType type, flagcxCommOp_t commOp,
-                    flagcxDataType_t dataType, Fn submit);
+                    const OpOptions &opts, OpType type, flagcxCommOp_t commOp,
+                    flagcxDataType_t dataType, bool isRoot, Fn submit);
 
-  // Helper that encapsulates work shared across all collective communication
-  // primitives.  The callbacks have the following signatures:
-  //
-  //    flagcxResult_t fn(at::Tensor& input, at::Tensor& output,
-  //                    flagcxComm_t, flagcxStream_t&);
-  template <typename Fn>
-  c10::intrusive_ptr<Work>
-  collectiveCoalesced(ChildGuard &region, std::vector<at::Tensor> &input,
-                      std::vector<at::Tensor> &output, Fn fn, OpType opType,
-                      bool async);
+  template <typename OpOptions, typename Fn>
+  c10::intrusive_ptr<Work> collectiveCoalesced(ChildGuard &region,
+                                               std::vector<at::Tensor> &input,
+                                               std::vector<at::Tensor> &output,
+                                               const OpOptions &opts, Fn fn);
 };
 
 } // namespace c10d
