@@ -78,7 +78,8 @@ if os.getenv('TEST_XML_MODE') == 'fail':
             binary.chmod(0o755)
             scripts = ROOT / ".github/scripts/ci"
             if mode == "cancel-check":
-                for name in ("run_mpi_with_timeout.sh", "timeouts.sh", "run_with_timeout.sh", "run_gtest_rank_xml.sh"):
+                for name in ("run_mpi_with_timeout.sh", "timeout_helper.py", "timeouts.sh",
+                             "run_with_timeout.sh", "run_gtest_rank_xml.sh"):
                     (root / name).symlink_to(scripts / name)
                 (root / "check_required_gtests.py").write_text(
                     "import os, signal, time\nos.kill(os.getppid(), signal.SIGTERM)\n"

@@ -19,7 +19,8 @@ class TorchCoverageReportTest(unittest.TestCase):
             ".github/configs/coverage.ini",
             ".github/scripts/ci/run_torch_coverage.sh",
             ".github/scripts/ci/run_with_timeout.sh",
-                ".github/scripts/ci/timeouts.sh",
+            ".github/scripts/ci/timeout_helper.py",
+            ".github/scripts/ci/timeouts.sh",
         ):
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)

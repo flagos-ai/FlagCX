@@ -89,7 +89,7 @@ class PerfCancellationTest(PerfTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "sitecustomize.py").write_text("""import sys
-if sys.argv[0] == "-c" and "DURATION" in sys.argv:
+if sys.argv[0].endswith("timeout_helper.py") and sys.argv[1:2] == ["launch"]:
     print("launcher diagnostic with TERM", file=sys.stderr, flush=True)
 """)
             env = dict(os.environ, PYTHONPROFILEIMPORTTIME="1", PYTHONPATH=tmp,

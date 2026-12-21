@@ -119,39 +119,7 @@ cleanup_workload() {
       targets+=("$active_pid")
     fi
     local groups_text
-    groups_text=$(python3 - "$active_pid" <<'PYGROUPS'
-import os
-from pathlib import Path
-import sys
-root = int(sys.argv[1])
-parents = {}
-proc = Path("/proc")
-if proc.is_dir():
-    for process in proc.iterdir():
-        if not process.name.isdigit():
-            continue
-        try:
-            fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
-            parents[int(process.name)] = int(fields[1])
-        except (OSError, IndexError, ValueError):
-            pass
-owned = {root}
-while True:
-    expanded = owned | {pid for pid, parent in parents.items() if parent in owned}
-    if expanded == owned:
-        break
-    owned = expanded
-groups = {root}
-for pid in owned:
-    try:
-        groups.add(os.getpgid(pid))
-    except ProcessLookupError:
-        pass
-groups.discard(os.getpgrp())
-for group in sorted(groups):
-    print(group)
-PYGROUPS
-    )
+    groups_text=$(python3 -B "$script_dir/timeout_helper.py" groups "$active_pid")
     while IFS= read -r group_id; do
       if [[ -n "$group_id" ]]; then
         targets+=("-$group_id")
@@ -283,33 +251,7 @@ while ((attempt <= max_attempts)); do
   registering=1
   coproc WATCHDOG {
     exec {log_fd}>&-
-    exec python3 -c '
-import os
-import re
-import sys
-import time
-
-# Keep the diagnostic pipe open on group cancellation. Otherwise verbose
-# GNU timeout can die from SIGPIPE before reaping the workload.
-os.setpgid(0, 0)
-with open(os.fsencode(sys.argv[1]), "wb", buffering=0) as log:
-    print("ready", flush=True)
-    config = sys.stdin.buffer.readline()
-    if not config:
-        sys.exit(1)
-    # Relay the launch sample to the parent. Only subsequent lines are
-    # diagnostics from GNU timeout.
-    start, checked, limit, source = config.decode("ascii").split()
-    deadline = float(start) + float(limit)
-    print(checked, limit, source, float(checked) + float(limit), flush=True)
-    first_term = None
-    for line in sys.stdin.buffer:
-        observed = time.monotonic()
-        if first_term is None and re.search(rb"\bTERM\b", line):
-            first_term = observed
-        log.write(line)
-sys.exit(0 if first_term is not None and first_term >= deadline else 1)
-' "$watchdog_log"
+    exec python3 -B "$script_dir/timeout_helper.py" monitor "$watchdog_log"
   }
   watchdog_pid=$!
   finish_registration
@@ -333,42 +275,7 @@ sys.exit(0 if first_term is not None and first_term >= deadline else 1)
   # Route the pipe through stdout to clear the coprocess close-on-exec flag
   # on fd 3, then restore workload stdout before Python starts.
   registering=1
-  python3 -c '
-import os
-import signal
-import sys
-import time
-
-seconds, source, cutoff, context, last_attempt = sys.argv[1:6]
-command = sys.argv[6:]
-watchdog_fd = 3
-limit = float(seconds)
-end = float(cutoff) if cutoff != "-" else float("inf")
-header = ("[ATTEMPT] " + context + "\n").encode() if context else b""
-# Preserve normal shell pipeline behavior across the Python exec.
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-now, start = time.time(), time.monotonic()
-remaining = end - now
-if remaining < limit:
-    limit = remaining
-else:
-    source = "invocation"
-# GNU timeout interprets a rounded zero as unlimited.
-duration = "0" if limit <= 0 else format(limit, ".6f" if limit >= 1e-6 else ".9f")
-os.write(watchdog_fd, f"{start} {now} {duration} {source}\n".encode())
-if limit <= 0:
-    sys.exit(124)
-if last_attempt:
-    # Publish only after the budget check, before the command can run.
-    os.replace(last_attempt + ".tmp", last_attempt)
-if header:
-    os.write(1, header)
-command[command.index("DURATION")] = duration + "s"
-# Only GNU timeout diagnostics belong on the watchdog pipe after the sample.
-os.dup2(watchdog_fd, 2)
-os.close(watchdog_fd)
-os.execv(command[0], command)
-' "$seconds" "$source" "$cutoff" "$attempt_context" "$last_attempt" \
+  python3 -B "$script_dir/timeout_helper.py" launch "$seconds" "$source" "$cutoff" "$attempt_context" "$last_attempt" \
     "$timeout_program" --verbose --signal=TERM --kill-after="$test_kill_after" \
     DURATION bash -c 'exec "$@" 2>&1' bash "$@" \
     <&"$input_fd" >&"$watchdog_fd" 3>&1 >&"$log_fd" \

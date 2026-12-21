@@ -44,6 +44,7 @@ shared_paths_watch:
   - .github/scripts/ci/collect_cpp_coverage.py
   - .github/scripts/ci/aggregate_cpp_coverage.py
   - .github/scripts/ci/run_with_timeout.sh
+  - .github/scripts/ci/timeout_helper.py
   - .github/scripts/ci/run_perf_modes.sh
   - .github/scripts/ci/run_perf.py
   - .github/scripts/ci/run_perf_rank.py

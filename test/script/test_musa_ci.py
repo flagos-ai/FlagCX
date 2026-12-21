@@ -19,7 +19,7 @@ CI = ROOT / ".github/scripts/ci"
 
 
 def copy_timeout_scripts(directory):
-    for name in ("timeouts.sh", "run_with_timeout.sh", "collect_process_stacks.py"):
+    for name in ("timeout_helper.py", "timeouts.sh", "run_with_timeout.sh", "collect_process_stacks.py"):
         shutil.copy2(CI / name, directory / name)
 
 

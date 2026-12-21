@@ -81,7 +81,7 @@ printf '[  PASSED  ] 1 test.\\n'
             self.skipTest(reason)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for filename in ("run_with_timeout.sh", "timeouts.sh"):
+            for filename in ("run_with_timeout.sh", "timeout_helper.py", "timeouts.sh"):
                 shutil.copy2(CI / filename, root / filename)
             (root / "collect_process_stacks.py").write_text("raise RuntimeError('sampler unavailable')\n")
             env = {**os.environ, "FLAGCX_CI_TEST_DIAGNOSTICS_AFTER": "0",

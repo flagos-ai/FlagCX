@@ -26,6 +26,7 @@ class IluvatarWorkloadTest(unittest.TestCase):
                 ".github/scripts/ci/perf_execution.py",
                 ".github/scripts/ci/ignore_test.py",
                 ".github/scripts/ci/run_with_timeout.sh",
+                ".github/scripts/ci/timeout_helper.py",
                 ".github/scripts/ci/timeouts.sh",
                 ".github/scripts/ci/rdma_static_preflight.sh",
                 ".github/scripts/set_env/iluvatar.sh",

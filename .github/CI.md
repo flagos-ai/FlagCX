@@ -364,8 +364,10 @@ directory for each `<mode>/<variant>/<operation>` with its `result.json`.
 The validator rejects unplanned operation directories, even if empty or
 left behind by an interrupted launch. Every `result.json` must be in a
 planned operation directory.
-The launcher and final job validator both require the following evidence
-before counting a case as passed.
+
+The launcher and final job validator use `perf_evidence.py` to check the
+command, attempt logs and rank samples independently. A passing case
+requires the following evidence.
 
 - A `PASS` record must match the planned key, runner IP and runner
   (both `expected` and `configured_runner`). It requires an integer exit code of zero,
@@ -552,6 +554,11 @@ Overrides use `FLAGCX_CI_PERF_TIMEOUT`, `FLAGCX_CI_PERF_MODE_BUDGET`,
 `FLAGCX_CI_WORKLOAD_TIMEOUT`, `FLAGCX_CI_MPI_KILL_AFTER` and
 `FLAGCX_CI_TEST_KILL_AFTER`. Equivalent duration units are accepted.
 Each MPI expiry marker must match the invocation's timeout log.
+
+When copying `run_with_timeout.sh` into a test workspace, keep
+`timeouts.sh` and `timeout_helper.py` in the same directory. The Python
+helper monitors the watchdog log, launches GNU timeout and identifies
+process groups for cancellation.
 
 Each attempt prepares its logs and waits for the monitor to open the
 watchdog log. After parsing the limits and preparing the pipes, the launcher
