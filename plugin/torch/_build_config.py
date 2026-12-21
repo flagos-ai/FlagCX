@@ -6,11 +6,15 @@ device-specific paths, and extension class selection logic.
 """
 
 import os
+from pathlib import Path
+import runpy
 import shutil
 import sys
 from dataclasses import dataclass
 
-from packaging.version import Version, parse as vparse
+# Importing flagcx during setup would load the extension we are building.
+_version_file = Path(__file__).resolve().parents[2] / "src/flagcx/_torch_version.py"
+validate_torch_version = runpy.run_path(str(_version_file))["validate_torch_version"]
 
 # ---------------------------------------------------------------------------
 # Adaptor name -> C++ define flag
@@ -74,7 +78,7 @@ def _canonical_adaptor(name):
 TORCH_BACKEND_VENDOR = "vendor"
 TORCH_BACKEND_FLAGOS = "flagos"
 VALID_TORCH_BACKENDS = (TORCH_BACKEND_VENDOR, TORCH_BACKEND_FLAGOS)
-FLAGOS_ADAPTORS = ("ascend", "enflame", "tsm")
+FLAGOS_ADAPTORS = tuple(ADAPTOR_MAP)
 
 
 @dataclass(frozen=True)
@@ -94,10 +98,9 @@ def resolve_torch_backend(adaptor):
             f"Invalid FLAGCX_TORCH_BACKEND={backend!r}. "
             f"Valid values: {', '.join(VALID_TORCH_BACKENDS)}"
         )
-    if backend == TORCH_BACKEND_FLAGOS and adaptor not in FLAGOS_ADAPTORS:
+    if adaptor not in ADAPTOR_MAP:
         raise RuntimeError(
-            "FLAGCX_TORCH_BACKEND=flagos currently supports only the "
-            f"{', '.join(FLAGOS_ADAPTORS)} adaptors, not {adaptor!r}"
+            f"Unknown FlagCX adaptor {adaptor!r}"
         )
 
     if backend == TORCH_BACKEND_FLAGOS:
@@ -201,18 +204,9 @@ def detect_adaptor():
     return adaptor
 
 
-def detect_torch_flag():
-    """Detect the torch version flag for conditional compilation."""
-    torch_flag = "-DTORCH_VER_LT_250"
-    try:
-        import torch
-        torch_version = vparse(torch.__version__.split("+")[0])
-        if torch_version >= Version("2.5.0"):
-            print("torch version >= 2.5.0, set TORCH_VER_GE_250 flag")
-            torch_flag = "-DTORCH_VER_GE_250"
-    except ImportError:
-        print("Warning: torch not found.")
-    return torch_flag
+def torch_cxx_standard(version):
+    release = validate_torch_version(version)
+    return "-std=c++20" if release >= (2, 12) else "-std=c++17"
 
 
 def _get_flagos_config():
@@ -274,6 +268,9 @@ def get_device_config(adaptor_flag, torch_backend=None):
     adaptor = ADAPTOR_BY_FLAG[adaptor_flag]
     torch_backend = torch_backend or resolve_torch_backend(adaptor)
 
+    if torch_backend.name == TORCH_BACKEND_FLAGOS:
+        return _get_flagos_config()
+
     if adaptor_flag == "-DUSE_NVIDIA_ADAPTOR":
         include_dirs += ["/usr/local/cuda/include"]
         library_dirs += ["/usr/local/cuda/lib64"]
@@ -293,8 +290,11 @@ def get_device_config(adaptor_flag, torch_backend=None):
         library_dirs += [f"{neuware_home_path}/lib64", torch_mlu_lib_dir]
         libs += ["cnrt", "cncl", "torch_mlu"]
     elif adaptor_flag == "-DUSE_METAX_ADAPTOR":
-        include_dirs += ["/opt/maca/include"]
-        library_dirs += ["/opt/maca/lib64"]
+        maca_home = os.getenv("MACA_PATH", "/opt/maca")
+        cuda_home = (os.getenv("CUDA_PATH") or os.getenv("CUDA_HOME") or
+                     os.path.join(maca_home, "tools", "cu-bridge"))
+        include_dirs += [os.path.join(maca_home, "include"), os.path.join(cuda_home, "include")]
+        library_dirs += [os.path.join(maca_home, "lib64")]
         try:
             import torch
             torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
@@ -332,46 +332,32 @@ def get_device_config(adaptor_flag, torch_backend=None):
         library_dirs += ["/opt/kunlun/lib"]
         libs += ["cuda", "cudart", "c10_cuda", "torch_cuda"]
     elif adaptor_flag == "-DUSE_ASCEND_ADAPTOR":
-        if torch_backend.name == TORCH_BACKEND_FLAGOS:
-            cann_home = (
-                os.environ.get("ASCEND_HOME_PATH")
-                or os.environ.get("DEVICE_HOME")
-                or "/usr/local/Ascend/ascend-toolkit/latest"
-            )
-            include_dirs += [os.path.join(cann_home, "include")]
-            library_dirs += [os.path.join(cann_home, "lib64")]
-            libs += ["ascendcl"]
-            flagos_includes, flagos_libdirs, flagos_libs = _get_flagos_config()
-            include_dirs += flagos_includes
-            library_dirs += flagos_libdirs
-            libs += flagos_libs
-        else:
-            import torch_npu
+        import torch_npu
 
-            pytorch_npu_install_path = os.path.dirname(
-                os.path.abspath(torch_npu.__file__)
-            )
-            pytorch_library_path = os.path.join(pytorch_npu_install_path, "lib")
-            # CANN toolkit headers must come BEFORE torch_npu bundled third_party
-            # ACL headers (torch_npu 2.11.0 bundles newer ACL headers incompatible
-            # with CANN 8.5.1). We also symlink torch_npu's third_party/acl/inc/acl
-            # to CANN's acl/ directory (see install.sh), but adding the CANN include
-            # path here is a belt-and-suspenders fix for hccl.h etc.
-            cann_home = os.environ.get("ASCEND_HOME_PATH", "")
-            if cann_home:
-                import platform as _pf
+        pytorch_npu_install_path = os.path.dirname(
+            os.path.abspath(torch_npu.__file__)
+        )
+        pytorch_library_path = os.path.join(pytorch_npu_install_path, "lib")
+        # CANN toolkit headers must come BEFORE torch_npu bundled third_party
+        # ACL headers (torch_npu 2.11.0 bundles newer ACL headers incompatible
+        # with CANN 8.5.1). We also symlink torch_npu's third_party/acl/inc/acl
+        # to CANN's acl/ directory (see install.sh), but adding the CANN include
+        # path here is a belt-and-suspenders fix for hccl.h etc.
+        cann_home = os.environ.get("ASCEND_HOME_PATH", "")
+        if cann_home:
+            import platform as _pf
 
-                arch = (
-                    "aarch64-linux"
-                    if _pf.machine().startswith("aarch")
-                    else "x86_64-linux"
-                )
-                cann_include = os.path.join(cann_home, arch, "include")
-                if os.path.isdir(cann_include):
-                    include_dirs += [cann_include]
-            include_dirs += [os.path.join(pytorch_npu_install_path, "include")]
-            library_dirs += [pytorch_library_path]
-            libs += ["torch_npu"]
+            arch = (
+                "aarch64-linux"
+                if _pf.machine().startswith("aarch")
+                else "x86_64-linux"
+            )
+            cann_include = os.path.join(cann_home, arch, "include")
+            if os.path.isdir(cann_include):
+                include_dirs += [cann_include]
+        include_dirs += [os.path.join(pytorch_npu_install_path, "include")]
+        library_dirs += [pytorch_library_path]
+        libs += ["torch_npu"]
     elif adaptor_flag == "-DUSE_AMD_ADAPTOR":
         include_dirs += ["/opt/rocm/include"]
         library_dirs += ["/opt/rocm/lib"]
@@ -379,38 +365,23 @@ def get_device_config(adaptor_flag, torch_backend=None):
     elif adaptor_flag == "-DUSE_TSM_ADAPTOR":
         include_dirs += ["/usr/local/kuiper/include"]
         library_dirs += ["/usr/local/kuiper/lib"]
-        if torch_backend.name == TORCH_BACKEND_FLAGOS:
-            # Native tx_runtime symbols (txEventCreate, txStreamWaitEvent, ...)
-            # come from hpgr; the torch-fl runtime is linked on top of it.
-            libs += ["hpgr"]
-            flagos_includes, flagos_libdirs, flagos_libs = _get_flagos_config()
-            include_dirs += flagos_includes
-            library_dirs += flagos_libdirs
-            libs += flagos_libs
-        else:
-            import torch_txda
-            txda_install_path = os.path.dirname(os.path.abspath(torch_txda.__file__))
-            txda_library_path = txda_install_path
-            include_dirs += [os.path.join(txda_install_path, "include")]
-            library_dirs += [txda_library_path]
-            libs += ["torch_txda", "hpgr"]
+        import torch_txda
+        txda_install_path = os.path.dirname(os.path.abspath(torch_txda.__file__))
+        txda_library_path = txda_install_path
+        include_dirs += [os.path.join(txda_install_path, "include")]
+        library_dirs += [txda_library_path]
+        libs += ["torch_txda", "hpgr"]
     elif adaptor_flag == "-DUSE_ENFLAME_ADAPTOR":
         include_dirs += ["/opt/tops/include"]
         library_dirs += ["/opt/tops/lib"]
         libs += ["topsrt"]
-        if torch_backend.name == TORCH_BACKEND_FLAGOS:
-            flagos_includes, flagos_libdirs, flagos_libs = _get_flagos_config()
-            include_dirs += flagos_includes
-            library_dirs += flagos_libdirs
-            libs += flagos_libs
-        else:
-            import torch_gcu
+        import torch_gcu
 
-            pytorch_gcu_install_path = os.path.dirname(os.path.abspath(torch_gcu.__file__))
-            pytorch_library_path = os.path.join(pytorch_gcu_install_path, "lib")
-            include_dirs += [os.path.join(pytorch_gcu_install_path, "include")]
-            library_dirs += [pytorch_library_path]
-            libs += ["torch_gcu"]
+        pytorch_gcu_install_path = os.path.dirname(os.path.abspath(torch_gcu.__file__))
+        pytorch_library_path = os.path.join(pytorch_gcu_install_path, "lib")
+        include_dirs += [os.path.join(pytorch_gcu_install_path, "include")]
+        library_dirs += [pytorch_library_path]
+        libs += ["torch_gcu"]
     elif adaptor_flag == "-DUSE_SUNRISE_ADAPTOR":
         import torch_ptpu
         torch_ptpu_dir = os.path.dirname(os.path.abspath(torch_ptpu.__file__))
@@ -449,11 +420,13 @@ def get_device_rpath_dirs(adaptor_flag, library_dirs, torch_backend=None):
     return list(library_dirs)
 
 
-def get_ext_classes(adaptor_flag):
+def get_ext_classes(adaptor_flag, torch_backend=None):
     """Return (CppExtension, BuildExtension) for the given adaptor, or
     (None, None) if unavailable."""
     try:
-        if adaptor_flag == "-DUSE_MUSA_ADAPTOR":
+        if adaptor_flag == "-DUSE_MUSA_ADAPTOR" and (
+            torch_backend is None or torch_backend.name != TORCH_BACKEND_FLAGOS
+        ):
             from torch_musa.utils.musa_extension import MUSAExtension as CppExtension
             from torch_musa.utils.musa_extension import BuildExtension
         else:
