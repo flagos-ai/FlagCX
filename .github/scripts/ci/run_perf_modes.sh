@@ -7,43 +7,17 @@ perf_bin=${1:?Expected host perf binary directory}
 groups=$(python3 -B "$script_dir/perf_plan.py" --groups "$FLAGCX_CI_PLATFORM")
 export FLAGCX_CI_MPI_TIMEOUT=$FLAGCX_CI_PERF_TIMEOUT
 status=0
-unset MODE MODE_PID
-mode_pid=
-cancel_modes() {
-  trap '' INT TERM
-  # Bash publishes MODE_PID as part of coproc, before mode_pid=$!.
-  mode_pid=${mode_pid:-${MODE_PID:-}}
-  if [[ -n "${MODE[1]:-}" ]]; then
-    local input=${MODE[1]}
-    exec {input}>&-
-  fi
-  if [[ -n "$mode_pid" ]]; then
-    kill -TERM "$mode_pid" 2>/dev/null || true
-    wait "$mode_pid" 2>/dev/null || true
-  fi
-  exit "$1"
-}
-trap 'cancel_modes 130' INT
-trap 'cancel_modes 143' TERM
+trap 'flagcx_ci_cancel_child 130' INT
+trap 'flagcx_ci_cancel_child 143' TERM
 
-exec {mode_output}>&1
 while read -r mode variant; do
   rc=0
-  # A just-forked shell can miss TERM before it resets inherited traps.
-  # Require the parent's go-ahead before it can start any MPI work.
-  coproc MODE {
-    echo ready
-    read -r start && [[ "$start" == start ]] || exit 143
-    exec </dev/null >&"$mode_output" {mode_output}>&-
-    # Start a fresh deadline without leaking it into the next mode.
+  # Keep the deadline local to this child and the group list private to the driver.
+  flagcx_ci_run_interruptible "$BASH" -euc '
+    source "$1/timeouts.sh"
     flagcx_ci_start_budget FLAGCX_CI_MODE_DEADLINE "$FLAGCX_CI_PERF_MODE_BUDGET"
-    exec python3 -B "$script_dir/run_perf.py" "$mode" "$variant" "$perf_bin"
-  }
-  mode_pid=$!
-  read -r ready <&"${MODE[0]}" && [[ "$ready" == ready ]] || exit 1
-  echo start >&"${MODE[1]}"
-  wait "$mode_pid" || rc=$?
-  mode_pid=
+    exec python3 -B "$1/run_perf.py" "$2" "$3" "$4"
+  ' bash "$script_dir" "$mode" "$variant" "$perf_bin" </dev/null || rc=$?
   # Reserved by run_perf.py for invalid plans and driver cancellation.
   if ((rc == 78 || rc == 130 || rc == 143)); then exit "$rc"; fi
   if ((status == 0)); then status=$rc; fi
