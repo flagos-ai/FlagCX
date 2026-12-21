@@ -149,7 +149,8 @@ sys.exit(19 if kind == os.environ.get("FAIL_STEP") else 0)
                     (fake_bin / name).write_text(
                         f"#!{sys.executable}\n" + '''import os, sys
 args = sys.argv[1:]
-if args[:1] == ["-"] or (args[:1] == ["-c"] and "import time" in args[1]):
+if (args == ["-c", "import time; print(time.time())"] or
+        (len(args) >= 2 and args[0] == "-B" and os.path.basename(args[1]) == "timeout_helper.py")):
     os.execv(sys.executable, [sys.executable, *args])
 sys.exit(29)
 ''')
@@ -248,12 +249,13 @@ sys.exit(29)
                 display = "perf-test-experimental" if workload == "perf-test-experimental" else prefix
                 self.assertEqual(job["name"], f"{display} (musa)")
                 self.assertIn(key, jobs[completion]["needs"])
-                commands = "\n".join(step.get("run", "") for step in job["steps"])
-                self.assertIn(f"mthreads {workload}", commands)
                 run_step = next(step for step in job["steps"]
                                 if "run_hardware_container.sh" in step.get("run", ""))
+                env = {**job.get("env", {}), **run_step.get("env", {})}
+                command = run_step["run"].replace('"$FLAGCX_CI_PLATFORM"', env.get("FLAGCX_CI_PLATFORM", ""))
+                self.assertIn(f"mthreads {workload}", command)
                 self.assertEqual(
-                    {**job.get("env", {}), **run_step["env"]}["FLAGCX_CI_IGNORE_TEST"],
+                    env["FLAGCX_CI_IGNORE_TEST"],
                     "${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}")
                 self.assertTrue(any(step.get("if") == "always()" and "upload-artifact" in step.get("uses", "") for step in job["steps"]))
             self.assertIn("PERF_NEEDS" if prefix == "perf-test" else "MTHREADS_RESULT", jobs[completion]["env"])
