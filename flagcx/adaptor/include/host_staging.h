@@ -30,6 +30,13 @@ struct hostStagingGroup {
     return flagcxSuccess;
   }
 
+  bool owns(const hostStagingPool *pool) const {
+    for (auto *item = head; item; item = item->next)
+      if (item == pool)
+        return true;
+    return false;
+  }
+
   void track(hostStagingPool *pool) {
     if (!pool->active) {
       pool->next = head;
@@ -80,6 +87,10 @@ static inline flagcxResult_t hostAcquireStaging(hostStagingPool *&pool,
                                                 hostStagingGroup &group,
                                                 size_t size, int stageKind,
                                                 void **buff) {
+  // An abandoned owner's list is no longer reachable from this thread,
+  // but its receive slices are still reserved on the communicator.
+  if (pool && pool->active && !group.owns(pool))
+    return flagcxInvalidUsage;
   if (!pool) {
     pool = new (std::nothrow) hostStagingPool;
     if (!pool)
