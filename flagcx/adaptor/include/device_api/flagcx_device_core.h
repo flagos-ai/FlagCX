@@ -431,6 +431,9 @@ struct flagcxCoopBlock {
 template <int N>
 struct flagcxCoopTile {
   typename DeviceAPI::template CoopTile<N> _base;
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+  using FlagcxExchange = flagcxCoopDetail::Tile<N>;
+#endif
 
   FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
     return _base.threadRank();
@@ -475,8 +478,12 @@ struct flagcxCoopLanes {
   }
   FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _base.size(); }
   FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _base.sync(); }
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    return flagcxCoopDetail::readMask(_base, 0);
+  }
+  FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
   FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
-    return _base.getLmask();
+    return laneMask();
   }
 };
 
@@ -518,7 +525,7 @@ flagcxCoopGetLaneMask(flagcxCoopBlock) {
 }
 FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
 flagcxCoopGetLaneMask(flagcxCoopLanes coop) {
-  return coop.getLmask();
+  return coop.laneMask();
 }
 FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
 flagcxCoopGetLaneMask(flagcxCoopTileSpan) {

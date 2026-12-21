@@ -225,6 +225,7 @@ struct CommTraits<NcclBackend> {
   // ---- CoopTile<N>: wraps ncclCoopTile<N> ----
   template <int N>
   struct CoopTile {
+    using FlagcxExchange = flagcxCoopDetail::Tile<N>;
     ncclCoopTile<N> _impl;
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
@@ -273,8 +274,12 @@ struct CommTraits<NcclBackend> {
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
       return static_cast<flagcxLaneMask_t>(_impl.lmask);
+    }
+    FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+      return laneMask();
     }
   };
 

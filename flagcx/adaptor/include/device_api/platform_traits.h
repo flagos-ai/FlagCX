@@ -23,6 +23,9 @@
 
 #include "device_utils.h"
 #include "flagcx_device_enums.h"
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+#include <type_traits>
+#endif
 
 // Primary template — each platform provides a specialization
 template <typename Platform>
@@ -109,6 +112,166 @@ private:
     return &v;
   }
 };
+
+namespace flagcxCoopDetail {
+// Prefer the common spelling. Some backends and external groups still expose
+// only getLmask(), including when accessed through the public Lanes wrapper.
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_DECORATOR auto readMask(const Coop &coop, int)
+    -> decltype(coop.laneMask()) {
+  return coop.laneMask();
+}
+
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_DECORATOR auto readMask(const Coop &coop, long)
+    -> decltype(coop.getLmask()) {
+  return coop.getLmask();
+}
+
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+template <typename Intrin, typename T>
+FLAGCX_DEVICE_INLINE_DECORATOR T shuffleValue(flagcxLaneMask_t mask, T value,
+                                              int sourceLane) {
+  uint32_t words[2] = {0, 0};
+  static_assert(sizeof(T) <= sizeof(words),
+                "shuffle payload exceeds two words");
+  __builtin_memcpy(words, &value, sizeof(T));
+  words[0] = Intrin::shuffle(mask, words[0], sourceLane);
+  if (sizeof(T) > 4)
+    words[1] = Intrin::shuffle(mask, words[1], sourceLane);
+  __builtin_memcpy(&value, words, sizeof(T));
+  return value;
+}
+
+// Thread and Warp are aliases of Tile<1> and Tile<simtWidth>. Only groups
+// with a known contiguous layout can compute the source without a mask scan.
+template <int N>
+struct Tile {
+  template <typename Intrin, typename Coop>
+  static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t
+  maskOf(const Coop &coop) {
+    return N == Intrin::simtWidth ? Intrin::fullMask() : coop.laneMask();
+  }
+
+  template <typename Intrin, typename Coop>
+  static FLAGCX_DEVICE_INLINE_DECORATOR int first(const Coop &coop) {
+    return N == Intrin::simtWidth ? 0 : Intrin::lane() - coop.threadRank();
+  }
+
+  template <typename Intrin, typename Coop, typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(const Coop &coop, T value,
+                                                    int root) {
+    if (root < 0 || root >= N)
+      FLAGCX_DEVICE_TRAP();
+    if (N == 1)
+      return value;
+    return shuffleValue<Intrin>(maskOf<Intrin>(coop), value,
+                                first<Intrin>(coop) + root);
+  }
+
+  template <typename Intrin, typename Coop, typename T, typename RedOp>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(const Coop &coop, T value,
+                                                 RedOp &op) {
+    if (N == 1)
+      return value;
+    const flagcxLaneMask_t mask = maskOf<Intrin>(coop);
+    const int base = first<Intrin>(coop);
+    T result = shuffleValue<Intrin>(mask, value, base);
+    for (int rank = 1; rank < N; ++rank)
+      result = op(result, shuffleValue<Intrin>(mask, value, base + rank));
+    return result;
+  }
+};
+
+struct Masked {
+  // Consume set bits in physical lane order. A reduction keeps the cursor
+  // across roots so it scans the mask just once, even for sparse groups.
+  static FLAGCX_DEVICE_INLINE_DECORATOR int next(uint32_t mask, int &lane) {
+    while (lane < 32) {
+      const int source = lane++;
+      if (mask & (uint32_t{1} << source))
+        return source;
+    }
+    FLAGCX_DEVICE_TRAP();
+    return 0;
+  }
+
+  template <typename Intrin, typename Coop>
+  static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t maskOf(const Coop &coop) {
+    const flagcxLaneMask_t mask = flagcxCoopDetail::readMask(coop, 0);
+    Intrin::validateMask(mask);
+    return static_cast<uint32_t>(mask);
+  }
+
+  template <typename Intrin, typename Coop, typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(Coop &coop, T value,
+                                                    int root) {
+    if (root < 0 || root >= coop.size())
+      FLAGCX_DEVICE_TRAP();
+    const uint32_t mask = maskOf<Intrin>(coop);
+    int lane = 0;
+    for (int rank = 0; rank < root; ++rank)
+      next(mask, lane);
+    return shuffleValue<Intrin>(mask, value, next(mask, lane));
+  }
+
+  template <typename Intrin, typename Coop, typename T, typename RedOp>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop &coop, T value,
+                                                 RedOp &op) {
+    const int count = coop.size();
+    if (count <= 0)
+      FLAGCX_DEVICE_TRAP();
+    const uint32_t mask = maskOf<Intrin>(coop);
+    int lane = 0;
+    T result = shuffleValue<Intrin>(mask, value, next(mask, lane));
+    for (int rank = 1; rank < count; ++rank)
+      result = op(result, shuffleValue<Intrin>(mask, value, next(mask, lane)));
+    return result;
+  }
+};
+
+// Block, Span and erased groups have no register exchange contract.
+struct Unsupported {
+  template <typename Intrin, typename Coop, typename T>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(const Coop &, T value,
+                                                    int) {
+    FLAGCX_DEVICE_TRAP();
+    return value;
+  }
+
+  template <typename Intrin, typename Coop, typename T, typename RedOp>
+  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(const Coop &, T value,
+                                                 RedOp &) {
+    FLAGCX_DEVICE_TRAP();
+    return value;
+  }
+};
+
+// Unevaluated only. Explicit group semantics take precedence over the legacy
+// contract for external groups with size() and either mask accessor.
+template <typename Coop>
+FLAGCX_DEVICE_DECORATOR auto select(const Coop *, int) ->
+    typename Coop::FlagcxExchange;
+template <typename Coop>
+FLAGCX_DEVICE_DECORATOR auto select(const Coop *coop, long)
+    -> decltype(void(flagcxCoopDetail::readMask(*coop, 0)), Masked{});
+FLAGCX_DEVICE_DECORATOR Unsupported select(const void *, long);
+
+template <typename Coop>
+using Exchange = decltype(flagcxCoopDetail::select(
+    static_cast<const typename std::remove_reference<Coop>::type *>(nullptr),
+    0));
+
+// Preserve the payload check formerly inherited from broadcast, including
+// host-only compilation. Rejected groups never instantiate a value exchange.
+template <typename Coop, typename T>
+FLAGCX_DEVICE_INLINE_DECORATOR void checkReduction() {
+  static_assert(std::is_same<Exchange<Coop>, Unsupported>::value ||
+                    (std::is_trivially_copyable<T>::value && sizeof(T) <= 8),
+                "reduce supports trivially copyable values up to 8 bytes");
+}
+#endif
+} // namespace flagcxCoopDetail
 
 // Include platform specializations
 #if defined(USE_NVIDIA_ADAPTOR)

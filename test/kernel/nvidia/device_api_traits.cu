@@ -102,6 +102,13 @@ struct Maximum {
   }
 };
 
+// Order matters: a left fold of {1, 3, 6} yields 136.
+struct OrderedReduce {
+  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+    return a * 10 + b;
+  }
+};
+
 // External groups exercise mask selection without depending on internal traits.
 struct NoMask {
   FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
@@ -118,6 +125,11 @@ struct LegacyMask : NoMask {
 };
 struct BothMasks : CurrentMask {
   bool *usedLegacy;
+  int *reads;
+  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    ++*reads;
+    return CurrentMask::laneMask();
+  }
   FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
     *usedLegacy = true;
     return 0x25;
@@ -128,14 +140,17 @@ template <int N>
 FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
   NvidiaTraits::CoopTile<N> tile;
   const uint32_t first = lane / N * N, last = first + N - 1;
-  const int root = N == 1 ? 0 : (N == 32 ? 3 : 2);
+  const int root = N <= 2 ? N - 1 : (N == 32 ? 3 : 2);
   const flagcxLaneMask_t mask = ((flagcxLaneMask_t{1} << N) - 1) << first;
   bool ok = tile.threadRank() == int(lane - first) && tile.size() == N &&
             tile.laneMask() == mask;
   // Keep collectives out of short-circuit expressions even on failure.
   ok &= Ops::broadcast(tile, lane, 0) == first;
   ok &= Ops::broadcast(tile, lane, N - 1) == last;
-  ok &= Ops::broadcast(tile, lane, root) == first + root;
+  ok &= Ops::broadcast<decltype(tile)>(tile, lane, root) == first + root;
+#ifdef COMPILE_KERNEL
+  ok &= Ops::broadcast(flagcxCoopTile<N>{}, lane, root) == first + root;
+#endif
   ok &= Ops::reduce(tile, lane, Sum{}) == N * (first + last) / 2;
   ok &= Ops::reduce(tile, lane, Maximum{}) == last;
   return ok;
@@ -149,6 +164,12 @@ checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
   NvidiaTraits::CoopAny any(lanes);
   bool ok = lanes.threadRank() == rank && lanes.size() == count &&
             any.threadRank() == rank && any.size() == count;
+#ifndef FLAGCX_DEVICE_API_DEPRECATION_WARNINGS
+  ok &= lanes.getLmask() == lanes.laneMask();
+#ifdef COMPILE_KERNEL
+  ok &= flagcxCoopLanes(lanes.laneMask()).getLmask() == lanes.laneMask();
+#endif
+#endif
   ok &= Ops::broadcast(lanes, lane, 0) == 0;
   ok &= Ops::broadcast(lanes, lane, count - 1) == uint32_t(last);
   ok &= Ops::reduce(lanes, lane + 1u, Sum{}) == (last == 5 ? 10u : 33u);
@@ -157,13 +178,27 @@ checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
   const uint64_t source = (threadIdx.x / 32) * 32 + last;
   ok &= Ops::broadcast(lanes, wide, count - 1) == (((source + 1) << 32) | last);
   if (last == 5) {
+    ok &= Ops::broadcast(lanes, lane, 1) == 2;
+    ok &=
+        Ops::reduce<decltype(lanes)>(lanes, lane + 1u, OrderedReduce{}) == 136u;
+#ifdef COMPILE_KERNEL
+    ok &=
+        Ops::reduce(flagcxCoopLanes(0x25), lane + 1u, OrderedReduce{}) == 136u;
+#endif
     bool usedLegacy = false;
+    int reads = 0;
     BothMasks both;
     both.usedLegacy = &usedLegacy;
+    both.reads = &reads;
     ok &= Ops::broadcast(CurrentMask{}, lane, 1) == 2;
     ok &= Ops::broadcast(LegacyMask{}, lane, 1) == 2;
     ok &= Ops::broadcast(both, lane, 1) == 2;
-    ok &= !usedLegacy;
+    ok &= reads == 1;
+    reads = 0;
+    ok &= Ops::reduce(CurrentMask{}, lane + 1u, Sum{}) == 10u;
+    ok &= Ops::reduce(LegacyMask{}, lane + 1u, Sum{}) == 10u;
+    ok &= Ops::reduce(both, lane + 1u, Sum{}) == 10u;
+    ok &= !usedLegacy && reads == 1;
 #ifdef FLAGCX_USE_XPU_NETIO
     ok &= flagcxXpuNetioNvidiaPlatform::warpBroadcast(lane, 5, 0x25) == 5;
     ok &= flagcxXpuNetioNvidiaPlatform::warpMax(lane, 0x25) == 5;
@@ -184,10 +219,10 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool checkParticipation(int lane) {
   NvidiaTraits::CoopLanes empty(0), sparse(0x25);
   NvidiaTraits::CoopTile<8> tile;
   const uint32_t partialTile = 0x7fu << (lane / 8 * 8);
-  const auto mask = sparse.getLmask();
+  const auto mask = sparse.laneMask();
   const int partialBlock = int(blockDim.x) - 1;
   return NvidiaTraits::CoopBlock{}.size() > partialBlock && empty.size() == 0 &&
-         !canParticipate(empty.getLmask(), 0, lane) &&
+         !canParticipate(empty.laneMask(), 0, lane) &&
          canParticipate(mask, 0x25, 2) && !canParticipate(mask, 0x25, 1) &&
          !canParticipate(mask, 0x05, 2) && !canParticipate(mask, 0x27, 0) &&
          !canParticipate(tile.laneMask(), partialTile, lane) &&
@@ -228,7 +263,7 @@ FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
     switch (test) {
       case RejectGroup::Mask:
         value = uint32_t(
-            NvidiaTraits::CoopLanes((uint64_t{1} << 32) | 0x25).getLmask());
+            NvidiaTraits::CoopLanes((uint64_t{1} << 32) | 0x25).laneMask());
         break;
       case RejectGroup::RootLow:
       case RejectGroup::RootHigh:
@@ -339,6 +374,8 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   bool ok = bcast == 4 && sum == 528;
   ok &= checkParticipation(lane);
   ok &= checkTileOps<1>(lane);
+  ok &= checkTileOps<2>(lane);
+  ok &= checkTileOps<4>(lane);
   ok &= checkTileOps<8>(lane);
   ok &= checkTileOps<16>(lane);
   ok &= checkTileOps<32>(lane);
@@ -350,7 +387,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   for (unsigned i = 0; i < 3; ++i) {
     const uint32_t mask = masks[i];
     NvidiaTraits::CoopLanes lanes(mask);
-    const auto declared = lanes.getLmask();
+    const auto declared = lanes.laneMask();
     if (declared != mask)
       results[lane] |= 16u;
     if (canParticipate(declared, mask, lane)) {
