@@ -76,7 +76,7 @@ void testStatusCallbackFailures() {
       nativeError = flagcxRemoteError;
     }
     ready = mode != Mode::Timeout;
-    first->started -= std::chrono::hours(1);
+    first->tightenDeadline(std::chrono::steady_clock::now());
     const auto expected = mode == Mode::Success   ? Result::Success
                           : mode == Mode::Timeout ? Result::Timeout
                                                   : Result::Error;

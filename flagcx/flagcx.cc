@@ -4752,11 +4752,14 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
     if (!owner->host && comm->nativeDestroyFinalize) {
       do {
         result = adaptor->commDestroy(owner->handle);
-        if (result == flagcxInProgress &&
-            comm->nativeFinalizeIndex + 1 < comm->nativeOwnerCount)
-          sched_yield();
-        else
+        if (result != flagcxInProgress ||
+            comm->nativeFinalizeIndex + 1 == comm->nativeOwnerCount)
           break;
+        if (comm->closeProgress.managed) {
+          comm->closeProgress.ownerPending = true;
+          return flagcxInProgress;
+        }
+        sched_yield();
       } while (true);
       FLAGCXCHECKGOTO(result, result, fail);
       if (result == flagcxInProgress)
@@ -4788,11 +4791,14 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
         result = adaptor->commGetAsyncError(owner->handle, &async);
         if (result == flagcxSuccess)
           result = async;
-        if (result == flagcxInProgress &&
-            comm->nativeFinalizeIndex + 1 < comm->nativeOwnerCount)
-          sched_yield();
-        else
+        if (result != flagcxInProgress ||
+            comm->nativeFinalizeIndex + 1 == comm->nativeOwnerCount)
           break;
+        if (comm->closeProgress.managed) {
+          comm->closeProgress.ownerPending = true;
+          return flagcxInProgress;
+        }
+        sched_yield();
       } while (true);
       FLAGCXCHECKGOTO(result, result, fail);
       if (result == flagcxInProgress)
@@ -4885,6 +4891,66 @@ static flagcxResult_t flagcxCommDestroyNativeOwners(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
+// Once closing, the existing collective ring is exclusive to lifecycle
+// operations. Forward one contribution per hop, retaining partial I/O on
+// both sockets. The lowest failing rank wins, as in bootstrapConvergeStatus.
+static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
+                                              flagcxResult_t local) {
+  struct flagcxCloseProgress *p = &comm->closeProgress;
+  if (p->failure != flagcxSuccess)
+    return p->failure;
+  if (comm->bootstrap->mode != FLAGCX_BOOTSTRAP_COLL || !comm->bootstrap->coll)
+    return flagcxInvalidUsage;
+  struct bootstrapCollState *ring = comm->bootstrap->coll;
+  const int marker = -0x434c4f53;
+  const int stage =
+      4 * comm->finalizePhase + 2 * comm->initRollbackPending + p->postPending;
+  if (!p->active) {
+    p->outgoing = {marker, stage, comm->rank, (int)local, p->round};
+    p->failedRank = local == flagcxSuccess ? comm->nranks : comm->rank;
+    p->result = local;
+    p->active = true;
+  }
+
+  const int size = sizeof(struct flagcxCloseFrame);
+  if (p->sent < size)
+    p->failure = flagcxSocketProgress(FLAGCX_SOCKET_SEND, &ring->ringSendSocket,
+                                      &p->outgoing, size, &p->sent);
+  if (p->failure == flagcxSuccess && p->received < size)
+    p->failure = flagcxSocketProgress(FLAGCX_SOCKET_RECV, &ring->ringRecvSocket,
+                                      &p->incoming, size, &p->received);
+  if (p->failure != flagcxSuccess)
+    return p->failure;
+  if (p->sent < size || p->received < size)
+    return flagcxInProgress;
+
+  const struct flagcxCloseFrame *vote = &p->incoming;
+  int expected = comm->rank - p->hop - 1;
+  if (expected < 0)
+    expected += comm->nranks;
+  if (vote->marker != marker || vote->stage != stage ||
+      vote->round != p->round || vote->rank != expected || vote->status < 0 ||
+      vote->status >= flagcxNumResults) {
+    WARN("Invalid close agreement at phase %d on rank %d", comm->finalizePhase,
+         comm->rank);
+    p->failure = flagcxRemoteError;
+    return p->failure;
+  }
+  if (vote->status != flagcxSuccess && vote->rank < p->failedRank) {
+    p->failedRank = vote->rank;
+    p->result = (flagcxResult_t)vote->status;
+  }
+  p->sent = p->received = 0;
+  if (++p->hop < comm->nranks - 1) {
+    p->outgoing = *vote;
+    return flagcxInProgress;
+  }
+  p->active = false;
+  p->hop = 0;
+  ++p->round;
+  return p->result;
+}
+
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
   if ((!comm->internalBuffersNeedPeerClose &&
@@ -4893,6 +4959,8 @@ static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
+  if (comm->closeProgress.managed)
+    return flagcxCommProgressClose(comm, local);
   flagcxResult_t common = local;
   {
     flagcxResult_t cleanupStatus =
@@ -5048,6 +5116,49 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
   }
 }
 
+static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
+  auto &progress = comm->closeProgress;
+  while (comm->finalizePhase < end) {
+    flagcxResult_t local = flagcxSuccess;
+    if (!progress.postPending) {
+      if (!progress.ownerPending) {
+        if (!progress.active && comm->deviceOrdinalValid)
+          local = deviceAdaptor->setDevice(comm->deviceOrdinal);
+        flagcxResult_t status = flagcxCommAgreeIpcClose(comm, local);
+        if (status != flagcxSuccess)
+          return status;
+        // Retirement is collective even if local cleanup already succeeded.
+        if (comm->finalizePhase == 2) {
+          status = flagcxCommPrepareGdaDestroy(comm);
+          if (status != flagcxSuccess)
+            return status;
+        }
+      }
+      progress.ownerPending = false;
+      if (!comm->finalizeLocalDone) {
+        local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
+        if (progress.ownerPending)
+          return flagcxInProgress;
+        comm->finalizeLocalDone = local == flagcxSuccess;
+      }
+      progress.postPending = true;
+    }
+    // A partial exchange must resume the frozen post-action vote. A completed
+    // round (even a common InProgress) retries from the pre-action agreement.
+    flagcxResult_t status = flagcxCommAgreeIpcClose(comm, local);
+    progress.postPending = progress.active;
+    if (status != flagcxSuccess)
+      return status;
+    ++comm->finalizePhase;
+    comm->finalizeLocalDone = false;
+    // Yield only after the complete vote. A rank that has voted to enter
+    // a collective phase must finish it even if its local budget expired.
+    if (progress.managed && comm->finalizePhase < end)
+      return flagcxInProgress;
+  }
+  return flagcxSuccess;
+}
+
 static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
   if (comm->finalized)
     return flagcxSuccess;
@@ -5057,40 +5168,9 @@ static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
   comm->ipcClosingImports = true;
   // All user streams/kernels must already be complete. Only internal
   // producers and owned mappings are drained here; no tail events are added.
-  while (comm->finalizePhase < 8) {
-    flagcxResult_t local = flagcxSuccess;
-    if (comm->deviceOrdinalValid)
-      local = deviceAdaptor->setDevice(comm->deviceOrdinal);
-    // Some retained backend cleanup paths contain existing collectives.
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    // QP retirement contains cross-rank agreements. All ranks must join it
-    // before local owner cleanup, even on retries where a peer already
-    // completed this phase and will skip its rank-local work below.
-    if (comm->finalizePhase == 2) {
-      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    if (!comm->finalizeLocalDone) {
-      local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
-      if (local == flagcxSuccess)
-        comm->finalizeLocalDone = true;
-    }
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    ++comm->finalizePhase;
-    comm->finalizeLocalDone = false;
-  }
+  flagcxResult_t status = flagcxCommRunClosePhases(comm, 8);
+  if (status != flagcxSuccess)
+    return status;
   comm->internalImportsConfirmed = true;
   if (comm->heteroComm)
     comm->heteroComm->importsClosedConfirmed = true;
@@ -5192,38 +5272,9 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
     return flagcxSuccess;
   }
   comm->ipcClosingImports = true;
-  while (comm->finalizePhase < 6) {
-    flagcxResult_t local = flagcxSuccess;
-    if (comm->deviceOrdinalValid)
-      local = deviceAdaptor->setDevice(comm->deviceOrdinal);
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    // Match normal Finalize: retirement must precede rank-local cleanup and
-    // must not be skipped by a rank whose local phase already succeeded.
-    if (comm->finalizePhase == 2) {
-      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    if (!comm->finalizeLocalDone) {
-      local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
-      if (local == flagcxSuccess)
-        comm->finalizeLocalDone = true;
-    }
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    ++comm->finalizePhase;
-    comm->finalizeLocalDone = false;
-  }
+  flagcxResult_t status = flagcxCommRunClosePhases(comm, 6);
+  if (status != flagcxSuccess)
+    return status;
   comm->internalImportsConfirmed = true;
   if (comm->heteroComm != NULL)
     comm->heteroComm->importsClosedConfirmed = true;
@@ -5231,7 +5282,8 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
-flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
+static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
+                                            struct flagcxCloseStepInfo *step) {
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->pluginRollbackOnly) {
@@ -5245,20 +5297,43 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
     return flagcxSuccess;
   }
   if (!comm->initRollbackPending) {
-    flagcxResult_t cleanupStatus = (flagcxCommFinalize(comm));
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
+    FLAGCXCHECK(flagcxEnsureCommReady(comm));
   }
   int expected = 0;
   if (!__atomic_compare_exchange_n(&comm->lifecycleRunning, &expected, 1, false,
                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     return flagcxInProgress;
-  flagcxResult_t result =
-      comm->initRollbackPending ? flagcxCommRollbackInit(comm) : flagcxSuccess;
+  // Keep the selected protocol across retries, including async status polls.
+  const int phase = comm->finalizePhase;
+  const auto &ring = comm->closeProgress;
+  const auto round = ring.round;
+  const int hop = ring.hop, sent = ring.sent, received = ring.received;
+  const bool postPending = ring.postPending;
+  if (step)
+    comm->closeProgress.managed = true;
+  flagcxResult_t result = comm->initRollbackPending
+                              ? flagcxCommRollbackInit(comm)
+                              : flagcxCommFinalizeInternal(comm);
   if (result == flagcxSuccess)
     result = flagcxCommDestroyResources(comm);
   if (result != flagcxSuccess) {
+    // Snapshot under lifecycleRunning, before another closer can resume.
+    const struct flagcxCloseProgress *progress = &comm->closeProgress;
+    // A full hop resets both offsets. A completed vote also resets the hop.
+    if (step && result == flagcxInProgress)
+      step->advanced = comm->finalizePhase != phase || ring.round != round ||
+                       ring.hop != hop || ring.sent != sent ||
+                       ring.received != received ||
+                       ring.postPending != postPending;
+    if (step && progress->failure != flagcxSuccess) {
+      *step = {progress->failure,     comm->rank,      comm->finalizePhase,
+               progress->postPending, progress->round, false};
+      WARN("Close agreement failed on comm %p rank %d phase %d (%s), "
+           "round %llu, error %d",
+           (void *)comm, step->rank, step->phase,
+           step->afterLocal ? "after" : "before",
+           (unsigned long long)step->round, (int)step->error);
+    }
     comm->lastResult = result;
     __atomic_store_n(&comm->lifecycleRunning, 0, __ATOMIC_RELEASE);
     return result;
@@ -5284,6 +5359,18 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
   std::vector<flagcxVendorType>().swap(comm->clusterVendorMap);
   free(comm);
   return flagcxSuccess;
+}
+
+flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
+  return flagcxCommDestroyImpl(comm, NULL);
+}
+
+flagcxResult_t flagcxCommDestroyStep(flagcxComm_t comm,
+                                     struct flagcxCloseStepInfo *step) {
+  if (!step)
+    return flagcxInvalidArgument;
+  *step = {};
+  return flagcxCommDestroyImpl(comm, step);
 }
 
 flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
@@ -6191,7 +6278,17 @@ exit:
   }
   if (wait)
     wait->outerOwnerMatched = false;
-  if (wait == &localWait)
+  if (wait == &localWait) {
     flagcxGroupWaitEnd(NULL);
+    // Only native outer Host closes lose the disposition with localWait.
+    // Keep retryable failures visible to callers using FLAGCXCHECK.
+    if (localWait.groupDetached)
+      return flagcxRemoteError;
+    if (result == flagcxRemoteError) {
+      WARN("Host GroupEnd returned flagcxRemoteError with the group still "
+           "open. Retry GroupEnd on the original owner");
+      return flagcxUnhandledCCLError;
+    }
+  }
   return result;
 }

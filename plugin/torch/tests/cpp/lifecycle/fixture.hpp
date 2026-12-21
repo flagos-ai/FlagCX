@@ -489,6 +489,11 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t c) {
   delete c;
   return flagcxSuccess;
 }
+flagcxResult_t flagcxCommDestroyStep(flagcxComm_t c,
+                                     flagcxCloseStepInfo *step) {
+  *step = {};
+  return flagcxCommDestroy(c);
+}
 flagcxResult_t flagcxCommGetAsyncError(flagcxComm_t comm, flagcxResult_t *e) {
   assert(expectedPollDevice < 0 || currentDevice == expectedPollDevice);
   ++comm->healthQueries;

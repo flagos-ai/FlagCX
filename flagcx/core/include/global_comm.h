@@ -92,6 +92,21 @@ struct flagcxBarrierResources {
 
 flagcxResult_t flagcxCommCheckSubmission(flagcxComm_t comm);
 
+// The bootstrap ring belongs to this communicator. Retain both partial
+// frames across bounded shutdown attempts, including the local vote.
+struct flagcxCloseFrame {
+  int32_t marker, stage, rank, status;
+  uint64_t round;
+};
+
+struct flagcxCloseProgress {
+  bool managed, active, postPending, ownerPending;
+  int sent, received, hop, failedRank;
+  uint64_t round;
+  flagcxResult_t result, failure;
+  struct flagcxCloseFrame outgoing, incoming;
+};
+
 struct flagcxComm {
   bool closing, finalized, finalizeLocalDone, deviceOrdinalValid;
   int finalizePhase, lifecycleRunning, deviceOrdinal;
@@ -193,6 +208,7 @@ struct flagcxComm {
   // A partially-created DevComm whose backend rollback could not release all
   // owned resources. The communicator retains it until cleanup can be retried.
   flagcxDevComm_t pendingDevCommCleanup;
+  struct flagcxCloseProgress closeProgress;
 };
 
 // Function helps init single homo cluster.

@@ -9,6 +9,8 @@
 #include <vector>
 
 namespace c10d {
+using FlagcxDeadline = std::chrono::steady_clock::time_point;
+
 class flagcxTensorShelf {
 public:
   const uint64_t sequence;
@@ -155,11 +157,19 @@ struct flagcxExecutionState {
       std::rethrow_exception(saved);
   }
   std::exception_ptr savedException() const { return snapshot().exception; }
-  bool timedOut(std::chrono::milliseconds overrideTimeout =
-                    std::chrono::milliseconds(0)) const {
-    auto limit = overrideTimeout.count() > 0 ? overrideTimeout : timeout;
-    return limit.count() > 0 &&
-           std::chrono::steady_clock::now() - started >= limit;
+  // A child Work can be observed while the owner adds more operations.
+  // Later children may shorten the shared deadline, never extend it.
+  void tightenDeadline(FlagcxDeadline candidate) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (candidate < deadline_)
+      deadline_ = candidate;
+  }
+  FlagcxDeadline deadline() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return deadline_;
+  }
+  bool timedOut() const {
+    return std::chrono::steady_clock::now() >= deadline();
   }
   std::shared_ptr<std::atomic<bool>> submissionGate;
   std::shared_ptr<flagcxStreamSlot> slot;
@@ -167,9 +177,6 @@ struct flagcxExecutionState {
   std::shared_ptr<flagcxTensorShelf> shelf;
   // After submission only pollers holding the core mutex may access this list.
   std::vector<flagcxComm_t> healthComms;
-  std::chrono::steady_clock::time_point started =
-      std::chrono::steady_clock::now();
-  std::chrono::milliseconds timeout{std::chrono::minutes(30)};
   std::shared_ptr<flagcxExecutionState> predecessor;
   void noteReadyFence() {
     std::lock_guard<std::mutex> lock(mutex);
@@ -213,6 +220,7 @@ private:
   const c10::intrusive_ptr<c10::ivalue::Future> resultFuture;
 
   mutable std::mutex mutex;
+  FlagcxDeadline deadline_ = FlagcxDeadline::max();
   flagcxExecutionResult result = flagcxExecutionResult::Pending;
   std::exception_ptr exception;
   bool fenceReady = false;
