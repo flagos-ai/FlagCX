@@ -56,7 +56,7 @@ class DistributedLifecycleApiTest(unittest.TestCase):
     def test_host_route_requires_each_operation_and_group_completion(self):
         log = mock.Mock()
         def timing(name):
-            return f"Flagcx timings - BOOTSTRAP {name}: rank 1 nranks 2 total 0.50ms\n"
+            return f"Flagcx timings - BOOTSTRAP {name}: rank 1 nranks 4 total 0.50ms\n"
 
         log.read_text.return_value = timing("AllReduce")
         operations = ["allreduce", "gather", "recv"]
@@ -83,7 +83,7 @@ class DistributedLifecycleApiTest(unittest.TestCase):
         log = mock.Mock()
 
         def timing(name, rank=0):
-            return f"Flagcx timings - MPI {name}: rank {rank} nranks 2 total 0.50ms\n"
+            return f"Flagcx timings - MPI {name}: rank {rank} nranks 4 total 0.50ms\n"
 
         log.read_text.return_value = timing("Broadcast") * 2 + timing("AllGather")
         for op, (native, count) in routes.items():
@@ -102,7 +102,7 @@ class DistributedLifecycleApiTest(unittest.TestCase):
         log = mock.Mock()
         for name in ("MPI", "BOOTSTRAP", "GLOO"):
             log.read_text.return_value = (
-                f"Flagcx timings - {name} AllReduce: rank 0 nranks 2 total 0.50ms\n")
+                f"Flagcx timings - {name} AllReduce: rank 0 nranks 4 total 0.50ms\n")
             transport = verify_host_operations(log, 0, ["allreduce"])
             unsupported = unsupported_host_operations(transport)
             self.assertEqual(set(unsupported), {"reducescatter"} if name == "GLOO" else set())
@@ -110,7 +110,7 @@ class DistributedLifecycleApiTest(unittest.TestCase):
                 verify_host_operations(log, 1, ["allreduce"])
         with self.assertRaises(AssertionError):
             unsupported_host_operations("unknown")
-        log.read_text.return_value += "Flagcx timings - MPI AllReduce: rank 0 nranks 2 total 0.50ms\n"
+        log.read_text.return_value += "Flagcx timings - MPI AllReduce: rank 0 nranks 4 total 0.50ms\n"
         with self.assertRaises(AssertionError):
             verify_host_operations(log, 0, ["allreduce"])
 

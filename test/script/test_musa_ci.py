@@ -248,8 +248,7 @@ sys.exit(29)
                 self.assertEqual(job["if"], "contains(fromJSON(inputs.platforms), 'mthreads')")
                 self.assertIn("mthreads_runs_on", job["runs-on"])
                 display = "perf-test-experimental" if workload == "perf-test-experimental" else prefix
-                suffix = ", Torch ${{ matrix.torch }}" if workload == "torch-api" else ""
-                self.assertEqual(job["name"], f"{display} (musa{suffix})")
+                self.assertEqual(job["name"], f"{display} (musa)")
                 self.assertIn(key, jobs[completion]["needs"])
                 commands = "\n".join(step.get("run", "") for step in job["steps"])
                 self.assertIn(f"mthreads {workload}", commands)

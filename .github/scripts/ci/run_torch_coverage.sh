@@ -9,7 +9,7 @@ export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$P
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
 
 tests=(discover -s plugin/torch/tests -p 'test_*.py')
-if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
   # The required host job owns the simulated DeviceGuards and source checks.
   tests=()
   export PYTHONPATH="$project_root/plugin/torch/tests:$PYTHONPATH"

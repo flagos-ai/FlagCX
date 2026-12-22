@@ -14,7 +14,7 @@ SCRIPT = ROOT / ".github/scripts/ci/run_torch_lifecycle.sh"
 
 
 class TorchLifecycleCiTest(unittest.TestCase):
-    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=2,
+    def run_script(self, *, skip="", failure=0, operations=(), config=None, devices=4,
                    uni=False, log_root=None, runner_failure=0, hetero_skip_ops="",
                    adaptor="auto", backend="flagos"):
         with tempfile.TemporaryDirectory(prefix="flagcx-lifecycle-ci-") as temp:
@@ -75,7 +75,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
             result = subprocess.run(["bash", str(ci / SCRIPT.name)],
                                     env=environment, text=True,
                                     capture_output=True, timeout=10)
-            entries = [json.loads(line) for line in log.read_text().splitlines()]
+            entries = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, entries
 
     def test_ascend_queue_enabled_only_for_vendor_homogeneous(self):
@@ -85,29 +85,33 @@ class TorchLifecycleCiTest(unittest.TestCase):
             enabled = adaptor == "ascend" and backend == "vendor"
             inherited = ("0", "1", "1")
             self.assertEqual([(e["queue"], e["blocking"], e["wait"]) for e in entries],
-                             [("1", "0", "0") if enabled else inherited, inherited, inherited])
+                             [("1", "0", "0") if enabled else inherited, inherited, inherited, inherited])
 
     def test_both_modes_preserve_runtime_and_isolate_environment(self):
         result, entries = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(entries), 3)
+        self.assertEqual(len(entries), 4)
         self.assertIsNone(entries[0]["hetero"])
         self.assertIsNone(entries[0]["split"])
         self.assertIsNone(entries[1]["hetero"])
         self.assertIsNone(entries[0]["transport"])
         self.assertEqual(entries[1]["transport"], "accl")
         self.assertEqual(entries[1]["vmm"], "0")
-        self.assertEqual(entries[1]["split"], "99")
+        self.assertEqual(entries[1]["split"], "4")
         for entry in entries:
             self.assertEqual(entry["backend"], "flagos")
-            self.assertIn("--nproc_per_node=2", entry["args"])
-            self.assertEqual("--ddp" in entry["args"], entry["args"][-1] != "forced-host")
+            self.assertIn("--nproc_per_node=4", entry["args"])
+            self.assertEqual("--ddp" in entry["args"], entry["args"][-1] not in ("forced-host", "hybrid"))
             mode_index = entry["args"].index("--submission-mode")
             self.assertEqual(entry["args"][mode_index + 1], "coordinated")
 
-    def test_two_rank_host_and_four_rank_hybrid_coverage(self):
+    def test_four_rank_host_and_hybrid_coverage(self):
         result, entries = self.run_script(devices=2)
-        self.assertIn("four visible devices, found 2", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("four visible devices, found 2", result.stderr)
+        self.assertEqual(entries, [])
+        result, entries = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(entries[1]["args"][-1], "host")
         result, entries = self.run_script(devices=4, uni=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -116,7 +120,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(entries[2]["hetero"], "0")
         self.assertEqual(entries[2]["host"], "1")
         self.assertEqual(entries[2]["split"], "2")
-        self.assertIn("--nproc_per_node=2", entries[2]["args"])
+        self.assertIn("--nproc_per_node=4", entries[2]["args"])
         self.assertEqual(entries[3]["args"][-1], "hybrid")
         self.assertEqual(entries[3]["host"], "0")
         for entry in entries:
@@ -178,7 +182,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
             with self.subTest(operation=operation):
                 result, entries = self.run_script(operations=[operation])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(entries), 2)
+                self.assertEqual(len(entries), 2 if operation == "reducescatter" else 3)
                 self.assertEqual(entries[1]["args"][-1], "forced-host")
                 self.assertIn(f"--exclude-ops={operation}", entries[1]["args"])
 
@@ -191,7 +195,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
     def test_unrelated_operations_do_not_disable_lifecycle(self):
         result, entries = self.run_script(operations=["reduce", "alltoall"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(entries), 3)
+        self.assertEqual(len(entries), 4)
         self.assertIn("--exclude-ops=reduce,alltoall", entries[2]["args"])
 
 

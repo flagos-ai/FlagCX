@@ -333,7 +333,7 @@ These two vendor builds check the installed header capabilities. An older ABI
 needs a native bridge to compile. When the generic method exists but the provider
 does not implement it, the plugin tries the bridge. Run
 `torch_runtime_preflight.py --adaptor sunrise --devices 2 --extension` (or
-`--adaptor metax`) and the two-rank lifecycle driver on each deployed wheel. No raw pointer is fabricated from a pool
+`--adaptor metax`) and the four-rank lifecycle driver on each deployed wheel. No raw pointer is fabricated from a pool
 StreamId. When acquiring a pool stream, the plugin rejects a device mismatch,
 a zero ID, the runtime's default stream even with a nonzero ID, and a null
 native handle. A non-default caller stream must also export a nonzero handle
@@ -394,13 +394,11 @@ binary compatibility with a prebuilt extension.
 The host CI runs the NVIDIA fixture on each listed
 libtorch version, Iluvatar and MetaX on 2.10 and 2.13, Sunrise on 2.11,
 Kunlunxin on 2.9.0 and MUSA on 2.9.1 and 2.13. Static source checks run once.
-The hardware workflow expands the eight
-existing vendor runners into 15 jobs using the images and wheels in the
-[FlagOS runtime catalog](https://flagos-ai.github.io/release-info/runtime/).
-Both CUDA 13.0.3 and 13.3 ship Torch 2.13.0+cu130. The Ascend runner uses
-the two listed 910C runtimes. Each job starts the digest-pinned published image,
-prepares build dependencies inside its disposable container, and verifies the
-installed wheel and companion packages before running the device suites.
+The hardware workflow runs one job per selected platform using the same
+prebuilt `ci_image` as the main branch. Each job runs the four-rank homogeneous
+API example, then the four-rank heterogeneous example where enabled, before
+starting the four-rank lifecycle suites. The release catalog does not select
+the CI images or trigger runtime dependency installation.
 For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
 command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX, Sunrise, Kunlunxin and
 MUSA vendor fixtures and both FlagOS fixtures compile the production runtime adapter
@@ -425,15 +423,15 @@ On each actual target image, after building the selected plugin:
 
 ```bash
 python3 plugin/torch/tests/runtime_contract_probe.py --backend flagos --adaptor ascend
-python3 -m torch.distributed.run --standalone --nproc_per_node=2 \
+python3 -m torch.distributed.run --standalone --nproc_per_node=4 \
   plugin/torch/tests/distributed_lifecycle.py --backend flagos --adaptor ascend --ddp \
   --submission-mode coordinated
 # Repeat with the target adaptor and backend=vendor, then with supported
 # heterogeneous configuration. Existing distributed_smoke.py accepts all adaptors.
 ```
 
-The hardware driver defaults to coordinated submission: both ranks may enter
-the collective even when the core blocks the host before returning. It records
+The hardware driver defaults to coordinated submission. All four ranks may
+enter the collective even when the core blocks the host before returning. It records
 `submission_mode`, `pending_observed` and `delayed_peer_check`; completion before
 return is allowed and does not establish coverage of a genuinely pending device
 operation. Explicit `--submission-mode delayed-peer` is reserved for a verified
@@ -466,15 +464,15 @@ loads the vendor provider and checks the visible devices and a small computation
 After the build it verifies that the extension reports
 `_torch_backend == "vendor"`.
 The API example allocates on the accelerator registered by the compiled plugin.
-The heterogeneous lifecycle job inherits the platform transport, VMM and runner
-selection, with a default two-cluster split. The lifecycle driver receives the
-comma-separated operation exclusions resolved by the Torch API test script.
-Under a two-rank split the reduction can use HostRunner because each subcluster
-has just one member. A forced
-UniRunner run is labelled separately. With four visible devices CI also runs
-coordinated all-reduce, all-gather and reduce-scatter with a 2+2 split. Each
-rank checks its native all-reduce log before reporting runner coverage. The
-four-rank job skips two-rank-only P2P and delayed-peer protocols.
+The lifecycle launcher uses the operation exclusions resolved by the Torch API
+script and requires four visible devices. The full heterogeneous suite inherits
+the platform transport and VMM settings. It uses four singleton clusters to
+exercise the automatic HostRunner reduction fallback unless UniRunner is
+enabled. The forced HostRunner suite and the separate HybridRunner collective
+checks use two clusters of two ranks each. Each rank checks its native
+all-reduce log before reporting runner coverage. P2P checks pair ranks 0 and 1,
+and ranks 2 and 3. The HybridRunner suite covers coordinated all-reduce,
+all-gather and reduce-scatter.
 
 The split and forced-host tests identify the host transport from each rank's
 AllReduce log. They report Gloo's unsupported ReduceScatter separately and

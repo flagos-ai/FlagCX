@@ -66,43 +66,43 @@ jobs:
       cuda_docker_args: ${{ steps.cuda.outputs.docker_args }}
       cuda_set_env: ${{ steps.cuda.outputs.set_env }}
       cuda_ignore_test: ${{ steps.cuda.outputs.ignore_test }}
-      cuda_torch_matrix: ${{ steps.cuda.outputs.torch_matrix }}
+      cuda_ci_image: ${{ steps.cuda.outputs.ci_image }}
       cuda_runs_on: ${{ steps.cuda.outputs.runs_on }}
       metax_docker_args: ${{ steps.metax.outputs.docker_args }}
       metax_set_env: ${{ steps.metax.outputs.set_env }}
       metax_ignore_test: ${{ steps.metax.outputs.ignore_test }}
-      metax_torch_matrix: ${{ steps.metax.outputs.torch_matrix }}
+      metax_ci_image: ${{ steps.metax.outputs.ci_image }}
       metax_runs_on: ${{ steps.metax.outputs.runs_on }}
       iluvatar_docker_args: ${{ steps.iluvatar.outputs.docker_args }}
       iluvatar_set_env: ${{ steps.iluvatar.outputs.set_env }}
       iluvatar_ignore_test: ${{ steps.iluvatar.outputs.ignore_test }}
-      iluvatar_torch_matrix: ${{ steps.iluvatar.outputs.torch_matrix }}
+      iluvatar_ci_image: ${{ steps.iluvatar.outputs.ci_image }}
       iluvatar_runs_on: ${{ steps.iluvatar.outputs.runs_on }}
       hygon_docker_args: ${{ steps.hygon.outputs.docker_args }}
       hygon_set_env: ${{ steps.hygon.outputs.set_env }}
       hygon_ignore_test: ${{ steps.hygon.outputs.ignore_test }}
-      hygon_torch_matrix: ${{ steps.hygon.outputs.torch_matrix }}
+      hygon_ci_image: ${{ steps.hygon.outputs.ci_image }}
       hygon_runs_on: ${{ steps.hygon.outputs.runs_on }}
       ppu_docker_args: ${{ steps.ppu.outputs.docker_args }}
       ppu_set_env: ${{ steps.ppu.outputs.set_env }}
       ppu_ignore_test: ${{ steps.ppu.outputs.ignore_test }}
-      ppu_torch_matrix: ${{ steps.ppu.outputs.torch_matrix }}
+      ppu_ci_image: ${{ steps.ppu.outputs.ci_image }}
       ppu_runs_on: ${{ steps.ppu.outputs.runs_on }}
       mthreads_docker_args: ${{ steps.mthreads.outputs.docker_args }}
       mthreads_set_env: ${{ steps.mthreads.outputs.set_env }}
       mthreads_ignore_test: ${{ steps.mthreads.outputs.ignore_test }}
-      mthreads_torch_matrix: ${{ steps.mthreads.outputs.torch_matrix }}
+      mthreads_ci_image: ${{ steps.mthreads.outputs.ci_image }}
       mthreads_runs_on: ${{ steps.mthreads.outputs.runs_on }}
       ascend_docker_args: ${{ steps.ascend.outputs.docker_args }}
       ascend_set_env: ${{ steps.ascend.outputs.set_env }}
       ascend_ignore_test: ${{ steps.ascend.outputs.ignore_test }}
-      ascend_torch_matrix: ${{ steps.ascend.outputs.torch_matrix }}
+      ascend_ci_image: ${{ steps.ascend.outputs.ci_image }}
       ascend_runs_on: ${{ steps.ascend.outputs.runs_on }}
       kunlunxin_docker_args: ${{ steps.kunlunxin.outputs.docker_args }}
       kunlunxin_container_options: ${{ steps.kunlunxin.outputs.mounted_container_options }}
       kunlunxin_set_env: ${{ steps.kunlunxin.outputs.set_env }}
       kunlunxin_ignore_test: ${{ steps.kunlunxin.outputs.ignore_test }}
-      kunlunxin_torch_matrix: ${{ steps.kunlunxin.outputs.torch_matrix }}
+      kunlunxin_ci_image: ${{ steps.kunlunxin.outputs.ci_image }}
       kunlunxin_runs_on: ${{ steps.kunlunxin.outputs.runs_on }}
     steps:
       - name: Checkout Code
@@ -146,20 +146,14 @@ jobs:
 
   torch-api-test-iluvatar:
     if: contains(fromJSON(inputs.platforms), 'iluvatar')
-    name: torch-api-test (iluvatar, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_torch_matrix) }}
+    name: torch-api-test (iluvatar)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-iluvatar-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-iluvatar-gpu-torch-${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      COVERAGE_ARTIFACT: coverage-iluvatar-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -183,7 +177,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.iluvatar_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.iluvatar_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ignore_test }}
         run: |
@@ -232,7 +226,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-${{ github.job }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          name: attempts-${{ github.job }}-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -240,21 +234,14 @@ jobs:
 
   torch-api-test-hygon:
     if: contains(fromJSON(inputs.platforms), 'hygon')
-    name: torch-api-test (hygon, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_torch_matrix) }}
+    name: torch-api-test (hygon)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-hygon-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-hygon-gpu-torch-${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
-      FLAGCX_CI_SHCA_DEB: ${{ vars.FLAGCX_CI_HYGON_SHCA_DEB }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      COVERAGE_ARTIFACT: coverage-hygon-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -265,7 +252,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.hygon_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
         run: >-
@@ -280,20 +267,14 @@ jobs:
 
   torch-api-test-cuda:
     if: contains(fromJSON(inputs.platforms), 'cuda')
-    name: torch-api-test (${{ matrix.runtime }}, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_torch_matrix) }}
+    name: torch-api-test (cuda)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-cuda-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-cuda-gpu-torch-${{ matrix.runtime }}-${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      COVERAGE_ARTIFACT: coverage-cuda-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -316,8 +297,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.cuda_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
-          FLAGCX_TORCH_RUNTIME: ${{ matrix.runtime }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.cuda_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.cuda_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.cuda_ignore_test }}
         run: >-
@@ -332,20 +312,14 @@ jobs:
 
   torch-api-test-metax:
     if: contains(fromJSON(inputs.platforms), 'metax')
-    name: torch-api-test (metax, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_torch_matrix) }}
+    name: torch-api-test (metax)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-metax-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-metax-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-metax-gpu-torch-${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      COVERAGE_ARTIFACT: coverage-metax-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -356,7 +330,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.metax_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.metax_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.metax_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.metax_ignore_test }}
         run: >-
@@ -371,20 +345,14 @@ jobs:
 
   torch-api-test-ppu:
     if: contains(fromJSON(inputs.platforms), 'ppu')
-    name: torch-api-test (ppu, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_torch_matrix) }}
+    name: torch-api-test (ppu)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-ppu-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-ppu-gpu-torch-${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
+      COVERAGE_ARTIFACT: coverage-ppu-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -435,7 +403,7 @@ jobs:
         if: failure() && steps.checkout.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
-          name: ppu-checkout-${{ github.run_attempt }}-${{ strategy.job-index }}
+          name: ppu-checkout-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ppu-checkout/workspace.log
           retention-days: 7
 
@@ -445,7 +413,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ppu_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ppu_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ppu_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ppu_ignore_test }}
         run: >-
@@ -460,20 +428,14 @@ jobs:
 
   torch-api-test-mthreads:
     if: contains(fromJSON(inputs.platforms), 'mthreads')
-    name: torch-api-test (musa, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_torch_matrix) }}
+    name: torch-api-test (musa)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_runs_on) }}
     timeout-minutes: 65
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
       COVERAGE_REPORT: coverage-mthreads-gpu-torch.json
-      COVERAGE_ARTIFACT: coverage-mthreads-gpu-torch-${{ matrix.torch }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
+      COVERAGE_ARTIFACT: coverage-mthreads-gpu-torch
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
 
     steps:
@@ -484,7 +446,7 @@ jobs:
         env:
           FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.mthreads_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.mthreads_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.mthreads_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}
         run: >-
@@ -499,19 +461,13 @@ jobs:
 
   torch-api-test-ascend:
     if: contains(fromJSON(inputs.platforms), 'ascend')
-    name: torch-api-test (ascend, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_torch_matrix) }}
+    name: torch-api-test (ascend)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_runs_on) }}
     timeout-minutes: 65
 
     env:
-      FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - *torch-checkout
@@ -520,7 +476,7 @@ jobs:
         shell: bash
         env:
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ascend_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ matrix.image }}
+          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ascend_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ascend_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ascend_ignore_test }}
         run: >-
@@ -532,21 +488,13 @@ jobs:
 
   torch-api-test-kunlunxin:
     if: contains(fromJSON(inputs.platforms), 'kunlunxin')
-    name: torch-api-test (kunlunxin, Torch ${{ matrix.torch }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_torch_matrix) }}
+    name: torch-api-test (kunlunxin)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
     timeout-minutes: 65
     container:
-      image: ${{ matrix.image }}
+      image: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}
       options: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_container_options }}
-
-    env:
-      FLAGCX_EXPECT_TORCH: ${{ matrix.torch }}
-      FLAGCX_EXPECT_PROVIDERS: ${{ matrix.providers }}
 
     steps:
       - name: Trust workspace and submodules for checkout
