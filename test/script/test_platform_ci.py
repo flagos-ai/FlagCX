@@ -70,10 +70,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     (REPO_ROOT / ".github/workflows" / filename).read_text()
                 )
                 job = workflow["jobs"][job_name]
-                if workload == "torch-api":
-                    self.assertEqual(job["container"]["image"], "${{ matrix.image }}")
-                else:
-                    self.assertIn("kunlunxin_ci_image", job["container"]["image"])
+                self.assertIn("kunlunxin_ci_image", job["container"]["image"])
                 self.assertIn("kunlunxin_container_options", job["container"]["options"])
                 commands = "\n".join(step.get("run", "") for step in job["steps"])
                 self.assertIn(f"run_hardware_workload.sh kunlunxin {workload}", commands)
@@ -1475,17 +1472,10 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"ruby .github/scripts/ci/load_platform_config.rb {platform}",
                         workflow,
                     )
-                    if workload == "perf":
-                        self.assertIn(
-                            f"FLAGCX_CI_IMAGE: ${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
-                            workflow,
-                        )
-                    else:
-                        job = yaml.safe_load(workflow)["jobs"][f"torch-api-test-{platform}"]
-                        image = next(step["env"]["FLAGCX_CI_IMAGE"] for step in job["steps"]
-                                     if "FLAGCX_CI_IMAGE" in step.get("env", {}))
-                        self.assertEqual(image, "${{ matrix.image }}")
-                        self.assertIn(f"outputs.{platform}_torch_matrix", job["strategy"]["matrix"])
+                    self.assertIn(
+                        f"FLAGCX_CI_IMAGE: ${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                        workflow,
+                    )
                     self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "

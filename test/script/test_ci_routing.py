@@ -761,7 +761,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             [step.get("name") for step in jobs["perf_complete"]["steps"]],
         )
 
-    def test_torch_hardware_matrix_matches_vendor_releases(self):
+    def test_torch_ci_images_and_vendor_release_catalog(self):
         jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text())["jobs"]
         expected = {
             "cuda": ["2.13.0", "2.13.0"],
@@ -782,14 +782,20 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             logs = steps["Upload test attempt logs"]
             self.assertEqual(logs["if"], "always()")
             self.assertEqual(logs["with"]["name"],
-                             "attempts-${{ github.job }}-${{ github.run_attempt }}-${{ strategy.job-index }}")
+                             "attempts-${{ github.job }}-${{ github.run_attempt }}")
             if platform != "kunlunxin":
                 self.assertIn(f"flagcx-{platform}-torch_api-", job["env"]["FLAGCX_CI_CONTAINER_NAME"])
-                self.assertIn("strategy.job-index", job["env"]["FLAGCX_CI_CONTAINER_NAME"])
+                self.assertIn("github.run_attempt", job["env"]["FLAGCX_CI_CONTAINER_NAME"])
                 self.assertEqual(steps["Cleanup Torch container"]["if"], "always()")
                 self.assertIn('docker rm --force "$FLAGCX_CI_CONTAINER_NAME"',
                               steps["Cleanup Torch container"]["run"])
-            self.assertIn(f"outputs.{platform}_torch_matrix", jobs[job_id]["strategy"]["matrix"])
+                image = next(step["env"]["FLAGCX_CI_IMAGE"] for step in job["steps"]
+                             if "FLAGCX_CI_IMAGE" in step.get("env", {}))
+            else:
+                image = job["container"]["image"]
+            self.assertEqual(image, f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}")
+            self.assertNotIn("strategy", job)
+            self.assertNotIn("FLAGCX_EXPECT_TORCH", job.get("env", {}))
             config = json.loads(subprocess.check_output(["ruby", ".github/scripts/ci/load_platform_config.rb",
                                                          platform], cwd=REPO_ROOT,
                                                         env={**os.environ, "GITHUB_OUTPUT": ""}))
@@ -823,7 +829,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         run_step = steps["Run torch-api-test (kunlunxin) in job container"]
         self.assertEqual(
             job["container"]["image"],
-            "${{ matrix.image }}",
+            "${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}",
         )
         self.assertEqual(jobs["load-hardware-container-configs"]["outputs"]["kunlunxin_container_options"],
                          "${{ steps.kunlunxin.outputs.mounted_container_options }}")
@@ -855,8 +861,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 upload = steps["Upload coverage report to FlagCICD"]
                 self.assertTrue(upload["continue-on-error"])
                 self.assertEqual(upload["with"]["file_type"], "coverage")
-                suffix = "-${{ matrix.runtime }}" if platform == "cuda" else ""
-                artifact_name = report.removesuffix(".json") + suffix + "-${{ matrix.torch }}"
+                artifact_name = report.removesuffix(".json")
                 self.assertEqual(job["env"]["COVERAGE_REPORT"], report)
                 self.assertEqual(job["env"]["COVERAGE_ARTIFACT"], artifact_name)
                 self.assertEqual(upload["with"]["job_name"], "${{ env.COVERAGE_ARTIFACT }}")

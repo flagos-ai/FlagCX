@@ -1,4 +1,4 @@
-"""Two-rank real-device lifecycle checks, shared by vendor and FlagOS paths.
+"""Four-rank real-device lifecycle checks, shared by vendor and FlagOS paths.
 
 Run with torchrun. The C++ mock test covers injected errors and cleanup retry;
 this test checks actual device ordering, allocator pressure and framework use.
@@ -113,7 +113,7 @@ def check_uneven_allgather(torch, dist, device, device_module, rank, world, cons
 
 def submit_allreduce(torch, dist, value, rank, control, submission_mode="coordinated"):
     if submission_mode == "coordinated":
-        # Both ranks may enter immediately. The core is allowed to block the
+        # All ranks may enter immediately. The core is allowed to block the
         # host during submission, independently of the Python async_op flag.
         work = dist.all_reduce(value, async_op=True)
         pending = not work.is_completed()
@@ -122,13 +122,13 @@ def submit_allreduce(torch, dist, value, rank, control, submission_mode="coordin
         if os.getenv("FLAGCX_USE_HETERO_COMM", "0").strip() == "1":
             raise ValueError("delayed-peer cannot gate host-synchronous UniRunner; use coordinated")
         token = torch.zeros(1, dtype=torch.int64)
-        if rank == 0:
+        if rank % 2 == 0:
             work = dist.all_reduce(value, async_op=True)
             pending = not work.is_completed()
             token.fill_(int(not pending))
-            dist.send(token, 1, group=control)
+            dist.send(token, rank + 1, group=control)
         else:
-            dist.recv(token, 0, group=control)
+            dist.recv(token, rank - 1, group=control)
             work = dist.all_reduce(value, async_op=True)
             pending = not work.is_completed()
         if token.item():
@@ -229,7 +229,7 @@ def verify_allreduce_runner(path, expected):
 
 def host_timings(data, rank):
     return re.findall(
-        rf"Flagcx timings - (BOOTSTRAP|MPI|GLOO) (\w+): rank {rank} nranks 2 ", data)
+        rf"Flagcx timings - (BOOTSTRAP|MPI|GLOO) (\w+): rank {rank} nranks 4 ", data)
 
 
 @contextmanager
@@ -266,7 +266,8 @@ def verify_host_operations(path, rank, operations):
     if "send" in operations or "recv" in operations:
         if "HostRunner GroupStart: depth 1" not in data:
             raise AssertionError(f"Missing HostRunner GroupStart evidence in {path}")
-        if f"HostRunner GroupEnd: {2 if rank else 0} receives completed" not in data:
+        receives = 2 if "recv" in operations else 0
+        if f"HostRunner GroupEnd: {receives} receives completed" not in data:
             raise AssertionError(f"Missing HostRunner GroupEnd evidence in {path}")
     return transports.pop()
 
@@ -280,6 +281,8 @@ def unsupported_host_operations(transport):
 
 
 def check_host_operations(torch, dist, device, rank, path, excluded, backend, adaptor):
+    world = dist.get_world_size()
+    total = world * (world + 1) // 2
     tested = []
     skipped = {}
 
@@ -302,9 +305,9 @@ def check_host_operations(torch, dist, device, rank, path, excluded, backend, ad
     source = values(rank + 1)
     tested.append("allreduce")
     dist.all_reduce(source, async_op=True).wait()
-    check(source, 3)
+    check(source, total)
     transport = verify_host_operations(path, rank, tested)
-    fallbacks = host_fallbacks(backend, adaptor, dist.get_world_size())
+    fallbacks = host_fallbacks(backend, adaptor, world)
     routes = {}
 
     def trace(op):
@@ -316,82 +319,85 @@ def check_host_operations(torch, dist, device, rank, path, excluded, backend, ad
         source = values(rank + 1)
         dist.reduce(source, dst=1, async_op=True).wait()
         if rank == 1:
-            check(source, 3)
+            check(source, total)
     if enabled("broadcast"):
-        source = values(9 if rank else -1)
+        source = values(9 if rank == 1 else -1)
         with trace("broadcast"):
             dist.broadcast(source, src=1, async_op=True).wait()
         check(source, 9)
     if enabled("gather"):
-        output = [values(-1), values(-1)] if rank else None
+        output = [values(-1) for _ in range(world)] if rank == 1 else None
         with trace("gather"):
             work = dist.gather(values(rank + 1), gather_list=output, dst=1, async_op=True)
-            if not rank:
+            if rank != 1:
                 module = getattr(torch, device.type)
                 check_non_root_gather_future(work, module, module.Stream(device=device))
             work.wait()
-        if rank:
+        if rank == 1:
             for peer, tensor in enumerate(output):
                 check(tensor, peer + 1)
     if enabled("scatter"):
         output = values(-1)
-        inputs = [values(5), values(6)] if rank else None
+        inputs = [values(5 + peer) for peer in range(world)] if rank == 1 else None
         with trace("scatter"):
             dist.scatter(output, scatter_list=inputs, src=1, async_op=True).wait()
         check(output, rank + 5)
     if enabled("allgather"):
-        output = values(-1, 64)
+        output = values(-1, 32 * world)
         with trace("allgather"):
             dist.all_gather_into_tensor(output, values(rank + 1), async_op=True).wait()
-        check(output[:32], 1)
-        check(output[32:], 2)
+        for peer, chunk in enumerate(output.split(32)):
+            check(chunk, peer + 1)
     unsupported = unsupported_host_operations(transport)
     if "reducescatter" not in unsupported and enabled("reducescatter"):
         output = values(-1)
-        dist.reduce_scatter_tensor(output, values(rank + 1, 64), async_op=True).wait()
-        check(output, 3)
+        dist.reduce_scatter_tensor(output, values(rank + 1, 32 * world), async_op=True).wait()
+        check(output, total)
     if enabled("alltoall"):
-        output = values(-1, 64)
-        dist.all_to_all_single(output, values(rank + 1, 64), async_op=True).wait()
-        check(output[:32], 1)
-        check(output[32:], 2)
+        output = values(-1, 32 * world)
+        dist.all_to_all_single(output, values(rank + 1, 32 * world), async_op=True).wait()
+        for peer, chunk in enumerate(output.split(32)):
+            check(chunk, peer + 1)
     else:
         excluded.add("alltoallv")
     if enabled("alltoallv"):
-        sizes = [16, 32] if not rank else [32, 16]
-        output = values(-1, 48)
-        dist.all_to_all_single(output, values(rank + 1, 48), sizes, sizes, async_op=True).wait()
-        check(output[:sizes[0]], 1)
-        check(output[sizes[0]:], 2)
+        # Symmetric splits match input and output lengths for every pair.
+        sizes = [16 if peer == rank else 32 for peer in range(world)]
+        output = values(-1, sum(sizes))
+        dist.all_to_all_single(output, values(rank + 1, sum(sizes)), sizes, sizes, async_op=True).wait()
+        for peer, chunk in enumerate(output.split(sizes)):
+            check(chunk, peer + 1)
     if excluded.intersection({"sendrecv", "p2p", "send", "recv"}):
         skipped["sendrecv"] = "platform exclusion"
     else:
         # Blocking MPI and bootstrap require matching order. Receive two
         # different payloads in one group to catch staging aliasing.
-        tested.append("recv" if rank else "send")
-        tensors = [values(-1 if rank else v) for v in (17, 29)]
-        ops = [dist.P2POp(dist.irecv if rank else dist.isend, t, 1 - rank) for t in tensors]
+        peer = rank ^ 1
+        receiver = rank % 2 == 1
+        op = dist.irecv if receiver else dist.isend
+        tested.append("recv" if receiver else "send")
+        tensors = [values(-1 if receiver else v) for v in (17, 29)]
+        ops = [dist.P2POp(op, t, peer) for t in tensors]
         for work in dist.batch_isend_irecv(ops):
             work.wait()
-        if rank:
+        if receiver:
             check(tensors[0], 17)
             check(tensors[1], 29)
     verify_host_operations(path, rank, [op for op in tested if op not in routes])
     if transport == "GLOO" and "sendrecv" not in skipped:
         # The same ordered messages must match across different local group
         # boundaries, including when the receiver uses standalone operations.
-        for batch_rank in (1, 0):
-            payload = (31 + batch_rank, 47 + batch_rank)
-            tensors = [values(-1 if rank else v) for v in payload]
-            op = dist.irecv if rank else dist.isend
-            if rank == batch_rank:
+        for batch_receiver in (True, False):
+            payload = (31 + batch_receiver, 47 + batch_receiver)
+            tensors = [values(-1 if receiver else v) for v in payload]
+            if receiver == batch_receiver:
                 for work in dist.batch_isend_irecv(
-                        [dist.P2POp(op, tensor, 1 - rank) for tensor in tensors]):
+                        [dist.P2POp(op, tensor, peer) for tensor in tensors]):
                     work.wait()
             else:
                 for tensor in tensors:
-                    op(tensor, 1 - rank).wait()
-            if rank:
+                    op(tensor, peer).wait()
+            if receiver:
                 for tensor, value in zip(tensors, payload):
                     check(tensor, value)
         tested.append("asymmetric_p2p")
@@ -416,7 +422,7 @@ def main():
     local = int(os.environ["LOCAL_RANK"])
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     hybrid = args.expect_runner == "hybrid"
-    if world != (4 if hybrid else 2):
+    if world != 4:
         raise RuntimeError(f"Unexpected world size {world} for the selected lifecycle suite")
     if hybrid and (args.ddp or args.submission_mode != "coordinated"):
         raise RuntimeError("Four-rank HybridRunner validation requires coordinated collectives")
@@ -463,8 +469,7 @@ def main():
         if args.expect_runner:
             log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
             report["allreduce_runner"] = verify_allreduce_runner(log, args.expect_runner)
-        # A two-rank split routes both AllReduce and ReduceScatter through
-        # HostRunner when either homogeneous cluster contains one rank.
+        # Singleton clusters route AllReduce and ReduceScatter through HostRunner.
         if args.expect_runner == "host":
             transport = verify_host_operations(log, rank, ["allreduce"])
             report["host_transport"] = transport
@@ -593,7 +598,7 @@ def main():
         check_coalesced_allreduce(torch, dist, inputs, expected, world)
 
         # Pair communicators must remain usable without a world P2P init.
-        peer = 1 - rank
+        peer = rank ^ 1
         send = torch.full((4096,), rank + 7.0, device=device)
         received = torch.empty_like(send)
         works = dist.batch_isend_irecv([

@@ -115,15 +115,14 @@ run_torch_api_test() {
 
 run_torch_api_test homogeneous
 
+if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
+    echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"
+else
+    # Give the first torchrun time to release process-group state.
+    sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
+    run_torch_api_test heterogeneous "${HETERO_ENV[@]}"
+fi
+
 if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 ]]; then
     PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh" "$HETERO_SKIP_OPS"
 fi
-
-if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
-    echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"
-    exit 0
-fi
-
-# Give the first torchrun a short grace period to release process-group state.
-sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
-run_torch_api_test heterogeneous "${HETERO_ENV[@]}"

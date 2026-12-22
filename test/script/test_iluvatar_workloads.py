@@ -205,8 +205,7 @@ class IluvatarWorkflowTest(unittest.TestCase):
                 steps = {step.get("name"): step for step in job["steps"]}
                 workload = "perf" if kind == "perf-test" else "torch-api"
                 run = steps[f"Run {kind} (iluvatar) in configured container"]
-                image = ("matrix.image" if workload == "torch-api" else
-                         "needs.load-hardware-container-configs.outputs.iluvatar_ci_image")
+                image = "needs.load-hardware-container-configs.outputs.iluvatar_ci_image"
                 self.assertEqual(run["env"]["FLAGCX_CI_IMAGE"], "${{ " + image + " }}")
                 self.assertIn("pipefail", run["run"])
                 self.assertIn(f"iluvatar {workload}", run["run"])

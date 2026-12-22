@@ -163,6 +163,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             python = root / "python"
             python.write_text(
                 '#!/bin/sh\ncase "$1" in\n'
+                '  */runtime_contract_probe.py) echo 4;;\n'
                 '  -c) echo 29500;;\n'
                 '  -m) echo "${FLAGCX_TORCH_SKIP_OPS-}|gather=${FLAGCX_TORCH_SKIP_GATHER-}|$*" >> "$TEST_TORCH_CALLS";;\n'
                 '  */ignore_test.py) exec "$TEST_HOST_PYTHON" "$@";;\n'
@@ -193,11 +194,12 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                         self.assertIn("--master_addr=127.0.0.1 --master_port=29500", launch)
                     self.assertTrue(launches[0].startswith("|"))
                     self.assertIn("example.py", launches[0])
-                    self.assertTrue(launches[1].startswith("|"))
-                    self.assertIn("distributed_lifecycle.py", launches[1])
+                    self.assertTrue(launches[1].startswith("reduce,allreduce|"))
+                    self.assertIn("example.py", launches[1])
+                    self.assertTrue(launches[2].startswith("|"))
+                    self.assertIn("distributed_lifecycle.py", launches[2])
+                    self.assertIn("--nproc_per_node=4", launches[2])
                     self.assertIn("configured operation exclusions (reduce,allreduce)", result.stdout)
-                    self.assertTrue(launches[2].startswith("reduce,allreduce|"))
-                    self.assertIn("example.py", launches[2])
 
             # Run the real KunlunXin exclusion config through both entry points.
             config = SCRIPT.resolve().parents[2] / ".github/configs/kunlunxin.yml"
