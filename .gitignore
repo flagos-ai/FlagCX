@@ -1,4 +1,6 @@
 # Ignore the build directories
+build-p2p-legacy/
+build-p2p-ibuc/
 build
 plugin/*/build
 test/*/build

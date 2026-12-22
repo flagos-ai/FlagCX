@@ -496,6 +496,151 @@ assert(kunlunAdaptorSetDevice(4) == flagcxSuccess && nativeSets == 7 && nativeDe
 
 
 @unittest.skipUnless(CXX, "C++ compiler required")
+class NixlPluginTest(unittest.TestCase):
+    def test_failed_transfer_never_sends_notification(self):
+        patch = ROOT / "plugin/nixl/flagcx_p2p_on_nixl_v1.1.0.patch"
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            backend = "src/plugins/flagcx/flagcx_backend.cpp"
+            header = "src/plugins/flagcx/flagcx_backend.h"
+            subprocess.run(["git", "apply", "--include=" + backend,
+                            "--include=" + header, str(patch)],
+                           cwd=tmp, check=True)
+            source = (tmp / backend).read_text()
+            types = (tmp / header).read_text()
+            request = types[types.index("class nixlFlagcxReqH :"):]
+            request = request[:request.index("\n};") + 3]
+            start = source.index("nixlFlagcxEngine::postXfer(")
+            end = source.index("nixl_status_t\nnixlFlagcxEngine::releaseReqH(")
+            parser = source[source.index("bool\nparseConnectionString"):
+                            source.index("nixlFlagcxEngine::nixlFlagcxEngine")]
+            cpp = tmp / "check.cc"
+            cpp.write_text(r"""
+#include "flagcx_p2p.h"
+#include <cassert>
+#include <iostream>
+#include <string>
+#include <map>
+#include <mutex>
+#include <memory>
+#include <climits>
+#include <cstring>
+#define NIXL_ERROR std::cerr
+#define NIXL_DEBUG std::cerr
+enum nixl_status_t { NIXL_SUCCESS, NIXL_IN_PROG, NIXL_ERR_INVALID_PARAM, NIXL_ERR_BACKEND };
+enum nixl_xfer_op_t { NIXL_READ, NIXL_WRITE };
+using nixl_blob_t = std::string;
+struct nixlBackendReqH { virtual ~nixlBackendReqH() = default; };
+struct FlagcxP2pConn {};
+""" + request + parser + r"""
+struct nixlFlagcxBackendMD { uintptr_t addr; uint64_t mr_id; };
+struct nixl_meta_dlist_t {
+  struct Item { nixlFlagcxBackendMD *metadataP; size_t len; uintptr_t addr; } entry;
+  const Item &operator[](int) const { return entry; }
+  size_t descCount() const { return 1; }
+};
+struct nixl_opt_b_args_t { bool hasNotif; std::string notifMsg; };
+struct nixlSerDes {
+  std::string msg;
+  void addStr(const char *, const std::string &s) { msg = "!" + s; }
+  std::string exportStr() { return msg; }
+};
+struct nixlFlagcxEngine {
+  std::string local_agent_name_;
+  mutable std::mutex conn_mutex_, mem_mutex_;
+  std::map<std::string, FlagcxP2pConn *> connected_agents_;
+  std::map<uint64_t, nixlFlagcxBackendMD *> mem_reg_info_;
+  nixl_status_t checkXfer(nixlBackendReqH *) const;
+  nixl_status_t postXfer(const nixl_xfer_op_t &, const nixl_meta_dlist_t &,
+                        const nixl_meta_dlist_t &, const std::string &,
+                        nixlBackendReqH *&, const nixl_opt_b_args_t *) const;
+};
+static bool shared, completed, failNotify;
+static int result, sent, posted;
+#define flagcxP2pEngineReadVector(...) (++posted, 0)
+#define flagcxP2pEngineWriteVector(...) (++posted, 0)
+bool flagcxP2pEngineSupportsTransferResult() { return shared; }
+bool flagcxP2pEngineXferStatus(FlagcxP2pConn *, uint64_t) {
+  assert(!shared);
+  return completed;
+}
+int flagcxP2pEngineTest(FlagcxP2pConn *, uint64_t, int *done) {
+  assert(shared);
+  *done = completed;
+  return result;
+}
+int flagcxP2pEngineSendNotif(FlagcxP2pConn *, FlagcxP2pNotifyMsg *) {
+  ++sent;
+  return failNotify ? -1 : 0;
+}
+nixl_status_t
+""" + source[start:end] + r"""
+int main() {
+  FlagcxP2pConn conn;
+  nixlFlagcxReqH request(&conn);
+  request.rdma_descs.resize(1);
+  nixlBackendReqH *handle = &request;
+  nixlFlagcxEngine engine;
+  engine.connected_agents_["peer"] = &conn;
+  nixlFlagcxBackendMD md{12, 3};
+  engine.mem_reg_info_[12] = &md;
+  nixl_meta_dlist_t list{{&md, 8, 12}};
+  auto post = [&](bool notify, const std::string &msg) {
+    nixl_opt_b_args_t opts{notify, msg};
+    return engine.postXfer(NIXL_READ, list, list, "peer", handle, &opts);
+  };
+  for (bool mode : {true, false}) {
+    shared = mode;
+    sent = 0;
+    completed = false;
+    result = flagcxSuccess;
+    assert(post(true, "alpha") == NIXL_IN_PROG);
+    assert(engine.checkXfer(handle) == NIXL_IN_PROG && !sent);
+    completed = true;
+    if (shared) {
+      for (int failure : {flagcxNotSupported, flagcxRemoteError, flagcxInvalidArgument}) {
+        result = failure;
+        assert(engine.checkXfer(handle) == NIXL_ERR_BACKEND && !sent);
+        assert(post(true, "alpha") == NIXL_IN_PROG);
+      }
+    }
+    result = flagcxSuccess;
+    assert(engine.checkXfer(handle) == NIXL_SUCCESS && sent == 1);
+    assert(post(false, "") == NIXL_IN_PROG);
+    assert(engine.checkXfer(handle) == NIXL_SUCCESS && sent == 1);
+    assert(post(true, "") == NIXL_IN_PROG);
+    assert(engine.checkXfer(handle) == NIXL_SUCCESS && sent == 2);
+    assert(engine.checkXfer(handle) == NIXL_SUCCESS && sent == 2);
+    constexpr size_t cap = sizeof(FlagcxP2pNotifyMsg::msg);
+    assert(post(true, std::string(cap - 1, 'x')) == NIXL_IN_PROG);
+    assert(engine.checkXfer(handle) == NIXL_SUCCESS && sent == 3);
+    const int before = posted;
+    assert(post(true, std::string(cap, 'x')) == NIXL_ERR_INVALID_PARAM);
+    assert(posted == before && sent == 3);
+    failNotify = true;
+    assert(post(true, "beta") == NIXL_IN_PROG);
+    assert(engine.checkXfer(handle) == NIXL_ERR_BACKEND && sent == 4);
+    assert(engine.checkXfer(handle) == NIXL_ERR_BACKEND && sent == 4);
+    failNotify = false;
+  }
+  std::unique_ptr<char[]> host;
+  int port, gpu;
+  for (std::string name : {"127.0.0.1", "node", "::1", "2001:1234::1"}) {
+    auto prefix = name.find(':') == std::string::npos ? name : "[" + name + "]";
+    assert(parseConnectionString(prefix + ":4532?2?5678", host, port, gpu));
+    assert(host.get() == name && port == 4532 && gpu == 2);
+  }
+  for (auto bad : {"[::1:4532?2", "::1:4532?2", "a:0?0", "a:65536?0",
+                   "a:42x?0", "a:42?-1", "a:42?0x", "a:42?0?99999"})
+    assert(!parseConnectionString(bad, host, port, gpu));
+}
+""")
+            subprocess.run([CXX, "-std=c++17", f"-I{ROOT / 'flagcx/include'}",
+                            str(cpp), "-o", str(tmp / "check")], check=True)
+            subprocess.run([str(tmp / "check")], check=True, capture_output=True)
+
+
+@unittest.skipUnless(CXX, "C++ compiler required")
 class SdkCompileTest(unittest.TestCase):
     def test_group_wait_header_is_c11_compatible(self):
         source = """#include "group_runner.h"
@@ -1460,11 +1605,1570 @@ int main() {
 }
 """)
 
+    def test_barex_mr_cleanup_isolates_throwing_segments(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        shared = (ROOT / "flagcx/core/flagcx_p2p_shared.cc").read_text()
+        mr = adaptor[adaptor.index("struct BarexMr {"):adaptor.index("struct BarexComm {")]
+        registry = adaptor[adaptor.index("static flagcxResult_t barexReleaseMr("):
+                           adaptor.index("// Keep a rejected CTS")]
+        engine = shared[shared.index("static void releaseEngineMrHandle("):
+                        shared.index("static void traceP2pAddressRange(",
+                                     shared.index("static void releaseEngineMrHandle("))]
+        self.compile_and_run(r"""
+#include "flagcx.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+#define USE_ACCL_BAREX 1
+#define WARN(...)
+#define FLAGCXCHECK(call) do { auto rc = (call); if (rc != flagcxSuccess) return rc; } while (0)
+constexpr int FLAGCX_PTR_HOST = 1, FLAGCX_PTR_CUDA = 2, FLAGCX_NET_MR_FLAG_NONE = 0;
+constexpr int kMaxNics = 1, FLAGCX_NET_MAX_MR_KEYS = 1;
+struct flagcxNetMrInfo { uint32_t nKeys, lkeys[1], rkeys[1]; };
+namespace accl { namespace barex {
+enum device_type { CPU, GPU };
+constexpr int BAREX_SUCCESS = 0;
+} }
+using BarexResult = int;
+struct Key { int lkey, rkey; };
+struct memp_t { std::map<int, Key *> mrs; };
+struct Device { flagcxResult_t (*getDevice)(int *); };
+static Device *deviceAdaptor;
+static flagcxResult_t barexResult(int) { return flagcxSystemError; }
+static int flagcxParamBarexMaxMrBytes() { return 4; }
+""" + mr + r"""
+struct Pool {
+  Key key{1, 2};
+  bool noKeys = false;
+  int failure = 0, attempts = 0;
+  int RegUserMr(memp_t &m, void *, size_t, int, int) {
+    if (!noKeys) m.mrs[0] = &key;
+    return 0;
+  }
+  int DeregUserMr(void *, int) {
+    ++attempts;
+    int mode = failure;
+    failure = 0;
+    if (mode == 2) throw std::bad_alloc();
+    return mode;
+  }
+};
+struct BarexRuntime {
+  std::mutex mu;
+  Pool *mempool;
+  std::map<uintptr_t, BarexMr *> mrByBase;
+};
+static BarexRuntime *gBarexRuntime;
+static flagcxResult_t barexRuntimeStart(BarexRuntime **r) {
+  *r = gBarexRuntime;
+  return flagcxSuccess;
+}
+static flagcxResult_t flagcxBarexRuntimeDrainDeferredMrs();
+""" + registry + r"""
+static flagcxResult_t flagcxBarexRuntimeDrainDeferredMrs() {
+  return barexDrainDeferredMrs(gBarexRuntime);
+}
+static flagcxResult_t flagcxBarexRuntimeDeferMr(void *mr) {
+  return barexDeferMr(gBarexRuntime, mr);
+}
+struct flagcxP2pMrSegment {
+  uintptr_t base;
+  size_t size;
+  void *adaptorMr = nullptr;
+  flagcxNetMrInfo keys;
+};
+struct flagcxP2pMrRecord {
+  uintptr_t base;
+  size_t size;
+  std::vector<flagcxP2pMrSegment> segments;
+};
+struct flagcxNetAdaptor {
+  decltype(&barexRegMr) regMr = barexRegMr;
+  decltype(&barexDeregMr) deregMr = barexDeregMr;
+  decltype(&barexGetMrInfo) getMrInfo = barexGetMrInfo;
+};
+struct FlagcxP2pEngine { flagcxNetAdaptor *adaptor; bool isBarex; };
+static size_t flagcxBarexRuntimeMrSegmentSize(int) { return 4; }
+static void flagcxIbEngineDeregMr(void *) { throw std::bad_alloc(); }
+static flagcxResult_t flagcxIbEngineRegMr(int, void *, size_t, int, int, void **) { abort(); }
+static flagcxResult_t flagcxP2pMrRecordValidate(flagcxP2pMrRecord *) {
+  return flagcxInternalError; // Force rollback after registering both segments.
+}
+""" + engine + r"""
+int main() {
+  Pool pool;
+  BarexRuntime rt;
+  rt.mempool = &pool;
+  gBarexRuntime = &rt;
+  flagcxNetAdaptor adaptor;
+  FlagcxP2pEngine engine{&adaptor, true};
+  std::shared_ptr<flagcxP2pMrRecord> record;
+  char data[20]{};
+  pool.failure = 2;
+  assert(registerEngineMr(&engine, 0, (uintptr_t)data, 8, FLAGCX_PTR_HOST,
+                          &record) == flagcxInternalError);
+  assert(!record && pool.attempts == 2 && rt.mrByBase.size() == 1);
+  auto *mr = rt.mrByBase.at((uintptr_t)(data + 4));
+  assert(mr->state == BarexMr::quarantined);
+  flagcxNetMrInfo keys;
+  assert(barexGetMrInfo(mr, &keys) == flagcxInternalError);
+  assert(barexDeregMr(nullptr, mr) == flagcxInvalidArgument);
+  assert(barexDeferMr(&rt, mr) == flagcxInvalidArgument);
+  void *handle = nullptr;
+  auto reg = [&](int offset) {
+    return barexRegMr(nullptr, data + offset, 4, FLAGCX_PTR_HOST, 0, &handle);
+  };
+  assert(reg(3) == flagcxInternalError && !handle && pool.attempts == 2);
+  // A returned failure leaves ownership with the caller until explicit deferral.
+  assert(reg(8) == flagcxSuccess);
+  pool.failure = 1;
+  assert(barexDeregMr(nullptr, handle) == flagcxSystemError);
+  assert(barexDrainDeferredMrs(&rt) == flagcxSuccess && pool.attempts == 3);
+  assert(barexDeferMr(&rt, handle) == flagcxSuccess);
+  pool.failure = 2;
+  assert(barexDrainDeferredMrs(&rt) == flagcxSystemError && pool.attempts == 4);
+  assert(barexDrainDeferredMrs(&rt) == flagcxSuccess && pool.attempts == 4);
+  pool.noKeys = true;
+  pool.failure = 1;
+  assert(reg(12) == flagcxInternalError && !handle);
+  assert(barexDrainDeferredMrs(&rt) == flagcxSuccess && pool.attempts == 6);
+  pool.failure = 2;
+  assert(reg(16) == flagcxInternalError && !handle);
+  assert(barexDrainDeferredMrs(&rt) == flagcxSuccess && pool.attempts == 7);
+  assert(rt.mrByBase.size() == 3);
+  for (auto pair : rt.mrByBase) {
+    assert(pair.second->state == BarexMr::quarantined);
+    delete pair.second;
+  }
+  releaseEngineMrHandle(&adaptor, false, data);
+}
+""")
+
+    def test_barex_close_waits_for_submission_and_last_callback(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        states = adaptor[adaptor.index("enum BarexReqState"):adaptor.index("/* MR registry")]
+        comm = adaptor[adaptor.index("struct BarexComm {"):adaptor.index("struct BarexListenComm {")]
+        self.compile_and_run(r"""
+#include "flagcx.h"
+#include <atomic>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+struct XChannel;
+struct BarexRuntime;
+struct BarexCtsMsg {};
+constexpr int kMaxRequests = 2;
+""" + states + comm + r"""
+int main() {
+  for (int i = 0; i < 100; ++i) {
+    auto *comm = new BarexComm;
+    std::atomic<int> phase{0};
+    std::thread closer;
+    {
+      flagcxBarexSubmission submission(comm);
+      assert(submission.result == flagcxSuccess);
+      assert(comm->beginCallback() && comm->beginCallback());
+      closer = std::thread([&] {
+        comm->beginClose();
+        phase.store(1);
+        comm->waitCallbacks();
+        delete comm;
+        phase.store(2);
+      });
+      while (comm->state.load() != BAREX_COMM_CLOSING)
+        std::this_thread::yield();
+      assert(!comm->beginCallback());
+      assert(flagcxBarexSubmission(comm).result != flagcxSuccess);
+      comm->endCallback();
+      assert(phase.load() == 0);
+    }
+    while (!phase.load())
+      std::this_thread::yield();
+    assert(phase.load() == 1);
+    comm->endCallback();
+    closer.join();
+    assert(phase.load() == 2);
+  }
+}
+""")
+
+    def test_barex_accept_retains_channel_before_publication(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        accept = production_function(adaptor, "barexAccept")
+        self.compile_and_run(r"""
+#include "flagcx.h"
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+#define INFO(...)
+#define WARN(...)
+struct XChannel {
+  int destroyed = 0;
+  void Destroy() { assert(++destroyed == 1); }
+};
+struct BarexRuntime;
+struct BarexComm {
+  BarexRuntime *runtime;
+  uint64_t commId;
+  std::vector<XChannel *> channels;
+  XChannel *channel;
+  bool isSend = false;
+  std::shared_ptr<XChannel> recvChannel;
+};
+struct BarexListenComm { BarexRuntime *runtime; uint64_t commId; int dev; };
+struct PendingAccept {
+  std::vector<XChannel *> channels;
+  flagcxResult_t firstError = flagcxSuccess;
+};
+struct Bindings : std::map<XChannel *, BarexComm *> {
+  bool failSecond = false;
+  std::pair<iterator, bool> emplace(XChannel *lane, BarexComm *comm) {
+    if (failSecond && size() == 1) throw std::bad_alloc();
+    return insert({lane, comm});
+  }
+};
+struct Context {
+  int mode;
+  std::shared_ptr<XChannel> holder;
+  Bindings *bindings;
+  bool GetSharedChannel(std::shared_ptr<XChannel> &out, XChannel *lane) {
+    assert(bindings->empty() && lane == holder.get());
+    if (mode == 1) return false;
+    if (mode == 2) throw std::bad_alloc();
+    if (mode != 3) out = holder;
+    return true;
+  }
+};
+struct BarexRuntime {
+  std::mutex mu;
+  std::map<uint64_t, PendingAccept> pendingAccepts;
+  Bindings channelComm;
+  std::vector<Context *> serverCtxs;
+};
+""" + accept + r"""
+int main() {
+  for (int failure = 1; failure <= 4; ++failure) {
+    BarexRuntime runtime;
+    BarexListenComm listener{&runtime, 17, 0};
+    Context ctx{failure, std::make_shared<XChannel>(), &runtime.channelComm};
+    runtime.serverCtxs.push_back(&ctx);
+    runtime.channelComm.failSecond = failure == 4;
+    auto &lanes = runtime.pendingAccepts[17].channels;
+    XChannel second;
+    lanes = {ctx.holder.get(), &second};
+    void *out = &runtime;
+    assert(barexAccept(&listener, &out) == flagcxSystemError && !out);
+    assert(ctx.holder->destroyed == 1 && second.destroyed == 1);
+    assert(runtime.channelComm.empty() && ctx.holder.use_count() == 1);
+    assert(lanes.size() == 2 && !lanes[0] && !lanes[1]);
+
+    // Retry on the same listener with new lanes. A partial set stays pending.
+    ctx.mode = 0;
+    ctx.holder = std::make_shared<XChannel>();
+    runtime.channelComm.failSecond = false;
+    XChannel next;
+    lanes[0] = ctx.holder.get();
+    assert(barexAccept(&listener, &out) == flagcxSuccess && !out);
+    lanes[1] = &next;
+    assert(barexAccept(&listener, &out) == flagcxSuccess && out);
+    std::unique_ptr<BarexComm> comm(static_cast<BarexComm *>(out));
+    assert(comm->recvChannel == ctx.holder && runtime.channelComm.size() == 2);
+    assert(runtime.channelComm.at(ctx.holder.get()) == comm.get());
+    assert(runtime.channelComm.at(&next) == comm.get());
+    assert(!ctx.holder->destroyed && !next.destroyed);
+    runtime.channelComm.clear();
+  }
+}
+""")
+
+    def barex_request_source(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        states = adaptor[adaptor.index("enum BarexReqState"):adaptor.index("/* MR registry")]
+        comm = adaptor[adaptor.index("struct BarexComm {"):adaptor.index("struct BarexListenComm {")]
+        submit = adaptor[adaptor.index("static void barexCompleteRequest("):
+                         adaptor.index("class BarexNetCallback :")]
+        cts = adaptor[adaptor.index("struct flagcxBarexCtsGuard {"):
+                      adaptor.index("static flagcxResult_t barexIrecv(")]
+        wire = adaptor[adaptor.index("struct BarexCtsMsg {"):adaptor.index("/* Listen handle")]
+        recv = adaptor[adaptor.index("static flagcxResult_t barexIrecv("):
+                       adaptor.index("/* Transitional PPU compatibility")]
+        poll = production_function(adaptor, "barexTest")
+        close = production_function(adaptor, "barexCloseComm")
+        immediate = adaptor[adaptor.index("  void OnImmRecvCall("):
+                            adaptor.index("private:", adaptor.index("  void OnImmRecvCall("))]
+        return (r"""
+#include "flagcx.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include <cstring>
+#include <thread>
+#define WARN(...)
+constexpr uintptr_t kCompletedRequest = 1;
+constexpr uint32_t kImmSlotMask = 0x00FFFFFFu;
+constexpr int BAREX_MSG_CTS = 1;
+constexpr int kMaxNics = 8;
+""" + wire + r"""
+struct x_msg_header {};
+struct memp_t { char *buf; size_t buf_len; };
+struct BarexMr { memp_t mem; uint32_t nKeys, rkeys[kMaxNics]; };
+constexpr int kMaxRequests = 2;
+namespace accl { namespace barex { enum { CPU, BAREX_SUCCESS }; } }
+struct Pool {
+  int released = 0;
+  int failure = 0;
+  char bytes[2][sizeof(BarexCtsMsg)];
+  int allocated = 0;
+  int releases[2] = {};
+  int AllocBuffer(memp_t &m, size_t n, int, int, int) {
+    assert(n == sizeof(bytes[0]) && allocated < 2);
+    m.buf = bytes[allocated++];
+    return accl::barex::BAREX_SUCCESS;
+  }
+  int ReleaseBuffer(char *buf, int) {
+    const int i = buf == bytes[0] ? 0 : 1;
+    assert(buf == bytes[i]);
+    ++released;
+    if (++releases[i] > 1 || failure == 2) throw std::bad_alloc();
+    return failure ? -1 : accl::barex::BAREX_SUCCESS;
+  }
+};
+struct BarexRuntime {
+  Pool *mempool;
+  std::vector<int> connectors;
+  std::mutex mu;
+  std::map<struct XChannel *, struct BarexComm *> channelComm;
+  explicit BarexRuntime(Pool *p) : mempool(p) {}
+};
+using Status = flagcxResult_t;
+using DoneCallback = std::function<void(Status)>;
+static bool throwStatus, throwDead;
+static std::atomic<bool> channelDead{false}, checkedLane{false}, busy{false};
+static int destroyed;
+static flagcxResult_t barexStatus(Status &s) {
+  if (throwStatus) throw std::bad_alloc();
+  return s;
+}
+static flagcxResult_t barexResult(flagcxResult_t r) { return r; }
+struct XChannel {
+  int mode;
+  DoneCallback late;
+  bool NoInflightWorkRequest() { assert(!destroyed); return !busy; }
+  int Destroy() {
+    assert(++destroyed == 1);
+    return accl::barex::BAREX_SUCCESS;
+  }
+  bool IsDead() {
+    assert(!destroyed);
+    if (throwDead) throw flagcxSystemError;
+    const bool dead = channelDead.load();
+    checkedLane = true;
+    return dead;
+  }
+  int GetPeerNicId() { return 0; }
+  Status WriteSingle(memp_t, uint64_t, uint32_t, bool, uint32_t,
+                     DoneCallback done, bool, uint64_t) {
+    if (mode == 1) return flagcxInProgress;
+    if (mode == 3) late = done;
+    else done(flagcxSuccess);
+    return flagcxSuccess;
+  }
+  Status ReadSingle(memp_t, uint64_t, uint32_t, DoneCallback done, bool, uint64_t) {
+    late = done;
+    return flagcxSuccess;
+  }
+  int GetLocalNicId() { return 0; }
+  Status Send(memp_t, bool autoRelease, x_msg_header, DoneCallback done, bool) {
+    assert(!autoRelease);
+    if (mode == 0) throw std::bad_alloc();
+    if (mode == 1) return flagcxInProgress;
+    if (mode == 5 || mode == 6) {
+      done(flagcxSuccess);
+      if (mode == 6) throw std::bad_alloc();
+      return flagcxRemoteError;
+    }
+    if (mode == 2) done(flagcxSuccess);
+    else late = done;
+    if (mode == 4) throw std::bad_alloc();
+    return flagcxSuccess;
+  }
+};
+static void barexCloseConnectorChannels(BarexRuntime *, int,
+                                        const std::vector<XChannel *> &) {
+  abort();
+}
+""" + states + comm + submit + cts + recv + poll + close + r"""
+struct Callback {
+  BarexRuntime *runtime_;
+""" + immediate.replace(" override", "") + r"""
+};
+""")
+
+    def test_barex_inline_success_then_submit_failure(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  for (int mode : {5, 6}) {
+    const auto error = mode == 5 ? flagcxRemoteError : flagcxSystemError;
+    BarexComm data;
+    data.isSend = true;
+    XChannel lane{mode, {}};
+    auto req = data.allocRequest();
+    {
+      flagcxBarexSubmission submission(&data);
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) {
+        cb(flagcxSuccess);
+        cb(flagcxSuccess);
+        if (mode == 6) throw std::bad_alloc();
+        return flagcxRemoteError;
+      }) == flagcxSuccess);
+    }
+    int done = 0;
+    assert(data.submissionStatus() == error && !data.activeCallbacks);
+    assert(barexTest(req, &done, nullptr) == error && done);
+
+    Pool pool;
+    BarexRuntime runtime(&pool);
+    BarexComm recv;
+    auto holder = std::make_shared<XChannel>(XChannel{mode, {}});
+    recv.runtime = &runtime;
+    recv.channel = holder.get();
+    recv.recvChannel = holder;
+    recv.channels.push_back(holder.get());
+    runtime.channelComm[holder.get()] = &recv;
+    BarexMr mr{};
+    void *handle = &mr, *buf = &mr, *request = nullptr;
+    size_t size = 1;
+    assert(barexIrecv(&recv, 1, &buf, &size, nullptr, &handle, nullptr,
+                      &request) == flagcxSuccess && request);
+    assert(recv.submissionStatus() == error && !recv.activeCallbacks);
+    assert(barexTest(request, &done, nullptr) == flagcxSuccess && !done);
+    // A peer may have seen CTS. Keep the slot until channel retirement.
+    assert(destroyed == 1);
+    holder.reset();
+    assert(barexTest(request, &done, nullptr) == error && done);
+    assert(pool.released == 1);
+    destroyed = 0;
+  }
+}
+""")
+
+    def test_barex_retained_callback_after_uncertain_data_submit(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  for (int round = 0; round < 64; ++round) {
+    auto *comm = new BarexComm;
+    comm->isSend = true;
+    XChannel lane{0, {}};
+    auto *req = comm->allocRequest();
+    int done = 0;
+    checkedLane = false;
+    {
+      flagcxBarexSubmission submission(comm);
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) -> flagcxResult_t {
+        lane.late = cb;
+        throw std::bad_alloc();
+      }) == flagcxSuccess);
+      assert(comm->submissionStatus() == flagcxSystemError);
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      assert(!checkedLane && comm->activeCallbacks == 1);
+    }
+    busy = true;
+    if (round == 0) {
+      // Close must notice a live lane draining without a callback or Test.
+      std::atomic<bool> closed{false};
+      std::thread closer([&] {
+        assert(barexCloseComm(comm) == flagcxSuccess);
+        closed = true;
+      });
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!checkedLane) assert(std::chrono::steady_clock::now() < end);
+      assert(!closed);
+      busy = false;
+      while (!closed) assert(std::chrono::steady_clock::now() < end);
+      closer.join();
+    } else {
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      busy = false;
+      throwDead = true;
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      throwDead = false;
+      std::thread callback;
+      if (round > 1) callback = std::thread([&] { lane.late(flagcxSuccess); });
+      auto result = barexTest(req, &done, nullptr);
+      if (callback.joinable()) callback.join();
+      if (!done && round > 1) result = barexTest(req, &done, nullptr);
+      assert(done && result == flagcxSystemError);
+      assert(!comm->activeCallbacks && comm->allocRequest() == req);
+      lane.late(flagcxSuccess);
+      assert(req->state == BAREX_REQ_PENDING);
+      barexReleaseRequest(req);
+      assert(barexCloseComm(comm) == flagcxSuccess);
+    }
+    lane.late(flagcxSuccess);
+  }
+}
+""")
+
+    @unittest.skipUnless(os.sys.platform == "linux", "ELF plugin lifetime")
+    def test_barex_runtime_keeps_one_library_reference(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        pin = production_function(adaptor, "barexPinRuntime")
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "plugin.cc").write_text(r"""
+#include <dlfcn.h>
+#include <sys/stat.h>
+static int gBarexRuntime;
+""" + pin + r"""
+extern "C" bool start() {
+  static const bool pinned = barexPinRuntime();
+  return pinned;
+}
+""")
+            (tmp / "loader.cc").write_text(r"""
+#include <cassert>
+#include <dlfcn.h>
+int main() {
+  auto open = [](int flags) { return dlopen("./plugin.so", flags | RTLD_NOW); };
+  void *lib = open(0);
+  assert(lib && !dlclose(lib) && !open(RTLD_NOLOAD));
+  for (int i = 0; i < 8; ++i) {
+    lib = open(0);
+    assert(lib);
+    auto start = reinterpret_cast<bool (*)()>(dlsym(lib, "start"));
+    assert(start && start() && !dlclose(lib));
+    lib = open(RTLD_NOLOAD);
+    assert(lib && !dlclose(lib));
+  }
+}
+""")
+            subprocess.run([CXX, "-std=c++11", "-shared", "-fPIC", "plugin.cc",
+                            "-ldl", "-o", "plugin.so"], cwd=tmp, check=True)
+            subprocess.run([CXX, "-std=c++11", "loader.cc", "-ldl", "-o",
+                            "loader"], cwd=tmp, check=True)
+            subprocess.run(["./loader"], cwd=tmp, check=True, timeout=10)
+
+    def test_barex_hello_releases_each_buffer_once(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        state = adaptor[adaptor.index("struct BarexConnectState {"):
+                        adaptor.index("struct PendingAccept {")]
+        cleanup = adaptor[adaptor.index("static void barexCompleteHello("):
+                          adaptor.index("static flagcxResult_t barexListen(")]
+        connect = production_function(adaptor, "barexConnectImpl")
+        progress = connect[connect.index("  auto *holder ="):]
+        launch = connect[connect.index("    for (uint32_t lane = 0; lane < localChannelCount;"):
+                         connect.index("    handle->state = BAREX_CONN_CONNECTING;")]
+        wrapper = adaptor[adaptor.index("static flagcxResult_t barexConnect("):
+                          adaptor.index("/* Non-blocking: ready once")]
+        reset = production_function(adaptor, "barexResetConnect")
+        self.compile_and_run(r"""
+#include "barex_runtime.h"
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+#define WARN(...)
+#define INFO(...)
+namespace accl { namespace barex { enum { CPU, BAREX_SUCCESS, BAREX_ERR_CHANNEL_STAT }; } }
+using BarexResult = int;
+struct Status { bool ok; bool IsOk() { return ok; } };
+using DoneCallback = std::function<void(Status)>;
+struct memp_t { char *buf; size_t buf_len; };
+struct x_msg_header {};
+enum { BAREX_MSG_HELLO, BAREX_COMM_CLOSING, BAREX_CONN_INIT,
+       BAREX_CONN_CONNECTING, BAREX_CONN_HELLO };
+struct BarexNetHandle { int state; uint64_t commId; void *connectState; };
+struct BarexHelloMsg { uint32_t type, pad; uint64_t commId; };
+struct Pool {
+  int allocated = 0;
+  std::atomic<int> released[3]{};
+  char bytes[3][sizeof(BarexHelloMsg)];
+  int AllocBuffer(memp_t &msg, size_t, int, int, int) {
+    msg.buf = bytes[allocated++];
+    return accl::barex::BAREX_SUCCESS;
+  }
+  int ReleaseBuffer(char *p, int) {
+    int lane = p == bytes[0] ? 0 : p == bytes[1] ? 1 : 2;
+    assert(p == bytes[lane] && ++released[lane] == 1);
+    return accl::barex::BAREX_SUCCESS;
+  }
+};
+enum Mode { reject, inlineOk, inlineFail, lateOk, lateFail, drop, dropAfterReset,
+            afterDelete, partial, uncertain, race, closeThrows, inlineThenReject };
+struct XChannel {
+  Mode mode = inlineOk;
+  DoneCallback late;
+  std::atomic<bool> busy{true};
+  std::atomic<int> attempts{0}, closed{0};
+  int GetLocalNicId() { return 0; }
+  int Send(memp_t, bool autoRelease, x_msg_header, DoneCallback done, bool) {
+    assert(!autoRelease);
+    if (mode == drop) return accl::barex::BAREX_SUCCESS;
+    late = done;
+    if (mode == uncertain) throw 1;
+    if (mode == reject) return -1;
+    if (mode == inlineThenReject) { done({true}); return -1; }
+    if (mode <= inlineFail) done({mode == inlineOk});
+    return accl::barex::BAREX_SUCCESS;
+  }
+};
+struct Connector {
+  int n = 0, mode = 0;
+  XChannel lanes[2];
+  std::function<void(XChannel *, Status)> retained;
+  int Connect(std::string, int, std::function<void(XChannel *, Status)> done) {
+    const int lane = n++;
+    if (lane == 0 && mode == 2)
+      retained = done;
+    else if (lane == 1 && mode == 1)
+      return accl::barex::BAREX_SUCCESS; // drop without invoking
+    else
+      done(&lanes[lane], {true});
+    return lane == 1 && mode == 2 ? -1 : accl::barex::BAREX_SUCCESS;
+  }
+  int CloseAndDeleteChannel(XChannel *ch) {
+    assert(!ch->closed);
+    ++ch->attempts;
+    if (ch->busy) return accl::barex::BAREX_ERR_CHANNEL_STAT;
+    assert(++ch->closed == 1);
+    if (ch->mode == closeThrows) throw 1;
+    return accl::barex::BAREX_SUCCESS;
+  }
+};
+struct BarexComm;
+struct BarexRuntime;
+""" + state + r"""
+struct BarexRuntime {
+  Pool *mempool;
+  std::vector<Connector *> connectors;
+  std::mutex mu;
+  std::map<XChannel *, BarexComm *> channelComm;
+  BarexHelloCleanup helloCleanup;
+};
+static bool failCommAllocation;
+struct BarexComm {
+  static void *operator new(size_t n) {
+    if (failCommAllocation) throw std::bad_alloc();
+    return ::operator new(n);
+  }
+  static void operator delete(void *p) { ::operator delete(p); }
+  BarexRuntime *runtime;
+  XChannel *channel;
+  std::vector<XChannel *> channels;
+  uint64_t commId;
+  bool isSend;
+  int connectorDev;
+  std::atomic<int> state{0};
+  void waitCallbacks() { assert(runtime->channelComm.empty()); }
+};
+static void barexCloseConnectorChannels(BarexRuntime *, int,
+                                        const std::vector<XChannel *> &channels) {
+  for (auto *ch : channels)
+    if (ch) assert(!ch->attempts && ++ch->closed == 1);
+}
+""" + cleanup + reset + r"""
+static flagcxResult_t progress(BarexRuntime *e, BarexNetHandle *handle,
+                                void **sendComm) {
+  int dev = 0;
+""" + progress + r"""
+static BarexRuntime *testRuntime;
+static flagcxResult_t barexConnectImpl(int, void *h, void **out) {
+  return progress(testRuntime, static_cast<BarexNetHandle *>(h), out);
+}
+""" + wrapper + r"""
+template<class F> void waitUntil(F ready) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!ready()) {
+    assert(std::chrono::steady_clock::now() < end);
+    std::this_thread::yield();
+  }
+}
+int main() {
+  for (int mode : {0, 1, 2}) {
+    Connector connector;
+    connector.mode = mode;
+    BarexRuntime runtime;
+    testRuntime = &runtime;
+    runtime.connectors.push_back(&connector);
+    auto &cleanup = runtime.helloCleanup;
+    cleanup.worker = std::thread(&BarexHelloCleanup::run, &cleanup);
+    auto st = std::make_shared<BarexConnectState>();
+    st->runtime = &runtime;
+    st->connectorDev = 0;
+    st->channelCount = 2;
+    st->channels.resize(2);
+    BarexNetHandle handle{BAREX_CONN_CONNECTING, 1,
+                         new std::shared_ptr<BarexConnectState>(st)};
+    const uint32_t localChannelCount = 2;
+    auto *con = &connector;
+    const char *ip = "127.0.0.1";
+    const int port = 1;
+""" + launch + r"""
+    void *out = nullptr;
+    failCommAllocation = mode == 0;
+    const auto rc = barexConnect(0, &handle, &out);
+    failCommAllocation = false;
+    if (mode == 2) {
+      // Inline completion followed by rejection on lane 1 must not retire
+      // lane 0 while its successful asynchronous connect is still pending.
+      assert(rc == flagcxSuccess && !connector.lanes[1].closed);
+      assert(barexResetConnect(&handle) == flagcxSuccess);
+      connector.retained(&connector.lanes[0], {true});
+      connector.retained = {};
+      waitUntil([&] { return connector.lanes[1].closed.load(); });
+    } else {
+      assert(rc == (mode == 0 ? flagcxSystemError : flagcxInternalError));
+    }
+    assert(!out && !handle.connectState && runtime.channelComm.empty());
+    assert(connector.lanes[0].closed == 1);
+    assert(connector.lanes[1].closed == (mode != 1));
+  }
+  for (Mode mode : {reject, inlineOk, inlineFail, lateOk, lateFail, drop,
+                    dropAfterReset, afterDelete, partial, uncertain, race, closeThrows}) {
+    Pool pool;
+    Connector connector;
+    XChannel first, last;
+    BarexRuntime runtime;
+    runtime.mempool = &pool;
+    runtime.connectors.push_back(&connector);
+    auto &cleanup = runtime.helloCleanup;
+    cleanup.worker = std::thread(&BarexHelloCleanup::run, &cleanup);
+    auto st = std::make_shared<BarexConnectState>();
+    st->runtime = &runtime;
+    st->connectorDev = 0;
+    if (mode == partial) st->channels.push_back(&first);
+    last.mode = mode == partial ? drop : mode;
+    st->channels.push_back(&last);
+    st->connectDone = st->connectStarted = st->channelCount = st->channels.size();
+    BarexNetHandle handle{BAREX_CONN_CONNECTING, 1,
+                           new std::shared_ptr<BarexConnectState>(st)};
+    void *comm = nullptr;
+    assert(progress(&runtime, &handle, &comm) == flagcxSuccess && !comm);
+    const int lane = mode == partial;
+    if (mode == partial) assert(pool.released[0] == 1);
+    if (mode == lateOk || mode == lateFail) last.late({mode == lateOk});
+    if (mode <= lateFail) {
+      last.late({false});
+      assert(st->helloFailed == (mode == reject || mode == inlineFail || mode == lateFail));
+      assert(st->helloDone == 1 && pool.released[0] == 1);
+    }
+    if (mode == drop || mode == partial || mode == uncertain) {
+      assert(progress(&runtime, &handle, &comm) == flagcxInternalError && !comm);
+    } else {
+      assert(barexResetConnect(&handle) == flagcxSuccess);
+    }
+    assert(!handle.connectState && runtime.channelComm.empty());
+    assert(barexResetConnect(&handle) == flagcxSuccess);
+    if (mode >= drop) {
+      waitUntil([&] { return last.attempts >= 2; });
+      assert(!pool.released[lane] && !last.closed);
+      if (mode == partial) assert(first.closed == 1 && !first.attempts);
+      if (mode == dropAfterReset) {
+        DoneCallback copy = last.late;
+        last.late = {};
+        assert(!st->helloFailed);
+        copy = {};
+        assert(st->helloFailed && !pool.released[lane]);
+      }
+      std::weak_ptr<BarexConnectState> weak = st;
+      if (mode == dropAfterReset) st.reset(); // only the worker owns it now
+      last.busy = false;
+      if (mode == race) last.late({true});
+      if (mode == closeThrows) {
+        waitUntil([&] { return last.closed.load(); });
+        assert(!pool.released[lane]);
+        last.late({false});
+      }
+      waitUntil([&] { return last.closed && pool.released[lane]; });
+      if (mode == dropAfterReset) waitUntil([&] { return weak.expired(); });
+      if (last.late) last.late({true});
+    }
+    if (st) waitUntil([&] { return st->helloDone == st->helloStarted; });
+    assert(last.closed == 1 && pool.released[lane] == 1);
+  }
+  // A synchronous error still fails the handshake if the inline callback
+  // already returned its buffer. Also reject an error on the very last lane.
+  for (int failAt : {0, 1, 2}) {
+    Pool pool;
+    Connector connector;
+    XChannel lanes[3];
+    lanes[failAt].mode = inlineThenReject;
+    BarexRuntime runtime;
+    runtime.mempool = &pool;
+    runtime.connectors.push_back(&connector);
+    auto st = std::make_shared<BarexConnectState>();
+    st->runtime = &runtime;
+    st->connectorDev = 0;
+    st->channels = {&lanes[0], &lanes[1], &lanes[2]};
+    st->connectDone = st->connectStarted = st->channelCount = 3;
+    BarexNetHandle handle{BAREX_CONN_CONNECTING, 1,
+                           new std::shared_ptr<BarexConnectState>(st)};
+    void *comm = nullptr;
+    assert(progress(&runtime, &handle, &comm) == flagcxSuccess && !comm);
+    assert(st->helloFailed && st->helloStarted == failAt + 1);
+    assert(st->helloDone == st->helloStarted);
+    assert(progress(&runtime, &handle, &comm) == flagcxInternalError && !comm);
+    assert(!handle.connectState && runtime.channelComm.empty());
+    for (int i = 0; i < 3; ++i) {
+      if (lanes[i].late) lanes[i].late({true});
+      assert(lanes[i].closed == 1 && pool.released[i] == (i <= failAt));
+    }
+  }
+}
+""")
+
+    def test_barex_rma_proxy_waits_for_abandoned_put_and_get(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        hetero = (ROOT / "flagcx/core/flagcx_hetero.cc").read_text()
+        submit = adaptor[adaptor.index("static flagcxResult_t barexIput("):
+                         adaptor.index("static flagcxResult_t\nbarexIputBatch(")]
+        poll = production_function(hetero, "flagcxRmaProxyPollNonPersistCompletion")
+        self.compile_and_run(self.barex_request_source() + r"""
+#include <pthread.h>
+#define FLAGCXCHECK(call) do { auto rc = (call); if (rc != flagcxSuccess) return rc; } while (0)
+struct flagcxOneSideHandleInfo {};
+static flagcxResult_t barexSelectOneSidedChannel(BarexComm *comm, XChannel **ch,
+                                                 uint32_t *lane) {
+  *ch = comm->channel;
+  *lane = 0;
+  return flagcxSuccess;
+}
+static void barexRecordOneSidedLane(uint32_t) {}
+static flagcxResult_t barexPrepareOneSided(
+    BarexComm *, XChannel *, const flagcxOneSideHandleInfo *, int, uint64_t,
+    const flagcxOneSideHandleInfo *, int, uint64_t, size_t, memp_t *mem,
+    uint64_t *, uint32_t *) {
+  *mem = {};
+  return flagcxSuccess;
+}
+""" + submit + r"""
+// One peer, one queued descriptor, no extra GET visibility flush.
+enum { FLAGCX_RMA_COMPLETION_FLUSH_PENDING = 1 };
+struct flagcxRmaDesc {
+  flagcxRmaDesc *next = nullptr;
+  void *request = nullptr;
+  flagcxResult_t completionResult = flagcxSuccess;
+  int completionStage = 0, getDataComplete = 0;
+  uint64_t getSequence = 0;
+  uint32_t getVisibilityDomain = UINT32_MAX;
+};
+struct Net { decltype(&barexTest) test; };
+struct flagcxHeteroComm { Net *netAdaptor; };
+struct flagcxNetGetVisibilityDomain { uint64_t visibleGetSequence; };
+struct flagcxRmaProxyState {
+  flagcxHeteroComm *comm;
+  flagcxRmaDesc *inProgressQueues[1];
+  int inFlights[1] = {1};
+  bool useStreamOps = true;
+  pthread_mutex_t doneMutex;
+  pthread_cond_t doneCond;
+  uint32_t *activeGetVisibilityDomains = nullptr, *activeGetVisibilityCounts = nullptr;
+  size_t queueSize = 1;
+  flagcxNetGetVisibilityDomain *getVisibilityDomains = nullptr;
+  int completed = 0, freed = 0;
+};
+static flagcxRmaDesc *flagcxIntruQueueHead(flagcxRmaDesc **q) { return *q; }
+static void flagcxIntruQueueDelete(flagcxRmaDesc **q, flagcxRmaDesc *d) {
+  assert(*q == d);
+  *q = d->next;
+}
+static void flagcxRmaProxyCompleteDesc(flagcxRmaProxyState *proxy, int,
+                                       flagcxRmaDesc *, flagcxResult_t result) {
+  assert(result == flagcxSystemError);
+  ++proxy->completed;
+}
+static void flagcxRmaDescDestroy(flagcxRmaProxyState *proxy, flagcxRmaDesc *) {
+  ++proxy->freed;
+}
+static void flagcxRmaProxyRecordPendingError(flagcxRmaProxyState *) { abort(); }
+static bool flagcxRmaProxyProgressGetVisibilityDomain(flagcxRmaProxyState *, int, int) {
+  abort();
+}
+static void flagcxRmaProxyPruneGetVisibilityDomains(flagcxRmaProxyState *, int) {}
+""" + poll + r"""
+int main() {
+  for (auto post : {barexIput, barexIget}) {
+    BarexComm comm;
+    XChannel channel{3, {}};
+    comm.isSend = true;
+    comm.channel = &channel;
+    flagcxRmaDesc desc;
+    assert(post(&comm, 0, 0, 64, 0, 1, nullptr, nullptr, &desc.request) == flagcxSuccess);
+    auto *req = static_cast<BarexRequest *>(desc.request);
+    assert(req && channel.late);
+    Net net{barexTest};
+    flagcxHeteroComm host{&net};
+    flagcxRmaProxyState proxy;
+    proxy.comm = &host;
+    proxy.inProgressQueues[0] = &desc;
+
+    busy = true;
+    channel.late = nullptr;
+    assert(comm.submissionStatus() == flagcxSystemError);
+    auto checkPending = [&] {
+      assert(!flagcxRmaProxyPollNonPersistCompletion(&proxy, 0));
+      assert(proxy.inProgressQueues[0] == &desc && proxy.inFlights[0] == 1);
+      assert(desc.request == req && req->state == BAREX_REQ_ABANDONED);
+      assert(!proxy.completed && !proxy.freed);
+    };
+    checkPending();
+    busy = false;
+    throwDead = true;
+    checkPending();
+    throwDead = false;
+    assert(flagcxRmaProxyPollNonPersistCompletion(&proxy, 0));
+    assert(!proxy.inProgressQueues[0] && !proxy.inFlights[0]);
+    assert(req->state == BAREX_REQ_FREE);
+    assert(!flagcxRmaProxyPollNonPersistCompletion(&proxy, 0));
+    assert(proxy.completed == 1 && proxy.freed == 1);
+  }
+}
+""")
+
+    def test_barex_poll_detects_dead_lane_after_successful_submit(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  // Include early IMM and a batch sharing one callback across two slots.
+  enum Kind { data, cts, earlyImm, batch };
+  for (Kind kind : {data, cts, earlyImm, batch}) {
+    Pool pool;
+    BarexRuntime runtime(&pool);
+    auto *comm = new BarexComm;
+    auto holder = std::make_shared<XChannel>(XChannel{3, {}});
+    auto *channel = holder.get();
+    comm->runtime = &runtime;
+    comm->channel = channel;
+    comm->isSend = kind == data || kind == batch;
+    BarexRequest *req = nullptr, *sibling = nullptr;
+    BarexMr mr{};
+    if (comm->isSend) {
+      flagcxBarexSubmission submission(comm);
+      req = comm->allocRequest();
+      auto submit = [&](DoneCallback cb) {
+        channel->late = cb;
+        return flagcxSuccess;
+      };
+      if (kind == batch) {
+        sibling = comm->allocRequest();
+        BarexRequest *slots[] = {req, sibling};
+        assert(barexSubmit(comm, slots, 2, channel, submit,
+            [=](flagcxResult_t status, BarexCompletion completion) {
+              barexCompleteData(req, status, completion);
+              barexCompleteData(sibling, status, completion);
+            }) == flagcxSuccess);
+      } else {
+        assert(barexSubmitSingle(req, channel, submit) == flagcxSuccess);
+      }
+    } else {
+      comm->recvChannel = holder;
+      runtime.channelComm[channel] = comm;
+      comm->channels.push_back(channel);
+      void *handle = &mr, *buf = &mr, *request = nullptr;
+      size_t size = 1;
+      assert(barexIrecv(comm, 1, &buf, &size, nullptr, &handle, nullptr,
+                        &request) == flagcxSuccess && request);
+      req = static_cast<BarexRequest *>(request);
+      if (kind == earlyImm)
+        Callback{&runtime}.OnImmRecvCall(channel, req->slot);
+    }
+    assert(comm->state == BAREX_COMM_ACTIVE && !req->uncertain);
+    int done = 0;
+    busy = true;
+    checkedLane = false;
+    constexpr unsigned interval = BarexRequest::kDeathProbeInterval;
+    static_assert(interval > 1, "avoid probing on every poll");
+    for (unsigned i = 1; i < interval; ++i)
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    assert(!checkedLane);
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    assert(checkedLane && !pool.released && comm->activeCallbacks == 1);
+    // A failing probe must leave the callback armed until death is confirmed.
+    channelDead = true;
+    throwDead = true;
+    for (unsigned i = 0; i < interval; ++i)
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    assert(comm->activeCallbacks == 1 && !pool.released);
+    throwDead = false;
+    for (unsigned i = 0; i < interval && !done; ++i) {
+      auto rc = barexTest(req, &done, nullptr);
+      assert(rc == (done ? flagcxSystemError : flagcxSuccess));
+    }
+    assert(done && !comm->activeCallbacks && comm->state == BAREX_COMM_FAILED);
+    if (sibling)
+      assert(barexTest(sibling, &done, nullptr) == flagcxSystemError && done);
+    assert(comm->allocRequest() == req && req->pendingPolls == 0);
+    channel->late(flagcxSuccess);
+    assert(req->state == BAREX_REQ_PENDING && !comm->activeCallbacks);
+    barexReleaseRequest(req);
+    assert(barexCloseComm(comm) == flagcxSuccess);
+    channel->late(flagcxSuccess);
+    assert(pool.released == (kind == cts || kind == earlyImm));
+    channelDead = busy = false;
+  }
+}
+""")
+
+    def test_barex_cts_gap_stops_siblings_and_sender_handles_wrap(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  BarexMr mr{};
+  char dest[2]{};
+  // The failed slot may be taken first or not polled at all.
+  for (int mode : {0, 1, 2, 3}) {
+    Pool pool;
+    BarexRuntime runtime(&pool);
+    auto *comm = new BarexComm;
+    auto holder = std::make_shared<XChannel>(XChannel{3, {}});
+    auto *lane = holder.get();
+    comm->runtime = &runtime;
+    comm->channel = lane;
+    comm->recvChannel = holder;
+    comm->channels.push_back(lane);
+    runtime.channelComm[lane] = comm;
+    auto receive = [&](int i) {
+      void *h = &mr, *buf = dest + i, *r = nullptr;
+      size_t size = 1;
+      assert(barexIrecv(comm, 1, &buf, &size, nullptr, &h, nullptr, &r) ==
+             flagcxSuccess && r);
+      return static_cast<BarexRequest *>(r);
+    };
+    auto *first = receive(0);
+    DoneCallback complete;
+    complete.swap(lane->late);
+    assert(complete && !lane->late);
+    lane->mode = 2;
+    auto *second = receive(1);
+    int done = 0;
+    if (mode == 1)
+      complete = nullptr;
+    else {
+      throwStatus = mode == 2;
+      complete(flagcxRemoteError);
+      throwStatus = false;
+    }
+    assert(second->state == BAREX_REQ_WAIT_IMM);
+    if (mode == 0)
+      assert(barexTest(first, &done, nullptr) == flagcxRemoteError && done);
+    if (mode == 3)
+      assert(barexCloseComm(comm) == flagcxInProgress);
+    else
+      assert(barexTest(second, &done, nullptr) == flagcxSuccess && !done);
+    assert(destroyed == 1 && runtime.channelComm.empty());
+    holder.reset();
+    assert(barexTest(second, &done, nullptr) == flagcxSystemError && done);
+    assert(barexCloseComm(comm) == flagcxSuccess && pool.released == 2);
+    destroyed = 0;
+  }
+
+  BarexComm sender;
+  XChannel lane{1, {}};
+  sender.channel = &lane;
+  sender.isSend = true;
+  sender.sendExpectedSeq = UINT32_MAX;
+  sender.ctsPending[0] = BarexCtsMsg{};
+  void *r = nullptr;
+  auto send = [&] { return barexIsend(&sender, dest, 1, 0, &mr, nullptr, &r); };
+  for (unsigned i = 0; i < BarexRequest::kDeathProbeInterval; ++i)
+    assert(send() == flagcxSuccess && !r);
+  assert(checkedLane && sender.sendExpectedSeq == UINT32_MAX);
+  sender.ctsPending[UINT32_MAX] = BarexCtsMsg{};
+  assert(send() == flagcxInProgress && !r && sender.ctsPending.size() == 2);
+  lane.mode = 2;
+  for (int i : {1, 0}) {
+    assert(send() == flagcxSuccess && r && sender.ctsPending.size() == i);
+    int done = 0;
+    assert(barexTest(r, &done, nullptr) == flagcxSuccess && done);
+  }
+  assert(sender.sendExpectedSeq == uint64_t(UINT32_MAX) + 2);
+  channelDead = throwDead = true;
+  for (unsigned i = 0; i < BarexRequest::kDeathProbeInterval; ++i)
+    assert(send() == flagcxSuccess && !r);
+  throwDead = false;
+  for (unsigned i = 1; i < BarexRequest::kDeathProbeInterval; ++i)
+    assert(send() == flagcxSuccess && !r);
+  assert(send() == flagcxRemoteError && !r);
+  assert(sender.state == BAREX_COMM_FAILED);
+}
+""")
+
+    def test_barex_close_retry_after_partial_cts_cleanup(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  for (bool disconnect : {false, true}) {
+    auto *comm = new BarexComm;
+    Pool pool;
+    BarexRuntime runtime(&pool);
+    auto holder = std::make_shared<XChannel>(XChannel{3, {}});
+    auto *channel = holder.get();
+    comm->runtime = &runtime;
+    comm->channel = channel;
+    comm->recvChannel = holder;
+    comm->channels.push_back(channel);
+    runtime.channelComm[channel] = comm;
+    BarexMr mr{};
+    char dest[2]{};
+    auto receive = [&](int i) {
+      void *handle = &mr, *buf = &dest[i], *request = nullptr;
+      size_t size = 1;
+      assert(barexIrecv(comm, 1, &buf, &size, nullptr, &handle, nullptr,
+                        &request) == flagcxSuccess && request);
+      return static_cast<BarexRequest *>(request);
+    };
+    auto *a = receive(0);
+    DoneCallback first;
+    first.swap(channel->late);
+    assert(first && !channel->late);
+    Callback cb{&runtime};
+    cb.OnImmRecvCall(channel, a->slot);
+    assert(a->state == BAREX_REQ_IMM_RECEIVED);
+    channel->mode = 2;  // B's CTS completes inline, IMM is still outstanding.
+    auto *b = receive(1);
+    assert(b->state == BAREX_REQ_WAIT_IMM && pool.released == 1);
+    first = nullptr;
+    assert(a->state == BAREX_REQ_ABANDONED && a->abandonedBuffer && !a->lane);
+    for (int i = 0; i < 3; ++i) {
+      assert(barexCloseComm(comm) == flagcxInProgress);
+      assert(a->state == BAREX_REQ_ERROR && !a->abandonedBuffer);
+      assert(pool.releases[0] == 1 && pool.releases[1] == 1);
+    }
+    if (disconnect) {
+      int done = 0;
+      assert(barexTest(a, &done, nullptr) == flagcxSystemError && done);
+      channelDead = true;
+    } else {
+      cb.OnImmRecvCall(channel, b->slot);
+      assert(b->state == BAREX_REQ_DONE);
+    }
+    assert(barexCloseComm(comm) == flagcxSuccess);
+    assert(pool.released == 2 && runtime.channelComm.empty());
+    channelDead = false;
+  }
+}
+""")
+
+    def test_barex_request_rollback_and_callback_handoff(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  // A successful Send can deliver the CTS even if interpreting the SDK
+  // status later throws. Cover both notification orders and missing IMM.
+  // A control-buffer release error also leaves the peer authorized to write.
+  for (int mode = 0; mode < 8; ++mode) {
+    const bool early = mode == 1 || mode == 3;
+    const bool disconnectWhileActive = mode == 7;
+    const bool loseImm = mode == 2 || mode == 5 || disconnectWhileActive;
+    throwStatus = mode < 3;
+    Pool pool;
+    pool.failure = mode == 4 ? 1 : mode == 5 ? 2 : 0;
+    BarexRuntime runtime(&pool);
+    auto *comm = new BarexComm;
+    auto holder = std::make_shared<XChannel>(XChannel{3, {}});
+    auto *channel = holder.get();
+    runtime.channelComm[channel] = comm;
+    comm->runtime = &runtime;
+    comm->channel = channel;
+    comm->recvChannel = holder;
+    comm->channels.push_back(channel);
+    BarexMr mr{};
+    void *handle = &mr, *data = &mr, *request = nullptr;
+    size_t size = 1;
+    assert(barexIrecv(comm, 1, &data, &size, nullptr, &handle, nullptr,
+                     &request) == flagcxSuccess);
+    auto *req = static_cast<BarexRequest *>(request);
+    Callback callback{&runtime};
+    int done = -1;
+    if (early) {
+      callback.OnImmRecvCall(channel, req->slot);
+      assert(barexTest(request, &done, nullptr) == flagcxSuccess && !done);
+    }
+    channel->late(flagcxSuccess);
+    assert(!comm->activeCallbacks && pool.released == 1);
+    if (throwStatus || pool.failure)
+      assert(comm->submissionStatus() == flagcxSystemError);
+    if (!early && throwStatus) {
+      assert(req->state == BAREX_REQ_CTS_UNKNOWN);
+      auto late = std::move(channel->late);
+      if (loseImm) {
+        assert(barexCloseComm(comm) == flagcxInProgress);
+      } else {
+        assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      }
+      assert(destroyed == 1 && runtime.channelComm.empty());
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      holder.reset();
+      assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+      assert(barexCloseComm(comm) == flagcxSuccess);
+      late(flagcxSuccess);
+      assert(pool.released == 1);
+      destroyed = 0;
+      continue;
+    }
+    if (!early) {
+      assert(barexTest(request, &done, nullptr) == flagcxSuccess && !done);
+      assert(req->state == BAREX_REQ_WAIT_IMM);
+      if (disconnectWhileActive) {
+        // No local error or close precedes the remote disconnect.
+        assert(comm->state == BAREX_COMM_ACTIVE);
+        comm->recvChannel.reset();
+        channelDead = true;
+        assert(barexTest(request, &done, nullptr) == flagcxSuccess && !done);
+        comm->recvChannel = holder;
+      } else {
+        assert(barexCloseComm(comm) == flagcxInProgress);
+      }
+      assert(runtime.channelComm.count(channel));
+      if (loseImm) {
+        channelDead = throwDead = true;
+        assert(barexTest(request, &done, nullptr) == flagcxSuccess && !done);
+        throwDead = false;
+      } else {
+        callback.OnImmRecvCall(channel, req->slot);
+      }
+    }
+    auto expected = throwStatus || loseImm ? flagcxSystemError : flagcxSuccess;
+    assert(barexTest(request, &done, nullptr) == expected && done);
+    if (disconnectWhileActive) {
+      assert(comm->state == BAREX_COMM_FAILED);
+      assert(comm->submissionStatus() == flagcxSystemError);
+    }
+    assert(req->state == BAREX_REQ_FREE);
+    assert(comm->allocRequest() == req);
+    channel->late(flagcxRemoteError);
+    callback.OnImmRecvCall(channel, req->slot);
+    assert(req->state == BAREX_REQ_PENDING && pool.released == 1);
+    barexReleaseRequest(req);
+    assert(barexCloseComm(comm) == flagcxSuccess);
+    assert(runtime.channelComm.empty());
+    throwStatus = channelDead = false;
+  }
+  for (int round = 0; round < 100; ++round) {
+    BarexComm comm;
+    Pool pool;
+    pool.failure = 1 + round % 2;
+    BarexRuntime runtime(&pool);
+    XChannel channel{3, {}};
+    runtime.channelComm[&channel] = &comm;
+    comm.runtime = &runtime;
+    comm.channel = &channel;
+    BarexMr mr{};
+    void *handle = &mr, *data = &mr, *request = nullptr;
+    size_t size = 1;
+    assert(barexIrecv(&comm, 1, &data, &size, nullptr, &handle, nullptr,
+                      &request) == flagcxSuccess);
+    channel.late(flagcxSuccess);
+    assert(comm.state == BAREX_COMM_FAILED && !comm.beginCallback());
+    assert(flagcxBarexSubmission(&comm).result == flagcxSystemError);
+    auto *req = static_cast<BarexRequest *>(request);
+    assert(req->state == BAREX_REQ_WAIT_IMM);
+    Callback callback{&runtime};
+    callback.OnImmRecvCall(&channel, req->slot);
+    assert(req->state == BAREX_REQ_DONE);
+    barexReleaseRequest(req);
+    callback.OnImmRecvCall(&channel, req->slot);
+    assert(req->state == BAREX_REQ_FREE && !comm.activeCallbacks);
+    assert(comm.submissionStatus() == flagcxSystemError && pool.released == 1);
+    comm.beginClose();
+    assert(comm.allocRequest() == req);
+    callback.OnImmRecvCall(&channel, req->slot);
+    assert(req->state == BAREX_REQ_PENDING && !comm.activeCallbacks);
+  }
+  // Missing CTS completion is not proof that the peer missed the CTS.
+  // Wait for both local quiescence and IMM, or confirmed channel death.
+  for (int mode = 0; mode < 3; ++mode) {
+    Pool pool;
+    BarexRuntime runtime(&pool);
+    auto *comm = new BarexComm;
+    auto holder = std::make_shared<XChannel>(XChannel{mode ? 4 : 0, {}});
+    auto *channel = holder.get();
+    runtime.channelComm[channel] = comm;
+    comm->runtime = &runtime;
+    comm->channel = channel;
+    comm->recvChannel = holder;
+    comm->channels.push_back(channel);
+    BarexMr mr{};
+    void *handle = &mr, *data = &mr, *request = nullptr;
+    size_t size = 1;
+    assert(barexIrecv(comm, 1, &data, &size, nullptr, &handle, nullptr,
+                      &request) == flagcxSuccess);
+    auto *req = static_cast<BarexRequest *>(request);
+    Callback callback{&runtime};
+    if (mode == 2)
+      callback.OnImmRecvCall(channel, req->slot);
+    auto late = std::move(channel->late);
+    assert(!comm->activeCallbacks && comm->submissionStatus() == flagcxSystemError);
+    int done = 0;
+    busy = mode == 2;
+    if (mode == 1)
+      assert(barexCloseComm(comm) == flagcxInProgress);
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    assert(barexCloseComm(comm) == flagcxInProgress && !pool.released);
+    if (mode != 2) {
+      assert(destroyed == 1 && runtime.channelComm.empty());
+      // No external channel access after Destroy, even if IMM arrives late.
+      callback.OnImmRecvCall(channel, req->slot);
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      assert(!pool.released);
+      holder.reset();  // SDK released the channel after asynchronous cleanup.
+    } else {
+      assert(!destroyed);
+    }
+    busy = false;
+    assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+    assert(req->state == BAREX_REQ_FREE && pool.released == 1);
+    assert(barexCloseComm(comm) == flagcxSuccess && pool.released == 1);
+    if (late) late(flagcxSuccess);
+    assert(pool.released == 1);
+    destroyed = 0;
+  }
+  for (int mode = 1; mode < 4; ++mode) {
+    BarexComm comm;
+    XChannel channel{mode, {}};
+    Pool pool;
+    BarexRuntime runtime{&pool};
+    comm.runtime = &runtime;
+    comm.channel = &channel;
+    BarexMr mr{};
+    void *handle = &mr, *data = &mr, *request = &mr;
+    size_t size = 1;
+    auto rc = barexIrecv(&comm, 1, &data, &size, nullptr, &handle, nullptr, &request);
+    if (mode == 1) {
+      assert(rc == flagcxInProgress);
+      assert(!request && !comm.recvSeq && comm.requests[0].state == BAREX_REQ_FREE);
+    } else {
+      assert(rc == flagcxSuccess && request == &comm.requests[0]);
+      assert(comm.requests[0].state ==
+             (mode == 3 ? BAREX_REQ_WAIT_CTS : BAREX_REQ_WAIT_IMM));
+      if (mode == 3) {
+        assert(!pool.released && comm.activeCallbacks == 1);
+        channel.late(flagcxRemoteError);
+        assert(comm.requests[0].state == BAREX_REQ_ERROR);
+        assert(comm.submissionStatus() == flagcxRemoteError);
+      }
+    }
+    assert(pool.released == 1 && !comm.activeCallbacks && !comm.activeSubmissions);
+  }
+  // An abandoned batch keeps its descriptor storage until every published
+  // slot retires, even if the SDK holds its callback beyond retirement.
+  for (bool retain : {false, true}) {
+    BarexComm comm;
+    XChannel lane{0, {}};
+    auto *first = comm.allocRequest();
+    auto *second = comm.allocRequest();
+    auto data = std::make_shared<std::vector<int>>(2);
+    std::weak_ptr<void> pinned = data;
+    DoneCallback late;
+    {
+      flagcxBarexSubmission submission(&comm);
+      BarexRequest *slots[] = {first, second};
+      auto result = barexSubmit(&comm, slots, 2, &lane, [&](DoneCallback done) -> flagcxResult_t {
+        late = done;
+        throw std::bad_alloc();
+      }, [=, &lane](flagcxResult_t status, BarexCompletion completion) {
+        for (auto *req : {first, second})
+          barexCompleteData(req, status, completion, data);
+      });
+      assert(result == flagcxSuccess);
+    }
+    data.reset();
+    if (!retain) late = nullptr;
+    assert(comm.activeCallbacks == (retain ? 1u : 0u) && !pinned.expired());
+    int done = 0;
+    busy = true;
+    assert(barexTest(first, &done, nullptr) == flagcxSuccess && !done);
+    busy = false;
+    assert(barexTest(first, &done, nullptr) == flagcxSystemError && done);
+    assert(!pinned.expired());
+    assert(barexTest(second, &done, nullptr) == flagcxSystemError && done);
+    assert(pinned.expired());
+    if (retain) late(flagcxSuccess);
+  }
+  // A DEAD lane may retain the callback even after a failed submission.
+  // Both Test and Close must be able to disarm it before the last copy dies.
+  for (int mode = 0; mode < 3; ++mode) {
+    auto *comm = new BarexComm;
+    comm->isSend = true;
+    XChannel lane{0, {}};
+    auto *req = comm->allocRequest();
+    {
+      flagcxBarexSubmission submission(comm);
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) -> flagcxResult_t {
+        lane.late = cb;
+        if (mode != 2) throw std::bad_alloc();
+        return flagcxSuccess;
+      }) == flagcxSuccess);
+    }
+    assert(comm->activeCallbacks == 1);
+    int done = 0;
+    busy = true;
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    channelDead = true;
+    if (mode == 0) {
+      assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+      assert(comm->activeCallbacks == 0);
+      assert(comm->allocRequest() == req);
+      lane.late(flagcxSuccess);
+      assert(req->state == BAREX_REQ_PENDING);
+      barexReleaseRequest(req);
+    }
+    assert(barexCloseComm(comm) == flagcxSuccess);
+    lane.late(flagcxSuccess);
+    lane.late = nullptr;
+    busy = false;
+    channelDead = false;
+  }
+  // Channel death need not signal the callback condition variable.
+  {
+    auto *comm = new BarexComm;
+    comm->isSend = true;
+    XChannel lane{0, {}};
+    auto *req = comm->allocRequest();
+    {
+      flagcxBarexSubmission submission(comm);
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) -> flagcxResult_t {
+        lane.late = cb;
+        throw std::bad_alloc();
+      }) == flagcxSuccess);
+    }
+    busy = true;
+    checkedLane = false;
+    std::thread closer([&] { assert(barexCloseComm(comm) == flagcxSuccess); });
+    while (!checkedLane) std::this_thread::yield();
+    channelDead = true;
+    closer.join();
+    lane.late(flagcxSystemError);
+    busy = false;
+    channelDead = false;
+  }
+  // A provider may drop a retained callback after throwing or even after
+  // returning success. Close must wake, but cannot retire outstanding DMA.
+  for (int round = 0; round < 100; ++round) {
+    auto *comm = new BarexComm;
+    comm->isSend = true;
+    XChannel lane{0, {}};
+    DoneCallback late;
+    auto *req = comm->allocRequest();
+    {
+      flagcxBarexSubmission submission(comm);
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback done) -> flagcxResult_t {
+        late = done;
+        if (round % 2) throw std::bad_alloc();
+        return flagcxSuccess;
+      }) == flagcxSuccess);
+    }
+    auto copy = late;
+    late = nullptr;
+    assert(comm->activeCallbacks == 1 && req->state == BAREX_REQ_PENDING);
+    busy = true;
+    std::thread closer([&] { assert(barexCloseComm(comm) == flagcxInProgress); });
+    while (comm->state.load() != BAREX_COMM_CLOSING)
+      std::this_thread::yield();
+    copy = nullptr;
+    closer.join();
+    assert(!comm->activeCallbacks && req->state == BAREX_REQ_ABANDONED);
+    int done = 0;
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    busy = false;
+    throwDead = true;
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    throwDead = false;
+    assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+    assert(req->state == BAREX_REQ_FREE);
+    assert(barexCloseComm(comm) == flagcxSuccess);
+  }
+  for (int mode = 0; mode < 5; ++mode) {
+    BarexComm comm;
+    XChannel lane{0, {}};
+    DoneCallback late;
+    auto *req = comm.allocRequest();
+    {
+      flagcxBarexSubmission submission(&comm);
+      flagcxBarexRequestGuard guard(req);
+      auto result = barexSubmitSingle(req, &lane, [&](DoneCallback done) -> flagcxResult_t {
+        if (mode == 0) throw std::bad_alloc();
+        late = done;
+        if (mode == 1) return flagcxInProgress;
+        if (mode == 2) done(flagcxSuccess);
+        if (mode == 2 || mode == 3) throw std::bad_alloc();
+        return flagcxSuccess;
+      });
+      if (mode == 1) assert(result == flagcxInProgress);
+      else {
+        assert(result == flagcxSuccess);
+        guard.publish();
+      }
+    }
+    assert(comm.activeSubmissions == 0);
+    assert(comm.activeCallbacks == (mode >= 3 ? 1u : 0u));
+    if (!mode) {
+      int done = 0;
+      assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+    }
+    if (mode <= 1) {
+      assert(req->state == BAREX_REQ_FREE);
+      if (mode == 1) {
+        assert(comm.submissionStatus() == flagcxSuccess);
+        assert(comm.allocRequest() == req);
+        late(flagcxSuccess);
+        assert(req->state == BAREX_REQ_PENDING);
+      }
+    } else {
+      comm.beginClose();
+      if (mode >= 3) {
+        assert(req->state == BAREX_REQ_PENDING);
+        late(flagcxSuccess);
+      }
+      comm.waitCallbacks();
+      assert(req->state == (mode == 4 ? BAREX_REQ_DONE : BAREX_REQ_ERROR));
+      barexReleaseRequest(req);
+      late(flagcxSystemError);
+      assert(req->state == BAREX_REQ_FREE);
+    }
+    assert(comm.activeCallbacks == 0);
+  }
+  BarexComm comm;
+  comm.ctsPending[0] = {};
+  try {
+    BarexRequest *batch[] = {comm.allocRequest(), comm.allocRequest()};
+    flagcxBarexRequestGuard guard(batch, 2);
+    flagcxBarexCtsGuard send(&comm, comm.sendExpectedSeq++, true);
+    throw std::bad_alloc();
+  } catch (const std::bad_alloc &) {}
+  assert(comm.sendExpectedSeq == 0 && comm.ctsPending.count(0));
+  for (auto &req : comm.requests) assert(req.state == BAREX_REQ_FREE);
+  Pool pool;
+  BarexRuntime runtime{&pool};
+  comm.runtime = &runtime;
+  for (int i = 0; i < 2; ++i) {
+    flagcxBarexCtsGuard recv(&comm, comm.recvSeq++, false);
+    recv.buffer = pool.bytes[0];
+  }
+  assert(comm.recvSeq == 0 && pool.released == 2);
+  assert(comm.submissionStatus() == flagcxSystemError);
+}
+""")
+
     def test_pointer_classification_retains_legacy_device_bit(self):
-        production = production_function(
-            (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text(),
-            "ppuAdaptorGetPointerType",
-        )
+        adaptor = (ROOT / "flagcx/adaptor/device/ppu_adaptor.cc").read_text()
+        production = (production_function(adaptor, "flagcxPpuAllocationInfo") + "\n" +
+                      production_function(adaptor, "ppuAdaptorGetPointerType"))
         # 使用实际公共头和生产函数；仅模拟 HGGC 的两种属性布局。
         for modern in (0, 1):
             with self.subTest(modern=modern), tempfile.TemporaryDirectory() as directory:
@@ -1477,6 +3181,7 @@ int main() {
 enum hggcError_t { hggcSuccess, hggcErrorInvalidValue, hggcErrorUnknown };
 enum hggcMemoryType { hggcMemoryTypeHost, hggcMemoryTypeDevice, hggcMemoryTypeManaged };
 struct hggcPointerAttributes {
+  int device;
 #if FLAGCX_HGGC_HAS_POINTER_TYPE
   hggcMemoryType type;
 #else
@@ -1489,6 +3194,7 @@ static hggcError_t status = hggcSuccess;
 static int queries, clears;
 hggcError_t hggcPointerGetAttributes(hggcPointerAttributes *attrs, const void *) {
   ++queries;
+  attrs->device = 3;
 #if FLAGCX_HGGC_HAS_POINTER_TYPE
   attrs->type = memoryType;
 #else
@@ -1508,6 +3214,9 @@ int main() {
     memoryType = memory;
     assert(ppuAdaptorGetPointerType(&value, &type) == flagcxSuccess);
     assert(type == (memory == hggcMemoryTypeHost ? 0x1 : 0x2));
+    int device = 99;
+    assert(flagcxPpuAllocationInfo(&value, &type, &device) == flagcxSuccess);
+    assert(device == (memory == hggcMemoryTypeDevice ? 3 : -1));
   }
   status = hggcErrorInvalidValue;
   assert(ppuAdaptorGetPointerType(&value, &type) == flagcxSuccess && type == FLAGCX_PTR_HOST);

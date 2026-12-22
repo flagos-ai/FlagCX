@@ -1484,6 +1484,25 @@ fi
         builder.build_lib = str(self.directory / "wheel")
         return builder
 
+    def test_wheel_forwards_p2p_engine_selection(self):
+        commands = []
+        builder = self.wheel_builder("musa", commands.append)
+        lib = self.build / "lib/libflagcx.so"
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        lib.write_bytes(b"test library")
+        with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=""), contextlib.redirect_stdout(io.StringIO()):
+            for mode in (None, "0", "1"):
+                if mode is None:
+                    os.environ.pop("USE_SHARED_P2P_ENGINE", None)
+                else:
+                    os.environ["USE_SHARED_P2P_ENGINE"] = mode
+                builder.build_extensions()
+                self.assertIn("USE_SHARED_P2P_ENGINE=" + (mode or "1"), commands[-1])
+            os.environ["USE_SHARED_P2P_ENGINE"] = "invalid"
+            with self.assertRaisesRegex(RuntimeError, "USE_SHARED_P2P_ENGINE"):
+                builder.build_extensions()
+            self.assertEqual(len(commands), 3)
+
     def test_wheel_new_adaptors_reach_bitcode_and_canonical_verifier(self):
         for adaptor, platform in (("ascend", "ascend"), ("klx", "kunlunxin")):
             with self.subTest(adaptor=adaptor):

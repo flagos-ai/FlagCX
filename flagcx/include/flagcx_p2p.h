@@ -13,6 +13,7 @@
 #ifndef FLAGCX_P2P_H_
 #define FLAGCX_P2P_H_
 
+#include "flagcx.h"
 #include <atomic>
 #include <cstring>
 #include <stddef.h>
@@ -166,6 +167,20 @@ struct FlagcxP2pMd {
 FlagcxP2pEngine *flagcxP2pEngineCreate();
 
 /**
+ * Permanently stop local submissions on this shared engine or connection.
+ * Retry on flagcxInProgress. Success confirms retirement of transfers initiated
+ * locally in this scope. Use Test to check individual transfer results.
+ * Peers can still access registered memory. Before deregistering or freeing it,
+ * stop new accesses and confirm completion at every initiator.
+ * On a progress error keep handles and buffers alive. Stop issuing calls and
+ * join callers before Destroy. Only legacy Drain returns flagcxNotSupported.
+ * Shared Drain maps this progress error to flagcxUnhandledDeviceError and
+ * preserves the original transfer result for Test.
+ */
+extern "C" flagcxResult_t flagcxP2pEngineDrain(FlagcxP2pEngine *engine);
+extern "C" flagcxResult_t flagcxP2pEngineConnDrain(FlagcxP2pConn *conn);
+
+/**
  * Destroy the engine instance and free all resources.
  * @param engine        The engine instance to destroy.
  */
@@ -174,6 +189,7 @@ void flagcxP2pEngineDestroy(FlagcxP2pEngine *engine);
 /**
  * Stop accepting new data/RPC connections. Existing connections and their
  * notification/control traffic remain usable until engine destruction.
+ * The shared engine also supports new outbound connections after this call.
  * @param engine        The engine instance.
  */
 void flagcxP2pEngineStopAccept(FlagcxP2pEngine *engine);
@@ -501,6 +517,11 @@ int flagcxP2pEngineRecv(FlagcxP2pConn *conn, FlagcxP2pMr mr, void *data,
  * @return              True if the transfer has completed.
  */
 bool flagcxP2pEngineXferStatus(FlagcxP2pConn *conn, uint64_t transferId);
+
+// Query the linked engine, including from plugins built independently.
+// A shared transfer can itself fail with flagcxNotSupported, so its result
+// cannot be used to detect a legacy implementation of EngineTest.
+bool flagcxP2pEngineSupportsTransferResult();
 
 /**
  * Check completion and result of an asynchronous transfer.

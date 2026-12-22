@@ -683,6 +683,11 @@ TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
         << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata());
 
+  // A live connection must still register new buffers and refresh its peer
+  // table.
+  flagcxP2pEngineStopAccept(clientEngine);
+  flagcxP2pEngineStopAccept(serverEngine);
+
   constexpr size_t kBytes = 4096;
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
@@ -1223,6 +1228,32 @@ TEST_F(FlagcxP2pEngineReadTest,
     EXPECT_EQ(actualDestination[i], expectedDestination[i]);
   }
 }
+
+#if defined(USE_ACCL_BAREX) && defined(USE_SHARED_P2P_ENGINE)
+TEST_F(FlagcxP2pEngineReadTest,
+       SharedBarexRejectsWrongGpuBeforeAndAfterRegistration) {
+  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
+  if (!transport ||
+      (strcasecmp(transport, "accl") && strcasecmp(transport, "barex")))
+    GTEST_SKIP() << "Requires FLAGCX_P2P_TRANSPORT=barex";
+
+  constexpr size_t bytes = 4096;
+  ScopedAllocation buffer;
+  ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
+  buffer.configure(devHandle, kClientGpuIdx, clientStream, flagcxMemDevice);
+  ASSERT_EQ(buffer.allocDevice(devHandle, bytes, flagcxMemDevice, clientStream),
+            flagcxSuccess);
+  const auto addr = reinterpret_cast<uintptr_t>(buffer.get());
+  FlagcxP2pMr rejected = 0, accepted = 0;
+  ScopedMr guard;
+  ASSERT_EQ(flagcxP2pEngineReg(serverEngine, addr, bytes, rejected), -1);
+  EXPECT_EQ(rejected, 0u);
+  ASSERT_EQ(flagcxP2pEngineReg(clientEngine, addr, bytes, accepted), 0);
+  guard.set(clientEngine, accepted);
+  EXPECT_EQ(flagcxP2pEngineReg(serverEngine, addr, bytes, rejected), -1);
+  EXPECT_EQ(rejected, 0u);
+}
+#endif
 
 TEST_F(FlagcxP2pEngineReadTest, SharedBarexRefreshesPostHandshakeSegmentTable) {
 #if !defined(USE_ACCL_BAREX) || !defined(USE_SHARED_P2P_ENGINE)

@@ -1515,7 +1515,10 @@ flagcxResult_t cudaAdaptorGetLastError() {
   return err == cudaSuccess ? flagcxSuccess : flagcxSystemError;
 }
 
-flagcxResult_t cudaAdaptorGetPointerType(const void *ptr, int *ptrType) {
+flagcxResult_t flagcxCudaAllocationInfo(const void *ptr, int *ptrType,
+                                        int *device) {
+  if (device)
+    *device = -1;
   if (ptr == NULL || ptrType == NULL)
     return flagcxInvalidArgument;
 
@@ -1535,16 +1538,24 @@ flagcxResult_t cudaAdaptorGetPointerType(const void *ptr, int *ptrType) {
     return flagcxUnhandledDeviceError;
   }
 #if CUDART_VERSION >= 10000
+  if (device && attrs.type == cudaMemoryTypeDevice)
+    *device = attrs.device;
   *ptrType = (attrs.type == cudaMemoryTypeDevice ||
               attrs.type == cudaMemoryTypeManaged)
                  ? FLAGCX_PTR_CUDA
                  : FLAGCX_PTR_HOST;
 #else
+  if (device && attrs.memoryType == cudaMemoryTypeDevice && !attrs.isManaged)
+    *device = attrs.device;
   *ptrType = (attrs.memoryType == cudaMemoryTypeDevice || attrs.isManaged)
                  ? FLAGCX_PTR_CUDA
                  : FLAGCX_PTR_HOST;
 #endif
   return flagcxSuccess;
+}
+
+flagcxResult_t cudaAdaptorGetPointerType(const void *ptr, int *ptrType) {
+  return flagcxCudaAllocationInfo(ptr, ptrType, nullptr);
 }
 
 flagcxResult_t cudaAdaptorGetAddressRange(const void *ptr, void **base,

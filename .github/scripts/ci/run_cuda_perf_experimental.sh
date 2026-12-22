@@ -13,14 +13,14 @@ runner_bin="$project_root/test/unittest/runner/build/bin/runner_unirunner_experi
 mpi_runner="$project_root/.github/scripts/ci/run_mpi_with_timeout.sh"
 
 flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default USE_SHARED_P2P_ENGINE=1
 flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default USE_SHARED_P2P_ENGINE=1
 flagcx_ci_run build-tests cmake -S "$project_root/third-party/googletest" \
   -B "$project_root/third-party/googletest/build"
 flagcx_ci_run build-tests cmake --build "$project_root/third-party/googletest/build" --parallel "$(nproc)"
 flagcx_ci_run build-tests make -C "$project_root/test/unittest/runner" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default unirunner-experimental
+  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default USE_SHARED_P2P_ENGINE=1 unirunner-experimental
 
 source "$project_root/test/script/_gpu_check.sh"
 wait_for_gpu
@@ -98,19 +98,23 @@ FLAGCX_P2P_PERF_OP=write \
   "$mpi_runner" -np 2 --allow-run-as-root "$perf_bin/perf_p2p_engine" \
     -b 4K -e 64M -f 2 -n 10
 
-shared_project_build="$project_root/build-p2p-shared"
-shared_test_build="$project_root/test/perf/host_api/build-p2p-shared"
+FLAGCX_P2P_PERF_OP=read \
+  "$mpi_runner" -np 2 --allow-run-as-root "$perf_bin/perf_p2p_engine" \
+    -b 4K -e 64M -f 2 -n 10
+
+legacy_project_build="$project_root/build-p2p-legacy"
+legacy_test_build="$project_root/test/perf/host_api/build-p2p-legacy"
 flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
-  USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_project_build"
+  USE_SHARED_P2P_ENGINE=0 BUILDDIR="$legacy_project_build"
 flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" \
   USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
-  USE_SHARED_P2P_ENGINE=1 BUILDDIR="$shared_test_build" \
-  FLAGCX_LIB="$shared_project_build/lib" \
-  "$shared_test_build/bin/perf_p2p_engine"
+  USE_SHARED_P2P_ENGINE=0 BUILDDIR="$legacy_test_build" \
+  FLAGCX_LIB="$legacy_project_build/lib" \
+  "$legacy_test_build/bin/perf_p2p_engine"
 
-LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH" \
-  FLAGCX_P2P_PERF_OP=read \
+LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
+  FLAGCX_P2P_PERF_OP=write \
   "$mpi_runner" -np 2 --allow-run-as-root \
-    "$shared_test_build/bin/perf_p2p_engine" \
+    "$legacy_test_build/bin/perf_p2p_engine" \
     -b 4K -e 64M -f 2 -n 10

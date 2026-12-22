@@ -37,7 +37,10 @@ flagcxMemAllocRegistry::insert(const flagcxMemAllocationInfo &info) {
       return flagcxInvalidUsage;
   }
   try {
-    allocations_.emplace(base, info);
+    auto &stored = allocations_.emplace(base, info).first->second;
+    // A failed backend free restores the same allocation, including its ID.
+    if (!stored.allocationId)
+      stored.allocationId = nextAllocationId_++;
   } catch (const std::bad_alloc &) {
     return flagcxSystemError;
   }

@@ -116,7 +116,8 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                 with self.subTest(platform=platform, controls=controls):
                     completed, calls, project = self.run_matrix(platform, **controls)
                     self.assertEqual(completed.returncode, 0, completed.stderr)
-                    self.assertEqual(len(calls), 20 if platform == "cuda" else 9)
+                    if platform != "cuda":
+                        self.assertEqual(len(calls), 9)
                     common = calls[:9]
                     self.assertEqual([call["env"].get("FLAGCX_UNIRUNNER_ALGO") for call in common],
                                      ["9", "11", None, "8", "2", "2", "4", "7", "6"])
@@ -158,8 +159,11 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                         self.assertEqual([Path(c["command"][0]).name for c in calls[9:]], [
                             "perf_allreduce", "perf_sendrecv", "perf_sendrecv", "perf_alltoall", "perf_alltoall",
                             "perf_put", "perf_get", "perf_allreduce_intranode", "perf_internode_onesided",
-                            "perf_p2p_engine", "perf_p2p_engine"])
-                        self.assertEqual([c["perf_op"] for c in calls[-2:]], ["write", "read"])
+                            "perf_p2p_engine", "perf_p2p_engine", "perf_p2p_engine"])
+                        self.assertEqual(
+                            [(Path(c["command"][0]).parts[-3], c["perf_op"]) for c in calls[-3:]],
+                            [("build", "write"), ("build", "read"), ("build-p2p-legacy", "write")],
+                        )
                     elif platform == "ppu":
                         self.assertEqual(common[0]["env"]["FLAGCX_P2P_TRANSPORT"], "accl")
                         self.assertEqual(common[0]["env"]["FLAGCX_CI_EXPECT_NET_ADAPTOR"], "BAREX")

@@ -40,5 +40,8 @@ $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS)
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $< $(COMMON_SRCS) $(ALL_INCLUDES) $(ALL_LINK)
 
+include ../../p2p_mode.mk
+$(BINDIR)/perf_p2p_engine: $(P2P_MODE_FILE)
+
 clean:
 	@rm -rf $(BUILDDIR)

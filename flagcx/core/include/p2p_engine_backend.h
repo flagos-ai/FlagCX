@@ -16,6 +16,8 @@ struct flagcxP2pNetBackendContext {
   void *sendComm = NULL;
   std::mutex *progressMutex = NULL;
   int write = 0;
+  // Once an IB test consumes a request, retry only the communicator fence.
+  flagcxResult_t fenceError = flagcxSuccess;
   flagcxResult_t (*quiesce)(void *sendComm) = NULL;
 };
 

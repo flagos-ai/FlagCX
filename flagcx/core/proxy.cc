@@ -179,6 +179,10 @@ static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
       return result;
     event = NULL;
   }
+  // Later requests may drive channel teardown needed by an earlier one.
+  // Visit each slot once and report errors before declaring retirement.
+  flagcxResult_t firstError = flagcxSuccess;
+  bool pending = false;
   for (auto &sub : args->subs) {
     for (auto &request : sub.requests) {
       if (request == NULL || request == (void *)0x1)
@@ -195,12 +199,17 @@ static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
       flagcxResult_t result = net->test(request, &done, &sizes);
       if (done)
         request = NULL;
-      if (result != flagcxSuccess)
-        return result;
-      if (!done)
-        return flagcxInProgress;
+      if (result != flagcxSuccess && result != flagcxInProgress &&
+          firstError == flagcxSuccess)
+        firstError = result;
+      if (!done || result == flagcxInProgress)
+        pending = true;
     }
   }
+  if (firstError != flagcxSuccess)
+    return firstError;
+  if (pending)
+    return flagcxInProgress;
   *retired = 1;
   return flagcxSuccess;
 }
@@ -276,6 +285,28 @@ static flagcxResult_t proxyServiceCompleteOp(struct flagcxProxyLocalPeer *peer,
   int retired = 0;
   flagcxResult_t retirement =
       proxyRetireAccepted(op->connection, &op->args, &retired);
+  // Unpublished connects belong to the send handle or the receive
+  // listener. Keep the operation linked until rollback succeeds.
+  auto *connection = op->connection;
+  if (retired && op->type == flagcxProxyMsgConnect && connection &&
+      connection->transport == TRANSPORT_NET &&
+      connection->transportResources) {
+    if (connection->send) {
+      auto *resources =
+          static_cast<sendNetResources *>(connection->transportResources);
+      auto *net = resources->netAdaptor;
+      if (!resources->netSendComm && op->reqBuff && net && net->resetConnect)
+        retirement = net->resetConnect(op->reqBuff);
+    } else {
+      auto *resources =
+          static_cast<recvNetResources *>(connection->transportResources);
+      auto *net = resources->netAdaptor;
+      if (!resources->netRecvComm && resources->netListenComm && net &&
+          net->resetListenAccept)
+        retirement = net->resetListenAccept(resources->netListenComm);
+    }
+    retired = retirement == flagcxSuccess;
+  }
   if (result == flagcxSuccess && !retired) {
     if (retirement == flagcxSuccess || retirement == flagcxInProgress)
       return flagcxInProgress;

@@ -275,6 +275,24 @@ TEST_F(P2pEngineRpcTransportTest, ConnectAcceptBasic) {
   EXPECT_NE(serverConn, nullptr);
 }
 
+#ifdef USE_SHARED_P2P_ENGINE
+TEST_F(P2pEngineRpcTransportTest, OutboundAfterStopAccept) {
+  // Race the initial shutdown with the outbound handshake, then verify
+  // another handshake after the inbound listeners have all been closed.
+  auto stop = std::async(std::launch::async,
+                         [this] { flagcxP2pEngineStopAccept(clientEngine); });
+  ASSERT_TRUE(connectViaBsPort());
+  stop.get();
+  flagcxP2pEngineConnDestroy(clientConn);
+  clientConn = nullptr;
+  flagcxP2pEngineConnDestroy(serverConn);
+  serverConn = nullptr;
+  flagcxP2pEngineStopAccept(clientEngine);
+  EXPECT_EQ(flagcxP2pEngineStartRpcServer(clientEngine), -1);
+  ASSERT_TRUE(connectViaBsPort());
+}
+#endif
+
 TEST_F(P2pEngineRpcTransportTest, RejectsOtherEnginePrefaceAndAcceptsNextPeer) {
 #if defined(USE_ACCL_BAREX) && !defined(USE_SHARED_P2P_ENGINE)
   const char *selectedTransport = std::getenv("FLAGCX_P2P_TRANSPORT");
@@ -380,6 +398,14 @@ TEST_F(P2pEngineRpcTransportTest, AllZeroBatchWriteIsNoop) {
   EXPECT_EQ(flagcxP2pRpcBatchWriteSync(clientConn, 2, src, dst, sizes), 0);
 }
 
+TEST(P2pEngineTest, ReportsLinkedEngineTransferResultSupport) {
+#ifdef USE_SHARED_P2P_ENGINE
+  EXPECT_TRUE(flagcxP2pEngineSupportsTransferResult());
+#else
+  EXPECT_FALSE(flagcxP2pEngineSupportsTransferResult());
+#endif
+}
+
 TEST_F(P2pEngineRpcTransportTest, EngineTestHandlesNoopAndUnknownId) {
   ASSERT_TRUE(connectViaBsPort());
   int done = 0;
@@ -431,7 +457,13 @@ TEST_F(P2pEngineRpcTest, AcceptAfterStopReturnsNull) {
   flagcxP2pEngineStopAccept(serverEngine);
   char ipBuf[256] = {};
   int remoteGpuIdx = -1;
-  // After StopAccept, engine->bsListenState is NULL, should return NULL
+#ifdef USE_SHARED_P2P_ENGINE
+  EXPECT_EQ(flagcxP2pEngineStartRpcServer(serverEngine), -1);
+  EXPECT_EQ(flagcxP2pEngineGetRpcPort(serverEngine), -1);
+  char *metadata = nullptr;
+  EXPECT_EQ(flagcxP2pEngineGetMetadata(serverEngine, &metadata), -1);
+  EXPECT_EQ(metadata, nullptr);
+#endif
   FlagcxP2pConn *conn =
       flagcxP2pEngineAccept(serverEngine, ipBuf, sizeof(ipBuf), &remoteGpuIdx);
   EXPECT_EQ(conn, nullptr);
@@ -559,6 +591,25 @@ TEST_F(P2pEngineRpcTransportTest,
   FAIL() << "notification was not delivered after StopAccept";
 }
 
+#ifdef USE_SHARED_P2P_ENGINE
+TEST_F(P2pEngineRpcTest, StopDrainsDirectAndRpcAccepts) {
+  ASSERT_EQ(flagcxP2pEngineStartRpcServer(serverEngine), 0);
+  auto accept = std::async(std::launch::async, [&] {
+    char ip[256] = {};
+    int gpu = -1;
+    return flagcxP2pEngineAccept(serverEngine, ip, sizeof(ip), &gpu);
+  });
+  EXPECT_EQ(accept.wait_for(std::chrono::milliseconds(30)),
+            std::future_status::timeout);
+  flagcxP2pEngineStopAccept(serverEngine);
+  flagcxP2pEngineStopAccept(serverEngine);
+  ASSERT_EQ(accept.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_EQ(accept.get(), nullptr);
+  EXPECT_EQ(flagcxP2pEngineStartRpcServer(serverEngine), -1);
+}
+
+#endif
 TEST_F(P2pEngineRpcTest, StopAcceptThenDestroy) {
   flagcxP2pEngineStopAccept(serverEngine);
   flagcxP2pEngineDestroy(serverEngine);

@@ -92,6 +92,9 @@ flagcxP2pTransferInit(struct flagcxP2pTransfer *transfer,
                       uint32_t maxInFlight, uint32_t maxPostBatch,
                       uint64_t groupId, uint64_t generation);
 
+// Fail only queued work. Accepted requests still require provider completion.
+void flagcxP2pTransferStopPosting(struct flagcxP2pTransfer *transfer);
+
 // Poll accepted requests and submit another prefix when credits are available.
 // Transport backpressure is retained as queued work, not reported as failure.
 flagcxResult_t

@@ -339,7 +339,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('flagcx_ci_report_skipped_suite "$suite"', env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS", env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS=1", env_script)
-        self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", env_script)
+        self.assertIn("FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", env_script)
         self.assertIn('[[ ! -f "$CCL_HOME/include/xshmem/xshmem.h" ]]', env_script)
         self.assertNotIn('"$suite" == kernel', env_script)
         self.assertIn('phase rma gdr-visibility', runner)
@@ -1046,7 +1046,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("device_api_traits_build: $(BINDIR)/test_device_api_traits", kernel_makefile)
         self.assertIn("@$(BINDIR)/test_device_api_traits", kernel_makefile)
 
-    def test_ascend_p2p_write_runs_in_default_and_shared_engines(self):
+    def test_ascend_p2p_write_runs_in_shared_and_legacy_engines(self):
         unit_runner = (
             REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
         ).read_text()
@@ -1057,10 +1057,11 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         p2p_case = p2p_case[: p2p_case.index("    rma)")]
 
         self.assertNotIn("p2p_write_unsupported", p2p_case)
-        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p unit tests"', p2p_case)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests"', p2p_case)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p shared-engine WRITE MPI tests"', p2p_case)
-        self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", ascend_env)
+        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p legacy-engine unit tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine WRITE MPI tests"', p2p_case)
+        self.assertIn("FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", ascend_env)
         self.assertIn("FLAGCX_CI_ENABLE_IBUC=1", ascend_env)
         self.assertNotIn("FLAGCX_CI_GPU_MR_POLICY=", ascend_env)
 
@@ -1536,6 +1537,54 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ppu_handler,
         )
 
+    def test_cuda_perf_pins_engine_independently_of_runner_environment(self):
+        script = REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci = root / ".github/scripts/ci"
+            ci.mkdir(parents=True)
+            (root / "test/script").mkdir(parents=True)
+            (root / "test/script/_gpu_check.sh").write_text("wait_for_gpu() { :; }\n")
+            (ci / "run_unirunner_perf_experimental.sh").touch()
+            (ci / "timeouts.sh").write_text("""
+FLAGCX_CI_PERF_TIMEOUT=1
+FLAGCX_CI_NODE1_MPI_ARGS=(--host node1)
+FLAGCX_CI_NODE2_MPI_ARGS=(--host node2)
+nproc() { echo 1; }
+flagcx_ci_run() {
+  if [[ $2 == make ]]; then
+    for arg in "$@"; do
+      if [[ $arg == USE_SHARED_P2P_ENGINE=* ]]; then echo "$arg"; fi
+    done
+  fi
+}
+""")
+            mpi = ci / "run_mpi_with_timeout.sh"
+            mpi.write_text("""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ $arg == */perf_p2p_engine ]]; then
+    echo "$FLAGCX_P2P_PERF_OP ${LD_LIBRARY_PATH%%:*} $arg"
+  fi
+done
+""")
+            mpi.chmod(0o755)
+            shared = f"{root}/test/perf/host_api/build/bin/perf_p2p_engine"
+            legacy = shared.replace("/build/", "/build-p2p-legacy/")
+            for mode in (None, "0", "1"):
+                with self.subTest(inherited=mode):
+                    env = dict(os.environ, GITHUB_WORKSPACE=tmp, MPI_HOME=tmp)
+                    env.pop("USE_SHARED_P2P_ENGINE", None)
+                    if mode is not None:
+                        env["USE_SHARED_P2P_ENGINE"] = mode
+                    lines = subprocess.check_output(["bash", script], env=env, text=True)
+                    self.assertEqual(lines.splitlines(), [
+                        *["USE_SHARED_P2P_ENGINE=1"] * 3,
+                        f"write {root}/build/lib {shared}",
+                        f"read {root}/build/lib {shared}",
+                        *["USE_SHARED_P2P_ENGINE=0"] * 2,
+                        f"write {root}/build-p2p-legacy/lib {legacy}",
+                    ])
+
     def test_experimental_p2p_perf_keeps_write_and_runs_shared_read(self):
         perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
         experimental_perf = (
@@ -1549,13 +1598,13 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('"$device_api_bin/perf_allreduce_intranode"', experimental_perf)
         self.assertIn('"$device_api_bin/perf_internode_onesided"', experimental_perf)
         self.assertIn("FLAGCX_P2P_PERF_OP=write", experimental_perf)
-        self.assertIn("USE_SHARED_P2P_ENGINE=1", experimental_perf)
-        self.assertIn('FLAGCX_LIB="$shared_project_build/lib"', experimental_perf)
+        self.assertIn("USE_SHARED_P2P_ENGINE=0", experimental_perf)
+        self.assertIn('FLAGCX_LIB="$legacy_project_build/lib"', experimental_perf)
         self.assertIn("FLAGCX_P2P_PERF_OP=read", experimental_perf)
         self.assertIn("run_mpi_with_timeout.sh", experimental_perf)
         self.assertNotIn("mpirun ", experimental_perf)
-        self.assertIn('"$shared_test_build/bin/perf_p2p_engine"', experimental_perf)
-        self.assertIn('LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH"', experimental_perf)
+        self.assertIn('"$legacy_test_build/bin/perf_p2p_engine"', experimental_perf)
+        self.assertIn('LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH"', experimental_perf)
         self.assertNotIn("FLAGCX_GDR_READ_REQUIRES_FLUSH=0", experimental_perf)
 
     def test_rma_visibility_conformance_covers_supported_routes_and_policies(self):
@@ -2657,6 +2706,114 @@ run_suite
         self.assertIn('FLAGCX_CI_PXN_RANKS_PER_NODE="$FLAGCX_CI_NODE_NP"', ppu_forced_net)
         self.assertIn("FLAGCX_CI_EXPECT_PXN=1", ppu_forced_net)
 
+    def test_p2p_lifecycle_seed_sequence_and_override(self):
+        source = (REPO_ROOT / "test/unittest/p2p/Makefile").read_text()
+        start = source.index("run-lifecycle: $(LIFECYCLE_TARGET)")
+        recipe = source[start:source.index("\n\nendif", start)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Run the production recipe with a stand-in for GNU timeout.
+            timeout = root / "timeout"
+            timeout.write_text("""#!/bin/sh
+if [ "$1" = "--kill-after=5s" ]; then
+  echo "observed $FLAGCX_MR_SORTED_LOOKUP $FLAGCX_TEST_SEED"
+fi
+""")
+            timeout.chmod(0o755)
+            (root / "mock").touch()
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}")
+            env.pop("FLAGCX_TEST_SEED", None)
+            for override, expected in ((None, [1, 2, 3]), ("37", [37] * 3)):
+                with self.subTest(override=override):
+                    if override:
+                        env["FLAGCX_TEST_SEED"] = override
+                    result = subprocess.run(
+                        ["make", "-f", "-", "run-lifecycle", "LIFECYCLE_TARGET=mock",
+                         "USE_SHARED_P2P_ENGINE=1", "FLAGCX_LIFECYCLE_REPEAT=3"],
+                        cwd=root, env=env, input=recipe + "\n", check=True,
+                        text=True, capture_output=True)
+                    lines = result.stdout.splitlines()
+                    self.assertEqual([s for s in lines if s.startswith("observed ")],
+                                     [f"observed {mode} {seed}" for mode in (0, 1)
+                                      for seed in expected])
+                    self.assertEqual([int(s.split("seed=")[1]) for s in lines
+                                      if s.startswith("P2P lifecycle ")], expected * 2)
+
+    def test_p2p_lifecycle_runs_shared_only_and_preserves_failures(self):
+        for platform in ("cuda", "mthreads"):
+            env = (REPO_ROOT / f".github/scripts/set_env/{platform}.sh").read_text()
+            self.assertIn("FLAGCX_CI_P2P_LIFECYCLE=1", env)
+        launcher = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
+        self.assertIn('--env GITHUB_EVENT_NAME=', launcher)
+        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        run = source[source.index("run_suite() {"):
+                     source.index("\nrun_supplemental_unit_tests() {")]
+        script = run + r"""
+set -eu
+PROJECT_ROOT=/project
+SUITE=p2p
+SET_ENV_SCRIPT=cuda.sh
+TEST_RUNNER=mock_runner
+MPI_RUNNER=true
+LD_LIBRARY_PATH=/project/build/lib
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
+FLAGCX_CI_P2P_LABEL=shared
+FLAGCX_CI_TEST_MAKE_ARGS=(USE_NVIDIA=1 USE_SHARED_P2P_ENGINE=1)
+FLAGCX_CI_P2P_TEST_ARGS=(USE_NVIDIA=1)
+FLAGCX_CI_P2P_PROJECT_ARGS=(USE_NVIDIA=1)
+flagcx_ci_run() {
+  if [[ "$*" == *build-p2p-ibuc* ]]; then
+    echo "$*"
+    [[ "$FAIL_LABEL" != build ]]
+  fi
+}
+flagcx_ci_phase_supported() { return 0; }
+make() { return 0; }
+nproc() { echo 2; }
+mock_runner() {
+  if [[ "$4" == run-lifecycle ]]; then
+    echo "$FLAGCX_LIFECYCLE_REPEAT $FLAGCX_CI_TEST_TIMEOUT $LD_LIBRARY_PATH $*"
+    [[ "$FLAGCX_CI_TEST_LABEL" != "$FAIL_LABEL" ]]
+  else
+    return 0
+  fi
+}
+run_suite
+"""
+        for event, repeat in (("pull_request", 1), ("schedule", 100)):
+            for fail in ("", "shared"):
+                with self.subTest(event=event, fail=fail):
+                    result = subprocess.run(
+                        ["bash", "-c", script], text=True, capture_output=True,
+                        env=dict(os.environ, GITHUB_EVENT_NAME=event,
+                                 FLAGCX_CI_P2P_LIFECYCLE="1", FLAGCX_CI_ENABLE_IBUC="0",
+                                 FLAGCX_CI_TEST_TIMEOUT="3m",
+                                 FLAGCX_CI_SUITE_TEST_BUDGET="17m",
+                                 FAIL_LABEL=f"p2p {fail}-engine lifecycle"))
+                    self.assertEqual(result.returncode, int(bool(fail)), result.stderr)
+                    lines = result.stdout.splitlines()
+                    self.assertEqual(len(lines), 1, result.stdout)
+                    timeout = "17m" if repeat > 1 else "3m"
+                    self.assertTrue(lines[0].startswith(f"{repeat} {timeout} /project/build/lib "))
+                    self.assertIn("USE_SHARED_P2P_ENGINE=1", lines[0])
+
+        for failure in ("", "build", "p2p shared-engine lifecycle"):
+            with self.subTest(ibuc=True, failure=failure):
+                result = subprocess.run(
+                    ["bash", "-c", script], text=True, capture_output=True,
+                    env=dict(os.environ, FLAGCX_CI_P2P_LIFECYCLE="1",
+                             FLAGCX_CI_ENABLE_IBUC="1", FAIL_LABEL=failure))
+                self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 1 if failure == "build" else 2)
+                self.assertIn("USE_SHARED_P2P_ENGINE=1 USE_IBUC=1", lines[0])
+                self.assertIn("BUILDDIR=/project/build-p2p-ibuc", lines[0])
+                if failure != "build":
+                    self.assertIn("/project/build-p2p-ibuc/lib:/project/build/lib", lines[1])
+                    self.assertIn("USE_SHARED_P2P_ENGINE=1 USE_IBUC=1", lines[1])
+                    self.assertIn("FLAGCX_LIB=/project/build-p2p-ibuc/lib", lines[1])
+                    self.assertIn("BUILDDIR=/project/test/unittest/p2p/build-p2p-ibuc", lines[1])
+
     def test_p2p_ci_runs_write_only_engine_coverage(self):
         unit_runner = (
             REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
@@ -2674,7 +2831,7 @@ run_suite
         p2p_runner = p2p_runner[: p2p_runner.index("    rma)")]
 
         self.assertNotIn("read_diagnostic_filter", p2p_runner)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests"', p2p_runner)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests"', p2p_runner)
         self.assertIn('make -C "$suite_dir" run-mpi', p2p_runner)
         self.assertIn("test_p2p_engine_read.cpp", p2p_makefile)
         self.assertIn("test_p2p_gpu_read.cpp", p2p_makefile)
@@ -2693,17 +2850,17 @@ run_suite
         for platform, platform_env in platform_envs.items():
             with self.subTest(platform=platform):
                 self.assertIn(
-                    "FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", platform_env
+                    "FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", platform_env
                 )
-        self.assertIn("USE_SHARED_P2P_ENGINE=1", p2p_runner)
-        self.assertIn('build-p2p-shared', p2p_runner)
-        self.assertIn('FLAGCX_LIB="$shared_project_build/lib"', p2p_runner)
+        self.assertIn("USE_SHARED_P2P_ENGINE=0", p2p_runner)
+        self.assertIn('build-p2p-legacy', p2p_runner)
+        self.assertIn('FLAGCX_LIB="$legacy_project_build/lib"', p2p_runner)
         self.assertIn(
-            'LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH"',
+            'LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH"',
             p2p_runner,
         )
-        self.assertIn('shared_status != 0', p2p_runner)
-        self.assertIn('shared_mpi_status != 0', p2p_runner)
+        self.assertIn('legacy_status != 0', p2p_runner)
+        self.assertIn('legacy_mpi_status != 0', p2p_runner)
 
         test_make = (REPO_ROOT / "test/make.inc").read_text()
         read_tests = (
@@ -2727,23 +2884,30 @@ run_suite
         self.assertIn('getenv("FLAGCX_IB_QPS_PER_CONNECTION")', engine)
         self.assertIn("flagcxIbConnectionQpsPerConn", ibrc)
         self.assertIn("flagcxIbConnectionMtuCap", ibrc)
-        self.assertIn("drainAndCleanupIpcXfer", engine)
-        self.assertIn("deviceAdaptor->streamSynchronize(xfer->stream)", engine)
+        ipc = (REPO_ROOT / "flagcx/core/include/p2p_ipc_cleanup.h").read_text()
+        self.assertIn("flagcxP2pIpcRollback<FlagcxP2pXfer> rollback(", engine)
+        self.assertLess(engine.index("submitIpcCopies("),
+                        engine.index("rollback.published()"))
+        self.assertLess(engine.index("flagcxP2pOpenIpcMapping("),
+                        engine.index("rollback.copyStarted()"))
+        self.assertLess(ipc.index("openedIpcPtrs.push_back(nullptr)"),
+                        ipc.index("deviceAdaptor->ipcMemHandleOpen("))
+        self.assertLess(engine.index("eventRecord("), engine.index("rollback.tailRecorded()"))
+        self.assertIn("deviceAdaptor->streamSynchronize(xfer->stream)", ipc)
         self.assertIn('"P2P_CONNECT_TIMEOUT"', engine)
-        self.assertIn("std::chrono::steady_clock::now() >= deadline", engine)
+        self.assertIn("bootstrapP2pConnectTimed(", engine)
+        self.assertIn("bootstrapP2pAcceptTimed(", engine)
+        self.assertIn("!bootstrapP2pRemainingMs(handshake)", engine)
+        bootstrap = (REPO_ROOT / "flagcx/service/bootstrap.cc").read_text()
+        self.assertIn("std::chrono::steady_clock::now()", bootstrap)
+        self.assertIn("deadline - bootstrapNowMs()", bootstrap)
         self.assertIn("stopWithAccept &&", engine)
-        self.assertEqual(engine.count("const flagcxResult_t setDeviceResult ="), 2)
-        self.assertIn("if (setDeviceResult != flagcxSuccess)", engine)
         self.assertIn("connect notification channel failed", engine)
         self.assertIn("accept notification channel failed", engine)
         self.assertIn("notification listener initialization failed", engine)
         self.assertIn("bootstrap listener initialization failed", engine)
         self.assertGreaterEqual(
             engine.count("connectNotifSocket(conn,"), 2
-        )
-        self.assertLess(
-            engine.index("Acquire every mapping before queueing"),
-            engine.index("bool usedAsync = false"),
         )
 
     def test_runner_converges_async_errors_and_stops_new_communicators(self):

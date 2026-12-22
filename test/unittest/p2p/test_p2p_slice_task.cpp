@@ -107,6 +107,9 @@ TEST(P2pPublicContractTest, EngineTestRejectsNullArguments) {
 TEST(P2pPublicContractTest, LegacyEngineTestStubsReportUnsupported) {
   for (uint32_t kind : {FLAGCX_P2P_KIND_IBRC, FLAGCX_P2P_KIND_ACCL}) {
     auto *conn = reinterpret_cast<FlagcxP2pConn *>(&kind);
+    EXPECT_EQ(flagcxP2pEngineConnDrain(conn), flagcxNotSupported);
+    EXPECT_EQ(flagcxP2pEngineDrain(reinterpret_cast<FlagcxP2pEngine *>(&kind)),
+              flagcxNotSupported);
     int done = 0;
     EXPECT_EQ(flagcxP2pEngineTest(conn, 1, &done), flagcxNotSupported);
     EXPECT_EQ(done, 1);

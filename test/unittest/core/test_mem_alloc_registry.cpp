@@ -37,6 +37,27 @@ TEST(MemAllocRegistry, PreservesNativeAllocationProvenance) {
   EXPECT_FALSE(found.isVmm);
 }
 
+TEST(MemAllocRegistry, ReuseAndRestoreAllocationIdentity) {
+  flagcxMemAllocRegistry registry;
+  auto entry =
+      allocation(0x10000, 4096, flagcxMemCCL, flagcxMemAllocBackendNative);
+  entry.devicePlusOne = 2;
+  flagcxMemAllocationInfo found{};
+  ASSERT_EQ(registry.insert(entry), flagcxSuccess);
+  ASSERT_EQ(registry.findRange(addr(0x10020), 1, &found), flagcxSuccess);
+  const auto first = found.allocationId;
+  EXPECT_NE(first, 0u);
+  EXPECT_EQ(found.devicePlusOne, 2);
+  ASSERT_EQ(registry.erase(entry.base), flagcxSuccess);
+  ASSERT_EQ(registry.insert(found), flagcxSuccess);
+  ASSERT_EQ(registry.findExact(entry.base, &found), flagcxSuccess);
+  EXPECT_EQ(found.allocationId, first);
+  ASSERT_EQ(registry.erase(entry.base), flagcxSuccess);
+  ASSERT_EQ(registry.insert(entry), flagcxSuccess);
+  ASSERT_EQ(registry.findExact(entry.base, &found), flagcxSuccess);
+  EXPECT_NE(found.allocationId, first);
+}
+
 TEST(MemAllocRegistry, PreservesVmmAllocationProvenance) {
   flagcxMemAllocRegistry registry;
   const flagcxMemAllocationInfo entry = allocation(

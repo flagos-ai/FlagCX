@@ -29,6 +29,7 @@ struct BackendMock {
   std::vector<void *> srcMrs;
   std::vector<void *> dstMrs;
   int failAt = -1;
+  int throwAt = -1;
   flagcxResult_t failure = flagcxInProgress;
   int puts = 0;
   int gets = 0;
@@ -48,6 +49,8 @@ flagcxResult_t recordPost(bool write, uint64_t srcOff, uint64_t dstOff,
   if (gMock == nullptr || request == nullptr)
     return flagcxInvalidArgument;
   const int index = gMock->puts + gMock->gets;
+  if (index == gMock->throwAt)
+    throw std::bad_alloc();
   if (index == gMock->failAt)
     return gMock->failure;
   flagcxNetSubmitContext context = {};
@@ -138,6 +141,31 @@ TEST_F(BackendFixture, TerminalIbErrorWaitsForNativeQuiescence) {
   mock.quiesceResult = flagcxSuccess;
   EXPECT_EQ(backend.test(backend.context, &request, &done), flagcxRemoteError);
   EXPECT_EQ(done, 1);
+  EXPECT_EQ(mock.quiesceCalls, 2);
+}
+
+TEST_F(BackendFixture, ThrowAfterDoneRetriesOnlyTheFence) {
+  flagcxP2pNetBackendContext context;
+  flagcxP2pTransferBackend backend;
+  adaptor.test = [](void *request, int *done, int *) -> flagcxResult_t {
+    ++static_cast<BackendRequest *>(request)->done;
+    *done = 1;
+    throw std::bad_alloc();
+  };
+  ASSERT_EQ(flagcxP2pNetBackendInit(&context, &adaptor, &comm, &progressMutex,
+                                    0, &backend, mockQuiesce),
+            flagcxSuccess);
+  BackendRequest request;
+  int done = 0;
+  mock.quiesceResult = flagcxSystemError;
+  EXPECT_EQ(backend.test(backend.context, &request, &done),
+            flagcxInternalError);
+  EXPECT_EQ(done, 0);
+  mock.quiesceResult = flagcxSuccess;
+  EXPECT_EQ(backend.test(backend.context, &request, &done),
+            flagcxInternalError);
+  EXPECT_EQ(done, 1);
+  EXPECT_EQ(request.done, 1);
   EXPECT_EQ(mock.quiesceCalls, 2);
 }
 
@@ -261,4 +289,35 @@ TEST_F(BackendFixture, SerializesConcurrentProgressOnOneCommunicator) {
   for (std::thread &thread : threads)
     thread.join();
   EXPECT_EQ(mock.maxActiveTests.load(), 1);
+}
+
+TEST_F(BackendFixture, ThrowOnSecondPostPreservesFirstRequest) {
+  flagcxP2pNetBackendContext context;
+  flagcxP2pTransferBackend backend;
+  ASSERT_EQ(flagcxP2pNetBackendInit(&context, &adaptor, &comm, &progressMutex,
+                                    1, &backend),
+            flagcxSuccess);
+  mock.throwAt = 1;
+  flagcxP2pTransferOp ops[2]{};
+  for (auto &op : ops) {
+    op.size = 64;
+    op.srcMr = &srcMr;
+    op.dstMr = &dstMr;
+  }
+  flagcxP2pTransfer transfer;
+  ASSERT_EQ(flagcxP2pTransferInit(&transfer, &backend, ops, 2, 2, 2, 1, 0),
+            flagcxSuccess);
+  flagcxP2pTransferStatus status{};
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  ASSERT_EQ(status.submitted, 1u);
+  EXPECT_EQ(status.inFlight, 1u);
+  EXPECT_EQ(status.result, flagcxInternalError);
+  EXPECT_FALSE(status.done);
+  EXPECT_EQ(flagcxP2pTransferReset(&transfer), flagcxInProgress);
+  mock.requests.front().done = 1;
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  EXPECT_TRUE(status.done);
+  EXPECT_EQ(status.inFlight, 0u);
+  EXPECT_EQ(status.result, flagcxInternalError);
+  EXPECT_EQ(flagcxP2pTransferReset(&transfer), flagcxSuccess);
 }

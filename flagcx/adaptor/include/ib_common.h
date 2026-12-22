@@ -754,6 +754,19 @@ struct flagcxIbEngineConnectionConfig {
 flagcxResult_t flagcxIbEngineSetConnectionConfig(
     const struct flagcxIbEngineConnectionConfig *config);
 void flagcxIbEngineClearConnectionConfig(void);
+// Shared P2P uses the zero-filled tail of the fixed v5 listen frame. The
+// ordinary net adaptor still accepts a buffer of just sizeof(flagcxIbHandle).
+struct flagcxIbEngineGeometry {
+  uint32_t version;
+  uint32_t ports;
+  uint32_t qpsPerPort;
+  uint32_t split;
+};
+constexpr size_t flagcxIbEngineGeometryOffset =
+    FLAGCX_NET_HANDLE_MAXSIZE - sizeof(flagcxIbEngineGeometry);
+flagcxResult_t flagcxIbEngineOffer(int dev, void *frame);
+flagcxResult_t flagcxIbEngineNegotiate(int dev, const void *frame);
+
 typedef flagcxResult_t (*flagcxIbDeregMrCallback)(flagcxIbNetCommDevBase *base,
                                                   ibv_mr *mhandle);
 flagcxResult_t flagcxIbDeregMrWithCallback(void *comm, void *mhandle,

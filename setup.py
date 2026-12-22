@@ -137,7 +137,11 @@ if BuildExtension is not None:
             build_dir = os.path.join(ROOT_DIR, "build")
             lib_dir = os.path.join(build_dir, "lib")
 
+            p2p_engine = os.environ.get("USE_SHARED_P2P_ENGINE", "1")
+            if p2p_engine not in ("0", "1"):
+                raise RuntimeError("USE_SHARED_P2P_ENGINE must be 0 or 1")
             make_args = [
+                f"USE_SHARED_P2P_ENGINE={p2p_engine}",
                 f"BUILDDIR={build_dir}",
                 f"{adaptor_make_flag}=1",
                 f"JSON_INCLUDE_DIR={JSON_INCLUDE_DIR}",

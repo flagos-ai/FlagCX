@@ -290,6 +290,32 @@ TEST_P(ProxyRetirement, NativeRequestMustRetireBeforeSuccessorCanProgress) {
   EXPECT_EQ(request.queries, queries);
 }
 
+TEST_P(ProxyRetirement, PendingSlotDoesNotHideLaterErrorOrCompletion) {
+  connection.transport = TRANSPORT_NET;
+  connection.transportResources = GetParam()
+                                      ? static_cast<void *>(&sendResources)
+                                      : static_cast<void *>(&recvResources);
+  auto *op = enqueue(first);
+  Request failed{1, 0, flagcxRemoteError};
+  Request completed{1, 0, flagcxSuccess};
+  op->args.subs[0].requests[0] = &request;
+  op->args.subs[1].requests[0] = &failed;
+  op->args.subs[2].requests[0] = &completed;
+  progress();
+  EXPECT_EQ(state->asyncResult, flagcxRemoteError);
+  EXPECT_GT(request.queries, 0);
+  EXPECT_EQ(failed.queries, 1);
+  EXPECT_EQ(completed.queries, 1);
+  EXPECT_EQ(op->args.subs[1].requests[0], nullptr);
+  EXPECT_EQ(op->args.subs[2].requests[0], nullptr);
+  request.done = 1;
+  first.original = first.cleanupReady = true;
+  progress();
+  EXPECT_EQ(failed.queries, 1);
+  EXPECT_EQ(completed.queries, 1);
+  EXPECT_EQ(state->pendingTransportOps, 0u);
+}
+
 TEST_P(ProxyRetirement, NativeCopyErrorAbortsSuccessorsAndRetainsOwner) {
   auto *old = enqueue(first);
   enqueue(second);

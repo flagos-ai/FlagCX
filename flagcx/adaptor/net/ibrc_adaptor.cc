@@ -18,6 +18,7 @@
 #include "socket.h"
 #include "timer.h"
 #include "utils.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
@@ -52,6 +53,7 @@ FLAGCX_PARAM(IbQpsPerConn, "IB_QPS_PER_CONNECTION", 1);
 FLAGCX_PARAM(IbSplitDataOnQps, "IB_SPLIT_DATA_ON_QPS", 0);
 FLAGCX_PARAM(IbRdAtomicDepth, "IB_RD_ATOMIC_DEPTH", 16);
 
+static thread_local int enginePorts = 0;
 static thread_local bool flagcxIbEngineConnectionConfigActive = false;
 static thread_local struct flagcxIbEngineConnectionConfig
     flagcxIbEngineConnectionConfig = {};
@@ -71,12 +73,14 @@ flagcxResult_t flagcxIbEngineSetConnectionConfig(
       (config->retryCnt != FLAGCX_IB_ENGINE_CONFIG_INHERIT &&
        (config->retryCnt < 0 || config->retryCnt > 7)))
     return flagcxInvalidArgument;
+  enginePorts = 0;
   flagcxIbEngineConnectionConfig = *config;
   flagcxIbEngineConnectionConfigActive = true;
   return flagcxSuccess;
 }
 
 void flagcxIbEngineClearConnectionConfig(void) {
+  enginePorts = 0;
   flagcxIbEngineConnectionConfigActive = false;
   flagcxIbEngineConnectionConfig = {};
 }
@@ -87,6 +91,60 @@ static int flagcxIbConnectionQpsPerConn(void) {
                      FLAGCX_IB_ENGINE_CONFIG_INHERIT
              ? flagcxIbEngineConnectionConfig.qpsPerConn
              : flagcxParamIbQpsPerConn();
+}
+
+static_assert(sizeof(flagcxIbHandle) <= flagcxIbEngineGeometryOffset,
+              "IB geometry must fit the shared listen frame");
+
+static bool validGeometry(const flagcxIbEngineGeometry &g) {
+  return g.version == 1 && g.ports && g.ports <= FLAGCX_IB_MAX_DEVS_PER_NIC &&
+         g.qpsPerPort && g.qpsPerPort <= FLAGCX_IB_MAX_QPS / g.ports &&
+         g.split <= 1;
+}
+
+static flagcxResult_t localGeometry(int dev, flagcxIbEngineGeometry *g) {
+  if (!flagcxIbEngineConnectionConfigActive || dev < 0 ||
+      dev >= flagcxNMergedIbDevs)
+    return flagcxInvalidArgument;
+  const int ports = enginePorts ? enginePorts : flagcxIbMergedDevs[dev].ndevs;
+  *g = {1, static_cast<uint32_t>(ports),
+        static_cast<uint32_t>(flagcxIbConnectionQpsPerConn()),
+        flagcxParamIbSplitDataOnQps() ? 1u : 0u};
+  return validGeometry(*g) ? flagcxSuccess : flagcxInvalidUsage;
+}
+
+flagcxResult_t flagcxIbEngineOffer(int dev, void *frame) {
+  if (!frame)
+    return flagcxInvalidArgument;
+  flagcxIbEngineGeometry local;
+  FLAGCXCHECK(localGeometry(dev, &local));
+  memcpy(static_cast<char *>(frame) + flagcxIbEngineGeometryOffset, &local,
+         sizeof(local));
+  return flagcxSuccess;
+}
+
+flagcxResult_t flagcxIbEngineNegotiate(int dev, const void *frame) {
+  if (!frame)
+    return flagcxInvalidArgument;
+  flagcxIbEngineGeometry local, peer;
+  FLAGCXCHECK(localGeometry(dev, &local));
+  memcpy(&peer, static_cast<const char *>(frame) + flagcxIbEngineGeometryOffset,
+         sizeof(peer));
+  // Earlier v5 peers send zero padding. Preserve their strict IB handshake.
+  if (!peer.version && !peer.ports && !peer.qpsPerPort && !peer.split)
+    return flagcxSuccess;
+  if (!validGeometry(peer) || peer.split != local.split) {
+    WARN("NET/IBRC: incompatible P2P offer v%u ports=%u qps=%u split=%u "
+         "(local split=%u)",
+         peer.version, peer.ports, peer.qpsPerPort, peer.split, local.split);
+    return flagcxInvalidUsage;
+  }
+  // MRs cover all local PDs in merged-device order. With asymmetric ports
+  // both directions use only index zero, including the corresponding keys.
+  enginePorts = local.ports == peer.ports ? local.ports : 1;
+  flagcxIbEngineConnectionConfig.qpsPerConn =
+      std::min(local.qpsPerPort, peer.qpsPerPort);
+  return flagcxSuccess;
 }
 
 static int flagcxIbConnectionGidIndex(void) {
@@ -561,6 +619,7 @@ flagcxResult_t flagcxIbGetGidIndex(struct ibv_context *context, uint8_t portNum,
 flagcxResult_t flagcxIbGetPciPath(char *devName, char **path, int *realPort) {
   char devicePath[PATH_MAX];
   snprintf(devicePath, PATH_MAX, "/sys/class/infiniband/%s/device", devName);
+  *realPort = 0;
   char *p = realpath(devicePath, NULL);
   if (p == NULL) {
     WARN("Could not find real path of %s (%s)", devName, devicePath);
@@ -573,7 +632,7 @@ flagcxResult_t flagcxIbGetPciPath(char *devName, char **path, int *realPort) {
     // And keep the real port aside (the ibv port is always 1 on recent cards)
     *realPort = 0;
     for (int d = 0; d < flagcxNIbDevs; d++) {
-      if (strcmp(p, flagcxIbDevs[d].pciPath) == 0)
+      if (flagcxIbDevs[d].pciPath && strcmp(p, flagcxIbDevs[d].pciPath) == 0)
         (*realPort)++;
     }
   }
@@ -660,7 +719,9 @@ int flagcxIbFindMatchingDev(int dev) {
   for (int i = 0; i < flagcxNMergedIbDevs; i++) {
     if (flagcxIbMergedDevs[i].ndevs < FLAGCX_IB_MAX_DEVS_PER_NIC) {
       int compareDev = flagcxIbMergedDevs[i].devs[0];
-      if (strcmp(flagcxIbDevs[dev].pciPath, flagcxIbDevs[compareDev].pciPath) ==
+      // A missing sysfs identity must never merge two unrelated devices.
+      if (flagcxIbDevs[dev].pciPath && flagcxIbDevs[compareDev].pciPath &&
+          strcmp(flagcxIbDevs[dev].pciPath, flagcxIbDevs[compareDev].pciPath) ==
               0 &&
           (flagcxIbDevs[dev].guid == flagcxIbDevs[compareDev].guid) &&
           (flagcxIbDevs[dev].link == flagcxIbDevs[compareDev].link)) {
@@ -681,7 +742,7 @@ int flagcxIbFindMatchingDev(int dev) {
 }
 
 flagcxResult_t flagcxIbInit() {
-  flagcxResult_t ret;
+  flagcxResult_t ret = flagcxSuccess;
   int verbsDeviceCount = -1;
   int openedDeviceCount = 0;
   int queriedDeviceCount = 0;
@@ -696,22 +757,26 @@ flagcxResult_t flagcxIbInit() {
     return flagcxInternalError;
   }
 
-  if (flagcxNIbDevs == -1) {
-    pthread_mutex_lock(&flagcxIbLock);
+  // IBRC and IBUC share this result. Device counts change during enumeration
+  // and cannot indicate whether discovery and registration policy are ready.
+  static bool initialized = false;
+  static flagcxResult_t initResult = flagcxSuccess;
+  pthread_mutex_lock(&flagcxIbLock);
+  if (!initialized) {
+    struct ibv_device **devices = nullptr;
     flagcxWrapIbvForkInit();
-    if (flagcxNIbDevs == -1) {
-      flagcxNIbDevs = 0;
-      flagcxNMergedIbDevs = 0;
-      if (flagcxFindInterfaces(flagcxIbIfName, &flagcxIbIfAddr,
-                               MAX_IF_NAME_SIZE, 1) != 1) {
-        WARN("NET/IB : No IP interface found.");
-        ret = flagcxInternalError;
-        goto fail;
-      }
+    flagcxNIbDevs = 0;
+    flagcxNMergedIbDevs = 0;
+    if (flagcxFindInterfaces(flagcxIbIfName, &flagcxIbIfAddr, MAX_IF_NAME_SIZE,
+                             1) != 1) {
+      WARN("NET/IB : No IP interface found.");
+      ret = flagcxInternalError;
+      goto publish;
+    }
 
-      // Detect IB cards
+    // Detect IB cards
+    {
       int nIbDevs;
-      struct ibv_device **devices;
 
       // Check if user defined which IB device:port to use
       char *configuredIbEnv = getenv("FLAGCX_IB_HCA");
@@ -729,7 +794,7 @@ flagcxResult_t flagcxIbInit() {
 
       if (flagcxSuccess != flagcxWrapIbvGetDeviceList(&devices, &nIbDevs)) {
         ret = flagcxInternalError;
-        goto fail;
+        goto publish;
       }
       verbsDeviceCount = nIbDevs;
       INFO(FLAGCX_INIT | FLAGCX_NET,
@@ -750,7 +815,7 @@ flagcxResult_t flagcxIbInit() {
           WARN("NET/IB : Unable to query device %s", devices[d]->name);
           if (flagcxSuccess != flagcxWrapIbvCloseDevice(context)) {
             ret = flagcxInternalError;
-            goto fail;
+            goto publish;
           }
           continue;
         }
@@ -760,7 +825,9 @@ flagcxResult_t flagcxIbInit() {
              "max_qp_init_rd_atom=%d",
              devices[d]->name, devAttr.phys_port_cnt, devAttr.max_qp_rd_atom,
              devAttr.max_qp_init_rd_atom);
-        for (int port_num = 1; port_num <= devAttr.phys_port_cnt; port_num++) {
+        for (int port_num = 1;
+             port_num <= devAttr.phys_port_cnt && flagcxNIbDevs < MAX_IB_DEVS;
+             ++port_num) {
           struct ibv_port_attr portAttr;
           if (flagcxSuccess !=
               flagcxWrapIbvQueryPort(context, port_num, &portAttr)) {
@@ -821,10 +888,13 @@ flagcxResult_t flagcxIbInit() {
           flagcxIbDevs[flagcxNIbDevs].pd = NULL;
           strncpy(flagcxIbDevs[flagcxNIbDevs].devName, devices[d]->name,
                   MAXNAMESIZE);
-          FLAGCXCHECK(
-              flagcxIbGetPciPath(flagcxIbDevs[flagcxNIbDevs].devName,
-                                 &flagcxIbDevs[flagcxNIbDevs].pciPath,
-                                 &flagcxIbDevs[flagcxNIbDevs].realPort));
+          ret = flagcxIbGetPciPath(flagcxIbDevs[flagcxNIbDevs].devName,
+                                   &flagcxIbDevs[flagcxNIbDevs].pciPath,
+                                   &flagcxIbDevs[flagcxNIbDevs].realPort);
+          if (ret != flagcxSuccess) {
+            ++flagcxNIbDevs; // include the current context in rollback
+            goto publish;
+          }
           flagcxIbDevs[flagcxNIbDevs].maxQp = devAttr.max_qp;
           flagcxIbDevs[flagcxNIbDevs].maxQpRdAtomic = devAttr.max_qp_rd_atom;
           flagcxIbDevs[flagcxNIbDevs].maxQpInitRdAtomic =
@@ -847,14 +917,10 @@ flagcxResult_t flagcxIbInit() {
                 portAttr.link_layer == IBV_LINK_LAYER_INFINIBAND ? "IB"
                                                                  : "RoCE",
                 flagcxIbDevs[flagcxNIbDevs].speed, context,
-                flagcxIbDevs[flagcxNIbDevs].pciPath,
+                flagcxIbDevs[flagcxNIbDevs].pciPath
+                    ? flagcxIbDevs[flagcxNIbDevs].pciPath
+                    : "<unknown>",
                 flagcxIbDevs[flagcxNIbDevs].ar);
-
-          pthread_create(&flagcxIbAsyncThread, NULL, flagcxIbAsyncThreadMain,
-                         flagcxIbDevs + flagcxNIbDevs);
-          flagcxSetThreadName(flagcxIbAsyncThread, "FLAGCX IbAsync %2d",
-                              flagcxNIbDevs);
-          pthread_detach(flagcxIbAsyncThread); // will not be pthread_join()'d
 
           int mergedDev = flagcxNMergedIbDevs;
           if (flagcxParamIbMergeNics()) {
@@ -890,13 +956,17 @@ flagcxResult_t flagcxIbInit() {
         }
         if (nPorts == 0 && flagcxSuccess != flagcxWrapIbvCloseDevice(context)) {
           ret = flagcxInternalError;
-          goto fail;
+          goto publish;
         }
       }
-      if (nIbDevs && (flagcxSuccess != flagcxWrapIbvFreeDeviceList(devices))) {
-        ret = flagcxInternalError;
-        goto fail;
-      };
+      if (devices) {
+        const auto released = flagcxWrapIbvFreeDeviceList(devices);
+        devices = nullptr;
+        if (released != flagcxSuccess) {
+          ret = flagcxInternalError;
+          goto publish;
+        }
+      }
     }
     if (flagcxNIbDevs == 0) {
       if (verbsDeviceCount > 0) {
@@ -949,12 +1019,42 @@ flagcxResult_t flagcxIbInit() {
            flagcxIbRelaxedOrderingEnabled ? "[RO]" : "", flagcxIbIfName,
            flagcxSocketToString(&flagcxIbIfAddr, addrline));
     }
-    pthread_mutex_unlock(&flagcxIbLock);
+  publish:
+    // Readers enter through flagcxIbInit. Start detached observers only once
+    // the entire table is usable, so a failed enumeration can still unwind.
+    if (ret == flagcxSuccess) {
+      for (int i = 0; i < flagcxNIbDevs; ++i) {
+        if (!flagcxIbDevs[i].context)
+          continue;
+        if (pthread_create(&flagcxIbAsyncThread, nullptr,
+                           flagcxIbAsyncThreadMain, &flagcxIbDevs[i]) != 0) {
+          WARN("NET/IB: cannot monitor async events for device %d", i);
+          continue;
+        }
+        flagcxSetThreadName(flagcxIbAsyncThread, "FLAGCX IbAsync %2d", i);
+        pthread_detach(flagcxIbAsyncThread);
+      }
+    } else {
+      // Ports of one HCA are consecutive and share one context.
+      for (int i = flagcxNIbDevs - 1; i >= 0; --i) {
+        auto &port = flagcxIbDevs[i];
+        if (port.context && (!i || port.context != flagcxIbDevs[i - 1].context))
+          (void)flagcxWrapIbvCloseDevice(port.context);
+        free(port.pciPath);
+        pthread_mutex_destroy(&port.lock);
+        port = {};
+      }
+      for (int i = 0; i < flagcxNMergedIbDevs; ++i)
+        flagcxIbMergedDevs[i] = {};
+      flagcxNIbDevs = flagcxNMergedIbDevs = 0;
+      if (devices)
+        (void)flagcxWrapIbvFreeDeviceList(devices);
+    }
+    initResult = ret;
+    initialized = true;
   }
-  return flagcxSuccess;
-fail:
   pthread_mutex_unlock(&flagcxIbLock);
-  return ret;
+  return initResult;
 }
 
 const char *reqTypeStr[] = {"Unused", "Send", "Recv", "Flush", "IPut", "IGet"};
@@ -1143,16 +1243,29 @@ flagcxResult_t flagcxIbRtsQp(struct ibv_qp *qp,
 }
 
 flagcxResult_t flagcxIbListen(int dev, void *opaqueHandle, void **listenComm) {
+  if (!listenComm)
+    return flagcxInvalidArgument;
+  *listenComm = nullptr;
+  if (!opaqueHandle)
+    return flagcxInvalidArgument;
   struct flagcxIbListenComm *comm;
   FLAGCXCHECK(flagcxCalloc(&comm, 1));
-  struct flagcxIbHandle *handle = (struct flagcxIbHandle *)opaqueHandle;
-  memset(handle, 0, sizeof(struct flagcxIbHandle));
   comm->dev = dev;
-  handle->magic = FLAGCX_SOCKET_MAGIC;
-  FLAGCXCHECK(flagcxSocketInit(&comm->sock, &flagcxIbIfAddr, handle->magic,
-                               flagcxSocketTypeNetIb, NULL, 1));
-  FLAGCXCHECK(flagcxSocketListen(&comm->sock));
-  FLAGCXCHECK(flagcxSocketGetAddr(&comm->sock, &handle->connectAddr));
+  comm->sock.fd = -1;
+  flagcxIbHandle handle{};
+  handle.magic = FLAGCX_SOCKET_MAGIC;
+  auto rc = flagcxSocketInit(&comm->sock, &flagcxIbIfAddr, handle.magic,
+                             flagcxSocketTypeNetIb, nullptr, 1);
+  if (rc == flagcxSuccess)
+    rc = flagcxSocketListen(&comm->sock);
+  if (rc == flagcxSuccess)
+    rc = flagcxSocketGetAddr(&comm->sock, &handle.connectAddr);
+  if (rc != flagcxSuccess) {
+    flagcxSocketClose(&comm->sock);
+    free(comm);
+    return rc;
+  }
+  memcpy(opaqueHandle, &handle, sizeof(handle));
   *listenComm = comm;
   return flagcxSuccess;
 }
@@ -1178,8 +1291,16 @@ flagcxResult_t flagcxIbConnect(int dev, void *opaqueHandle, void **sendComm) {
   }
 
   FLAGCXCHECK(flagcxIbMalloc((void **)&comm, sizeof(struct flagcxIbSendComm)));
-  FLAGCXCHECK(flagcxSocketInit(&comm->base.sock, &handle->connectAddr,
-                               handle->magic, flagcxSocketTypeNetIb, NULL, 1));
+  {
+    auto result =
+        flagcxSocketInit(&comm->base.sock, &handle->connectAddr, handle->magic,
+                         flagcxSocketTypeNetIb, NULL, 1);
+    if (result != flagcxSuccess) {
+      flagcxSocketClose(&comm->base.sock);
+      free(comm);
+      return result;
+    }
+  }
   stage->comm = comm;
   stage->state = flagcxIbCommStateConnect;
   FLAGCXCHECK(flagcxSocketConnect(&comm->base.sock));
@@ -1194,19 +1315,21 @@ ib_connect_check:
   // IB Setup
   struct flagcxIbMergedDev *mergedDev;
   mergedDev = flagcxIbMergedDevs + dev;
-  comm->base.ndevs = mergedDev->ndevs;
+  comm->base.ndevs = enginePorts ? enginePorts : mergedDev->ndevs;
+  if (comm->base.ndevs <= 0 || comm->base.ndevs > mergedDev->ndevs ||
+      flagcxIbConnectionQpsPerConn() <= 0 ||
+      flagcxIbConnectionQpsPerConn() > FLAGCX_IB_MAX_QPS / comm->base.ndevs)
+    return flagcxInvalidUsage;
   comm->base.nqps = flagcxIbConnectionQpsPerConn() *
                     comm->base.ndevs; // We must have at least 1 qp per-device
   comm->base.isSend = true;
 
   // Init PD, Ctx for each IB device
   comm->ar = 1; // Set to 1 for logic
-  for (int i = 0; i < mergedDev->ndevs; i++) {
+  for (int i = 0; i < comm->base.ndevs; i++) {
     int ibDevN = mergedDev->devs[i];
     FLAGCXCHECK(flagcxIbInitCommDevBase(ibDevN, &comm->devs[i].base));
-    comm->ar = comm->ar &&
-               flagcxIbDevs[dev]
-                   .ar; // ADAPTIVE_ROUTING - if all merged devs have it enabled
+    comm->ar = comm->ar && flagcxIbDevs[ibDevN].ar;
   }
 
   struct flagcxIbConnectionMetadata meta;
@@ -1215,10 +1338,11 @@ ib_connect_check:
   meta.nqps = comm->base.nqps;
   meta.splitDataOnQps = flagcxParamIbSplitDataOnQps() ? 1 : 0;
 
-  // IBRC retransmission: default disabled, can be enabled via
-  // FLAGCX_IB_RETRANS_ENABLE=1
-  meta.retransEnabled =
-      flagcxIbRetransUdSupported() && flagcxParamIbRetransEnable() ? 1 : 0;
+  // Data QPs use per-QP receives. Never advertise an unbound SRQ.
+  if (flagcxParamIbRetransEnable())
+    WARN("NET/IBRC: software retransmission requires SRQ support, using native "
+         "RC");
+  meta.retransEnabled = 0;
 
   // Alternate QPs between devices
   int devIndex;
@@ -1284,30 +1408,6 @@ ib_connect_check:
     } else {
       commDev->base.gidInfo.localGidIndex = 0;
       memset(&commDev->base.gidInfo.localGid, 0, sizeof(union ibv_gid));
-    }
-
-    // Create control QP for retransmission if enabled
-    if (meta.retransEnabled) {
-      FLAGCXCHECK(flagcxIbCreateCtrlQp(ibDev->context, commDev->base.pd,
-                                       ibDev->portNum, &commDev->ctrlQp));
-      meta.ctrlQpn[i] = commDev->ctrlQp.qp->qp_num;
-      meta.ctrlLid[i] = ibDev->lid;
-      meta.ctrlGid[i] = commDev->base.gidInfo.localGid;
-
-      size_t ackBufSize =
-          (sizeof(struct flagcxIbAckMsg) + FLAGCX_IB_ACK_BUF_PADDING) *
-          FLAGCX_IB_ACK_BUF_COUNT;
-      commDev->ackBuffer = malloc(ackBufSize);
-      FLAGCXCHECK(flagcxWrapIbvRegMr(&commDev->ackMr, commDev->base.pd,
-                                     commDev->ackBuffer, ackBufSize,
-                                     IBV_ACCESS_LOCAL_WRITE));
-
-      TRACE(FLAGCX_NET,
-            "Send: Created control QP for dev %d: qpn=%u, link_layer=%d, "
-            "lid=%u, gid=%lx:%lx",
-            i, commDev->ctrlQp.qp->qp_num, devInfo->linkLayer, meta.ctrlLid[i],
-            (unsigned long)meta.ctrlGid[i].global.subnet_prefix,
-            (unsigned long)meta.ctrlGid[i].global.interface_id);
     }
 
     if (devInfo->linkLayer == IBV_LINK_LAYER_INFINIBAND) { // IB
@@ -1383,6 +1483,8 @@ ib_connect:
 
   comm->base.nRemDevs = remMeta.ndevs;
   if (comm->base.nRemDevs != comm->base.ndevs) {
+    if (flagcxIbEngineConnectionConfigActive)
+      return flagcxInvalidUsage;
     mergedDev = flagcxIbMergedDevs + dev;
     WARN("NET/IB : Local mergedDev=%s has a different number of devices=%d as "
          "remoteDev=%s nRemDevs=%d",
@@ -1424,22 +1526,10 @@ ib_connect:
   }
   comm->base.nRemDevs = remMeta.ndevs;
 
-  // Initialize retransmission state
-  FLAGCXCHECK(flagcxIbRetransInit(&comm->retrans));
-  comm->lastTimeoutCheckUs = 0;
-  comm->outstandingSends = 0;
-  comm->outstandingRetrans = 0;
+  if (remMeta.retransEnabled)
+    return flagcxNotSupported;
+  comm->retrans.enabled = 0;
   comm->maxOutstanding = flagcxParamIbMaxOutstanding();
-
-  if (comm->retrans.enabled) {
-    INFO(FLAGCX_NET,
-         "NET/IBRC Sender: Retransmission ENABLED (RTO=%uus, MaxRetry=%d, "
-         "AckInterval=%d)",
-         comm->retrans.minRtoUs, comm->retrans.maxRetry,
-         comm->retrans.ackInterval);
-  } else {
-    INFO(FLAGCX_NET, "NET/IBRC Sender: Retransmission DISABLED");
-  }
 
   for (int q = 0; q < comm->base.nqps; q++) {
     struct flagcxIbQpInfo *remQpInfo = remMeta.qpInfo + q;
@@ -1475,95 +1565,6 @@ ib_connect:
     }
   }
 
-  // Setup control QP for retransmission if enabled
-  if (comm->retrans.enabled && remMeta.retransEnabled) {
-    bool allAhSuccess = true;
-
-    for (int i = 0; i < comm->base.ndevs; i++) {
-      flagcxIbSendCommDev *commDev = &comm->devs[i];
-      flagcxIbDev *ibDev = flagcxIbDevs + commDev->base.ibDevN;
-
-      TRACE(FLAGCX_NET,
-            "Send: Setting up control QP conn for dev %d: remote_qpn=%u, "
-            "remote_lid=%u, remote_gid=%lx:%lx, link_layer=%d",
-            i, remMeta.ctrlQpn[i], remMeta.ctrlLid[i],
-            (unsigned long)remMeta.ctrlGid[i].global.subnet_prefix,
-            (unsigned long)remMeta.ctrlGid[i].global.interface_id,
-            ibDev->portAttr.link_layer);
-
-      flagcxResult_t ah_result = flagcxIbSetupCtrlQpConnection(
-          ibDev->context, commDev->base.pd, &commDev->ctrlQp,
-          remMeta.ctrlQpn[i], &remMeta.ctrlGid[i], remMeta.ctrlLid[i],
-          ibDev->portNum, ibDev->portAttr.link_layer,
-          commDev->base.gidInfo.localGidIndex);
-
-      if (ah_result != flagcxSuccess || !commDev->ctrlQp.ah) {
-        allAhSuccess = false;
-        break;
-      }
-
-      size_t bufEntrySize =
-          sizeof(struct flagcxIbAckMsg) + FLAGCX_IB_ACK_BUF_PADDING;
-      for (int r = 0; r < 32; r++) {
-        struct ibv_sge sge;
-        sge.addr = (uint64_t)((char *)commDev->ackBuffer + r * bufEntrySize);
-        sge.length = bufEntrySize;
-        sge.lkey = commDev->ackMr->lkey;
-
-        struct ibv_recv_wr recv_wr;
-        memset(&recv_wr, 0, sizeof(recv_wr));
-        recv_wr.wr_id = r;
-        recv_wr.next = NULL;
-        recv_wr.sg_list = &sge;
-        recv_wr.num_sge = 1;
-
-        struct ibv_recv_wr *bad_wr;
-        FLAGCXCHECK(
-            flagcxWrapIbvPostRecv(commDev->ctrlQp.qp, &recv_wr, &bad_wr));
-      }
-
-      TRACE(FLAGCX_NET,
-            "Control QP ready for dev %d: local_qpn=%u, remote_qpn=%u, posted "
-            "32 recv WRs",
-            i, commDev->ctrlQp.qp->qp_num, remMeta.ctrlQpn[i]);
-    }
-
-    if (!allAhSuccess) {
-      comm->retrans.enabled = 0;
-
-      for (int i = 0; i < comm->base.ndevs; i++) {
-        if (comm->devs[i].ackMr)
-          flagcxWrapIbvDeregMr(comm->devs[i].ackMr);
-        if (comm->devs[i].ackBuffer)
-          free(comm->devs[i].ackBuffer);
-        flagcxIbDestroyCtrlQp(&comm->devs[i].ctrlQp);
-      }
-    }
-
-    if (allAhSuccess && comm->retrans.enabled) {
-      flagcxResult_t mr_result = flagcxWrapIbvRegMr(
-          &comm->retransHdrMr, comm->devs[0].base.pd, comm->retransHdrPool,
-          sizeof(comm->retransHdrPool), IBV_ACCESS_LOCAL_WRITE);
-
-      if (mr_result != flagcxSuccess || !comm->retransHdrMr) {
-        WARN("Failed to register retrans_hdr_mr, disabling retransmission");
-        comm->retrans.enabled = 0;
-        // Clean up already created resources
-        for (int i = 0; i < comm->base.ndevs; i++) {
-          if (comm->devs[i].ackMr)
-            flagcxWrapIbvDeregMr(comm->devs[i].ackMr);
-          if (comm->devs[i].ackBuffer)
-            free(comm->devs[i].ackBuffer);
-          flagcxIbDestroyCtrlQp(&comm->devs[i].ctrlQp);
-        }
-      } else {
-        TRACE(
-            FLAGCX_NET,
-            "Sender: Initialized SEND retransmission (header pool MR created)");
-      }
-    }
-  }
-
   comm->base.ready = 1;
   stage->state = flagcxIbCommStateConnected;
   stage->offset = 0;
@@ -1576,8 +1577,7 @@ ib_send_ready:
     return flagcxSuccess;
 
   free(stage->buffer);
-  stage->state = flagcxIbCommStateStart;
-
+  *stage = {};
   *sendComm = comm;
   return flagcxSuccess;
 }
@@ -1658,8 +1658,6 @@ flagcxResult_t flagcxIbAccept(void *listenComm, void **recvComm) {
   struct flagcxIbRecvComm *rComm = (struct flagcxIbRecvComm *)stage->comm;
   int ready;
   *recvComm = NULL;
-  // Pre-declare variables because of goto
-  struct ibv_srq *srq = NULL;
 
   if (stage->state == flagcxIbCommStateAccept)
     goto ib_accept_check;
@@ -1710,7 +1708,11 @@ ib_recv:
   struct flagcxIbQp *qp;
 
   mergedDev = flagcxIbMergedDevs + lComm->dev;
-  rComm->base.ndevs = mergedDev->ndevs;
+  rComm->base.ndevs = enginePorts ? enginePorts : mergedDev->ndevs;
+  if (rComm->base.ndevs <= 0 || rComm->base.ndevs > mergedDev->ndevs ||
+      flagcxIbConnectionQpsPerConn() <= 0 ||
+      flagcxIbConnectionQpsPerConn() > FLAGCX_IB_MAX_QPS / rComm->base.ndevs)
+    return flagcxInvalidUsage;
   rComm->base.nqps = flagcxIbConnectionQpsPerConn() *
                      rComm->base.ndevs; // We must have at least 1 qp per-device
   rComm->base.isSend = false;
@@ -1727,6 +1729,8 @@ ib_recv:
 
   rComm->base.nRemDevs = remMeta.ndevs;
   if (rComm->base.nRemDevs != rComm->base.ndevs) {
+    if (flagcxIbEngineConnectionConfigActive)
+      return flagcxInvalidUsage;
     WARN("NET/IB : Local mergedDev %s has a different number of devices=%d as "
          "remote %s %d",
          mergedDev->devName, rComm->base.ndevs, remMeta.devName,
@@ -1738,30 +1742,18 @@ ib_recv:
   memset(&meta, 0,
          sizeof(meta)); // Initialize meta, including meta.retransEnabled = 0
 
-  // IBRC retransmission: default disabled, can be enabled via
-  // FLAGCX_IB_RETRANS_ENABLE=1
-  meta.retransEnabled =
-      flagcxIbRetransUdSupported() && flagcxParamIbRetransEnable() ? 1 : 0;
-
-  // Create SRQ if retransmission is enabled
-  if (remMeta.retransEnabled && meta.retransEnabled) {
-    ibDevN = mergedDev->devs[0];
-    ibDev = flagcxIbDevs + ibDevN;
-
-    flagcxResult_t srq_result = flagcxIbCreateSrq(
-        ibDev->context, rComm->devs[0].base.pd, &rComm->srqMgr);
-    if (srq_result == flagcxSuccess) {
-      srq = (struct ibv_srq *)rComm->srqMgr.srq;
-      TRACE(FLAGCX_NET, "Receiver: Created SRQ for retransmission: srq=%p",
-            srq);
-    } else {
-      INFO(FLAGCX_NET,
-           "Receiver: Failed to create SRQ (result=%d), disabling "
-           "retransmission",
-           srq_result);
-      meta.retransEnabled = 0;
-      srq = NULL;
-    }
+  // A per-QP receive WR carries a request ID. Substituting an SRQ would
+  // also require a different completion routing protocol. Keep both sides
+  // on native reliable RC. An older sender may still require the SRQ.
+  meta.retransEnabled = 0;
+  if (remMeta.retransEnabled) {
+    WARN("NET/IBRC: peer requested unsupported software retransmission");
+    // Keep the rejection terminal. If teardown needs another attempt, the
+    // listener still owns the stage for resetListenAccept or closeListen.
+    auto cleanup = flagcxIbEngineResetListenAccept(listenComm);
+    if (cleanup != flagcxSuccess)
+      WARN("NET/IBRC: accept rollback incomplete (%d)", cleanup);
+    return flagcxNotSupported;
   }
 
   for (int i = 0; i < rComm->base.ndevs; i++) {
@@ -1832,7 +1824,7 @@ ib_recv:
   // iflush instead of touching resources that were deliberately not created.
   rComm->flushEnabled = flagcxParamIbGdrFlushDisable() == 0;
 
-  for (int i = 0; i < mergedDev->ndevs; i++) {
+  for (int i = 0; i < rComm->base.ndevs; i++) {
     rCommDev = rComm->devs + i;
     ibDevN = rCommDev->base.ibDevN;
     ibDev = flagcxIbDevs + ibDevN;
@@ -1873,59 +1865,6 @@ ib_recv:
         IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
             IBV_ACCESS_REMOTE_READ));
     meta.devs[i].fifoRkey = rComm->devs[i].sizesFifoMr->rkey;
-
-    // Create control QP for retransmission if enabled
-    if (remMeta.retransEnabled && meta.retransEnabled) {
-      FLAGCXCHECK(flagcxIbCreateCtrlQp(ibDev->context, rCommDev->base.pd,
-                                       ibDev->portNum, &rCommDev->ctrlQp));
-      meta.ctrlQpn[i] = rCommDev->ctrlQp.qp->qp_num;
-      meta.ctrlLid[i] = ibDev->lid;
-      meta.ctrlGid[i] = rCommDev->base.gidInfo.localGid;
-
-      TRACE(FLAGCX_NET,
-            "Receiver: Control QP created for dev %d, qpn=%u, lid=%u", i,
-            meta.ctrlQpn[i], meta.ctrlLid[i]);
-
-      size_t ackBufSize =
-          (sizeof(struct flagcxIbAckMsg) + FLAGCX_IB_ACK_BUF_PADDING) *
-          FLAGCX_IB_ACK_BUF_COUNT;
-      rCommDev->ackBuffer = malloc(ackBufSize);
-      FLAGCXCHECK(flagcxWrapIbvRegMr(&rCommDev->ackMr, rCommDev->base.pd,
-                                     rCommDev->ackBuffer, ackBufSize,
-                                     IBV_ACCESS_LOCAL_WRITE));
-
-      TRACE(FLAGCX_NET,
-            "Recv: Setting up control QP conn for dev %d: remote_qpn=%u, "
-            "remote_lid=%u, remote_gid=%lx:%lx, link_layer=%d",
-            i, remMeta.ctrlQpn[i], remMeta.ctrlLid[i],
-            (unsigned long)remMeta.ctrlGid[i].global.subnet_prefix,
-            (unsigned long)remMeta.ctrlGid[i].global.interface_id,
-            ibDev->portAttr.link_layer);
-
-      flagcxResult_t ah_result = flagcxIbSetupCtrlQpConnection(
-          ibDev->context, rCommDev->base.pd, &rCommDev->ctrlQp,
-          remMeta.ctrlQpn[i], &remMeta.ctrlGid[i], remMeta.ctrlLid[i],
-          ibDev->portNum, ibDev->portAttr.link_layer,
-          rCommDev->base.gidInfo.localGidIndex);
-
-      if (ah_result != flagcxSuccess || !rCommDev->ctrlQp.ah) {
-        INFO(FLAGCX_NET,
-             "Receiver Control QP setup failed for dev %d, disabling "
-             "retransmission",
-             i);
-        meta.retransEnabled = 0;
-
-        if (rCommDev->ackMr)
-          flagcxWrapIbvDeregMr(rCommDev->ackMr);
-        if (rCommDev->ackBuffer)
-          free(rCommDev->ackBuffer);
-        flagcxIbDestroyCtrlQp(&rCommDev->ctrlQp);
-      } else {
-        TRACE(FLAGCX_NET,
-              "Receiver Control QP successfully initialized for dev %d (ah=%p)",
-              i, rCommDev->ctrlQp.ah);
-      }
-    }
   }
   meta.fifoAddr = (uint64_t)rComm->sizesFifo;
 
@@ -1941,10 +1880,7 @@ ib_recv:
 
   stage->state = flagcxIbCommStateSend;
   stage->offset = 0;
-  if (stage->buffer)
-    free(stage->buffer);
-  FLAGCXCHECK(flagcxIbMalloc((void **)&stage->buffer,
-                             sizeof(struct flagcxIbConnectionMetadata)));
+  // remMeta was copied out of this same-sized staging buffer above.
   memcpy(stage->buffer, &meta, sizeof(struct flagcxIbConnectionMetadata));
 
 ib_send:
@@ -1964,33 +1900,7 @@ ib_recv_ready:
   if (stage->offset != sizeof(int))
     return flagcxSuccess;
 
-  // Initialize retransmission state
-  FLAGCXCHECK(flagcxIbRetransInit(&rComm->retrans));
-
-  if (rComm->retrans.enabled) {
-    INFO(FLAGCX_NET,
-         "NET/IBRC Receiver: Retransmission ENABLED (RTO=%uus, MaxRetry=%d, "
-         "AckInterval=%d)",
-         rComm->retrans.minRtoUs, rComm->retrans.maxRetry,
-         rComm->retrans.ackInterval);
-  } else {
-    INFO(FLAGCX_NET, "NET/IBRC Receiver: Retransmission DISABLED");
-  }
-
-  // Initialize SRQ with recv buffers if enabled
-  if (rComm->retrans.enabled && rComm->srqMgr.srq != NULL) {
-    rComm->srqMgr.postSrqCount = FLAGCX_IB_SRQ_SIZE;
-
-    // Post in batches until all are posted
-    while (rComm->srqMgr.postSrqCount > 0) {
-      FLAGCXCHECK(flagcxIbSrqPostRecv(&rComm->srqMgr, FLAGCX_IB_ACK_BUF_COUNT));
-    }
-
-    INFO(FLAGCX_INIT | FLAGCX_NET,
-         "NET/IBRC Receiver: Posted %d recv WRs to SRQ for retransmission",
-         FLAGCX_IB_SRQ_SIZE);
-  }
-
+  rComm->retrans.enabled = 0;
   free(stage->buffer);
   *recvComm = rComm;
 
@@ -2002,8 +1912,8 @@ ib_recv_ready:
   return flagcxSuccess;
 }
 
-flagcxResult_t flagcxIbGetRequest(struct flagcxIbNetCommBase *base,
-                                  struct flagcxIbRequest **req) {
+static flagcxResult_t flagcxIbTryGetRequest(struct flagcxIbNetCommBase *base,
+                                            struct flagcxIbRequest **req) {
   if (base == NULL || req == NULL)
     return flagcxInvalidArgument;
   *req = NULL;
@@ -2024,8 +1934,16 @@ flagcxResult_t flagcxIbGetRequest(struct flagcxIbNetCommBase *base,
       return flagcxSuccess;
     }
   }
+  return flagcxInProgress;
+}
+
+// Two-sided callers use FLAGCXCHECK and require a request on return.
+flagcxResult_t flagcxIbGetRequest(struct flagcxIbNetCommBase *base,
+                                  struct flagcxIbRequest **req) {
+  flagcxResult_t result = flagcxIbTryGetRequest(base, req);
+  if (result != flagcxInProgress)
+    return result;
   WARN("NET/IB : unable to allocate requests");
-  *req = NULL;
   return flagcxInternalError;
 }
 
@@ -3027,7 +2945,10 @@ flagcxResult_t flagcxIbIflush(void *recvComm, int n, void **data, int *sizes,
 
   // Only flush once using the last non-zero receive
   struct flagcxIbRequest *req;
-  FLAGCXCHECK(flagcxIbGetRequest(&comm->base, &req));
+  // No WR has been posted. Let the caller drain older flushes and retry.
+  const auto allocation = flagcxIbTryGetRequest(&comm->base, &req);
+  if (allocation != flagcxSuccess)
+    return allocation;
   req->type = FLAGCX_NET_IB_REQ_FLUSH;
   req->sock = &comm->base.sock;
 
@@ -3300,13 +3221,21 @@ flagcxResult_t flagcxIbCloseRecv(void *opaque) {
 flagcxResult_t flagcxIbCloseListen(void *listenComm) {
   struct flagcxIbListenComm *comm = (struct flagcxIbListenComm *)listenComm;
   if (comm) {
-    FLAGCXCHECK(flagcxSocketClose(&comm->sock));
+    auto result = flagcxIbEngineResetListenAccept(comm);
+    if (result != flagcxSuccess)
+      return result;
+    result = flagcxSocketClose(&comm->sock);
+    if (result != flagcxSuccess)
+      return result;
     free(comm);
   }
   return flagcxSuccess;
 }
 
 flagcxResult_t flagcxIbGetDevFromName(char *name, int *dev) {
+  FLAGCXCHECK(flagcxIbInit());
+  if (!name || !dev)
+    return flagcxInvalidArgument;
   for (int i = 0; i < flagcxNMergedIbDevs; i++) {
     if (strcmp(flagcxIbMergedDevs[i].devName, name) == 0) {
       *dev = i;
@@ -3525,11 +3454,17 @@ flagcxResult_t flagcxIbDmaBufSupport(int dev) {
 }
 
 flagcxResult_t flagcxIbDevices(int *ndev) {
+  if (!ndev)
+    return flagcxInvalidArgument;
+  FLAGCXCHECK(flagcxIbInit());
   *ndev = flagcxNMergedIbDevs;
   return flagcxSuccess;
 }
 
 flagcxResult_t flagcxIbGetProperties(int dev, void *props) {
+  FLAGCXCHECK(flagcxIbInit());
+  if (!props || dev < 0 || dev >= flagcxNMergedIbDevs)
+    return flagcxInvalidArgument;
   struct flagcxIbMergedDev *mergedDev = flagcxIbMergedDevs + dev;
   flagcxNetProperties_t *properties = (flagcxNetProperties_t *)props;
 
@@ -3563,11 +3498,9 @@ flagcxIbInitOneSidedRequest(struct flagcxIbSendComm *comm, int type,
                             struct flagcxIbRequest **request) {
   if (comm == NULL || request == NULL)
     return flagcxInvalidArgument;
-  *request = NULL;
-  flagcxResult_t result = flagcxIbGetRequest(&comm->base, request);
-  if (result == flagcxInternalError)
-    return flagcxInProgress;
-  FLAGCXCHECK(result);
+  flagcxResult_t result = flagcxIbTryGetRequest(&comm->base, request);
+  if (result != flagcxSuccess)
+    return result;
   (*request)->type = type;
   (*request)->sock = &comm->base.sock;
   for (int i = 0; i < comm->base.ndevs; i++)
@@ -3626,7 +3559,10 @@ flagcxResult_t flagcxIbIput(void *sendComm, uint64_t srcOff, uint64_t dstOff,
   FLAGCXCHECK(flagcxIbResolveOneSideRange(dstInfo, dstRank, dstOff, size, &lane,
                                           false, &dstRange, &rkey));
   struct flagcxIbRequest *req = NULL;
-  FLAGCXCHECK(flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &req));
+  flagcxResult_t result =
+      flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &req);
+  if (result != flagcxSuccess)
+    return result;
   if (size == 0) {
     *request = req;
     return flagcxSuccess;
@@ -3723,24 +3659,13 @@ flagcxResult_t flagcxIbIputBatch(void *sendComm, int count,
   flagcxResult_t res = flagcxSuccess;
   struct flagcxNetPostResult post = {};
   for (int i = 0; i < count; i++) {
-    struct flagcxIbRequest *req = NULL;
-    res = flagcxIbGetRequest(&comm->base, &req);
-    if (res != flagcxSuccess) {
-      // Exhausting the fixed request pool is transient backpressure. The
-      // caller must poll outstanding requests and retry this batch.
-      res = flagcxInProgress;
+    res = flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &reqs[i]);
+    if (res != flagcxSuccess)
       goto fail_before_post;
-    }
-    reqs[i] = req;
-    req->type = FLAGCX_NET_IB_REQ_IPUT;
-    req->sock = &comm->base.sock;
-    for (int d = 0; d < comm->base.ndevs; d++) {
-      req->devBases[d] = &comm->devs[d].base;
-    }
 
     wrs[i].opcode = IBV_WR_RDMA_WRITE;
     wrs[i].send_flags = IBV_SEND_SIGNALED;
-    wrs[i].wr_id = req - comm->base.reqs;
+    wrs[i].wr_id = reqs[i] - comm->base.reqs;
     wrs[i].next = (i + 1 == count) ? NULL : &wrs[i + 1];
     wrs[i].wr.rdma.remote_addr = (uint64_t)dstAddrs[i];
     wrs[i].wr.rdma.rkey = rkeys[i];
@@ -3836,7 +3761,10 @@ flagcxResult_t flagcxIbIget(void *sendComm, uint64_t srcOff, uint64_t dstOff,
   // For RDMA READ: remote_addr is the source (remote peer), sge is the local
   // destination
   struct flagcxIbRequest *req = NULL;
-  FLAGCXCHECK(flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IGET, &req));
+  flagcxResult_t result =
+      flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IGET, &req);
+  if (result != flagcxSuccess)
+    return result;
   if (size == 0) {
     *request = req;
     return flagcxSuccess;
@@ -3914,7 +3842,10 @@ flagcxResult_t flagcxIbIgetBatch(void *sendComm, int count,
   }
 
   struct flagcxIbRequest *req = NULL;
-  FLAGCXCHECK(flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IGET, &req));
+  flagcxResult_t result =
+      flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IGET, &req);
+  if (result != flagcxSuccess)
+    return result;
 
   struct ibv_send_wr wrs[MAX_REQUESTS];
   struct ibv_sge sges[MAX_REQUESTS];
@@ -3993,7 +3924,10 @@ flagcxResult_t flagcxIbIputSignal(void *sendComm, uint64_t srcOff,
   }
 
   struct flagcxIbRequest *req = NULL;
-  FLAGCXCHECK(flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &req));
+  flagcxResult_t result =
+      flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &req);
+  if (result != flagcxSuccess)
+    return result;
 
   struct ibv_send_wr wr[2];
   memset(&wr, 0, sizeof(wr));

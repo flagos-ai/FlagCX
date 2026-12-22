@@ -6,14 +6,41 @@
  * topology graph, and verifies NIC selection for each visible GPU.
  ************************************************************************/
 
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <memory>
 
 #include "adaptor.h"
 #include "flagcx.h"
 #include "p2p_topo.h"
+#include "xml.h"
 
 extern struct flagcxNetAdaptor flagcxNetIb;
+
+TEST(P2pTopoXml, CollectiveLookupReusesNameAndAppendPreservesIt) {
+  flagcxXml *raw = nullptr;
+  ASSERT_EQ(xmlAlloc(&raw, 5), flagcxSuccess);
+  std::unique_ptr<flagcxXml, decltype(&std::free)> xml(raw, &std::free);
+  flagcxXmlNode *system = nullptr, *cpu = nullptr;
+  ASSERT_EQ(xmlAddNode(raw, nullptr, "system", &system), flagcxSuccess);
+  ASSERT_EQ(xmlAddNode(raw, system, "cpu", &cpu), flagcxSuccess);
+
+  flagcxXmlNode *first = nullptr, *again = nullptr, *second = nullptr;
+  ASSERT_EQ(flagcxTopoFillNet(raw, nullptr, "mlx5_0", &first), flagcxSuccess);
+  ASSERT_EQ(flagcxTopoFillNet(raw, nullptr, "mlx5_0", &again), flagcxSuccess);
+  ASSERT_EQ(first, again);
+  ASSERT_EQ(flagcxTopoAppendNet(raw, nullptr, "mlx5_0", &second),
+            flagcxSuccess);
+  ASSERT_NE(first, second);
+  EXPECT_EQ(first->parent, second->parent);
+  EXPECT_EQ(first->parent->nSubs, 2);
+  for (auto *node : {first, second}) {
+    const char *name = nullptr;
+    ASSERT_EQ(xmlGetAttrStr(node, "name", &name), flagcxSuccess);
+    EXPECT_STREQ(name, "mlx5_0");
+  }
+}
 
 class P2pTopoTest : public ::testing::Test {
 protected:

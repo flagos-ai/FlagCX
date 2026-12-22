@@ -609,7 +609,12 @@ flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
   FLAGCXCHECK(xmlFindTagKv(xml, "net", netNode, "name", netName));
   if (*netNode != NULL)
     return flagcxSuccess;
+  return flagcxTopoAppendNet(xml, pciPath, netName, netNode);
+}
 
+flagcxResult_t flagcxTopoAppendNet(struct flagcxXml *xml, const char *pciPath,
+                                   const char *netName,
+                                   struct flagcxXmlNode **netNode) {
   const char *pciSysPath = pciPath;
   if (pciSysPath) {
     char subSystem[PATH_MAX];
@@ -648,8 +653,6 @@ flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
     FLAGCXCHECK(xmlAddNode(xml, parent, "nic", &nicNode));
   }
 
-  // We know that this net does not exist yet (we searched for it at the
-  // beginning of this function), so we can add it.
   FLAGCXCHECK(xmlAddNode(xml, nicNode, "net", netNode));
   FLAGCXCHECK(xmlSetAttr(*netNode, "name", netName));
   return flagcxSuccess;

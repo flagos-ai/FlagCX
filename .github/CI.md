@@ -6,6 +6,22 @@ and PR labels; push and scheduled runs select all enabled platforms. Unit,
 performance, and Torch API jobs run for the selected platforms alongside
 common checks. See `configs/platforms.yml` for the active registry.
 
+The P2P suite runs the shared v5 engine in the default build. Platforms with
+`FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1` also build the v3 library and tests in
+separate `build-p2p-legacy` directories with `USE_SHARED_P2P_ENGINE=0`.
+The `p2p-legacy-unit` exclusion applies only to the v3 unit tests. CUDA
+experimental performance jobs run shared READ and WRITE plus legacy WRITE.
+
+On Linux, run `make -C test/unittest/p2p run-lifecycle` with the platform and
+engine options used to build the library. This separate executable substitutes
+device callbacks and registration operations, uses real bootstrap sockets,
+and runs once for each value of `FLAGCX_MR_SORTED_LOOKUP`. CUDA and Mthreads
+P2P jobs enable this test for the shared engine. CUDA uses a separate
+`build-p2p-ibuc` library and test binary with `USE_IBUC=1` to exercise
+IBUC-first initialization. Scheduled jobs run 100 iterations
+per lookup mode. Set `FLAGCX_LIFECYCLE_REPEAT=100` to repeat
+the same check locally. Each iteration has a 30-second timeout.
+
 Platform-specific test exclusions are defined under `ignore_test` in each
 platform's `configs/*.yml` file. The same configuration drives test filtering
 and the plan Summary, where exclusions remain visible as skipped coverage.

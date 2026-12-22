@@ -1948,7 +1948,12 @@ static int notifRegisterConn(FlagcxP2pEngine *engine, int fd,
   conn.fd = fd;
   if (addr != NULL)
     conn.addr = *addr;
-  engine->notifPeers[fd] = std::move(conn);
+  try {
+    engine->notifPeers.emplace(fd, std::move(conn));
+  } catch (...) {
+    // The caller closes fd, which also drops its epoll registration.
+    return -1;
+  }
   return 0;
 }
 
@@ -1994,7 +1999,7 @@ static void notifAcceptLoop(FlagcxP2pEngine *engine) {
   }
 }
 
-static void notifHandleRead(FlagcxP2pEngine *engine, int fd) {
+static void notifHandleRead(FlagcxP2pEngine *engine, int fd, bool hungUp) {
   std::lock_guard<std::mutex> lock(engine->notifPeerMutex);
   std::unordered_map<int, FlagcxP2pNotifConn>::iterator it =
       engine->notifPeers.find(fd);
@@ -2017,12 +2022,20 @@ static void notifHandleRead(FlagcxP2pEngine *engine, int fd) {
       return;
     }
 
-    it->second.inBuf.insert(it->second.inBuf.end(), buf, buf + ret);
-    if (notifParseMessages(&it->second) != 0) {
-      notifRemoveConnLocked(engine, fd);
-      return;
+    try {
+      it->second.inBuf.insert(it->second.inBuf.end(), buf, buf + ret);
+      if (notifParseMessages(&it->second) == 0)
+        continue;
+    } catch (...) {
+      // Keep an allocation failure local to the peer that owns this frame.
     }
+    notifRemoveConnLocked(engine, fd);
+    return;
   }
+  // FIN and readable data may be reported together. Drop only a trailing
+  // partial frame after all complete messages have been delivered.
+  if (hungUp)
+    notifRemoveConnLocked(engine, fd);
 }
 
 #if defined(__linux__)
@@ -2053,19 +2066,13 @@ static void notifPollThreadFunc(FlagcxP2pEngine *engine) {
         continue;
       }
 
-      if (events[i].events & (EPOLLERR | EPOLLHUP
+      const bool hungUp = events[i].events & (EPOLLERR | EPOLLHUP
 #ifdef EPOLLRDHUP
-                              | EPOLLRDHUP
+                                              | EPOLLRDHUP
 #endif
-                              )) {
-        std::lock_guard<std::mutex> lock(engine->notifPeerMutex);
-        notifRemoveConnLocked(engine, fd);
-        continue;
-      }
-
-      if (events[i].events & EPOLLIN) {
-        notifHandleRead(engine, fd);
-      }
+                                             );
+      if (hungUp || (events[i].events & EPOLLIN))
+        notifHandleRead(engine, fd, hungUp);
     }
   }
 }
@@ -2111,12 +2118,8 @@ static void notifPollThreadFunc(FlagcxP2pEngine *engine) {
       continue;
 
     for (size_t i = 0; i < pfds.size(); ++i) {
-      if ((pfds[i].revents & (POLLERR | POLLHUP)) != 0) {
-        std::lock_guard<std::mutex> lock(engine->notifPeerMutex);
-        notifRemoveConnLocked(engine, pfds[i].fd);
-        continue;
-      }
-      if ((pfds[i].revents & POLLIN) == 0)
+      const bool hungUp = pfds[i].revents & (POLLERR | POLLHUP);
+      if (!hungUp && !(pfds[i].revents & POLLIN))
         continue;
       bool isListener = false;
       {
@@ -2127,7 +2130,7 @@ static void notifPollThreadFunc(FlagcxP2pEngine *engine) {
       if (isListener) {
         notifAcceptLoop(engine);
       } else {
-        notifHandleRead(engine, pfds[i].fd);
+        notifHandleRead(engine, pfds[i].fd, hungUp);
       }
     }
   }
@@ -3643,20 +3646,19 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
                                    {size}, {desc}, 1, transferId, {});
 }
 
-int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
-                              const std::vector<FlagcxP2pMr> &mrIds,
-                              const std::vector<void *> &dstVec,
-                              const std::vector<size_t> &sizeVec,
-                              const std::vector<FlagcxP2pRdmaDesc> &descs,
-                              int numIovs, uint64_t *transferId,
-                              const std::vector<char *> &ipcBufs) {
-  if (conn == NULL || numIovs <= 0 || transferId == NULL) {
+static int readVectorImpl(FlagcxP2pConn *conn,
+                          const std::vector<FlagcxP2pMr> &mrIds,
+                          const std::vector<void *> &dstVec,
+                          const std::vector<size_t> &sizeVec,
+                          const std::vector<FlagcxP2pRdmaDesc> &descs,
+                          int numIovs, uint64_t *transferId,
+                          const std::vector<char *> &ipcBufs) {
+  if (conn == NULL || numIovs <= 0) {
     WARN("P2P ReadVector invalid arguments: conn=%p numIovs=%d "
          "transferId=%p",
          conn, numIovs, (void *)transferId);
     return -1;
   }
-  *transferId = 0;
 
   if (dstVec.size() < static_cast<size_t>(numIovs) ||
       sizeVec.size() < static_cast<size_t>(numIovs) ||
@@ -3741,6 +3743,24 @@ int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
 
   *transferId = registerPoolXfer(task);
   return 0;
+}
+
+int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
+                              const std::vector<FlagcxP2pMr> &mrIds,
+                              const std::vector<void *> &dstVec,
+                              const std::vector<size_t> &sizeVec,
+                              const std::vector<FlagcxP2pRdmaDesc> &descs,
+                              int numIovs, uint64_t *transferId,
+                              const std::vector<char *> &ipcBufs) {
+  if (!transferId)
+    return -1;
+  // The output can alias an input element. Publish only after the last
+  // borrowed vector access, including those inside the transport helpers.
+  uint64_t id = 0;
+  const int rc = readVectorImpl(conn, mrIds, dstVec, sizeVec, descs, numIovs,
+                                &id, ipcBufs);
+  *transferId = id;
+  return rc;
 }
 
 int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
@@ -3958,6 +3978,8 @@ bool flagcxP2pEngineXferStatus(FlagcxP2pConn *conn, uint64_t transferId) {
          (unsigned long long)transferId, (int)result);
   return done;
 }
+
+bool flagcxP2pEngineSupportsTransferResult() { return false; }
 
 int flagcxP2pEngineTest(FlagcxP2pConn *conn, uint64_t transferId, int *done) {
   if (done == NULL)

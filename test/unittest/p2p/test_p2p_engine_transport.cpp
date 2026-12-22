@@ -6,6 +6,7 @@
 
 #include "barex_runtime.h"
 #include "p2p_engine_transport.h"
+#include "p2p_remote_region.h"
 
 #include <cstdint>
 #include <cstring>
@@ -40,6 +41,80 @@ flagcxP2pMrRecord makeThreeSegmentRecord() {
 }
 
 } // namespace
+
+TEST(P2pEngineTransportTest, OverlappingRemoteMrsPreserveSegmentKeys) {
+  std::vector<flagcxP2pRemoteRegion> regions{
+      {0x2000, 0x1000, 7, makeSegment(0x2000, 0x1000, 2).keys, 0, 0},
+      {0x1ff0, 0x20, 8, makeSegment(0x1ff0, 0x20).keys, 0, 0},
+      {0x1000, 0x1000, 7, makeSegment(0x1000, 0x1000, 2).keys, 0, 0},
+      {0x2000, 0x10, 6, makeSegment(0x2000, 0x10).keys, 0, 0}};
+  regions.front().info.rkeys[1] = 901;
+  flagcxP2pIndexRemoteRegions(regions);
+  const auto *small = flagcxP2pFindRemoteRange(regions, 0x1ff0, 8);
+  ASSERT_NE(small, nullptr);
+  EXPECT_EQ(small->mrId, 8u);
+  const auto *wide = flagcxP2pFindRemoteRange(regions, 0x1ff0, 64);
+  ASSERT_NE(wide, nullptr);
+  EXPECT_EQ(wide->mrId, 7u);
+  flagcxP2pMrRecord record;
+  ASSERT_NE(flagcxP2pFindRemoteRange(regions, 0x1ff0, 64, 7, &record), nullptr);
+  EXPECT_EQ(flagcxP2pMrRecordValidate(&record), flagcxSuccess);
+  ASSERT_EQ(record.segments.size(), 2u);
+  EXPECT_EQ(record.segments[0].keys.rkeys[1], 201u);
+  EXPECT_EQ(record.segments[1].keys.rkeys[1], 901u);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1ff0, 64, 8), nullptr);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1ff0, 64, 99), nullptr);
+  EXPECT_NE(flagcxP2pFindRemoteRange(regions, 0x3000, 0), nullptr);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x3000, 1), nullptr);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1000, UINT64_MAX), nullptr);
+}
+
+TEST(P2pEngineTransportTest, NestedRemoteMrsUseIndexedContiguousEnds) {
+  constexpr uint64_t count = 4096, base = 0x1000;
+  constexpr uint64_t start = base + count, split = start + 1,
+                     end = split + count;
+  // Only the outer MR spans the full request, across two provider segments.
+  std::vector<flagcxP2pRemoteRegion> regions{
+      {base, split - base, 1, makeSegment(base, split - base).keys, 0, 0},
+      {split, end - split, 1, makeSegment(split, end - split).keys, 0, 0}};
+  regions.back().info.rkeys[0] = 901;
+  for (uint64_t i = 1; i <= count; ++i) {
+    const uint64_t addr = base + i, size = end - i - addr;
+    regions.push_back({addr, size, i + 1, makeSegment(addr, size).keys, 0, 0});
+  }
+  flagcxP2pIndexRemoteRegions(regions);
+  ASSERT_EQ(regions.front().contiguousEnd, end);
+  for (uint64_t i = 1; i <= count; ++i) {
+    ASSERT_EQ(regions[i].contiguousEnd, end - i);
+    ASSERT_EQ(regions[i].prefixEnd, end);
+  }
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, start, 1), &regions[count]);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, start, end - start - 1),
+            &regions[1]);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, start, end - start),
+            &regions.front());
+  flagcxP2pMrRecord record;
+  ASSERT_EQ(flagcxP2pFindRemoteRange(regions, start, end - start, 0, &record),
+            &regions.front());
+  ASSERT_EQ(record.segments.size(), 2u);
+  EXPECT_EQ(record.segments.back().keys.rkeys[0], 901u);
+
+  // A refresh can invalidate the tail without removing the first segment.
+  regions.pop_back();
+  flagcxP2pIndexRemoteRegions(regions);
+  EXPECT_EQ(regions.front().contiguousEnd, split);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, start, end - start), nullptr);
+}
+
+TEST(P2pEngineTransportTest, RemoteRangesCannotBridgeGapsOrGenerations) {
+  std::vector<flagcxP2pRemoteRegion> regions{
+      {0x1000, 0x100, 1, makeSegment(0x1000, 0x100).keys, 0, 0},
+      {0x1100, 0x100, 2, makeSegment(0x1100, 0x100).keys, 0, 0},
+      {0x1200, 0x100, 1, makeSegment(0x1200, 0x100).keys, 0, 0}};
+  flagcxP2pIndexRemoteRegions(regions);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1080, 0x200), nullptr);
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1080, 0x200, 1), nullptr);
+}
 
 TEST(P2pEngineTransportTest, DescriptorEncodesAllPerNicKeys) {
   FlagcxP2pRdmaDesc desc{};

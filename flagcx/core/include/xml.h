@@ -54,6 +54,10 @@ flagcxResult_t flagcxTopoFillApu(struct flagcxXml *xml, const char *busId,
 flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
                                  const char *netName,
                                  struct flagcxXmlNode **netNode);
+// Append a logical endpoint even if a sibling port has the same name.
+flagcxResult_t flagcxTopoAppendNet(struct flagcxXml *xml, const char *pciPath,
+                                   const char *netName,
+                                   struct flagcxXmlNode **netNode);
 
 flagcxResult_t xmlGetApuByIndex(struct flagcxXml *xml, int apu,
                                 struct flagcxXmlNode **apuNode);

@@ -4,5 +4,6 @@
 .ci-logs
 /test-logs/
 /test-logs-mtml/
-/build-p2p-shared/
-/test/unittest/p2p/build-p2p-shared/
+**/build-p2p-shared/
+**/build-p2p-legacy/
+**/build-p2p-ibuc/
