@@ -46,6 +46,12 @@ static FLAGCX_DEVICE_INLINE_DECORATOR flagcxCoopAny flagcxMakeCoopFromKindEx(
     case FLAGCX_COOP_THREAD:
       return flagcxCoopAny(flagcxCoopThread());
     case FLAGCX_COOP_TILE_SPAN:
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR) ||                 \
+    defined(USE_KUNLUNXIN_ADAPTOR)
+      // Check for overflow before converting unsigned IR arguments to int.
+      if (param0 > INT32_MAX || param1 > INT32_MAX || param2 > INT32_MAX)
+        FLAGCX_DEVICE_TRAP();
+#endif
       return flagcxCoopAny(
           flagcxCoopTileSpan((int)param0, (int)param1, (int)param2));
     case FLAGCX_COOP_LANES:
@@ -476,6 +482,51 @@ flagcxDevNetTermS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
  * Category 12: Net — One-Sided put (scalar coop + team kind) (16)
  * ================================================================ */
 
+// Both CCE and MUSA use an unreachable marker for the device trap.
+// Invalid IR input is reachable, so those targets must explicitly return.
+static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxRejectPut() {
+#if !defined(__CCE_IS_AICORE__) && !defined(USE_MUSA_ADAPTOR)
+  FLAGCX_DEVICE_TRAP();
+#endif
+}
+
+// Non-Ex Put has no mask or span parameters. Reject those kinds before
+// flagcxMakeCoopFromKind can turn them into independent Thread requests.
+static FLAGCX_DEVICE_INLINE_DECORATOR bool
+flagcxValidatePutKind(flagcxCoopKind_t kind) {
+  if (kind == FLAGCX_COOP_THREAD || kind == FLAGCX_COOP_BLOCK)
+    return true;
+#if defined(USE_KUNLUNXIN_ADAPTOR)
+  if (kind == FLAGCX_COOP_WARP && FLAGCX_SIMT_WIDTH == FLAGCX_BLOCK_DIM_X)
+    return true;
+#elif !defined(USE_ENFLAME_ADAPTOR)
+  if (kind == FLAGCX_COOP_WARP)
+    return true;
+#endif
+  flagcxRejectPut();
+  return false;
+}
+
+template <typename RA, typename LA>
+static FLAGCX_DEVICE_INLINE_DECORATOR void
+flagcxNetPutFromKind(const flagcxDevNet &net, flagcxTeam team, int peer,
+                     const flagcxDevMem &dst, size_t dstOffset,
+                     const flagcxDevMem &src, size_t srcOffset, size_t bytes,
+                     RA ra, LA la, flagcxCoopKind_t kind) {
+#if defined(FLAGCX_USE_XPU_NETIO)
+  // The GDA provider requires an exact type. Its Warp/Block scopes post
+  // one request per caller, whereas IR describes one request per group.
+  // Keep those groups on the provider's unsupported path (zero posts).
+  if (kind == FLAGCX_COOP_THREAD && net.context().useGda) {
+    net.put(team, peer, dst, dstOffset, src, srcOffset, bytes, ra, la,
+            flagcxCoopThread{});
+    return;
+  }
+#endif
+  net.put(team, peer, dst, dstOffset, src, srcOffset, bytes, ra, la,
+          flagcxMakeCoopFromKind(kind));
+}
+
 /* (None, None) */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
 flagcxDevNetPutS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
@@ -484,14 +535,18 @@ flagcxDevNetPutS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                  const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
                  const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset,
                  size_t bytes, flagcxCoopKind_t coopKind) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_None{}, flagcxDevNet_None{}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_None{}, flagcxDevNet_None{},
+                       coopKind);
 }
 
 /* (SigInc, None) */
@@ -501,14 +556,18 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_RSigInc(
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     flagcxCoopKind_t coopKind, flagcxDevSignal_t remoteSignal) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_SignalInc{remoteSignal}, flagcxDevNet_None{}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_SignalInc{remoteSignal},
+                       flagcxDevNet_None{}, coopKind);
 }
 
 /* (SigAdd, None) */
@@ -519,15 +578,18 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_RSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     flagcxCoopKind_t coopKind, flagcxDevSignal_t remoteSignal,
     uint64_t remoteValue) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
-           flagcxDevNet_None{}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
+                       flagcxDevNet_None{}, coopKind);
 }
 
 /* (None, CtrInc) */
@@ -537,14 +599,18 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_LCtrInc(
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     flagcxCoopKind_t coopKind, flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_None{}, flagcxDevNet_CounterInc{localCounter}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_None{},
+                       flagcxDevNet_CounterInc{localCounter}, coopKind);
 }
 
 /* (SigInc, CtrInc) */
@@ -556,15 +622,18 @@ flagcxDevNetPutS_RSigInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     flagcxCoopKind_t coopKind, flagcxDevSignal_t remoteSignal,
     flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_SignalInc{remoteSignal},
-           flagcxDevNet_CounterInc{localCounter}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_SignalInc{remoteSignal},
+                       flagcxDevNet_CounterInc{localCounter}, coopKind);
 }
 
 /* (SigAdd, CtrInc) */
@@ -576,15 +645,18 @@ flagcxDevNetPutS_RSigAdd_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     flagcxCoopKind_t coopKind, flagcxDevSignal_t remoteSignal,
     uint64_t remoteValue, flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
+  if (!netOpaque)
+    return flagcxRejectPut();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
   flagcxTeam team = flagcxMakeTeamFromKind(*comm, teamKind);
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-  net->put(team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-           flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
-           flagcxDevNet_CounterInc{localCounter}, coop);
+  flagcxNetPutFromKind(*net, team, peer, *dst, dstOffset, *src, srcOffset,
+                       bytes, flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
+                       flagcxDevNet_CounterInc{localCounter}, coopKind);
 }
 
 /* ================================================================

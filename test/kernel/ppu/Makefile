@@ -36,7 +36,7 @@ device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 gdr_visibility.o: $(OBJDIR)/gdr_visibility.o
 
-$(OBJDIR)/device_api.o: device_api.cu $(PPU_TRAITS_HEADERS)
+$(OBJDIR)/device_api.o: device_api.cu ../include/device_coop_test.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(OBJDIR)
 	@printf '\n' > $@.config
 	@$(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) -o $@ $< $(ALL_INCLUDES) \

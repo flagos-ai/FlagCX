@@ -34,8 +34,9 @@ XPU_NETIO_DEVICE_INLINE int xpu_netio_mlx5_doca_gpu_dev_verbs_poll_one_cq_at(
   return status;
 }
 
-#include "device_api/flagcx_device.h"
 #include "device_api/devnet/xpu_netio_gda_host.h"
+#include "device_api/flagcx_device.h"
+#include "flagcx_device_wrapper_impl.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
 #include "net_gda_test.h"
@@ -133,6 +134,72 @@ __global__ void exerciseGroup(flagcxXpuNetioDeviceContext *state,
   else
     net.put(team, 1, win, offset, win, offset, bytes, none, none, block, none,
             flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+}
+
+// Exercise the public IR and its context lookup with a non-local peer.
+// Each phase starts with an empty synthetic queue and a fresh error word.
+__global__ void exerciseIrPut(flagcxXpuNetioDeviceContext *state,
+                              flagcxXpuNetioDeviceWindow *window,
+                              flagcxDevCoopKind_t kind, int action,
+                              bool scalar) {
+  flagcxDevComm comm{};
+  comm._commBase.nRanks = 2;
+  comm._commBase.intraSize = 1;
+  comm._commBase.netUseGda = true;
+  comm._commBase.gdaDeviceContext = state;
+  comm._commBase.contextCount = comm._contextCount = 1;
+  comm._commBase.signalCount = 3;
+  comm._commBase.signalBuffer = state->signalBuffer;
+  flagcxDevNet net(comm, 0);
+  comm._netContexts = &net;
+  flagcxDevMem mem{};
+  mem._winBase.netDeviceHandle = window;
+  // Use identical windows and offsets for the two public entry families.
+#define SCALAR_PUT_ARGS                                                        \
+  &net, &comm, FLAGCX_TEAM_WORLD, 1, &mem, 16, &mem, 32, 16, kind
+#define UNIFIED_PUT_ARGS                                                       \
+  &comm, &mem, 16, &mem, 32, 16, FLAGCX_TEAM_WORLD, 1, 0, kind,                \
+      flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease
+  switch (action) {
+    case 0:
+      if (scalar)
+        flagcxDevNetPutS(SCALAR_PUT_ARGS);
+      else
+        flagcxDevPut(UNIFIED_PUT_ARGS);
+      break;
+    case 1:
+      if (scalar)
+        flagcxDevNetPutS_RSigInc(SCALAR_PUT_ARGS, 0);
+      else
+        flagcxDevPut_RSigInc(UNIFIED_PUT_ARGS, 0);
+      break;
+    case 2:
+      if (scalar)
+        flagcxDevNetPutS_RSigAdd(SCALAR_PUT_ARGS, 0, 3);
+      else
+        flagcxDevPut_RSigAdd(UNIFIED_PUT_ARGS, 0, 3);
+      break;
+    case 3:
+      if (scalar)
+        flagcxDevNetPutS_LCtrInc(SCALAR_PUT_ARGS, 0);
+      else
+        flagcxDevPut_LCtrInc(UNIFIED_PUT_ARGS, 0);
+      break;
+    case 4:
+      if (scalar)
+        flagcxDevNetPutS_RSigInc_LCtrInc(SCALAR_PUT_ARGS, 0, 0);
+      else
+        flagcxDevPut_RSigInc_LCtrInc(UNIFIED_PUT_ARGS, 0, 0);
+      break;
+    case 5:
+      if (scalar)
+        flagcxDevNetPutS_RSigAdd_LCtrInc(SCALAR_PUT_ARGS, 0, 3, 0);
+      else
+        flagcxDevPut_RSigAdd_LCtrInc(UNIFIED_PUT_ARGS, 0, 3, 0);
+      break;
+  }
+#undef UNIFIED_PUT_ARGS
+#undef SCALAR_PUT_ARGS
 }
 
 __global__ void exercise(flagcxXpuNetioDeviceContext *state,
@@ -480,6 +547,38 @@ void run() {
   }
   window->remote = remote;
   window->bytes = window->local.length = remote[1].length = 16384;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    const int callers = kind == FLAGCX_COOP_THREAD ? 1
+                        : kind == FLAGCX_COOP_WARP ? 32
+                                                   : 64;
+    for (bool scalar : {false, true})
+      for (int action = 0; action < 6; ++action) {
+        *fatal = *error = 0;
+        std::memset(sq, 0, capacity * sizeof(*sq));
+        qp->sq_rsvd_index = qp->sq_ready_index = qp->sq_wqe_pi = 0;
+        qp->cq_sq.cqe_ci = 0;
+        exerciseIrPut<<<1, callers>>>(state, window, kind, action, scalar);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        if (kind != FLAGCX_COOP_THREAD || action >= 3) {
+          assert(*error == (kind == FLAGCX_COOP_THREAD
+                                ? XPU_NETIO_INVALID_ARGUMENT
+                                : XPU_NETIO_UNSUPPORTED));
+          assert(qp->sq_rsvd_index == 0 && qp->sq_wqe_pi == 0);
+        } else {
+          const unsigned posted = action == 0 ? 1 : 2;
+          assert(*error == 0 && qp->sq_rsvd_index == posted &&
+                 qp->sq_wqe_pi == posted);
+          assert(__builtin_bswap64(sq[0].rw_rseg.raddr) ==
+                 remote[1].address + 16);
+          assert(__builtin_bswap64(sq[0].rw_dseg0.addr) ==
+                 window->local.address + 32);
+          if (action != 0)
+            assert(__builtin_bswap64(sq[1].at_seg.swap_add) ==
+                   (action == 1 ? 1u : 3u));
+        }
+      }
+  }
+
   constexpr int groupPhases = 9;
   for (int phase = 0; phase < groupPhases; ++phase) {
     // Keep the deliberately missing-credit case bounded at 5 ms.
@@ -853,7 +952,8 @@ FLAGCX_DEVICE_INLINE_DECORATOR void ipcAlltoAll(const flagcxDevMem &sendMem,
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxGdaTestPutSignalIncKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
                                     size_t count, flagcxDataType_t datatype,
-                                    flagcxDevComm devComm) {
+                                    flagcxDevComm devComm, const void *irComm,
+                                    uint64_t *verdict) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
   int intraSize = devComm.getIntraSize();
@@ -865,6 +965,8 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
   if (devComm._nInterPeers > 0) {
     // Hybrid: DevNet for inter + IPC for intra
     flagcxDevNet net(devComm, 0);
+    if (irComm && !flagcxDevCommHasNetContexts(*(const flagcxDevComm *)irComm))
+      FLAGCX_DEVICE_TRAP();
 
     flagcxDevBarrier<flagcxTeamTagWorld, flagcxCoopBlock> bar(
         flagcxCoopBlock(), flagcxTeamTagWorld{}, net, FLAGCX_BLOCK_IDX_X);
@@ -879,15 +981,24 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     for (int peer = tid; peer < nRanks; peer += nthreads) {
       if (peer >= intraBase && peer < intraBase + intraSize)
         continue;
-      net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
-              sendMem, (size_t)peer * size, size, flagcxDevNet_SignalInc{0},
-              flagcxDevNet_None{}, flagcxCoopThread{});
+      if (!irComm) {
+        net.put(flagcxTeamWorld(devComm), peer, recvMem, (size_t)myRank * size,
+                sendMem, (size_t)peer * size, size, flagcxDevNet_SignalInc{0},
+                flagcxDevNet_None{}, flagcxCoopThread{});
+        continue;
+      }
+      flagcxDevPut_RSigInc(irComm, &recvMem, (size_t)myRank * size, &sendMem,
+                           (size_t)peer * size, size, FLAGCX_TEAM_WORLD, peer,
+                           0, FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem,
+                           flagcxDeviceMemoryOrderRelease, 0);
     }
 
     net.waitSignal(flagcxCoopBlock{}, 0, s0 + (uint64_t)nInterRanks);
     net.flush(flagcxCoopBlock{});
 
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    if (verdict && tid == 0)
+      *verdict = net.readSignal(0) - s0 == (uint64_t)nInterRanks;
   } else {
     // Single-node: IPC only, no DevNet
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);
@@ -896,6 +1007,8 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
     ipcAlltoAll(sendMem, recvMem, intra, intraSize, intraBase, myRank, size);
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
+    if (verdict && FLAGCX_THREAD_IDX_X == 0)
+      *verdict = 1;
   }
 }
 
@@ -1313,11 +1426,11 @@ flagcxInterGdaAlltoAllKernel(flagcxDevMem send, flagcxDevMem recv,
 
 } // namespace
 
-flagcxResult_t launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem,
-                                           flagcxDevMem_t recvMem, size_t count,
-                                           flagcxDataType_t datatype,
-                                           flagcxDevComm_t devComm,
-                                           flagcxStream_t stream) {
+flagcxResult_t
+launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem, flagcxDevMem_t recvMem,
+                            size_t count, flagcxDataType_t datatype,
+                            flagcxDevComm_t devComm, flagcxStream_t stream,
+                            const void *irComm, uint64_t *verdict) {
   if (!devComm || !stream || !devComm->netUseGda ||
       devComm->contextCount != 1 || !devComm->gdaDeviceContext)
     return flagcxInvalidArgument;
@@ -1327,8 +1440,8 @@ flagcxResult_t launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem,
   flagcxDevMem sm(*sendMem), rm(*recvMem);
 
   flagcxGdaTestPutSignalIncKernel<<<1, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
-                                    *(cudaStream_t *)stream>>>(sm, rm, count,
-                                                               datatype, dc);
+                                    *(cudaStream_t *)stream>>>(
+      sm, rm, count, datatype, dc, irComm, verdict);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
     return flagcxUnhandledDeviceError;

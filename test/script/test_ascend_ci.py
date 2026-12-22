@@ -234,6 +234,11 @@ flagcx_ci_configure_suite "$SUITE"
                 for setting in ("FLAGCX_GDA_ENABLE=0", "FLAGCX_USE_HETERO_COMM=0",
                                 "FLAGCX_VMM_ENABLE=1"):
                     self.assertEqual(app.count(setting), 1)
+                contexts = (2 if inter else 1) if forced else 4
+                self.assertEqual([arg for arg in app if arg.startswith("FLAGCX_TEST_CONTEXTS=")],
+                                 [f"FLAGCX_TEST_CONTEXTS={contexts}"])
+                for setting in ("FLAGCX_TEST_SIGNAL_SKEW=256", "FLAGCX_TEST_SIGNAL_REPEATS=2"):
+                    self.assertEqual(app.count(setting), int(forced))
                 self.assertEqual(app.count("FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1"),
                                  int(forced))
                 self.assertEqual(app[-8:], ["-b", "1K", "-e",

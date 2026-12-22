@@ -203,7 +203,12 @@ static int runDeviceApiTest(int argc, char *argv[],
                                           sizeof(int), flagcxMemcpyDeviceToHost,
                                           stream));
   resources.check(devHandle->streamSynchronize(stream));
+#if defined(USE_ASCEND_ADAPTOR) && defined(FLAGCX_TEST_ALLOCATOR_SHMEM)
+  flagcxSignalTestCheckContexts(actualContexts, splitComm,
+                                signalOptions.contexts);
+#else
   flagcxSignalTestCheckContexts(actualContexts, splitComm);
+#endif
 #endif
 
   // Host scratch mirrors the already combination-scaled device buffers.
@@ -298,8 +303,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             sendBuff, &myTag, sizeof(float), flagcxMemcpyHostToDevice, stream));
         resources.check(devHandle->deviceMemset(recvBuff, 0, s17Size,
                                                 flagcxMemDevice, stream));
-        resources.check(devHandle->deviceMemset(devResults, 0, sizeof(int),
-                                                flagcxMemDevice, stream));
+        resources.check(devHandle->deviceMemset(
+            devResults, 0, kFlagcxTestTeamResults * sizeof(int),
+            flagcxMemDevice, stream));
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 
@@ -308,9 +314,9 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 
-        int hostRes = 0;
+        int hostRes[kFlagcxTestTeamResults] = {};
         resources.check(
-            devHandle->deviceMemcpy(&hostRes, devResults, sizeof(int),
+            devHandle->deviceMemcpy(hostRes, devResults, sizeof(hostRes),
                                     flagcxMemcpyDeviceToHost, stream));
         resources.check(devHandle->streamSynchronize(stream));
 
@@ -319,7 +325,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             s17Recv, recvBuff, s17Size, flagcxMemcpyDeviceToHost, stream));
         resources.check(devHandle->streamSynchronize(stream));
 
-        bool s17Pass = (hostRes == 1);
+        bool s17Pass = true;
+        for (int result : hostRes)
+          s17Pass &= result == 1;
         int prevIntra = (intraRank + intraSize - 1) % intraSize;
         int prevWorld = (proc + totalProcs - 1) % totalProcs;
 

@@ -621,7 +621,7 @@ struct PlatformTraits<PpuPlatform> {
   struct CoopTileSpan {
     uint32_t t0 : 8, nTiles : 8, id : 8;
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
-        : t0(t0), nTiles(nTiles), id(id) {}
+        : t0(t0), nTiles(nTiles), id(platformSpanId<Intrin>(t0, nTiles, id)) {}
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return FLAGCX_THREAD_IDX_X - Intrin::simtWidth * t0;
     }
@@ -637,7 +637,7 @@ struct PlatformTraits<PpuPlatform> {
     flagcxLaneMask_t lmask;
     FLAGCX_DEVICE_INLINE_DECORATOR
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
-      Intrin::validateMask(lmask);
+      platformValidateLanes<Intrin>(lmask);
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return Intrin::popc(lmask & Intrin::lanemaskLt());

@@ -23,6 +23,7 @@
 
 #include "device_api/flagcx_device.h"
 #include "device_barrier_probe.h"
+#include "device_coop_test.h"
 #include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
@@ -1379,73 +1380,6 @@ flagcxResult_t launchKernelCommQueries(flagcxDevMem_t devMem,
   return err == hggcSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
-// K10: Coop Groups
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
-    flagcxIntraTestCoopGroupsKernel(int *results) {
-  FLAGCX_SHARED_DECORATOR int warpValues[256];
-
-  // Block
-  {
-    flagcxCoopBlock block;
-    int rank = block.threadRank();
-    int size = block.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && rank == 0) {
-      results[0] = (size == 256) ? 1 : 0;
-    }
-    block.sync();
-  }
-
-  // Full hardware warp/wave.
-  {
-    flagcxCoopWarp warp;
-    int rank = warp.threadRank();
-    int size = warp.size();
-    warpValues[FLAGCX_THREAD_IDX_X] = rank + 1;
-    warp.sync();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      // Read the final lane after the warp synchronization.
-      results[1] =
-          (size == FLAGCX_SIMT_WIDTH && rank == 0 &&
-           warpValues[FLAGCX_SIMT_WIDTH - 1] == FLAGCX_SIMT_WIDTH)
-              ? 1
-              : 0;
-    }
-    warp.sync();
-  }
-
-  // Thread (Tile<1>)
-  {
-    flagcxCoopThread thread;
-    int rank = thread.threadRank();
-    int size = thread.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[2] = (size == 1 && rank == 0) ? 1 : 0;
-    }
-  }
-
-  // Tile<8>
-  {
-    flagcxCoopTile<8> tile;
-    int rank = tile.threadRank();
-    int size = tile.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[3] = (size == 8 && rank == 0) ? 1 : 0;
-    }
-    tile.sync();
-  }
-
-  // Lanes (full warp mask)
-  {
-    flagcxCoopLanes lanes(DeviceAPI::Intrin::fullMask());
-    int rank = lanes.threadRank();
-    int size = lanes.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[4] = (size == FLAGCX_SIMT_WIDTH && rank == 0) ? 1 : 0;
-    }
-    lanes.sync();
-  }
-}
-
 flagcxResult_t launchKernelCoopGroups(int *results, flagcxStream_t stream) {
   if (!results) return flagcxInternalError;
   flagcxIntraTestCoopGroupsKernel
@@ -1687,4 +1621,3 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
 
 using FlushStream = hggcStream_t;
 #include "flush_completion_kernel.h"
-#include "device_fifo_publish_kernel.cuh"

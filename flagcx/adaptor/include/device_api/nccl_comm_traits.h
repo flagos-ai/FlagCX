@@ -12,6 +12,7 @@
 #define FLAGCX_NCCL_COMM_TRAITS_H_
 
 #include <stdio.h>
+#include <utility>
 
 #include "nccl.h"
 #ifndef __CUDACC__
@@ -209,43 +210,36 @@ struct CommTraits<NcclBackend> {
   };
 
 #if FLAGCX_CHECK_DEVICE_CC
-  // ---- CoopBlock: wraps ncclCoopCta ----
-  struct CoopBlock {
-    ncclCoopCta _impl;
-
-    FLAGCX_HOST_DEVICE_INLINE CoopBlock() : _impl() {}
-
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
-      return _impl.thread_rank();
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-  };
-
-  // ---- CoopTile<N>: wraps ncclCoopTile<N> ----
+  // These groups carry no per-instance state. Keep one implementation of
+  // rank, lane mask and synchronization across Default, NVSHMEM and NCCL.
+  using CoopBlock = PlatformTraits<NvidiaPlatform>::CoopBlock;
   template <int N>
-  struct CoopTile {
-    ncclCoopTile<N> _impl;
+  using CoopTile = PlatformTraits<NvidiaPlatform>::CoopTile<N>;
+  using CoopThread = PlatformTraits<NvidiaPlatform>::CoopThread;
+  using CoopWarp = PlatformTraits<NvidiaPlatform>::CoopWarp;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
-      return _impl.thread_rank();
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
-      return static_cast<flagcxLaneMask_t>(_impl.laneMask());
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-  };
-
-  using CoopThread = CoopTile<1>;
-  using CoopWarp = CoopTile<32>;
+  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopCta toNccl(CoopBlock) {
+    static_assert(std::is_empty<ncclCoopCta>::value &&
+                      sizeof(CoopBlock) == sizeof(ncclCoopCta) &&
+                      alignof(CoopBlock) == alignof(ncclCoopCta),
+                  "NCCL CTA requires a stateful wrapper");
+    return {};
+  }
+  template <int N>
+  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopTile<N> toNccl(CoopTile<N>) {
+    static_assert(std::is_empty<ncclCoopTile<N>>::value &&
+                      sizeof(CoopTile<N>) == sizeof(ncclCoopTile<N>) &&
+                      alignof(CoopTile<N>) == alignof(ncclCoopTile<N>),
+                  "NCCL tile requires a stateful wrapper");
+    return {};
+  }
 
   // ---- CoopTileSpan: wraps ncclCoopWarpSpan ----
   struct CoopTileSpan {
     ncclCoopWarpSpan _impl;
 
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
-        : _impl(t0, nTiles, id) {}
+        : _impl(t0, nTiles, platformSpanId<Intrin>(t0, nTiles, id)) {}
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return _impl.thread_rank();
@@ -260,7 +254,7 @@ struct CommTraits<NcclBackend> {
 
     FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t
     nativeMask(flagcxLaneMask_t lmask) {
-      Intrin::validateMask(lmask);
+      platformValidateLanes<Intrin>(lmask);
       return static_cast<uint32_t>(lmask);
     }
 
@@ -282,24 +276,24 @@ struct CommTraits<NcclBackend> {
     }
   };
 
-  // ---- CoopAny: wraps ncclCoopAny ----
-  struct CoopAny {
-    ncclCoopAny _impl;
+  // NCCL no longer exports its erased group. Keep the existing inline
+  // storage and vtable layout, with FlagCX owning the erased operation.
+  using CoopAny = PlatformTraits<NvidiaPlatform>::CoopAny;
+  static_assert(sizeof(CoopAny) == 16 + sizeof(void *) &&
+                    alignof(CoopAny) == alignof(void *),
+                "NCCL opaque Coop layout changed");
 
-    CoopAny() = default;
-    CoopAny(CoopAny const &) = default;
+  // GIN borrows its caller's group. A barrier borrows its own _coop member
+  // for the whole session, including the native session's destructor.
+  struct CoopAnyRef {
+    CoopAny *group;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopBlock b) : _impl(b._impl) {}
-    template <int N>
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopTile<N> t) : _impl(t._impl) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopTileSpan s) : _impl(s._impl) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(CoopLanes l) : _impl(l._impl) {}
-
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
-      return _impl.thread_rank();
+    FLAGCX_DEVICE_INLINE_DECORATOR int thread_rank() const {
+      return group->threadRank();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
+    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return group->size(); }
+    FLAGCX_DEVICE_INLINE_DECORATOR int num_threads() const { return size(); }
+    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { group->sync(); }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 
@@ -316,6 +310,30 @@ struct CommTraits<NcclBackend> {
   // ----
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<NcclBackend, Tag, Coop>;
+
+  // Stateful groups must retain their native mask, span or erased state.
+  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopWarpSpan &
+  toNccl(CoopTileSpan &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopLanes &
+  toNccl(CoopLanes &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static CoopAnyRef toNccl(CoopAny &group) {
+    return {&group};
+  }
+
+  // Public groups wrap a backend group. Keep references tied to the owner.
+  template <typename Coop>
+  FLAGCX_DEVICE_INLINE_DECORATOR static auto toNccl(Coop &group)
+      -> decltype(toNccl(group._base)) {
+    return toNccl(group._base);
+  }
+
+  template <typename Coop>
+  using NativeCoop =
+      typename std::decay<decltype(toNccl(std::declval<Coop &>()))>::type;
 
   // ---- Action type conversion helpers (flagcx -> NCCL) ----
   FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_None toNccl(flagcxDevNet_None) {
@@ -395,7 +413,7 @@ struct CommTraits<NcclBackend> {
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
       _gin.put((ncclTeam_t)team, peer, dst._impl, dstOff, src._impl, srcOff,
-               bytes, toNccl(ra), toNccl(la), coop._impl, toNccl(desc),
+               bytes, toNccl(ra), toNccl(la), toNccl(coop), toNccl(desc),
                Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
@@ -406,7 +424,7 @@ struct CommTraits<NcclBackend> {
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
       _gin.putValue((ncclTeam_t)team, peer, dst._impl, dstOff, value,
-                    toNccl(ra), coop._impl, toNccl(desc),
+                    toNccl(ra), toNccl(coop), toNccl(desc),
                     Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
@@ -415,15 +433,16 @@ struct CommTraits<NcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     signal(Team team, int peer, RA ra, Coop coop, Desc desc,
            flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
-      _gin.signal((ncclTeam_t)team, peer, toNccl(ra), coop._impl, toNccl(desc),
-                  Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
+      _gin.signal((ncclTeam_t)team, peer, toNccl(ra), toNccl(coop),
+                  toNccl(desc), Atomic::toNativeScope(ar),
+                  Atomic::toNativeScope(es));
     }
 
     // --- One-sided: flush ---
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void
     flush(Coop coop, flagcxDeviceMemoryOrder_t order) const {
-      _gin.flush(coop._impl, Atomic::toNativeOrder(order));
+      _gin.flush(toNccl(coop), Atomic::toNativeOrder(order));
     }
 
     // --- One-sided: waitSignal ---
@@ -431,7 +450,7 @@ struct CommTraits<NcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignal(Coop coop, flagcxDevSignal_t signal, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignal(coop._impl, signal, least, bits,
+      _gin.waitSignal(toNccl(coop), signal, least, bits,
                       Atomic::toNativeOrder(order));
     }
 
@@ -439,17 +458,23 @@ struct CommTraits<NcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signal, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalMeetShadow(coop._impl, signal, bits,
+      _gin.waitSignalMeetShadow(toNccl(coop), signal, bits,
                                 Atomic::toNativeOrder(order));
     }
+
+    // NCCL broadcasts the result with overloads for concrete groups only.
+    template <typename Uint>
+    FLAGCX_DEVICE_INLINE_DECORATOR void
+    waitSignalFollowShadow(CoopAny, flagcxDevSignal_t, Uint, Uint *, Uint *,
+                           int, flagcxDeviceMemoryOrder_t) const = delete;
 
     template <typename Coop, typename Uint>
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signal, Uint leastDelta,
                            Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalFollowShadow(coop._impl, signal, leastDelta, before, delta,
-                                  bits, Atomic::toNativeOrder(order));
+      _gin.waitSignalFollowShadow(toNccl(coop), signal, leastDelta, before,
+                                  delta, bits, Atomic::toNativeOrder(order));
     }
 
     // --- Shadow manipulation ---
@@ -479,7 +504,7 @@ struct CommTraits<NcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitCounter(Coop coop, flagcxDevCounter_t counter, uint64_t least, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitCounter(coop._impl, counter, least, bits,
+      _gin.waitCounter(toNccl(coop), counter, least, bits,
                        Atomic::toNativeOrder(order));
     }
 
@@ -537,13 +562,6 @@ struct CommTraits<NcclBackend> {
 #endif // FLAGCX_CHECK_DEVICE_CC
 };
 
-#if FLAGCX_CHECK_DEVICE_CC
-template <int N>
-struct PlatformTileWidth<CommTraits<NcclBackend>::CoopTile<N>> {
-  static constexpr int value = N;
-};
-#endif
-
 // Put/Get entered NCCL's GIN fence API after 2.30.4. Older supported NCCL
 // releases only define Relaxed, so keep their existing build and reject a
 // strong fence instead of referring to missing enum members.
@@ -587,17 +605,27 @@ flagcxToNcclGinFenceLevel(flagcxDevNetFenceLevel fence) {
 #if FLAGCX_CHECK_DEVICE_CC
 
 // ---- Barrier<NcclBackend, flagcxTeamTagIntra, Coop> ----
-// Wraps ncclLsaBarrierSession<ncclCoopCta> via placement new.
 template <typename Coop>
 struct Barrier<NcclBackend, flagcxTeamTagIntra, Coop> {
+  using Traits = CommTraits<NcclBackend>;
+  using NativeCoop = typename Traits::template NativeCoop<Coop>;
+  using LsaSession = ncclLsaBarrierSession<NativeCoop>;
+  static_assert(sizeof(LsaSession) ==
+                        sizeof(ncclLsaBarrierSession<ncclCoopCta>) &&
+                    alignof(LsaSession) ==
+                        alignof(ncclLsaBarrierSession<ncclCoopCta>),
+                "NCCL LsaSession exceeds the legacy barrier ABI");
+  // Native sessions are non-copyable and may reference _coop.
+  Barrier(const Barrier &) = delete;
+  Barrier &operator=(const Barrier &) = delete;
+
   using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
   using Comm = CommTraits<NcclBackend>::Comm;
   using Team = CommTraits<NcclBackend>::Team;
   using Multimem = CommTraits<NcclBackend>::Multimem;
 
   Coop _coop;
-  alignas(ncclLsaBarrierSession<ncclCoopCta>) char _implStorage[sizeof(
-      ncclLsaBarrierSession<ncclCoopCta>)];
+  alignas(LsaSession) char _implStorage[sizeof(LsaSession)];
   bool _active;
 
   // Default ctor — inactive
@@ -609,49 +637,58 @@ struct Barrier<NcclBackend, flagcxTeamTagIntra, Coop> {
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index,
           bool multimem = false, const Multimem &mm = {})
       : _coop(coop), _active(true) {
-    new (_implStorage) ncclLsaBarrierSession<ncclCoopCta>(
-        ncclCoopCta(), dc, ncclTeamLsa(dc), dc._impl.lsaBarrier, index,
-        multimem, mm._impl);
+    new (_implStorage)
+        LsaSession(Traits::toNccl(_coop), dc, ncclTeamLsa(dc),
+                   dc._impl.lsaBarrier, index, multimem, mm._impl);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   ~Barrier() {
     if (_active)
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->~ncclLsaBarrierSession();
+      reinterpret_cast<LsaSession *>(_implStorage)->~LsaSession();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-        ->arrive(ncclCoopCta(), Atomic::toNativeOrder(order));
+    reinterpret_cast<LsaSession *>(_implStorage)
+        ->arrive(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-        ->wait(ncclCoopCta(), Atomic::toNativeOrder(order));
+    reinterpret_cast<LsaSession *>(_implStorage)
+        ->wait(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-        ->sync(ncclCoopCta(), Atomic::toNativeOrder(order));
+    reinterpret_cast<LsaSession *>(_implStorage)
+        ->sync(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
   }
 };
 
 // ---- Barrier<NcclBackend, flagcxTeamTagInter, Coop> ----
-// Wraps ncclGinBarrierSession<ncclCoopCta> via placement new.
 template <typename Coop>
 struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
+  using Traits = CommTraits<NcclBackend>;
+  using NativeCoop = typename Traits::template NativeCoop<Coop>;
+  using GinSession = ncclGinBarrierSession<NativeCoop>;
+  static_assert(sizeof(GinSession) ==
+                        sizeof(ncclGinBarrierSession<ncclCoopCta>) &&
+                    alignof(GinSession) ==
+                        alignof(ncclGinBarrierSession<ncclCoopCta>),
+                "NCCL GinSession exceeds the legacy barrier ABI");
+  // Native sessions are non-copyable and may reference _coop.
+  Barrier(const Barrier &) = delete;
+  Barrier &operator=(const Barrier &) = delete;
+
   using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
   using Comm = CommTraits<NcclBackend>::Comm;
   using Team = CommTraits<NcclBackend>::Team;
   using Net = CommTraits<NcclBackend>::Net;
 
   Coop _coop;
-  alignas(ncclGinBarrierSession<ncclCoopCta>) char _implStorage[sizeof(
-      ncclGinBarrierSession<ncclCoopCta>)];
+  alignas(GinSession) char _implStorage[sizeof(GinSession)];
   int _nInterPeers;
 
   FLAGCX_DEVICE_INLINE_DECORATOR
@@ -661,23 +698,23 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
   Barrier(Coop coop, const Net &net, const Comm &dc, Team team, uint32_t index,
           int nInterPeers)
       : _coop(coop), _nInterPeers(nInterPeers) {
-    new (_implStorage) ncclGinBarrierSession<ncclCoopCta>(
-        ncclCoopCta(), net._gin, team, net._gin.comm.railGinBarrier, index);
+    if (_nInterPeers > 0)
+      new (_implStorage) GinSession(Traits::toNccl(_coop), net._gin, team,
+                                    net._gin.comm.railGinBarrier, index);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   ~Barrier() {
     if (_nInterPeers > 0)
-      reinterpret_cast<ncclGinBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->~ncclGinBarrierSession();
+      reinterpret_cast<GinSession *>(_implStorage)->~GinSession();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
-      reinterpret_cast<ncclGinBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->sync(ncclCoopCta(), Atomic::toNativeOrder(order),
+      reinterpret_cast<GinSession *>(_implStorage)
+          ->sync(Traits::toNccl(_coop), Atomic::toNativeOrder(order),
                  flagcxToNcclGinFenceLevel(fence));
     } else if (fence != flagcxDevNetFenceLevel::Relaxed)
       FLAGCX_DEVICE_TRAP();
@@ -689,20 +726,35 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
 // Uses placement new for the union of both types.
 template <typename Coop>
 struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
+  using Traits = CommTraits<NcclBackend>;
+  using NativeCoop = typename Traits::template NativeCoop<Coop>;
+  using WorldSession = ncclBarrierSession<NativeCoop>;
+  static_assert(sizeof(WorldSession) ==
+                        sizeof(ncclBarrierSession<ncclCoopCta>) &&
+                    alignof(WorldSession) ==
+                        alignof(ncclBarrierSession<ncclCoopCta>),
+                "NCCL WorldSession exceeds the legacy barrier ABI");
+  using LsaSession = ncclLsaBarrierSession<NativeCoop>;
+  static_assert(sizeof(LsaSession) ==
+                        sizeof(ncclLsaBarrierSession<ncclCoopCta>) &&
+                    alignof(LsaSession) ==
+                        alignof(ncclLsaBarrierSession<ncclCoopCta>),
+                "NCCL LsaSession exceeds the legacy barrier ABI");
+  // Native sessions are non-copyable and may reference _coop.
+  Barrier(const Barrier &) = delete;
+  Barrier &operator=(const Barrier &) = delete;
+
   using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
   using Comm = CommTraits<NcclBackend>::Comm;
   using Net = CommTraits<NcclBackend>::Net;
 
   // Storage large enough for the larger of the two session types
-  static constexpr size_t kWorldSize = sizeof(ncclBarrierSession<ncclCoopCta>);
-  static constexpr size_t kIntraSize =
-      sizeof(ncclLsaBarrierSession<ncclCoopCta>);
+  static constexpr size_t kWorldSize = sizeof(WorldSession);
+  static constexpr size_t kIntraSize = sizeof(LsaSession);
   static constexpr size_t kMaxSize =
       (kWorldSize > kIntraSize) ? kWorldSize : kIntraSize;
-  static constexpr size_t kWorldAlign =
-      alignof(ncclBarrierSession<ncclCoopCta>);
-  static constexpr size_t kIntraAlign =
-      alignof(ncclLsaBarrierSession<ncclCoopCta>);
+  static constexpr size_t kWorldAlign = alignof(WorldSession);
+  static constexpr size_t kIntraAlign = alignof(LsaSession);
   static constexpr size_t kMaxAlign =
       (kWorldAlign > kIntraAlign) ? kWorldAlign : kIntraAlign;
 
@@ -715,8 +767,8 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(false) {
-    new (_implStorage) ncclBarrierSession<ncclCoopCta>(
-        ncclCoopCta(), ncclTeamTagWorld(), net._gin, index, multimem);
+    new (_implStorage) WorldSession(Traits::toNccl(_coop), ncclTeamTagWorld(),
+                                    net._gin, index, multimem);
   }
 
   // Intra-only barrier
@@ -724,9 +776,8 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(true) {
-    new (_implStorage) ncclLsaBarrierSession<ncclCoopCta>(
-        ncclCoopCta(), dc, ncclTeamLsa(dc), dc._impl.lsaBarrier, index,
-        multimem);
+    new (_implStorage) LsaSession(Traits::toNccl(_coop), dc, ncclTeamLsa(dc),
+                                  dc._impl.lsaBarrier, index, multimem);
   }
 
   // Inter-only barrier (ncclTeamTagRail)
@@ -734,18 +785,16 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &,
           uint32_t index, bool, int)
       : _coop(coop), _intraOnly(false) {
-    new (_implStorage) ncclBarrierSession<ncclCoopCta>(
-        ncclCoopCta(), ncclTeamTagRail(), net._gin, index);
+    new (_implStorage)
+        WorldSession(Traits::toNccl(_coop), ncclTeamTagRail(), net._gin, index);
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   ~Barrier() {
     if (_intraOnly)
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->~ncclLsaBarrierSession();
+      reinterpret_cast<LsaSession *>(_implStorage)->~LsaSession();
     else
-      reinterpret_cast<ncclBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->~ncclBarrierSession();
+      reinterpret_cast<WorldSession *>(_implStorage)->~WorldSession();
   }
 
   FLAGCX_DEVICE_INLINE_DECORATOR void
@@ -754,11 +803,11 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
     if (_intraOnly) {
       if (fence != flagcxDevNetFenceLevel::Relaxed)
         FLAGCX_DEVICE_TRAP();
-      reinterpret_cast<ncclLsaBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->sync(ncclCoopCta(), Atomic::toNativeOrder(order));
+      reinterpret_cast<LsaSession *>(_implStorage)
+          ->sync(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
     } else {
-      reinterpret_cast<ncclBarrierSession<ncclCoopCta> *>(_implStorage)
-          ->sync(ncclCoopCta(), Atomic::toNativeOrder(order),
+      reinterpret_cast<WorldSession *>(_implStorage)
+          ->sync(Traits::toNccl(_coop), Atomic::toNativeOrder(order),
                  flagcxToNcclGinFenceLevel(fence));
     }
   }

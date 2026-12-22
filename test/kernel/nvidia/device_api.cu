@@ -23,6 +23,7 @@
 
 #include "device_api/flagcx_device.h"
 #include "device_barrier_probe.h"
+#include "device_coop_test.h"
 #include "device_signal_test_layout.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
@@ -1219,6 +1220,44 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
   return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
 }
 
+#if defined(FLAGCX_COMM_TRAITS_CCL)
+// Reuse slot zero only after the preceding session has published its epoch.
+// In particular the inactive warps must never enter the native LSA session.
+template <typename Group>
+static FLAGCX_DEVICE_INLINE_DECORATOR void
+exerciseNcclBarrier(Group group, const flagcxDevComm &comm) {
+  flagcxDevBarrier<flagcxTeamTagIntra, Group> bar(group, comm,
+                                                  flagcxTeamIntra(comm), 0);
+  bar.arrive(flagcxDeviceMemoryOrderRelease);
+  bar.wait(flagcxDeviceMemoryOrderAcquire);
+  bar.sync();
+}
+
+FLAGCX_GLOBAL_DECORATOR void flagcxTestNcclSubgroups(flagcxDevComm comm) {
+  const int tid = FLAGCX_THREAD_IDX_X;
+  flagcxCoopBlock all;
+  if (tid < 32)
+    exerciseNcclBarrier(flagcxCoopWarp{}, comm);
+  all.sync();
+  if (tid == 37)
+    exerciseNcclBarrier(flagcxCoopThread{}, comm);
+  all.sync();
+  if (tid >= 32 && tid < 40)
+    exerciseNcclBarrier(flagcxCoopTile<8>{}, comm);
+  all.sync();
+  if (tid >= 32 && tid < 96)
+    exerciseNcclBarrier(flagcxCoopTileSpan(1, 2, 3), comm);
+  all.sync();
+  constexpr unsigned mask = 0x80000029u;
+  if (tid >= 96 && (mask & (1u << (tid % 32)))) {
+    flagcxCoopLanes lanes(mask);
+    exerciseNcclBarrier(lanes, comm);
+    exerciseNcclBarrier(flagcxCoopAny(lanes), comm);
+  }
+  all.sync();
+}
+#endif
+
 // K5: Intra Barrier Sync
 FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestBarrierSyncKernel(flagcxDevMem devMem, flagcxDevComm devComm,
@@ -1258,6 +1297,11 @@ flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
   if (!devMem || !devComm || !output) return flagcxInternalError;
   flagcxDevMem dm(*devMem);
   flagcxDevComm dc(*devComm);
+#if defined(FLAGCX_COMM_TRAITS_CCL)
+  flagcxTestNcclSubgroups<<<1, 128, 0, *(cudaStream_t *)stream>>>(dc);
+  if (cudaGetLastError() != cudaSuccess)
+    return flagcxUnhandledDeviceError;
+#endif
   flagcxIntraTestBarrierSyncKernel
       <<<FLAGCX_DEVICE_CTA_COUNT, FLAGCX_DEVICE_THREADS_PER_CTA, 0,
          *(cudaStream_t *)stream>>>(dm, dc, output, count);
@@ -1389,73 +1433,6 @@ flagcxResult_t launchKernelCommQueries(flagcxDevMem_t devMem,
       <<<1, 32, 0, *(cudaStream_t *)stream>>>(dm, dc, results);
   cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? flagcxSuccess : flagcxUnhandledDeviceError;
-}
-
-// K10: Coop Groups
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
-    flagcxIntraTestCoopGroupsKernel(int *results) {
-  FLAGCX_SHARED_DECORATOR int warpValues[256];
-
-  // Block
-  {
-    flagcxCoopBlock block;
-    int rank = block.threadRank();
-    int size = block.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && rank == 0) {
-      results[0] = (size == 256) ? 1 : 0;
-    }
-    block.sync();
-  }
-
-  // Full hardware warp/wave.
-  {
-    flagcxCoopWarp warp;
-    int rank = warp.threadRank();
-    int size = warp.size();
-    warpValues[FLAGCX_THREAD_IDX_X] = rank + 1;
-    warp.sync();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      // Read the final lane after the warp synchronization.
-      results[1] =
-          (size == FLAGCX_SIMT_WIDTH && rank == 0 &&
-           warpValues[FLAGCX_SIMT_WIDTH - 1] == FLAGCX_SIMT_WIDTH)
-              ? 1
-              : 0;
-    }
-    warp.sync();
-  }
-
-  // Thread (Tile<1>)
-  {
-    flagcxCoopThread thread;
-    int rank = thread.threadRank();
-    int size = thread.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[2] = (size == 1 && rank == 0) ? 1 : 0;
-    }
-  }
-
-  // Tile<8>
-  {
-    flagcxCoopTile<8> tile;
-    int rank = tile.threadRank();
-    int size = tile.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[3] = (size == 8 && rank == 0) ? 1 : 0;
-    }
-    tile.sync();
-  }
-
-  // Lanes (full warp mask)
-  {
-    flagcxCoopLanes lanes(DeviceAPI::Intrin::fullMask());
-    int rank = lanes.threadRank();
-    int size = lanes.size();
-    if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0) {
-      results[4] = (size == FLAGCX_SIMT_WIDTH && rank == 0) ? 1 : 0;
-    }
-    lanes.sync();
-  }
 }
 
 flagcxResult_t launchKernelCoopGroups(int *results, flagcxStream_t stream) {
@@ -1699,4 +1676,3 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
 
 using FlushStream = cudaStream_t;
 #include "flush_completion_kernel.h"
-#include "device_fifo_publish_kernel.cuh"

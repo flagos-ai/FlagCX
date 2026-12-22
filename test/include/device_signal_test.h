@@ -58,10 +58,16 @@ static FlagcxSignalTestOptions flagcxSignalTestOptions(MPI_Comm group) {
   return {(int)values[0], (int)values[1], (unsigned)values[2]};
 }
 
-static void flagcxSignalTestCheckContexts(int actual, MPI_Comm group) {
+static void flagcxSignalTestCheckContexts(int actual, MPI_Comm group,
+                                          int requested = 0) {
   int low = 0, high = 0;
   MPI_Allreduce(&actual, &low, 1, MPI_INT, MPI_MIN, group);
   MPI_Allreduce(&actual, &high, 1, MPI_INT, MPI_MAX, group);
+  if (requested && low != requested) {
+    std::fprintf(stderr, "Expected %d contexts, received %d to %d\n", requested,
+                 low, high);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
   if (low <= 0 || low != high) {
     std::fprintf(stderr,
                  "Signal tests need positive, matching context counts; "

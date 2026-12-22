@@ -210,19 +210,25 @@ static int runDeviceApiTest(int argc, char *argv[],
     // fills the five slots with 1 on success.  Ascend checks the one-lane
     // Block/Warp/Thread/Tile<1> rank/size/mask/sync contract; Tile<8>,
     // CoopLanes and CoopTileSpan stay rejected by its platform traits.
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+    constexpr int coopResults = 4 * 5; // independent slots for four blocks
+#else
+    constexpr int coopResults = 5;
+#endif
     MPI_Barrier(MPI_COMM_WORLD);
-    resources.check(devHandle->deviceMemset(devResults, 0, 16 * sizeof(int),
-                                            flagcxMemDevice, stream));
+    resources.check(devHandle->deviceMemset(
+        devResults, 0, coopResults * sizeof(int), flagcxMemDevice, stream));
 
     resources.check(launchKernelCoopGroups(devResults, stream));
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostResults, devResults,
-                                            16 * sizeof(int),
+                                            coopResults * sizeof(int),
                                             flagcxMemcpyDeviceToHost, stream));
 
-    bool k2Ok = (hostResults[0] == 1) && (hostResults[1] == 1) &&
-                (hostResults[2] == 1) && (hostResults[3] == 1) &&
-                (hostResults[4] == 1);
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k2Ok = true;
+    for (int i = 0; i < coopResults; ++i)
+      k2Ok &= hostResults[i] == 1;
     printResult("K2 CoopGroups", k2Ok, proc);
     allPass &= k2Ok;
 

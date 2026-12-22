@@ -48,8 +48,7 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
   size_t chunk = 65536;
   size_t producers = 1;
   if (!readPositiveSetting("FLAGCX_BENCH_CHUNK_BYTES", &chunk) ||
-      !readPositiveSetting("FLAGCX_BENCH_PRODUCERS", &producers) ||
-      producers > FLAGCX_DEVICE_THREADS_PER_CTA)
+      !readPositiveSetting("FLAGCX_BENCH_PRODUCERS", &producers))
     return 1;
   GdaProxyPutScope putScope = GdaProxyPutScope::Thread;
   const char *putScopeName = "thread";
@@ -61,6 +60,14 @@ static int benchmark(int argc, char **argv, DeviceApiTestSession &s) {
     else if (std::strcmp(scope, "thread") != 0)
       return 1;
     putScopeName = scope;
+  }
+  if (!gdaProxyValidProducers(putScope, producers)) {
+    std::fprintf(stderr,
+                 "Invalid FLAGCX_BENCH_PRODUCERS=%zu for scope %s. "
+                 "Use 1 to %d producers and a multiple of %d for warp scope.\n",
+                 producers, putScopeName, FLAGCX_DEVICE_THREADS_PER_CTA,
+                 FLAGCX_SIMT_WIDTH);
+    return 1;
   }
   bool signalEveryChunk = true;
   if (const char *mode = std::getenv("FLAGCX_BENCH_SIGNAL_MODE")) {

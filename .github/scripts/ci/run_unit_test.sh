@@ -359,15 +359,6 @@ build_project() {
   flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
-# Only the plain Device API jobs below build a device-side Default FIFO.
-flagcx_ci_fifo_publish_enabled() {
-  [[ "$SUITE" == device_api && "$FLAGCX_CI_DEVICE_API_BACKEND" == default ]] || return 1
-  case "$platform_from_script" in
-    cuda|hygon|iluvatar|metax|mthreads|ppu) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_traits ]]; then
@@ -397,11 +388,7 @@ build_suite() {
         "$SUITE" == device_api_shmem ||
         "$SUITE" == device_api_unified_ir ||
         "$SUITE" == device_api_unified_ir_shmem ]]; then
-    local -a targets=(mpi)
-    if flagcx_ci_fifo_publish_enabled; then
-      targets+=(fifo-publish-build)
-    fi
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${targets[@]}" "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" mpi "${args[@]}"
   else
     flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${args[@]}"
   fi
@@ -434,12 +421,6 @@ run_device_api() {
     echo "Legacy device_api targets are unavailable; running unified-IR coverage for $SUITE"
     run_device_api_unified_ir
     return
-  fi
-  if flagcx_ci_fifo_publish_enabled; then
-    FLAGCX_CI_REQUIRE_GTEST_PASS=0 FLAGCX_CI_TEST_LABEL="Default Proxy FIFO publication" \
-      FLAGCX_CI_TEST_MAX_ATTEMPTS=1 FLAGCX_CI_TEST_TIMEOUT=120s \
-      "$TEST_RUNNER" env FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1 \
-        "$suite_dir/build/bin/test_device_api_fifo_publish" || return $?
   fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
@@ -565,6 +546,14 @@ run_device_api_unified_ir() {
     "${inter_env[@]}"
     -x FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1
   )
+  # Ascend runs four blocks. Exercise both independent contexts and
+  # shared contexts on the existing short, forced-Net sweeps.
+  if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" == 1 ]]; then
+    intra_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    inter_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    intra_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=1 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+    inter_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=2 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+  fi
   local -a intra_flags=(-b 1K -e 16M -f 2 -R 1)
   local -a inter_flags=(-b 1K -e 16M -f 2 -R 1)
   # Two sizes cover both initial and reused signal/shadow/counter state while

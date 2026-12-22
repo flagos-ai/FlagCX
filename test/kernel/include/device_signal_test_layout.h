@@ -21,12 +21,27 @@ enum FlagcxTestSignalKind {
   FlagcxTestAlltoAll,
   FlagcxTestSignalKinds
 };
-// Every backend runs four blocks, one per context; each block owns its
-// verdict slot and its payload slice.
+// Blocks can share a context. Each owns its verdict, payload and slots.
 constexpr int kFlagcxTestUnifiedCtas = 4;
 constexpr int kFlagcxTestUnifiedSlots = 18;
+#ifdef USE_KUNLUNXIN_ADAPTOR
+// S17 records an independent verdict for each core in each P800 cluster.
+constexpr int kFlagcxTestTeamResults = kFlagcxTestUnifiedCtas * 16;
+#else
+constexpr int kFlagcxTestTeamResults = 1;
+#endif
+#if defined(USE_ASCEND_ADAPTOR) && (defined(FLAGCX_TEST_ALLOCATOR_SHMEM) ||    \
+                                    defined(FLAGCX_COMM_TRAITS_SHMEM))
+#include "device_api/aclshmem_state_layout.h"
+// Counter and shadow words belonging to different AICores must not share
+// a writeback line, even with only one granted context.
+constexpr int kFlagcxTestUnifiedStride =
+    FLAGCX_ACLSHMEM_PAD_LINE(kFlagcxTestUnifiedSlots);
+#else
+constexpr int kFlagcxTestUnifiedStride = kFlagcxTestUnifiedSlots;
+#endif
 constexpr int kFlagcxTestUnifiedCompletionCount =
-    kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedSlots;
+    kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedStride;
 // Payload groups are independent of completion slots. Variants reuse these
 // three coop kinds x two teams only after the host has checked the last round.
 constexpr int kFlagcxTestPayloadGroups = 6;
@@ -66,7 +81,7 @@ FLAGCX_TEST_HD int countInterPeersAssignedTo(int cta, int ctas, int threads,
   return count;
 }
 FLAGCX_TEST_HD int unifiedCompletionId(int cta, int combo) {
-  return cta * kFlagcxTestUnifiedSlots + combo;
+  return cta * kFlagcxTestUnifiedStride + combo;
 }
 FLAGCX_TEST_HD int unifiedPayloadCombo(int group, int variant, int variants) {
   return (group / 2 * variants + variant) * 2 + group % 2;

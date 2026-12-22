@@ -394,6 +394,18 @@ flagcxValidateAndDispatch(const flagcxDevComm &comm, const flagcxTeam &team,
   return useP2P;
 }
 
+// Completion actions also need a Net descriptor on the direct path.
+// XPU constructs its descriptor locally rather than borrowing the array.
+static FLAGCX_DEVICE_INLINE_DECORATOR bool
+flagcxPutHasNet(const flagcxDevComm &comm) {
+#if FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR
+  (void)comm;
+  return true;
+#else
+  return flagcxDevCommHasNetContexts(comm);
+#endif
+}
+
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
 flagcxDevPut(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
              const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
@@ -401,6 +413,8 @@ flagcxDevPut(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
              size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
              flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
              flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -425,11 +439,12 @@ flagcxDevPut(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
     flagcxCoopMemcpy(coopKind, peerPtr, localSrc, bytes);
   } else {
 #if FLAGCX_DEVICE_HAS_NET_TRANSPORT
+    if (!flagcxPutHasNet(*comm))
+      return flagcxRejectPut();
     FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(team, peer, *dst, dstOffset, *src, srcOffset,
-                               bytes, flagcxDevNet_None{}, flagcxDevNet_None{},
-                               coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes, flagcxDevNet_None{},
+                         flagcxDevNet_None{}, coopKind);
 #else
     // No device net transport on this platform (Ascend 2201 today). The
     // compiler cannot prune this arm - useP2P is a runtime bool - and its
@@ -460,6 +475,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigInc(
     flagcxDevTeamKind_t teamKind, int peer, flagcxDevContext_t contextId,
     flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
     flagcxDevMemoryOrder_t order, flagcxDevSignal_t remoteSignal) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -470,6 +487,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigInc(
       flagcxValidateAndDispatch(*comm, team, peer, teamKind, shouldReturn);
   if (shouldReturn)
     return;
+  if (!flagcxPutHasNet(*comm))
+    return flagcxRejectPut();
   auto peerPtr =
       useP2P ? flagcxGetPeerPointerWithAccess(*dst, dstOffset, team, peer,
                                               flagcxDevPeerAccessWriteOnly)
@@ -494,10 +513,10 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigInc(
     coop.sync();
   } else {
     FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(team, peer, *dst, dstOffset, *src, srcOffset,
-                               bytes, flagcxDevNet_SignalInc{remoteSignal},
-                               flagcxDevNet_None{}, coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes,
+                         flagcxDevNet_SignalInc{remoteSignal},
+                         flagcxDevNet_None{}, coopKind);
   }
 }
 
@@ -509,6 +528,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigAdd(
     flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
     flagcxDevMemoryOrder_t order, flagcxDevSignal_t remoteSignal,
     uint64_t signalValue) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -519,6 +540,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigAdd(
       flagcxValidateAndDispatch(*comm, team, peer, teamKind, shouldReturn);
   if (shouldReturn)
     return;
+  if (!flagcxPutHasNet(*comm))
+    return flagcxRejectPut();
   auto peerPtr =
       useP2P ? flagcxGetPeerPointerWithAccess(*dst, dstOffset, team, peer,
                                               flagcxDevPeerAccessWriteOnly)
@@ -543,11 +566,10 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_RSigAdd(
     coop.sync();
   } else {
     FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(
-        team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-        flagcxDevNet_SignalAdd{remoteSignal, signalValue}, flagcxDevNet_None{},
-        coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes,
+                         flagcxDevNet_SignalAdd{remoteSignal, signalValue},
+                         flagcxDevNet_None{}, coopKind);
   }
 }
 
@@ -558,6 +580,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_LCtrInc(
     flagcxDevTeamKind_t teamKind, int peer, flagcxDevContext_t contextId,
     flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
     flagcxDevMemoryOrder_t order, flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -568,6 +592,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_LCtrInc(
       flagcxValidateAndDispatch(*comm, team, peer, teamKind, shouldReturn);
   if (shouldReturn)
     return;
+  if (!flagcxPutHasNet(*comm))
+    return flagcxRejectPut();
   auto peerPtr =
       useP2P ? flagcxGetPeerPointerWithAccess(*dst, dstOffset, team, peer,
                                               flagcxDevPeerAccessWriteOnly)
@@ -593,10 +619,9 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevPut_LCtrInc(
     }
     coop.sync();
   } else {
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(team, peer, *dst, dstOffset, *src, srcOffset,
-                               bytes, flagcxDevNet_None{},
-                               flagcxDevNet_CounterInc{localCounter}, coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes, flagcxDevNet_None{},
+                         flagcxDevNet_CounterInc{localCounter}, coopKind);
   }
 }
 
@@ -609,6 +634,8 @@ flagcxDevPut_RSigInc_LCtrInc(
     flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
     flagcxDevMemoryOrder_t order, flagcxDevSignal_t remoteSignal,
     flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -619,6 +646,8 @@ flagcxDevPut_RSigInc_LCtrInc(
       flagcxValidateAndDispatch(*comm, team, peer, teamKind, shouldReturn);
   if (shouldReturn)
     return;
+  if (!flagcxPutHasNet(*comm))
+    return flagcxRejectPut();
   auto peerPtr =
       useP2P ? flagcxGetPeerPointerWithAccess(*dst, dstOffset, team, peer,
                                               flagcxDevPeerAccessWriteOnly)
@@ -645,10 +674,10 @@ flagcxDevPut_RSigInc_LCtrInc(
     }
     coop.sync();
   } else {
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(team, peer, *dst, dstOffset, *src, srcOffset,
-                               bytes, flagcxDevNet_SignalInc{remoteSignal},
-                               flagcxDevNet_CounterInc{localCounter}, coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes,
+                         flagcxDevNet_SignalInc{remoteSignal},
+                         flagcxDevNet_CounterInc{localCounter}, coopKind);
   }
 }
 
@@ -661,6 +690,8 @@ flagcxDevPut_RSigAdd_LCtrInc(
     flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
     flagcxDevMemoryOrder_t order, flagcxDevSignal_t remoteSignal,
     uint64_t signalValue, flagcxDevCounter_t localCounter) {
+  if (!flagcxValidatePutKind(coopKind))
+    return;
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
   const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
@@ -671,6 +702,8 @@ flagcxDevPut_RSigAdd_LCtrInc(
       flagcxValidateAndDispatch(*comm, team, peer, teamKind, shouldReturn);
   if (shouldReturn)
     return;
+  if (!flagcxPutHasNet(*comm))
+    return flagcxRejectPut();
   auto peerPtr =
       useP2P ? flagcxGetPeerPointerWithAccess(*dst, dstOffset, team, peer,
                                               flagcxDevPeerAccessWriteOnly)
@@ -698,11 +731,10 @@ flagcxDevPut_RSigAdd_LCtrInc(
     }
     coop.sync();
   } else {
-    flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
-    FLAGCX_IR_NET_REF(net).put(
-        team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-        flagcxDevNet_SignalAdd{remoteSignal, signalValue},
-        flagcxDevNet_CounterInc{localCounter}, coop);
+    flagcxNetPutFromKind(FLAGCX_IR_NET_REF(net), team, peer, *dst, dstOffset,
+                         *src, srcOffset, bytes,
+                         flagcxDevNet_SignalAdd{remoteSignal, signalValue},
+                         flagcxDevNet_CounterInc{localCounter}, coopKind);
   }
 }
 

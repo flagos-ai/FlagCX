@@ -1,30 +1,5 @@
 # Device API regression tests
 
-## Single-device Default Proxy FIFO
-
-The existing `device_api` jobs on CUDA, Hygon, Iluvatar, MetaX, MThreads and
-PPU run this executable before MPI only for the Default backend. CI uses
-the suite's DEVICE_API_BACKEND selection for both the build and the run.
-Explicit FIFO targets reject CCL and SHMEM builds even if a previous
-Default build left an executable. The `device_api_host` suite stays
-host-only. To reproduce on a CUDA machine with the normal build environment,
-run the following commands from the repository root.
-
-```bash
-make -j8 USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
-make -C test/unittest/device_api USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default fifo-publish-test
-```
-
-The test uses device 0, one kernel and a private, mapped production FIFO.
-`FLAGCX_GDA_ENABLE=0` and `FLAGCX_KERNEL_FIFO_CAPACITY=1` apply only to the
-test process. The CPU checks the first successful dequeue of each of 65,536
-entries before releasing the slot. The log includes the selected provider,
-control counter width and sequence counts. `WAIT_VALID_TIMEOUT` means no
-valid entry arrived before the deadline. `DATA_MISMATCH` identifies the
-sequence, slot, field and both values. A timeout or mismatch fails the job.
-No peer, MPI launch or network transfer is needed by this executable.
-The existing suite still performs its platform preflight and MPI tests.
-
 ## Barrier contract and migration
 
 All three teams expose `sync()`. Only INTRA has `arrive()` and `wait()`.

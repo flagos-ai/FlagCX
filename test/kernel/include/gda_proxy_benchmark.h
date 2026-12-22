@@ -4,6 +4,12 @@
 
 enum class GdaProxyPutScope { Thread, Warp, Block };
 
+inline bool gdaProxyValidProducers(GdaProxyPutScope scope, size_t producers) {
+  return producers > 0 && producers <= FLAGCX_DEVICE_THREADS_PER_CTA &&
+         (scope != GdaProxyPutScope::Warp ||
+          producers % FLAGCX_SIMT_WIDTH == 0);
+}
+
 // One identical kernel for both Default Device API Net backends.
 // A non-null mismatch counter enables untimed GPU validation after flush.
 // elapsedNs records remote send + waitSignal + flush, excluding the self copy

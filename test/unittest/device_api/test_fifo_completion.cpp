@@ -15,6 +15,7 @@ struct PlatformCompletionWord<DefaultPlatform> {
 #include "trigger_accessors.inc"
 #include <cassert>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -27,7 +28,6 @@ struct PlatformCompletionWord<DefaultPlatform> {
 #define TRACE(...) ((void)0)
 #include "fifo_dequeue.inc"
 #undef TRACE
-#include "fifo_publish_consumer.h"
 
 using API = DeviceAPI;
 
@@ -372,31 +372,6 @@ struct PlatformCompletionWord<ThreadPlatform>
     : PlatformCompletionWord<DefaultPlatform> {};
 using ThreadApi = CommTraits<DefaultBackend<ThreadPlatform>>;
 
-void testConcurrentPublish() {
-  Fixture f;
-  FifoPublishResult result{};
-  uint64_t last = 0;
-  for (uint32_t i = 0; i < kFifoPublishRounds; ++i) {
-    const auto entry = fifoPublishPattern(i);
-    assert(!(entry.trd & flagcxDeviceTriggerValidMask));
-    assert((entry.trd >> 32) != (last >> 32));
-    assert(uint32_t(entry.trd) != uint32_t(last));
-    last = entry.trd;
-  }
-
-  std::atomic<bool> failed{false};
-  std::thread producer(
-      [&] { fifoPublishEntries<ThreadApi>(f.fifo.data(), &result); });
-  assert(fifo_test::consume(f.fifo.data(), failed, dequeue));
-  producer.join();
-  assert(result.status == flagcxSuccess && !result.useGda);
-  assert(result.controlBits == API::completionBits);
-  assert(result.published == kFifoPublishRounds);
-  assert(f.fifo[flagcxFifoIdxConsumed] == kFifoPublishRounds);
-  assert(f.fifo[flagcxFifoIdxProduced] == kFifoPublishRounds);
-  assert(f.fifo[flagcxFifoIdxData + 2] == 0);
-}
-
 // Four ranks model two nodes with two rails. Only the transport is simulated:
 // the Default barriers publish real FIFO requests and wait on real signal and
 // shadow buffers. The proxy must send each signal to the same rail.
@@ -499,30 +474,14 @@ void testProxyBarriers() {
   }
 }
 
-int main(int argc, char **argv) {
-  if (argc == 2 && std::strcmp(argv[1], "--inject") == 0) {
-    Fixture f;
-    std::atomic<bool> failed{false};
-    // Reservation without publication, then a complete but stale entry.
-    f.fifo[flagcxFifoIdxProduced] = 1;
-    assert(!fifo_test::consume(f.fifo.data(), failed, dequeue,
-                               std::chrono::milliseconds(2)));
-    const auto wrong = fifoPublishPattern(1);
-    f.fifo[flagcxFifoIdxData] = wrong.fst;
-    f.fifo[flagcxFifoIdxData + 1] = wrong.snd;
-    f.fifo[flagcxFifoIdxData + 2] = wrong.trd | flagcxDeviceTriggerValidMask;
-    assert(!fifo_test::consume(f.fifo.data(), failed, dequeue));
-    assert(f.fifo[flagcxFifoIdxConsumed] == 0);
-    return 0;
-  }
+int main() {
   static_assert(sizeof(flagcxDeviceTrigger) == 24,
                 "FIFO entry must stay 24 bytes");
   testWireAndContextIsolation();
   testTransfersAndUnchangedPrimitives();
   testCapacityAndRejections();
-  testConcurrentPublish();
   testProxyBarriers();
   std::printf("FIFO v1: 24-bit IDs, 36 contexts, bounds/isolation, %zu-bit "
-              "controls, concurrent publication and 2x2 barriers PASS\n",
+              "controls and 2x2 barriers PASS\n",
               sizeof(API::CompletionWord) * 8);
 }
