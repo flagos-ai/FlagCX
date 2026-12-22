@@ -50,6 +50,7 @@ def main():
             sys.executable, "-m", "gcovr",
             "--root", str(root),
             "--gcov-executable", gcov,
+            "--gcov-ignore-parse-errors", "negative_hits.warn_once_per_file",
             "--filter", "flagcx/",
             "--exclude", r".*/(third-party|test|tests|build|generated)/.*",
             "--txt-metric", "branch",

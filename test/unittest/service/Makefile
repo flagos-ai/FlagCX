@@ -1,7 +1,7 @@
 include ../../make.inc
 
 # [unit] tests: test_*.cpp — no MPI, no GPU required
-UNIT_SRCS   := $(wildcard test_*.cpp)
+UNIT_SRCS   := $(wildcard test_*.cpp) $(wildcard coverage/test_*.cpp)
 UNIT_OBJS   := $(UNIT_SRCS:%.cpp=$(OBJDIR)/%.o)
 UNIT_TARGET := $(BINDIR)/service_unit_tests
 
@@ -48,6 +48,11 @@ $(MPI_TARGET): $(MPI_OBJS)
 
 $(OBJDIR)/test_%.o: test_%.cpp
 	@mkdir -p $(OBJDIR)
+	@echo "Compiling $<"
+	@$(CXX) $< -o $@ -c $(CXXFLAGS) $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) $(FIXTURE_INCLUDE)
+
+$(OBJDIR)/coverage/test_%.o: coverage/test_%.cpp
+	@mkdir -p $(OBJDIR)/coverage
 	@echo "Compiling $<"
 	@$(CXX) $< -o $@ -c $(CXXFLAGS) $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) $(FIXTURE_INCLUDE)
 
