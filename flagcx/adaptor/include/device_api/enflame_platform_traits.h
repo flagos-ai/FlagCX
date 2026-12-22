@@ -323,19 +323,26 @@ struct PlatformTraits<EnflamePlatform> {
 
   template <int N>
   struct CoopTile {
+    // A GCU caller can form a singleton. Wider tiles have no warp sync.
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
-      __builtin_trap();
+      if (N != 1)
+        __builtin_trap();
       return 0;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      __builtin_trap();
-      return N;
+      if (N != 1)
+        __builtin_trap();
+      return 1;
     }
     FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
-      __builtin_trap();
-      return 0;
+      if (N != 1)
+        __builtin_trap();
+      return 1;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { __builtin_trap(); }
+    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+      if (N != 1)
+        __builtin_trap();
+    }
   };
 
   using CoopThread = CoopTile<1>;
@@ -397,7 +404,9 @@ struct PlatformTraits<EnflamePlatform> {
   struct CoopTile {
     int threadRank() const { return 0; }
     int size() const { return N; }
-    flagcxLaneMask_t laneMask() const { return Intrin::fullMask(); }
+    flagcxLaneMask_t laneMask() const {
+      return N == 1 ? 1 : Intrin::fullMask();
+    }
     void sync() {}
   };
   using CoopThread = CoopTile<1>;

@@ -109,6 +109,10 @@ template <class T, thread_scope S> struct atomic_ref {
 """
 
 PRELUDE = r"""
+#include "device_utils.h"
+struct InvalidCoop {};
+#undef FLAGCX_DEVICE_TRAP
+#define FLAGCX_DEVICE_TRAP() throw InvalidCoop{}
 #include "device_api/platform_traits.h"
 #include <cassert>
 #include <type_traits>
@@ -308,7 +312,7 @@ int main() {
   }
   for (int first = 0; first < 3; ++first) {
     for (int tiles = 1; tiles <= 4 - first; ++tiles) {
-      for (int id = 0; id < 3; ++id) {
+      for (int id = 0; id <= 14; ++id) {
         threadIdx.x = 0;
         P::CoopTileSpan group(first, tiles, id);
         P::CoopAny original(group), copied(original), assigned;
@@ -334,6 +338,7 @@ int main() {
         groups = traits.split("  // ---- CoopBlock:", 1)[1].split(
             "#endif // FLAGCX_CHECK_DEVICE_CC", 1)[0]
         core = (ROOT / "flagcx/adaptor/include/device_api/flagcx_device_core.h").read_text()
+        conversion = traits[traits.index("  // GIN consumes"):traits.index("  // ---- Action type")]
         public_groups = core.split("// ---- 6a.", 1)[1].split(
             "// ---- 6h. Free functions ----", 1)[0]
         barriers = traits.split("// PCCL 2.2.0 only supports Relaxed fences;", 1)[1].split(
@@ -343,6 +348,10 @@ int main() {
 #include <utility>
 #include <vector>
 #include <initializer_list>
+template<class F> void expectInvalidCoop(F f) {
+  try { f(); } catch (InvalidCoop &) { return; }
+  assert(false && "invalid public group accepted");
+}
 struct SyncState {
   unsigned warp, block, named, mask;
   int id, count;
@@ -453,6 +462,11 @@ template <typename G> void checkGroup(G group, int size, int rank) {
   resetSync(); group.sync();
   SyncState expected = syncState();
   using API = CommTraits<PpuPcclBackend>;
+  auto &native = API::toPccl(group._base);
+  assert(&native == &group._base._impl);
+  assert(native.thread_rank() == rank && native.size() == size);
+  resetSync(); native.sync();
+  assert(syncState() == expected);
   API::Comm comm;
   API::Net net;
   API::Team team;
@@ -503,6 +517,18 @@ int main() {
     checkTypedAndAny(flagcxCoopTile<8>{}, 8, tid % 8);
     checkTypedAndAny(flagcxCoopBlock{}, 128, tid);
   }
+  threadIdx.x = 32;
+  expectInvalidCoop([] { flagcxCoopTileSpan(0, 1, 0); });
+  expectInvalidCoop([] { flagcxCoopTileSpan(1, 0, 0); });
+  expectInvalidCoop([] { flagcxCoopTileSpan(1, 4, 0); });
+  expectInvalidCoop([] { flagcxCoopTileSpan(1, 1, 256); });
+  expectInvalidCoop([] { flagcxCoopTileSpan(1, 1, 16); });
+  expectInvalidCoop([] { flagcxCoopTileSpan(1, 1, 15); });
+  expectInvalidCoop([] { P::CoopTileSpan(1, 1, 15); });
+  expectInvalidCoop([] { P::CoopTileSpan(1, 1, -1); });
+  checkTypedAndAny(flagcxCoopTileSpan(1, 1, 14), 32, 0);
+  expectInvalidCoop([] { flagcxCoopLanes(0); });
+  expectInvalidCoop([] { flagcxCoopLanes(2); });
   for (unsigned lane : {0u, 3u, 31u}) {
     threadIdx.x = 32 + lane;
     checkTypedAndAny(flagcxCoopLanes(0x80000009u), 3,
@@ -512,10 +538,23 @@ int main() {
     threadIdx.x = tid;
     checkTypedAndAny(flagcxCoopTileSpan(1, 2, 3), 64, tid - 32);
   }
+  blockDim.x = 48;
+  alignas(16) unsigned char src[512], dst[512] = {};
+  for (auto &x : src) x = 17;
+  for (unsigned tid = 32; tid < 48; ++tid) {
+    threadIdx.x = tid;
+    expectInvalidCoop([] { flagcxCoopWarp{}; });
+    expectInvalidCoop([] { flagcxCoopLanes(0xffffffffu); });
+    expectInvalidCoop([] { P::CoopLanes(0x10001u); });
+    checkTypedAndAny(flagcxCoopTile<8>{}, 8, tid % 8);
+    flagcxCoopAny tail(flagcxCoopLanes(0xffffu));
+    P::CoopOps::copy(tail, dst, src, 512);
+  }
+  for (auto x : dst) assert(x == 17);
 }
 """
         self.compile_source(
-            shim + "  // ---- CoopBlock:" + groups + "\n};\n"
+            shim + "  // ---- CoopBlock:" + groups + conversion + "\n};\n"
             "using DeviceAPI = CommTraits<PpuPcclBackend>;\n"
             "// ---- 6a." + public_groups +
             "// PCCL 2.2.0 only supports Relaxed fences;" + barriers + checks,
@@ -621,6 +660,7 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/include/device_fifo_publish.h",
             "flagcx/include/flagcx_kernel_core.h",
             "test/kernel/include/device_barrier_probe.h",
+            "test/kernel/include/device_coop_test.h",
             "test/kernel/include/device_launch_status.h",
             "test/kernel/include/device_ir_barrier.cuh",
             "test/fixtures/device_api_test_session.hpp",

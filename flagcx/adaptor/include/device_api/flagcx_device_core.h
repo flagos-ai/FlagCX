@@ -432,6 +432,16 @@ template <int N>
 struct flagcxCoopTile {
   typename DeviceAPI::template CoopTile<N> _base;
 
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+  FLAGCX_HOST_DEVICE_INLINE flagcxCoopTile() : _base() {
+#if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
+    // A fixed-width tile cannot silently shrink at the end of the block.
+    if (N > 1 && (FLAGCX_THREAD_IDX_X / N + 1) * N > FLAGCX_BLOCK_DIM_X)
+      FLAGCX_DEVICE_TRAP();
+#endif
+  }
+#endif
+
   FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
     return _base.threadRank();
   }
@@ -458,7 +468,14 @@ struct flagcxCoopTileSpan {
   typename DeviceAPI::CoopTileSpan _base;
 
   FLAGCX_DEVICE_INLINE_DECORATOR flagcxCoopTileSpan(int t0, int nTiles, int id)
-      : _base(t0, nTiles, id) {}
+      : _base(t0, nTiles, id) {
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+    // The underlying constructor has already validated the span bounds.
+    const int tile = FLAGCX_THREAD_IDX_X / DeviceAPI::Intrin::simtWidth;
+    if (tile < t0 || tile - t0 >= nTiles)
+      FLAGCX_DEVICE_TRAP();
+#endif
+  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
     return _base.threadRank();
@@ -473,7 +490,12 @@ struct flagcxCoopLanes {
 
   FLAGCX_DEVICE_INLINE_DECORATOR
   flagcxCoopLanes(flagcxLaneMask_t lmask = DeviceAPI::Intrin::fullMask())
-      : _base(lmask) {}
+      : _base(lmask) {
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+    if (!(lmask & (flagcxLaneMask_t{1} << DeviceAPI::Intrin::lane())))
+      FLAGCX_DEVICE_TRAP();
+#endif
+  }
 
   FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
     return _base.threadRank();
@@ -490,6 +512,8 @@ struct flagcxCoopLanes {
 };
 
 // ---- 6h. flagcxCoopAny — type-erased cooperative group ----
+// Compatibility facade for existing C++ consumers and opaque IR storage.
+// Prefer concrete groups in new C++ calls so dispatch retains their type.
 struct flagcxCoopAny {
   typename DeviceAPI::CoopAny _base;
 

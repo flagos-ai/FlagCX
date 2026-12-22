@@ -102,6 +102,9 @@ template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform>
 #define FLAGCX_IR_EXTERN_C
 #undef FLAGCX_CHECK_DEVICE_CC
 #define FLAGCX_CHECK_DEVICE_CC 1
+#undef FLAGCX_DEVICE_TRAP
+#define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
+#define FLAGCX_DEPRECATED(msg)
 #include "flagcx_device_wrapper_impl.h"
 static bool dropTarget;
 #include "observe.inc"
@@ -117,6 +120,22 @@ int main() {
   dc._netContexts = &net;
   flagcxDevMem dst{}, src{};
   fifo[flagcxFifoIdxCapacity] = 1;
+  // A reachable invalid Put must not flow through MUSA's unreachable
+  // marker or bind a reference to a missing context before rejection.
+  for (auto kind : {FLAGCX_COOP_TILE_SPAN, FLAGCX_COOP_LANES}) {
+    flagcxDevNetPutS(&net, &dc, FLAGCX_TEAM_WORLD, 1, &dst, 0, &src, 0, 4, kind);
+    flagcxDevPut(&dc, &dst, 0, &src, 0, 4, FLAGCX_TEAM_WORLD, 1, 0, kind,
+                 flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+    assert(fifo[flagcxFifoIdxProduced] == 0);
+  }
+  dc._netContexts = nullptr;
+  for (auto kind : {FLAGCX_COOP_LANES, FLAGCX_COOP_THREAD}) {
+    flagcxDevPut(&dc, &dst, 0, &src, 0, 4, FLAGCX_TEAM_WORLD, 1, 0, kind,
+                 flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+    flagcxDevNetPutS(nullptr, &dc, FLAGCX_TEAM_WORLD, 1, &dst, 0, &src, 0, 4, kind);
+    assert(fifo[flagcxFifoIdxProduced] == 0);
+  }
+  dc._netContexts = &net;
   // The regular enqueue publishes the slot immediately.
   assert(DeviceAPI::ProxyProvider::fifoEnqueue(fifo, 1, 2, 3) == flagcxSuccess);
   assert(fifo[flagcxFifoIdxData + 2] == (3 | flagcxDeviceTriggerValidMask));
@@ -159,7 +178,8 @@ int main() {
                 with self.subTest(case=case):
                     flags = ["-DFLAGCX_TEST_FLUSH_IR"] if case == "S26" else []
                     exe = work / case
-                    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-",
+                    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-O2",
+                                    "-fsanitize=undefined", "-fno-sanitize-recover=undefined",
                                     "-DFLAGCX_DEVICE_COMPILE=1", "-D__clang_llvm_bitcode_lib__",
                                     "-DFLAGCX_COMM_TRAITS_DEFAULT", *flags,
                                     *[f"-I{path}" for path in paths], "-o", str(exe)],

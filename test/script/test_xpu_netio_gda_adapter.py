@@ -89,6 +89,7 @@ struct flagcxXpuNetioDeviceContext {
 struct DefaultNetContext {
   void *handle;
   int resourceSharingMode = flagcxDevNetResourceSharingDevice;
+  bool useGda = true;
 };
 struct flagcxDevNet_None {};
 struct flagcxDevNet_SignalInc { int signal; };
@@ -326,6 +327,99 @@ void independent() {
   f.run(32, [&](unsigned i) { f.put<CoopWarp>(f.win, f.win, 1, i * 16, i * 16); });
   assert(!f.error && queues[1].writes == 32 && queues[1].signalValue == 32);
 }
+// Model the facade at the IR boundary and run the real adapter beneath it.
+enum flagcxCoopKind_t { FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK,
+                        FLAGCX_COOP_TILE_SPAN, FLAGCX_COOP_LANES, UNKNOWN };
+using flagcxDevSignal_t = int;
+using flagcxDevCounter_t = int;
+struct flagcxDevNet_CounterInc { int counter; };
+using flagcxTeamKind_t = int;
+struct flagcxDevComm {};
+Team flagcxMakeTeamFromKind(const flagcxDevComm &, int) { return {}; }
+using flagcxTeam = Team;
+using flagcxDevMem = Window;
+using flagcxCoopThread = CoopThread;
+struct Any {};
+Any flagcxMakeCoopFromKind(flagcxCoopKind_t) { return {}; }
+struct flagcxDevNet {
+  Fixture &f;
+  DefaultNetContext context() const { return f.ctx; }
+  template<class RA, class LA, class Coop>
+  void put(Team team, int peer, Window dst, size_t d, Window src, size_t s,
+           size_t n, RA ra, LA la, Coop coop) const {
+    if (!f.ctx.useGda) {
+      assert((std::is_same<Coop, Any>::value));
+      ++queues[peer].posted;
+      return;
+    }
+    Adapter::put(f.ctx, f.net, team, peer, dst, d, src, s, n, ra, la, coop,
+                 flagcxDevNet_None{}, 0, 0);
+  }
+};
+#define FLAGCX_USE_XPU_NETIO
+#define FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_GLOBAL_PTR
+#undef FLAGCX_DEVICE_TRAP
+struct InvalidKind {};
+#define FLAGCX_DEVICE_TRAP() throw InvalidKind{}
+// ACTUAL_IR_PUT
+void irPut() {
+  flagcxDevComm comm;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK,
+                    FLAGCX_COOP_TILE_SPAN, FLAGCX_COOP_LANES, UNKNOWN}) {
+    for (int action = 0; action < 6; ++action) {
+      Fixture f;
+      flagcxDevNet net{f};
+      auto put = [&]() {
+#define PUT_ARGS &net, &comm, 0, 1, &f.win, 16, &f.win, 32, 16, kind
+        switch (action) {
+          case 0: flagcxDevNetPutS(PUT_ARGS); break;
+          case 1: flagcxDevNetPutS_RSigInc(PUT_ARGS, 0); break;
+          case 2: flagcxDevNetPutS_RSigAdd(PUT_ARGS, 0, 3); break;
+          case 3: flagcxDevNetPutS_LCtrInc(PUT_ARGS, 0); break;
+          case 4: flagcxDevNetPutS_RSigInc_LCtrInc(PUT_ARGS, 0, 0); break;
+          case 5: flagcxDevNetPutS_RSigAdd_LCtrInc(PUT_ARGS, 0, 3, 0); break;
+        }
+#undef PUT_ARGS
+      };
+      if (kind >= FLAGCX_COOP_TILE_SPAN) {
+        for (bool gda : {true, false}) {
+          f.ctx.useGda = gda;
+          try { put(); assert(false); } catch (InvalidKind &) {}
+          assert(!queues[1].posted);
+        }
+        continue;
+      }
+      put();
+      if (kind != FLAGCX_COOP_THREAD) {
+        assert(f.error == XPU_NETIO_UNSUPPORTED && !queues[1].posted);
+      } else if (action >= 3) {
+        assert(f.error == XPU_NETIO_INVALID_ARGUMENT && !queues[1].posted);
+      } else {
+        assert(!f.error && queues[1].writes == 1);
+        assert(queues[1].signalValue == (action == 2 ? 3u : unsigned(action)));
+      }
+      f.ctx.useGda = false;
+      auto before = queues[1].posted.load();
+      put();
+      assert(queues[1].posted == before + 1);
+    }
+  }
+}
+// The SDK scope batches independent requests. Replacing an erased IR
+// group with a native Warp or Block would repeat the same notification.
+void sameAddress() {
+  struct Erased {};
+  Fixture f;
+  f.put<Erased>(f.win, f.win);
+  assert(f.error == XPU_NETIO_UNSUPPORTED && !queues[1].posted);
+  Fixture warp;
+  warp.run(32, [&](unsigned) { warp.put<CoopWarp>(warp.win, warp.win); });
+  assert(!warp.error && queues[1].writes == 32 && queues[1].signalValue == 32);
+  Fixture block;
+  block.run(64, [&](unsigned) { block.put<CoopBlock>(block.win, block.win); });
+  assert(!block.error && queues[1].writes == 64 && queues[1].signalValue == 64);
+}
 void invalid() {
   for (int test = 0; test < 12; ++test) {
     Fixture f;
@@ -477,6 +571,8 @@ void stalledFlush(bool abort) {
 int main(int argc, char **argv) {
   assert(argc == 2);
   if (!std::strcmp(argv[1], "independent")) independent();
+  else if (!std::strcmp(argv[1], "ir")) irPut();
+  else if (!std::strcmp(argv[1], "same-address")) sameAddress();
   else if (!std::strcmp(argv[1], "invalid")) invalid();
   else if (!std::strcmp(argv[1], "batch")) batch();
   else if (!std::strcmp(argv[1], "scopes")) executionScopes();
@@ -503,7 +599,11 @@ class GdaAdapterRegression(unittest.TestCase):
                                       "  FLAGCX_DEVICE_INLINE_DECORATOR static void\n"
                                       "  signal(")]
         source = directory / "adapter.cpp"
-        source.write_text(HARNESS.replace("// ACTUAL_ADAPTER_METHODS", methods))
+        scalar = (ROOT / "bindings/ir/flagcx_device_scalar_ir_impl.h").read_text()
+        start = scalar.index("static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxRejectPut")
+        put = scalar[start:scalar.rindex("/* ===", start, scalar.index("Category 13:"))]
+        source.write_text(HARNESS.replace("// ACTUAL_ADAPTER_METHODS", methods)
+                          .replace("// ACTUAL_IR_PUT", put))
         cls.binary = directory / "adapter"
         subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-pthread", str(source),
@@ -517,6 +617,12 @@ class GdaAdapterRegression(unittest.TestCase):
 
     def test_each_caller_posts_its_own_write_and_signal(self):
         self.run_case("independent")
+
+    def test_ir_put_has_one_logical_request(self):
+        self.run_case("ir")
+
+    def test_erasure_and_same_address_batch_counts(self):
+        self.run_case("same-address")
 
     def test_invalid_descriptors_and_actions_do_not_post(self):
         self.run_case("invalid")

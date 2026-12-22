@@ -133,7 +133,9 @@ touch "$2"
     @unittest.skipUnless(CXX, "C++ compiler required")
     def test_actual_launcher_abi_and_single_cta_profile(self):
         source = (ROOT / "test/kernel/nvidia/device_api_gda.cu").read_text()
-        launchers = source[source.index("flagcxResult_t launchKernelGdaPutSignalInc("):]
+        entry = re.search(r"flagcxResult_t\s+launchKernelGdaPutSignalInc\(", source)
+        self.assertIsNotNone(entry)
+        launchers = source[entry.start():]
         calls = []
 
         def lower_launch(match):
@@ -222,6 +224,11 @@ int main() {
   cudaStatus = 99;
   exercise(comm, mem, stream, flagcxUnhandledDeviceError);
   assert(launches == 20);
+  cudaStatus = 0;
+  uint64_t verdict = 0;
+  assert(launchKernelGdaPutSignalInc(&mem, &mem, 4, flagcxFloat, &comm,
+                                     stream, &comm, &verdict) == flagcxSuccess);
+  assert(launches == 21);
 }
 """
         with tempfile.TemporaryDirectory() as directory:

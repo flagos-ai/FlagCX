@@ -276,11 +276,30 @@ __global__ void kernelDevTeamResolutionUnifiedS(const flagcxDevComm *gComm,
   flagcxDevFlush(&comm, contextId, FLAGCX_COOP_BLOCK,
                  flagcxDeviceMemoryOrderRelaxed);
 
-  if (cluster_id() == 0 && core_id() == 0)
-    result[0] = 1;
+  // S17 uses one physical cluster for each Warp or Block request. Check
+  // the equivalent erased span and lane groups on every participating core.
+  static_assert(kFlagcxTestTeamResults == FLAGCX_IR_CLUSTERS * FLAGCX_IR_CORES,
+                "S17 host and kernel disagree on cluster geometry");
+  if (core_num() != FLAGCX_IR_CORES || cluster_num() != FLAGCX_IR_CLUSTERS)
+    return;
+  const flagcxLaneMask_t full = DeviceAPI::Intrin::fullMask();
+  const flagcxLaneMask_t single = flagcxLaneMask_t{1} << core_id();
+  flagcxCoopSyncExS(FLAGCX_COOP_TILE_SPAN, 0, 1, 0);
+  flagcxCoopSyncExS(FLAGCX_COOP_LANES, full, 0, 0);
+  flagcxCoopSyncExS(FLAGCX_COOP_LANES, single, 0, 0);
+  const bool ok =
+      flagcxCoopThreadRankExS(FLAGCX_COOP_TILE_SPAN, 0, 1, 0) == core_id() &&
+      flagcxCoopSizeExS(FLAGCX_COOP_TILE_SPAN, 0, 1, 0) == core_num() &&
+      flagcxCoopThreadRankExS(FLAGCX_COOP_LANES, full, 0, 0) == core_id() &&
+      flagcxCoopSizeExS(FLAGCX_COOP_LANES, full, 0, 0) == core_num() &&
+      flagcxCoopThreadRankExS(FLAGCX_COOP_LANES, single, 0, 0) == 0 &&
+      flagcxCoopSizeExS(FLAGCX_COOP_LANES, single, 0, 0) == 1;
+  result[cluster_id() * FLAGCX_IR_CORES + core_id()] = ok ? 1 : 0;
 }
 
 #if defined(__xpu_on_host__) || !defined(__xpu__)
+// Both S17 drivers immediately perform a checked stream synchronization.
+// Leave the launch status for that call instead of consuming it here.
 void launchKernelDevTeamResolutionIntraWorldS(const void *devCommPtr,
                                               const void *dstMemPtr,
                                               const void *srcMemPtr,
@@ -290,7 +309,6 @@ void launchKernelDevTeamResolutionIntraWorldS(const void *devCommPtr,
   kernelDevTeamResolutionUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES, cs>>>(
       (const flagcxDevComm *)devCommPtr, (const flagcxDevMem *)dstMemPtr,
       (const flagcxDevMem *)srcMemPtr, devResult, false);
-  irWait(cs, "S17 DevTeamResolution");
 }
 
 void launchKernelDevTeamResolutionInterWorldS(const void *devCommPtr,
@@ -302,7 +320,6 @@ void launchKernelDevTeamResolutionInterWorldS(const void *devCommPtr,
   kernelDevTeamResolutionUnifiedS<<<FLAGCX_IR_CLUSTERS, FLAGCX_IR_CORES, cs>>>(
       (const flagcxDevComm *)devCommPtr, (const flagcxDevMem *)dstMemPtr,
       (const flagcxDevMem *)srcMemPtr, devResult, true);
-  irWait(cs, "S17 DevTeamResolution INTER");
 }
 #endif
 

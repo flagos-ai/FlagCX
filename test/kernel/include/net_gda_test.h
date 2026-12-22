@@ -17,11 +17,10 @@ struct flagcxNetGdaVisibilityResult {
   uint64_t firstMismatchOffset;
 };
 
-flagcxResult_t launchKernelGdaPutSignalInc(flagcxDevMem_t sendMem,
-                                           flagcxDevMem_t recvMem, size_t count,
-                                           flagcxDataType_t datatype,
-                                           flagcxDevComm_t devComm,
-                                           flagcxStream_t stream);
+flagcxResult_t launchKernelGdaPutSignalInc(
+    flagcxDevMem_t sendMem, flagcxDevMem_t recvMem, size_t count,
+    flagcxDataType_t datatype, flagcxDevComm_t devComm, flagcxStream_t stream,
+    const void *irComm = nullptr, uint64_t *verdict = nullptr);
 
 flagcxResult_t launchKernelGdaPutSignalAdd(flagcxDevMem_t sendMem,
                                            flagcxDevMem_t recvMem, size_t count,

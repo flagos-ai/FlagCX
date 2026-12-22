@@ -123,8 +123,8 @@ flagcxResult_t launchGdaProxyAlltoAll(
     uint64_t *mismatches, unsigned producers, bool signalEveryChunk,
     uint64_t *elapsedNs, GdaProxyPutScope putScope) {
   if (!send || !recv || !comm || !stream || !bytesPerPeer || !chunkBytes ||
-      comm->contextCount != 1 || !producers ||
-      producers > FLAGCX_DEVICE_THREADS_PER_CTA || (mismatches && elapsedNs))
+      comm->contextCount != 1 || !gdaProxyValidProducers(putScope, producers) ||
+      (mismatches && elapsedNs))
     return flagcxInvalidArgument;
   const auto cudaStream = *reinterpret_cast<cudaStream_t *>(stream);
   auto launch = [&](auto coop) {

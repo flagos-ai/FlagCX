@@ -565,6 +565,14 @@ run_device_api_unified_ir() {
     "${inter_env[@]}"
     -x FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1
   )
+  # Ascend runs four blocks. Exercise both independent contexts and
+  # shared contexts on the existing short, forced-Net sweeps.
+  if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" == 1 ]]; then
+    intra_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    inter_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    intra_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=1 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+    inter_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=2 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+  fi
   local -a intra_flags=(-b 1K -e 16M -f 2 -R 1)
   local -a inter_flags=(-b 1K -e 16M -f 2 -R 1)
   # Two sizes cover both initial and reused signal/shadow/counter state while

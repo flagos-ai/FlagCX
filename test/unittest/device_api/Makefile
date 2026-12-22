@@ -138,9 +138,11 @@ $(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNE
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -I$(KERNEL_DIR)/include -o $@ $<
 
-$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h
+$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
+		-DFLAGCX_TEST_ALLOCATOR_SHMEM -I$(PROJECT_ROOT)/flagcx/adaptor/include \
 		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<
 
 .PHONY: signal-layout-test signal-kernel-test fifo-completion-test flush-completion-test
@@ -791,9 +793,12 @@ GDA_TEST_ARGS ?= -b 16K -e 1M -f 2 -R 2
 ifeq ($(USE_XPUNETIO)$(KERNEL_PLATFORM),1nvidia)
 GDA_DEVICE_OBJ := $(KERNEL_OBJ_DIR)/device_api_gda.o
 GDA_TARGET := $(BINDIR)/test_device_api_gda
-$(GDA_DEVICE_OBJ): $(KERNEL_DIR)/nvidia/device_api_gda.cu \
-    $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+.PHONY: kernel-gda-check
+kernel-gda-check: $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@$(MAKE) -C $(KERNEL_DIR)/nvidia device_api_gda.o
+
+$(GDA_DEVICE_OBJ): kernel-gda-check
+	@test -f $@
 
 $(OBJDIR)/test_device_api_gda.o: test_device_api_gda.cpp \
     $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
@@ -833,6 +838,11 @@ $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.
 
 $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
     device_api_test_buffer.h
+
+ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM),shmemascend)
+$(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
+endif
 
 ifeq ($(KERNEL_PLATFORM),ppu)
 $(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)

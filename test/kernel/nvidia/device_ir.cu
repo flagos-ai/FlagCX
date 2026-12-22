@@ -81,7 +81,7 @@ __global__ void kernelCoopGroupsS_tileSpan(int *results) {
   int tileIdx = FLAGCX_THREAD_IDX_X / FLAGCX_SIMT_WIDTH;
   uint32_t t0 = (uint32_t)tileIdx;
   uint32_t nTiles = 1;
-  uint32_t id = 0;
+  uint32_t id = t0;
 
   int rank = flagcxCoopThreadRankExS(FLAGCX_COOP_TILE_SPAN, t0, nTiles, id);
   int size = flagcxCoopSizeExS(FLAGCX_COOP_TILE_SPAN, t0, nTiles, id);

@@ -89,9 +89,9 @@ struct PlatformTraits<KunlunxinPlatform> {
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR static void namedBarrierSync(int, int n) {
-      if (n >= FLAGCX_BLOCK_DIM_X)
+      if (n == FLAGCX_BLOCK_DIM_X)
         FLAGCX_DEVICE_SYNC_THREADS();
-      else if (n > 1)
+      else if (n != 1)
         __builtin_trap();
     }
 
@@ -224,6 +224,7 @@ struct PlatformTraits<KunlunxinPlatform> {
 
   template <int N>
   struct CoopTile {
+    static_assert(N > 0, "A Coop tile needs at least one core");
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return FLAGCX_THREAD_IDX_X % N;
     }
@@ -235,7 +236,7 @@ struct PlatformTraits<KunlunxinPlatform> {
       return base >= 64 ? 0ull : (bits << base) & Intrin::fullMask();
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
-      if (N >= FLAGCX_BLOCK_DIM_X)
+      if (N == FLAGCX_BLOCK_DIM_X)
         FLAGCX_DEVICE_SYNC_THREADS();
       else if (N > 1)
         __builtin_trap();
@@ -251,7 +252,11 @@ struct PlatformTraits<KunlunxinPlatform> {
     int barrierId;
 
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
-        : first(t0), count(nTiles), barrierId(id) {}
+        : first(t0), count(nTiles), barrierId(id) {
+      const int tiles = FLAGCX_BLOCK_DIM_X / FLAGCX_SIMT_WIDTH;
+      if (first < 0 || first >= tiles || count <= 0 || count > tiles - first)
+        __builtin_trap();
+    }
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return FLAGCX_THREAD_IDX_X - first * FLAGCX_SIMT_WIDTH;
     }
@@ -262,7 +267,7 @@ struct PlatformTraits<KunlunxinPlatform> {
       // this-> : xpu-clang drops const on member calls from const members of
       // classes nested in templates (here CoopTileSpan lives inside
       // PlatformTraits<KunlunxinPlatform>).
-      if (this->size() >= FLAGCX_BLOCK_DIM_X)
+      if (first == 0 && this->size() == FLAGCX_BLOCK_DIM_X)
         FLAGCX_DEVICE_SYNC_THREADS();
       else if (this->size() > 1)
         __builtin_trap();
@@ -276,6 +281,9 @@ struct PlatformTraits<KunlunxinPlatform> {
         flagcxLaneMask_t m = Intrin::fullMask())
         : mask(m) {
       Intrin::validateMask(mask);
+      const unsigned core = FLAGCX_THREAD_IDX_X;
+      if (core >= 64 || !(mask & (flagcxLaneMask_t{1} << core)))
+        __builtin_trap();
     }
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return Intrin::popc(mask & Intrin::lanemaskLt());
@@ -283,8 +291,11 @@ struct PlatformTraits<KunlunxinPlatform> {
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
       return Intrin::popc(mask);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
       return mask;
+    }
+    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+      return this->laneMask();
     }
     FLAGCX_DEVICE_INLINE_DECORATOR void sync() const { Intrin::syncwarp(mask); }
   };
@@ -318,9 +329,10 @@ struct PlatformTraits<KunlunxinPlatform> {
     template <typename Impl>
     FLAGCX_DEVICE_INLINE_DECORATOR CoopAny(Impl impl)
         : _rank(impl.threadRank()), _size(impl.size()),
-          _sync(impl.size() >= FLAGCX_BLOCK_DIM_X
+          _sync(_size == FLAGCX_BLOCK_DIM_X && _rank == FLAGCX_THREAD_IDX_X
                     ? SyncCluster
-                    : (impl.size() > 1 ? SyncUnsupported : SyncNone)) {}
+                    : (_size == 1 && _rank == 0 ? SyncNone : SyncUnsupported)) {
+    }
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return _rank; }
     FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _size; }

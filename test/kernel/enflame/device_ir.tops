@@ -129,7 +129,7 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_block(int *results) {
   int rank = coop.threadRank();
   int size = coop.size();
 
-  if (FLAGCX_BLOCK_IDX_X == 0 && rank == 0) {
+  if (FLAGCX_BLOCK_IDX_X == 0 && threadIdx.x == 0 && rank == 0) {
     results[0] = (size == threadDim.x) ? 1 : 0;
   }
 }
@@ -142,22 +142,35 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_thread(int *results) {
   flagcxLaneMask_t mask = thread.laneMask();
   thread.sync();
 
-  // Verify: rank should be 0, size should be 1, mask should be 1
-  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
-    results[1] = (rank == 0 && size == 1 && mask == 1) ? 1 : 0;
+  PlatformTraits<EnflamePlatform>::CoopThread platform;
+  platform.sync();
+  flagcxCoopAny any(thread);
+  any.sync();
+  FLAGCX_SHARED int passed[ECCL_DEVICE_BLOCK_DIM][ECCL_DEVICE_THREAD_DIM];
+  passed[threadIdx.x][FLAGCX_THREAD_IDX_X] =
+      any.threadRank() == 0 && any.size() == 1 &&
+      rank == 0 && size == 1 && mask == 1 && platform.threadRank() == rank &&
+      platform.size() == size && platform.laneMask() == mask;
+  FLAGCX_DEVICE_SYNC_THREADS();
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    int ok = 1;
+    for (int i = 0; i < ECCL_DEVICE_THREAD_DIM; ++i)
+      ok &= passed[threadIdx.x][i];
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    results[blockDim.x == 1 ? 1 : 4 + slot] = ok;
   }
 }
 
 FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_tileSpan(int *results) {
   // ECCL does not support tile_span - mark as skipped
-  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
+  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0 && threadIdx.x == 0) {
     results[2] = -1;  // skipped
   }
 }
 
 FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_lanes(int *results) {
   // ECCL does not support lanes cooperation - mark as skipped
-  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
+  if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0 && threadIdx.x == 0) {
     results[3] = -1;  // skipped
   }
 }
@@ -165,9 +178,11 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_lanes(int *results) {
 void launchKernelCoopGroupsS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                              int *devResults, flagcxStream_t stream) {
   if (!devResults) return;
-  // Launch four sub-kernels into the same results buffer
+  // Use separate result slots for the singleton and full launch.
   launchKernelExC<ECCL_DEVICE_GRID_DIM, ECCL_DEVICE_BLOCK_DIM, ECCL_DEVICE_THREAD_DIM>(
       kernelCoopGroupsS_block, stream, devResults);
+  launchKernelExC<1, 1, ECCL_DEVICE_THREAD_DIM>(
+      kernelCoopGroupsS_thread, stream, devResults);
   launchKernelExC<ECCL_DEVICE_GRID_DIM, ECCL_DEVICE_BLOCK_DIM, ECCL_DEVICE_THREAD_DIM>(
       kernelCoopGroupsS_thread, stream, devResults);
   launchKernelExC<ECCL_DEVICE_GRID_DIM, ECCL_DEVICE_BLOCK_DIM, ECCL_DEVICE_THREAD_DIM>(

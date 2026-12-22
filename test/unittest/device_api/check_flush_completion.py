@@ -29,8 +29,9 @@ def check(cxx, directory):
     write("ir", "void " + function(
         ROOT / "bindings/ir/flagcx_device_unified_ir_impl.h", "flagcxDevFlush("))
     write("proxy", function(DEFAULT, "static flagcxResult_t fifoFlush("))
-    write("scope", "template<class Coop> " + function(
-        API / "xshmem_comm_traits.h", "void quietForCoop("))
+    xshmem = API / "xshmem_comm_traits.h"
+    write("scope", "template<class Coop> " + function(xshmem, "bool usesCluster(") +
+          "template<class Coop> " + function(xshmem, "void quietForCoop("))
     write("dispatch", function(DEFAULT, "struct FlushOp {") + ";\n" +
           "template<class Coop> void " + function(DEFAULT, "proxyFlush(Coop"))
     write("gda", function(API / "devnet/nvidia_xpu_netio_gda.h",

@@ -47,7 +47,9 @@ and pass `flagcxCoopThread`. A successful put posts the request; use the signal
 and flush operations for arrival and completion.
 
 `perf_internode_gda_proxy` selects the GDA scope with
-`FLAGCX_BENCH_PUT_SCOPE=thread|warp|block`. Proxy mode supports only `thread`
+`FLAGCX_BENCH_PUT_SCOPE=thread|warp|block`. For `warp` scope, set
+`FLAGCX_BENCH_PRODUCERS` to a positive multiple of 32 so every warp is complete.
+The default producer count is 1. Proxy mode supports only `thread`
 scope in this benchmark: each producer owns a different chunk, while a Proxy
 cooperative put submits one request for the group. GDA combines SQ reservations
 and publication by scope. The GDA adapter requires the scoped XPU NetIO API

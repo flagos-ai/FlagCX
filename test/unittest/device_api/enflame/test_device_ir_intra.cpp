@@ -151,14 +151,18 @@ int main(int argc, char *argv[]) {
 
     // S2: Coop Groups
     // Expected: [1, 1, -1, -1] for block, thread, tile-span, lanes
-    FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, 4 * sizeof(int),
+    FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, 12 * sizeof(int),
                                         flagcxMemDevice, stream));
     launchKernelCoopGroupsS(devCommPtr, devResults, stream);
     FLAGCXCHECK(devHandle->streamSynchronize(stream));
 
-    int hostS2[4];
-    FLAGCXCHECK(devHandle->deviceMemcpy(hostS2, devResults, 4 * sizeof(int),
+    int hostS2[12];
+    FLAGCXCHECK(devHandle->deviceMemcpy(hostS2, devResults, 12 * sizeof(int),
                                         flagcxMemcpyDeviceToHost, stream));
+
+    FLAGCXCHECK(devHandle->streamSynchronize(stream));
+    for (int slot = 4; slot < 12; ++slot)
+      hostS2[1] &= hostS2[slot] == 1;
 
     // Check each sub-test with detailed output
     const char *s2Names[4] = {"block", "thread", "tile-span", "lanes"};

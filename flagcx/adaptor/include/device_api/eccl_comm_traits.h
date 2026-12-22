@@ -373,6 +373,28 @@ struct CommTraits<EcclBackend> {
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<EcclBackend, Tag, Coop>;
 
+  // GIN consumes the native group held by the caller's local wrapper.
+  // Keep the state (including masks and named barriers) and its lifetime.
+  FLAGCX_DEVICE_INLINE_DECORATOR static ecclCoopCta &toEccl(CoopBlock &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static ecclCoopThread &
+  toEccl(CoopThread &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static ecclCoopAny &toEccl(CoopAny &group) {
+    return group._impl;
+  }
+
+  // All ECCL barrier sessions below construct ecclCoopCta, even when
+  // their public group was erased. Reject a narrower group before setup.
+  template <typename Coop>
+  FLAGCX_DEVICE_INLINE_DECORATOR static void checkBarrierCoop(Coop &group) {
+    ecclCoopCta cta{};
+    if (group.size() != cta.size() || group.threadRank() != cta.thread_rank())
+      __builtin_trap();
+  }
+
   // ---- Action type conversion helpers (flagcx -> ECCL) ----
   // Mirrors the toNccl block in nccl_comm_traits.h. The order/scope overloads
   // target ECCL's global ::memory_order / ::thread_scope enums
@@ -502,7 +524,7 @@ struct CommTraits<EcclBackend> {
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
       _gin.put((ecclTeam_t)team, peer, dst._impl, dstOff, src._impl, srcOff,
-               bytes, toEccl(ra), toEccl(la), coop._impl, toEccl(desc),
+               bytes, toEccl(ra), toEccl(la), toEccl(coop), toEccl(desc),
                toEccl(ar), toEccl(es));
     }
 
@@ -513,7 +535,7 @@ struct CommTraits<EcclBackend> {
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
       _gin.putValue((ecclTeam_t)team, peer, dst._impl, dstOff, value,
-                    toEccl(ra), coop._impl, toEccl(desc), toEccl(ar),
+                    toEccl(ra), toEccl(coop), toEccl(desc), toEccl(ar),
                     toEccl(es));
     }
 
@@ -522,15 +544,15 @@ struct CommTraits<EcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     signal(Team team, int peer, RA ra, Coop coop, Desc desc,
            flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
-      _gin.signal((ecclTeam_t)team, peer, toEccl(ra), coop._impl, toEccl(desc),
-                  toEccl(ar), toEccl(es));
+      _gin.signal((ecclTeam_t)team, peer, toEccl(ra), toEccl(coop),
+                  toEccl(desc), toEccl(ar), toEccl(es));
     }
 
     // --- One-sided: flush ---
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void
     flush(Coop coop, flagcxDeviceMemoryOrder_t order) const {
-      _gin.flush(coop._impl, toEccl(order));
+      _gin.flush(toEccl(coop), toEccl(order));
     }
 
     // --- One-sided: waitSignal ---
@@ -538,14 +560,14 @@ struct CommTraits<EcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignal(Coop coop, flagcxDevSignal_t signal, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignal(coop._impl, signal, least, bits, toEccl(order));
+      _gin.waitSignal(toEccl(coop), signal, least, bits, toEccl(order));
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signal, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalMeetShadow(coop._impl, signal, bits, toEccl(order));
+      _gin.waitSignalMeetShadow(toEccl(coop), signal, bits, toEccl(order));
     }
 
     template <typename Coop, typename Uint>
@@ -553,8 +575,8 @@ struct CommTraits<EcclBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signal, Uint leastDelta,
                            Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalFollowShadow(coop._impl, signal, leastDelta, before, delta,
-                                  bits, toEccl(order));
+      _gin.waitSignalFollowShadow(toEccl(coop), signal, leastDelta, before,
+                                  delta, bits, toEccl(order));
     }
 
     // --- Shadow manipulation ---
@@ -584,7 +606,7 @@ struct CommTraits<EcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitCounter(Coop coop, flagcxDevCounter_t counter, uint64_t least, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitCounter(coop._impl, counter, least, bits, toEccl(order));
+      _gin.waitCounter(toEccl(coop), counter, least, bits, toEccl(order));
     }
 
     FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
@@ -681,6 +703,7 @@ struct Barrier<EcclBackend, flagcxTeamTagIntra, Coop> {
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index,
           bool multimem = false, const Multimem &mm = {})
       : _coop(coop), _active(true) {
+    CommTraits<EcclBackend>::checkBarrierCoop(_coop);
     new (_implStorage) ecclLsaBarrierSession<ecclCoopCta>(
         ecclCoopCta(), dc, (ecclTeam_t)team, dc._impl.lsaBarrier, index);
   }
@@ -733,6 +756,7 @@ struct Barrier<EcclBackend, flagcxTeamTagInter, Coop> {
   Barrier(Coop coop, const Net &net, const Comm &dc, Team team, uint32_t index,
           int nInterPeers)
       : _coop(coop), _nInterPeers(nInterPeers) {
+    CommTraits<EcclBackend>::checkBarrierCoop(_coop);
     new (_implStorage) ecclGinBarrierSession<ecclCoopCta>(
         ecclCoopCta(), net._gin, (ecclTeam_t)team, dc._impl.railGinBarrier,
         index);
@@ -790,6 +814,7 @@ struct Barrier<EcclBackend, flagcxTeamTagWorld, Coop> {
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(false) {
     (void)multimem;
+    CommTraits<EcclBackend>::checkBarrierCoop(_coop);
     new (_implStorage) ecclBarrierSession<ecclCoopCta>(
         ecclCoopCta(), ecclTeamTagWorld(), net._gin, index);
   }
@@ -800,6 +825,7 @@ struct Barrier<EcclBackend, flagcxTeamTagWorld, Coop> {
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(true) {
     (void)multimem;
+    CommTraits<EcclBackend>::checkBarrierCoop(_coop);
     new (_implStorage) ecclLsaBarrierSession<ecclCoopCta>(
         ecclCoopCta(), dc, ecclTeamTagLsa(), index);
   }
@@ -809,6 +835,7 @@ struct Barrier<EcclBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &,
           uint32_t index, bool, int)
       : _coop(coop), _intraOnly(false) {
+    CommTraits<EcclBackend>::checkBarrierCoop(_coop);
     new (_implStorage) ecclBarrierSession<ecclCoopCta>(
         ecclCoopCta(), ecclTeamTagRail(), net._gin, index);
   }

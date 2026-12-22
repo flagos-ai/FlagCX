@@ -60,6 +60,9 @@ endif
 # object: the bisheng pass links the device image inside -c, so an
 # undefined trap reference fails HERE, not at test link.
 $(OBJDIR)/device_ir.o: ../include/device_signal_test_layout.h
+ifeq ($(DEVICE_API_BACKEND),shmem)
+$(OBJDIR)/device_ir.o: $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
+endif
 
 $(ASCEND_OBJECTS): $(OBJDIR)/%.o: %.asc Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/ascend.mk
 	@mkdir -p $(OBJDIR)

@@ -63,6 +63,9 @@ struct Atomic {
   }
   static int toNativeOrder(int order) { return order; }
 };
+int toNccl(Group group) { return group._impl; }
+int toPccl(Group group) { return group._impl; }
+int toEccl(Group group) { return group._impl; }
 int toEccl(int order) { return order; }
 struct Gin {
   void flush(int group, int order) const {
@@ -83,6 +86,7 @@ void quietCluster(int peer) {
   complete(1u << peer);
 }
 #define FLAGCX_BLOCK_DIM_X 16
+#define FLAGCX_THREAD_IDX_X 0
 #include "scope.inc"
 void fence() { ++orderingOnly; }
 } // namespace flagcxXshmemDevice

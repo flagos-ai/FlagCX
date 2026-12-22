@@ -145,15 +145,24 @@ XSHMEM_DEVICE_INLINE void putFloatCluster(float *, float *, size_t, int) {}
 XSHMEM_DEVICE_INLINE uint64_t symmetricOffset(void *) { return 0; }
 #endif
 
-// Drain outstanding operations to `pe` at whatever granularity the caller's
-// cooperative group actually has. A cluster-wide group can use the collective
-// form; anything narrower must not, or the cores that never entered the call
-// will never reach the sync_cluster() inside it.
+// A partial multi-core group cannot rendezvous on P800. Check the
+// mapping before even the first store, not just at the subsequent quiet.
+template <typename Coop>
+XSHMEM_DEVICE_INLINE bool usesCluster(Coop coop) {
+  const int size = coop.size();
+  const int rank = coop.threadRank();
+  if (size == FLAGCX_BLOCK_DIM_X && rank == FLAGCX_THREAD_IDX_X)
+    return true;
+  if (size != 1 || rank != 0)
+    __builtin_trap();
+  return false;
+}
+
 template <typename Coop>
 XSHMEM_DEVICE_INLINE void quietForCoop(Coop coop, int pe) {
-  if (coop.size() >= FLAGCX_BLOCK_DIM_X)
+  if (usesCluster(coop))
     quietCluster(pe);
-  else if (coop.threadRank() == 0)
+  else
     quietCore(pe);
 }
 } // namespace flagcxXshmemDevice
@@ -472,9 +481,9 @@ struct CommTraits<XshmemBackend> {
       (void)ar;
       (void)es;
       // Two transports are available. XSHMEM's aligned put is a *cluster
-      // collective*, so it needs the whole block; the write-only peer mapping
-      // is just a store and works at any cooperative granularity. Pick the
-      // collective only when it is actually usable.
+      // collective*. The peer mapping permits single-core stores too, but
+      // the completion path still needs a supported rendezvous scope.
+      const bool cluster = flagcxXshmemDevice::usesCluster(coop);
       bool aligned = ((dstOff | srcOff | bytes) & (sizeof(uint32_t) - 1)) == 0;
       // P800's cluster put translates the destination through a 32-bit
       // symmetric offset, so a destination at or beyond 2 GiB wraps and faults
@@ -484,7 +493,7 @@ struct CommTraits<XshmemBackend> {
           flagcxXshmemDevice::symmetricOffset(
               (XSHMEM_FGP void *)((XSHMEM_FGP char *)dst.symBase + dstOff)) >=
               (uint64_t)0x80000000ULL;
-      if (!aligned || overSym32 || coop.size() != FLAGCX_BLOCK_DIM_X) {
+      if (!aligned || overSym32 || !cluster) {
         XSHMEM_FGP char *remote = (XSHMEM_FGP char *)dst.getPeerPointer(
             dstOff, team, peer, flagcxDevPeerAccessWriteOnly);
         XSHMEM_FGP char *local = (XSHMEM_FGP char *)src.getLocalPointer(srcOff);

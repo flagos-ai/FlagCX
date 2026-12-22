@@ -114,6 +114,35 @@ private:
   }
 };
 
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+// A tail warp can contain fewer physical lanes than the SIMT width.
+// Divergence at the point of construction does not change that geometry.
+template <typename Intrin>
+FLAGCX_DEVICE_INLINE_DECORATOR void
+platformValidateLanes(flagcxLaneMask_t mask) {
+  Intrin::validateMask(mask);
+  const int first = FLAGCX_THREAD_IDX_X - Intrin::lane();
+  const int remaining = FLAGCX_BLOCK_DIM_X - first;
+  if (remaining <= 0 ||
+      (remaining < Intrin::simtWidth && (mask >> remaining) != 0))
+    FLAGCX_DEVICE_TRAP();
+}
+
+// Check the original integers before narrowing to the native span fields.
+// CUDA maps IDs 0..14 to barriers 1..15. PCCL 2.2.3 indexes its 15 broadcast
+// slots directly by ID, so both platforms use the same logical range.
+template <typename Intrin>
+FLAGCX_DEVICE_INLINE_DECORATOR int platformSpanId(int first, int count,
+                                                  int id) {
+  const int tiles = FLAGCX_BLOCK_DIM_X / Intrin::simtWidth;
+  constexpr int lastId = 14;
+  if (id < 0 || id > lastId || first < 0 || first >= tiles || count <= 0 ||
+      count > tiles - first)
+    FLAGCX_DEVICE_TRAP();
+  return id;
+}
+#endif
+
 // Only exact, contiguous tile types specialize this width. Other groups
 // must use their actual mask, even if they inherit from a tile.
 template <typename Coop>

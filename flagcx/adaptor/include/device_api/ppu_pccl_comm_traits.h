@@ -262,7 +262,7 @@ struct CommTraits<PpuPcclBackend> {
     pcclCoopWarpSpan _impl;
 
     FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
-        : _impl(t0, nTiles, id) {}
+        : _impl(t0, nTiles, platformSpanId<Intrin>(t0, nTiles, id)) {}
 
     FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
       return _impl.thread_rank();
@@ -277,7 +277,7 @@ struct CommTraits<PpuPcclBackend> {
 
     FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t
     nativeMask(flagcxLaneMask_t lmask) {
-      Intrin::validateMask(lmask);
+      platformValidateLanes<Intrin>(lmask);
       return static_cast<uint32_t>(lmask);
     }
 
@@ -332,6 +332,28 @@ struct CommTraits<PpuPcclBackend> {
   // ---- Barrier alias: delegates to standalone Barrier<Backend, Tag> ----
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<PpuPcclBackend, Tag, Coop>;
+
+  // GIN consumes the native group held by the caller's local wrapper.
+  // Keep the state (including masks and named barriers) and its lifetime.
+  FLAGCX_DEVICE_INLINE_DECORATOR static pcclCoopCta &toPccl(CoopBlock &group) {
+    return group._impl;
+  }
+  template <int N>
+  FLAGCX_DEVICE_INLINE_DECORATOR static pcclCoopTile<N> &
+  toPccl(CoopTile<N> &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static pcclCoopWarpSpan &
+  toPccl(CoopTileSpan &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static pcclCoopLanes &
+  toPccl(CoopLanes &group) {
+    return group._impl;
+  }
+  FLAGCX_DEVICE_INLINE_DECORATOR static pcclCoopAny &toPccl(CoopAny &group) {
+    return group._impl;
+  }
 
   // ---- Action type conversion helpers (flagcx -> pccl) ----
   FLAGCX_DEVICE_INLINE_DECORATOR static pcclGin_None toPccl(flagcxDevNet_None) {
@@ -412,8 +434,8 @@ struct CommTraits<PpuPcclBackend> {
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
       _gin.put((pcclTeam_t)team, peer, dst._impl, dst._viewOffset + dstOff,
                src._impl, src._viewOffset + srcOff, bytes, toPccl(ra),
-               toPccl(la), coop._impl, toPccl(desc), Atomic::toNativeScope(ar),
-               Atomic::toNativeScope(es));
+               toPccl(la), toPccl(coop), toPccl(desc),
+               Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
     // --- One-sided: putValue ---
@@ -423,7 +445,7 @@ struct CommTraits<PpuPcclBackend> {
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
       _gin.putValue((pcclTeam_t)team, peer, dst._impl, dst._viewOffset + dstOff,
-                    value, toPccl(ra), coop._impl, toPccl(desc),
+                    value, toPccl(ra), toPccl(coop), toPccl(desc),
                     Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
@@ -432,15 +454,16 @@ struct CommTraits<PpuPcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     signal(Team team, int peer, RA ra, Coop coop, Desc desc,
            flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
-      _gin.signal((pcclTeam_t)team, peer, toPccl(ra), coop._impl, toPccl(desc),
-                  Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
+      _gin.signal((pcclTeam_t)team, peer, toPccl(ra), toPccl(coop),
+                  toPccl(desc), Atomic::toNativeScope(ar),
+                  Atomic::toNativeScope(es));
     }
 
     // --- One-sided: flush ---
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_DECORATOR void
     flush(Coop coop, flagcxDeviceMemoryOrder_t order) const {
-      _gin.flush(coop._impl, Atomic::toNativeOrder(order));
+      _gin.flush(toPccl(coop), Atomic::toNativeOrder(order));
     }
 
     // --- One-sided: waitSignal ---
@@ -448,7 +471,7 @@ struct CommTraits<PpuPcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignal(Coop coop, flagcxDevSignal_t signal, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignal(coop._impl, signal, least, bits,
+      _gin.waitSignal(toPccl(coop), signal, least, bits,
                       Atomic::toNativeOrder(order));
     }
 
@@ -456,7 +479,7 @@ struct CommTraits<PpuPcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signal, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalMeetShadow(coop._impl, signal, bits,
+      _gin.waitSignalMeetShadow(toPccl(coop), signal, bits,
                                 Atomic::toNativeOrder(order));
     }
 
@@ -465,8 +488,8 @@ struct CommTraits<PpuPcclBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signal, Uint leastDelta,
                            Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitSignalFollowShadow(coop._impl, signal, leastDelta, before, delta,
-                                  bits, Atomic::toNativeOrder(order));
+      _gin.waitSignalFollowShadow(toPccl(coop), signal, leastDelta, before,
+                                  delta, bits, Atomic::toNativeOrder(order));
     }
 
     // --- Shadow manipulation ---
@@ -496,7 +519,7 @@ struct CommTraits<PpuPcclBackend> {
     FLAGCX_DEVICE_INLINE_DECORATOR void
     waitCounter(Coop coop, flagcxDevCounter_t counter, uint64_t least, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
-      _gin.waitCounter(coop._impl, counter, least, bits,
+      _gin.waitCounter(toPccl(coop), counter, least, bits,
                        Atomic::toNativeOrder(order));
     }
 
@@ -538,7 +561,7 @@ struct CommTraits<PpuPcclBackend> {
     get(Team team, int peer, Window src, size_t srcOff, Window dst,
         size_t dstOff, size_t bytes, Coop coop) const {
       _gin.get((pcclTeam_t)team, peer, src._impl, src._viewOffset + srcOff,
-               dst._impl, dst._viewOffset + dstOff, bytes, coop._impl);
+               dst._impl, dst._viewOffset + dstOff, bytes, toPccl(coop));
     }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
