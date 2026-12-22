@@ -85,7 +85,7 @@ class DefaultLibraryDiscoveryTest(unittest.TestCase):
         for expected_path in candidates:
             with self.subTest(expected_path=expected_path), \
                     mock.patch.dict(os.environ, {"FLAGCX_PATH": "/opt/flagcx"}), \
-                    mock.patch("flagcx.api.os.path.isfile",
+                    mock.patch("os.path.isfile",
                                side_effect=lambda path: path == expected_path), \
                     mock.patch.object(ctypes.util, "find_library") as find_library:
                 self.assertEqual(FLAGCXLibrary._find_default_library(), expected_path)
@@ -93,13 +93,13 @@ class DefaultLibraryDiscoveryTest(unittest.TestCase):
 
     def test_system_library_lookup_is_used_after_package_paths(self):
         with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch("flagcx.api.os.path.isfile", return_value=False), \
+                mock.patch("os.path.isfile", return_value=False), \
                 mock.patch.object(ctypes.util, "find_library", return_value="libflagcx.so"):
             self.assertEqual(FLAGCXLibrary._find_default_library(), "libflagcx.so")
 
     def test_missing_library_error_lists_flagcx_path_guidance(self):
         with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch("flagcx.api.os.path.isfile", return_value=False), \
+                mock.patch("os.path.isfile", return_value=False), \
                 mock.patch.object(ctypes.util, "find_library", return_value=None):
             with self.assertRaisesRegex(FileNotFoundError, "Set FLAGCX_PATH"):
                 FLAGCXLibrary._find_default_library()
