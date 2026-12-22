@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="592" viewBox="0 0 1280 592"
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="636" viewBox="0 0 1500 636"
      role="img" aria-labelledby="title description">
   <title id="title">FlagCX architecture</title>
   <desc id="description">In the User Interface Layer, FlagTree TLE uses the Device API for
@@ -10,10 +10,11 @@
     <style>
       text { font-family: "Helvetica Neue", Arial, sans-serif; text-anchor: middle; fill: #142534; font-size: 22px; }
       .heading { font-size: 24px; font-weight: 700; }
-      .layer { fill: #104988; font-size: 23px; font-weight: 700; }
-      .api { fill: #d9f2df; stroke: #39835b; stroke-width: 1.8; }
-      .module { fill: white; stroke: #609978; stroke-width: 1.6; }
-      .service { fill: #eef5ff; stroke: #235b91; stroke-width: 1.8; }
+      .layer { text-anchor: end; fill: #104988; font-size: 20px; font-weight: 700; }
+      .api { fill: #dcfce7; stroke: #39835b; stroke-width: 1.8; }
+      .module { fill: #f7fff9; stroke: #609978; stroke-width: 1.6; }
+      .service { fill: #e8f1ff; stroke: #3973b8; stroke-width: 1.8; }
+      .adaptor { fill: #f1ebff; stroke: #8764bc; stroke-width: 1.8; }
       .link { stroke: #263946; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
     </style>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"
@@ -21,73 +22,81 @@
       <path d="M0 0 10 5 0 10Z" fill="#263946"/>
     </marker>
   </defs>
-  <rect width="1280" height="592" rx="10" fill="#fff"/>
+  <rect width="1500" height="636" rx="10" fill="#fff"/>
 
   <!-- External entry points -->
   <g stroke-width="2">
-    <rect x="256" y="10" width="324" height="50" rx="6" fill="#f2ebff" stroke="#7645b8"/>
-    <rect x="592" y="10" width="324" height="50" rx="6" fill="#fff1df" stroke="#c47624"/>
-    <rect x="928" y="10" width="324" height="50" rx="6" fill="#e7f6f5" stroke="#12645f"/>
+    <rect x="356" y="10" width="324" height="50" rx="6" fill="#f2ebff" stroke="#7645b8"/>
+    <rect x="692" y="10" width="324" height="50" rx="6" fill="#fff1df" stroke="#c47624"/>
+    <rect x="1028" y="10" width="324" height="50" rx="6" fill="#e7f6f5" stroke="#12645f"/>
   </g>
-  <text x="418" y="43" class="heading">FlagTree TLE</text>
-  <text x="754" y="43" class="heading">Inference services</text>
-  <text x="1090" y="43" class="heading">Training frameworks</text>
-  <path class="link" d="M418 60V92"/>
-  <text x="498" y="83" style="font-size:18px;fill:#613898">links Device IR</text>
-  <path class="link" d="M754 60V92"/>
-  <path class="link" d="M1090 60V92"/>
+  <text x="518" y="43" class="heading">FlagTree TLE</text>
+  <text x="854" y="43" class="heading">Inference services</text>
+  <text x="1190" y="43" class="heading">Training frameworks</text>
+  <path class="link" d="M518 60V92"/>
+  <text x="598" y="83" style="font-size:18px;fill:#613898">links Device IR</text>
+  <path class="link" d="M854 60V92"/>
+  <path class="link" d="M1190 60V92"/>
 
   <!-- Layer names sit outside the FlagCX boundary. -->
-  <text class="layer" x="120" y="243">User Interface <tspan x="120" dy="28">Layer</tspan></text>
-  <text class="layer" x="120" y="389">Communication <tspan x="120" dy="28">Runtime Layer</tspan></text>
-  <text class="layer" x="120" y="471">Portable <tspan x="120" dy="28">Abstraction Layer</tspan></text>
+  <text class="layer" x="318" y="268">User Interface Layer</text>
+  <text class="layer" x="318" y="424">Communication Runtime Layer</text>
+  <text class="layer" x="318" y="516">Portable Abstraction Layer</text>
 
-  <rect x="240" y="94" width="1028" height="431" rx="9" fill="#f1faf5" stroke="#126035" stroke-width="2"/>
-  <path d="M249 94H1259Q1268 94 1268 103V137H240V103Q240 94 249 94Z" fill="#09572d"/>
-  <text x="754" y="124" class="heading" style="fill:white">FlagCX</text>
+  <rect x="340" y="94" width="1028" height="475" rx="9" fill="#fff" stroke="#126035" stroke-width="2"/>
+  <path d="M349 94H1359Q1368 94 1368 103V137H340V103Q340 94 349 94Z" fill="#09572d"/>
+  <text x="854" y="124" class="heading" style="fill:white">FlagCX</text>
+
+  <!-- Extend each divider past both sides of the FlagCX frame, leaving the border intact. -->
+  <g fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5">
+    <path d="M12 151H336 M344 151H1364 M1372 151H1488"/>
+    <path d="M12 371H336 M344 371H1364 M1372 371H1488"/>
+    <path d="M12 463H336 M344 463H1364 M1372 463H1488"/>
+    <path d="M12 555H336 M344 555H1364 M1372 555H1488"/>
+  </g>
 
   <g id="device-api">
-    <rect class="api" x="256" y="153" width="324" height="192" rx="6"/>
-    <text x="418" y="183" class="heading">Device API</text>
-    <rect class="module" x="268" y="197" width="300" height="38" rx="5"/>
-    <text x="418" y="224">Memory Access</text>
-    <rect class="module" x="268" y="245" width="300" height="38" rx="5"/>
-    <text x="418" y="272">Data Transfer</text>
-    <rect class="module" x="268" y="293" width="300" height="38" rx="5"/>
-    <text x="418" y="320">Synchronization</text>
+    <rect class="api" x="356" y="165" width="324" height="192" rx="6"/>
+    <text x="518" y="195" class="heading">Device API</text>
+    <rect class="module" x="368" y="209" width="300" height="38" rx="5"/>
+    <text x="518" y="236">Memory Access</text>
+    <rect class="module" x="368" y="257" width="300" height="38" rx="5"/>
+    <text x="518" y="284">Data Transfer</text>
+    <rect class="module" x="368" y="305" width="300" height="38" rx="5"/>
+    <text x="518" y="332">Synchronization</text>
   </g>
 
   <g id="host-api">
-    <rect class="api" x="592" y="153" width="660" height="192" rx="6"/>
-    <text x="922" y="183" class="heading">Host API</text>
-    <rect class="module" x="604" y="197" width="312" height="134" rx="5"/>
-    <text x="760" y="272" font-weight="600">P2P Engine</text>
-    <rect class="module" x="928" y="197" width="312" height="134" rx="5"/>
-    <text x="1084" y="272" font-weight="600">Collective Communication</text>
+    <rect class="api" x="692" y="165" width="660" height="192" rx="6"/>
+    <text x="1022" y="195" class="heading">Host API</text>
+    <rect class="module" x="704" y="209" width="312" height="134" rx="5"/>
+    <text x="860" y="284" font-weight="600">P2P Engine</text>
+    <rect class="module" x="1028" y="209" width="312" height="134" rx="5"/>
+    <text x="1184" y="284" font-weight="600">Collective Communication</text>
   </g>
 
   <g id="communication-runtime">
-    <rect class="service" x="256" y="363" width="240" height="64" rx="5"/>
-    <text x="376" y="403">Topology</text>
-    <rect class="service" x="508" y="363" width="240" height="64" rx="5"/>
-    <text x="628" y="403">Memory</text>
-    <rect class="service" x="760" y="363" width="240" height="64" rx="5"/>
-    <text x="880" y="403">Transport</text>
-    <rect class="service" x="1012" y="363" width="240" height="64" rx="5"/>
-    <text x="1132" y="403">Proxy</text>
+    <rect class="service" x="356" y="385" width="240" height="64" rx="5"/>
+    <text x="476" y="425">Topology</text>
+    <rect class="service" x="608" y="385" width="240" height="64" rx="5"/>
+    <text x="728" y="425">Memory</text>
+    <rect class="service" x="860" y="385" width="240" height="64" rx="5"/>
+    <text x="980" y="425">Transport</text>
+    <rect class="service" x="1112" y="385" width="240" height="64" rx="5"/>
+    <text x="1232" y="425">Proxy</text>
   </g>
 
   <g id="portable-abstraction">
-    <rect class="service" x="256" y="445" width="240" height="64" rx="5"/>
-    <text x="376" y="485">Device</text>
-    <rect class="service" x="508" y="445" width="240" height="64" rx="5"/>
-    <text x="628" y="485">CCL</text>
-    <rect class="service" x="760" y="445" width="240" height="64" rx="5"/>
-    <text x="880" y="485">SHMEM</text>
-    <rect class="service" x="1012" y="445" width="240" height="64" rx="5"/>
-    <text x="1132" y="485">Network</text>
+    <rect class="adaptor" x="356" y="477" width="240" height="64" rx="5"/>
+    <text x="476" y="517">Device</text>
+    <rect class="adaptor" x="608" y="477" width="240" height="64" rx="5"/>
+    <text x="728" y="517">CCL</text>
+    <rect class="adaptor" x="860" y="477" width="240" height="64" rx="5"/>
+    <text x="980" y="517">SHMEM</text>
+    <rect class="adaptor" x="1112" y="477" width="240" height="64" rx="5"/>
+    <text x="1232" y="517">Network</text>
   </g>
 
-  <rect x="240" y="537" width="1028" height="44" rx="5" fill="#f5f7fa" stroke="#485c70" stroke-width="1.8"/>
-  <text x="754" y="567" class="heading">AI accelerators and network devices</text>
+  <rect x="340" y="581" width="1028" height="44" rx="5" fill="#f5f7fa" stroke="#485c70" stroke-width="1.8"/>
+  <text x="854" y="611" class="heading">AI accelerators and network devices</text>
 </svg>
