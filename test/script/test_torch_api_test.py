@@ -189,7 +189,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     launches = calls.read_text().splitlines()
-                    self.assertEqual(len(launches), 3)
+                    self.assertEqual(len(launches), 4)
                     for launch in launches:
                         self.assertIn("--master_addr=127.0.0.1 --master_port=29500", launch)
                     self.assertTrue(launches[0].startswith("|"))
@@ -199,6 +199,9 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                     self.assertTrue(launches[2].startswith("|"))
                     self.assertIn("distributed_lifecycle.py", launches[2])
                     self.assertIn("--nproc_per_node=4", launches[2])
+                    self.assertIn("--expect-runner homo", launches[2])
+                    self.assertIn("--expect-runner uni", launches[3])
+                    self.assertNotIn("--ddp", launches[3])
                     self.assertIn("configured operation exclusions (reduce,allreduce)", result.stdout)
 
             # Run the real KunlunXin exclusion config through both entry points.

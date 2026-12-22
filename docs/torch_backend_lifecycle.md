@@ -464,23 +464,32 @@ loads the vendor provider and checks the visible devices and a small computation
 After the build it verifies that the extension reports
 `_torch_backend == "vendor"`.
 The API example allocates on the accelerator registered by the compiled plugin.
-The lifecycle launcher uses the operation exclusions resolved by the Torch API
-script and requires four visible devices. The full heterogeneous suite inherits
-the platform transport and VMM settings. It uses four singleton clusters to
-exercise the automatic HostRunner reduction fallback unless UniRunner is
-enabled. The forced HostRunner suite and the separate HybridRunner collective
-checks use two clusters of two ranks each. Each rank checks its native
-all-reduce log before reporting runner coverage. P2P checks pair ranks 0 and 1,
-and ranks 2 and 3. The HybridRunner suite covers coordinated all-reduce,
-all-gather and reduce-scatter.
+The lifecycle launcher requires four visible devices and respects the
+platform exclusions resolved by the Torch API script. It starts a separate
+four-rank job for each enabled runner.
 
-The split and forced-host tests identify the host transport from each rank's
-AllReduce log. They report Gloo's unsupported ReduceScatter separately and
-keep the remaining checks, including asymmetric grouped and standalone Gloo
-P2P. The forced-host test checks new log entries for each Gather, Scatter,
-AllGather and Broadcast call. Enflame FlagOS uses one AllGather for Gather
-and one Broadcast per rank for Scatter. These fallback calls count toward
-the public API checks only.
+- HomoRunner uses the vendor communicator with no cluster split.
+- UniRunner sets `FLAGCX_USE_HETERO_COMM=1` with no split. It runs only
+  Broadcast, Gather, Scatter, AllToAll and AllToAllv. These collectives issue
+  grouped hetero sends and receives directly. The driver calls the device
+  Backend to avoid vendor rewrites of Gather into AllGather. It consumes
+  each result through a Future on another stream before waiting on the Work.
+  It omits reductions, AllGather, standalone P2P, DDP and device barriers.
+  Enflame FlagOS also omits Gather because its backend calls AllGather.
+- HostRunner sets `FLAGCX_USE_HOST_COMM=1` with a 2+2 split. It checks native
+  operation logs, accounts for Gloo's unsupported ReduceScatter and exercises
+  asymmetric grouped and standalone Gloo P2P.
+- HybridRunner uses a 2+2 split with both overrides off. It runs the full
+  heterogeneous suite including DDP and grouped barriers when supported.
+  If a platform excludes an operation needed only by the full suite, the
+  collective subset still checks AllReduce, AllGather and ReduceScatter.
+
+Each rank checks native initialization logs for HomoRunner and UniRunner.
+Only the forced UniRunner initializes a hetero communicator on a single
+cluster. The five direct collectives have no per-operation algorithm log.
+An unexpected UniRunner algorithm entry fails the check. HostRunner and
+HybridRunner use native AllReduce logs for route verification. P2P checks
+pair ranks 0 and 1, and ranks 2 and 3.
 
 The coalesced all-reduce check consumes the public API's returned Future
 directly. Grouped scatter is covered by the device driver and controlled

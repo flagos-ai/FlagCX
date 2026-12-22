@@ -212,6 +212,17 @@ def check_grouped_barriers(torch, dist, device, world):
             raise AssertionError("Synchronous grouped all_gather produced incorrect output")
 
 
+def verify_single_cluster(path, rank, world, runner):
+    # Only forced UniRunner initializes a hetero communicator on one cluster.
+    data = path.read_text(errors="replace")
+    native = rf"HomoCommInit rank={rank} .*homoRanks={world} stage=native-comm-init-rank end result=0"
+    hetero = f"rank = {rank}, nranks = {world}, nclusters = 1,"
+    if not re.search(native, data) or (hetero in data) != (runner == "uni"):
+        raise AssertionError(f"Missing or inconsistent {runner} communicator evidence for rank {rank} in {path}")
+    if runner == "uni" and "UniRunner actual algorithm=" in data:
+        raise AssertionError(f"Unexpected UniRunner algorithm in P2P-only suite in {path}")
+
+
 def verify_allreduce_runner(path, expected):
     # Read immediately after the first all-reduce. Other collectives can
     # legitimately select a different runner on the same communicator.
@@ -278,6 +289,66 @@ def unsupported_host_operations(transport):
     if transport in ("BOOTSTRAP", "MPI"):
         return {}
     raise AssertionError(f"Unknown HostRunner transport {transport}")
+
+
+def check_uni_operations(torch, dist, backend, device, rank, world, excluded):
+    # Use Backend directly. Some vendor wrappers implement gather via AllGather.
+    # Keep an explicit list so no reduction, DAG, barrier or raw P2P is submitted.
+    operations = ("broadcast", "gather", "scatter", "alltoall", "alltoallv")
+    if "alltoall" in excluded:
+        excluded.add("alltoallv")
+    tested = []
+    module = getattr(torch, device.type)
+    consumer = module.Stream(device=device)
+
+    def reference(value, size=32):
+        return torch.full((size,), float(value), device="cpu")
+
+    def values(value, size=32):
+        return torch.full((size,), float(value), device=device)
+
+    def verify(work, expected):
+        # Read through the Future on another stream before Work.wait().
+        with module.stream(consumer):
+            copied = work.get_future().then(lambda f: [t.clone() for t in f.value()]).wait()
+            if len(copied) != len(expected):
+                raise AssertionError(f"UniRunner {op} returned {len(copied)} outputs")
+            for tensor, ref in zip(copied, expected):
+                torch.testing.assert_close(tensor.cpu(), ref)
+        work.wait()
+
+    root = 1
+    for op in operations:
+        if op in excluded:
+            continue
+        if op == "broadcast":
+            opts = dist.BroadcastOptions()
+            opts.rootRank = root
+            data = values(9 if rank == root else -1)
+            verify(backend.broadcast([data], opts), [reference(9)])
+        elif op == "gather":
+            opts = dist.GatherOptions()
+            opts.rootRank = root
+            outputs = [[values(-1) for _ in range(world)]] if rank == root else []
+            expected = ([reference(peer + 1) for peer in range(world)]
+                        if rank == root else [reference(1, 1)])
+            verify(backend.gather(outputs, [values(rank + 1)], opts), expected)
+        elif op == "scatter":
+            opts = dist.ScatterOptions()
+            opts.rootRank = root
+            inputs = [[values(5 + peer) for peer in range(world)]] if rank == root else []
+            verify(backend.scatter([values(-1)], inputs, opts), [reference(5 + rank)])
+        else:
+            splits = [] if op == "alltoall" else [16 if peer == rank else 32 for peer in range(world)]
+            sizes = splits or [32] * world
+            source = torch.cat([values(10 * rank + peer, size) for peer, size in enumerate(sizes)])
+            expected = torch.cat([reference(10 * peer + rank, size)
+                                  for peer, size in enumerate(sizes)])
+            work = backend.alltoall_base(values(-1, sum(sizes)), source, splits, splits,
+                                         dist.AllToAllOptions())
+            verify(work, [expected])
+        tested.append(op)
+    return {"verified": tested, "excluded": sorted(excluded.intersection(operations))}
 
 
 def check_host_operations(torch, dist, device, rank, path, excluded, backend, adaptor):
@@ -414,18 +485,29 @@ def main():
     parser.add_argument("--submission-mode", choices=("coordinated", "delayed-peer"),
                         default="coordinated",
                         help="Use delayed-peer only for a verified host-asynchronous submission path")
-    parser.add_argument("--expect-runner", choices=("host", "hybrid", "uni", "forced-host"))
+    parser.add_argument("--expect-runner", choices=("homo", "uni", "host", "hybrid"))
+    parser.add_argument("--collectives-only", action="store_true")
     parser.add_argument("--exclude-ops", default="")
     args = parser.parse_args()
     torch, extension = load_runtime(args.backend, args.adaptor)
     import torch.distributed as dist
     local = int(os.environ["LOCAL_RANK"])
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
-    hybrid = args.expect_runner == "hybrid"
+    runner = args.expect_runner
+    if os.getenv("FLAGCX_USE_HETERO_COMM", "0").strip() == "1":
+        if runner not in (None, "uni"):
+            parser.error("FLAGCX_USE_HETERO_COMM=1 forces UniRunner")
+        runner = "uni"
+    elif runner == "uni":
+        parser.error("UniRunner requires FLAGCX_USE_HETERO_COMM=1")
+    if args.collectives_only and runner != "hybrid":
+        parser.error("--collectives-only requires HybridRunner")
+    if (runner in ("uni", "host") or args.collectives_only) and args.ddp:
+        parser.error("DDP requires the full HomoRunner or HybridRunner suite")
     if world != 4:
         raise RuntimeError(f"Unexpected world size {world} for the selected lifecycle suite")
-    if hybrid and (args.ddp or args.submission_mode != "coordinated"):
-        raise RuntimeError("Four-rank HybridRunner validation requires coordinated collectives")
+    if runner in ("uni", "host", "hybrid") and args.submission_mode != "coordinated":
+        raise RuntimeError("Heterogeneous lifecycle validation requires coordinated submission")
     report = probe(torch, extension, local, 128)
     device = torch.device(report["device"])
     device_module = getattr(torch, device.type)
@@ -435,7 +517,7 @@ def main():
 
     def check_sync_broadcast(stream_name):
         # HybridRunner only exercises the subset allowed by its operation mask.
-        if hybrid:
+        if args.collectives_only:
             return
         data = torch.full((4096,), 13.0 if rank == 0 else -1.0, device=device)
         dist.broadcast(data, src=0, async_op=False)
@@ -444,8 +526,24 @@ def main():
             raise AssertionError(f"{stream_name} synchronous broadcast was not ordered")
 
     try:
-        if args.expect_runner == "forced-host":
+        if args.expect_runner:
             log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
+        if runner == "uni":
+            import flagcx
+            excluded = set(filter(None, args.exclude_ops.split(",")))
+            if args.backend == "flagos" and args.adaptor in ("enflame", "auto"):
+                # Avoid the Enflame Gather-to-AllGather fallback on unidentified FlagOS devices.
+                excluded.add("gather")
+            backend = flagcx._unwrap_backend(dist.group.WORLD._get_backend(device))
+            with device_module.stream(device_module.Stream(device=device)):
+                results = check_uni_operations(torch, dist, backend, device, rank, world, excluded)
+            if not results["verified"]:
+                print(f"UniRunner not validated: configured exclusions {results['excluded']}")
+            elif args.expect_runner:
+                verify_single_cluster(log, rank, world, runner)
+            print(json.dumps({"rank": rank, "uni_runner": results}, sort_keys=True))
+            return
+        if runner == "host":
             with device_module.stream(device_module.Stream(device=device)):
                 results = check_host_operations(torch, dist, device, rank, log,
                                                 set(args.exclude_ops.split(",")),
@@ -461,19 +559,15 @@ def main():
             dist.all_reduce(warmup, async_op=False)
             if (warmup + 1).item() != world + 1:
                 raise AssertionError("Default-stream all-reduce produced the wrong sum")
+            if runner == "homo":
+                verify_single_cluster(log, rank, world, runner)
+            elif runner == "hybrid":
+                report["allreduce_runner"] = verify_allreduce_runner(log, runner)
             check_sync_broadcast("Default-stream")
-            if args.adaptor == "ascend" and args.backend == "vendor" and not args.expect_runner:
+            if args.adaptor == "ascend" and args.backend == "vendor" and runner in (None, "homo"):
                 # The async PG uses a non-default pool stream.
                 report["ascend_native_wait"] = check_ascend_native_wait(
                     torch, dist, device, info["native_handle"], rank, expected)
-        if args.expect_runner:
-            log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
-            report["allreduce_runner"] = verify_allreduce_runner(log, args.expect_runner)
-        # Singleton clusters route AllReduce and ReduceScatter through HostRunner.
-        if args.expect_runner == "host":
-            transport = verify_host_operations(log, rank, ["allreduce"])
-            report["host_transport"] = transport
-            report["unsupported"] = unsupported_host_operations(transport)
         side = device_module.Stream(device=device)
         with device_module.stream(side):
             side_info = dict(extension._current_stream_info(local))
@@ -527,28 +621,27 @@ def main():
             if not torch.equal(output.cpu(), expected_output):
                 raise AssertionError("Collective batch returned incomplete output")
 
-        if "reducescatter" not in report.get("unsupported", {}):
-            # The AG/RS pattern used by sharded optimizers, with base operations
-            # captured by the manager and nested *_coalesced dispatch in C++.
-            rs_inputs = [torch.full((world * 32,), rank + i + 1.0, device=device)
-                         for i in range(2)]
-            rs_outputs = [torch.empty((32,), device=device) for _ in rs_inputs]
-            with dist._coalescing_manager(device=device, async_ops=True) as manager:
-                for output, input_tensor in zip(rs_outputs, rs_inputs):
-                    dist.reduce_scatter_tensor(output, input_tensor, async_op=True)
-            manager.wait()
-            for i, output in enumerate(rs_outputs):
-                if not torch.all(output.cpu() == expected + world * i):
-                    raise AssertionError("Optimizer-style reduce-scatter batch failed")
+        # The AG/RS pattern used by sharded optimizers, with base operations
+        # captured by the manager and nested *_coalesced dispatch in C++.
+        rs_inputs = [torch.full((world * 32,), rank + i + 1.0, device=device)
+                     for i in range(2)]
+        rs_outputs = [torch.empty((32,), device=device) for _ in rs_inputs]
+        with dist._coalescing_manager(device=device, async_ops=True) as manager:
+            for output, input_tensor in zip(rs_outputs, rs_inputs):
+                dist.reduce_scatter_tensor(output, input_tensor, async_op=True)
+        manager.wait()
+        for i, output in enumerate(rs_outputs):
+            if not torch.all(output.cpu() == expected + world * i):
+                raise AssertionError("Optimizer-style reduce-scatter batch failed")
 
-        if hybrid:
+        if args.collectives_only:
             report.update(requested_backend=args.backend, compiled_backend=extension._torch_backend,
                           adaptor=args.adaptor, rank=rank, world=world, lifecycle="collectives_passed")
             print(json.dumps(report, sort_keys=True))
             return
 
         check_transposed_collectives(torch, dist, device, rank, world)
-        if args.expect_runner is None:
+        if runner in (None, "homo"):
             report["gather"] = check_homogeneous_gather(
                 torch, dist, device, device_module, rank, world, consumer)
         check_uneven_allgather(torch, dist, device, device_module, rank, world, consumer)
