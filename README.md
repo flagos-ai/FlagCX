@@ -49,17 +49,19 @@ synchronize gradients, gather parameters and redistribute tokens.
 
 ## Architecture
 
-![FlagTree TLE uses the FlagCX Device API through Device IR. The Host API exposes the P2P Engine and Collective Communication. Custom AllReduce can also use the Device API. Both APIs share core runtime services and hardware adaptors.](./docs/assets/architecture.svg)
+![FlagCX architecture. The User Interface Layer exposes the Device API to FlagTree TLE and the Host API for P2P and collective communication. Both use the Communication Runtime Layer and the Portable Abstraction Layer to access accelerators and networks.](./docs/assets/architecture.svg)
 
 ## Key Features
 
 ### Device API & TLE
 
-Write distributed operators in Triton with FlagTree TLE.
+Use FlagTree's Triton Language Extensions (TLE) to write distributed
+operators with the communication primitives provided by the FlagCX Device API.
 
-- Access peer memory and synchronize workers from a kernel.
-- Implement AllGather and ReduceScatter across devices.
-- Overlap matrix multiplication with communication in [AllGather + GEMM and GEMM + ReduceScatter](./docs/tle/README.md#distributed-and-fused-operators).
+- Access remote memory, transfer data and synchronize devices.
+- Define custom communication patterns directly in Triton kernels.
+- Fuse communication with computation and overlap transfers with local work.
+- Reuse operator code across supported accelerators with platform-specific backends.
 
 [FlagTree setup and TLE programming guide →](./docs/tle/README.md)
 
