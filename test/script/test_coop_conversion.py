@@ -12,6 +12,7 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 PRELUDE = r"""
 #include <cassert>
 #include <cstdint>
+#include <stddef.h>
 #include <type_traits>
 #define FLAGCX_DEVICE_INLINE_DECORATOR
 #define FLAGCX_HOST_DEVICE_INLINE
