@@ -9,7 +9,7 @@ runner="$project_root/.github/scripts/ci/run_with_timeout.sh"
 script="$project_root/plugin/torch/tests/distributed_lifecycle.py"
 mode_env=(
   env -u FLAGCX_USE_HETERO_COMM -u FLAGCX_CLUSTER_SPLIT_LIST
-  -u FLAGCX_USE_HOST_COMM -u FLAGCX_MEM_ENABLE -u FLAGCX_VMM_ENABLE
+  -u FLAGCX_USE_HOST_COMM -u FLAGCX_UNIRUNNER_ALGO -u FLAGCX_MEM_ENABLE -u FLAGCX_VMM_ENABLE
   -u FLAGCX_P2P_TRANSPORT -u FLAGCX_P2P_DISABLE -u FLAGCX_TORCH_SKIP_OPS
 )
 adaptor=${FLAGCX_ADAPTOR:-auto}
@@ -27,9 +27,44 @@ if (( devices < 4 )); then
   exit 1
 fi
 
-export FLAGCX_CI_TEST_LABEL="Torch lifecycle homogeneous"
-local_torchrun "$python_bin" 4
-"$runner" "${mode_env[@]}" "${torchrun[@]}" "$script" --adaptor "$adaptor" --ddp --submission-mode coordinated
+log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$log_root"
+log_dir=$(mktemp -d "$log_root/torch-lifecycle.XXXXXX")
+cleanup_logs() {
+  if (( $? == 0 )); then
+    rm -rf "$log_dir"
+  else
+    echo "[ERROR] Native runner logs retained at $log_dir" >&2
+  fi
+}
+trap cleanup_logs EXIT
+export FLAGCX_DEBUG=INFO FLAGCX_DEBUG_SUBSYS=INIT,COLL,UNIRUNNER
+export FLAGCX_DEBUG_FILE="$log_dir/rank-%p.log"
+excluded_ops=
+
+run_lifecycle() {
+  local name=$1
+  shift
+  local -a torchrun options
+  options=(--exclude-ops="$excluded_ops")
+  case "$name" in
+    homo) options+=(--ddp) ;;
+    hybrid)
+      # Retain collective checks when the full suite needs an excluded op.
+      case ",$excluded_ops," in
+        *,scatter,*|*,sendrecv,*|*,p2p,*|*,send,*|*,recv,*|*,broadcast,*|*,barrier,*|*,allreduce_coalesced,*)
+          options+=(--collectives-only) ;;
+        *) options+=(--ddp) ;;
+      esac
+      ;;
+  esac
+  local_torchrun "$python_bin" 4
+  FLAGCX_CI_TEST_LABEL="Torch lifecycle ${name}" \
+    "$runner" "$@" "${torchrun[@]}" "$script" --adaptor "$adaptor" \
+    --submission-mode coordinated "${options[@]}" --expect-runner "$name"
+}
+
+run_lifecycle homo "${mode_env[@]}"
 
 reason=$("$python_bin" "$project_root/.github/scripts/ci/ignore_test.py" \
   phase torch-api heterogeneous)
@@ -43,71 +78,23 @@ if [[ "${FLAGCX_SKIP_HETERO:-0}" == 1 ]]; then
 fi
 # torch-api-test passes its resolved CSV, including an empty list.
 excluded_ops=${1-$("$python_bin" "$project_root/.github/scripts/ci/ignore_test.py" torch-hetero-skip-ops)}
-run_full_hetero=1
-run_hybrid=1
-if [[ -n "$excluded_ops" ]]; then
-  IFS=, read -r -a excluded_operations <<< "$excluded_ops"
-  for operation in "${excluded_operations[@]}"; do
-    case "$operation" in
-      allreduce)
-        echo "[INFO] Heterogeneous lifecycle not validated: configured operation exclusions ($excluded_ops)"
-        exit 0
-        ;;
-      reducescatter|allgather)
-        run_full_hetero=0
-        run_hybrid=0
-        ;;
-      scatter|sendrecv|p2p|broadcast|barrier|allreduce_coalesced)
-        run_full_hetero=0
-        ;;
-    esac
-  done
-fi
-export FLAGCX_CI_TEST_LABEL="Torch lifecycle heterogeneous"
-log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
-mkdir -p "$log_root"
-log_dir=$(mktemp -d "$log_root/torch-lifecycle.XXXXXX")
-cleanup_logs() {
-  if (( $? == 0 )); then
-    rm -rf "$log_dir"
-  else
-    echo "[ERROR] Native runner logs retained at $log_dir" >&2
-  fi
-}
-trap cleanup_logs EXIT
-export FLAGCX_DEBUG=INFO FLAGCX_DEBUG_SUBSYS=COLL,UNIRUNNER
-export FLAGCX_DEBUG_FILE="$log_dir/rank-%p.log"
-if (( run_full_hetero )); then
-  # Four singleton clusters keep the automatic HostRunner fallback for
-  # AllReduce and ReduceScatter. The separate HybridRunner case uses 2+2.
-  expected=host
-  if [[ "${FLAGCX_USE_HETERO_COMM:-0}" == 1 ]]; then expected=uni; fi
-  local_torchrun "$python_bin" 4
-  "$runner" env -u FLAGCX_USE_HOST_COMM -u UCX_HOME \
-    FLAGCX_CLUSTER_SPLIT_LIST=4 \
-    FLAGCX_MEM_ENABLE="${FLAGCX_MEM_ENABLE:-1}" "${torchrun[@]}" \
-    "$script" --adaptor "$adaptor" --ddp \
-    --submission-mode coordinated --expect-runner "$expected"
-else
-  echo "[INFO] Four-rank heterogeneous lifecycle not validated: configured operation exclusions ($excluded_ops)"
-fi
+hetero_env=(env -u UCX_HOME -u FLAGCX_CLUSTER_SPLIT_LIST -u FLAGCX_UNIRUNNER_ALGO)
+export FLAGCX_MEM_ENABLE="${FLAGCX_MEM_ENABLE:-1}"
 
-# A split alone routes only a subset of operations through HostRunner.
-# Force the remaining collectives and grouped P2P in fresh worker processes.
-export FLAGCX_CI_TEST_LABEL="Torch lifecycle forced HostRunner"
-local_torchrun "$python_bin" 4
-"$runner" env -u UCX_HOME FLAGCX_USE_HOST_COMM=1 FLAGCX_USE_HETERO_COMM=0 \
-  FLAGCX_CLUSTER_SPLIT_LIST=2 FLAGCX_MEM_ENABLE="${FLAGCX_MEM_ENABLE:-1}" \
-  "${torchrun[@]}" "$script" --adaptor "$adaptor" --exclude-ops="$excluded_ops" \
-  --submission-mode coordinated --expect-runner forced-host
+# UniRunner exercises only collectives composed of direct hetero P2P calls.
+run_lifecycle uni "${hetero_env[@]}" FLAGCX_USE_HETERO_COMM=1 FLAGCX_USE_HOST_COMM=0
 
-if (( ! run_hybrid )); then
+# Both remaining suites identify their route with a native AllReduce.
+if [[ ",$excluded_ops," == *,allreduce,* ]]; then
+  echo "[INFO] HostRunner and HybridRunner not validated: configured operation exclusions ($excluded_ops)"
+  exit 0
+fi
+run_lifecycle host "${hetero_env[@]}" FLAGCX_USE_HETERO_COMM=0 \
+  FLAGCX_USE_HOST_COMM=1 FLAGCX_CLUSTER_SPLIT_LIST=2
+
+if [[ ",$excluded_ops," == *,allgather,* || ",$excluded_ops," == *,reducescatter,* ]]; then
   echo "[INFO] HybridRunner not validated: configured operation exclusions ($excluded_ops)"
   exit 0
 fi
-export FLAGCX_CI_TEST_LABEL="Torch lifecycle four-rank HybridRunner"
-local_torchrun "$python_bin" 4
-"$runner" env -u UCX_HOME FLAGCX_USE_HOST_COMM=0 FLAGCX_USE_HETERO_COMM=0 \
-  FLAGCX_CLUSTER_SPLIT_LIST=2 FLAGCX_MEM_ENABLE="${FLAGCX_MEM_ENABLE:-1}" \
-  "${torchrun[@]}" \
-  "$script" --adaptor "$adaptor" --submission-mode coordinated --expect-runner hybrid
+run_lifecycle hybrid "${hetero_env[@]}" FLAGCX_USE_HETERO_COMM=0 \
+  FLAGCX_USE_HOST_COMM=0 FLAGCX_CLUSTER_SPLIT_LIST=2

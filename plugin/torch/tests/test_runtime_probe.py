@@ -36,7 +36,7 @@ class RuntimeProbeTest(unittest.TestCase):
                             load_runtime(requested, "auto")
 
     def test_runner_requires_native_evidence(self):
-        from distributed_lifecycle import verify_allreduce_runner
+        from distributed_lifecycle import verify_allreduce_runner, verify_single_cluster
         log = mock.Mock()
         for runner, message in (("host", "Flagcx timings - GLOO AllReduce: rank 0"),
                                 ("uni", "UniRunner actual algorithm=2"),
@@ -49,6 +49,20 @@ class RuntimeProbeTest(unittest.TestCase):
         log.read_text.return_value = "Flagcx timings - GLOO AllReduce: rank 0"
         with self.assertRaises(AssertionError):
             verify_allreduce_runner(log, "hybrid")
+
+        log.read_text.return_value = (
+            "HomoCommInit rank=2 device=2 homoRank=2 homoRanks=4 "
+            "stage=native-comm-init-rank end result=0\n")
+        verify_single_cluster(log, 2, 4, "homo")
+        with self.assertRaises(AssertionError):
+            verify_single_cluster(log, 2, 4, "uni")
+        log.read_text.return_value += "rank = 2, nranks = 4, nclusters = 1, clusterId = 0,\n"
+        verify_single_cluster(log, 2, 4, "uni")
+        with self.assertRaises(AssertionError):
+            verify_single_cluster(log, 2, 4, "homo")
+        log.read_text.return_value += "UniRunner actual algorithm=8 (P2pAG)"
+        with self.assertRaises(AssertionError):
+            verify_single_cluster(log, 2, 4, "uni")
 
     def test_default_measurement_keeps_native_zero_distinct_from_policy(self):
         device = mock.Mock(index=1)

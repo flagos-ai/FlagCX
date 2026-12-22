@@ -45,7 +45,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
                 "'queue': os.getenv('TASK_QUEUE_ENABLE'), 'blocking': os.getenv('ASCEND_LAUNCH_BLOCKING'), "
                 "'wait': os.getenv('FLAGCX_BLOCKING_WAIT'), "
                 "'backend': os.getenv('FLAGCX_TORCH_BACKEND')}) + '\\n')\n"
-                "    if '--expect-runner' in sys.argv:\n"
+                "    if sys.argv[-1] != 'homo':\n"
                 "        with open(os.environ['FLAGCX_DEBUG_FILE'].replace('%p', str(os.getpid())), 'w') as f:\n"
                 "            f.write('native runner evidence')\n"
                 "        sys.exit(int(os.environ['TEST_RUNNER_FAILURE']))\n"
@@ -93,15 +93,16 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(len(entries), 4)
         self.assertIsNone(entries[0]["hetero"])
         self.assertIsNone(entries[0]["split"])
-        self.assertIsNone(entries[1]["hetero"])
+        self.assertEqual(entries[1]["hetero"], "1")
+        self.assertEqual(entries[1]["host"], "0")
         self.assertIsNone(entries[0]["transport"])
         self.assertEqual(entries[1]["transport"], "accl")
         self.assertEqual(entries[1]["vmm"], "0")
-        self.assertEqual(entries[1]["split"], "4")
+        self.assertIsNone(entries[1]["split"])
         for entry in entries:
             self.assertEqual(entry["backend"], "flagos")
             self.assertIn("--nproc_per_node=4", entry["args"])
-            self.assertEqual("--ddp" in entry["args"], entry["args"][-1] not in ("forced-host", "hybrid"))
+            self.assertEqual("--ddp" in entry["args"], entry["args"][-1] in ("homo", "hybrid"))
             mode_index = entry["args"].index("--submission-mode")
             self.assertEqual(entry["args"][mode_index + 1], "coordinated")
 
@@ -112,11 +113,11 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(entries, [])
         result, entries = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(entries[1]["args"][-1], "host")
+        self.assertEqual([e["args"][-1] for e in entries], ["homo", "uni", "host", "hybrid"])
         result, entries = self.run_script(devices=4, uni=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(entries[1]["args"][-1], "uni")
-        self.assertEqual(entries[2]["args"][-1], "forced-host")
+        self.assertEqual(entries[2]["args"][-1], "host")
         self.assertEqual(entries[2]["hetero"], "0")
         self.assertEqual(entries[2]["host"], "1")
         self.assertEqual(entries[2]["split"], "2")
@@ -133,7 +134,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(entries[3]["hetero"], "0")
         self.assertEqual(entries[3]["split"], "2")
         self.assertIn("--nproc_per_node=4", entries[3]["args"])
-        self.assertNotIn("--ddp", entries[3]["args"])
+        self.assertIn("--ddp", entries[3]["args"])
 
     def test_native_logs_survive_only_the_failed_job(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -161,20 +162,20 @@ class TorchLifecycleCiTest(unittest.TestCase):
         config = yaml.safe_load((ROOT / ".github/configs/ascend.yml").read_text())["ignore_test"]
         result, entries = self.run_script(config=config)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(entries), 1)
+        self.assertEqual([e["args"][-1] for e in entries], ["homo", "uni"])
         self.assertIn("not validated: configured operation exclusions", result.stdout)
         self.assertIn("reduce,allreduce,reducescatter", result.stdout)
 
     def test_standalone_operation_override_replaces_platform_exclusions(self):
         for configured, override, expected in (
-            ("sendrecv", "reduce, AllReduce ", []),
-            ("allreduce", "sendrecv", ["forced-host", "hybrid"]),
+            ("sendrecv", "reduce, AllReduce ", ["uni"]),
+            ("allreduce", "sendrecv", ["uni", "host", "hybrid"]),
         ):
             with self.subTest(override=override):
                 result, entries = self.run_script(
                     operations=[configured], devices=4, hetero_skip_ops=override)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertNotIn("--expect-runner", entries[0]["args"])
+                self.assertEqual(entries[0]["args"][-1], "homo")
                 self.assertEqual([entry["args"][-1] for entry in entries[1:]], expected)
 
     def test_single_relevant_operation_is_excluded(self):
@@ -182,15 +183,19 @@ class TorchLifecycleCiTest(unittest.TestCase):
             with self.subTest(operation=operation):
                 result, entries = self.run_script(operations=[operation])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(entries), 2 if operation == "reducescatter" else 3)
-                self.assertEqual(entries[1]["args"][-1], "forced-host")
-                self.assertIn(f"--exclude-ops={operation}", entries[1]["args"])
+                self.assertEqual(len(entries), 3 if operation == "reducescatter" else 4)
+                self.assertEqual(entries[1]["args"][-1], "uni")
+                self.assertEqual(entries[2]["args"][-1], "host")
+                for entry in entries[1:]:
+                    self.assertIn(f"--exclude-ops={operation}", entry["args"])
 
     def test_four_rank_collectives_run_when_only_p2p_is_excluded(self):
         result, entries = self.run_script(operations=["sendrecv"], devices=4)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(entries), 3)
-        self.assertEqual(entries[2]["args"][-1], "hybrid")
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[3]["args"][-1], "hybrid")
+        self.assertIn("--collectives-only", entries[3]["args"])
+        self.assertNotIn("--ddp", entries[3]["args"])
 
     def test_unrelated_operations_do_not_disable_lifecycle(self):
         result, entries = self.run_script(operations=["reduce", "alltoall"])
