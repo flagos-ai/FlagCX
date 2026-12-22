@@ -33,6 +33,13 @@ For multi-storage results, `wait_tensor` consumes one storage registration.
 While the event is pending, other results can still order their own streams.
 A direct wait also leaves the remaining registrations in place until the
 caller drains the completed shelf or a subsequent wait observes completion.
+Functional `isend` registers the same Work on the send buffer and a placeholder
+even outside the graph-input context. A wait on either tensor must preserve
+the other registration while the send is pending, including when the caller
+enters or leaves that context between submission and wait. The same rule
+applies when waiting on the receive result of a mixed functional P2P batch
+also waits on the send child.
+An explicit `batch_isend_irecv` Work consumes all of its own children at once.
 
 When a group is abandoned before results are published, the owner removes
 the abandoned children by Work identity. Other Works on the same storage
@@ -40,8 +47,10 @@ and previously published results keep their normal wait semantics.
 
 The backend validates buffer sizes, device, dtype and split sizes before
 submitting a collective. Writable views must have provably disjoint elements.
-For output lists the check also covers overlap between entries. Transposes,
-regular slices and disjoint interleaved columns are supported. Unusual layouts
+For output lists the check also covers overlap between entries. The backend
+folds adjacent inner dimensions into contiguous runs before comparing their
+spacing. This supports transposes, interleaved columns and disjoint slices
+such as `list(backing.chunk(2, dim=1))` for a (2, 4, 4) buffer. Unusual layouts
 may be rejected if the stride and span checks cannot prove disjointness.
 
 The backend allocates staging buffers before packing. It packs strided inputs
@@ -325,9 +334,10 @@ needs a native bridge to compile. When the generic method exists but the provide
 does not implement it, the plugin tries the bridge. Run
 `torch_runtime_preflight.py --adaptor sunrise --devices 2 --extension` (or
 `--adaptor metax`) and the two-rank lifecycle driver on each deployed wheel. No raw pointer is fabricated from a pool
-StreamId. Wrong-device pools, default-stream ID 0 placeholders and null native
-handles from the pool are rejected. A non-default caller stream must also
-export a nonzero handle for direct submission.
+StreamId. When acquiring a pool stream, the plugin rejects a device mismatch,
+a zero ID, the runtime's default stream even with a nonzero ID, and a null
+native handle. A non-default caller stream must also export a nonzero handle
+for direct submission.
 
 | Synchronous caller stream | Selection |
 |---|---|
@@ -336,9 +346,12 @@ export a nonzero handle for direct submission.
 | Default stream, zero handle, other vendors or any FlagOS build | Use the cached Torch pool stream with both event dependencies |
 | Side stream, zero handle | Reject the invalid export |
 
-The standalone probe reports default stream identity, native handle and direct
-zero-handle support. Device CI checks synchronous communication on default and
-side streams. Before enabling direct zero-handle submission for another vendor,
+The probe compares the current stream with the device guard's default stream.
+The default stream can have a nonzero ID. A guard reporting PyTorch's standard
+unsupported-operation error falls back to the legacy zero-ID convention.
+Other query errors propagate. The vendor rules for passing a zero native
+handle apply independently. Device CI checks synchronous communication on
+default and side streams. Before enabling direct zero-handle submission for another vendor,
 verify the native CCL with a two-rank test on the target runtime. Wrap the
 measured handle with `streamCopy`, all-reduce the rank values 1 and 2, synchronize
 the wrapped stream, and check that both ranks read 3. Free the wrapper with

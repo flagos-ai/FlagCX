@@ -363,6 +363,7 @@ protected:
 
   c10::intrusive_ptr<::c10d::Store> store_;
   int deviceId_ = 0;
+  int deviceCount_ = 0;
   std::optional<c10::Device> boundDevice_;
   int status_ = 0; // 0: allocated, 1: initialized
   std::map<CommKey, CommunicationStream> communicationStreams_;

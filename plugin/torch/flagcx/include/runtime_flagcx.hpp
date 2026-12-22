@@ -34,11 +34,28 @@ struct flagcxTorchRuntime {
                       ->getStreamFromGlobalPool(device, false);
     if (stream.device() != device)
       throw flagcxStreamValidationError("Torch pool returned the wrong device");
-    if (stream.id() == 0)
+    if (stream.id() == 0 || isDefaultStream(stream))
       throw flagcxStreamValidationError(
           "Torch pool returned a default-stream placeholder; a real "
           "reusable pool stream is required");
     return stream;
+  }
+  static bool isDefaultStream(c10::Stream stream) {
+    // Some runtimes encode the default stream with its native handle.
+    const auto device = stream.device();
+    try {
+      const auto fallback = c10::impl::getDeviceGuardImpl(device.type())
+                                ->getDefaultStream(device);
+      TORCH_CHECK(fallback.device() == device,
+                  "Torch default stream belongs to a different device");
+      return stream == fallback;
+    } catch (const c10::Error &error) {
+      // DeviceGuard has no capability flag. Only the base implementation's
+      // unsupported operation permits the legacy zero-ID convention.
+      if (error.msg() != "Backend doesn't support acquiring a default stream.")
+        throw;
+      return stream == c10::Stream(c10::Stream::DEFAULT, device);
+    }
   }
   static bool nullDefaultHandle(c10::Stream stream) {
 #if !defined(FLAGCX_TORCH_BACKEND_FLAGOS) &&                                   \
@@ -50,9 +67,7 @@ struct flagcxTorchRuntime {
 #endif
   }
   static bool needsPoolForSync(c10::Stream stream, void *native) {
-    return !native &&
-           stream == c10::Stream(c10::Stream::DEFAULT, stream.device()) &&
-           !nullDefaultHandle(stream);
+    return !native && !nullDefaultHandle(stream) && isDefaultStream(stream);
   }
   static void *nativeHandle(c10::Stream stream);
   static void flush(c10::Device device);
