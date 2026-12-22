@@ -457,12 +457,12 @@ protected:
     ChildGuard &operator=(const ChildGuard &) = delete;
     std::shared_ptr<flagcxStreamSlot> prepareCollective(at::Device device,
                                                         bool async);
-    void beginSubmission() noexcept { validating_ = false; }
+    void beginSubmission() noexcept { canFencePrefix_ = false; }
 
   private:
     flagcxBackend &backend_;
     const int exceptions_ = std::uncaught_exceptions();
-    bool validating_ = true;
+    bool canFencePrefix_ = true;
     c10::OptionalDeviceGuard operationDeviceGuard_;
   };
 
@@ -508,7 +508,11 @@ protected:
     at::Tensor contiguousBuffer(const at::Tensor &tensor,
                                 bool forceStaging = false);
     at::Tensor packInput(const at::Tensor &tensor);
-    void markSubmitted() noexcept { batch_->state->submissionStarted = true; }
+    void markStaging() noexcept { stage_ = Staging; }
+    void markSubmitted() noexcept {
+      stage_ = Native;
+      batch_->state->submissionStarted = true;
+    }
     c10::intrusive_ptr<flagcxWork> makeWork(OpType type) {
       return backend_.makeWork(type, batch_);
     }
@@ -519,6 +523,8 @@ protected:
   private:
     flagcxBackend &backend_;
     inflightTensorIter batch_;
+    // The batch flag includes earlier children. This stage is per child.
+    enum Stage { Preparing, Staging, Native } stage_ = Preparing;
     bool finished_ = false;
   };
   void abortPairCoalescing() noexcept;
