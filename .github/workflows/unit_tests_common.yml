@@ -7,6 +7,11 @@ on:
         description: Platform configuration name
         required: true
         type: string
+      suites:
+        description: JSON array of unit-test suites selected by the controller
+        required: false
+        type: string
+        default: '[]'
       repository:
         description: Repository containing the source under test
         required: false
@@ -37,12 +42,12 @@ jobs:
       container_options: ${{ steps.config.outputs.container_options }}
       container_volumes: ${{ steps.config.outputs.container_volumes }}
       set_env: ${{ steps.config.outputs.set_env }}
-      unit_test_suites: ${{ steps.config.outputs.unit_test_suites }}
+      unit_test_suites: ${{ inputs.suites != '[]' && inputs.suites || steps.config.outputs.unit_test_suites }}
       ignore_test: ${{ steps.config.outputs.ignore_test }}
     steps:
       - name: Checkout code
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
@@ -101,7 +106,7 @@ jobs:
           git version
       - name: Checkout code
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
@@ -171,7 +176,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-unit_test-${{ github.run_attempt }}-${{ inputs.platform }}-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -181,7 +186,7 @@ jobs:
 
       - name: Upload C++ coverage report
         if: ${{ always() && inputs.cpp_coverage && steps.workload.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: cpp-coverage-${{ inputs.platform }}-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/cpp-coverage/${{ inputs.platform }}/${{ matrix.suite }}/
@@ -225,7 +230,7 @@ jobs:
           git version
       - name: Checkout code
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
@@ -271,7 +276,7 @@ jobs:
             "${{ inputs.platform }}" unittest "$FLAGCX_CI_SET_ENV" "${{ matrix.suite }}"
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-unit_test-${{ github.run_attempt }}-${{ inputs.platform }}-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -281,7 +286,7 @@ jobs:
 
       - name: Upload C++ coverage report
         if: ${{ always() && inputs.cpp_coverage && steps.workload.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: cpp-coverage-${{ inputs.platform }}-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/cpp-coverage/${{ inputs.platform }}/${{ matrix.suite }}/
@@ -320,7 +325,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
       - name: Checkout code in job container
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
@@ -365,7 +370,7 @@ jobs:
             | tee "$FLAGCX_CI_LOG_DIR/suite.log"
       - name: Upload unit-test logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-unit_test-${{ github.run_attempt }}-kunlunxin-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -375,7 +380,7 @@ jobs:
 
       - name: Upload C++ coverage report
         if: ${{ always() && inputs.cpp_coverage && steps.workload.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: cpp-coverage-kunlunxin-${{ matrix.suite }}
           path: ${{ env.FLAGCX_CI_CPP_COVERAGE_REPORT }}/

@@ -69,7 +69,7 @@ jobs:
       kunlunxin_runs_on: ${{ steps.kunlunxin.outputs.runs_on }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -116,7 +116,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -153,7 +153,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-experimental-cuda-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -170,7 +170,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -205,7 +205,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-iluvatar-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -222,13 +222,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -255,7 +259,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-hygon-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -272,13 +276,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -305,7 +313,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-experimental-hygon-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -322,7 +330,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -359,7 +367,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-cuda-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -376,13 +384,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -409,7 +421,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-metax-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -426,7 +438,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -459,7 +471,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-experimental-metax-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -476,13 +488,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -509,7 +525,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-ppu-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -526,13 +542,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -559,7 +579,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-experimental-ppu-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -576,13 +596,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -609,7 +633,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-mthreads-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -626,7 +650,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -659,7 +683,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-experimental-mthreads-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -676,13 +700,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Check Docker
         shell: bash
@@ -709,7 +737,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-ascend-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -737,13 +765,17 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
 
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
           set-safe-directory: true
+
+      - name: Checkout submodules with retries in job container
+        shell: bash
+        run: bash .github/scripts/ci/checkout_submodules.sh
 
       - name: Run perf-test (kunlunxin) in job container
         shell: bash
@@ -760,7 +792,7 @@ jobs:
 
       - name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: attempts-perf-test-kunlunxin-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -805,7 +837,7 @@ jobs:
       MTHREADS_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-mthreads'].result }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}

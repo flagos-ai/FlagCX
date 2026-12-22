@@ -37,7 +37,7 @@ if [ -z "$BACKEND" ]; then
     echo "Examples:"
     echo "  $0 nvidia"
     echo "  RPM_DISTRO=openeuler2403 $0 nvidia"
-    echo "  $0 ascend 8.5.0-910-openeuler24.03-py3.11"
+    echo "  $0 ascend 9.0.0-910-openeuler24.03-py3.11"
     exit 1
 fi
 
@@ -76,7 +76,7 @@ case "$BACKEND" in
         ;;
     ascend)
         [ -z "$BASE_IMAGE" ] && BASE_IMAGE="ascendai/cann"
-        [ -z "$BASE_IMAGE_VERSION" ] && BASE_IMAGE_VERSION="8.5.0-910-openeuler24.03-py3.11"
+        [ -z "$BASE_IMAGE_VERSION" ] && BASE_IMAGE_VERSION="9.0.0-910-openeuler24.03-py3.11"
         [ -z "$RPM_DISTRO" ] && RPM_DISTRO="openeuler2403"
         DOCKERFILE="${SCRIPT_DIR}/dockerfiles/Dockerfile.rpm.ascend"
         ;;

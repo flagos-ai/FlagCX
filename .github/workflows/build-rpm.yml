@@ -63,7 +63,7 @@ jobs:
             backend: ascend
             distro: openeuler2403
             base_image: ascendai/cann
-            base_image_version: 8.5.0-910-openeuler24.03-py3.11
+            base_image_version: 9.0.0-910-openeuler24.03-py3.11
             runner: ubuntu-24.04-arm
           # These three filter the vendor sonames out of the generated
           # requires, so their packages install in a plain openEuler container
@@ -94,7 +94,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
@@ -123,7 +123,7 @@ jobs:
             '
 
       - name: Upload ${{ matrix.target }} RPM packages
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: flagcx-${{ matrix.target }}-rpm-packages
           path: rpm-packages/${{ matrix.target }}/**/*.rpm
