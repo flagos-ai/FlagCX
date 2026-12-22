@@ -213,28 +213,39 @@ bool requiresStaging(const at::Tensor &tensor) {
   return !tensor.is_contiguous() || tensor.is_conj() || tensor.is_neg();
 }
 
-// Return the occupied span in elements. Torch's overlap check can report
-// TooHard for both valid slices and overlapping unfold views. Prove that
-// successive slices cannot intersect, including holes in lower dimensions.
-int64_t checkTensor(const at::Tensor &tensor, bool output) {
+// All lengths are in elements. Each contiguous run starts at a multiple
+// of step relative to the view's origin. A dense view has only one run.
+struct OutputLayout {
+  int64_t span;
+  int64_t run;
+  int64_t step;
+};
+
+OutputLayout checkTensor(const at::Tensor &tensor, bool output) {
   TORCH_CHECK(tensor.defined() && tensor.layout() == at::kStrided,
               "FlagCX requires a strided tensor");
   if (!output || !tensor.numel() || tensor.is_non_overlapping_and_dense())
-    return tensor.numel();
+    return {tensor.numel(), tensor.numel(), 0};
   c10::SmallVector<std::pair<int64_t, int64_t>, 6> dims;
   for (const auto i : c10::irange(tensor.dim()))
     if (tensor.size(i) > 1)
       dims.emplace_back(tensor.stride(i), tensor.size(i) - 1);
   std::sort(dims.begin(), dims.end());
-  int64_t span = 1;
+  // Prove that slices cannot intersect, including holes in lower dimensions.
+  int64_t span = 1, run = 1, step = 0;
   for (auto [stride, steps] : dims) {
     TORCH_CHECK(stride >= span,
                 "FlagCX requires a non-overlapping output view");
     TORCH_CHECK(stride <= (std::numeric_limits<int64_t>::max() - span) / steps,
                 "FlagCX output span overflow");
     span += stride * steps;
+    // Fold every adjacent inner dimension, including transposed layouts.
+    if (stride == run)
+      run = span;
+    else
+      step = std::gcd(step, stride);
   }
-  return span;
+  return {span, run, step};
 }
 
 // Lists may contain disjoint views of one allocation. Compare byte ranges,
@@ -242,20 +253,21 @@ int64_t checkTensor(const at::Tensor &tensor, bool output) {
 // and x[1::2] when their bounding ranges overlap.
 struct OutputRanges {
   struct Range {
-    uintptr_t begin, end;
-    const at::Tensor *tensor;
+    uintptr_t begin, end, run, step;
   };
   c10::SmallVector<Range, 4> ranges;
 
-  void add(const at::Tensor &t, int64_t span) {
-    if (!span)
+  void add(const at::Tensor &t, OutputLayout layout) {
+    if (!layout.span)
       return;
     auto begin = reinterpret_cast<uintptr_t>(t.data_ptr());
     auto width = static_cast<uintptr_t>(t.element_size());
-    TORCH_CHECK(static_cast<uint64_t>(span) <=
+    TORCH_CHECK(static_cast<uint64_t>(layout.span) <=
                     (std::numeric_limits<uintptr_t>::max() - begin) / width,
                 "FlagCX output address overflow");
-    ranges.push_back({begin, begin + span * width, &t});
+    // run and step are bounded by the checked span. Compare in bytes.
+    ranges.push_back({begin, begin + layout.span * width, layout.run * width,
+                      layout.step * width});
   }
 
   void check() {
@@ -263,29 +275,9 @@ struct OutputRanges {
               [](auto a, auto b) { return a.begin < b.begin; });
     for (auto a = ranges.begin(); a != ranges.end(); ++a) {
       for (auto b = a + 1; b != ranges.end() && b->begin < a->end; ++b) {
-        // A unit-stride dimension is a contiguous run. Starts of all
-        // runs differ by multiples of the common outer stride divisor.
-        // This also accepts adjacent column slices of the same matrix.
-        uint64_t step = 0;
-        auto runLength = [&step](const at::Tensor &t) {
-          uint64_t run = 1;
-          for (const auto i : c10::irange(t.dim())) {
-            if (t.size(i) <= 1)
-              continue;
-            if (t.stride(i) == 1)
-              run = t.size(i);
-            else
-              step = std::gcd(step, static_cast<uint64_t>(t.stride(i)));
-          }
-          return run;
-        };
-        const auto left = runLength(*a->tensor);
-        const auto right = runLength(*b->tensor);
-        const auto delta = b->begin - a->begin;
-        const auto width = a->tensor->element_size();
-        const auto offset = step ? (delta / width) % step : 0;
-        TORCH_CHECK(delta % width == 0 && offset >= left &&
-                        step - offset >= right,
+        const auto step = std::gcd(a->step, b->step);
+        const auto offset = step ? (b->begin - a->begin) % step : 0;
+        TORCH_CHECK(offset >= a->run && step - offset >= b->run,
                     "FlagCX requires disjoint output tensors");
       }
     }
@@ -315,9 +307,9 @@ void checkRankList(const std::vector<at::Tensor> &list, const at::Tensor &ref,
               "FlagCX requires one tensor per rank");
   OutputRanges ranges;
   for (const auto &t : list) {
-    auto span = checkTensor(t, output);
+    auto layout = checkTensor(t, output);
     if (output && list.size() > 1)
-      ranges.add(t, span);
+      ranges.add(t, layout);
     checkCompatible(ref, t);
     TORCH_CHECK(!uniform || t.is_same_size(ref),
                 "FlagCX rank tensors must have the same size");
@@ -325,17 +317,18 @@ void checkRankList(const std::vector<at::Tensor> &list, const at::Tensor &ref,
   ranges.check();
 }
 
-int64_t checkCollectivePair(const at::Tensor &input, const at::Tensor &output,
-                            int size, bool gather) {
+OutputLayout checkCollectivePair(const at::Tensor &input,
+                                 const at::Tensor &output, int size,
+                                 bool gather) {
   checkTensor(input, false);
-  auto span = checkTensor(output, true);
+  auto layout = checkTensor(output, true);
   checkCompatible(input, output);
   const auto total = gather ? output.numel() : input.numel();
   const auto part = gather ? input.numel() : output.numel();
   TORCH_CHECK(total % size == 0 && total / size == part, "FlagCX ",
               gather ? "AllGather" : "ReduceScatter",
               " requires total elements equal to local count times world size");
-  return span;
+  return layout;
 }
 
 void checkCoalesced(const std::vector<at::Tensor> &inputs,
@@ -346,13 +339,13 @@ void checkCoalesced(const std::vector<at::Tensor> &inputs,
       "FlagCX coalesced inputs and outputs must be nonempty and paired");
   OutputRanges ranges;
   for (const auto i : c10::irange(inputs.size())) {
-    auto span = type == OpType::ALLREDUCE
-                    ? checkTensor(inputs[i], true)
-                    : checkCollectivePair(inputs[i], outputs[i], size,
-                                          type == OpType::ALLGATHER);
+    auto layout = type == OpType::ALLREDUCE
+                      ? checkTensor(inputs[i], true)
+                      : checkCollectivePair(inputs[i], outputs[i], size,
+                                            type == OpType::ALLGATHER);
     checkCompatible(inputs.front(), inputs[i]);
     if (outputs.size() > 1)
-      ranges.add(outputs[i], span);
+      ranges.add(outputs[i], layout);
   }
   ranges.check();
 }
@@ -753,17 +746,23 @@ void flagcxWork::unregisterGraphWorks() {
     return;
   const bool pending = registration_ != Registration::Single &&
                        status == flagcxExecutionResult::Pending;
-  if (graphInput_) {
+  // Functional sends can be registered outside the graph-input context and
+  // waited inside it. Use the same deferred cleanup in either direction.
+  if (graphInput_ || c10d::allow_inflight_collective_as_graph_input()) {
     auto self = c10::intrusive_ptr<Work>::unsafe_reclaim_from_nonowning(this);
     if (!pending || !state_->shelf->deferUnregister(self))
       c10d::unregister_work(self);
-  } else if (!pending) {
-    Work::synchronize();
   }
   // Never pop unrelated Works registered on the same storage.
   for (const auto &weak : registeredChildren_) {
-    if (auto child = weak.lock())
-      child->unregisterGraphWorks();
+    if (auto child = weak.lock()) {
+      // Explicit batch_isend_irecv consumes the entire batch. A functional
+      // wait on one result must leave the other storages independently usable.
+      if (registration_ == Registration::ExplicitP2P)
+        c10d::unregister_work(child);
+      else
+        child->unregisterGraphWorks();
+    }
   }
 }
 bool flagcxWork::wait(std::chrono::milliseconds timeout) {
@@ -819,8 +818,7 @@ void flagcxBackend::initializeBackend() {
     deviceContext_ = flagcxDeviceContext::create();
     C10D_FLAGCX_CHECK(flagcxDeviceHandleInit(&deviceContext_->handle),
                       std::nullopt);
-    int count;
-    C10D_FLAGCX_CHECK(deviceContext_->handle->getDeviceCount(&count),
+    C10D_FLAGCX_CHECK(deviceContext_->handle->getDeviceCount(&deviceCount_),
                       std::nullopt);
     usePairComm_ = !heteroP2pRequested();
     if (!usePairComm_) {
@@ -2998,10 +2996,17 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   ChildGuard region(*this);
   TORCH_CHECK(opts.device_ids.size() <= 1,
               "FlagCX barrier supports one device");
-  auto device = opts.device_ids.empty()
-                    ? boundDevice_.value_or(flagcxTorchRuntime::currentDevice())
-                    : c10::Device(flagcxTorchRuntime::deviceType(),
-                                  opts.device_ids.front());
+  const auto device = [&] {
+    if (opts.device_ids.empty())
+      return boundDevice_.value_or(flagcxTorchRuntime::currentDevice());
+    const auto index = opts.device_ids.front();
+    TORCH_CHECK(index >= 0 && index < deviceCount_ &&
+                    index <= std::numeric_limits<c10::DeviceIndex>::max(),
+                "Invalid FlagCX barrier device index ", index,
+                ", visible device count ", deviceCount_);
+    return c10::Device(flagcxTorchRuntime::deviceType(),
+                       static_cast<c10::DeviceIndex>(index));
+  }();
   const bool async = opts.asyncOp;
   auto slot = region.prepareCollective(device, async);
   auto stream = slot->wrapped();
@@ -3434,10 +3439,26 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
                       std::nullopt);
   };
   const int commPeer = usePairComm_ ? static_cast<int>(rank_ < peer) : peer;
-  if (inPairBatch || inHeteroBatch) {
+  const bool grouped = inPairBatch || inHeteroBatch;
+  auto makeP2PWork = [&](inflightTensorIter batch) {
+    auto work = makeWork(type, batch);
+    // Functional isend registers both the source and a placeholder. A wait
+    // on either storage orders only the current consumer stream.
+    if (type == OpType::SEND)
+      work->registration_ = flagcxWork::Registration::MultiOutput;
+    if (grouped || type == OpType::SEND)
+      trackGraphOutputs(work);
+    return work;
+  };
+  if (grouped) {
     if (!p2pBatch_)
       p2pBatch_ = prepareTensorBatch(slot);
     auto batch = *p2pBatch_;
+    // ProcessGroup registers a child before the functional wrapper can
+    // register the aggregate. Reserve its tracking entry before submission.
+    auto child = c10d::allow_inflight_collective_as_graph_input()
+                     ? makeP2PWork(batch)
+                     : nullptr;
     batch->state->shelf->stash(tensor);
     if (inPairBatch) {
       pairCoalesce_.pendingOps.push_back(
@@ -3449,13 +3470,8 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
       batch->state->submissionStarted = true;
       submit(comm_, commPeer);
     }
-    // ProcessGroup::send/recv register the returned Work before the
-    // functional wrapper can register the aggregate Work.
-    if (!c10d::allow_inflight_collective_as_graph_input())
-      return nullptr;
-    auto child = makeWork(type, batch);
-    trackGraphOutputs(child);
-    publishWorkFuture(child, tensors);
+    if (child)
+      publishWorkFuture(child, tensors);
     return child;
   }
   auto comm = usePairComm_ ? getOrCreatePairComm(peer) : comm_;
@@ -3468,7 +3484,7 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
   });
   if (usePairComm_)
     batch->state->healthComms = {comm};
-  auto work = makeWork(type, batch);
+  auto work = makeP2PWork(batch);
   batch->state->shelf->stash(tensor);
   flagcxNativeGroup group(*this, comm, batch->state);
   mayHaveSubmitted = true;
@@ -3578,8 +3594,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         info["device"] = stream.device().str();
         info["stream_id"] = stream.id();
         info["native_handle"] = reinterpret_cast<uintptr_t>(native);
-        info["is_default"] =
-            stream == c10::Stream(c10::Stream::DEFAULT, device);
+        info["is_default"] = flagcxTorchRuntime::isDefaultStream(stream);
         info["allows_null_default"] =
             flagcxTorchRuntime::nullDefaultHandle(stream);
         info["sync_uses_pool"] =
