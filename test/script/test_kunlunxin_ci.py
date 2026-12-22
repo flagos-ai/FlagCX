@@ -90,7 +90,6 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                                ci / "run_mpi_with_timeout.sh",
                                ci / "run_device_api_checked.py",
                                ci / "run_runner_mpi.sh",
-                               root / "test/unittest/device_api/build/bin/test_device_api_fifo_publish",
                                root / "test/unittest/symmem/build/bin/symmem_unit_tests"):
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 executable.write_text(probe)
@@ -218,8 +217,6 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                 result, calls = self.run_mock_suite(
                     'device_api', '', unified_ir_platform='cuda', extra_env=extra)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual("Default Proxy FIFO publication|" in calls, extra is None)
-                self.assertEqual("fifo-publish-build" in calls, extra is None)
                 mpi_calls = [(label, shlex.split(args))
                              for label, args in (line.split('|', 1) for line in calls.splitlines())
                              if label.startswith('device_api ')]

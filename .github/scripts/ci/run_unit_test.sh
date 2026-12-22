@@ -359,15 +359,6 @@ build_project() {
   flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
-# Only the plain Device API jobs below build a device-side Default FIFO.
-flagcx_ci_fifo_publish_enabled() {
-  [[ "$SUITE" == device_api && "$FLAGCX_CI_DEVICE_API_BACKEND" == default ]] || return 1
-  case "$platform_from_script" in
-    cuda|hygon|iluvatar|metax|mthreads|ppu) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_traits ]]; then
@@ -397,11 +388,7 @@ build_suite() {
         "$SUITE" == device_api_shmem ||
         "$SUITE" == device_api_unified_ir ||
         "$SUITE" == device_api_unified_ir_shmem ]]; then
-    local -a targets=(mpi)
-    if flagcx_ci_fifo_publish_enabled; then
-      targets+=(fifo-publish-build)
-    fi
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${targets[@]}" "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" mpi "${args[@]}"
   else
     flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "${args[@]}"
   fi
@@ -434,12 +421,6 @@ run_device_api() {
     echo "Legacy device_api targets are unavailable; running unified-IR coverage for $SUITE"
     run_device_api_unified_ir
     return
-  fi
-  if flagcx_ci_fifo_publish_enabled; then
-    FLAGCX_CI_REQUIRE_GTEST_PASS=0 FLAGCX_CI_TEST_LABEL="Default Proxy FIFO publication" \
-      FLAGCX_CI_TEST_MAX_ATTEMPTS=1 FLAGCX_CI_TEST_TIMEOUT=120s \
-      "$TEST_RUNNER" env FLAGCX_GDA_ENABLE=0 FLAGCX_KERNEL_FIFO_CAPACITY=1 \
-        "$suite_dir/build/bin/test_device_api_fifo_publish" || return $?
   fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0

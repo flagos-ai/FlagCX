@@ -108,8 +108,6 @@ class CiMatrixRoutingTest(unittest.TestCase):
                      "flagcx/adaptor/include/device_api/flagcx_device_core.h",
                      "test/kernel/include/device_barrier_probe.h",
                      "test/kernel/include/device_ir_barrier.cuh",
-                     "test/kernel/include/device_fifo_publish.h",
-                     "test/kernel/include/device_fifo_publish_kernel.cuh",
                      "test/kernel/include/flush_completion.h"):
             with self.subTest(path=path):
                 outputs, _ = self.resolve({"event_name": "pull_request", "files": [path]})

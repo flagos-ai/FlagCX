@@ -1713,4 +1713,3 @@ flagcxResult_t launchKernelNetGetFromComm(flagcxDevComm_t devComm, int *results,
 
 using FlushStream = mcStream_t;
 #include "flush_completion_kernel.h"
-#include "device_fifo_publish_kernel.cuh"
