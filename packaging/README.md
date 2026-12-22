@@ -157,7 +157,7 @@ BASE_IMAGE=hub.example.org/openeuler/openeuler \
   ./packaging/rpm/build-flagcx-rpm.sh tsm 24.03-lts
 
 BASE_IMAGE=hub.example.org/ascendai/cann \
-  ./packaging/rpm/build-flagcx-rpm.sh ascend 8.5.0-910-openeuler24.03-py3.11
+  ./packaging/rpm/build-flagcx-rpm.sh ascend 9.0.0-910-openeuler24.03-py3.11
 ```
 
 As with the openEuler CUDA target, the resulting `.oe2403` RPMs intentionally
