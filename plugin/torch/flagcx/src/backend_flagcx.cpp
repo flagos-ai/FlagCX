@@ -6,17 +6,19 @@
 #include "backend_flagcx.hpp"
 #include "group_runner.h"
 #include "utils_flagcx.hpp"
-#include <ATen/MemoryOverlap.h>
 #include <ATen/core/grad_mode.h>
 #include <algorithm>
 #include <c10/util/ScopeExit.h>
+#include <c10/util/SmallVector.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
 #include <nlohmann/json.hpp>
 #endif
@@ -211,12 +213,84 @@ bool requiresStaging(const at::Tensor &tensor) {
   return !tensor.is_contiguous() || tensor.is_conj() || tensor.is_neg();
 }
 
-void checkTensor(const at::Tensor &tensor, bool output) {
+// Return the occupied span in elements. Torch's overlap check can report
+// TooHard for both valid slices and overlapping unfold views. Prove that
+// successive slices cannot intersect, including holes in lower dimensions.
+int64_t checkTensor(const at::Tensor &tensor, bool output) {
   TORCH_CHECK(tensor.defined() && tensor.layout() == at::kStrided,
               "FlagCX requires a strided tensor");
-  if (output)
-    at::assert_no_internal_overlap(tensor);
+  if (!output || !tensor.numel() || tensor.is_non_overlapping_and_dense())
+    return tensor.numel();
+  c10::SmallVector<std::pair<int64_t, int64_t>, 6> dims;
+  for (const auto i : c10::irange(tensor.dim()))
+    if (tensor.size(i) > 1)
+      dims.emplace_back(tensor.stride(i), tensor.size(i) - 1);
+  std::sort(dims.begin(), dims.end());
+  int64_t span = 1;
+  for (auto [stride, steps] : dims) {
+    TORCH_CHECK(stride >= span,
+                "FlagCX requires a non-overlapping output view");
+    TORCH_CHECK(stride <= (std::numeric_limits<int64_t>::max() - span) / steps,
+                "FlagCX output span overflow");
+    span += stride * steps;
+  }
+  return span;
 }
+
+// Lists may contain disjoint views of one allocation. Compare byte ranges,
+// using the stride lattice to recognize interleaved slices such as x[::2]
+// and x[1::2] when their bounding ranges overlap.
+struct OutputRanges {
+  struct Range {
+    uintptr_t begin, end;
+    const at::Tensor *tensor;
+  };
+  c10::SmallVector<Range, 4> ranges;
+
+  void add(const at::Tensor &t, int64_t span) {
+    if (!span)
+      return;
+    auto begin = reinterpret_cast<uintptr_t>(t.data_ptr());
+    auto width = static_cast<uintptr_t>(t.element_size());
+    TORCH_CHECK(static_cast<uint64_t>(span) <=
+                    (std::numeric_limits<uintptr_t>::max() - begin) / width,
+                "FlagCX output address overflow");
+    ranges.push_back({begin, begin + span * width, &t});
+  }
+
+  void check() {
+    std::sort(ranges.begin(), ranges.end(),
+              [](auto a, auto b) { return a.begin < b.begin; });
+    for (auto a = ranges.begin(); a != ranges.end(); ++a) {
+      for (auto b = a + 1; b != ranges.end() && b->begin < a->end; ++b) {
+        // A unit-stride dimension is a contiguous run. Starts of all
+        // runs differ by multiples of the common outer stride divisor.
+        // This also accepts adjacent column slices of the same matrix.
+        uint64_t step = 0;
+        auto runLength = [&step](const at::Tensor &t) {
+          uint64_t run = 1;
+          for (const auto i : c10::irange(t.dim())) {
+            if (t.size(i) <= 1)
+              continue;
+            if (t.stride(i) == 1)
+              run = t.size(i);
+            else
+              step = std::gcd(step, static_cast<uint64_t>(t.stride(i)));
+          }
+          return run;
+        };
+        const auto left = runLength(*a->tensor);
+        const auto right = runLength(*b->tensor);
+        const auto delta = b->begin - a->begin;
+        const auto width = a->tensor->element_size();
+        const auto offset = step ? (delta / width) % step : 0;
+        TORCH_CHECK(delta % width == 0 && offset >= left &&
+                        step - offset >= right,
+                    "FlagCX requires disjoint output tensors");
+      }
+    }
+  }
+};
 
 at::Tensor &singleTensor(std::vector<at::Tensor> &tensors, bool output) {
   TORCH_CHECK(tensors.size() == 1, "FlagCX expects one tensor per device");
@@ -239,24 +313,29 @@ void checkRankList(const std::vector<at::Tensor> &list, const at::Tensor &ref,
                    int size, bool output, bool uniform = true) {
   TORCH_CHECK(list.size() == static_cast<size_t>(size),
               "FlagCX requires one tensor per rank");
+  OutputRanges ranges;
   for (const auto &t : list) {
-    checkTensor(t, output);
+    auto span = checkTensor(t, output);
+    if (output && list.size() > 1)
+      ranges.add(t, span);
     checkCompatible(ref, t);
     TORCH_CHECK(!uniform || t.is_same_size(ref),
                 "FlagCX rank tensors must have the same size");
   }
+  ranges.check();
 }
 
-void checkCollectivePair(const at::Tensor &input, const at::Tensor &output,
-                         int size, bool gather) {
+int64_t checkCollectivePair(const at::Tensor &input, const at::Tensor &output,
+                            int size, bool gather) {
   checkTensor(input, false);
-  checkTensor(output, true);
+  auto span = checkTensor(output, true);
   checkCompatible(input, output);
   const auto total = gather ? output.numel() : input.numel();
   const auto part = gather ? input.numel() : output.numel();
   TORCH_CHECK(total % size == 0 && total / size == part, "FlagCX ",
               gather ? "AllGather" : "ReduceScatter",
               " requires total elements equal to local count times world size");
+  return span;
 }
 
 void checkCoalesced(const std::vector<at::Tensor> &inputs,
@@ -265,14 +344,17 @@ void checkCoalesced(const std::vector<at::Tensor> &inputs,
   TORCH_CHECK(
       !inputs.empty() && inputs.size() == outputs.size(),
       "FlagCX coalesced inputs and outputs must be nonempty and paired");
+  OutputRanges ranges;
   for (const auto i : c10::irange(inputs.size())) {
-    if (type == OpType::ALLREDUCE)
-      checkTensor(inputs[i], true);
-    else
-      checkCollectivePair(inputs[i], outputs[i], size,
-                          type == OpType::ALLGATHER);
+    auto span = type == OpType::ALLREDUCE
+                    ? checkTensor(inputs[i], true)
+                    : checkCollectivePair(inputs[i], outputs[i], size,
+                                          type == OpType::ALLGATHER);
     checkCompatible(inputs.front(), inputs[i]);
+    if (outputs.size() > 1)
+      ranges.add(outputs[i], span);
   }
+  ranges.check();
 }
 
 void checkSplits(const at::Tensor &tensor, const std::vector<int64_t> &splits,
@@ -1484,23 +1566,23 @@ void flagcxBackend::bindDevice(at::Device dev) {
   C10D_FLAGCX_CHECK(deviceContext_->handle->setDevice(deviceId_), std::nullopt);
 }
 
-// Publish the generation together with the native ID. Bootstrap IDs can be
-// reused under FLAGCX_COMM_ID, and old decisions must never authorize a new PG.
+// Each member advances its own ordinal exactly once per rendezvous. A reader
+// arriving before root must wait for this generation's ID, even if a previous
+// communicator used the same FLAGCX_COMM_ID. Pair ordinals are peer-local.
 static std::string exchangeCommId(::c10d::Store &store, const std::string &key,
-                                  bool root, flagcxUniqueId &id) {
-  std::string generation;
-  if (root) {
-    generation = std::to_string(store.add("flagcx/close/generation", 1));
-    std::string payload(reinterpret_cast<const char *>(&id), sizeof(id));
-    store.set(key, payload + generation);
+                                  int rank, flagcxUniqueId &id) {
+  const auto generation = store.add(key + "/rank/" + std::to_string(rank), 1);
+  const auto round = key + "/" + std::to_string(generation);
+  if (rank == 0) {
+    store.set(round,
+              std::string(reinterpret_cast<const char *>(&id), sizeof(id)));
   } else {
-    const auto payload = store.get(key);
-    TORCH_CHECK_WITH(DistBackendError, payload.size() > sizeof(id),
-                     "Missing FlagCX communicator generation for ", key);
+    const auto payload = store.get(round);
+    TORCH_CHECK_WITH(DistBackendError, payload.size() == sizeof(id),
+                     "Invalid FlagCX communicator ID for ", round);
     std::memcpy(&id, payload.data(), sizeof(id));
-    generation.assign(payload.begin() + sizeof(id), payload.end());
   }
-  return "flagcx/close/" + key + "/" + generation + "/";
+  return "flagcx/close/" + round + "/";
 }
 
 void flagcxBackend::initComm(at::Device dev) {
@@ -1508,16 +1590,23 @@ void flagcxBackend::initComm(at::Device dev) {
   checkSubmissionHealthy();
   bindDevice(dev);
   if (status_ == 0) {
-    // Get the unique id
-    flagcxUniqueId uniqueId;
-    if (rank_ == 0)
-      C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
-    if (size_ > 1)
-      shutdownState_->closeKeys[deviceId_] =
-          exchangeCommId(*store_, "flagcx/unique_id", rank_ == 0, uniqueId);
-    // Initialize the communicator
-    C10D_FLAGCX_CHECK(flagcxCommInitRank(&comm_, size_, &uniqueId, rank_),
-                      std::nullopt);
+    // A failed InitRank may still return an owner that only shutdown may
+    // release. Never re-enter InitRank with that handle as the output slot.
+    try {
+      flagcxUniqueId uniqueId{};
+      if (rank_ == 0)
+        C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
+      if (size_ > 1)
+        shutdownState_->closeKeys[deviceId_] =
+            exchangeCommId(*store_, "flagcx/unique_id/" + std::to_string(size_),
+                           rank_, uniqueId);
+      C10D_FLAGCX_CHECK(flagcxCommInitRank(&comm_, size_, &uniqueId, rank_),
+                        std::nullopt);
+      TORCH_CHECK(comm_, "FlagCX InitRank returned no communicator");
+    } catch (...) {
+      workCompletion_->unsafe = true;
+      throw;
+    }
     status_ = 1;
   }
   if (coalescingActive_ && batchKind_ == BatchKind::None) {
@@ -1546,35 +1635,30 @@ flagcxComm_t flagcxBackend::getOrCreatePairComm(int peer) {
 
   const int numRanks = (rank_ == peer) ? 1 : 2;
   const int p2pRank = (rank_ == ranks.first) ? 0 : 1;
-  flagcxUniqueId uniqueId{};
-  C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
-
-  if (numRanks == 2) {
-    // Exchange uniqueId via store_: lower rank (p2pRank 0) generates and
-    // publishes; higher rank (p2pRank 1) reads.
-    const auto key =
-        std::to_string(ranks.first) + ":" + std::to_string(ranks.second);
-    const std::string storeKey = "flagcx/p2p/" + key + "/uniqueId";
-    shutdownState_->closeKeys[ranks] =
-        exchangeCommId(*store_, storeKey, p2pRank == 0, uniqueId);
-  }
-  // numRanks == 1 (self-comm): no store exchange needed, single participant.
-
-  // Reserve the owner slot before InitRank can return a partial cleanup owner.
+  // Reserve the owner slot before InitRank can return a partial handle.
   auto slot = pairComms_.emplace(ranks, nullptr).first;
-  auto result = flagcxTorchCoreCall([&] {
-    return flagcxCommInitRank(&slot->second, numRanks, &uniqueId, p2pRank);
-  });
-  flagcxComm_t pairComm = slot->second;
-  if (pairComm == nullptr) {
-    pairComms_.erase(slot);
-    if (result == flagcxSuccess)
-      result = flagcxInternalError;
-  }
-  if (result != flagcxSuccess)
+  try {
+    flagcxUniqueId uniqueId{};
+    // Generating a default ID starts a bootstrap listener. Only root uses it.
+    if (p2pRank == 0)
+      C10D_FLAGCX_CHECK(flagcxGetUniqueId(&uniqueId), std::nullopt);
+    if (numRanks == 2) {
+      const auto key = "flagcx/p2p/" + std::to_string(ranks.first) + ":" +
+                       std::to_string(ranks.second) + "/uniqueId";
+      shutdownState_->closeKeys[ranks] =
+          exchangeCommId(*store_, key, p2pRank, uniqueId);
+    }
+    C10D_FLAGCX_CHECK(
+        flagcxCommInitRank(&slot->second, numRanks, &uniqueId, p2pRank),
+        std::nullopt);
+    TORCH_CHECK(slot->second, "FlagCX InitRank returned no pair communicator");
+    return slot->second;
+  } catch (...) {
+    if (!slot->second)
+      pairComms_.erase(slot);
     workCompletion_->unsafe = true;
-  C10D_FLAGCX_CHECK(result, std::nullopt);
-  return pairComm;
+    throw;
+  }
 }
 
 void flagcxBackend::CommunicationStream::waitForInput() {
@@ -1996,8 +2080,27 @@ flagcxBackend::retainedTensorBatch::retainedTensorBatch(
     std::chrono::milliseconds opTimeout)
     : backend_(backend), batch_(backend.prepareTensorBatch(slot, opTimeout)) {}
 flagcxBackend::retainedTensorBatch::~retainedTensorBatch() noexcept {
-  if (!finished_)
-    backend_.finishTensorBatchOnError(batch_, false);
+  if (finished_)
+    return;
+  if (stage_ != Native && batch_->state->submissionStarted) {
+    // A previous child owns the native prefix. ChildGuard closes it before
+    // recording one rollback fence that also covers any new local copies.
+    return;
+  }
+  if (stage_ == Staging) {
+    // Only local Torch copies were attempted. No CCL boundary owns these
+    // buffers. Track their stream fence even if the copy itself threw.
+    if (backend_.collectiveBatch_ && *backend_.collectiveBatch_ == batch_)
+      backend_.collectiveBatch_.reset();
+    batch_->state->healthComms.clear();
+    try {
+      backend_.finishTensorBatch(batch_, true);
+    } catch (...) {
+      // finishTensorBatch preserves the owner if recording the fence fails.
+    }
+    return;
+  }
+  backend_.finishTensorBatchOnError(batch_, false);
 }
 void flagcxBackend::retainedTensorBatch::add(const at::Tensor &tensor) {
   batch_->state->shelf->stash(tensor);
@@ -2026,7 +2129,7 @@ at::Tensor
 flagcxBackend::retainedTensorBatch::packInput(const at::Tensor &tensor) {
   auto buffer = contiguousBuffer(tensor);
   if (!buffer.is_same(tensor)) {
-    markSubmitted();
+    markStaging();
     copyTensorOnStream(buffer, tensor, batch_->state->slot);
   }
   return buffer;
@@ -2161,7 +2264,13 @@ void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
   // independent of retaining device resources after a partial submission.
   auto abandon = [](const c10::intrusive_ptr<flagcxWork> &child) noexcept {
     try {
-      child->unregisterGraphWorks();
+      // No aggregate will consume an abandoned child's registrations.
+      // A published prefix still owns its ordinary per-output wait contract.
+      if (!child->publicationFinished_.load(std::memory_order_acquire) ||
+          child->publicationError_)
+        c10d::unregister_work(child);
+      else
+        child->unregisterGraphWorks();
     } catch (...) {
       // Registry cleanup must not replace the original submission error.
     }
@@ -2211,17 +2320,21 @@ flagcxBackend::ChildGuard::prepareCollective(at::Device device, bool async) {
   beginSubmission();
   operationDeviceGuard_.reset_device(device);
   try {
-    return backend_.prepareCollectiveStream(device, async);
+    auto slot = backend_.prepareCollectiveStream(device, async);
+    // Until this child calls the CCL, earlier accepted operations can still
+    // be closed and fenced. A failed native attempt sets the unsafe flag.
+    canFencePrefix_ = true;
+    return slot;
   } catch (const flagcxStreamValidationError &) {
     // Only our pre-enqueue checks prove that this child touched no buffers.
     // SDK, GroupEnd and event errors must keep the conservative rollback.
-    validating_ = true;
+    canFencePrefix_ = true;
     throw;
   }
 }
 flagcxBackend::ChildGuard::~ChildGuard() noexcept {
   if (backend_.coalescingActive_ && std::uncaught_exceptions() > exceptions_)
-    backend_.resetCoalescing(/*fenceAcceptedPrefix=*/validating_);
+    backend_.resetCoalescing(/*fenceAcceptedPrefix=*/canFencePrefix_);
 }
 
 void flagcxBackend::startCoalescing() {
@@ -2486,13 +2599,19 @@ c10::intrusive_ptr<Work> flagcxBackend::collectiveCoalesced(
   if (std::any_of(inputs.begin(), inputs.end(), requiresStaging)) {
     packed.reserve(inputs.size());
     for (const auto &input : inputs)
-      packed.push_back(retained.packInput(input));
+      packed.push_back(retained.contiguousBuffer(input));
   }
   if (!inPlace &&
       std::any_of(outputs.begin(), outputs.end(), requiresStaging)) {
     received.reserve(outputs.size());
     for (const auto &output : outputs)
       received.push_back(retained.contiguousBuffer(output));
+  }
+  for (const auto i : c10::irange(packed.size())) {
+    if (!packed[i].is_same(inputs[i])) {
+      retained.markStaging();
+      copyTensorOnStream(packed[i], inputs[i], slot);
+    }
   }
   auto &send = packed.empty() ? inputs : packed;
   auto &receive = inPlace ? send : (received.empty() ? outputs : received);
@@ -2553,14 +2672,19 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
     const auto &local = outputTensorsTmp[rank_];
     const bool alias = !local.is_same(inputTensor) &&
                        local.storage().is_alias_of(inputTensor.storage());
-    auto rootBuffer = retained.contiguousBuffer(local, alias);
+    std::vector<at::Tensor> buffers;
+    buffers.reserve(size_);
+    for (int i = 0; i < size_; ++i)
+      buffers.push_back(
+          retained.contiguousBuffer(outputTensorsTmp[i], i == rank_ && alias));
+    if (!buffers[rank_].is_same(inputTensor)) {
+      retained.markStaging();
+      copyTensorOnStream(buffers[rank_], inputTensor, slot);
+    }
     retained.markSubmitted();
-    if (!rootBuffer.is_same(inputTensor))
-      copyTensorOnStream(rootBuffer, inputTensor, slot);
     for (int i = 0; i < size_; ++i) {
       auto &output = outputTensorsTmp[i];
-      auto receive =
-          i == rank_ ? rootBuffer : retained.contiguousBuffer(output);
+      auto &receive = buffers[i];
       C10D_FLAGCX_CHECK(flagcxBroadcast(receive.data_ptr(), receive.data_ptr(),
                                         receive.numel(), flagcxDataType, i,
                                         comm_, stream),
@@ -2573,7 +2697,6 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
     at::Tensor outputFlattened = newLikeFlatOnStream(outputTensorsTmp, slot);
     retained.add(outputFlattened);
     auto packed = retained.packInput(inputTensor);
-    retained.markSubmitted();
 
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)
     if (needRecording()) {
@@ -2583,6 +2706,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
 
 #endif
     // Perform the allgather operation
+    retained.markSubmitted();
     C10D_FLAGCX_CHECK(
         flagcxAllGather(packed.data_ptr(), outputFlattened.data_ptr(),
                         inputTensor.numel(), flagcxDataType, comm_, stream),
@@ -2765,7 +2889,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
   at::Tensor outputFlattened = newLikeFlatOnStream(outputTensors, slot);
   retained.add(inputFlattened);
   retained.add(outputFlattened);
-  retained.markSubmitted();
+  retained.markStaging();
 
   // Copy the input tensors to the flattened tensor.
   {
@@ -2783,6 +2907,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
 #endif
 
   // Perform the alltoall operation
+  retained.markSubmitted();
   C10D_FLAGCX_CHECK(flagcxAlltoAll(inputFlattened.data_ptr(),
                                    outputFlattened.data_ptr(), count,
                                    flagcxDataType, comm_, stream),
@@ -2889,9 +3014,10 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
     auto marker =
         at::empty({1}, at::TensorOptions().device(device).dtype(at::kFloat));
     retained.add(marker);
-    retained.markSubmitted();
+    retained.markStaging();
     marker.fill_(0);
     flagcxTorchRuntime::flush(device);
+    retained.markSubmitted();
     C10D_FLAGCX_CHECK(flagcxAllReduce(marker.data_ptr(), marker.data_ptr(), 1,
                                       flagcxFloat, flagcxSum, comm_, stream),
                       std::nullopt);
@@ -3048,7 +3174,8 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   // Flatten a vector of tensors into a single, stacked tensor.
   at::Tensor inputFlattened = newLikeFlatOnStream(inputTensorsTmp, slot);
   retained.add(inputFlattened);
-  retained.markSubmitted();
+  auto receive = retained.contiguousBuffer(outputTensor);
+  retained.markStaging();
 
   // Copy the input tensors to the flattened tensor.
   {
@@ -3067,7 +3194,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
 #endif
 
   // Perform the reducescatter operation
-  auto receive = retained.contiguousBuffer(outputTensor);
+  retained.markSubmitted();
   C10D_FLAGCX_CHECK(flagcxReduceScatter(inputFlattened.data_ptr(),
                                         receive.data_ptr(),
                                         outputTensor.numel(), flagcxDataType,
@@ -3195,10 +3322,13 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
   at::Tensor inputFlattened = newLikeFlatOnStream(inputTensorsTmp, slot);
 #endif
   retained.add(inputFlattened);
+#if !defined(FLAGCX_TORCH_BACKEND_FLAGOS) || !defined(USE_ENFLAME_ADAPTOR)
+  auto receive = retained.contiguousBuffer(outputTensor);
+#endif
 
   // Copy the input tensors to the flattened tensor.
   if (rank_ == root) {
-    retained.markSubmitted();
+    retained.markStaging();
     c10::StreamGuard guard(slot->torchStream());
     for (const auto j : c10::irange(inputTensorsTmp.size())) {
       copyTensorOnStream(inputFlattened[j], inputTensorsTmp[j], slot);
@@ -3225,7 +3355,6 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
   }
   copyAfterCollective(outputTensor, inputFlattened[rank_], slot);
 #else
-  auto receive = retained.contiguousBuffer(outputTensor);
   retained.markSubmitted();
   C10D_FLAGCX_CHECK(flagcxScatter(inputFlattened.data_ptr(), receive.data_ptr(),
                                   outputTensor.numel(), flagcxDataType, root,

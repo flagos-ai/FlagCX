@@ -145,11 +145,6 @@ class DeviceApiBuildModesTest(unittest.TestCase):
         self.executable(self.scripts / "run_with_timeout.sh", 'exec "$@"\n')
         self.tools = self.root / "tools"
         self.tools.mkdir()
-        # Keep platform setup inside the fixture MPI prefix even on hosts
-        # with /usr/bin/mpirun, so system tools cannot shadow fake make/cmake.
-        mpi_bin = self.root / "mpi/bin"
-        mpi_bin.mkdir(parents=True)
-        self.executable(mpi_bin / "mpirun", "exit 1\n")
         self.executable(self.tools / "make", FAKE_MAKE, sys.executable)
         self.executable(self.tools / "cmake", "exit 0\n")
         self.executable(self.tools / "nproc", "echo 1\n")

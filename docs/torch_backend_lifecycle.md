@@ -34,11 +34,20 @@ While the event is pending, other results can still order their own streams.
 A direct wait also leaves the remaining registrations in place until the
 caller drains the completed shelf or a subsequent wait observes completion.
 
+When a group is abandoned before results are published, the owner removes
+the abandoned children by Work identity. Other Works on the same storage
+and previously published results keep their normal wait semantics.
+
 The backend validates buffer sizes, device, dtype and split sizes before
-submitting a collective. It packs strided inputs on the selected stream and
-copies staged results back to the submitted views after native group closure,
-before recording the completion event. P2P requires contiguous buffers with
-no pending conjugate or negative view transformations.
+submitting a collective. Writable views must have provably disjoint elements.
+For output lists the check also covers overlap between entries. Transposes,
+regular slices and disjoint interleaved columns are supported. Unusual layouts
+may be rejected if the stride and span checks cannot prove disjointness.
+
+The backend allocates staging buffers before packing. It packs strided inputs
+on the selected stream and copies staged results back to the submitted views
+after native group closure, before recording the completion event. P2P requires
+contiguous buffers with no pending conjugate or negative view transformations.
 
 Producer events order the caller stream before communication. Completion fences
 cover group submission and all post-copies. Device Futures are published under
@@ -193,10 +202,19 @@ such as HCCL share group state across host threads. The watchdog checks
 completion without submitting communication groups. Device execution can
 overlap where the native runtime and stream dependencies permit it.
 
-For each multi-rank communicator, the Torch plugin exchanges a Store generation
-with the native ID. All peers must use the same plugin protocol and a Store
-that supports atomic `add` and `compareSet`. A pair uses only its two peers.
-Single-rank cleanup and direct calls to the native API skip this Store protocol.
+Each member advances its own Store counter before exchanging a communicator
+ID. The PG Store prefix, world size or sorted peer pair, and generation identify
+the ID and its shutdown decisions. Only the local root generates the ID. An
+early peer waits for that generation even when `FLAGCX_COMM_ID` is fixed.
+Pair initialization involves only the two peers. Single-rank communicators
+and direct native API calls skip this Store protocol.
+
+All peers must use the same plugin protocol and a Store with atomic `add`
+and `compareSet`. Within a given scope, initialize communicators in the same
+order. A failed initialization closes the PG to further submissions and any
+partial handle remains with shutdown. If any member might have missed the
+exchange, create the replacement PG with a fresh Store prefix so unmatched
+counters or old IDs cannot be reused.
 
 Before native finalization, ranks exchange readiness on the Bootstrap ring.
 A rank that completes the exchange can propose commit. A rank whose budget
@@ -243,9 +261,12 @@ the SDK consumes the group boundary, retries poll any pending submission
 without repeating `GroupEnd`. If the owner thread exits before closing the
 group, the remaining resources cannot be safely reclaimed by another thread.
 
-If the next child fails device or stream validation before submission, the
-owner closes the accepted prefix and skips deferred result copies. After a
-successful close it records a rollback event on the original submission stream.
+If only local packing was attempted, a fence on the packing stream protects
+the buffers through the last queued copy, including when a copy throws.
+If a later child fails validation, allocation or packing before entering the
+native collective, the owner closes the accepted prefix and skips deferred
+result copies. After a successful close it records a rollback event on the
+original submission stream.
 The child Works report failure and the PG rejects new submissions. Shutdown or
 a cleanup retry can reclaim the retained inputs once the event is ready and
 the available communicator health checks pass. A partial native submission,
@@ -499,16 +520,15 @@ vendor and Torch-FL validation still requires device ordering, allocator reuse
 and cross-rank progress on the deployed runtime. Each CI version builds with
 the ABI, standard and headers of its own wheel.
 
-Coalesced barriers use a one-element FP32 SUM all-reduce rather than the core
-barrier API, which rejects an open group. The plugin first orders the selected
-Torch stream after the producer stream when they differ, then allocates, registers and
-initializes the marker on that same stream. Vendor software queues are flushed
-before native submission. The shared TensorShelf retains the marker; aggregate
-Work/Future fences remain deferred until successful GroupEnd and post-copies.
+Standalone and coalesced Torch barriers use a one-element FP32 SUM all-reduce.
+When the selected Torch stream differs from the producer stream, the plugin
+orders it after the producer. It allocates, registers and initializes the marker
+on the selected stream and flushes vendor software queues before submission.
+The shared TensorShelf retains the marker. Aggregate Work and Future fences
+follow successful GroupEnd and post-copies.
 The aggregate returns an empty TensorList, with the marker's WeakStorage
 providing Future event coverage. Barrier's host-wait flag propagates to the
-aggregate. Standalone barriers still use the core API; the core group-open guard
-is unchanged.
+aggregate. A standalone barrier uses its own Work fence.
 
 Controlled C++ tests exercise barrier-only and both collective/barrier orders,
 using native groups and heterogeneous logical batches, pool/native handle
