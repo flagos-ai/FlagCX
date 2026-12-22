@@ -27,50 +27,62 @@ Have a FlagCX question or want to contribute? [Join the FlagOS Community Slack](
 ## About
 
 **FlagCX** is a cross-chip communication library for distributed AI training
-and inference. It is part of [FlagOS](https://flagos.io/), an open-source
-software stack for AI accelerators.
+and inference. As part of [FlagOS](https://flagos.io/), it gives developers
+a common set of communication interfaces across AI accelerators. This lets
+teams reuse distributed operators and training code when they move to a new
+platform or combine devices from different vendors in one cluster.
 
-Use FlagCX to synchronize workers across accelerator types, transfer KV cache
-between inference services, or combine communication and computation in a
-Triton kernel with [FlagTree](https://github.com/flagos-ai/FlagTree).
+FlagCX uses hardware and network topology to plan data transfers. In a
+mixed cluster, it can combine native collectives within each vendor's
+device group with cross-chip transfers between groups. Devices on the
+same node can share buffers through interprocess communication (IPC).
+Across nodes, remote direct memory access (RDMA) lets workers transfer
+data directly between registered buffers.
+
+FlagCX supports communication from both device kernels and host applications.
+With [FlagTree](https://github.com/flagos-ai/FlagTree), developers use Triton
+Language Extensions (TLE) to call **Device API** primitives inside a kernel
+and overlap communication with computation. On the host, independent
+inference services use the **P2P Engine** to exchange key-value (KV) cache
+blocks. Workers in a process group use **Collective Communication** to
+synchronize gradients, gather parameters and redistribute tokens.
 
 ## Architecture
 
-![FlagCX connects distributed training and inference to collectives, prefill and decode services to the P2P Engine, and FlagTree kernels to Device API and TLE across AI accelerators.](./docs/assets/architecture.svg)
+![FlagTree TLE uses the FlagCX Device API through Device IR. The Host API exposes the P2P Engine and Collective Communication. Custom AllReduce can also use the Device API. Both APIs share core runtime services and hardware adaptors.](./docs/assets/architecture.svg)
 
 ## Key Features
 
-### Collective Communication
+### Device API & TLE
 
-Run distributed workloads on clusters with one or more accelerator types.
+Write distributed operators in Triton with FlagTree TLE.
 
-- Synchronize gradients and gather sharded parameters with collective operations.
-- Route tokens between mixture-of-experts (MoE) workers with AlltoAllv.
-- Integrate with PyTorch and PaddlePaddle or use the host API directly.
+- Access peer memory and synchronize workers from a kernel.
+- Implement AllGather and ReduceScatter across devices.
+- Overlap matrix multiplication with communication in [AllGather + GEMM and GEMM + ReduceScatter](./docs/tle/README.md#distributed-and-fused-operators).
 
-[Collective operations and framework support →](./docs/collective/README.md)
+[FlagTree setup and TLE programming guide →](./docs/tle/README.md)
 
 ### P2P Engine
 
-Move KV cache between prefill and decode workers that connect as independent services.
+Transfer KV cache between prefill and decode workers in disaggregated inference.
 
-- Use local IPC where available and one-sided RDMA reads and writes across hosts.
+- Push or pull data with one-sided writes and reads.
 - Batch scattered KV blocks and track asynchronous transfers.
-- Use the engine directly or integrate through the NIXL backend patch.
+- Connect [vLLM](https://github.com/flagos-ai/vllm-plugin-FL/blob/main/examples/disaggregated_serving_xpyd/run_flagcx_connector.md) or [SGLang](https://github.com/flagos-ai/sglang-plugin-FL/blob/main/sglang_fl/disaggregation/README.md) workers through FlagOS plugins.
+- Use the engine directly, through [Mooncake Transfer Engine](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/transfer-engine/transport/flagcx_transport.md), or with the [NIXL backend patch](./plugin/nixl/README.md).
 
 [P2P Engine and KV transfer benchmarks →](./docs/p2p/README.md)
 
-### Device API & TLE
+### Collective Communication
 
-With [FlagTree](https://github.com/flagos-ai/FlagTree), write distributed
-Triton kernels using Triton Language Extensions (TLE). FlagCX provides the
-device communication primitives that FlagTree links into the kernel.
+Run the same collective operations on homogeneous and heterogeneous clusters.
 
-- Access a peer GPU's memory and synchronize workers from Triton.
-- Implement collectives such as AllGather and ReduceScatter.
-- Overlap communication with matrix multiplication.
+- Synchronize gradients with AllReduce and gather sharded parameters with AllGather.
+- Route tokens between mixture-of-experts (MoE) workers with AlltoAllv.
+- Integrate with [PyTorch](./docs/user_guide.md) and [PaddlePaddle](./docs/paddle/README.md) or use the host API directly.
 
-[FlagTree setup, TLE examples and platform requirements →](./docs/tle/README.md)
+[Collective operations and framework support →](./docs/collective/README.md)
 
 ## Quick Start
 
@@ -79,45 +91,29 @@ for your platform, then choose a first example.
 
 | Goal | Start here |
 | --- | --- |
-| Run a collective on two devices | [AllReduce benchmark](./docs/collective/README.md#run-an-allreduce-benchmark) |
-| Transfer scattered KV blocks between servers | [KV cache benchmark](./docs/p2p/README.md#transfer-non-contiguous-kv-blocks) |
 | Run AllGather with FlagTree TLE | [Two-GPU example](./docs/tle/README.md#run-the-two-gpu-example) |
+| Transfer scattered KV blocks between servers | [KV cache benchmark](./docs/p2p/README.md#transfer-non-contiguous-kv-blocks) |
+| Run a collective on two devices | [AllReduce benchmark](./docs/collective/README.md#run-an-allreduce-benchmark) |
 
 ## Hardware Support
 
-The P2P column links to [hardware CI](./.github/CI.md) configurations.
-“Device bitcode” identifies a FlagCX build target. Running TLE kernels
-also requires a compatible FlagTree backend and runtime.
+✓ Supported &nbsp;&nbsp; — Unconfirmed
 
-| Platform | Collective library | P2P Engine | Device API & TLE |
-| --- | --- | --- | --- |
-| NVIDIA | NCCL | [CI](./.github/configs/cuda.yml) | [FlagTree example](./docs/tle/README.md#run-the-two-gpu-example) |
-| Ascend | HCCL | [CI](./.github/configs/ascend.yml) | Device bitcode |
-| Hygon | DUCCL | [CI](./.github/configs/hygon.yml) | Device bitcode |
-| Iluvatar | IXCCL | [CI](./.github/configs/iluvatar.yml) | Device bitcode |
-| MetaX | MCCL | [CI](./.github/configs/metax.yml) | Device bitcode |
-| Moore Threads | MUSACCL | [CI](./.github/configs/mthreads.yml) | Device bitcode |
-| T-Head PPU | PCCL | [CI with exclusions](./.github/configs/ppu.yml) | Device bitcode |
-| KunlunXin | XCCL | [CI with exclusions](./.github/configs/kunlunxin.yml) | Device bitcode |
-| Enflame | ECCL | [CI with exclusions](./.github/configs/enflame.yml) | Device bitcode |
-| AMD | RCCL | — | — |
-| Cambricon | CNCL | — | — |
-| Sunrise | PCCL | — | — |
-| TsingMicro | TCCL | — | — |
-
-A dash means the repository lists no corresponding CI job or bitcode target.
-Check [collective operation coverage](./docs/collective/README.md#backend-support),
-[P2P test exclusions](./docs/p2p/README.md#platform-coverage) and
-[TLE requirements](./docs/tle/README.md#platform-support) for your platform.
-
-## Ecosystem Integration
-
-| Use case | Integration |
-| --- | --- |
-| Distributed training | [PyTorch](./docs/user_guide.md) · [PaddlePaddle](./docs/paddle/README.md) |
-| Applications using NCCL | [NCCL wrapper](./plugin/nccl/README.md) |
-| Disaggregated inference | [NIXL v1.1.0 patch](./plugin/nixl/README.md) · [vLLM KV connector benchmarks](./test/perf/kv_transfer/README.md) |
-| Fused kernels | [FlagTree TLE](./docs/tle/README.md#distributed-and-fused-operators) |
+| Platform | Device API | P2P Engine | Collective Communication |
+| :--- | :---: | :---: | :---: |
+| NVIDIA | ✓ | ✓ | ✓ |
+| Ascend | ✓ | ✓ | ✓ |
+| Hygon | ✓ | ✓ | ✓ |
+| Iluvatar | ✓ | ✓ | ✓ |
+| MetaX | ✓ | ✓ | ✓ |
+| Moore Threads | ✓ | ✓ | ✓ |
+| T-Head PPU | ✓ | ✓ | ✓ |
+| KunlunXin | ✓ | — | ✓ |
+| Enflame | ✓ | ✓ | ✓ |
+| AMD | — | — | ✓ |
+| Cambricon | — | — | ✓ |
+| Sunrise | — | — | ✓ |
+| TsingMicro | — | — | ✓ |
 
 ## Documentation
 

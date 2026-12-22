@@ -1,59 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="376" viewBox="0 0 1080 376"
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="534" viewBox="0 0 1160 534"
      role="img" aria-labelledby="title description">
-  <title id="title">FlagCX communication across AI accelerators</title>
-  <desc id="description">Distributed training and inference use collectives, prefill and decode services exchange KV cache through the P2P Engine, and FlagTree compiles Triton kernels that use TLE with the FlagCX Device API. The three modules share support for multiple accelerator platforms.</desc>
+  <title id="title">FlagCX architecture</title>
+  <desc id="description">FlagTree links Device IR to use the Device API in Triton kernels.
+    Inference services and training frameworks use the P2P Engine and Collective
+    Communication through the Host API. Custom AllReduce can call the Device API.
+    The modules share runtime services and adaptors for accelerators and networks.</desc>
   <defs>
-    <linearGradient id="band" x2="1" y2="0">
-      <stop stop-color="#16296e"/>
-      <stop offset="1" stop-color="#124e82"/>
-    </linearGradient>
     <style>
-      text { font-family: "Helvetica Neue", Arial, sans-serif; text-anchor: middle; }
-      .task { font-size: 23px; font-weight: 600; fill: #132d55; }
-      .entry { font-size: 19px; fill: #425b78; }
-      .module { font-size: 26px; font-weight: 600; fill: #fff; }
+      text { font-family: "Helvetica Neue", Arial, sans-serif; text-anchor: middle; fill: #142534; font-size: 21px; }
+      .heading { font-size: 24px; font-weight: 700; }
+      .inverse { fill: white; font-weight: 700; font-size: 23px; }
+      .route { font-weight: 500; font-size: 19px; fill: #22583c; }
+      .link { stroke: #263946; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
     </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"
+            markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#263946"/>
+    </marker>
   </defs>
-  <rect width="1080" height="376" rx="16" fill="#f3f7fc"/>
-  <path d="M364 32v108M716 32v108" stroke="#cfdeef" stroke-width="2"/>
+  <rect width="1160" height="534" rx="10" fill="#fff"/>
 
-  <!-- Applications and their entry points -->
-  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-    <g transform="translate(188 46)" stroke="#3659c6">
-      <path d="M0-17 22 0 0 17-22 0Z M-22 0h44M0-17v34"/>
-      <g fill="#eef4ff">
-        <circle cy="-17" r="6"/><circle cx="22" r="6"/>
-        <circle cy="17" r="6"/><circle cx="-22" r="6"/>
-      </g>
-    </g>
-    <g transform="translate(540 46)" stroke="#087d86">
-      <rect x="-33" y="-19" width="12" height="38" rx="3"/>
-      <rect x="21" y="-19" width="12" height="38" rx="3"/>
-      <path d="M-12-7H12l-6-6M12 7H-12l6 6"/>
-    </g>
-    <path transform="translate(892 46)" stroke="#6547b7" d="M-14-14-29 0l15 14M14-14 29 0 14 14M6-20-6 20"/>
-    <path stroke="#718dab" stroke-width="2.5" d="M188 150v25m-7-7 7 7 7-7M540 150v25m-7-7 7 7 7-7M892 150v25m-7-7 7 7 7-7"/>
+  <!-- External entry points -->
+  <g stroke-width="2">
+    <rect x="28" y="10" width="356" height="50" rx="6" fill="#f2ebff" stroke="#7645b8"/>
+    <rect x="402" y="10" width="356" height="50" rx="6" fill="#e7f6f5" stroke="#12645f"/>
+    <rect x="776" y="10" width="356" height="50" rx="6" fill="#e7f6f5" stroke="#12645f"/>
   </g>
-  <g class="task">
-    <text x="188" y="102">Training and inference</text>
-    <text x="540" y="102">KV cache transfer</text>
-    <text x="892" y="102">Fused kernels</text>
-  </g>
-  <g class="entry">
-    <text x="188" y="131">PyTorch · PaddlePaddle</text>
-    <text x="540" y="131">Direct API · NIXL</text>
-    <text x="892" y="131">FlagTree · Triton</text>
-  </g>
+  <text x="206" y="43" class="heading">FlagTree TLE</text>
+  <text x="580" y="43" class="heading">Inference services</text>
+  <text x="954" y="43" class="heading">Training frameworks</text>
+  <path class="link" d="M206 60V92"/>
+  <text x="286" y="83" style="font-size:18px;fill:#613898">links Device IR</text>
+  <path class="link" d="M580 60V92"/>
+  <path class="link" d="M954 60V92"/>
 
-  <!-- Three communication interfaces, one shared platform layer -->
-  <rect x="12" y="190" width="1056" height="86" rx="12" fill="url(#band)"/>
-  <path d="M364 211v44M716 211v44" stroke="#7798c8" stroke-width="1.5"/>
-  <g class="module">
-    <text x="188" y="242">Collective</text>
-    <text x="540" y="242">P2P Engine</text>
-    <text x="892" y="242">Device API &amp; TLE</text>
+  <!-- The two host interfaces are peers. Only custom collective kernels
+       take the optional path to the Device API. -->
+  <rect x="10" y="94" width="1140" height="380" rx="9" fill="#f1faf5" stroke="#126035" stroke-width="2"/>
+  <path d="M19 94H1141Q1150 94 1150 103V137H10V103Q10 94 19 94Z" fill="#09572d"/>
+  <text x="580" y="124" class="inverse">FlagCX</text>
+  <g stroke="#39835b" stroke-width="1.8" fill="#fff">
+    <rect x="28" y="151" width="356" height="137" rx="6"/>
+    <rect x="402" y="151" width="730" height="137" rx="6"/>
   </g>
-  <path d="M188 276v24h704v-24M540 276v40" fill="none" stroke="#718dab" stroke-width="2"/>
-  <circle cx="540" cy="300" r="4" fill="#426da6"/>
-  <text x="540" y="349" class="task">FlagCX across AI accelerators</text>
+  <g fill="#d9f2df">
+    <path d="M35 152H377Q383 152 383 158V194H29V158Q29 152 35 152Z"/>
+    <path d="M409 152H1125Q1131 152 1131 158V194H403V158Q403 152 409 152Z"/>
+  </g>
+  <path d="M28 194H384M402 194H1132M767 194V288" stroke="#72a388" stroke-width="1.6"/>
+  <text x="206" y="181" class="heading">Device API</text>
+  <text x="767" y="181" class="heading">Host API</text>
+  <text x="206" y="232" class="heading">Communication primitives</text>
+  <text x="206" y="265">Peer access · Synchronization</text>
+  <text x="580" y="232" class="heading">P2P Engine</text>
+  <text x="580" y="265">Connections · Reads · Writes</text>
+  <text x="954" y="232" class="heading">Collective Communication</text>
+  <text x="954" y="265">Native and cross-chip algorithms</text>
+  <path class="link" stroke-dasharray="7 5" d="M954 289V316H206V290"/>
+  <rect x="405" y="301" width="350" height="30" fill="#f1faf5"/>
+  <text class="route" x="580" y="323">Optional path for custom AllReduce</text>
+
+  <!-- Shared services and platform adaptors -->
+  <g stroke="#235b91" stroke-width="1.8" fill="#eef5ff">
+    <rect x="28" y="345" width="1104" height="50" rx="5"/>
+    <rect x="28" y="407" width="1104" height="50" rx="5"/>
+  </g>
+  <path fill="#104988" d="M33 345H292V395H33Q28 395 28 390V350Q28 345 33 345Z
+                           M33 407H292V457H33Q28 457 28 452V412Q28 407 33 407Z"/>
+  <path d="M502 355V385M712 355V385M922 355V385M502 417V447M712 417V447M922 417V447"
+        stroke="#a9bfda" stroke-width="1.5"/>
+  <text x="160" y="378" class="inverse">Core &amp; Runtime</text>
+  <text x="397" y="378">Topology</text>
+  <text x="607" y="378">Memory</text>
+  <text x="817" y="378">Transport</text>
+  <text x="1027" y="378">Proxy</text>
+  <text x="160" y="440" class="inverse">Adaptor Layer</text>
+  <text x="397" y="440">Device</text>
+  <text x="607" y="440">CCL</text>
+  <text x="817" y="440">SHMEM</text>
+  <text x="1027" y="440">Network</text>
+
+  <rect x="10" y="486" width="1140" height="40" rx="5" fill="#f5f7fa" stroke="#485c70" stroke-width="1.8"/>
+  <text x="580" y="514" class="heading">AI accelerators and network devices</text>
 </svg>
