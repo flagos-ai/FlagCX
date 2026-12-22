@@ -241,28 +241,23 @@ mpirun --allow-run-as-root -np 8 ./perf_allreduce -b 128K -e 4G -f 2
 
 #### Device API Performance Test
 
-Device API perf tests require `-R 1` (IPC mode) or `-R 2` (window mode).
-The FlagCX library must be built with `COMPILE_KERNEL=1`:
+Device API benchmarks require window registration (`-R 2`). Build the library
+and benchmarks with `COMPILE_KERNEL=1` and matching `DEVICE_API_BACKEND` settings.
+See the [benchmark guide](../test/perf/device_api/README.md) for symmetric
+and asymmetric window requirements.
 
 ```shell
-# Build FlagCX with kernel support (from project root)
-make USE_NVIDIA=1 COMPILE_KERNEL=1 -j$(nproc)
+# NVIDIA, two GPUs on one host, from the repository root
+make USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
+make -C test/perf/device_api USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
+FLAGCX_USE_HETERO_COMM=1 FLAGCX_TEST_WIN_MODE=asymmetric FLAGCX_VMM_ENABLE=0 \
+  mpirun -np 2 ./test/perf/device_api/build/bin/perf_allreduce_intranode -R 2
 
-cd test/perf/device_api
-make USE_NVIDIA=1
-cd build/bin
-
-# Intra-node AllReduce (single node, 8 GPUs)
-mpirun --allow-run-as-root -np 8 -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
-  ./perf_allreduce_intranode -b 1M -e 64M -f 2 -R 1
-
-# Inter-node two-sided AlltoAll (multi-node)
-mpirun --allow-run-as-root -np 16 -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
-  ./perf_internode_twosided -b 1M -e 64M -f 2 -R 1
-
-# Inter-node one-sided AlltoAll (requires -R 2)
-mpirun --allow-run-as-root -np 16 -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
-  ./perf_internode_onesided -b 1M -e 64M -f 2 -R 2
+# Inter-node AlltoAll on a multi-node allocation
+FLAGCX_USE_HETERO_COMM=1 FLAGCX_TEST_WIN_MODE=asymmetric FLAGCX_VMM_ENABLE=0 FLAGCX_P2P_DISABLE=1 \
+  mpirun -np 16 ./test/perf/device_api/build/bin/perf_internode_twosided -b 1M -e 64M -f 2 -R 2
+FLAGCX_USE_HETERO_COMM=1 FLAGCX_TEST_WIN_MODE=asymmetric FLAGCX_VMM_ENABLE=0 FLAGCX_P2P_DISABLE=1 \
+  mpirun -np 16 ./test/perf/device_api/build/bin/perf_internode_onesided -b 1M -e 64M -f 2 -R 2
 ```
 
 Note that the default MPI install path is set to `/usr/local/mpi`, you may specify the MPI path with:
@@ -271,7 +266,7 @@ Note that the default MPI install path is set to `/usr/local/mpi`, you may speci
 make MPI_HOME=<MPI path>
 ```
 
-All tests support the same set of arguments:
+Common performance test arguments include the following options.
 
 - Sizes to scan
 
@@ -286,7 +281,7 @@ All tests support the same set of arguments:
 
 - Test operation
 
-  * `-R, <0/1/2>` enable local buffer registration on send/recv buffers. Default: 0.
+  * `-R, <0/1/2>` select buffer registration. Device API benchmarks use `-R 2`.
   * `-s, <OCT/DEC/HEX>` specify MPI communication split mode. Default: 0
 
 - Utils
@@ -296,37 +291,27 @@ All tests support the same set of arguments:
 
 Registration modes (`-R`):
 
-- `-R 0`: Raw device memory (default). No explicit registration. Not supported by Device API tests.
-- `-R 1`: IPC mode — `cudaMalloc` + `flagcxCommRegister`. Works on all NCCL versions.
-- `-R 2`: Window mode — `flagcxMemAlloc` + `flagcxCommWindowRegister`. Requires NCCL >= 2.28.
+- `-R 0` uses raw memory without explicit registration for host benchmarks.
+- `-R 1` uses IPC registration for host benchmarks that support it.
+- `-R 2` uses window registration and is the only mode for Device API benchmarks.
 
 ### Device API Correctness Test
 
-Device API correctness tests are maintained in `test/unittest/device_api/`. These tests verify the functional correctness of the Device API primitives.
-
-| Binary | What it tests |
-|---|---|
-| `test_device_api` | Correctness suite for 10 one-sided Device API kernels (put, get, signal, flush, counter, etc.). |
-| `test_device_ir` | IR wrapper layer correctness. |
-
-Build and run:
+For a two-GPU test with FlagTree, see the [TLE AllGather example](./tle/README.md#run-the-two-gpu-example).
+For native Device API and IR checks, the [test Makefile](../test/unittest/device_api/Makefile)
+selects the appropriate executables and runtime settings for each platform.
 
 ```shell
-# FlagCX must be built with COMPILE_KERNEL=1 (from project root)
-make USE_NVIDIA=1 COMPILE_KERNEL=1 -j$(nproc)
-
-cd test/unittest/device_api
-make USE_NVIDIA=1
-cd build/bin
-
-# Device API correctness test (requires -R 1 or -R 2)
-mpirun --allow-run-as-root -np 8 -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
-  ./test_device_api -b 1M -e 4M -f 2 -R 2
-
-# IR wrapper correctness test
-mpirun --allow-run-as-root -np 8 -x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_P2P_DISABLE=1 \
-  ./test_device_ir -b 1M -e 4M -f 2 -R 2
+# NVIDIA, two GPUs on one host, from the repository root
+make USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
+make -C test/unittest/device_api USE_NVIDIA=1 COMPILE_KERNEL=1 \
+  DEVICE_API_BACKEND=default INTRA_NP=2 run-mpi-intra
+make -C test/unittest/device_api USE_NVIDIA=1 COMPILE_KERNEL=1 \
+  DEVICE_API_BACKEND=default UNIFIED_IR_NP=2 run-mpi-unified-intra
 ```
+
+See the [test guide](../test/unittest/device_api/README.md) for inter-node
+topology and synchronization requirements.
 
 #### SHMEM Device API memory ownership
 

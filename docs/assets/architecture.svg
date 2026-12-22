@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="376" viewBox="0 0 1080 376"
+     role="img" aria-labelledby="title description">
+  <title id="title">FlagCX communication across AI accelerators</title>
+  <desc id="description">Distributed training and inference use collectives, prefill and decode services exchange KV cache through the P2P Engine, and FlagTree compiles Triton kernels that use TLE with the FlagCX Device API. The three modules share support for multiple accelerator platforms.</desc>
+  <defs>
+    <linearGradient id="band" x2="1" y2="0">
+      <stop stop-color="#16296e"/>
+      <stop offset="1" stop-color="#124e82"/>
+    </linearGradient>
+    <style>
+      text { font-family: "Helvetica Neue", Arial, sans-serif; text-anchor: middle; }
+      .task { font-size: 23px; font-weight: 600; fill: #132d55; }
+      .entry { font-size: 19px; fill: #425b78; }
+      .module { font-size: 26px; font-weight: 600; fill: #fff; }
+    </style>
+  </defs>
+  <rect width="1080" height="376" rx="16" fill="#f3f7fc"/>
+  <path d="M364 32v108M716 32v108" stroke="#cfdeef" stroke-width="2"/>
+
+  <!-- Applications and their entry points -->
+  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(188 46)" stroke="#3659c6">
+      <path d="M0-17 22 0 0 17-22 0Z M-22 0h44M0-17v34"/>
+      <g fill="#eef4ff">
+        <circle cy="-17" r="6"/><circle cx="22" r="6"/>
+        <circle cy="17" r="6"/><circle cx="-22" r="6"/>
+      </g>
+    </g>
+    <g transform="translate(540 46)" stroke="#087d86">
+      <rect x="-33" y="-19" width="12" height="38" rx="3"/>
+      <rect x="21" y="-19" width="12" height="38" rx="3"/>
+      <path d="M-12-7H12l-6-6M12 7H-12l6 6"/>
+    </g>
+    <path transform="translate(892 46)" stroke="#6547b7" d="M-14-14-29 0l15 14M14-14 29 0 14 14M6-20-6 20"/>
+    <path stroke="#718dab" stroke-width="2.5" d="M188 150v25m-7-7 7 7 7-7M540 150v25m-7-7 7 7 7-7M892 150v25m-7-7 7 7 7-7"/>
+  </g>
+  <g class="task">
+    <text x="188" y="102">Training and inference</text>
+    <text x="540" y="102">KV cache transfer</text>
+    <text x="892" y="102">Fused kernels</text>
+  </g>
+  <g class="entry">
+    <text x="188" y="131">PyTorch · PaddlePaddle</text>
+    <text x="540" y="131">Direct API · NIXL</text>
+    <text x="892" y="131">FlagTree · Triton</text>
+  </g>
+
+  <!-- Three communication interfaces, one shared platform layer -->
+  <rect x="12" y="190" width="1056" height="86" rx="12" fill="url(#band)"/>
+  <path d="M364 211v44M716 211v44" stroke="#7798c8" stroke-width="1.5"/>
+  <g class="module">
+    <text x="188" y="242">Collective</text>
+    <text x="540" y="242">P2P Engine</text>
+    <text x="892" y="242">Device API &amp; TLE</text>
+  </g>
+  <path d="M188 276v24h704v-24M540 276v40" fill="none" stroke="#718dab" stroke-width="2"/>
+  <circle cx="540" cy="300" r="4" fill="#426da6"/>
+  <text x="540" y="349" class="task">FlagCX across AI accelerators</text>
+</svg>
