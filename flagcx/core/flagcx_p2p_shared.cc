@@ -519,7 +519,7 @@ struct FlagcxP2pWorkerState {
 
   // Called with mutex held. Use the same lock order as finishP2pWorker.
   // Delegated transfers remain outstanding until their owner retires them.
-  std::shared_ptr<FlagcxP2pXferRecord> claimNext() {
+  std::shared_ptr<FlagcxP2pXferRecord> claimNext(uint64_t &pollEpoch) {
     using Owner = FlagcxP2pXferRecord::Owner;
     for (size_t i = 0; i < active.size(); ++i) {
       if (cursor >= active.size())
@@ -530,6 +530,10 @@ struct FlagcxP2pWorkerState {
            record->owner == Owner::workerHandoff) &&
           !record->done.load()) {
         record->owner = Owner::worker;
+        // Zero disables extra polls. Enqueue increments the epoch before
+        // the first claim and invalidates this snapshot if more work arrives.
+        if (active.size() == 1 && record->waiters == 0)
+          pollEpoch = enqueueEpoch.load(std::memory_order_relaxed);
         return record;
       }
     }
@@ -2194,7 +2198,8 @@ static bool progressIpcTransfer(FlagcxP2pXferRecord &record,
 // callers can take over IPC records after a query failure.
 static bool
 progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
-                  bool *madeProgress, flagcxP2pIpcWait *wait) {
+                  bool *madeProgress, flagcxP2pIpcWait *wait,
+                  uint64_t pollEpoch = 0) {
   FlagcxP2pXfer &xfer = record->xfer;
   flagcxResult_t terminalResult = flagcxSuccess;
   bool terminal = false;
@@ -2202,21 +2207,41 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     terminal = progressIpcTransfer(*record, wait);
   } else {
     if (xfer.netPhase == FLAGCX_P2P_DATA_PENDING) {
+      auto *conn = xfer.conn;
+      auto *worker = conn->worker;
       auto &transfer = xfer.net->transfer;
-      if (!xfer.conn->worker->accepting() &&
-          transfer.terminalResult == flagcxSuccess)
+      if (!worker->accepting() && transfer.terminalResult == flagcxSuccess)
         flagcxP2pTransferStopPosting(&transfer);
       const uint32_t submitted = transfer.submitted;
       const uint32_t completed = transfer.completed;
       struct flagcxP2pTransferStatus status = {};
-      const flagcxResult_t progress =
-          flagcxP2pTransferProgress(&transfer, &status);
+      flagcxResult_t progress = flagcxP2pTransferProgress(&transfer, &status);
+      // Keep ownership briefly for a lone, accepted IBRC request. A queued
+      // post under backpressure must return to the normal scheduling loop.
+      if (pollEpoch && status.inFlight && status.requested == 1 &&
+          !conn->engine->isBarex &&
+          record->progressError.load() == flagcxSuccess) {
+        constexpr unsigned kMaxPollRounds = 8;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds(5);
+        // The first pass polled once only if this slice was already posted.
+        for (unsigned polls = submitted; polls < kMaxPollRounds; ++polls) {
+          if (progress != flagcxSuccess || status.result != flagcxSuccess ||
+              !status.inFlight || !worker->accepting() ||
+              conn->transfers.isDraining() ||
+              conn->engine->transfers.isDraining() ||
+              worker->enqueueEpoch.load(std::memory_order_acquire) !=
+                  pollEpoch ||
+              std::chrono::steady_clock::now() >= deadline)
+            break;
+          progress = flagcxP2pTransferProgress(&transfer, &status);
+        }
+      }
       *madeProgress =
           status.submitted != submitted || status.completed != completed;
 #ifdef USE_ACCL_BAREX
       // A synchronous caller must be able to finish before Destroy. Both
       // Drain and Destroy allow retirement once submitters have published.
-      auto *conn = xfer.conn;
       if (conn->engine->isBarex && (status.inFlight || *madeProgress) &&
           (conn->transfers.isDraining() ||
            conn->engine->transfers.isDraining())) {
@@ -2358,10 +2383,11 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
                                         bool *madeProgress, bool *outstanding) {
   FlagcxP2pWorkerState *worker = static_cast<FlagcxP2pWorkerState *>(opaque);
   *madeProgress = false;
+  uint64_t pollEpoch = 0;
   std::shared_ptr<FlagcxP2pXferRecord> record;
   {
     std::unique_lock<std::mutex> lock(worker->mutex);
-    record = worker->claimNext();
+    record = worker->claimNext(pollEpoch);
     // A serial caller often submits again just after observing completion.
     // Spin once without contending for the queue lock. An active record
     // owned by a waiter or IPC retirement still needs the normal handoff.
@@ -2386,7 +2412,7 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
       lock.lock();
       // Recheck under the lock. On timeout let the pool observe stop before
       // entering the condition wait on the next pass.
-      record = worker->claimNext();
+      record = worker->claimNext(pollEpoch);
     } else if (!record && (!stopping || !worker->active.empty())) {
       // Wait only if no transfer is pollable. Bound the wait so the pool
       // also observes stop requests that race with entering the wait.
@@ -2399,7 +2425,7 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
       }
       (void)pthread_cond_timedwait(&worker->cond, worker->mutex.native_handle(),
                                    &deadline);
-      record = worker->claimNext();
+      record = worker->claimNext(pollEpoch);
     }
     *outstanding = !worker->active.empty();
   }
@@ -2408,7 +2434,8 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
 
   using Owner = FlagcxP2pXferRecord::Owner;
   try {
-    if (progressP2pRecord(record, madeProgress, nullptr)) {
+    if (progressP2pRecord(record, madeProgress, nullptr,
+                          stopping ? 0 : pollEpoch)) {
       worker->recentlyCompleted = record->xfer.kind == FLAGCX_P2P_XFER_NET;
       return flagcxSuccess;
     }
