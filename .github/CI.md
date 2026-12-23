@@ -277,7 +277,14 @@ This standalone process replaces runner callbacks with test doubles and
 calls the public APIs with synthetic communicators. It checks selection
 and fallback rules without performing device communication.
 
-Plan version 7 requires a unique plan ID and a timeout policy. Each sample
+Plan version 8 binds the plan ID to its timeout policy, entry point
+(`direct`, `docker` or standalone `modes`) and container attempt. Regenerate
+older plans in a fresh log directory. Standalone mode tests cannot supply
+the Actions workload outcome. Samples and PASS records reject old dispatch
+probe fields, including `actual`. Coverage counts must be nonnegative
+integers, with absent zero counters allowed.
+
+Each sample
 describes the benchmark's logical payload and iteration count. SendRecv
 reports GroupStart, Send, Recv and GroupEnd using one timing measurement.
 For AlltoAllv the benchmark records all four send and receive counts and
@@ -326,14 +333,16 @@ Regular Perf jobs publish the resolved runner IP and its source before
 starting the workload. Docker jobs resolve the address on the host,
 KunlunXin resolves it after entering the host network, and Enflame uses
 a configured address, the runner mapping or an IP-valued runner name.
-The final validator consumes these step outputs and rejects a missing or
-mismatched address before recovering any results. It runs after workload
+An Enflame runner with a nonempty name and no address mapping reports
+`unknown` with source `runner-name-only`. In that case Actions checks the
+runner name against the plan. Invalid configured addresses still fail.
+The final validator requires the published address and checks it against the plan. It runs after workload
 failures only when checkout and HEAD verification both succeeded. Log upload
 remains unconditional. Local runs validate the address before creating
 the platform directory. If resolution fails, correct the address and retry
 with the same log root. An existing plan is never overwritten.
 
-Plan format v7 includes a fresh 128-bit `nonce` on every initialization,
+Plan format v8 includes a fresh 128-bit `nonce` on every initialization,
 including local runs. The `plan_id` is the SHA-256 digest of the complete
 plan excluding `plan_id` itself, serialized as compact JSON with sorted keys.
 This binds evidence to the checkout, workflow run and attempt, host,
@@ -341,7 +350,7 @@ inventory and time limits. The driver and final validator recompute it.
 Older formats require a fresh run. This check detects accidental reuse of
 artifacts and provides no authentication against deliberate rewriting.
 
-Evidence format v2 adds an `invocation_id` for each planned operation.
+Evidence format v3 includes an `invocation_id` for each planned operation.
 It is the SHA-256 digest of a compact, sorted JSON object containing
 `plan_id`, `platform` and `key`. The key includes the mode, variant and
 operation. The driver passes `FLAGCX_CI_PERF_PLAN_ID`,
@@ -365,13 +374,15 @@ The validator rejects unplanned operation directories, even if empty or
 left behind by an interrupted launch. Every `result.json` must be in a
 planned operation directory.
 
-The launcher and final job validator use `perf_evidence.py` to check the
-command, attempt logs and rank samples independently. A passing case
+The launcher checks attempt logs and rank samples against the in-memory
+launch. The final validator also checks the saved command and launch record. A passing case
 requires the following evidence.
 
 - A `PASS` record must match the planned key, runner IP and runner
   (both `expected` and `configured_runner`). It requires an integer exit code of zero,
   an empty `reason`, and an absent or boolean-false `recovered` field.
+  Passing records must omit `watchdog_scope`, `budget_checked_at` and
+  `truncated_rank_reports`, even when the value would be null.
   The launcher checks the candidate record and all evidence before saving
   the successful result. The final gate repeats these checks and compares
   `last_stage` and integer `last_bytes` with the final stage in `attempt-1.log`.
@@ -399,60 +410,21 @@ contain only `result.json`. The allowed fields are the evidence version,
 plan ID, invocation ID, planned key, runner IP, expected runner, status
 and reason. Missing exceptions fail the gate.
 
-When an executable case lacks a final result, validation always fails.
-The validator saves a diagnostic result marked `recovered=true` when the
-available evidence can be attributed to the planned operation. A conflicting
-plan or invocation ID prevents recovery and leaves the files intact.
-An unconfirmed launch with only arguments or no evidence is `NOT_RUN`.
-An interrupted launcher, partial rank reports or even complete reports
-without a final result yield `FAIL`. The last observed phase, byte count
-and ranks with report files are retained when available.
+The platform and final summaries show passed / required counts and separate
+exclusions. The final summary lists the Ascend forced-net and KunlunXin
+documented sweeps under Extras. A fully blocked mode reads `BLOCKED`.
 
-During recovery and saved timeout validation, a rank report can end with
-an incomplete JSON object without a newline. The validator checks every
-complete record and the visible prefix of the final record's IDs. It leaves
-the raw file intact and reports the rank, line number and count of complete
-records in `truncated_rank_reports`. This allows independent watchdog evidence
-to establish `TIMEOUT`. A malformed interior line, a terminated invalid line
-or conflicting IDs prevent recovery. A truncated sample can never pass.
+Only the driver writes operation results. A missing `result.json` fails the
+gate as `INCOMPLETE` even if all four rank reports are present. The summary
+includes available stage, byte count and report file diagnostics. Raw files
+remain intact. The validator does not reconstruct outcomes from partial
+rank data or attribute a platform timeout to an individual operation.
 
-For a pass or a confirmed MPI timeout, the recorded launcher start must
-precede the effective MPI expiry, including all active budget limits.
-The parent records the start after process creation, so the wrapper may
-already have checked its budget by then. An interrupted attempt can
-retain partial measurement logs for diagnostics.
-
-If a cumulative deadline expires after the driver's preflight and before MPI
-starts, the regular Perf wrapper atomically writes `budget-exhausted-1.log`.
-For this case, the driver records `NOT_RUN` when the wrapper returns 124 and the
-marker matches both IDs, platform, key, launch deadlines, check time and limiting
-budget, with no evidence of MPI execution. A recovered marker does not
-imply an observed exit code. A benchmark returning 124 or 137 on its own
-is a failure. Both `NOT_RUN` and `FAIL` block the gate.
-
-For both saved and recovered `TIMEOUT` results, the validator requires a
-watchdog signal log and the wrapper's `timeout-expired-1.log` confirmation
-after the watchdog exits with 124 or 137. The MPI confirmation must match
-`timeout.log` and the plan and launch settings. If the scope, logs or
-deadline details disagree, the gate reports a validation error and
-preserves the original result. A manual cancellation can also produce a signal log.
-An outer workload or container timeout applies only to the active
-`[PERF START]` with matching plan and invocation IDs, key, IP and launch timestamp.
-The launch must fall between the watchdog check (inclusive) and expiry
-(exclusive). Both wrappers must match the launch's workload deadline.
-The perf wrapper also shares the suite deadline with MPI. A host suite
-deadline can apply only to the container, so the validator compares it
-when the launch includes a suite deadline. A workload or container can
-inherit a mode deadline before a mode starts. The outer watchdog uses that
-original deadline. The mode driver then caps the remaining time at the
-per-mode budget, which the validator enforces on MPI records. If outer evidence fails these
-checks, recovery uses confirmed MPI evidence or reports an interruption.
-Completed and subsequent cases retain their own outcomes.
-The summary and result record show which wrapper expired in
-`watchdog_scope` (`mpi`, `perf` or `container`) and which limit set its
-deadline in `timeout_source` (`invocation`, `mode`, `suite` or `workload`).
-For example, an outer container watchdog can expire on an inherited suite
-deadline. Recovery preserves both values.
+The driver records MPI `TIMEOUT` for exit 124 or 137 only with a matching
+watchdog signal and expiry marker. A confirmed budget expiry before MPI
+starts produces `NOT_RUN`. Standalone benchmark failures, including an
+unconfirmed exit 124 or 137, produce `FAIL`. Each of these outcomes blocks
+the gate. Mode, workload and container timeouts fail the platform separately.
 
 Sample byte sizes describe the logical benchmark payload.
 Input and output bytes describe each rank's buffers per call, including the
@@ -474,8 +446,9 @@ resolves it inside the host network namespace. For Enflame's bridge-network
 job container inject the host address as `FLAGCX_CI_RUNNER_IP` through the
 runner setup, or configure the Actions variable `FLAGCX_RUNNER_IPS` as a JSON
 object mapping runner names to their host IPs. The injected address takes
-precedence over the map. Missing host identity,
-missing rank reports, invalid results, unexpected skips, timeouts and
+precedence over the map. A dynamic Enflame runner without a mapping uses
+its runner name only. The container IP is never presented as the host IP.
+Missing rank reports, invalid results, unexpected skips, timeouts and
 unstarted operations fail validation.
 
 For local `run_hardware_container.sh <platform> perf` runs without a log
@@ -483,7 +456,12 @@ override, the wrapper prints a fresh directory under
 `${RUNNER_TEMP:-/tmp}/flagcx-ci-attempts` for each invocation. Explicit
 `FLAGCX_CI_LOG_DIR` paths are preserved. The planner rejects an existing
 `perf/<platform>` directory to keep previous evidence intact.
-For a manual run use the platform
+For direct and managed Docker workloads, validation requires a matching
+`perf/<platform>/workload.json`. The launcher publishes it atomically after
+the outer watchdog confirms cleanup and log draining and the wrapper exits.
+A running, cancelled or failed workload cannot pass validation, even when
+all operations have written PASS. The Docker host receipt and Actions step
+outcome are checked separately. For a manual run use the platform
 environment in its CI image, set a fresh `FLAGCX_CI_LOG_DIR`, then run
 
 ```bash
@@ -520,9 +498,15 @@ the required XML records even when GTEST_FILTER excludes some cases.
 The MPI wrapper creates a separate `results.*/attempt-N/` directory
 before each launch of a required runner lifecycle or experimental test.
 Only the last attempt's rank reports count, even when it produces no XML.
+The wrapper holds suite readiness through validation and retry reporting.
+Both steps use the final MPI attempt's remaining budget. Each rank must
+produce one regular XML file. The checker rejects links and special files.
 The console and Step Summary report a successful retry only after the MPI
 command succeeds, all required rank reports pass validation and their file
 permissions are set for upload. Earlier attempts remain available in the logs.
+If log draining exhausts the validation budget, the wrapper uses the
+remaining cleanup time to publish file permissions. Validation still
+times out and the attempt cannot pass.
 Both `run_gtest_rank_xml.sh` and `check_required_gtests.py` are shared CI
 paths. Changing either helper selects all enabled platforms under default
 L2 routing. Experimental runs contribute no regular host API coverage.
@@ -542,14 +526,44 @@ Ordinary unit tests have a 45-minute workload and a 50-minute job limit.
 Coverage, Torch and experimental perf use 60 and 65 minutes respectively.
 Regular perf uses 130 and 140 minutes, increased to 155 and 165 minutes for
 Ascend and KunlunXin to cover the extra variant. Each variant has its own
-25-minute budget. Nested deadlines can only shorten a workload. The remaining
-job time covers cleanup and artifact upload.
-Image pulls retain their existing three attempts.
+25-minute budget. A dedicated supervisor owns the mode driver through
+plan loading, MPI execution, validation and summary publication. On Linux,
+each mode and invocation supervisor has a separate cleanup guard. Both
+processes act as child subreapers. If a supervisor dies, the guard adopts
+and terminates surviving local workers, including detached ranks. If the
+guard dies, Linux signals the supervisor to cancel its command. Losing
+supervision after launch permission stops scheduling with exit 125 even
+when the fallback finishes cleanup. If a driver
+or launcher dies, its surviving local descendants are adopted and reaped
+even when they started their own process groups or sessions. The next mode
+requires confirmed cleanup. If supervision is lost after launch permission,
+the wrapper attempts to save `cleanup-failed` for diagnostics. The Perf driver
+requires a completion message over a private pipe and stops with exit 125 if
+that message is missing, even when logs cannot be written.
+The unit suite holds a private readiness file across all phases, including
+PPU overrides and XML checks. Each wrapper consumes it before authorizing a
+launch and restores it after confirmed cleanup. Missing readiness prevents
+subsequent phases and Ascend diagnostic replay. Cancellation propagates
+as 130 or 143. A command returning 125 or 143 on its own retains the normal
+failure policy of its caller. On non-Linux
+development hosts, cleanup covers the dedicated workload process group.
+Failure diagnostics use the same supervisor, so cancellation and timeout
+also stop workers that outlive the diagnostic shell. If the supervisor
+pipe closes early, cleanup starts immediately within the configured grace.
+A late mode fails the platform even if every operation has already written a
+passing result. The platform validator includes `mode-timeouts.log` in its
+failure summary. The same rule applies if control pipe setup exhausts the
+mode budget before the driver starts. Later variants can still run while the enclosing budgets
+allow it. Nested deadlines can only shorten a workload. The remaining job
+time covers cleanup and artifact upload.
+Image pulls retain their existing three attempts. If cancellation escalates
+to KILL, the launcher terminates the GNU timeout process group so that a
+Docker client ignoring TERM cannot outlive the watchdog.
 
 Regular perf records `timeout_policy` in seconds in the plan. Both the
 launcher and final validator resolve the policy from `timeouts.sh` and
 the job environment. The default MPI limit is 15 minutes. The MPI and
-workload watchdogs each allow 30 seconds between TERM and KILL.
+workload watchdogs each allow 30 seconds for termination and cleanup.
 Overrides use `FLAGCX_CI_PERF_TIMEOUT`, `FLAGCX_CI_PERF_MODE_BUDGET`,
 `FLAGCX_CI_WORKLOAD_TIMEOUT`, `FLAGCX_CI_MPI_KILL_AFTER` and
 `FLAGCX_CI_TEST_KILL_AFTER`. Equivalent duration units are accepted.
@@ -557,44 +571,90 @@ Each MPI expiry marker must match the invocation's timeout log.
 
 When copying `run_with_timeout.sh` into a test workspace, keep
 `timeouts.sh` and `timeout_helper.py` in the same directory. The Python
-helper monitors the watchdog log, launches GNU timeout and identifies
-process groups for cancellation.
+helper owns the timer and the command. GNU timeout bounds shell cleanup waits.
 
-Each attempt prepares its logs and waits for the monitor to open the
-watchdog log. After parsing the limits and preparing the pipes, the launcher
-samples the wall and monotonic clocks together immediately before executing
-GNU timeout. The monitor and evidence use that same sample. If the budget
-has expired, the wrapper discards the unlaunched attempt logs and
-returns 124 without advancing the retry directory. For regular MPI perf, the attempt directory
-then contains only `budget-exhausted-N.log` so live reporting and recovery
-both classify the operation as `NOT_RUN`.
+Regular Perf clears `FLAGCX_COMM_ID` before MPI and again at rank startup
+to prevent a foreign bootstrap endpoint from overriding the local job.
+Host address resolution and plan generation share the workload deadline.
+Setup commands use one absolute deadline for the readiness handshake,
+execution and reading the response through EOF. An inherited pipe held open
+past the deadline causes the launcher to discard the response and stop the
+setup process group. Only successful commands publish their captured output.
+The shell bounds setup through log creation, FIFO setup, retry directory selection and
+command startup by the invocation limit and the earliest inherited deadline.
+Mode and command supervisors install signal handlers and establish process
+ownership before reporting readiness. The shell bounds this wait and grants
+permission over a private pipe. Publishing an isolated attempt, removing FIFO
+paths and consuming readiness and launch markers share this startup deadline.
+The shell checks it immediately before permission and the supervisor checks
+again after receiving permission. Confirmed startup expiry returns 124 without
+retry or an MPI expiry marker. Rollback uses the remaining cleanup grace to
+restore the previous attempt selection. Unconfirmed rollback
+returns 125 and withholds the completion acknowledgement. The command
+supervisor samples the wall and monotonic clocks and reports the sample
+once the command has started. The timer and evidence
+use the same sample. A missing sample after permission leaves launch uncertain
+and stops scheduling. Confirmed budget exhaustion before launch
+preserves the previous attempt selection. Regular MPI perf records this case
+in `budget-exhausted-N.log`. If directory setup times out, the marker
+lives at the operation root. A missing post-permission sample stops the platform.
 
-Regular MPI perf rejects artifacts from additional attempts during both
-validation and recovery. A reserved, empty attempt log can accompany an
-independently confirmed outer timeout. A successful result or an MPI timeout
-requires the matching invocation header.
+Regular MPI perf uses one attempt directory per operation. The checker
+rejects extra attempt directories and retry logs inside the attempt directory.
+Loose log files at the operation root do not count as additional attempts.
+A successful result or an MPI timeout requires the matching invocation header.
 
-Invocation logs report the effective timeout and its limiting source:
-`invocation`, `mode`, `suite`, or `workload`. Each attempt saves the local GNU
-watchdog output in `watchdog-attempt-N.log`. The wrapper writes
-`timeout-expired-N.log` only for exit 124 or 137 when it first observes TERM
-from this watchdog at or after the effective deadline on a monotonic clock.
-An earlier forwarded TERM remains unconfirmed even if KILL arrives after the
-deadline. Regular perf reports such interruptions as failures both live and
-during recovery. Unit jobs upload the existing attempt, watchdog, suite, and
-stack logs even when tests fail.
+Invocation logs report the effective timeout and identify the limiting
+source as `invocation`, `mode`, `suite`, or `workload`. Each attempt saves its
+watchdog output separately in `watchdog-attempt-N.log`. The timer owner
+checks for a completed command before declaring local expiry. A completed
+command retains its exit code even when the wait returns after the deadline.
+The supervisor reports the start of cleanup, then the cause and exit status
+after reaping. Reaping, supervisor exit, sampler shutdown and log draining
+share a single grace period. An external INT or TERM returns 130 or 143 and
+prevents retry even when the command handles the signal and exits successfully.
+If cancellation arrives during timeout cleanup, the log retains the initial
+expiry and command status. After confirmed cleanup the first cancellation
+determines the exit status. The wrapper writes
+`timeout-expired-N.log` only for exit 124 or 137 with confirmed local
+expiry and no observed early completion. A forwarded TERM remains
+unconfirmed even if KILL arrives after the deadline. Regular perf reports
+such interruptions as failures. Unit jobs
+upload attempt, watchdog, suite and stack logs even when tests fail.
+
+During termination, the supervisor sends TERM and CONT to foreground workers
+even if their launcher is waiting to run a shell trap. Nested supervisors
+manage their own workers within the enclosing cleanup deadline.
+On Linux, cancellation sends TERM and CONT to the authorized guard so
+that even a stopped guard can forward the request to the timer.
+The guard receives monotonic deadlines over a private pipe. If
+the timer stops responding, the guard kills it and reaps adopted workers,
+including detached ranks, within the original grace period. Marker writes
+open their targets inside a bounded process. Missing cleanup confirmation
+prevents retry, even if the diagnostic marker could not be written.
 
 The host container launcher, MPI XML checks and failure diagnostics forward
-cancellation to their active child and wait for it before cleanup. The parent
+cancellation to their active child. The parent sends TERM and CONT, bounds
+the wait, and escalates to KILL with time reserved to reap the child. It
 preserves the first cancellation status (130 for INT, 143 for TERM). Failure
-diagnostics share the remaining cumulative budgets. If another process keeps
-stdout open after the command exits, the wrapper bounds log draining by the
-kill grace period. An incomplete log prevents success and retry, preserves
-an existing command failure, and cannot establish watchdog expiry.
+diagnostics share the remaining cumulative budgets. Stack sampling uses
+the supervisor PID only to discover descendants and excludes nested timeout
+helpers. The supervisor reserves part of the kill grace period for reaping
+and log draining. The wrapper closes its log writer before waiting
+for tee. A log drain failure prevents success and retry while preserving
+an existing command failure. A unit suite withholds its readiness marker
+through retries and log draining. After cancellation a missing readiness
+marker stops later phases even if the cancellation marker could not be
+written. The suite keeps this state through supplemental tests and Ascend
+crash diagnostics. A cancelled or unconfirmed replay stops subsequent
+replays. An ordinary replay failure still allows further diagnostics.
+Unit suites also wait for both transcript writers after collecting coverage. Watchdog expiry requires independent confirmation.
 
 A manual invocation may set `FLAGCX_CI_TEST_MAX_ATTEMPTS=2` to retry a test once.
 Cancellation and missing/non-executable commands do not retry. Recovered tests
-emit a flaky warning and Step Summary entry. The `attempts-*` artifacts preserve
+emit a flaky warning and Step Summary entry. Reporting uses the final attempt's
+remaining time, including when no XML validation is required. A report timeout
+returns 124 without another retry. The `attempts-*` artifacts preserve
 invocation logs for seven days, including tests in managed Docker containers.
 
 For manual regular Perf Docker runs with two attempts enabled, the host creates
@@ -602,11 +662,38 @@ For manual regular Perf Docker runs with two attempts enabled, the host creates
 the log root. Each container sees its own directory at `/ci-logs`. Each
 directory holds one container watchdog log (`attempt-1.log`), the workload
 logs and an independent `perf/<platform>/plan.json`. Both attempts share the
-original workload deadline. Keep `FLAGCX_CI_LOG_DIR` set to the original root
+original workload deadline. Before retrying, the host removes the first
+container or confirms its absence. A retry also requires a matching
+workload receipt confirming cleanup and the observed exit code. An intact
+`workload.pending` token with no plan proves that the container never
+entered the workload. The container consumes this token before starting
+the workload. A `cleanup-failed` marker always vetoes retry. Uncertain
+container state or missing handoff evidence prevents a retry.
+Keep `FLAGCX_CI_LOG_DIR` set to the original root
 when running `check_perf_results.py`. The validator reads `last-attempt` in
 `<platform>-perf-attempts/` and checks only that attempt. Missing or conflicting
-markers and incomplete final results fail validation. Use a fresh log root for
-each new invocation. Single-attempt runs retain their usual directory layout.
+markers and incomplete final results fail validation. An outer workload
+or container timeout, unconfirmed cleanup or an unsuccessful `perf_run`
+step fails the platform and suppresses coverage even after all operations pass.
+Initial container removal uses the remaining workload budget. Final cleanup
+and log handoff share a single kill grace period. On cancellation the host
+allows up to half this period for the child wrapper and reserves the rest
+for container removal and log handoff. For regular Perf the host spends at most
+half the remaining grace appending the summary, leaving time to record the
+host outcome even if the summary is blocked. A failed pre-retry cleanup
+cannot restart that grace period. Use a fresh log root for
+each new invocation. Retry preparation uses a private directory until the
+attempt logs are ready. Single-attempt runs retain their usual directory layout.
+
+For regular Perf managed by the host Docker launcher, keep
+`<platform>-perf-host` in the original log root when copying results.
+The launcher reserves it before starting a container and atomically records the
+final status after cleanup, log handoff and summary publication. The validator
+requires success for the selected attempt and the host run identifier bound
+into its plan, even when no Actions step outcome is available. Missing, pending
+or failed host results suppress coverage. Direct job-container workloads retain
+their own validation path. Ascend's optional post-run RDMA inventory can use
+only the time left after container removal and log handoff.
 
 After a host-managed workload container stops, the wrapper returns the log
 tree to the invoking runner's UID/GID so artifact upload and workspace cleanup

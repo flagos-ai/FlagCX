@@ -5,9 +5,11 @@ import json
 import math
 from pathlib import Path
 
-from perf_execution import check_single_attempt, parse_timeout, read_launch, stages
+from perf_execution import (attempt_directories, check_single_attempt, evidence_stat, parse_timeout,
+                            read_evidence, read_launch, stages)
 from perf_plan import MPI_EXPORTS, REDUCTIONS, benchmark_args, rank_options
 
+UNOBSERVED_FIELDS = {"actual", "runner", "hits", "args_observed", "args_mismatches", "transport"}
 FLAGCX_NOT_SUPPORTED = 9  # flagcxResult_t in flagcx/include/flagcx.h
 
 
@@ -37,7 +39,11 @@ def payload(api, size, rank, root):
 def valid_metrics(row, op):
     # The benchmark attaches the whole SendRecv timing to both calls and both group markers.
     elapsed, alg, bus = row["elapsed"], row["alg_bw"], row["bus_bw"]
-    if not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in (elapsed, alg, bus)):
+    try:
+        if not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in (elapsed, alg, bus)):
+            return False
+    except OverflowError:
+        # JSON integers can exceed the float range used by math.isfinite.
         return False
     factor = {"allreduce": 1.5, "broadcast": 1.0, "reduce": 1.0, "sendrecv": 1.0}.get(op, 0.75)
     return (math.isclose(alg, row["bytes"] / 1e9 / elapsed, rel_tol=1e-8)
@@ -73,7 +79,7 @@ def samples(folder, case, invocation):
         raise ValueError(f"{key}: expected four rank reports")
     for rank in range(4):
         rows = [json.loads(line) for line in
-                (folder / f"rank-{rank}.jsonl").read_text().splitlines()]
+                read_evidence(folder / f"rank-{rank}.jsonl").splitlines()]
         if Counter((r["bytes"], r["api"]) for r in rows) != expected:
             raise ValueError(f"{key}: rank {rank} incomplete or duplicate measurements")
         for row in rows:
@@ -101,7 +107,7 @@ def samples(folder, case, invocation):
                         "red_op": "sum" if op in REDUCTIONS else None, "peer": peer,
                         "iterations": case["iterations"], "root": case["root"],
                         "input_bytes": input_bytes, "output_bytes": output_bytes, "count": count}
-            if ({"runner", "hits", "args_observed", "args_mismatches", "transport"}.intersection(row)
+            if (UNOBSERVED_FIELDS.intersection(row)
                     or row["verified"] is not True or row["device_valid"] is not True
                     or any(k not in row or type(row[k]) is not type(v) or row[k] != v for k, v in required.items())
                     or not valid_metrics(row, op)):
@@ -117,7 +123,7 @@ def samples(folder, case, invocation):
 
 def validate_argv(folder, invocation, case):
     platform, key, plan_id = invocation
-    args = json.loads((folder / "argv.json").read_text())
+    args = json.loads(read_evidence(folder / "argv.json"))
     if (not isinstance(args, list) or not all(isinstance(arg, str) for arg in args)
             or len(args) < 9 or Path(args[0]).name != "run_mpi_with_timeout.sh"
             or args[1:4] != ["-np", "4", "--allow-run-as-root"]):
@@ -150,19 +156,19 @@ def validate_argv(folder, invocation, case):
 
 def validate_attempt_logs(folder, case, policy, deadlines, invocation, *, started_at=None):
     # Regular perf always sets FLAGCX_CI_TEST_MAX_ATTEMPTS=1.
-    attempts = [p for p in folder.iterdir() if p.is_dir()]
+    attempts = attempt_directories(folder)
     if len(attempts) != 1:
         raise ValueError(f"expected one attempt directory, found {len(attempts)}")
     attempt = attempts[0]
     check_single_attempt(attempt)
     if any(attempt.glob("budget-exhausted-*.log")):
         raise ValueError("unexpected budget exhaustion marker for successful invocation")
-    timeout = parse_timeout((attempt / "timeout.log").read_text(), policy, deadlines=deadlines,
+    timeout = parse_timeout(read_evidence(attempt / "timeout.log"), policy, deadlines=deadlines,
                             invocation=invocation, started_at=started_at)
     watchdog = attempt / "watchdog-attempt-1.log"
     if (attempt / "timeout-expired-1.log").exists():
         raise ValueError("unexpected timeout-expired-1.log for successful invocation")
-    if not watchdog.is_file() or watchdog.stat().st_size:
+    if not watchdog.is_file() or evidence_stat(watchdog).st_size:
         raise ValueError("missing or nonempty watchdog-attempt-1.log for successful invocation")
     measured = Counter()
     last_stage = None
@@ -175,10 +181,13 @@ def validate_attempt_logs(folder, case, policy, deadlines, invocation, *, starte
     return timeout, last_stage
 
 
-def validate_pass_evidence(folder, invocation, case, ip, policy):
-    """Read the same evidence independently at launch completion and at the final gate."""
-    launch = read_launch(folder, invocation, case, ip)
-    validate_argv(folder, invocation, case)
+def validate_pass_evidence(folder, invocation, case, ip, policy, *, launch=None):
+    """The gate also verifies the persisted command and launch against the plan."""
+    if (folder / "launch.pending").exists() or any(folder.glob("budget-exhausted-*.log")):
+        raise ValueError("pre-launch evidence conflicts with PASS")
+    if launch is None:
+        launch = read_launch(folder, invocation, case, ip)
+        validate_argv(folder, invocation, case)
     timeout, (phase, size) = validate_attempt_logs(
         folder, case, policy, launch["deadlines"], invocation, started_at=launch["started_at"])
     samples(folder, case, invocation)

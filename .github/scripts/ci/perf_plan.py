@@ -14,10 +14,10 @@ import subprocess
 import sys
 
 import ignore_test
-from perf_execution import Invocation, seconds
+from perf_execution import Invocation, check_evidence_directory, read_evidence, seconds
 
 
-PLAN_VERSION = 7
+PLAN_VERSION = 8
 PLATFORMS = ("cuda", "hygon", "metax", "iluvatar", "mthreads", "ppu",
              "ascend", "kunlunxin", "enflame")
 EXPERIMENTAL = {"cuda", "hygon", "metax", "mthreads", "ppu"}
@@ -138,6 +138,9 @@ def rank_options(platform, key, case, folder, plan_id):
         options.update(FLAGCX_CLUSTER_SPLIT_LIST="2", FLAGCX_MEM_ENABLE="1", FLAGCX_P2P_DISABLE="0")
     if platform in ("iluvatar", "hygon", "mthreads", "ppu", "enflame"):
         options["FLAGCX_VMM_ENABLE"] = "0"
+    if platform == "mthreads":
+        # Keep the platform's ordinary MR route even after MPI imports its environment.
+        options["FLAGCX_DMABUF_ENABLE"] = "0"
     if platform == "ppu":
         options["FLAGCX_IB_DISABLE"] = "0"
         if mode != "homo":
@@ -177,6 +180,9 @@ def valid_ip(value):
 def runner_ip(platform):
     # Enflame's job container uses a bridge. Never report its container IP.
     explicit = os.getenv("FLAGCX_CI_RUNNER_IP")
+    if (platform == "enflame" and explicit == "unknown" and os.getenv("RUNNER_NAME", "").strip()
+            and os.getenv("FLAGCX_CI_IP_SOURCE") == "runner-name-only"):
+        return explicit, "runner-name-only"
     if explicit:
         if not valid_ip(explicit):
             return "unknown", "invalid configured address"
@@ -189,6 +195,8 @@ def runner_ip(platform):
     name = os.getenv("RUNNER_NAME", "")
     if valid_ip(name):
         return name, "runner-name"
+    if platform == "enflame" and name.strip():
+        return "unknown", "runner-name-only"
     if platform != "enflame":
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -201,6 +209,8 @@ def runner_ip(platform):
 
 def resolve_valid_runner_address(platform):
     ip, source = runner_ip(platform)
+    if platform == "enflame" and (ip, source) == ("unknown", "runner-name-only"):
+        return ip, source
     if not valid_ip(ip) or any(c.isspace() for c in ip) or not re.fullmatch(r"[a-zA-Z0-9_-]+", source):
         raise ValueError(f"Cannot resolve perf runner IP for {platform}: {source}")
     return ip, source
@@ -212,6 +222,8 @@ def publish_runner_ip(platform):
         ip, source = resolve_valid_runner_address(platform)
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    if ip == "unknown":
+        print(f"[PERF] Enflame host IP unavailable, runner={os.environ['RUNNER_NAME']}", file=sys.stderr)
     # Publish before the build so validation after a workload failure uses the
     # original host address, even if it runs in a different network namespace.
     if os.getenv("GITHUB_OUTPUT"):
@@ -223,7 +235,7 @@ def publish_runner_ip(platform):
 def configured_runner_address(platform):
     # Never infer a missing Actions output from the validator's network.
     ip = os.getenv("FLAGCX_CI_RUNNER_IP")
-    if os.getenv("GITHUB_ACTIONS") == "true" and (not ip or not valid_ip(ip)):
+    if os.getenv("GITHUB_ACTIONS") == "true" and not ip:
         raise ValueError("missing or invalid expected runner_ip in CI")
     if ip or (platform == "enflame" and os.getenv("FLAGCX_CI_MAPPED_IP")):
         return resolve_valid_runner_address(platform)
@@ -233,7 +245,9 @@ def configured_runner_address(platform):
 def directory(platform, root=None):
     if root is None:
         root = Path(os.environ["FLAGCX_CI_LOG_DIR"])
-    return root / "perf" / platform
+    folder = root / "perf" / platform
+    check_evidence_directory(root, folder)
+    return folder
 
 
 def revision():
@@ -309,12 +323,21 @@ def validate_plan(platform, plan, cases):
         if key not in plan:
             raise ValueError(f"missing perf plan field {key}")
         _check_plan_field(key, value, plan[key])
+    entry = plan.get("entry")
+    if entry not in ("modes", "direct", "docker") or (entry == "docker") != bool(plan.get("host_run")):
+        raise ValueError("invalid perf launch entry")
+    if plan.get("container_attempt") not in (("single", "1", "2") if entry == "docker" else ("single",)):
+        raise ValueError("invalid container attempt")
     validate_timeout_policy(platform, plan)
     if not isinstance(plan.get("runner_name"), str):
         raise ValueError("missing runner name")
-    if not isinstance(plan.get("runner_ip"), str) or not valid_ip(plan["runner_ip"]):
-        raise ValueError("missing or invalid runner_ip in perf plan")
     address = configured_runner_address(platform)
+    if (platform == "enflame" and plan.get("runner_ip") == "unknown"
+            and plan.get("ip_source") == "runner-name-only" and plan["runner_name"].strip()):
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            _check_plan_field("runner_name", os.getenv("RUNNER_NAME"), plan["runner_name"])
+    elif not isinstance(plan.get("runner_ip"), str) or not valid_ip(plan["runner_ip"]):
+        raise ValueError("missing or invalid runner_ip in perf plan")
     if address is not None:
         _check_plan_field("runner_ip", address[0], plan["runner_ip"])
     if os.getenv("FLAGCX_CI_IP_SOURCE"):
@@ -328,7 +351,7 @@ def load_verified_plan(platform, *, root=None):
     """Read a fresh snapshot before each mode and again at the final gate."""
     if platform not in PLATFORMS:
         raise ValueError(f"unknown perf platform {platform}")
-    plan = json.loads((directory(platform, root) / "plan.json").read_text())
+    plan = json.loads(read_evidence(directory(platform, root) / "plan.json"))
     try:
         config = ignore_test.config(platform)
     except SystemExit as error:
@@ -339,7 +362,7 @@ def load_verified_plan(platform, *, root=None):
     return plan
 
 
-def initialize(platform):
+def initialize(platform, *, workload=False):
     provenance = revision()
     cases = inventory(platform, ignore_test.config(platform))
     ip, source = configured_runner_address(platform) or resolve_valid_runner_address(platform)
@@ -348,15 +371,71 @@ def initialize(platform):
         "runner_ip": ip, "ip_source": source, "runner_name": os.getenv("RUNNER_NAME", socket.gethostname()),
         "timeout_policy": timeout_policy(platform), **provenance,
     }
+    plan.update(entry="direct" if workload else "modes", container_attempt="single")
+    if os.getenv("FLAGCX_CI_PERF_HOST_RUN"):
+        plan.update(entry="docker", host_run=os.environ["FLAGCX_CI_PERF_HOST_RUN"],
+                    container_attempt=os.getenv("FLAGCX_CI_PERF_ATTEMPT", "single"))
     plan["plan_id"] = calculate_plan_id(plan)
     folder = directory(platform)
     folder.mkdir(parents=True, exist_ok=False)
     write_json(folder / "plan.json", plan)
-    print(f"[PERF PLAN] {platform} runner_ip={ip} source={source} cases={len(cases)} plan_id={plan['plan_id']}")
+    print(f"[PERF PLAN] {platform} runner_ip={ip} source={source} cases={len(cases)} plan_id={plan['plan_id']}",
+          file=sys.stderr if workload else sys.stdout)
+    return plan["plan_id"]
+
+
+def workload_result(plan, status):
+    result = {key: plan[key] for key in ("platform", "plan_id", "run_id", "attempt", "container_attempt")}
+    return dict(result, exit=status, cleanup_confirmed=True, cause="complete" if not status else "failed")
+
+
+def finish_workload(platform, plan_id, status):
+    folder = directory(platform)
+    ack = folder / "workload.tmp"
+    if not ack.is_file() or ack.is_symlink() or read_evidence(ack) != f"{plan_id} {status}\n":
+        raise ValueError("missing or mismatched workload cleanup acknowledgement")
+    plan = load_verified_plan(platform)
+    _check_plan_field("plan_id", plan_id, plan["plan_id"])
+    # write_json replaces the private acknowledgement with the final record.
+    write_json(folder / "workload.json", workload_result(plan, status))
+
+
+def check_workload(folder, plan, status):
+    path = folder / "workload.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing workload completion")
+    actual = json.loads(read_evidence(path))
+    _check_plan_field("workload", workload_result(plan, status), actual)
+
+
+def check_retry(platform, status):
+    root = Path(os.environ["FLAGCX_CI_LOG_DIR"])
+    folder = directory(platform)
+    token = os.environ["FLAGCX_CI_PERF_HOST_RUN"]
+    pending = root / "workload.pending"
+    if pending.is_file() and not pending.is_symlink() and not folder.exists() and not folder.is_symlink():
+        # The container must consume this token before entering the workload.
+        _check_plan_field("pending", token, read_evidence(pending).strip())
+        return
+    plan = load_verified_plan(platform)
+    if (plan.get("host_run") != token or plan["container_attempt"] != "1"
+            or pending.exists() or pending.is_symlink()):
+        raise ValueError("wrong workload attempt")
+    check_workload(folder, plan, status)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--groups":
+    if sys.argv[1] == "--workload":
+        print(initialize(sys.argv[2], workload=True))
+    elif sys.argv[1] in ("--finish", "--check-retry"):
+        try:
+            if sys.argv[1] == "--finish":
+                finish_workload(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+            else:
+                check_retry(sys.argv[2], int(sys.argv[3]))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            sys.exit(f"Perf workload handoff failed: {error}")
+    elif sys.argv[1] == "--groups":
         for mode, variant, _ in execution_groups(sys.argv[2]):
             print(mode, variant)
     elif sys.argv[1] == "--runner-ip":

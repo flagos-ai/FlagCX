@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,11 @@ root = pathlib.Path(os.environ['FAKE_ROOT'])
 command = pathlib.Path(sys.argv[0]).name
 with (root / 'calls.jsonl').open('a') as log:
     log.write(json.dumps([command, *sys.argv[1:]]) + '\\n')
+if command == 'docker' and os.getenv('STALL_CLEANUP'):
+    stage = 'after' if (root / 'workload-started').exists() else 'before'
+    if ((sys.argv[1:3] == ['container', 'rm'] and os.getenv('STALL_CLEANUP') == stage)
+            or (sys.argv[1] == 'run' and os.getenv('STALL_CLEANUP') == 'owner')):
+        time.sleep(12)
 if command == 'sleep':
     if os.environ.get('CANCEL_STAGE') == 'backoff':
         os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']), signal.SIGINT)
@@ -30,7 +36,10 @@ if command == 'sleep':
     sys.exit(0)
 if command == 'timeout':
     arguments = sys.argv[1:]
-    if arguments[-3:-1] == ['docker', 'pull']:
+    if (os.getenv('DELAY_RETRY_MARKER') and 'bash' in arguments
+            and any(a.endswith('/cleanup-deadline') for a in arguments)):
+        time.sleep(0.3)
+    if arguments[-3:-1] == ['docker', 'pull'] and not os.getenv('PULL_PID'):
         docker = pathlib.Path(sys.argv[0]).with_name('docker')
         result = subprocess.run([str(docker), *arguments[-2:]])
         if os.environ.get('CANCEL_STAGE') == 'pull':
@@ -50,6 +59,11 @@ if command == 'id':
     print(os.environ['LOG_TEST_UID' if sys.argv[1] == '-u' else 'LOG_TEST_GID'])
     sys.exit(0)
 if sys.argv[1] == 'pull':
+    if os.getenv('PULL_PID'):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pathlib.Path(os.environ['PULL_PID']).write_text(str(os.getpid()))
+        os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']), signal.SIGTERM)
+        time.sleep(8)
     counter = root / 'pull-count'
     attempt = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(attempt + 1))
@@ -70,8 +84,19 @@ elif sys.argv[1:3] == ['container', 'run']:
         logs = pathlib.Path(os.environ['FLAGCX_CI_LOG_DIR'])
         first = logs.name == 'attempt-1'
         failure = os.environ['TEST_FIRST_FAILURE']
+        if first and failure in ('cleanup', 'ordinary125'):
+            if failure == 'cleanup':
+                marker = logs / 'perf/cuda/homo/default/allgather/attempt/cleanup-failed'
+                marker.parent.mkdir(parents=True)
+                marker.touch()
+            sys.exit(125)
         if first and failure == 'before':
             sys.exit(17)
+        if 'FLAGCX_CI_PERF_ATTEMPT' in os.environ:
+            (logs / 'workload.pending').unlink()
+        if first and failure == 'log-drain':
+            os.environ['PATH'] = os.environ['GITHUB_WORKSPACE'] + os.pathsep + os.environ['PATH']
+            os.execvp('bash', ['bash', os.environ['TEST_WORKLOAD'], 'cuda', 'perf', '', ''])
         status = subprocess.call(command)
         if status:
             sys.exit(status)
@@ -79,7 +104,32 @@ elif sys.argv[1:3] == ['container', 'run']:
             report = logs / 'perf/cuda/homo/default/allgather/rank-0.jsonl'
             report.parent.mkdir(parents=True)
             report.write_text('partial')
-        sys.exit(17 if first and failure else int(os.environ['WORKLOAD_STATUS']))
+        status = 17 if first and failure else int(os.environ['WORKLOAD_STATUS'])
+        if first and failure == 'unconfirmed':
+            # The inner wrapper could not publish cleanup-failed.
+            sys.exit(125)
+        if first and failure == 'missing':
+            sys.exit(status)
+        folder = logs / 'perf/cuda'
+        plan_id = json.loads((folder / 'plan.json').read_text())['plan_id']
+        (folder / 'workload.tmp').write_text(f'{plan_id} {status}\\n')
+        subprocess.check_call(command[:-1] + ['--finish', 'cuda', plan_id, str(status)])
+        if first and failure == 'stale':
+            record = folder / 'workload.json'
+            data = json.loads(record.read_text())
+            data['plan_id'] = 'stale'
+            record.write_text(json.dumps(data))
+        sys.exit(status)
+    if os.environ.get('STOP_WRAPPER'):
+        host = int(os.environ['TEST_CONTAINER_LAUNCHER_PID'])
+        child = int(pathlib.Path(f'/proc/{host}/task/{host}/children').read_text().split()[0])
+        assert b'run_with_timeout.sh' in pathlib.Path(f'/proc/{child}/cmdline').read_bytes()
+        os.kill(child, signal.SIGSTOP)
+        os.kill(host, signal.SIGTERM)
+        # Release a broken implementation too, so a failed test leaves no stopped process.
+        time.sleep(2)
+        print('manual resume required', flush=True)
+        os.kill(child, signal.SIGCONT)
     if os.environ.get('WORKLOAD_SIGNAL'):
         # The direct parent is GNU timeout, not the container launcher.
         os.kill(int(os.environ['TEST_CONTAINER_LAUNCHER_PID']),
@@ -103,7 +153,7 @@ class HardwareContainerPullTest(unittest.TestCase):
                       workload_deadline=None, timeout_pull_delay=0, restore_status=0,
                       cleanup_status=0, container_present=True, owner=None,
                       workload_signal="", log_directory=None, workload="unittest",
-                      environment_overrides=None):
+                      environment_overrides=None, platform="cuda", script=SCRIPT):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"
@@ -143,7 +193,7 @@ class HardwareContainerPullTest(unittest.TestCase):
                 environment["FLAGCX_CI_WORKLOAD_DEADLINE"] = str(workload_deadline)
             result = subprocess.run(
                 ["bash", "-c", 'export TEST_CONTAINER_LAUNCHER_PID=$$; exec bash "$@"',
-                 "container-launcher", str(SCRIPT), "cuda", *workload_args],
+                 "container-launcher", str(script), platform, *workload_args],
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -255,7 +305,7 @@ class HardwareContainerPullTest(unittest.TestCase):
             original = evidence.read_bytes()
             result, _, _, _ = self.run_container(workload="perf", environment_overrides=env)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("FileExistsError", result.stdout + result.stderr)
+            self.assertIn("Refusing to reuse existing perf evidence", result.stderr)
             self.assertEqual(evidence.read_bytes(), original)
 
     def test_manual_perf_retries_isolate_containers_and_keep_first_evidence(self):
@@ -298,6 +348,146 @@ class HardwareContainerPullTest(unittest.TestCase):
                     self.assertNotEqual(again.returncode, 0)
                     self.assertIn("Refusing to reuse existing perf attempts", again.stderr)
                     self.assertFalse(any(call[0] == "docker" for call in calls))
+
+    def test_blocked_perf_retry_summary_preserves_cleanup_and_host_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp).resolve()
+            summary = logs / "blocked-summary"
+            os.mkfifo(summary)
+            env = dict(GITHUB_ACTIONS="false", GITHUB_STEP_SUMMARY=str(summary),
+                       FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_IGNORE_TEST="{}",
+                       FLAGCX_CI_WORKLOAD_TIMEOUT="6s", FLAGCX_CI_TEST_KILL_AFTER="2s",
+                       FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off", TEST_FIRST_FAILURE="before",
+                       TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
+            try:
+                result, calls, _, _ = self.run_container(
+                    workload="perf", log_directory=logs, environment_overrides=env)
+            finally:
+                # Release a blocked writer even if the outer test times out.
+                os.close(os.open(summary, os.O_RDONLY | os.O_NONBLOCK))
+            receipt = logs / "cuda-perf-attempts/attempt-2/perf/cuda/workload.json"
+            self.assertEqual(json.loads(receipt.read_text())["exit"], 0)
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertIn("retry report timed out", result.stderr)
+            self.assertNotIn("passed on retry", result.stdout)
+            actions = [c[2] for c in calls if c[:2] == ["docker", "container"]]
+            self.assertEqual(actions, ["rm", "run", "rm", "run", "rm"])
+            self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
+            self.assertIn(" 2 exit=124 workload=124 cleanup=0 owner=0",
+                          (logs / "cuda-perf-host").read_text())
+
+    def test_perf_host_exit_is_published_after_cleanup(self):
+        for workload, cleanup, owner, expected in ((0, 0, 0, 0), (23, 0, 0, 23),
+                                                    (0, 41, 0, 1), (0, 0, 31, 1)):
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(exit=expected, cleanup=cleanup, owner=owner):
+                env = dict(TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")), TEST_FIRST_FAILURE="",
+                           FLAGCX_CI_IGNORE_TEST="{}", GITHUB_ACTIONS="false")
+                proc, _, _, _ = self.run_container(workload="perf", log_directory=Path(tmp),
+                                                   workload_status=workload, cleanup_status=cleanup,
+                                                   restore_status=owner, environment_overrides=env)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                token = json.loads((Path(tmp) / "perf/cuda/plan.json").read_text())["host_run"]
+                stamp = (Path(tmp) / "cuda-perf-host").read_text().strip()
+                self.assertEqual(stamp, f"{token} single exit={expected} workload={workload} "
+                                        f"cleanup={int(bool(cleanup))} owner={owner}")
+
+    def test_ascend_after_inventory_runs_only_after_log_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Use the launcher's real finish trap with a private lock and
+            # simulated diagnostics, without touching a runner's device lock.
+            script = root / "run_hardware_container.sh"
+            source = SCRIPT.read_text().replace("/var/lock/flagcx-ascend-ci.lock", str(root / "lock"))
+            script.write_text(source.replace("flagcx_ci_run_interruptible flock", 'flagcx_ci_run_interruptible "$script_dir/flock"'))
+            for name in ("timeouts.sh", "run_with_timeout.sh", "timeout_helper.py",
+                         "perf_plan.py", "perf_execution.py", "ignore_test.py"):
+                (root / name).symlink_to(SCRIPT.with_name(name))
+            inventory = root / "ascend_rdma_host_inventory.sh"
+            inventory.write_text("""if [[ -f "$FAKE_ROOT/workload-started" ]]; then
+  echo '["inventory"]' >>"$FAKE_ROOT/calls.jsonl"
+  python3 -c 'import time; time.sleep(6)'
+fi
+""")
+            (root / "flock").write_text("#!/bin/sh\nexit 0\n")
+            (root / "flock").chmod(0o755)
+            proc, calls, _, _ = self.run_container(
+                platform="ascend", script=script, workload="perf", workload_status=7,
+                environment_overrides=dict(FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_TEST_KILL_AFTER="2s",
+                                           FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off"))
+            self.assertEqual(proc.returncode, 7, proc.stderr)
+            events = [c[:3] for c in calls if c[0] in ("docker", "inventory")]
+            self.assertEqual(events[-3:], [["docker", "container", "rm"], ["docker", "run", "--rm"], ["inventory"]])
+
+    def test_container_cleanup_deadlines(self):
+        for stage in ("before", "after", "owner", "retry"):
+            with self.subTest(stage=stage):
+                retry = stage == "retry"
+                env = dict(FLAGCX_CI_WORKLOAD_TIMEOUT="3s" if stage == "before" else "20s",
+                           FLAGCX_CI_TEST_KILL_AFTER="1s", FLAGCX_CI_TEST_MAX_ATTEMPTS="2" if retry else "1",
+                           DELAY_RETRY_MARKER="1" if retry else "",
+                           STALL_CLEANUP="after" if retry else stage, FLAGCX_CI_IGNORE_TEST="{}")
+                proc, calls, _, _ = self.run_container(workload="perf", workload_status=7 if retry else 0,
+                                                       environment_overrides=env)
+                self.assertNotEqual(proc.returncode, 0)
+                actions = [c[2] for c in calls if c[:2] == ["docker", "container"]]
+                self.assertEqual(actions.count("run"), int(stage != "before"), proc.stderr)
+                self.assertEqual(actions.count("rm"), 1 if stage == "before" else 2, proc.stderr)
+                self.assertEqual(any(c[:2] == ["docker", "run"] for c in calls), stage == "owner")
+                if retry:
+                    self.assertEqual(proc.returncode, 7)
+                    self.assertIn("refusing container retry", proc.stderr)
+                    cleanup, = (c for c in calls if c[0] == "timeout" and "--before-perf-retry" in c)
+                    self.assertLessEqual(float(cleanup[cleanup.index("bash") - 1].rstrip("s")), 0.75)
+
+    def test_inner_log_drain_failure_vetoes_manual_docker_retry(self):
+        if __package__:
+            from .perf_test_common import fake_perf_driver
+        else:
+            from perf_test_common import fake_perf_driver
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, settings = fake_perf_driver(root, "cuda")
+            scripts = root / ".github/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "ci").symlink_to(root / "ci", target_is_directory=True)
+            (root / "ci/run_cuda_workload.sh").write_text(
+                'exec bash "$GITHUB_WORKSPACE/ci/run_perf_modes.sh" "$GITHUB_WORKSPACE"\n')
+            tee = root / "tee"
+            tee.write_text(f'#!/bin/sh\n"{shutil.which("tee")}" "$@" || exit $?\n'
+                           'case "$*" in */homo/default/allgather/*) exit 1 ;; esac\n')
+            tee.chmod(0o755)
+            env = dict(GITHUB_ACTIONS="false", FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
+                       FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_IGNORE_TEST="{}",
+                       TEST_FIRST_FAILURE="log-drain", TEST_PERF_PLAN=str(root / "ci/perf_plan.py"),
+                       TEST_WORKLOAD=str(root / "ci/run_hardware_workload.sh"), GITHUB_WORKSPACE=tmp,
+                       FLAGCX_CI_MPIRUN=settings["FLAGCX_CI_MPIRUN"], LAUNCH_LOG=settings["LAUNCH_LOG"],
+                       FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off")
+            result, calls, _, summary = self.run_container(
+                workload="perf", log_directory=root / "logs", environment_overrides=env)
+            self.assertEqual(result.returncode, 125, result.stderr)
+            self.assertEqual((root / "launched").read_text().splitlines(), ["homo/default/allgather"])
+            self.assertEqual(sum(c[:3] == ["docker", "container", "run"] for c in calls), 1)
+            self.assertNotIn("flaky", summary.lower())
+            self.assertFalse(list((root / "logs").rglob("workload.json")))
+
+    def test_manual_retry_requires_container_and_workload_cleanup(self):
+        for failure, cleanup, expected_runs in (("cleanup", 0, 1), ("before", 1, 1), ("ordinary125", 0, 2),
+                                                ("unconfirmed", 0, 1), ("missing", 0, 1), ("stale", 0, 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                env = dict(GITHUB_ACTIONS="false", FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
+                           FLAGCX_CI_TEST_MAX_ATTEMPTS="2", FLAGCX_CI_IGNORE_TEST="{}",
+                           TEST_FIRST_FAILURE=failure, TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
+                proc, calls, _, summary = self.run_container(workload="perf", log_directory=Path(tmp),
+                                                            cleanup_status=cleanup, environment_overrides=env)
+                actions = [c[2] for c in calls if c[:2] == ["docker", "container"]]
+                self.assertEqual(actions.count("run"), expected_runs, proc.stderr)
+                if expected_runs == 1:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("flaky", summary.lower())
+                    self.assertFalse((Path(tmp) / "cuda-perf-attempts/attempt-2").exists())
+                else:
+                    self.assertEqual(actions, ["rm", "run", "rm", "run", "rm"])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_observed_harbor_timeout_retries_and_preserves_the_failure_log(self):
         result, calls, logs, summary = self.run_container([REGISTRY_TIMEOUT])
@@ -427,6 +617,15 @@ class HardwareContainerPullTest(unittest.TestCase):
                 self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
                 self.assertNotIn("watchdog expired", result.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires /proc")
+    def test_cancel_resumes_stopped_wrapper_before_host_cleanup(self):
+        result, calls, logs, _ = self.run_container(
+            environment_overrides={"STOP_WRAPPER": "1", "FLAGCX_CI_TEST_KILL_AFTER": "1s"})
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertNotIn("manual resume required", result.stdout + "".join(logs.values()))
+        self.assertEqual(sum(c[:3] == ["docker", "container", "rm"] for c in calls), 2)
+        self.assertEqual(sum(c[:2] == ["docker", "run"] for c in calls), 1)
+
     def test_cancelled_pull_and_backoff_stop_before_container(self):
         for stage, status in (("pull", 143), ("backoff", 130)):
             with self.subTest(stage=stage):
@@ -437,6 +636,24 @@ class HardwareContainerPullTest(unittest.TestCase):
                 self.assertEqual(sum(c[:2] == ["docker", "pull"] for c in calls), 1)
                 self.assertFalse(any(c[:3] == ["docker", "container", "run"] for c in calls))
                 self.assertFalse(any(c[:2] == ["docker", "run"] for c in calls))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires /proc")
+    def test_cancelled_pull_escalates_to_timeout_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "pull.pid"
+            result, calls, _, _ = self.run_container(
+                environment_overrides={"PULL_PID": str(pid_file), "FLAGCX_CI_TEST_KILL_AFTER": "1s"})
+            pid = int(pid_file.read_text())
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                pass
+            else:
+                if state != "Z":
+                    os.kill(pid, signal.SIGKILL)
+                    self.fail("Docker pull client survived cancellation")
+            self.assertEqual(result.returncode, 143, result.stderr)
+            self.assertFalse(any(c[:3] == ["docker", "container", "run"] for c in calls))
 
     def test_cancelled_manual_perf_does_not_retry(self):
         result, calls, _, _ = self.run_container(

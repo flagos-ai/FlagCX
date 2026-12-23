@@ -7,15 +7,11 @@ umask 022
 # The timeout wrapper invokes this branch once per attempt. Allocate the
 # directory before mpirun so a retry with zero ranks cannot reuse old XML.
 if [[ "${1:-}" == --launch ]]; then
-  root=$2
+  attempt_dir=$2
   index=$3
   launcher=$4
   shift 4
   args=("$@")
-  attempt_dir="$root/attempt-1"
-  if [[ -d "$attempt_dir" ]]; then
-    attempt_dir="$root/attempt-2"
-  fi
   mkdir "$attempt_dir"
   exec "$launcher" "${args[@]:0:index}" bash "$0" "$attempt_dir" "${args[@]:index}"
 fi

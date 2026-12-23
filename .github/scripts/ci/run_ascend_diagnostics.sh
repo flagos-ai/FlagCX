@@ -37,6 +37,12 @@ if ((crashed == 0)); then
   exit 0
 fi
 command -v gdb >/dev/null || { echo 'Ascend diagnostics require gdb' >&2; exit 1; }
+source "$script_dir/timeouts.sh"
+if [[ -z "${FLAGCX_CI_SUITE_CONTROL:-}" ]]; then
+  flagcx_ci_start_suite
+  trap flagcx_ci_end_suite EXIT
+fi
+flagcx_ci_check_suite
 export FLAGCX_CI_DIAGNOSTIC_DIR
 FLAGCX_CI_DIAGNOSTIC_DIR=$(mktemp -d "$log_root/ascend-$suite-backtrace.XXXXXX")
 chmod 755 "$FLAGCX_CI_DIAGNOSTIC_DIR"
@@ -50,6 +56,7 @@ if [[ "$suite" == p2p ]]; then
   FLAGCX_CI_TEST_LABEL="Ascend p2p unit backtrace" \
     "$script_dir/run_with_timeout.sh" bash "$0" --rank \
     "$project_root/test/unittest/p2p/build/bin/p2p_unit_tests" || status=$?
+  flagcx_ci_check_suite
   filter='*'
 elif [[ "$suite" == rma ]]; then
   filter='RmaTest.GetSmall'
@@ -62,6 +69,7 @@ FLAGCX_CI_MPI_LABEL="Ascend $suite MPI backtrace" \
     -x FLAGCX_MEM_ENABLE -x FLAGCX_VMM_ENABLE \
     bash "$0" --rank "$binary" --gtest_filter="$filter" || status=$?
 if [[ "$suite" == symmem ]]; then
+  flagcx_ci_check_suite
   FLAGCX_CI_MPI_LABEL="Ascend symmem NET backtrace" \
     "$script_dir/run_mpi_with_timeout.sh" --allow-run-as-root \
       -np 2 -x FLAGCX_CI_DIAGNOSTIC_DIR -x FLAGCX_USE_HETERO_COMM \

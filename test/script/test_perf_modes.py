@@ -101,11 +101,14 @@ class PerfModesTest(PerfTestCase):
             self.skipTest(reason)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("perf_plan.py", "run_perf_modes.sh", "perf_execution.py", "ignore_test.py", "timeouts.sh"):
+            for name in ("perf_plan.py", "run_perf_modes.sh", "perf_execution.py", "ignore_test.py",
+                         "timeouts.sh", "timeout_helper.py"):
                 shutil.copy(CI / name, root)
             # Advance a deterministic clock after each mode.
             with (root / "timeouts.sh").open("a") as f:
                 f.write('\nflagcx_ci_now() { cat clock; }\n')
+            (root / "sitecustomize.py").write_text(
+                "import time\nfrom pathlib import Path\ntime.time = lambda: float(Path('clock').read_text())\n")
             (root / "run_perf.py").write_text("""import os, sys
 from pathlib import Path
 assert sys.stdin.read() == "", "mode inherited the remaining perf groups"
@@ -116,7 +119,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             for platform in ("cuda", "ascend", "kunlunxin", "invalid"):
                 (root / "clock").write_text("100")
                 env = dict(os.environ, FLAGCX_CI_PLATFORM=platform, FLAGCX_CI_PERF_TIMEOUT="7s",
-                           FLAGCX_CI_PERF_MODE_BUDGET="10s", FLAGCX_CI_MODE_DEADLINE="")
+                           FLAGCX_CI_PERF_MODE_BUDGET="10s", FLAGCX_CI_MODE_DEADLINE="", PYTHONPATH=tmp)
                 proc = subprocess.run(["bash", "run_perf_modes.sh", tmp], cwd=root, env=env,
                                       capture_output=True, text=True)
                 if platform == "invalid":
@@ -127,6 +130,19 @@ clock.write_text(str(int(clock.read_text()) + 1))
                 groups = dict.fromkeys(key.rsplit("/", 1)[0] for key in plan.inventory(platform, config(platform)))
                 self.assertEqual(proc.stdout.splitlines(), [
                     f"{group.replace('/', ' ')} 7s {110+i}.000000" for i, group in enumerate(groups)])
+
+    def test_linked_mode_or_variant_prevents_writes_before_launch(self):
+        for relative in ("homo", "homo/default"):
+            with self.subTest(relative=relative), planned_driver("cuda") as (root, base, cmd):
+                external = root / "external"
+                external.mkdir()
+                link = base / relative
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(external, target_is_directory=True)
+                proc = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+                self.assertEqual(proc.returncode, os.EX_CONFIG, proc.stderr)
+                self.assertFalse((root / "launched").exists())
+                self.assertEqual(list(external.iterdir()), [])
 
     def test_invalid_later_mode_prevents_first_launch_and_stops_driver(self):
         reason = timeout_wrapper_unsupported()
@@ -271,7 +287,11 @@ clock.write_text(str(int(clock.read_text()) + 1))
                     for var in (*TRANSPORT_OVERRIDES, "FLAGCX_UNIRUNNER_ALGO", "FLAGCX_UNIRUNNER_NSLICES",
                                 "FLAGCX_HOSTID", "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL",
                                 "FLAGCX_CI_PXN_RANKS_PER_NODE", "FLAGCX_FORCE_NET_SOCKET"):
-                        self.assertNotIn(var, env)
+                        if platform == "mthreads" and var == "FLAGCX_DMABUF_ENABLE":
+                            self.assertEqual(env[var], "0")
+                            self.assertIn("FLAGCX_DMABUF_ENABLE=0", args)
+                        else:
+                            self.assertNotIn(var, env)
                     self.assertEqual(args[args.index("-v") + 1], "1")
                     self.assertEqual(args[args.index("-b") + 1], "1M" if variant == "documented" else "128M")
                     self.assertEqual(args[args.index("-e") + 1], "1G")
@@ -287,7 +307,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
 
     def test_rank_cleans_late_mpi_overrides_before_exec(self):
         controls = {"FLAGCX_C2C_ALGO": "XML_INPUT", "FLAGCX_UNIRUNNER_ALGO": "7"}
-        platform_env = dict(FLAGCX_DMABUF_ENABLE="0", FLAGCX_IB_HCA="mlx5_0", FLAGCX_SOCKET_IFNAME="eth0")
+        platform_env = dict(FLAGCX_IB_HCA="mlx5_0", FLAGCX_SOCKET_IFNAME="eth0")
         late = dict(controls, **TRANSPORT_OVERRIDES, **platform_env,
                     FLAGCX_CI_PERF_PLAN_ID="stale", FLAGCX_CI_PERF_INVOCATION_ID="bad",
                     FLAGCX_CI_PERF_OPERATION_KEY="wrong", FLAGCX_C2C_ALGO_EXPORT_PATH="/external", FLAGCX_C2C_FUTURE="1",
@@ -303,7 +323,9 @@ clock.write_text(str(int(clock.read_text()) + 1))
                  + repr(list(late)) + "}))")
         for platform, variant, mode in (("cuda", "default", "homo"), ("ppu", "default", "homo"),
                                         ("ppu", "default", "hybrid"), ("ppu", "default", "unirunner"),
-                                        ("cuda", "default", "unirunner"), ("ascend", "forced-net", "unirunner")):
+                                        ("cuda", "default", "unirunner"), ("ascend", "forced-net", "unirunner"),
+                                        ("mthreads", "default", "homo"), ("mthreads", "default", "hybrid"),
+                                        ("mthreads", "default", "unirunner")):
             key = f"{mode}/{variant}/allgather"
             case = plan.inventory(platform, {})[key]
             with self.subTest(platform=platform, key=key), patch.dict(
@@ -400,14 +422,11 @@ clock.write_text(str(int(clock.read_text()) + 1))
             missing.unlink()
             for _ in range(2):
                 self.assertEqual(results.validate("ascend"), 1)
-                recovered = json.loads(missing.read_text())
-                self.assertTrue(recovered["recovered"])
-                self.assertEqual(recovered["rank_reports_present"], [0, 1, 2, 3])
-                self.assertEqual(recovered["status"], "FAIL")
-                self.assertEqual(recovered["last_bytes"], 1 << 30)
-                self.assertNotIn("actual", recovered)
-                self.assertNotIn("exit", recovered)
+                self.assertFalse(missing.exists())
                 summary = json.loads((base / "summary.json").read_text())
+                self.assertIn("hybrid/default/allgather: INCOMPLETE", summary["errors"][0])
+                self.assertIn("rank_reports_present=[0, 1, 2, 3]", summary["errors"][0])
+                self.assertIn(f"last_bytes={1 << 30}", summary["errors"][0])
                 self.assertIn("last_stage=measure", summary["errors"][0])
 
     def test_enflame_runs_only_eight_homo_operations(self):

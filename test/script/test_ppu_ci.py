@@ -94,7 +94,8 @@ sys.exit(17 if label == os.getenv('FAIL_LABEL') else 0)
 ''')
             recorder.chmod(0o755)
             harness = '''set -euo pipefail
-source "$1"
+SET_ENV_SCRIPT=$1
+source "$SET_ENV_SCRIPT"
 PROJECT_ROOT=$2
 SUITE=p2p
 suite_dir=/fake/p2p
@@ -107,6 +108,7 @@ flagcx_ci_run() { shift; "$@"; }
 make() { "$TEST_RUNNER" "$@"; }
 ''' + helpers + '''
 run_suite() {
+''' + source[source.index('  record_phase_failure() {'):source.index('  local suite_dir=', source.index('  record_phase_failure() {'))] + '''
   case "$SUITE" in
 ''' + case + '''  esac
 }

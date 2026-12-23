@@ -398,7 +398,7 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             )
             # Deliberately provide no XTDK compiler or toolchain finder.
             # These host workloads must reach their build/test commands.
-            for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py"):
+            for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py", "timeout_helper.py"):
                 shutil.copyfile(REPO_ROOT / ".github/scripts/ci" / name, scripts / name)
             (scripts / "run_mpi_with_timeout.sh").write_text(
                 '#!/bin/bash\nprintf "mpi %s\\n" "$*" >> "$CALL_LOG"\n'
@@ -424,7 +424,7 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             (binaries / "python3").write_text(
                 '#!/bin/bash\n'
                 f'if [[ "${{1:-}}" == */ignore_test.py ]]; then exec "{sys.executable}" "$@"; fi\n'
-                f'if [[ "$2" == */perf_plan.py ]]; then exec "{sys.executable}" "$@"; fi\n'
+                f'if [[ "$1" == -c || "$2" == */perf_plan.py || "$2" == */timeout_helper.py ]]; then exec "{sys.executable}" "$@"; fi\n'
                 'if [[ "$2" == */run_perf.py ]]; then echo "perf $3 $4" >> "$CALL_LOG"; exit 0; fi\n'
                 'printf "python %s\\n" "$*" >> "$CALL_LOG"\n'
                 'printf "CPATH=%s\\nLIBRARY_PATH=%s\\nHOST_CXXFLAGS=%s\\n" '

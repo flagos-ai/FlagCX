@@ -8,7 +8,8 @@ import sys
 import time
 
 from perf_evidence import validate_pass_evidence
-from perf_execution import Invocation, inspect_execution_evidence, launch_deadlines, read_budget_exhaustion, seconds
+from perf_execution import (Invocation, check_evidence_directory, inspect_execution_evidence, launch_deadlines,
+                            read_budget_exhaustion, seconds)
 from perf_plan import MPI_EXPORTS, benchmark_args, directory, load_verified_plan, rank_options, write_json
 from run_perf_rank import clean_environment
 
@@ -64,36 +65,59 @@ def execute(identity, folder, case, binary, result, policy):
     if "mode" not in deadlines:
         raise ValueError("missing perf mode deadline")
     write_json(folder / "argv.json", args)
-    # Defer cancellation until the wrapper is owned by the cleanup handler.
-    # Blocking signals at the OS level would also mask them in the child.
-    starting_mpi = True
-    try:
-        wrapper = Popen(args, env=env)
-    except BaseException:
-        finish_startup()
-        raise
-    with wrapper as process:
+    # The wrapper must acknowledge reaping independently of the log filesystem.
+    # Never wait for EOF: a surviving launcher could still hold a descriptor.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as ack, os.fdopen(writer, "wb") as channel:
+        os.set_blocking(reader, False)
+        env["FLAGCX_CI_COMPLETION_FD"] = str(channel.fileno())
+        # Defer cancellation until the wrapper is owned by the cleanup handler.
+        # Blocking signals at the OS level would also mask them in the child.
+        starting_mpi = True
         try:
+            wrapper = Popen(args, env=env, pass_fds=(writer,))
+        except BaseException:
             finish_startup()
-            started = time.time()
-            write_json(folder / "launch.json", dict(result, launcher_started=True, started_at=started,
-                                                   deadlines=deadlines))
-            print(f"[PERF START] {platform} {result['runner_ip']} {key} started_at={started} "
-                  f"plan_id={plan_id} invocation_id={identity.id} "
-                  f"expected={case['runner']} bytes={case['sizes']}", flush=True)
-            rc = process.wait()
-        except SystemExit:
-            # The driver was cancelled. Let the MPI watchdog clean up its group
-            # before Popen waits for it on context exit.
-            process.terminate()
             raise
-    if rc < 0:
+        with wrapper as process:
+            try:
+                finish_startup()
+                started = time.time()
+                launch = dict(result, launcher_started=True, started_at=started, deadlines=deadlines)
+                write_json(folder / "launch.json", launch)
+                print(f"\n[PERF START] {platform} {result['runner_ip']} {key} started_at={started} "
+                      f"plan_id={plan_id} invocation_id={identity.id} "
+                      f"expected={case['runner']} bytes={case['sizes']}", flush=True)
+                rc = process.wait()
+            except SystemExit:
+                # The driver was cancelled. Let the MPI watchdog clean up its group
+                # before Popen waits for it on context exit.
+                process.terminate()
+                raise
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                process.terminate()
+                raise ChildProcessError(f"MPI supervision failed, cleanup unconfirmed: {error}") from error
+        try:
+            message = ack.read(64)
+        except OSError as error:
+            raise ChildProcessError(f"MPI completion unreadable, cleanup unconfirmed: {error}") from error
+    # A signal that killed the wrapper itself bypassed its cleanup. A
+    # signalled MPI command is already normalized by the wrapper.
+    wrapper_lost = rc < 0
+    if wrapper_lost:
         rc = 128 - rc
-    print(f"[PERF EXIT] {platform} {key} exit={rc}", flush=True)
     result.update(exit=rc, status="FAIL", reason=f"MPI exit {rc}")
+    if not wrapper_lost and message == f"cancelled {rc}\n".encode() and rc in (130, 143):
+        result["reason"] = f"MPI wrapper cancelled, exit {rc}"
+        return rc
+    if wrapper_lost or message != f"complete {rc}\n".encode():
+        raise ChildProcessError(f"MPI wrapper exit {rc}, cleanup unconfirmed")
+    # The child can finish with a diagnostic that has no trailing newline.
+    print(f"\n[PERF EXIT] {platform} {key} exit={rc}", flush=True)
     if rc == 0:
         try:
-            _, evidence = validate_pass_evidence(folder, identity, case, result["runner_ip"], policy)
+            _, evidence = validate_pass_evidence(folder, identity, case, result["runner_ip"], policy,
+                                                 launch=launch)
         except (ValueError, OSError, TypeError, KeyError):
             # A successful MPI exit can still leave incomplete reports.
             info, _ = inspect_execution_evidence(folder, policy, deadlines, invocation=identity, started_at=started)
@@ -114,13 +138,30 @@ def execute(identity, folder, case, binary, result, policy):
         result.update(status="TIMEOUT", watchdog_scope="mpi", reason=f"MPI watchdog expired, exit {rc}")
 
 
+def finish_interrupted(folder, result, status):
+    """Diagnostic failures must never turn a platform stop into a retryable failure."""
+    message = f"[PERF ERROR] {result['key']} {result.get('reason', 'interrupted')}, stopping platform (exit={status})"
+    try:
+        write_json(folder / "result.json", result)
+    except (OSError, ValueError, TypeError) as error:
+        message += f" (cannot save result.json: {error})"
+    # Avoid a buffered stderr flush changing the exit code at interpreter shutdown.
+    try:
+        os.write(2, (message + "\n").encode(errors="backslashreplace"))
+    except OSError:
+        pass
+    return status
+
+
 def run(platform, mode, variant, binaries):
     try:
         plan = load_verified_plan(platform)
+        base = directory(platform)
+        # mkdir(parents=True) would follow an existing mode or variant link.
+        check_evidence_directory(base, base / mode / variant)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"[PERF PLAN ERROR] platform={platform} {error}. MPI launch prevented.", file=sys.stderr)
         return os.EX_CONFIG
-    base = directory(platform)
     policy = plan["timeout_policy"]
     ip = plan["runner_ip"]
     cases = {k: v for k, v in plan["cases"].items() if k.startswith(f"{mode}/{variant}/")}
@@ -144,10 +185,16 @@ def run(platform, mode, variant, binaries):
         elif not binary.is_file() or not os.access(binary, os.X_OK):
             result.update(status="FAIL", reason=f"missing executable {binary}", exit=1)
         else:
+            interrupted = None
             try:
-                execute(identity, folder, case, binary, result, policy)
+                interrupted = execute(identity, folder, case, binary, result, policy)
+            except ChildProcessError as error:
+                result.update(status="FAIL", reason=str(error))
+                interrupted = 125
             except (ValueError, OSError, TypeError, KeyError) as error:
                 result.update(status="FAIL", reason=str(error))
+            if interrupted:
+                return finish_interrupted(folder, result, interrupted)
         if not case["exclusion"] and result["status"] != "PASS":
             failed = failed or result.get("exit") or 1
         statuses.setdefault(result["status"], []).append(key.split("/")[-1])
@@ -155,7 +202,7 @@ def run(platform, mode, variant, binaries):
         print(f"[PERF RESULT] {platform} {ip} {key} {result}", flush=True)
     print(f"[PERF SUMMARY] {platform} {ip} {mode}/{variant} {statuses}", flush=True)
     # Only the driver may abort the suite. Preserve child codes in result.json.
-    return 1 if failed in (os.EX_CONFIG, 130, 143) else failed
+    return 1 if failed in (os.EX_CONFIG, 125, 130, 143) else failed
 
 
 if __name__ == "__main__":

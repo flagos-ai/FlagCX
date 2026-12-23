@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -355,7 +356,8 @@ fi
         reason = requires_proc()
         if reason:
             self.skipTest(reason)
-        child = subprocess.Popen(["sleep", "10"])
+        child = subprocess.Popen(["bash", "-c", "sleep 10 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+        worker = int(child.stdout.readline())
         unrelated = subprocess.Popen(["sleep", "10"])
         try:
             result = subprocess.run(
@@ -364,10 +366,12 @@ fi
                 capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"PID {child.pid} ", result.stdout)
+            self.assertIn(f"PID {worker} ", result.stdout)
+            self.assertNotIn(f"\nPID {child.pid} ", result.stdout)
             self.assertNotIn(f"PID {unrelated.pid} ", result.stdout)
         finally:
-            child.terminate()
+            os.kill(worker, signal.SIGTERM)
+            child.stdout.close()
             unrelated.terminate()
             child.wait()
             unrelated.wait()
