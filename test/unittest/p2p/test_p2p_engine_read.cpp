@@ -1240,8 +1240,8 @@ TEST_F(FlagcxP2pEngineReadTest,
   constexpr size_t bytes = 4096;
   ScopedAllocation buffer;
   ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
-  buffer.configure(devHandle, kClientGpuIdx, clientStream, flagcxMemDevice);
-  ASSERT_EQ(buffer.allocDevice(devHandle, bytes, flagcxMemDevice, clientStream),
+  buffer.configure(devHandle, kClientGpuIdx, nullptr, flagcxMemDevice);
+  ASSERT_EQ(buffer.allocDevice(devHandle, bytes, flagcxMemDevice, nullptr),
             flagcxSuccess);
   const auto addr = reinterpret_cast<uintptr_t>(buffer.get());
   FlagcxP2pMr rejected = 0, accepted = 0;
