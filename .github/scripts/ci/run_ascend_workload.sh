@@ -83,10 +83,11 @@ PY
   export ASCEND_SLOG_PRINT_TO_STDOUT=0
   echo "[INFO] CANN process logs: $ASCEND_PROCESS_LOG_PATH"
   local info
-  for info in "$DEVICE_HOME/version.info" "$CCL_HOME/hccl/version.info"; do
-    if [[ -r "$info" ]]; then
+  for info in "${DEVICE_HOME:+$DEVICE_HOME/version.info}" \
+              "${CCL_HOME:+$CCL_HOME/hccl/version.info}"; do
+    if [[ -f "$info" && -r "$info" ]]; then
       echo "[INFO] $info"
-      head -n 5 "$info"
+      head -n 5 "$info" || echo "[WARN] Cannot read $info" >&2
     fi
   done
 }
