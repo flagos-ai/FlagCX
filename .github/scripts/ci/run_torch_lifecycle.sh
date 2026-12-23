@@ -20,7 +20,7 @@ fi
 export FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_LIFECYCLE_TIMEOUT:-10m}"
 count_output=$("$python_bin" "$project_root/plugin/torch/tests/runtime_contract_probe.py" \
   --adaptor "$adaptor" --device-count)
-devices=${count_output##*$'\n'}
+devices=$(sed -n 's/^FLAGCX_DEVICE_COUNT=//p' <<<"$count_output")
 [[ "$devices" =~ ^[0-9]+$ ]] || { echo "Invalid device count: $count_output" >&2; exit 1; }
 if (( devices < 4 )); then
   echo "[ERROR] Torch lifecycle tests need four visible devices, found $devices" >&2
@@ -59,6 +59,11 @@ run_lifecycle() {
       ;;
   esac
   local_torchrun "$python_bin" 4
+  if [[ "$adaptor" == klx ]]; then
+    # Retain each worker's stderr and Elastic error.json alongside native logs.
+    torchrun+=(--log-dir "$log_dir/$name" --tee 3)
+    export PYTHONFAULTHANDLER=1
+  fi
   FLAGCX_CI_TEST_LABEL="Torch lifecycle ${name}" \
     "$runner" "$@" "${torchrun[@]}" "$script" --adaptor "$adaptor" \
     --submission-mode coordinated "${options[@]}" --expect-runner "$name"

@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
+import traceback
 
 from runtime_contract_probe import ADAPTORS, load_runtime, measured_default_stream, probe
 
@@ -489,10 +491,6 @@ def main():
     parser.add_argument("--collectives-only", action="store_true")
     parser.add_argument("--exclude-ops", default="")
     args = parser.parse_args()
-    torch, extension = load_runtime(args.backend, args.adaptor)
-    import torch.distributed as dist
-    local = int(os.environ["LOCAL_RANK"])
-    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     runner = args.expect_runner
     if os.getenv("FLAGCX_USE_HETERO_COMM", "0").strip() == "1":
         if runner not in (None, "uni"):
@@ -504,14 +502,33 @@ def main():
         parser.error("--collectives-only requires HybridRunner")
     if (runner in ("uni", "host") or args.collectives_only) and args.ddp:
         parser.error("DDP requires the full HomoRunner or HybridRunner suite")
-    if world != 4:
-        raise RuntimeError(f"Unexpected world size {world} for the selected lifecycle suite")
     if runner in ("uni", "host", "hybrid") and args.submission_mode != "coordinated":
         raise RuntimeError("Heterogeneous lifecycle validation requires coordinated submission")
+    torch, extension = load_runtime(args.backend, args.adaptor)
+    if args.adaptor == "klx":
+        from torch.distributed.elastic.multiprocessing.errors import record
+        return record(run_lifecycle)(args, runner, torch, extension)
+    return run_lifecycle(args, runner, torch, extension)
+
+
+def run_lifecycle(args, runner, torch, extension):
+    import torch.distributed as dist
+    local = int(os.environ["LOCAL_RANK"])
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    if world != 4:
+        raise RuntimeError(f"Unexpected world size {world} for the selected lifecycle suite")
+
+    def stage(name):
+        if args.adaptor == "klx":
+            print(f"[lifecycle rank={rank} pid={os.getpid()} runner={runner}] {name}",
+                  file=sys.stderr, flush=True)
+
+    stage("probe pool streams")
     report = probe(torch, extension, local, 128)
     device = torch.device(report["device"])
     device_module = getattr(torch, device.type)
     device_module.set_device(local)
+    stage("initialize process groups")
     control = initialize_groups(dist, device)
     expected = world * (world + 1) / 2
 
@@ -520,7 +537,9 @@ def main():
         if args.collectives_only:
             return
         data = torch.full((4096,), 13.0 if rank == 0 else -1.0, device=device)
+        stage(f"{stream_name} broadcast")
         dist.broadcast(data, src=0, async_op=False)
+        stage(f"{stream_name} broadcast readback")
         consumed = data + 1
         if not torch.all(consumed.cpu() == 14):
             raise AssertionError(f"{stream_name} synchronous broadcast was not ordered")
@@ -551,15 +570,19 @@ def main():
             print(json.dumps({"rank": rank, "host_runner": results}, sort_keys=True))
             return
         # Warm communicator initialization before either submission protocol.
+        stage("select default stream")
         with measured_default_stream(extension, device_module, device) as info:
             report["default_stream"] = info
             if not (info["native_handle"] or info["allows_null_default"] or info["sync_uses_pool"]):
                 raise RuntimeError(f"Unqualified null default handle for {args.backend}/{args.adaptor}: {info}")
             warmup = torch.ones(1, device=device)
+            stage("default-stream all-reduce")
             dist.all_reduce(warmup, async_op=False)
+            stage("default-stream all-reduce readback")
             if (warmup + 1).item() != world + 1:
                 raise AssertionError("Default-stream all-reduce produced the wrong sum")
             if runner == "homo":
+                stage("verify homogeneous communicator")
                 verify_single_cluster(log, rank, world, runner)
             elif runner == "hybrid":
                 report["allreduce_runner"] = verify_allreduce_runner(log, runner)
@@ -568,6 +591,7 @@ def main():
                 # The async PG uses a non-default pool stream.
                 report["ascend_native_wait"] = check_ascend_native_wait(
                     torch, dist, device, info["native_handle"], rank, expected)
+        stage("select side stream")
         side = device_module.Stream(device=device)
         with device_module.stream(side):
             side_info = dict(extension._current_stream_info(local))
@@ -580,16 +604,21 @@ def main():
                 if exported is not None and side_info["native_handle"] != exported:
                     raise AssertionError(f"Side-stream export differs from Torch: {side_info} vs {exported}")
             value = torch.ones(1, device=device)
+            stage("side-stream all-reduce")
             dist.all_reduce(value, async_op=False)
+            stage("side-stream all-reduce readback")
             if (value + 1).item() != world + 1:
                 raise AssertionError("Side-stream synchronous result was not ordered")
             check_sync_broadcast("Side-stream")
         report["side_stream"] = side_info
+        stage("control barrier")
         dist.barrier(group=control)
+        stage("async all-reduce")
         value = torch.full((4096,), rank + 1.0, device=device)
         work, submission_report = submit_allreduce(
             torch, dist, value, rank, control, args.submission_mode)
         report.update(submission_report)
+        stage("Future callback and allocator reuse")
         future = work.get_future()
         consumer = device_module.Stream(device=device)
         with device_module.stream(consumer):
@@ -608,6 +637,7 @@ def main():
             raise AssertionError("Future consumer read stale/reused storage")
 
         # Generic collective batching, including complete output coverage.
+        stage("grouped all-gather")
         inputs = [torch.full((32,), rank + i + 1.0, device=device) for i in range(2)]
         outputs = [torch.empty((world * 32,), device=device) for _ in inputs]
         with dist._coalescing_manager(device=device, async_ops=True) as manager:
@@ -623,6 +653,7 @@ def main():
 
         # The AG/RS pattern used by sharded optimizers, with base operations
         # captured by the manager and nested *_coalesced dispatch in C++.
+        stage("grouped reduce-scatter")
         rs_inputs = [torch.full((world * 32,), rank + i + 1.0, device=device)
                      for i in range(2)]
         rs_outputs = [torch.empty((32,), device=device) for _ in rs_inputs]
@@ -640,14 +671,18 @@ def main():
             print(json.dumps(report, sort_keys=True))
             return
 
+        stage("transposed collectives")
         check_transposed_collectives(torch, dist, device, rank, world)
         if runner in (None, "homo"):
+            stage("gather")
             report["gather"] = check_homogeneous_gather(
                 torch, dist, device, device_module, rank, world, consumer)
+        stage("uneven all-gather")
         check_uneven_allgather(torch, dist, device, device_module, rank, world, consumer)
 
         # List all-gather requires post-copies from a flattened temporary.
         # Exercise its native group boundary rather than just direct buffers.
+        stage("grouped all-gather with rebound views")
         backing = [torch.full((2 * inputs[0].numel() + 1,), -1., device=device)
                    for _ in range(world)]
         listed = [buf[1::2] for buf in backing]
@@ -678,6 +713,7 @@ def main():
         # In FlagOS/Enflame this is implemented with grouped broadcasts and
         # a post-copy on each rank. Use multiple elements to check non-root
         # temporary sizing as well as GroupEnd ordering.
+        stage("grouped scatter")
         scattered = torch.empty((32,), device=device)
         scatter_sources = ([torch.full((32,), 7 + 4 * peer, device=device,
                                        dtype=scattered.dtype) for peer in range(world)]
@@ -688,9 +724,11 @@ def main():
         if not torch.all(scattered.cpu() == 7 + 4 * rank):
             raise AssertionError("Grouped scatter post-copy or temporary shape failed")
 
+        stage("coalesced all-reduce")
         check_coalesced_allreduce(torch, dist, inputs, expected, world)
 
         # Pair communicators must remain usable without a world P2P init.
+        stage("batched P2P")
         peer = rank ^ 1
         send = torch.full((4096,), rank + 7.0, device=device)
         received = torch.empty_like(send)
@@ -708,6 +746,7 @@ def main():
             raise AssertionError("P2P buffer lifetime/order failed")
 
         if args.ddp:
+            stage("DDP communication hook")
             model = torch.nn.Linear(4, 4, bias=False, device=device)
             ddp = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local])
 
@@ -723,14 +762,23 @@ def main():
                 if not torch.all(parameter.grad.cpu() == world + 1):
                     raise AssertionError("DDP Future comm hook failed")
 
+        stage("device barrier")
         check_device_barrier(dist)
+        stage("grouped barriers")
         check_grouped_barriers(torch, dist, device, world)
         report.update(backend=extension._torch_backend, requested_backend=args.backend,
                       compiled_backend=extension._torch_backend, adaptor=args.adaptor, rank=rank,
                       lifecycle="passed", ddp=args.ddp)
         print(json.dumps(report, sort_keys=True))
+    except Exception:
+        # A peer may still be in a collective when teardown starts.
+        if args.adaptor == "klx":
+            traceback.print_exc()
+        raise
     finally:
+        stage("destroy control group")
         dist.destroy_process_group(control)
+        stage("destroy device group")
         dist.destroy_process_group()
 
 
