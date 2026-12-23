@@ -359,6 +359,8 @@ struct FlagcxP2pEngine {
   std::mutex acceptedMutex;
 };
 
+struct FlagcxP2pNetTransfer;
+
 struct FlagcxP2pConn {
   FlagcxP2pEngine *engine;
   FlagcxP2pEngine *peerEngine;
@@ -386,6 +388,8 @@ struct FlagcxP2pConn {
   // All transfers on this connection are progressed by one P2P worker.
   std::shared_ptr<FlagcxP2pWorkerGroup> workerGroup;
   FlagcxP2pWorkerState *worker = NULL;
+  // One retired single-slice IBRC transfer, protected by worker->mutex.
+  std::unique_ptr<FlagcxP2pNetTransfer> cachedNetTransfer;
 };
 
 struct FlagcxP2pMemRegEntry {
@@ -452,6 +456,16 @@ struct FlagcxP2pNetTransfer {
   FlagcxP2pTransferStorage first;
   std::vector<FlagcxP2pTransferStorage> extra;
   flagcxP2pTransfer transfer;
+  bool cacheEligible = false;
+
+  // TransferReset retained the core vector capacity. Both MR initializers
+  // overwrite base, size and keys before the next submission.
+  void resetForReuse() {
+    backend = {};
+    first.src.handle = {};
+    first.dst.handle = {};
+    first.laneMask = 0;
+  }
 };
 
 struct FlagcxP2pXfer {
@@ -957,7 +971,7 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
            (unsigned long long)localEntries[i].mrId, sizeVec[i]);
       return -1;
     }
-    // SplitPair validates both records for every nonempty range.
+    // Nonempty ranges are validated during slice preparation below.
     if (!sizeVec[i] && flagcxP2pMrRecordValidate(
                            localEntries[i].record.get()) != flagcxSuccess)
       return -1;
@@ -979,7 +993,9 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       conn->engine->runtimeSliceConfig.load(std::memory_order_acquire);
   const size_t sliceSize = sliceConfig >> 32;
   const size_t fragmentSize = uint32_t(sliceConfig);
-  std::vector<FlagcxP2pSliceSpec> specs;
+  FlagcxP2pSliceSpec singleSpec{};
+  bool useSingleSpec = false;
+  std::vector<FlagcxP2pSliceSpec> batchSpecs;
   for (int i = 0; i < numIovs; ++i) {
     if (sizeVec[i] == 0)
       continue;
@@ -990,34 +1006,53 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     if (!descMrInfo(descs[i], &descriptorInfo))
       return -1;
 
+    // Independent QPs can use any negotiated port. Legacy IBRC only uses QP 0.
+    const uint32_t requiredKeys =
+        isLegacySingleKeyDesc(descs[i]) ? 1 : static_cast<uint32_t>(ibPorts);
     if (descs[i].rid == kCachedRkeysRid) {
       if (descs[i].idx == 0 || !refreshRemoteRange(conn, descs[i]))
         return -1;
-      std::lock_guard<std::mutex> remoteLock(conn->remoteMrMutex);
-      // A retargeted cached descriptor may start on a different segment.
-      // Use the requested generation's per-segment keys, never its first key
-      // for every slice.
-      if (!flagcxP2pFindRemoteRange(conn->remoteRegions, descs[i].addr,
-                                    sizeVec[i], descs[i].idx, &remoteRecord))
-        return -1;
+      {
+        std::lock_guard<std::mutex> remoteLock(conn->remoteMrMutex);
+        // A retargeted cached descriptor may start on a different segment.
+        // Resolve the requested generation's keys for each segment.
+        if (!flagcxP2pFindRemoteRange(conn->remoteRegions, descs[i].addr,
+                                      sizeVec[i], descs[i].idx, &remoteRecord))
+          return -1;
+      }
+      if (requiredKeys > 1) {
+        for (const auto &segment : remoteRecord.segments)
+          if (segment.keys.nKeys < requiredKeys)
+            return -1;
+      }
     } else if (descs[i].rid == 0 || descs[i].rid == kEmbeddedRkeysRid) {
+      if (descriptorInfo.nKeys < requiredKeys)
+        return -1;
       flagcxP2pMrSegment segment;
       segment.base = descs[i].addr;
       segment.size = descs[i].size;
       segment.keys = descriptorInfo;
+      // A single embedded IBRC range needs no temporary MR or slice vectors.
+      if (numIovs == 1 && !conn->engine->isBarex &&
+          descs[i].rid == kEmbeddedRkeysRid && record.segments.size() == 1 &&
+          flagcxP2pSliceBytes(sizeVec[i], sliceSize, fragmentSize) ==
+              sizeVec[i]) {
+        // remoteDescContains already checked the requested prefix.
+        if (!flagcxP2pMrSegmentValid(segment) ||
+            flagcxP2pMrRecordValidate(&record) != flagcxSuccess ||
+            !rangeFitsMrSegment(record.segments.front(), localStart,
+                                sizeVec[i]))
+          return -1;
+        singleSpec = {i,           0, sizeVec[i], 0, segment.base, segment.size,
+                      segment.keys};
+        useSingleSpec = true;
+        continue;
+      }
       remoteRecord.base = segment.base;
       remoteRecord.size = segment.size;
       remoteRecord.segments.push_back(segment);
     } else {
       return -1;
-    }
-
-    // Independent QPs can use any negotiated port. Reject a short key table
-    // before posting any part of the vector. Legacy IBRC only uses QP 0.
-    if (ibPorts > 1 && !isLegacySingleKeyDesc(descs[i])) {
-      for (const auto &segment : remoteRecord.segments)
-        if (segment.keys.nKeys < static_cast<uint32_t>(ibPorts))
-          return -1;
     }
 
     std::vector<flagcxP2pMrPairSlice> pairSlices;
@@ -1036,10 +1071,12 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       spec.remoteBase = remoteSegment.base;
       spec.remoteSize = remoteSegment.size;
       spec.remoteInfo = remoteSegment.keys;
-      specs.push_back(spec);
+      batchSpecs.push_back(spec);
     }
   }
-  if (specs.empty()) {
+  const size_t sliceCount = useSingleSpec ? 1 : batchSpecs.size();
+  const auto *specs = useSingleSpec ? &singleSpec : batchSpecs.data();
+  if (!sliceCount) {
     *transferId = 0;
     return 0;
   }
@@ -1059,21 +1096,27 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     xfer.mrPins.push_back(std::move(pin));
   }
   xfer.conn = conn;
-  xfer.total = static_cast<int>(specs.size());
+  xfer.total = static_cast<int>(sliceCount);
   xfer.stream = NULL;
   xfer.event = NULL;
-  xfer.net.reset(new FlagcxP2pNetTransfer);
+  if (useSingleSpec) {
+    std::lock_guard<std::mutex> lock(conn->worker->mutex);
+    xfer.net = std::move(conn->cachedNetTransfer);
+  }
+  if (!xfer.net)
+    xfer.net.reset(new FlagcxP2pNetTransfer);
+  xfer.net->cacheEligible = useSingleSpec;
   // TransferInit copies the operations. Only the referenced storage persists.
   flagcxP2pTransferOp singleOp;
   std::vector<flagcxP2pTransferOp> batch;
-  if (specs.size() > 1) {
-    xfer.net->extra.resize(specs.size() - 1);
-    batch.resize(specs.size());
+  if (sliceCount > 1) {
+    xfer.net->extra.resize(sliceCount - 1);
+    batch.resize(sliceCount);
   }
   auto *ops = batch.empty() ? &singleOp : batch.data();
   std::unordered_map<void *, size_t> flushTargetByMr;
 
-  for (size_t i = 0; i < specs.size(); ++i) {
+  for (size_t i = 0; i < sliceCount; ++i) {
     const FlagcxP2pSliceSpec &spec = specs[i];
     const FlagcxP2pMemRegEntry &local = localEntries[spec.iov];
     const flagcxP2pMrSegment &localSegment =
@@ -1101,12 +1144,16 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       if (needGpuReadFlush && local.ptrType == FLAGCX_PTR_CUDA) {
         void *flushData = reinterpret_cast<void *>(localAddress + spec.offset);
         void *flushMr = localSegment.adaptorMr;
-        const auto inserted =
-            flushTargetByMr.emplace(flushMr, xfer.flushTargets.size());
-        if (inserted.second)
+        if (sliceCount == 1) {
           xfer.flushTargets.push_back({flushData, flushMr});
-        else
-          xfer.flushTargets[inserted.first->second].data = flushData;
+        } else {
+          const auto inserted =
+              flushTargetByMr.emplace(flushMr, xfer.flushTargets.size());
+          if (inserted.second)
+            xfer.flushTargets.push_back({flushData, flushMr});
+          else
+            xfer.flushTargets[inserted.first->second].data = flushData;
+        }
       }
     }
     ops[i].size = spec.size;
@@ -1134,10 +1181,10 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 #endif
   const FlagcxP2pGlobalConfig &config = flagcxP2pGlobalConfig();
   const uint32_t maxInFlight = static_cast<uint32_t>(
-      std::max<size_t>(1, std::min<size_t>(specs.size(), config.maxRequests)));
+      std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxRequests)));
   const uint32_t maxPostBatch = static_cast<uint32_t>(
-      std::max<size_t>(1, std::min<size_t>(specs.size(), config.maxWrPerPost)));
-  if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, ops, specs.size(),
+      std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxWrPerPost)));
+  if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, ops, sliceCount,
                             maxInFlight, maxPostBatch, xferId,
                             1) != flagcxSuccess)
     return -1;
@@ -2256,8 +2303,10 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       } else {
         terminalResult =
             status.result != flagcxSuccess ? status.result : progress;
-        if (flagcxP2pTransferReset(&transfer) != flagcxSuccess)
+        if (flagcxP2pTransferReset(&transfer) != flagcxSuccess) {
+          xfer.net->cacheEligible = false;
           WARN("P2P shared transfer reset failed on worker");
+        }
         if (terminalResult == flagcxSuccess && !xfer.flushTargets.empty()) {
           xfer.netPhase = FLAGCX_P2P_FLUSH_POST_PENDING;
           *madeProgress = true;
@@ -2348,9 +2397,10 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
   }
 
   if (terminal) {
-    auto *worker = xfer.conn->worker;
+    auto *conn = xfer.conn;
+    auto *worker = conn->worker;
     record->rememberError(terminalResult);
-    xfer.net.reset();
+    terminalResult = record->progressError.load();
     std::vector<FlagcxP2pFlushTarget>().swap(xfer.flushTargets);
     std::vector<void *>().swap(xfer.openedIpcPtrs);
     // Completion includes provider retirement when the caller already
@@ -2362,10 +2412,18 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
           std::find(worker->active.begin(), worker->active.end(), record);
       if (it != worker->active.end())
         worker->active.erase(it);
+      if (xfer.net && xfer.net->cacheEligible &&
+          terminalResult == flagcxSuccess && !conn->cachedNetTransfer &&
+          worker->accepting() && !conn->transfers.isDraining() &&
+          !conn->engine->transfers.isDraining()) {
+        xfer.net->resetForReuse();
+        conn->cachedNetTransfer = std::move(xfer.net);
+      }
     }
+    // Destroy uncached storage outside the worker lock before publishing done.
+    xfer.net.reset();
     if (wait)
       (void)pthread_cond_signal(&worker->cond);
-    terminalResult = record->progressError.load();
     if (terminalResult != flagcxSuccess)
       WARN("P2P shared transfer %llu completed with error %d",
            (unsigned long long)record->id, (int)terminalResult);
@@ -3911,6 +3969,7 @@ void flagcxP2pEngineConnDestroy(FlagcxP2pConn *conn) {
   // the connection.
   conn->transfers.close();
   drainConnectionTransfers(conn);
+  conn->cachedNetTransfer.reset();
 
   {
     std::lock_guard<std::mutex> controlLock(conn->notifMutex);
