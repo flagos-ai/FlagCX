@@ -160,7 +160,11 @@ int main() {
   auto ipcOnly = src;
   void *local[] = {&source};
   ipcOnly._winBase.ipcBasePtrs = local;
+  DeviceAPI::SymPeerLayout localBounds[] = {{0, sizeof(source)}};
+  ipcOnly._winBase.symPeerLayouts = localBounds;
+  ipcOnly._winBase.intraSize = 1;
   ipcOnly._winBase.mrIndex = -1;
+  assert(ipcOnly.hasWindow());
   ctx.put(world, 1, dst, 0, ipcOnly, 0, 8);
   ctx.get(world, 1, src, 0, ipcOnly, 0, 8);
   ctx.putValue(world, 1, dst, 0, uint64_t{1});

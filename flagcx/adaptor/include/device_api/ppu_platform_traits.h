@@ -711,14 +711,21 @@ struct PlatformTraits<PpuPlatform> {
       return 0;
     }
 
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t memberMask() const {
+      if (kind_ == Lanes)
+        return mask_;
+      if (kind_ == Tile)
+        return (Intrin::fullMask() >> (Intrin::simtWidth - groupSize_))
+               << (Intrin::lane() & -groupSize_);
+      return 0;
+    }
+
     FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       switch (kind_) {
         case Thread:
           return;
         case Tile:
-          Intrin::syncwarp(
-              (Intrin::fullMask() >> (Intrin::simtWidth - groupSize_))
-              << (Intrin::lane() & -groupSize_));
+          Intrin::syncwarp(memberMask());
           return;
         case Block:
           FLAGCX_DEVICE_SYNC_THREADS();

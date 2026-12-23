@@ -267,6 +267,11 @@ int main() {
   void *mappings[] = {nullptr, &registered};
   registered.ipcBasePtrs = mappings;
   assert(!registered.usesGdaForWrite(1));
+  assert(!registered.usesGdaForWrite(2));
+  MockGdaApi::SymPeerLayout ipcLimits[] = {{0, 32}, {0, 8}};
+  registered.symPeerLayouts = ipcLimits;
+  assert(registered.validRange(0, 8, 1));
+  assert(!registered.validRange(0, 16, 1));
   assert(!registered.validRange(64, 16, 1));
   assert(!registered.validRange(SIZE_MAX, 1, -1));
   assert(gdaNet.send(gdaThread, gdaWindow, 0, 0, flagcxInt32, 0) ==

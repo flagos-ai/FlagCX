@@ -349,6 +349,7 @@ enum class flagcxTransferRoute { Reject, Direct, Net };
 
 struct flagcxTransfer {
   flagcxTeam team;
+  int worldPeer;
   int intraPeer;
   decltype(flagcxGetPeerPointerWithAccess(
       flagcxDevMem{}, 0, flagcxTeam{}, 0,
@@ -379,7 +380,8 @@ static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
       unsigned(order) > unsigned(flagcxDeviceMemoryOrderSeqCst))
     return Route::Reject;
   transfer.team = flagcxMakeTeamFromKind(comm, kind);
-  if (flagcxTeamRankToWorld(comm, transfer.team, peer) < 0)
+  transfer.worldPeer = flagcxTeamRankToWorld(comm, transfer.team, peer);
+  if (transfer.worldPeer < 0)
     return Route::Reject;
   transfer.intraPeer = flagcxTeamRankToIntra(comm, transfer.team, peer);
   const bool intra = transfer.intraPeer >= 0;
@@ -389,23 +391,31 @@ static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
        !local->_winBase.validRange(localOffset, bytes, comm.getIntraRank())))
     return Route::Reject;
 #if defined(FLAGCX_USE_XPU_NETIO) && !defined(FLAGCX_DEVICE_API_VENDOR)
-  // Select NET from the mapping, never from a failed direct bounds check.
-  // The GDA provider validates the requested bytes against the target MR.
   if (intent == flagcxDeviceMemoryAccessIntentWriteOnly &&
-      remote._winBase.usesGdaForWrite(transfer.intraPeer))
-    return Route::Net;
+      remote._winBase.hasGdaWindow()) {
+    // Only a missing mapping may select NET. A malformed direct request
+    // must fail before a store or a completion action is issued.
+    if (remote._winBase.usesGdaForWrite(transfer.intraPeer))
+      return Route::Net;
+    transfer.remote = remote._winBase.getGdaWritePointer(
+        remoteOffset, bytes, transfer.intraPeer, transfer.worldPeer,
+        comm.getSize());
+    if (!transfer.remote)
+      return Route::Reject;
+  } else
 #endif
-  if (!remote._winBase.validRange(remoteOffset, bytes, transfer.intraPeer))
-    return Route::Reject;
-  if (!intra)
-    return Route::Net;
+  {
+    if (!remote._winBase.validRange(remoteOffset, bytes, transfer.intraPeer))
+      return Route::Reject;
+    if (!intra)
+      return Route::Net;
 
-  // A zero-byte request can still carry completion actions. Probe the
-  // mapping at its base instead of dereferencing a one-past pointer.
-  transfer.remote = flagcxGetPeerPointerWithAccess(
-      remote, bytes ? remoteOffset : 0, transfer.team, peer, intent);
-  if (!transfer.remote)
-    return Route::Net;
+    // Empty transfers can carry actions. Probe the mapping at its base.
+    transfer.remote = flagcxGetPeerPointerWithAccess(
+        remote, bytes ? remoteOffset : 0, transfer.team, peer, intent);
+    if (!transfer.remote)
+      return Route::Net;
+  }
   if (local && bytes) {
     transfer.local = flagcxGetLocalPointer(*local, localOffset);
     if (!transfer.local)
@@ -545,8 +555,10 @@ flagcxUnifiedWrite(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
     const bool valid =
         direct || (route == flagcxTransferRoute::Net &&
                    destination->hasWindow() && (Value || src->hasWindow()));
-    if (!flagcxValidateGdaIrWrite<Value>(comm, FLAGCX_IR_NET_REF(candidate),
-                                         coopKind, valid, direct))
+    if (!flagcxValidateGdaIrWrite<Value>(
+            comm, FLAGCX_IR_NET_REF(candidate), coopKind, valid, direct,
+            destination ? &destination->_winBase : nullptr, transfer.worldPeer,
+            dstOffset))
       return;
   }
 #endif

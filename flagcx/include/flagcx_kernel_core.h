@@ -23,6 +23,17 @@
 
 struct flagcxHeteroComm;
 
+// Device window bounds, indexed by intra rank. IPC pointers already include
+// the export displacement. Only flat VMM mappings need a per-peer offset.
+struct flagcxPeerLayout {
+  size_t userOffset;
+  size_t userSize;
+};
+static_assert(sizeof(flagcxPeerLayout) == 2 * sizeof(size_t) &&
+                  offsetof(flagcxPeerLayout, userSize) == sizeof(size_t) &&
+                  alignof(flagcxPeerLayout) == alignof(size_t),
+              "Peer layouts must match the host table representation");
+
 #define FLAGCX_FIFO_CAPACITY 128
 #define flagcxTriggerMask(w) ((w == 64) ? ~0ull : ((1ull << w) - 1))
 
@@ -179,6 +190,35 @@ constexpr unsigned int flagcxDeviceTriggerBitsPeerRank = 20;
 constexpr unsigned int flagcxDeviceTriggerOffSlotIdx = 36;
 constexpr unsigned int flagcxDeviceTriggerBitsSlotIdx = 3;
 
+// Shared by native transfers and the exported IR size query.
+static FLAGCX_DEVICE_INLINE_FUNC size_t
+flagcxDeviceTypeSize(flagcxDataType_t dt) {
+  switch (dt) {
+    case flagcxChar:
+      return sizeof(char);
+    case flagcxUint8:
+      return sizeof(unsigned char);
+    case flagcxInt:
+      return sizeof(int);
+    case flagcxUint32:
+      return sizeof(unsigned int);
+    case flagcxInt64:
+      return sizeof(long long);
+    case flagcxUint64:
+      return sizeof(unsigned long long);
+    case flagcxHalf:
+      return 2;
+    case flagcxFloat:
+      return sizeof(float);
+    case flagcxDouble:
+      return sizeof(double);
+    case flagcxBfloat16:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
 // Two-sided Send/Recv: trd prim-specific
 //   trd[35:32] = datatype(4), trd[31:0] = count(32)
 //   fst = addr(64), snd = 0
@@ -237,6 +277,21 @@ constexpr unsigned int flagcxDeviceTriggerBitsSize = 32;
 //   snd = value(64)
 constexpr unsigned int flagcxDeviceTriggerOffPutValueDstMrIdx = 22;
 
+// A DevMem can serve as either operand. Check the encoded start offset,
+// independently of the request size and the full registration length.
+static_assert(flagcxDeviceTriggerBitsSrcMrIdx ==
+                      flagcxDeviceTriggerBitsDstMrIdx &&
+                  flagcxDeviceTriggerBitsSrcOffset ==
+                      flagcxDeviceTriggerBitsDstOffset,
+              "Proxy source and destination fields must have the same width");
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxProxyAddressFits(int mrIndex, uint64_t offset) {
+  return mrIndex >= 0 &&
+         uint64_t(mrIndex) <=
+             flagcxTriggerMask(flagcxDeviceTriggerBitsDstMrIdx) &&
+         offset <= flagcxTriggerMask(flagcxDeviceTriggerBitsDstOffset);
+}
+
 // Signal/SignalValue: fst = 0, snd = complete uint64_t increment.
 // Keep the compact-increment threshold for choosing the primitive, but both
 // use the same control/value layout. Legacy WaitSignal remains a proxy no-op.
@@ -276,6 +331,8 @@ constexpr unsigned int flagcxGemmTriggerBitsWorkerCount = 31;
 constexpr unsigned int flagcxGemmTriggerOffAccumulate = 63;
 constexpr unsigned int flagcxGemmTriggerBitsAccumulate = 1;
 
+static_assert(flagcxNumTypes <= (1u << flagcxDeviceTriggerBitsDatatype),
+              "Send/Recv trigger datatype field is too narrow");
 static_assert(flagcxNumTypes <= (1u << flagcxReduceTriggerBitsDatatype),
               "Reduce trigger datatype field is too narrow");
 static_assert(flagcxRedNoOp < (1u << flagcxReduceTriggerBitsRedop),

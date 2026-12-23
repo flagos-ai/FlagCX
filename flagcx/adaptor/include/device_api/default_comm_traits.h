@@ -217,14 +217,12 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
   // ---- Window: Symmetric (VMM) or Asymmetric (IPC) ----
   enum WindowMode { ASYMMETRIC = 0, SYMMETRIC = 1 };
-  struct SymPeerLayout {
-    size_t userOffset;
-    size_t userSize;
-  };
+  using SymPeerLayout = flagcxPeerLayout;
   struct Window : DefaultNetProviderPolicy<PlatformTag>::WindowState {
     WindowMode mode;   // SYMMETRIC (VMM) or ASYMMETRIC (IPC)
     void *flatBasePtr; // Flat VA base (SYMMETRIC mode, nullable)
     size_t allocSize;  // Per-rank allocation size (SYMMETRIC mode)
+    // VMM layouts belong to the DevMem, IPC layouts to the shared IPC slot.
     flagcxDevObjectPtr<const SymPeerLayout> symPeerLayouts;
     void *mcBasePtr;    // Multicast base (nullable, SYMMETRIC mode only)
     void **ipcBasePtrs; // IPC peer pointers (ASYMMETRIC mode, nullable)
@@ -236,10 +234,14 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     int mrIndex;        // MR table index (-1 if none)
     void *rawPtr;       // Raw pointer fallback (for getLocalPointer)
 
-    // Bound GDA windows represent whole registrations. A NET write targets
-    // the peer's registration even when the peer is on the same node.
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasGdaWindow() const {
+      return DefaultNetProviderPolicy<PlatformTag>::hasWindowAccess(*this);
+    }
+
+    // A missing mapping may select NET. A malformed local index must
+    // instead fail validation on the direct path.
     FLAGCX_DEVICE_INLINE_FUNC bool usesGdaForWrite(int index) const {
-      if (!DefaultNetProviderPolicy<PlatformTag>::hasWindowAccess(*this))
+      if (!hasGdaWindow())
         return false;
       if (index < 0)
         return true;
@@ -252,17 +254,29 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     // A negative index represents a peer outside the local mapping table.
     FLAGCX_DEVICE_INLINE_FUNC bool validRange(size_t offset, size_t bytes,
                                               int index) const {
-      if (!flagcxValidRange(offset, bytes, viewSize) ||
-          !flagcxValidRange(offset, bytes, SIZE_MAX - viewOffset))
-        return false;
+      return flagcxValidViewRange(offset, bytes, viewOffset, viewSize) &&
+             validMappingRange(offset, bytes, index);
+    }
+
+  private:
+    FLAGCX_DEVICE_INLINE_FUNC bool
+    validMappingRange(size_t offset, size_t bytes, int index) const {
       if (index < 0)
         return true;
       if (mode != SYMMETRIC) {
-        if (!ipcBasePtrs || index >= intraSize || !ipcBasePtrs[index])
+        if (!ipcBasePtrs)
           return true;
-        return flagcxValidRange(
-            viewOffset + offset, bytes,
-            UINTPTR_MAX - reinterpret_cast<uintptr_t>(ipcBasePtrs[index]));
+        if (index >= intraSize)
+          return false;
+        if (!ipcBasePtrs[index])
+          return true;
+        const size_t displacement = viewOffset + offset;
+        return symPeerLayouts &&
+               flagcxValidRange(displacement, bytes,
+                                symPeerLayouts[index].userSize) &&
+               flagcxValidRange(displacement, bytes,
+                                UINTPTR_MAX - reinterpret_cast<uintptr_t>(
+                                                  ipcBasePtrs[index]));
       }
       if (index >= intraSize || !flatBasePtr || !allocSize ||
           size_t(index) > SIZE_MAX / allocSize)
@@ -282,6 +296,35 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
         return false;
       return flagcxValidRange(viewOffset + offset, bytes,
                               available - slot - start);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC void *mappedPointer(size_t offset,
+                                                  int peer) const {
+      size_t displacement = viewOffset + offset;
+      if (mode == SYMMETRIC) {
+        if (symPeerLayouts)
+          displacement += symPeerLayouts[peer].userOffset;
+        return flagcxOffsetPointer(flatBasePtr,
+                                   size_t(peer) * allocSize + displacement);
+      }
+      return ipcBasePtrs ? flagcxOffsetPointer(ipcBasePtrs[peer], displacement)
+                         : nullptr;
+    }
+
+  public:
+    // Only full registrations can bind GDA. An intra-node write to such
+    // a window is bounded by the target MR and its local mapping, even
+    // when the caller registered fewer bytes than the target.
+    FLAGCX_DEVICE_INLINE_FUNC void *
+    getGdaWritePointer(size_t offset, size_t bytes, int intraPeer,
+                       int worldPeer, int nranks) const {
+      if (intraPeer < 0 || intraPeer >= intraSize ||
+          !flagcxValidRange(offset, bytes, SIZE_MAX - viewOffset) ||
+          !DefaultNetProvider<PlatformTag>::validDestination(
+              this->netDeviceHandle, worldPeer, nranks, offset, bytes) ||
+          !validMappingRange(offset, bytes, intraPeer))
+        return nullptr;
+      return mappedPointer(bytes ? offset : 0, intraPeer);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void *
@@ -312,15 +355,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
                                                     int peer) const {
       if (peer < 0 || peer >= intraSize || !validRange(offset, 1, peer))
         return nullptr;
-      size_t displacement = viewOffset + offset;
-      if (mode == SYMMETRIC) {
-        if (symPeerLayouts)
-          displacement += symPeerLayouts[peer].userOffset;
-        return flagcxOffsetPointer(flatBasePtr,
-                                   size_t(peer) * allocSize + displacement);
-      }
-      return ipcBasePtrs ? flagcxOffsetPointer(ipcBasePtrs[peer], displacement)
-                         : nullptr;
+      return mappedPointer(offset, peer);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void *
@@ -336,14 +371,23 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       if (mode != SYMMETRIC || !mcBasePtr || intraRank < 0 ||
           !validRange(offset, 1, intraRank))
         return nullptr;
+      // LSA bindings share userOffset and mappedSize, but a peer's
+      // registration can end before the local view. Legacy flat windows
+      // have no per-rank layout table.
+      const size_t displacement = viewOffset + offset;
+      if (symPeerLayouts) {
+        for (int peer = 0; peer < intraSize; ++peer)
+          if (displacement >= symPeerLayouts[peer].userSize)
+            return nullptr;
+      }
       // mcBasePtr already includes the registration's user offset.
-      return flagcxOffsetPointer(mcBasePtr, viewOffset + offset);
+      return flagcxOffsetPointer(mcBasePtr, displacement);
     }
 
     FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasAccess() const {
       return (mode == SYMMETRIC && flatBasePtr != nullptr) ||
-             (mode == ASYMMETRIC && ipcBasePtrs != nullptr) || mrIndex >= 0 ||
-             DefaultNetProviderPolicy<PlatformTag>::hasWindowAccess(*this);
+             (mode == ASYMMETRIC && ipcBasePtrs && symPeerLayouts) ||
+             mrIndex >= 0 || hasGdaWindow();
     }
     FLAGCX_HOST_DEVICE_INLINE_FUNC void *getRawPtr() const { return rawPtr; }
     FLAGCX_HOST_DEVICE_INLINE_FUNC void **getDevPeerPtrs() const {
@@ -365,8 +409,8 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     // Host-side population from flagcxWindow_t (sym heap or IPC).
     void populateFromHost(flagcxWindow_t win, void *rawPtr_, size_t viewSize_,
                           int intraRank_, int intraSize_, int mrIndex_,
-                          uintptr_t mrBase_, int ipcIndex_,
-                          void **ipcDevPeerPtrs_) {
+                          uintptr_t mrBase_, void **ipcDevPeerPtrs_,
+                          const SymPeerLayout *ipcLayouts) {
       DefaultNetProviderPolicy<PlatformTag>::initWindow(*this);
       rawPtr = rawPtr_;
       viewSize = viewSize_;
@@ -390,9 +434,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
         mode = ASYMMETRIC;
         flatBasePtr = nullptr;
         allocSize = 0;
-        symPeerLayouts = nullptr;
+        symPeerLayouts = ipcLayouts;
         mcBasePtr = nullptr;
-        ipcBasePtrs = (ipcIndex_ >= 0) ? ipcDevPeerPtrs_ : nullptr;
+        ipcBasePtrs = ipcDevPeerPtrs_;
       }
       if ((mode == SYMMETRIC || ipcBasePtrs) && d && d->localBase && rawPtr_ &&
           reinterpret_cast<uintptr_t>(rawPtr_) >=
@@ -680,7 +724,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
           return terminal;
         Intrin::spinBackoff(iter++);
       }
-      return flagcxSuccess;
+      // Terminal cleanup can retire a failed reservation by advancing
+      // completed. Observe the preceding error publication as well.
+      return fifoTerminalStatus(buffer);
     }
 
     // Wait: just flush (no PrimWait enqueue needed with completion-based
@@ -971,32 +1017,6 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     }
 
     // ---- Two-sided FIFO encoders ----
-    FLAGCX_DEVICE_INLINE_FUNC void enqueueFifoSend(const Window &mem,
-                                                   size_t offset, size_t count,
-                                                   flagcxDataType_t datatype,
-                                                   int peer) const {
-      void *ptr = mem.getLocalPointer(offset);
-      ProxyProvider::fifoEnqueue(
-          fifoBuffer, (uint64_t)((uintptr_t)ptr), 0,
-          ProxyProvider::buildTrd(
-              flagcxDevicePrimSend, peer,
-              ((uint64_t)datatype << flagcxDeviceTriggerOffDatatype) |
-                  ((uint64_t)count << flagcxDeviceTriggerOffCount)));
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC void enqueueFifoRecv(const Window &mem,
-                                                   size_t offset, size_t count,
-                                                   flagcxDataType_t datatype,
-                                                   int peer) const {
-      void *ptr = mem.getLocalPointer(offset);
-      ProxyProvider::fifoEnqueue(
-          fifoBuffer, (uint64_t)((uintptr_t)ptr), 0,
-          ProxyProvider::buildTrd(
-              flagcxDevicePrimRecv, peer,
-              ((uint64_t)datatype << flagcxDeviceTriggerOffDatatype) |
-                  ((uint64_t)count << flagcxDeviceTriggerOffCount)));
-    }
-
     FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t
     enqueueFifoTerm(int totalCoops) const {
       return ProxyProvider::fifoEnqueue(
@@ -1013,19 +1033,113 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     }
 
     // ---- Two-sided Coop-scope operations ----
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t
+    enqueueSendRecv(flagcxDevicePrim prim, const Window &mem, size_t offset,
+                    size_t count, flagcxDataType_t datatype, int peer) const {
+      // The FIFO carries an element count, but the view is bounded in bytes.
+      const size_t width = flagcxDeviceTypeSize(datatype);
+      if (!width || count > SIZE_MAX / width ||
+          count > flagcxTriggerMask(flagcxDeviceTriggerBitsCount) || peer < 0 ||
+          peer >= _dc.getSize() ||
+          uint64_t(peer) > flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
+          !mem.validRange(offset, count * width, mem.intraRank))
+        return flagcxInvalidArgument;
+
+      // Empty messages must still match their peer. Use a valid base address
+      // even when the requested empty interval starts at the end of the view.
+      void *ptr = mem.getLocalPointer(count ? offset : 0);
+      if (!ptr ||
+          count * width > UINTPTR_MAX - reinterpret_cast<uintptr_t>(ptr))
+        return flagcxInvalidUsage;
+      const uint64_t control =
+          (uint64_t(datatype) << flagcxDeviceTriggerOffDatatype) |
+          (uint64_t(count) << flagcxDeviceTriggerOffCount);
+      return ProxyProvider::fifoEnqueue(
+          fifoBuffer, reinterpret_cast<uintptr_t>(ptr), 0,
+          ProxyProvider::buildTrd(prim, peer, control));
+    }
+
+    // Group members issue one logical operation. Only the leader validates
+    // and submits it, including when the request is rejected before enqueue.
+    template <typename Coop>
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t
+    twoSided(flagcxDevicePrim prim, Coop coop, const Window *mem = nullptr,
+             size_t offset = 0, size_t count = 0,
+             flagcxDataType_t datatype = flagcxUint8, int peer = 0) const {
+      const int size = coop.size();
+      const int rank = coop.threadRank();
+      if (size <= 0)
+        return flagcxInvalidArgument;
+      // Iluvatar blocks expose a full wave mask even when multiple waves
+      // participate. Only a group within one wave can use that mask.
+      const flagcxLaneMask_t mask = size > 1 && size <= Intrin::simtWidth
+                                        ? platformGroupMask(&coop, 0)
+                                        : 0;
+      // A block can run disjoint groups concurrently. Use the physical
+      // leader's slot, including for interleaved lane masks.
+      int leader = int(FLAGCX_THREAD_IDX_X) - rank;
+#if (defined(USE_NVIDIA_ADAPTOR) && defined(__CUDA_ARCH__)) ||                 \
+    defined(FLAGCX_PPU_DEVICE_COMPILE)
+      // Only blocks and spans need scratch on platforms with shuffle.
+      constexpr int slots = 1024 / Intrin::simtWidth;
+      leader /= Intrin::simtWidth;
+#else
+      constexpr int slots = 1024;
+      if (mask) {
+        leader =
+            int(FLAGCX_THREAD_IDX_X) / Intrin::simtWidth * Intrin::simtWidth;
+        for (flagcxLaneMask_t lanes = mask; !(lanes & 1); lanes >>= 1)
+          ++leader;
+      }
+#endif
+      if (size > 1 && unsigned(leader) >= unsigned(slots))
+        return flagcxNotSupported;
+      coop.sync();
+      flagcxResult_t result = flagcxSuccess;
+      if (rank == 0) {
+        result = requireProxyFifo();
+        if (result == flagcxSuccess) {
+          if (prim == flagcxDevicePrimWait)
+            result = ProxyProvider::fifoWait(fifoBuffer);
+          else if (prim == flagcxDevicePrimTerm)
+            result = enqueueFifoTerm((FLAGCX_GRID_DIM_X * FLAGCX_BLOCK_DIM_X) /
+                                     size);
+          else
+            result = enqueueSendRecv(prim, *mem, offset, count, datatype, peer);
+        }
+      }
+      if (size == 1)
+        return result;
+#if (defined(USE_NVIDIA_ADAPTOR) && defined(__CUDA_ARCH__)) ||                 \
+    defined(FLAGCX_PPU_DEVICE_COMPILE)
+      if (mask) {
+        coop.sync();
+        return CoopOps::broadcast(CoopLanes{mask}, result, 0);
+      }
+#endif
+      // The last sync keeps the leader from reusing the slot while
+      // another group member is still reading the previous result.
+      static_assert(flagcxNumResults <= 256, "FIFO result exceeds one byte");
+#ifdef FLAGCX_SCRATCHPAD_MEMORY
+      FLAGCX_SCRATCHPAD_MEMORY uint8_t results[slots];
+#else
+      static uint8_t results[slots];
+#endif
+      if (rank == 0)
+        results[leader] = static_cast<uint8_t>(result);
+      coop.sync();
+      result = static_cast<flagcxResult_t>(results[leader]);
+      coop.sync();
+      return result;
+    }
+
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t send(Coop coop, Window mem,
                                                   size_t offset, size_t count,
                                                   flagcxDataType_t datatype,
                                                   int peer) const {
-      flagcxResult_t status = requireProxyFifo();
-      if (status != flagcxSuccess)
-        return status;
-      coop.sync();
-      if (coop.threadRank() == 0)
-        enqueueFifoSend(mem, offset, count, datatype, peer);
-      coop.sync();
-      return flagcxSuccess;
+      return twoSided(flagcxDevicePrimSend, coop, &mem, offset, count, datatype,
+                      peer);
     }
 
     template <typename Coop>
@@ -1033,40 +1147,18 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
                                                   size_t offset, size_t count,
                                                   flagcxDataType_t datatype,
                                                   int peer) const {
-      flagcxResult_t status = requireProxyFifo();
-      if (status != flagcxSuccess)
-        return status;
-      coop.sync();
-      if (coop.threadRank() == 0)
-        enqueueFifoRecv(mem, offset, count, datatype, peer);
-      coop.sync();
-      return flagcxSuccess;
+      return twoSided(flagcxDevicePrimRecv, coop, &mem, offset, count, datatype,
+                      peer);
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t term(Coop coop) const {
-      flagcxResult_t status = requireProxyFifo();
-      if (status != flagcxSuccess)
-        return status;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        int totalCoops = (FLAGCX_GRID_DIM_X * FLAGCX_BLOCK_DIM_X) / coop.size();
-        enqueueFifoTerm(totalCoops);
-      }
-      coop.sync();
-      return flagcxSuccess;
+      return twoSided(flagcxDevicePrimTerm, coop);
     }
 
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t wait(Coop coop) const {
-      flagcxResult_t status = requireProxyFifo();
-      if (status != flagcxSuccess)
-        return status;
-      coop.sync();
-      if (coop.threadRank() == 0)
-        ProxyProvider::fifoWait(fifoBuffer);
-      coop.sync();
-      return flagcxSuccess;
+      return twoSided(flagcxDevicePrimWait, coop);
     }
 
     // ---- One-sided FIFO encoders ----
@@ -1074,15 +1166,10 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     transferParameters(size_t srcOffset, size_t dstOffset, size_t size,
                        int peer, int srcMrIdx, int dstMrIdx,
                        uint32_t signalValue = 0) {
-      if (srcOffset > flagcxTriggerMask(flagcxDeviceTriggerBitsSrcOffset) ||
-          dstOffset > flagcxTriggerMask(flagcxDeviceTriggerBitsDstOffset) ||
+      if (!flagcxProxyAddressFits(srcMrIdx, srcOffset) ||
+          !flagcxProxyAddressFits(dstMrIdx, dstOffset) ||
           size > flagcxTriggerMask(flagcxDeviceTriggerBitsSize) || peer < 0 ||
           uint64_t(peer) > flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
-          srcMrIdx < 0 || dstMrIdx < 0 ||
-          uint64_t(srcMrIdx) >
-              flagcxTriggerMask(flagcxDeviceTriggerBitsSrcMrIdx) ||
-          uint64_t(dstMrIdx) >
-              flagcxTriggerMask(flagcxDeviceTriggerBitsDstMrIdx) ||
           signalValue >
               flagcxTriggerMask(flagcxDeviceTriggerBitsSignalValuePut))
         FLAGCX_DEVICE_TRAP();
@@ -1270,12 +1357,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     validProxyWindow(const Window &win, size_t off, size_t bytes) const {
       uintptr_t base = reinterpret_cast<uintptr_t>(win.getRawPtr());
       return flagcxValidRange(off, bytes, win.viewSize) && win.mrBase &&
-             base >= win.mrBase && win.mrIndex >= 0 &&
-             uint64_t(win.mrIndex) <=
-                 flagcxTriggerMask(flagcxDeviceTriggerBitsDstMrIdx) &&
+             base >= win.mrBase &&
              flagcxValidRange(off, bytes, UINTPTR_MAX - base) &&
-             toDataOffset(win, off) <=
-                 flagcxTriggerMask(flagcxDeviceTriggerBitsDstOffset);
+             flagcxProxyAddressFits(win.mrIndex, toDataOffset(win, off));
     }
 
     template <typename RA>

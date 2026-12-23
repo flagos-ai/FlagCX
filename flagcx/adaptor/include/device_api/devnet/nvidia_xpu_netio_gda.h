@@ -90,7 +90,26 @@ struct DefaultNetProvider<NvidiaPlatform> {
 #endif
   }
 
+  // bindDevMem accepts only full registrations. Each rank publishes its
+  // own length, independent of the source rank's allocation or locality.
+  FLAGCX_DEVICE_INLINE_FUNC static bool
+  validDestination(const void *handle, int worldPeer, uint32_t nranks,
+                   size_t offset, size_t bytes) {
+    const auto *target =
+        static_cast<const flagcxXpuNetioDeviceWindow *>(handle);
+    return worldPeer >= 0 && static_cast<uint32_t>(worldPeer) < nranks &&
+           target && target->remote &&
+           flagcxValidRange(offset, bytes, target->remote[worldPeer].length);
+  }
+
 #if defined(__CUDACC__)
+  FLAGCX_DEVICE_INLINE_FUNC static bool
+  validIrValueDestination(DefaultNetContext ctx, const Window &dst,
+                          int worldPeer, size_t offset) {
+    return validDestination(dst.netDeviceHandle, worldPeer, view(ctx).nranks,
+                            offset, sizeof(uint64_t));
+  }
+
   // IR describes a single operation per group. A Net write batch, in
   // contrast, consumes one request per lane. Reject unsupported group puts
   // before any direct stores, including when some lanes failed preflight.
@@ -262,16 +281,6 @@ private:
       status = xpu_netio_request_wait(state.contexts, &request, &operation);
     }
     return checkPost(state, status);
-  }
-
-  // bindDevMem accepts only full registrations. Each rank publishes its
-  // own length, independent of the source rank's allocation or locality.
-  FLAGCX_DEVICE_INLINE_FUNC static bool
-  validDestination(const flagcxXpuNetioDeviceWindow *target, int worldPeer,
-                   uint32_t nranks, size_t offset, size_t bytes) {
-    return worldPeer >= 0 && static_cast<uint32_t>(worldPeer) < nranks &&
-           target && target->remote &&
-           flagcxValidRange(offset, bytes, target->remote[worldPeer].length);
   }
 
   // Check adapter-owned handles before constructing SDK descriptors.

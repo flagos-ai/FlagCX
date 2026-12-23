@@ -523,16 +523,24 @@ flagcxNetPutFromKind(const flagcxDevNet &net, flagcxTeam team, int peer,
 template <bool Value>
 static FLAGCX_DEVICE_INLINE_FUNC bool
 flagcxValidateGdaIrWrite(const flagcxDevComm &comm, const flagcxDevNet &net,
-                         flagcxCoopKind_t kind, bool valid, bool direct) {
+                         flagcxCoopKind_t kind, bool valid, bool direct,
+                         const DeviceAPI::Window *dst = nullptr,
+                         int worldPeer = -1, size_t dstOffset = 0) {
   if (!net.usesGda())
     return true;
   if (!comm._commBase.isOneSidedTransportReady() || !net.isValid()) {
     flagcxRejectDeviceOperation();
     return false;
   }
-  return DefaultNetProvider<DeviceAPI::Platform>::validateIrWrite(
-      net.context(), valid, direct, Value, kind == FLAGCX_COOP_WARP,
-      kind == FLAGCX_COOP_BLOCK);
+  using Provider = DefaultNetProvider<DeviceAPI::Platform>;
+  // Only the leader posts an inline value. Every lane must still participate
+  // in the same vote, including lanes with an invalid target range.
+  if (Value && valid && !direct)
+    valid = dst && Provider::validIrValueDestination(net.context(), *dst,
+                                                     worldPeer, dstOffset);
+  return Provider::validateIrWrite(net.context(), valid, direct, Value,
+                                   kind == FLAGCX_COOP_WARP,
+                                   kind == FLAGCX_COOP_BLOCK);
 }
 #endif
 

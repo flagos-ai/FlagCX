@@ -3956,6 +3956,46 @@ TEST_F(SymWindowRollback, PartialBuildCloseFailureRetainsSlotAndPreventsReuse) {
   EXPECT_EQ(rollbackClosedImports, nranks);
 }
 
+TEST_F(SymWindowRollback, IpcTablePublishesBoundsInLocalRankOrder) {
+  EnableIpc();
+  // The mock adaptor backs device allocations with host memory.
+  std::reverse(ranks.begin(), ranks.end());
+  testComm.localRank = hetero.localRank = nranks - rank - 1;
+  auto *user = static_cast<char *>(resources.buffer);
+  if (rank == 0) {
+    user += 8;
+    adaptor.mock.getAddressRange = [](const void *ptr, void **base,
+                                      size_t *size) {
+      *base = static_cast<char *>(const_cast<void *>(ptr)) - 8;
+      *size = 64;
+      return flagcxSuccess;
+    };
+  }
+  auto built = buildIpcPeerPointers(&testComm, user, rank == 0 ? 8 : 64);
+  ASSERT_EQ(built.result(), flagcxSuccess);
+  ASSERT_GE(built.slot, 0);
+  auto &entry = testComm.ipcTable[built.slot];
+  ASSERT_NE(entry.devPeerLayouts, nullptr);
+  EXPECT_EQ(entry.devPeerPtrs, rollbackPeerArray);
+  for (int lr = 0; lr < nranks; ++lr) {
+    const size_t offset = ranks[lr] == 0 ? 8 : 0;
+    auto *base = static_cast<char *>(entry.hostPeerBasePtrs[lr]);
+    EXPECT_EQ(entry.devPeerPtrs[lr], ranks[lr] == rank ? user : base + offset);
+    EXPECT_EQ(entry.devPeerLayouts[lr].userOffset, 0u);
+    EXPECT_EQ(entry.devPeerLayouts[lr].userSize, ranks[lr] == 0 ? 8u : 64u);
+  }
+  rollbackFailArrayFree = true;
+  EXPECT_EQ(releaseIpcTableSlot(&testComm, built.slot), flagcxRemoteError);
+  EXPECT_FALSE(entry.inUse);
+  EXPECT_EQ(entry.devPeerLayouts, nullptr);
+  EXPECT_NE(entry.devPeerPtrs, nullptr);
+  rollbackFailArrayFree = false;
+  EXPECT_EQ(releaseIpcTableSlot(&testComm, built.slot), flagcxSuccess);
+  EXPECT_EQ(entry.devPeerPtrs, nullptr);
+  EXPECT_EQ(rollbackClosedImports, nranks - 1);
+  EXPECT_EQ(rollbackFreedArrays, 1);
+}
+
 TEST_F(SymWindowRollback, PartialBuildArrayFreeFailureDoesNotRecloseImports) {
   EnableIpc();
   rollbackFailCopy = rollbackFailArrayFree = true;
@@ -3966,6 +4006,7 @@ TEST_F(SymWindowRollback, PartialBuildArrayFreeFailureDoesNotRecloseImports) {
   EXPECT_FALSE(testComm.ipcTable[failed.slot].inUse);
   EXPECT_EQ(testComm.ipcTable[failed.slot].hostPeerBasePtrs, nullptr);
   EXPECT_NE(testComm.ipcTable[failed.slot].devPeerPtrs, nullptr);
+  EXPECT_EQ(testComm.ipcTable[failed.slot].devPeerLayouts, nullptr);
   EXPECT_EQ(rollbackClosedImports, nranks - 1);
   EXPECT_EQ(rollbackFreedArrays, 0);
   rollbackFailArrayFree = rollbackFailCopy = false;

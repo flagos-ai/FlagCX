@@ -432,9 +432,9 @@ static int runDeviceApiTest(int argc, char *argv[],
       // =======================================================================
       // S19: DevGet — INTER + WORLD
       // =======================================================================
-#ifdef FLAGCX_TEST_NO_REMOTE_READ
-      RPRINTF(
-          "S19 DevGet(INTER+WORLD): SKIP (no remote read on this device)\n");
+#if defined(FLAGCX_TEST_NO_REMOTE_READ) ||                                     \
+    (defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL))
+      RPRINTF("S19 DevGet(INTER+WORLD): SKIP (no inter-node Get support)\n");
       reporter.report("S19", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
 #else

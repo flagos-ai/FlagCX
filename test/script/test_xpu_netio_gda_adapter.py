@@ -346,7 +346,7 @@ bool flagcxValidTeamKind(int kind) { return kind == 0; }
 struct flagcxDevComm {
   struct { bool isOneSidedTransportReady() const { return true; } } _commBase;
 };
-namespace DeviceAPI { using Platform = TestApi; }
+namespace DeviceAPI { using Platform = TestApi; using Window = ::Window; }
 template<class> using DefaultNetProvider = Adapter;
 Team flagcxMakeTeamFromKind(const flagcxDevComm &, int) { return {}; }
 using flagcxTeam = Team;
@@ -508,7 +508,37 @@ template<class Coop> void batchCases(unsigned n) {
   }
 }
 void batch() { batchCases<CoopBlock>(17); batchCases<CoopWarp>(32); batchCases<CoopWarp>(16); }
+// Run the Unified IR vote and the actual inline posting code. Route and
+// descriptor selection are fixed to NET so only per-lane bounds vary.
+template<class Coop>
+void unifiedValues(unsigned n, flagcxCoopKind_t coopKind) {
+  for (int test = 0; test < 5; ++test) {
+    Fixture f;
+    f.win.limit = f.window.bytes = f.window.local.length = 32;
+    f.regions[1].length = 128;
+    flagcxDevComm comm{};
+    flagcxDevNet candidate{f};
+    f.run(n, [&](unsigned i) {
+      const size_t dstOffset = test == 1 && i == n-1 ? 121 :
+                               test == 2 && i == 0 ? 121 :
+                               test == 3 && i == n-1 ? SIZE_MAX : 120;
+      auto dst = f.win;
+      if (test == 4 && i == n-1) dst.netDeviceHandle = nullptr;
+      if (!flagcxValidateGdaIrWrite<true>(comm, candidate, coopKind, true,
+                                          false, &dst, 1, dstOffset))
+        return;
+      Adapter::putValue(f.ctx, f.net, f.team, 1, f.win, dstOffset, uint64_t{42},
+                        flagcxDevNet_SignalInc{0}, Coop{}, flagcxDevNet_None{}, 0, 0);
+    });
+    if (test == 0)
+      assert(!f.error && queues[1].inlines == 1 && queues[1].signals == 1);
+    else
+      assert(f.error == XPU_NETIO_INVALID_ARGUMENT && !queues[1].posted);
+  }
+}
 void unifiedPreflight() {
+  unifiedValues<CoopWarp>(32, FLAGCX_COOP_WARP);
+  unifiedValues<CoopBlock>(64, FLAGCX_COOP_BLOCK);
   for (unsigned n : {1u, 17u, 32u, 64u}) {
     for (int test = 0; test < 4; ++test) {
       Fixture f;
@@ -674,7 +704,9 @@ class GdaAdapterRegression(unittest.TestCase):
                          header.index("  template <typename Coop, typename Desc>\n"
                                       "  FLAGCX_DEVICE_INLINE_FUNC static void\n"
                                       "  signal(")]
-        ir_check = header.index("  // IR describes a single operation")
+        start = header.index("  // bindDevMem accepts")
+        methods += header[start:header.index("#if defined(__CUDACC__)", start)]
+        ir_check = header.index("  FLAGCX_DEVICE_INLINE_FUNC static bool\n  validIrValueDestination")
         methods += header[ir_check:header.index("#endif", ir_check)]
         source = directory / "adapter.cpp"
         scalar = (ROOT / "bindings/ir/flagcx_device_scalar_ir_impl.h").read_text()

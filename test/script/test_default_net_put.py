@@ -107,6 +107,7 @@ int main() {
         bounds = traits[start:traits.index("\n}", start) + 2]
         harness = r"""
 #include "onesided_types.h"
+#include "flagcx_kernel_core.h"
 #include <cassert>
 struct flagcxNetMrInfo {};
 struct Proxy { struct { int contextCount; } kernelState; };
@@ -126,7 +127,7 @@ int main() {
   };
   assert(!usable(8));
   flagcxOneSideHandleInfo owner{}, mr{};
-  flagcxOneSideHandleInfo *slots[] = {&owner, &mr};
+  flagcxOneSideHandleInfo *slots[129] = {&owner, &mr};
   void *peers[] = {data, data};
   void **send[] = {peers, peers, nullptr};
   owner.contextSendComms = send;
@@ -146,6 +147,19 @@ int main() {
   assert(usable(8) && !usable(9) && !usable(SIZE_MAX));
   assert(!defaultProxyMrUsable(&comm, 1, base + 1, data + 1, 8));
   assert(!defaultProxyMrUsable(&comm, 2, base, data, 8));
+  slots[127] = slots[128] = &mr;
+  comm.oneSideHandleCount = 129;
+  assert(defaultProxyMrUsable(&comm, 127, base, data, 8));
+  assert(!defaultProxyMrUsable(&comm, 128, base, data, 8));
+  // Numeric addresses only. The registration extends beyond 4 GiB.
+  if (sizeof(uintptr_t) > 4) {
+    sizes[1] = SIZE_MAX - base;
+    auto last = reinterpret_cast<void *>(base + UINT32_MAX);
+    auto beyond = reinterpret_cast<void *>(base + UINT32_MAX + 1);
+    assert(defaultProxyMrUsable(&comm, 127, base, last, 8));
+    assert(!defaultProxyMrUsable(&comm, 127, base, beyond, 1));
+    sizes[1] = sizeof(data);
+  }
   owner.nContexts = 2;
   assert(!usable(8));
   owner.nContexts = 3;
@@ -156,6 +170,9 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "registration"
             subprocess.run([CXX, "-std=c++11", "-x", "c++", "-",
+                            "-DFLAGCX_DEVICE_COMPILE=1",
+                            "-I", str(ROOT / "flagcx/include"),
+                            "-I", str(ROOT / "flagcx/adaptor/include"),
                             "-I", str(ROOT / "flagcx/core/include"), "-o", str(exe)],
                            input=harness, text=True, check=True)
             subprocess.run([str(exe)], check=True)
@@ -189,6 +206,13 @@ template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform>
 // Model the GDA Window layout without requiring a CUDA SDK.
 #include "device_api/devnet/default_net_gda_policy.h"
 template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
+template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
+  static bool validDestination(const void *handle, int rank, uint32_t nranks,
+                               size_t off, size_t bytes) {
+    return rank >= 0 && unsigned(rank) < nranks && handle &&
+        flagcxValidRange(off,bytes,static_cast<const size_t *>(handle)[rank]);
+  }
+};
 #define FLAGCX_USE_XPU_NETIO
 #undef FLAGCX_IR_EXTERN_C
 #define FLAGCX_IR_EXTERN_C
@@ -215,7 +239,9 @@ int main() {
     auto &win = mem._winBase;
     win.intraSize = 4;
     win.viewSize = 32;
-    win.netDeviceHandle = &mem;
+    size_t lengths[8] = {};
+    lengths[6] = 128;
+    win.netDeviceHandle = lengths;
     flagcxTransfer transfer{};
     using Route = flagcxTransferRoute;
     auto resolve = [&](size_t offset, size_t src, flagcxDeviceMemoryAccessIntent_t intent) {
@@ -230,6 +256,8 @@ int main() {
     uint64_t slots[4][16] = {};
     void *peers[] = {slots[0], slots[1], slots[2], slots[3]};
     win.ipcBasePtrs = peers;
+    DeviceAPI::SymPeerLayout limits[] = {{0,32}, {0,32}, {0,32}, {0,32}};
+    win.symPeerLayouts = limits;
     win.intraRank = 1;
     assert(resolve(64, 0, write) == Route::Reject);
     assert(resolve(16, 0, write) == Route::Direct);
@@ -238,6 +266,36 @@ int main() {
     win.allocSize = sizeof(slots[0]);
     assert(resolve(64, 0, write) == Route::Reject);
     assert(resolve(16, 0, write) == Route::Direct);
+    limits[2].userSize = 128;
+    slots[1][0] = 37;
+    for (auto mode : {DeviceAPI::ASYMMETRIC,DeviceAPI::SYMMETRIC}) {
+      win.mode = mode;
+      assert(resolve(64, 0, write) == Route::Direct);
+      assert(transfer.remote == &slots[2][8]);
+      assert(!flagcxGetIntraPointer(mem,64,2));
+      assert(resolve(64, 24, write) == Route::Reject);
+      assert(resolve(113, 0, write) == Route::Reject);
+      slots[2][8] = 0;
+      flagcxDevPut(&dc,&mem,64,&mem,0,16,FLAGCX_TEAM_WORLD,6,0,
+                   FLAGCX_COOP_THREAD,flagcxDeviceScopeSystem,flagcxDeviceMemoryOrderRelaxed);
+      assert(slots[2][8] == 37);
+      slots[2][15] = 0;
+      auto value = [&](size_t off) {
+        flagcxDevPutValue(&dc,&mem,off,88,FLAGCX_TEAM_INTRA,2,0,
+                         FLAGCX_COOP_THREAD,flagcxDeviceScopeSystem,flagcxDeviceMemoryOrderRelaxed);
+      };
+      value(121);
+      assert(slots[2][15] == 0);
+      value(120);
+      assert(slots[2][15] == 88);
+      lengths[6] = 32;
+      assert(resolve(64, 0, write) == Route::Reject);
+      lengths[6] = 128;
+    }
+    win.mode = DeviceAPI::ASYMMETRIC;
+    win.ipcBasePtrs = nullptr;
+    assert(resolve(64, 0, write) == Route::Net);
+    copies = 0;
   }
   {
     flagcxDevComm reverse{};
@@ -261,7 +319,33 @@ int main() {
     w.flatBasePtr = flat; w.allocSize = sizeof(flat[0]);
     w.symPeerLayouts = slots;
     w.viewSize = 64;
-    w.mcBasePtr = multicast + 8; // Already adjusted for the registration.
+    // Multicast bindings share a user offset, but not necessarily a size.
+    DeviceAPI::SymPeerLayout mcLimits[] = {{8,64},{8,64},{8,64},{8,64}};
+    auto mc = base;
+    auto &m = mc._winBase;
+    m.symPeerLayouts = mcLimits;
+    m.mcBasePtr = multicast + 8; // Already adjusted for the registration.
+    for (int shortest : {0,2,3}) {
+      mcLimits[shortest].userSize = 32;
+      assert(flagcxGetMulticastPointer(mc,31,dc) == multicast + 39);
+      assert(!flagcxGetMulticastPointer(mc,32,dc));
+      assert(!flagcxGetMulticastPointer(mc,32,flagcxMulticastHandle{}));
+      m.viewOffset = 40;
+      m.viewSize = 8;
+      assert(!flagcxGetMulticastPointer(mc,0,dc));
+      assert(flagcxGetLocalPointer(mc,0) == flat[1]+48);
+      assert(!flagcxGetIntraPointer(mc,0,shortest));
+      m.viewOffset = 0;
+      m.viewSize = 64;
+      mcLimits[shortest].userSize = 64;
+    }
+    m.symPeerLayouts = nullptr; // Legacy flat window.
+    assert(flagcxGetMulticastPointer(mc,63,dc) == multicast + 71);
+    m.symPeerLayouts = mcLimits;
+    auto mcView = mc;
+    mcView._winBase.viewOffset = 32;
+    mcView._winBase.viewSize = 8;
+    flagcxSymPtr<unsigned char> mx(mc,0), my(mcView,0);
     auto view = base;
     view._winBase.viewOffset = 32;
     view._winBase.viewSize = 8;
@@ -270,10 +354,10 @@ int main() {
     assert(y.localPtr() == x.localPtr() + 32 && y.localPtr() == flat[1] + 40);
     assert(y.peerPtr(flagcxTeamWorld(dc), 6) == flat[2] + 48);
     assert(y.intraPtr(2) == x.intraPtr(2) + 32);
-    assert(y.multicastPtr(dc) == x.multicastPtr(dc) + 32);
-    *(y + 7).multicastPtr(dc) = 41;
+    assert(my.multicastPtr(dc) == mx.multicastPtr(dc) + 32);
+    *(my + 7).multicastPtr(dc) = 41;
     assert(multicast[47] == 41 && multicast[15] == 0);
-    assert(!(y + 8).multicastPtr(dc) && !(y + 8).localPtr());
+    assert(!(my + 8).multicastPtr(dc) && !(y + 8).localPtr());
     assert(!(y + 8).peerPtr(flagcxTeamWorld(dc), 6));
     assert(view._winBase.validRange(8, 0, 2));
     assert(!view._winBase.validRange(1, 8, 2));
@@ -298,11 +382,11 @@ int main() {
     slots[2].userSize = 39;
     assert(!(y + 7).intraPtr(2));
     slots[2].userSize = 64;
-    assert(!flagcxGetMulticastPointer(view, SIZE_MAX, dc));
-    view._winBase.mcBasePtr = reinterpret_cast<void *>(UINTPTR_MAX - 31);
-    assert(!flagcxGetMulticastPointer(view, 0, dc));
-    view._winBase.mcBasePtr = nullptr;
-    assert(!flagcxGetMulticastPointer(view, 0, dc));
+    assert(!flagcxGetMulticastPointer(mcView, SIZE_MAX, dc));
+    mcView._winBase.mcBasePtr = reinterpret_cast<void *>(UINTPTR_MAX - 31);
+    assert(!flagcxGetMulticastPointer(mcView, 0, dc));
+    mcView._winBase.mcBasePtr = nullptr;
+    assert(!flagcxGetMulticastPointer(mcView, 0, dc));
   }
   uint64_t storage[4][4] = {}, signal = 0, counter = 0;
   uint64_t *signals[] = {nullptr, nullptr, &signal, nullptr};
@@ -328,6 +412,13 @@ int main() {
       flagcxDeviceMemoryAccessIntentReadOnly) == &dst);
   assert(!flagcxGetIntraPointerWithAccess(mem,0,2,
       static_cast<flagcxDeviceMemoryAccessIntent_t>(3)));
+  for (auto legacy : {flagcxDevPeerAccessReadOnly,flagcxDevPeerAccessWriteOnly,
+                      flagcxDevPeerAccessReadWrite,static_cast<flagcxDevPeerAccess_t>(3)}) {
+    void *expected = int(legacy) == 3 ? nullptr : &dst;
+    assert(flagcxGetPeerPointerWithAccess(mem,0,flagcxTeamWorld(dc),6,legacy) == expected);
+    assert(flagcxGetIntraPointerWithAccess(mem,0,2,legacy) == expected);
+    assert(flagcxGetPeerPointerWithAccess(mem,0,2,legacy) == expected);
+  }
   assert(!flagcxGetPeerPointer(mem,0,flagcxTeamWorld(dc),8));
   assert(!flagcxGetIntraPointer(mem,SIZE_MAX,2));
   assert(!flagcxGetIntraPointer(mem,0,-1));
@@ -403,12 +494,61 @@ int main() {
   flagcxDevGet(PUT);
   flagcxDevPutValue(&dc,&mem,0,7,PARAMS);
   dc._netContexts = &net;
+  {
+    // Both allocations have space, but WORLD 6 registered only eight bytes.
+    struct Storage { uint64_t guard, data[8]; };
+    Storage a{3, {7, 11}}, b{5, {13, 17}};
+    auto &local = a.data;
+    auto &peer = b.data;
+    void *peers[] = {nullptr, local, peer, nullptr};
+    DeviceAPI::SymPeerLayout limits[] = {{0,0}, {0,64}, {0,8}, {0,0}};
+    flagcxDevMem buf = mem;
+    auto &w = buf._winBase;
+    w.ipcBasePtrs = peers;
+    w.symPeerLayouts = limits;
+    buf._rawPtr = w.rawPtr = local;
+    w.mrBase = reinterpret_cast<uintptr_t>(local);
+    w.viewSize = sizeof(local);
+    assert(w.validRange(0,8,2) && !w.validRange(0,9,2));
+    assert(w.validRange(8,0,2) && !w.validRange(9,0,2));
+    assert(!flagcxGetIntraPointer(buf,8,2));
+    assert(flagcxGetIntraPointer(buf,8,1) == local + 1);
+    flagcxDevPut(&dc,&buf,0,&buf,0,8,PARAMS);
+    assert(peer[0] == 7 && peer[1] == 17);
+    peer[0] = 19;
+    flagcxDevGet(&dc,&buf,0,&buf,0,8,PARAMS);
+    assert(local[0] == 19 && local[1] == 11);
+    local[0] = 23;
+    for (size_t n : {9u,16u}) {
+      flagcxDevPut_RSigInc_LCtrInc(&dc,&buf,0,&buf,0,n,PARAMS,0,0);
+      flagcxDevGet(&dc,&buf,0,&buf,0,n,PARAMS);
+    }
+    flagcxDevPutValue_RSigInc(&dc,&buf,8,31,PARAMS,0);
+    net.put(flagcxTeamWorld(dc),6,buf,0,buf,0,16);
+    net.get(flagcxTeamWorld(dc),6,buf,0,buf,0,16);
+    w.viewOffset = 4;
+    w.viewSize -= 4;
+    assert(w.validRange(0,4,2) && !w.validRange(0,5,2));
+    assert(flagcxGetIntraPointer(buf,3,2) == reinterpret_cast<char *>(peer)+7);
+    assert(!flagcxGetIntraPointer(buf,4,2));
+    assert(!w.validRange(SIZE_MAX,1,2));
+    flagcxDevPutValue_RSigInc(&dc,&buf,0,37,PARAMS,0);
+    assert(a.guard == 3 && b.guard == 5);
+    assert(peer[0] == 19 && peer[1] == 17 && local[0] == 23 && local[1] == 11);
+    assert(signal == 15 && counter == 3 && !fifo[flagcxFifoIdxProduced]);
+    assert(copies == 11);
+    w.symPeerLayouts = nullptr;
+    assert(!w.validRange(0,1,2) && !flagcxGetIntraPointer(buf,0,2));
+  }
   // An overflowing IPC address must not fall through to a ready Proxy.
   void *ipc[4] = {nullptr, &src, reinterpret_cast<void *>(UINTPTR_MAX - 3), nullptr};
+  DeviceAPI::SymPeerLayout ipcBounds[] = {{0,0}, {0,8}, {0,8}, {0,0}};
   win.ipcBasePtrs = ipc;
+  win.symPeerLayouts = ipcBounds;
   flagcxDevPut(PUT);
   flagcxDevGet(PUT);
   win.ipcBasePtrs = nullptr;
+  win.symPeerLayouts = nullptr;
   flagcxDevPutValue(&dc,&mem,0,7,PARAMS);
   assert(!fifo[flagcxFifoIdxProduced]);
   flagcxDevPut(PUT);
@@ -416,7 +556,7 @@ int main() {
   c.netPutValueReady = 1;
   net = flagcxDevNet(dc, 0);
   flagcxDevPutValue(&dc,&mem,0,7,PARAMS);
-  assert(fifo[flagcxFifoIdxProduced] == 3 && copies == 9 && dst == 45);
+  assert(fifo[flagcxFifoIdxProduced] == 3 && copies == 11 && dst == 45);
   // INTER peer 0 on rank 5 must submit every command to WORLD rank 1.
 #define INTER FLAGCX_TEAM_INTER,0,0,FLAGCX_COOP_THREAD,flagcxDeviceScopeSystem,flagcxDeviceMemoryOrderAcqRel
   c.netSignalReady = 1;
@@ -450,6 +590,87 @@ int main() {
   assert(((last >> flagcxDeviceTriggerOffPeerRank) &
           flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank)) == 3);
 
+  {
+    auto boundary = win;
+    boundary.mrBase = 4096;
+    boundary.rawPtr = reinterpret_cast<void *>(boundary.mrBase + UINT32_MAX);
+    boundary.mrIndex = 127;
+    assert(net.validProxyWindow(boundary,0,1));
+    assert(!net.validProxyWindow(boundary,1,1));
+    boundary.mrIndex = 128;
+    assert(!net.validProxyWindow(boundary,0,1));
+  }
+  // Exercise both IR families with the real Default Proxy FIFO.
+  for (int mapping : {0,1,2}) {
+    uint64_t entries[flagcxFifoIdxData + 3*4] = {};
+    entries[flagcxFifoIdxCapacity] = 4;
+    c.fifoBuffers[0] = entries;
+    flagcxDevNet transport(dc, 0);
+    flagcxDevMem buf{};
+    auto &w = buf._winBase;
+    w.intraRank = 1;
+    w.intraSize = 4;
+    w.viewSize = 8;
+    w.rawPtr = &storage[1][1];
+    void *peers[] = {nullptr, storage[1], nullptr, nullptr};
+    DeviceAPI::SymPeerLayout limits[] = {{0,0},{0,16},{0,0},{0,0}};
+    if (mapping) {
+      w.viewOffset = 8;
+      w.symPeerLayouts = limits;
+      if (mapping == 1) w.ipcBasePtrs = peers;
+      else {
+        w.mode = DeviceAPI::SYMMETRIC;
+        w.flatBasePtr = storage;
+        w.allocSize = sizeof(storage[0]);
+      }
+    }
+    flagcxCoopAny thread = flagcxCoopThread{};
+    entries[flagcxFifoIdxTerminalStatus] = flagcxRemoteError;
+    entries[flagcxFifoIdxProducerState] =
+        flagcxFifoProducerClosedMask<DeviceAPI::CompletionWord>();
+    assert(flagcxDevNetSendS(&transport,FLAGCX_COOP_THREAD,&buf,0,1,flagcxUint8,6)
+           == flagcxRemoteError);
+    assert(flagcxDevNetRecv(&transport,&thread,&buf,0,1,flagcxUint8,6)
+           == flagcxRemoteError);
+    assert(flagcxDevNetWaitS(&transport,FLAGCX_COOP_THREAD) == flagcxRemoteError);
+    assert(flagcxDevNetTerm(&transport,&thread) == flagcxRemoteError);
+    assert(!entries[flagcxFifoIdxProduced]);
+    entries[flagcxFifoIdxTerminalStatus] = 0;
+    entries[flagcxFifoIdxProducerState] = 0;
+    for (bool send : {false,true}) {
+      auto post = [&](size_t off, size_t count, flagcxDataType_t type, int peer = 6) {
+        return send ? flagcxDevNetSendS(&transport, FLAGCX_COOP_THREAD, &buf,
+                                        off, count, type, peer)
+                    : flagcxDevNetRecv(&transport, &thread, &buf,
+                                       off, count, type, peer);
+      };
+      auto before = entries[flagcxFifoIdxProduced];
+      auto *slot = entries + flagcxFifoIdxData + before*3;
+      assert(post(8,1,flagcxUint8) == flagcxInvalidArgument);
+      assert(post(5,1,flagcxInt32) == flagcxInvalidArgument);
+      assert(post(9,0,flagcxInt32) == flagcxInvalidArgument);
+      assert(post(0,1,flagcxNumTypes) == flagcxInvalidArgument);
+      assert(post(0,SIZE_MAX,flagcxInt64) == flagcxInvalidArgument);
+      assert(post(0,1,flagcxUint8,8) == flagcxInvalidArgument);
+      if (mapping) {
+        limits[1].userSize = 15;
+        assert(post(4,1,flagcxInt32) == flagcxInvalidArgument);
+        limits[1].userSize = 16;
+      } else {
+        w.rawPtr = nullptr;
+        assert(post(0,1,flagcxInt32) == flagcxInvalidUsage);
+        w.rawPtr = &storage[1][1];
+      }
+      assert(entries[flagcxFifoIdxProduced] == before && !slot[0] && !slot[2]);
+      assert(post(4,1,flagcxInt32) == flagcxSuccess);
+      assert(slot[0] == uintptr_t(w.rawPtr) + 4 && uint32_t(slot[2]) == 1);
+      assert(((slot[2] >> flagcxDeviceTriggerOffPrim) & 15) ==
+             (send ? flagcxDevicePrimSend : flagcxDevicePrimRecv));
+      assert(post(8,0,flagcxInt32) == flagcxSuccess);
+      assert(slot[3] == uintptr_t(w.rawPtr) && uint32_t(slot[5]) == 0);
+      assert(entries[flagcxFifoIdxProduced] == before + 2);
+    }
+  }
   // Each context has one user slot followed by two private barrier slots.
   uint64_t queue[flagcxFifoIdxData + 3*16] = {};
   queue[flagcxFifoIdxCapacity] = 16;

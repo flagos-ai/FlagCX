@@ -43,12 +43,87 @@ class CoopConversionTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(binary)], check=True, timeout=15)
 
+    def test_xshmem_empty_get_entry_points(self):
+        # Instantiate the public interfaces using the SDK-free host shims.
+        # This exercises the generic IR implementations, not the reduced
+        # symbol set exported by the XPU bitcode compiler.
+        source = r"""
+#include <cassert>
+#include "device_utils.h"
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#undef FLAGCX_DEVICE_TRAP
+struct Rejected {};
+#define FLAGCX_DEVICE_TRAP() throw Rejected{}
+#define __builtin_trap() throw Rejected{}
+#define __clang_llvm_bitcode_lib__
+#include "device_api/flagcx_device_core.h"
+#undef __clang_llvm_bitcode_lib__
+#include "flagcx_device_wrapper_impl.h"
+int main() {
+  flagcxDevComm dc{};
+  auto &c = dc._commBase;
+  int map[] = {0,1};
+  c.intraRank = c.rank = 0;
+  c.intraSize = c.nRanks = 2;
+  c.devStateHandle = &dc;
+  c.intraPeMap = map;
+  dc._contextCount = 1;
+  flagcxDevNet net(dc, 0);
+  dc._netContexts = &net;
+  flagcxDevMem mem{};
+  unsigned char data[12] = {};
+  auto &w = mem._winBase;
+  w.allocSize = sizeof(data);
+  w.rawPtr = w.symBase = data;
+  w.intraPeMap = map;
+  w.intraSize = 2;
+  for (int api=0; api<3; ++api) {
+    auto get = [&](int peer, size_t s, size_t d, size_t n) {
+      if (api==0)
+        net.get(flagcxTeamIntra(dc),peer,mem,s,mem,d,n,flagcxCoopThread{});
+      else if (api==1)
+        flagcxDevNetGetS(&net,&dc,FLAGCX_TEAM_INTRA,peer,&mem,s,&mem,d,n,FLAGCX_COOP_THREAD);
+      else
+        flagcxDevGet(&dc,&mem,s,&mem,d,n,FLAGCX_TEAM_INTRA,peer,0,FLAGCX_COOP_THREAD,
+                     flagcxDeviceScopeDevice,flagcxDeviceMemoryOrderRelaxed);
+    };
+    for (int end=0; end<4; ++end)
+      get(0,end&1 ? 12:0,end&2 ? 12:0,0);
+    for (int bad=0; bad<4; ++bad) {
+      try {
+        get(bad == 0, bad==1 ? 13:12, bad==2 ? 13:12, bad==3);
+        assert(false);
+      } catch (const Rejected &) {}
+    }
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "xshmem"
+            sdk.mkdir()
+            (sdk / "xshmem.h").write_text(
+                "typedef int xshmem_team_t; enum { XSHMEM_TEAM_INVALID, XSHMEM_TEAM_WORLD };")
+            (sdk / "xshmemx.h").touch()
+            exe = Path(tmp) / "get"
+            root = API.parents[3]
+            includes = [tmp, API, API.parent, root / "flagcx/include", root / "bindings/ir"]
+            subprocess.run(
+                [CXX, "-std=c++14", "-fsanitize=address,undefined",
+                 "-D__global_ptr__=", "-D__device__=", "-D__global__=",
+                 "-DFLAGCX_DEVICE_COMPILE", "-DUSE_KUNLUNXIN_ADAPTOR",
+                 "-DFLAGCX_COMM_TRAITS_SHMEM", *[f"-I{i}" for i in includes],
+                 "-x", "c++", "-", "-o", str(exe)], input=source, text=True, check=True)
+            subprocess.run([str(exe)], check=True, timeout=15)
+
     def test_xpu_cluster_membership_before_put_and_quiet(self):
         shmem = (API / "xshmem_comm_traits.h").read_text()
         selection = shmem[shmem.index("template <typename Coop>\nFLAGCX_DEVICE_INLINE_FUNC bool usesCluster"):
                           shmem.index("} // namespace flagcxXshmemDevice")]
         put = shmem[shmem.index("    // ---- One-sided: put ----"):
                     shmem.index("    // ---- One-sided: signal ----")]
+        get_start = shmem.index("    // ---- One-sided: get ----")
+        put += shmem[get_start:shmem.index("  private:", get_start)]
         aligned = shmem[shmem.index("    FLAGCX_DEVICE_INLINE_FUNC bool isAligned"):
                         shmem.index("    getLocalPointer(size_t offset)")].rsplit(
                             "    FLAGCX_DEVICE_INLINE_FUNC", 1)[0]
@@ -61,35 +136,61 @@ enum flagcxDeviceScope_t {flagcxDeviceScopeSystem};
 using flagcxDeviceMemoryOrder_t = int;
 #include "kunlunxin_platform_traits.h"
 using P = PlatformTraits<KunlunxinPlatform>;
-int clusterQuiet = 0, coreQuiet = 0;
-void quietCluster(int) { ++clusterQuiet; }
-void quietCore(int) { ++coreQuiet; }
+int clusterQuiet = 0, coreQuiet = 0, lookups = 0;
+bool pending = false, fenced = false;
+int issued = 0, visible = 0;
+void drain() {
+  if (pending) assert(fenced);
+  visible = issued;
+  pending = false;
+}
+void quietCluster(int) { ++clusterQuiet; drain(); }
+void quietCore(int) { ++coreQuiet; drain(); }
 namespace flagcxXshmemDevice {
-void threadFence() {}
+void threadFence() { fenced = true; }
 uint64_t offset;
+int translations = 0;
 uint64_t symmetricOffset(void *ptr) {
+  ++translations;
   return offset + (reinterpret_cast<uintptr_t>(ptr) & 7u);
 }
 """ + selection + r"""
 }
 using flagcxXshmemDevice::quietForCoop;
 using Team = int;
-enum { flagcxDeviceMemoryAccessIntentWriteOnly };
+enum { flagcxDeviceMemoryAccessIntentWriteOnly, flagcxDeviceMemoryAccessIntentReadOnly };
 struct Window {
   void *symBase;
   void *rawPtr;
 """ + aligned + r"""
-  void *getPeerPointer(size_t d, int, int, int) { return (char *)symBase + d; }
-  void *getLocalPointer(size_t s) { return (char *)rawPtr + s; }
+  bool validRange(size_t off, size_t bytes, int) const {
+    return symBase && off <= 12 && bytes <= 12 - off;
+  }
+  void *getPeerPointer(size_t d, int, int, int) {
+    ++lookups;
+    return validRange(d,1,0) ? (char *)symBase + d : nullptr;
+  }
+  void *getLocalPointer(size_t s) {
+    ++lookups;
+    return validRange(s,1,0) ? (char *)rawPtr + s : nullptr;
+  }
 };
 void flagcxRejectDeviceOperation() { throw Rejected{}; }
 int collective = 0, remote = 0, local = 0;
 struct Net {
-  int _dc;
-  int resolvePE(int, int, int peer) const { return peer; }
-  void remoteActionImpl(int, int) const { ++remote; }
-  void localActionImpl(int) const { ++local; }
-  void putImpl(int, float *, float *, size_t, int, int, int) const { ++collective; }
+  struct Comm { int nRanks = 2; } _dc;
+  int resolvePE(Comm, int, int peer) const { return peer; }
+  bool supportsGet(Team, int peer) const { return peer == 0; }
+  // Zero selects an enabled action in this mock.
+  void remoteActionImpl(int, int action) const {
+    assert(!pending && visible == issued);
+    remote += action == 0;
+  }
+  void localActionImpl(int action) const {
+    assert(!pending && visible == issued);
+    local += action == 0;
+  }
+  void putImpl(Comm, float *, float *, size_t, int, int, int) const { ++collective; }
   template<class... T> bool putValueSignal(T...) const { assert(false); return false; }
 """ + put + r"""
 };
@@ -163,6 +264,64 @@ int main() {
   copy(3,0); assert(a[4] == 31);
   copy(0,3); assert(a[1] == 42 && collective == 1);
   copy(3,3); assert(collective == 2);
+  const int before = lookups, translations = flagcxXshmemDevice::translations;
+  auto empty = [&](P::CoopAny group, int peer, size_t d, size_t s, int actions) {
+    net.put(0,peer,to,d,from,s,0,!(actions & 1),!(actions & 2),group,0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  };
+  for (int block = 0; block < 2; ++block) {
+    for (int actions = 0; actions < 4; ++actions) {
+      for (int end = 1; end <= 3; ++end) {
+        int r = remote, l = local, c = coreQuiet, b = clusterQuiet;
+        ++issued; pending = true; fenced = false;
+        for (core = 0; core < (block ? cores : 1); ++core) {
+          auto group = block ? P::CoopAny(P::CoopBlock{}) : P::CoopAny(P::CoopThread{});
+          empty(group,1,(end & 1) ? 12 : 0,(end & 2) ? 12 : 0,actions);
+        }
+        core = 0;
+        assert(!pending && fenced && remote == r + (actions & 1));
+        assert(local == l + (actions >> 1));
+        assert(coreQuiet == c + !block && clusterQuiet == b + (block ? cores : 0));
+      }
+    }
+  }
+  int r = remote, l = local, q = coreQuiet + clusterQuiet;
+  Window invalid{};
+  reject([&] {
+    net.put(0,1,to,0,invalid,0,0,0,0,P::CoopThread{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  });
+  reject([&] { empty(P::CoopThread{},1,13,0,3); });
+  reject([&] { empty(P::CoopThread{},1,0,13,3); });
+  reject([&] { empty(P::CoopThread{},-1,0,0,3); });
+  reject([&] { empty(P::CoopThread{},2,0,0,3); });
+  reject([&] { empty(P::CoopTile<8>{},1,0,0,3); });
+  assert(lookups == before && collective == 2 && remote == r && local == l);
+  assert(translations == flagcxXshmemDevice::translations && q == coreQuiet + clusterQuiet);
+  reject([&] {
+    net.put(0,1,to,12,from,0,1,0,0,P::CoopThread{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  });
+  assert(remote == r && local == l && collective == 2);
+  assert(!dst[0] && dst[1] == 7 && !dst[2]);
+  const int initialLookups = lookups;
+  for (int end = 0; end < 4; ++end) {
+    int initialSyncs = syncs;
+    fenced = false;
+    net.get(0,0,from,(end & 1) ? 12 : 0,to,(end & 2) ? 12 : 0,0,P::CoopBlock{});
+    assert(fenced && syncs == initialSyncs + 2);
+  }
+  net.get(0,0,from,12,to,12,0,P::CoopAny(P::CoopThread{}));
+  reject([&] { net.get(0,1,from,0,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(0,-1,from,12,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(0,0,from,13,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(0,0,from,0,to,13,0,P::CoopThread{}); });
+  reject([&] { net.get(0,0,invalid,0,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(0,0,from,0,to,0,0,P::CoopTile<8>{}); });
+  assert(initialLookups == lookups && !dst[0] && dst[1] == 7 && !dst[2]);
+  reject([&] { net.get(0,0,from,12,to,0,1,P::CoopThread{}); });
+  net.get(0,0,from,0,to,0,4,P::CoopThread{});
+  assert(dst[0] == src[0]);
 }
 """)
 
@@ -331,7 +490,7 @@ int main() {
         groups = traits[start:traits.index("#endif", start)]
         convert = traits[traits.index("  // Stateful groups"):traits.index("  // ---- Action type")]
         platform = (API / "platform_traits.h").read_text()
-        erased = platform[platform.index("struct PlatformCoop {"):
+        erased = platform[platform.index("// Some backends and external groups"):
                           platform.index("// Only exact, contiguous tile")]
         follow = traits[traits.index("    // NCCL broadcasts"):traits.index("    // --- Shadow manipulation")]
         barriers = traits[traits.index("// ---- Barrier<NcclBackend, flagcxTeamTagIntra"):

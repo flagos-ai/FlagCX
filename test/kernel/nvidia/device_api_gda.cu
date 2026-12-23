@@ -217,6 +217,36 @@ __global__ void exerciseIrPut(flagcxXpuNetioDeviceContext *state,
 #undef SCALAR_PUT_ARGS
 }
 
+// Unified PutValue represents one inline operation per group. A bad offset
+// in a non-leader lane must prevent even the leader's valid submission.
+__global__ void exerciseIrValue(flagcxXpuNetioDeviceContext *state,
+                                flagcxXpuNetioDeviceWindow *window,
+                                flagcxDevCoopKind_t kind, int action,
+                                int invalidLane) {
+  flagcxDevComm comm{};
+  initSyntheticGdaComm(comm._commBase, state);
+  comm._commBase.intraSize = 2;
+  comm._contextCount = 1;
+  comm._signalCount = state->userSignalCount;
+  flagcxDevNet net(comm, 0);
+  comm._netContexts = &net;
+  flagcxDevMem mem{};
+  mem._winBase.netDeviceHandle = window;
+  mem._winBase.intraSize = 2;
+  mem._winBase.viewSize = window->bytes;
+  const size_t offset = int(threadIdx.x) == invalidLane ? 121 : 120;
+#define VALUE_ARGS                                                             \
+  &comm, &mem, offset, 42, FLAGCX_TEAM_WORLD, 1, 0, kind,                      \
+      flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease
+  if (action == 0)
+    flagcxDevPutValue(VALUE_ARGS);
+  else if (action == 1)
+    flagcxDevPutValue_RSigInc(VALUE_ARGS, 0);
+  else
+    flagcxDevPutValue_RSigAdd(VALUE_ARGS, 0, 3);
+#undef VALUE_ARGS
+}
+
 // Same-node forced NET has a valid intra peer but no direct mapping.
 enum class WriteApi { Cpp, Scalar, Unified };
 
@@ -616,6 +646,35 @@ void run() {
     }
   }
   window->remote = remote;
+  window->bytes = window->local.length = 32;
+  remote[1].length = 128;
+  for (auto kind : {FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    const int callers = kind == FLAGCX_COOP_WARP ? 32 : 64;
+    for (int invalidLane : {-1, 0, callers - 1}) {
+      for (int action = 0; action < 3; ++action) {
+        *fatal = *error = 0;
+        std::memset(sq, 0, capacity * sizeof(*sq));
+        qp->sq_rsvd_index = qp->sq_ready_index = qp->sq_wqe_pi = 0;
+        qp->cq_sq.cqe_ci = 0;
+        exerciseIrValue<<<1, callers>>>(state, window, kind, action,
+                                        invalidLane);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        if (invalidLane >= 0) {
+          assert(*error == XPU_NETIO_INVALID_ARGUMENT);
+          assert(qp->sq_rsvd_index == 0 && qp->sq_wqe_pi == 0);
+        } else {
+          const unsigned posted = action == 0 ? 1 : 2;
+          assert(!*error && qp->sq_rsvd_index == posted &&
+                 qp->sq_wqe_pi == posted);
+          assert(__builtin_bswap64(sq[0].rw_rseg.raddr) ==
+                 remote[1].address + 120);
+          if (action)
+            assert(__builtin_bswap64(sq[1].at_seg.swap_add) ==
+                   (action == 1 ? 1u : 3u));
+        }
+      }
+    }
+  }
   window->bytes = window->local.length = remote[1].length = 16384;
   for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
     const int callers = kind == FLAGCX_COOP_THREAD ? 1

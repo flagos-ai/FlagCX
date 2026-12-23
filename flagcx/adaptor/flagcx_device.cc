@@ -586,9 +586,9 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
       return flagcxInvalidUsage;
     }
     auto &entry = comm->ipcTable[preparedIpcSlot];
-    if (!entry.inUse || entry.ownerHeld || entry.basePtr != buff ||
-        entry.size < size || entry.hostPeerPtrs == nullptr ||
-        entry.devPeerPtrs == nullptr || entry.refCount == SIZE_MAX) {
+    if (!entry.hasDeviceTables(comm->localRanks) || entry.ownerHeld ||
+        entry.basePtr != buff || entry.size < size ||
+        entry.hostPeerPtrs == nullptr || entry.refCount == SIZE_MAX) {
       freeUnboundDevMem(handle);
       return flagcxInvalidUsage;
     }
@@ -838,6 +838,7 @@ flagcxResult_t releaseIpcTableEntry(struct flagcxIpcTableEntry *e,
   // Once teardown starts, no caller may consume or deduplicate this mapping.
   // Failed closes/frees retain ownership, but never restore readiness.
   e->inUse = false;
+  e->devPeerLayouts = nullptr;
   if (e->hostPeerBasePtrs != nullptr) {
     for (int i = 0; i < e->nPeers; i++) {
       if (e->hostPeerBasePtrs[i] != nullptr) {
@@ -1029,6 +1030,18 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   void **hostPeerPtrs = nullptr;
   void **hostPeerBasePtrs = nullptr;
   void **devPeerPtrs = nullptr;
+  // Keep the pointer array at the front for existing consumers. The same
+  // allocation owns the aligned layout array on both host and device.
+  static_assert(sizeof(void *) % alignof(flagcxPeerLayout) == 0,
+                "IPC pointer table must end on a peer layout boundary");
+  constexpr size_t bytesPerPeer = sizeof(void *) + sizeof(flagcxPeerLayout);
+  size_t tableBytes = 0;
+  if (localRanks <= 0 || size_t(localRanks) > SIZE_MAX / bytesPerPeer ||
+      !localRankToRank)
+    res = flagcxInvalidArgument;
+  else
+    tableBytes = size_t(localRanks) * bytesPerPeer;
+  flagcxPeerLayout *hostLayouts = nullptr;
 
   // Step 1: Get IPC handle for existing user buffer.
   struct flagcxIpcPeerDesc myIpcDesc;
@@ -1119,6 +1132,10 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   // would leave its local peers blocked in this collective.
   for (int lr = 0; lr < localRanks; lr++) {
     int globalR = localRankToRank[lr];
+    if (globalR < 0 || globalR >= nRanks) {
+      res = flagcxInvalidUsage;
+      goto fail;
+    }
     struct flagcxIpcPeerDesc *pd = &allDescs[globalR];
     if (!pd->valid) {
       INFO(FLAGCX_INIT,
@@ -1141,12 +1158,12 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   }
 
   // Step 3: Open peer IPC handles
-  hostPeerPtrs = (void **)malloc(localRanks * sizeof(void *));
+  hostPeerPtrs = (void **)calloc(1, tableBytes);
   if (!hostPeerPtrs) {
     res = flagcxSystemError;
     goto fail;
   }
-  memset(hostPeerPtrs, 0, localRanks * sizeof(void *));
+  hostLayouts = reinterpret_cast<flagcxPeerLayout *>(hostPeerPtrs + localRanks);
   hostPeerBasePtrs = (void **)malloc(localRanks * sizeof(void *));
   if (!hostPeerBasePtrs) {
     res = flagcxSystemError;
@@ -1158,6 +1175,7 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   comm->ipcTable[slot].hostPeerBasePtrs = hostPeerBasePtrs;
   for (int lr = 0; lr < localRanks; lr++) {
     int globalR = localRankToRank[lr];
+    hostLayouts[lr] = {0, allDescs[globalR].userSize};
     if (globalR == myRank) {
       hostPeerPtrs[lr] = buff;
     } else {
@@ -1185,20 +1203,25 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   free(allDescs);
   allDescs = nullptr;
 
-  // Step 4: Build device-side peer pointer array
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc((void **)&devPeerPtrs,
-                                              localRanks * sizeof(void *),
+  // Publish the pointers and bounds together, after the entire copy succeeds.
+  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc((void **)&devPeerPtrs, tableBytes,
                                               flagcxMemDevice, NULL),
                   res, fail);
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(
-                      devPeerPtrs, hostPeerPtrs, localRanks * sizeof(void *),
-                      flagcxMemcpyHostToDevice, NULL, NULL),
-                  res, fail);
+  if (!devPeerPtrs) {
+    res = flagcxSystemError;
+    goto fail;
+  }
+  FLAGCXCHECKGOTO(
+      deviceAdaptor->deviceMemcpy(devPeerPtrs, hostPeerPtrs, tableBytes,
+                                  flagcxMemcpyHostToDevice, NULL, NULL),
+      res, fail);
 
   // Store in comm->ipcTable
   comm->ipcTable[slot].hostPeerPtrs = hostPeerPtrs;
   comm->ipcTable[slot].hostPeerBasePtrs = hostPeerBasePtrs;
   comm->ipcTable[slot].devPeerPtrs = devPeerPtrs;
+  comm->ipcTable[slot].devPeerLayouts =
+      reinterpret_cast<const flagcxPeerLayout *>(devPeerPtrs + localRanks);
   comm->ipcTable[slot].nPeers = localRanks;
   comm->ipcTable[slot].basePtr = buff;
   comm->ipcTable[slot].size = size;

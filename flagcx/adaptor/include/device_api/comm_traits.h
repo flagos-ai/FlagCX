@@ -91,6 +91,13 @@ flagcxValidRange(uint64_t offset, uint64_t bytes, uint64_t limit) {
   return offset <= limit && bytes <= limit - offset;
 }
 
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+flagcxValidViewRange(size_t offset, size_t bytes, size_t viewOffset,
+                     size_t viewSize) {
+  return flagcxValidRange(offset, bytes, viewSize) &&
+         flagcxValidRange(offset, bytes, SIZE_MAX - viewOffset);
+}
+
 static FLAGCX_HOST_DEVICE_INLINE_FUNC void *flagcxOffsetPointer(void *base,
                                                                 size_t offset) {
   if (!base || offset > UINTPTR_MAX - reinterpret_cast<uintptr_t>(base))

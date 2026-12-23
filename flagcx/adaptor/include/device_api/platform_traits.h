@@ -40,6 +40,39 @@ struct PlatformCompletionWord {
   using type = uint64_t;
 };
 
+// Some backends and external groups still expose only getLmask().
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, int)
+    -> decltype(coop.laneMask()) {
+  return coop.laneMask();
+}
+
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, long)
+    -> decltype(coop.getLmask()) {
+  return coop.getLmask();
+}
+
+// Zero denotes a contiguous group without a lane mask (block or span).
+// Keep it distinct from the public mask query, which is not defined for
+// those groups. Type-erased coops preserve the concrete group's mask.
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_FUNC auto platformGroupMask(const Coop *group, int)
+    -> decltype(platformLaneMask(*group, 0)) {
+  return platformLaneMask(*group, 0);
+}
+
+template <typename Coop>
+FLAGCX_DEVICE_INLINE_FUNC auto platformGroupMask(const Coop *group, long)
+    -> decltype(group->memberMask()) {
+  return group->memberMask();
+}
+
+static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t
+platformGroupMask(const void *, long) {
+  return 0;
+}
+
 // Common CoopAny — vtable-based type erasure, platform-independent.
 // Each PlatformTraits<P> aliases CoopAny = PlatformCoop.
 struct PlatformCoop {
@@ -50,6 +83,7 @@ struct PlatformCoop {
     int (*threadRank)(void const *);
     int (*size)(void const *);
     void (*sync)(void *);
+    flagcxLaneMask_t (*memberMask)(void const *);
   };
 
   template <typename Impl>
@@ -66,12 +100,17 @@ struct PlatformCoop {
   }
 
   template <typename Impl>
+  FLAGCX_DEVICE_INLINE_FUNC static flagcxLaneMask_t mask_fn(void const *o) {
+    return platformGroupMask(static_cast<Impl const *>(o), 0);
+  }
+
+  template <typename Impl>
   FLAGCX_DEVICE_INLINE_FUNC static VTable const *get_vtable() {
     static_assert(sizeof(Impl) <= sizeof(Storage), "Coop type too large");
     static_assert(alignof(Impl) <= alignof(Storage),
                   "Coop alignment too large");
     static constexpr VTable v = {&threadRank_fn<Impl>, &size_fn<Impl>,
-                                 &sync_fn<Impl>};
+                                 &sync_fn<Impl>, &mask_fn<Impl>};
     return &v;
   }
 
@@ -96,13 +135,16 @@ struct PlatformCoop {
   }
   FLAGCX_DEVICE_INLINE_FUNC int size() const { return vtable->size(&storage); }
   FLAGCX_DEVICE_INLINE_FUNC void sync() { vtable->sync(&storage); }
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t memberMask() const {
+    return vtable->memberMask ? vtable->memberMask(&storage) : 0;
+  }
 
 private:
   static FLAGCX_DEVICE_INLINE_FUNC int noop_rank(void const *) { return 0; }
   static FLAGCX_DEVICE_INLINE_FUNC int noop_size(void const *) { return 1; }
   static FLAGCX_DEVICE_INLINE_FUNC void noop_sync(void *) {}
   static FLAGCX_DEVICE_INLINE_FUNC VTable const *noop_vtable() {
-    static constexpr VTable v = {&noop_rank, &noop_size, &noop_sync};
+    static constexpr VTable v = {&noop_rank, &noop_size, &noop_sync, nullptr};
     return &v;
   }
 };
@@ -140,19 +182,6 @@ template <typename Coop>
 struct PlatformTileWidth {
   static constexpr int value = 0;
 };
-
-// Some backends and external groups still expose only getLmask().
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, int)
-    -> decltype(coop.laneMask()) {
-  return coop.laneMask();
-}
-
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, long)
-    -> decltype(coop.getLmask()) {
-  return coop.getLmask();
-}
 
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
 template <typename Intrin>

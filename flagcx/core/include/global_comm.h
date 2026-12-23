@@ -22,14 +22,22 @@ struct flagcxIpcTableEntry {
   flagcxBufferOwnership ownership;
   void **hostPeerPtrs;     // host array: peer user-buffer pointers
   void **hostPeerBasePtrs; // raw mappings returned by ipcMemHandleOpen
-  void **devPeerPtrs;      // device array: peer buffer ptrs (for cudaFree)
-  int nPeers;              // number of local peers
-  void *basePtr;           // own user-buffer pointer
+  void **devPeerPtrs;      // allocation base, also used by barriers and signals
+  const struct flagcxPeerLayout *devPeerLayouts; // borrowed tail of devPeerPtrs
+  int nPeers;                                    // number of local peers
+  void *basePtr;                                 // own user-buffer pointer
   size_t size;
   size_t refCount;
   bool inUse;     // true only for a fully prepared mapping; partial resources
                   // reserve the slot
   bool ownerHeld; // local Window, DevComm, or signal registration owns the slot
+
+  // The pointer and layout arrays share one allocation. Ownership and
+  // reference-count rules depend on how the caller attaches to the slot.
+  bool hasDeviceTables(int localRanks) const {
+    return inUse && localRanks > 0 && nPeers == localRanks &&
+           devPeerPtrs != nullptr && devPeerLayouts != nullptr;
+  }
 };
 
 /* Opaque handle to flagcxHeteroComm */

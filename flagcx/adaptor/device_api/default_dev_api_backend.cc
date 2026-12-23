@@ -1232,7 +1232,7 @@ static bool defaultProxyMrUsable(const flagcxHeteroComm *hc, int index,
     if (!owner->contextSendComms[i])
       return false;
   const uintptr_t address = reinterpret_cast<uintptr_t>(buff);
-  return address >= base &&
+  return address >= base && flagcxProxyAddressFits(index, address - base) &&
          flagcxValidRange(address - base, size, mr->regionSizes[hc->rank]);
 }
 
@@ -1283,10 +1283,12 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
         // Window registration already exchanged the IPC handles. Borrow its
         // mapping without another cross-rank operation.
         if (d != nullptr && d->ipcSlot >= 0) {
+          if (d->ipcSlot >= comm->ipcTableCapacity)
+            return flagcxInvalidUsage;
           auto &entry = comm->ipcTable[d->ipcSlot];
           const uintptr_t base = reinterpret_cast<uintptr_t>(entry.basePtr);
           const uintptr_t view = reinterpret_cast<uintptr_t>(buff);
-          if (!entry.inUse || !entry.ownerHeld ||
+          if (!entry.hasDeviceTables(comm->localRanks) || !entry.ownerHeld ||
               entry.basePtr != d->localBase || entry.refCount == SIZE_MAX ||
               view < base || view - base > entry.size ||
               size > entry.size - (view - base))
@@ -1309,10 +1311,11 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
              !flagcxParamDeviceOneSidedForceNet()) {
       int existingIdx = -1;
       for (int i = 0; i < comm->ipcTableCapacity; i++) {
-        if (comm->ipcTable[i].inUse && comm->ipcTable[i].basePtr == buff &&
-            comm->ipcTable[i].size >= size && comm->ipcTable[i].ownerHeld &&
-            comm->ipcTable[i].hostPeerPtrs != nullptr &&
-            comm->ipcTable[i].devPeerPtrs != nullptr) {
+        const auto &entry = comm->ipcTable[i];
+        if (entry.inUse && entry.basePtr == buff && entry.size >= size &&
+            entry.ownerHeld && entry.hostPeerPtrs && entry.devPeerPtrs) {
+          if (!entry.hasDeviceTables(comm->localRanks))
+            return flagcxInvalidUsage;
           existingIdx = i;
           break;
         }
@@ -1333,6 +1336,15 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     devMem->mrBase = 0;
   }
 
+  // All three IPC attachment paths borrow the same slot-owned table.
+  if (devMem->ipcIndex >= 0 &&
+      (!comm || devMem->ipcIndex >= comm->ipcTableCapacity))
+    return flagcxInvalidUsage;
+  const auto *ipc =
+      devMem->ipcIndex >= 0 ? &comm->ipcTable[devMem->ipcIndex] : nullptr;
+  if (ipc && !ipc->hasDeviceTables(comm->localRanks))
+    return flagcxInvalidUsage;
+
   // Allocate and populate kernel Window uniformly via traits
   {
     auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
@@ -1340,16 +1352,15 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       WARN("flagcxDevMemCreate: failed to allocate DeviceAPI::Window");
       return flagcxSystemError;
     }
-    kWin->populateFromHost(win, devMem->rawPtr, devMem->viewSize,
-                           devMem->intraRank, comm ? comm->localRanks : 1,
-                           devMem->mrIndex, devMem->mrBase, devMem->ipcIndex,
-                           (devMem->ipcIndex >= 0 && comm)
-                               ? comm->ipcTable[devMem->ipcIndex].devPeerPtrs
-                               : nullptr);
+    kWin->populateFromHost(
+        win, devMem->rawPtr, devMem->viewSize, devMem->intraRank,
+        comm ? comm->localRanks : 1, devMem->mrIndex, devMem->mrBase,
+        ipc ? ipc->devPeerPtrs : nullptr, ipc ? ipc->devPeerLayouts : nullptr);
     if (flagcxParamDeviceOneSidedForceNet()) {
       kWin->mode = DeviceAPI::ASYMMETRIC;
       kWin->flatBasePtr = nullptr;
       kWin->ipcBasePtrs = nullptr;
+      kWin->symPeerLayouts = nullptr;
     }
 
     bool hasP2pAccess =

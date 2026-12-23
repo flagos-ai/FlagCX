@@ -486,6 +486,20 @@ struct CommTraits<XshmemBackend> {
     }
 
     // ---- One-sided: put ----
+    template <typename RA, typename LA, typename Coop>
+    FLAGCX_DEVICE_INLINE_FUNC void completePut(int pe, RA ra, LA la,
+                                               Coop coop) const {
+      flagcxXshmemDevice::threadFence();
+      coop.sync();
+      // A full block must drain stores from every participating core.
+      flagcxXshmemDevice::quietForCoop(coop, pe);
+      if (coop.threadRank() == 0) {
+        this->remoteActionImpl(pe, ra);
+        this->localActionImpl(la);
+      }
+      coop.sync();
+    }
+
     template <typename RA, typename LA, typename Coop, typename Desc>
     FLAGCX_DEVICE_INLINE_FUNC void
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
@@ -498,6 +512,16 @@ struct CommTraits<XshmemBackend> {
       // collective*. The peer mapping permits single-core stores too, but
       // the completion path still needs a supported rendezvous scope.
       const bool cluster = flagcxXshmemDevice::usesCluster(coop);
+      const int pe = resolvePE(_dc, team, peer);
+      if (pe < 0 || pe >= _dc.nRanks)
+        return flagcxRejectDeviceOperation();
+      // Empty transfers can designate the end of either view. They still
+      // order earlier writes and publish actions, without forming pointers.
+      if (bytes == 0) {
+        if (!src.validRange(srcOff, 0, 0) || !dst.validRange(dstOff, 0, 0))
+          return flagcxRejectDeviceOperation();
+        return completePut(pe, ra, la, coop);
+      }
       const bool aligned = bytes % sizeof(uint32_t) == 0 &&
                            dst.isAligned(dstOff, alignof(uint32_t)) &&
                            src.isAligned(srcOff, alignof(uint32_t));
@@ -535,24 +559,11 @@ struct CommTraits<XshmemBackend> {
                i += (size_t)coop.size())
             remote[i] = local[i];
         }
-        flagcxXshmemDevice::threadFence();
-        coop.sync();
-        int pe = resolvePE(_dc, team, peer);
-        // Drain at the cooperative granularity that actually wrote: a
-        // full-block group must use the cluster-scoped quiet, otherwise the
-        // other cores' stores are still in flight when the local action runs.
-        flagcxXshmemDevice::quietForCoop(coop, pe);
-        if (coop.threadRank() == 0) {
-          this->remoteActionImpl(pe, ra);
-          this->localActionImpl(la);
-        }
-        coop.sync();
-        return;
+        return completePut(pe, ra, la, coop);
       }
 
       // The installed aligned put is a cluster collective.
       coop.sync();
-      int pe = resolvePE(_dc, team, peer);
       this->putImpl(
           _dc,
           (FLAGCX_DEVICE_GLOBAL_PTR float *)((FLAGCX_DEVICE_GLOBAL_PTR char *)
@@ -777,20 +788,28 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void get(Team team, int peer, Window src,
                                        size_t srcOff, Window dst, size_t dstOff,
                                        size_t bytes, Coop coop) const {
+      // An empty self read can begin one past either view. Keep the
+      // rendezvous and fence, but do not request a dereferenceable byte.
+      if (!bytes &&
+          (!this->supportsGet(team, peer) || !src.validRange(srcOff, 0, 0) ||
+           !dst.validRange(dstOff, 0, 0)))
+        return flagcxRejectDeviceOperation();
       coop.sync();
-      FLAGCX_DEVICE_GLOBAL_PTR char *remote =
-          (FLAGCX_DEVICE_GLOBAL_PTR char *)src.getPeerPointer(
-              srcOff, team, peer, flagcxDeviceMemoryAccessIntentReadOnly);
-      FLAGCX_DEVICE_GLOBAL_PTR char *local =
-          (FLAGCX_DEVICE_GLOBAL_PTR char *)dst.getLocalPointer(dstOff);
-      if (remote == nullptr || local == nullptr) {
-        if (coop.threadRank() == 0)
-          __builtin_trap();
-        return;
+      if (bytes) {
+        FLAGCX_DEVICE_GLOBAL_PTR char *remote =
+            (FLAGCX_DEVICE_GLOBAL_PTR char *)src.getPeerPointer(
+                srcOff, team, peer, flagcxDeviceMemoryAccessIntentReadOnly);
+        FLAGCX_DEVICE_GLOBAL_PTR char *local =
+            (FLAGCX_DEVICE_GLOBAL_PTR char *)dst.getLocalPointer(dstOff);
+        if (remote == nullptr || local == nullptr) {
+          if (coop.threadRank() == 0)
+            __builtin_trap();
+          return;
+        }
+        for (size_t i = (size_t)coop.threadRank(); i < bytes;
+             i += (size_t)coop.size())
+          local[i] = remote[i];
       }
-      for (size_t i = (size_t)coop.threadRank(); i < bytes;
-           i += (size_t)coop.size())
-        local[i] = remote[i];
       flagcxXshmemDevice::threadFence();
       coop.sync();
     }

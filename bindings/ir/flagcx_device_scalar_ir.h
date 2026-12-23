@@ -339,6 +339,10 @@ flagcxDevNetIncreaseSignalShadow(const void FLAGCX_IR_GLOBAL_PTR *net,
 /* ================================================================
  * Category 11: Net — Two-Sided (scalar coop) (4)
  *
+ * All members of a group must issue the same operation in the same order,
+ * with identical transport, buffer, offset, count, type and peer arguments.
+ * The Default Proxy returns the leader's result to every member.
+ *
  * @param net       Opaque pointer to flagcxDevNet (transport handle).
  * @param coopKind  Cooperation level.
  * @param mem       Opaque pointer to flagcxDevMem (buffer descriptor).

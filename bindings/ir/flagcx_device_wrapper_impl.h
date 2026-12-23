@@ -109,6 +109,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierWait(
 
 #elif FLAGCX_CHECK_DEVICE_CC
 
+#include "flagcx_kernel_core.h"
+
 /* ================================================================
  * Category 1: Comm Queries (4)
  * ================================================================ */
@@ -322,30 +324,7 @@ flagcxGetMulticastPointerC(const void FLAGCX_IR_GLOBAL_PTR *memOpaque,
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC size_t
 flagcxDataTypeSizeDevice(flagcxDataType_t dt) {
-  switch (dt) {
-    case flagcxChar:
-      return sizeof(char);
-    case flagcxUint8:
-      return sizeof(unsigned char);
-    case flagcxInt:
-      return sizeof(int);
-    case flagcxUint32:
-      return sizeof(unsigned int);
-    case flagcxInt64:
-      return sizeof(long long);
-    case flagcxUint64:
-      return sizeof(unsigned long long);
-    case flagcxHalf:
-      return 2;
-    case flagcxFloat:
-      return sizeof(float);
-    case flagcxDouble:
-      return sizeof(double);
-    case flagcxBfloat16:
-      return 2;
-    default:
-      return 0;
-  }
+  return flagcxDeviceTypeSize(dt);
 }
 
 /* ================================================================

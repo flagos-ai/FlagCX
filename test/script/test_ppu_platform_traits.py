@@ -305,6 +305,7 @@ int main() {
       int rank = __builtin_popcountll(mask & ((uint64_t{1} << (tid % 32)) - 1));
       assert(copied.threadRank() == rank && assigned.threadRank() == group.threadRank());
       assert(copied.size() == __builtin_popcountll(mask));
+      assert(platformGroupMask(&copied,0) == mask);
       resetSync(); assigned.sync();
       assert(warpSyncCalls == 1 && lastWarpMask == mask);
       assert(blockSyncCalls == 0 && namedSyncCalls == 0);
@@ -321,6 +322,7 @@ int main() {
           threadIdx.x = tid;
           assert(copied.threadRank() == tid - first * 32 && copied.size() == tiles * 32);
           assert(assigned.threadRank() == group.threadRank() && assigned.size() == group.size());
+          assert(platformGroupMask(&assigned,0) == 0);
           resetSync(); assigned.sync();
           assert(namedSyncCalls == 1 && lastBarrierId == 1 + id && lastBarrierCount == tiles * 32);
           assert(blockSyncCalls == 0 && warpSyncCalls == 0);
@@ -568,6 +570,29 @@ int main() {
         source = source.split("#define SDK_CHECK", 1)[0]
         self.compile_source(source + "\nint main() {}\n", native=True, run=False)
 
+    def test_two_sided_leader_reports_terminal_error(self):
+        # The shim executes only the leader. The threaded FIFO test checks
+        # result delivery to non-leaders and isolation between subgroups.
+        self.compile_source(r"""
+#define FLAGCX_DEVICE_COMPILE
+#include "device_api/comm_traits.h"
+int main() {
+  DeviceAPI::Comm c{};
+  uint64_t queue[flagcxFifoIdxData+3]={};
+  queue[flagcxFifoIdxTerminalStatus] = flagcxRemoteError;
+  queue[flagcxFifoIdxProducerState] = flagcxFifoProducerClosedMask<DeviceAPI::CompletionWord>();
+  c.contextCount=1;
+  c.fifoBuffers[0] = queue;
+  DeviceAPI::Net n(c,0);
+  threadIdx.x=32;
+  assert(n.term(P::CoopWarp{})==flagcxRemoteError);
+  assert(n.wait(P::CoopAny(P::CoopLanes(7)))==flagcxRemoteError);
+  assert(n.wait(P::CoopAny(P::CoopTileSpan(1,2,1)))==flagcxRemoteError);
+  threadIdx.x=0;
+  assert(n.wait(P::CoopBlock{})==flagcxRemoteError);
+}
+""", native=True)
+
     def test_system_bitwise_atomics_retry_after_competing_update(self):
         self.compile_source(r"""
 template <typename T> void checkRetry() {
@@ -658,6 +683,9 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/include/flush_completion.h",
             "test/kernel/include/flush_completion_kernel.h",
             "flagcx/include/flagcx_kernel_core.h",
+            "flagcx/core/include/global_comm.h",
+            "flagcx/core/include/dev_comm_state.h",
+            "flagcx/adaptor/include/device_api/flagcx_device_internal.h",
             "test/kernel/include/device_barrier_probe.h",
             "test/kernel/include/device_coop_test.h",
             "test/kernel/include/device_launch_status.h",

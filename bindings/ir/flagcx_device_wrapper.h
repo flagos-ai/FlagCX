@@ -304,6 +304,10 @@ flagcxDevNetIncreaseSignalShadow(const void FLAGCX_IR_GLOBAL_PTR *net,
 /* ================================================================
  * Category 10: Transport — Two-Sided (4)
  *
+ * All members of a group must issue the same operation in the same order,
+ * with identical transport, buffer, offset, count, type and peer arguments.
+ * The Default Proxy returns the leader's result to every member.
+ *
  * @param trans     Pointer to flagcxDevNet struct.
  * @param coop      Pointer to flagcxCoopAny struct.
  * @param mem       Opaque pointer to flagcxDevMem (buffer).

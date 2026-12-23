@@ -81,8 +81,7 @@ struct CommTraits<PpuPcclBackend> {
 #if FLAGCX_CHECK_DEVICE_CC
     FLAGCX_DEVICE_INLINE_FUNC bool validRange(size_t offset, size_t bytes,
                                               int) const {
-      return flagcxValidRange(offset, bytes, _viewSize) &&
-             flagcxValidRange(offset, bytes, SIZE_MAX - _viewOffset);
+      return flagcxValidViewRange(offset, bytes, _viewOffset, _viewSize);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void *

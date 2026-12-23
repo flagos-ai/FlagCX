@@ -485,6 +485,9 @@ struct PlatformTraits<MusaPlatform> {
 
     FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return _rank; }
     FLAGCX_DEVICE_INLINE_FUNC int size() const { return _size; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t memberMask() const {
+      return _syncKind == SyncWarp ? _mask : 0;
+    }
     FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       switch (_syncKind) {
         case SyncNone:

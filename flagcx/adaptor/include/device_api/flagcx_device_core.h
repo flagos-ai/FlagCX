@@ -625,21 +625,30 @@ flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset,
   return mem._winBase.getPeerPointer(offset, team._teamBase, peer, intent);
 }
 
+// Legacy RW must still call the no-intent API (XSHMEM rejects it).
+// Only directional modes are forwarded to the intent overloads.
+static FLAGCX_DEVICE_INLINE_FUNC bool
+flagcxLegacyDirectionalIntent(flagcxDevPeerAccess_t access,
+                              flagcxDeviceMemoryAccessIntent_t &intent) {
+  if (access != flagcxDevPeerAccessReadOnly &&
+      access != flagcxDevPeerAccessWriteOnly)
+    return false;
+  intent = static_cast<flagcxDeviceMemoryAccessIntent_t>(access);
+  return true;
+}
+
 FLAGCX_DEVICE_API_DEPRECATED("use flagcxDeviceMemoryAccessIntent_t")
 FLAGCX_DEVICE_INLINE_FUNC auto
 flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset,
                                flagcxTeam team, int peer,
                                flagcxDevPeerAccess_t access)
     -> decltype(mem._winBase.getPeerPointer(offset, team._teamBase, peer)) {
-  // Keep the legacy RW contract, including XSHMEM's explicit rejection.
   if (access == flagcxDevPeerAccessReadWrite)
     return flagcxGetPeerPointer(mem, offset, team, peer);
-  if (access != flagcxDevPeerAccessReadOnly &&
-      access != flagcxDevPeerAccessWriteOnly)
+  flagcxDeviceMemoryAccessIntent_t intent;
+  if (!flagcxLegacyDirectionalIntent(access, intent))
     return nullptr;
-  return flagcxGetPeerPointerWithAccess(
-      mem, offset, team, peer,
-      static_cast<flagcxDeviceMemoryAccessIntent_t>(access));
+  return flagcxGetPeerPointerWithAccess(mem, offset, team, peer, intent);
 }
 
 FLAGCX_DEVICE_INLINE_FUNC auto flagcxGetLocalPointer(const flagcxDevMem &mem,
@@ -683,14 +692,12 @@ FLAGCX_DEVICE_INLINE_FUNC auto
 flagcxGetIntraPointerWithAccess(const flagcxDevMem &mem, size_t offset,
                                 int peer, flagcxDevPeerAccess_t access)
     -> decltype(mem._winBase.getIntraPointer(offset, peer)) {
-  // Keep the legacy RW contract, including XSHMEM's explicit rejection.
   if (access == flagcxDevPeerAccessReadWrite)
     return flagcxGetIntraPointer(mem, offset, peer);
-  if (access != flagcxDevPeerAccessReadOnly &&
-      access != flagcxDevPeerAccessWriteOnly)
+  flagcxDeviceMemoryAccessIntent_t intent;
+  if (!flagcxLegacyDirectionalIntent(access, intent))
     return nullptr;
-  return flagcxGetIntraPointerWithAccess(
-      mem, offset, peer, static_cast<flagcxDeviceMemoryAccessIntent_t>(access));
+  return flagcxGetIntraPointerWithAccess(mem, offset, peer, intent);
 }
 
 // Without a team, peer is an intra-node rank.
@@ -712,14 +719,7 @@ FLAGCX_DEVICE_INLINE_FUNC auto
 flagcxGetPeerPointerWithAccess(const flagcxDevMem &mem, size_t offset, int peer,
                                flagcxDevPeerAccess_t access)
     -> decltype(mem._winBase.getIntraPointer(offset, peer)) {
-  // Keep the legacy RW contract, including XSHMEM's explicit rejection.
-  if (access == flagcxDevPeerAccessReadWrite)
-    return flagcxGetPeerPointer(mem, offset, peer);
-  if (access != flagcxDevPeerAccessReadOnly &&
-      access != flagcxDevPeerAccessWriteOnly)
-    return nullptr;
-  return flagcxGetPeerPointerWithAccess(
-      mem, offset, peer, static_cast<flagcxDeviceMemoryAccessIntent_t>(access));
+  return flagcxGetIntraPointerWithAccess(mem, offset, peer, access);
 }
 
 // Multicast pointer with explicit MulticastHandle.
@@ -970,6 +970,9 @@ struct flagcxDevNet : DeviceAPI::Net {
   }
 
   // ---- Two-sided ----
+  // All members issue the same operation in the same order with identical
+  // transport, window, offset, count, datatype and peer. Default Proxy
+  // submits once and returns the leader's result to the entire group.
   template <typename Coop>
   FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t send(Coop coop,
                                                 const flagcxDevMem &mem,
