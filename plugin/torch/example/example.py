@@ -1,6 +1,8 @@
 from contextlib import nullcontext
+from datetime import timedelta
 import argparse
 import os
+import sys
 
 # Import the plugin first so it selects the requested PrivateUse1 provider.
 import flagcx
@@ -161,6 +163,62 @@ def test_allreduce():
     cm.wait()
     print(f"rank {MY_RANK} after all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
 
+def _check_p2p_batch(op_list, y):
+    # A is the regular Future test. B/C change only the wait before readback.
+    # D changes only native group timing and keeps A's Future ordering.
+    mode = os.environ.get("FLAGCX_TORCH_P2P_DEBUG", "")
+    if mode not in ("", "A", "B", "C", "D"):
+        raise ValueError("FLAGCX_TORCH_P2P_DEBUG must be A, B, C, D or empty")
+    if mode == "B" and os.environ.get("FLAGCX_BLOCKING_WAIT") == "1":
+        raise ValueError("P2P diagnostic B requires FLAGCX_BLOCKING_WAIT to be disabled")
+
+    def trace(phase):
+        if mode:
+            print(f"[P2P rank={MY_RANK} mode={mode}] {phase}", file=sys.stderr, flush=True)
+
+    # Limit native tracing and D's early GroupStart to this one ring batch.
+    key = "FLAGCX_TORCH_P2P_TRACE"
+    previous = os.environ.get(key)
+    if mode:
+        os.environ[key] = mode
+    try:
+        trace("batch_isend_irecv begin")
+        reqs = dist.batch_isend_irecv(op_list)
+        trace(f"batch_isend_irecv returned works={len(reqs)}")
+    finally:
+        if mode:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+    def wait_work():
+        for i, req in enumerate(reqs):
+            trace(f"Work.wait begin i={i} timeout={'30s' if mode == 'C' else 'default'}")
+            ok = req.wait(timeout=timedelta(seconds=30)) if mode == "C" else req.wait()
+            trace(f"Work.wait end i={i} result={ok}")
+            if ok is False:
+                raise RuntimeError(f"P2P Work.wait failed on rank {MY_RANK}")
+
+    work_first = mode in ("B", "C")
+    if work_first:
+        wait_work()
+    else:
+        for i, req in enumerate(reqs):
+            trace(f"get_future begin i={i}")
+            future = req.get_future()
+            trace(f"get_future end i={i}")
+            trace(f"Future.wait begin i={i}")
+            future.wait()
+            trace(f"Future.wait end i={i}")
+    trace("y.cpu begin")
+    received = y.cpu()
+    trace("y.cpu end")
+    torch.testing.assert_close(received, torch.full(y.shape, PREV_RANK, dtype=y.dtype))
+    if not work_first:
+        wait_work()
+
+
 def test_sendrecv():
     # Create tensors
     x = torch.rand(WORLD_SIZE, device=local_device)
@@ -173,14 +231,7 @@ def test_sendrecv():
     op_send = dist.P2POp(dist.isend, x, NEXT_RANK, group=FLAGCX_GROUP2)
     op_recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
     op_list = [op_send, op_recv]
-    reqs = dist.batch_isend_irecv(op_list)
-    # In the four-rank homogeneous ring each batch uses two pair communicators.
-    # Read through the aggregate Future before Work.wait can order the read.
-    for req in reqs:
-        req.get_future().wait()
-    torch.testing.assert_close(y.cpu(), torch.full(y.shape, PREV_RANK, dtype=y.dtype))
-    for req in reqs:
-        req.wait()
+    _check_p2p_batch(op_list, y)
     print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
     if MY_RANK % 2 == 0:
         dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)

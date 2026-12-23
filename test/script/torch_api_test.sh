@@ -76,12 +76,22 @@ MODE_ENV=(
     -u FLAGCX_P2P_TRANSPORT
     -u FLAGCX_P2P_DISABLE
     -u FLAGCX_TORCH_SKIP_OPS
+    -u FLAGCX_TORCH_P2P_DEBUG
 )
 
 HETERO_ENV=(
     "FLAGCX_CLUSTER_SPLIT_LIST=$HETERO_CLUSTER_SPLIT_LIST"
     "FLAGCX_MEM_ENABLE=$HETERO_MEM_ENABLE"
 )
+# Trace the two stalled heterogeneous rings without adding another run.
+# B/C/D are manual comparisons. An explicit empty value disables tracing.
+p2p_debug=${FLAGCX_TORCH_P2P_DEBUG-}
+if [[ -z ${FLAGCX_TORCH_P2P_DEBUG+x} && ${FLAGCX_CI_TORCH_LIFECYCLE:-0} == 1 ]]; then
+    case "${FLAGCX_ADAPTOR:-}" in
+        nvidia|ppu) p2p_debug=A ;;
+    esac
+fi
+[[ -z "$p2p_debug" ]] || HETERO_ENV+=("FLAGCX_TORCH_P2P_DEBUG=$p2p_debug")
 [[ -z "$HETERO_USE_HETERO_COMM" ]] || \
     HETERO_ENV+=("FLAGCX_USE_HETERO_COMM=$HETERO_USE_HETERO_COMM")
 [[ -z "$HETERO_VMM_ENABLE" ]] || \
