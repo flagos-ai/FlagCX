@@ -54,6 +54,10 @@ typedef uint64_t FlagcxP2pMr;
 /*    - rkey  : remote memory-region key                              */
 /*  The remaining fields (nmsgs, rid, idx) are reserved for internal  */
 /*  bookkeeping by the transport implementation.                      */
+/*  Exchange the full descriptor to preserve registration identity.   */
+/*  With nmsgs, rid and idx all zero, shared IBRC uses the first      */
+/*  port's rkey and QP 0. This legacy encoding cannot distinguish     */
+/*  registrations that reuse the same address and key.                */
 /* ------------------------------------------------------------------ */
 
 struct FlagcxP2pRdmaDesc {

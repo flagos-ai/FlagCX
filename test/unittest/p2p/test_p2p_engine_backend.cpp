@@ -231,8 +231,11 @@ TEST_F(BackendFixture, ReadStopsAtBackpressureAndReportsAcceptedPrefix) {
     ops[i].size = 64;
     ops[i].srcMr = &srcMr;
     ops[i].dstMr = &dstMr;
-    ops[i].orderingKey = i + 1;
+    ops[i].sequence = i;
   }
+  // An independent v5 read precedes two ordered legacy slices.
+  ops[0].orderingKey = 7;
+  ops[0].submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
   void *requests[3] = {};
   flagcxTransportPostResult post = {};
   ASSERT_EQ(backend.post(backend.context, ops, 3, requests, &post),
@@ -245,6 +248,18 @@ TEST_F(BackendFixture, ReadStopsAtBackpressureAndReportsAcceptedPrefix) {
   EXPECT_NE(requests[0], nullptr);
   EXPECT_EQ(requests[1], nullptr);
   EXPECT_EQ(requests[2], nullptr);
+
+  mock.failAt = -1;
+  ASSERT_EQ(backend.post(backend.context, ops + 1, 2, requests + 1, &post),
+            flagcxSuccess);
+  ASSERT_EQ(post.accepted, 2);
+  EXPECT_EQ(post.result, flagcxSuccess);
+  ASSERT_EQ(mock.contexts.size(), 3u);
+  for (unsigned i = 0; i < 3; ++i) {
+    EXPECT_EQ(mock.contexts[i].sequence, i);
+    EXPECT_EQ(mock.contexts[i].flags, ops[i].submitFlags);
+    EXPECT_EQ(mock.contexts[i].orderingKey, ops[i].orderingKey);
+  }
 }
 
 TEST_F(BackendFixture, TestDelegatesNativeCompletion) {

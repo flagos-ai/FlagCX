@@ -72,6 +72,8 @@ run-lifecycle: $(LIFECYCLE_TARGET) $(TOPOLOGY_TARGET)
 	@timeout 30s "$<" --failed-ib
 	@FLAGCX_MR_SORTED_LOOKUP=0 timeout 30s "$<" --handshake
 	@FLAGCX_MR_SORTED_LOOKUP=1 timeout 30s "$<" --handshake
+	@FLAGCX_MR_SORTED_LOOKUP=0 timeout 30s "$<" --merged-ports
+	@FLAGCX_MR_SORTED_LOOKUP=1 timeout 30s "$<" --merged-ports
 	@timeout 30s "$<" --ib-port
 ifeq ($(USE_IBUC),1)
 	@timeout 30s "$<" --ibuc-first

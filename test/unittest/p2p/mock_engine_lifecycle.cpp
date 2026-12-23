@@ -11,6 +11,7 @@
 #include "mem_alloc_registry.h"
 #include "p2p_control.h"
 #include "p2p_engine_core.h"
+#include "p2p_engine_transport.h"
 #include "p2p_ipc_cleanup.h"
 #include "p2p_mr_owners.h"
 #include "p2p_topo.h"
@@ -723,6 +724,188 @@ static void exerciseFlushPressure(FlagcxP2pEngine *engine, FlagcxP2pConn *conn,
   provider.test = test;
   deviceAdaptor->gdrFlushRequirements = requirements;
   flagcxP2pEngineMrDestroy(engine, mr);
+}
+
+// Run in a fresh process so transfer 6 reproduces the two-port partial write.
+static void exerciseMergedPortDescriptors() {
+  setenv("FLAGCX_P2P_SLICE_SIZE", "1", 1);
+  setenv("FLAGCX_P2P_FRAGMENT_LIMIT", "0", 1);
+  flagcxIbMergedDevs[0].ndevs = 2;
+  flagcxIbMergedDevs[0].devs[1] = 1;
+  auto *a = flagcxP2pEngineCreate();
+  auto *c = flagcxP2pEngineCreate();
+  assert(a && c);
+  char *metadata = nullptr;
+  assert(!flagcxP2pEngineGetMetadata(c, &metadata));
+  std::string host(metadata);
+  delete[] metadata;
+  host.resize(host.find('?'));
+  host.resize(host.rfind(':'));
+  auto connect = [&](bool local, FlagcxP2pConn **receiver) {
+    auto accepting = std::async(std::launch::async, [c] {
+      char ip[256]{};
+      int gpu = -1;
+      return flagcxP2pEngineAccept(c, ip, sizeof(ip), &gpu);
+    });
+    auto *sender = flagcxP2pEngineConnect(a, host.c_str(), 0,
+                                          flagcxP2pEngineGetRpcPort(c), local);
+    *receiver = accepting.get();
+    assert(sender && *receiver);
+    return sender;
+  };
+  FlagcxP2pConn *localPeer, *netPeer;
+  auto *local = connect(true, &localPeer);
+  auto *network = connect(false, &netPeer);
+
+  // Two slices per IOV distinguish the slice index from the descriptor index.
+  constexpr int count = 8, width = 2;
+  char data[count * width]{}, target[count * width]{};
+  char wire[FLAGCX_P2P_DESC_SIZE]{};
+  uint64_t first, remote;
+  const auto getInfo = provider.getMrInfo;
+  provider.getMrInfo = [](void *, flagcxNetMrInfo *info) {
+    info->nKeys = 2;
+    info->lkeys[0] = 17;
+    info->lkeys[1] = 18;
+    info->rkeys[0] = 27;
+    info->rkeys[1] = 28;
+    return flagcxSuccess;
+  };
+  assert(!flagcxP2pRpcRegisterHost(a, reinterpret_cast<uintptr_t>(data),
+                                   sizeof(data), &first));
+  assert(!flagcxP2pRpcRegisterHost(c, reinterpret_cast<uintptr_t>(target),
+                                   sizeof(target), &remote));
+  provider.getMrInfo = getInfo;
+  assert(!flagcxP2pEnginePrepareDesc(c, remote, target, sizeof(target), wire));
+  FlagcxP2pRdmaDesc full{};
+  flagcxP2pDeserializeRdmaDesc(wire, &full);
+  assert(full.nmsgs == 2 && full.rkey == 27);
+  std::vector<void *> buffers;
+  std::vector<FlagcxP2pRdmaDesc> descs;
+  for (int i = 0; i < count; ++i) {
+    buffers.push_back(data + i * width);
+    auto desc = i % 2 ? full : FlagcxP2pRdmaDesc{};
+    desc.addr = full.addr + i * width;
+    desc.size = width;
+    desc.rkey = full.rkey;
+    descs.push_back(desc);
+  }
+  uint64_t id = 0;
+  auto wrong = descs[0];
+  wrong.rkey = 28; // The second port's key is not a legacy key.
+  assert(flagcxP2pEngineWrite(local, first, data, 1, wrong, &id) == -1);
+  wrong = full;
+  wrong.padding[0] ^= 1;
+  assert(flagcxP2pEngineRead(local, first, data, 1, wrong, &id) == -1);
+
+  // Use the real IBRC lane and key selection, replacing only verbs I/O.
+  static flagcxIbSendComm comm{};
+  static auto put = provider.iput;
+  static auto get = provider.iget;
+  static auto test = provider.test;
+  ibv_context context{};
+  ibv_qp qps[8]{};
+  enum Format { Mixed, Full, Legacy };
+  static Format format;
+  static unsigned posts, lanes;
+  context.ops.post_send = [](ibv_qp *qp, ibv_send_wr *wr, ibv_send_wr **) {
+    flagcxNetSubmitContext op{};
+    assert(flagcxNetGetSubmitContext(&op) == flagcxSuccess);
+    assert(wr->sg_list->length == 1 && op.sequence == posts);
+    ++posts;
+    const bool legacy =
+        format == Legacy || (format == Mixed && op.sequence / width % 2 == 0);
+    assert(op.flags ==
+           (legacy ? FLAGCX_NET_SUBMIT_DATA
+                   : FLAGCX_NET_SUBMIT_DATA | FLAGCX_NET_SUBMIT_INDEPENDENT));
+    const auto key =
+        legacy ? 0 : flagcxP2pEngineOrderingKey(op.groupId, op.sequence);
+    assert(op.orderingKey == key);
+    const auto expected = key % 8;
+    assert(qp->qp_num == expected);
+    lanes |= 1u << expected;
+    assert(wr->wr.rdma.rkey == 27 + expected % 2);
+    auto *src = reinterpret_cast<char *>(wr->sg_list->addr);
+    auto *dst = reinterpret_cast<char *>(wr->wr.rdma.remote_addr);
+    if (wr->opcode == IBV_WR_RDMA_READ)
+      std::swap(src, dst);
+    *dst = *src;
+    return 0;
+  };
+  comm.base.ready = comm.base.isSend = 1;
+  comm.base.ndevs = 2;
+  comm.base.nqps = 8;
+  for (int i = 0; i < comm.base.nqps; ++i) {
+    qps[i].context = &context;
+    qps[i].qp_num = i;
+    comm.base.qps[i] = {&qps[i], i % 2, i % 2};
+  }
+  provider.iput = [](void *, uint64_t from, uint64_t to, size_t n, int s, int d,
+                     void **src, void **dst, void **req) {
+    return put(&comm, from, to, n, s, d, src, dst, req);
+  };
+  provider.iget = [](void *, uint64_t from, uint64_t to, size_t n, int s, int d,
+                     void **src, void **dst, void **req) {
+    return get(&comm, from, to, n, s, d, src, dst, req);
+  };
+  provider.test = [](void *request, int *done, int *sizes) {
+    auto *req = static_cast<flagcxIbRequest *>(request);
+    assert(flagcxIbCommonRecordDataCompletion(&comm.base, req - comm.base.reqs,
+                                              req->events[1] ? 1 : 0,
+                                              flagcxSuccess) == flagcxSuccess);
+    return test(request, done, sizes);
+  };
+  for (auto *conn : {network, local}) {
+    for (auto kind : {Mixed, Full, Legacy}) {
+      format = kind;
+      const int bytes = kind == Mixed ? count * width : width;
+      for (bool write : {false, true}) {
+        posts = lanes = 0;
+        for (int i = 0; i < bytes; ++i) {
+          data[i] = write ? 42 + i : 0;
+          target[i] = write ? 0 : 42 + i;
+        }
+        if (kind == Mixed) {
+          auto submit =
+              write ? flagcxP2pEngineWriteVector : flagcxP2pEngineReadVector;
+          assert(!submit(conn, std::vector<FlagcxP2pMr>(count, first), buffers,
+                         std::vector<size_t>(count, width), descs, count, &id,
+                         {}));
+        } else {
+          auto desc = kind == Legacy ? descs.front() : full;
+          desc.size = bytes;
+          auto submit = write ? flagcxP2pEngineWrite : flagcxP2pEngineRead;
+          assert(!submit(conn, first, data, bytes, desc, &id));
+        }
+        int done = 0;
+        while (!done)
+          assert(flagcxP2pEngineTest(conn, id, &done) == flagcxSuccess);
+        assert(!memcmp(data, target, bytes));
+        if (conn == network) {
+          assert(posts == unsigned(bytes));
+          if (kind == Legacy) {
+            assert(lanes == 1);
+            if (write)
+              assert(id == 6 && target[0] == 42 && target[1] == 43);
+          } else {
+            assert(lanes & (lanes - 1)); // More than one QP.
+            if (kind == Mixed)
+              assert(lanes & 0xaa); // A v5 IOV used the second port.
+          }
+        }
+      }
+    }
+  }
+  provider.iput = put;
+  provider.iget = get;
+  provider.test = test;
+  flagcxP2pEngineMrDestroy(a, first);
+  flagcxP2pEngineMrDestroy(c, remote);
+  for (auto *conn : {network, netPeer, local, localPeer})
+    flagcxP2pEngineConnDestroy(conn);
+  flagcxP2pEngineDestroy(a);
+  flagcxP2pEngineDestroy(c);
+  assert(registrations == releases);
 }
 
 // Feed the shared worker through IBRC's real pool, holding completions until
@@ -1633,7 +1816,8 @@ int main(int argc, char **argv) {
     exerciseSocketFailure();
     exerciseAcceptRollback();
   }
-  if (argc == 2 && !handshake) {
+  const bool merged = argc == 2 && !strcmp(argv[1], "--merged-ports");
+  if (argc == 2 && !handshake && !merged) {
 #ifdef USE_IBUC
     if (!strcmp(argv[1], "--ibuc-first")) {
       populateDevice = true;
@@ -1739,6 +1923,10 @@ int main(int argc, char **argv) {
   provider.deregMr = [](void *, void *mr) { return flagcxIbEngineDeregMr(mr); };
 
   assert(bootstrapNetInit() == flagcxSuccess);
+  if (merged) {
+    exerciseMergedPortDescriptors();
+    return 0;
+  }
   if (handshake) {
     exerciseHandshake();
     return 0;
@@ -2790,12 +2978,40 @@ int main(int argc, char **argv) {
   assert(!flagcxP2pEngineMakeDesc(sender, stale.addr, 1, &snapshot));
   assert(snapshot.idx == oldRemote && stale.idx == oldRemote &&
          dst.idx == remote);
+  // Legacy IBRC peers exchanged only addr, size and rkey. A subrange
+  // still has to match the current registration and its single key.
+  FlagcxP2pRdmaDesc legacy{};
+  legacy.addr = dst.addr + 1;
+  legacy.size = 1;
+  legacy.rkey = dst.rkey;
+  data[1] = 36;
+  target[1] = 0;
+  assert(!flagcxP2pEngineWrite(sender, first, data + 1, 1, legacy, &transfer));
+  while (!flagcxP2pEngineXferStatus(sender, transfer))
+    sched_yield();
+  assert(target[1] == 36);
+  data[1] = 0;
+  assert(!flagcxP2pEngineRead(sender, first, data + 1, 1, legacy, &transfer));
+  while (!flagcxP2pEngineXferStatus(sender, transfer))
+    sched_yield();
+  assert(data[1] == 36);
+
   target[0] = 71;
   auto missingId = dst;
   missingId.idx = 0;
   auto wrongKey = dst;
   wrongKey.rkey ^= 0x80000000u;
-  for (auto invalid : {stale, snapshot, missingId, wrongKey}) {
+  auto wrongLegacyKey = legacy;
+  wrongLegacyKey.addr = dst.addr;
+  wrongLegacyKey.rkey ^= 0x80000000u;
+  auto outside = legacy;
+  outside.addr = dst.addr + dst.size;
+  auto missingGeneration = legacy;
+  missingGeneration.nmsgs = 1;
+  auto missingKeyCount = missingId;
+  missingKeyCount.nmsgs = 0;
+  for (auto invalid : {stale, snapshot, missingId, wrongKey, wrongLegacyKey,
+                       outside, missingGeneration, missingKeyCount}) {
     transfer = UINT64_MAX;
     assert(flagcxP2pEngineWrite(sender, first, data, 1, invalid, &transfer) ==
            -1);
@@ -2821,6 +3037,10 @@ int main(int argc, char **argv) {
                                    {1, 1}, {subrange, stale}, 2, &transfer,
                                    {}) == -1);
   assert(!transfer && data[1] == 43 && data[0] == 42);
+  assert(flagcxP2pEngineWriteVector(sender, {first, first}, {data + 1, data},
+                                    {1, 1}, {legacy, wrongLegacyKey}, 2,
+                                    &transfer, {}) == -1);
+  assert(!transfer && target[1] == 72 && target[0] == 71);
   assert(
       !flagcxP2pEngineWrite(sender, first, data + 1, 1, subrange, &transfer));
   while (!flagcxP2pEngineXferStatus(sender, transfer))

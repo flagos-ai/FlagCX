@@ -784,23 +784,33 @@ static bool pinSortedMemReg(FlagcxP2pEngine *engine, const flagcxMrEntry &entry,
   return pinMrRecord(engine, *out);
 }
 
+static bool isLegacySingleKeyDesc(const FlagcxP2pRdmaDesc &desc) {
+  return desc.rid == 0 && desc.idx == 0 && desc.nmsgs == 0;
+}
+
 static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
                           size_t size, const FlagcxP2pRdmaDesc *desc) {
   if (!memRegContains(entry, addr, size) || !entry.record)
     return false;
   if (!desc)
     return true;
-  // A provider can reuse the same address and rkey across registrations.
-  if (!desc->idx || desc->idx != entry.mrId)
+  // Only the legacy single-key encoding lacks a registration ID. Keep
+  // checking generations for v5 even when the provider reuses an rkey.
+  const bool legacy = isLegacySingleKeyDesc(*desc);
+  if (!legacy && (!desc->idx || desc->idx != entry.mrId))
     return false;
   if (desc->rid == kCachedRkeysRid)
     return true;
   if (desc->rid != kEmbeddedRkeysRid && desc->rid != 0)
     return false;
   const auto *segment = findMrSegmentForRange(*entry.record, addr, size);
+  if (!segment || !rangeFitsMrSegment(*segment, addr, size))
+    return false;
+  // Legacy IBRC exposes only the first port's key, even for merged NICs.
+  if (legacy && entry.ibDevN >= 0)
+    return segment->keys.nKeys > 0 && desc->rkey == segment->keys.rkeys[0];
   flagcxNetMrInfo keys;
-  return segment && rangeFitsMrSegment(*segment, addr, size) &&
-         descMrInfo(*desc, &keys) && keys.nKeys == segment->keys.nKeys &&
+  return descMrInfo(*desc, &keys) && keys.nKeys == segment->keys.nKeys &&
          !memcmp(keys.rkeys, segment->keys.rkeys,
                  keys.nKeys * sizeof(uint32_t));
 }
@@ -1049,11 +1059,14 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
       }
     }
     ops[i].size = spec.size;
-    // Engine slicing proves these ranges independent. Stable per-slice keys
-    // permit deterministic multi-QP use without inferring independence from
-    // user addresses in the public RMA API.
-    ops[i].orderingKey = flagcxP2pEngineOrderingKey(xferId, i);
-    ops[i].submitFlags = FLAGCX_NET_SUBMIT_DATA | FLAGCX_NET_SUBMIT_INDEPENDENT;
+    // IBRC's default QP 0 targets remote port 0, the only key carried by
+    // a legacy descriptor. Other IOVs can still use independent QPs.
+    const bool legacyIb =
+        !conn->engine->isBarex && isLegacySingleKeyDesc(descs[spec.iov]);
+    ops[i].orderingKey = legacyIb ? 0 : flagcxP2pEngineOrderingKey(xferId, i);
+    ops[i].submitFlags = FLAGCX_NET_SUBMIT_DATA;
+    if (!legacyIb)
+      ops[i].submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
     ops[i].laneMask = &xfer.laneMasks[i];
   }
 
