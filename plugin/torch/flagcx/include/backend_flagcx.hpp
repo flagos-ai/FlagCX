@@ -405,6 +405,13 @@ protected:
       std::make_shared<flagcxWorkCompletion>();
   struct inflightTensorBatch {
     std::shared_ptr<flagcxExecutionState> state;
+    // Captured before the Python ring restores its temporary trace mode.
+    char traceMode = 0;
+    int traceRank = -1;
+    FlagcxDeadline nextTrace{};
+    bool tracedReady = false;
+    const char *lastHealth = nullptr;
+    void tracePoll(const char *health) noexcept;
   };
   std::list<inflightTensorBatch> inflightTensorBatches_;
   std::atomic<uint64_t> collectiveSequence_{0};
