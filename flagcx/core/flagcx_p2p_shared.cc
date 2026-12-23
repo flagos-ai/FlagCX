@@ -503,6 +503,8 @@ struct FlagcxP2pWorkerState {
   std::mutex mutex;
   pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
   std::vector<std::shared_ptr<FlagcxP2pXferRecord>> active;
+  std::atomic<uint64_t> enqueueEpoch{0};
+  bool recentlyCompleted = false; // Worker thread only.
   size_t cursor = 0;
   enum class State { running, recovering, stopped };
   std::atomic<State> state{State::running};
@@ -659,6 +661,7 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
       }
       try {
         conn->worker->active.push_back(record);
+        conn->worker->enqueueEpoch.fetch_add(1, std::memory_order_release);
       } catch (...) {
         gXferMap.erase(id);
         throw;
@@ -2328,7 +2331,32 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
   {
     std::unique_lock<std::mutex> lock(worker->mutex);
     record = worker->claimNext();
-    if (!record && (!stopping || !worker->active.empty())) {
+    // A serial caller often submits again just after observing completion.
+    // Spin once without contending for the queue lock. An active record
+    // owned by a waiter or IPC retirement still needs the normal handoff.
+    const bool spin = worker->recentlyCompleted && worker->active.empty() &&
+                      !stopping && worker->accepting();
+    worker->recentlyCompleted = false;
+    if (spin) {
+      const auto epoch = worker->enqueueEpoch.load(std::memory_order_acquire);
+      lock.unlock();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+      unsigned spins = 0;
+      while (worker->enqueueEpoch.load(std::memory_order_acquire) == epoch) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+        if ((++spins & 31) == 0 && std::chrono::steady_clock::now() >= deadline)
+          break;
+      }
+      lock.lock();
+      // Recheck under the lock. On timeout let the pool observe stop before
+      // entering the condition wait on the next pass.
+      record = worker->claimNext();
+    } else if (!record && (!stopping || !worker->active.empty())) {
       // Wait only if no transfer is pollable. Bound the wait so the pool
       // also observes stop requests that race with entering the wait.
       struct timespec deadline;
@@ -2349,8 +2377,10 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
 
   using Owner = FlagcxP2pXferRecord::Owner;
   try {
-    if (progressP2pRecord(record, madeProgress, nullptr))
+    if (progressP2pRecord(record, madeProgress, nullptr)) {
+      worker->recentlyCompleted = record->xfer.kind == FLAGCX_P2P_XFER_NET;
       return flagcxSuccess;
+    }
   } catch (...) {
     if (worker->accepting())
       throw; // The pool enters finishP2pWorker on this thread.
