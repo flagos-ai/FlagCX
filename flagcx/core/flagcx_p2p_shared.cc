@@ -905,12 +905,13 @@ struct FlagcxP2pSliceSpec {
 static bool refreshRemoteRange(FlagcxP2pConn *conn,
                                const FlagcxP2pRdmaDesc &desc);
 
-static int
-startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
-                 const std::vector<size_t> &sizeVec,
-                 const std::vector<FlagcxP2pRdmaDesc> &descs,
-                 const std::vector<FlagcxP2pMemRegEntry> &localEntries,
-                 int numIovs, bool write, uint64_t *transferId) {
+// Input arrays are borrowed only while preparing the transfer. The worker
+// receives its own handles, offsets and MR references.
+static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
+                            const size_t *sizeVec,
+                            const FlagcxP2pRdmaDesc *descs,
+                            const FlagcxP2pMemRegEntry *localEntries,
+                            int numIovs, bool write, uint64_t *transferId) {
   if (conn == NULL || conn->engine == NULL || conn->sendComm == NULL ||
       !conn->worker || !conn->worker->accepting() || transferId == NULL ||
       numIovs <= 0)
@@ -924,6 +925,13 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
        flagcxIbEngineGetCommNdevs(conn->sendComm, &ibPorts) != flagcxSuccess))
     return -1;
 
+  const uint32_t flushRequirements =
+      write ? FLAGCX_GDR_FLUSH_NONE
+            : flagcxResolveGdrFlushRequirements(
+                  deviceAdaptor == NULL ? FLAGCX_GDR_FLUSH_NONE
+                                        : deviceAdaptor->gdrFlushRequirements);
+  const bool needGpuReadFlush =
+      (flushRequirements & FLAGCX_GDR_READ_REQUIRES_FLUSH) != 0;
   for (int i = 0; i < numIovs; ++i) {
     if (!conn->engine->isBarex && localEntries[i].ibDevN != connIbDevN) {
       WARN("NET/P2P_ENGINE : iov[%d] ibDevN mismatch (%d vs conn %d)", i,
@@ -933,10 +941,27 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
     if (!remoteDescContains(descs[i], sizeVec[i]) ||
         !memRegContains(localEntries[i],
                         reinterpret_cast<uintptr_t>(dataVec[i]), sizeVec[i]) ||
-        localEntries[i].record == nullptr ||
-        flagcxP2pMrRecordValidate(localEntries[i].record.get()) !=
-            flagcxSuccess)
+        localEntries[i].record == nullptr) {
+      WARN("P2P transfer bounds check failed: iov=%d mr=%llu size=%zu", i,
+           (unsigned long long)localEntries[i].mrId, sizeVec[i]);
       return -1;
+    }
+    // SplitPair validates both records for every nonempty range.
+    if (!sizeVec[i] && flagcxP2pMrRecordValidate(
+                           localEntries[i].record.get()) != flagcxSuccess)
+      return -1;
+    if (needGpuReadFlush &&
+        flagcxP2pValidateReadVisibility(
+            flushRequirements, conn->engine->adaptor->gdrFlushCaps,
+            localEntries[i].ptrType, sizeVec[i],
+            conn->recvComm != NULL && conn->engine->adaptor->iflush != NULL) !=
+            flagcxSuccess) {
+      WARN("P2P read rejected: GPU destination iov=%d requires a post-READ "
+           "visibility flush, but the shared Engine has no usable flush "
+           "provider",
+           i);
+      return -1;
+    }
   }
 
   const uint64_t sliceConfig =
@@ -1014,7 +1039,9 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
 
   FlagcxP2pXfer xfer;
   xfer.kind = FLAGCX_P2P_XFER_NET;
-  for (const auto &entry : localEntries) {
+  xfer.mrPins.reserve(numIovs);
+  for (int i = 0; i < numIovs; ++i) {
+    const auto &entry = localEntries[i];
     auto pin = pinMr(conn->engine, entry.mrId);
     if (!pin || pin.get() != entry.record.get())
       return -1;
@@ -1030,11 +1057,6 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
   xfer.laneMasks.assign(specs.size(), 0);
   std::vector<flagcxP2pTransferOp> ops(specs.size());
   std::unordered_map<void *, size_t> flushTargetByMr;
-  const uint32_t flushRequirements = flagcxResolveGdrFlushRequirements(
-      deviceAdaptor == NULL ? FLAGCX_GDR_FLUSH_NONE
-                            : deviceAdaptor->gdrFlushRequirements);
-  const bool needGpuReadFlush =
-      !write && (flushRequirements & FLAGCX_GDR_READ_REQUIRES_FLUSH) != 0;
 
   for (size_t i = 0; i < specs.size(); ++i) {
     const FlagcxP2pSliceSpec &spec = specs[i];
@@ -4396,12 +4418,6 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   flagcxP2pTransferGuard operation(conn);
   if (!operation)
     return -1;
-  if (!remoteDescContains(desc, size)) {
-    WARN("P2P read remote descriptor bounds check failed: addr=%p "
-         "descSize=%u requestSize=%zu",
-         reinterpret_cast<void *>((uintptr_t)desc.addr), desc.size, size);
-    return -1;
-  }
   TRACE(FLAGCX_P2P,
         "P2P read trace conn=%p engine=%p gpu=%d mr=%llu local=%p size=%zu "
         "descAddr=%p descSize=%u rkey=0x%x sameProcess=%d isLocal=%d path=%s",
@@ -4423,31 +4439,12 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   }
 
   FlagcxP2pMemRegEntry localEntry;
-  if (!findMemRegByMr(conn->engine, mr, &localEntry) ||
-      !memRegContains(localEntry, reinterpret_cast<uintptr_t>(data), size)) {
-    WARN("P2P read local MR bounds check failed: mr=%llu addr=%p size=%zu",
-         (unsigned long long)mr, data, size);
+  if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
-  }
 
-  const uint32_t requirements = flagcxResolveGdrFlushRequirements(
-      deviceAdaptor == NULL ? FLAGCX_GDR_FLUSH_NONE
-                            : deviceAdaptor->gdrFlushRequirements);
-  const flagcxResult_t visibilityResult = flagcxP2pValidateReadVisibility(
-      requirements, conn->engine->adaptor->gdrFlushCaps, localEntry.ptrType,
-      size, conn->recvComm != NULL && conn->engine->adaptor->iflush != NULL);
-  if (visibilityResult != flagcxSuccess) {
-    WARN("P2P read rejected: GPU destination requires a post-READ visibility "
-         "flush, but the shared Engine has no usable flush provider");
-    return -1;
-  }
-
-  std::vector<void *> localVec(1, const_cast<void *>(data));
-  std::vector<size_t> sizes(1, size);
-  std::vector<FlagcxP2pRdmaDesc> remoteDescs(1, desc);
-  std::vector<FlagcxP2pMemRegEntry> localEntries(1, localEntry);
-  return startNetTransfer(conn, localVec, sizes, remoteDescs, localEntries, 1,
-                          false, transferId);
+  void *localData = const_cast<void *>(data);
+  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, false,
+                          transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4476,15 +4473,6 @@ static int readVectorImpl(FlagcxP2pConn *conn,
     WARN("P2P ReadVector vector length mismatch: numIovs=%d", numIovs);
     return -1;
   }
-  for (int i = 0; i < numIovs; i++) {
-    if (!remoteDescContains(descs[i], sizeVec[i])) {
-      WARN("P2P ReadVector remote descriptor bounds check failed: iov=%d "
-           "addr=%p descSize=%u requestSize=%zu",
-           i, reinterpret_cast<void *>((uintptr_t)descs[i].addr), descs[i].size,
-           sizeVec[i]);
-      return -1;
-    }
-  }
   if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
     TRACE(FLAGCX_P2P, "P2P ReadVector using local path: numIovs=%d", numIovs);
     int rc = startLocalTransfer(conn, mrIds, dstVec, sizeVec, descs, numIovs,
@@ -4505,35 +4493,10 @@ static int readVectorImpl(FlagcxP2pConn *conn,
            (unsigned long long)mrIds[i]);
       return -1;
     }
-
-    if (!memRegContains(localEntries[i], reinterpret_cast<uintptr_t>(dstVec[i]),
-                        sizeVec[i])) {
-      WARN("P2P ReadVector MR bounds check failed: iov=%d mr=%llu addr=%p "
-           "size=%zu",
-           i, (unsigned long long)mrIds[i], dstVec[i], sizeVec[i]);
-      return -1;
-    }
   }
 
-  const uint32_t requirements = flagcxResolveGdrFlushRequirements(
-      deviceAdaptor == NULL ? FLAGCX_GDR_FLUSH_NONE
-                            : deviceAdaptor->gdrFlushRequirements);
-  for (int i = 0; i < numIovs; i++) {
-    const flagcxResult_t visibilityResult = flagcxP2pValidateReadVisibility(
-        requirements, conn->engine->adaptor->gdrFlushCaps,
-        localEntries[i].ptrType, sizeVec[i],
-        conn->recvComm != NULL && conn->engine->adaptor->iflush != NULL);
-    if (visibilityResult != flagcxSuccess) {
-      WARN("P2P ReadVector rejected: GPU destination iov=%d requires a "
-           "post-READ visibility flush, but the shared Engine has no "
-           "usable flush provider",
-           i);
-      return -1;
-    }
-  }
-
-  return startNetTransfer(conn, dstVec, sizeVec, descs, localEntries, numIovs,
-                          false, transferId);
+  return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
+                          localEntries.data(), numIovs, false, transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4568,8 +4531,6 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   flagcxP2pTransferGuard operation(conn);
   if (!operation)
     return -1;
-  if (!remoteDescContains(desc, size))
-    return -1;
 
   if (conn->sameProcess && conn->isLocal) {
     std::vector<FlagcxP2pMr> localMrs(1, mr);
@@ -4582,16 +4543,12 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   }
 
   FlagcxP2pMemRegEntry localEntry;
-  if (!findMemRegByMr(conn->engine, mr, &localEntry) ||
-      !memRegContains(localEntry, reinterpret_cast<uintptr_t>(data), size))
+  if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
 
-  std::vector<void *> localVec(1, const_cast<void *>(data));
-  std::vector<size_t> sizes(1, size);
-  std::vector<FlagcxP2pRdmaDesc> remoteDescs(1, desc);
-  std::vector<FlagcxP2pMemRegEntry> localEntries(1, localEntry);
-  return startNetTransfer(conn, localVec, sizes, remoteDescs, localEntries, 1,
-                          true, transferId);
+  void *localData = const_cast<void *>(data);
+  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, true,
+                          transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4626,14 +4583,10 @@ static int submitWriteVector(FlagcxP2pConn *conn,
   for (int i = 0; i < numIovs; i++) {
     if (!findMemRegByMr(conn->engine, mrIds[i], &localEntries[i]))
       return -1;
-
-    if (!memRegContains(localEntries[i], reinterpret_cast<uintptr_t>(dstVec[i]),
-                        sizeVec[i]))
-      return -1;
   }
 
-  return startNetTransfer(conn, dstVec, sizeVec, descs, localEntries, numIovs,
-                          true, transferId);
+  return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
+                          localEntries.data(), numIovs, true, transferId);
 }
 
 int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
@@ -5058,8 +5011,8 @@ int flagcxP2pRpcBatchWriteSync(void *connPtr, int count, const uint64_t *srcVa,
     if (submitWriteVector(conn, mrVec, srcVec, sizeVec, descs, count, &xferId,
                           {}) != 0)
       return -1;
-  } else if (startNetTransfer(conn, srcVec, sizeVec, descs, localEntries, count,
-                              true, &xferId) != 0) {
+  } else if (startNetTransfer(conn, srcVec.data(), sizeVec.data(), descs.data(),
+                              localEntries.data(), count, true, &xferId) != 0) {
     return -1;
   }
   // Drain can succeed while this caller is waiting. Only the published
