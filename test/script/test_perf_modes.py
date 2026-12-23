@@ -53,12 +53,16 @@ class PerfModesTest(PerfTestCase):
             plan.initialize("kunlunxin")
             base = plan.directory("kunlunxin")
             cases = json.loads((base / "plan.json").read_text())["cases"]
-            self.assertEqual(sum(not c["exclusion"] for c in cases.values()), 11)
+            self.assertEqual({key for key, case in cases.items() if not case["exclusion"]},
+                             {f"homo/default/{op}" for op in plan.OPERATIONS["homo"] if op != "gather"})
             for op in plan.OPERATIONS["homo"]:
                 (Path(tmp) / ("perf_" + op)).touch(mode=0o755)
-            for mode, count in (("hybrid", 10), ("unirunner", 7)):
-                self.assertEqual(run_perf.run("kunlunxin", mode, "default", Path(tmp)), 0)
-                reports = list((base / mode).rglob("result.json"))
+            for mode, variant in plan.execution_groups("kunlunxin"):
+                if mode == "homo":
+                    continue
+                count = len(plan.OPERATIONS[mode])
+                self.assertEqual(run_perf.run("kunlunxin", mode, variant, Path(tmp)), 0)
+                reports = list((base / mode / variant).rglob("result.json"))
                 self.assertEqual(len(reports), count)
                 for path in reports:
                     result = json.loads(path.read_text())
@@ -283,7 +287,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
                     self.assertIn("FLAGCX_CI_EXPECT_ASYNC_POLICY=" + policy, args)
                     self.assertIn("FLAGCX_CI_PERF_VARIANT=" + variant, args)
                     self.assertEqual(env.get("FLAGCX_CI_EXPECT_PEER_TRANSPORT"),
-                                     "NET" if variant == "forced-net" else None)
+                                     None if mode == "homo" else ("NET" if variant == "forced-net" else "P2P"))
                     for var in (*TRANSPORT_OVERRIDES, "FLAGCX_UNIRUNNER_ALGO", "FLAGCX_UNIRUNNER_NSLICES",
                                 "FLAGCX_HOSTID", "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL",
                                 "FLAGCX_CI_PXN_RANKS_PER_NODE", "FLAGCX_FORCE_NET_SOCKET"):
@@ -293,7 +297,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
                         else:
                             self.assertNotIn(var, env)
                     self.assertEqual(args[args.index("-v") + 1], "1")
-                    self.assertEqual(args[args.index("-b") + 1], "1M" if variant == "documented" else "128M")
+                    self.assertEqual(args[args.index("-b") + 1], "128M")
                     self.assertEqual(args[args.index("-e") + 1], "1G")
                     self.assertEqual("-r" in args, op in plan.ROOTED)
                     self.assertEqual("-o" in args, op in plan.REDUCTIONS)
@@ -303,7 +307,9 @@ clock.write_text(str(int(clock.read_text()) + 1))
                     self.assertEqual(env.get("FLAGCX_P2P_TRANSPORT"),
                                      "accl" if platform == "ppu" and mode != "homo" else None)
                     self.assertEqual(env.get("FLAGCX_P2P_DISABLE") == "1", variant == "forced-net")
-                    self.assertEqual("FLAGCX_CI_ATTEMPT_FAILURE_HOOK" in env, variant == "forced-net")
+                    ascend_net = platform == "ascend" and variant == "forced-net"
+                    self.assertEqual("FLAGCX_CI_ATTEMPT_FAILURE_HOOK" in env, ascend_net)
+                    self.assertEqual(env.get("FLAGCX_IB_PCI_RELAXED_ORDERING"), "1" if ascend_net else None)
 
     def test_rank_cleans_late_mpi_overrides_before_exec(self):
         controls = {"FLAGCX_C2C_ALGO": "XML_INPUT", "FLAGCX_UNIRUNNER_ALGO": "7"}
@@ -382,7 +388,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             for mode, suffix, value in (
                     ("homo", "UNIRUNNER_KERNEL", "1"), ("hybrid", "UNIRUNNER_KERNEL", "0"),
                     ("unirunner", "RUNNER_MODE", "HYBRID"), ("homo", "STREAM_VALUE", "0"),
-                    ("hybrid", "LOCAL_P2P", "1"), ("unirunner", "PEER_TRANSPORT", "NET"),
+                    ("hybrid", "LOCAL_P2P", "1"), ("homo", "PEER_TRANSPORT", "NET"),
                     ("homo", "API_RUNNER_EXTRA", "1"), ("hybrid", "FUTURE", "")):
                 name = "FLAGCX_CI_EXPECT_" + suffix
                 key = mode + "/default/allgather"
@@ -405,7 +411,8 @@ clock.write_text(str(int(clock.read_text()) + 1))
                                                "FLAGCX_CI_EXPECT_UNIRUNNER_KERNEL": "1"}, check=True)
 
     def test_ascend_skips_only_hybrid_reductions(self):
-        skipped = {"hybrid/default/" + op for op in ("allreduce", "reducescatter", "reduce")}
+        skipped = {f"hybrid/{variant}/{op}" for variant in ("default", "forced-net")
+                   for op in ("allreduce", "reducescatter", "reduce")}
         with planned_driver("ascend") as (root, base, cmd):
             subprocess.run(cmd, check=True, capture_output=True, text=True)
             cases = json.loads((base / "plan.json").read_text())["cases"]
@@ -438,7 +445,7 @@ clock.write_text(str(int(clock.read_text()) + 1))
             self.assertCountEqual(launches, ["homo/default/" + op for op in required])
             self.assertEqual(proc.stdout.count("[PERF START]"), 8)
             reports = list(base.rglob("result.json"))
-            self.assertEqual(len(reports), 27)
+            self.assertEqual(len(reports), 44)
             for path in reports:
                 mode, _, op = path.parent.relative_to(base).parts
                 row = json.loads(path.read_text())
@@ -525,7 +532,8 @@ clock.write_text(str(int(clock.read_text()) + 1))
                 self.assertEqual(results.validate("enflame"), 1)
                 path.write_text(original)
             for mode, total in (("hybrid", 10), ("unirunner", 7)):
-                self.assertEqual(summary["groups"][mode + "/default"], dict(required=0, excluded=total))
+                for variant in ("default", "forced-net"):
+                    self.assertEqual(summary["groups"][f"{mode}/{variant}"], dict(required=0, excluded=total))
             for key in ("hybrid/default/allreduce", "homo/default/gather", "homo/default/sendrecv"):
                 path = base / key / "result.json"
                 original = path.read_text()

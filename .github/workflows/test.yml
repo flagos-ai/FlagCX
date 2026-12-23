@@ -177,7 +177,7 @@ jobs:
     name: perf-test (iluvatar)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: iluvatar
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ignore_test }}
@@ -258,7 +258,7 @@ jobs:
     name: perf-test (hygon)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: hygon
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
@@ -345,7 +345,7 @@ jobs:
     name: perf-test (cuda)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: cuda
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.cuda_ignore_test }}
@@ -388,7 +388,7 @@ jobs:
     name: perf-test (metax)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: metax
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.metax_ignore_test }}
@@ -469,7 +469,7 @@ jobs:
     name: perf-test (ppu)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: ppu
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ppu_ignore_test }}
@@ -550,7 +550,7 @@ jobs:
     name: perf-test (musa)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_runs_on) }}
-    timeout-minutes: 140
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: mthreads
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}
@@ -631,7 +631,7 @@ jobs:
     name: perf-test (ascend)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_runs_on) }}
-    timeout-minutes: 165
+    timeout-minutes: 190
     env:
       FLAGCX_CI_PLATFORM: ascend
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ascend_ignore_test }}
@@ -662,7 +662,7 @@ jobs:
     name: perf-test (kunlunxin)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
-    timeout-minutes: 165
+    timeout-minutes: 140
     env:
       FLAGCX_CI_PLATFORM: kunlunxin
       FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ignore_test }}

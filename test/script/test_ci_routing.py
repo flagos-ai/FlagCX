@@ -1160,7 +1160,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             if name.startswith("perf-test-experimental-"):
                 self.assertEqual(job["timeout-minutes"], 65)
             elif name.startswith("perf-test-"):
-                self.assertEqual(job["timeout-minutes"], 165 if name.endswith(("ascend", "kunlunxin")) else 140)
+                self.assertEqual(job["timeout-minutes"], 140 if name.endswith(("kunlunxin", "enflame")) else 190)
                 self.assertIn("coverage", job["outputs"])
 
     def test_single_gate_calls_all_platform_workflows(self):

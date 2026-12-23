@@ -181,6 +181,10 @@ for rank in range(4):
                 bw = size / 1e9
                 factor = dict(allreduce=1.5, sendrecv=1, broadcast=1, reduce=1).get(op, .75)
                 extra = {}
+                if api in ('send', 'recv'):
+                    peer = (rank + (1 if api == 'send' else -1)) % 4
+                    if runner == 'UNI' or (runner == 'HYBRID' and rank // 2 != peer // 2):
+                        extra['peer_transport'] = os.environ['FLAGCX_CI_EXPECT_PEER_TRANSPORT']
                 if api == 'alltoallv':
                     block = size // 8
                     counts = [block if i == (rank ^ 2) else 0 for i in range(4)]

@@ -65,9 +65,10 @@ def check_layout(row, rank, count):
 
 def samples(folder, case, invocation):
     key = invocation.key
-    _, variant, op = key.split("/")
+    mode, variant, op = key.split("/")
     forced_net = variant == "forced-net"
-    if case["variant"] != variant or case["expected_transport"] != ("NET" if forced_net else None):
+    transport = None if mode == "homo" else ("NET" if forced_net else "P2P")
+    if case["variant"] != variant or case["expected_transport"] != transport:
         raise ValueError(f"{key}: inconsistent transport plan")
     apis = ("groupStart", "send", "recv", "groupEnd") if op == "sendrecv" else (op,)
     expected = Counter((size, api) for size in case["sizes"] for api in apis)
@@ -107,6 +108,10 @@ def samples(folder, case, invocation):
                         "red_op": "sum" if op in REDUCTIONS else None, "peer": peer,
                         "iterations": case["iterations"], "root": case["root"],
                         "input_bytes": input_bytes, "output_bytes": output_bytes, "count": count}
+            if peer >= 0 and (mode == "unirunner" or (mode == "hybrid" and peer // 2 != rank // 2)):
+                required["peer_transport"] = transport
+            elif "peer_transport" in row:
+                raise ValueError(f"{key}: unexpected peer transport for rank {rank} {row['api']}")
             if (UNOBSERVED_FIELDS.intersection(row)
                     or row["verified"] is not True or row["device_valid"] is not True
                     or any(k not in row or type(row[k]) is not type(v) or row[k] != v for k, v in required.items())

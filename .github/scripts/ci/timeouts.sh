@@ -303,8 +303,8 @@ flagcx_ci_workload_limit() {
     unittest) if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then limit=45m; fi ;;
     perf)
       case "$2" in
-        ascend|kunlunxin) limit=155m ;;
-        *) limit=130m ;;
+        kunlunxin|enflame) limit=130m ;;
+        *) limit=180m ;;
       esac
       ;;
   esac

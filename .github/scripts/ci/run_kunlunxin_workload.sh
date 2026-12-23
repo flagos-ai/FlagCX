@@ -16,8 +16,7 @@ source "$project_root/$FLAGCX_CI_SET_ENV"
 
 flagcx_ci_prepare "$workload"
 flagcx_ci_validate_rdma "$workload"
-# The documented perf baseline builds FlagCX with XSHMEM device kernels;
-# the Torch extension keeps its host API build configuration.
+# Perf builds FlagCX with XSHMEM device kernels. Torch uses the host API build.
 export FLAGCX_ADAPTOR=klx
 export JSON_INCLUDE_DIR=${JSON_INCLUDE_DIR:-/usr/include}
 export FLAGCX_DEBUG=${FLAGCX_DEBUG:-INFO}

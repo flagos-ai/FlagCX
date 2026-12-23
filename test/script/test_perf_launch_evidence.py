@@ -154,8 +154,8 @@ class PerfLaunchEvidenceTest(unittest.TestCase):
             self.check_attempt(dict(deadlines, mode="1601"))
 
     def test_policy_changes_block_launch(self):
-        self.assertEqual(plan.timeout_policy("ascend")["workload_seconds"], 155 * 60)
-        self.assertEqual(self.policy["workload_seconds"], 130 * 60)
+        self.assertEqual(plan.timeout_policy("ascend")["workload_seconds"], 180 * 60)
+        self.assertEqual(self.policy["workload_seconds"], 180 * 60)
         for key in self.policy:
             invalid = dict(self.policy)
             invalid[key] += 1

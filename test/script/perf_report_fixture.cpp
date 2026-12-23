@@ -13,9 +13,26 @@ enum {
   flagcxFloat32,
   flagcxSum
 };
+enum { TRANSPORT_P2P = 0, TRANSPORT_NET = 2 };
+struct Connector {
+  int connected = 1;
+  struct {
+    int transport = TRANSPORT_P2P;
+    bool initialized = true;
+    const void *connection = this;
+  } proxyConn;
+};
+struct Peer {
+  Connector send[1], recv[1];
+};
+struct Channel {
+  Peer storage[4];
+  Peer *peers[4] = {storage, storage + 1, storage + 2, storage + 3};
+};
 struct Comm {
   int queries = 0;
-  const void *heteroComm = this;
+  Channel channels[1];
+  Comm *heteroComm = this;
   int commType = flagcxCommunicatorHybrid, nclusters = 2, homoRanks = 2;
   int deviceOrdinal = -1;
   bool deviceOrdinalValid = true;
@@ -107,6 +124,19 @@ int main(int argc, char **argv) {
     comm.queries = 0;
     comm.deviceOrdinal = getenv("DUPLICATE_DEVICE") ? 0 : rank;
     comm.deviceOrdinalValid = !getenv("INVALID_DEVICE");
+    for (int peer = 0; peer < 4; ++peer) {
+      auto &edge = comm.channels[0].storage[peer];
+      const bool hetero = !strcmp(runner, "UNI") ||
+                          comm.clusterIds[rank] != comm.clusterIds[peer];
+      edge.send[0].connected = edge.recv[0].connected = hetero;
+      edge.send[0].proxyConn.transport = edge.recv[0].proxyConn.transport =
+          forceNet ? TRANSPORT_NET : TRANSPORT_P2P;
+    }
+    if (rank == 0 && getenv("WRONG_LOCAL_SEND"))
+      comm.channels[0].peers[1]->send[0].proxyConn.transport =
+          forceNet ? TRANSPORT_P2P : TRANSPORT_NET;
+    if (rank == 0 && getenv("MISSING_CROSS_RECV"))
+      comm.channels[0].peers[3]->recv[0].proxyConn.connection = nullptr;
     checkPerfSetup(ctx, 4);
     for (size_t bytes = 128u << 20; bytes <= (1u << 30); bytes *= 2) {
       perfStage(ctx, "measure", bytes);

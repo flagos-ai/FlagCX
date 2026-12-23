@@ -49,7 +49,7 @@ exec "$@"\n"""))
                     (root / "release").touch()
                 self.assertEqual(proc.wait(timeout=60), 0, (root / "log").read_text()[-1000:])
             self.assertEqual(results.validate("enflame"), 0)
-            self.assertEqual(len(list(base.rglob("result.json"))), 27)
+            self.assertEqual(len(list(base.rglob("result.json"))), 44)
 
     def test_directory_links_cannot_supply_valid_evidence_or_receive_summary(self):
         with planned_driver("enflame") as (root, base, cmd):
@@ -406,7 +406,9 @@ exit "$LATE_EXIT"
                 with self.subTest(key=key):
                     folder = Path(tmp) / key
                     folder.mkdir(parents=True)
-                    binary = build_report_writer(Path(tmp), key.split("/")[-1])
+                    binary = Path(tmp) / ("perf_" + key.split("/")[-1])
+                    if not binary.exists():
+                        build_report_writer(Path(tmp), key.split("/")[-1])
                     _, env = run_perf.build_command(plan.Invocation("cuda", key, PLAN_ID), case, folder, binary)
                     subprocess.run([str(binary)], env=env, check=True, capture_output=True)
                     perf_evidence.samples(folder, case, plan.Invocation("cuda", key, PLAN_ID))
@@ -431,6 +433,41 @@ exit "$LATE_EXIT"
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertIn(message, proc.stderr)
                         self.assertFalse(list(root.glob("rank-*.jsonl")))
+
+    def test_sendrecv_checks_heterogeneous_edges_after_measurement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = build_report_writer(root, "sendrecv")
+            for key, case in plan.inventory("cuda", {}).items():
+                if not key.endswith("/sendrecv"):
+                    continue
+                mode, variant, _ = key.split("/")
+                identity = plan.Invocation("cuda", key, PLAN_ID)
+                for fault in ("", "WRONG_LOCAL_SEND", "MISSING_CROSS_RECV"):
+                    with self.subTest(key=key, fault=fault):
+                        folder = root / key / (fault or "valid")
+                        folder.mkdir(parents=True)
+                        _, env = run_perf.build_command(identity, case, folder, binary)
+                        if fault:
+                            env[fault] = "1"
+                        proc = subprocess.run([str(binary)], env=env, capture_output=True, text=True)
+                        if ((fault == "WRONG_LOCAL_SEND" and mode == "unirunner") or
+                                (fault == "MISSING_CROSS_RECV" and mode != "homo")):
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertIn("invalid SendRecv connector", proc.stderr)
+                            continue
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        perf_evidence.samples(folder, case, identity)
+                        if fault or mode == "homo":
+                            continue
+                        path = folder / "rank-0.jsonl"
+                        rows = [json.loads(line) for line in path.read_text().splitlines()]
+                        recv = next(row for row in rows if row["api"] == "recv")
+                        self.assertEqual(recv["peer_transport"], "NET" if variant == "forced-net" else "P2P")
+                        recv.pop("peer_transport")
+                        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                        with self.assertRaises(ValueError):
+                            perf_evidence.samples(folder, case, identity)
 
     def test_read_cpp_sendrecv_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -462,7 +499,7 @@ exit "$LATE_EXIT"
             for fault, message in (("FLAGCX_USE_HOST_COMM", b"unexpected effective perf environment"),
                                    ("FLAGCX_CLUSTER_SPLIT_LIST", b"unexpected effective perf environment"),
                                    ("FLAGCX_CI_EXPECT_ASYNC_POLICY", b"invalid async check policy"),
-                                   ("FLAGCX_CI_EXPECT_PEER_TRANSPORT", b"missing forced NET configuration"),
+                                   ("FLAGCX_CI_EXPECT_PEER_TRANSPORT", b"unexpected perf transport configuration"),
                                    ("FLAGCX_C2C_ALGO", b"unexpected C2C"),
                                    ("FLAGCX_C2C_FUTURE", b"key=FLAGCX_C2C_FUTURE"),
                                    ("FLAGCX_UNIRUNNER_GROUPSIZE", b"key=FLAGCX_UNIRUNNER_GROUPSIZE"),
@@ -484,7 +521,7 @@ exit "$LATE_EXIT"
                                                "FLAGCX_CI_SAMPLE_DIR": str(out)})
                     self.assertIn(b"initializing fixture communicator", proc.stdout)
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn(b"missing forced NET configuration", proc.stderr)
+                    self.assertIn(b"unexpected perf transport configuration", proc.stderr)
                     self.assertFalse(list(out.glob("rank-*.jsonl")))
 
     def test_async_check_before_writing_samples(self):
@@ -586,7 +623,7 @@ exit "$LATE_EXIT"
                     self.assertEqual(plan.load_verified_plan("cuda"), other)
                     self.assertEqual(results.validate("cuda"), 1)
                     summary = json.loads((base / "summary.json").read_text())
-                    self.assertEqual(sum(g["failed"] for g in summary["groups"].values()), 27)
+                    self.assertEqual(sum(g["failed"] for g in summary["groups"].values()), 44)
                     self.assertIn("plan_id mismatch", summary["errors"][0])
             plan.write_json(base / "plan.json", first)
             folder = base / "homo/default/sendrecv"
