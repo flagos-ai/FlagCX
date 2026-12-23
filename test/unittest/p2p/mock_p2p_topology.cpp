@@ -9,8 +9,12 @@
 #include <cstring>
 #include <initializer_list>
 
-flagcxResult_t flagcxTopoGetSubsystem(const char *, char *subsystem) {
-  std::strcpy(subsystem, "pci");
+static char virtualPath[] = "/mock/virtual";
+static char emptyPath[] = "";
+
+flagcxResult_t flagcxTopoGetSubsystem(const char *path, char *subsystem) {
+  assert(path && *path);
+  std::strcpy(subsystem, path == virtualPath ? "virtual" : "pci");
   return flagcxSuccess;
 }
 
@@ -80,10 +84,17 @@ static void checkTopology(std::initializer_list<Endpoint> endpoints,
     assert(node.net.port == devices[dev].port);
     assert(node.nlinks == 1 && node.links[0].remNode->type == NIC);
     const auto nicId = FLAGCX_TOPO_ID_LOCAL_ID(node.links[0].remNode->id);
-    assert(nicId == (devices[dev].pciPath == firstPci ? 0x41000 : 0x42000));
+    const auto path = devices[dev].pciPath;
+    assert(nicId == (path == firstPci    ? 0x41000
+                     : path == secondPci ? 0x42000
+                                         : 0));
   }
 
   if (preferredDev == -1) {
+    assert(server->nodes[CPU].count == 1);
+    if (devices[0].pciPath != firstPci && devices[0].pciPath != secondPci)
+      assert(FLAGCX_TOPO_ID_LOCAL_ID(server->nodes[CPU].nodes[0].id) ==
+             FLAGCX_TOPO_ID_LOCAL_ID((int64_t)-1));
     assert(!mgr->nGpus && !mgr->gpuRanks && !server->nodes[APU].count);
     assert(flagcxP2pTopoDestroy(mgr) == flagcxSuccess);
     return;
@@ -124,12 +135,13 @@ static void checkEngineEnumeration(flagcxDeviceAdaptor &gpu) {
     *n = 1;
     return flagcxSuccess;
   };
+  static char *path;
   flagcxNetIb.getProperties = [](int, void *out) {
     static char name[] = "mlx5_0";
     auto *props = static_cast<flagcxNetProperties_t *>(out);
     *props = {};
     props->name = name;
-    props->pciPath = firstPci;
+    props->pciPath = path;
     props->port = 1;
     props->speed = 25000;
     return flagcxSuccess;
@@ -159,13 +171,19 @@ static void checkEngineEnumeration(flagcxDeviceAdaptor &gpu) {
     };
     if (mode == Missing)
       gpu.getDeviceCount = nullptr;
-    auto *engine = flagcxP2pEngineCreate();
-    const bool success = mode == Devices || mode == Empty ||
-                         mode == Unsupported || mode == Missing;
-    assert(bool(engine) == success);
-    assert((queries > 0) == (success && mode != Empty));
-    if (engine)
-      flagcxP2pEngineDestroy(engine);
+    for (auto *nic :
+         {firstPci, static_cast<char *>(nullptr), emptyPath, virtualPath}) {
+      path = nic;
+      auto *engine = flagcxP2pEngineCreate();
+      const bool success = mode == Devices || mode == Empty ||
+                           mode == Unsupported || mode == Missing;
+      assert(bool(engine) == success);
+      assert((queries > 0) == (success && mode != Empty));
+      if (engine)
+        flagcxP2pEngineDestroy(engine);
+      if (mode != Empty)
+        break;
+    }
   }
 }
 
@@ -204,6 +222,10 @@ int main() {
     return flagcxSuccess;
   };
   checkTopology({{firstPci, 1}}, 1, -1);
+  checkTopology({{nullptr, 1}}, 1, -1);
+  checkTopology({{emptyPath, 1}, {virtualPath, 2}}, 1, -1);
+  checkTopology({{nullptr, 1}, {firstPci, 2}}, 2, -1);
+  checkTopology({{firstPci, 1}, {nullptr, 2}}, 2, -1);
   gpu.getDeviceCount = [](int *) -> flagcxResult_t { throw flagcxSystemError; };
   assert(flagcxP2pTopoInit(&net, &mgr, &unavailable) == flagcxSystemError);
   assert(!mgr && !unavailable);
