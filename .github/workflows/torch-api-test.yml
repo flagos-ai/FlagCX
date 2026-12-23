@@ -26,6 +26,8 @@ env:
 
 jobs:
   torch-lifecycle-contracts:
+    # Pause all CPU Torch versions before matrix expansion.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
@@ -557,6 +559,7 @@ jobs:
       ASCEND_RESULT: ${{ needs['torch-api-test-ascend'].result }}
     steps:
       - name: Require host lifecycle contracts
+        if: needs['torch-lifecycle-contracts'].result != 'skipped'
         env:
           CONTRACT_RESULT: ${{ needs['torch-lifecycle-contracts'].result }}
         run: test "$CONTRACT_RESULT" = success

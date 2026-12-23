@@ -23,8 +23,13 @@ def check_runtime(adaptor, backend, devices=4, extension=False, check_tensors=Tr
     print(f"Importing {package or 'torch'} for {adaptor}/{backend} using {sys.executable}",
           file=sys.stderr, flush=True)
     try:
-        runtime = importlib.import_module(package) if package else None
-        torch = importlib.import_module("torch")
+        if package == "torch_musa":
+            # MUSA needs Torch initialized before it loads its native extension.
+            torch = importlib.import_module("torch")
+            runtime = importlib.import_module(package)
+        else:
+            runtime = importlib.import_module(package) if package else None
+            torch = importlib.import_module("torch")
     except ImportError as error:
         raise RuntimeError(f"{adaptor}/{backend} requires {package or 'torch'}: {error}") from error
     device_module = getattr(torch, device_name, None)
@@ -93,7 +98,6 @@ def verify_matrix_runtime(torch_version, providers):
     if platform in ("ascend", "iluvatar", "mthreads", "ppu", "metax"):
         adaptor = "musa" if platform == "mthreads" else platform
         report = check_runtime(adaptor, "vendor", extension=True,
-                               devices=2 if platform == "metax" else 4,
                                check_tensors=platform == "metax")
     else:
         compiled = importlib.import_module("flagcx._C")

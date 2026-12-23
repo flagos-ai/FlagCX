@@ -796,9 +796,12 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             self.assertEqual(image, f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}")
             self.assertNotIn("strategy", job)
             self.assertNotIn("FLAGCX_EXPECT_TORCH", job.get("env", {}))
-            config = json.loads(subprocess.check_output(["ruby", ".github/scripts/ci/load_platform_config.rb",
-                                                         platform], cwd=REPO_ROOT,
-                                                        env={**os.environ, "GITHUB_OUTPUT": ""}))
+            loader = ["ruby", ".github/scripts/ci/load_platform_config.rb", platform]
+            env = {**os.environ, "GITHUB_OUTPUT": ""}
+            default = json.loads(subprocess.check_output(loader, cwd=REPO_ROOT, env=env))
+            self.assertNotIn("torch_matrix", default)
+            config = json.loads(subprocess.check_output([*loader, "--torch-matrix"],
+                                                        cwd=REPO_ROOT, env=env))
             rows = json.loads(config["torch_matrix"])["include"]
             for row in rows:
                 prefix = f"harbor.baai.ac.cn/flagos-runtime/flagos-runtime-{row['runtime']}:2.3.0@sha256:"

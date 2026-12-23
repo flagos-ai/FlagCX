@@ -29,21 +29,27 @@ The c10d graph-input registration context also receives the Work used by
 `wait_tensor`. Asynchronous collectives and P2P use the corresponding pool
 stream and leave consumer ordering to Work or Future.
 
-For multi-storage results, `wait_tensor` consumes one storage registration.
+For multi-storage results, `wait_tensor` consumes the registrations for the
+selected storage.
 While the event is pending, other results can still order their own streams.
 A direct wait also leaves the remaining registrations in place until the
 caller drains the completed shelf or a subsequent wait observes completion.
-Functional `isend` registers the same Work on the send buffer and a placeholder
-even outside the graph-input context. A wait on either tensor must preserve
-the other registration while the send is pending, including when the caller
-enters or leaves that context between submission and wait. The same rule
-applies when waiting on the receive result of a mixed functional P2P batch
-also waits on the send child.
-An explicit `batch_isend_irecv` Work consumes all of its own children at once.
+Standalone functional `isend` registers the same Work on the send buffer and
+the returned placeholder even outside the graph-input context. Waiting on
+either tensor preserves the other registration while the send is pending.
+Once a wait observes success or the caller drains the completed shelf, the
+backend removes any remaining registration for that Work, even if neither
+submission nor wait used the graph-input context. Shutdown also retires
+terminal registrations for unconsumed functional and graph-input results
+by Work identity. For a batched send,
+[wait on the returned placeholder](#waiting-for-batched-p2p).
 
 When a group is abandoned before results are published, the owner removes
 the abandoned children by Work identity. Other Works on the same storage
 and previously published results keep their normal wait semantics.
+
+FP8 tensors use byte transport for data movement. FlagCX rejects FP8
+reductions before submission to prevent integer arithmetic on encoded values.
 
 The backend validates buffer sizes, device, dtype and split sizes before
 submitting a collective. Writable views must have provably disjoint elements.
@@ -69,7 +75,7 @@ do not prove that device accesses have stopped. Uncertain owners remain retained
 for explicit cleanup/retry.
 
 Work and the tracker share a TensorShelf that pins each submitted Storage even
-when the caller rebinds its Tensor. Deferred pair operations retain the original
+when the caller rebinds its Tensor. Deferred P2P operations retain the original
 view pointer and count. Work.wait
 inserts a consumer-stream dependency. A live or dropped Work remains
 tracked. Completed shelves are transferred to a caller-thread release queue.
@@ -133,7 +139,8 @@ status Future. Native error queries try the core mutex without blocking.
 Device event and deadline checks continue while another PG holds it.
 When the owner shuts down a healthy open collective batch, it finishes the
 group and deferred copies, records the fence and publishes the child Futures
-before draining the backend. Queued pair P2P descriptions are discarded.
+before draining the backend. Shutdown discards queued pair and
+world P2P operations that have not reached native submission.
 During shutdown the watchdog polls every accepted Work to a terminal outcome.
 A timeout leaves its communicator, stream wrapper and tensors owned by cleanup.
 
@@ -157,8 +164,12 @@ stream before their uses. A post-copy belonging to a native collective group
 is deferred until GroupEnd succeeds. Its tensors remain on the shared shelf.
 Heterogeneous DAG/C2C collectives, which reject native collective grouping,
 use the same logical batch with individual submits and one final fence.
-Pair P2P keeps communicator initialization local to its participants; deferred
-tensors survive until each peer group submits. A batch spanning several pairs
+Grouped P2P captures the original address, count, peer and stream for each
+operation. The shelf retains the corresponding storage. No native group opens
+until `endCoalescing()`. Validation failure or cancellation during collection
+fails the children and releases the shelf without a native close or fence.
+A world batch submits in caller order within one native group. Pair P2P keeps
+communicator initialization local to its participants. A batch spanning several pairs
 submits each peer group on its own cached stream. After all groups close, the
 first peer's stream waits on the other participating streams before recording
 the aggregate Work and Future events. GroupEnd returning InProgress
@@ -206,10 +217,20 @@ Bind one device per process. Serialize host submissions on that device across
 PGs, keeping each native group on one application thread from `GroupStart`
 through `GroupEnd` or rollback. Participating ranks must agree on operation
 order. The per-PG submission lock protects one PG. The core lock serializes
-individual calls and can be released between calls in an open group. Adaptors
-such as HCCL share group state across host threads. The watchdog checks
+individual calls and can be released between calls in an open group. HCCL
+keeps grouping state local to the submitting thread. The watchdog checks
 completion without submitting communication groups. Device execution can
 overlap where the native runtime and stream dependencies permit it.
+
+Close any external FlagCX group on the calling thread with `flagcxGroupEnd`
+before submitting a Torch collective, barrier or P2P operation. The plugin
+rejects these operations before submission and leaves the external group
+open. It checks again before submitting a deferred P2P batch. Collectives
+can join the current PG's own native group because
+the PG defers output copies and completion events until after `GroupEnd`.
+Opening an external group inside a PG-owned native group is unsupported.
+The Core reports whether a group is open, but the plugin cannot identify
+an extra nesting level.
 
 Each member advances its own Store counter before exchanging a communicator
 ID. The PG Store prefix, world size or sorted peer pair, and generation identify
@@ -250,22 +271,15 @@ no child Work to the Python wrapper. The manager waits on the aggregate at
 the end of a synchronous region. Asynchronous calls and c10d graph-input
 registration still receive a child Work.
 
-Grouped P2P returns a child Work only when c10d graph-input registration
-requires one. Each child retains its own output view and shares the aggregate
-completion state. Wait for these children after `endCoalescing()` so a prefix
-cannot submit before its matching operations have joined the group.
-Waiting on the aggregate returned by `batch_isend_irecv` also unregisters its
-P2P children from the caller's c10d work registry. Other batches using the same
-storage keep their registrations.
-
 The owner can wait on a collective child Work before leaving the region.
 This commits the operations accepted so far, including post-copies, and
 resumes batching. A stream change also closes the previous prefix. If the
 remaining region is empty its final Work represents the last submitted prefix.
 
-Both normal group closure and rollback select the PG's bound device. If
-rollback cannot select that device, the PG rejects new submissions and saves
-the open group for shutdown or a cleanup retry on its original thread. Once
+Native group closure and rollback of an open collective select the PG's
+bound device. If rollback cannot select that device, the PG rejects new
+submissions and saves the open group for shutdown or a cleanup retry on its
+original thread. Once
 the SDK consumes the group boundary, retries poll any pending submission
 without repeating `GroupEnd`. If the owner thread exits before closing the
 group, the remaining resources cannot be safely reclaimed by another thread.
@@ -292,6 +306,10 @@ coalescing region the manager calls `wait()` on the aggregate, so the option
 applies there. Each collective uses the operation timeout passed by c10d,
 falling back to the PG timeout when unset. Operations sharing a batch use
 the earliest absolute deadline in that batch.
+If earlier parts of the group were submitted separately, a blocking wait
+polls pending predecessors in submission order before checking its own Work.
+The caller's wait budget limits polling without shortening a predecessor's
+deadline. A failed predecessor propagates its error to the waiting Work.
 Exceptions remain available through `Work.exception()`/`wait()`.
 An already published output Future is not completed a second time on failure.
 
@@ -308,6 +326,56 @@ leases. Cleanup failures preserve owners for caller-thread
 status if communicator destruction needs another attempt. If even registering
 a cleanup retry fails, the backend retains the remaining resources until
 process exit.
+
+## Waiting for batched P2P
+
+With `torch.distributed.batch_isend_irecv`, wait on the aggregate Work
+returned by the FlagCX wrapper before reusing the buffers on the current
+stream. This wait unregisters the batch's own children from the caller's
+c10d work registry. Other batches on the same storage keep their registrations.
+
+With `torch.ops._c10d_functional.batch_p2p_ops` (Torch 2.12–2.15), each
+returned tensor carries the aggregate Work. The send result is an empty
+placeholder. Before overwriting the send buffer, wait on the placeholder
+using the stream that will perform the write. Wait on the receive result
+using the stream that will read it. If several streams need the same result,
+order them after the first wait. Repeating `wait_tensor` on the same storage
+does not replay a consumed registration.
+
+```python
+ops = torch.ops._c10d_functional
+sent, received = ops.batch_p2p_ops(
+    ["isend", "irecv"], [peer, peer], [0, 0], [source, dest], group_name
+)
+ops.wait_tensor(sent)
+source.zero_()
+ops.wait_tensor(received)
+consume(received)
+```
+
+Grouped sends and receives always return child Works sharing the batch fence.
+Direct functional `isend` and `irecv` register those children even outside
+`allow_inflight_collective_as_graph_input_ctx()`. For `batch_p2p_ops`,
+Torch 2.12 through 2.14.1 register both children and the aggregate. Torch
+2.15 registers only the aggregate on the returned tensors when coalescing.
+Calling `wait_tensor(source)` can therefore return immediately on 2.15.
+The TensorShelf keeps storage alive but cannot prevent an in-place write.
+
+Inside the graph-input context, c10d also registers a child Work for each
+grouped P2P operation on its input or destination. Each child retains its
+submitted view and shares the aggregate completion state. Wait on children
+only after `endCoalescing()` so all matching operations can join the batch.
+While completion is pending, waiting on one result leaves the other storage
+registrations available to order their own consumer streams.
+
+Two limitations apply to direct functional calls in the upstream dispatcher.
+
+- In Torch 2.12–2.15, validate operation names before dispatch. An exception
+  between backend calls can leave the logical region open even though no
+  native group has opened. The dispatcher needs exception-safe rollback.
+- In Torch 2.15, keep CPU and device operations in separate batches. A mixed
+  batch starting on the device can associate a CPU receive with the device
+  aggregate, which cannot establish completion of the CPU receive.
 
 ## Runtime adapter and compatibility
 
@@ -391,14 +459,17 @@ PyTorch 2.9 or later. Both the build and package import check the installed
 Torch release before using the extension. Install the matching vendor Torch
 wheel separately. Passing the minimum version check alone does not establish
 binary compatibility with a prebuilt extension.
-The host CI runs the NVIDIA fixture on each listed
-libtorch version, Iluvatar and MetaX on 2.10 and 2.13, Sunrise on 2.11,
-Kunlunxin on 2.9.0 and MUSA on 2.9.1 and 2.13. Static source checks run once.
+The ten-version CPU host contract matrix is temporarily disabled in CI.
+The local commands above remain available.
 The hardware workflow runs one job per selected platform using the same
 prebuilt `ci_image` as the main branch. Each job runs the four-rank homogeneous
 API example, then the four-rank heterogeneous example where enabled, before
 starting the four-rank lifecycle suites. The release catalog does not select
-the CI images or trigger runtime dependency installation.
+the CI images or trigger runtime dependency installation. Request its
+validated rows explicitly with
+`ruby .github/scripts/ci/load_platform_config.rb cuda --torch-matrix`.
+Hardware coverage includes the source checks and excludes the simulated
+DeviceGuard fixture.
 For local FlagOS fixture coverage (MetaX and Enflame), run the same discovery
 command with `FLAGCX_TORCH_BACKEND=flagos`. The MetaX, Sunrise, Kunlunxin and
 MUSA vendor fixtures and both FlagOS fixtures compile the production runtime adapter
@@ -439,11 +510,11 @@ host-asynchronous path and is rejected for forced UniRunner. CI explicitly uses
 coordinated mode in both homogeneous and heterogeneous jobs. The driver consumes
 outputs via Future.then/wait on a separate stream without Work.wait/device-wide sync first,
 churns the allocator after dropping references, and checks batching, P2P, DDP
-comm hooks and barrier. CI runs host contracts separately and invokes this
-driver from Torch API workloads in homogeneous and supported heterogeneous
-modes. The reusable Torch API workflow takes `platforms`, `repository` and
-`ref`. It sets `FLAGCX_TORCH_BACKEND=vendor` for the host fixture matrix and
-hardware jobs. Each hardware image must provide its platform's vendor runtime.
+comm hooks and barrier. CI invokes this driver from Torch API workloads
+in homogeneous and supported heterogeneous modes. The reusable Torch API
+workflow takes `platforms`, `repository` and `ref`. It sets
+`FLAGCX_TORCH_BACKEND=vendor` for hardware jobs. Each hardware image must
+provide its platform's vendor runtime.
 Skipped modes are logged as unvalidated.
 The default PG registers only the device FlagCX backend, so the tested barrier
 routes to FlagCX. A separate Gloo group handles every CPU control rendezvous;

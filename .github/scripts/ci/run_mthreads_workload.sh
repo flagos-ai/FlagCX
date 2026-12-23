@@ -44,7 +44,11 @@ case "$workload" in
     # The FlagOS image keeps Torch in /flagos, while a login shell can put
     # system Python first. Resolve the interpreter before building the plugin.
     runtime_package=torch_musa
-    if [[ "${FLAGCX_TORCH_BACKEND:-vendor}" == flagos ]]; then runtime_package=torch_fl; fi
+    runtime_probe='import torch; import torch_musa'
+    if [[ "${FLAGCX_TORCH_BACKEND:-vendor}" == flagos ]]; then
+      runtime_package=torch_fl
+      runtime_probe='import torch_fl; import torch'
+    fi
     if [[ -z "${PYTHON_BIN:-}" ]]; then
       python_candidates=()
       if [[ -n "${VIRTUAL_ENV:-}" ]]; then
@@ -53,7 +57,7 @@ case "$workload" in
       python_candidates+=(/flagos/bin/python3 python3 python)
       for candidate in "${python_candidates[@]}"; do
         if command -v "$candidate" >/dev/null 2>&1 &&
-            "$candidate" -c 'import importlib, sys; importlib.import_module(sys.argv[1])' "$runtime_package" >/dev/null; then
+            TORCH_DEVICE_BACKEND_AUTOLOAD=0 "$candidate" -c "$runtime_probe" >/dev/null; then
           PYTHON_BIN=$(command -v "$candidate")
           break
         fi

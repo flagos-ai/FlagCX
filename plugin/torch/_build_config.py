@@ -303,6 +303,7 @@ def get_device_config(adaptor_flag, torch_backend=None):
         except ImportError:
             libs += ["c10_cuda", "torch_cuda"]
     elif adaptor_flag == "-DUSE_MUSA_ADAPTOR":
+        import torch
         import torch_musa
         pytorch_musa_install_path = os.path.dirname(os.path.abspath(torch_musa.__file__))
         pytorch_library_path = os.path.join(pytorch_musa_install_path, "lib")

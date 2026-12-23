@@ -78,7 +78,7 @@ class RuntimePreflightTest(unittest.TestCase):
                 report = preflight.verify_matrix_runtime("2.13.0", "")
                 self.assertEqual(report["extension"], "flagcx.so")
                 self.assertEqual(loader.call_args_list.count(mock.call("flagcx._C")), 1)
-                probes = 2 if platform == "metax" else 0
+                probes = 4 if platform == "metax" else 0
                 self.assertEqual(modules["torch"].ones.call_count, probes)
                 self.assertEqual(compiled._pool_stream_info.call_count, probes)
                 self.assertEqual(compiled._current_stream_info.call_count, probes)
@@ -137,6 +137,8 @@ class RuntimePreflightTest(unittest.TestCase):
                                       side_effect=modules.__getitem__) as loader:
                 preflight.check_runtime(adaptor, "vendor")
             expected = ([mock.call(package)] if package else []) + [mock.call("torch")]
+            if adaptor == "musa":
+                expected = [mock.call("torch"), mock.call("torch_musa")]
             self.assertEqual(loader.call_args_list, expected)
             self.assertEqual(modules["torch"].ones.call_args_list,
                              [mock.call(4, device=f"{device}:{i}") for i in range(4)])

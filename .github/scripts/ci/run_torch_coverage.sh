@@ -10,12 +10,12 @@ export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
 
 tests=(discover -s plugin/torch/tests -p 'test_*.py')
 if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
-  # The required host job owns the simulated DeviceGuards and source checks.
+  # Keep simulated DeviceGuards out of hardware coverage.
   tests=()
   export PYTHONPATH="$project_root/plugin/torch/tests:$PYTHONPATH"
   for module in plugin/torch/tests/test_*.py; do
     module=${module##*/}
-    case "$module" in test_lifecycle_cpp.py|test_backend_source.py) continue ;; esac
+    case "$module" in test_lifecycle_cpp.py) continue ;; esac
     tests+=("${module%.py}")
   done
 fi

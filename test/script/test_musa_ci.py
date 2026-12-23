@@ -182,7 +182,7 @@ sys.exit(29)
                         self.assertEqual(call["executable"], str(python))
                     if call["kind"] != "import":
                         self.assertEqual(call["selected"], str(python))
-                    if call["kind"] == "build":
+                    if call["kind"] in ("import", "build"):
                         self.assertEqual(call["autoload"], "0")
 
     def load_mthreads_config(self):

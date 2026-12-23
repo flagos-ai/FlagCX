@@ -4,7 +4,9 @@
 require "json"
 require "yaml"
 
-platform = ARGV.fetch(0) { abort "Usage: #{$PROGRAM_NAME} <platform>" }
+usage = "Usage: #{$PROGRAM_NAME} <platform> [--torch-matrix]"
+platform = ARGV.shift || abort(usage)
+abort usage unless ARGV.empty? || ARGV == ["--torch-matrix"]
 config_path = ".github/configs/#{platform}.yml"
 abort "Platform config not found: #{config_path}" unless File.file?(config_path)
 
@@ -86,7 +88,8 @@ outputs = {
   "unit_test_suites" => JSON.generate(suites),
   "ignore_test" => JSON.generate(ignore_test)
 }
-if config.key?("torch_runtimes")
+# Hardware workflows use ci_image. Only validate the release catalog on request.
+if ARGV.include?("--torch-matrix")
   rows = config.fetch("torch_runtimes").flat_map do |runtime|
     runtime.fetch("wheels").map do |version|
       { "torch" => version, "image" => runtime.fetch("image"),

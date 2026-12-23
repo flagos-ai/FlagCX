@@ -4951,7 +4951,7 @@ static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
   return p->result;
 }
 
-enum { flagcxNativeFinalizePhase = 7 };
+enum { flagcxRelayCleanupPhase = 1, flagcxNativeFinalizePhase = 7 };
 
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
@@ -4972,6 +4972,10 @@ static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
     if (progress.awaitingDecision)
       return flagcxInProgress;
     auto status = flagcxCommProgressClose(comm, local);
+    if (comm->finalizePhase == flagcxRelayCleanupPhase &&
+        !progress.postPending && !comm->finalizeLocalDone &&
+        status == flagcxSuccess)
+      progress.relayCleanupAgreed = true;
     // A peer may have sent its vote and then exhausted its local deadline.
     // Complete the ring first, then let Torch arbitrate outside the Core lock.
     if (managedFinalize && !progress.postPending && status == flagcxSuccess) {
@@ -5100,8 +5104,12 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
           return cleanupStatus;
       }
       return flagcxFusedDrainPendingBuffers(comm);
-    case 1:
-      return comm->heteroComm ? flagcxCommCleanup(comm) : flagcxSuccess;
+    case flagcxRelayCleanupPhase: {
+      flagcxResult_t status =
+          comm->heteroComm ? flagcxCommCleanup(comm) : flagcxSuccess;
+      comm->closeProgress.relayCleanupAgreed = false;
+      return status;
+    }
     case 2:
       return flagcxCommCloseLocalOwners(comm);
     case 3:

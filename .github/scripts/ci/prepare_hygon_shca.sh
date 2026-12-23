@@ -12,7 +12,7 @@ if [[ -r /tmp/shca-tools.deb || ! -r "$SHCA_INCLUDE/infiniband/shca_17b_types.h"
       # Use the package from the image's configured repository when available.
       shca_download=$(mktemp -d)
       (cd "$shca_download" && apt-get -o Acquire::Retries=2 download "shca-tools${FLAGCX_CI_SHCA_VERSION:+=$FLAGCX_CI_SHCA_VERSION}") || {
-        echo "Supply the runner's matching shca-tools .deb via FLAGCX_CI_HYGON_SHCA_DEB." >&2
+        echo "Supply the runner's matching shca-tools .deb via FLAGCX_CI_SHCA_DEB." >&2
         exit 1
       }
       shca_packages=("$shca_download"/shca-tools_*.deb)

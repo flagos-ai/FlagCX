@@ -101,6 +101,7 @@ struct flagcxCloseFrame {
 
 struct flagcxCloseProgress {
   bool managed, active, postPending, ownerPending, awaitingDecision;
+  bool relayCleanupAgreed;
   int sent, received, hop, failedRank;
   uint64_t round;
   flagcxResult_t result, failure;

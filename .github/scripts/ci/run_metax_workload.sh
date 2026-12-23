@@ -74,7 +74,7 @@ PY
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
     if [[ -z "${FLAGCX_EXPECT_TORCH:-}" ]]; then
       flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" \
-        --adaptor metax --devices 2 --extension
+        --adaptor metax --extension
     fi
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then

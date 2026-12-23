@@ -98,7 +98,7 @@ private:
   void waitOnCurrentStream(FlagcxDeadline deadline);
   void synchronizeUntil(FlagcxDeadline deadline, bool hostWait);
   void unregisterGraphWorks();
-  const std::shared_ptr<flagcxExecutionState> state_;
+  std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::vector<at::Tensor> outputs_;
@@ -108,15 +108,22 @@ private:
   std::vector<c10::weak_intrusive_ptr<flagcxWork>> registeredChildren_;
   template <class T, class NullType>
   friend class c10::intrusive_ptr;
-  // A weak intrusive reference delays the destructor. Drop tensor owners as
-  // soon as the registry and all other strong owners release this child.
+  // Weak registry tracking must not keep tensors or execution resources
+  // alive after the last strong Work reference. The PG owns in-flight state.
   void release_resources() noexcept override {
     future_.reset();
     outputs_.clear();
     submitPrefix_ = nullptr;
+    state_.reset();
   }
   enum class Registration { Single, MultiOutput, ExplicitP2P };
   Registration registration_ = Registration::Single;
+  bool needsRegistryCleanupOnWait() const {
+    // Functional isend registers the source and the placeholder even when
+    // c10d graph-input registration is disabled.
+    return graphInput_ || (opType_ == OpType::SEND &&
+                           registration_ == Registration::MultiOutput);
+  }
   bool isBarrierOp_ = false;
   bool blockingWait_ = false;
   std::function<void(FlagcxDeadline)> submitPrefix_;
@@ -387,25 +394,15 @@ protected:
   void retainFailedShutdown() noexcept;
   std::recursive_timed_mutex submissionMutex_;
   bool shutdownStarted_ = false;
-  void trackGraphOutputs(const c10::intrusive_ptr<flagcxWork> &work);
-  // A failed collective or P2P batch can have unconsumed registry entries.
+  void trackRegistration(const c10::intrusive_ptr<flagcxWork> &work);
+  // Functional calls may register results after the backend returns.
   // Never keep the Work alive solely to clean up those entries at PG exit.
-  std::vector<c10::weak_intrusive_ptr<flagcxWork>> graphOutputs_;
+  std::vector<c10::weak_intrusive_ptr<flagcxWork>> registrationCandidates_;
   struct ShutdownState;
   static std::shared_ptr<ShutdownState> makeShutdownState();
   std::shared_ptr<ShutdownState> shutdownState_ = makeShutdownState();
   std::shared_ptr<flagcxWorkCompletion> workCompletion_ =
       std::make_shared<flagcxWorkCompletion>();
-  struct pairCoalesceCtx {
-    bool active = false;
-    int deviceId = -1;
-    struct PendingOp {
-      int peer;
-      std::function<void(flagcxComm_t)> submit;
-    };
-    std::vector<PendingOp> pendingOps;
-  };
-  pairCoalesceCtx pairCoalesce_;
   struct inflightTensorBatch {
     std::shared_ptr<flagcxExecutionState> state;
   };
@@ -436,13 +433,15 @@ protected:
   using inflightTensorIter = std::list<inflightTensorBatch>::iterator;
   c10::intrusive_ptr<flagcxWork> makeWork(OpType type,
                                           inflightTensorIter batch);
-  enum class BatchKind { None, Collective, PairP2P, HeteroP2P };
+  enum class BatchKind { None, Collective, P2P };
   bool coalescingActive_ = false;
   std::thread::id coalescingOwner_;
   c10::intrusive_ptr<flagcxWork> lastPrefix_;
   FutureStorages coalescedStorages_;
   struct GroupedChild {
-    c10::intrusive_ptr<flagcxWork> work;
+    // The batch owns execution. Only a caller or the c10d registry needs
+    // the child result and its Future event.
+    c10::weak_intrusive_ptr<flagcxWork> work;
     std::vector<at::Tensor> submittedViews;
   };
   std::vector<GroupedChild> groupedChildren_;
@@ -476,26 +475,25 @@ protected:
   c10::intrusive_ptr<Work> submitP2P(std::vector<at::Tensor> &tensors, int peer,
                                      OpType type);
   void beginP2PBatch(ChildGuard &child);
-  void abortSubmittedGroup(bool &open,
-                           std::optional<inflightTensorIter> &pending,
-                           bool fenceAcceptedPrefix,
-                           FlagcxDeadline deadline) noexcept;
+  void submitP2PBatch(inflightTensorIter batch, FlagcxDeadline deadline);
+  void abortCollectiveGroup(bool fenceAcceptedPrefix,
+                            FlagcxDeadline deadline) noexcept;
   const std::chrono::milliseconds timeout_;
 
-  struct heteroCoalesceCtx {
-    bool active = false;
-    bool groupOpen = false;
-    int deviceId = -1;
+  struct pendingP2POp {
+    int peer;
+    std::function<void(flagcxComm_t)> submit;
   };
-  heteroCoalesceCtx heteroCoalesce_;
+  std::vector<pendingP2POp> pendingP2POps_;
   std::optional<inflightTensorIter> p2pBatch_;
   inflightTensorIter
   prepareTensorBatch(const std::shared_ptr<flagcxStreamSlot> &slot,
                      std::chrono::milliseconds opTimeout = kUnsetTimeout);
   void checkSubmissionHealthy();
   void finishTensorBatch(inflightTensorIter batch, bool force = false);
-  void finishTensorBatchOnError(inflightTensorIter batch,
-                                bool mayHaveSubmitted) noexcept;
+  void finishTensorBatchOnError(
+      inflightTensorIter batch, bool mayHaveSubmitted,
+      flagcxExecutionResult result = flagcxExecutionResult::Error) noexcept;
   class retainedTensorBatch {
   public:
     retainedTensorBatch(flagcxBackend &backend,
@@ -528,7 +526,6 @@ protected:
     enum Stage { Preparing, Staging, Native } stage_ = Preparing;
     bool finished_ = false;
   };
-  void abortPairCoalescing() noexcept;
   flagcxComm_t getOrCreatePairComm(int peer);
 
 private:
