@@ -41,7 +41,7 @@ class MusaCiTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), expected)
 
-    def test_shared_handler_runs_three_perf_modes_and_preserves_failures(self):
+    def test_shared_handler_runs_five_perf_groups_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / ".github/scripts/ci"
@@ -62,7 +62,7 @@ flagcx_ci_validate_rdma() { :; }
             fake_bin.mkdir()
             recorder = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
-kind = "make" if pathlib.Path(sys.argv[0]).name == "make" else sys.argv[1]
+kind = "make" if pathlib.Path(sys.argv[0]).name == "make" else "/".join(sys.argv[1:3])
 with open(os.environ["CAPTURE"], "a") as out:
     out.write(json.dumps(kind) + "\\n")
 sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
@@ -75,7 +75,9 @@ sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
             capture = root / "calls"
             for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py", "ignore_test.py"):
                 shutil.copy(CI / name, scripts)
-            for failure in ("", "homo", "hybrid", "unirunner"):
+            groups = ["homo/default", "hybrid/default", "hybrid/forced-net",
+                      "unirunner/default", "unirunner/forced-net"]
+            for failure in ("", *groups):
                 with self.subTest(failure=failure):
                     capture.write_text("")
                     result = subprocess.run(
@@ -89,8 +91,7 @@ sys.exit(19 if kind == os.environ.get("FAIL_MODE") else 0)
                     )
                     self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
                     calls = [json.loads(line) for line in capture.read_text().splitlines()]
-                    expected = ["make", "make", "homo", "hybrid", "unirunner"]
-                    self.assertEqual(calls, expected)
+                    self.assertEqual(calls, ["make", "make", *groups])
 
     def test_torch_handler_uses_one_interpreter_and_preserves_failures(self):
         cases = (("explicit", ""), ("venv", ""), ("explicit", "probe"),

@@ -254,7 +254,7 @@ if sys.argv[1] == "homo":
             proc = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
             self.assertLess(time.monotonic() - start, 4, proc.stderr)
             self.assertEqual(proc.returncode, 124, proc.stderr)
-            self.assertEqual((root / "launched").read_text().splitlines(), ["homo", "hybrid", "unirunner"])
+            self.assertEqual((root / "launched").read_text().splitlines(), ["homo", "hybrid", "hybrid", "unirunner", "unirunner"])
             self.assertIn("homo/default", (base / "mode-timeouts.log").read_text())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux child subreaper")
@@ -278,7 +278,7 @@ with open("next", "a") as f:
             proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=9)
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual((root / "next").read_text().splitlines(),
-                             ["hybrid False", "unirunner False"], proc.stderr)
+                             ["hybrid False"] * 2 + ["unirunner False"] * 2, proc.stderr)
 
     def test_slow_attempt_publication_never_starts_or_retries(self):
         reason = timeout_wrapper_unsupported()
@@ -712,7 +712,7 @@ exec "$REAL_FIFO" "$@"
             env = dict(os.environ, REAL_FIFO=shutil.which("mkfifo"), PATH=f"{root}:{os.environ['PATH']}")
             proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 124, proc.stderr)
-            self.assertEqual((root / "runs").read_text().splitlines(), ["hybrid", "unirunner"])
+            self.assertEqual((root / "runs").read_text().splitlines(), ["hybrid", "hybrid", "unirunner", "unirunner"])
             self.assertIn("homo/default source=mode", (base / "mode-timeouts.log").read_text())
 
     def test_mode_expiry_before_mpi_permit_is_incomplete(self):
@@ -807,7 +807,7 @@ with open("runs", "a") as log:
             self.assertEqual(proc.returncode, 124, proc.stderr)
             self.assertTrue((root / "stall").exists())
             self.assertFalse((root / "escaped").exists())
-            self.assertEqual((root / "runs").read_text().splitlines(), ["hybrid", "unirunner"])
+            self.assertEqual((root / "runs").read_text().splitlines(), ["hybrid", "hybrid", "unirunner", "unirunner"])
             self.assertIn("homo/default", (base / "mode-timeouts.log").read_text())
 
     def test_completion_precedes_late_clock_and_hung_supervisor_exit_is_bounded(self):
@@ -1114,7 +1114,7 @@ time.sleep(8)
             report = json.loads((base / key / "result.json").read_text())
             self.assertEqual((report["status"], report["exit"]), ("FAIL", 143))
             self.assertEqual(sum(json.loads(p.read_text())["status"] == "PASS"
-                                 for p in base.rglob("result.json")), 26)
+                                 for p in base.rglob("result.json")), len(launched) - 1)
 
     def test_cancel_during_mpi_creation(self):
         key = "homo/default/allgather"

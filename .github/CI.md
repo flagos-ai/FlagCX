@@ -189,28 +189,28 @@ Perf, Torch and PXN use the same four-device selection. Torch also sets
 
 ## Regular host API performance tests
 
-At L2 and L3, each selected platform builds once and reports all three
-modes. Each required operation starts a separate four-rank MPI job.
-The common list is
+At L2 and L3, each selected platform builds once and reports five groups.
+Each required operation starts a separate four-rank MPI job. Both split
+runners use two clusters of two ranks on one host. Each group covers
 AlltoAll, AlltoAllv, SendRecv, AllGather, Broadcast, Gather and Scatter.
-Homo and Hybrid also run AllReduce, ReduceScatter and Reduce.
+Homo and both Hybrid groups also run AllReduce, ReduceScatter and Reduce.
 
-| Mode | FLAGCX_USE_HETERO_COMM | FLAGCX_CLUSTER_SPLIT_LIST | Group sizes | Configured runner | Cases before exclusions |
-|---|---|---|---|---|---:|
-| homo | 0 | unset | 4 | HomoRunner | 10 |
-| hybrid | 0 | 2 | 2 + 2 | HybridRunner | 10 |
-| unirunner | 1 | 2 | 2 + 2 | UniRunner | 7 |
+| Group | Log path | FLAGCX_USE_HETERO_COMM | FLAGCX_CLUSTER_SPLIT_LIST | FLAGCX_P2P_DISABLE | Cases before exclusions |
+|---|---|---:|---|---|---:|
+| Homo | `homo/default` | 0 | unset | unset | 10 |
+| Hybrid P2P | `hybrid/default` | 0 | 2 | 0 | 10 |
+| Hybrid NET | `hybrid/forced-net` | 0 | 2 | 1 | 10 |
+| UniRunner P2P | `unirunner/default` | 1 | 2 | 0 | 7 |
+| UniRunner NET | `unirunner/forced-net` | 1 | 2 | 1 | 7 |
 
-The full inventory has 243 baseline cases across nine platforms. Ascend
-also runs the seven UniRunner operations with forced NET. KunlunXin retains
-two documented Homo sweeps starting at 1 MiB. Default sweeps use 128 MiB
-through 1 GiB, doubling at each step, FP32, five warmups, 20 timed calls and
+Each of the nine platforms plans 44 cases. Sweeps double the FP32 payload
+from 128 MiB through 1 GiB. Each size uses five warmups, 20 timed calls and
 data verification. Rooted collectives use rank zero. The optional
 `FLAGCX_CI_HETERO_SENDRECV_MAX_BYTES` sets the UniRunner SendRecv upper
 bound between 128 MiB and 1 GiB. The plan records the chosen sizes.
 
-KunlunXin runs nine Homo operations and the two documented sweeps.
-XCCL Gather is UNSUPPORTED in Homo. Both Hybrid and UniRunner are BLOCKED
+KunlunXin runs nine Homo operations. XCCL Gather is UNSUPPORTED in Homo.
+Both Hybrid and UniRunner are BLOCKED
 because the four-rank cross-cluster paths require cudaLaunchHostFunc on
 the current XRE build. Each blocked operation gets a result without an MPI
 launch. MetaX temporarily skips Homo AllReduce and ReduceScatter pending
@@ -220,8 +220,9 @@ Ascend temporarily skips Hybrid AllReduce, ReduceScatter and Reduce because
 the heterogeneous runner and Torch suites report C2C refresh deviceMemset
 failures. Restore each operation after four ranks in two groups pass FP32
 SUM verification through HybridRunner at every baseline size on the CI image.
-The other seven Hybrid operations, all ten Homo operations and both sets
-of seven UniRunner operations remain required.
+Each platform's mode and operation exclusions apply to both transports.
+Ascend therefore requires seven Hybrid and seven UniRunner operations per
+transport, plus ten Homo operations.
 
 Enflame runs eight Homo operations on S60. They are AllReduce,
 ReduceScatter, Reduce, AllGather, AlltoAll, AlltoAllv, Broadcast and
@@ -231,16 +232,16 @@ for this rollout. Hybrid needs a check of the reported initialization hang.
 UniRunner needs independent four-rank validation. RDMA availability is
 logged for diagnostics. Neither deferred mode launches MPI, including
 initialization or small-message probes. The job requires all eight Homo
-results and 19 explicit exception records. Coverage remains PARTIAL.
+results and 36 explicit exception records. Coverage remains PARTIAL.
 
-| Mode | Baseline | Required | BLOCKED | TEMP_SKIP | UNSUPPORTED |
+| Group | Planned | Required | BLOCKED | TEMP_SKIP | UNSUPPORTED |
 |---|---:|---:|---:|---:|---:|
 | Homo | 90 | 85 | 0 | 4 | 1 |
-| Hybrid | 90 | 67 | 20 | 3 | 0 |
-| UniRunner | 63 | 49 | 14 | 0 | 0 |
-| Total | 243 | 201 | 34 | 7 | 1 |
-
-The nine extra sweeps bring the total to 210 required runs.
+| Hybrid P2P | 90 | 67 | 20 | 3 | 0 |
+| Hybrid NET | 90 | 67 | 20 | 3 | 0 |
+| UniRunner P2P | 63 | 49 | 14 | 0 | 0 |
+| UniRunner NET | 63 | 49 | 14 | 0 | 0 |
+| Total | 396 | 317 | 68 | 10 | 1 |
 
 Regular perf uses the standard library build. The launcher removes inherited
 runner selectors and transport overrides, including `FLAGCX_C2C_*`,
@@ -253,10 +254,10 @@ cleanup in `run_perf_rank.py` and applies its planned settings. PPU sets
 `FLAGCX_IB_DISABLE=0` in all three modes and `FLAGCX_P2P_TRANSPORT=accl`
 only in Hybrid and UniRunner. The benchmark loads the normal FlagCX
 configuration and rejects controlled keys that were meant to stay unset.
-Before and after communicator initialization, regular perf allows only
-`FLAGCX_CI_EXPECT_API_RUNNER` and `FLAGCX_CI_EXPECT_ASYNC_POLICY` among
-the `FLAGCX_CI_EXPECT_*` keys. Ascend `forced-net` also requires
-`FLAGCX_CI_EXPECT_PEER_TRANSPORT=NET`. Any other expectation key fails
+Regular perf requires `FLAGCX_CI_EXPECT_API_RUNNER` and
+`FLAGCX_CI_EXPECT_ASYNC_POLICY`. Both split runners also require
+`FLAGCX_CI_EXPECT_PEER_TRANSPORT` set to `P2P` or `NET` according to
+the group. Any other `FLAGCX_CI_EXPECT_*` key fails
 the run even if its value is empty or zero. Unrelated settings such as
 the socket interface still apply.
 
@@ -299,16 +300,22 @@ retry under the MPI watchdog. All ranks synchronize before writing samples.
 An error aborts the invocation. The validator requires `async_check=PASS`,
 `async_query_result=0` and `async_error=0` across ranks, sizes and APIs.
 
-Only KunlunXin Homo (including documented sweeps) may report the XCCL
-query itself as unsupported. These samples record `NOT_SUPPORTED`, query
-code 9 and a null async error. They still require data and configuration
+Only KunlunXin Homo may report the XCCL query itself as unsupported.
+These samples record `NOT_SUPPORTED`, query code 9 and a null async error. They still require data and configuration
 verification. A successful query reporting an error always fails.
 
-For Ascend's `unirunner/forced-net` cases, each rank checks
-`FLAGCX_P2P_DISABLE=1`, `FLAGCX_IB_PCI_RELAXED_ORDERING=1` and
-`FLAGCX_CI_EXPECT_PEER_TRANSPORT=NET` before and after communicator
-initialization. A mismatch stops the benchmark before it writes samples.
-These checks do not observe which connector carries each transfer.
+Both NET groups on Ascend additionally require
+`FLAGCX_IB_PCI_RELAXED_ORDERING=1` and use the Ascend RDMA failure hook.
+NET selects the platform network transport and does not require a specific
+network adaptor.
+
+After timing SendRecv, each rank checks channel zero on its ring send and
+receive edges. Hybrid checks the two cross-cluster edges (1 → 2 and 3 → 0).
+The vendor CCL handles its other two edges. UniRunner checks all four edges.
+Each checked send or receive row records the connected proxy's
+`peer_transport`. Missing or mismatched connectors fail the benchmark.
+Other operations validate configuration, topology and data without tracing
+individual transfers.
 
 The mode driver uses the same ordered groups as the inventory via
 `perf_plan.py --groups <platform>`. Each group runs in a separate process
@@ -411,8 +418,8 @@ plan ID, invocation ID, planned key, runner IP, expected runner, status
 and reason. Missing exceptions fail the gate.
 
 The platform and final summaries show passed / required counts and separate
-exclusions. The final summary lists the Ascend forced-net and KunlunXin
-documented sweeps under Extras. A fully blocked mode reads `BLOCKED`.
+exclusions. The final summary shows each group in a separate column and
+marks fully blocked groups as `BLOCKED`.
 
 Only the driver writes operation results. A missing `result.json` fails the
 gate as `INCOMPLETE` even if all four rank reports are present. The summary
@@ -524,10 +531,11 @@ Runner stages allow ten minutes (fifteen with coverage), perf modes allow
 25 minutes, and Torch modes and coverage collection allow 20 minutes each.
 Ordinary unit tests have a 45-minute workload and a 50-minute job limit.
 Coverage, Torch and experimental perf use 60 and 65 minutes respectively.
-Regular perf uses 130 and 140 minutes, increased to 155 and 165 minutes for
-Ascend and KunlunXin to cover the extra variant. Each variant has its own
-25-minute budget. A dedicated supervisor owns the mode driver through
-plan loading, MPI execution, validation and summary publication. On Linux,
+Regular perf allows 180 minutes per workload and 190 minutes per job.
+KunlunXin and Enflame run only Homo and retain limits of 130 and 140
+minutes respectively. Each group has its own 25-minute budget.
+A dedicated supervisor owns the mode driver through plan loading, MPI
+execution, validation and summary publication. On Linux,
 each mode and invocation supervisor has a separate cleanup guard. Both
 processes act as child subreapers. If a supervisor dies, the guard adopts
 and terminates surviving local workers, including detached ranks. If the

@@ -31,15 +31,18 @@ bool matches(const char *key, const char *value) {
 bool allowedPerfExpectation(const std::string &key) {
   return key == "FLAGCX_CI_EXPECT_API_RUNNER" ||
          key == "FLAGCX_CI_EXPECT_ASYNC_POLICY" ||
-         (forceNet && key == "FLAGCX_CI_EXPECT_PEER_TRANSPORT");
+         (strcmp(expected, "HOMO") && key == "FLAGCX_CI_EXPECT_PEER_TRANSPORT");
 }
 
 void checkModeSelectors() {
   const bool homo = !strcmp(expected, "HOMO");
   const bool uni = !strcmp(expected, "UNI");
-  if (forceNet && (!uni || !matches("FLAGCX_IB_PCI_RELAXED_ORDERING", "1") ||
-                   !matches("FLAGCX_CI_EXPECT_PEER_TRANSPORT", "NET")))
-    perfAbort("missing forced NET configuration", __FILE__, __LINE__);
+  if ((homo && forceNet) ||
+      (!homo &&
+       !matches("FLAGCX_CI_EXPECT_PEER_TRANSPORT", forceNet ? "NET" : "P2P")) ||
+      (forceNet && matches("FLAGCX_CI_PLATFORM", "ascend") &&
+       !matches("FLAGCX_IB_PCI_RELAXED_ORDERING", "1")))
+    perfAbort("unexpected perf transport configuration", __FILE__, __LINE__);
   if ((!homo && !uni && strcmp(expected, "HYBRID")) ||
       !matches("FLAGCX_USE_HETERO_COMM", uni ? "1" : "0") ||
       !matches("FLAGCX_USE_HOST_COMM", "0") ||
@@ -128,8 +131,7 @@ void preparePerfCI(int argc, char **argv, const char *benchmark) {
       !matches("FLAGCX_CI_EXPECT_ASYNC_POLICY", "required"))
     perfAbort("invalid async check policy", __FILE__, __LINE__);
   forceNet = !strcmp(variant, "forced-net");
-  if (!forceNet && strcmp(variant, "default") &&
-      (!homo || strcmp(variant, "documented")))
+  if (!forceNet && strcmp(variant, "default"))
     perfAbort("unexpected perf variant", __FILE__, __LINE__);
   checkModeSelectors();
 }
@@ -141,7 +143,7 @@ void checkPerfSetup(const PerfContext &ctx, int devices) {
   auto comm = ctx.comm;
   const bool homo = !strcmp(expected, "HOMO");
   if (ctx.worldSize != 4 || ctx.totalProcs != 4 || devices < 4 ||
-      !ctx.verifyData || (forceNet && !comm->heteroComm))
+      !ctx.verifyData || (!homo && !comm->heteroComm))
     perfAbort("missing verification, devices or communicator", __FILE__,
               __LINE__);
   if (!comm->deviceOrdinalValid || comm->deviceOrdinal != ctx.worldRank)
@@ -189,6 +191,31 @@ flagcxResult_t checkPerfAsyncError(const PerfContext &ctx, size_t bytes,
   }
 }
 
+// Only the ring SendRecv benchmark uses these fixed peers on channel zero.
+// Inspect local connector metadata after timing. Hybrid uses the vendor CCL
+// within a cluster, so those edges have no heterogeneous connector to check.
+const char *checkPerfPeer(const PerfContext &ctx, int peer, bool send) {
+  auto comm = ctx.comm;
+  if (comm->clusterIds[ctx.proc] == comm->clusterIds[peer] &&
+      strcmp(expected, "UNI"))
+    return nullptr;
+  auto peers = comm->heteroComm->channels[0].peers;
+  if (!peers || !peers[peer])
+    perfAbort("missing SendRecv peer", __FILE__, __LINE__);
+  const auto &conn = send ? peers[peer]->send[0] : peers[peer]->recv[0];
+  const auto &proxy = conn.proxyConn;
+  if (!conn.connected || !proxy.initialized || !proxy.connection ||
+      proxy.transport != (forceNet ? TRANSPORT_NET : TRANSPORT_P2P)) {
+    fprintf(stderr,
+            "[PERF TRANSPORT] rank=%d %s peer=%d expected=%s "
+            "transport=%d connected=%d initialized=%d\n",
+            ctx.proc, send ? "send" : "recv", peer, forceNet ? "NET" : "P2P",
+            proxy.transport, conn.connected, proxy.initialized);
+    perfAbort("invalid SendRecv connector", __FILE__, __LINE__);
+  }
+  return proxy.transport == TRANSPORT_NET ? "NET" : "P2P";
+}
+
 void writePerfSample(const PerfContext &ctx, size_t bytes, int root,
                      double elapsed, double algBw, double busBw,
                      bool verified) {
@@ -215,7 +242,7 @@ void writePerfSample(const PerfContext &ctx, size_t bytes, int root,
         api == "allreduce" || api == "reduce" || api == "reducescatter";
     size_t input = bytes, output = bytes, countBytes = bytes;
     int peer = -1;
-    std::string layout;
+    std::string extra;
     if (marker) {
       input = output = countBytes = 0;
     } else if (api == "send") {
@@ -228,10 +255,10 @@ void writePerfSample(const PerfContext &ctx, size_t bytes, int root,
       auto append = [&](const char *name, const size_t *values) {
         if (!values)
           perfAbort("missing AlltoAllv layout", __FILE__, __LINE__);
-        layout += std::string(",\"") + name + "\":[";
+        extra += std::string(",\"") + name + "\":[";
         for (int p = 0; p < ctx.totalProcs; ++p)
-          layout += (p ? "," : "") + std::to_string(values[p]);
-        layout += "]";
+          extra += (p ? "," : "") + std::to_string(values[p]);
+        extra += "]";
       };
       append("sendcounts", ctx.sendcounts);
       append("recvcounts", ctx.recvcounts);
@@ -258,6 +285,10 @@ void writePerfSample(const PerfContext &ctx, size_t bytes, int root,
     } else if (api == "broadcast" && ctx.proc != root) {
       input = 0;
     }
+    if (peer >= 0) {
+      if (const char *transport = checkPerfPeer(ctx, peer, api == "send"))
+        extra = std::string(",\"peer_transport\":\"") + transport + "\"";
+    }
     if (fprintf(
             report,
             "{\"plan_id\":\"%s\",\"invocation_id\":\"%s\",\"rank\":%d,"
@@ -278,7 +309,7 @@ void writePerfSample(const PerfContext &ctx, size_t bytes, int root,
             ctx.comm->nclusters, operation,
             ctx.comm->commType == flagcxCommunicatorHomo ? "HOMO" : "HYBRID",
             ctx.comm->clusterIds[ctx.proc], marker ? "null" : "\"float32\"",
-            reduction ? "\"sum\"" : "null", peer, layout.c_str(), expected,
+            reduction ? "\"sum\"" : "null", peer, extra.c_str(), expected,
             api.c_str(), ctx.numIters, bytes, root, input, output,
             countBytes / ctx.typeSize, elapsed, algBw, busBw,
             supported ? "PASS" : "NOT_SUPPORTED", static_cast<int>(query),

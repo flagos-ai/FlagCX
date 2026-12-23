@@ -38,7 +38,7 @@ def build_command(identity, case, folder, binary):
     platform, key, plan_id = identity
     env = clean_environment()
     options = rank_options(platform, key, case, folder, plan_id)
-    if case["variant"] == "forced-net":
+    if platform == "ascend" and case["variant"] == "forced-net":
         env["FLAGCX_CI_ATTEMPT_FAILURE_HOOK"] = str(CI / "ascend_rdma_attempt_inventory.sh")
     env.update(options)
     env.update(FLAGCX_CI_ATTEMPT_CONTEXT=identity.label,

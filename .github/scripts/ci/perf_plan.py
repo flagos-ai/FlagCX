@@ -27,8 +27,14 @@ OPERATIONS = {"homo": BASE + REDUCTIONS, "hybrid": BASE + REDUCTIONS, "unirunner
 RUNNERS = {"homo": "HOMO", "hybrid": "HYBRID", "unirunner": "UNI"}
 ROOTED = {"broadcast", "gather", "scatter", "reduce"}
 MPI_EXPORTS = ("LD_LIBRARY_PATH", "LD_PRELOAD", "XPU_VISIBLE_DEVICES", "FLAGCX_DEBUG", "FLAGCX_DEBUG_SUBSYS")
-EXTRAS = {"ascend": ("unirunner", "forced-net", BASE),
-          "kunlunxin": ("homo", "documented", ("allreduce", "alltoall"))}
+# Keep existing operation keys and log paths. Default split runs require P2P.
+GROUPS = {
+    "homo/default": "Homo",
+    "hybrid/default": "Hybrid P2P",
+    "hybrid/forced-net": "Hybrid NET",
+    "unirunner/default": "UniRunner P2P",
+    "unirunner/forced-net": "UniRunner NET",
+}
 
 
 def write_json(path, value):
@@ -92,31 +98,27 @@ def format_perf_size(size):
 def execution_groups(platform):
     if platform not in PLATFORMS:
         raise ValueError(f"unknown perf platform {platform}")
-    groups = [(m, "default", ops) for m, ops in OPERATIONS.items()]
-    if platform in EXTRAS:
-        groups.append(EXTRAS[platform])
-    return groups
+    return [name.split("/") for name in GROUPS]
 
 
 def inventory(platform, config):
     excluded = exclusions(config)
     cases = {}
-    for mode, variant, ops in execution_groups(platform):
+    for mode, variant in execution_groups(platform):
+        transport = None if mode == "homo" else ("NET" if variant == "forced-net" else "P2P")
         # XCCL has no async query. Still call it so newer SDKs can report errors.
         async_policy = "allow_not_supported" if platform == "kunlunxin" and mode == "homo" else "required"
-        for op in ops:
-            documented = variant == "documented"
+        for op in OPERATIONS[mode]:
             rule = excluded.get((mode, op))
             limit = 1 << 30
             if mode == "unirunner" and op == "sendrecv" and not rule:
                 limit = parse_perf_size(os.getenv("FLAGCX_CI_HETERO_SENDRECV_MAX_BYTES"))
-            sizes = [1 << power for power in range(20 if documented else 27, 31)
-                     if 1 << power <= limit]
+            sizes = [1 << power for power in range(27, 31) if 1 << power <= limit]
             cases[f"{mode}/{variant}/{op}"] = {
                 "runner": RUNNERS[mode], "sizes": sizes, "end": format_perf_size(limit),
                 "async_check_policy": async_policy,
-                "variant": variant, "expected_transport": "NET" if variant == "forced-net" else None,
-                "iterations": 5 if documented else 20, "warmup": 2 if documented else 5,
+                "variant": variant, "expected_transport": transport,
+                "iterations": 20, "warmup": 5,
                 "root": 0 if op in ROOTED else -1,
                 "exclusion": rule,
             }
@@ -135,7 +137,9 @@ def rank_options(platform, key, case, folder, plan_id):
                    FLAGCX_CI_EXPECT_ASYNC_POLICY=case["async_check_policy"],
                    FLAGCX_CI_PERF_VARIANT=variant, FLAGCX_CI_SAMPLE_DIR=str(folder))
     if mode != "homo":
-        options.update(FLAGCX_CLUSTER_SPLIT_LIST="2", FLAGCX_MEM_ENABLE="1", FLAGCX_P2P_DISABLE="0")
+        options.update(FLAGCX_CLUSTER_SPLIT_LIST="2", FLAGCX_MEM_ENABLE="1",
+                       FLAGCX_P2P_DISABLE="1" if variant == "forced-net" else "0",
+                       FLAGCX_CI_EXPECT_PEER_TRANSPORT=case["expected_transport"])
     if platform in ("iluvatar", "hygon", "mthreads", "ppu", "enflame"):
         options["FLAGCX_VMM_ENABLE"] = "0"
     if platform == "mthreads":
@@ -149,19 +153,15 @@ def rank_options(platform, key, case, folder, plan_id):
         options.update(MCCL_DEBUG="TRACE", MCCL_DEBUG_SUBSYS="ALL")
     if platform == "ascend" and mode == "unirunner" and op == "sendrecv":
         options.update(FLAGCX_DEBUG="TRACE", FLAGCX_DEBUG_SUBSYS="NET")
-    if variant == "forced-net":
-        options.update(FLAGCX_P2P_DISABLE="1", FLAGCX_IB_PCI_RELAXED_ORDERING="1",
-                       FLAGCX_CI_EXPECT_PEER_TRANSPORT=case["expected_transport"])
+    if platform == "ascend" and variant == "forced-net":
+        options["FLAGCX_IB_PCI_RELAXED_ORDERING"] = "1"
     return options
 
 
 def benchmark_args(key, case):
-    _, variant, op = key.split("/")
-    args = ["-b", "1M" if variant == "documented" else "128M",
-            "-e", case["end"], "-f", "2", "-v", "1", "-d", "float32",
-            "-w", str(case["warmup"]), "-n", str(case["iterations"])]
-    if variant != "documented":
-        args.extend(["-p", "1"])
+    _, _, op = key.split("/")
+    args = ["-b", "128M", "-e", case["end"], "-f", "2", "-v", "1", "-d", "float32",
+            "-w", str(case["warmup"]), "-n", str(case["iterations"]), "-p", "1"]
     if case["root"] >= 0:
         args.extend(["-r", str(case["root"])])
     if op in REDUCTIONS:
@@ -436,7 +436,7 @@ if __name__ == "__main__":
         except (OSError, ValueError, TypeError, KeyError) as error:
             sys.exit(f"Perf workload handoff failed: {error}")
     elif sys.argv[1] == "--groups":
-        for mode, variant, _ in execution_groups(sys.argv[2]):
+        for mode, variant in execution_groups(sys.argv[2]):
             print(mode, variant)
     elif sys.argv[1] == "--runner-ip":
         publish_runner_ip(sys.argv[2])

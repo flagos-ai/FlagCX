@@ -46,7 +46,7 @@ class PerfWorkflowTest(PerfTestCase):
                 self.assertEqual(steps[capture - 1]["uses"], "actions/checkout@v7")
                 git = 'git -c "safe.directory=$GITHUB_WORKSPACE"'
                 self.assertIn(f"{git} rev-parse --verify HEAD", steps[capture]["run"])
-                self.assertEqual(job["timeout-minutes"], 165 if platform in plan.EXTRAS else 140)
+                self.assertEqual(job["timeout-minutes"], 140 if platform in ("kunlunxin", "enflame") else 190)
                 check = next(s for s in job["steps"] if s.get("id") == "perf_check")
                 self.assertIn('check_perf_results.py "$FLAGCX_CI_PLATFORM"', check["run"])
                 self.assertEqual(job["env"]["FLAGCX_CI_PLATFORM"], platform)
@@ -81,24 +81,22 @@ class PerfWorkflowTest(PerfTestCase):
                 artifact = upload["with"]["name"].replace("${{ env.FLAGCX_CI_PLATFORM }}", platform)
                 self.assertEqual(artifact, "attempts-perf-test-" + platform + "-${{ github.run_attempt }}")
                 cases = plan.inventory(platform, config(platform))
-                self.assertEqual(len(cases), {"ascend": 34, "kunlunxin": 29}.get(platform, 27))
-                for mode, n in (("homo", 10), ("hybrid", 10), ("unirunner", 7)):
-                    self.assertEqual(sum(k.startswith(mode + "/default/") for k in cases), n)
+                self.assertEqual(Counter(k.rsplit("/", 1)[0] for k in cases),
+                                 {"homo/default": 10, "hybrid/default": 10, "hybrid/forced-net": 10,
+                                  "unirunner/default": 7, "unirunner/forced-net": 7})
                 for key, case in cases.items():
                     mode, variant, op = key.split("/")
                     if mode == "unirunner":
                         self.assertNotIn(op, ("allreduce", "reducescatter", "reduce"))
-                    if variant == "default":
-                        totals[(case["exclusion"] or {}).get("status", mode)] += 1
-                    elif not case["exclusion"]:
-                        totals["extra"] += 1
+                    totals[(case["exclusion"] or {}).get("status", mode + "/" + variant)] += 1
                     if platform in ("kunlunxin", "enflame") and mode != "homo":
                         self.assertEqual(case["exclusion"]["status"], "BLOCKED")
                     if platform == "metax" and op in ("allreduce", "reducescatter"):
                         self.assertEqual(bool(case["exclusion"]), mode == "homo")
 
-        self.assertEqual(totals, {"homo": 85, "hybrid": 67, "unirunner": 49, "extra": 9,
-                                  "BLOCKED": 34, "TEMP_SKIP": 7, "UNSUPPORTED": 1})
+        self.assertEqual(totals, {"homo/default": 85, "hybrid/default": 67, "hybrid/forced-net": 67,
+                                  "unirunner/default": 49, "unirunner/forced-net": 49,
+                                  "BLOCKED": 68, "TEMP_SKIP": 10, "UNSUPPORTED": 1})
 
     def test_revision_step_rejects_stale_or_invalid_head(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())["jobs"]
@@ -118,7 +116,7 @@ class PerfWorkflowTest(PerfTestCase):
                         self.assertEqual(output.read_text().strip(), "FLAGCX_CI_CHECKOUT_SHA=" + actual)
 
     def test_standalone_perf_uses_explicit_platform(self):
-        for platform, required in (("enflame", 8), ("kunlunxin", 11)):
+        for platform, required in (("enflame", 8), ("kunlunxin", 9)):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
                 env = dict(PATH=os.environ["PATH"], FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_RUNNER_IP="192.0.2.4")
                 subprocess.run([sys.executable, "-B", str(CI / "perf_plan.py"), platform],
@@ -304,7 +302,7 @@ class PerfWorkflowTest(PerfTestCase):
             outer.mkdir()
             (outer / "watchdog-attempt-1.log").write_text("timeout: sending signal TERM")
             (outer / "timeout-expired-1.log").write_text(
-                "configured=130m effective=50s source=workload kill_after=30s checked_at=100 workload=150 suite=- mode=-")
+                "configured=180m effective=50s source=workload kill_after=30s checked_at=100 workload=150 suite=- mode=-")
             (outer / "attempt-1.log").write_text(
                 f"[PERF START] cuda {metadata['runner_ip']} {key} started_at=101 "
                 f"plan_id={identity.plan_id} invocation_id={identity.id} expected=HOMO")
@@ -387,7 +385,7 @@ done
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLAGCX_CI_")}
         limits = subprocess.check_output(["bash", "-c", command, "bash", str(CI / "timeouts.sh")],
                                          text=True, env=env)
-        self.assertEqual(limits.split(), ["130m", "130m", "155m", "155m", "45m", "60m", "60m"])
+        self.assertEqual(limits.split(), ["180m", "130m", "180m", "130m", "45m", "60m", "60m"])
 
     def test_gate_requires_every_selected_job_and_mode(self):
         configs = {p + "_ignore_test": json.dumps(config(p)) for p in plan.PLATFORMS}
@@ -406,7 +404,7 @@ done
                 needs["perf-test-experimental-" + platform] = {"result": "success"}
         with patch.object(results, "publish") as publish:
             self.assertEqual(results.gate(["ascend"], needs), 0)
-            self.assertIn("| ascend | 10/10 | 7/7 (3 excluded) | 7/7 | forced-net 7/7 | — |", publish.call_args[0][0])
+            self.assertIn("| ascend | 10/10 | 7/7 (3 excluded) | 7/7 (3 excluded) | 7/7 | 7/7 | — |", publish.call_args[0][0])
             invalid = json.loads(configs["ascend_ignore_test"])
             invalid["perf"][0]["owner"] = "   "
             with patch.dict(configs, ascend_ignore_test=json.dumps(invalid)), self.assertRaisesRegex(ValueError, "owner"):
@@ -423,9 +421,9 @@ done
             with patch.dict(outputs, coverage=json.dumps(coverage)), self.assertRaises(ValueError):
                 results.gate(["ascend"], needs)
             self.assertEqual(results.gate(["enflame"], needs), 0)
-            self.assertIn("| enflame | 8/8 (2 excluded) | BLOCKED | BLOCKED | — | — |", publish.call_args[0][0])
+            self.assertIn("| enflame | 8/8 (2 excluded) | BLOCKED | BLOCKED | BLOCKED | BLOCKED | — |", publish.call_args[0][0])
             self.assertEqual(results.gate(["kunlunxin", "enflame"], needs), 0)
-            self.assertIn("| kunlunxin | 9/9 (1 excluded) | BLOCKED | BLOCKED | documented 2/2 | — |",
+            self.assertIn("| kunlunxin | 9/9 (1 excluded) | BLOCKED | BLOCKED | BLOCKED | BLOCKED | — |",
                           publish.call_args[0][0])
             self.assertEqual(results.gate(list(plan.PLATFORMS), needs), 0)
             self.assertEqual(results.gate([], {}), 0)
@@ -448,9 +446,13 @@ done
                 with patch.dict(outputs, coverage=json.dumps({**coverage, group: invalid})), \
                         self.assertRaises(ValueError):
                     results.gate(["enflame"], needs)
-            del coverage["hybrid/default"]
-            with patch.dict(outputs, coverage=json.dumps(coverage)), self.assertRaises(ValueError):
-                results.gate(["enflame"], needs)
+            for platform in ("cuda", "enflame"):
+                outputs = needs["perf-test-" + platform]["outputs"]
+                for name in ("hybrid/default", "hybrid/forced-net", "unirunner/forced-net"):
+                    coverage = json.loads(outputs["coverage"])
+                    del coverage[name]
+                    with patch.dict(outputs, coverage=json.dumps(coverage)), self.assertRaises(ValueError):
+                        results.gate([platform], needs)
 
 
 if __name__ == "__main__":

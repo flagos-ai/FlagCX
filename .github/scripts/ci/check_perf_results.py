@@ -10,7 +10,7 @@ import tempfile
 from perf_evidence import UNOBSERVED_FIELDS, validate_pass_evidence
 from perf_execution import (DEADLINES, EVIDENCE_VERSION, Invocation, check_evidence_directory,
                             inspect_execution_evidence, read_evidence)
-from perf_plan import (EXPERIMENTAL, OPERATIONS, PLATFORMS, check_workload, directory, inventory,
+from perf_plan import (EXPERIMENTAL, GROUPS, OPERATIONS, PLATFORMS, check_workload, directory, inventory,
                        load_verified_plan, write_json)
 
 
@@ -203,9 +203,10 @@ def validate(platform):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             counts["failed"] += 1
             errors.append(f"{key}: {exc}")
-    for group, counts in groups.items():
+    for group, label in GROUPS.items():
+        counts = groups[group]
         progress = f"{counts['passed']} / {counts['required']}" if counts["required"] else "BLOCKED"
-        summary.append(f"| {group} | {progress} | {counts['excluded']} | {counts['failed']} |")
+        summary.append(f"| {label} | {progress} | {counts['excluded']} | {counts['failed']} |")
     if not any(groups[f"{m}/default"]["passed"] for m in OPERATIONS):
         errors.append("no successful baseline operations")
     status = "FAIL" if errors else ("PARTIAL" if details else "PASS")
@@ -246,8 +247,8 @@ def gate(selected, needs):
         raise ValueError("invalid performance platform selection")
     if selected and needs["load-hardware-container-configs"]["result"] != "success":
         raise ValueError("hardware configuration failed")
-    lines = ["### Selected perf jobs", "| Platform | Homo | Hybrid | UniRunner | Extras | Experimental |",
-             "|---|---|---|---|---|---|"]
+    columns = ["Platform", *GROUPS.values(), "Experimental"]
+    lines = ["### Selected perf jobs", "| " + " | ".join(columns) + " |", "|---" * len(columns) + "|"]
     configs = needs["load-hardware-container-configs"]["outputs"] if selected else {}
     for platform in selected:
         job = needs[f"perf-test-{platform}"]
@@ -262,8 +263,9 @@ def gate(selected, needs):
         required = Counter(k.rsplit("/", 1)[0] for k, case in cases.items() if not case["exclusion"])
         if not isinstance(groups, dict) or groups.keys() != expected.keys():
             raise ValueError(f"{platform}: unexpected or missing modes")
-        cells, extras = [], []
-        for name, total in expected.items():
+        cells = []
+        for name in GROUPS:
+            total = expected[name]
             group = groups[name]
             if (not isinstance(group, dict) or "required" not in group or
                     any(type(value) is not int or value < 0 for value in group.values())):
@@ -275,14 +277,9 @@ def gate(selected, needs):
             progress = f"{passed}/{required[name]}" if required[name] else "BLOCKED"
             if passed and total > required[name]:
                 progress += f" ({total - required[name]} excluded)"
-            _, variant = name.split("/")
-            if variant == "default":
-                cells.append(progress)
-            else:
-                extras.append(f"{variant} {progress}")
-        if all(cell == "BLOCKED" for cell in cells):
+            cells.append(progress)
+        if not any(required[f"{mode}/default"] for mode in OPERATIONS):
             raise ValueError(f"{platform}: no baseline executed")
-        cells.append(", ".join(extras) or "—")
         if platform in EXPERIMENTAL:
             result = needs[f"perf-test-experimental-{platform}"]["result"]
             if result != "success":

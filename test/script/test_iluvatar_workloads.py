@@ -117,7 +117,8 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
                 "FLAGCX_CI_LOG_DIR": str(root / "logs"),
                 "FLAGCX_CI_TEST_TIMEOUT": "10s",
                 "FLAGCX_CI_BUILD_TIMEOUT": "1s" if failure == "timeout" else "10s",
-                "FLAGCX_CI_TEST_KILL_AFTER": "0.1s",
+                # Perf also uses the grace period to start Python and publish the workload outcome.
+                "FLAGCX_CI_TEST_KILL_AFTER": "1s" if workload == "perf" else "0.1s",
                 "FLAGCX_CI_TORCH_COVERAGE": str(int(coverage)),
             })
             result = subprocess.run(
@@ -128,11 +129,12 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
             logs = [log.read_text() for log in (root / "logs").glob("*/attempt-*.log")]
             return result, records, logs
 
-    def test_perf_runs_three_modes_with_platform_build_and_visibility(self):
+    def test_perf_runs_five_groups_with_platform_build_and_visibility(self):
         result, calls, logs = self.run_workload("perf")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([call["args"][0] for call in calls if call["kind"] == "perf"],
-                         ["homo", "hybrid", "unirunner"])
+        self.assertEqual([call["args"][:2] for call in calls if call["kind"] == "perf"],
+                         [["homo", "default"], ["hybrid", "default"], ["hybrid", "forced-net"],
+                          ["unirunner", "default"], ["unirunner", "forced-net"]])
         builds = [call for call in calls if call["kind"] == "make"]
         self.assertEqual(len(builds), 2)
         for call in builds:
@@ -141,9 +143,6 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
             self.assertEqual(call["corex"], "all")
             self.assertEqual(call["cuda"], "4,5,14,15")
         self.assertIn("host_api", builds[1]["args"])
-        for call in calls:
-            if call["kind"] == "perf":
-                self.assertEqual(call["args"][1], "default")
         self.assertEqual(len(logs), 3)
 
     def test_perf_failure_in_any_mode_is_not_hidden(self):
@@ -151,7 +150,7 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
             with self.subTest(failure=failure):
                 result, calls, _ = self.run_workload("perf", failure=failure)
                 self.assertEqual(result.returncode, 31)
-                self.assertEqual(sum(call["kind"] == "perf" for call in calls), 3)
+                self.assertEqual(sum(call["kind"] == "perf" for call in calls), 5)
 
     def test_build_failure_and_timeout_keep_logs_and_stop_before_tests(self):
         for failure, code in (("build", 19), ("timeout", 124)):

@@ -479,7 +479,8 @@ class KunlunXinWorkloadTest(unittest.TestCase):
         for build in builds:
             self.assertIn("DEVICE_API_BACKEND=shmem", build.split())
         self.assertEqual([line for line in calls.splitlines() if line.startswith("perf ")],
-                         ["perf homo default", "perf hybrid default", "perf unirunner default", "perf homo documented"])
+                         ["perf homo default", "perf hybrid default", "perf hybrid forced-net",
+                          "perf unirunner default", "perf unirunner forced-net"])
 
     def test_perf_build_failure_is_not_hidden(self):
         result, calls, _ = self.run_workload("perf", make_status=23)
