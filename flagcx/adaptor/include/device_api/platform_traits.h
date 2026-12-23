@@ -53,20 +53,20 @@ struct PlatformCoop {
   };
 
   template <typename Impl>
-  FLAGCX_DEVICE_INLINE_DECORATOR static int threadRank_fn(void const *o) {
+  FLAGCX_DEVICE_INLINE_FUNC static int threadRank_fn(void const *o) {
     return static_cast<Impl const *>(o)->threadRank();
   }
   template <typename Impl>
-  FLAGCX_DEVICE_INLINE_DECORATOR static int size_fn(void const *o) {
+  FLAGCX_DEVICE_INLINE_FUNC static int size_fn(void const *o) {
     return static_cast<Impl const *>(o)->size();
   }
   template <typename Impl>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void sync_fn(void *o) {
+  FLAGCX_DEVICE_INLINE_FUNC static void sync_fn(void *o) {
     static_cast<Impl *>(o)->sync();
   }
 
   template <typename Impl>
-  FLAGCX_DEVICE_INLINE_DECORATOR static VTable const *get_vtable() {
+  FLAGCX_DEVICE_INLINE_FUNC static VTable const *get_vtable() {
     static_assert(sizeof(Impl) <= sizeof(Storage), "Coop type too large");
     static_assert(alignof(Impl) <= alignof(Storage),
                   "Coop alignment too large");
@@ -79,36 +79,29 @@ struct PlatformCoop {
   VTable const *vtable;
 
   // Default ctor: single-thread no-op
-  FLAGCX_DEVICE_INLINE_DECORATOR PlatformCoop()
-      : storage{}, vtable(noop_vtable()) {}
+  FLAGCX_DEVICE_INLINE_FUNC PlatformCoop() : storage{}, vtable(noop_vtable()) {}
   PlatformCoop(PlatformCoop const &) = default;
 
   // Convert from any Coop type with threadRank()/size()/sync()
   template <typename Impl>
-  FLAGCX_DEVICE_INLINE_DECORATOR PlatformCoop(Impl impl) {
+  FLAGCX_DEVICE_INLINE_FUNC PlatformCoop(Impl impl) {
     char const *src = reinterpret_cast<char const *>(&impl);
     for (unsigned i = 0; i < sizeof(Impl); ++i)
       storage.space[i] = src[i];
     vtable = get_vtable<Impl>();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+  FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
     return vtable->threadRank(&storage);
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-    return vtable->size(&storage);
-  }
-  FLAGCX_DEVICE_INLINE_DECORATOR void sync() { vtable->sync(&storage); }
+  FLAGCX_DEVICE_INLINE_FUNC int size() const { return vtable->size(&storage); }
+  FLAGCX_DEVICE_INLINE_FUNC void sync() { vtable->sync(&storage); }
 
 private:
-  static FLAGCX_DEVICE_INLINE_DECORATOR int noop_rank(void const *) {
-    return 0;
-  }
-  static FLAGCX_DEVICE_INLINE_DECORATOR int noop_size(void const *) {
-    return 1;
-  }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void noop_sync(void *) {}
-  static FLAGCX_DEVICE_INLINE_DECORATOR VTable const *noop_vtable() {
+  static FLAGCX_DEVICE_INLINE_FUNC int noop_rank(void const *) { return 0; }
+  static FLAGCX_DEVICE_INLINE_FUNC int noop_size(void const *) { return 1; }
+  static FLAGCX_DEVICE_INLINE_FUNC void noop_sync(void *) {}
+  static FLAGCX_DEVICE_INLINE_FUNC VTable const *noop_vtable() {
     static constexpr VTable v = {&noop_rank, &noop_size, &noop_sync};
     return &v;
   }
@@ -118,8 +111,7 @@ private:
 // A tail warp can contain fewer physical lanes than the SIMT width.
 // Divergence at the point of construction does not change that geometry.
 template <typename Intrin>
-FLAGCX_DEVICE_INLINE_DECORATOR void
-platformValidateLanes(flagcxLaneMask_t mask) {
+FLAGCX_DEVICE_INLINE_FUNC void platformValidateLanes(flagcxLaneMask_t mask) {
   Intrin::validateMask(mask);
   const int first = FLAGCX_THREAD_IDX_X - Intrin::lane();
   const int remaining = FLAGCX_BLOCK_DIM_X - first;
@@ -132,8 +124,7 @@ platformValidateLanes(flagcxLaneMask_t mask) {
 // CUDA maps IDs 0..14 to barriers 1..15. PCCL 2.2.3 indexes its 15 broadcast
 // slots directly by ID, so both platforms use the same logical range.
 template <typename Intrin>
-FLAGCX_DEVICE_INLINE_DECORATOR int platformSpanId(int first, int count,
-                                                  int id) {
+FLAGCX_DEVICE_INLINE_FUNC int platformSpanId(int first, int count, int id) {
   const int tiles = FLAGCX_BLOCK_DIM_X / Intrin::simtWidth;
   constexpr int lastId = 14;
   if (id < 0 || id > lastId || first < 0 || first >= tiles || count <= 0 ||
@@ -152,13 +143,13 @@ struct PlatformTileWidth {
 
 // Some backends and external groups still expose only getLmask().
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR auto platformLaneMask(const Coop &coop, int)
+FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, int)
     -> decltype(coop.laneMask()) {
   return coop.laneMask();
 }
 
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR auto platformLaneMask(const Coop &coop, long)
+FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask(const Coop &coop, long)
     -> decltype(coop.getLmask()) {
   return coop.getLmask();
 }
@@ -168,8 +159,8 @@ template <typename Intrin>
 struct PlatformCoopOps {
 private:
   template <typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T shuffleValue(flagcxLaneMask_t mask,
-                                                       T value, int source) {
+  static FLAGCX_DEVICE_INLINE_FUNC T shuffleValue(flagcxLaneMask_t mask,
+                                                  T value, int source) {
     uint32_t words[2] = {0, 0};
     static_assert(sizeof(T) <= sizeof(words),
                   "shuffle payload exceeds two words");
@@ -189,7 +180,7 @@ private:
     flagcxLaneMask_t mask;
     int lane;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit Sources(const Coop &coop)
+    FLAGCX_DEVICE_INLINE_FUNC explicit Sources(const Coop &coop)
         : mask(width == Intrin::simtWidth ? Intrin::fullMask()
                                           : platformLaneMask(coop, 0)),
           lane(width && width < Intrin::simtWidth ? Intrin::lane() & -width
@@ -197,7 +188,7 @@ private:
       Intrin::validateMask(mask);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int next() {
+    FLAGCX_DEVICE_INLINE_FUNC int next() {
       if (width)
         return lane++;
       while (lane < Intrin::simtWidth) {
@@ -209,7 +200,7 @@ private:
       return 0;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int at(int rank) {
+    FLAGCX_DEVICE_INLINE_FUNC int at(int rank) {
       if (width)
         return lane + rank;
       for (int i = 0; i < rank; ++i)
@@ -218,7 +209,7 @@ private:
     }
   };
 
-  static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
+  static FLAGCX_DEVICE_INLINE_FUNC void reject() {
 #if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
     FLAGCX_DEVICE_TRAP();
 #else
@@ -230,8 +221,7 @@ public:
   // A group without a mask (Block, Span, Any) only matches the void pointer
   // overloads. Neither a shuffle nor a reduction operator is required there.
   template <typename Coop, typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR auto broadcast(Coop *coop, T value,
-                                                       int root)
+  static FLAGCX_DEVICE_INLINE_FUNC auto broadcast(Coop *coop, T value, int root)
       -> decltype(void(platformLaneMask(*coop, 0)), T(value)) {
 #if defined(__CUDA_ARCH__) || defined(FLAGCX_PPU_DEVICE_COMPILE)
     if (root < 0 || root >= coop->size())
@@ -248,8 +238,7 @@ public:
   }
 
   template <typename Coop, typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR auto reduce(Coop *coop, T value,
-                                                    RedOp &op)
+  static FLAGCX_DEVICE_INLINE_FUNC auto reduce(Coop *coop, T value, RedOp &op)
       -> decltype(void(platformLaneMask(*coop, 0)), T(value)) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "reduce supports trivially copyable values up to 8 bytes");
@@ -272,15 +261,13 @@ public:
   }
 
   template <typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(const void *, T value,
-                                                    int) {
+  static FLAGCX_DEVICE_INLINE_FUNC T broadcast(const void *, T value, int) {
     reject();
     return value;
   }
 
   template <typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(const void *, T value,
-                                                 RedOp &) {
+  static FLAGCX_DEVICE_INLINE_FUNC T reduce(const void *, T value, RedOp &) {
     reject();
     return value;
   }

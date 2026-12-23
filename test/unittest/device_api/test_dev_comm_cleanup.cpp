@@ -62,8 +62,8 @@ TEST(DeviceApiLsaHostTest, WindowUsesCommunicatorStrideAndPeerUserOffset) {
   hostWindow.defaultBase = &state;
 
   Traits::Window deviceWindow = {};
-  deviceWindow.populateFromHost(&hostWindow, nullptr, 0, 2, 7, 0x200000, -1,
-                                nullptr);
+  deviceWindow.populateFromHost(&hostWindow, nullptr, 1024, 0, 2, 7, 0x200000,
+                                -1, nullptr);
   Traits::SymPeerLayout peerLayouts[2] = {{0, 1024}, {4096, 1024}};
   deviceWindow.symPeerLayouts = peerLayouts;
   Traits::Team team = {2, 0, 1};
@@ -84,13 +84,17 @@ TEST(DeviceApiLsaHostTest, IpcSubviewAddsDisplacementForEveryPointerAccessor) {
   hostWindow.isSymmetricDefault = true;
   hostWindow.defaultBase = &sym;
   Traits::Window view = {};
-  view.populateFromHost(&hostWindow, local + 32, 0, 2, -1, 0, 0, peers);
+  view.populateFromHost(&hostWindow, local + 32, 8, 0, 2, -1, 0, 0, peers);
   Traits::Team team = {2, 0, 1};
   EXPECT_EQ(view.getLocalPointer(7), local + 39);
   EXPECT_EQ(view.getIntraPointer(7, 1), peer + 39);
   EXPECT_EQ(view.getPeerPointer(7, team, 1), peer + 39);
-  view.populateFromHost(nullptr, local, 0, 2, -1, 0, 0, peers);
-  EXPECT_EQ(view.ipcViewOffset, 0u);
+  EXPECT_EQ(view.getLocalPointer(8), nullptr);
+  EXPECT_EQ(view.getIntraPointer(8, 1), nullptr);
+  EXPECT_TRUE(view.validRange(8, 0, 1));
+  EXPECT_FALSE(view.validRange(8, 1, -1));
+  view.populateFromHost(nullptr, local, sizeof(local), 0, 2, -1, 0, 0, peers);
+  EXPECT_EQ(view.viewOffset, 0u);
   EXPECT_EQ(view.getIntraPointer(7, 1), peer + 7);
 }
 
@@ -214,47 +218,60 @@ TEST(PutValueStagingLayoutTest, RejectsOutOfRangeKernelSlots) {
       &devComm, 1, FLAGCX_KERNEL_PROXY_PUT_VALUE_SLOTS - 1, &offset));
 }
 
-struct LegacyWindowTeam {};
-
-struct LegacyWindow {
-  void *pointer;
-
-  void *getPeerPointer(size_t, const LegacyWindowTeam &, int) const {
-    return pointer;
+TEST(WindowAccessTest, WorldAndIntraAddressTheSameLocalSlot) {
+  using Traits = CommTraits<DefaultBackend<DefaultPlatform>>;
+  char storage[4 * 128] = {};
+  Traits::SymPeerLayout layouts[4] = {{0, 64}, {4, 64}, {8, 64}, {12, 64}};
+  Traits::Window window{};
+  window.mode = Traits::SYMMETRIC;
+  window.flatBasePtr = storage;
+  window.allocSize = 128;
+  window.symPeerLayouts = layouts;
+  window.intraRank = 1;
+  window.intraSize = 4;
+  window.viewOffset = 16;
+  window.viewSize = 48;
+  Traits::Team world{8, 5, 1}, intra{4, 1, 1};
+  for (auto intent : {flagcxDeviceMemoryAccessIntentReadOnly,
+                      flagcxDeviceMemoryAccessIntentWriteOnly,
+                      flagcxDeviceMemoryAccessIntentReadWrite}) {
+    auto expected = storage + 2 * 128 + 8 + 16 + 47;
+    EXPECT_EQ(window.getPeerPointer(47, world, 6, intent), expected);
+    EXPECT_EQ(window.getPeerPointer(47, intra, 2, intent), expected);
+    EXPECT_EQ(window.getIntraPointer(47, 2, intent), expected);
   }
-
-  void *getIntraPointer(size_t, int) const { return pointer; }
-};
-
-TEST(WindowAccessCompatibilityTest, LegacyWindowSupportsReadWriteFallback) {
-  void *expected = reinterpret_cast<void *>(0x1000);
-  LegacyWindow window{expected};
-  LegacyWindowTeam team;
-
-  EXPECT_EQ(flagcxGetPeerPointerWithAccessInternal(
-                window, 0, team, 0, flagcxDevPeerAccessReadWrite, 0),
-            expected);
-  EXPECT_EQ(flagcxGetIntraPointerWithAccessInternal(
-                window, 0, 0, flagcxDevPeerAccessReadWrite, 0),
-            expected);
+  EXPECT_EQ(window.getPeerPointer(0, world, 2), nullptr);
+  EXPECT_EQ(window.getPeerPointer(0, world, 8), nullptr);
+  EXPECT_EQ(window.getPeerPointer(0, world, -1), nullptr);
+  EXPECT_EQ(window.getIntraPointer(0, 4), nullptr);
+  EXPECT_EQ(window.getIntraPointer(
+                0, 2, static_cast<flagcxDeviceMemoryAccessIntent_t>(3)),
+            nullptr);
+  EXPECT_FALSE(window.validRange(47, 2, 2));
+  EXPECT_TRUE(window.validRange(48, 0, 2));
+  EXPECT_EQ(window.getIntraPointer(48, 2), nullptr);
+  EXPECT_EQ(window.getIntraPointer(SIZE_MAX, 2), nullptr);
+  window.allocSize = SIZE_MAX;
+  EXPECT_EQ(window.getIntraPointer(0, 2), nullptr);
 }
 
-TEST(WindowAccessCompatibilityTest, LegacyWindowRejectsDirectionalFallback) {
-  LegacyWindow window{reinterpret_cast<void *>(0x1000)};
-  LegacyWindowTeam team;
-
-  EXPECT_EQ(flagcxGetPeerPointerWithAccessInternal(
-                window, 0, team, 0, flagcxDevPeerAccessReadOnly, 0),
-            nullptr);
-  EXPECT_EQ(flagcxGetPeerPointerWithAccessInternal(
-                window, 0, team, 0, flagcxDevPeerAccessWriteOnly, 0),
-            nullptr);
-  EXPECT_EQ(flagcxGetIntraPointerWithAccessInternal(
-                window, 0, 0, flagcxDevPeerAccessReadOnly, 0),
-            nullptr);
-  EXPECT_EQ(flagcxGetIntraPointerWithAccessInternal(
-                window, 0, 0, flagcxDevPeerAccessWriteOnly, 0),
-            nullptr);
+TEST(WindowAccessTest, IpcChecksDisplacementAndNullMappings) {
+  using Traits = CommTraits<DefaultBackend<DefaultPlatform>>;
+  Traits::Window window{};
+  char data[64] = {};
+  void *bases[] = {data, nullptr};
+  window.ipcBasePtrs = bases;
+  window.intraSize = 2;
+  window.viewOffset = 8;
+  window.viewSize = sizeof(data) - 8;
+  EXPECT_EQ(window.getIntraPointer(1, 0), data + 9);
+  EXPECT_EQ(window.getIntraPointer(1, 1), nullptr);
+  EXPECT_EQ(window.getIntraPointer(SIZE_MAX, 0), nullptr);
+  EXPECT_TRUE(flagcxValidRange(1023, 1, 1024));
+  EXPECT_TRUE(flagcxValidRange(1024, 0, 1024));
+  EXPECT_FALSE(flagcxValidRange(1024, 1, 1024));
+  EXPECT_FALSE(flagcxValidRange(1000, 64, 1024));
+  EXPECT_FALSE(flagcxValidRange(SIZE_MAX, 1, SIZE_MAX));
 }
 
 std::vector<void *> unregisteredPtrs;
@@ -520,6 +537,57 @@ TEST(DevMemApiHostTest, CreateClearsOutputOnInvalidArguments) {
 TEST(DevMemApiHostTest, DestroyNullIsSafe) {
   flagcxComm comm = {};
   EXPECT_EQ(flagcxDevMemDestroy(&comm, nullptr), flagcxSuccess);
+}
+
+TEST_F(DefaultDevCommCleanupTest, UnsupportedLayoutPublishesNothing) {
+  flagcxComm comm = {};
+  comm.nranks = comm.localRanks = 1;
+  comm.hasNonContiguousRanks = true;
+  bootstrapCollState coll = {};
+  coll.nranks = 1;
+  bootstrapState bootstrap = {};
+  bootstrap.mode = FLAGCX_BOOTSTRAP_COLL;
+  bootstrap.coll = &coll;
+  comm.bootstrap = &bootstrap;
+  char buffer[64] = {};
+  flagcxSymWindow sym = {};
+  flagcxWindow window = {};
+  window.userBase = buffer;
+  window.userSize = sizeof(buffer);
+  window.defaultBase = &sym;
+  window.isSymmetricDefault = true;
+  window.devMemRefs = 1;
+  auto mem = reinterpret_cast<flagcxDevMem_t>(0x1);
+  EXPECT_EQ(flagcxDevMemCreate(&comm, buffer, sizeof(buffer), &window, &mem),
+            flagcxNotSupported);
+  EXPECT_EQ(mem, nullptr);
+  EXPECT_EQ(window.devMemRefs, 1u);
+  EXPECT_EQ(window.devMemViews, nullptr);
+  mem = reinterpret_cast<flagcxDevMem_t>(0x1);
+  EXPECT_EQ(flagcxIpcWindowRegisterAndDevMemCreate(&comm, buffer,
+                                                   sizeof(buffer), &mem),
+            flagcxNotSupported);
+  EXPECT_EQ(mem, nullptr);
+  EXPECT_EQ(comm.activeDevMems, nullptr);
+  EXPECT_FALSE(comm.ipcTable[0].inUse);
+  EXPECT_EQ(comm.ipcTable[0].refCount, 0u);
+
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  auto dc = reinterpret_cast<flagcxDevComm_t>(0x1);
+  EXPECT_EQ((flagcxDevCommCreate)(&comm, &reqs, &dc), flagcxNotSupported);
+  EXPECT_EQ(dc, nullptr);
+  dc = reinterpret_cast<flagcxDevComm_t>(0x1);
+  EXPECT_EQ(flagcxDevCommCreateSized(&comm, &reqs, sizeof(reqs), &dc),
+            flagcxNotSupported);
+  EXPECT_EQ(dc, nullptr);
+  comm.hasNonContiguousRanks = false;
+  comm.hasUnequalNodeSizes = true;
+  reqs.interBarrierCount = 1;
+  EXPECT_EQ(flagcxDevCommCreate(&comm, &reqs, &dc), flagcxNotSupported);
+  EXPECT_EQ(dc, nullptr);
+  EXPECT_EQ(comm.activeDevComms, nullptr);
+  EXPECT_EQ(comm.devCommCount, 0);
+  EXPECT_EQ(deviceMallocCallCount, 0);
 }
 
 TEST_F(DefaultDevCommCleanupTest, EarlyCreateFailureDoesNotPublishHandle) {
@@ -978,6 +1046,29 @@ flagcxResult_t captureDevCommDestroy(flagcxComm_t, flagcxDevComm_t) {
   return flagcxSuccess;
 }
 
+TEST(DevCommRequirementsTest, RankLayoutRestrictionOnlyAppliesToDefault) {
+  flagcxDevApiBackend backend = {};
+  backend.name = "capture-layout";
+  backend.devCommCreate = captureDevCommCreate;
+  backend.devCommDestroy = captureDevCommDestroy;
+  DevApiBackendGuard guard(&backend);
+  flagcxComm comm = {};
+  comm.nranks = comm.localRanks = 1;
+  comm.hasUnequalNodeSizes = true;
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  flagcxDevComm_t dc = nullptr;
+  // WORLD and INTRA remain available even with unequal node sizes.
+  ASSERT_EQ(flagcxDevCommCreate(&comm, &reqs, &dc), flagcxSuccess);
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, dc), flagcxSuccess);
+  comm.hasNonContiguousRanks = true;
+  reqs.interBarrierCount = 1;
+  for (auto kind : {flagcxDevApiVendor, flagcxDevApiShmem}) {
+    backend.kind = kind;
+    ASSERT_EQ(flagcxDevCommCreate(&comm, &reqs, &dc), flagcxSuccess);
+    ASSERT_EQ(flagcxDevCommDestroy(&comm, dc), flagcxSuccess);
+  }
+}
+
 TEST(DevCommRequirementsTest, PublicCallPassesCurrentStructureSize) {
   flagcxDevApiBackend captureBackend = {};
   captureBackend.name = "capture-config";
@@ -1330,6 +1421,13 @@ TEST_F(DefaultDevCommCleanupTest,
   window.isSymmetricDefault = true;
   window.defaultBase = &sym;
   flagcxDevMem_t view = nullptr;
+  window.userBase = local;
+  window.userSize = 80;
+  EXPECT_EQ(flagcxDevMemCreate(&comm, local + 32, 49, &window, &view),
+            flagcxInvalidUsage);
+  EXPECT_EQ(view, nullptr);
+  EXPECT_EQ(window.devMemRefs, 0u);
+  EXPECT_EQ(entry.refCount, 0u);
   ASSERT_EQ(flagcxDevMemCreate(&comm, local + 32, 48, &window, &view),
             flagcxSuccess);
   EXPECT_NE(view->window, nullptr);

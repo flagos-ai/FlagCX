@@ -31,17 +31,17 @@ struct DefaultNetProvider<NvidiaPlatform> {
 
   // The r4 MLX5 profile has no target-visibility or strong-signal guarantee.
   // Only arrival synchronization may be selected by this adapter.
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   supportsBarrierFence(DefaultNetContext, flagcxDevNetFenceLevel fence) {
     return fence == flagcxDevNetFenceLevel::Relaxed;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static uint64_t
+  FLAGCX_DEVICE_INLINE_FUNC static uint64_t
   beginBarrierWait(DefaultNetContext ctx) {
     return ctx.handle != nullptr ? Clock::now() : 0;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   continueBarrierWait(DefaultNetContext ctx, uint64_t start) {
 #if defined(__CUDACC__)
     if (ctx.handle == nullptr)
@@ -58,8 +58,8 @@ struct DefaultNetProvider<NvidiaPlatform> {
   }
 
   template <typename NetT>
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
-  isValid(DefaultNetContext ctx, const NetT &, bool = false) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool isValid(DefaultNetContext ctx,
+                                                const NetT &, bool = false) {
 #if defined(__CUDA_ARCH__)
     const auto *view =
         static_cast<const flagcxXpuNetioDeviceContext *>(ctx.handle);
@@ -67,7 +67,8 @@ struct DefaultNetProvider<NvidiaPlatform> {
            ctx.contextId == 0 && view != nullptr && view->contexts != nullptr &&
            view->signalRemote != nullptr && view->signalBuffer != nullptr &&
            view->errorFlag != nullptr && view->atomicResults.address != 0 &&
-           view->rank < view->nranks;
+           view->rank < view->nranks &&
+           view->userSignalCount <= view->signalCount;
 #else
     return flagcxDevNetResourceSharingModeValid(ctx.resourceSharingMode) &&
            ctx.handle != nullptr;
@@ -75,8 +76,8 @@ struct DefaultNetProvider<NvidiaPlatform> {
   }
 
   template <typename Operation, typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto call(DefaultNetContext ctx,
-                                                  Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext ctx,
+                                             Args &&...args)
       -> decltype(DefaultNetProxyApi<Operation>::call(
           ctx, static_cast<Args &&>(args)...)) {
 #if defined(__CUDACC__)
@@ -89,10 +90,44 @@ struct DefaultNetProvider<NvidiaPlatform> {
 #endif
   }
 
+#if defined(__CUDACC__)
+  // IR describes a single operation per group. A Net write batch, in
+  // contrast, consumes one request per lane. Reject unsupported group puts
+  // before any direct stores, including when some lanes failed preflight.
+  FLAGCX_DEVICE_INLINE_FUNC static bool validateIrWrite(DefaultNetContext ctx,
+                                                        bool valid, bool direct,
+                                                        bool value, bool warp,
+                                                        bool block) {
+    const auto &state = view(ctx);
+    bool allDirect = direct, allNet = !direct, allValid = valid;
+    if (warp) {
+      const uint32_t mask = __ballot_sync(0xffffffffu, true);
+      allDirect = xpu_netio_device_platform::warpAll(direct, mask);
+      if (value && !allDirect)
+        allNet = xpu_netio_device_platform::warpAll(!direct, mask);
+      allValid = xpu_netio_device_platform::warpAll(valid, mask);
+    } else if (block) {
+      allDirect = xpu_netio_device_platform::blockAll(direct);
+      if (value && !allDirect)
+        allNet = xpu_netio_device_platform::blockAll(!direct);
+      allValid = xpu_netio_device_platform::blockAll(valid);
+    }
+    if (!value && (warp || block) && !allDirect) {
+      fail(state, XPU_NETIO_UNSUPPORTED);
+      return false;
+    }
+    if (!allValid || (!allDirect && !allNet)) {
+      fail(state, XPU_NETIO_INVALID_ARGUMENT);
+      return false;
+    }
+    return true;
+  }
+#endif
+
 private:
   template <typename Result>
   struct Unsupported {
-    FLAGCX_DEVICE_INLINE_DECORATOR static Result run() {
+    FLAGCX_DEVICE_INLINE_FUNC static Result run() {
       FLAGCX_DEVICE_TRAP();
       return Result{};
     }
@@ -100,7 +135,7 @@ private:
 
 #if defined(__CUDACC__)
   template <typename Operation, typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
+  FLAGCX_DEVICE_INLINE_FUNC static auto
   dispatch(Operation *, DefaultNetContext ctx, Args &&...args)
       -> decltype(DefaultNetProxyApi<Operation>::call(
           ctx, static_cast<Args &&>(args)...)) {
@@ -110,44 +145,44 @@ private:
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(Net::PutOp *, DefaultNetContext ctx, Args &&...args) {
     return put(ctx, static_cast<Args &&>(args)...);
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(Net::PutValueOp *, DefaultNetContext ctx, Args &&...args) {
     return putValue(ctx, static_cast<Args &&>(args)...);
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(Net::FlushOp *, DefaultNetContext ctx, Args &&...args) {
     return flush(ctx, static_cast<Args &&>(args)...);
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(Net::SignalOp *, DefaultNetContext ctx, Args &&...args) {
     return signal(ctx, static_cast<Args &&>(args)...);
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(Net::WaitSignalOp *, DefaultNetContext ctx, Args &&...args) {
     return waitSignal(ctx, static_cast<Args &&>(args)...);
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static uint64_t
+  FLAGCX_DEVICE_INLINE_FUNC static uint64_t
   dispatch(Net::ReadSignalOp *, DefaultNetContext ctx, Args &&...args) {
     return readSignal(ctx, static_cast<Args &&>(args)...);
   }
 
   // Sharing describes all callers of this QP, independently of the Coop
   // executing one operation. Unsupported narrow modes keep GPU protection.
-  FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t
+  FLAGCX_DEVICE_INLINE_FUNC static uint32_t
   sharingFlags(DefaultNetContext ctx,
                const flagcxXpuNetioDeviceContext &state) {
     const uint64_t supported = state.contexts[0].sharing_bits;
@@ -175,12 +210,12 @@ private:
     __device__ void sync() const {}
   };
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static const flagcxXpuNetioDeviceContext &
+  FLAGCX_DEVICE_INLINE_FUNC static const flagcxXpuNetioDeviceContext &
   view(DefaultNetContext ctx) {
     return *static_cast<const flagcxXpuNetioDeviceContext *>(ctx.handle);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   fail(const flagcxXpuNetioDeviceContext &state, xpu_netio_status_t status) {
     if (state.errorFlag != nullptr) {
       uint32_t expected = 0;
@@ -190,7 +225,7 @@ private:
     }
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   ready(const flagcxXpuNetioDeviceContext &state) {
     if (state.abortFlag != nullptr &&
         Atomic::load(const_cast<uint32_t *>(state.abortFlag),
@@ -202,7 +237,7 @@ private:
            Atomic::load(state.errorFlag, flagcxDeviceMemoryOrderAcquire) == 0;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   checkPost(const flagcxXpuNetioDeviceContext &state,
             xpu_netio_status_t status) {
     if (status != XPU_NETIO_SUCCESS)
@@ -210,13 +245,13 @@ private:
     return status == XPU_NETIO_SUCCESS;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_wait_control_t
+  FLAGCX_DEVICE_INLINE_FUNC static xpu_netio_wait_control_t
   waitControl(const flagcxXpuNetioDeviceContext &state) {
     return {state.timeoutNs,
             state.abortFlag ? state.abortFlag : state.errorFlag};
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   wait(const flagcxXpuNetioDeviceContext &state, xpu_netio_status_t status,
        xpu_netio_request_t &request) {
     if (status == XPU_NETIO_SUCCESS) {
@@ -229,9 +264,19 @@ private:
     return checkPost(state, status);
   }
 
+  // bindDevMem accepts only full registrations. Each rank publishes its
+  // own length, independent of the source rank's allocation or locality.
+  FLAGCX_DEVICE_INLINE_FUNC static bool
+  validDestination(const flagcxXpuNetioDeviceWindow *target, int worldPeer,
+                   uint32_t nranks, size_t offset, size_t bytes) {
+    return worldPeer >= 0 && static_cast<uint32_t>(worldPeer) < nranks &&
+           target && target->remote &&
+           flagcxValidRange(offset, bytes, target->remote[worldPeer].length);
+  }
+
   // Check adapter-owned handles before constructing SDK descriptors.
   template <typename RA, typename LA>
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   prepareWrite(DefaultNetContext ctx, const Net &net, Team team, int peer,
                Window dst, size_t dstOff, Window src, size_t srcOff,
                size_t bytes, RA remoteAction, LA, xpu_netio_write_op_t &write) {
@@ -249,11 +294,11 @@ private:
         !std::is_same<LA, flagcxDevNet_None>::value ||
         (signalAction && (signalIdx < 0 || static_cast<uint32_t>(signalIdx) >=
                                                state.userSignalCount)) ||
-        source == nullptr || target == nullptr || target->remote == nullptr ||
-        worldPeer < 0 || static_cast<uint32_t>(worldPeer) >= state.nranks ||
-        srcOff > source->bytes || bytes > source->bytes - srcOff ||
-        dstOff > target->remote[worldPeer].length ||
-        bytes > target->remote[worldPeer].length - dstOff)
+        !validDestination(target, worldPeer, state.nranks, dstOff, bytes) ||
+        source == nullptr ||
+        !src.validRange(srcOff, bytes, net._dc.intraRank) ||
+        !flagcxValidRange(srcOff, bytes, source->bytes) ||
+        !flagcxValidRange(srcOff, bytes, source->local.length))
       return false;
     write.peer = worldPeer;
     write.flags = sharingFlags(ctx, state) | XPU_NETIO_OP_FLAG_RELEASE_SYSTEM;
@@ -267,7 +312,7 @@ private:
   }
 
   template <typename RA, typename LA, typename Coop, typename Desc>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   put(DefaultNetContext ctx, const Net &net, Team team, int peer, Window dst,
       size_t dstOff, Window src, size_t srcOff, size_t bytes, RA remoteAction,
       LA localAction, Coop, Desc, flagcxDeviceScope_t, flagcxDeviceScope_t) {
@@ -314,7 +359,7 @@ private:
   }
 
   template <typename T, typename RA, typename Coop, typename Desc>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   putValue(DefaultNetContext ctx, const Net &net, Team team, int peer,
            Window dst, size_t dstOff, T value, RA remoteAction, Coop coop, Desc,
            flagcxDeviceScope_t, flagcxDeviceScope_t) {
@@ -329,11 +374,9 @@ private:
       if ((!std::is_same<RA, flagcxDevNet_None>::value && !signalAction) ||
           (signalAction && (signalIdx < 0 || static_cast<uint32_t>(signalIdx) >=
                                                  state.userSignalCount)) ||
-          target == nullptr || target->remote == nullptr || worldPeer < 0 ||
-          static_cast<uint32_t>(worldPeer) >= state.nranks ||
           sizeof(T) > XPU_NETIO_INLINE_VALUE_CAPACITY ||
-          dstOff > target->remote[worldPeer].length ||
-          sizeof(T) > target->remote[worldPeer].length - dstOff) {
+          !validDestination(target, worldPeer, state.nranks, dstOff,
+                            sizeof(T))) {
         fail(state, XPU_NETIO_INVALID_ARGUMENT);
       } else {
         xpu_netio_inline_op_t operation{};
@@ -360,9 +403,9 @@ private:
   }
 
   template <typename NetT, typename Coop>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void flush(DefaultNetContext ctx,
-                                                   const NetT &, Coop coop,
-                                                   flagcxDeviceMemoryOrder_t) {
+  FLAGCX_DEVICE_INLINE_FUNC static void flush(DefaultNetContext ctx,
+                                              const NetT &, Coop coop,
+                                              flagcxDeviceMemoryOrder_t) {
     const auto &state = view(ctx);
     coop.sync();
     if (coop.threadRank() == 0 && ready(state)) {
@@ -383,7 +426,7 @@ private:
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   postSignal(DefaultNetContext ctx, const flagcxXpuNetioDeviceContext &state,
              int targetRank, int signalIdx, uint64_t increment) {
     if (!ready(state))
@@ -401,7 +444,7 @@ private:
                          state.contexts, &operation, &request, ThreadCoop{}));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static xpu_netio_atomic_op_t
+  FLAGCX_DEVICE_INLINE_FUNC static xpu_netio_atomic_op_t
   makeSignal(DefaultNetContext ctx, const flagcxXpuNetioDeviceContext &state,
              int targetRank, int signalIdx, uint64_t increment) {
     // Each arrival increments this source's slot on the destination. Fetch
@@ -427,7 +470,7 @@ private:
   }
 
   template <typename Coop, typename Desc>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   signal(DefaultNetContext ctx,
          const Barrier<DefaultBackend<NvidiaPlatform>, flagcxTeamTagInter, Coop>
              &barrier,
@@ -439,7 +482,7 @@ private:
   }
 
   template <typename RA, typename Coop, typename Desc>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   signal(DefaultNetContext ctx, const Net &net, Team team, int peer, RA action,
          Coop coop, Desc, flagcxDeviceScope_t, flagcxDeviceScope_t) {
     const auto &state = view(ctx);
@@ -457,7 +500,7 @@ private:
   }
 
   template <typename Coop>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   waitSignal(DefaultNetContext ctx,
              const Barrier<DefaultBackend<NvidiaPlatform>, flagcxTeamTagInter,
                            Coop> &barrier,
@@ -483,7 +526,7 @@ private:
   }
 
   template <typename Coop>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   waitSignal(DefaultNetContext ctx, const Net &, Coop coop,
              flagcxDevSignal_t signalId, uint64_t expected, int bits,
              flagcxDeviceMemoryOrder_t) {
@@ -509,7 +552,7 @@ private:
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static uint64_t
+  FLAGCX_DEVICE_INLINE_FUNC static uint64_t
   readSignal(DefaultNetContext ctx, const Net &, flagcxDevSignal_t signalId,
              int bits, flagcxDeviceMemoryOrder_t) {
     const auto &state = view(ctx);
@@ -526,7 +569,7 @@ private:
 
 template <>
 struct DefaultNetProvider<NvidiaPlatform>::Unsupported<void> {
-  FLAGCX_DEVICE_INLINE_DECORATOR static void run() { FLAGCX_DEVICE_TRAP(); }
+  FLAGCX_DEVICE_INLINE_FUNC static void run() { FLAGCX_DEVICE_TRAP(); }
 };
 
 #endif // FLAGCX_NVIDIA_XPU_NETIO_GDA_H_

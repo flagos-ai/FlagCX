@@ -157,7 +157,7 @@ int main() {
 #include <cassert>
 #include <cstdint>
 #define USE_ENFLAME_ADAPTOR
-#define FLAGCX_GLOBAL_DECORATOR
+#define FLAGCX_GLOBAL_FUNC
 #define FLAGCX_IR_GLOBAL_PTR
 #define FLAGCX_BLOCK_IDX_X block
 #define FLAGCX_THREAD_IDX_X 0
@@ -177,10 +177,10 @@ static void check(int team, unsigned index, unsigned context) {
 }
 void flagcxDevBarrierSync(const void *, int team, unsigned i, unsigned c,
                           int, int, int) { check(team, i, c); }
-void flagcxDevIntraBarrierArrive(const void *, unsigned i, unsigned c,
-                                 int, int, int) { check(FLAGCX_TEAM_INTRA, i, c); }
-void flagcxDevIntraBarrierWait(const void *, unsigned i, unsigned c,
-                               int, int, int) { check(FLAGCX_TEAM_INTRA, i, c); }
+void flagcxDevBarrierArrive(const void *, int team, unsigned i, unsigned c,
+                            int, int, int) { check(team, i, c); }
+void flagcxDevBarrierWait(const void *, int team, unsigned i, unsigned c,
+                            int, int, int) { check(team, i, c); }
 template<int Grid, int Blocks, int Threads, class Kernel, class... Args>
 int launchKernelExC(Kernel kernel, void *, Args &...args) {
   for (block = 0; block < Grid; ++block) kernel(args...);

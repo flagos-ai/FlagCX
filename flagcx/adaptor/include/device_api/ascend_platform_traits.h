@@ -109,27 +109,26 @@ struct PlatformTraits<AscendPlatform> {
   // ==============================================================
   struct Intrin {
     static constexpr int simtWidth = 1;
-    static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxLaneMask_t
+    fullMask() {
       return 1ull;
     }
 
 #if defined(__CCE_IS_AICORE__)
     // Single-lane model: these are definitions, not stubs. Lane 0 is the only
     // lane that exists, so a mask never has more than its low bit set.
-    static FLAGCX_DEVICE_INLINE_DECORATOR int lane() { return 0; }
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t lanemaskLt() {
-      return 0;
-    }
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t activemask() {
+    static FLAGCX_DEVICE_INLINE_FUNC int lane() { return 0; }
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t lanemaskLt() { return 0; }
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t activemask() {
       return 1ull;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int popc(flagcxLaneMask_t mask) {
+    static FLAGCX_DEVICE_INLINE_FUNC int popc(flagcxLaneMask_t mask) {
       return (int)(mask & 1ull);
     }
     // A convergence point of a one-lane group has nothing to converge on.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     syncwarp(flagcxLaneMask_t = fullMask()) {}
-    static FLAGCX_DEVICE_INLINE_DECORATOR void spinBackoff(int cycles) {
+    static FLAGCX_DEVICE_INLINE_FUNC void spinBackoff(int cycles) {
       // No backoff/sleep hint instruction is exposed for this soc, so honour
       // the caller's intent with a bounded busy loop.
       for (volatile int i = 0; i < cycles; ++i) {
@@ -145,18 +144,18 @@ struct PlatformTraits<AscendPlatform> {
     //     handshake is designed but not yet probed, so it keeps trapping;
     //   * threadfenceSystem would promise cross-CHIP visibility, and the
     //     rendezvous measurement covers one chip only.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void namedBarrierSync(int, int) {
+    static FLAGCX_DEVICE_INLINE_FUNC void namedBarrierSync(int, int) {
       FLAGCX_ASCEND_UNSUPPORTED("namedBarrierSync() on AscendPlatform");
     }
     // Release this core's dirty lines, then blind this core's later loads
     // to pre-invalidate state: one spelling ordering both directions for
     // the calling core, device scope, single chip. See the fence note in
     // device_utils.h (same pair behind FLAGCX_DEVICE_THREAD_FENCE).
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceDevice() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceDevice() {
       asc_dcci_entire_out();
       asc_dcci_entire_all();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceSystem() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceSystem() {
 #if defined(FLAGCX_COMM_TRAITS_SHMEM)
       // cann-shmem moves data with the MTE engine at device scope, and the
       // measured release/acquire pair is the strongest ordering this soc
@@ -167,7 +166,7 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int, int) {
       // One lane in the group: this thread walks the whole range. Byte-wide
       // because the address spaces of caller pointers are not known here.
@@ -182,42 +181,42 @@ struct PlatformTraits<AscendPlatform> {
       asc_dcci_entire_out();
     }
 #else
-    static FLAGCX_DEVICE_INLINE_DECORATOR int lane() {
+    static FLAGCX_DEVICE_INLINE_FUNC int lane() {
       FLAGCX_ASCEND_UNSUPPORTED("lane() on AscendPlatform");
       return 0;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t lanemaskLt() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t lanemaskLt() {
       FLAGCX_ASCEND_UNSUPPORTED("lanemaskLt() on AscendPlatform");
       return 0;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t activemask() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t activemask() {
       FLAGCX_ASCEND_UNSUPPORTED("activemask() on AscendPlatform");
       return 1;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     syncwarp(flagcxLaneMask_t = fullMask()) {
       FLAGCX_ASCEND_UNSUPPORTED("syncwarp() on AscendPlatform");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int popc(flagcxLaneMask_t x) {
+    static FLAGCX_DEVICE_INLINE_FUNC int popc(flagcxLaneMask_t x) {
       (void)x;
       FLAGCX_ASCEND_UNSUPPORTED("popc() on AscendPlatform");
       return 0;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void namedBarrierSync(int, int) {
+    static FLAGCX_DEVICE_INLINE_FUNC void namedBarrierSync(int, int) {
       FLAGCX_ASCEND_UNSUPPORTED("namedBarrierSync() on AscendPlatform");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void spinBackoff(int) {
+    static FLAGCX_DEVICE_INLINE_FUNC void spinBackoff(int) {
       FLAGCX_ASCEND_UNSUPPORTED("spinBackoff() on AscendPlatform");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceSystem() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceSystem() {
       FLAGCX_ASCEND_UNSUPPORTED("threadfenceSystem() on AscendPlatform");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceDevice() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceDevice() {
       FLAGCX_ASCEND_UNSUPPORTED("threadfenceDevice() on AscendPlatform");
     }
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void coopCopyBytes(DstPtr, SrcPtr,
-                                                             size_t, int, int) {
+    static FLAGCX_DEVICE_INLINE_FUNC void coopCopyBytes(DstPtr, SrcPtr, size_t,
+                                                        int, int) {
       FLAGCX_ASCEND_UNSUPPORTED("coopCopyBytes() on AscendPlatform");
     }
 #endif // __CCE_IS_AICORE__
@@ -300,45 +299,45 @@ struct PlatformTraits<AscendPlatform> {
     // nothing on the INTRA contract reaches them, and flipping a spelling
     // without a caller would be the extrapolation this note forbids.
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T noOrderedLoad() {
+    static FLAGCX_DEVICE_INLINE_FUNC T noOrderedLoad() {
       FLAGCX_ASCEND_UNSUPPORTED(
           "CceAtomic: device load has no hardware-verified acquire on 2201");
       return T();
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t load(const uint32_t *p) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t load(const uint32_t *p) {
       (void)p;
       return noOrderedLoad<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int32_t load(const int32_t *p) {
+    static FLAGCX_DEVICE_INLINE_FUNC int32_t load(const int32_t *p) {
       (void)p;
       return noOrderedLoad<int32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t load(const uint64_t *p) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t load(const uint64_t *p) {
       asc_dcci_entire_all();
       return *p;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int64_t load(const int64_t *p) {
+    static FLAGCX_DEVICE_INLINE_FUNC int64_t load(const int64_t *p) {
       (void)p;
       return noOrderedLoad<int64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(uint32_t *p, uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(uint32_t *p, uint32_t v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED(
           "CceAtomic: device store has no hardware-verified release on 2201");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(int32_t *p, int32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(int32_t *p, int32_t v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED(
           "CceAtomic: device store has no hardware-verified release on 2201");
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(uint64_t *p, uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(uint64_t *p, uint64_t v) {
       *p = v;
       asc_dcci_entire_out();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(int64_t *p, int64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(int64_t *p, int64_t v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED(
@@ -372,23 +371,23 @@ struct PlatformTraits<AscendPlatform> {
     // Ascend is 32-bit (maintainer decision, 2026-11-10). The 64-bit
     // ordered pair lives in the plain overloads above, unmeasured as
     // described there.
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t
     load(__gm__ const volatile uint32_t *p) {
       asc_dcci_entire_all();
       return *p;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int32_t
+    static FLAGCX_DEVICE_INLINE_FUNC int32_t
     load(__gm__ const volatile int32_t *p) {
       asc_dcci_entire_all();
       return *p;
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    store(__gm__ volatile uint32_t *p, uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(__gm__ volatile uint32_t *p,
+                                                uint32_t v) {
       *p = v;
       asc_dcci_entire_out();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(__gm__ volatile int32_t *p,
-                                                     int32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(__gm__ volatile int32_t *p,
+                                                int32_t v) {
       *p = v;
       asc_dcci_entire_out();
     }
@@ -478,74 +477,62 @@ struct PlatformTraits<AscendPlatform> {
     // are the generic builtins listed at measurement 1 for plain pointers and
     // the _G_ family at measurement 2 for __gm__ ones.
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T noAtomic() {
+    static FLAGCX_DEVICE_INLINE_FUNC T noAtomic() {
       FLAGCX_ASCEND_UNSUPPORTED(
           "CceAtomic: no selectable device read-modify-write on 2201");
       return T();
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t add(uint32_t *p,
-                                                       uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t add(uint32_t *p, uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int32_t add(int32_t *p, int32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC int32_t add(int32_t *p, int32_t v) {
       return noAtomic<int32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t add(uint64_t *p,
-                                                       uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t add(uint64_t *p, uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int64_t add(int64_t *p, int64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC int64_t add(int64_t *p, int64_t v) {
       return noAtomic<int64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t sub(uint32_t *p,
-                                                       uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t sub(uint32_t *p, uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t sub(uint64_t *p,
-                                                       uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t sub(uint64_t *p, uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t bitOr(uint32_t *p,
-                                                         uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t bitOr(uint32_t *p, uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t bitOr(uint64_t *p,
-                                                         uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t bitOr(uint64_t *p, uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t bitAnd(uint32_t *p,
-                                                          uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t bitAnd(uint32_t *p, uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t bitAnd(uint64_t *p,
-                                                          uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t bitAnd(uint64_t *p, uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t exch(uint32_t *p,
-                                                        uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t exch(uint32_t *p, uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t exch(uint64_t *p,
-                                                        uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t exch(uint64_t *p, uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t cas(uint32_t *p,
-                                                       uint32_t cmp,
-                                                       uint32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t cas(uint32_t *p, uint32_t cmp,
+                                                  uint32_t v) {
       return noAtomic<uint32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int32_t cas(int32_t *p, int32_t cmp,
-                                                      int32_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC int32_t cas(int32_t *p, int32_t cmp,
+                                                 int32_t v) {
       return noAtomic<int32_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint64_t cas(uint64_t *p,
-                                                       uint64_t cmp,
-                                                       uint64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint64_t cas(uint64_t *p, uint64_t cmp,
+                                                  uint64_t v) {
       return noAtomic<uint64_t>();
     }
-    static FLAGCX_DEVICE_INLINE_DECORATOR int64_t cas(int64_t *p, int64_t cmp,
-                                                      int64_t v) {
+    static FLAGCX_DEVICE_INLINE_FUNC int64_t cas(int64_t *p, int64_t cmp,
+                                                 int64_t v) {
       return noAtomic<int64_t>();
     }
 
@@ -572,42 +559,42 @@ struct PlatformTraits<AscendPlatform> {
     // there is no ordered __gm__ sibling for them to steal from, so
     // swallowing everything IS the declared absence there.
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T add(T *p, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T add(T *p, T v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED("CceAtomic::add: no CCE spelling for type");
       return T();
     }
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T sub(T *p, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T sub(T *p, T v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED("CceAtomic::sub: no CCE spelling for type");
       return T();
     }
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T bitOr(T *p, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T bitOr(T *p, T v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED("CceAtomic::bitOr: no CCE spelling for type");
       return T();
     }
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T bitAnd(T *p, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T bitAnd(T *p, T v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED("CceAtomic::bitAnd: no CCE spelling for type");
       return T();
     }
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T exch(T *p, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T exch(T *p, T v) {
       (void)p;
       (void)v;
       FLAGCX_ASCEND_UNSUPPORTED("CceAtomic::exch: no CCE spelling for type");
       return T();
     }
     template <typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T cas(T *p, T cmp, T v) {
+    static FLAGCX_DEVICE_INLINE_FUNC T cas(T *p, T cmp, T v) {
       (void)p;
       (void)cmp;
       (void)v;
@@ -622,8 +609,7 @@ struct PlatformTraits<AscendPlatform> {
   // ==============================================================
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T load(T *ptr,
-                                                 flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr, flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::load(ptr);
@@ -632,8 +618,8 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(T *ptr, const T &val,
+                                                flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       CceAtomic::store(ptr, val);
@@ -642,8 +628,8 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchAdd(T *ptr, const T &val,
+                                                flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::add(ptr, val);
@@ -652,8 +638,8 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchSub(T *ptr, const T &val,
+                                                flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::sub(ptr, val);
@@ -662,8 +648,8 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T fetchOr(T *ptr, const T &val,
-                                                    flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchOr(T *ptr, const T &val,
+                                               flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::bitOr(ptr, val);
@@ -672,8 +658,8 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchAnd(T *ptr, const T &val,
+                                                flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::bitAnd(ptr, val);
@@ -688,8 +674,8 @@ struct PlatformTraits<AscendPlatform> {
     // because add cannot express a conditional store and a non-atomic
     // test-and-set would be a correctness bug dressed as a feature.
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T exchange(T *ptr, const T &val,
+                                                flagcxDeviceMemoryOrder_t) {
       (void)Scope;
 #if defined(__CCE_IS_AICORE__)
       (void)ptr;
@@ -701,7 +687,7 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR bool
+    static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t) {
       (void)Scope;
@@ -723,9 +709,9 @@ struct PlatformTraits<AscendPlatform> {
   // Coop types - one logical thread per core, identical in both passes.
   // ==============================================================
   struct CoopBlock {
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 1; }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {}
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return 1; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {}
   };
   template <int N>
   struct CoopTile {
@@ -740,41 +726,41 @@ struct PlatformTraits<AscendPlatform> {
     static_assert(N == 1,
                   "Ascend 2201 exposes a single logical lane: CoopTile<N> "
                   "with N>1 has no real rank and no working sync");
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return N; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return Intrin::fullMask();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {}
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {}
   };
   using CoopThread = CoopTile<1>;
   using CoopWarp = CoopTile<1>;
   struct CoopTileSpan {
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int, int, int) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 1; }
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int, int, int) {}
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return 1; }
     // Whether a span covers more than one tile is a runtime argument, so the
     // synchronization itself is the declared-absent capability: a device
     // build that reaches it fails on the never-defined symbol instead of
     // passing on a no-op barrier. Single-lane semantics (size 1, rank 0) are
     // kept honest; only the barrier is refused. (Review finding, 11-11.)
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       FLAGCX_ASCEND_UNSUPPORTED("CoopTileSpan::sync() on AscendPlatform");
     }
   };
   struct CoopLanes {
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopLanes(flagcxLaneMask_t mask = Intrin::fullMask()) { (void)mask; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 1; }
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return 1; }
     // Same split as CoopTileSpan: a mask with more than its low bit set
     // selects lanes that do not exist on 2201, and the constructor cannot
     // reject it at compile time, so the barrier is the declared-absent
     // capability. (Review finding, 11-11.)
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       FLAGCX_ASCEND_UNSUPPORTED("CoopLanes::sync() on AscendPlatform");
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
       return Intrin::fullMask();
     }
   };
@@ -790,28 +776,28 @@ struct PlatformTraits<AscendPlatform> {
     int _rank;
     int _size;
     SyncKind _kind;
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopAny() : _rank(0), _size(1), _kind(SyncNone) {}
     CoopAny(CoopAny const &) = default;
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     explicit CoopAny(CoopBlock g)
         : _rank(g.threadRank()), _size(g.size()), _kind(SyncNone) {}
     template <int N>
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopTile<N> g)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopTile<N> g)
         : _rank(g.threadRank()), _size(g.size()), _kind(SyncNone) {
       static_assert(N == 1, "Ascend has one logical lane");
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     explicit CoopAny(CoopTileSpan g)
         : _rank(g.threadRank()), _size(g.size()), _kind(SyncTrap) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     explicit CoopAny(CoopLanes g)
         : _rank(g.threadRank()), _size(g.size()), _kind(SyncTrap) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     int threadRank() const { return _rank; }
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     int size() const { return _size; }
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     void sync() {
       if (_kind == SyncTrap)
         __builtin_trap();

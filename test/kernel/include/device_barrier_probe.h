@@ -9,13 +9,11 @@
 
 // Dispatch at compile time so a sync-only barrier never needs split methods.
 template <class Barrier>
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxProbeStep(Barrier &bar,
-                                                    std::false_type) {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxProbeStep(Barrier &bar, std::false_type) {
   bar.sync(flagcxDeviceMemoryOrderAcqRel);
 }
 template <class Barrier>
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxProbeStep(Barrier &bar,
-                                                    std::true_type) {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxProbeStep(Barrier &bar, std::true_type) {
   bar.arrive(flagcxDeviceMemoryOrderRelease);
   bar.wait(flagcxDeviceMemoryOrderAcquire);
 }
@@ -24,7 +22,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void flagcxProbeStep(Barrier &bar,
 // CTA 0 owns the first eight floats. Use new words on the second round so
 // a fast rank cannot overwrite a ticket before a late reader samples it.
 template <class Api, class Coop, class Barrier, class Split>
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 flagcxProbeIntraBarrier(Coop coop, Barrier &bar, int rank, int ranks,
                         uint64_t *local, uint64_t *peer, Split split) {
   using Atomic = typename Api::Atomic;
@@ -53,7 +51,7 @@ flagcxProbeIntraBarrier(Coop coop, Barrier &bar, int rank, int ranks,
 // returns. A blocking arrive or a deferred notification trips the MPI runner's
 // timeout.
 template <class Api, class Coop, class Barrier>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxProbeIntraArrival(Coop coop, Barrier &bar, int rank, uint64_t *localInbox,
                         uint64_t *peerInbox) {
   using Atomic = typename Api::Atomic;
@@ -84,7 +82,7 @@ flagcxProbeIntraArrival(Coop coop, Barrier &bar, int rank, uint64_t *localInbox,
 }
 
 template <class Barrier, class Split>
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+FLAGCX_DEVICE_INLINE_FUNC uint64_t *
 flagcxTestIntraProbe(const flagcxDevMem &mem, Barrier &bar, int rank, int ranks,
                      float *output, size_t count, Split split) {
   if (FLAGCX_BLOCK_IDX_X != 0 || count < 8 || ranks < 2)
@@ -98,14 +96,14 @@ flagcxTestIntraProbe(const flagcxDevMem &mem, Barrier &bar, int rank, int ranks,
 }
 
 template <class Barrier>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxTestIntraSyncProbe(const flagcxDevMem &mem, Barrier &bar, int rank,
                          int ranks, float *output, size_t count) {
   flagcxTestIntraProbe(mem, bar, rank, ranks, output, count, std::false_type{});
 }
 
 template <class Barrier>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxTestIntraSplitProbe(const flagcxDevMem &mem, Barrier &bar, int rank,
                           int ranks, float *output, size_t count) {
   auto *local = flagcxTestIntraProbe(mem, bar, rank, ranks, output, count,

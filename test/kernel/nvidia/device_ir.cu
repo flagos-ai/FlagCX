@@ -101,7 +101,7 @@ __global__ void kernelCoopGroupsS_tileSpan(int *results) {
 // Sub-kernel: lanes coop check (one complete hardware warp/wave).
 __global__ void kernelCoopGroupsS_lanes(int *results) {
   flagcxLaneMask_t laneMask = DeviceAPI::Intrin::fullMask();
-  FLAGCX_SHARED_DECORATOR int laneValues[FLAGCX_SIMT_WIDTH];
+  FLAGCX_SCRATCHPAD_MEMORY int laneValues[FLAGCX_SIMT_WIDTH];
 
   int rank = flagcxCoopThreadRankExS(FLAGCX_COOP_LANES, laneMask, 0, 0);
   int size = flagcxCoopSizeExS(FLAGCX_COOP_LANES, laneMask, 0, 0);
@@ -1552,7 +1552,7 @@ void launchKernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devCommPt
       flagcxTestHostSignalSkew());
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 flagcxUnifiedIrTestCoopActive(flagcxDevCoopKind_t coopKind) {
   if (coopKind == FLAGCX_COOP_THREAD)
     return FLAGCX_THREAD_IDX_X == 0;

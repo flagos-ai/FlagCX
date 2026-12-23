@@ -26,34 +26,34 @@ struct PlatformTraits<MetaxPlatform> {
   // ==============================================================
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
-    static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxLaneMask_t
+    fullMask() {
       return 0xffffffffffffffffull;
     }
 
 #if defined(FLAGCX_METAX_DEVICE_COMPILE)
-    static FLAGCX_DEVICE_INLINE_DECORATOR int lane() {
+    static FLAGCX_DEVICE_INLINE_FUNC int lane() {
       return static_cast<int>(FLAGCX_THREAD_IDX_X & (simtWidth - 1));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t lanemaskLt() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t lanemaskLt() {
       const unsigned id = static_cast<unsigned>(lane());
       return id == 0 ? 0ull : ((flagcxLaneMask_t{1} << id) - 1ull);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t activemask() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t activemask() {
       static_assert(sizeof(decltype(__activemask())) ==
                         sizeof(flagcxLaneMask_t),
                     "MACA active masks must include lanes 32-63");
       return static_cast<flagcxLaneMask_t>(__activemask());
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    validateMask(flagcxLaneMask_t mask) {
+    static FLAGCX_DEVICE_INLINE_FUNC void validateMask(flagcxLaneMask_t mask) {
       if ((mask & ~fullMask()) != 0)
         FLAGCX_DEVICE_TRAP();
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     syncwarp(flagcxLaneMask_t mask = fullMask()) {
       validateMask(mask);
       if ((mask & (flagcxLaneMask_t{1} << lane())) == 0)
@@ -61,13 +61,13 @@ struct PlatformTraits<MetaxPlatform> {
       __syncwarp(static_cast<unsigned long long>(mask));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR int popc(flagcxLaneMask_t x) {
+    static FLAGCX_DEVICE_INLINE_FUNC int popc(flagcxLaneMask_t x) {
       validateMask(x);
       return __popcll(static_cast<unsigned long long>(x));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void namedBarrierSync(int id,
-                                                                int nThreads) {
+    static FLAGCX_DEVICE_INLINE_FUNC void namedBarrierSync(int id,
+                                                           int nThreads) {
       (void)id;
       if (nThreads == simtWidth) {
         syncwarp();
@@ -80,7 +80,7 @@ struct PlatformTraits<MetaxPlatform> {
       }
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void spinBackoff(int iter) {
+    static FLAGCX_DEVICE_INLINE_FUNC void spinBackoff(int iter) {
       int delay = 1 << (iter < 15 ? iter : 15);
       uint64_t start = clock64();
       while (clock64() - start < (uint64_t)delay) { /* spin */
@@ -89,19 +89,19 @@ struct PlatformTraits<MetaxPlatform> {
 
     // System-level fence: ensures stores are visible across all system agents
     // (including other processes via IPC).
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceSystem() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceSystem() {
       __threadfence_system();
     }
 
     // Device-level fence: ordering within this GPU only.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceDevice() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceDevice() {
       __threadfence();
     }
 
     // Cooperative strided copy between two device-memory buffers. Cascades
     // from 16B vectors (int4) down to byte level.
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     coopCopyBytes(DstPtr dstIn, SrcPtr srcIn, size_t bytes, int rank,
                   int size) {
       void *dst = (void *)dstIn;
@@ -223,7 +223,7 @@ struct PlatformTraits<MetaxPlatform> {
   struct Atomic {
   private:
     template <flagcxDeviceScope_t Scope>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void fence() {
+    static FLAGCX_DEVICE_INLINE_FUNC void fence() {
 #if defined(FLAGCX_METAX_DEVICE_COMPILE)
       if (Scope == flagcxDeviceScopeSystem)
         Intrin::threadfenceSystem();
@@ -236,24 +236,23 @@ struct PlatformTraits<MetaxPlatform> {
 
   public:
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T load(T *ptr,
-                                                 flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr, flagcxDeviceMemoryOrder_t) {
       T value = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
       fence<Scope>();
       return value;
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    store(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
       __atomic_store_n(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchAdd(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
       T previous = __atomic_fetch_add(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -261,8 +260,8 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T fetchOr(T *ptr, const T &value,
-                                                    flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchOr(T *ptr, const T &value,
+                                               flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
       T previous = __atomic_fetch_or(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -270,8 +269,8 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    fetchAnd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T fetchAnd(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
       T previous = __atomic_fetch_and(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -279,8 +278,8 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    exchange(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T exchange(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
       T previous = __atomic_exchange_n(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -288,13 +287,13 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchSub(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
       return fetchAdd<T, Scope>(ptr, T{} - value, order);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR bool
+    static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t) {
       fence<Scope>();
@@ -310,28 +309,26 @@ struct PlatformTraits<MetaxPlatform> {
   // ==============================================================
 
   struct CoopBlock {
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return FLAGCX_BLOCK_DIM_X;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return FLAGCX_BLOCK_DIM_X; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
   };
 
   template <int N>
   struct CoopTile {
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be power of 2 and <= simtWidth");
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::lane() % N;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return N; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return (Intrin::fullMask() >> (Intrin::simtWidth - N))
              << (Intrin::lane() & -N);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       if (N > 1)
         Intrin::syncwarp(laneMask());
     }
@@ -342,33 +339,31 @@ struct PlatformTraits<MetaxPlatform> {
 
   struct CoopTileSpan {
     uint32_t t0 : 8, nTiles : 8, id : 8;
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int t0, int nTiles, int id)
         : t0(t0), nTiles(nTiles), id(id) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X - Intrin::simtWidth * t0;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       return Intrin::simtWidth * nTiles;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       Intrin::namedBarrierSync(1 + id, Intrin::simtWidth * nTiles);
     }
   };
 
   struct CoopLanes {
     flagcxLaneMask_t lmask;
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
       Intrin::validateMask(lmask);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::popc(lmask & Intrin::lanemaskLt());
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return Intrin::popc(lmask);
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { Intrin::syncwarp(lmask); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return Intrin::popc(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { Intrin::syncwarp(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
       return lmask;
     }
   };

@@ -45,6 +45,43 @@ struct PostedSignal {
 } postedSignal;
 
 static constexpr int FLAGCX_RMA_PUT_SIGNAL = 1;
+static constexpr int FLAGCX_RMA_PUT_VALUE = 2;
+
+// Run the real staging copy and iput call with a single mocked MR.
+static uint64_t targetWords[3];
+static int valuePosts;
+static flagcxResult_t postValue(int peer, int dstMrIdx, size_t dstOff,
+                                uint64_t putValue) {
+  uint64_t stagingWord = 0;
+  uintptr_t base = reinterpret_cast<uintptr_t>(&stagingWord);
+  struct Handle {
+    uintptr_t *baseVas;
+  } registration{&base};
+  auto *stagingH = &registration;
+  struct Mesh {
+    int rank;
+    void *oneSideHandles[1];
+  } mesh{0, {targetWords}};
+  auto *comm = &mesh;
+  struct MockNet {
+    flagcxResult_t iput(void *, size_t src, size_t dst, size_t bytes, int rank,
+                        int peer, void **from, void **to, void **) {
+      assert(peer == 1 && rank == 0 && src == 0 && dst == 8 && bytes == 8);
+      auto *mr = reinterpret_cast<Handle *>(from);
+      std::memcpy(reinterpret_cast<char *>(to) + dst,
+                  reinterpret_cast<char *>(mr->baseVas[rank]) + src, bytes);
+      ++valuePosts;
+      return flagcxSuccess;
+    }
+  } adaptor;
+  auto *net = &adaptor;
+  assert(dstMrIdx == 0);
+  void *sendComm = nullptr, *request = nullptr;
+  size_t stagingOffset = 0;
+  flagcxResult_t res;
+#include "put_value_post.inc"
+  return res;
+}
 static flagcxResult_t flagcxKernelProxyValidatePeer(flagcxHeteroComm *, int,
                                                     int) {
   return flagcxSuccess;
@@ -53,7 +90,11 @@ static flagcxResult_t
 flagcxKernelProxyPost(void *, flagcxHeteroComm *, int *, int peer, int op,
                       int context, size_t src, size_t dst, size_t bytes,
                       int srcMr, int dstMr, uint64_t signalOffset,
-                      uint64_t value, uint64_t, bool *posted) {
+                      uint64_t value, uint64_t putValue, bool *posted) {
+  if (op == FLAGCX_RMA_PUT_VALUE) {
+    *posted = true;
+    return postValue(peer, dstMr, dst, putValue);
+  }
   assert(op == FLAGCX_RMA_PUT_SIGNAL);
   postedSignal.peer = peer;
   postedSignal.context = context;
@@ -274,6 +315,31 @@ void testTransfersAndUnchangedPrimitives() {
   assert(flagcxKernelProxyValidateFormat(term) == flagcxSuccess);
 }
 
+void testPutValueWidth() {
+  Fixture f(0);
+  f.comm.nRanks = 2;
+  f.comm.netOneSidedReady = f.comm.netPutValueReady = 1;
+  API::Net net(f.comm, 0);
+  API::Window view{};
+  view.rawPtr = targetWords + 1;
+  view.viewSize = sizeof(uint64_t);
+  view.mrBase = reinterpret_cast<uintptr_t>(targetWords);
+  view.mrIndex = 0;
+  targetWords[0] = 11;
+  targetWords[1] = 22;
+  targetWords[2] = 33;
+  const API::Team world{2, 0, 1};
+  const auto none = flagcxDevNet_None{};
+  net.putValue(world, 1, view, 0, UINT64_MAX, none, API::CoopThread{}, none,
+               flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  assert(f.fifo[flagcxFifoIdxProduced] == 1);
+  flagcxDevCommInternal dc{};
+  dc.contextCount = 1;
+  assert(consume(f.take(), &dc, 0) == flagcxSuccess);
+  assert(valuePosts == 1 && targetWords[0] == 11 &&
+         targetWords[1] == UINT64_MAX && targetWords[2] == 33);
+}
+
 void testCapacityAndRejections() {
   int count = 0;
   size_t signalBytes = 0, counterBytes = 0;
@@ -479,6 +545,7 @@ int main() {
                 "FIFO entry must stay 24 bytes");
   testWireAndContextIsolation();
   testTransfersAndUnchangedPrimitives();
+  testPutValueWidth();
   testCapacityAndRejections();
   testProxyBarriers();
   std::printf("FIFO v1: 24-bit IDs, 36 contexts, bounds/isolation, %zu-bit "

@@ -31,7 +31,7 @@
 template <unsigned Index>
 struct flagcxMusaProxyArgument {
   template <typename First, typename... Rest>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto get(First &&, Rest &&...rest)
+  FLAGCX_DEVICE_INLINE_FUNC static auto get(First &&, Rest &&...rest)
       -> decltype(flagcxMusaProxyArgument<Index - 1>::get(
           static_cast<Rest &&>(rest)...)) {
     return flagcxMusaProxyArgument<Index - 1>::get(
@@ -42,17 +42,17 @@ struct flagcxMusaProxyArgument {
 template <>
 struct flagcxMusaProxyArgument<0> {
   template <typename First, typename... Rest>
-  FLAGCX_DEVICE_INLINE_DECORATOR static First &&get(First &&first, Rest &&...) {
+  FLAGCX_DEVICE_INLINE_FUNC static First &&get(First &&first, Rest &&...) {
     return static_cast<First &&>(first);
   }
 };
 
 template <typename Net, typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR bool flagcxMusaCompleteProxy(const Net &net,
-                                                            Coop coop);
+FLAGCX_DEVICE_INLINE_FUNC bool flagcxMusaCompleteProxy(const Net &net,
+                                                       Coop coop);
 
 template <typename Operation, typename Net, typename Coop, typename... Args>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxMusaProxyCollective(DefaultNetContext context, const Net &net, Coop coop,
                           Args &&...args) {
   // Direct local signals must follow earlier queued writes in this context.
@@ -73,8 +73,8 @@ flagcxMusaProxyCollective(DefaultNetContext context, const Net &net, Coop coop,
 template <typename Net, typename Operation, typename = void>
 struct flagcxMusaProxyOperation {
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
     return Operation::proxy(context, net, static_cast<Args &&>(args)...);
@@ -85,8 +85,8 @@ template <typename Net, typename Operation>
 struct flagcxMusaProxyOperation<Net, Operation,
                                 flagcxCommVoidT<typename Net::PutOp>> {
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
     // A non-negative tag is the Coop index. Resets and the remaining
@@ -105,7 +105,7 @@ struct flagcxMusaProxyOperation<Net, Operation,
 
 private:
   template <int Index, typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(std::integral_constant<int, Index>, DefaultNetContext context,
            const Net &net, Args &&...args) {
     auto coop = flagcxMusaProxyArgument<Index>::get(args...);
@@ -114,7 +114,7 @@ private:
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   dispatch(std::integral_constant<int, -1>, DefaultNetContext context,
            const Net &net, Args &&...args) {
     if (!flagcxMusaCompleteProxy(
@@ -125,7 +125,7 @@ private:
   }
 
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
+  FLAGCX_DEVICE_INLINE_FUNC static auto
   dispatch(std::integral_constant<int, -2>, DefaultNetContext context,
            const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
@@ -140,8 +140,8 @@ private:
 template <>
 struct DefaultNetDispatch<MusaPlatform> : DefaultNetDispatchBase<MusaPlatform> {
   template <typename Operation, typename Net, typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
     if (context.useGda)
@@ -155,8 +155,8 @@ struct DefaultNetDispatch<MusaPlatform> : DefaultNetDispatchBase<MusaPlatform> {
 };
 
 template <typename Net, typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR bool flagcxMusaCompleteProxy(const Net &net,
-                                                            Coop coop) {
+FLAGCX_DEVICE_INLINE_FUNC bool flagcxMusaCompleteProxy(const Net &net,
+                                                       Coop coop) {
   using Provider = CommTraits<DefaultBackend<MusaPlatform>>::ProxyProvider;
   using Atomic = PlatformTraits<MusaPlatform>::Atomic;
   coop.sync();

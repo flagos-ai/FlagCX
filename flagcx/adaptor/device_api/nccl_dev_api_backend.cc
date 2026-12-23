@@ -8,6 +8,7 @@
 #include "adaptor.h"
 #include "dev_api_backend.h"
 #include "device_api/flagcx_device.h"
+#include "vendor_dev_mem.h"
 
 #include <cstddef>
 
@@ -42,6 +43,10 @@ ncclDevApiCommCreate(flagcxComm_t comm,
   }
 
   devComm->devComm = innerDevComm;
+  // The native GIN allocation uses these limits. Keep them in the existing
+  // wrapper fields so IR can validate both actions before copying data.
+  devComm->signalCount = reqs->interSignalCount;
+  devComm->counterCount = reqs->interCounterCount;
 
   // Populate inter-node peer info so kernels know to use GIN transport path.
   // Derive from uniform node layout: nNodes = nranks / localRanks.
@@ -71,48 +76,6 @@ static flagcxResult_t ncclDevApiCommDestroy(flagcxComm_t comm,
         return result;
       devComm->devComm = nullptr;
     }
-  }
-  return flagcxSuccess;
-}
-
-static flagcxResult_t ncclDevApiMemCreate(flagcxComm_t comm, void *buff,
-                                          size_t size, flagcxWindow_t win,
-                                          flagcxDevMem_t devMem) {
-  (void)buff;
-  (void)size;
-
-  // On Vendor path, we only need the ncclWindow_t from the vendor window.
-  // No IPC peer pointers needed — NCCL GIN handles all transport.
-  if (comm != nullptr) {
-    devMem->intraRank = comm->localRank;
-  }
-
-  if (win != nullptr && !win->isSymmetricDefault && win->vendorBase) {
-    devMem->hasWindow = true;
-    devMem->isSymmetric = (win->winFlags & FLAGCX_WIN_SYMMETRIC) != 0;
-    devMem->winHandle = (void *)win;
-  }
-
-  // Allocate and populate kernel Window (wraps ncclWindow_t)
-  auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
-  if (kWin == nullptr) {
-    return flagcxSystemError;
-  }
-  kWin->populateFromHost(win, devMem->rawPtr, devMem->intraRank,
-                         devMem->mrIndex, devMem->mrBase, devMem->ipcIndex,
-                         nullptr);
-  devMem->window = kWin;
-  devMem->hasWindow = kWin->hasAccess();
-
-  return flagcxSuccess;
-}
-
-static flagcxResult_t ncclDevApiMemDestroy(flagcxComm_t comm,
-                                           flagcxDevMem_t devMem) {
-  (void)comm;
-  if (devMem != nullptr && devMem->window != nullptr) {
-    delete static_cast<typename DeviceAPI::Window *>(devMem->window);
-    devMem->window = nullptr;
   }
   return flagcxSuccess;
 }
@@ -279,8 +242,8 @@ static struct flagcxDevApiBackend ncclBackend = {
     .name = "nccl",
     .devCommCreate = ncclDevApiCommCreate,
     .devCommDestroy = ncclDevApiCommDestroy,
-    .devMemCreate = ncclDevApiMemCreate,
-    .devMemDestroy = ncclDevApiMemDestroy,
+    .devMemCreate = flagcxVendorDevMemCreate,
+    .devMemDestroy = flagcxVendorDevMemDestroy,
     .devCommGetDevicePtr = ncclDevApiCommGetDevicePtr,
     .devCommFreeDevicePtr = ncclDevApiCommFreeDevicePtr,
     .devMemGetDevicePtr = ncclDevApiMemGetDevicePtr,

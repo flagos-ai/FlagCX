@@ -132,6 +132,9 @@ struct flagcxComm {
   int localRank;        // intra-node rank index (computed from hostHash)
   int localRanks;       // number of ranks on this node
   int *localRankToRank; // mapping: local index -> global rank
+  // Global host layout, computed once from the bootstrap host hashes.
+  bool hasNonContiguousRanks;
+  bool hasUnequalNodeSizes; // Only meaningful for contiguous layouts.
   flagcxInnerComm_t hostComm;
   // Grouped receive destinations and outstanding copy drains pin this owner.
   size_t hostPendingCopies;

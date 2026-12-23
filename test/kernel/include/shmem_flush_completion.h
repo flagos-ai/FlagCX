@@ -4,7 +4,7 @@
 
 // A single word is the entire transfer. A head/tail sample of a larger
 // payload would not establish completion of the intervening bytes.
-static FLAGCX_DEVICE_INLINE_DECORATOR void
+static FLAGCX_DEVICE_INLINE_FUNC void
 checkShmemFlushWord(const ShmemFlushArgs &a) {
   if (!a.comm || !a.dst || !a.src) {
     *a.result = FlushInvalid;
@@ -26,8 +26,8 @@ checkShmemFlushWord(const ShmemFlushArgs &a) {
 #if defined(USE_ASCEND_ADAPTOR)
   // The regular ACLSHMEM Put drains internally. Submit only its NBI step
   // and use the read-only GM mapping for both observations.
-  auto *out = (FLAGCX_ACLSHMEM_GM uint32_t *)dst._winBase.symBase;
-  auto *in = (FLAGCX_ACLSHMEM_GM uint32_t *)src._winBase.rawPtr;
+  auto *out = (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)dst._winBase.symBase;
+  auto *in = (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)src._winBase.rawPtr;
   auto *remote = aclshmemPeerWord(out, a.peer);
   const uint32_t marker = aclshmemGmLoad32(in);
   aclshmemPutMemNbi(out, in, sizeof(marker), a.peer);

@@ -4,7 +4,7 @@
 #include "device_utils.h"
 #include "uni_runner_gemm.h"
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxBasicGemmDevice(uint64_t a, uint64_t b, uint64_t c, uint64_t m,
                       uint64_t n, uint64_t k, uint64_t lda, uint64_t ldb,
                       uint64_t ldc, uint64_t nthreads, uint64_t accumulate,

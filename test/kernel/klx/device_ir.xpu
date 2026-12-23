@@ -181,12 +181,12 @@ __global__ void kernelDevBarrierArriveWaitUnifiedS(const flagcxDevComm *gComm,
   const uint32_t index = selected < 0 ? cluster_id() : selected;
   FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
 
-  flagcxDevIntraBarrierArrive(&comm, index, contextId, FLAGCX_COOP_BLOCK,
-                              flagcxDeviceMemoryOrderRelease,
-                              flagcxDeviceScopeSystem);
-  flagcxDevIntraBarrierWait(&comm, index, contextId, FLAGCX_COOP_BLOCK,
-                            flagcxDeviceMemoryOrderAcquire,
-                            flagcxDeviceScopeSystem);
+  flagcxDevBarrierArrive(&comm, FLAGCX_TEAM_INTRA, index, contextId,
+                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelease,
+                         flagcxDeviceScopeSystem);
+  flagcxDevBarrierWait(&comm, FLAGCX_TEAM_INTRA, index, contextId,
+                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire,
+                       flagcxDeviceScopeSystem);
 
   if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
     result[index] = 1;

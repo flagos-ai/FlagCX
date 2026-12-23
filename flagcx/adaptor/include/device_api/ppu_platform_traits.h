@@ -37,12 +37,14 @@ struct PlatformTraits<PpuPlatform> {
   // ==============================================================
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
-    static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxLaneMask_t
+    fullMask() {
       return 0xffffffffull;
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
-    shuffle(flagcxLaneMask_t mask, uint32_t word, int sourceLane) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t shuffle(flagcxLaneMask_t mask,
+                                                      uint32_t word,
+                                                      int sourceLane) {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
       validateMask(mask);
       return __shfl_sync(static_cast<uint32_t>(mask), word, sourceLane);
@@ -55,41 +57,40 @@ struct PlatformTraits<PpuPlatform> {
     }
 
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
-    static FLAGCX_DEVICE_INLINE_DECORATOR int lane() {
+    static FLAGCX_DEVICE_INLINE_FUNC int lane() {
       return static_cast<int>(__ppu_read_laneid());
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t lanemaskLt() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t lanemaskLt() {
       return static_cast<flagcxLaneMask_t>(__ppu_read_lanemask_lt());
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t activemask() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t activemask() {
       return static_cast<flagcxLaneMask_t>(__activemask());
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    validateMask(flagcxLaneMask_t mask) {
+    static FLAGCX_DEVICE_INLINE_FUNC void validateMask(flagcxLaneMask_t mask) {
       if ((mask & ~fullMask()) != 0)
         FLAGCX_DEVICE_TRAP();
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     syncwarp(flagcxLaneMask_t mask = fullMask()) {
       validateMask(mask);
       __syncwarp(static_cast<uint32_t>(mask));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR int popc(flagcxLaneMask_t x) {
+    static FLAGCX_DEVICE_INLINE_FUNC int popc(flagcxLaneMask_t x) {
       validateMask(x);
       return __popc(static_cast<uint32_t>(x));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void namedBarrierSync(int id,
-                                                                int nThreads) {
+    static FLAGCX_DEVICE_INLINE_FUNC void namedBarrierSync(int id,
+                                                           int nThreads) {
       __barrier_sync_count(id, nThreads);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void spinBackoff(int iter) {
+    static FLAGCX_DEVICE_INLINE_FUNC void spinBackoff(int iter) {
       const uint64_t delay = uint64_t{1} << (iter < 10 ? iter : 10);
       const uint64_t start = clock64();
       while (clock64() - start < delay) {
@@ -98,13 +99,13 @@ struct PlatformTraits<PpuPlatform> {
 
     // System-level fence: ensures stores are visible across all system agents
     // (including other processes via IPC). Uses the HGGC system fence.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceSystem() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceSystem() {
       __threadfence_system();
     }
 
     // Device-level fence: ordering within this GPU only. Uses the HGGC device
     // fence.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceDevice() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceDevice() {
       __threadfence();
     }
 
@@ -113,7 +114,7 @@ struct PlatformTraits<PpuPlatform> {
     // Cascades from 16B vectors (int4) down to byte level. Ordering is supplied
     // by the caller's scoped fence/atomic operations, not by the copy width.
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     copyBytesStridedImpl(DstPtr dstIn, SrcPtr srcIn, size_t bytes, int rank,
                          int size) {
       void *dst = (void *)dstIn;
@@ -179,7 +180,7 @@ struct PlatformTraits<PpuPlatform> {
 
     template <typename DstPtr, typename SrcPtr>
     FLAGCX_DEVICE_API_DEPRECATED("use CoopOps::copy for cooperative copies")
-    static FLAGCX_DEVICE_INLINE_DECORATOR
+    static FLAGCX_DEVICE_INLINE_FUNC
         void coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank,
                            int size) {
       copyBytesStridedImpl(dst, src, bytes, rank, size);
@@ -188,8 +189,8 @@ struct PlatformTraits<PpuPlatform> {
     // One issuing thread copies the entire byte range.  coopCopyBytes above
     // retains its legacy rank/size partitioning and tail behavior.
     template <typename DstPtr, typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void copyBytes(DstPtr dst, SrcPtr src,
-                                                         size_t bytes) {
+    static FLAGCX_DEVICE_INLINE_FUNC void copyBytes(DstPtr dst, SrcPtr src,
+                                                    size_t bytes) {
       copyBytesStridedImpl(dst, src, bytes, 0, 1);
     }
 
@@ -258,7 +259,7 @@ struct PlatformTraits<PpuPlatform> {
                   flagcxDeviceMemoryAccessKindNormal,
               flagcxDeviceLoadIntent_t Intent = flagcxDeviceLoadIntentOrdinary,
               flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T load(const T *src) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(const T *src) {
       static_assert(std::is_trivially_copyable<T>::value,
                     "PPU load requires a trivially copyable value");
       static_assert(Space >= flagcxDeviceMemoryLocal &&
@@ -282,7 +283,7 @@ struct PlatformTraits<PpuPlatform> {
               flagcxDeviceMemoryAccessKind_t Kind =
                   flagcxDeviceMemoryAccessKindNormal,
               flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(T *dst, T value) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(T *dst, T value) {
       static_assert(std::is_trivially_copyable<T>::value,
                     "PPU store requires a trivially copyable value");
       static_assert(Space >= flagcxDeviceMemoryLocal &&
@@ -312,7 +313,7 @@ struct PlatformTraits<PpuPlatform> {
         flagcxDeviceLoadIntent_t SrcIntent = flagcxDeviceLoadIntentOrdinary,
         flagcxDeviceCacheHint_t SrcCacheHint = flagcxDeviceCacheHintNone,
         flagcxDeviceCacheHint_t DstCacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void copy(T *dst, const T *src) {
+    static FLAGCX_DEVICE_INLINE_FUNC void copy(T *dst, const T *src) {
       T value = load<T, SrcShape, SrcSpace, SrcOrder, SrcScope, SrcKind,
                      SrcIntent, SrcCacheHint>(src);
       store<T, DstShape, DstSpace, DstOrder, DstScope, DstKind, DstCacheHint>(
@@ -320,7 +321,7 @@ struct PlatformTraits<PpuPlatform> {
     }
 
     template <typename T>
-    static FLAGCX_HOST_DEVICE_INLINE T byteSwap(T value) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC T byteSwap(T value) {
       static_assert(std::is_integral<T>::value && std::is_unsigned<T>::value &&
                         !std::is_same<T, bool>::value &&
                         (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 ||
@@ -336,8 +337,8 @@ struct PlatformTraits<PpuPlatform> {
 
     template <typename T,
               flagcxDeviceFunnelShiftMode_t Mode = flagcxDeviceFunnelShiftWrap>
-    static FLAGCX_HOST_DEVICE_INLINE T funnelShiftRight(T lo, T hi,
-                                                        unsigned shift) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC T funnelShiftRight(T lo, T hi,
+                                                             unsigned shift) {
       static_assert(std::is_integral<T>::value && std::is_unsigned<T>::value &&
                         (sizeof(T) == 4 || sizeof(T) == 8),
                     "funnelShiftRight requires an unsigned 32/64-bit integer");
@@ -362,47 +363,47 @@ struct PlatformTraits<PpuPlatform> {
   struct Atomic {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    load(T *ptr, flagcxDeviceMemoryOrder_t order) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.load(toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       ref_t{*ptr}.store(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_add(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_sub(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchOr(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       return fetchBitwise<T, Scope, true>(ptr, val, order);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       return fetchBitwise<T, Scope, false>(ptr, val, order);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchMax(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
       static_assert(std::is_integral<T>::value &&
                         !std::is_same<T, bool>::value &&
@@ -424,14 +425,14 @@ struct PlatformTraits<PpuPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.exchange(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR bool
+    static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
@@ -441,7 +442,7 @@ struct PlatformTraits<PpuPlatform> {
 
   private:
     template <typename T, flagcxDeviceScope_t Scope, bool IsOr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchBitwise(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
       static_assert(std::is_integral<T>::value &&
                         (sizeof(T) == 4 || sizeof(T) == 8),
@@ -455,7 +456,7 @@ struct PlatformTraits<PpuPlatform> {
     }
 
     template <bool IsOr, typename Ref, typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T bitwiseImpl(
+    static FLAGCX_DEVICE_INLINE_FUNC T bitwiseImpl(
         Ref &ref, T val, hggc::memory_order nativeOrder, std::true_type) {
       // Native bitwise RMWs are not available on every PPU system-memory
       // path. Use scoped CAS, including for mapped host memory. A successful
@@ -470,13 +471,13 @@ struct PlatformTraits<PpuPlatform> {
     }
 
     template <bool IsOr, typename Ref, typename T>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T bitwiseImpl(
+    static FLAGCX_DEVICE_INLINE_FUNC T bitwiseImpl(
         Ref &ref, T val, hggc::memory_order nativeOrder, std::false_type) {
       return IsOr ? ref.fetch_or(val, nativeOrder)
                   : ref.fetch_and(val, nativeOrder);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR hggc::memory_order
+    static FLAGCX_DEVICE_INLINE_FUNC hggc::memory_order
     toOrder(flagcxDeviceMemoryOrder_t o) {
       switch (o) {
         case flagcxDeviceMemoryOrderRelaxed:
@@ -497,12 +498,12 @@ struct PlatformTraits<PpuPlatform> {
 
   public:
     // Conversion helpers for callers that pass native HGGC enums.
-    static FLAGCX_DEVICE_INLINE_DECORATOR hggc::memory_order
+    static FLAGCX_DEVICE_INLINE_FUNC hggc::memory_order
     toNativeOrder(flagcxDeviceMemoryOrder_t o) {
       return toOrder(o);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR hggc::thread_scope
+    static FLAGCX_DEVICE_INLINE_FUNC hggc::thread_scope
     toNativeScope(flagcxDeviceScope_t s) {
       switch (s) {
         case flagcxDeviceScopeSystem:
@@ -588,28 +589,26 @@ struct PlatformTraits<PpuPlatform> {
   // ==============================================================
 
   struct CoopBlock {
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return FLAGCX_BLOCK_DIM_X;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return FLAGCX_BLOCK_DIM_X; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
   };
 
   template <int N>
   struct CoopTile {
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be power of 2 and <= simtWidth");
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::lane() % N;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return N; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return (Intrin::fullMask() >> (Intrin::simtWidth - N))
              << (Intrin::lane() & -N);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       if (N > 1)
         Intrin::syncwarp(laneMask());
     }
@@ -620,37 +619,35 @@ struct PlatformTraits<PpuPlatform> {
 
   struct CoopTileSpan {
     uint32_t t0 : 8, nTiles : 8, id : 8;
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int t0, int nTiles, int id)
         : t0(t0), nTiles(nTiles), id(platformSpanId<Intrin>(t0, nTiles, id)) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X - Intrin::simtWidth * t0;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       return Intrin::simtWidth * nTiles;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       Intrin::namedBarrierSync(1 + id, Intrin::simtWidth * nTiles);
     }
   };
 
   struct CoopLanes {
     flagcxLaneMask_t lmask;
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
       platformValidateLanes<Intrin>(lmask);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::popc(lmask & Intrin::lanemaskLt());
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return Intrin::popc(lmask);
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { Intrin::syncwarp(lmask); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return Intrin::popc(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { Intrin::syncwarp(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return lmask;
     }
     FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
       return laneMask();
     }
   };
@@ -659,29 +656,29 @@ struct PlatformTraits<PpuPlatform> {
   // relocation and indirect calls. Resolve rank/size on the calling thread,
   // as the concrete groups do, rather than caching the constructor's rank.
   struct CoopAny {
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny()
+    FLAGCX_DEVICE_INLINE_FUNC CoopAny()
         : kind_(Thread), groupSize_(1), mask_(0), firstTile_(0), barrierId_(0) {
     }
     CoopAny(CoopAny const &) = default;
     CoopAny &operator=(CoopAny const &) = default;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopBlock)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopBlock)
         : kind_(Block), groupSize_(0), mask_(0), firstTile_(0), barrierId_(0) {}
 
     template <int N>
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopTile<N>)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopTile<N>)
         : kind_(N == 1 ? Thread : Tile), groupSize_(N), mask_(0), firstTile_(0),
           barrierId_(0) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopTileSpan group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopTileSpan group)
         : kind_(TileSpan), groupSize_(Intrin::simtWidth * group.nTiles),
           mask_(0), firstTile_(group.t0), barrierId_(1 + group.id) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopLanes group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopLanes group)
         : kind_(Lanes), groupSize_(0), mask_(group.laneMask()), firstTile_(0),
           barrierId_(0) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       switch (kind_) {
         case Thread:
           return 0;
@@ -698,7 +695,7 @@ struct PlatformTraits<PpuPlatform> {
       return 0;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       switch (kind_) {
         case Thread:
           return 1;
@@ -714,7 +711,7 @@ struct PlatformTraits<PpuPlatform> {
       return 0;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       switch (kind_) {
         case Thread:
           return;
@@ -764,19 +761,19 @@ static_assert(sizeof(PlatformTraits<PpuPlatform>::CoopAny) ==
 // explicitly for nanosecond conversion; never interpret PPU ticks as ns.
 struct PlatformTraits<PpuPlatform>::Clock {
   using tick_t = uint64_t;
-  static FLAGCX_DEVICE_INLINE_DECORATOR tick_t now() {
+  static FLAGCX_DEVICE_INLINE_FUNC tick_t now() {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
     return clock64();
 #else
     FLAGCX_DEVICE_TRAP();
 #endif
   }
-  static FLAGCX_HOST_DEVICE_INLINE tick_t elapsedTicks(tick_t start,
-                                                       tick_t end) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC tick_t elapsedTicks(tick_t start,
+                                                            tick_t end) {
     return end - start;
   }
-  static FLAGCX_HOST_DEVICE_INLINE tick_t elapsedNs(tick_t start, tick_t end,
-                                                    uint32_t clockRateKHz) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC tick_t
+  elapsedNs(tick_t start, tick_t end, uint32_t clockRateKHz) {
     if (clockRateKHz == 0)
       FLAGCX_DEVICE_TRAP();
     const tick_t ticks = elapsedTicks(start, end);
@@ -809,7 +806,7 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
       flagcxDeviceLoadIntent_t Intent = flagcxDeviceLoadIntentOrdinary,
       flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone,
       typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T load(Coop coop, const T *src) {
+  static FLAGCX_DEVICE_INLINE_FUNC T load(Coop coop, const T *src) {
     (void)coop;
     return Platform::Intrin::template load<T, Shape, Space, Order, Scope, Kind,
                                            Intent, CacheHint>(src);
@@ -822,7 +819,7 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
       flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
       flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone,
       typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void store(Coop coop, T *dst, T value) {
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Coop coop, T *dst, T value) {
     (void)coop;
     Platform::Intrin::template store<T, Shape, Space, Order, Scope, Kind,
                                      CacheHint>(dst, value);
@@ -844,8 +841,8 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
             flagcxDeviceCacheHint_t SrcCacheHint = flagcxDeviceCacheHintNone,
             flagcxDeviceCacheHint_t DstCacheHint = flagcxDeviceCacheHintNone,
             typename Coop, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, T *dst,
-                                                  const T *src, Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, T *dst, const T *src,
+                                             Count count) {
     static_assert(std::is_integral<Count>::value, "count must be integral");
     static_assert((SrcSpace != flagcxDeviceMemoryLocal &&
                    DstSpace != flagcxDeviceMemoryLocal) ||
@@ -872,8 +869,8 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
   // Preserve the existing arbitrary-size byte-copy form for callers that do
   // not select an operand shape. Typed copies use Intrin::copy above.
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
-                                                  SrcPtr src, Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, DstPtr dst, SrcPtr src,
+                                             Count count) {
     static_assert(std::is_pointer<DstPtr>::value &&
                       std::is_pointer<SrcPtr>::value,
                   "copy requires typed source and destination pointers");
@@ -903,20 +900,19 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
   }
 
   template <typename Coop, typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(Coop coop, T value,
-                                                    int root) {
+  static FLAGCX_DEVICE_INLINE_FUNC T broadcast(Coop coop, T value, int root) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "broadcast supports trivially copyable values up to 8 bytes");
     return PlatformCoopOps<Platform::Intrin>::broadcast(&coop, value, root);
   }
 
   template <typename Coop, typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop coop, T value, RedOp op) {
+  static FLAGCX_DEVICE_INLINE_FUNC T reduce(Coop coop, T value, RedOp op) {
     return PlatformCoopOps<Platform::Intrin>::reduce(&coop, value, op);
   }
 
   template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   fence(Coop coop, flagcxDeviceMemoryOrder_t order, flagcxDeviceScope_t scope) {
     (void)coop;
     if (scope < flagcxDeviceScopeSystem || scope > flagcxDeviceScopeThread)
@@ -953,17 +949,16 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count,
             flagcxDeviceMemorySpace_t DstSpace = flagcxDeviceMemoryGlobal,
             flagcxDeviceMemorySpace_t SrcSpace = flagcxDeviceMemoryScratchpad>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copyAsync(Coop, AsyncCopyBatch &,
-                                                       DstPtr, SrcPtr, Count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copyAsync(Coop, AsyncCopyBatch &,
+                                                  DstPtr, SrcPtr, Count) {
     static_assert(sizeof(Coop) == 0, "PPU asynchronous copy is not supported");
   }
   template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void commitAsync(Coop,
-                                                         AsyncCopyBatch &) {
+  static FLAGCX_DEVICE_INLINE_FUNC void commitAsync(Coop, AsyncCopyBatch &) {
     static_assert(sizeof(Coop) == 0, "PPU asynchronous copy is not supported");
   }
   template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void waitAsync(Coop, AsyncCopyBatch &) {
+  static FLAGCX_DEVICE_INLINE_FUNC void waitAsync(Coop, AsyncCopyBatch &) {
     static_assert(sizeof(Coop) == 0, "PPU asynchronous copy is not supported");
   }
   template <
@@ -971,12 +966,12 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
       flagcxDeviceMemorySpace_t Space = flagcxDeviceMemoryGlobal,
       flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
       flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem, typename Order>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void storeAsync(Coop, Ptr, T, Order) {
+  static FLAGCX_DEVICE_INLINE_FUNC void storeAsync(Coop, Ptr, T, Order) {
     static_assert(sizeof(Coop) == 0, "PPU asynchronous store is not supported");
   }
 
 private:
-  static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
+  static FLAGCX_DEVICE_INLINE_FUNC void reject() {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
     FLAGCX_DEVICE_TRAP();
 #else
@@ -985,13 +980,14 @@ private:
   }
 
   template <typename Count>
-  static FLAGCX_HOST_DEVICE_INLINE bool negativeCount(Count count,
-                                                      std::true_type) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC bool negativeCount(Count count,
+                                                           std::true_type) {
     return count < 0;
   }
 
   template <typename Count>
-  static FLAGCX_HOST_DEVICE_INLINE bool negativeCount(Count, std::false_type) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC bool negativeCount(Count,
+                                                           std::false_type) {
     return false;
   }
 };

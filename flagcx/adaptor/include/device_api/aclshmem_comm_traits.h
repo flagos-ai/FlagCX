@@ -39,12 +39,6 @@
 #include "host/data_plane/shmem_host_p2p_sync.h"
 #endif
 
-#if defined(__CCE_IS_AICORE__)
-#define FLAGCX_ACLSHMEM_GM __gm__
-#else
-#define FLAGCX_ACLSHMEM_GM
-#endif
-
 struct AclshmemBackend {};
 
 // ---- FFTS base address ----
@@ -55,7 +49,7 @@ struct AclshmemBackend {};
 // (rtGetC2cCtrlAddr, cached by aclshmem init), so the launcher reads it and
 // the kernel installs it - the same two-step util_get/util_set the vendor's
 // own on-stream barrier kernel uses.
-FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemSetFftsConfig(uint64_t config) {
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemSetFftsConfig(uint64_t config) {
 #if defined(__CCE_IS_AICORE__)
   util_set_ffts_config(config);
   // The vendor puts the same barrier between the FFTS config write and the
@@ -72,7 +66,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemSetFftsConfig(uint64_t config) {
 // Index of the calling block; putValue staging is private per block. Only
 // the aicore pass executes this body (the host passes never run putValue
 // and the kernel's own get_block_idx() does not exist there).
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t aclshmemCallerBlock() {
+FLAGCX_DEVICE_INLINE_FUNC uint32_t aclshmemCallerBlock() {
 #if defined(__CCE_IS_AICORE__)
   return (uint32_t)get_block_idx();
 #else
@@ -80,7 +74,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR uint32_t aclshmemCallerBlock() {
 #endif
 }
 
-// Deliberately not FLAGCX_DEVICE_INLINE_DECORATOR: that expands to
+// Deliberately not FLAGCX_DEVICE_INLINE_FUNC: that expands to
 // "[aicore] inline" on BOTH bisheng passes, and a host launcher cannot call
 // an aicore function - the first cut of this helper failed exactly there.
 inline uint64_t aclshmemHostFftsConfig() {
@@ -92,16 +86,16 @@ inline uint64_t aclshmemHostFftsConfig() {
 }
 
 // ---- The measured 32-bit ordered channel (see CceAtomic for the record) ----
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
-aclshmemGmLoad32(const FLAGCX_ACLSHMEM_GM volatile uint32_t *p) {
+FLAGCX_DEVICE_INLINE_FUNC uint32_t
+aclshmemGmLoad32(const FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p) {
 #if defined(__CCE_IS_AICORE__)
   asc_dcci_entire_all();
 #endif
   return *p;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-aclshmemGmStore32(FLAGCX_ACLSHMEM_GM volatile uint32_t *p, uint32_t v) {
+FLAGCX_DEVICE_INLINE_FUNC void
+aclshmemGmStore32(FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p, uint32_t v) {
   *p = v;
 #if defined(__CCE_IS_AICORE__)
   asc_dcci_entire_out();
@@ -112,8 +106,8 @@ aclshmemGmStore32(FLAGCX_ACLSHMEM_GM volatile uint32_t *p, uint32_t v) {
 // exactly the bytes the call transferred, because a wider word can end past
 // the destination's allocation and needs an alignment the caller's offset
 // does not guarantee (MC952 review P2).
-FLAGCX_DEVICE_INLINE_DECORATOR uint8_t
-aclshmemGmLoad8(const FLAGCX_ACLSHMEM_GM volatile uint8_t *p) {
+FLAGCX_DEVICE_INLINE_FUNC uint8_t
+aclshmemGmLoad8(const FLAGCX_DEVICE_GLOBAL_PTR volatile uint8_t *p) {
 #if defined(__CCE_IS_AICORE__)
   asc_dcci_entire_all();
 #endif
@@ -128,14 +122,13 @@ aclshmemGmLoad8(const FLAGCX_ACLSHMEM_GM volatile uint8_t *p) {
 // truncated (MC952 review P2).  There is no runtime trap on this pass
 // (device_utils.h trap note), so a rejected value is a contract violation:
 // the project's noreturn marker is the loudest spelling available.
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
-aclshmemCompletionValue(uint64_t value) {
+FLAGCX_DEVICE_INLINE_FUNC uint32_t aclshmemCompletionValue(uint64_t value) {
   if (value > 0xffffffffull)
     FLAGCX_DEVICE_TRAP();
   return (uint32_t)value;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemRequireCompletionBits(int bits) {
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemRequireCompletionBits(int bits) {
   if (bits != 32)
     FLAGCX_DEVICE_TRAP();
 }
@@ -146,7 +139,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemRequireCompletionBits(int bits) {
 // treats a peer still at UINT32_MAX as ahead of generation 0 and releases
 // early (MC952 review P2).  The wrap cases are pinned at compile time so a
 // later edit cannot quietly reintroduce the numeric ordering.
-FLAGCX_DEVICE_INLINE_DECORATOR constexpr bool
+FLAGCX_DEVICE_INLINE_FUNC constexpr bool
 aclshmemCompletionBefore(uint32_t current, uint32_t target) {
   return (int)(current - target) < 0;
 }
@@ -167,9 +160,9 @@ static_assert(!aclshmemCompletionBefore(7u, 7u),
 // inside the signed 32-bit range the entry was measured with.
 static constexpr size_t FLAGCX_ACLSHMEM_CHUNK_BYTES = (size_t)0x40000000u;
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-aclshmemPutMemNbi(FLAGCX_ACLSHMEM_GM void *dst, FLAGCX_ACLSHMEM_GM void *src,
-                  size_t bytes, int pe) {
+FLAGCX_DEVICE_INLINE_FUNC void
+aclshmemPutMemNbi(FLAGCX_DEVICE_GLOBAL_PTR void *dst,
+                  FLAGCX_DEVICE_GLOBAL_PTR void *src, size_t bytes, int pe) {
 #if defined(__CCE_IS_AICORE__)
   // A source this core just stored to GM has to be retired before the
   // engine reads it back. The first transfer of a kernel otherwise copies
@@ -181,8 +174,8 @@ aclshmemPutMemNbi(FLAGCX_ACLSHMEM_GM void *dst, FLAGCX_ACLSHMEM_GM void *src,
   const size_t chunk = FLAGCX_ACLSHMEM_CHUNK_BYTES;
   while (bytes > chunk) {
     aclshmem_putmem_nbi(dst, src, (uint32_t)chunk, (int32_t)pe);
-    dst = (FLAGCX_ACLSHMEM_GM char *)dst + chunk;
-    src = (FLAGCX_ACLSHMEM_GM char *)src + chunk;
+    dst = (FLAGCX_DEVICE_GLOBAL_PTR char *)dst + chunk;
+    src = (FLAGCX_DEVICE_GLOBAL_PTR char *)src + chunk;
     bytes -= chunk;
   }
   aclshmem_putmem_nbi(dst, src, (uint32_t)bytes, (int32_t)pe);
@@ -194,11 +187,11 @@ aclshmemPutMemNbi(FLAGCX_ACLSHMEM_GM void *dst, FLAGCX_ACLSHMEM_GM void *src,
 #endif
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemQuiet();
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemQuiet();
 
-FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemGetMem(FLAGCX_ACLSHMEM_GM void *dst,
-                                                   FLAGCX_ACLSHMEM_GM void *src,
-                                                   size_t bytes, int pe) {
+FLAGCX_DEVICE_INLINE_FUNC void
+aclshmemGetMem(FLAGCX_DEVICE_GLOBAL_PTR void *dst,
+               FLAGCX_DEVICE_GLOBAL_PTR void *src, size_t bytes, int pe) {
 #if defined(__CCE_IS_AICORE__)
   // Same bounded vendor length as the put entry: chunks land in disjoint
   // local ranges, so they issue back to back and the drain below covers
@@ -206,8 +199,8 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemGetMem(FLAGCX_ACLSHMEM_GM void *dst,
   const size_t chunk = FLAGCX_ACLSHMEM_CHUNK_BYTES;
   while (bytes > chunk) {
     aclshmem_getmem(dst, src, (uint32_t)chunk, (int32_t)pe);
-    dst = (FLAGCX_ACLSHMEM_GM char *)dst + chunk;
-    src = (FLAGCX_ACLSHMEM_GM char *)src + chunk;
+    dst = (FLAGCX_DEVICE_GLOBAL_PTR char *)dst + chunk;
+    src = (FLAGCX_DEVICE_GLOBAL_PTR char *)src + chunk;
     bytes -= chunk;
   }
   aclshmem_getmem(dst, src, (uint32_t)bytes, (int32_t)pe);
@@ -224,7 +217,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemGetMem(FLAGCX_ACLSHMEM_GM void *dst,
 #endif
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemQuiet() {
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemQuiet() {
 #if defined(__CCE_IS_AICORE__)
   aclshmem_quiet();
   // mte_put_nbi deliberately skips the MTE3 wait on its last (only, for the
@@ -235,7 +228,8 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemQuiet() {
   // puts never failed because their loop carries an explicit MTE3_MTE2
   // wait. Close the vendor's own event pair with the same sync id so quiet
   // returns only after the outstanding ub2gm has completed.
-  FLAGCX_ACLSHMEM_GM aclshmem_device_host_state_t *st = aclshmemi_get_state();
+  FLAGCX_DEVICE_GLOBAL_PTR aclshmem_device_host_state_t *st =
+      aclshmemi_get_state();
   AscendC::TEventID mteSyncId = (AscendC::TEventID)st->mte_config.sync_id;
   AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mteSyncId);
   AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mteSyncId);
@@ -248,11 +242,11 @@ FLAGCX_DEVICE_INLINE_DECORATOR void aclshmemQuiet() {
 // here. Templated only so a caller can index the element type it stored;
 // the translation is the same aclshmem_ptr for every type.
 template <typename T>
-FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile T *
-aclshmemPeerWord(FLAGCX_ACLSHMEM_GM T *local, int pe) {
+FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile T *
+aclshmemPeerWord(FLAGCX_DEVICE_GLOBAL_PTR T *local, int pe) {
 #if defined(__CCE_IS_AICORE__)
-  return (FLAGCX_ACLSHMEM_GM volatile T *)aclshmem_ptr(
-      (FLAGCX_ACLSHMEM_GM void *)local, pe);
+  return (FLAGCX_DEVICE_GLOBAL_PTR volatile T *)aclshmem_ptr(
+      (FLAGCX_DEVICE_GLOBAL_PTR void *)local, pe);
 #else
   (void)pe;
   return local;
@@ -265,7 +259,7 @@ aclshmemPeerWord(FLAGCX_ACLSHMEM_GM T *local, int pe) {
 // destination and rewrites floating-point payloads (MC952 review P1).  Same
 // union pun as the XSHMEM trait; a non-trivial T fails to compile here.
 template <typename T>
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t aclshmemScalarBits(T value) {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t aclshmemScalarBits(T value) {
   union {
     T value;
     uint64_t bits;
@@ -274,7 +268,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR uint64_t aclshmemScalarBits(T value) {
   return encoded.bits;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxAclshmemRequireRelaxedFence(flagcxDevNetFenceLevel fence) {
   if (fence != flagcxDevNetFenceLevel::Relaxed)
     FLAGCX_DEVICE_TRAP();
@@ -305,17 +299,22 @@ struct CommTraits<AclshmemBackend> {
 
   // ---- Window ----
   struct Window {
-    FLAGCX_ACLSHMEM_GM void *symBase;
+    FLAGCX_DEVICE_GLOBAL_PTR void *symBase;
     size_t allocSize;
-    FLAGCX_ACLSHMEM_GM void *rawPtr;
+    FLAGCX_DEVICE_GLOBAL_PTR void *rawPtr;
+
     void *localPtr; // plain copy of rawPtr for the shared IR's local path
     int rank;       // world rank, for team->PE translation
     int intraRank;  // rank within the node
     int intraSize;  // ranks per node
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(const Team &team,
-                                                 int peer) const {
-      return rank - team.rank * team.stride + peer * team.stride;
+    FLAGCX_DEVICE_INLINE_FUNC bool validRange(size_t offset, size_t bytes,
+                                              int) const {
+      return symBase && flagcxValidRange(offset, bytes, allocSize);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC int resolvePE(const Team &team, int peer) const {
+      return flagcxResolvePeer(team, peer, rank);
     }
 
     // Peer access is MTE-only: the generic dispatch never publishes a peer
@@ -323,25 +322,26 @@ struct CommTraits<AclshmemBackend> {
     // GM address to generic void*, which is what these overloads would have
     // to hand their callers, so they stay null; kernels read through the
     // GM-typed accessor below instead (see aclshmemPeerWord).
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getPeerPointer(size_t, const Team &,
-                                                        int) const {
+    FLAGCX_DEVICE_INLINE_FUNC void *getPeerPointer(size_t, const Team &,
+                                                   int) const {
       return nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getPeerPointer(size_t offset, const Team &team, int peer,
-                   flagcxDevPeerAccess_t) const {
+                   flagcxDeviceMemoryAccessIntent_t) const {
       return getPeerPointer(offset, team, peer);
     }
     // Read-only peer address for device kernels; write intents are rejected
     // until measured.
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR void *
     getPeerGmPointer(size_t offset, const Team &team, int peer,
-                     flagcxDevPeerAccess_t access) const {
+                     flagcxDeviceMemoryAccessIntent_t access) const {
 #if defined(__CCE_IS_AICORE__)
-      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
-          peer >= 0 && peer < team.nRanks) {
-        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
-            (FLAGCX_ACLSHMEM_GM char *)symBase + offset, resolvePE(team, peer));
+      if (access == flagcxDeviceMemoryAccessIntentReadOnly &&
+          validRange(offset, 1, 0) && resolvePE(team, peer) >= 0) {
+        return (FLAGCX_DEVICE_GLOBAL_PTR void *)aclshmemPeerWord(
+            (FLAGCX_DEVICE_GLOBAL_PTR char *)symBase + offset,
+            resolvePE(team, peer));
       }
 #else
       (void)offset;
@@ -349,27 +349,30 @@ struct CommTraits<AclshmemBackend> {
       (void)peer;
       (void)access;
 #endif
-      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
+      return (FLAGCX_DEVICE_GLOBAL_PTR void *)nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
-      return (char *)localPtr + offset;
+    FLAGCX_DEVICE_INLINE_FUNC void *getLocalPointer(size_t offset) const {
+      return validRange(offset, 1, 0) ? flagcxOffsetPointer(localPtr, offset)
+                                      : nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getIntraPointer(size_t, int) const {
+    FLAGCX_DEVICE_INLINE_FUNC void *getIntraPointer(size_t, int) const {
       return nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
-    getIntraPointer(size_t offset, int peer, flagcxDevPeerAccess_t) const {
+    FLAGCX_DEVICE_INLINE_FUNC void *
+    getIntraPointer(size_t offset, int peer,
+                    flagcxDeviceMemoryAccessIntent_t) const {
       return getIntraPointer(offset, peer);
     }
     // GM-typed twin of getIntraPointer, same read-only contract.
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM void *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR void *
     getIntraGmPointer(size_t offset, int peer,
-                      flagcxDevPeerAccess_t access) const {
+                      flagcxDeviceMemoryAccessIntent_t access) const {
 #if defined(__CCE_IS_AICORE__)
-      if (access == flagcxDevPeerAccessReadOnly && symBase != nullptr &&
-          peer >= 0 && peer < intraSize) {
-        return (FLAGCX_ACLSHMEM_GM void *)aclshmemPeerWord(
-            (FLAGCX_ACLSHMEM_GM char *)symBase + offset,
+      if (access == flagcxDeviceMemoryAccessIntentReadOnly &&
+          validRange(offset, 1, 0) && peer >= 0 && peer < intraSize &&
+          rank >= intraRank && peer <= INT32_MAX - (rank - intraRank)) {
+        return (FLAGCX_DEVICE_GLOBAL_PTR void *)aclshmemPeerWord(
+            (FLAGCX_DEVICE_GLOBAL_PTR char *)symBase + offset,
             rank - intraRank + peer);
       }
 #else
@@ -377,22 +380,24 @@ struct CommTraits<AclshmemBackend> {
       (void)peer;
       (void)access;
 #endif
-      return (FLAGCX_ACLSHMEM_GM void *)nullptr;
+      return (FLAGCX_DEVICE_GLOBAL_PTR void *)nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getMulticastPointer(size_t, const Multimem &) const {
       return nullptr;
     }
-    FLAGCX_HOST_DEVICE_INLINE void *getRawPtr() const { return localPtr; }
-    FLAGCX_HOST_DEVICE_INLINE bool hasAccess() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void *getRawPtr() const { return localPtr; }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasAccess() const {
       return localPtr != nullptr;
     }
-    FLAGCX_HOST_DEVICE_INLINE void **getDevPeerPtrs() const { return nullptr; }
-    FLAGCX_HOST_DEVICE_INLINE int getMrIndex() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool operator==(const Window &o) const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void **getDevPeerPtrs() const {
+      return nullptr;
+    }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC int getMrIndex() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC bool operator==(const Window &o) const {
       return localPtr == o.localPtr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool operator!=(const Window &o) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool operator!=(const Window &o) const {
       return !(*this == o);
     }
   };
@@ -404,25 +409,27 @@ struct CommTraits<AclshmemBackend> {
     int rank, nRanks;
     int intraRank, intraSize;
 
-    FLAGCX_ACLSHMEM_GM uint64_t *signalBuffer; // symmetric heap, 32-bit words
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t
+        *signalBuffer; // symmetric heap, 32-bit words
     int signalCount;
-    FLAGCX_ACLSHMEM_GM uint64_t *counterBuffer; // local device memory
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t *counterBuffer; // local device memory
     int counterCount;
-    FLAGCX_ACLSHMEM_GM uint64_t *shadowBuffer; // local device memory
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t *shadowBuffer; // local device memory
 
-    FLAGCX_ACLSHMEM_GM uint64_t *gridSyncState; // symmetric heap, 3 kinds
-    FLAGCX_ACLSHMEM_GM uint64_t *scratchBuffer; // symmetric putValue staging
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t *gridSyncState; // symmetric heap, 3 kinds
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t
+        *scratchBuffer;  // symmetric putValue staging
     int barrierCapacity; // granted (kind, index) channels; set at creation
     int stagingCapacity; // granted putValue staging lines; set at creation
 
     // Barrier plane for one channel; see the Barriers section comment.  The
     // planes are allocated to the capacity granted at communicator creation,
     // so an index beyond it traps instead of aliasing another channel.
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint32_t *
     barrierState(int kind, uint32_t index) const {
       if (barrierCapacity <= 0 || index >= (uint32_t)barrierCapacity)
         FLAGCX_DEVICE_TRAP();
-      return (FLAGCX_ACLSHMEM_GM uint32_t *)gridSyncState +
+      return (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)gridSyncState +
              ((size_t)kind * (size_t)barrierCapacity + (size_t)index) *
                  FLAGCX_ACLSHMEM_BARRIER_SLOTS;
     }
@@ -435,51 +442,43 @@ struct CommTraits<AclshmemBackend> {
     // review P1).  The pool is granted at creation to the wider of the
     // barrier channels and the contexts; beyond it a caller traps instead
     // of overwriting another block's in-flight value.
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint32_t *
     putValueStaging(uint32_t blockIndex) const {
       if (stagingCapacity <= 0 || blockIndex >= (uint32_t)stagingCapacity)
         FLAGCX_DEVICE_TRAP();
-      return (FLAGCX_ACLSHMEM_GM uint32_t *)scratchBuffer +
+      return (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)scratchBuffer +
              (size_t)blockIndex * FLAGCX_ACLSHMEM_LINE_WORDS;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraRank() const {
-      return intraRank;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraSize() const {
-      return intraSize;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getRank() const { return rank; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getSize() const { return nRanks; }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getFifoBuffer(int) const {
-      return nullptr;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR Multimem getMulticastHandle() const {
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraRank() const { return intraRank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraSize() const { return intraSize; }
+    FLAGCX_DEVICE_INLINE_FUNC int getRank() const { return rank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getSize() const { return nRanks; }
+    FLAGCX_DEVICE_INLINE_FUNC void *getFifoBuffer(int) const { return nullptr; }
+    FLAGCX_DEVICE_INLINE_FUNC Multimem getMulticastHandle() const {
       Multimem mm;
       mm.mcBasePtr = nullptr;
       return mm;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool p2pSignalSupport(int) const {
-      return true;
-    }
+    FLAGCX_DEVICE_INLINE_FUNC bool p2pSignalSupport(int) const { return true; }
     // Signals are delivered by writing the peer's symmetric state; no peer
     // pointer to that state is published.
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *getSignalPeerPtr(int) const {
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *getSignalPeerPtr(int) const {
       return nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool usesDirectP2pSignals() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool usesDirectP2pSignals() const {
       return false;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isOneSidedTransportReady() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
       return true;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool supportsDirectCounterAccess() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
       return counterBuffer != nullptr;
     }
 
     template <typename DI>
-    static FLAGCX_HOST_DEVICE_INLINE void populateFromInternal(Comm &dc,
-                                                               const DI &di) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC void
+    populateFromInternal(Comm &dc, const DI &di) {
       dc.rank = di.rank;
       dc.nRanks = di.nRanks;
       dc.intraRank = di.intraRank;
@@ -537,7 +536,7 @@ struct CommTraits<AclshmemBackend> {
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
 
-    FLAGCX_HOST_DEVICE_INLINE
+    FLAGCX_HOST_DEVICE_INLINE_FUNC
     Net(const Comm &dc, int contextIndex,
         flagcxDevNetResourceSharingMode_t sharingMode =
             flagcxDevNetResourceSharingDevice)
@@ -548,12 +547,20 @@ struct CommTraits<AclshmemBackend> {
       // synchronization for every mode.
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxDevNetResourceSharingMode_t
+    FLAGCX_DEVICE_INLINE_FUNC flagcxDevNetResourceSharingMode_t
     getResourceSharingMode() const {
       return _sharingMode;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isValid() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsGet(const Team &, int) const {
+      return isValid() && _dc.isOneSidedTransportReady();
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC bool canSignal(int) const {
+      return isValid() && _dc.isOneSidedTransportReady();
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC bool isValid() const {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
         return false;
       if (_dc.counterCount > 0 && _dc.counterBuffer == nullptr)
@@ -563,19 +570,16 @@ struct CommTraits<AclshmemBackend> {
       return _dc.gridSyncState != nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int getContextId() const {
-      return _contextId;
-    }
+    FLAGCX_DEVICE_INLINE_FUNC int getContextId() const { return _contextId; }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(const Comm &dc,
-                                                        Team team, int peer) {
-      int base = dc.rank - team.rank * team.stride;
-      return base + peer * team.stride;
+    static FLAGCX_DEVICE_INLINE_FUNC int resolvePE(const Comm &dc, Team team,
+                                                   int peer) {
+      return flagcxResolvePeer(team, peer, dc.rank, dc.nRanks);
     }
 
     // ---- One-sided: put ----
     template <typename RA, typename LA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t, flagcxDeviceScope_t) const {
@@ -583,16 +587,16 @@ struct CommTraits<AclshmemBackend> {
       coop.sync();
       if (coop.threadRank() == 0) {
         int pe = resolvePE(_dc, team, peer);
-        putImpl((FLAGCX_ACLSHMEM_GM char *)dst.symBase + dstOff,
-                (FLAGCX_ACLSHMEM_GM char *)src.rawPtr + srcOff, bytes, pe, ra,
-                la);
+        putImpl((FLAGCX_DEVICE_GLOBAL_PTR char *)dst.symBase + dstOff,
+                (FLAGCX_DEVICE_GLOBAL_PTR char *)src.rawPtr + srcOff, bytes, pe,
+                ra, la);
       }
       coop.sync();
     }
 
     // ---- One-sided: putValue ----
     template <typename T, typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     putValue(Team team, int peer, Window dst, size_t dstOff, T value, RA ra,
              Coop coop, Desc, flagcxDeviceScope_t, flagcxDeviceScope_t) const {
       coop.sync();
@@ -610,15 +614,15 @@ struct CommTraits<AclshmemBackend> {
         // staging line belongs to the calling block, so blocks sharing a
         // context cannot overwrite each other's staged value and the retry
         // below re-sends this call's own bytes (MC952 review P1).
-        FLAGCX_ACLSHMEM_GM volatile uint32_t *scratch =
-            (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.putValueStaging(
+        FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *scratch =
+            (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.putValueStaging(
                 aclshmemCallerBlock());
         aclshmemGmStore32(scratch, (uint32_t)bits);
         aclshmemGmStore32(scratch + 1, (uint32_t)(bits >> 32));
-        FLAGCX_ACLSHMEM_GM char *dstPtr =
-            (FLAGCX_ACLSHMEM_GM char *)dst.symBase + dstOff;
-        aclshmemPutMemNbi(dstPtr, (FLAGCX_ACLSHMEM_GM void *)scratch, bytes,
-                          pe);
+        FLAGCX_DEVICE_GLOBAL_PTR char *dstPtr =
+            (FLAGCX_DEVICE_GLOBAL_PTR char *)dst.symBase + dstOff;
+        aclshmemPutMemNbi(dstPtr, (FLAGCX_DEVICE_GLOBAL_PTR void *)scratch,
+                          bytes, pe);
         // The scratch word is reused by the next call: the transfer must
         // have read it before it can be overwritten.
         aclshmemQuiet();
@@ -632,8 +636,8 @@ struct CommTraits<AclshmemBackend> {
         // there is no retry budget, because a value that never arrives must
         // not fall through to the remote action (the old code sent the
         // signal anyway - MC952 review P1).
-        FLAGCX_ACLSHMEM_GM volatile uint8_t *remoteByte =
-            aclshmemPeerWord((FLAGCX_ACLSHMEM_GM uint8_t *)dstPtr, pe);
+        FLAGCX_DEVICE_GLOBAL_PTR volatile uint8_t *remoteByte =
+            aclshmemPeerWord((FLAGCX_DEVICE_GLOBAL_PTR uint8_t *)dstPtr, pe);
         // Compare exactly the transferred bytes, one byte at a time: the
         // destination owns sizeof(T) bytes and may end mid-word (even be a
         // one-byte allocation), so any wider load could cross its allocation
@@ -650,8 +654,8 @@ struct CommTraits<AclshmemBackend> {
           if (arrived)
             break;
           if ((spins & 31) == 31) {
-            aclshmemPutMemNbi(dstPtr, (FLAGCX_ACLSHMEM_GM void *)scratch, bytes,
-                              pe);
+            aclshmemPutMemNbi(dstPtr, (FLAGCX_DEVICE_GLOBAL_PTR void *)scratch,
+                              bytes, pe);
             aclshmemQuiet();
           }
           Intrin::spinBackoff(spins < 16 ? spins : 16);
@@ -663,12 +667,14 @@ struct CommTraits<AclshmemBackend> {
 
     // ---- One-sided: signal ----
     template <typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    signal(Team team, int peer, RA ra, Coop coop, Desc, flagcxDeviceScope_t,
-           flagcxDeviceScope_t) const {
+    FLAGCX_DEVICE_INLINE_FUNC void signal(Team team, int peer, RA ra, Coop coop,
+                                          Desc, flagcxDeviceScope_t,
+                                          flagcxDeviceScope_t) const {
+      const int pe = resolvePE(_dc, team, peer);
+      if (pe < 0 || pe >= _dc.nRanks)
+        return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
-        int pe = resolvePE(_dc, team, peer);
         remoteActionImpl(pe, ra);
       }
       coop.sync();
@@ -677,15 +683,15 @@ struct CommTraits<AclshmemBackend> {
     // ---- One-sided: get (T2-era surface; the r285 hang was a WRITE to a
     // peer VA, a symmetric-heap read goes through cann-shmem's translator) ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    get(Team team, int peer, Window src, size_t srcOff, Window dst,
-        size_t dstOff, size_t bytes, Coop coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC void get(Team team, int peer, Window src,
+                                       size_t srcOff, Window dst, size_t dstOff,
+                                       size_t bytes, Coop coop) const {
       coop.sync();
       if (coop.threadRank() == 0) {
         int pe = resolvePE(_dc, team, peer);
-        aclshmemGetMem((FLAGCX_ACLSHMEM_GM char *)dst.rawPtr + dstOff,
-                       (FLAGCX_ACLSHMEM_GM char *)src.symBase + srcOff, bytes,
-                       pe);
+        aclshmemGetMem((FLAGCX_DEVICE_GLOBAL_PTR char *)dst.rawPtr + dstOff,
+                       (FLAGCX_DEVICE_GLOBAL_PTR char *)src.symBase + srcOff,
+                       bytes, pe);
       }
       coop.sync();
     }
@@ -700,8 +706,8 @@ struct CommTraits<AclshmemBackend> {
     // completion proof belongs to a caller that flushed genuinely
     // outstanding work (test/kernel/ascend/device_api.asc K6).
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void flush(Coop coop,
-                                              flagcxDeviceMemoryOrder_t) const {
+    FLAGCX_DEVICE_INLINE_FUNC void flush(Coop coop,
+                                         flagcxDeviceMemoryOrder_t) const {
       coop.sync();
       if (coop.threadRank() == 0) {
 #if defined(__CCE_IS_AICORE__)
@@ -715,7 +721,7 @@ struct CommTraits<AclshmemBackend> {
 
     // ---- Wait: waitSignal ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevSignal_t signalId, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t) const {
       aclshmemRequireCompletionBits(bits);
@@ -727,7 +733,7 @@ struct CommTraits<AclshmemBackend> {
     }
 
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t) const {
       aclshmemRequireCompletionBits(bits);
@@ -738,7 +744,7 @@ struct CommTraits<AclshmemBackend> {
     }
 
     template <typename Coop, typename Uint>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t) const {
@@ -761,20 +767,20 @@ struct CommTraits<AclshmemBackend> {
       coop.sync();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *p = shadowWord(signalId);
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = shadowWord(signalId);
       aclshmemGmStore32(p,
                         aclshmemGmLoad32(p) + aclshmemCompletionValue(delta));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t readSignal(
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
         flagcxDevSignal_t signalId, int bits, flagcxDeviceMemoryOrder_t) const {
       aclshmemRequireCompletionBits(bits);
       return (uint64_t)signalValue(signalId);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
       aclshmemGmStore32(baselineWord(signalId), sumSignalRemote(signalId));
       aclshmemGmStore32(shadowWord(signalId), 0u);
@@ -782,14 +788,14 @@ struct CommTraits<AclshmemBackend> {
 
     // ---- Counters: one local 32-bit word per slot ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitCounter(Coop coop, flagcxDevCounter_t counterId, uint64_t least,
                 int bits, flagcxDeviceMemoryOrder_t) const {
       aclshmemRequireCompletionBits(bits);
       uint32_t target = aclshmemCompletionValue(least);
       coop.sync();
       if (coop.threadRank() == 0) {
-        FLAGCX_ACLSHMEM_GM volatile uint32_t *p = counterWord(counterId);
+        FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = counterWord(counterId);
         int iter = 0;
         while (aclshmemCompletionBefore(aclshmemGmLoad32(p), target))
           Intrin::spinBackoff(iter++);
@@ -797,23 +803,23 @@ struct CommTraits<AclshmemBackend> {
       coop.sync();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
     readCounter(flagcxDevCounter_t counterId, int bits,
                 flagcxDeviceMemoryOrder_t) const {
       aclshmemRequireCompletionBits(bits);
       return (uint64_t)aclshmemGmLoad32(counterWord(counterId));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counterId) const {
       aclshmemGmStore32(counterWord(counterId), 0u);
     }
 
     // Selected by the IR's SFINAE probe in preference to Atomic::fetchAdd,
     // which this soc declares absent.
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    completeCounter(flagcxDevCounter_t counterId, uint64_t delta) const {
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *p = counterWord(counterId);
+    FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t counterId,
+                                                   uint64_t delta) const {
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = counterWord(counterId);
       aclshmemGmStore32(p,
                         aclshmemGmLoad32(p) + aclshmemCompletionValue(delta));
     }
@@ -824,74 +830,74 @@ struct CommTraits<AclshmemBackend> {
     // sees flagcxNotSupported instead of a success that transmitted
     // nothing (MC952 review P1).
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t send(Coop, Window, size_t,
-                                                       size_t, flagcxDataType_t,
-                                                       int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t send(Coop, Window, size_t, size_t,
+                                                  flagcxDataType_t, int) const {
       return flagcxNotSupported;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t recv(Coop, Window, size_t,
-                                                       size_t, flagcxDataType_t,
-                                                       int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t recv(Coop, Window, size_t, size_t,
+                                                  flagcxDataType_t, int) const {
       return flagcxNotSupported;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t term(Coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t term(Coop) const {
       return flagcxNotSupported;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t wait(Coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t wait(Coop) const {
       return flagcxNotSupported;
     }
 
   private:
     // Base 32-bit word of one (context, signal) ticket block.
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint32_t *
     signalWords(flagcxDevSignal_t signalId) const {
       size_t word =
           ((size_t)_contextId * (size_t)_dc.signalCount + (size_t)signalId) *
           (size_t)FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
-      return (FLAGCX_ACLSHMEM_GM uint32_t *)_dc.signalBuffer + word;
+      return (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)_dc.signalBuffer + word;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     baselineWord(flagcxDevSignal_t signalId) const {
       return signalWords(signalId) + FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     shadowWord(flagcxDevSignal_t signalId) const {
       // Line-padded per-context stride: blocks on different AI cores must
       // not write one 64B line (bip3/bip4).
       size_t idx = (size_t)_contextId *
                        (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.signalCount) +
                    (size_t)signalId;
-      return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.shadowBuffer + idx;
+      return (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.shadowBuffer +
+             idx;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_ACLSHMEM_GM volatile uint32_t *
+    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
       // Same line-padded stride as shadowWord.
       size_t idx = (size_t)_contextId *
                        (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.counterCount) +
                    (size_t)counterId;
-      return (FLAGCX_ACLSHMEM_GM volatile uint32_t *)_dc.counterBuffer + idx;
+      return (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.counterBuffer +
+             idx;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
+    FLAGCX_DEVICE_INLINE_FUNC uint32_t
     sumSignalRemote(flagcxDevSignal_t signalId) const {
-      FLAGCX_ACLSHMEM_GM uint32_t *base = signalWords(signalId);
+      FLAGCX_DEVICE_GLOBAL_PTR uint32_t *base = signalWords(signalId);
       uint32_t total = 0;
       for (int src = 0; src < _dc.nRanks; ++src)
         total += aclshmemGmLoad32(base + src);
       return total;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
+    FLAGCX_DEVICE_INLINE_FUNC uint32_t
     signalValue(flagcxDevSignal_t signalId) const {
       return sumSignalRemote(signalId) -
              aclshmemGmLoad32(baselineWord(signalId));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
-    spinSignal(flagcxDevSignal_t signalId, uint32_t target) const {
+    FLAGCX_DEVICE_INLINE_FUNC uint32_t spinSignal(flagcxDevSignal_t signalId,
+                                                  uint32_t target) const {
       int iter = 0;
       uint32_t current = signalValue(signalId);
       while (aclshmemCompletionBefore(current, target)) {
@@ -903,18 +909,18 @@ struct CommTraits<AclshmemBackend> {
 
     // Publish `delta` more to `pe`: send this PE's running ticket for that
     // destination to the peer's slot for this source.
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     sendSignalTicket(int pe, flagcxDevSignal_t signalId, uint32_t delta) const {
-      FLAGCX_ACLSHMEM_GM uint32_t *base = signalWords(signalId);
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *sent =
+      FLAGCX_DEVICE_GLOBAL_PTR uint32_t *base = signalWords(signalId);
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *sent =
           base + FLAGCX_ACLSHMEM_MAX_PES + pe;
       uint32_t ticket = aclshmemGmLoad32(sent) + delta;
       aclshmemGmStore32(sent, ticket);
       // dst is this PE's slot at the same offset; cann-shmem translates it
       // to the peer's copy.
-      FLAGCX_ACLSHMEM_GM void *dst =
-          (FLAGCX_ACLSHMEM_GM void *)(base + _dc.rank);
-      aclshmemPutMemNbi(dst, (FLAGCX_ACLSHMEM_GM void *)sent, 4u, pe);
+      FLAGCX_DEVICE_GLOBAL_PTR void *dst =
+          (FLAGCX_DEVICE_GLOBAL_PTR void *)(base + _dc.rank);
+      aclshmemPutMemNbi(dst, (FLAGCX_DEVICE_GLOBAL_PTR void *)sent, 4u, pe);
       // A posted 4B put can be dropped outright (measured as the np=2 S16
       // barrier-ticket hang). The ticket is the absolute count, so a
       // re-issue carries the same meaning; poll the peer mapping - the
@@ -928,13 +934,13 @@ struct CommTraits<AclshmemBackend> {
       // trap note), so a transport that keeps dropping makes the kernel
       // not return instead of letting the caller signal success it did not
       // observe (MC952 review P1).
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *remote =
-          aclshmemPeerWord((FLAGCX_ACLSHMEM_GM uint32_t *)dst, pe);
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *remote =
+          aclshmemPeerWord((FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)dst, pe);
       for (int spins = 0;; ++spins) {
         if (aclshmemGmLoad32(remote) == ticket)
           return;
         if ((spins & 31) == 31) {
-          aclshmemPutMemNbi(dst, (FLAGCX_ACLSHMEM_GM void *)sent, 4u, pe);
+          aclshmemPutMemNbi(dst, (FLAGCX_DEVICE_GLOBAL_PTR void *)sent, 4u, pe);
           aclshmemQuiet();
         }
         Intrin::spinBackoff(spins < 16 ? spins : 16);
@@ -959,9 +965,9 @@ struct CommTraits<AclshmemBackend> {
     // observe (MC952 review P1).  Sub-word and odd-tail transfers return
     // after quiet: they have no 4B probe, and their completion is the
     // ticket as well.
-    FLAGCX_DEVICE_INLINE_DECORATOR void putData(FLAGCX_ACLSHMEM_GM void *dst,
-                                                FLAGCX_ACLSHMEM_GM void *src,
-                                                size_t bytes, int pe) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putData(FLAGCX_DEVICE_GLOBAL_PTR void *dst,
+                                           FLAGCX_DEVICE_GLOBAL_PTR void *src,
+                                           size_t bytes, int pe) const {
 #if defined(__CCE_IS_AICORE__)
       asc_dcci_entire_out();
 #endif
@@ -970,14 +976,15 @@ struct CommTraits<AclshmemBackend> {
       if (bytes < 2u * sizeof(uint32_t) || (bytes % sizeof(uint32_t)) != 0u)
         return;
       size_t words = bytes / sizeof(uint32_t);
-      const FLAGCX_ACLSHMEM_GM uint32_t *sw =
-          (const FLAGCX_ACLSHMEM_GM uint32_t *)src;
+      const FLAGCX_DEVICE_GLOBAL_PTR uint32_t *sw =
+          (const FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)src;
       uint32_t head = sw[0];
       uint32_t tail = sw[words - 1u];
-      FLAGCX_ACLSHMEM_GM uint32_t *dw = (FLAGCX_ACLSHMEM_GM uint32_t *)dst;
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *remoteHead =
+      FLAGCX_DEVICE_GLOBAL_PTR uint32_t *dw =
+          (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)dst;
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *remoteHead =
           aclshmemPeerWord(dw, pe);
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *remoteTail =
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *remoteTail =
           aclshmemPeerWord(dw + words - 1u, pe);
       for (int spins = 0;; ++spins) {
         if (aclshmemGmLoad32(remoteHead) == head &&
@@ -992,9 +999,10 @@ struct CommTraits<AclshmemBackend> {
     }
 
     template <typename RA, typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    putImpl(FLAGCX_ACLSHMEM_GM void *dst, FLAGCX_ACLSHMEM_GM void *src,
-            size_t bytes, int pe, RA ra, LA la) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putImpl(FLAGCX_DEVICE_GLOBAL_PTR void *dst,
+                                           FLAGCX_DEVICE_GLOBAL_PTR void *src,
+                                           size_t bytes, int pe, RA ra,
+                                           LA la) const {
       putData(dst, src, bytes, pe);
       remoteActionImpl(pe, ra);
       localActionImpl(la);
@@ -1003,27 +1011,27 @@ struct CommTraits<AclshmemBackend> {
     // Remote actions available at a peer: MTE copies and the ticket word
     // they carry. A remote counter increment would need an RMW, which this
     // soc does not provide, so it stays a hard failure.
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    remoteActionImpl(int, flagcxDevNet_None) const {}
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void remoteActionImpl(int,
+                                                    flagcxDevNet_None) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void
     remoteActionImpl(int pe, flagcxDevNet_SignalInc ra) const {
       sendSignalTicket(pe, ra.signal, 1u);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     remoteActionImpl(int pe, flagcxDevNet_SignalAdd ra) const {
       sendSignalTicket(pe, ra.signal, aclshmemCompletionValue(ra.value));
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     remoteActionImpl(int, flagcxDevNet_CounterInc) const {
       FLAGCX_DEVICE_TRAP();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     localActionImpl(flagcxDevNet_CounterInc c) const {
       completeCounter(c.counter, 1u);
     }
     template <typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void localActionImpl(LA) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void localActionImpl(LA) const {}
   }; // struct Net
 };   // struct CommTraits<AclshmemBackend>
 
@@ -1058,17 +1066,17 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
   using Multimem = CommTraits<AclshmemBackend>::Multimem;
 
   Coop _coop;
-  FLAGCX_ACLSHMEM_GM uint32_t *_state;
+  FLAGCX_DEVICE_GLOBAL_PTR uint32_t *_state;
   int _base;
   int _teamSize;
   int _teamRank;
   int _stride;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _state(nullptr), _base(0), _teamSize(0), _teamRank(0),
         _stride(1) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index, bool = false,
           const Multimem & = {})
       : _coop(coop), _state(dc.barrierState(0, index)), _base(0),
@@ -1076,7 +1084,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     _base = dc.rank - team.rank * team.stride;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel) {
     if (_teamSize <= 1)
       return;
@@ -1088,7 +1096,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     aclshmemGmStore32(_state + 1 + _teamRank, gen);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel) {
     if (_teamSize <= 1)
       return;
@@ -1096,7 +1104,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *slot =
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *slot =
           aclshmemPeerWord(_state + 1 + m, _base + m * _stride);
       int iter = 0;
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
@@ -1104,7 +1112,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     }
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     arrive(order);
     wait(order);
@@ -1120,24 +1128,24 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
   using Multimem = CommTraits<AclshmemBackend>::Multimem;
 
   Coop _coop;
-  FLAGCX_ACLSHMEM_GM uint32_t *_state;
+  FLAGCX_DEVICE_GLOBAL_PTR uint32_t *_state;
   int _base;
   int _teamSize;
   int _teamRank;
   int _stride;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _state(nullptr), _base(0), _teamSize(0), _teamRank(0),
         _stride(1) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Net &, const Comm &dc, Team team, uint32_t index,
           int = 0)
       : _coop(coop), _state(dc.barrierState(1, index)),
         _base(dc.rank - team.rank * team.stride), _teamSize(team.nRanks),
         _teamRank(team.rank), _stride(team.stride) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
@@ -1152,7 +1160,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *slot =
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *slot =
           aclshmemPeerWord(_state + 1 + m, _base + m * _stride);
       int iter = 0;
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))
@@ -1169,31 +1177,31 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
   using Multimem = CommTraits<AclshmemBackend>::Multimem;
 
   Coop _coop;
-  FLAGCX_ACLSHMEM_GM uint32_t *_state;
+  FLAGCX_DEVICE_GLOBAL_PTR uint32_t *_state;
   int _base;
   int _teamSize;
   int _teamRank;
   int _stride;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _state(nullptr), _base(0), _teamSize(0), _teamRank(0),
         _stride(1) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _state(dc.barrierState(2, index)), _base(0),
         _teamSize(dc.nRanks), _teamRank(dc.rank), _stride(1) {}
 
   // Intra-only form of the world barrier.
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _state(dc.barrierState(2, index)),
         _base(dc.rank - dc.intraRank), _teamSize(dc.intraSize),
         _teamRank(dc.intraRank), _stride(1) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagInter, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _state(dc.barrierState(2, index)), _base(dc.rank),
@@ -1201,7 +1209,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
     (void)dc;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxAclshmemRequireRelaxedFence(fence);
@@ -1216,7 +1224,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
     for (int m = 0; m < _teamSize; ++m) {
       if (m == _teamRank)
         continue;
-      FLAGCX_ACLSHMEM_GM volatile uint32_t *slot =
+      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *slot =
           aclshmemPeerWord(_state + 1 + m, _base + m * _stride);
       int iter = 0;
       while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen))

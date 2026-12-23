@@ -43,12 +43,12 @@ struct CommTraits<NcclBackend> {
   struct Team {
     int nRanks, rank, stride;
 
-    FLAGCX_HOST_DEVICE_INLINE Team() : nRanks(0), rank(0), stride(0) {}
-    FLAGCX_HOST_DEVICE_INLINE Team(int nr, int r, int s)
+    FLAGCX_HOST_DEVICE_INLINE_FUNC Team() : nRanks(0), rank(0), stride(0) {}
+    FLAGCX_HOST_DEVICE_INLINE_FUNC Team(int nr, int r, int s)
         : nRanks(nr), rank(r), stride(s) {}
 
     // Implicit conversion to ncclTeam_t for NCCL API calls
-    FLAGCX_HOST_DEVICE_INLINE operator ncclTeam_t() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC operator ncclTeam_t() const {
       ncclTeam_t t;
       t.nRanks = nRanks;
       t.rank = rank;
@@ -61,10 +61,10 @@ struct CommTraits<NcclBackend> {
   struct Multimem {
     ncclMultimemHandle_t _impl;
 
-    FLAGCX_HOST_DEVICE_INLINE Multimem() : _impl() {}
+    FLAGCX_HOST_DEVICE_INLINE_FUNC Multimem() : _impl() {}
 
     // Implicit conversion for NCCL API calls
-    FLAGCX_HOST_DEVICE_INLINE operator ncclMultimemHandle_t() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC operator ncclMultimemHandle_t() const {
       return _impl;
     }
   };
@@ -72,141 +72,134 @@ struct CommTraits<NcclBackend> {
   // ---- Window: wraps ncclWindow_t ----
   struct Window {
     ncclWindow_t _impl;
+    size_t _viewOffset;
+    size_t _viewSize;
+    void *_rawPtr;
 
-    FLAGCX_HOST_DEVICE_INLINE Window() : _impl() {}
+    FLAGCX_HOST_DEVICE_INLINE_FUNC Window()
+        : _impl(nullptr), _viewOffset(0), _viewSize(0), _rawPtr(nullptr) {}
 
 #if FLAGCX_CHECK_DEVICE_CC
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC bool validRange(size_t offset, size_t bytes,
+                                              int) const {
+      return flagcxValidRange(offset, bytes, _viewSize) &&
+             flagcxValidRange(offset, bytes, SIZE_MAX - _viewOffset);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getPeerPointer(size_t offset, const Team &team, int peer) const {
-      return ncclGetPeerPointer(_impl, offset, (ncclTeam_t)team, peer);
+      if (!flagcxValidTeamPeer(team, peer) || !hasAccess() ||
+          !validRange(offset, 1, 0))
+        return nullptr;
+      return ncclGetPeerPointer(_impl, _viewOffset + offset, (ncclTeam_t)team,
+                                peer);
     }
 
     // NCCL window mappings support all declared access contracts.
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getPeerPointer(size_t offset, const Team &team, int peer,
-                   flagcxDevPeerAccess_t access) const {
-      switch (access) {
-        case flagcxDevPeerAccessReadWrite:
-        case flagcxDevPeerAccessWriteOnly:
-        case flagcxDevPeerAccessReadOnly:
-          return getPeerPointer(offset, team, peer);
-        default:
-          return nullptr;
-      }
+                   flagcxDeviceMemoryAccessIntent_t access) const {
+      return flagcxValidAccessIntent(access)
+                 ? getPeerPointer(offset, team, peer)
+                 : nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
-      return ncclGetLocalPointer(_impl, offset);
+    FLAGCX_DEVICE_INLINE_FUNC void *getLocalPointer(size_t offset) const {
+      if (!validRange(offset, 1, 0))
+        return nullptr;
+      if (!hasAccess())
+        return flagcxOffsetPointer(_rawPtr, offset);
+      return ncclGetLocalPointer(_impl, _viewOffset + offset);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getIntraPointer(size_t offset,
-                                                         int peer) const {
-      return ncclGetLsaPointer(_impl, offset, peer);
+    FLAGCX_DEVICE_INLINE_FUNC void *getIntraPointer(size_t offset,
+                                                    int peer) const {
+      if (peer < 0 || !hasAccess() || !validRange(offset, 1, 0))
+        return nullptr;
+      return ncclGetLsaPointer(_impl, _viewOffset + offset, peer);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getIntraPointer(size_t offset, int peer,
-                    flagcxDevPeerAccess_t access) const {
-      switch (access) {
-        case flagcxDevPeerAccessReadWrite:
-        case flagcxDevPeerAccessWriteOnly:
-        case flagcxDevPeerAccessReadOnly:
-          return getIntraPointer(offset, peer);
-        default:
-          return nullptr;
-      }
+                    flagcxDeviceMemoryAccessIntent_t access) const {
+      return flagcxValidAccessIntent(access) ? getIntraPointer(offset, peer)
+                                             : nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getMulticastPointer(size_t offset, const Multimem &mm) const {
-      return ncclGetMultimemPointer(_impl, offset, mm._impl);
+      if (!hasAccess() || !validRange(offset, 1, 0))
+        return nullptr;
+      return ncclGetMultimemPointer(_impl, _viewOffset + offset, mm._impl);
     }
 #endif // FLAGCX_CHECK_DEVICE_CC
 
-    FLAGCX_HOST_DEVICE_INLINE bool hasAccess() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasAccess() const {
       return _impl != nullptr;
     }
-    FLAGCX_HOST_DEVICE_INLINE void *getRawPtr() const {
-      return _impl ? _impl->winHost : nullptr;
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void *getRawPtr() const { return _rawPtr; }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void **getDevPeerPtrs() const {
+      return nullptr;
     }
-    FLAGCX_HOST_DEVICE_INLINE void **getDevPeerPtrs() const { return nullptr; }
-    FLAGCX_HOST_DEVICE_INLINE int getMrIndex() const { return -1; }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC int getMrIndex() const { return -1; }
 
-    FLAGCX_HOST_DEVICE_INLINE bool operator==(const Window &o) const {
-      return _impl == o._impl;
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool operator==(const Window &o) const {
+      return _impl == o._impl && _viewOffset == o._viewOffset;
     }
-    FLAGCX_HOST_DEVICE_INLINE bool operator!=(const Window &o) const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool operator!=(const Window &o) const {
       return !(*this == o);
     }
-
-#ifndef __CUDACC__
-    // Host-side population from flagcxWindow_t (vendor path).
-    void populateFromHost(flagcxWindow_t win, void * /*rawPtr*/,
-                          int /*intraRank*/, int /*mrIndex*/,
-                          uintptr_t /*mrBase*/, int /*ipcIndex*/,
-                          void ** /*ipcDevPeerPtrs*/) {
-      if (win && !win->isSymmetricDefault && win->vendorBase) {
-        _impl = win->vendorBase->base;
-      }
-    }
-#endif // __CUDACC__
   };
 
   // ---- Comm: wraps ncclDevComm ----
   struct Comm {
     ncclDevComm _impl;
 
-    FLAGCX_HOST_DEVICE_INLINE Comm() : _impl() {}
+    FLAGCX_HOST_DEVICE_INLINE_FUNC Comm() : _impl() {}
 
     // Implicit conversion to ncclDevComm for NCCL API calls
-    FLAGCX_HOST_DEVICE_INLINE operator const ncclDevComm &() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC operator const ncclDevComm &() const {
       return _impl;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraRank() const {
-      return _impl.lsaRank;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraSize() const {
-      return _impl.lsaSize;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getRank() const { return _impl.rank; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getSize() const { return _impl.nRanks; }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
-    getFifoBuffer(int /*contextId*/) const {
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraRank() const { return _impl.lsaRank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraSize() const { return _impl.lsaSize; }
+    FLAGCX_DEVICE_INLINE_FUNC int getRank() const { return _impl.rank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getSize() const { return _impl.nRanks; }
+    FLAGCX_DEVICE_INLINE_FUNC void *getFifoBuffer(int /*contextId*/) const {
       return nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR Multimem getMulticastHandle() const {
+    FLAGCX_DEVICE_INLINE_FUNC Multimem getMulticastHandle() const {
       Multimem mm;
       mm._impl = _impl.lsaMultimem;
       return mm;
     }
 
     // P2P signal support — NCCL GIN does not expose P2P signal path
-    FLAGCX_DEVICE_INLINE_DECORATOR bool p2pSignalSupport(int /*peer*/) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool p2pSignalSupport(int /*peer*/) const {
       return false;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
-    getSignalPeerPtr(int /*peer*/) const {
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *getSignalPeerPtr(int /*peer*/) const {
       return nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool usesDirectP2pSignals() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool usesDirectP2pSignals() const {
       return false;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isOneSidedTransportReady() const {
-      return true;
+    FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
+      return _impl.ginConnectionCount > 0;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool supportsDirectCounterAccess() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
       return false;
     }
 
     // No-op: vendor Comm is populated via devComm pointer cast
     template <typename DI>
-    static FLAGCX_HOST_DEVICE_INLINE void populateFromInternal(Comm &,
-                                                               const DI &) {}
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC void
+    populateFromInternal(Comm &, const DI &) {}
   };
 
 #if FLAGCX_CHECK_DEVICE_CC
@@ -218,7 +211,7 @@ struct CommTraits<NcclBackend> {
   using CoopThread = PlatformTraits<NvidiaPlatform>::CoopThread;
   using CoopWarp = PlatformTraits<NvidiaPlatform>::CoopWarp;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopCta toNccl(CoopBlock) {
+  FLAGCX_DEVICE_INLINE_FUNC static ncclCoopCta toNccl(CoopBlock) {
     static_assert(std::is_empty<ncclCoopCta>::value &&
                       sizeof(CoopBlock) == sizeof(ncclCoopCta) &&
                       alignof(CoopBlock) == alignof(ncclCoopCta),
@@ -226,7 +219,7 @@ struct CommTraits<NcclBackend> {
     return {};
   }
   template <int N>
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopTile<N> toNccl(CoopTile<N>) {
+  FLAGCX_DEVICE_INLINE_FUNC static ncclCoopTile<N> toNccl(CoopTile<N>) {
     static_assert(std::is_empty<ncclCoopTile<N>>::value &&
                       sizeof(CoopTile<N>) == sizeof(ncclCoopTile<N>) &&
                       alignof(CoopTile<N>) == alignof(ncclCoopTile<N>),
@@ -238,40 +231,40 @@ struct CommTraits<NcclBackend> {
   struct CoopTileSpan {
     ncclCoopWarpSpan _impl;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int t0, int nTiles, int id)
         : _impl(t0, nTiles, platformSpanId<Intrin>(t0, nTiles, id)) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return _impl.thread_rank();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return _impl.size(); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { _impl.sync(); }
   };
 
   // ---- CoopLanes: wraps ncclCoopLanes ----
   struct CoopLanes {
     ncclCoopLanes _impl;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t
+    FLAGCX_DEVICE_INLINE_FUNC static uint32_t
     nativeMask(flagcxLaneMask_t lmask) {
       platformValidateLanes<Intrin>(lmask);
       return static_cast<uint32_t>(lmask);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask())
         : _impl{nativeMask(lmask)} {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return _impl.thread_rank();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _impl.size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { _impl.sync(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return _impl.size(); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { _impl.sync(); }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return static_cast<flagcxLaneMask_t>(_impl.lmask);
     }
     FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
       return laneMask();
     }
   };
@@ -288,12 +281,12 @@ struct CommTraits<NcclBackend> {
   struct CoopAnyRef {
     CoopAny *group;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int thread_rank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int thread_rank() const {
       return group->threadRank();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return group->size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR int num_threads() const { return size(); }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { group->sync(); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return group->size(); }
+    FLAGCX_DEVICE_INLINE_FUNC int num_threads() const { return size(); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { group->sync(); }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
 
@@ -312,21 +305,20 @@ struct CommTraits<NcclBackend> {
   using Barrier = ::Barrier<NcclBackend, Tag, Coop>;
 
   // Stateful groups must retain their native mask, span or erased state.
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopWarpSpan &
+  FLAGCX_DEVICE_INLINE_FUNC static ncclCoopWarpSpan &
   toNccl(CoopTileSpan &group) {
     return group._impl;
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclCoopLanes &
-  toNccl(CoopLanes &group) {
+  FLAGCX_DEVICE_INLINE_FUNC static ncclCoopLanes &toNccl(CoopLanes &group) {
     return group._impl;
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static CoopAnyRef toNccl(CoopAny &group) {
+  FLAGCX_DEVICE_INLINE_FUNC static CoopAnyRef toNccl(CoopAny &group) {
     return {&group};
   }
 
   // Public groups wrap a backend group. Keep references tied to the owner.
   template <typename Coop>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto toNccl(Coop &group)
+  FLAGCX_DEVICE_INLINE_FUNC static auto toNccl(Coop &group)
       -> decltype(toNccl(group._base)) {
     return toNccl(group._base);
   }
@@ -336,22 +328,22 @@ struct CommTraits<NcclBackend> {
       typename std::decay<decltype(toNccl(std::declval<Coop &>()))>::type;
 
   // ---- Action type conversion helpers (flagcx -> NCCL) ----
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_None toNccl(flagcxDevNet_None) {
+  FLAGCX_DEVICE_INLINE_FUNC static ncclGin_None toNccl(flagcxDevNet_None) {
     return {};
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_SignalInc
+  FLAGCX_DEVICE_INLINE_FUNC static ncclGin_SignalInc
   toNccl(flagcxDevNet_SignalInc a) {
     return {a.signal};
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_SignalAdd
+  FLAGCX_DEVICE_INLINE_FUNC static ncclGin_SignalAdd
   toNccl(flagcxDevNet_SignalAdd a) {
     return {a.signal, a.value};
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_CounterInc
+  FLAGCX_DEVICE_INLINE_FUNC static ncclGin_CounterInc
   toNccl(flagcxDevNet_CounterInc a) {
     return {a.counter};
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static ncclGin_DescriptorSmem
+  FLAGCX_DEVICE_INLINE_FUNC static ncclGin_DescriptorSmem
   toNccl(flagcxDevNet_DescriptorSmem a) {
     return {(ncclGinDescriptorSmem *)a.smem._impl};
   }
@@ -363,7 +355,7 @@ struct CommTraits<NcclBackend> {
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     Net(const Comm &dc, int contextIndex,
         flagcxDevNetResourceSharingMode_t sharingMode =
             flagcxDevNetResourceSharingDevice)
@@ -375,64 +367,77 @@ struct CommTraits<NcclBackend> {
       // narrower Block/Thread promises on SDKs without sharing controls.
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isIntraPeer(int peer) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool isIntraPeer(int peer) const {
       int intraBase = _dc.getRank() - _dc.getIntraRank();
       return peer >= intraBase && peer < intraBase + _dc.getIntraSize();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxDevNetResourceSharingMode_t
+    FLAGCX_DEVICE_INLINE_FUNC flagcxDevNetResourceSharingMode_t
     getResourceSharingMode() const {
       return _sharingMode;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isValid() const { return true; }
-
-    FLAGCX_DEVICE_INLINE_DECORATOR int getContextId() const {
-      return _contextId;
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsGet(const Team &, int) const {
+      return false;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC bool canSignal(int) const {
+      return isValid() && _dc.isOneSidedTransportReady();
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC bool isValid() const { return true; }
+
+    FLAGCX_DEVICE_INLINE_FUNC int getContextId() const { return _contextId; }
+
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalPtr(flagcxDevSignal_t /*signal*/) const {
       return nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getPeerSignalPtr(int /*localPeer*/, flagcxDevSignal_t /*signal*/) const {
       return nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getCounterPtr(flagcxDevCounter_t /*counter*/) const {
       return nullptr;
     }
 
     // --- One-sided: put (raw Window) ---
     template <typename RA, typename LA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
-      _gin.put((ncclTeam_t)team, peer, dst._impl, dstOff, src._impl, srcOff,
-               bytes, toNccl(ra), toNccl(la), toNccl(coop), toNccl(desc),
+      if (!dst.hasAccess() || !src.hasAccess() ||
+          !dst.validRange(dstOff, bytes, 0) ||
+          !src.validRange(srcOff, bytes, 0))
+        return flagcxRejectDeviceOperation();
+      _gin.put((ncclTeam_t)team, peer, dst._impl, dst._viewOffset + dstOff,
+               src._impl, src._viewOffset + srcOff, bytes, toNccl(ra),
+               toNccl(la), toNccl(coop), toNccl(desc),
                Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
     // --- One-sided: putValue ---
     template <typename T, typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     putValue(Team team, int peer, Window dst, size_t dstOff, T value, RA ra,
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
-      _gin.putValue((ncclTeam_t)team, peer, dst._impl, dstOff, value,
-                    toNccl(ra), toNccl(coop), toNccl(desc),
+      if (!dst.hasAccess() || !dst.validRange(dstOff, sizeof(T), 0))
+        return flagcxRejectDeviceOperation();
+      _gin.putValue((ncclTeam_t)team, peer, dst._impl, dst._viewOffset + dstOff,
+                    value, toNccl(ra), toNccl(coop), toNccl(desc),
                     Atomic::toNativeScope(ar), Atomic::toNativeScope(es));
     }
 
     // --- One-sided: signal ---
     template <typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    signal(Team team, int peer, RA ra, Coop coop, Desc desc,
-           flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
+    FLAGCX_DEVICE_INLINE_FUNC void signal(Team team, int peer, RA ra, Coop coop,
+                                          Desc desc, flagcxDeviceScope_t ar,
+                                          flagcxDeviceScope_t es) const {
       _gin.signal((ncclTeam_t)team, peer, toNccl(ra), toNccl(coop),
                   toNccl(desc), Atomic::toNativeScope(ar),
                   Atomic::toNativeScope(es));
@@ -440,14 +445,14 @@ struct CommTraits<NcclBackend> {
 
     // --- One-sided: flush ---
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     flush(Coop coop, flagcxDeviceMemoryOrder_t order) const {
       _gin.flush(toNccl(coop), Atomic::toNativeOrder(order));
     }
 
     // --- One-sided: waitSignal ---
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevSignal_t signal, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t order) const {
       _gin.waitSignal(toNccl(coop), signal, least, bits,
@@ -455,7 +460,7 @@ struct CommTraits<NcclBackend> {
     }
 
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signal, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
       _gin.waitSignalMeetShadow(toNccl(coop), signal, bits,
@@ -464,12 +469,12 @@ struct CommTraits<NcclBackend> {
 
     // NCCL broadcasts the result with overloads for concrete groups only.
     template <typename Uint>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalFollowShadow(CoopAny, flagcxDevSignal_t, Uint, Uint *, Uint *,
                            int, flagcxDeviceMemoryOrder_t) const = delete;
 
     template <typename Coop, typename Uint>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signal, Uint leastDelta,
                            Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
@@ -478,85 +483,72 @@ struct CommTraits<NcclBackend> {
     }
 
     // --- Shadow manipulation ---
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signal) const {
       return _gin.getSignalShadowPtr(signal);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signal, uint64_t delta) const {
       _gin.increaseSignalShadow(signal, delta);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
     readSignal(flagcxDevSignal_t signal, int bits,
                flagcxDeviceMemoryOrder_t order) const {
       return _gin.readSignal(signal, bits, Atomic::toNativeOrder(order));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    resetSignal(flagcxDevSignal_t signal) const {
+    FLAGCX_DEVICE_INLINE_FUNC void resetSignal(flagcxDevSignal_t signal) const {
       _gin.resetSignal(signal);
     }
 
     // --- Counter ---
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitCounter(Coop coop, flagcxDevCounter_t counter, uint64_t least, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
       _gin.waitCounter(toNccl(coop), counter, least, bits,
                        Atomic::toNativeOrder(order));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
     readCounter(flagcxDevCounter_t counter, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
       return _gin.readCounter(counter, bits, Atomic::toNativeOrder(order));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counter) const {
       _gin.resetCounter(counter);
     }
 
     // --- Two-sided stubs (never called on vendor, exist for compilation) ---
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t send(Coop, Window, size_t,
-                                                       size_t, flagcxDataType_t,
-                                                       int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t send(Coop, Window, size_t, size_t,
+                                                  flagcxDataType_t, int) const {
       return flagcxInternalError;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t recv(Coop, Window, size_t,
-                                                       size_t, flagcxDataType_t,
-                                                       int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t recv(Coop, Window, size_t, size_t,
+                                                  flagcxDataType_t, int) const {
       return flagcxInternalError;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t term(Coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t term(Coop) const {
       return flagcxInternalError;
     }
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t wait(Coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t wait(Coop) const {
       return flagcxInternalError;
     }
 
-    // --- One-sided: get (unsupported by the NCCL backend) ---
+    // There is no GIN read on this backend. Direct mapped reads are
+    // resolved before entering Net.
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    get(Team team, int peer, Window src, size_t srcOff, Window dst,
-        size_t dstOff, size_t bytes, Coop coop) const {
-      if (coop.threadRank() == 0) {
-        printf("FLAGCX WARN: NCCL Device Get is unsupported; operation is a "
-               "no-op\n");
-      }
-      (void)team;
-      (void)peer;
-      (void)src;
-      (void)srcOff;
-      (void)dst;
-      (void)dstOff;
-      (void)bytes;
+    FLAGCX_DEVICE_INLINE_FUNC void get(Team, int, Window, size_t, Window,
+                                       size_t, size_t, Coop) const {
+      flagcxRejectDeviceOperation();
     }
   };
 #endif // FLAGCX_CHECK_DEVICE_CC
@@ -568,7 +560,7 @@ struct CommTraits<NcclBackend> {
 #if defined(FLAGCX_DEVICE_COMPILE) && FLAGCX_CHECK_DEVICE_CC
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 30, 7)
 // File scope is required for CUDA __constant__ storage.
-FLAGCX_MAYBE_UNUSED static FLAGCX_DEVICE_CONSTANT_DECORATOR ncclGinFenceLevel
+FLAGCX_MAYBE_UNUSED static FLAGCX_CONSTANT_MEMORY ncclGinFenceLevel
     flagcxDevNetFenceLevelMap[] = {
         ncclGinFenceLevel::Relaxed, ncclGinFenceLevel::Put,
         ncclGinFenceLevel::Get,
@@ -583,14 +575,14 @@ static_assert(sizeof(flagcxDevNetFenceLevelMap) /
               "flagcxDevNetFenceLevelMap must cover all "
               "flagcxDevNetFenceLevel values");
 
-FLAGCX_DEVICE_INLINE_DECORATOR ncclGinFenceLevel
+FLAGCX_DEVICE_INLINE_FUNC ncclGinFenceLevel
 flagcxToNcclGinFenceLevel(flagcxDevNetFenceLevel fence) {
   if (!flagcxDevNetFenceValid(fence))
     FLAGCX_DEVICE_TRAP();
   return flagcxDevNetFenceLevelMap[static_cast<uint32_t>(fence)];
 }
 #else
-FLAGCX_DEVICE_INLINE_DECORATOR ncclGinFenceLevel
+FLAGCX_DEVICE_INLINE_FUNC ncclGinFenceLevel
 flagcxToNcclGinFenceLevel(flagcxDevNetFenceLevel fence) {
   if (fence != flagcxDevNetFenceLevel::Relaxed)
     FLAGCX_DEVICE_TRAP();
@@ -629,11 +621,11 @@ struct Barrier<NcclBackend, flagcxTeamTagIntra, Coop> {
   bool _active;
 
   // Default ctor — inactive
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier() : _coop(), _active(false) {}
 
   // Active ctor
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index,
           bool multimem = false, const Multimem &mm = {})
       : _coop(coop), _active(true) {
@@ -642,25 +634,25 @@ struct Barrier<NcclBackend, flagcxTeamTagIntra, Coop> {
                    dc._impl.lsaBarrier, index, multimem, mm._impl);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   ~Barrier() {
     if (_active)
       reinterpret_cast<LsaSession *>(_implStorage)->~LsaSession();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     reinterpret_cast<LsaSession *>(_implStorage)
         ->arrive(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     reinterpret_cast<LsaSession *>(_implStorage)
         ->wait(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     reinterpret_cast<LsaSession *>(_implStorage)
         ->sync(Traits::toNccl(_coop), Atomic::toNativeOrder(order));
@@ -691,10 +683,10 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
   alignas(GinSession) char _implStorage[sizeof(GinSession)];
   int _nInterPeers;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier() : _coop(), _nInterPeers(0) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Net &net, const Comm &dc, Team team, uint32_t index,
           int nInterPeers)
       : _coop(coop), _nInterPeers(nInterPeers) {
@@ -703,13 +695,13 @@ struct Barrier<NcclBackend, flagcxTeamTagInter, Coop> {
                                     net._gin.comm.railGinBarrier, index);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   ~Barrier() {
     if (_nInterPeers > 0)
       reinterpret_cast<GinSession *>(_implStorage)->~GinSession();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_nInterPeers > 0) {
@@ -763,7 +755,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   bool _intraOnly;
 
   // World barrier (intra + inter)
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(false) {
@@ -772,7 +764,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   }
 
   // Intra-only barrier
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool multimem, int)
       : _coop(coop), _intraOnly(true) {
@@ -781,7 +773,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
   }
 
   // Inter-only barrier (ncclTeamTagRail)
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &,
           uint32_t index, bool, int)
       : _coop(coop), _intraOnly(false) {
@@ -789,7 +781,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
         WorldSession(Traits::toNccl(_coop), ncclTeamTagRail(), net._gin, index);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   ~Barrier() {
     if (_intraOnly)
       reinterpret_cast<LsaSession *>(_implStorage)->~LsaSession();
@@ -797,7 +789,7 @@ struct Barrier<NcclBackend, flagcxTeamTagWorld, Coop> {
       reinterpret_cast<WorldSession *>(_implStorage)->~WorldSession();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_intraOnly) {

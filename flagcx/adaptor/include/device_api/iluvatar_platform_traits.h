@@ -38,26 +38,26 @@ struct PlatformTraits<IluvatarPlatform> {
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
 
-    static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxLaneMask_t
+    fullMask() {
       return ~flagcxLaneMask_t{0};
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void
-    validateMask(flagcxLaneMask_t mask) {
+    FLAGCX_DEVICE_INLINE_FUNC static void validateMask(flagcxLaneMask_t mask) {
       (void)mask;
     }
 
 #if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
-    FLAGCX_DEVICE_INLINE_DECORATOR static int lane() {
+    FLAGCX_DEVICE_INLINE_FUNC static int lane() {
       return static_cast<int>(FLAGCX_THREAD_IDX_X & (simtWidth - 1));
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static flagcxLaneMask_t lanemaskLt() {
+    FLAGCX_DEVICE_INLINE_FUNC static flagcxLaneMask_t lanemaskLt() {
       const unsigned laneId = static_cast<unsigned>(lane());
       return laneId == 0 ? 0ull : ((flagcxLaneMask_t{1} << laneId) - 1ull);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static flagcxLaneMask_t activemask() {
+    FLAGCX_DEVICE_INLINE_FUNC static flagcxLaneMask_t activemask() {
       // Do not repeat the old FlagTree adapter's uint32_t cast: that silently
       // excluded lanes 32-63. The CoreX intrinsic must expose the complete
       // 64-lane mask or the device build is rejected.
@@ -67,11 +67,11 @@ struct PlatformTraits<IluvatarPlatform> {
       return static_cast<flagcxLaneMask_t>(__activemask());
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static int popc(flagcxLaneMask_t value) {
+    FLAGCX_DEVICE_INLINE_FUNC static int popc(flagcxLaneMask_t value) {
       return __popcll(value);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    FLAGCX_DEVICE_INLINE_FUNC static void
     syncwarp(flagcxLaneMask_t mask = fullMask()) {
       if (mask == fullMask()) {
         __syncwarp();
@@ -84,7 +84,7 @@ struct PlatformTraits<IluvatarPlatform> {
       __builtin_trap();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void namedBarrierSync(int, int n) {
+    FLAGCX_DEVICE_INLINE_FUNC static void namedBarrierSync(int, int n) {
       if (n == FLAGCX_BLOCK_DIM_X) {
         FLAGCX_DEVICE_SYNC_THREADS();
         return;
@@ -94,15 +94,13 @@ struct PlatformTraits<IluvatarPlatform> {
       __builtin_trap();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void spinBackoff(int) {
-      asm volatile("");
-    }
+    FLAGCX_DEVICE_INLINE_FUNC static void spinBackoff(int) { asm volatile(""); }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void threadfenceSystem() {
+    FLAGCX_DEVICE_INLINE_FUNC static void threadfenceSystem() {
       FLAGCX_DEVICE_THREAD_FENCE();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static void threadfenceDevice() {
+    FLAGCX_DEVICE_INLINE_FUNC static void threadfenceDevice() {
       FLAGCX_DEVICE_THREAD_FENCE();
     }
 #else
@@ -137,7 +135,7 @@ struct PlatformTraits<IluvatarPlatform> {
 #endif
 
     template <typename DstPtr, typename SrcPtr>
-    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    FLAGCX_DEVICE_INLINE_FUNC static void
     coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank, int size) {
       // Match the CUDA path's rule that typed accesses are used only when both
       // operands satisfy the access width's alignment. Device API offsets are
@@ -205,7 +203,7 @@ struct PlatformTraits<IluvatarPlatform> {
     // It used to default to System, which promised a level the implementation
     // never provided.
     template <flagcxDeviceScope_t Scope>
-    FLAGCX_DEVICE_INLINE_DECORATOR static void scopedFence() {
+    FLAGCX_DEVICE_INLINE_FUNC static void scopedFence() {
       static_assert(Scope != flagcxDeviceScopeSystem,
                     "Iluvatar has no system-scope fence: ivcore11 cannot "
                     "select llvm.nvvm.membar.sys and __threadfence_system "
@@ -228,7 +226,7 @@ struct PlatformTraits<IluvatarPlatform> {
       }
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR static bool
+    FLAGCX_DEVICE_INLINE_FUNC static bool
     hasAcquire(flagcxDeviceMemoryOrder_t order) {
       return order == flagcxDeviceMemoryOrderAcquire ||
              order == flagcxDeviceMemoryOrderAcqRel ||
@@ -236,8 +234,8 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T
-    load(T *ptr, flagcxDeviceMemoryOrder_t order) {
+    FLAGCX_DEVICE_INLINE_FUNC static T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
       const T value = *FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr);
       // The read has to come first: a fence ahead of it would be a release on a
       // load, which orders nothing. The acquire edge only exists after the read
@@ -249,7 +247,7 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    FLAGCX_DEVICE_INLINE_FUNC static void
     store(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
       // Release publication is the fence plus the volatile store. The condition
       // stays "anything but Relaxed" instead of "Release-or-stronger": a store
@@ -268,8 +266,8 @@ struct PlatformTraits<IluvatarPlatform> {
     // this is not a correctness gap in the ordering dimension -- but it cannot
     // express system scope either, and that stays tracked separately.
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T
-    fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T fetchAdd(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
       (void)Scope;
@@ -277,8 +275,8 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T
-    fetchSub(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T fetchSub(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
       (void)Scope;
@@ -286,8 +284,8 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T fetchOr(T *ptr, const T &value,
-                                                    flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T fetchOr(T *ptr, const T &value,
+                                               flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
       (void)Scope;
@@ -295,8 +293,8 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T
-    fetchAnd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T fetchAnd(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
       (void)Scope;
@@ -304,8 +302,8 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static T
-    exchange(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T exchange(T *ptr, const T &value,
+                                                flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
       (void)Scope;
@@ -313,7 +311,7 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_DECORATOR static bool
+    FLAGCX_DEVICE_INLINE_FUNC static bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t) {
       static_assert(sizeof(T) == sizeof(uint32_t),
@@ -325,16 +323,16 @@ struct PlatformTraits<IluvatarPlatform> {
   };
 
   struct CoopBlock {
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return static_cast<int>(FLAGCX_THREAD_IDX_X);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       return static_cast<int>(FLAGCX_BLOCK_DIM_X);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return Intrin::fullMask();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       FLAGCX_DEVICE_SYNC_THREADS();
     }
   };
@@ -343,17 +341,17 @@ struct PlatformTraits<IluvatarPlatform> {
   struct CoopTile {
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be a power of two and <= CoreX wave width");
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::lane() % N;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return N; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       const int base = Intrin::lane() & -N;
       const flagcxLaneMask_t bits =
           Intrin::fullMask() >> (Intrin::simtWidth - N);
       return bits << base;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       Intrin::syncwarp(laneMask());
     }
   };
@@ -366,18 +364,18 @@ struct PlatformTraits<IluvatarPlatform> {
     int count;
     int barrierId;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int t0, int nTiles, int id)
         : first(t0), count(nTiles), barrierId(id) {
       if (first < 0 || count <= 0)
         __builtin_trap();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return static_cast<int>(FLAGCX_THREAD_IDX_X) - first * Intrin::simtWidth;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       return count * Intrin::simtWidth;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       const int n = this->size();
       if (first == 0 && n == FLAGCX_BLOCK_DIM_X)
         FLAGCX_DEVICE_SYNC_THREADS();
@@ -389,23 +387,19 @@ struct PlatformTraits<IluvatarPlatform> {
   struct CoopLanes {
     flagcxLaneMask_t mask;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopLanes(
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopLanes(
         flagcxLaneMask_t value = Intrin::fullMask())
         : mask(value) {
       Intrin::validateMask(mask);
       if (mask == 0)
         __builtin_trap();
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::popc(mask & Intrin::lanemaskLt());
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return Intrin::popc(mask);
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
-      return mask;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const { Intrin::syncwarp(mask); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return Intrin::popc(mask); }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const { return mask; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const { Intrin::syncwarp(mask); }
   };
 
   // CoreX bitcode cannot reliably relocate the PlatformCoop function-pointer
@@ -424,30 +418,30 @@ struct PlatformTraits<IluvatarPlatform> {
     flagcxLaneMask_t _mask;
     SyncKind _syncKind;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopAny()
+    FLAGCX_DEVICE_INLINE_FUNC CoopAny()
         : _rank(0), _size(1), _mask(1), _syncKind(SyncNone) {}
     CoopAny(CoopAny const &) = default;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopBlock group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopBlock group)
         : _rank(group.threadRank()), _size(group.size()),
           _mask(Intrin::fullMask()), _syncKind(SyncBlock) {}
 
     template <int N>
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopTile<N> group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopTile<N> group)
         : _rank(group.threadRank()), _size(group.size()),
           _mask(group.laneMask()),
           _syncKind(
               N == 1 ? SyncNone
                      : (N == Intrin::simtWidth ? SyncWarp : SyncUnsupported)) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopTileSpan group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopTileSpan group)
         : _rank(group.threadRank()), _size(group.size()),
           _mask(Intrin::fullMask()),
           _syncKind(group.first == 0 && group.size() == FLAGCX_BLOCK_DIM_X
                         ? SyncBlock
                         : SyncUnsupported) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR explicit CoopAny(CoopLanes group)
+    FLAGCX_DEVICE_INLINE_FUNC explicit CoopAny(CoopLanes group)
         : _rank(group.threadRank()), _size(group.size()),
           _mask(group.getLmask()),
           _syncKind(group.size() == 1 ? SyncNone
@@ -455,9 +449,9 @@ struct PlatformTraits<IluvatarPlatform> {
                                              ? SyncWarp
                                              : SyncUnsupported)) {}
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const { return _rank; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return _size; }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const { return _rank; }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return _size; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() const {
       switch (_syncKind) {
         case SyncNone:
           return;

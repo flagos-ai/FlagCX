@@ -14,8 +14,8 @@ PRELUDE = r"""
 #include <cstdint>
 #include <stddef.h>
 #include <type_traits>
-#define FLAGCX_DEVICE_INLINE_DECORATOR
-#define FLAGCX_HOST_DEVICE_INLINE
+#define FLAGCX_DEVICE_INLINE_FUNC
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC
 #define FLAGCX_DEVICE_API_DEPRECATED(x)
 #define FLAGCX_THREAD_IDX_X (::core)
 #define FLAGCX_BLOCK_DIM_X cores
@@ -45,16 +45,18 @@ class CoopConversionTest(unittest.TestCase):
 
     def test_xpu_cluster_membership_before_put_and_quiet(self):
         shmem = (API / "xshmem_comm_traits.h").read_text()
-        selection = shmem[shmem.index("template <typename Coop>\nXSHMEM_DEVICE_INLINE bool usesCluster"):
+        selection = shmem[shmem.index("template <typename Coop>\nFLAGCX_DEVICE_INLINE_FUNC bool usesCluster"):
                           shmem.index("} // namespace flagcxXshmemDevice")]
         put = shmem[shmem.index("    // ---- One-sided: put ----"):
-                    shmem.index("    // ---- One-sided: putValue ----")]
+                    shmem.index("    // ---- One-sided: signal ----")]
+        aligned = shmem[shmem.index("    FLAGCX_DEVICE_INLINE_FUNC bool isAligned"):
+                        shmem.index("    getLocalPointer(size_t offset)")].rsplit(
+                            "    FLAGCX_DEVICE_INLINE_FUNC", 1)[0]
         self.compile_and_run(r"""
 #define FLAGCX_SIMT_WIDTH 16
 #define FLAGCX_DEVICE_THREAD_FENCE()
 #define FLAGCX_DEVICE_GLOBAL_PTR
 #define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) reinterpret_cast<T *>(ptr)
-#define XSHMEM_DEVICE_INLINE
 enum flagcxDeviceScope_t {flagcxDeviceScopeSystem};
 using flagcxDeviceMemoryOrder_t = int;
 #include "kunlunxin_platform_traits.h"
@@ -65,19 +67,22 @@ void quietCore(int) { ++coreQuiet; }
 namespace flagcxXshmemDevice {
 void threadFence() {}
 uint64_t offset;
-uint64_t symmetricOffset(void *) { return offset; }
+uint64_t symmetricOffset(void *ptr) {
+  return offset + (reinterpret_cast<uintptr_t>(ptr) & 7u);
+}
 """ + selection + r"""
 }
 using flagcxXshmemDevice::quietForCoop;
-#define XSHMEM_FGP
 using Team = int;
-enum { flagcxDevPeerAccessWriteOnly };
+enum { flagcxDeviceMemoryAccessIntentWriteOnly };
 struct Window {
   void *symBase;
   void *rawPtr;
+""" + aligned + r"""
   void *getPeerPointer(size_t d, int, int, int) { return (char *)symBase + d; }
   void *getLocalPointer(size_t s) { return (char *)rawPtr + s; }
 };
+void flagcxRejectDeviceOperation() { throw Rejected{}; }
 int collective = 0, remote = 0, local = 0;
 struct Net {
   int _dc;
@@ -85,6 +90,7 @@ struct Net {
   void remoteActionImpl(int, int) const { ++remote; }
   void localActionImpl(int) const { ++local; }
   void putImpl(int, float *, float *, size_t, int, int, int) const { ++collective; }
+  template<class... T> bool putValueSignal(T...) const { assert(false); return false; }
 """ + put + r"""
 };
 int main() {
@@ -109,7 +115,7 @@ int main() {
   assert(syncs == 0 && coreQuiet == 16 && clusterQuiet == 64);
   core = 0;
   Net net{};
-  uint32_t src[] = {9, 7, 8}, dst[] = {0, 0, 0};
+  alignas(8) uint32_t src[] = {9, 7, 8}, dst[] = {0, 0, 0};
   Window from{src, src}, to{dst, dst};
   auto store = [&](P::CoopAny group, size_t bytes) {
     net.put(0, 1, to, 4, from, 4, bytes, 0, 0, group, 0,
@@ -126,10 +132,154 @@ int main() {
   dst[1] = 0;
   store(P::CoopBlock{}, 4);
   assert(collective == 1 && !dst[1]);
+  flagcxXshmemDevice::offset = (1ull << 31) - 8;
+  // Aligned eight-byte write starting four bytes below the 2 GiB limit.
+  net.put(0, 1, to, 4, from, 4, 8, 0, 0, P::CoopBlock{}, 0,
+          flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+  assert(collective == 1 && dst[1] == 7);
+  dst[1] = 0;
   flagcxXshmemDevice::offset = 1ull << 31;
   store(P::CoopBlock{}, 4);
   assert(collective == 1 && dst[1] == 7 && !dst[0] && !dst[2]);
-  assert(clusterQuiet == 65 && remote == 2 && local == 2);
+  assert(clusterQuiet == 66 && remote == 3 && local == 3);
+  flagcxXshmemDevice::offset = 0;
+  alignas(8) unsigned char a[24] = {}, b[24] = {};
+  Window shifted{a+1,a+1}, input{b+1,b+1};
+  assert(!shifted.isAligned(0,8) && shifted.isAligned(7,8));
+  auto value = [&](size_t off) {
+    net.putValue(0,1,shifted,off,uint64_t{42},0,P::CoopThread{},0,
+                 flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  };
+  reject([&] { value(0); });
+  assert(!a[1] && remote == 3);
+  value(7);
+  assert(a[8] == 42 && remote == 4);
+  b[1] = 31; b[4] = 42;
+  auto copy = [&](size_t d, size_t s) {
+    net.put(0,1,shifted,d,input,s,4,0,0,P::CoopBlock{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  };
+  copy(0,0); assert(a[1] == 31);
+  copy(3,0); assert(a[4] == 31);
+  copy(0,3); assert(a[1] == 42 && collective == 1);
+  copy(3,3); assert(collective == 2);
+}
+""")
+
+
+    @unittest.skipUnless("clang" in str(CXX), "Clang address spaces required")
+    def test_directional_windows_and_xpu_ir_offset(self):
+        common = (API / "comm_traits.h").read_text()
+        helpers = common[common.index("// Window queries"):common.index("// Primary template")]
+        def window(backend):
+            source = (API / f"{backend}_comm_traits.h").read_text()
+            return source[source.index("  struct Window {"):source.index("  // ---- Comm ----")]
+        unified = (API.parents[3] / "bindings/ir/flagcx_device_unified_ir_impl.h").read_text()
+        route = unified[unified.index("enum class flagcxTransferRoute"):
+                        unified.index("static FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidAction")]
+        views = (API.parents[3] / "bindings/ir/kunlunxin/ir_views.h").read_text()
+        view = views[views.index("struct KlxMemView"):views.index("// flagcxMakeTeamFromKind")]
+        self.compile_and_run(r"""
+#include "flagcx_device_enums.h"
+#define FLAGCX_DEVICE_GLOBAL_PTR __attribute__((address_space(1)))
+#define FLAGCX_IR_GLOBAL_RETURN_PTR FLAGCX_DEVICE_GLOBAL_PTR
+#define FLAGCX_IR_GLOBAL_PTR FLAGCX_DEVICE_GLOBAL_PTR
+#define FLAGCX_IR_OFFSET_TYPE int64_t
+#define FLAGCX_IR_EXTERN_C
+using Global = FLAGCX_DEVICE_GLOBAL_PTR void *;
+struct Team { int nRanks, rank, stride; };
+struct Multimem {};
+int lastPe = -1;
+namespace flagcxXshmemDevice {
+int myPe() { return 5; }
+uint64_t symmetricOffset(Global ptr) { return (uintptr_t)ptr - 0x100000000ull; }
+Global peerWritePtr(Global p, int pe) { lastPe = pe; return p; }
+}
+Global aclshmemPeerWord(Global p, int pe) { lastPe = pe; return p; }
+""" + helpers + r"""
+namespace Xpu {
+""" + window("xshmem") + r"""
+}
+#define __CCE_IS_AICORE__
+namespace Ascend {
+""" + window("aclshmem") + r"""
+}
+struct Mem { Xpu::Window _winBase; };
+using KlxMemPtr = const Mem FLAGCX_DEVICE_GLOBAL_PTR *;
+""" + view + r"""
+#define __xpu__
+#define FLAGCX_COMM_TRAITS_SHMEM
+using flagcxDevMem = Mem;
+using flagcxTeam = Team;
+struct flagcxDevComm {
+  int getIntraRank() const { return 1; }
+  int getIntraSize() const { return 3; }
+};
+bool flagcxDevCommHasNetContexts(flagcxDevComm) { return false; }
+bool flagcxValidTeamKind(flagcxDevTeamKind_t kind) { return kind == FLAGCX_TEAM_INTRA; }
+Team flagcxMakeTeamFromKind(flagcxDevComm,flagcxDevTeamKind_t) { return {3,1,1}; }
+int flagcxTeamRankToWorld(flagcxDevComm,Team,int p) { return p; }
+int flagcxTeamRankToIntra(flagcxDevComm,Team,int p) { return p; }
+Global flagcxGetPeerPointerWithAccess(Mem m,size_t d,Team t,int p,
+                                      flagcxDeviceMemoryAccessIntent_t intent) {
+  return m._winBase.getPeerPointer(d,t,p,intent);
+}
+Global flagcxGetLocalPointer(Mem m,size_t d) { return m._winBase.getLocalPointer(d); }
+""" + route + r"""
+int main() {
+  FLAGCX_DEVICE_GLOBAL_PTR char *base = (FLAGCX_DEVICE_GLOBAL_PTR char *)0x100000000ull;
+  const auto ro = flagcxDeviceMemoryAccessIntentReadOnly;
+  const auto wo = flagcxDeviceMemoryAccessIntentWriteOnly;
+  const auto rw = flagcxDeviceMemoryAccessIntentReadWrite;
+  Team team{3,1,1};
+  int table[] = {7,5,2};
+  Xpu::Window x{base, 8, base, (FLAGCX_DEVICE_GLOBAL_PTR int *)table, 1, 3};
+  static_assert(std::is_same<decltype(x.getLocalPointer(0)),Global>::value, "lost AS1");
+  assert(!x.getPeerPointer(0,team,0,ro));
+  assert(x.getPeerPointer(1,team,1,ro) == base+1);
+  assert(x.getPeerPointer(7,team,2,wo) == base+7 && lastPe == 2);
+  assert(!x.getIntraPointer(0,0,rw));
+  assert(!x.getIntraPointer(8,1,wo));
+  assert(!x.getPeerPointer(1,team,3,wo));
+  assert(!x.getPeerPointer(1,team,-1,wo));
+  x.symBase = base + 1;
+  assert(!x.isAligned(0,8) && x.isAligned(7,8) && x.isAligned(3,4));
+  Mem shifted{x};
+  shifted._winBase.rawPtr = base+1;
+  shifted._winBase.allocSize = 32;
+  flagcxTransfer transfer{};
+  auto resolve = [&](size_t d, const Mem *local, size_t s, size_t n) {
+    return flagcxResolveTransfer(transfer,{},FLAGCX_TEAM_INTRA,2,shifted,d,
+                                 local,s,n,wo,flagcxDeviceScopeDevice,
+                                 flagcxDeviceMemoryOrderRelaxed);
+  };
+  using Route = flagcxTransferRoute;
+  assert(resolve(0,nullptr,0,8) == Route::Reject);
+  assert(resolve(7,nullptr,0,8) == Route::Direct && transfer.remote == base+8);
+  assert(resolve(0,&shifted,3,4) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,0,4) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,3,3) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,3,4) == Route::Direct && !transfer.byteCopy);
+  x.symBase = base;
+  Mem mem{x};
+  const int64_t offset = (int64_t{1} << 32) + 12;
+  mem._winBase.allocSize = offset + 1;
+  KlxMemView v{(KlxMemPtr)&mem};
+  assert(v.intraPointer(offset,0) == base + offset && lastPe == 7);
+  assert(!v.intraPointer(-1,0) && !v.intraPointer(offset+1,0));
+  assert(!v.intraPointer(0,-1) && !v.intraPointer(0,3));
+  mem._winBase.intraPeMap = nullptr;
+  assert(!v.intraPointer(0,0));
+  char plain[8]{};
+  Ascend::Window a{base,8,base,plain,5,1,3};
+  static_assert(std::is_same<decltype(a.getLocalPointer(0)),void*>::value, "plain local");
+  assert(a.getLocalPointer(3) == plain+3);
+  assert(a.getPeerGmPointer(7,team,2,ro) == base+7 && lastPe == 6);
+  assert(a.getIntraGmPointer(0,0,ro) == base && lastPe == 4);
+  assert(!a.getPeerGmPointer(8,team,2,ro));
+  assert(!a.getPeerGmPointer(0,team,2,wo));
+  assert(!a.getIntraGmPointer(0,2,rw));
+  assert(!a.getPeerPointer(0,team,2,ro));
 }
 """)
 

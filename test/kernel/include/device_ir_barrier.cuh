@@ -10,7 +10,7 @@
 
 // S16. A negative selector runs the concurrent case. Otherwise isolate one
 // logical index, including its original context and result slot.
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevBarrierS(const void FLAGCX_IR_GLOBAL_PTR *commPtr, int *results,
                   flagcxDevTeamKind_t team, bool split, int selected) {
   const auto *comm = (const flagcxDevComm *)commPtr;
@@ -18,12 +18,12 @@ kernelDevBarrierS(const void FLAGCX_IR_GLOBAL_PTR *commPtr, int *results,
   const uint32_t index = selected < 0 ? FLAGCX_BLOCK_IDX_X : selected;
   const flagcxDevContext_t context = contexts > 0 ? index % contexts : 0;
   if (split) {
-    flagcxDevIntraBarrierArrive(commPtr, index, context, FLAGCX_COOP_BLOCK,
-                                flagcxDeviceMemoryOrderRelease,
-                                flagcxDeviceScopeSystem);
-    flagcxDevIntraBarrierWait(commPtr, index, context, FLAGCX_COOP_BLOCK,
-                              flagcxDeviceMemoryOrderAcquire,
-                              flagcxDeviceScopeSystem);
+    flagcxDevBarrierArrive(commPtr, team, index, context, FLAGCX_COOP_BLOCK,
+                           flagcxDeviceMemoryOrderRelease,
+                           flagcxDeviceScopeSystem);
+    flagcxDevBarrierWait(commPtr, team, index, context, FLAGCX_COOP_BLOCK,
+                         flagcxDeviceMemoryOrderAcquire,
+                         flagcxDeviceScopeSystem);
   } else {
     flagcxDevBarrierSync(commPtr, team, index, context, FLAGCX_COOP_BLOCK,
                          flagcxDeviceMemoryOrderAcqRel,

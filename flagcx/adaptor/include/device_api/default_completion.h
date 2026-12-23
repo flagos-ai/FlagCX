@@ -13,63 +13,62 @@
 template <typename Word, bool = (sizeof(Word) == sizeof(uint32_t))>
 struct DefaultCompletionStorage {
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *
+  FLAGCX_DEVICE_INLINE_FUNC Word *
   getDirectSignalBuffer(const Comm &comm) const {
     return reinterpret_cast<Word *>(comm.signalBuffer);
   }
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *
+  FLAGCX_DEVICE_INLINE_FUNC Word *
   getDirectCounterBuffer(const Comm &comm) const {
     return reinterpret_cast<Word *>(comm.counterBuffer);
   }
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *getDirectSignalPeerPtr(const Comm &comm,
-                                                              int peer) const {
+  FLAGCX_DEVICE_INLINE_FUNC Word *getDirectSignalPeerPtr(const Comm &comm,
+                                                         int peer) const {
     return reinterpret_cast<Word *>(comm.getSignalPeerPtr(peer));
   }
 
   template <typename DI>
-  FLAGCX_HOST_DEVICE_INLINE void populateCompletion(const DI &) {}
+  FLAGCX_HOST_DEVICE_INLINE_FUNC void populateCompletion(const DI &) {}
 
   template <typename Atomic>
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word
+  FLAGCX_DEVICE_INLINE_FUNC static Word
   loadCompletion(Word *direct, uint64_t *, int index,
                  flagcxDeviceMemoryOrder_t order) {
     return Atomic::load(&direct[index], order);
   }
 
   template <typename Atomic>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
-  resetProxy(uint64_t *, int, flagcxDeviceMemoryOrder_t) {}
+  FLAGCX_DEVICE_INLINE_FUNC static void resetProxy(uint64_t *, int,
+                                                   flagcxDeviceMemoryOrder_t) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static void validate(uint64_t) {}
+  FLAGCX_DEVICE_INLINE_FUNC static void validate(uint64_t) {}
 
   // Existing 64-bit backends historically accept both 32/56/64-bit callers;
   // preserve that behavior. The width argument remains a backend concern.
-  FLAGCX_DEVICE_INLINE_DECORATOR static void validateBits(int) {}
+  FLAGCX_DEVICE_INLINE_FUNC static void validateBits(int) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word completionValue(uint64_t value) {
+  FLAGCX_DEVICE_INLINE_FUNC static Word completionValue(uint64_t value) {
     return static_cast<Word>(value);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word advance(uint64_t current,
-                                                     uint64_t delta) {
+  FLAGCX_DEVICE_INLINE_FUNC static Word advance(uint64_t current,
+                                                uint64_t delta) {
     return static_cast<Word>(current + delta);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool waitBefore(Word current,
-                                                        Word target) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
     return current < target;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
+  FLAGCX_DEVICE_INLINE_FUNC static bool
   useDirectSignal(bool hasPeerPointer, bool communicatorUsesDirect) {
     return hasPeerPointer && communicatorUsesDirect;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool before(Word lhs, Word rhs) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {
     return (int64_t)(lhs - rhs) < 0;
   }
 };
@@ -81,25 +80,23 @@ struct DefaultCompletionStorage<Word, true> {
   Word **directSignalPeerPtrs;
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *
-  getDirectSignalBuffer(const Comm &) const {
+  FLAGCX_DEVICE_INLINE_FUNC Word *getDirectSignalBuffer(const Comm &) const {
     return directSignalBuffer;
   }
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *
-  getDirectCounterBuffer(const Comm &) const {
+  FLAGCX_DEVICE_INLINE_FUNC Word *getDirectCounterBuffer(const Comm &) const {
     return directCounterBuffer;
   }
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_DECORATOR Word *getDirectSignalPeerPtr(const Comm &,
-                                                              int peer) const {
+  FLAGCX_DEVICE_INLINE_FUNC Word *getDirectSignalPeerPtr(const Comm &,
+                                                         int peer) const {
     return directSignalPeerPtrs ? directSignalPeerPtrs[peer] : nullptr;
   }
 
   template <typename DI>
-  FLAGCX_HOST_DEVICE_INLINE void populateCompletion(const DI &di) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC void populateCompletion(const DI &di) {
     directSignalBuffer = static_cast<Word *>(di.completionSignalBuffer);
     directCounterBuffer = static_cast<Word *>(di.completionCounterBuffer);
     directSignalPeerPtrs =
@@ -107,7 +104,7 @@ struct DefaultCompletionStorage<Word, true> {
   }
 
   template <typename Atomic>
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word
+  FLAGCX_DEVICE_INLINE_FUNC static Word
   loadCompletion(Word *direct, uint64_t *proxy, int index,
                  flagcxDeviceMemoryOrder_t order) {
     Word directValue = Atomic::load(&direct[index], order);
@@ -116,28 +113,28 @@ struct DefaultCompletionStorage<Word, true> {
   }
 
   template <typename Atomic>
-  FLAGCX_DEVICE_INLINE_DECORATOR static void
+  FLAGCX_DEVICE_INLINE_FUNC static void
   resetProxy(uint64_t *proxy, int index, flagcxDeviceMemoryOrder_t order) {
     Atomic::store(&proxy[index], uint64_t{0}, order);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static void validate(uint64_t value) {
+  FLAGCX_DEVICE_INLINE_FUNC static void validate(uint64_t value) {
     if (static_cast<uint64_t>(static_cast<Word>(value)) != value)
       __builtin_trap();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static void validateBits(int bits) {
+  FLAGCX_DEVICE_INLINE_FUNC static void validateBits(int bits) {
     if (bits != 32)
       __builtin_trap();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word completionValue(uint64_t value) {
+  FLAGCX_DEVICE_INLINE_FUNC static Word completionValue(uint64_t value) {
     validate(value);
     return static_cast<Word>(value);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static Word advance(uint64_t current,
-                                                     uint64_t delta) {
+  FLAGCX_DEVICE_INLINE_FUNC static Word advance(uint64_t current,
+                                                uint64_t delta) {
     validate(delta);
     return static_cast<Word>(static_cast<Word>(current) +
                              static_cast<Word>(delta));
@@ -145,17 +142,16 @@ struct DefaultCompletionStorage<Word, true> {
 
   // 32-bit completion values are circular sequence numbers. Comparisons are
   // well-defined while the outstanding distance stays below 2^31.
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool waitBefore(Word current,
-                                                        Word target) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
     return static_cast<int32_t>(current - target) < 0;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool
-  useDirectSignal(bool hasPeerPointer, bool) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool useDirectSignal(bool hasPeerPointer,
+                                                        bool) {
     return hasPeerPointer;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static bool before(Word lhs, Word rhs) {
+  FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {
     return static_cast<int32_t>(lhs - rhs) < 0;
   }
 };

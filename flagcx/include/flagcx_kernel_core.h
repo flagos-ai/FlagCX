@@ -111,13 +111,13 @@ typedef enum {
 // equality is too strict.  Serial-number arithmetic keeps that later value
 // valid across UINT64_MAX -> 1 while rejecting stale values, provided ranks do
 // not differ by 2^63 or more invocations.
-FLAGCX_HOST_DEVICE_INLINE bool flagcxIpcEpochReached(uint64_t observed,
-                                                     uint64_t expected) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC bool flagcxIpcEpochReached(uint64_t observed,
+                                                          uint64_t expected) {
   return observed != 0 && expected != 0 &&
          observed - expected < (uint64_t(1) << 63);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t flagcxNextIpcEpoch(uint64_t epoch) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t flagcxNextIpcEpoch(uint64_t epoch) {
   ++epoch;
   return epoch == 0 ? 1 : epoch;
 }
@@ -127,12 +127,12 @@ FLAGCX_HOST_DEVICE_INLINE uint64_t flagcxNextIpcEpoch(uint64_t epoch) {
 // invocation uses the closed interval [1, INT64_MAX].
 static constexpr uint64_t flagcxIpcControlAbortBit = uint64_t(1) << 63;
 
-FLAGCX_HOST_DEVICE_INLINE bool flagcxIpcControlEpochValid(uint64_t epoch) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC bool flagcxIpcControlEpochValid(uint64_t epoch) {
   return epoch != 0 && (epoch & flagcxIpcControlAbortBit) == 0;
 }
 
-FLAGCX_HOST_DEVICE_INLINE bool flagcxIpcControlEpochReached(uint64_t value,
-                                                            uint64_t epoch) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+flagcxIpcControlEpochReached(uint64_t value, uint64_t epoch) {
   const uint64_t observedEpoch = value & ~flagcxIpcControlAbortBit;
   // Control epochs deliberately do not wrap.  A faster rank may overwrite
   // done[E] with done[E+1] before a slower rank observes E, so accepting only
@@ -203,7 +203,7 @@ constexpr unsigned int flagcxDeviceTriggerOffSignalIdx = 0;
 constexpr unsigned int flagcxDeviceTriggerBitsSignalIdx = 24;
 constexpr uint64_t flagcxDeviceTriggerCompletionCapacity = 1ULL << 24;
 
-FLAGCX_HOST_DEVICE_INLINE constexpr bool
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
 flagcxDeviceTriggerUsesVersionedLayout(uint64_t prim) {
   return prim == flagcxDevicePrimPut || prim == flagcxDevicePrimGet ||
          prim == flagcxDevicePrimPutSignal || prim == flagcxDevicePrimSignal ||
@@ -296,33 +296,33 @@ struct flagcxDeviceTrigger {
   uint64_t trd; // word2 — control header (valid bit), written last
 
   // Common accessors (trd common header)
-  FLAGCX_HOST_DECORATOR uint64_t getPrim();
-  FLAGCX_HOST_DECORATOR uint64_t getPeerRank();
-  FLAGCX_HOST_DECORATOR uint64_t getSlotIdx();
-  FLAGCX_HOST_DECORATOR uint64_t getFormatVersion();
+  FLAGCX_HOST_FUNC uint64_t getPrim();
+  FLAGCX_HOST_FUNC uint64_t getPeerRank();
+  FLAGCX_HOST_FUNC uint64_t getSlotIdx();
+  FLAGCX_HOST_FUNC uint64_t getFormatVersion();
 
   // Two-sided accessors (Send/Recv)
-  FLAGCX_HOST_DECORATOR uint64_t getAddr();     // fst
-  FLAGCX_HOST_DECORATOR uint64_t getDatatype(); // trd[35:32]
-  FLAGCX_HOST_DECORATOR uint64_t getCount();    // trd[31:0]
+  FLAGCX_HOST_FUNC uint64_t getAddr();     // fst
+  FLAGCX_HOST_FUNC uint64_t getDatatype(); // trd[35:32]
+  FLAGCX_HOST_FUNC uint64_t getCount();    // trd[31:0]
 
   // One-sided accessors (Put/PutSignal/PutValue)
-  FLAGCX_HOST_DECORATOR uint64_t getSrcMrIdx();      // snd[31:25]
-  FLAGCX_HOST_DECORATOR uint64_t getDstMrIdx();      // snd, or trd for PutValue
-  FLAGCX_HOST_DECORATOR uint64_t getSize();          // snd[63:32]
-  FLAGCX_HOST_DECORATOR uint64_t getSrcOffset();     // fst[63:32]
-  FLAGCX_HOST_DECORATOR uint64_t getDstOffset();     // fst[31:0]
-  FLAGCX_HOST_DECORATOR uint64_t getValue();         // snd (PutValue)
-  FLAGCX_HOST_DECORATOR uint64_t getSignalIdx();     // trd[23:0], context-local
-  FLAGCX_HOST_DECORATOR uint64_t getSignalValue();   // snd
-  FLAGCX_HOST_DECORATOR uint64_t getExpectedValue(); // legacy WaitSignal
-  FLAGCX_HOST_DECORATOR uint64_t getBufferType();    // trd (Signal/WaitSignal)
+  FLAGCX_HOST_FUNC uint64_t getSrcMrIdx();      // snd[31:25]
+  FLAGCX_HOST_FUNC uint64_t getDstMrIdx();      // snd, or trd for PutValue
+  FLAGCX_HOST_FUNC uint64_t getSize();          // snd[63:32]
+  FLAGCX_HOST_FUNC uint64_t getSrcOffset();     // fst[63:32]
+  FLAGCX_HOST_FUNC uint64_t getDstOffset();     // fst[31:0]
+  FLAGCX_HOST_FUNC uint64_t getValue();         // snd (PutValue)
+  FLAGCX_HOST_FUNC uint64_t getSignalIdx();     // trd[23:0], context-local
+  FLAGCX_HOST_FUNC uint64_t getSignalValue();   // snd
+  FLAGCX_HOST_FUNC uint64_t getExpectedValue(); // legacy WaitSignal
+  FLAGCX_HOST_FUNC uint64_t getBufferType();    // trd (Signal/WaitSignal)
 
   // Term accessor
-  FLAGCX_HOST_DECORATOR uint64_t getTotalCoops(); // fst (PrimTerm)
+  FLAGCX_HOST_FUNC uint64_t getTotalCoops(); // fst (PrimTerm)
 
   // Backward compat alias
-  FLAGCX_HOST_DECORATOR uint64_t getType(); // alias for getPrim()
+  FLAGCX_HOST_FUNC uint64_t getType(); // alias for getPrim()
 };
 typedef flagcxDeviceTrigger *flagcxDeviceTrigger_t;
 static_assert(sizeof(flagcxDeviceTrigger) == 24,
@@ -332,54 +332,55 @@ struct alignas(16) flagcxReduceTrigger {
   uint64_t value[12];
 
 #ifdef COMPILE_KERNEL
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getInput1();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getInput2();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getOutput();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getCount();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getNThreads();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getDatatype();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getRedop();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getState();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getComputeType();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getFlagIn();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getFlagOut();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getReduceWorkerId();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getReduceWorkerCount();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getReduceCompletionCounter();
-  FLAGCX_DEVICE_INLINE_DECORATOR void publishOutputDone();
-  FLAGCX_DEVICE_INLINE_DECORATOR void recycle();
-  FLAGCX_DEVICE_INLINE_DECORATOR void completeReduceWorker();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmM();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmN();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmK();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmLda();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmLdb();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmLdc();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmAccumulate();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmWorkerId();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmWorkerCount();
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t getGemmCompletionCounter();
-  FLAGCX_DEVICE_INLINE_DECORATOR void completeGemmWorker();
-  FLAGCX_DEVICE_INLINE_DECORATOR void setComplete();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getInput1();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getInput2();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getOutput();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getCount();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getNThreads();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getDatatype();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getRedop();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getState();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getComputeType();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getFlagIn();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getFlagOut();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getReduceWorkerId();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getReduceWorkerCount();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getReduceCompletionCounter();
+  FLAGCX_DEVICE_INLINE_FUNC void publishOutputDone();
+  FLAGCX_DEVICE_INLINE_FUNC void recycle();
+  FLAGCX_DEVICE_INLINE_FUNC void completeReduceWorker();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmM();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmN();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmK();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmLda();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmLdb();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmLdc();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmAccumulate();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmWorkerId();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmWorkerCount();
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t getGemmCompletionCounter();
+  FLAGCX_DEVICE_INLINE_FUNC void completeGemmWorker();
+  FLAGCX_DEVICE_INLINE_FUNC void setComplete();
 #endif
-  FLAGCX_HOST_DECORATOR void
-  setValue(uint64_t fst, uint64_t snd, uint64_t out, size_t count,
-           size_t nthreads, flagcxDataType_t datatype, flagcxRedOp_t redOp,
-           flagcxReduceTriggerState state, uint64_t flagIn, uint64_t flagOut);
-  FLAGCX_HOST_DECORATOR void setReduceWorkerValue(
+  FLAGCX_HOST_FUNC void setValue(uint64_t fst, uint64_t snd, uint64_t out,
+                                 size_t count, size_t nthreads,
+                                 flagcxDataType_t datatype, flagcxRedOp_t redOp,
+                                 flagcxReduceTriggerState state,
+                                 uint64_t flagIn, uint64_t flagOut);
+  FLAGCX_HOST_FUNC void setReduceWorkerValue(
       uint64_t fst, uint64_t snd, uint64_t out, size_t count, size_t nthreads,
       flagcxDataType_t datatype, flagcxRedOp_t redOp, uint32_t workerId,
       uint32_t workerCount, uint64_t completionCounter,
       flagcxReduceTriggerState state, uint64_t flagIn, uint64_t flagOut);
-  FLAGCX_HOST_DECORATOR void
+  FLAGCX_HOST_FUNC void
   setGemmValue(uint64_t a, uint64_t b, uint64_t c, uint32_t m, uint32_t n,
                uint32_t k, uint32_t lda, uint32_t ldb, uint32_t ldc,
                size_t nthreads, flagcxDataType_t datatype, int accumulate,
                uint32_t workerId, uint32_t workerCount,
                uint64_t completionCounter, flagcxReduceTriggerState state,
                uint64_t flagIn, uint64_t flagOut);
-  FLAGCX_HOST_DECORATOR uint64_t pollState();
-  FLAGCX_HOST_DECORATOR void setState(int state);
+  FLAGCX_HOST_FUNC uint64_t pollState();
+  FLAGCX_HOST_FUNC void setState(int state);
 };
 typedef flagcxReduceTrigger *flagcxReduceTrigger_t;
 static_assert(sizeof(flagcxReduceTrigger) == 96,

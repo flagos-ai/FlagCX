@@ -148,6 +148,21 @@ flagcxResult_t flagcxDevCommRetryPendingCleanup(flagcxComm_t comm) {
   return result;
 }
 
+static flagcxResult_t flagcxCheckDeviceTopology(flagcxComm_t comm,
+                                                bool interBarrier) {
+  if (devApiBackend->kind != flagcxDevApiDefault)
+    return flagcxSuccess;
+  if (comm->hasNonContiguousRanks) {
+    WARN("Default Device API requires contiguous WORLD ranks on each node");
+    return flagcxNotSupported;
+  }
+  if (interBarrier && comm->hasUnequalNodeSizes) {
+    WARN("Default INTER barriers require equal rank counts on all nodes");
+    return flagcxNotSupported;
+  }
+  return flagcxSuccess;
+}
+
 static flagcxResult_t
 flagcxDevCommCreateInternal(flagcxComm_t comm,
                             const struct flagcxDevCommRequirements *reqs,
@@ -157,28 +172,25 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *devComm = nullptr;
   FLAGCXCHECK(flagcxCommCheckSubmission(comm));
+  flagcxResult_t preflight =
+      flagcxCheckDeviceTopology(comm, reqs->interBarrierCount > 0);
   if (devApiBackend->kind == flagcxDevApiDefault &&
       comm->commType == flagcxCommunicatorHomo && !useHeteroComm())
     return flagcxNotSupported;
-  // Select this before rank-local allocation can fail. Pure vendor backends
-  // keep their own resource lifetime; mixed communicators must agree even on
-  // ranks that do not themselves allocate default-backend exporter storage.
+  // Keep the existing cleanup agreement. A mixed communicator must also
+  // agree on topology rejection before any backend allocates resources.
   if (comm->commType != flagcxCommunicatorHomo || comm->heteroComm != nullptr ||
       strcmp(devApiBackend->name, "default") == 0)
     comm->internalBuffersNeedPeerClose = true;
-  flagcxResult_t pendingCleanup = flagcxDevCommRetryPendingCleanup(comm);
+  if (preflight == flagcxSuccess)
+    preflight = flagcxDevCommRetryPendingCleanup(comm);
   if (comm->internalBuffersNeedPeerClose && comm->bootstrap != nullptr) {
-    flagcxResult_t commonCleanup = flagcxSuccess;
-    FLAGCXCHECK(
-        flagcxConvergeBootstrapStatus(comm, pendingCleanup, &commonCleanup));
-    pendingCleanup = commonCleanup;
+    flagcxResult_t common = flagcxSuccess;
+    FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, preflight, &common));
+    preflight = common;
   }
-  {
-    flagcxResult_t cleanupStatus = (pendingCleanup);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
+  if (preflight != flagcxSuccess)
+    return preflight;
   if (comm->devCommCount == INT_MAX)
     return flagcxInvalidUsage;
 
@@ -488,6 +500,22 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
       buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess;
   if (win != nullptr && win->cleanupStarted)
     localPrepare = flagcxInvalidUsage;
+
+  // A valid allocation may contain several separately registered Windows.
+  // Validate the requested view before taking any IPC or Window references.
+  const uintptr_t address = reinterpret_cast<uintptr_t>(buff);
+  if (localPrepare == flagcxSuccess && size > UINTPTR_MAX - address)
+    localPrepare = flagcxInvalidUsage;
+  if (localPrepare == flagcxSuccess && win &&
+      (win->userBase || win->userSize)) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(win->userBase);
+    if (!base || win->userSize > UINTPTR_MAX - base || address < base ||
+        address - base > win->userSize ||
+        size > win->userSize - (address - base))
+      localPrepare = flagcxInvalidUsage;
+  }
+  if (localPrepare == flagcxSuccess)
+    localPrepare = flagcxCheckDeviceTopology(comm, false);
   flagcxDevMem_t handle = nullptr;
   if (localPrepare == flagcxSuccess) {
     handle = (flagcxDevMem_t)malloc(sizeof(struct flagcxDevMemInternal));
@@ -917,7 +945,8 @@ flagcxResult_t flagcxResolveIpcPeerAddress(void *importedBase,
     return flagcxInvalidUsage;
   }
   uintptr_t mappingBase = reinterpret_cast<uintptr_t>(importedBase);
-  if (userOffset > UINTPTR_MAX - mappingBase) {
+  if (userOffset > UINTPTR_MAX - mappingBase ||
+      userSize > UINTPTR_MAX - mappingBase - userOffset) {
     WARN("IPC peer mapping address overflow for base %p offset %zu",
          importedBase, userOffset);
     return flagcxInvalidUsage;
@@ -1212,10 +1241,17 @@ flagcxIpcBuildResult flagcxCommWindowRegisterIpcInternal(flagcxComm_t comm,
   if (comm == nullptr)
     return {flagcxInvalidArgument, flagcxSuccess, -1};
   flagcxResult_t common = flagcxSuccess;
-  flagcxResult_t agreement = flagcxConvergeBootstrapStatus(
-      comm,
-      buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess,
-      &common);
+  flagcxResult_t local =
+      buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess;
+  // For combined registration and DevMem creation, agree on eligibility
+  // before exporting any IPC handle. Standalone registration is unaffected.
+  if (uniRunnerIpc && local == flagcxSuccess) {
+    local = flagcxCommCheckSubmission(comm);
+    if (local == flagcxSuccess)
+      local = flagcxCheckDeviceTopology(comm, false);
+  }
+  flagcxResult_t agreement =
+      flagcxConvergeBootstrapStatus(comm, local, &common);
   if (agreement != flagcxSuccess || common != flagcxSuccess)
     return {agreement != flagcxSuccess ? agreement : common,
             agreement != flagcxSuccess ? agreement : flagcxSuccess, -1};

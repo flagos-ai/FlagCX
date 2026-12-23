@@ -11,7 +11,7 @@
 #define FLAGCX_DEVICE_COMPAT_IR_IMPL_H_
 
 template <typename RemoteAction, typename LocalAction>
-static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutC(
+static FLAGCX_DEVICE_INLINE_FUNC void flagcxCompatNetPutC(
     const void FLAGCX_IR_GLOBAL_PTR *netOpaque, const void *teamOpaque,
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
@@ -27,7 +27,7 @@ static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutC(
 }
 
 template <typename RemoteAction, typename LocalAction>
-static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutS(
+static FLAGCX_DEVICE_INLINE_FUNC void flagcxCompatNetPutS(
     const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
     const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxTeamKind_t teamKind,
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
@@ -45,7 +45,7 @@ static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutS(
 }
 
 template <typename Action>
-static FLAGCX_DEVICE_INLINE_DECORATOR void
+static FLAGCX_DEVICE_INLINE_FUNC void
 flagcxCompatNetSignalC(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                        const void *teamOpaque, int peer, const void *coopOpaque,
                        Action action) {
@@ -56,7 +56,7 @@ flagcxCompatNetSignalC(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
 }
 
 template <typename Action>
-static FLAGCX_DEVICE_INLINE_DECORATOR void
+static FLAGCX_DEVICE_INLINE_FUNC void
 flagcxCompatNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                        const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
                        flagcxTeamKind_t teamKind, int peer,
@@ -69,7 +69,7 @@ flagcxCompatNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
 }
 
 template <typename Action>
-static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutValueC(
+static FLAGCX_DEVICE_INLINE_FUNC void flagcxCompatNetPutValueC(
     const void FLAGCX_IR_GLOBAL_PTR *netOpaque, const void *teamOpaque,
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     uint64_t value, const void *coopOpaque, Action action) {
@@ -81,7 +81,7 @@ static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutValueC(
 }
 
 template <typename Action>
-static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutValueS(
+static FLAGCX_DEVICE_INLINE_FUNC void flagcxCompatNetPutValueS(
     const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
     const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxTeamKind_t teamKind,
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
@@ -96,7 +96,7 @@ static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxCompatNetPutValueS(
 
 /* Struct-based compatibility entry points. */
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                         int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
                         size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src,
@@ -107,7 +107,7 @@ flagcxDevNetPut_RCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                       flagcxDevNet_None{});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_LSigInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                         int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
                         size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src,
@@ -118,7 +118,7 @@ flagcxDevNetPut_LSigInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RSigInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -130,7 +130,7 @@ flagcxDevNetPut_RSigInc_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RSigAdd_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -142,7 +142,7 @@ flagcxDevNetPut_RSigAdd_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RCtrInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -154,7 +154,7 @@ flagcxDevNetPut_RCtrInc_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_LSigAdd(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                         int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
                         size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src,
@@ -165,7 +165,7 @@ flagcxDevNetPut_LSigAdd(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RSigInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -177,7 +177,7 @@ flagcxDevNetPut_RSigInc_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RSigAdd_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -189,7 +189,7 @@ flagcxDevNetPut_RSigAdd_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RCtrInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -201,7 +201,7 @@ flagcxDevNetPut_RCtrInc_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut_RCtrInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
     const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
@@ -213,7 +213,7 @@ flagcxDevNetPut_RCtrInc_LCtrInc(
                       flagcxDevNet_CounterInc{localCounter});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetSignalCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                          int peer, const void *coop,
                          flagcxDevCounter_t counter) {
@@ -221,19 +221,17 @@ flagcxDevNetSignalCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
                          flagcxDevNet_CounterInc{counter});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxDevNetPutValue_RCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net,
-                             const void *team, int peer,
-                             const void FLAGCX_IR_GLOBAL_PTR *dst,
-                             size_t dstOffset, uint64_t value, const void *coop,
-                             flagcxDevCounter_t remoteCounter) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutValue_RCtrInc(
+    const void FLAGCX_IR_GLOBAL_PTR *net, const void *team, int peer,
+    const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset, uint64_t value,
+    const void *coop, flagcxDevCounter_t remoteCounter) {
   flagcxCompatNetPutValueC(net, team, peer, dst, dstOffset, value, coop,
                            flagcxDevNet_CounterInc{remoteCounter});
 }
 
 /* Scalar compatibility entry points. */
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_RCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutS_RCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -243,7 +241,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_RCtrInc(
                       flagcxDevNet_None{});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_LSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutS_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -253,7 +251,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RSigInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -265,7 +263,7 @@ flagcxDevNetPutS_RSigInc_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RSigAdd_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -278,7 +276,7 @@ flagcxDevNetPutS_RSigAdd_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RCtrInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -290,7 +288,7 @@ flagcxDevNetPutS_RCtrInc_LSigInc(
                       flagcxDevNet_SignalInc{localSignal});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_LSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutS_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -301,7 +299,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void flagcxDevNetPutS_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RSigInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -313,7 +311,7 @@ flagcxDevNetPutS_RSigInc_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RSigAdd_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -326,7 +324,7 @@ flagcxDevNetPutS_RSigAdd_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RCtrInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -338,7 +336,7 @@ flagcxDevNetPutS_RCtrInc_LSigAdd(
                       flagcxDevNet_SignalAdd{localSignal, localValue});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPutS_RCtrInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
@@ -350,24 +348,19 @@ flagcxDevNetPutS_RCtrInc_LCtrInc(
                       flagcxDevNet_CounterInc{localCounter});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxDevNetSignalCtrIncS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                          const void FLAGCX_IR_GLOBAL_PTR *comm,
-                          flagcxTeamKind_t teamKind, int peer,
-                          flagcxCoopKind_t coopKind,
-                          flagcxDevCounter_t counter) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetSignalCtrIncS(
+    const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
+    flagcxTeamKind_t teamKind, int peer, flagcxCoopKind_t coopKind,
+    flagcxDevCounter_t counter) {
   flagcxCompatNetSignalS(net, comm, teamKind, peer, coopKind,
                          flagcxDevNet_CounterInc{counter});
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxDevNetPutValueS_RCtrInc(const void FLAGCX_IR_GLOBAL_PTR *net,
-                              const void FLAGCX_IR_GLOBAL_PTR *comm,
-                              flagcxTeamKind_t teamKind, int peer,
-                              const void FLAGCX_IR_GLOBAL_PTR *dst,
-                              size_t dstOffset, uint64_t value,
-                              flagcxCoopKind_t coopKind,
-                              flagcxDevCounter_t remoteCounter) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutValueS_RCtrInc(
+    const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
+    flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
+    size_t dstOffset, uint64_t value, flagcxCoopKind_t coopKind,
+    flagcxDevCounter_t remoteCounter) {
   flagcxCompatNetPutValueS(net, comm, teamKind, peer, dst, dstOffset, value,
                            coopKind, flagcxDevNet_CounterInc{remoteCounter});
 }

@@ -35,6 +35,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 flagcxRegPool globalRegPool;
@@ -3552,6 +3553,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     if (res != flagcxSuccess && res != flagcxNotSupported)
       goto fail;
     if (res == flagcxSuccess) {
+      state->sendStagedWin->userBase = state->sendStagedBuff;
+      state->sendStagedWin->userSize = state->stagedBuffSize;
       state->sendStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       FLAGCXCHECKGOTO(flagcxCalloc(&state->recvStagedWin, 1), res, fail);
       res = cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister(
@@ -3560,6 +3563,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
       if (res != flagcxSuccess && res != flagcxNotSupported)
         goto fail;
       if (res == flagcxSuccess) {
+        state->recvStagedWin->userBase = state->recvStagedBuff;
+        state->recvStagedWin->userSize = state->stagedBuffSize;
         state->recvStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       } else {
         free(state->recvStagedWin);
@@ -4018,6 +4023,27 @@ static flagcxResult_t flagcxCommInitHost(flagcxComm_t comm) {
   return agree(properties == flagcxSuccess ? local : properties);
 }
 
+// Every rank sees the same ordered host hashes. Check all runs, including
+// those on remote nodes, before discarding the bootstrap snapshot.
+static void flagcxCheckRankLayout(flagcxComm_t comm, const uint64_t *hosts) {
+  comm->hasNonContiguousRanks = false;
+  comm->hasUnequalNodeSizes = false;
+  std::unordered_set<uint64_t> seen;
+  int firstSize = 0;
+  for (int begin = 0; begin < comm->nranks;) {
+    int end = begin + 1;
+    while (end < comm->nranks && hosts[end] == hosts[begin])
+      ++end;
+    if (!seen.insert(hosts[begin]).second)
+      comm->hasNonContiguousRanks = true;
+    if (begin == 0)
+      firstSize = end;
+    else if (end - begin != firstSize)
+      comm->hasUnequalNodeSizes = true;
+    begin = end;
+  }
+}
+
 static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
                                                  flagcxUniqueId_t commId,
                                                  int rank) {
@@ -4136,6 +4162,7 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
         lr++;
       }
     }
+    flagcxCheckRankLayout(*comm, hostHashes);
     free(hostHashes);
     INFO(FLAGCX_INIT, "Intra-node topology: localRank=%d localRanks=%d",
          (*comm)->localRank, (*comm)->localRanks);

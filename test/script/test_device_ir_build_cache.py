@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / "tools/device_ir_build_state.py"
 RETIRED_BARRIERS = ("flagcxInterBarrierArriveS", "flagcxInterBarrierWaitS",
                     "flagcxWorldBarrierArriveS", "flagcxWorldBarrierWaitS",
-                    "flagcxDevBarrierArrive", "flagcxDevBarrierWait")
+                    "flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait")
 SPECS = {
     "nvidia": ("CLANG", "BITCODE_LIB_ARCH", "sm_80", "sm_90"),
     "du": ("HIP_CLANG", "BITCODE_LIB_ARCH", "gfx906", "gfx928"),
@@ -95,9 +95,9 @@ if compile_step:
             if symbol and not symbol.startswith('#'):
                 result = 'void'
                 parameters = 'ptr addrspace(1) %p, i64 %n, i32 %i'
-                if symbol in ('flagcxDevIntraBarrierArrive', 'flagcxDevIntraBarrierWait'):
+                if symbol in ('flagcxDevBarrierArrive', 'flagcxDevBarrierWait', 'flagcxDevBarrierSync'):
                     pointer = 'ptr addrspace(1)' if platform in ('iluvatar', 'kunlunxin') else 'ptr'
-                    parameters = pointer + ' %p, i32 %index, i32 %ctx, i32 %coop, i32 %order, i32 %scope'
+                    parameters = pointer + ' %p, i32 %team, i32 %index, i32 %ctx, i32 %coop, i32 %order, i32 %scope'
                 if platform == 'kunlunxin':
                     if symbol in ('flagcxGetIntraPointerC', 'flagcxGetIntraPointerWithAccessC'):
                         result = 'ptr addrspace(1)'
@@ -352,14 +352,14 @@ class DeviceIrCacheTest(unittest.TestCase):
 #include "flagcx_device_scalar_ir.h"
 #include <type_traits>
 // These declarations must not collide with retired C entry points.
-constexpr int flagcxDevBarrierArrive = 0, flagcxDevBarrierWait = 0;
+constexpr int flagcxDevIntraBarrierArrive = 0, flagcxDevIntraBarrierWait = 0;
 constexpr int flagcxInterBarrierArriveS = 0, flagcxInterBarrierWaitS = 0;
 constexpr int flagcxWorldBarrierArriveS = 0, flagcxWorldBarrierWaitS = 0;
 static_assert(FLAGCX_DEVICE_IR_ABI_VERSION == 2, "expected Device IR ABI v2");
-using Split = void (*)(const void *, uint32_t, flagcxDevContext_t,
+using Split = void (*)(const void *, flagcxDevTeamKind_t, uint32_t, flagcxDevContext_t,
                        flagcxDevCoopKind_t, flagcxDevMemoryOrder_t, flagcxDevMemoryScope_t);
-static_assert(std::is_same<decltype(&flagcxDevIntraBarrierArrive), Split>::value, "arrive");
-static_assert(std::is_same<decltype(&flagcxDevIntraBarrierWait), Split>::value, "wait");
+static_assert(std::is_same<decltype(&flagcxDevBarrierArrive), Split>::value, "arrive");
+static_assert(std::is_same<decltype(&flagcxDevBarrierWait), Split>::value, "wait");
 ''')
         result = subprocess.run(
             ["c++", "-std=c++17", "-fsyntax-only", "-DFLAGCX_DEVICE_COMPILE=1",
@@ -368,7 +368,7 @@ static_assert(std::is_same<decltype(&flagcxDevIntraBarrierWait), Split>::value, 
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         exports = (ROOT / "bindings/ir/public_symbols.txt").read_text().splitlines()
-        for name in ("flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait",
+        for name in ("flagcxDevBarrierArrive", "flagcxDevBarrierWait",
                      "flagcxDevBarrierSync"):
             self.assertIn(name, exports)
 
@@ -378,7 +378,7 @@ static_assert(std::is_same<decltype(&flagcxDevIntraBarrierWait), Split>::value, 
         include = self.build / "include"
         fixtures = [
             (ROOT / "bindings/ir/flagcx_device_unified_ir.h",
-             "flagcxDevIntraBarrier", "flagcxDevBarrier"),
+             "flagcxDevBarrier", "flagcxDevIntraBarrier"),
             (ROOT / "bindings/ir/flagcx_device_scalar_ir.h",
              "flagcxIntraBarrier", "flagcxWorldBarrier"),
             (ROOT / "flagcx/adaptor/include/device_api/flagcx_device_enums.h",
@@ -465,6 +465,7 @@ exec "{shutil.which(command)}" "$@"
 #include "flagcx_device_unified_ir.h"
 #define FLAGCX_DEVICE_WRAPPER_H_
 #define FLAGCX_KUNLUNXIN_IR_VIEWS_H_
+void flagcxRejectDeviceOperation() { __builtin_trap(); }
 using KlxCommPtr = const void FLAGCX_IR_GLOBAL_PTR *;
 using KlxMemPtr = KlxCommPtr;
 using flagcxCoopAny = flagcxCoopKind_t;
@@ -496,10 +497,10 @@ struct KlxMemView {
 int phase;
 int FLAGCX_IR_GLOBAL_PTR token;
 int main() {
-  flagcxDevIntraBarrierArrive(&token, 3, 1, FLAGCX_COOP_BLOCK,
+  flagcxDevBarrierArrive(&token, FLAGCX_TEAM_INTRA, 3, 1, FLAGCX_COOP_BLOCK,
                               FLAGCX_MEMORY_ORDER_RELEASE, FLAGCX_MEMORY_SCOPE_SYSTEM);
   if (phase != 1) return 1;
-  flagcxDevIntraBarrierWait(&token, 3, 1, FLAGCX_COOP_BLOCK,
+  flagcxDevBarrierWait(&token, FLAGCX_TEAM_INTRA, 3, 1, FLAGCX_COOP_BLOCK,
                             FLAGCX_MEMORY_ORDER_ACQUIRE, FLAGCX_MEMORY_SCOPE_SYSTEM);
   return phase == 2 ? 0 : 2;
 }
@@ -526,7 +527,7 @@ int main() {
         obj = self.build / "obj/llvm_ir"
         merged = obj / "public_symbols.txt"
         final = self.build / "lib/libflagcx_device.bc"
-        old = merged.read_text().replace("flagcxDevIntraBarrier", "flagcxDevBarrier")
+        old = merged.read_text().replace("flagcxDevBarrier", "flagcxDevIntraBarrier")
         stamp = max(shared.stat().st_mtime_ns, special.stat().st_mtime_ns)
         for case in ("equal", "newer", "retry", "truncated", "missing", "shared", "special"):
             with self.subTest(case=case):
@@ -551,7 +552,7 @@ int main() {
                 compiles, opts = len(self.calls("compile")), len(self.calls("opt"))
                 self.make("kunlunxin", settings)
                 self.assertEqual(merged.read_bytes(), shared.read_bytes() + special.read_bytes())
-                for name in ("flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait", "flagcxDevInit"):
+                for name in ("flagcxDevBarrierArrive", "flagcxDevBarrierWait", "flagcxDevInit"):
                     self.assertIn("@" + name + "(", final.read_text())
                 self.verify("kunlunxin", "xpu3")
                 mtime = merged.stat().st_mtime_ns
@@ -599,7 +600,7 @@ exec "{shutil.which('mv')}" "$@"
         self.make(platform)
         bc = self.build / "lib/libflagcx_device.bc"
         original = bc.read_text()
-        for symbol in ("flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait"):
+        for symbol in ("flagcxDevBarrierArrive", "flagcxDevBarrierWait"):
             for fault in ("missing", "internal", "wrong_address_space"):
                 with self.subTest(symbol=symbol, fault=fault):
                     signature = "@" + symbol + "(ptr addrspace(1)"
@@ -628,11 +629,11 @@ exec "{shutil.which('mv')}" "$@"
         faults = (
             # platform, image, operation, original fragment, replacement, diagnostic
             ("nvidia", "", "Wait", "i32 %index", "i32 signext %index", "incompatible attribute signext"),
-            ("du", "", "Arrive", "i32 %index", "i32 (i8*, i32)* %index", "Parameter 2: expected i32"),
+            ("du", "", "Arrive", "i32 %index", "i32 (i8*, i32)* %index", "Parameter 3: expected i32"),
             ("iluvatar", "", "Wait", "ptr addrspace(1)", "ptr addrspace(3)", "Parameter 1:"),
             ("musa", "", "Arrive", "void @", "hidden fastcc void @", "expected ccc, got fastcc"),
             ("ppu", "", "Wait", " %p", " preallocated(i8) %p", "incompatible attribute preallocated"),
-            ("metax", "", "Arrive", "%scope)", "%scope, i32 %team)", "Invalid Device IR ABI"),
+            ("metax", "", "Arrive", "%scope)", "%scope, i32 %extra)", "Invalid Device IR ABI"),
             ("kunlunxin", "", "Arrive", "ptr addrspace(1) %p", "i8 addrspace(1)* swifterror %p",
              "incompatible attribute swifterror"),
             ("ascend", ".vec", "Wait", " %p", " swiftasync %p", "incompatible attribute swiftasync"),
@@ -648,7 +649,7 @@ exec "{shutil.which('mv')}" "$@"
                 stamp = bc.stat().st_mtime_ns
                 module = bc.read_text()
                 suffix = ".vector" if image == ".vec" else image
-                name = "flagcxDevIntraBarrier" + op + suffix
+                name = "flagcxDevBarrier" + op + suffix
                 line = next(line for line in module.splitlines()
                             if line.startswith(f"define void @{name}("))
                 self.assertEqual(line.count(old), 1)
@@ -680,21 +681,21 @@ exec "{shutil.which('mv')}" "$@"
         bad = ("fastcc", "coldcc", "hidden fastcc", "dso_local cc 8",
                "cc123", "cc 123", "ptx_kernel", "unknown_cc")
         for op in ("Arrive", "Wait"):
-            name = "flagcxDevIntraBarrier" + op
+            name = "flagcxDevBarrier" + op
             for prefix in good + bad:
                 with self.subTest(prefix=prefix):
-                    line = f"define {prefix} void @{name}(ptr, i32, i32, i32, i32, i32) {{ ret void }}"
+                    line = f"define {prefix} void @{name}(ptr, i32, i32, i32, i32, i32, i32) {{ ret void }}"
                     output = self.check_barrier_definition("nvidia", name, line, prefix in good)
                     if prefix in bad:
                         self.assertIn("Invalid Device IR calling convention", output)
 
     def test_barrier_function_address_space(self):
         for op in ("Arrive", "Wait"):
-            name = "flagcxDevIntraBarrier" + op
+            name = "flagcxDevBarrier" + op
             for platform, pointer in (("nvidia", "ptr"), ("du", "i8*"),
                                       ("iluvatar", "ptr addrspace(1)"),
                                       ("kunlunxin", "i8 addrspace(1)*")):
-                head = f"define void @{name}({pointer}, i32, i32, i32, i32, i32)"
+                head = f"define void @{name}({pointer}, i32, i32, i32, i32, i32, i32)"
                 for marker in ("", "unnamed_addr ", "local_unnamed_addr "):
                     for space in (None, 0, 1, 13):
                         with self.subTest(name=name, platform=platform, marker=marker, space=space):
@@ -707,13 +708,13 @@ exec "{shutil.which('mv')}" "$@"
 
     def test_barrier_parameter_types_must_be_complete(self):
         for op in ("Arrive", "Wait"):
-            name = "flagcxDevIntraBarrier" + op
-            for position in range(1, 7):
+            name = "flagcxDevBarrier" + op
+            for position in range(1, 8):
                 bad_types = (("i8**", "i8* ()*", "i8* addrspace(1)*") if position == 1
                              else ("i32 ()*", "i32 (i8*, i32)*", "i32 addrspace(1)*"))
                 for bad_type in bad_types:
                     with self.subTest(op=op, position=position, bad_type=bad_type):
-                        args = ["i8*"] + ["i32"] * 5
+                        args = ["i8*"] + ["i32"] * 6
                         args[position - 1] = bad_type
                         line = f"define void @{name}({', '.join(args)}) {{ ret void }}"
                         output = self.check_barrier_definition("nvidia", name, line, False)
@@ -722,12 +723,12 @@ exec "{shutil.which('mv')}" "$@"
 
     def test_barrier_calling_attributes(self):
         for op in ("Arrive", "Wait"):
-            name = "flagcxDevIntraBarrier" + op
+            name = "flagcxDevBarrier" + op
             for platform, pointer in (("nvidia", "ptr"), ("du", "i8*"),
                                       ("iluvatar", "ptr addrspace(1)"),
                                       ("kunlunxin", "i8 addrspace(1)*")):
-                for position in range(1, 7):
-                    params = [pointer] + ["i32"] * 5
+                for position in range(1, 8):
+                    params = [pointer] + ["i32"] * 6
                     valid = ('"tag"="nest inreg" %inreg', '%"a nest, inreg"', "%nest")
                     invalid = {"inreg": "inreg", "inreg noundef %p": "inreg",
                                'noundef inreg "k"="v" %p': "inreg"}
@@ -762,10 +763,10 @@ exec "{shutil.which('mv')}" "$@"
     def test_barrier_parameter_types_and_attributes(self):
         for platform in ("nvidia", "iluvatar", "kunlunxin"):
             space = "" if platform == "nvidia" else " addrspace(1)"
-            args = (f"ptr{space} nocapture dereferenceable(8) %p, i32 noundef %i, "
+            args = (f"ptr{space} nocapture dereferenceable(8) %p, i32 %team, i32 noundef %i, "
                     "i32 range(i32 0, 8) %c, i32 %k, i32 %o, i32 %s")
             for op in ("Arrive", "Wait"):
-                name = "flagcxDevIntraBarrier" + op
+                name = "flagcxDevBarrier" + op
                 good = f"define hidden void @{name}({args}) #0 {{"
                 typed = good.replace("ptr" + space, "i8" + space + "*")
                 for line in (good, typed, good.replace("void @", "i32 @"),
@@ -787,7 +788,7 @@ exec "{shutil.which('mv')}" "$@"
                            "inalloca(i8) %p", "byref(i8) %p", "preallocated(i8) %p")
                 for pointer in ("ptr" + space, "i8" + space + "*"):
                     for param in valid + invalid:
-                        line = f"define void @{name}({pointer} {param}, i32, i32, i32, i32, i32) {{"
+                        line = f"define void @{name}({pointer} {param}, i32, i32, i32, i32, i32, i32) {{"
                         with self.subTest(platform=platform, line=line):
                             output = self.check_barrier_definition(
                                 platform, name, line, param in valid)
@@ -842,16 +843,16 @@ define void @helper() { ret void }
 define ptr @resolver() { ret ptr @helper }
 """
             module = base + f"""
-declare void @flagcxDevBarrierWait{suffix}()
-; @flagcxDevBarrierWait{suffix} = alias void (), ptr @helper
+declare void @flagcxDevIntraBarrierWait{suffix}()
+; @flagcxDevIntraBarrierWait{suffix} = alias void (), ptr @helper
 define void @caller() {{
-  call void @flagcxDevBarrierWait{suffix}()
+  call void @flagcxDevIntraBarrierWait{suffix}()
   ret void
 }}
-@flagcxDevBarrierWaitHelper = alias void (), ptr @helper
-@flagcxReference = global ptr @flagcxDevBarrierWait{suffix}
-@flagcxDevBarrierWaitData = constant ptr @flagcxDevBarrierWait{suffix}
-@flagcxDevBarrierArrive{suffix} = external global i32
+@flagcxDevIntraBarrierWaitHelper = alias void (), ptr @helper
+@flagcxReference = global ptr @flagcxDevIntraBarrierWait{suffix}
+@flagcxDevIntraBarrierWaitData = constant ptr @flagcxDevIntraBarrierWait{suffix}
+@flagcxDevIntraBarrierArrive{suffix} = external global i32
 @flagcxWorldBarrierWaitS{suffix} = extern_weak constant i32
 """
             bc.write_text(module)
@@ -879,8 +880,8 @@ define void @caller() {{
 
     def test_cached_public_definitions_must_be_linkable(self):
         # Exercise each published image, including both independent Ascend cores.
-        faults = (("flagcxDevIntraBarrierArrive", "internal"),
-                  ("flagcxDevIntraBarrierWait", "private"),
+        faults = (("flagcxDevBarrierArrive", "internal"),
+                  ("flagcxDevBarrierWait", "private"),
                   ("flagcxDevCommGetIntraRank", "available_externally"))
         for platform in SPECS:
             images = ((".vec", ".vector"), (".cube", ".cube")) if platform == "ascend" else (("", ""),)
@@ -910,7 +911,7 @@ define void @caller() {{
     def test_public_linkage_is_distinct_from_visibility(self):
         self.make("nvidia")
         bc = self.build / "lib/libflagcx_device.bc"
-        name = "flagcxDevIntraBarrierWait"
+        name = "flagcxDevBarrierWait"
         signature = "void @" + name + "("
         hidden = bc.read_text().replace("define " + signature, "define hidden " + signature)
         hidden += "define internal void @" + name + "Helper() {}\n"
@@ -921,8 +922,8 @@ define void @caller() {{
 
         # A declaration, a reference in another definition and a similarly
         # named helper must not satisfy the public definition requirement.
-        declaration = "declare " + signature + "ptr, i32, i32, i32, i32, i32)"
-        caller = "define void @caller() { call void @" + name + "(ptr null" + ", i32 0" * 5 + ") }"
+        declaration = "declare " + signature + "ptr, i32, i32, i32, i32, i32, i32)"
+        caller = "define void @caller() { call void @" + name + "(ptr null" + ", i32 0" * 6 + ") }"
         lines = [declaration if line.startswith("define hidden " + signature) else line
                  for line in hidden.splitlines()]
         bc.write_text("\n".join(lines + [caller, ""]))
@@ -942,7 +943,7 @@ define void @caller() {{
                 stamp = bc.stat().st_mtime_ns
                 # Recompilation changes the temporary depfile path in the metadata line.
                 original = bc.read_text()
-                bc.write_text(original + "define void @flagcxDevBarrierWait" + suffix + "() {}\n")
+                bc.write_text(original + "define void @flagcxDevIntraBarrierWait" + suffix + "() {}\n")
                 os.utime(bc, ns=(stamp, stamp))
                 count = len(self.calls("compile"))
                 result = self.make(platform, check=False)
@@ -958,7 +959,7 @@ define void @caller() {{
         self.make("nvidia")
         bc = self.build / "lib/libflagcx_device.bc"
         original = bc.read_text()
-        for old, new, error in (("@flagcxDevIntraBarrierArrive(", "@removed(", "Missing public"),
+        for old, new, error in (("@flagcxDevBarrierArrive(", "@removed(", "Missing public"),
                                 ("nvptx64-nvidia-cuda", "invalid-target", "does not target NVPTX")):
             with self.subTest(error=error):
                 changed = original.replace(old, new)
@@ -1412,9 +1413,9 @@ fi
                             continue
                         result = "void"
                         parameters = "ptr addrspace(1) %p, i64 %n, i32 %i"
-                        if name in ("flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait"):
+                        if name in ("flagcxDevBarrierArrive", "flagcxDevBarrierWait", "flagcxDevBarrierSync"):
                             pointer = "ptr addrspace(1)" if platform in ("iluvatar", "kunlunxin") else "ptr"
-                            parameters = pointer + " %p, i32 %index, i32 %ctx, i32 %coop, i32 %order, i32 %scope"
+                            parameters = pointer + " %p, i32 %team, i32 %index, i32 %ctx, i32 %coop, i32 %order, i32 %scope"
                         if platform == "kunlunxin":
                             if name in ("flagcxGetIntraPointerC", "flagcxGetIntraPointerWithAccessC"):
                                 result = "ptr addrspace(1)"

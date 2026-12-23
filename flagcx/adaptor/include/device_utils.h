@@ -89,22 +89,18 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #endif
 #endif
 
-// KunlunXin LLVM bitcode boundary.  Exported Device IR pointers live in global
-// address space 1, and IR byte offsets must be 64-bit even though the xpu3
-// device pass treats size_t as 32-bit.
-
-// Tag for pointers that address device global memory and must keep the same
-// width in every compilation pass. On XPU (xpu3) a generic pointer is 4 bytes
-// on the device pass but 8 bytes on the host pass, while a __global_ptr__ is 8
-// bytes in both — and a generic pointer cannot even receive a __global_ptr__
-// value. So every pointer that crosses passes (members of by-value kernel
-// parameters, IR signatures that hand device addresses around) carries this
-// tag. It expands to nothing on all other platforms.
-#if defined(USE_KUNLUNXIN_ADAPTOR) && defined(FLAGCX_DEVICE_COMPILE)
+// Native address spaces and Net descriptor storage are independent.
+#if defined(USE_ASCEND_ADAPTOR) && defined(__CCE_IS_AICORE__)
+#define FLAGCX_DEVICE_GLOBAL_PTR __gm__
+#elif defined(USE_KUNLUNXIN_ADAPTOR) && defined(FLAGCX_DEVICE_COMPILE)
 #define FLAGCX_DEVICE_GLOBAL_PTR __global_ptr__
-#define FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR 1
 #else
 #define FLAGCX_DEVICE_GLOBAL_PTR
+#endif
+
+#if defined(USE_KUNLUNXIN_ADAPTOR) && defined(FLAGCX_DEVICE_COMPILE)
+#define FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR 1
+#else
 #define FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR 0
 #endif
 
@@ -161,14 +157,16 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
     (defined(USE_KUNLUNXIN_ADAPTOR) && defined(__clang_llvm_bitcode_lib__))
 #define FLAGCX_IR_GLOBAL_PTR __attribute__((address_space(1)))
 #define FLAGCX_IR_GLOBAL_RETURN_PTR __attribute__((address_space(1)))
-#define FLAGCX_IR_GLOBAL_PTR_CAST(type, ptr)                                   \
-  ((FLAGCX_IR_GLOBAL_PTR type *)(ptr))
 #else
 #define FLAGCX_IR_GLOBAL_PTR
-#define FLAGCX_IR_GLOBAL_RETURN_PTR FLAGCX_DEVICE_GLOBAL_PTR
-#define FLAGCX_IR_GLOBAL_PTR_CAST(type, ptr)                                   \
-  FLAGCX_DEVICE_GLOBAL_PTR_CAST(type, ptr)
+#if defined(USE_KUNLUNXIN_ADAPTOR) && defined(FLAGCX_DEVICE_COMPILE)
+#define FLAGCX_IR_GLOBAL_RETURN_PTR __global_ptr__
+#else
+#define FLAGCX_IR_GLOBAL_RETURN_PTR
 #endif
+#endif
+#define FLAGCX_IR_GLOBAL_PTR_CAST(type, ptr)                                   \
+  ((FLAGCX_IR_GLOBAL_RETURN_PTR type *)(ptr))
 
 #if defined(USE_KUNLUNXIN_ADAPTOR) && defined(__clang_llvm_bitcode_lib__)
 #define FLAGCX_IR_OFFSET_TYPE int64_t
@@ -234,12 +232,18 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #include "xshmem/xshmemx.h"
 #endif
 
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ inline
-#define FLAGCX_HOST_DEVICE_INLINE __host__ __device__ inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
+#if defined(__clang_llvm_bitcode_lib__)
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
+  __host__ __device__ __attribute__((always_inline))
+#else
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __host__ __device__ inline
+#endif
+#define FLAGCX_CONSTANT_MEMORY __device__
 #define FLAGCX_DEVICE_THREAD_FENCE() mfence()
 #if defined(FLAGCX_COMM_TRAITS_SHMEM)
 #define FLAGCX_DEVICE_SYNC_THREADS()                                           \
@@ -259,18 +263,18 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 // the logical SIMT width; wider XPU launches need a wider public lane mask and
 // matching cooperative-group support first.
 #define FLAGCX_SIMT_WIDTH 16
-#define FLAGCX_SHARED_DECORATOR __local__
+#define FLAGCX_SCRATCHPAD_MEMORY __local__
 #define FLAGCX_DEVICE_STREAM_PTR XPUStream *
 
 #else
 // Host compiler on KunlunXin — mirror the CUDA host pass: retain the same
 // logical platform constants while erasing XPU qualifiers and builtins.
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
@@ -278,7 +282,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
 #define FLAGCX_SIMT_WIDTH 16
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #define FLAGCX_DEVICE_STREAM_PTR void **
 #endif // __xpu__
 
@@ -289,18 +293,18 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
 // clang -x ivcore does not guarantee __CUDACC__. Use the explicit
 // device-compiler marker supplied by the native and Device IR build rules.
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
 #if defined(__clang_llvm_bitcode_lib__)
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ inline __attribute__((always_inline))
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 // ivcore11 cannot select llvm.nvvm.membar.sys. The device-wide fence lowers
 // to the CoreX cache writeback/invalidate operation used by peer-visible P2P
 // synchronization in IXCCL and in FlagTree PR 1184.
@@ -311,15 +315,15 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_DIM_X blockDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
 #define FLAGCX_SIMT_WIDTH 64
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
 // Host pass: retain layout constants and erase device-only qualifiers.
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
@@ -327,7 +331,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
 #define FLAGCX_SIMT_WIDTH 64
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif // FLAGCX_ILUVATAR_DEVICE_COMPILE
 
 #define FLAGCX_DEVICE_STREAM_PTR cudaStream_t *
@@ -336,39 +340,39 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #include <mcr/mc_runtime.h>
 
 #if defined(FLAGCX_METAX_DEVICE_COMPILE)
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
 #if defined(__clang_llvm_bitcode_lib__)
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __forceinline__
-#define FLAGCX_HOST_DEVICE_INLINE __host__ __device__ __forceinline__
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __forceinline__
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __host__ __device__ __forceinline__
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 #define FLAGCX_DEVICE_THREAD_FENCE __threadfence_system
 #define FLAGCX_DEVICE_SYNC_THREADS __syncthreads
 #define FLAGCX_THREAD_IDX_X threadIdx.x
 #define FLAGCX_BLOCK_IDX_X blockIdx.x
 #define FLAGCX_BLOCK_DIM_X blockDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
 #define FLAGCX_BLOCK_IDX_X 0
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif
 #define FLAGCX_SIMT_WIDTH 64
 #define FLAGCX_DEVICE_STREAM_PTR mcStream_t *
@@ -383,20 +387,20 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #include <musa_bf16.h>
 #include <musa_fp16.h>
 
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
 #if defined(__clang_llvm_bitcode_lib__)
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR                                         \
+#define FLAGCX_DEVICE_INLINE_FUNC                                              \
   __device__ inline __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ inline __attribute__((always_inline))
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 // MCCL's proxy GIN publishes GPU/CPU state with this scoped MUSA fence.
 #define FLAGCX_DEVICE_THREAD_FENCE()                                           \
   musa::atomic_thread_fence(musa::memory_order_seq_cst,                        \
@@ -406,21 +410,21 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_IDX_X blockIdx.x
 #define FLAGCX_BLOCK_DIM_X blockDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
 #define FLAGCX_BLOCK_IDX_X 0
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif
 
 // S5000 (mp_31), also used by the source MCCL cooperative groups.
@@ -432,42 +436,42 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #include <hip/hip_runtime.h>
 
 #if defined(__HIPCC__)
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
 #if defined(__clang_llvm_bitcode_lib__)
 // Export wrapper definitions from the standalone bitcode translation unit.
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR                                         \
+#define FLAGCX_DEVICE_INLINE_FUNC                                              \
   __device__ inline __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ inline __attribute__((always_inline))
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 #define FLAGCX_DEVICE_THREAD_FENCE __threadfence_system
 #define FLAGCX_DEVICE_SYNC_THREADS __syncthreads
 #define FLAGCX_THREAD_IDX_X threadIdx.x
 #define FLAGCX_BLOCK_IDX_X blockIdx.x
 #define FLAGCX_BLOCK_DIM_X blockDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
 #define FLAGCX_BLOCK_IDX_X 0
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif
 #define FLAGCX_SIMT_WIDTH 64
 #define FLAGCX_DEVICE_STREAM_PTR hipStream_t *
@@ -480,39 +484,39 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 // additionally expose __CUDACC__. Neither implies NVIDIA device semantics.
 #if defined(__HGGCCC__) || defined(__CUDACC__)
 #define FLAGCX_PPU_DEVICE_COMPILE 1
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
 #if defined(__clang_llvm_bitcode_lib__)
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __forceinline__
-#define FLAGCX_HOST_DEVICE_INLINE __host__ __device__ __forceinline__
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __forceinline__
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __host__ __device__ __forceinline__
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 #define FLAGCX_DEVICE_THREAD_FENCE __threadfence_system
 #define FLAGCX_DEVICE_SYNC_THREADS __syncthreads
 #define FLAGCX_THREAD_IDX_X threadIdx.x
 #define FLAGCX_BLOCK_IDX_X blockIdx.x
 #define FLAGCX_BLOCK_DIM_X blockDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
 #define FLAGCX_BLOCK_IDX_X 0
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif
 #define FLAGCX_SIMT_WIDTH 32
 #define FLAGCX_DEVICE_STREAM_PTR hggcStream_t *
@@ -523,19 +527,19 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 
 #if defined(__CUDACC__)
 // Compiling with nvcc or clang CUDA — full CUDA qualifiers
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
 #if defined(__clang_llvm_bitcode_lib__)
 // clang bitcode mode: use always_inline (clang doesn't support __forceinline__)
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR __forceinline__ __device__
-#define FLAGCX_HOST_DEVICE_INLINE __forceinline__ __host__ __device__
+#define FLAGCX_DEVICE_INLINE_FUNC __forceinline__ __device__
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __forceinline__ __host__ __device__
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 #define FLAGCX_DEVICE_THREAD_FENCE __threadfence_system
 #define FLAGCX_DEVICE_SYNC_THREADS __syncthreads
 #define FLAGCX_THREAD_IDX_X threadIdx.x
@@ -545,15 +549,15 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 
 // CUDA-compatible SIMT width (NVIDIA and PPU).
 #define FLAGCX_SIMT_WIDTH 32
-#define FLAGCX_SHARED_DECORATOR __shared__
+#define FLAGCX_SCRATCHPAD_MEMORY __shared__
 #else
 // Host compiler (g++/clang++) on CUDA-compatible platforms.
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
@@ -563,7 +567,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 
 // SIMT width (same as device, for template instantiation)
 #define FLAGCX_SIMT_WIDTH 32
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif // __CUDACC__
 
 // CUDA runtime macros — available from both nvcc and host compiler
@@ -574,13 +578,13 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 
 #if FLAGCX_CHECK_DEVICE_CC
 // Device pass — full TOPS qualifiers.
-#define FLAGCX_HOST_DECORATOR __host__
-#define FLAGCX_DEVICE_DECORATOR __device__
-#define FLAGCX_GLOBAL_DECORATOR __global__
-#define FLAGCX_DEVICE_INLINE_DECORATOR __device__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE                                              \
+#define FLAGCX_HOST_FUNC __host__
+#define FLAGCX_DEVICE_FUNC __device__
+#define FLAGCX_GLOBAL_FUNC __global__
+#define FLAGCX_DEVICE_INLINE_FUNC __device__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC                                         \
   __host__ __device__ __attribute__((always_inline))
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __device__ __constant__
+#define FLAGCX_CONSTANT_MEMORY __device__ __constant__
 #define FLAGCX_DEVICE_THREAD_FENCE __threadfence
 #define FLAGCX_DEVICE_SYNC_THREADS __syncsubthreads
 #define FLAGCX_THREAD_IDX_X subThreadIdx.x
@@ -588,15 +592,15 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_DIM_X threadDim.x
 #define FLAGCX_GRID_DIM_X gridDim.x
 #define FLAGCX_SIMT_WIDTH 32
-#define FLAGCX_SHARED __local__
+#define FLAGCX_SCRATCHPAD_MEMORY __local__
 #else
 // Host pass: retain layout constants and erase device-only qualifiers.
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
 #define FLAGCX_THREAD_IDX_X 0
@@ -604,7 +608,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
 #define FLAGCX_SIMT_WIDTH 32
-#define FLAGCX_SHARED static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif // FLAGCX_CHECK_DEVICE_CC
 
 #define FLAGCX_DEVICE_STREAM_PTR topsStream_t *
@@ -651,19 +655,19 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #ifndef __aicore__
 #define __aicore__ [aicore]
 #endif
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR __aicore__
-#define FLAGCX_GLOBAL_DECORATOR __global__ __aicore__
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC __aicore__
+#define FLAGCX_GLOBAL_FUNC __global__ __aicore__
 #if defined(__clang_llvm_bitcode_lib__)
 // Standalone IR TU: drop `inline` so the wrapper entries are emitted with
 // external linkage (same convention as the CUDA/HIP/Iluvatar branches).
-#define FLAGCX_DEVICE_INLINE_DECORATOR __aicore__ __attribute__((always_inline))
-#define FLAGCX_HOST_DEVICE_INLINE __aicore__ __attribute__((always_inline))
+#define FLAGCX_DEVICE_INLINE_FUNC __aicore__ __attribute__((always_inline))
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __aicore__ __attribute__((always_inline))
 #else
-#define FLAGCX_DEVICE_INLINE_DECORATOR __aicore__ inline
-#define FLAGCX_HOST_DEVICE_INLINE __aicore__ inline
+#define FLAGCX_DEVICE_INLINE_FUNC __aicore__ inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC __aicore__ inline
 #endif
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR __aicore__
+#define FLAGCX_CONSTANT_MEMORY __aicore__
 #endif
 #if defined(__CCE_IS_AICORE__)
 // Device pass. Ascend 910C gives FlagCX no usable SIMT lane model:
@@ -687,7 +691,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 // Block-scope scratch lives in Unified Buffer. `__ub__` is not a keyword here
 // (it fails as "unknown type name"); `__ubuf__` is, and a kernel declaring an
 // `__ubuf__` array compiles with rc=0.
-#define FLAGCX_SHARED_DECORATOR __ubuf__
+#define FLAGCX_SCRATCHPAD_MEMORY __ubuf__
 // The measured release/acquire surface (see FLAGCX_DEVICE_THREAD_FENCE below)
 // comes from this header; bisheng's builtin search path resolves it from the
 // toolkit's asc/include tree (probe of 2026-11-11, and the standalone
@@ -729,8 +733,8 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 //     read-modify-write, lane intrinsics - calls one of the two never-defined
 //     functions below, so a kernel that reaches one fails to build rather
 //     than running unordered or hanging.
-extern "C" FLAGCX_DEVICE_DECORATOR void flagcxAscendNoBlockBarrier();
-extern "C" FLAGCX_DEVICE_DECORATOR void flagcxAscendDeviceOpUnsupported();
+extern "C" FLAGCX_DEVICE_FUNC void flagcxAscendNoBlockBarrier();
+extern "C" FLAGCX_DEVICE_FUNC void flagcxAscendDeviceOpUnsupported();
 #undef FLAGCX_DEVICE_TRAP
 #define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
 // The device fence is no longer a declared absence: it is the pair measured
@@ -771,12 +775,12 @@ extern "C" FLAGCX_DEVICE_DECORATOR void flagcxAscendDeviceOpUnsupported();
 // is what failed both device suites in CI. A plain host compiler (which
 // defines neither macro) still gets neutral spellings.
 #ifndef FLAGCX_ASCEND_DEVICE_COMPILE
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #endif
 #define FLAGCX_DEVICE_STREAM_PTR
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
@@ -786,17 +790,17 @@ extern "C" FLAGCX_DEVICE_DECORATOR void flagcxAscendDeviceOpUnsupported();
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
 #define FLAGCX_SIMT_WIDTH 1
-#define FLAGCX_SHARED_DECORATOR static
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #endif // __CCE_IS_AICORE__
 
 #else
 // Non-NVIDIA platform
-#define FLAGCX_HOST_DECORATOR
-#define FLAGCX_DEVICE_DECORATOR
-#define FLAGCX_GLOBAL_DECORATOR
-#define FLAGCX_DEVICE_INLINE_DECORATOR
-#define FLAGCX_HOST_DEVICE_INLINE inline
-#define FLAGCX_DEVICE_CONSTANT_DECORATOR
+#define FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_FUNC
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_CONSTANT_MEMORY
 #define FLAGCX_DEVICE_STREAM_PTR
 #define FLAGCX_DEVICE_THREAD_FENCE() ((void)0)
 #define FLAGCX_DEVICE_SYNC_THREADS() ((void)0)
@@ -805,6 +809,20 @@ extern "C" FLAGCX_DEVICE_DECORATOR void flagcxAscendDeviceOpUnsupported();
 #define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X 1
 #define FLAGCX_SIMT_WIDTH 32
+#endif
+
+// Compatibility aliases for consumers of the public device header.
+#define FLAGCX_HOST_DECORATOR FLAGCX_HOST_FUNC
+#define FLAGCX_DEVICE_DECORATOR FLAGCX_DEVICE_FUNC
+#define FLAGCX_GLOBAL_DECORATOR FLAGCX_GLOBAL_FUNC
+#define FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_DEVICE_INLINE_FUNC
+#define FLAGCX_HOST_DEVICE_INLINE FLAGCX_HOST_DEVICE_INLINE_FUNC
+#define FLAGCX_DEVICE_CONSTANT_DECORATOR FLAGCX_CONSTANT_MEMORY
+#ifdef FLAGCX_SCRATCHPAD_MEMORY
+#define FLAGCX_SHARED_DECORATOR FLAGCX_SCRATCHPAD_MEMORY
+#endif
+#ifdef USE_ENFLAME_ADAPTOR
+#define FLAGCX_SHARED FLAGCX_SCRATCHPAD_MEMORY
 #endif
 
 #endif // FLAGCX_ADAPTOR_DEVICE_UTILS_H_

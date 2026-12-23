@@ -5,18 +5,18 @@
 namespace {
 using Clock = PlatformTraits<NvidiaPlatform>::Clock;
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t timestamp() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t timestamp() {
   asm volatile("" : : : "memory");
   return Clock::now();
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint8_t loadByte(const uint8_t *data) {
+FLAGCX_DEVICE_INLINE_FUNC uint8_t loadByte(const uint8_t *data) {
   return DeviceAPI::CoopOps::load<uint8_t, Scalar, flagcxDeviceMemoryGlobal,
                                   flagcxDeviceMemoryOrderWeak>(
       DeviceAPI::CoopThread{}, data);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void checkPayload(const uint8_t *data,
+FLAGCX_DEVICE_INLINE_FUNC void checkPayload(const uint8_t *data,
                                                  size_t peerBytes, int rank,
                                                  int nranks,
                                                  uint64_t *mismatches) {
@@ -34,7 +34,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void checkPayload(const uint8_t *data,
 }
 
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 putChunk(flagcxDevNet &net, flagcxTeam team, int peer, const flagcxDevMem &send,
          const flagcxDevMem &recv, size_t srcOffset, size_t dstOffset,
          size_t bytes, bool notify, Coop coop) {

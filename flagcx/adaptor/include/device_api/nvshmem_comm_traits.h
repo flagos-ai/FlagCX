@@ -59,61 +59,64 @@ struct CommTraits<NvshmemBackend> {
     size_t allocSize;
     void *rawPtr;
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC bool validRange(size_t offset, size_t bytes,
+                                              int) const {
+      return symBase && flagcxValidRange(offset, bytes, allocSize);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getPeerPointer(size_t offset, const Team &team, int peer) const {
-      int myPE = nvshmem_my_pe();
-      int base = myPE - team.rank * team.stride;
-      int worldPeer = base + peer * team.stride;
+      int worldPeer =
+          flagcxResolvePeer(team, peer, nvshmem_my_pe(), nvshmem_n_pes());
+      if (worldPeer < 0 || !validRange(offset, 1, 0))
+        return nullptr;
       return nvshmem_ptr((char *)symBase + offset, worldPeer);
     }
 
     // nvshmem_ptr supports all declared access contracts.
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getPeerPointer(size_t offset, const Team &team, int peer,
-                   flagcxDevPeerAccess_t access) const {
-      switch (access) {
-        case flagcxDevPeerAccessReadWrite:
-        case flagcxDevPeerAccessWriteOnly:
-        case flagcxDevPeerAccessReadOnly:
-          return getPeerPointer(offset, team, peer);
-        default:
-          return nullptr;
-      }
+                   flagcxDeviceMemoryAccessIntent_t access) const {
+      return flagcxValidAccessIntent(access)
+                 ? getPeerPointer(offset, team, peer)
+                 : nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getLocalPointer(size_t offset) const {
-      return (char *)rawPtr + offset;
+    FLAGCX_DEVICE_INLINE_FUNC void *getLocalPointer(size_t offset) const {
+      return validRange(offset, 1, 0) ? flagcxOffsetPointer(rawPtr, offset)
+                                      : nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getIntraPointer(size_t offset,
-                                                         int peer) const {
-      return nvshmem_ptr((char *)symBase + offset, peer);
+    FLAGCX_DEVICE_INLINE_FUNC void *getIntraPointer(size_t offset,
+                                                    int peer) const {
+      if (peer < 0 || peer >= nvshmem_team_n_pes(NVSHMEMX_TEAM_NODE) ||
+          !validRange(offset, 1, 0))
+        return nullptr;
+      int pe = nvshmem_team_translate_pe(NVSHMEMX_TEAM_NODE, peer,
+                                         NVSHMEM_TEAM_WORLD);
+      return pe < 0 ? nullptr : nvshmem_ptr((char *)symBase + offset, pe);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getIntraPointer(size_t offset, int peer,
-                    flagcxDevPeerAccess_t access) const {
-      switch (access) {
-        case flagcxDevPeerAccessReadWrite:
-        case flagcxDevPeerAccessWriteOnly:
-        case flagcxDevPeerAccessReadOnly:
-          return getIntraPointer(offset, peer);
-        default:
-          return nullptr;
-      }
+                    flagcxDeviceMemoryAccessIntent_t access) const {
+      return flagcxValidAccessIntent(access) ? getIntraPointer(offset, peer)
+                                             : nullptr;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *
+    FLAGCX_DEVICE_INLINE_FUNC void *
     getMulticastPointer(size_t, const Multimem &) const {
       return nullptr; // NVSHMEM doesn't use multicast
     }
-    FLAGCX_HOST_DEVICE_INLINE void *getRawPtr() const { return rawPtr; }
-    FLAGCX_HOST_DEVICE_INLINE bool hasAccess() const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void *getRawPtr() const { return rawPtr; }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasAccess() const {
       return symBase != nullptr;
     }
-    FLAGCX_HOST_DEVICE_INLINE void **getDevPeerPtrs() const { return nullptr; }
-    FLAGCX_HOST_DEVICE_INLINE int getMrIndex() const { return 0; }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool operator==(const Window &o) const {
+    FLAGCX_HOST_DEVICE_INLINE_FUNC void **getDevPeerPtrs() const {
+      return nullptr;
+    }
+    FLAGCX_HOST_DEVICE_INLINE_FUNC int getMrIndex() const { return 0; }
+    FLAGCX_DEVICE_INLINE_FUNC bool operator==(const Window &o) const {
       return symBase == o.symBase;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR bool operator!=(const Window &o) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool operator!=(const Window &o) const {
       return !(*this == o);
     }
   };
@@ -135,51 +138,44 @@ struct CommTraits<NvshmemBackend> {
     uint64_t *gridSyncState; // per-block flags: arrive[CTA_COUNT] +
                              // release[CTA_COUNT], x3 barriers
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraRank() const {
-      return intraRank;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getIntraSize() const {
-      return intraSize;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getRank() const { return rank; }
-    FLAGCX_DEVICE_INLINE_DECORATOR int getSize() const { return nRanks; }
-    FLAGCX_DEVICE_INLINE_DECORATOR void *getFifoBuffer(int) const {
-      return nullptr;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR Multimem getMulticastHandle() const {
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraRank() const { return intraRank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getIntraSize() const { return intraSize; }
+    FLAGCX_DEVICE_INLINE_FUNC int getRank() const { return rank; }
+    FLAGCX_DEVICE_INLINE_FUNC int getSize() const { return nRanks; }
+    FLAGCX_DEVICE_INLINE_FUNC void *getFifoBuffer(int) const { return nullptr; }
+    FLAGCX_DEVICE_INLINE_FUNC Multimem getMulticastHandle() const {
       Multimem mm;
       mm.mcBasePtr = nullptr;
       return mm;
     }
 
     // P2P signal support — NVSHMEM always has P2P capability
-    FLAGCX_DEVICE_INLINE_DECORATOR bool p2pSignalSupport(int /*peer*/) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool p2pSignalSupport(int /*peer*/) const {
       return true;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
-    getSignalPeerPtr(int localPeer) const {
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *getSignalPeerPtr(int localPeer) const {
       int worldPeer = rank - intraRank + localPeer;
       return (uint64_t *)nvshmem_ptr((void *)signalBuffer, worldPeer);
     }
 
     // Unified IR must use NVSHMEM signal operations rather than directly
     // atomically updating an implementation-owned symmetric buffer.
-    FLAGCX_DEVICE_INLINE_DECORATOR bool usesDirectP2pSignals() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool usesDirectP2pSignals() const {
       return false;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isOneSidedTransportReady() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
       return true;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool supportsDirectCounterAccess() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
       return counterBuffer != nullptr;
     }
 
     template <typename DI>
-    static FLAGCX_HOST_DEVICE_INLINE void populateFromInternal(Comm &dc,
-                                                               const DI &di) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC void
+    populateFromInternal(Comm &dc, const DI &di) {
       // Only copy fields present in flagcxDevCommInternal (baseline).
       // NVSHMEM-specific fields (teams, barriers) are populated via devComm
       // pointer path, so this fallback only needs baseline fields.
@@ -231,7 +227,7 @@ struct CommTraits<NvshmemBackend> {
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
 
-    FLAGCX_HOST_DEVICE_INLINE
+    FLAGCX_HOST_DEVICE_INLINE_FUNC
     Net(const Comm &dc, int contextIndex,
         flagcxDevNetResourceSharingMode_t sharingMode =
             flagcxDevNetResourceSharingDevice)
@@ -242,12 +238,20 @@ struct CommTraits<NvshmemBackend> {
       // narrower Block/Thread promises on SDKs without sharing controls.
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxDevNetResourceSharingMode_t
+    FLAGCX_DEVICE_INLINE_FUNC flagcxDevNetResourceSharingMode_t
     getResourceSharingMode() const {
       return _sharingMode;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR bool isValid() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool supportsGet(const Team &, int) const {
+      return isValid() && _dc.isOneSidedTransportReady();
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC bool canSignal(int) const {
+      return isValid() && _dc.isOneSidedTransportReady();
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC bool isValid() const {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
         return false;
       if (_dc.counterCount > 0 && _dc.counterBuffer == nullptr)
@@ -255,36 +259,33 @@ struct CommTraits<NvshmemBackend> {
       return true;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int getContextId() const {
-      return _contextId;
-    }
+    FLAGCX_DEVICE_INLINE_FUNC int getContextId() const { return _contextId; }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalPtr(flagcxDevSignal_t signalId) const {
       return &_dc.signalBuffer[signalIndex(signalId)];
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getPeerSignalPtr(int localPeer, flagcxDevSignal_t signalId) const {
       uint64_t *peerBuffer = _dc.getSignalPeerPtr(localPeer);
       return peerBuffer ? &peerBuffer[signalIndex(signalId)] : nullptr;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getCounterPtr(flagcxDevCounter_t counterId) const {
       return &_dc.counterBuffer[counterIndex(counterId)];
     }
 
     // ---- Helper: resolve PE from team + peer index ----
-    FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(Team team, int peer) const {
+    FLAGCX_DEVICE_INLINE_FUNC int resolvePE(Team team, int peer) const {
       // peer is team-local rank; derive base from own world rank
-      int base = _dc.rank - team.rank * team.stride;
-      return base + peer * team.stride;
+      return flagcxResolvePeer(team, peer, _dc.rank, _dc.nRanks);
     }
 
     // ---- One-sided: put ----
     template <typename RA, typename LA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
@@ -303,7 +304,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- One-sided: putValue ----
     template <typename T, typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     putValue(Team team, int peer, Window dst, size_t dstOff, T value, RA ra,
              Coop coop, Desc desc, flagcxDeviceScope_t ar,
              flagcxDeviceScope_t es) const {
@@ -322,15 +323,17 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- One-sided: signal ----
     template <typename RA, typename Coop, typename Desc>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    signal(Team team, int peer, RA ra, Coop coop, Desc desc,
-           flagcxDeviceScope_t ar, flagcxDeviceScope_t es) const {
+    FLAGCX_DEVICE_INLINE_FUNC void signal(Team team, int peer, RA ra, Coop coop,
+                                          Desc desc, flagcxDeviceScope_t ar,
+                                          flagcxDeviceScope_t es) const {
       (void)desc;
       (void)ar;
       (void)es;
+      const int pe = resolvePE(team, peer);
+      if (pe < 0 || pe >= _dc.nRanks)
+        return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
-        int pe = resolvePE(team, peer);
         signalImpl(pe, ra);
       }
       coop.sync();
@@ -338,7 +341,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- Ordering: flush ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     flush(Coop coop, flagcxDeviceMemoryOrder_t order) const {
       if (order == flagcxDeviceMemoryOrderAcqRel) {
         coop.sync();
@@ -352,7 +355,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- Wait: waitSignal ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevSignal_t signalId, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
@@ -367,7 +370,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- Wait: waitSignalMeetShadow ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
@@ -383,7 +386,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- Wait: waitSignalFollowShadow ----
     template <typename Coop, typename Uint>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
@@ -404,24 +407,24 @@ struct CommTraits<NvshmemBackend> {
     }
 
     // ---- Shadow access ----
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
       return &_dc.shadowBuffer[signalIndex(signalId)];
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
       *getSignalShadowPtr(signalId) += delta;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
     readSignal(flagcxDevSignal_t signalId, int bits,
                flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
       return Atomic::load(getSignalPtr(signalId), order);
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
       Atomic::store(getSignalPtr(signalId), (uint64_t)0,
                     flagcxDeviceMemoryOrderRelease);
@@ -431,7 +434,7 @@ struct CommTraits<NvshmemBackend> {
 
     // ---- Counter: waitCounter ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     waitCounter(Coop coop, flagcxDevCounter_t counterId, uint64_t least,
                 int bits, flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
@@ -446,7 +449,7 @@ struct CommTraits<NvshmemBackend> {
       coop.sync();
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
     readCounter(flagcxDevCounter_t counterId, int bits,
                 flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
@@ -456,36 +459,38 @@ struct CommTraits<NvshmemBackend> {
     // ---- Two-sided: send/recv/term/wait (NVSHMEM uses one-sided, these are
     //      no-op stubs to satisfy the DeviceAPI interface) ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t
-    send(Coop coop, Window, size_t, size_t, flagcxDataType_t, int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t send(Coop coop, Window, size_t,
+                                                  size_t, flagcxDataType_t,
+                                                  int) const {
       (void)coop;
       return flagcxSuccess;
     }
 
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t
-    recv(Coop coop, Window, size_t, size_t, flagcxDataType_t, int) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t recv(Coop coop, Window, size_t,
+                                                  size_t, flagcxDataType_t,
+                                                  int) const {
       (void)coop;
       return flagcxSuccess;
     }
 
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t term(Coop coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t term(Coop coop) const {
       (void)coop;
       return flagcxSuccess;
     }
 
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t wait(Coop coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t wait(Coop coop) const {
       (void)coop;
       return flagcxSuccess;
     }
 
     // ---- One-sided: get ----
     template <typename Coop>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    get(Team team, int peer, Window src, size_t srcOff, Window dst,
-        size_t dstOff, size_t bytes, Coop coop) const {
+    FLAGCX_DEVICE_INLINE_FUNC void get(Team team, int peer, Window src,
+                                       size_t srcOff, Window dst, size_t dstOff,
+                                       size_t bytes, Coop coop) const {
       coop.sync();
       if (coop.threadRank() == 0) {
         int pe = resolvePE(team, peer);
@@ -497,21 +502,21 @@ struct CommTraits<NvshmemBackend> {
     }
 
   private:
-    FLAGCX_DEVICE_INLINE_DECORATOR int
+    FLAGCX_DEVICE_INLINE_FUNC int
     signalIndex(flagcxDevSignal_t signalId) const {
       return _contextId * _dc.signalCount + (int)signalId;
     }
 
-    FLAGCX_DEVICE_INLINE_DECORATOR int
+    FLAGCX_DEVICE_INLINE_FUNC int
     counterIndex(flagcxDevCounter_t counterId) const {
       return _contextId * _dc.counterCount + (int)counterId;
     }
 
     // ---- put dispatch: select fused put+signal vs plain put ----
     template <typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    putImpl(void *dst, void *src, size_t bytes, int pe,
-            flagcxDevNet_SignalInc ra, LA la) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putImpl(void *dst, void *src, size_t bytes,
+                                           int pe, flagcxDevNet_SignalInc ra,
+                                           LA la) const {
       uint64_t *sigAddr = getSignalPtr(ra.signal);
       nvshmem_putmem_signal(dst, src, bytes, sigAddr, 1, NVSHMEM_SIGNAL_ADD,
                             pe);
@@ -519,9 +524,9 @@ struct CommTraits<NvshmemBackend> {
     }
 
     template <typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    putImpl(void *dst, void *src, size_t bytes, int pe,
-            flagcxDevNet_SignalAdd ra, LA la) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putImpl(void *dst, void *src, size_t bytes,
+                                           int pe, flagcxDevNet_SignalAdd ra,
+                                           LA la) const {
       uint64_t *sigAddr = getSignalPtr(ra.signal);
       nvshmem_putmem_signal(dst, src, bytes, sigAddr, ra.value,
                             NVSHMEM_SIGNAL_ADD, pe);
@@ -529,46 +534,46 @@ struct CommTraits<NvshmemBackend> {
     }
 
     template <typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    putImpl(void *dst, void *src, size_t bytes, int pe,
-            flagcxDevNet_CounterInc c, LA) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putImpl(void *dst, void *src, size_t bytes,
+                                           int pe, flagcxDevNet_CounterInc c,
+                                           LA) const {
       nvshmem_putmem(dst, src, bytes, pe);
       counterImpl(c);
     }
 
     template <typename RA, typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    putImpl(void *dst, void *src, size_t bytes, int pe, RA, LA la) const {
+    FLAGCX_DEVICE_INLINE_FUNC void putImpl(void *dst, void *src, size_t bytes,
+                                           int pe, RA, LA la) const {
       nvshmem_putmem(dst, src, bytes, pe);
       counterImpl(la);
     }
 
     // ---- signal dispatch ----
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    signalImpl(int pe, flagcxDevNet_SignalInc ra) const {
+    FLAGCX_DEVICE_INLINE_FUNC void signalImpl(int pe,
+                                              flagcxDevNet_SignalInc ra) const {
       uint64_t *sigAddr = getSignalPtr(ra.signal);
       nvshmemx_signal_op(sigAddr, 1, NVSHMEM_SIGNAL_ADD, pe);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void
-    signalImpl(int pe, flagcxDevNet_SignalAdd ra) const {
+    FLAGCX_DEVICE_INLINE_FUNC void signalImpl(int pe,
+                                              flagcxDevNet_SignalAdd ra) const {
       uint64_t *sigAddr = getSignalPtr(ra.signal);
       nvshmemx_signal_op(sigAddr, ra.value, NVSHMEM_SIGNAL_ADD, pe);
     }
     template <typename RA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void signalImpl(int, RA) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void signalImpl(int, RA) const {}
 
     // ---- counter helper ----
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     counterImpl(flagcxDevNet_CounterInc c) const {
       Atomic::fetchAdd(getCounterPtr(c.counter), (uint64_t)1,
                        flagcxDeviceMemoryOrderRelease);
     }
     template <typename LA>
-    FLAGCX_DEVICE_INLINE_DECORATOR void counterImpl(LA) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void counterImpl(LA) const {}
 
   public:
     // ---- reset counter ----
-    FLAGCX_DEVICE_INLINE_DECORATOR void
+    FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counterId) const {
       Atomic::store(getCounterPtr(counterId), (uint64_t)0,
                     flagcxDeviceMemoryOrderRelease);
@@ -584,7 +589,7 @@ struct CommTraits<NvshmemBackend> {
 // nvshmemx_barrier_block PE-level barrier, then releases others.
 // ============================================================
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxNvshmemRequireRelaxedFence(flagcxDevNetFenceLevel fence) {
   // A single block enters the native PE barrier. Its completion contract for
   // operations issued by the other blocks has not been established here.
@@ -593,7 +598,7 @@ flagcxNvshmemRequireRelaxedFence(flagcxDevNetFenceLevel fence) {
 }
 
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 nvshmemGridArrive(Coop &coop, nvshmem_team_t team, volatile uint64_t *arrive,
                   volatile uint64_t *release) {
 #ifdef __CUDACC__
@@ -617,9 +622,9 @@ nvshmemGridArrive(Coop &coop, nvshmem_team_t team, volatile uint64_t *arrive,
 }
 
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR void
-nvshmemGridWait(Coop &coop, nvshmem_team_t team, volatile uint64_t *arrive,
-                volatile uint64_t *release) {
+FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridWait(Coop &coop, nvshmem_team_t team,
+                                               volatile uint64_t *arrive,
+                                               volatile uint64_t *release) {
 #ifdef __CUDACC__
   int numBlocks = FLAGCX_GRID_DIM_X;
   if (FLAGCX_BLOCK_IDX_X == 0) {
@@ -659,30 +664,30 @@ struct Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> {
   int _teamSize, _teamRank;
   volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
         _gridSyncState(nullptr) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Comm &dc, Team team, uint32_t index, bool = false,
           const Multimem & = {})
       : _coop(coop), _team(dc.intraTeam), _teamSize(dc.intraSize),
         _teamRank(dc.intraRank),
         _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     nvshmemGridArrive(_coop, _team, _gridSyncState,
                       _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     nvshmemGridWait(_coop, _team, _gridSyncState,
                     _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     nvshmemGridArrive(_coop, _team, _gridSyncState,
                       _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
@@ -706,11 +711,11 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
   int _teamSize, _teamRank;
   volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
         _gridSyncState(nullptr) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, const Net &, const Comm &dc, Team, uint32_t index, int = 0)
       : _coop(coop), _team(dc.interTeam),
         _teamSize((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1),
@@ -718,7 +723,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
         _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
                                              2 * FLAGCX_DEVICE_CTA_COUNT)) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxNvshmemRequireRelaxedFence(fence);
@@ -743,11 +748,11 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
   nvshmem_team_t _team;
   volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
-  FLAGCX_DEVICE_INLINE_DECORATOR Barrier()
+  FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _gridSyncState(nullptr) {}
 
   // World barrier (intra + inter)
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int nInterPeers)
       : _coop(coop), _team(dc.worldTeam),
@@ -755,21 +760,21 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
                                              4 * FLAGCX_DEVICE_CTA_COUNT)) {}
 
   // Intra-only barrier
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _team(dc.intraTeam),
         _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
 
   // Inter-only barrier
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &dc,
           uint32_t index, bool, int nInterPeers)
       : _coop(coop), _team(dc.interTeam),
         _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
                                              2 * FLAGCX_DEVICE_CTA_COUNT)) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxNvshmemRequireRelaxedFence(fence);

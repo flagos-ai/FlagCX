@@ -126,7 +126,7 @@ int main() {
             # Exercise the real selectors without a CUDA or NCCL SDK. The
             # complete type below is available only if fallback includes it.
             (root / "platform_traits.h").write_text("""
-#define FLAGCX_HOST_DEVICE_INLINE inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
 struct NvidiaPlatform {};
 """)
             (root / "default_comm_traits.h").write_text("""
@@ -166,7 +166,7 @@ template <typename P> struct CommTraits<DefaultBackend<P>> {
             # Only the selected platform exists, just as in platform_traits.h.
             # SDK operations are irrelevant to checking the dispatch boundary.
             (root / "platform_traits.h").write_text("""
-#define FLAGCX_HOST_DEVICE_INLINE inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
 #if defined(USE_MUSA_ADAPTOR)
 struct MusaPlatform {};
 #elif defined(USE_ASCEND_ADAPTOR)

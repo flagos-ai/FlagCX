@@ -582,6 +582,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
         return res;
     }
   }
+  // A fixed-stride INTER team cannot represent unequal node sizes.
+  if (comm->hasUnequalNodeSizes)
+    devComm->teamRank = -1;
   if (reqs->interBarrierCount > 0 && comm->heteroComm != nullptr &&
       comm->heteroComm->nNodes > 1 &&
       (devComm->nInterPeers <= 0 || devComm->nTeamRanks <= 1)) {
@@ -1206,6 +1209,33 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
 // DevMem Create
 // ==========================================================================
 
+// Slot zero owns the QPs even after its original MR is deregistered.
+// Registrations are published only after all peers have connected. A DevMem
+// created later can therefore carry a valid MR into an already cached Net.
+static bool defaultProxyMrUsable(const flagcxHeteroComm *hc, int index,
+                                 uintptr_t base, const void *buff,
+                                 size_t size) {
+  if (!hc || !hc->oneSideHandles || index < 0 ||
+      index >= hc->oneSideHandleCount || hc->rank < 0 ||
+      hc->rank >= hc->nRanks || !hc->proxyState || !base)
+    return false;
+  const auto *owner = hc->oneSideHandles[0];
+  const auto *mr = hc->oneSideHandles[index];
+  const int contexts = hc->proxyState->kernelState.contextCount;
+  if (!owner || owner->nRanks != hc->nRanks || !owner->contextSendComms ||
+      contexts <= 0 || owner->nContexts <= contexts || !mr ||
+      mr->nRanks != hc->nRanks || !mr->localMrHandle || !mr->mrInfos ||
+      !mr->baseVas || !mr->regionSizes || mr->baseVas[hc->rank] != base)
+    return false;
+  // Context zero is reserved for the host RMA proxy.
+  for (int i = 1; i <= contexts; ++i)
+    if (!owner->contextSendComms[i])
+      return false;
+  const uintptr_t address = reinterpret_cast<uintptr_t>(buff);
+  return address >= base &&
+         flagcxValidRange(address - base, size, mr->regionSizes[hc->rank]);
+}
+
 static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
                                              size_t size, flagcxWindow_t win,
                                              flagcxDevMem_t devMem) {
@@ -1216,12 +1246,12 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
   // ---- Per-comm MR layer: lookup buff in heteroComm->oneSideHandles ----
   devMem->mrIndex = -1;
   devMem->mrBase = 0;
-  if (comm != nullptr && comm->heteroComm != nullptr) {
-    struct flagcxHeteroComm *hc = comm->heteroComm;
+  const auto *hc = comm ? comm->heteroComm : nullptr;
+  if (hc && hc->oneSideHandles && hc->rank >= 0 && hc->rank < hc->nRanks) {
     for (int i = 0; i < hc->oneSideHandleCount; i++) {
       struct flagcxOneSideHandleInfo *info = hc->oneSideHandles[i];
       if (info != NULL && info->baseVas != NULL) {
-        uintptr_t base = info->baseVas[comm->rank];
+        uintptr_t base = info->baseVas[hc->rank];
         if ((uintptr_t)buff == base) {
           devMem->mrIndex = i;
           devMem->mrBase = base;
@@ -1296,6 +1326,13 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
   }
 
+  // A local/IPC mapping remains usable if optional NET registration failed.
+  if (devMem->mrIndex >= 0 &&
+      !defaultProxyMrUsable(hc, devMem->mrIndex, devMem->mrBase, buff, size)) {
+    devMem->mrIndex = -1;
+    devMem->mrBase = 0;
+  }
+
   // Allocate and populate kernel Window uniformly via traits
   {
     auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
@@ -1303,9 +1340,9 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       WARN("flagcxDevMemCreate: failed to allocate DeviceAPI::Window");
       return flagcxSystemError;
     }
-    kWin->populateFromHost(win, devMem->rawPtr, devMem->intraRank,
-                           comm ? comm->localRanks : 1, devMem->mrIndex,
-                           devMem->mrBase, devMem->ipcIndex,
+    kWin->populateFromHost(win, devMem->rawPtr, devMem->viewSize,
+                           devMem->intraRank, comm ? comm->localRanks : 1,
+                           devMem->mrIndex, devMem->mrBase, devMem->ipcIndex,
                            (devMem->ipcIndex >= 0 && comm)
                                ? comm->ipcTable[devMem->ipcIndex].devPeerPtrs
                                : nullptr);
@@ -1334,16 +1371,19 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     bool hasRemotePeers = comm != nullptr && comm->heteroComm != nullptr &&
                           comm->heteroComm->nNodes > 1;
     bool needsNetFallback = !hasP2pAccess || hasRemotePeers;
+    // PutValue staging and completion buffers are operation-specific.
+    // A plain Put/Get needs only a registered view and a live FIFO.
+    bool proxyReady =
+        dc != nullptr && devMem->mrIndex >= 0 && dc->contextCount > 0;
+    for (int i = 0; proxyReady && i < dc->contextCount; ++i)
+      proxyReady = dc->fifoBuffers[i] != nullptr;
+    const bool netFallbackReady =
+        dc != nullptr && (dc->gdaDeviceContext != nullptr || proxyReady);
     if (win != nullptr && win->isSymmetricDefault && needsNetFallback) {
-      bool netFallbackReady =
-          dc != nullptr && (dc->gdaDeviceContext != nullptr ||
-                            (dc->netOneSidedReady && dc->netPutValueReady &&
-                             devMem->mrIndex >= 0));
       if (!netFallbackReady) {
         WARN("flagcxDevMemCreate: Net fallback is required but incomplete "
-             "(mrIndex=%d, net=%d, putValue=%d)",
-             devMem->mrIndex, dc ? dc->netOneSidedReady : 0,
-             dc ? dc->netPutValueReady : 0);
+             "(mrIndex=%d, contexts=%d, proxyReady=%d)",
+             devMem->mrIndex, dc ? dc->contextCount : 0, proxyReady);
         delete kWin;
         return flagcxInvalidUsage;
       }
@@ -1370,13 +1410,10 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
 
     if (flagcxParamDeviceOneSidedForceNet()) {
-      if (dc == nullptr || (dc->gdaDeviceContext == nullptr &&
-                            (devMem->mrIndex < 0 || !dc->netOneSidedReady ||
-                             !dc->netPutValueReady))) {
+      if (!netFallbackReady) {
         WARN("flagcxDevMemCreate: forced Net fallback is incomplete for buff "
-             "%p (mrIndex=%d, net=%d, putValue=%d)",
-             buff, devMem->mrIndex, dc ? dc->netOneSidedReady : 0,
-             dc ? dc->netPutValueReady : 0);
+             "%p (mrIndex=%d, contexts=%d, proxyReady=%d)",
+             buff, devMem->mrIndex, dc ? dc->contextCount : 0, proxyReady);
         delete kWin;
         devMem->window = nullptr;
         return flagcxInvalidUsage;
