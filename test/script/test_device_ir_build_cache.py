@@ -1583,6 +1583,8 @@ fi
 
     def install_fixture_wheel(self):
         (self.directory / "src/flagcx/__init__.py").touch()
+        shutil.copytree(ROOT / "src/flagcx/musa", self.directory / "src/flagcx/musa",
+                        dirs_exist_ok=True)
         setup_call = next(node.value for node in ast.parse((ROOT / "setup.py").read_text()).body
                           if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                           and isinstance(node.value.func, ast.Name) and node.value.func.id == "setup")
@@ -1600,6 +1602,9 @@ fi
         with zipfile.ZipFile(archive) as wheel:
             record = next(name for name in wheel.namelist() if name.endswith(".dist-info/RECORD"))
             recorded = {row[0] for row in csv.reader(io.StringIO(wheel.read(record).decode()))}
+            for source in ("all_reduce.py", "jit.py", "common.h", "device_utils.h", "NOTICE",
+                           "distributed/custom_all_reduce.mu", "distributed/custom_all_reduce_pybind.cpp"):
+                self.assertIn("flagcx/musa/" + source, recorded)
             metadata = json.loads(wheel.read("flagcx/lib/.flagcx_device_build.json"))
             for name, expected in metadata["files"].items():
                 member = "flagcx/" + name
