@@ -258,14 +258,19 @@ class HardwareContainerPullTest(unittest.TestCase):
             env = dict(FLAGCX_CI_CONFIG_DIR=tmp, FLAGCX_CI_RUNNER_IP="192.0.2.31", GITHUB_ACTIONS="false",
                        FLAGCX_CI_CHECKOUT_SHA="", FLAGCX_CI_REQUESTED_REF="",
                        TEST_PERF_PLAN=str(SCRIPT.with_name("perf_plan.py")))
-            for name, expected in (("custom", 11), ("explicit", 0)):
+            for name in ("custom", "explicit"):
                 if name == "explicit":
                     env["FLAGCX_CI_IGNORE_TEST"] = "{}"
                 logs = root / name
                 result, _, _, _ = self.run_container(workload="perf", log_directory=logs, environment_overrides=env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 cases = json.loads((logs / "perf/cuda/plan.json").read_text())["cases"]
-                self.assertEqual(sum(bool(c["exclusion"]) for c in cases.values()), expected)
+                excluded = {key: case["exclusion"]["status"] for key, case in cases.items() if case["exclusion"]}
+                expected = {}
+                if name == "custom":
+                    expected = {key: "BLOCKED" for key in cases if key.startswith("hybrid/")}
+                    expected["homo/default/sendrecv"] = "TEMP_SKIP"
+                self.assertEqual(excluded, expected)
 
     def test_invalid_perf_config_stops_before_docker(self):
         with tempfile.TemporaryDirectory() as tmp:
