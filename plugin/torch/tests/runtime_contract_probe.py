@@ -98,7 +98,9 @@ def main():
     torch, extension = load_runtime(args.backend, args.adaptor)
     if args.device_count:
         device = torch.device(extension._pool_stream_info(args.device)["device"])
-        print(getattr(torch, device.type).device_count())
+        # Vendor libraries can write to stdout on both startup and teardown.
+        count = getattr(torch, device.type).device_count()
+        print(f"\nFLAGCX_DEVICE_COUNT={count}", flush=True)
         return
     report = probe(torch, extension, args.device, args.samples)
     device = torch.device(report["device"])

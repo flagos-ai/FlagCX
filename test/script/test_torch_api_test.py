@@ -163,7 +163,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             python = root / "python"
             python.write_text(
                 '#!/bin/sh\ncase "$1" in\n'
-                '  */runtime_contract_probe.py) echo 4;;\n'
+                '  */runtime_contract_probe.py) echo FLAGCX_DEVICE_COUNT=4;;\n'
                 '  -c) echo 29500;;\n'
                 '  -m) echo "${FLAGCX_TORCH_SKIP_OPS-}|gather=${FLAGCX_TORCH_SKIP_GATHER-}|$*" >> "$TEST_TORCH_CALLS";;\n'
                 '  */ignore_test.py) exec "$TEST_HOST_PYTHON" "$@";;\n'

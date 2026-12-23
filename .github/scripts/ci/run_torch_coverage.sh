@@ -8,6 +8,12 @@ cd "$project_root"
 export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$PYTHONPATH}"
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
 
+# These CPU tests import Torch after unittest discovery. Autoloading the MUSA
+# profiler here reimports distutils through setuptools during Torch startup.
+if [[ "${FLAGCX_ADAPTOR:-}" == musa && "${FLAGCX_TORCH_BACKEND:-vendor}" == vendor ]]; then
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+fi
+
 tests=(discover -s plugin/torch/tests -p 'test_*.py')
 if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
   # Keep simulated DeviceGuards out of hardware coverage.
