@@ -50,7 +50,12 @@ flagcxResult_t mcclAdaptorCommFinalize(flagcxInnerComm_t comm) {
     return flagcxInvalidArgument;
   if (comm->base == NULL)
     return flagcxSuccess;
+#if MCCL_VERSION_CODE <= 21104
+  // MUSA 4.3 ships MCCL 2.11.4 without a separate finalize operation.
+  return flagcxNotSupported;
+#else
   return (flagcxResult_t)mcclCommFinalize(comm->base);
+#endif
 }
 
 flagcxResult_t mcclAdaptorCommDestroy(flagcxInnerComm_t comm) {
