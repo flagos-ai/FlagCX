@@ -20,7 +20,8 @@ if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
     FLAGCX_CI_TEST_LABEL="FlagCX Python coverage unit tests" \
     bash .github/scripts/ci/run_with_timeout.sh \
     "$python_bin" -m coverage run --append -m unittest discover \
-    -s plugin/torch/tests/coverage -p 'test_*.py' || status=$?
+    -s plugin/torch/tests/coverage -t plugin/torch/tests/coverage \
+    -p 'test_*.py' || status=$?
 fi
 
 # Preserve failure coverage without changing the test's exit status.
