@@ -123,6 +123,40 @@ struct BackendFixture : public ::testing::Test {
 
 } // namespace
 
+TEST_F(BackendFixture, PendingProviderErrorKeepsRequestUntilRetirement) {
+  flagcxP2pNetBackendContext context;
+  flagcxP2pTransferBackend backend;
+  ASSERT_EQ(flagcxP2pNetBackendInit(&context, &adaptor, &comm, &progressMutex,
+                                    1, &backend),
+            flagcxSuccess);
+  context.testRequest = [](void *request, int *done, int *) {
+    *done = static_cast<BackendRequest *>(request)->done;
+    return flagcxSystemError;
+  };
+  flagcxP2pTransferOp op{};
+  op.size = 64;
+  op.srcMr = &srcMr;
+  op.dstMr = &dstMr;
+  flagcxP2pTransfer transfer;
+  ASSERT_EQ(flagcxP2pTransferInit(&transfer, &backend, &op, 1, 1, 1, 1, 0),
+            flagcxSuccess);
+  flagcxP2pTransferStatus status{};
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  ASSERT_EQ(mock.requests.size(), 1u);
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  EXPECT_EQ(status.result, flagcxSystemError);
+  EXPECT_EQ(status.inFlight, 1u);
+  EXPECT_FALSE(status.done);
+  EXPECT_EQ(flagcxP2pTransferReset(&transfer), flagcxInProgress);
+  mock.requests.front().done = 1;
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  EXPECT_TRUE(status.done);
+  EXPECT_EQ(status.result, flagcxSystemError);
+  EXPECT_EQ(status.inFlight, 0u);
+  EXPECT_EQ(mock.puts, 1);
+  EXPECT_EQ(flagcxP2pTransferReset(&transfer), flagcxSuccess);
+}
+
 TEST_F(BackendFixture, TerminalIbErrorWaitsForNativeQuiescence) {
   flagcxP2pNetBackendContext context;
   flagcxP2pTransferBackend backend;

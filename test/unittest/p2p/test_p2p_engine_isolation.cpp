@@ -1,8 +1,10 @@
 #include "p2p_activity.h"
 #include "p2p_listener.h"
 #include "p2p_mr_owners.h"
+#include <chrono>
 #include <future>
 #include <gtest/gtest.h>
+#include <thread>
 
 namespace {
 
@@ -21,6 +23,8 @@ TEST(P2pIsolation, ConcurrentDrainRollsBackRejectedSubmission) {
       std::async(std::launch::async, [&] { return a.transfers.tryClose(); });
   EXPECT_FALSE(first.transfers.tryClose());
   EXPECT_FALSE(drain.get());
+  EXPECT_FALSE(first.transfers.isDraining());
+  EXPECT_FALSE(a.transfers.isDraining());
 
   // Engine A refuses the submission after the connection admitted it.
   flagcxP2pTransferGuard rejected(&second);
@@ -30,9 +34,44 @@ TEST(P2pIsolation, ConcurrentDrainRollsBackRejectedSubmission) {
   EXPECT_TRUE(healthy);
 
   active.beginWait();
+  // The final publication must wake progress even without a second Drain.
+  EXPECT_TRUE(first.transfers.isDraining());
+  EXPECT_TRUE(a.transfers.isDraining());
+  EXPECT_FALSE(b.transfers.isDraining());
   EXPECT_TRUE(first.transfers.tryClose());
   EXPECT_TRUE(a.transfers.tryClose());
   EXPECT_FALSE(b.transfers.tryClose());
+}
+
+TEST(P2pIsolation, DrainWaitsForSubmittersButNotSynchronousWaiters) {
+  flagcxP2pActivity transfers;
+  ASSERT_TRUE(transfers.enter());
+  ASSERT_TRUE(transfers.enter());
+  transfers.beginWait();
+  EXPECT_FALSE(transfers.tryClose());
+  EXPECT_FALSE(transfers.isDraining());
+  transfers.leave();
+  EXPECT_TRUE(transfers.isDraining());
+  EXPECT_FALSE(transfers.enter());
+  transfers.leave(true);
+  EXPECT_TRUE(transfers.tryClose());
+}
+
+TEST(P2pIsolation, DestroySignalsProgressBeforeWaitingForSynchronousUsers) {
+  flagcxP2pActivity transfers;
+  ASSERT_TRUE(transfers.enter());
+  transfers.beginWait();
+  EXPECT_FALSE(transfers.isDraining());
+  auto destroy = std::async(std::launch::async, [&] { transfers.close(); });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!transfers.isDraining() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_TRUE(transfers.isDraining());
+  EXPECT_EQ(destroy.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  transfers.leave(true);
+  destroy.get();
 }
 
 TEST(P2pIsolation, LastOwnerRetiresOnlyAfterTransferCompletes) {

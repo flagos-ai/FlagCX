@@ -93,7 +93,7 @@ flagcxResult_t test(void *opaque, void *request, int *done) {
   if (result == flagcxSuccess) {
     *done = 0;
     try {
-      result = context->adaptor->test(request, done, NULL);
+      result = context->testRequest(request, done, NULL);
     } catch (...) {
       // Until done is published the provider still owns a pollable request.
       // A throw after done must never cause a second test of a recycled slot.
@@ -133,6 +133,7 @@ flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,
   context->sendComm = sendComm;
   context->progressMutex = progressMutex;
   context->write = write;
+  context->testRequest = adaptor->test;
   context->quiesce = quiesce;
   context->fenceError = flagcxSuccess;
   backend->context = context;

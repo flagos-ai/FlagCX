@@ -5,6 +5,7 @@
 #ifndef FLAGCX_P2P_ACTIVITY_H_
 #define FLAGCX_P2P_ACTIVITY_H_
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -27,12 +28,15 @@ public:
   void beginWait() {
     std::lock_guard<std::mutex> lock(mutex);
     ++waiters;
+    publishDrainIfReady();
   }
   void leave(bool waiting = false) {
     std::lock_guard<std::mutex> lock(mutex);
     if (waiting)
       --waiters;
-    if (--users == 0 && closing)
+    --users;
+    publishDrainIfReady();
+    if (users == 0 && closing)
       idle.notify_all();
   }
   // Rollbacks have no published transfer ID. Count outstanding failures
@@ -50,15 +54,28 @@ public:
     closing = true;
     if (rollbackFailed)
       *rollbackFailed = failedRollbacks != 0;
-    return users == waiters;
+    return publishDrainIfReady();
   }
   void close() {
     std::unique_lock<std::mutex> lock(mutex);
     closing = true;
+    publishDrainIfReady();
     idle.wait(lock, [this] { return users == 0; });
   }
+  // Once published, admission stays closed. Workers can retire stalled
+  // requests even while synchronous users are waiting for their results.
+  bool isDraining() const { return draining.load(std::memory_order_acquire); }
 
 private:
+  // Called under mutex. Drain can race the last publication or rollback.
+  bool publishDrainIfReady() {
+    if (!closing || users != waiters)
+      return false;
+    draining.store(true, std::memory_order_release);
+    return true;
+  }
+
+  std::atomic<bool> draining{false};
   std::mutex mutex;
   std::condition_variable idle;
   size_t users = 0, waiters = 0, failedRollbacks = 0;

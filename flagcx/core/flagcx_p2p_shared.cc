@@ -1077,6 +1077,10 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
           conn->engine->isBarex ? NULL : flagcxIbEngineQuiesceSend) !=
       flagcxSuccess)
     return -1;
+#ifdef USE_ACCL_BAREX
+  if (conn->engine->isBarex)
+    xfer.netBackend->testRequest = flagcxBarexRuntimeP2pTest;
+#endif
   const FlagcxP2pGlobalConfig &config = flagcxP2pGlobalConfig();
   const uint32_t maxInFlight = static_cast<uint32_t>(
       std::max<size_t>(1, std::min<size_t>(specs.size(), config.maxRequests)));
@@ -2161,6 +2165,17 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
           flagcxP2pTransferProgress(xfer.transfer.get(), &status);
       *madeProgress =
           status.submitted != submitted || status.completed != completed;
+#ifdef USE_ACCL_BAREX
+      // A synchronous caller must be able to finish before Destroy. Both
+      // Drain and Destroy allow retirement once submitters have published.
+      auto *conn = xfer.conn;
+      if (conn->engine->isBarex && (status.inFlight || *madeProgress) &&
+          (conn->transfers.isDraining() ||
+           conn->engine->transfers.isDraining())) {
+        std::lock_guard<std::mutex> lock(conn->progressMutex);
+        flagcxBarexRuntimeProgressSendClose(conn->sendComm, *madeProgress);
+      }
+#endif
       if (!status.done) {
         // A provider may report a failure before relinquishing its request.
         record->rememberError(status.result != flagcxSuccess ? status.result

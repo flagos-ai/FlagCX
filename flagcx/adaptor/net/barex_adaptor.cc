@@ -229,6 +229,8 @@ enum BarexReqState : int {
   BAREX_REQ_CTS_ABANDONED = 10,
 };
 
+enum class BarexLaneClose { Open, Retrying, Retired, Unknown };
+
 enum BarexCommState : int {
   BAREX_COMM_ACTIVE = 0,
   BAREX_COMM_FAILED = 1,
@@ -253,6 +255,7 @@ struct BarexRequest {
   uint32_t slot = 0;
   std::weak_ptr<BarexCallbackControl> callback;
   XChannel *lane = nullptr;
+  const BarexLaneClose *closingLane = nullptr;
   bool uncertain = false;
   // Only the request's poller updates this counter. Close probes immediately.
   static constexpr unsigned kDeathProbeInterval = 64;
@@ -296,6 +299,9 @@ struct BarexComm {
   // independent of the failed slot, which Test may have consumed already.
   std::atomic<bool> recvStopRequested{false};
   std::vector<XChannel *> channels;
+  // Only the serialized request poller and closer inspect these slots.
+  BarexLaneClose sendClose[FLAGCX_BAREX_RUNTIME_MAX_CHANNELS]{};
+  std::chrono::steady_clock::time_point nextCloseProbe{};
   uint64_t commId = 0;
   bool isSend = false;
   int connectorDev = 0;
@@ -401,14 +407,7 @@ struct flagcxBarexSubmission {
   flagcxBarexSubmission(const flagcxBarexSubmission &) = delete;
   flagcxBarexSubmission &operator=(const flagcxBarexSubmission &) = delete;
 
-  ~flagcxBarexSubmission() {
-    if (result != flagcxSuccess)
-      return;
-    std::lock_guard<std::mutex> lk(comm->callbackMu);
-    if (--comm->activeSubmissions == 0 &&
-        comm->state.load(std::memory_order_acquire) == BAREX_COMM_CLOSING)
-      comm->callbackCv.notify_all();
-  }
+  ~flagcxBarexSubmission();
 
   BarexComm *comm;
   flagcxResult_t result = flagcxInvalidArgument;
@@ -534,6 +533,7 @@ static void barexCompleteRequest(BarexRequest *request, flagcxResult_t result) {
 static void barexReleaseRequest(BarexRequest *request) {
   request->callback.reset();
   request->lane = nullptr;
+  request->closingLane = nullptr;
   request->uncertain = false;
   request->pendingPolls = 0;
   request->abandonedBatch.reset();
@@ -627,11 +627,33 @@ static bool barexReceiveChannelDead(BarexComm *comm,
   return false;
 }
 
+flagcxBarexSubmission::~flagcxBarexSubmission() {
+  if (result != flagcxSuccess)
+    return;
+  {
+    std::lock_guard<std::mutex> lk(comm->callbackMu);
+    if (--comm->activeSubmissions)
+      return;
+    if (comm->state.load(std::memory_order_acquire) == BAREX_COMM_CLOSING) {
+      comm->callbackCv.notify_all();
+      return; // Close will drive retirement.
+    }
+    if (comm->isSend ||
+        !comm->recvStopRequested.load(std::memory_order_acquire))
+      return;
+    // A rejected CTS has no published request to drive Test. Keep the comm
+    // alive across the unlocked SDK call, even if Close races this handoff.
+    ++comm->activeCallbacks;
+  }
+  (void)barexReceiveChannelDead(comm, true);
+  comm->endCallback();
+}
+
 // An uncertain CTS remains visible in its slot until an IMM proves delivery
 // or the lane stops. Any poller can make progress, even during cancellation.
 static void barexProgressReceiveStop(BarexComm *comm) noexcept {
-  if (comm->isSend ||
-      comm->state.load(std::memory_order_acquire) == BAREX_COMM_ACTIVE)
+  const int commState = comm->state.load(std::memory_order_acquire);
+  if (comm->isSend || commState == BAREX_COMM_ACTIVE)
     return;
   if (comm->recvStopRequested.load(std::memory_order_acquire)) {
     (void)barexReceiveChannelDead(comm, true);
@@ -639,7 +661,13 @@ static void barexProgressReceiveStop(BarexComm *comm) noexcept {
   }
   for (auto &req : comm->requests) {
     const int state = req.state.load(std::memory_order_acquire);
-    if (state == BAREX_REQ_CTS_UNKNOWN || state == BAREX_REQ_CTS_ABANDONED) {
+    // The SDK may hold the CTS callback until Destroy, even after IMM.
+    // Do not interrupt a healthy receive while the comm is still in use.
+    const bool closingCts =
+        commState == BAREX_COMM_CLOSING &&
+        (state == BAREX_REQ_WAIT_CTS || state == BAREX_REQ_IMM_RECEIVED);
+    if (closingCts || state == BAREX_REQ_CTS_UNKNOWN ||
+        state == BAREX_REQ_CTS_ABANDONED) {
       (void)barexReceiveChannelDead(comm, true);
       return;
     }
@@ -668,6 +696,9 @@ static bool barexRetireAbandoned(BarexRequest *req, int state) noexcept {
   }
   if (state == BAREX_REQ_CTS_ABANDONED) {
     if (!barexReceiveChannelDead(comm, true))
+      return false;
+  } else if (req->closingLane) {
+    if (*req->closingLane != BarexLaneClose::Retired)
       return false;
   } else {
     try {
@@ -819,6 +850,11 @@ static void barexCancelStoppedCallback(BarexRequest &req) noexcept {
   auto callback = req.callback.lock();
   if (!callback || callback->claimed.load())
     return;
+  if (req.closingLane) {
+    if (*req.closingLane == BarexLaneClose::Retired)
+      callback->abandon();
+    return;
+  }
   try {
     const bool uncertainData = req.lane && req.uncertain;
     if (uncertainData) {
@@ -1790,37 +1826,158 @@ static flagcxResult_t barexAccept(void *listenComm, void **recvComm) {
   return flagcxSuccess;
 }
 
+// CloseChannel needs its callback to destroy the channel. A data callback
+// may itself be retained until destruction, so retire those lanes locally.
+// The caller has stopped submissions and serializes this with Test.
+static flagcxResult_t barexProgressSendClose(BarexComm *comm) {
+  auto *runtime = comm->runtime;
+  if (!comm->isSend || !runtime || comm->connectorDev < 0 ||
+      comm->connectorDev >= static_cast<int>(runtime->connectors.size()))
+    return flagcxSuccess;
+  auto *connector = runtime->connectors[comm->connectorDev];
+  bool retry = false;
+  for (size_t i = 0; i < comm->channels.size(); ++i) {
+    XChannel *&channel = comm->channels[i];
+    if (!channel)
+      continue;
+    auto &close = comm->sendClose[i];
+    if (close == BarexLaneClose::Open) {
+      bool pending = false;
+      for (auto &req : comm->requests) {
+        if (req.lane == channel && req.state.load() == BAREX_REQ_PENDING) {
+          pending = true;
+          break;
+        }
+      }
+      if (!pending)
+        continue;
+      // Detach every slot on this lane, including abandoned batch members,
+      // before a synchronous SDK callback can drop the last reference.
+      for (auto &req : comm->requests) {
+        if (req.lane == channel) {
+          req.closingLane = &close;
+          req.lane = nullptr;
+        }
+      }
+      if (comm->channel == channel)
+        comm->channel = nullptr;
+      std::lock_guard<std::mutex> lock(runtime->mu);
+      auto it = runtime->channelComm.find(channel);
+      if (it != runtime->channelComm.end() && it->second == comm)
+        runtime->channelComm.erase(it);
+    }
+    // Only CHANNEL_STAT guarantees that another attempt is safe.
+    close = BarexLaneClose::Unknown;
+    try {
+      const auto result = connector->CloseAndDeleteChannel(channel);
+      if (result == accl::barex::BAREX_ERR_CHANNEL_STAT) {
+        close = BarexLaneClose::Retrying;
+        retry = true;
+        continue;
+      }
+      if (result == accl::barex::BAREX_SUCCESS)
+        close = BarexLaneClose::Retired;
+    } catch (...) {
+      // Leave the slots pinned for a late callback.
+    }
+    channel = nullptr;
+    if (close == BarexLaneClose::Unknown) {
+      WARN("NET/BAREX : cannot confirm send channel %zu deletion", i);
+      comm->fail(flagcxSystemError);
+      continue;
+    }
+    for (auto &req : comm->requests)
+      if (req.closingLane == &close)
+        barexCancelStoppedCallback(req);
+  }
+  return retry ? flagcxInProgress : flagcxSuccess;
+}
+
+// Permit normal completions and queued submissions to drain first. Neither
+// elapsed time nor an idle queue authorizes us to release a successful post.
+// Only an SDK completion or confirmed channel retirement can do that.
+static void barexProgressP2pDrain(BarexComm *comm, bool madeProgress) {
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::now();
+  const bool closing = comm->state.load() == BAREX_COMM_CLOSING;
+  if (!closing && (madeProgress || comm->nextCloseProbe == Clock::time_point{}))
+    comm->nextCloseProbe = now + std::chrono::seconds(1);
+  if (now < comm->nextCloseProbe)
+    return;
+  if (!closing) {
+    // Give busy lanes and failed probes a fresh grace period.
+    comm->nextCloseProbe = now + std::chrono::seconds(1);
+    // Batch members can share a lane. An idle result is valid only for this
+    // pass.
+    XChannel *probed[FLAGCX_BAREX_RUNTIME_MAX_CHANNELS];
+    size_t nProbed = 0;
+    for (auto &req : comm->requests) {
+      auto *lane = req.lane;
+      if (!lane || req.state.load() != BAREX_REQ_PENDING)
+        continue;
+      size_t i = 0;
+      while (i < nProbed && probed[i] != lane)
+        ++i;
+      if (i < nProbed)
+        continue;
+      if (nProbed == FLAGCX_BAREX_RUNTIME_MAX_CHANNELS)
+        return;
+      try {
+        if (!lane->NoInflightWorkRequest())
+          return;
+      } catch (...) {
+        return;
+      }
+      probed[nProbed++] = lane;
+    }
+    if (!nProbed)
+      return;
+    comm->beginClose();
+  }
+  barexProgressSendClose(comm);
+  comm->nextCloseProbe = Clock::now() + std::chrono::milliseconds(10);
+}
+
 static flagcxResult_t barexCloseComm(BarexComm *comm) {
   if (comm == nullptr)
     return flagcxSuccess;
   BarexRuntime *e = comm->runtime;
   comm->beginClose();
-  // Check abandoned work before closing any connector channel. The raw
-  // send lanes are valid only until CloseChannel hands off to Destroy.
-  for (;;) {
-    barexProgressReceiveStop(comm);
-    for (auto &req : comm->requests) {
-      const int state = req.state.load(std::memory_order_acquire);
-      if (state == BAREX_REQ_PENDING || state == BAREX_REQ_WAIT_CTS ||
-          state == BAREX_REQ_IMM_RECEIVED)
-        barexCancelStoppedCallback(req);
-    }
-    std::unique_lock<std::mutex> lock(comm->callbackMu);
-    if (!comm->activeCallbacks)
-      break;
-    // Death or queue drain need not signal the callback condition variable.
-    comm->callbackCv.wait_for(lock, std::chrono::milliseconds(10));
+  barexProgressReceiveStop(comm);
+  for (auto &req : comm->requests) {
+    const int state = req.state.load(std::memory_order_acquire);
+    if (state == BAREX_REQ_PENDING || state == BAREX_REQ_WAIT_CTS ||
+        state == BAREX_REQ_IMM_RECEIVED)
+      barexCancelStoppedCallback(req);
   }
-  // The last callback can request a stop after the loop's final probe.
+  if (barexProgressSendClose(comm) == flagcxInProgress)
+    return flagcxInProgress;
+  {
+    std::lock_guard<std::mutex> lock(comm->callbackMu);
+    if (comm->activeCallbacks)
+      return flagcxInProgress;
+  }
+  // A callback may have requested a stop since the first probe.
   barexProgressReceiveStop(comm);
   for (auto &req : comm->requests) {
     const int state = req.state.load(std::memory_order_acquire);
     if ((state == BAREX_REQ_ABANDONED || state == BAREX_REQ_CTS_ABANDONED) &&
         !barexRetireAbandoned(&req, state))
       return flagcxInProgress;
-    if ((state == BAREX_REQ_CTS_UNKNOWN || state == BAREX_REQ_WAIT_IMM) &&
-        !barexReceiveChannelDead(comm))
-      return flagcxInProgress;
+    if (state == BAREX_REQ_CTS_UNKNOWN || state == BAREX_REQ_WAIT_IMM) {
+      bool stop = false;
+      if (!comm->isSend && state == BAREX_REQ_WAIT_IMM) {
+        // Allow a late IMM. Expiry only requests channel shutdown, never
+        // authorizes releasing a buffer the peer may still write to.
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        if (comm->nextCloseProbe == Clock::time_point{})
+          comm->nextCloseProbe = now + std::chrono::seconds(1);
+        stop = now >= comm->nextCloseProbe;
+      }
+      if (!barexReceiveChannelDead(comm, stop))
+        return flagcxInProgress;
+    }
   }
   if (e != nullptr && !comm->channels.empty()) {
     {
@@ -2307,8 +2464,13 @@ static flagcxResult_t barexIrecv(void *recvComm, int n, void **data,
         barexReleaseCtsBuffer(comm, buffer);
         barexCompleteCts(req, status, completion);
       });
-  if (result != flagcxSuccess)
+  if (result != flagcxSuccess) {
+    // Backpressure can retry the rolled-back sequence. A failed communicator
+    // cannot post it again, even if this was the last reservation.
+    if (result != flagcxInProgress)
+      comm->recvStopRequested.store(true, std::memory_order_release);
     return result;
+  }
   reservation.published = true;
   guard.publish();
   *request = req;
@@ -2342,7 +2504,8 @@ static flagcxResult_t barexIflush(void *recvComm, int n, void **data,
   return flagcxSuccess;
 }
 
-static flagcxResult_t barexTest(void *request, int *done, int *sizes) {
+static flagcxResult_t barexTestImpl(void *request, int *done, int *sizes,
+                                    bool reportPendingError) {
   if (done == nullptr)
     return flagcxInvalidArgument;
   *done = 0;
@@ -2366,10 +2529,10 @@ static flagcxResult_t barexTest(void *request, int *done, int *sizes) {
     st = req->state.load(std::memory_order_acquire);
   }
   if (st == BAREX_REQ_ABANDONED || st == BAREX_REQ_CTS_ABANDONED) {
-    // The comm already records the failure. The RMA proxy treats any test
-    // error as terminal, so keep the request pending until DMA has stopped.
+    // Only shared P2P can report the abandonment before DMA stops. The
+    // RMA proxy treats a test error as permission to release the request.
     if (!barexRetireAbandoned(req, st))
-      return flagcxSuccess;
+      return reportPendingError ? flagcxSystemError : flagcxSuccess;
     st = BAREX_REQ_ERROR;
   }
   // A peer may disconnect after a successful CTS without a local error.
@@ -2386,6 +2549,12 @@ static flagcxResult_t barexTest(void *request, int *done, int *sizes) {
     barexCompleteRequest(req, error);
     st = BAREX_REQ_ERROR;
   }
+  // Shared P2P can report an ambiguous submit or close while the SDK
+  // still owns the data callback and the request must keep its MR pinned.
+  if (reportPendingError && st == BAREX_REQ_PENDING &&
+      ((req->uncertain && (req->lane || req->closingLane)) ||
+       (req->closingLane && *req->closingLane == BarexLaneClose::Unknown)))
+    return flagcxSystemError;
   if (st == BAREX_REQ_PENDING || st == BAREX_REQ_COMPLETING ||
       st == BAREX_REQ_WAIT_CTS || st == BAREX_REQ_IMM_RECEIVED)
     return flagcxSuccess;
@@ -2400,6 +2569,10 @@ static flagcxResult_t barexTest(void *request, int *done, int *sizes) {
     sizes[0] = (int)req->size;
   barexReleaseRequest(req);
   return result;
+}
+
+static flagcxResult_t barexTest(void *request, int *done, int *sizes) {
+  return barexTestImpl(request, done, sizes, false);
 }
 
 static flagcxResult_t barexPrepareOneSided(
@@ -2790,6 +2963,16 @@ void flagcxBarexRuntimeClearConnectionConfig(void) {
 
 flagcxResult_t flagcxBarexRuntimeResetConnect(void *opaqueHandle) {
   return barexnet::barexResetConnect(opaqueHandle);
+}
+
+flagcxResult_t flagcxBarexRuntimeP2pTest(void *request, int *done, int *sizes) {
+  return barexnet::barexTestImpl(request, done, sizes, true);
+}
+
+void flagcxBarexRuntimeProgressSendClose(void *sendComm, bool madeProgress) {
+  if (sendComm)
+    barexnet::barexProgressP2pDrain(
+        static_cast<barexnet::BarexComm *>(sendComm), madeProgress);
 }
 
 flagcxResult_t flagcxBarexRuntimeDeferMr(void *mhandle) {
