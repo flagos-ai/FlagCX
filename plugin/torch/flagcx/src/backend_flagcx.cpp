@@ -12,6 +12,7 @@
 #include <c10/util/ScopeExit.h>
 #include <c10/util/SmallVector.h>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -594,7 +595,8 @@ queryFlagcxHealth(const std::shared_ptr<flagcxExecutionState> &state,
 void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
                      const std::shared_ptr<flagcxWorkCompletion> &lifetime,
                      std::chrono::steady_clock::time_point callerDeadline =
-                         std::chrono::steady_clock::time_point::max()) {
+                         std::chrono::steady_clock::time_point::max(),
+                     const char **traceHealth = nullptr) {
   const auto observed = state->snapshot();
   if (observed.result != flagcxExecutionResult::Pending ||
       (!observed.deviceComplete && !state->submitted))
@@ -633,6 +635,12 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
       state->noteReadyFence();
     auto health = queryFlagcxHealth(state, lifetime);
     queryDevice.reset();
+    if (traceHealth) {
+      // Ready can include transports without native async error queries.
+      *traceHealth = health == CommHealth::Pending    ? "pending"
+                     : health == CommHealth::Deferred ? "deferred"
+                                                      : "no-error-reported";
+    }
     const bool canComplete = health == CommHealth::Ready && !predecessorPending;
     // A predecessor gates success. An explicit InProgress still subjects
     // this prefix to its own deadline, even after its device fence is ready.
@@ -1902,6 +1910,42 @@ void flagcxBackend::WatchdogState::releaseBeforeBarrier(
   }
 }
 
+// Only the watchdog writes the trace counters, outside the queue and Core
+// locks. Reuse its poll, including when Python has already entered y.cpu().
+void flagcxBackend::inflightTensorBatch::tracePoll(
+    const char *health) noexcept {
+  const auto observed = state->snapshot();
+  const auto now = std::chrono::steady_clock::now();
+  if (observed.result == flagcxExecutionResult::Pending && now < nextTrace &&
+      observed.fenceReady == tracedReady && lastHealth &&
+      std::strcmp(lastHealth, health) == 0)
+    return;
+  const char *status = "pending";
+  switch (observed.result) {
+    case flagcxExecutionResult::Success:
+      status = "success";
+      break;
+    case flagcxExecutionResult::Timeout:
+      status = "timeout";
+      break;
+    case flagcxExecutionResult::Error:
+      status = "error";
+      break;
+    case flagcxExecutionResult::Pending:
+      break;
+  }
+  std::fprintf(stderr,
+               "[P2P rank=%d mode=%c] watchdog event=%s health=%s Work=%s\n",
+               traceRank, traceMode, observed.fenceReady ? "ready" : "pending",
+               health, status);
+  std::fflush(stderr);
+  lastHealth = health;
+  tracedReady = observed.fenceReady;
+  nextTrace = now + std::chrono::seconds(30);
+  if (observed.result != flagcxExecutionResult::Pending)
+    traceMode = 0;
+}
+
 void flagcxBackend::WatchdogState::run(
     std::shared_ptr<flagcxWorkCompletion> lifetime,
     c10::Device device) noexcept {
@@ -1936,7 +1980,11 @@ void flagcxBackend::WatchdogState::run(
     for (auto it = batches.begin(); it != batches.end();) {
       auto state = it->state;
       lock.unlock();
-      pollFlagcxState(state, lifetime);
+      const char *health = "not-observed";
+      pollFlagcxState(state, lifetime, FlagcxDeadline::max(),
+                      it->traceMode ? &health : nullptr);
+      if (it->traceMode)
+        it->tracePoll(health);
       lock.lock();
       const auto observed = state->snapshot();
       if (observed.completionUncertain) {
@@ -2027,8 +2075,11 @@ void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
     return;
   auto state = batch->state;
   try {
-    if (batchKind_ == BatchKind::P2P)
+    if (batchKind_ == BatchKind::P2P) {
+      batch->traceMode = flagcxP2PTraceMode();
+      batch->traceRank = rank_;
       flagcxP2PTrace("completion event record begin");
+    }
     state->event->record(state->slot);
     if (batchKind_ == BatchKind::P2P)
       flagcxP2PTrace("completion event recorded");

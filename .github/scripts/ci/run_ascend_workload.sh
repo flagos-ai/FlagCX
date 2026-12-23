@@ -42,6 +42,63 @@ build_flagcx() {
     "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
 }
 
+configure_torch_hccl() {
+  # HcclCommInitRootInfo uses separate listeners from torchrun's TCPStore.
+  # CANN 9 can ask the OS for a free port at bind time for each launch.
+  # An explicit range takes precedence over a base port, including "auto".
+  if [[ -z "${HCCL_HOST_SOCKET_PORT_RANGE:-}" && -z "${HCCL_IF_BASE_PORT:-}" ]]; then
+    export HCCL_HOST_SOCKET_PORT_RANGE=auto
+  fi
+  echo "[INFO] HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-unset} HCCL_IF_BASE_PORT=${HCCL_IF_BASE_PORT:-unset}"
+  "$PYTHON_BIN" - <<'PY'
+import os
+import re
+
+ports = os.getenv("HCCL_HOST_SOCKET_PORT_RANGE")
+if not ports:
+    base = os.environ["HCCL_IF_BASE_PORT"]
+    if not re.fullmatch(r"[0-9]{1,5}", base) or not 1024 <= int(base) <= 65520:
+        raise SystemExit(f"Invalid HCCL_IF_BASE_PORT={base!r}")
+elif ports != "auto":
+    ranges = []
+    for item in ports.split(","):
+        if not re.fullmatch(r"[0-9]{1,5}(-[0-9]{1,5})?", item):
+            raise SystemExit(f"Invalid HCCL_HOST_SOCKET_PORT_RANGE={ports!r}")
+        lo, _, hi = item.partition("-")
+        bounds = int(lo), int(hi or lo)
+        if not 1 <= bounds[0] <= bounds[1] <= 65535:
+            raise SystemExit(f"Invalid HCCL port interval {item!r}")
+        ranges.append(bounds)
+    ranges.sort()
+    if any(a[1] >= b[0] for a, b in zip(ranges, ranges[1:])):
+        raise SystemExit(f"Overlapping HCCL_HOST_SOCKET_PORT_RANGE={ports!r}")
+PY
+
+  # Keep only this job's CANN logs in the existing attempt artifact, even
+  # when the timeout wrapper terminates torchrun before it can print errors.
+  local log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
+  mkdir -p "$log_root"
+  ASCEND_PROCESS_LOG_PATH=$(mktemp -d "$log_root/ascend-torch.XXXXXX")
+  export ASCEND_PROCESS_LOG_PATH
+  export ASCEND_SLOG_PRINT_TO_STDOUT=0
+  echo "[INFO] CANN process logs: $ASCEND_PROCESS_LOG_PATH"
+  local info
+  for info in "$DEVICE_HOME/version.info" "$CCL_HOME/hccl/version.info"; do
+    if [[ -r "$info" ]]; then
+      echo "[INFO] $info"
+      head -n 5 "$info"
+    fi
+  done
+}
+
+report_torch_hccl_failure() {
+  # Leave the full per-process logs in the artifact. Bound diagnostics so
+  # a failed device cannot hold up job cleanup or hide the test exit code.
+  timeout 10s grep -rIHm 3 -E 'EI0019|507018|\[ERROR\].*(HCCL|AICPU|aicpu|[Bb]roadcast)' \
+    "$ASCEND_PROCESS_LOG_PATH" | head -n 24 | cut -c1-500 >&2 || true
+  timeout -k 2s 10s npu-smi info >&2 || true
+}
+
 case "$workload" in
   perf)
     build_flagcx
@@ -82,8 +139,13 @@ case "$workload" in
         "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ascend --extension --devices-already-checked
     fi
     unset FLAGCX_SKIP_HETERO
+    configure_torch_hccl
     # Per-operation heterogeneous exclusions come from the platform YAML.
-    bash "$project_root/test/script/torch_api_test.sh"
+    bash "$project_root/test/script/torch_api_test.sh" || {
+      status=$?
+      report_torch_hccl_failure
+      exit "$status"
+    }
     ;;
   *)
     echo "Unknown Ascend workload: $workload" >&2

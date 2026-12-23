@@ -63,6 +63,14 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
   fi
 done
 
+if [[ "$platform" == ascend && "$workload" == torch-api ]]; then
+  for port_var in HCCL_HOST_SOCKET_PORT_RANGE HCCL_IF_BASE_PORT; do
+    if [[ -n "${!port_var:-}" ]]; then
+      docker_args+=(--env "$port_var")
+    fi
+  done
+fi
+
 if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
   if [[ "$platform" == ascend ]]; then
     docker_args+=(--mount type=bind,src=/etc/resolv.conf,dst=/etc/resolv.conf,readonly)
