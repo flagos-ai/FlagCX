@@ -43,12 +43,16 @@ export FLAGCX_DEBUG_FILE="$log_dir/rank-%p.log"
 excluded_ops=
 
 run_lifecycle() {
-  local name=$1
+  local name=$1 expected_runner=$1
   shift
   local -a torchrun options
   options=(--exclude-ops="$excluded_ops")
   case "$name" in
     homo) options+=(--ddp) ;;
+    scatter-[ABCD])
+      expected_runner=homo
+      options+=(--klx-scatter-case "${name#scatter-}")
+      ;;
     hybrid)
       # Retain collective checks when the full suite needs an excluded op.
       case ",$excluded_ops," in
@@ -58,18 +62,36 @@ run_lifecycle() {
       esac
       ;;
   esac
-  local_torchrun "$python_bin" 4
+  local_torchrun "$python_bin" 4 || return
   if [[ "$adaptor" == klx ]]; then
     # Retain each worker's stderr and Elastic error.json alongside native logs.
     torchrun+=(--log-dir "$log_dir/$name" --tee 3)
-    export PYTHONFAULTHANDLER=1
+    export PYTHONFAULTHANDLER=1 FLAGCX_DEBUG=TRACE
+    export FLAGCX_DEBUG_FILE="$log_dir/$name-rank-%p.log"
   fi
   FLAGCX_CI_TEST_LABEL="Torch lifecycle ${name}" \
     "$runner" "$@" "${torchrun[@]}" "$script" --adaptor "$adaptor" \
-    --submission-mode coordinated "${options[@]}" --expect-runner "$name"
+    --submission-mode coordinated "${options[@]}" --expect-runner "$expected_runner"
 }
 
-run_lifecycle homo "${mode_env[@]}"
+if [[ "$adaptor" == klx && "${FLAGCX_TORCH_BACKEND:-vendor}" == vendor ]]; then
+  # Keep the full suite and isolate each Scatter case in a fresh process group.
+  # A worker can exit inside BKCL. Collect all results before failing the job.
+  status=0
+  run_lifecycle homo "${mode_env[@]}" || status=$?
+  summary="homo=$status"
+  for case_id in A B C D; do
+    sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
+    rc=0
+    FLAGCX_CI_TEST_TIMEOUT=2m run_lifecycle "scatter-$case_id" "${mode_env[@]}" || rc=$?
+    summary+=" scatter-$case_id=$rc"
+    if (( status == 0 )); then status=$rc; fi
+  done
+  echo "[KLX] Scatter comparison exit codes: $summary"
+  if (( status != 0 )); then exit "$status"; fi
+else
+  run_lifecycle homo "${mode_env[@]}"
+fi
 
 reason=$("$python_bin" "$project_root/.github/scripts/ci/ignore_test.py" \
   phase torch-api heterogeneous)
