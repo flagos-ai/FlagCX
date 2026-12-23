@@ -210,7 +210,6 @@ void testPythonGroupedRegistrations() {
     auto storage = input.storage().getWeakStorageImpl();
     scope["source"] = py::cast(input);
     input = at::Tensor();
-    scope["pair"] = py::bool_(!hetero);
     scope["wait_on_stream"] = py::cpp_function(
         [](py::function wait, py::object result, c10::StreamId stream) {
           std::vector<EventUse> uses;
@@ -226,6 +225,7 @@ void testPythonGroupedRegistrations() {
           return reinterpret_cast<uintptr_t>(uses.back().event);
         });
     scope["set_ready"] = py::cpp_function([](bool value) { ready = value; });
+    scope["close_pg"] = py::cpp_function([pg] { pg->shutdown(); });
     scope["invalid"] = py::cast(fakeTensor({4}, at::kShort, tensor().device()));
     scope["dest"] = py::cast(tensor());
     py::exec(R"PY(
@@ -235,6 +235,7 @@ from torch.distributed import _functional_collectives as funcol
 ops = torch.ops._c10d_functional
 pg = dist.ProcessGroup(0, 1)
 pg._register_backend(source.device, dist.ProcessGroup.BackendType.CUSTOM, backend)
+pg.bound_device_id = source.device
 c10d = torch._C._distributed_c10d
 if hasattr(funcol, "allow_inflight_collective_as_graph_input_ctx"):
     from unittest.mock import patch
@@ -263,20 +264,35 @@ if hasattr(funcol, "allow_inflight_collective_as_graph_input_ctx"):
             prefix.wait()
             # A closed prefix may be the only result, or be abandoned by
             # an exception before any further operation is submitted.
-            for abort in (False, True):
+            for case in ("normal", "completed", "pending", "dropped"):
+                set_ready(case in ("normal", "completed"))
                 try:
                     with dist._coalescing_manager(group=pg, device=source.device,
                                                   async_ops=True) as manager:
                         prefix = dist.all_gather([dest], source, group=pg, async_op=True)
                         prefix.get_future()
                         assert size() == before + 1
-                        if abort:
+                        if case == "completed":
+                            assert prefix.get_future_result().wait() == 0
+                        if case != "normal":
                             raise ValueError("abandon prefix")
                 except ValueError as error:
-                    assert abort and str(error) == "abandon prefix"
+                    assert case != "normal" and str(error) == "abandon prefix"
+                    if case == "pending":
+                        assert size() == before + 1, "lost pending prefix on rollback"
+                        event = wait_on_stream(ops.wait_tensor, dest, 41)
+                        assert size() == before
+                        assert wait_on_stream(lambda w: w.wait(), prefix, 42) == event
+                    elif case == "dropped":
+                        del prefix
+                        assert size() == before + 1
+                        set_ready(True)
+                        dist.barrier(group=pg)
                 else:
-                    assert not abort and size() == before + 1
+                    assert case == "normal" and size() == before + 1
                     manager.wait()
+                finally:
+                    set_ready(True)
                 assert size() == before
             # A premature P2P wait can still be retried after GroupEnd.
             pg._start_coalescing(source.device)
@@ -290,21 +306,20 @@ if hasattr(funcol, "allow_inflight_collective_as_graph_input_ctx"):
             pg.recv([dest], 0, 0)
             pg._end_coalescing(source.device).wait()
             assert size() == before
-            if pair:
-                # An invalid second operation abandons the first child. A
-                # separate successful batch on the same storage must survive.
-                other, = dist.batch_isend_irecv(batch)
-                assert size() == before + 2
-                try:
-                    dist.batch_isend_irecv([batch[0], dist.P2POp(dist.irecv, invalid, 0, pg)])
-                except (TypeError, RuntimeError) as exc:
-                    assert "not supported for FlagCX" in str(exc)
-                else:
-                    raise AssertionError("Unsupported P2P dtype was accepted")
-                assert size() == before + 2, "aborted P2P child still registered"
-                other.wait()
-                assert size() == before
-                ops.wait_tensor(source)
+            # An invalid second operation abandons the first child. A
+            # separate successful batch on the same storage must survive.
+            other, = dist.batch_isend_irecv(batch)
+            assert size() == before + 2
+            try:
+                dist.batch_isend_irecv([batch[0], dist.P2POp(dist.irecv, invalid, 0, pg)])
+            except (TypeError, RuntimeError) as exc:
+                assert "not supported for FlagCX" in str(exc)
+            else:
+                raise AssertionError("Unsupported P2P dtype was accepted")
+            assert size() == before + 2, "aborted P2P child still registered"
+            other.wait()
+            assert size() == before
+            ops.wait_tensor(source)
             for _ in range(32):
                 aggregate, = dist.batch_isend_irecv(batch)
                 assert size() == before + 2
@@ -331,6 +346,31 @@ if hasattr(ops, "batch_p2p_ops"):
     name = "flagcx_graph_p2p"
     c10d._register_process_group(name, pg)
     try:
+        # Functional calls register children even outside graph-input mode.
+        if hasattr(ops, "isend") and hasattr(ops, "irecv"):
+            before = size()
+            set_ready(False)
+            try:
+                with dist._coalescing_manager(group=pg, device=source.device,
+                                              async_ops=True) as manager:
+                    sent = ops.isend(source, 0, 0, name)
+                    received = ops.irecv(dest, 0, 0, name)
+                manager.wait()
+                assert size() == before + 3, ("P2P child registrations", before, size())
+                first = wait_on_stream(ops.wait_tensor, sent, 41)
+                assert wait_on_stream(ops.wait_tensor, received, 42) == first
+                assert wait_on_stream(ops.wait_tensor, source, 43) == first
+                assert size() == before
+            finally:
+                set_ready(True)
+            try:
+                with dist._coalescing_manager(group=pg, device=source.device):
+                    ops.isend(source, 0, 0, name)
+                    ops.irecv(dest, 0, 0, name)
+                    raise ValueError("abandon P2P")
+            except ValueError:
+                pass
+            assert size() == before, ("abandoned P2P", before, size())
         with funcol.allow_inflight_collective_as_graph_input_ctx():
             before = c10d._get_work_registry_size()
             sent, received = ops.batch_p2p_ops(
@@ -350,6 +390,19 @@ if hasattr(ops, "batch_p2p_ops"):
                 assert c10d._get_work_registry_size() == before
             finally:
                 set_ready(True)
+        # Leave a functional batch result and a graph-input collective
+        # unconsumed. Shutdown must retire both by identity.
+        sent, received = ops.batch_p2p_ops(
+            ["isend", "irecv"], [0, 0], [0, 0], [source, dest], name)
+        ops.wait_tensor(sent)
+        # Through 2.14 the dispatcher also registers the receive child.
+        remaining = size() - before
+        assert remaining in (1, 2), ("unconsumed receive", remaining)
+        with funcol.allow_inflight_collective_as_graph_input_ctx():
+            other = dist.all_reduce(source, group=pg, async_op=True)
+        assert size() == before + remaining + 1, ("missing collective", before, size())
+        close_pg()
+        assert size() == before, ("shutdown left registrations", before, size())
     finally:
         c10d._unregister_process_group(name)
 )PY",

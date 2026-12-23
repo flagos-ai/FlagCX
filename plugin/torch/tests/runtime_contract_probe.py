@@ -20,6 +20,10 @@ def load_runtime(backend, adaptor):
     if backend == "flagos":
         importlib.import_module("torch_fl")
     elif adaptor in VENDOR_PACKAGES:
+        if adaptor == "musa":
+            # Keep Torch from loading FlagCX while torch_musa is initializing.
+            os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+            importlib.import_module("torch")
         importlib.import_module(VENDOR_PACKAGES[adaptor])
     import torch
     import flagcx

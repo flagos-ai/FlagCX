@@ -248,11 +248,12 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
     SendThenBarrier,
     Abort,
     Unavailable,
-    Shutdown
+    Shutdown,
+    Submitted
   };
   for (auto mode :
        {Mode::InvalidPeer, Mode::RecvThenAllReduce, Mode::SendThenBarrier,
-        Mode::Abort, Mode::Unavailable, Mode::Shutdown}) {
+        Mode::Abort, Mode::Unavailable, Mode::Shutdown, Mode::Submitted}) {
     currentDevice = 1;
     ready = false;
     const int destroyed = commDestroys;
@@ -260,13 +261,18 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
     currentDevice = 0;
     std::vector<at::Tensor> xs{tensor()};
     auto storage = xs.front().storage().getWeakStorageImpl();
+    const auto start = logEntries.size();
     pg->startCoalescing();
     GraphInputScope registration;
     auto child =
         mode == Mode::SendThenBarrier ? pg->send(xs, 0, 0) : pg->recv(xs, 0, 0);
-    assert(child && groupDepth == 1);
+    assert(child && groupDepth == 0);
+    const auto before = logEntries.size();
+    assert(std::none_of(logEntries.begin() + start, logEntries.end(),
+                        [](const std::string &item) {
+                          return item == "groupStart" || item == "submit";
+                        }));
     if (mode == Mode::RecvThenAllReduce || mode == Mode::SendThenBarrier) {
-      const auto before = logEntries.size();
       try {
         if (mode == Mode::RecvThenAllReduce)
           pg->allreduce(xs);
@@ -277,11 +283,6 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
         assert(std::string(e.what()).find("Cannot mix collective and P2P") !=
                std::string::npos);
       }
-      assert(groupDepth == 0);
-      assert(std::count_if(logEntries.begin() + before, logEntries.end(),
-                           [](const std::string &item) {
-                             return item.rfind("record:", 0) == 0;
-                           }) == 1);
     } else if (mode == Mode::InvalidPeer) {
       try {
         pg->recv(xs, 1, 0);
@@ -290,25 +291,43 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
         assert(std::string(e.what()).find("Invalid FlagCX P2P peer") !=
                std::string::npos);
       }
+    } else if (mode == Mode::Submitted) {
+      nextGroupInProgress = true;
+      auto batch = pg->endCoalescing();
+      try {
+        batch->wait(std::chrono::milliseconds(5));
+        assert(false);
+      } catch (const std::exception &) {
+        assert(batch->exception());
+      }
     } else if (mode != Mode::Shutdown) {
-      nextGroupInProgress = mode == Mode::Abort;
       deviceUnavailable = mode == Mode::Unavailable;
       pg->abortCoalescing();
-      assert(groupDepth == (deviceUnavailable ? 1 : 0));
+      assert(groupDepth == 0);
       deviceUnavailable = false;
     }
-    try {
+    if (mode == Mode::Submitted) {
+      try {
+        pg->shutdown();
+        assert(false);
+      } catch (const c10::Error &) {
+      }
+    } else {
       pg->shutdown();
-      assert(false);
-    } catch (const c10::Error &) {
+      assert(std::none_of(logEntries.begin() + before, logEntries.end(),
+                          [](const std::string &item) {
+                            return item == "submit" || item == "groupStart" ||
+                                   item == "groupEnd" ||
+                                   item.rfind("record:", 0) == 0;
+                          }));
     }
     assert(groupDepth == 0 && currentDevice == 0 && child->exception());
     auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
     child.reset();
     xs.clear();
-    assert(!storage.expired() && commDestroys == destroyed);
-    if (mode == Mode::SendThenBarrier) {
-      // A later owner must be able to drain behind the rejected batch.
+    if (mode == Mode::Submitted) {
+      assert(!storage.expired() && commDestroys == destroyed);
+      // A later owner must be able to drain behind the timed-out batch.
       const int first = initCalls;
       pg.reset();
       currentDevice = 1;
@@ -326,12 +345,12 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
       destroyTrace = nullptr;
       assert((order == std::vector<int>{first, first + 1}));
     } else {
+      assert(storage.expired());
       ready = true;
-      pg->shutdown();
       assert(commDestroys == destroyed + 1);
     }
     assert(storage.expired());
-    assert(status->value().toInt() == 2);
+    assert(status->value().toInt() == (mode == Mode::Submitted ? 1 : 2));
   }
   currentDevice = 1;
   unsetenv("FLAGCX_CLUSTER_SPLIT_LIST");
@@ -349,21 +368,47 @@ void testUnconfirmedHeteroRollback(
     auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
     std::vector<at::Tensor> xs{tensor()};
     auto storage = xs.front().storage().getWeakStorageImpl();
-    if (nested)
+    if (nested) {
       assert(flagcxGroupStart(nullptr) == flagcxSuccess);
+      auto before = logEntries.size();
+      try {
+        pg->recv(xs, 0, 0);
+        assert(false);
+      } catch (const c10::Error &) {
+      }
+      assert(groupDepth == 1);
+      assert(std::count(logEntries.begin() + before, logEntries.end(),
+                        "submit") == 0);
+      assert(flagcxGroupEnd(nullptr) == flagcxSuccess);
+    }
     pg->startCoalescing();
     pg->recv(xs, 0, 0);
     xs.clear();
+    // An external group may also open between queueing and GroupEnd.
+    if (nested)
+      assert(flagcxGroupStart(nullptr) == flagcxSuccess);
     failGroupEnd = !nested;
     auto before = logEntries.size();
-    pg->abortCoalescing();
+    try {
+      pg->endCoalescing();
+      assert(false);
+    } catch (const c10::Error &) {
+    }
     assert(groupDepth == (nested ? 1 : 0));
     assert(std::none_of(logEntries.begin() + before, logEntries.end(),
                         [](const std::string &entry) {
                           return entry.rfind("record:", 0) == 0;
                         }));
-    if (nested)
+    if (nested) {
+      assert(std::count(logEntries.begin() + before, logEntries.end(),
+                        "submit") == 0);
       assert(flagcxGroupEnd(nullptr) == flagcxSuccess);
+      assert(storage.expired());
+      std::vector<at::Tensor> next{tensor()};
+      assert(pg->recv(next, 0, 0)->wait());
+      pg->shutdown();
+      continue;
+    }
     try {
       pg->shutdown();
       assert(false);
@@ -409,13 +454,13 @@ void testHostCloseDeadline(const c10::intrusive_ptr<c10d::HashStore> &store) {
       release.set_value();
       holder.get();
     }
-    assert(!flagcxGroupWaitGet() && groupDepth == 1);
+    assert(!flagcxGroupWaitGet() && groupDepth == (lockTimeout ? 0 : 1));
     assert(hostDeadlines.size() == (lockTimeout ? 0 : 1));
     auto status = static_cast<flagcxWork *>(child.get())->getFutureResult();
     assert(child->exception() && status->value().toInt() == 1);
     xs.clear();
     child.reset();
-    assert(!storage.expired());
+    assert(storage.expired() == lockTimeout);
     // A different submission thread can acquire the core mutex after timeout.
     assert(std::async(std::launch::async, [] {
              std::unique_lock<flagcxCoreMutex> lock(flagcxTorchCoreMutex(),
@@ -426,7 +471,10 @@ void testHostCloseDeadline(const c10::intrusive_ptr<c10d::HashStore> &store) {
     // original timeout remains terminal.
     pg->shutdown();
     assert(groupDepth == 0 && storage.expired() && !flagcxGroupWaitGet());
-    assert(hostDeadlines.back() <= mockClockNs() + 1000000000ULL);
+    if (lockTimeout)
+      assert(hostDeadlines.empty());
+    else
+      assert(hostDeadlines.back() <= mockClockNs() + 1000000000ULL);
     assert(status->value().toInt() == 1);
   }
 }
@@ -586,7 +634,7 @@ void testDetachedHostGroup(const c10::intrusive_ptr<c10d::HashStore> &store) {
     assert(commDestroys == destroyed + 1 && copies - frees == retained);
     assert(!weak.expired() && groupDepth == 0);
   }
-  // A failed first post unwinds through ChildGuard before a child Work exists.
+  // A failed first post unwinds the native group during endCoalescing().
   // Only B should enter the ordered retry queue when its destroy fails.
   {
     auto a = backendWithTimeout(store, 5000);
@@ -595,8 +643,10 @@ void testDetachedHostGroup(const c10::intrusive_ptr<c10d::HashStore> &store) {
     const int attempts = closeAttempts;
     a->startCoalescing();
     failHostRecv = true;
+    a->recv(xs, 0, 0);
+    assert(failHostRecv && groupDepth == 0);
     try {
-      a->recv(xs, 0, 0);
+      a->endCoalescing();
       assert(false);
     } catch (const c10::Error &) {
     }
@@ -646,10 +696,8 @@ void testHostClose(const c10::intrusive_ptr<c10d::HashStore> &store) {
     auto weak = xs[0].storage().getWeakStorageImpl();
     closeAttempts = 0;
     hostDeadlines.clear();
-    closeFailures = mode == Mode::Error                          ? 1
-                    : mode == Mode::Retry || mode == Mode::Abort ? 2
-                                                                 : 0;
-    closePending = mode == Mode::Timeout ? 10000 : 1;
+    closeFailures = mode == Mode::Error ? 1 : mode == Mode::Retry ? 2 : 0;
+    closePending = mode == Mode::Timeout ? 10000 : mode == Mode::Abort ? 0 : 1;
     c10::intrusive_ptr<Work> child;
     bool failed = false;
     try {
@@ -668,14 +716,16 @@ void testHostClose(const c10::intrusive_ptr<c10d::HashStore> &store) {
     } catch (const c10::Error &) {
       failed = true;
     }
-    assert(groupDevice == 1 && currentDevice == 0);
+    assert((mode == Mode::Abort || groupDevice == 1) && currentDevice == 0);
     if (failed || mode == Mode::Abort)
       assert(child && child->isCompleted() && child->exception());
     child.reset();
     xs.clear();
     assert(failed == (mode == Mode::Error || mode == Mode::Retry ||
                       mode == Mode::Timeout));
-    if (mode == Mode::Retry || mode == Mode::Abort || mode == Mode::Timeout) {
+    if (mode == Mode::Abort) {
+      assert(groupDepth == 0 && closeAttempts == 0 && weak.expired());
+    } else if (mode == Mode::Retry || mode == Mode::Timeout) {
       assert(groupDepth == 1 && !weak.expired());
       closePending = 0;
       std::thread other([&] {

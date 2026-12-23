@@ -143,6 +143,27 @@ int main(int argc, char **argv) {
   auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
   auto x = tensor(), y = tensor();
   std::vector<at::Tensor> xs{x};
+  // Byte transport is valid for FP8, but reductions must reject it before
+  // initializing a communicator or borrowing a stream.
+  for (auto dtype : {at::kFloat8_e4m3fn, at::kFloat8_e5m2}) {
+    std::vector<at::Tensor> fp8{fakeTensor({4}, dtype, x.device())};
+    std::vector<std::vector<at::Tensor>> inputs{fp8};
+    auto reject = [](auto fn) {
+      try {
+        fn();
+        assert(false);
+      } catch (const c10::Error &error) {
+        assert(std::string(error.what()).find("Float8") != std::string::npos);
+      }
+    };
+    reject([&] { pg->allreduce(fp8); });
+    reject([&] { pg->allreduce_coalesced(fp8); });
+    reject([&] { pg->reduce(fp8); });
+    reject([&] { pg->reduce_scatter(fp8, inputs); });
+    reject([&] { pg->_reduce_scatter_base(fp8[0], fp8[0]); });
+    reject([&] { pg->reduce_scatter_tensor_coalesced(fp8, fp8); });
+    assert(copies + 1 == firstPoolWrapperCount);
+  }
   const auto bindings = nativeDeviceBindings;
   auto work = pg->allreduce(xs);
   assert(nativeDeviceBindings == bindings + 1);
@@ -472,10 +493,25 @@ int main(int argc, char **argv) {
     heteroWork->wait();
     hetero->allreduce(xs);
     auto worldStream = lastAllreduceStream;
+    const auto before = logEntries.size();
     hetero->startCoalescing();
-    assert(!hetero->send(xs, 0, 0));
-    assert(!hetero->recv(xs, 0, 0));
+    std::vector<at::Tensor> buffers{tensor().as_strided({2}, {1}, 1)};
+    auto original = buffers.front().data_ptr();
+    checkGroupedChild(hetero->send(buffers, 0, 0));
+    checkGroupedChild(hetero->recv(buffers, 0, 0));
+    auto count = [&](const char *entry) {
+      return std::count(logEntries.begin() + before, logEntries.end(), entry);
+    };
+    assert(groupDepth == 0 && count("groupStart") == 0 && count("submit") == 0);
+    auto impl = buffers.front().unsafeGetTensorImpl();
+    impl->set_storage_keep_dtype(tensor().storage());
+    impl->set_storage_offset(0);
+    impl->set_sizes_contiguous({4});
     auto heteroP2P = hetero->endCoalescing();
+    assert(count("groupStart") == 1 && count("groupEnd") == 1 &&
+           count("submit") == 2);
+    assert(lastSendBuffer == original && lastRecvBuffer == original);
+    assert(lastSendCount == 2 && lastRecvCount == 2);
     assert(lastSendStream == worldStream && lastRecvStream == worldStream);
     assert(groupDepth == 0 && heteroP2P);
     hetero->shutdown();

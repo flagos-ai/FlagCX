@@ -306,7 +306,7 @@ void testBufferedRollbackReentry(
         values[0].device()));
     auto storage = values[0].storage().getWeakStorageImpl();
     pg->startCoalescing();
-    assert(!pg->send(values, 1, 0));
+    assert(pg->send(values, 1, 0));
     values.clear();
     assert(!storage.expired() && releases == 0);
     pg->abortCoalescing();
@@ -373,9 +373,66 @@ void testP2PGraphChildren(const c10::intrusive_ptr<c10d::HashStore> &store) {
   pg->shutdown();
 }
 
+void testPendingSuccessorTimeout(
+    const c10::intrusive_ptr<c10d::HashStore> &store) {
+  using namespace c10d;
+  using Result = flagcxExecutionResult;
+  struct Access : flagcxBackend {
+    using flagcxBackend::flagcxBackend;
+    auto currentState() { return (*collectiveBatch_)->state; }
+  };
+  ready = false;
+  auto pg = c10::make_intrusive<Access>(store, 0, 1);
+  pg->startCoalescing();
+  AllgatherOptions opts;
+  opts.asyncOp = true;
+  opts.timeout = std::chrono::seconds(30);
+  auto input = tensor(), output = tensor();
+  auto first = pg->_allgather_base(output, input, opts);
+  first->getFuture(); // Close the first prefix without waiting for completion.
+  opts.timeout = std::chrono::seconds(5);
+  auto nextInput = tensor(), nextOutput = tensor();
+  auto storage = nextInput.storage().getWeakStorageImpl();
+  auto second = pg->_allgather_base(nextOutput, nextInput, opts);
+  auto state = pg->currentState();
+  assert(state->predecessor &&
+         state->deadline() < state->predecessor->deadline());
+  auto batch = pg->endCoalescing();
+  nextInput = at::Tensor();
+  auto status = second->getFutureResult();
+  assert(batch->getFutureResult() == status);
+  std::atomic<int> callbacks{0};
+  status->addCallback([&](c10::ivalue::Future &) { ++callbacks; });
+  {
+    // Only this thread can query the communicator while the lock is held.
+    std::lock_guard<flagcxCoreMutex> core(flagcxTorchCoreMutex());
+    nativeError = flagcxInProgress;
+    ready = true;
+    assert(!first->isCompleted() && !second->isCompleted());
+    assert(state->snapshot().fenceReady &&
+           state->predecessor->snapshot().fenceReady);
+    state->tightenDeadline(std::chrono::steady_clock::now());
+    // A deferred query alone cannot time out a ready event.
+    auto deferred =
+        std::async(std::launch::async, [&] { return second->isCompleted(); });
+    assert(!deferred.get() && !status->completed());
+    assert(second->isCompleted() && second->exception());
+    assert(!first->isCompleted() && batch->exception() == second->exception());
+    assert(status->value().toInt() == static_cast<int64_t>(Result::Timeout));
+    assert(callbacks == 1 && !storage.expired());
+    nativeError = flagcxSuccess;
+    assert(first->isSuccess());
+  }
+  pg->shutdown();
+  assert(storage.expired() && callbacks == 1);
+  assert(second->exception() && !batch->isSuccess());
+  assert(status->value().toInt() == static_cast<int64_t>(Result::Timeout));
+}
+
 void testLatePrefixDrain(const c10::intrusive_ptr<c10d::HashStore> &store) {
   using namespace c10d;
   using Result = flagcxExecutionResult;
+  testPendingSuccessorTimeout(store);
   ready = false;
   auto pg = c10::make_intrusive<flagcxBackend>(store, 0, 1);
   std::vector<c10::intrusive_ptr<Work>> children;
