@@ -915,7 +915,10 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
 
   const int connIbDevN =
       conn->engine->isBarex ? -1 : resolveIbDevN(conn->netDev);
-  if (!conn->engine->isBarex && connIbDevN < 0)
+  int ibPorts = 0;
+  if (!conn->engine->isBarex &&
+      (connIbDevN < 0 ||
+       flagcxIbEngineGetCommNdevs(conn->sendComm, &ibPorts) != flagcxSuccess))
     return -1;
 
   for (int i = 0; i < numIovs; ++i) {
@@ -968,6 +971,14 @@ startNetTransfer(FlagcxP2pConn *conn, const std::vector<void *> &dataVec,
       remoteRecord.segments.push_back(segment);
     } else {
       return -1;
+    }
+
+    // Independent QPs can use any negotiated port. Reject a short key table
+    // before posting any part of the vector. Legacy IBRC only uses QP 0.
+    if (ibPorts > 1 && !isLegacySingleKeyDesc(descs[i])) {
+      for (const auto &segment : remoteRecord.segments)
+        if (segment.keys.nKeys < static_cast<uint32_t>(ibPorts))
+          return -1;
     }
 
     std::vector<flagcxP2pMrPairSlice> pairSlices;
