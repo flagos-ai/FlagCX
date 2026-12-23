@@ -226,7 +226,6 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env HOME=/tmp/flagcx-ci-home \
   --env GITHUB_WORKSPACE=/workspace \
   --env GITHUB_ACTIONS=true \
-  --env GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
   --env CI=true \
   --env FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
   --env FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_MPI_TIMEOUT" \

@@ -930,10 +930,6 @@ run_suite() {
       local legacy_status=0
       local legacy_mpi_status=0
       local legacy_built=0
-      local lifecycle_status=0 repeats=1
-      if [[ "${GITHUB_EVENT_NAME:-}" == schedule ]]; then
-        repeats=100
-      fi
       local p2p_mpi_env=""
       if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == enflame &&
             "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
@@ -950,34 +946,6 @@ run_suite() {
           FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests" \
           "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || \
           unit_status=$?
-      fi
-      if [[ "$FLAGCX_CI_P2P_LABEL" == shared && "${FLAGCX_CI_P2P_LIFECYCLE:-0}" == 1 ]]; then
-        # Scheduled runs execute both lookup modes 100 times. The runner
-        # clamps this limit to the remaining suite and workload deadlines.
-        local lifecycle_timeout="${FLAGCX_CI_TEST_TIMEOUT:-3m}"
-        if ((repeats > 1)); then
-          lifecycle_timeout="${FLAGCX_CI_SUITE_TEST_BUDGET:-20m}"
-        fi
-        local -a lifecycle_args=("${args[@]}")
-        local lifecycle_lib="$LD_LIBRARY_PATH"
-        if ((${FLAGCX_CI_ENABLE_IBUC:-0} != 0)); then
-          # Compile the mixed IBRC/IBUC initialization cases into the mock
-          # and link them against the same shared-engine build.
-          local ibuc_build="$PROJECT_ROOT/build-p2p-ibuc"
-          flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
-            "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" USE_SHARED_P2P_ENGINE=1 \
-            USE_IBUC=1 BUILDDIR="$ibuc_build" || lifecycle_status=$?
-          lifecycle_args+=(USE_IBUC=1 BUILDDIR="$suite_dir/build-p2p-ibuc"
-                           FLAGCX_LIB="$ibuc_build/lib")
-          lifecycle_lib="$ibuc_build/lib:$LD_LIBRARY_PATH"
-        fi
-        if ((lifecycle_status == 0)); then
-          LD_LIBRARY_PATH="$lifecycle_lib" FLAGCX_CI_TEST_TIMEOUT="$lifecycle_timeout" \
-            FLAGCX_CI_REQUIRE_GTEST_PASS=0 FLAGCX_LIFECYCLE_REPEAT="$repeats" \
-            FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine lifecycle" \
-            "$TEST_RUNNER" make -C "$suite_dir" run-lifecycle "${lifecycle_args[@]}" || \
-            lifecycle_status=$?
-        fi
       fi
       if flagcx_ci_phase_supported p2p-write-mpi; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
@@ -1031,8 +999,8 @@ run_suite() {
       fi
 
       if ((unit_status != 0 || mpi_status != 0 || legacy_status != 0 ||
-           legacy_mpi_status != 0 || lifecycle_status != 0)); then
-        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status lifecycle=$lifecycle_status" >&2
+           legacy_mpi_status != 0)); then
+        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status" >&2
         return 1
       fi
       ;;

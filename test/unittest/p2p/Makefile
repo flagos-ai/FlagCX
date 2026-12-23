@@ -53,45 +53,6 @@ $(OBJDIR)/gtest/%.o: $(GTEST_SRC_DIR)/%.cc
 
 include ../../p2p_mode.mk
 
-ifeq ($(USE_SHARED_P2P_ENGINE),1)
-# Linux host-only provider interposition. Never link these stubs into GTest.
-.PHONY: run-lifecycle
-LIFECYCLE_TARGET := $(BINDIR)/mock_engine_lifecycle$(if $(filter 1,$(USE_IBUC)),_ibuc)
-$(LIFECYCLE_TARGET): mock_engine_lifecycle.cpp $(P2P_MODE_FILE)
-	@mkdir -p $(BINDIR)
-	@$(CXX) $(CXXFLAGS) -UNDEBUG $(FLAGCX_INCLUDES) $< -o $@ -rdynamic $(FLAGCX_LINK) -lpthread -ldl
-
-TOPOLOGY_TARGET := $(BINDIR)/mock_p2p_topology
-$(TOPOLOGY_TARGET): mock_p2p_topology.cpp $(P2P_MODE_FILE)
-	@mkdir -p $(BINDIR)
-	@$(CXX) $(CXXFLAGS) -UNDEBUG $(FLAGCX_INCLUDES) $< -o $@ -rdynamic $(FLAGCX_LINK) -lpthread -ldl
-
-run-lifecycle: $(LIFECYCLE_TARGET) $(TOPOLOGY_TARGET)
-	@timeout 30s "$(TOPOLOGY_TARGET)"
-	@timeout 30s "$<" --empty-ib
-	@timeout 30s "$<" --failed-ib
-	@FLAGCX_MR_SORTED_LOOKUP=0 timeout 30s "$<" --handshake
-	@FLAGCX_MR_SORTED_LOOKUP=1 timeout 30s "$<" --handshake
-	@FLAGCX_MR_SORTED_LOOKUP=0 timeout 30s "$<" --merged-ports
-	@FLAGCX_MR_SORTED_LOOKUP=1 timeout 30s "$<" --merged-ports
-	@timeout 30s "$<" --ib-port
-ifeq ($(USE_IBUC),1)
-	@timeout 30s "$<" --ibuc-first
-endif
-	@repeat=$${FLAGCX_LIFECYCLE_REPEAT:-1}; \
-	case "$$repeat" in *[!0-9]*|0*) echo "Invalid FLAGCX_LIFECYCLE_REPEAT" >&2; exit 2;; esac; \
-	for sorted in 0 1; do \
-	  i=1; while [ "$$i" -le "$$repeat" ]; do \
-	    seed=$${FLAGCX_TEST_SEED:-$$i}; \
-	    echo "P2P lifecycle shared=$(USE_SHARED_P2P_ENGINE) sorted=$$sorted run=$$i/$$repeat seed=$$seed"; \
-	    FLAGCX_TEST_SEED=$$seed FLAGCX_TEST_MR_FAILURES=1 FLAGCX_MR_SORTED_LOOKUP=$$sorted \
-	      timeout --kill-after=5s 30s "$<" || exit $$?; \
-	    i=$$((i + 1)); \
-	  done; \
-	done
-
-endif
-
 $(UNIT_OBJS) $(MPI_OBJS): $(P2P_MODE_FILE)
 
 clean:

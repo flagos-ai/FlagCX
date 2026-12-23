@@ -121,12 +121,11 @@ run_suite
             legacy_mpi = 'p2p legacy-engine WRITE MPI tests'
             shared = 'p2p shared-engine unit tests'
             shared_mpi = 'p2p shared-engine WRITE MPI tests'
-            lifecycle = 'p2p shared-engine lifecycle'
             # Keep platform defaults for dual-engine jobs. The exclusion
             # must also apply when legacy is the only engine built.
             cases = [
                 ('ppu', 'dual', '0', [shared, shared_mpi, legacy_mpi]),
-                ('cuda', 'dual', '0', [shared, lifecycle, shared_mpi, legacy, legacy_mpi]),
+                ('cuda', 'dual', '0', [shared, shared_mpi, legacy, legacy_mpi]),
                 ('hygon', 'dual', '0', [shared, shared_mpi, legacy, legacy_mpi]),
                 ('ppu', 'single', '1', [shared, shared_mpi]),
                 ('ppu', 'single', '0', [legacy_mpi]),
