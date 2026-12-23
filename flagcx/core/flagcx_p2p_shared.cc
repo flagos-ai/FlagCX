@@ -425,6 +425,7 @@ struct FlagcxP2pTransferMr {
 struct FlagcxP2pTransferStorage {
   struct FlagcxP2pTransferMr src;
   struct FlagcxP2pTransferMr dst;
+  uint64_t laneMask = 0;
 };
 
 enum FlagcxP2pXferKind {
@@ -444,6 +445,15 @@ struct FlagcxP2pFlushTarget {
   void *mhandle;
 };
 
+// Submit contexts borrow the handles and lane masks until retirement. Keep
+// their addresses stable when the owning xfer moves into the worker queue.
+struct FlagcxP2pNetTransfer {
+  flagcxP2pNetBackendContext backend;
+  FlagcxP2pTransferStorage first;
+  std::vector<FlagcxP2pTransferStorage> extra;
+  flagcxP2pTransfer transfer;
+};
+
 struct FlagcxP2pXfer {
   FlagcxP2pXferKind kind;
   FlagcxP2pNetPhase netPhase = FLAGCX_P2P_DATA_PENDING;
@@ -457,10 +467,7 @@ struct FlagcxP2pXfer {
   flagcxEvent_t event;
   std::vector<void *> openedIpcPtrs;
   std::vector<std::shared_ptr<void>> mrPins;
-  std::unique_ptr<struct flagcxP2pNetBackendContext> netBackend;
-  std::unique_ptr<struct flagcxP2pTransfer> transfer;
-  std::vector<struct FlagcxP2pTransferStorage> transferStorage;
-  std::vector<uint64_t> laneMasks;
+  std::unique_ptr<FlagcxP2pNetTransfer> net;
 };
 
 struct FlagcxP2pXferRecord {
@@ -648,7 +655,7 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
     return false;
   std::shared_ptr<FlagcxP2pXferRecord> record;
   try {
-    record.reset(new FlagcxP2pXferRecord);
+    record = std::make_shared<FlagcxP2pXferRecord>();
     record->id = id;
     record->xfer = std::move(xfer);
     {
@@ -1051,11 +1058,15 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
   xfer.total = static_cast<int>(specs.size());
   xfer.stream = NULL;
   xfer.event = NULL;
-  xfer.netBackend.reset(new flagcxP2pNetBackendContext);
-  xfer.transfer.reset(new flagcxP2pTransfer);
-  xfer.transferStorage.resize(specs.size());
-  xfer.laneMasks.assign(specs.size(), 0);
-  std::vector<flagcxP2pTransferOp> ops(specs.size());
+  xfer.net.reset(new FlagcxP2pNetTransfer);
+  // TransferInit copies the operations. Only the referenced storage persists.
+  flagcxP2pTransferOp singleOp;
+  std::vector<flagcxP2pTransferOp> batch;
+  if (specs.size() > 1) {
+    xfer.net->extra.resize(specs.size() - 1);
+    batch.resize(specs.size());
+  }
+  auto *ops = batch.empty() ? &singleOp : batch.data();
   std::unordered_map<void *, size_t> flushTargetByMr;
 
   for (size_t i = 0; i < specs.size(); ++i) {
@@ -1066,7 +1077,7 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     const uintptr_t localAddress =
         reinterpret_cast<uintptr_t>(dataVec[spec.iov]);
     const uint64_t remoteAddress = descs[spec.iov].addr + spec.offset;
-    FlagcxP2pTransferStorage &storage = xfer.transferStorage[i];
+    auto &storage = i == 0 ? xfer.net->first : xfer.net->extra[i - 1];
     if (write) {
       storage.src.init(localSegment.base, localSegment.size, localSegment.keys,
                        localSegment.adaptorMr);
@@ -1103,27 +1114,27 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     ops[i].submitFlags = FLAGCX_NET_SUBMIT_DATA;
     if (!legacyIb)
       ops[i].submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
-    ops[i].laneMask = &xfer.laneMasks[i];
+    ops[i].laneMask = &storage.laneMask;
   }
 
   struct flagcxP2pTransferBackend backend = {};
   if (flagcxP2pNetBackendInit(
-          xfer.netBackend.get(), conn->engine->adaptor, conn->sendComm,
+          &xfer.net->backend, conn->engine->adaptor, conn->sendComm,
           &conn->progressMutex, write ? 1 : 0, &backend,
           conn->engine->isBarex ? NULL : flagcxIbEngineQuiesceSend) !=
       flagcxSuccess)
     return -1;
 #ifdef USE_ACCL_BAREX
   if (conn->engine->isBarex)
-    xfer.netBackend->testRequest = flagcxBarexRuntimeP2pTest;
+    xfer.net->backend.testRequest = flagcxBarexRuntimeP2pTest;
 #endif
   const FlagcxP2pGlobalConfig &config = flagcxP2pGlobalConfig();
   const uint32_t maxInFlight = static_cast<uint32_t>(
       std::max<size_t>(1, std::min<size_t>(specs.size(), config.maxRequests)));
   const uint32_t maxPostBatch = static_cast<uint32_t>(
       std::max<size_t>(1, std::min<size_t>(specs.size(), config.maxWrPerPost)));
-  if (flagcxP2pTransferInit(xfer.transfer.get(), &backend, ops.data(),
-                            ops.size(), maxInFlight, maxPostBatch, xferId,
+  if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, ops, specs.size(),
+                            maxInFlight, maxPostBatch, xferId,
                             1) != flagcxSuccess)
     return -1;
 
@@ -2191,14 +2202,15 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     terminal = progressIpcTransfer(*record, wait);
   } else {
     if (xfer.netPhase == FLAGCX_P2P_DATA_PENDING) {
+      auto &transfer = xfer.net->transfer;
       if (!xfer.conn->worker->accepting() &&
-          xfer.transfer->terminalResult == flagcxSuccess)
-        flagcxP2pTransferStopPosting(xfer.transfer.get());
-      const uint32_t submitted = xfer.transfer->submitted;
-      const uint32_t completed = xfer.transfer->completed;
+          transfer.terminalResult == flagcxSuccess)
+        flagcxP2pTransferStopPosting(&transfer);
+      const uint32_t submitted = transfer.submitted;
+      const uint32_t completed = transfer.completed;
       struct flagcxP2pTransferStatus status = {};
       const flagcxResult_t progress =
-          flagcxP2pTransferProgress(xfer.transfer.get(), &status);
+          flagcxP2pTransferProgress(&transfer, &status);
       *madeProgress =
           status.submitted != submitted || status.completed != completed;
 #ifdef USE_ACCL_BAREX
@@ -2219,7 +2231,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       } else {
         terminalResult =
             status.result != flagcxSuccess ? status.result : progress;
-        if (flagcxP2pTransferReset(xfer.transfer.get()) != flagcxSuccess)
+        if (flagcxP2pTransferReset(&transfer) != flagcxSuccess)
           WARN("P2P shared transfer reset failed on worker");
         if (terminalResult == flagcxSuccess && !xfer.flushTargets.empty()) {
           xfer.netPhase = FLAGCX_P2P_FLUSH_POST_PENDING;
@@ -2313,10 +2325,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
   if (terminal) {
     auto *worker = xfer.conn->worker;
     record->rememberError(terminalResult);
-    xfer.transfer.reset();
-    xfer.netBackend.reset();
-    std::vector<FlagcxP2pTransferStorage>().swap(xfer.transferStorage);
-    std::vector<uint64_t>().swap(xfer.laneMasks);
+    xfer.net.reset();
     std::vector<FlagcxP2pFlushTarget>().swap(xfer.flushTargets);
     std::vector<void *>().swap(xfer.openedIpcPtrs);
     // Completion includes provider retirement when the caller already

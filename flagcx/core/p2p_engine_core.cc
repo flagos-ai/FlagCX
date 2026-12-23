@@ -102,59 +102,18 @@ flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer) {
   return flagcxSuccess;
 }
 
-flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
-  if (transfer->terminalResult != flagcxSuccess)
-    return flagcxSuccess;
-
-  uint32_t available = 0;
-  flagcxResult_t availableResult =
-      flagcxTransportCreditAvailable(&transfer->credit, &available);
-  if (availableResult != flagcxSuccess || available == 0)
-    return availableResult;
-
-  // Zero-length items complete without submission. Each outstanding request
-  // holds one credit, so completed + in-flight accounts for all nonqueued work.
-  const uint32_t inFlight = transfer->credit.capacity - available;
-  if (transfer->completed + inFlight == transfer->items.size())
-    return flagcxSuccess;
-
-  std::vector<uint32_t> indices;
-  const uint32_t limit = std::min(available, transfer->maxPostBatch);
-  std::vector<struct flagcxP2pTransferOp> ops;
-  std::vector<void *> requests;
-  try {
-    indices.reserve(std::min<size_t>(limit, transfer->items.size()));
-  } catch (const std::bad_alloc &) {
-    return failQueued(transfer, flagcxSystemError);
-  }
-  for (uint32_t i = 0; i < transfer->items.size() && indices.size() < limit;
-       ++i) {
-    if (transfer->items[i].state == FLAGCX_P2P_TRANSFER_QUEUED)
-      indices.push_back(i);
-  }
-  if (indices.empty())
-    return flagcxSuccess;
-
-  const uint32_t requested = static_cast<uint32_t>(indices.size());
-  // Allocate before taking credits. A failed batch must not stop the worker
-  // or strand credits needed by earlier, accepted requests.
-  try {
-    ops.resize(requested);
-    requests.resize(requested, NULL);
-  } catch (const std::bad_alloc &) {
-    return failQueued(transfer, flagcxSystemError);
-  }
+flagcxResult_t postBatch(struct flagcxP2pTransfer *transfer,
+                         const uint32_t *indices,
+                         const flagcxP2pTransferOp *ops, void **requests,
+                         uint32_t requested) {
   flagcxResult_t creditResult =
       flagcxTransportCreditAcquire(&transfer->credit, requested);
   if (creditResult != flagcxSuccess)
     return creditResult == flagcxInProgress ? flagcxSuccess : creditResult;
 
-  for (uint32_t i = 0; i < requested; ++i)
-    ops[i] = transfer->items[indices[i]].op;
-
   flagcxTransportPostResult post = {};
   flagcxResult_t callResult = transfer->backend.post(
-      transfer->backend.context, ops.data(), requested, requests.data(), &post);
+      transfer->backend.context, ops, requested, requests, &post);
   if (callResult != flagcxSuccess) {
     flagcxTransportCreditRelease(&transfer->credit, requested);
     if (callResult == flagcxInProgress)
@@ -192,6 +151,62 @@ flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
   if (post.result != flagcxSuccess && post.result != flagcxInProgress)
     return failQueued(transfer, post.result);
   return flagcxSuccess;
+}
+
+flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
+  if (transfer->terminalResult != flagcxSuccess)
+    return flagcxSuccess;
+
+  uint32_t available = 0;
+  flagcxResult_t availableResult =
+      flagcxTransportCreditAvailable(&transfer->credit, &available);
+  if (availableResult != flagcxSuccess || available == 0)
+    return availableResult;
+
+  // Zero-length items complete without submission. Each outstanding request
+  // holds one credit, so completed + in-flight accounts for all nonqueued work.
+  const uint32_t inFlight = transfer->credit.capacity - available;
+  if (transfer->completed + inFlight == transfer->items.size())
+    return flagcxSuccess;
+
+  // The only item must be queued. Borrow its op and use a stack slot for
+  // the native request, including retries after provider backpressure.
+  if (transfer->items.size() == 1) {
+    const uint32_t index = 0;
+    void *request = nullptr;
+    return postBatch(transfer, &index, &transfer->items[0].op, &request, 1);
+  }
+
+  std::vector<uint32_t> indices;
+  const uint32_t limit = std::min(available, transfer->maxPostBatch);
+  std::vector<struct flagcxP2pTransferOp> ops;
+  std::vector<void *> requests;
+  try {
+    indices.reserve(std::min<size_t>(limit, transfer->items.size()));
+  } catch (const std::bad_alloc &) {
+    return failQueued(transfer, flagcxSystemError);
+  }
+  for (uint32_t i = 0; i < transfer->items.size() && indices.size() < limit;
+       ++i) {
+    if (transfer->items[i].state == FLAGCX_P2P_TRANSFER_QUEUED)
+      indices.push_back(i);
+  }
+  if (indices.empty())
+    return flagcxSuccess;
+
+  const uint32_t requested = static_cast<uint32_t>(indices.size());
+  // Allocate before taking credits. A failed batch must not stop the worker
+  // or strand credits needed by earlier, accepted requests.
+  try {
+    ops.resize(requested);
+    requests.resize(requested, NULL);
+  } catch (const std::bad_alloc &) {
+    return failQueued(transfer, flagcxSystemError);
+  }
+  for (uint32_t i = 0; i < requested; ++i)
+    ops[i] = transfer->items[indices[i]].op;
+  return postBatch(transfer, indices.data(), ops.data(), requests.data(),
+                   requested);
 }
 
 } // namespace
