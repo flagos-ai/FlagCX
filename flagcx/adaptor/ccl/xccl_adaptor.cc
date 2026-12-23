@@ -6,6 +6,7 @@
 #include "adaptor.h"
 #include "alloc.h"
 #include "comm.h"
+#include "debug.h"
 
 static_assert(sizeof(int) + sizeof(BKCLUniqueId) <= sizeof(flagcxInnerUniqueId),
               "BKCLUniqueId does not fit inside flagcxInnerUniqueId");
@@ -216,24 +217,49 @@ flagcxResult_t xcclAdaptorScatter(const void *sendbuff, void *recvbuff,
                                   int root, flagcxInnerComm_t comm,
                                   flagcxStream_t stream) {
   int rank, nranks;
-  BKCLResult_t res = BKCL_SUCCESS;
-  res = bkcl_comm_user_rank(comm->base, &rank);
+  TRACE(FLAGCX_COLL, "BKCL Scatter root=%d count=%zu begin", root, count);
+  BKCLResult_t res = bkcl_comm_user_rank(comm->base, &rank);
+  if (res != BKCL_SUCCESS) {
+    WARN("BKCL Scatter bkcl_comm_user_rank rc=%d", (int)res);
+    return (flagcxResult_t)res;
+  }
   res = bkcl_comm_count(comm->base, &nranks);
+  if (res != BKCL_SUCCESS) {
+    WARN("BKCL Scatter rank=%d bkcl_comm_count rc=%d", rank, (int)res);
+    return (flagcxResult_t)res;
+  }
 
   size_t size = count * getFlagcxDataTypeSize(datatype);
   const char *buffer = static_cast<const char *>(sendbuff);
 
+  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_start begin", rank);
   res = bkcl_group_start();
+  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_start rc=%d", rank, (int)res);
+  if (res != BKCL_SUCCESS)
+    return (flagcxResult_t)res;
+  // Keep the original send/recv sequence, including the root's self-receive.
+  // A later successful call must not hide an earlier submission failure.
+  BKCLResult_t firstError = BKCL_SUCCESS;
   if (rank == root) {
     for (int r = 0; r < nranks; r++) {
+      TRACE(FLAGCX_COLL, "BKCL Scatter send peer=%d bytes=%zu begin", r, size);
       res = bkcl_send(comm->base, static_cast<const void *>(buffer + r * size),
                       size, r, BKCL_UINT8, stream->base);
+      TRACE(FLAGCX_COLL, "BKCL Scatter send peer=%d rc=%d", r, (int)res);
+      if (firstError == BKCL_SUCCESS)
+        firstError = res;
     }
   }
+  TRACE(FLAGCX_COLL, "BKCL Scatter recv rank=%d root=%d bytes=%zu begin", rank,
+        root, size);
   res = bkcl_recv(comm->base, recvbuff, size, root, BKCL_UINT8, stream->base);
-  res = bkcl_group_end();
-
-  return (flagcxResult_t)res;
+  TRACE(FLAGCX_COLL, "BKCL Scatter recv rank=%d rc=%d", rank, (int)res);
+  if (firstError == BKCL_SUCCESS)
+    firstError = res;
+  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_end begin", rank);
+  const auto end = bkcl_group_end();
+  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_end rc=%d", rank, (int)end);
+  return (flagcxResult_t)(firstError == BKCL_SUCCESS ? end : firstError);
 }
 
 flagcxResult_t xcclAdaptorBroadcast(const void *sendbuff, void *recvbuff,
@@ -267,9 +293,12 @@ flagcxResult_t xcclAdaptorAllGather(const void *sendbuff, void *recvbuff,
                                     size_t sendcount, flagcxDataType_t datatype,
                                     flagcxInnerComm_t comm,
                                     flagcxStream_t stream) {
-  return (flagcxResult_t)bkcl_all_gather(
-      comm->base, sendbuff, sendcount, recvbuff, flagcxToXcclDataType(datatype),
-      stream->base);
+  TRACE(FLAGCX_COLL, "BKCL AllGather sendcount=%zu begin", sendcount);
+  const auto res =
+      bkcl_all_gather(comm->base, sendbuff, sendcount, recvbuff,
+                      flagcxToXcclDataType(datatype), stream->base);
+  TRACE(FLAGCX_COLL, "BKCL AllGather rc=%d", (int)res);
+  return (flagcxResult_t)res;
 }
 
 flagcxResult_t xcclAdaptorAlltoAll(const void *sendbuff, void *recvbuff,
@@ -339,11 +368,17 @@ flagcxResult_t xcclAdaptorRecv(void *recvbuff, size_t count,
 }
 
 flagcxResult_t xcclAdaptorGroupStart() {
-  return (flagcxResult_t)bkcl_group_start();
+  TRACE(FLAGCX_COLL, "BKCL GroupStart begin");
+  const auto res = bkcl_group_start();
+  TRACE(FLAGCX_COLL, "BKCL GroupStart rc=%d", (int)res);
+  return (flagcxResult_t)res;
 }
 
 flagcxResult_t xcclAdaptorGroupEnd() {
-  return (flagcxResult_t)bkcl_group_end();
+  TRACE(FLAGCX_COLL, "BKCL GroupEnd begin");
+  const auto res = bkcl_group_end();
+  TRACE(FLAGCX_COLL, "BKCL GroupEnd rc=%d", (int)res);
+  return (flagcxResult_t)res;
 }
 
 flagcxResult_t

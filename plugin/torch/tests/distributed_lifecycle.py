@@ -28,33 +28,105 @@ def check_coalesced_allreduce(torch, dist, inputs, expected, world):
             raise AssertionError("Coalesced all-reduce Future failed")
 
 
-def check_transposed_collectives(torch, dist, device, rank, world):
+def check_transposed_collectives(torch, dist, device, rank, world, stage):
     # Distinct values expose a raw storage copy mistaken for logical order.
     base = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     source = (base + 10 * rank).to(device).t()
     outputs = [torch.empty_like(source) for _ in range(world)]
-    dist.all_gather(outputs, source, async_op=True).wait()
+    stage(f"transposed all-gather submit shape={tuple(source.shape)} stride={source.stride()}")
+    work = dist.all_gather(outputs, source, async_op=True)
+    stage("transposed all-gather Work.wait")
+    work.wait()
+    del work
     for peer, output in enumerate(outputs):
+        stage(f"transposed all-gather readback peer={peer}")
         if not torch.equal(output.cpu(), (base + 10 * peer).t()):
-            raise AssertionError("Transposed all-gather changed element order")
+            raise AssertionError(f"Transposed all-gather changed element order for peer {peer}")
 
+    stage("transposed scatter allocate output")
     result = torch.empty_like(source)
-    with dist._coalescing_manager(device=device, async_ops=True) as manager:
-        dist.scatter(result, outputs if rank == 0 else None, src=0, async_op=True)
-    manager.wait()
-    if not torch.equal(result.cpu(), source.cpu()):
+    actual = scatter_readback(dist, device, result, outputs if rank == 0 else None,
+                              stage, grouped=True)
+    stage("transposed scatter source readback")
+    expected = source.cpu()
+    if not torch.equal(actual, expected):
         raise AssertionError("Grouped scatter lost the transposed output layout")
+    stage("transposed collectives passed")
 
 
-def check_non_root_gather_future(work, device_module, consumer):
+def scatter_readback(dist, device, result, inputs, stage, *, grouped):
+    layout = "contiguous" if result.is_contiguous() else "transposed"
+    stage(f"{layout} scatter root=0 grouped={grouped} shape={tuple(result.shape)} "
+          f"stride={result.stride()}")
+    if grouped:
+        stage(f"{layout} scatter enter group")
+        with dist._coalescing_manager(device=device, async_ops=True) as manager:
+            stage(f"{layout} scatter submit")
+            dist.scatter(result, inputs, src=0, async_op=True)
+            stage(f"{layout} scatter exit group")
+        stage(f"{layout} scatter manager.wait")
+        manager.wait()
+    else:
+        stage(f"{layout} scatter submit")
+        work = dist.scatter(result, inputs, src=0, async_op=True)
+        stage(f"{layout} scatter Work.wait")
+        work.wait()
+    stage(f"{layout} scatter result readback")
+    return result.cpu()
+
+
+def check_klx_scatter(torch, dist, device, rank, world, stage, case):
+    # Match the original AllGather outputs without running another collective.
+    contiguous = case in ("A", "C")
+    grouped = case in ("C", "D")
+    stage(f"scatter case={case} contiguous={contiguous} grouped={grouped}")
+    base = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    def payload(peer):
+        value = (base + 10 * peer).to(device).t()
+        return value.contiguous() if contiguous else value
+
+    # An untouched receive buffer must not pass by reusing an input allocation.
+    result = torch.full_like(payload(rank), -1)
+    inputs = [payload(peer) for peer in range(world)] if rank == 0 else []
+    stride = (2, 1) if contiguous else (1, 3)
+    for tensor in [result, *inputs]:
+        if tensor.stride() != stride:
+            raise AssertionError(f"Scatter case={case} expected stride {stride}, got {tensor.stride()}")
+    actual = scatter_readback(dist, device, result, inputs or None, stage, grouped=grouped)
+    expected = (base + 10 * rank).t()
+    if not torch.equal(actual, expected):
+        raise AssertionError(f"Scatter case={case} rank={rank}: "
+                             f"expected {expected.tolist()}, got {actual.tolist()}")
+    stage(f"scatter case={case} values verified")
+
+
+def check_non_root_gather_future(torch, work, device_module, consumer, source, world):
+    # torch_npu can dispatch dist.gather to Backend.allgather. Select the
+    # contract from the submitted Work, never from the values under test.
+    allgather = False
+    if source.device.type == "npu":
+        ops = torch._C._distributed_c10d.OpType
+        op = work._get_op_type()
+        if op not in (int(ops.GATHER), int(ops.ALLGATHER)):
+            raise AssertionError(f"Unexpected NPU gather Work type {op}")
+        allgather = op == int(ops.ALLGATHER)
+
     # Consume before Work.wait() can hide a missing Future dependency.
     with device_module.stream(consumer):
         future = work.get_future()
         chained = future.then(lambda f: [v.clone() for v in f.value()])
         copies = [v.clone() for v in future.wait()]
-        for values in (copies, chained.wait()):
-            if len(values) != 1 or values[0].numel() != 1 or values[0].item() != 1:
-                raise AssertionError("Non-root gather Future returned an invalid placeholder")
+        for path, values in (("wait", copies), ("then", chained.wait())):
+            if allgather:
+                if len(values) != world:
+                    raise AssertionError(f"Gather via AllGather {path} returned {len(values)} of {world} outputs")
+                for peer, value in enumerate(values):
+                    if (value.shape != source.shape or value.dtype != source.dtype
+                            or value.device != source.device or not torch.all(value.cpu() == peer + 1)):
+                        raise AssertionError(f"Gather via AllGather {path} returned invalid data for rank {peer}")
+            elif len(values) != 1 or values[0].numel() != 1 or values[0].item() != 1:
+                raise AssertionError(f"Non-root gather Future {path} returned an invalid placeholder")
 
 
 def check_homogeneous_gather(torch, dist, device, device_module, rank, world, consumer):
@@ -64,7 +136,7 @@ def check_homogeneous_gather(torch, dist, device, device_module, rank, world, co
     outputs = [torch.empty_like(source) for _ in range(world)] if rank == 0 else None
     work = dist.gather(source, gather_list=outputs, dst=0, async_op=True)
     if rank != 0:
-        check_non_root_gather_future(work, device_module, consumer)
+        check_non_root_gather_future(torch, work, device_module, consumer, source, world)
     work.wait()
     if rank == 0 and any(not torch.all(t.cpu() == peer + 1)
                          for peer, t in enumerate(outputs)):
@@ -400,11 +472,21 @@ def check_host_operations(torch, dist, device, rank, path, excluded, backend, ad
         check(source, 9)
     if enabled("gather"):
         output = [values(-1) for _ in range(world)] if rank == 1 else None
+        source = values(rank + 1)
         with trace("gather"):
-            work = dist.gather(values(rank + 1), gather_list=output, dst=1, async_op=True)
+            if device.type == "npu":
+                # HostRunner requires a native Gather trace. Exercise it directly
+                # as in the UniRunner check, bypassing torch_npu's emulation.
+                import flagcx
+                native = flagcx._unwrap_backend(dist.group.WORLD._get_backend(device))
+                opts = dist.GatherOptions()
+                opts.rootRank = 1
+                work = native.gather([output] if rank == 1 else [], [source], opts)
+            else:
+                work = dist.gather(source, gather_list=output, dst=1, async_op=True)
             if rank != 1:
                 module = getattr(torch, device.type)
-                check_non_root_gather_future(work, module, module.Stream(device=device))
+                check_non_root_gather_future(torch, work, module, module.Stream(device=device), source, world)
             work.wait()
         if rank == 1:
             for peer, tensor in enumerate(output):
@@ -488,6 +570,7 @@ def main():
                         default="coordinated",
                         help="Use delayed-peer only for a verified host-asynchronous submission path")
     parser.add_argument("--expect-runner", choices=("homo", "uni", "host", "hybrid"))
+    parser.add_argument("--klx-scatter-case", choices=("A", "B", "C", "D"))
     parser.add_argument("--collectives-only", action="store_true")
     parser.add_argument("--exclude-ops", default="")
     args = parser.parse_args()
@@ -498,6 +581,9 @@ def main():
         runner = "uni"
     elif runner == "uni":
         parser.error("UniRunner requires FLAGCX_USE_HETERO_COMM=1")
+    if args.klx_scatter_case and (args.adaptor != "klx" or args.backend != "vendor"
+                                  or runner != "homo" or args.ddp):
+        parser.error("--klx-scatter-case requires the KunlunXin vendor HomoRunner without DDP")
     if args.collectives_only and runner != "hybrid":
         parser.error("--collectives-only requires HybridRunner")
     if (runner in ("uni", "host") or args.collectives_only) and args.ddp:
@@ -547,6 +633,10 @@ def run_lifecycle(args, runner, torch, extension):
     try:
         if args.expect_runner:
             log = Path(os.environ["FLAGCX_DEBUG_FILE"].replace("%p", str(os.getpid())))
+        if args.klx_scatter_case:
+            check_klx_scatter(torch, dist, device, rank, world, stage, args.klx_scatter_case)
+            verify_single_cluster(log, rank, world, runner)
+            return
         if runner == "uni":
             import flagcx
             excluded = set(filter(None, args.exclude_ops.split(",")))
@@ -672,7 +762,7 @@ def run_lifecycle(args, runner, torch, extension):
             return
 
         stage("transposed collectives")
-        check_transposed_collectives(torch, dist, device, rank, world)
+        check_transposed_collectives(torch, dist, device, rank, world, stage)
         if runner in (None, "homo"):
             stage("gather")
             report["gather"] = check_homogeneous_gather(
