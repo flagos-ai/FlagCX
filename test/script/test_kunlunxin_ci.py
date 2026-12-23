@@ -83,7 +83,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             probe = (
                 '#!/bin/bash\n'
                 'label=${FLAGCX_CI_MPI_LABEL:-${FLAGCX_CI_TEST_LABEL:-build}}\n'
-                'printf "%s|%s\\n" "$label" "$*" >> "$CALL_LOG"\n'
+                'if [[ $label == *"-engine perf "* ]]; then\n'
+                '  printf "%s|%s|%s\\n" "$label" "${LD_LIBRARY_PATH%%:*}" "$*" >> "$CALL_LOG"\n'
+                'else\n'
+                '  printf "%s|%s\\n" "$label" "$*" >> "$CALL_LOG"\n'
+                'fi\n'
                 'if [[ "$label" == "$FAIL_LABEL" ]]; then exit 7; fi\n'
             )
             for executable in (binaries / "make", binaries / "cmake",
@@ -323,9 +327,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     commands = [s for s in calls.splitlines() if "USE_KUNLUNXIN=1" in s]
                     modes = ["1", "0"] if both else [inherited or "1"]
-                    self.assertEqual(len(commands), 4 * len(modes), calls)
+                    self.assertEqual(len(commands), 5 * len(modes), calls)
+                    perf = [s.split("|") for s in calls.splitlines() if "-engine perf " in s]
+                    expected = []
                     for i, mode in enumerate(modes):
-                        group = commands[4*i:4*i+4]
+                        group = commands[4*i:4*i+4] + [commands[4*len(modes)+i]]
                         for command in group:
                             options = [arg for arg in command.split()
                                        if arg.startswith("USE_SHARED_P2P_ENGINE=")]
@@ -334,6 +340,16 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         label = "shared" if mode == "1" else "legacy"
                         self.assertIn(f"p2p {label}-engine unit tests|", group[2])
                         self.assertIn(f"p2p {label}-engine WRITE MPI tests|", group[3])
+                        build = "build-p2p-legacy" if i else "build"
+                        self.assertTrue(group[4].endswith(f"/host_api/{build}/bin/perf_p2p_engine"))
+                        for op in (["write", "read"] if mode == "1" else ["write"]):
+                            expected.append((f"p2p {label}-engine perf {op}", build, op))
+                    self.assertEqual(len(perf), len(expected))
+                    for (actual, lib, command), (label, build, op) in zip(perf, expected):
+                        self.assertEqual(actual, label)
+                        self.assertTrue(lib.endswith(f"/{build}/lib"))
+                        self.assertIn(f"-x FLAGCX_P2P_PERF_OP={op} ", command)
+                        self.assertIn(f"/host_api/{build}/bin/perf_p2p_engine ", command)
 
     def test_mpi_phase_skips_do_not_launch_mpi_commands(self):
         for suite, forbidden_labels in (

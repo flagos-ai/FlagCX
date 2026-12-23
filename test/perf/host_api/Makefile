@@ -19,6 +19,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) $(PERF_INCLUDE) $(MPI_INCLUDE) \
 ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
 
 ifeq ($(USE_KUNLUNXIN), 1)
+$(BINDIR)/perf_p2p_engine: CXXFLAGS += $(HOST_ADAPTOR_DEFINE)
 ALL_LINK += -L$(CCL_LIB) -Wl,-rpath,$(CCL_LIB) $(CCL_LINK) \
             -Wl,-rpath,$(DEVICE_LIB)
 endif

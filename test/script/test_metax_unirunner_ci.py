@@ -39,8 +39,7 @@ while i < len(args):
 command = args[i:]
 label = os.environ.get('FLAGCX_CI_MPI_LABEL', '')
 with open(os.environ['INVOCATIONS'], 'a') as output:
-    output.write(json.dumps({'env': values, 'command': command, 'label': label,
-                             'perf_op': os.environ.get('FLAGCX_P2P_PERF_OP')}) + '\n')
+    output.write(json.dumps({'env': values, 'command': command, 'label': label}) + '\n')
 if label == os.environ.get('FAIL_LABEL'):
     sys.exit(19)
 # No algorithm/launcher logs or XML: acceptance uses the MPI/GTest return code.
@@ -158,12 +157,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                     if platform == "cuda":
                         self.assertEqual([Path(c["command"][0]).name for c in calls[9:]], [
                             "perf_allreduce", "perf_sendrecv", "perf_sendrecv", "perf_alltoall", "perf_alltoall",
-                            "perf_put", "perf_get", "perf_allreduce_intranode", "perf_internode_onesided",
-                            "perf_p2p_engine", "perf_p2p_engine", "perf_p2p_engine"])
-                        self.assertEqual(
-                            [(Path(c["command"][0]).parts[-3], c["perf_op"]) for c in calls[-3:]],
-                            [("build", "write"), ("build", "read"), ("build-p2p-legacy", "write")],
-                        )
+                            "perf_put", "perf_get", "perf_allreduce_intranode", "perf_internode_onesided"])
                     elif platform == "ppu":
                         self.assertEqual(common[0]["env"]["FLAGCX_P2P_TRANSPORT"], "accl")
                         self.assertEqual(common[0]["env"]["FLAGCX_CI_EXPECT_NET_ADAPTOR"], "BAREX")

@@ -337,6 +337,41 @@ flagcx_ci_prepare_p2p_args() {
   FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_P2P_TEST_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
 }
 
+# Reuse each P2P unit build for the two-rank benchmark. Keep the existing
+# CUDA matrix of shared WRITE/READ and legacy WRITE on every platform.
+flagcx_ci_run_p2p_perf() {
+  local engine=$1 build=$2
+  local perf_dir="$PROJECT_ROOT/test/perf/host_api"
+  local binary="$perf_dir/$build/bin/perf_p2p_engine"
+  local lib="$PROJECT_ROOT/$build/lib"
+  local mode=0 op status=0
+  local -a operations=(write)
+  local -a mpi_env=(-x LD_LIBRARY_PATH -x FLAGCX_USE_HETERO_COMM=1
+                    -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0)
+  if [[ "$engine" == shared ]]; then
+    mode=1
+    operations+=(read)
+  fi
+  if [[ -n "${FLAGCX_P2P_TRANSPORT:-}" ]]; then
+    mpi_env+=(-x FLAGCX_P2P_TRANSPORT="$FLAGCX_P2P_TRANSPORT")
+  fi
+  if [[ -n "${FLAGCX_CI_KUNLUNXIN_DEVICES:-}" ]]; then
+    mpi_env+=(-x XPU_VISIBLE_DEVICES="$FLAGCX_CI_KUNLUNXIN_DEVICES")
+  fi
+
+  flagcx_ci_run build-tests make -C "$perf_dir" "${FLAGCX_CI_P2P_TEST_ARGS[@]}" \
+    USE_SHARED_P2P_ENGINE="$mode" BUILDDIR="$perf_dir/$build" FLAGCX_LIB="$lib" \
+    "$binary" || return $?
+  for op in "${operations[@]}"; do
+    LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH" FLAGCX_CI_REQUIRE_GTEST_PASS=0 \
+      FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_PERF_TIMEOUT" \
+      FLAGCX_CI_MPI_LABEL="p2p ${engine}-engine perf $op" \
+      "$MPI_RUNNER" -np 2 --allow-run-as-root "${mpi_env[@]}" \
+        -x FLAGCX_P2P_PERF_OP="$op" "$binary" -b 4K -e 64M -f 2 -n 10 || status=$?
+  done
+  return "$status"
+}
+
 # A platform can exclude a phase with a documented backend/SDK limitation.
 # Other platforms run every phase by default. Unit coverage remains separate.
 flagcx_ci_phase_supported() {
@@ -998,9 +1033,21 @@ run_suite() {
         fi
       fi
 
+      local perf_status=0 legacy_perf_status=0
+      if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+        if [[ "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
+          flagcx_ci_report_skipped_suite "perf_p2p_engine" "No active RDMA HCA"
+        else
+          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" build || perf_status=$?
+          if ((legacy_built)); then
+            flagcx_ci_run_p2p_perf legacy build-p2p-legacy || legacy_perf_status=$?
+          fi
+        fi
+      fi
+
       if ((unit_status != 0 || mpi_status != 0 || legacy_status != 0 ||
-           legacy_mpi_status != 0)); then
-        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status" >&2
+           legacy_mpi_status != 0 || perf_status != 0 || legacy_perf_status != 0)); then
+        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status perf=$perf_status legacy_perf=$legacy_perf_status" >&2
         return 1
       fi
       ;;

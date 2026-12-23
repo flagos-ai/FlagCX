@@ -103,7 +103,8 @@ SUITE=p2p
 suite_dir=/fake/p2p
 FLAGCX_CI_TEST_MAKE_ARGS=(TEST_ONLY=1)
 TEST_RUNNER=$3
-MPI_RUNNER=/fake/mpi
+MPI_RUNNER=$3
+FLAGCX_CI_PERF_TIMEOUT=15m
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
 nproc() { echo 2; }
 flagcx_ci_run() { shift; "$@"; }
@@ -133,6 +134,10 @@ run_suite
             ]
             for platform, mode, engine, phases in cases:
                 skip = legacy_mpi in phases and legacy not in phases
+                if shared in phases:
+                    phases += ['p2p shared-engine perf write', 'p2p shared-engine perf read']
+                if legacy_mpi in phases:
+                    phases += ['p2p legacy-engine perf write']
                 for failure in ('', legacy, legacy_mpi, shared, shared_mpi):
                     with self.subTest(platform=platform, mode=mode, engine=engine,
                                       failure=failure):

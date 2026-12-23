@@ -1560,16 +1560,8 @@ flagcx_ci_run() {
 }
 """)
             mpi = ci / "run_mpi_with_timeout.sh"
-            mpi.write_text("""#!/usr/bin/env bash
-for arg in "$@"; do
-  if [[ $arg == */perf_p2p_engine ]]; then
-    echo "$FLAGCX_P2P_PERF_OP ${LD_LIBRARY_PATH%%:*} $arg"
-  fi
-done
-""")
+            mpi.write_text('#!/usr/bin/env bash\n[[ "$*" != *perf_p2p_engine* ]]\n')
             mpi.chmod(0o755)
-            shared = f"{root}/test/perf/host_api/build/bin/perf_p2p_engine"
-            legacy = shared.replace("/build/", "/build-p2p-legacy/")
             for mode in (None, "0", "1"):
                 with self.subTest(inherited=mode):
                     env = dict(os.environ, GITHUB_WORKSPACE=tmp, MPI_HOME=tmp)
@@ -1577,15 +1569,9 @@ done
                     if mode is not None:
                         env["USE_SHARED_P2P_ENGINE"] = mode
                     lines = subprocess.check_output(["bash", script], env=env, text=True)
-                    self.assertEqual(lines.splitlines(), [
-                        *["USE_SHARED_P2P_ENGINE=1"] * 3,
-                        f"write {root}/build/lib {shared}",
-                        f"read {root}/build/lib {shared}",
-                        *["USE_SHARED_P2P_ENGINE=0"] * 2,
-                        f"write {root}/build-p2p-legacy/lib {legacy}",
-                    ])
+                    self.assertEqual(lines.splitlines(), ["USE_SHARED_P2P_ENGINE=1"] * 3)
 
-    def test_experimental_p2p_perf_keeps_write_and_runs_shared_read(self):
+    def test_experimental_perf_leaves_p2p_engine_to_the_common_suite(self):
         perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
         experimental_perf = (
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
@@ -1597,14 +1583,9 @@ done
         self.assertIn('"$perf_bin/perf_$operation"', experimental_perf)
         self.assertIn('"$device_api_bin/perf_allreduce_intranode"', experimental_perf)
         self.assertIn('"$device_api_bin/perf_internode_onesided"', experimental_perf)
-        self.assertIn("FLAGCX_P2P_PERF_OP=write", experimental_perf)
-        self.assertIn("USE_SHARED_P2P_ENGINE=0", experimental_perf)
-        self.assertIn('FLAGCX_LIB="$legacy_project_build/lib"', experimental_perf)
-        self.assertIn("FLAGCX_P2P_PERF_OP=read", experimental_perf)
+        self.assertNotIn("perf_p2p_engine", experimental_perf)
         self.assertIn("run_mpi_with_timeout.sh", experimental_perf)
         self.assertNotIn("mpirun ", experimental_perf)
-        self.assertIn('"$legacy_test_build/bin/perf_p2p_engine"', experimental_perf)
-        self.assertIn('LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH"', experimental_perf)
         self.assertNotIn("FLAGCX_GDR_READ_REQUIRES_FLUSH=0", experimental_perf)
 
     def test_rma_visibility_conformance_covers_supported_routes_and_policies(self):
@@ -2706,7 +2687,7 @@ run_suite
         self.assertIn('FLAGCX_CI_PXN_RANKS_PER_NODE="$FLAGCX_CI_NODE_NP"', ppu_forced_net)
         self.assertIn("FLAGCX_CI_EXPECT_PXN=1", ppu_forced_net)
 
-    def test_p2p_ci_runs_write_only_engine_coverage(self):
+    def test_p2p_ci_runs_both_engines(self):
         unit_runner = (
             REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
         ).read_text()
@@ -2717,7 +2698,7 @@ run_suite
             platform: (
                 REPO_ROOT / f".github/scripts/set_env/{platform}.sh"
             ).read_text()
-            for platform in ("cuda", "metax", "hygon", "ppu")
+            for platform in ENABLED_PLATFORMS
         }
         p2p_runner = unit_runner[unit_runner.index("    p2p)") :]
         p2p_runner = p2p_runner[: p2p_runner.index("    rma)")]

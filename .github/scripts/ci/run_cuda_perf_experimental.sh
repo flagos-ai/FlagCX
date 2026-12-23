@@ -93,28 +93,3 @@ common_env=(
   "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 2 \
   : -np 2 "${common_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
   "$device_api_bin/perf_internode_onesided" -b 1M -e 64M -f 2 -R 2
-
-FLAGCX_P2P_PERF_OP=write \
-  "$mpi_runner" -np 2 --allow-run-as-root "$perf_bin/perf_p2p_engine" \
-    -b 4K -e 64M -f 2 -n 10
-
-FLAGCX_P2P_PERF_OP=read \
-  "$mpi_runner" -np 2 --allow-run-as-root "$perf_bin/perf_p2p_engine" \
-    -b 4K -e 64M -f 2 -n 10
-
-legacy_project_build="$project_root/build-p2p-legacy"
-legacy_test_build="$project_root/test/perf/host_api/build-p2p-legacy"
-flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
-  USE_SHARED_P2P_ENGINE=0 BUILDDIR="$legacy_project_build"
-flagcx_ci_run build-tests make -C "$project_root/test/perf/host_api" \
-  USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default \
-  USE_SHARED_P2P_ENGINE=0 BUILDDIR="$legacy_test_build" \
-  FLAGCX_LIB="$legacy_project_build/lib" \
-  "$legacy_test_build/bin/perf_p2p_engine"
-
-LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
-  FLAGCX_P2P_PERF_OP=write \
-  "$mpi_runner" -np 2 --allow-run-as-root \
-    "$legacy_test_build/bin/perf_p2p_engine" \
-    -b 4K -e 64M -f 2 -n 10
