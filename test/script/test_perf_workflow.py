@@ -15,11 +15,11 @@ import yaml
 
 if __package__:
     from .perf_test_common import (
-        CI, PerfTestCase, ROOT, config, fake_perf_driver, plan, results, run_perf
+        CI, PerfTestCase, ROOT, config, fake_perf_driver, plan, results, run_perf, timeout_wrapper_unsupported
     )
 else:
     from perf_test_common import (
-        CI, PerfTestCase, ROOT, config, fake_perf_driver, plan, results, run_perf
+        CI, PerfTestCase, ROOT, config, fake_perf_driver, plan, results, run_perf, timeout_wrapper_unsupported
     )
 
 
@@ -64,6 +64,7 @@ class PerfWorkflowTest(PerfTestCase):
                                      "flagcx-%s-perf-${{ github.run_id }}-${{ github.run_attempt }}" % platform)
                     cleanup = next(step for step in steps if step.get("name") == "Cleanup perf container")
                     self.assertEqual(cleanup["if"], "always()")
+                    self.assertIn("timeout --signal=KILL", cleanup["run"])
                     self.assertIn('"$FLAGCX_CI_CONTAINER_NAME"', cleanup["run"])
                     self.assertLess(steps.index(run), steps.index(cleanup))
                     self.assertLess(steps.index(cleanup), steps.index(check))
@@ -71,6 +72,7 @@ class PerfWorkflowTest(PerfTestCase):
                 self.assertLess(steps.index(run), steps.index(check))
                 self.assertEqual(check["if"], "always() && steps.checkout.outcome == 'success' "
                                              "&& steps.revision.outcome == 'success'")
+                self.assertEqual(check["env"]["FLAGCX_CI_PERF_RUN_OUTCOME"], "${{ steps.perf_run.outcome }}")
                 for name in ("runner_ip", "ip_source"):
                     self.assertEqual(check["env"]["FLAGCX_CI_" + name.upper()],
                                      "${{ steps.perf_run.outputs." + name + " }}")
@@ -145,7 +147,7 @@ class PerfWorkflowTest(PerfTestCase):
             with patch.dict(os.environ, values), self.assertRaises(ValueError):
                 plan.revision()
 
-    def test_rejected_host_cannot_be_recovered_without_step_output(self):
+    def test_rejected_host_requires_step_output(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_LOG_DIR=tmp,
                 RUNNER_NAME="192.0.2.5", GITHUB_STEP_SUMMARY="", GITHUB_OUTPUT=""), \
@@ -164,14 +166,14 @@ class PerfWorkflowTest(PerfTestCase):
             for ip in (None, "", "unknown", "127.0.0.1"):
                 if ip is not None:
                     os.environ["FLAGCX_CI_RUNNER_IP"] = ip
-                with self.subTest(ip=ip), patch.object(results, "recover_result") as recover, \
+                with self.subTest(ip=ip), patch.object(results, "load_result") as load, \
                         patch.object(results, "write_json") as write:
                     self.assertEqual(results.validate("cuda"), 1)
-                    recover.assert_not_called()
+                    load.assert_not_called()
                     write.assert_not_called()
                     self.assertEqual(list(base.iterdir()), [path])
                     self.assertEqual(path.read_bytes(), original)
-                    with self.assertRaisesRegex(ValueError, "expected runner_ip"):
+                    with self.assertRaisesRegex(ValueError, "expected runner_ip|Cannot resolve perf runner IP"):
                         plan.initialize("ppu")
                     self.assertFalse(plan.directory("ppu").exists())
 
@@ -192,6 +194,9 @@ class PerfWorkflowTest(PerfTestCase):
                     plan.initialize(platform)
 
     def test_local_perf_log_creation_failure_stops_before_planning(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         with tempfile.TemporaryDirectory() as tmp:
             scripts = Path(tmp) / ".github/scripts/ci"
             scripts.mkdir(parents=True)
@@ -208,9 +213,13 @@ class PerfWorkflowTest(PerfTestCase):
             self.assertFalse((Path(tmp) / "planned").exists())
 
     def test_job_container_publishes_ip_before_workload_failure(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
         for platform, name, mapped, source in (("kunlunxin", "192.0.2.7", "", "runner-name"),
                                                 ("enflame", "worker", "192.0.2.8", "runner-map"),
-                                                ("enflame", "worker", "", None)):
+                                                ("enflame", "worker", "", "runner-name-only"),
+                                                ("enflame", "worker", "127.0.0.1", None)):
             with self.subTest(platform=platform, source=source), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "output"
                 env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_WORKSPACE=tmp,
@@ -230,12 +239,16 @@ class PerfWorkflowTest(PerfTestCase):
                     continue
                 self.assertEqual(proc.returncode, 19, proc.stderr)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(values, dict(runner_ip=mapped or name, ip_source=source))
-                with patch.dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, RUNNER_NAME="other",
+                ip = "unknown" if source == "runner-name-only" else mapped or name
+                self.assertEqual(values, dict(runner_ip=ip, ip_source=source))
+                with patch.dict(os.environ, FLAGCX_CI_LOG_DIR=tmp, RUNNER_NAME=name,
                                 FLAGCX_CI_RUNNER_IP=values["runner_ip"], FLAGCX_CI_IP_SOURCE=values["ip_source"]):
                     self.assertEqual(plan.load_verified_plan(platform), json.loads(path.read_text()))
+                    if source == "runner-name-only":
+                        with patch.dict(os.environ, RUNNER_NAME="other"), self.assertRaisesRegex(ValueError, "runner_name"):
+                            plan.load_verified_plan(platform)
                     os.environ["FLAGCX_CI_IP_SOURCE"] = "other"
-                    with self.assertRaisesRegex(ValueError, "ip_source"):
+                    with self.assertRaisesRegex(ValueError, "ip_source|invalid configured address"):
                         plan.load_verified_plan(platform)
 
     def test_manual_perf_gate_never_falls_back_to_an_earlier_attempt(self):
@@ -257,6 +270,11 @@ class PerfWorkflowTest(PerfTestCase):
                         subprocess.run(cmd, check=True, capture_output=True, text=True)
                     self.assertEqual(results.validate("enflame"), 0)
                     self.assertTrue((child / "perf/enflame/summary.json").exists())
+                    if number == 1:
+                        first = child / "enflame_container.ABCDEF"
+                        first.mkdir()
+                        (first / "timeout-expired-1.log").touch()
+                        self.assertEqual(results.validate("enflame"), 1)
                 report = "perf/enflame/homo/default/allgather/rank-0.jsonl"
                 (child / report).unlink()
                 self.assertEqual(results.validate("enflame"), 1)
@@ -264,7 +282,7 @@ class PerfWorkflowTest(PerfTestCase):
                 marker.unlink()
                 self.assertEqual(results.validate("enflame"), 1)
 
-    def test_manual_perf_recovers_second_container_timeout(self):
+    def test_manual_perf_reports_second_container_timeout(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_LOG_DIR=tmp,
                 GITHUB_STEP_SUMMARY=""), contextlib.redirect_stdout(io.StringIO()):
@@ -291,8 +309,10 @@ class PerfWorkflowTest(PerfTestCase):
                 f"[PERF START] cuda {metadata['runner_ip']} {key} started_at=101 "
                 f"plan_id={identity.plan_id} invocation_id={identity.id} expected=HOMO")
             self.assertEqual(results.validate("cuda"), 1)
-            result = json.loads((operation / "result.json").read_text())
-            self.assertEqual((result["status"], result["watchdog_scope"]), ("TIMEOUT", "container"))
+            self.assertFalse((operation / "result.json").exists())
+            errors = json.loads((second / "perf/cuda/summary.json").read_text())["errors"]
+            self.assertIn("outer watchdog: cuda_container.test/timeout-expired-1.log", errors)
+            self.assertTrue(any(f"{key}: INCOMPLETE" in e for e in errors))
             self.assertFalse(list(first.iterdir()))
 
     def test_job_container_mounts_match_platform_configs(self):
@@ -386,19 +406,27 @@ done
                 needs["perf-test-experimental-" + platform] = {"result": "success"}
         with patch.object(results, "publish") as publish:
             self.assertEqual(results.gate(["ascend"], needs), 0)
-            self.assertIn("| ascend | 10/10 | 7/10 | 7/7 | — |", publish.call_args[0][0])
+            self.assertIn("| ascend | 10/10 | 7/7 (3 excluded) | 7/7 | forced-net 7/7 | — |", publish.call_args[0][0])
             invalid = json.loads(configs["ascend_ignore_test"])
             invalid["perf"][0]["owner"] = "   "
             with patch.dict(configs, ascend_ignore_test=json.dumps(invalid)), self.assertRaisesRegex(ValueError, "owner"):
                 results.gate(["ascend"], needs)
             outputs = needs["perf-test-ascend"]["outputs"]
             coverage = json.loads(outputs["coverage"])
+            group = coverage["hybrid/default"]
+            for key, value in (("passed", 7.0), ("required", 7.0), ("excluded", 3.0),
+                               ("failed", False), ("failed", -1)):
+                with patch.dict(group, {key: value}), patch.dict(outputs, coverage=json.dumps(coverage)), \
+                        self.assertRaises(ValueError):
+                    results.gate(["ascend"], needs)
             coverage["hybrid/default"]["passed"] -= 1
             with patch.dict(outputs, coverage=json.dumps(coverage)), self.assertRaises(ValueError):
                 results.gate(["ascend"], needs)
             self.assertEqual(results.gate(["enflame"], needs), 0)
-            self.assertIn("| enflame | 8/10 | BLOCKED | BLOCKED | — |", publish.call_args[0][0])
+            self.assertIn("| enflame | 8/8 (2 excluded) | BLOCKED | BLOCKED | — | — |", publish.call_args[0][0])
             self.assertEqual(results.gate(["kunlunxin", "enflame"], needs), 0)
+            self.assertIn("| kunlunxin | 9/9 (1 excluded) | BLOCKED | BLOCKED | documented 2/2 | — |",
+                          publish.call_args[0][0])
             self.assertEqual(results.gate(list(plan.PLATFORMS), needs), 0)
             self.assertEqual(results.gate([], {}), 0)
             for key in needs:

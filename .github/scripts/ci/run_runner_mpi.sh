@@ -4,6 +4,11 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$script_dir/timeouts.sh"
+if [[ -z "${FLAGCX_CI_SUITE_CONTROL:-}" ]]; then
+  flagcx_ci_start_suite
+  trap flagcx_ci_end_suite EXIT
+fi
+flagcx_ci_check_suite
 binary=
 filter=${GTEST_FILTER:-*}
 args=()
@@ -131,6 +136,7 @@ for index in "${!tests[@]}"; do
     --gtest_filter="$test" || test_status=$?
 
   echo "$label $test result=$test_status"
+  flagcx_ci_check_suite
   if [[ "$test_status" == 130 || "$test_status" == 143 ]]; then
     exit "$test_status"
   fi

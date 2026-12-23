@@ -144,10 +144,14 @@ flagcx_ci_run_suite_override() {
     if [[ "$inherited_filter" == *-* ]]; then
       GTEST_FILTER+=":${inherited_filter#*-}"
     fi
+    runner_phase_failed() {
+      if [[ -n "${FLAGCX_CI_SUITE_CONTROL:-}" ]]; then flagcx_ci_check_suite; fi
+      runner_status=1
+    }
     local runner_status=0
     local runner_mpi_runner="${RUNNER_MPI_RUNNER:-$MPI_RUNNER}"
     FLAGCX_CI_TEST_LABEL="runner unit tests" \
-      "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || runner_status=1
+      "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || runner_phase_failed
     cd "$suite_dir"
     FLAGCX_CI_MPI_LABEL="runner default" \
       env -u FLAGCX_USE_HOST_COMM -u FLAGCX_USE_HETERO_COMM \
@@ -156,7 +160,7 @@ flagcx_ci_run_suite_override() {
       "$runner_mpi_runner" -np "$FLAGCX_CI_RUNNER_NP" --allow-run-as-root \
       -x PCCL_ENABLE_EXT_KERNEL=0 \
       -x FLAGCX_CI_EXPECT_RUNNER_MODE=HOMO \
-      ./build/bin/runner_mpi_tests || runner_status=1
+      ./build/bin/runner_mpi_tests || runner_phase_failed
     FLAGCX_CI_MPI_LABEL="runner BAREX heterogeneous" \
       env -u FLAGCX_USE_HOST_COMM -u FLAGCX_USE_HETERO_COMM \
       "$runner_mpi_runner" -np "$FLAGCX_CI_RUNNER_NP" --allow-run-as-root \
@@ -168,7 +172,7 @@ flagcx_ci_run_suite_override() {
       -x FLAGCX_P2P_DISABLE=0 \
       -x FLAGCX_CI_EXPECT_RUNNER_MODE=HYBRID \
       -x FLAGCX_CI_EXPECT_PEER_TRANSPORT=P2P \
-      ./build/bin/runner_mpi_tests || runner_status=1
+      ./build/bin/runner_mpi_tests || runner_phase_failed
     FLAGCX_CI_MPI_LABEL="runner BAREX forced NET" \
       env -u FLAGCX_USE_HOST_COMM -u FLAGCX_USE_HETERO_COMM \
       "$runner_mpi_runner" -np "$FLAGCX_CI_RUNNER_NP" --allow-run-as-root \
@@ -184,7 +188,7 @@ flagcx_ci_run_suite_override() {
       -x FLAGCX_CI_EXPECT_NET_ADAPTOR=BAREX \
       -x FLAGCX_CI_EXPECT_COLL_MULTICHANNEL=1 \
       -x FLAGCX_CI_EXPECT_PXN=0 \
-      ./build/bin/runner_mpi_tests || runner_status=1
+      ./build/bin/runner_mpi_tests || runner_phase_failed
     if [[ "${FLAGCX_CI_ENABLE_PXN:-1}" == "1" ]]; then
       FLAGCX_CI_MPI_LABEL="runner PPU PXN four-rank" \
         env -u FLAGCX_USE_HOST_COMM -u FLAGCX_USE_HETERO_COMM \
@@ -204,7 +208,7 @@ flagcx_ci_run_suite_override() {
         -x FLAGCX_CI_EXPECT_NET_ADAPTOR=BAREX \
         -x FLAGCX_CI_EXPECT_PXN=1 \
         ./build/bin/runner_mpi_tests \
-        --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll || runner_status=1
+        --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll || runner_phase_failed
     fi
     return "$runner_status"
   fi

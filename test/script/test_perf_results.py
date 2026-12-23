@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -14,18 +15,173 @@ from unittest.mock import patch
 if __package__:
     from .perf_test_common import (
         perf_evidence,
-        PLAN_ID, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
+        PLAN_ID, TIMER_EXIT_HOOK, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
         planned_driver, results, run_perf
     )
 else:
     from perf_test_common import (
         perf_evidence,
-        PLAN_ID, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
+        PLAN_ID, TIMER_EXIT_HOOK, PerfTestCase, ROOT, build_report_writer, config, fake_perf_driver, plan,
         planned_driver, results, run_perf
     )
 
 
 class PerfResultsTest(PerfTestCase):
+    def test_validation_does_not_reserve_operation_directories(self):
+        with planned_driver("enflame") as (root, base, cmd):
+            self.assertEqual(results.validate("enflame"), 1)
+            self.assertFalse(list(base.glob("*/*/*")))
+            launcher = root / "mpirun"
+            launcher.write_text(launcher.read_text().replace('exec "$@"', """touch running
+while [[ ! -e release ]]; do sleep 0.05; done
+exec "$@"\n"""))
+            with (root / "log").open("w") as log, subprocess.Popen(
+                    cmd, cwd=root, stdout=log, stderr=log) as proc:
+                try:
+                    end = time.monotonic() + 10
+                    while not (root / "running").exists() and proc.poll() is None and time.monotonic() < end:
+                        time.sleep(0.05)
+                    self.assertTrue((root / "running").exists())
+                    self.assertEqual(results.validate("enflame"), 1)
+                    self.assertFalse(list(base.rglob("result.json")))
+                    self.assertEqual(len(list(base.glob("*/*/*"))), 1)
+                finally:
+                    (root / "release").touch()
+                self.assertEqual(proc.wait(timeout=60), 0, (root / "log").read_text()[-1000:])
+            self.assertEqual(results.validate("enflame"), 0)
+            self.assertEqual(len(list(base.rglob("result.json"))), 27)
+
+    def test_directory_links_cannot_supply_valid_evidence_or_receive_summary(self):
+        with planned_driver("enflame") as (root, base, cmd):
+            subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+            self.assertEqual(results.validate("enflame"), 0)
+            operation = base / "homo/default/allgather"
+            attempt, = [path for path in operation.iterdir() if path.is_dir()]
+            target = root / "relocated"
+            for path in (base.parent, base, base / "homo", operation.parent, operation, attempt):
+                with self.subTest(path=path.relative_to(root)):
+                    path.rename(target)
+                    path.symlink_to(target, target_is_directory=True)
+                    try:
+                        summaries = list(target.rglob("summary.json"))
+                        for summary in summaries:
+                            summary.write_text("untouched")
+                        (root / "outputs").write_text("")
+                        self.assertEqual(results.validate("enflame"), 1)
+                        self.assertEqual((root / "outputs").read_text(), "")
+                        for summary in summaries:
+                            self.assertEqual(summary.read_text(), "untouched")
+                    finally:
+                        path.unlink()
+                        target.rename(path)
+            self.assertEqual(results.validate("enflame"), 0)
+            attempt.rename(target)
+            attempt.symlink_to(root / "missing", target_is_directory=True)
+            self.assertEqual(results.validate("enflame"), 1)
+
+    def test_validation_rejects_special_files_without_blocking(self):
+        with planned_driver("enflame") as (root, base, _):
+            folder = base / "homo/default/allgather"
+            (folder / "attempt").mkdir(parents=True)
+            os.mkfifo(base / "summary.tmp")
+            for name in ("attempt/timeout.log", "attempt/watchdog-attempt-1.log", "attempt/attempt-1.log",
+                         "rank-0.jsonl", "launch.json", "result.json"):
+                path = folder / name
+                for link in (False, True):
+                    with self.subTest(name=name, link=link):
+                        if link:
+                            path.symlink_to(os.devnull)
+                        else:
+                            os.mkfifo(path)
+                        proc = subprocess.run([sys.executable, root / "ci/check_perf_results.py", "enflame"],
+                                              capture_output=True, text=True, timeout=5)
+                        self.assertEqual(proc.returncode, 1, proc.stderr)
+                        self.assertIn("regular file", proc.stdout)
+                        self.assertTrue(path.is_symlink() if link else path.is_fifo())
+                        path.unlink()
+            self.assertTrue((base / "summary.tmp").is_fifo())
+            self.assertFalse((root / "outputs").exists())
+
+    def test_direct_perf_requires_completed_workload(self):
+        for rc in (0, 7, 143):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                _, env = fake_perf_driver(root, "enflame")
+                scripts = root / ".github/scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "ci").symlink_to(root / "ci", target_is_directory=True)
+                (root / "ci/run_enflame_workload.sh").write_text("""
+set -eu
+bash ci/run_perf_modes.sh "$PWD"
+touch done
+while [[ ! -e release ]]; do sleep 0.05; done
+exit "$LATE_EXIT"
+""")
+                env.update(GITHUB_WORKSPACE=tmp, LATE_EXIT=str(rc), FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="off")
+                with patch.dict(os.environ, env), (root / "log").open("w") as log:
+                    os.environ.pop("FLAGCX_CI_PERF_RUN_OUTCOME", None)
+                    proc = subprocess.Popen(["bash", "ci/run_hardware_workload.sh", "enflame", "perf", "", ""],
+                                            cwd=root, stdout=log, stderr=log)
+                    try:
+                        end = time.monotonic() + 60
+                        while not (root / "done").exists() and proc.poll() is None and time.monotonic() < end:
+                            time.sleep(0.05)
+                        self.assertTrue((root / "done").exists(), (root / "log").read_text()[-1000:])
+                        self.assertEqual(results.validate("enflame"), 1)
+                        self.assertNotIn("coverage=", (root / "outputs").read_text() if (root / "outputs").exists() else "")
+                        if rc == 143:
+                            proc.terminate()
+                        else:
+                            (root / "release").touch()
+                        self.assertEqual(proc.wait(timeout=10), rc, (root / "log").read_text()[-1000:])
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=10)
+                    self.assertEqual(results.validate("enflame"), int(rc != 0))
+                    if rc:
+                        continue
+                    base = plan.directory("enflame")
+                    receipt = base / "workload.json"
+                    record = json.loads(receipt.read_text())
+                    for bad in ("{", json.dumps(dict(record, plan_id="stale")),
+                                json.dumps(dict(record, exit=False)), json.dumps(dict(record, cleanup_confirmed=False))):
+                        receipt.write_text(bad)
+                        self.assertEqual(results.validate("enflame"), 1)
+                    plan.write_json(receipt, record)
+                    operation = base / "homo/default/allgather"
+                    for name, field in (("rank-0.jsonl", "actual"), ("result.json", "runner")):
+                        path = operation / name
+                        original = path.read_text()
+                        if name.endswith("jsonl"):
+                            first, rest = original.split("\n", 1)
+                            path.write_text(json.dumps(dict(json.loads(first), actual="HybridRunner")) + "\n" + rest)
+                        else:
+                            plan.write_json(path, dict(json.loads(original), runner="HybridRunner"))
+                        self.assertEqual(results.validate("enflame"), 1, field)
+                        path.write_text(original)
+                    self.assertEqual(results.validate("enflame"), 0)
+
+    def test_manual_validation_requires_matching_final_host_success(self):
+        with planned_driver("enflame", FLAGCX_CI_PERF_HOST_RUN="run-A") as (root, base, cmd):
+            subprocess.run(cmd, capture_output=True, check=True)
+            metadata = plan.load_verified_plan("enflame")
+            plan.write_json(base / "workload.json", plan.workload_result(metadata, 0))
+            marker = root / "enflame-perf-host"
+            output = root / "coverage"
+            success = "run-A single exit=0 workload=0 cleanup=0 owner=0"
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+                for value in (None, "pending run-A", success.replace("run-A", "run-B"),
+                              success.replace("single", "2"), success.replace("exit=0", "exit=23"),
+                              success.replace("owner=0", "owner=31"), success.replace("cleanup=0", "cleanup=1")):
+                    if value:
+                        marker.write_text(value)
+                    self.assertEqual(results.validate("enflame"), 1, value)
+                    self.assertFalse(output.exists())
+                marker.write_text(success)
+                self.assertEqual(results.validate("enflame"), 0)
+                self.assertIn("coverage=", output.read_text())
+
     def test_excluded_cases_forbid_all_execution_evidence(self):
         for platform, key, status in (("enflame", "hybrid/default/allgather", "BLOCKED"),
                                       ("ascend", "hybrid/default/reduce", "TEMP_SKIP"),
@@ -102,17 +258,17 @@ class PerfResultsTest(PerfTestCase):
                 env = {"FLAGCX_CI_CHECKOUT_SHA": ""} if reason == "invalid_checkout" else {}
                 with self.subTest(reason=reason), patch.dict(os.environ, env), \
                         patch.object(run_perf, "Popen") as launch, contextlib.redirect_stderr(io.StringIO()), \
-                        patch.object(results, "recover_result") as recover, patch.object(results, "write_json") as write:
+                        patch.object(results, "load_result") as load, patch.object(results, "write_json") as write:
                     self.assertEqual(run_perf.run("cuda", "hybrid", "default", Path(tmp)), os.EX_CONFIG)
                     launch.assert_not_called()
                     self.assertEqual(results.validate("cuda"), 1)
-                    recover.assert_not_called()
+                    load.assert_not_called()
                     write.assert_not_called()
                     self.assertEqual(snapshot(), before)
             self.assertFalse((Path(tmp) / "outputs").exists())
             self.assertIn("FAIL", (Path(tmp) / "step.md").read_text())
 
-    def test_matching_plan_recovers_interrupted_operations(self):
+    def test_missing_results_are_incomplete_even_with_timeout_logs(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_LOG_DIR=tmp,
                 FLAGCX_CI_RUNNER_IP="192.0.2.4", GITHUB_STEP_SUMMARY=""), contextlib.redirect_stdout(io.StringIO()):
@@ -135,15 +291,12 @@ class PerfResultsTest(PerfTestCase):
                 (attempt / name).write_text("configured=15m effective=900s source=invocation kill_after=30s "
                                             f"checked_at=100 workload=- suite=- mode=1300 {identity.label}")
             self.assertEqual(results.validate("cuda"), 1)
-            for op, status in (("allreduce", "NOT_RUN"), ("allgather", "FAIL"), ("sendrecv", "TIMEOUT")):
-                row = json.loads((group / op / "result.json").read_text())
-                self.assertTrue(row["recovered"])
-                self.assertEqual(row["status"], status)
+            self.assertFalse(list(base.rglob("result.json")))
             summary = json.loads((base / "summary.json").read_text())
+            for op in ("allreduce", "allgather", "sendrecv"):
+                self.assertTrue(any(f"homo/default/{op}: INCOMPLETE" in e for e in summary["errors"]))
             self.assertEqual(summary["status"], "FAIL")
-            self.assertTrue(any("truncated_rank_reports" in error for error in summary["errors"]))
-            self.assertTrue(any("timeout_source=invocation watchdog_scope=mpi" in error
-                                for error in summary["errors"]))
+            self.assertEqual((group / "sendrecv/rank-2.jsonl").read_bytes(), b'{"plan_id":"')
 
     def test_gate_rejects_reset_deadlines_even_when_launch_and_timeout_logs_agree(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -509,6 +662,55 @@ class PerfResultsTest(PerfTestCase):
             path.write_text(originals[path])
             self.assertEqual(results.validate("ascend"), 0)
 
+    def test_killed_supervisor_rejects_complete_rank_reports_and_stops_platform(self):
+        with planned_driver("enflame") as (root, base, cmd):
+            (root / "sitecustomize.py").write_text(TIMER_EXIT_HOOK + """
+def before_exit():
+    if "/allgather/" in sys.argv[8]:
+        os.kill(os.getpid(), signal.SIGKILL)
+""")
+            env = dict(os.environ, PYTHONPATH=str(root) + os.pathsep + os.getenv("PYTHONPATH", ""))
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 125, proc.stderr)
+            self.assertIn("watchdog completion unconfirmed", proc.stderr)
+            self.assertEqual(len(list(base.rglob("launch.json"))), 1)
+            folder = base / "homo/default/allgather"
+            self.assertEqual(len(list(folder.glob("rank-*.jsonl"))), 4)
+            self.assertEqual(next(folder.glob("*/watchdog-attempt-1.log")).read_bytes(), b"")
+            self.assertEqual(json.loads((folder / "result.json").read_text())["status"], "FAIL")
+            self.assertEqual(results.validate("enflame"), 1)
+            summary = json.loads((base / "summary.json").read_text())
+            self.assertGreaterEqual(summary["groups"]["homo/default"]["failed"], 1)
+
+    def test_oversized_integer_metrics_are_invalid(self):
+        row = dict(bytes=10**9, elapsed=1, alg_bw=1, bus_bw=1)
+        self.assertTrue(perf_evidence.valid_metrics(row, "broadcast"))
+        for field in ("elapsed", "alg_bw", "bus_bw"):
+            with self.subTest(field=field):
+                self.assertFalse(perf_evidence.valid_metrics({**row, field: 10**400}, "broadcast"))
+
+    def test_oversized_metrics_preserve_later_operations_and_failure_summary(self):
+        with planned_driver("enflame") as (root, base, cmd):
+            binary = root / "perf_allgather"
+            binary.write_text(binary.read_text().replace("elapsed=1,", "elapsed=10**400,"))
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            group = base / "homo/default"
+            failed = json.loads((group / "allgather/result.json").read_text())
+            self.assertEqual(failed["status"], "FAIL")
+            self.assertIn("invalid rank 0 sample", failed["reason"])
+            self.assertEqual(json.loads((group / "sendrecv/result.json").read_text())["status"], "PASS")
+
+            # Damage a previously passing report before the independent final check.
+            path = group / "sendrecv/rank-0.jsonl"
+            rows = path.read_text().splitlines()
+            rows[0] = json.dumps({**json.loads(rows[0]), "bus_bw": 10**400})
+            path.write_text("\n".join(rows))
+            self.assertEqual(results.validate("enflame"), 1)
+            summary = json.loads((base / "summary.json").read_text())
+            self.assertEqual(summary["status"], "FAIL")
+            self.assertEqual(summary["groups"]["homo/default"]["failed"], 2)
+
     def test_full_mode_driver_and_corrupted_evidence(self):
         with planned_driver("metax", FLAGCX_CI_PERF_TIMEOUT="20m", FLAGCX_CI_MPI_KILL_AFTER="10s",
                             FLAGCX_CI_PERF_MODE_BUDGET="10m") as (root, base, cmd):
@@ -519,6 +721,38 @@ class PerfResultsTest(PerfTestCase):
             self.assertEqual(record["timeout_source"], "mode")
             self.assertEqual(record["configured_timeout"], "20m")
             self.assertEqual(record["kill_after"], "10s")
+            pending = base / "homo/default/sendrecv/launch.pending"
+            pending.touch()
+            self.assertEqual(results.validate("metax"), 1)
+            self.assertIn("pre-launch evidence", (base / "summary.json").read_text())
+            pending.unlink()
+            # All operations can be complete when a mode times out publishing its summary.
+            marker = base / "mode-timeouts.log"
+            marker.write_text("[PERF TIMEOUT] homo/default")
+            self.assertEqual(results.validate("metax"), 1)
+            self.assertIn("homo/default", json.loads((base / "summary.json").read_text())["errors"][0])
+            marker.unlink()
+            marker = base / "cleanup-failed"
+            marker.write_text("unirunner/default")
+            self.assertEqual(results.validate("metax"), 1)
+            self.assertIn("cleanup unconfirmed", json.loads((base / "summary.json").read_text())["errors"][0])
+            marker.unlink()
+            for stage in ("perf", "container"):
+                outer = Path(os.environ["FLAGCX_CI_LOG_DIR"]) / f"metax_{stage}.ABCDEF"
+                outer.mkdir()
+                for name in ("cleanup-failed", "timeout-expired-1.log"):
+                    (outer / name).touch()
+                    self.assertEqual(results.validate("metax"), 1)
+                    self.assertEqual(json.loads((base / "summary.json").read_text())["status"], "FAIL")
+                    (outer / name).unlink()
+                # This is a direct run. Remove the simulated host layout too.
+                outer.rmdir()
+            with patch.dict(os.environ, FLAGCX_CI_PERF_RUN_OUTCOME="failure"):
+                self.assertEqual(results.validate("metax"), 1)
+            for field in ("watchdog_scope", "budget_checked_at", "truncated_rank_reports"):
+                with self.assertRaisesRegex(ValueError, field):
+                    results.validate_pass_record(dict(record, **{field: None}), {"runner": record["configured_runner"]})
+            self.assertEqual(results.validate("metax"), 0)
             # The gate reads the plan again after all launches have finished.
             plan_path = base / "plan.json"
             saved = plan_path.read_bytes()

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -20,6 +21,104 @@ PLATFORMS = yaml.safe_load((ROOT / ".github/configs/platforms.yml").read_text())
 
 
 class LifecycleDiagnosticsTest(unittest.TestCase):
+    @unittest.skipUnless(Path("/proc/self").exists(), "Linux /proc")
+    def test_debugger_only_attaches_to_python_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            debugger = root / "gdb"
+            debugger.write_text('#!/bin/sh\necho "$5" >> attached\n')
+            debugger.chmod(0o755)
+            (root / "timeout_helper.py").write_text("""import subprocess, sys
+subprocess.run([sys.executable, "-c",
+                "import os,time; open('worker','w').write(str(os.getpid())); time.sleep(4)"])
+""")
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FLAGCX_CI_LOG_DIR=tmp,
+                       FLAGCX_CI_TEST_TIMEOUT="1.5s", FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="0.4",
+                       FLAGCX_CI_TEST_KILL_AFTER="0.5s", FLAGCX_CI_TEST_MAX_ATTEMPTS="1")
+            proc = subprocess.run(["bash", str(CI / "run_with_timeout.sh"), "python3", "-B", "timeout_helper.py"],
+                                  env=env, cwd=root, capture_output=True, text=True, timeout=7)
+            self.assertEqual(proc.returncode, 124, proc.stderr)
+            self.assertEqual((root / "attached").read_text().splitlines(), [(root / "worker").read_text()])
+
+    def test_runner_stops_only_for_unconfirmed_cleanup(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        for fault in ("lost", "lost-wrapper", "ordinary"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / "runner_mpi_tests"
+                binary.write_text("#!/bin/sh\nprintf 'FlagCXCollTest.\\n  AllGather\\n  AllReduce\\n'\n")
+                binary.chmod(0o755)
+                env_file = root / "env.sh"
+                env_file.write_text('if [[ "$0" == */run_with_timeout.sh ]]; then export WRAPPER_PID=$$; fi\n')
+                launcher = root / "mpirun"
+                launcher.write_text("""#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  *AllGather*)
+    if [ "$FAULT" = lost ]; then sleep 0.12; kill -KILL "$PPID"; fi
+    if [ "$FAULT" = lost-wrapper ]; then kill -KILL "$WRAPPER_PID"; fi
+    exit 125 ;;
+esac
+""")
+                launcher.chmod(0o755)
+                proc = subprocess.run(["bash", str(CI / "run_runner_mpi.sh"), "-np", "4", str(binary)],
+                                      env=dict(os.environ, FAULT=fault, BASH_ENV=str(env_file), GTEST_FILTER="*",
+                                               FLAGCX_CI_PLATFORM="cuda",
+                                               FLAGCX_CI_LOG_DIR=directory, FLAGCX_CI_MPIRUN=str(launcher),
+                                               FLAGCX_CI_RUNNER_DIAGNOSTICS_AFTER="off", FLAGCX_CI_MPI_KILL_AFTER="0.5s"),
+                                      cwd=root, capture_output=True, text=True, timeout=8)
+                self.assertEqual(proc.returncode, 125, proc.stderr)
+                self.assertEqual(len((root / "calls").read_text().splitlines()), 2 if fault == "ordinary" else 1)
+
+    def test_runner_phase_handoff_including_ppu(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+        unit = (CI / "run_unit_test.sh").read_text()
+        phases = unit[unit.index("\nrun_suite() {"):unit.index("\nrun_supplemental_unit_tests() {")]
+        ppu = (CI.parent / "set_env/ppu.sh").read_text()
+        override = ppu[ppu.index("flagcx_ci_run_suite_override() {"):ppu.index("flagcx_ci_prepare() {")]
+        for platform in ("cuda", "ppu"):
+            for fault, status in (("lost", 125), ("cancel", 143), ("ordinary", 1)):
+                with self.subTest(platform=platform, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    binary = root / "test/unittest/runner/build/bin/runner_mpi_tests"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_text("#!/bin/sh\nprintf 'FlagCXCollTest.\\n  AllGather\\n'\n")
+                    binary.chmod(0o755)
+                    launcher = root / "mpirun"
+                    launcher.write_text("""#!/bin/sh
+echo "$FLAGCX_CI_MPI_LABEL" >> "$PROJECT_ROOT/calls"
+case "$FAULT" in
+  lost) kill -KILL "$PPID" ;;
+  cancel) kill -TERM "$PPID"; sleep 2 ;;
+esac
+exit 125
+""")
+                    launcher.chmod(0o755)
+                    driver = """set -euo pipefail
+source "$1/timeouts.sh"
+flagcx_ci_start_suite
+trap flagcx_ci_end_suite EXIT
+SUITE=runner
+FLAGCX_CI_TEST_MAKE_ARGS=()
+TEST_RUNNER=/bin/true
+flagcx_ci_phase_supported() { return 0; }
+""" + phases + (override if platform == "ppu" else "") + "\nrun_suite\n"
+                    env = dict(os.environ, SET_ENV_SCRIPT=platform + ".sh", PROJECT_ROOT=tmp,
+                               FLAGCX_CI_RUNNER_NP="4", FLAGCX_CI_HAS_RDMA="0", FLAGCX_CI_ENABLE_PXN="0",
+                               RUNNER_MPI_RUNNER=str(CI / "run_runner_mpi.sh"), FLAGCX_CI_PLATFORM=platform,
+                               FLAGCX_CI_MPIRUN=str(launcher), FLAGCX_CI_LOG_DIR=tmp, FAULT=fault,
+                               FLAGCX_CI_IGNORE_TEST="{}", FLAGCX_CI_MPI_KILL_AFTER="0.6s",
+                               FLAGCX_CI_RUNNER_DIAGNOSTICS_AFTER="off")
+                    proc = subprocess.run(["bash", "-c", driver, "suite", str(CI)], env=env, cwd=root,
+                                          text=True, capture_output=True, timeout=12)
+                    self.assertEqual(proc.returncode, status, proc.stderr)
+                    count = len((root / "calls").read_text().splitlines())
+                    self.assertEqual(count, (3 if platform == "ppu" else 2) if fault == "ordinary" else 1)
+
     def test_each_platform_collects_allgather_stacks_and_continues_after_timeout(self):
         reason = timeout_wrapper_unsupported()
         if reason:
@@ -53,8 +152,11 @@ printf '[  PASSED  ] 1 test.\\n'
                 self.assertEqual(len(calls), 2)
                 stacks = list((root / "logs").rglob("*-stacks.log"))
                 self.assertTrue(stacks, result.stderr)
-                self.assertTrue(any("Invocation: runner FlagCXCollTest.AllGather" in p.read_text()
-                                    and "name=sleep" in p.read_text() for p in stacks))
+                logs = [p.read_text() for p in stacks]
+                self.assertTrue(any("Invocation: runner FlagCXCollTest.AllGather" in log for log in logs))
+                # Only Linux exposes the child process name via /proc.
+                if sys.platform.startswith("linux"):
+                    self.assertTrue(any("name=sleep" in log for log in logs))
 
     def test_default_sampler_preserves_nonzero_status_without_explicit_enablement(self):
         reason = timeout_wrapper_unsupported()

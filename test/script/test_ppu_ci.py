@@ -111,7 +111,8 @@ sys.exit(17 if label == os.getenv('FAIL_LABEL') else 0)
 ''')
             recorder.chmod(0o755)
             harness = '''set -euo pipefail
-source "$1"
+SET_ENV_SCRIPT=$1
+source "$SET_ENV_SCRIPT"
 if [[ "$4" == single ]]; then
   FLAGCX_CI_TEST_BOTH_P2P_ENGINES=0
 fi
@@ -130,6 +131,7 @@ make() { "$TEST_RUNNER" "$@"; }
 flagcx_ci_prepare_p2p_args
 args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
 run_suite() {
+''' + source[source.index('  record_phase_failure() {'):source.index('  local suite_dir=', source.index('  record_phase_failure() {'))] + '''
   case "$SUITE" in
 ''' + case + '''  esac
 }

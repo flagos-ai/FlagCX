@@ -5,12 +5,13 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
-from perf_evidence import validate_argv, validate_pass_evidence
-from perf_execution import (DEADLINES, EVIDENCE_VERSION, Invocation, recover_result,
-                            validate_timeout_result)
-from perf_plan import (EXPERIMENTAL, OPERATIONS, PLATFORMS, directory, inventory, load_verified_plan,
-                       write_json)
+from perf_evidence import UNOBSERVED_FIELDS, validate_pass_evidence
+from perf_execution import (DEADLINES, EVIDENCE_VERSION, Invocation, check_evidence_directory,
+                            inspect_execution_evidence, read_evidence)
+from perf_plan import (EXPERIMENTAL, OPERATIONS, PLATFORMS, check_workload, directory, inventory,
+                       load_verified_plan, write_json)
 
 
 def validate_pass_record(result, case):
@@ -18,8 +19,11 @@ def validate_pass_record(result, case):
     for name, value in expected.items():
         if result.get(name) != value:
             raise ValueError(f"invalid PASS field {name}: expected {value!r}")
-    if "actual" in result:
-        raise ValueError("invalid PASS field actual: runtime dispatch is not observed")
+    for name in ("watchdog_scope", "budget_checked_at", "truncated_rank_reports"):
+        if name in result:
+            raise ValueError(f"invalid PASS field {name}")
+    for name in UNOBSERVED_FIELDS.intersection(result):
+        raise ValueError(f"invalid PASS field {name}: runtime dispatch is not observed")
     # JSON false and 0.0 both compare equal to Python's integer zero.
     if type(result.get("exit")) is not int or result["exit"] != 0:
         raise ValueError("PASS requires an integer exit code of 0")
@@ -48,48 +52,24 @@ def validate_exclusion(folder, case, ip, result, invocation):
         raise ValueError(f"{rule['status']} case contains unexpected artifacts: {extras}")
 
 
-def load_result(folder, plan, key, case, *, root=None):
-    """Keep saved evidence immutable. Recover only after verifying its origin."""
+def load_result(folder, plan, key, case, *, root):
+    """Only the driver can publish an outcome. Logs supply diagnostics only."""
+    check_evidence_directory(root, folder)
     path = folder / "result.json"
-    plan_id, ip = plan["plan_id"], plan["runner_ip"]
-    invocation = Invocation(plan["platform"], key, plan_id)
+    invocation = Invocation(plan["platform"], key, plan["plan_id"])
     if path.exists():
-        saved = json.loads(path.read_text())
-        invocation.check(saved, f"{path.name} ({saved['status']})", case, ip)
-        wrapper_skip = saved["status"] == "NOT_RUN" and (
-            "budget_checked_at" in saved or (folder / "launch.json").exists())
-        if saved["status"] != "TIMEOUT" and not wrapper_skip:
-            return saved
-    elif case["exclusion"]:
-        raise ValueError("missing exclusion result")
-    else:
-        saved = None
-
-    platform = plan["platform"]
-    if (folder / "argv.json").exists():
-        validate_argv(folder, invocation, case)
-    if root is None:
-        root = Path(os.environ["FLAGCX_CI_LOG_DIR"])
-    evidence = recover_result(platform, root, key, case, ip, plan["timeout_policy"], plan_id)
-    if saved is None:
-        folder.mkdir(parents=True, exist_ok=True)
-        write_json(path, evidence)
-        return evidence
-    if saved["status"] == "TIMEOUT":
-        validate_timeout_result(saved, evidence)
-        # Report only diagnostics supported by the collected artifacts. The
-        # saved file and its verified exit status remain untouched.
-        for name in ("last_stage", "last_bytes", "rank_reports_present", "truncated_rank_reports"):
-            saved.pop(name, None)
-            if name in evidence:
-                saved[name] = evidence[name]
+        saved = json.loads(read_evidence(path))
+        if not isinstance(saved, dict):
+            raise ValueError("expected an object in result.json")
+        invocation.check(saved, f"{path.name} ({saved['status']})", case, plan["runner_ip"])
         return saved
-    if saved.get("recovered") is not True:
-        evidence.pop("recovered")
-        evidence["exit"] = 124
-    if "budget_checked_at" not in evidence or saved != evidence:
-        raise ValueError("unconfirmed pre-launch budget exhaustion")
-    return saved
+    if case["exclusion"]:
+        raise ValueError("missing exclusion result")
+    try:
+        info, _ = inspect_execution_evidence(folder, plan["timeout_policy"], invocation=invocation)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"INCOMPLETE missing result.json ({error})") from error
+    return dict(info, status="INCOMPLETE", reason="missing result.json")
 
 
 def validation_root(platform):
@@ -100,7 +80,7 @@ def validation_root(platform):
     if attempts.is_symlink() or directory(platform, root).exists():
         raise ValueError("ambiguous perf evidence directories")
     # Never search for an older successful plan if the last launch failed.
-    last = (attempts / "last-attempt").read_text().strip()
+    last = read_evidence(attempts / "last-attempt").strip()
     if last not in ("1", "2") or (last == "1" and (attempts / "attempt-2").exists()):
         raise ValueError("invalid last perf attempt")
     selected = attempts / f"attempt-{last}"
@@ -109,8 +89,28 @@ def validation_root(platform):
     return selected
 
 
+def check_host_result(platform, root, plan):
+    base = Path(os.environ["FLAGCX_CI_LOG_DIR"])
+    path = base / f"{platform}-perf-host"
+    token = plan.get("host_run")
+    if plan["entry"] == "modes":
+        if "FLAGCX_CI_PERF_RUN_OUTCOME" in os.environ:
+            raise ValueError("standalone modes cannot attest an Actions workload")
+    else:
+        check_workload(directory(platform, root), plan, 0)
+    if not (token or path.exists() or path.is_symlink() or any(root.glob(f"{platform}_container.*"))):
+        return  # Direct workload, without a host Docker wrapper.
+    selected = "single" if root == base else root.name.split("-")[-1]
+    if (not isinstance(token, str) or not token or path.is_symlink() or not path.is_file()
+            or selected != plan["container_attempt"]):
+        raise ValueError("missing host perf outcome or run identity")
+    actual = read_evidence(path).strip()
+    if actual != f"{token} {selected} exit=0 workload=0 cleanup=0 owner=0":
+        raise ValueError(f"failed or mismatched host perf outcome: {actual!r}")
+
+
 def validate(platform):
-    # This step also runs after failed initialization. Never recover into an old run.
+    # This step also runs after failed initialization. Do not use an old run.
     try:
         root = validation_root(platform)
         folder = directory(platform, root)
@@ -123,10 +123,42 @@ def validate(platform):
     plan_id = plan["plan_id"]
     cases = plan["cases"]
     errors = []
+    try:
+        check_host_result(platform, root, plan)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        errors.append(str(exc))
+    outcome = os.environ.get("FLAGCX_CI_PERF_RUN_OUTCOME", "success")
+    if outcome != "success":
+        errors.append(f"perf_run outcome: {outcome!r}")
+    # Only inspect outer watchdogs in the selected attempt, never a previous retry.
+    for stage in ("perf", "container"):
+        for log in root.glob(f"{platform}_{stage}.*"):
+            if log.is_symlink():
+                errors.append(f"invalid outer watchdog directory: {log.name}")
+                continue
+            for marker in ("cleanup-failed", "timeout-expired-1.log"):
+                if (log / marker).exists():
+                    errors.append(f"outer watchdog: {log.name}/{marker}")
+    # A mode can expire after writing its last successful operation.
+    if (folder / "cleanup-failed").exists():
+        errors.append("mode supervisor cleanup unconfirmed")
+    mode_timeouts = folder / "mode-timeouts.log"
+    if mode_timeouts.exists() or mode_timeouts.is_symlink():
+        try:
+            errors.append("mode budget exceeded: " + read_evidence(mode_timeouts, errors="replace").strip())
+        except (OSError, ValueError) as exc:
+            errors.append(f"invalid mode timeout log: {exc}")
     # Interrupted launches can leave an operation directory without a result.
     # Also reject result files misplaced above or below the operation level.
-    observed = {str(p.relative_to(folder)) for p in folder.glob("*/*/*") if p.is_dir()}
-    observed.update(str(p.parent.relative_to(folder)) for p in folder.rglob("result.json"))
+    # Recursive glob skips directory links. Fixed */*/* patterns follow them.
+    observed = set()
+    for path in folder.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            errors.append(f"{path}: expected a regular file or directory")
+        elif path.name == "result.json":
+            observed.add(str(path.parent.relative_to(folder)))
+        elif len(path.relative_to(folder).parts) == 3 and path.is_dir():
+            observed.add(str(path.relative_to(folder)))
     unexpected = observed - cases.keys()
     if unexpected:
         errors.append(f"unexpected operation directories or results: {sorted(unexpected)}")
@@ -165,7 +197,7 @@ def validate(platform):
             else:
                 detail = " ".join(f"{k}={result[k]}" for k in
                                   ("last_stage", "last_bytes", "timeout_source", "watchdog_scope",
-                                   "rank_reports_present", "truncated_rank_reports")
+                                   "rank_reports_present")
                                   if k in result)
                 raise ValueError(f"{status} {result.get('reason', '')} {detail}".strip())
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -180,10 +212,19 @@ def validate(platform):
     relative = folder.relative_to(os.environ["FLAGCX_CI_LOG_DIR"])
     summary += ["", f"**{status}** · logs under `{relative}/<mode>/<variant>/<operation>/`",
                 *details, *["- " + e for e in errors]]
-    write_json(folder / "summary.json", {"evidence_version": EVIDENCE_VERSION, "status": status,
-                                        "runner_ip": ip, "plan_id": plan_id,
-                                        "run_id": plan["run_id"], "attempt": plan["attempt"],
-                                        "checkout_sha": plan.get("checkout_sha"), "groups": groups, "errors": errors})
+    report = {"evidence_version": EVIDENCE_VERSION, "status": status, "runner_ip": ip, "plan_id": plan_id,
+              "run_id": plan["run_id"], "attempt": plan["attempt"], "checkout_sha": plan.get("checkout_sha"),
+              "groups": groups, "errors": errors}
+    # Concurrent validators must not share a writable summary.tmp.
+    try:
+        check_evidence_directory(root, folder)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / "summary.json"
+            write_json(staged, report)
+            staged.replace(folder / "summary.json")
+    except (OSError, ValueError) as exc:
+        publish([f"### Perf · {platform}", f"**FAIL** · cannot publish summary: {exc}"])
+        return 1
     publish(summary)
     if errors:
         return 1
@@ -205,8 +246,8 @@ def gate(selected, needs):
         raise ValueError("invalid performance platform selection")
     if selected and needs["load-hardware-container-configs"]["result"] != "success":
         raise ValueError("hardware configuration failed")
-    lines = ["### Selected perf jobs", "| Platform | Homo | Hybrid | UniRunner | Experimental |",
-             "|---|---|---|---|---|"]
+    lines = ["### Selected perf jobs", "| Platform | Homo | Hybrid | UniRunner | Extras | Experimental |",
+             "|---|---|---|---|---|---|"]
     configs = needs["load-hardware-container-configs"]["outputs"] if selected else {}
     for platform in selected:
         job = needs[f"perf-test-{platform}"]
@@ -219,19 +260,29 @@ def gate(selected, needs):
         cases = inventory(platform, json.loads(configs[f"{platform}_ignore_test"]))
         expected = Counter(k.rsplit("/", 1)[0] for k in cases)
         required = Counter(k.rsplit("/", 1)[0] for k, case in cases.items() if not case["exclusion"])
-        if groups.keys() != expected.keys():
+        if not isinstance(groups, dict) or groups.keys() != expected.keys():
             raise ValueError(f"{platform}: unexpected or missing modes")
-        cells = []
+        cells, extras = [], []
         for name, total in expected.items():
             group = groups[name]
+            if (not isinstance(group, dict) or "required" not in group or
+                    any(type(value) is not int or value < 0 for value in group.values())):
+                raise ValueError(f"{platform} invalid {name} counts")
             passed = group.get("passed", 0)
             if (group.get("failed") or passed != group["required"] or passed != required[name]
                     or passed + group.get("excluded", 0) != total):
                 raise ValueError(f"{platform} incomplete {name} results")
-            if name.endswith("/default"):
-                cells.append(f"{passed}/{total}" if passed else "BLOCKED")
+            progress = f"{passed}/{required[name]}" if required[name] else "BLOCKED"
+            if passed and total > required[name]:
+                progress += f" ({total - required[name]} excluded)"
+            _, variant = name.split("/")
+            if variant == "default":
+                cells.append(progress)
+            else:
+                extras.append(f"{variant} {progress}")
         if all(cell == "BLOCKED" for cell in cells):
             raise ValueError(f"{platform}: no baseline executed")
+        cells.append(", ".join(extras) or "—")
         if platform in EXPERIMENTAL:
             result = needs[f"perf-test-experimental-{platform}"]["result"]
             if result != "success":

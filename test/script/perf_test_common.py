@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / ".github/scripts/ci"
 PLAN_ID = "a" * 64
 TRANSPORT_OVERRIDES = {
+    "FLAGCX_COMM_ID": "192.0.2.9:12345",
     "FLAGCX_DEVICE_ADAPTOR_PLUGIN": "unused-device.so",
     "FLAGCX_CCL_ADAPTOR_PLUGIN": "unused-ccl.so",
     "FLAGCX_NET_ADAPTOR_PLUGIN": "unused-net.so",
@@ -35,6 +36,7 @@ TRANSPORT_OVERRIDES = {
     "FLAGCX_RUNTIME_PROXY": "1",
     "FLAGCX_IB_QPS_PER_CONNECTION": "2",
     "FLAGCX_IB_SPLIT_DATA_ON_QPS": "1",
+    "FLAGCX_DMABUF_ENABLE": "1",
     "FLAGCX_GDR_READ_REQUIRES_FLUSH": "1",
     "FLAGCX_GDR_WRITE_REQUIRES_FLUSH": "0",
     "FLAGCX_GDR_FLUSH_DISABLE": "1",
@@ -49,6 +51,21 @@ import ignore_test
 import run_perf
 import run_perf_rank
 sys.path.pop(0)
+
+
+# Inject loss/delay after the private completion write but before exit.
+# Forked Linux timers bypass interpreter teardown, including atexit hooks.
+TIMER_EXIT_HOOK = """
+import os, signal, sys, time
+if sys.argv[0].endswith("timeout_helper.py") and sys.argv[1:2] == ["launch"]:
+    write = os.write
+    def write_then_stop(fd, data):
+        n = write(fd, data)
+        if fd == 3 and data.startswith((b"complete ", b"timeout ", b"cancelled ")):
+            before_exit()
+        return n
+    os.write = write_then_stop
+"""
 
 
 def config(platform):
