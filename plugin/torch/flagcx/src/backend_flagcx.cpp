@@ -5,6 +5,7 @@
  ************************************************************************/
 #include "backend_flagcx.hpp"
 #include "group_runner.h"
+#include "p2p_trace.h"
 #include "utils_flagcx.hpp"
 #include <ATen/core/grad_mode.h>
 #include <algorithm>
@@ -1733,8 +1734,10 @@ void flagcxBackend::closeNativeGroup(
     }
     flagcxGroupClose close(comm, deadline);
     for (;;) {
+      flagcxP2PTrace("flagcxGroupEnd begin");
       auto result = close.attempt();
       core.unlock();
+      flagcxP2PTrace("flagcxGroupEnd end", -1, result);
       if (close.detached()) {
         shutdownState_->detachGroup();
         if (close.timedOut() && failure == flagcxSuccess)
@@ -2024,7 +2027,11 @@ void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
     return;
   auto state = batch->state;
   try {
+    if (batchKind_ == BatchKind::P2P)
+      flagcxP2PTrace("completion event record begin");
     state->event->record(state->slot);
+    if (batchKind_ == BatchKind::P2P)
+      flagcxP2PTrace("completion event recorded");
     state->submitted = true;
     std::lock_guard<std::mutex> lock(watchdog_->mutex);
     if (watchdog_->startupError)
@@ -2237,6 +2244,12 @@ void flagcxBackend::checkCoalescingOwner() const {
 }
 void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
                                     FlagcxDeadline deadline) noexcept {
+  // Mode D can fail between native GroupStart and the Python end call.
+  // Hand the open world group and its shelf to the existing rollback path.
+  if (batchKind_ == BatchKind::P2P && nativeGroupOwner == this) {
+    collectiveGroupOpen_ = true;
+    collectiveBatch_ = std::exchange(p2pBatch_, std::nullopt);
+  }
   c10::OptionalDeviceGuard rollbackDevice;
   if (collectiveGroupOpen_) {
     try {
@@ -2365,6 +2378,23 @@ void flagcxBackend::startCoalescing() {
   coalescingOwner_ = std::this_thread::get_id();
   coalescingActive_ = true;
   batchKind_ = BatchKind::None;
+  // Diagnostic D reproduces main's heterogeneous submission timing only.
+  // Keep the current streams, shelf, completion event and aggregate Future.
+  if (flagcxP2PTraceMode() == 'D') {
+    try {
+      TORCH_CHECK(!usePairComm_ && comm_ && !flagcxGroupIsOpen(),
+                  "P2P diagnostic D requires an ungrouped hetero communicator");
+      c10::OptionalDeviceGuard device(boundDevice_);
+      flagcxP2PTrace("GroupStart begin");
+      threadRegions.startGroup(comm_);
+      nativeGroupOwner = this;
+      batchKind_ = BatchKind::P2P;
+      flagcxP2PTrace("GroupStart end");
+    } catch (...) {
+      resetCoalescing();
+      throw;
+    }
+  }
 }
 static void checkP2PGroup() {
   TORCH_CHECK(!flagcxGroupIsOpen(),
@@ -2423,11 +2453,18 @@ void flagcxBackend::copyAfterCollective(
     copyTensorOnStream(dst, src, slot);
   }
 }
-// Never leave an open native P2P group across calls into Python. Only the
-// owner closing the logical batch may submit its saved tensor views.
+// Normally only the owner closing the logical batch submits its saved views.
 void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
                                    FlagcxDeadline deadline) {
   checkSubmissionHealthy();
+  if (nativeGroupOwner == this) {
+    // D submitted each child inline. The close protocol owns any retry.
+    nativeGroupOwner = nullptr;
+    flagcxP2PTrace("GroupEnd begin");
+    closeNativeGroup(comm_, batch->state, true, deadline);
+    flagcxP2PTrace("GroupEnd end");
+    return;
+  }
   // The caller may have opened an external group after queuing the last peer.
   checkP2PGroup();
   auto ops = std::move(pendingP2POps_);
@@ -2443,12 +2480,16 @@ void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
           {__func__, __FILE__, __LINE__},
           "FlagCX timed out acquiring the core lock for GroupStart");
     }
+    flagcxP2PTrace("GroupStart begin");
     flagcxNativeGroup group(*this, comm, state, deadline);
     core.unlock();
+    flagcxP2PTrace("GroupStart end");
     state->submissionStarted = true;
     for (size_t i = begin; i < end; ++i)
       ops[i].submit(comm);
+    flagcxP2PTrace("GroupEnd begin");
     group.close();
+    flagcxP2PTrace("GroupEnd end");
   };
   if (!usePairComm_) {
     // The world communicator must see sends and receives in caller order.
@@ -2511,7 +2552,7 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     }
     return std::move(lastPrefix_);
   }
-  if (batchKind_ == BatchKind::P2P && pendingP2POps_.empty())
+  if (batchKind_ == BatchKind::P2P && !p2pBatch_)
     return nullptr;
   c10::OptionalDeviceGuard operationDeviceGuard(boundDevice_);
   c10::intrusive_ptr<flagcxWork> work;
@@ -2541,7 +2582,9 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     auto batch = *p2pBatch_;
     work = makeWork(OpType::COALESCED, batch);
     try {
+      flagcxP2PTrace("submitP2PBatch begin");
       submitP2PBatch(batch, deadline);
+      flagcxP2PTrace("submitP2PBatch end");
     } catch (const FlagcxSubmissionTimeout &) {
       // Before the first native submit no storage is in flight. After that
       // point the close protocol owns any retry and the shelf must survive.
@@ -3415,7 +3458,10 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
   TORCH_CHECK(!requiresStaging(tensor),
               "FlagCX P2P requires contiguous tensors without lazy view bits");
   validateDevice(tensor.device());
-  checkP2PGroup();
+  const bool inlineP2P =
+      batchKind_ == BatchKind::P2P && nativeGroupOwner == this;
+  if (!inlineP2P)
+    checkP2PGroup();
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
   if (usePairComm_) {
@@ -3444,13 +3490,16 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
 #endif
 
   auto submit = [ptr = tensor.data_ptr(), count = tensor.numel(),
-                 flagcxDataType, slot, type](flagcxComm_t comm, int rank) {
+                 flagcxDataType, slot, type,
+                 peer](flagcxComm_t comm, int rank) {
+    flagcxP2PTrace(type == OpType::SEND ? "Send begin" : "Recv begin", peer);
     C10D_FLAGCX_CHECK(type == OpType::SEND
                           ? flagcxSend(ptr, count, flagcxDataType, rank, comm,
                                        slot->wrapped())
                           : flagcxRecv(ptr, count, flagcxDataType, rank, comm,
                                        slot->wrapped()),
                       std::nullopt);
+    flagcxP2PTrace(type == OpType::SEND ? "Send end" : "Recv end", peer);
   };
   const int commPeer = usePairComm_ ? static_cast<int>(rank_ < peer) : peer;
   auto makeP2PWork = [&](inflightTensorIter batch) {
@@ -3470,9 +3519,14 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
     // All children share the batch fence and stay unpublished until GroupEnd.
     auto child = makeP2PWork(batch);
     batch->state->shelf->stash(tensor);
-    pendingP2POps_.push_back({peer, [commPeer, submit](flagcxComm_t comm) {
-                                submit(comm, commPeer);
-                              }});
+    if (inlineP2P) {
+      batch->state->submissionStarted = true;
+      submit(comm_, commPeer);
+    } else {
+      pendingP2POps_.push_back({peer, [commPeer, submit](flagcxComm_t comm) {
+                                  submit(comm, commPeer);
+                                }});
+    }
     publishWorkFuture(child, tensors);
     return child;
   }
