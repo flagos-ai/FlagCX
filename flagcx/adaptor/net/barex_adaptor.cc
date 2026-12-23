@@ -2965,6 +2965,17 @@ flagcxResult_t flagcxBarexRuntimeResetConnect(void *opaqueHandle) {
   return barexnet::barexResetConnect(opaqueHandle);
 }
 
+// The proxy still owns this request. Test and the last submitter handle
+// channel retirement and keep the receive buffers pinned until it is safe.
+__attribute__((visibility("hidden"))) void
+flagcxBarexCancelRecv(void *request, flagcxResult_t reason) {
+  auto *comm = static_cast<barexnet::BarexRequest *>(request)->comm;
+  if (comm->recvStopRequested.load(std::memory_order_acquire))
+    return;
+  comm->fail(reason);
+  comm->recvStopRequested.store(true, std::memory_order_release);
+}
+
 flagcxResult_t flagcxBarexRuntimeP2pTest(void *request, int *done, int *sizes) {
   return barexnet::barexTestImpl(request, done, sizes, true);
 }

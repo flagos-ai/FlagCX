@@ -164,10 +164,16 @@ flagcxResult_t flagcxProxyRecordCopy(struct flagcxProxyArgs *args,
   return result;
 }
 
+#ifdef USE_ACCL_BAREX
+__attribute__((visibility("hidden"))) void
+flagcxBarexCancelRecv(void *request, flagcxResult_t reason);
+#endif
+
 // Cancellation stops new posting. Already accepted copies and native requests
 // remain owned until their actual completion, independently of logical done.
-static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
-                                          flagcxProxyArgs *args, int *retired) {
+static flagcxResult_t
+proxyRetireAccepted(flagcxProxyConnection *connection, flagcxProxyArgs *args,
+                    int *retired, flagcxResult_t cancelReason = flagcxSuccess) {
   *retired = 0;
   if (args->copyUncertain || args->nativeUncertain)
     return flagcxUnhandledDeviceError;
@@ -195,6 +201,13 @@ static flagcxResult_t proxyRetireAccepted(flagcxProxyConnection *connection,
               ? ((sendNetResources *)connection->transportResources)->netAdaptor
               : ((recvNetResources *)connection->transportResources)
                     ->netAdaptor;
+#ifdef USE_ACCL_BAREX
+      // A retained CTS callback can depend on channel teardown. closeRecv
+      // runs only after this worker exits, so let Test drive the stop now.
+      if (!connection->send && net == &flagcxNetBarex &&
+          cancelReason != flagcxSuccess && cancelReason != flagcxInProgress)
+        flagcxBarexCancelRecv(request, cancelReason);
+#endif
       int done = 0, sizes = 0;
       flagcxResult_t result = net->test(request, &done, &sizes);
       if (done)
@@ -809,6 +822,33 @@ static void proxyCheckNotificationError(struct flagcxProxyState *state,
   }
 }
 
+// Poll both completion sources on each visit. Queue ownership and one-time
+// accounting stay with the caller, including when retirement is deferred.
+static bool proxyTryRetireOp(flagcxProxyState *state, flagcxProxyOp *op) {
+  auto &semaphore = op->args.semaphore;
+  const flagcxResult_t notification =
+      semaphore ? semaphore->drainNotifications() : flagcxSuccess;
+  const bool gpuDone =
+      notification == flagcxSuccess && (!semaphore || semaphore->pollEnd());
+  proxyCheckNotificationError(state, op);
+
+  int retired = 0;
+  flagcxResult_t cleanup = proxyRetireAccepted(
+      op->connection, &op->args, &retired,
+      __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE));
+  if (gpuDone && retired)
+    cleanup = flagcxNetCancelRelaySendOp(op);
+  if (gpuDone && retired && cleanup == flagcxSuccess)
+    cleanup = flagcxReleaseSemaphore(&semaphore);
+  if (notification != flagcxSuccess && notification != flagcxInProgress)
+    cleanup = notification;
+  if (!gpuDone || !retired || cleanup != flagcxSuccess) {
+    proxyRecordRetirementError(state, cleanup);
+    return false;
+  }
+  return true;
+}
+
 static void flagcxProxyRetireOp(
     struct flagcxProxyState *proxyState,
     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,
@@ -818,27 +858,9 @@ static void flagcxProxyRetireOp(
       op->args.semaphore->subCounter(op->args.opId);
     op->args.done = 1;
   }
-  flagcxResult_t notification = op->args.semaphore == nullptr
-                                    ? flagcxSuccess
-                                    : op->args.semaphore->drainNotifications();
-  const bool gpuDone =
-      notification == flagcxSuccess &&
-      (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
-  proxyCheckNotificationError(proxyState, op);
-  int retired = 0;
-  flagcxResult_t cleanup =
-      proxyRetireAccepted(op->connection, &op->args, &retired);
+  const bool retired = proxyTryRetireOp(proxyState, op);
   flagcxIntruQueueDelete(queue, op);
-
-  if (gpuDone && retired)
-    cleanup = flagcxNetCancelRelaySendOp(op);
-  if (gpuDone && retired && cleanup == flagcxSuccess)
-    cleanup = flagcxReleaseSemaphore(&op->args.semaphore);
-  if (notification != flagcxSuccess && notification != flagcxInProgress)
-    cleanup = notification;
-  if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-    proxyRecordRetirementError(proxyState, cleanup);
-
+  if (!retired) {
     op->next = proxyState->deferredRelayOps;
     proxyState->deferredRelayOps = op;
     return;
@@ -871,25 +893,7 @@ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
     if (asyncResult != flagcxSuccess && asyncResult != flagcxInProgress &&
         op->args.semaphore != nullptr)
       op->args.semaphore->cancelNotifications(asyncResult);
-    flagcxResult_t notification =
-        op->args.semaphore == nullptr
-            ? flagcxSuccess
-            : op->args.semaphore->drainNotifications();
-    const bool gpuDone =
-        notification == flagcxSuccess &&
-        (op->args.semaphore == nullptr || op->args.semaphore->pollEnd());
-    proxyCheckNotificationError(state, op);
-    int retired = 0;
-    flagcxResult_t cleanup =
-        proxyRetireAccepted(op->connection, &op->args, &retired);
-    if (gpuDone && retired)
-      cleanup = flagcxNetCancelRelaySendOp(op);
-    if (gpuDone && retired && cleanup == flagcxSuccess)
-      cleanup = flagcxReleaseSemaphore(&op->args.semaphore);
-    if (notification != flagcxSuccess && notification != flagcxInProgress)
-      cleanup = notification;
-    if (!gpuDone || !retired || cleanup != flagcxSuccess) {
-      proxyRecordRetirementError(state, cleanup);
+    if (!proxyTryRetireOp(state, op)) {
       *idle = 0;
       link = &op->next;
       continue;
