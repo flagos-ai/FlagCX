@@ -324,7 +324,7 @@ setup(
     },
     description="FlagCX: A unified collective communication library",
     package_dir={"": "src"},
-    packages=["flagcx", "flagcx.ops"],
+    packages=["flagcx"],
     package_data={"flagcx": ["lib/*.so", "lib/*.bc", "lib/.flagcx_device_build.json",
                              "include/*.h", "include/**/*.h", "include/*.cuh", "include/**/*.cuh"]},
     ext_modules=ext_modules,

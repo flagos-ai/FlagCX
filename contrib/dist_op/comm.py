@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 
+import flagcx.api as _flagcx_api
 from flagcx.api import (
     FLAGCX_UNIQUE_ID_BYTES,
     FLAGCX_WIN_COLL_SYMMETRIC,
@@ -49,13 +50,13 @@ def _search_bitcode(filename: str, env_var: str) -> str:
     env_path = os.environ.get(env_var)
     if env_path:
         return env_path
-    pkg_lib = Path(__file__).resolve().parent.parent / "lib" / filename
+    pkg_lib = Path(_flagcx_api.__file__).resolve().parent / "lib" / filename
     if pkg_lib.is_file():
         return str(pkg_lib)
-    repo_lib = Path(__file__).resolve().parents[3] / "build" / "lib" / filename
+    repo_lib = Path(__file__).resolve().parents[2] / "build" / "lib" / filename
     if repo_lib.is_file():
         return str(repo_lib)
-    return str(pkg_lib)
+    return str(repo_lib)
 
 
 def resolve_device_bitcode() -> str:
