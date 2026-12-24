@@ -32,9 +32,15 @@ def summarize(directory, mode, code):
 
 
 if __name__ == "__main__":
+    codes = sys.argv[2:]
+    if len(codes) not in (3, 4):
+        sys.exit("Expected a trace directory and exit codes for A B C [E]")
     print("### Heterogeneous P2P comparison")
-    print("A waits on Future, B uses Work.wait(), C uses Work.wait(timeout=30s).\n")
+    print("A waits on Future, B uses Work.wait(), C uses Work.wait(timeout=30s).")
+    if len(codes) == 4:
+        print("E repeats A on a non-default CUDA stream for submission, Future.wait() and CPU readback.")
+    print()
     print("| Mode | API run (exit) | Rank | Ring last step | Pairs verified | Unfinished pair |")
     print("|---|---|---|---|---|---|")
-    for mode, code in zip("ABC", sys.argv[2:]):
+    for mode, code in zip("ABCE", codes):
         summarize(Path(sys.argv[1]), mode, code)

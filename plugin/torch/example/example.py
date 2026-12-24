@@ -166,17 +166,36 @@ def test_allreduce():
 def _check_p2p_batch(op_list, y, *, peer=None):
     # A is the regular Future test. B/C change only the wait before readback.
     # D changes only native group timing and keeps A's Future ordering.
+    # E repeats A on a non-default CUDA stream, including the CPU readback.
     mode = os.environ.get("FLAGCX_TORCH_P2P_DEBUG", "")
-    if mode not in ("", "A", "B", "C", "D"):
-        raise ValueError("FLAGCX_TORCH_P2P_DEBUG must be A, B, C, D or empty")
+    if mode not in ("", "A", "B", "C", "D", "E"):
+        raise ValueError("FLAGCX_TORCH_P2P_DEBUG must be A, B, C, D, E or empty")
     if mode == "B" and os.environ.get("FLAGCX_BLOCKING_WAIT") == "1":
         raise ValueError("P2P diagnostic B requires FLAGCX_BLOCKING_WAIT to be disabled")
+    if mode == "E":
+        if y.device.type != "cuda":
+            raise ValueError("P2P diagnostic E requires CUDA")
+        side = torch.cuda.Stream(device=y.device)
+        side.wait_stream(torch.cuda.current_stream(y.device))
+        with torch.cuda.stream(side):
+            return _run_p2p_batch(op_list, y, peer, mode)
+    return _run_p2p_batch(op_list, y, peer, mode)
 
+
+def _run_p2p_batch(op_list, y, peer, mode):
     def trace(phase):
         if mode:
             target = "" if peer is None else f" peer={peer}"
             sys.stderr.write(f"[P2P rank={MY_RANK} mode={mode}{target}] {phase}\n")
             sys.stderr.flush()
+
+    caller = None
+    if mode == "E" or (mode == "A" and os.environ.get("FLAGCX_ADAPTOR") == "nvidia"):
+        caller = torch.cuda.current_stream(y.device)
+        is_default = caller == torch.cuda.default_stream(y.device)
+        trace(f"submit stream={caller.cuda_stream} is_default={is_default}")
+        if is_default != (mode == "A"):
+            raise AssertionError(f"Unexpected CUDA caller stream for mode {mode}: {caller}")
 
     # Limit native tracing to this batch. Only the ring exercises mode D.
     key = "FLAGCX_TORCH_P2P_TRACE"
@@ -215,6 +234,11 @@ def _check_p2p_batch(op_list, y, *, peer=None):
             trace(f"Future.wait begin i={i}")
             future.wait()
             trace(f"Future.wait end i={i}")
+    if caller is not None:
+        current = torch.cuda.current_stream(y.device)
+        if current != caller:
+            raise AssertionError(f"P2P changed CUDA stream from {caller} to {current}")
+        trace(f"readback stream={current.cuda_stream}")
     trace("y.cpu begin")
     received = y.cpu()
     trace("y.cpu end")
@@ -266,7 +290,7 @@ def test_pair_teardown():
             recv = torch.empty_like(send)
             operations = [dist.P2POp(dist.isend, send, peer, group=group),
                           dist.P2POp(dist.irecv, recv, peer, group=group)]
-            if (os.environ.get("FLAGCX_TORCH_P2P_DEBUG") in ("B", "C") or
+            if (os.environ.get("FLAGCX_TORCH_P2P_DEBUG") in ("B", "C", "E") or
                     os.environ.get("FLAGCX_TORCH_P2P_COMPARE") == "1"):
                 # Compare the same wait modes on every edge, including
                 # cross-cluster pairs. Capture the caller even without gdb.
