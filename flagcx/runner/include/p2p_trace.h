@@ -10,7 +10,7 @@
 // Temporary diagnostics scoped to example.py's batch_isend_irecv call.
 static inline char flagcxP2PTraceMode() {
   const char *mode = getenv("FLAGCX_TORCH_P2P_TRACE");
-  return mode && *mode >= 'A' && *mode <= 'D' && !mode[1] ? *mode : 0;
+  return mode && *mode >= 'A' && *mode <= 'E' && !mode[1] ? *mode : 0;
 }
 
 static inline void flagcxP2PTrace(const char *phase, int peer = -1,

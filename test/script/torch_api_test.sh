@@ -126,29 +126,35 @@ else
     default_debug=
     if [[ ${FLAGCX_CI_TORCH_LIFECYCLE:-0} == 1 && ${FLAGCX_TORCH_BACKEND:-vendor} == vendor ]]; then
         case "${FLAGCX_ADAPTOR:-}" in
-            nvidia) default_debug=ABC ;;
+            nvidia) default_debug=ABCE ;;
             ppu) default_debug=C ;;
             musa) default_debug=A ;;
         esac
     fi
     # An explicit empty mode restores the normal Future check without tracing.
     p2p_debug=${FLAGCX_TORCH_P2P_DEBUG-$default_debug}
-    if [[ "$p2p_debug" == ABC && ",$HETERO_SKIP_OPS," == *,sendrecv,* ]]; then
-        echo "[INFO] Skipping P2P comparison because sendrecv is excluded"
-        p2p_debug=
+    comparison_modes=
+    if [[ "$p2p_debug" == ABC || "$p2p_debug" == ABCE ]]; then
+        if [[ ",$HETERO_SKIP_OPS," == *,sendrecv,* ]]; then
+            echo "[INFO] Skipping P2P comparison because sendrecv is excluded"
+            p2p_debug=
+        else
+            comparison_modes=$p2p_debug
+        fi
     fi
-    if [[ -n "$p2p_debug" && ( -n "$default_debug" || "$p2p_debug" == ABC ) ]]; then
+    if [[ -n "$p2p_debug" && ( -n "$default_debug" || -n "$comparison_modes" ) ]]; then
         log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
         mkdir -p "$log_root"
         trace_dir=$(mktemp -d "$log_root/torch-p2p-${FLAGCX_ADAPTOR:-auto}.XXXXXX")
         HETERO_ENV+=(FLAGCX_DEBUG=TRACE FLAGCX_DEBUG_SUBSYS=INIT,COLL,P2P,PROXY)
         echo "[INFO] Heterogeneous P2P mode=$p2p_debug, native traces in $trace_dir"
     fi
-    if [[ "$p2p_debug" == ABC ]]; then
+    if [[ -n "$comparison_modes" ]]; then
         # Isolate hangs in a fresh four-rank job per mode. Preserve the same
-        # operations, topology and nonblocking default for all three runs.
+        # operations, topology and nonblocking default for every run.
         results=()
-        for mode in A B C; do
+        for ((i=0; i<${#comparison_modes}; i++)); do
+            mode=${comparison_modes:i:1}
             sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
             rc=0
             FLAGCX_CI_TORCH_MODE_TIMEOUT="$comparison_timeout" \

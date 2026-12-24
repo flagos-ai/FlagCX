@@ -537,13 +537,17 @@ workflow takes `platforms`, `repository` and `ref`. It sets
 provide its platform's vendor runtime.
 Skipped modes are logged as unvalidated.
 
-CUDA vendor CI runs the heterogeneous API example in three separate
-four-rank launches when `sendrecv` is enabled. `FLAGCX_TORCH_P2P_DEBUG=ABC`
-selects this comparison. A waits on the Future before CPU readback, B calls
-ordinary `Work.wait()`, and C calls `Work.wait(timeout=30s)`. All three check
-the ring and every pair. Each launch has a five-minute default budget.
+CUDA vendor CI runs the heterogeneous API example in four separate
+four-rank launches when `sendrecv` is enabled. The default comparison is
+`FLAGCX_TORCH_P2P_DEBUG=ABCE`. A waits on the Future before CPU readback
+on the default CUDA stream, B calls ordinary `Work.wait()`, and C calls
+`Work.wait(timeout=30s)`. E repeats A on a non-default CUDA stream that
+waits for the input stream before submission. Both A and E log the caller
+stream at submission and check it again before `y.cpu()`. Use `ABC` to run
+the original three modes. Each mode checks the ring and every pair with
+a five-minute default budget per launch.
 The CI log and step summary report each exit code and the last observed
-step per rank. The attempt artifact includes `comparison.md`, the three
+step per rank. The attempt artifact includes `comparison.md`, the
 launch logs and native traces. A failed mode still fails the job after the
 remaining modes and lifecycle checks run. Set the variable to a single
 mode for an isolated run, or to an empty string to disable tracing.
