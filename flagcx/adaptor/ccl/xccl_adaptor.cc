@@ -1,4 +1,5 @@
 #include "kunlunxin_adaptor.h"
+#include <climits>
 #include <iostream>
 
 #ifdef USE_KUNLUNXIN_ADAPTOR
@@ -212,6 +213,31 @@ flagcxResult_t xcclAdaptorGather(const void *sendbuff, void *recvbuff,
   return flagcxNotSupported;
 }
 
+// Only a BKCL group opened on this thread can own Scatter's P2P operations.
+static thread_local int xcclGroupDepth = 0;
+
+flagcxResult_t xcclAdaptorGroupStart() {
+  if (xcclGroupDepth == INT_MAX)
+    return flagcxInvalidUsage;
+  TRACE(FLAGCX_COLL, "BKCL GroupStart begin");
+  const auto res = bkcl_group_start();
+  TRACE(FLAGCX_COLL, "BKCL GroupStart rc=%d", (int)res);
+  if (res == BKCL_SUCCESS)
+    ++xcclGroupDepth;
+  return (flagcxResult_t)res;
+}
+
+flagcxResult_t xcclAdaptorGroupEnd() {
+  if (xcclGroupDepth == 0)
+    return flagcxInvalidUsage;
+  TRACE(FLAGCX_COLL, "BKCL GroupEnd begin");
+  const auto res = bkcl_group_end();
+  // Core consumes a device group even when its submission fails.
+  --xcclGroupDepth;
+  TRACE(FLAGCX_COLL, "BKCL GroupEnd rc=%d", (int)res);
+  return (flagcxResult_t)res;
+}
+
 flagcxResult_t xcclAdaptorScatter(const void *sendbuff, void *recvbuff,
                                   size_t count, flagcxDataType_t datatype,
                                   int root, flagcxInnerComm_t comm,
@@ -232,11 +258,13 @@ flagcxResult_t xcclAdaptorScatter(const void *sendbuff, void *recvbuff,
   size_t size = count * getFlagcxDataTypeSize(datatype);
   const char *buffer = static_cast<const char *>(sendbuff);
 
-  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_start begin", rank);
-  res = bkcl_group_start();
-  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_start rc=%d", rank, (int)res);
-  if (res != BKCL_SUCCESS)
-    return (flagcxResult_t)res;
+  const bool ownGroup = xcclGroupDepth == 0;
+  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d ownGroup=%d", rank, (int)ownGroup);
+  if (ownGroup) {
+    const auto start = xcclAdaptorGroupStart();
+    if (start != flagcxSuccess)
+      return start;
+  }
   // Keep the original send/recv sequence, including the root's self-receive.
   // A later successful call must not hide an earlier submission failure.
   BKCLResult_t firstError = BKCL_SUCCESS;
@@ -256,10 +284,8 @@ flagcxResult_t xcclAdaptorScatter(const void *sendbuff, void *recvbuff,
   TRACE(FLAGCX_COLL, "BKCL Scatter recv rank=%d rc=%d", rank, (int)res);
   if (firstError == BKCL_SUCCESS)
     firstError = res;
-  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_end begin", rank);
-  const auto end = bkcl_group_end();
-  TRACE(FLAGCX_COLL, "BKCL Scatter rank=%d group_end rc=%d", rank, (int)end);
-  return (flagcxResult_t)(firstError == BKCL_SUCCESS ? end : firstError);
+  const auto end = ownGroup ? xcclAdaptorGroupEnd() : flagcxSuccess;
+  return firstError == BKCL_SUCCESS ? end : (flagcxResult_t)firstError;
 }
 
 flagcxResult_t xcclAdaptorBroadcast(const void *sendbuff, void *recvbuff,
@@ -365,20 +391,6 @@ flagcxResult_t xcclAdaptorRecv(void *recvbuff, size_t count,
   return (flagcxResult_t)bkcl_recv(comm->base, recvbuff, count, peer,
                                    flagcxToXcclDataType(datatype),
                                    stream->base);
-}
-
-flagcxResult_t xcclAdaptorGroupStart() {
-  TRACE(FLAGCX_COLL, "BKCL GroupStart begin");
-  const auto res = bkcl_group_start();
-  TRACE(FLAGCX_COLL, "BKCL GroupStart rc=%d", (int)res);
-  return (flagcxResult_t)res;
-}
-
-flagcxResult_t xcclAdaptorGroupEnd() {
-  TRACE(FLAGCX_COLL, "BKCL GroupEnd begin");
-  const auto res = bkcl_group_end();
-  TRACE(FLAGCX_COLL, "BKCL GroupEnd rc=%d", (int)res);
-  return (flagcxResult_t)res;
 }
 
 flagcxResult_t
