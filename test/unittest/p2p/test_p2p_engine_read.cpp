@@ -478,6 +478,7 @@ TEST_F(FlagcxP2pEngineReadTest,
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata());
 
   const size_t testSizes[] = {1024, 2048, 2052, 2304, 4096, 8192};
+  uint64_t previousId = 0;
   for (size_t bytes : testSizes) {
     SCOPED_TRACE(::testing::Message() << "READ bytes=" << bytes);
 
@@ -539,6 +540,15 @@ TEST_F(FlagcxP2pEngineReadTest,
     ASSERT_EQ(flagcxP2pEngineRead(serverConn, localMr, localDestination.get(),
                                   bytes, remoteDesc, &transferId),
               0);
+    ASSERT_NE(transferId, 0u);
+    if (previousId) {
+      // A new READ may reuse storage, but never the consumed result or ID.
+      int done = 0;
+      EXPECT_NE(previousId, transferId);
+      EXPECT_EQ(flagcxP2pEngineTest(serverConn, previousId, &done),
+                flagcxInvalidArgument);
+    }
+    previousId = transferId;
     ASSERT_TRUE(
         pollTransferDone(serverConn, transferId, std::chrono::seconds(10)))
         << "Timed out waiting for flagcxP2pEngineRead completion";

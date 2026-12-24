@@ -476,7 +476,12 @@ struct FlagcxP2pNetTransfer {
 struct FlagcxP2pXfer {
   FlagcxP2pXferKind kind;
   FlagcxP2pNetPhase netPhase = FLAGCX_P2P_DATA_PENDING;
+  // A single nonempty GPU slice always has a valid destination address.
+  FlagcxP2pFlushTarget singleFlush{};
   std::vector<FlagcxP2pFlushTarget> flushTargets;
+  size_t flushCount() const {
+    return singleFlush.data ? 1 : flushTargets.size();
+  }
   size_t nextFlush = 0;
   void *flushRequest = NULL;
   flagcxResult_t flushError = flagcxSuccess;
@@ -1217,7 +1222,7 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
         void *flushData = reinterpret_cast<void *>(localAddress + spec.offset);
         void *flushMr = localSegment.adaptorMr;
         if (sliceCount == 1) {
-          xfer.flushTargets.push_back({flushData, flushMr});
+          xfer.singleFlush = {flushData, flushMr};
         } else {
           const auto inserted =
               flushTargetByMr.emplace(flushMr, xfer.flushTargets.size());
@@ -2340,9 +2345,29 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
   if (xfer.kind == FLAGCX_P2P_XFER_IPC) {
     terminal = progressIpcTransfer(*record, wait);
   } else {
+    auto *conn = xfer.conn;
+    auto *worker = conn->worker;
+    // A lone IBRC slice shares one soft deadline and poll count across
+    // data and visibility. Never start a second spin window at a phase edge.
+    using Clock = std::chrono::steady_clock;
+    constexpr unsigned kMaxPollRounds = 32;
+    constexpr unsigned kClockCheckInterval = 4;
+    constexpr auto kPollWindow = std::chrono::microseconds(10);
+    Clock::time_point deadline;
+    unsigned polls = 0;
+    const bool lone = pollEpoch && xfer.total == 1 && !conn->engine->isBarex &&
+                      record->progressError.load() == flagcxSuccess;
+    auto canContinue = [&](bool phaseChange = false) {
+      if (!lone || polls >= kMaxPollRounds || !worker->accepting() ||
+          conn->transfers.isDraining() ||
+          conn->engine->transfers.isDraining() ||
+          worker->enqueueEpoch.load(std::memory_order_acquire) != pollEpoch)
+        return false;
+      // Sample every four polls and before crossing a phase boundary.
+      return (!phaseChange && (!polls || polls % kClockCheckInterval != 0)) ||
+             Clock::now() < deadline;
+    };
     if (xfer.netPhase == FLAGCX_P2P_DATA_PENDING) {
-      auto *conn = xfer.conn;
-      auto *worker = conn->worker;
       auto &transfer = xfer.net->transfer;
       if (!worker->accepting() && transfer.terminalResult == flagcxSuccess)
         flagcxP2pTransferStopPosting(&transfer);
@@ -2352,31 +2377,18 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       flagcxResult_t progress = flagcxP2pTransferProgress(&transfer, &status);
       // Keep ownership briefly for a lone, accepted IBRC request. A queued
       // post under backpressure must return to the normal scheduling loop.
-      if (pollEpoch && status.inFlight && status.requested == 1 &&
-          !conn->engine->isBarex &&
-          record->progressError.load() == flagcxSuccess) {
-        // The backend shares this lock with post, flush and recovery. Hold it
-        // once for the bounded IBRC batch and release it before retirement.
-        std::lock_guard<std::mutex> progressLock(conn->progressMutex);
-        constexpr unsigned kMaxPollRounds = 32;
-        constexpr unsigned kClockCheckInterval = 4;
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::microseconds(10);
+      if (lone && (status.inFlight || xfer.singleFlush.data)) {
         // The first pass polled once only if this slice was already posted.
-        // Sample the soft deadline every four polls, but yield to newly
-        // queued work and shutdown on every iteration.
-        for (unsigned polls = submitted; polls < kMaxPollRounds; ++polls) {
-          if (progress != flagcxSuccess || status.result != flagcxSuccess ||
-              !status.inFlight || !worker->accepting() ||
-              conn->transfers.isDraining() ||
-              conn->engine->transfers.isDraining() ||
-              worker->enqueueEpoch.load(std::memory_order_acquire) != pollEpoch)
-            break;
-          if (polls && polls % kClockCheckInterval == 0 &&
-              std::chrono::steady_clock::now() >= deadline)
-            break;
-          progress = flagcxP2pTransferRepollSingle(&transfer, &status,
-                                                   flagcxP2pNetTestLocked);
+        polls = submitted;
+        deadline = Clock::now() + kPollWindow;
+        if (status.inFlight) {
+          std::lock_guard<std::mutex> progressLock(conn->progressMutex);
+          while (progress == flagcxSuccess && status.result == flagcxSuccess &&
+                 status.inFlight && canContinue()) {
+            ++polls;
+            progress = flagcxP2pTransferRepollSingle(&transfer, &status,
+                                                     flagcxP2pNetTestLocked);
+          }
         }
       }
       *madeProgress =
@@ -2402,24 +2414,32 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
           xfer.net->cacheEligible = false;
           WARN("P2P shared transfer reset failed on worker");
         }
-        if (terminalResult == flagcxSuccess && !xfer.flushTargets.empty()) {
+        if (terminalResult == flagcxSuccess && xfer.flushCount()) {
           xfer.netPhase = FLAGCX_P2P_FLUSH_POST_PENDING;
           *madeProgress = true;
+          if (!canContinue(true))
+            return false;
         } else {
           terminal = true;
         }
       }
-    } else if (xfer.netPhase == FLAGCX_P2P_FLUSH_POST_PENDING) {
-      const FlagcxP2pFlushTarget &target = xfer.flushTargets[xfer.nextFlush];
+    } else if (lone) {
+      // A previous turn exhausted its budget or hit provider backpressure.
+      deadline = Clock::now() + kPollWindow;
+    }
+    if (xfer.netPhase == FLAGCX_P2P_FLUSH_POST_PENDING) {
+      const auto &target = xfer.singleFlush.data
+                               ? xfer.singleFlush
+                               : xfer.flushTargets[xfer.nextFlush];
       void *data = target.data;
       void *mhandle = target.mhandle;
       int size = 1;
       void *request = NULL;
       {
-        std::lock_guard<std::mutex> progressLock(xfer.conn->progressMutex);
+        std::lock_guard<std::mutex> progressLock(conn->progressMutex);
         try {
-          terminalResult = xfer.conn->engine->adaptor->iflush(
-              xfer.conn->recvComm, 1, &data, &size, &mhandle, &request);
+          terminalResult = conn->engine->adaptor->iflush(
+              conn->recvComm, 1, &data, &size, &mhandle, &request);
         } catch (...) {
           // Never repost an accepted flush. An unpublished request on an
           // exceptional return needs a fence before its MR can be released.
@@ -2442,14 +2462,23 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
         xfer.flushRequest = request;
         xfer.netPhase = FLAGCX_P2P_FLUSH_PENDING;
         *madeProgress = true;
+        if (!canContinue(true))
+          return false;
       }
-    } else if (xfer.netPhase == FLAGCX_P2P_FLUSH_PENDING) {
+    }
+    if (xfer.netPhase == FLAGCX_P2P_FLUSH_PENDING) {
       int done = 0;
       {
-        std::lock_guard<std::mutex> progressLock(xfer.conn->progressMutex);
+        std::lock_guard<std::mutex> progressLock(conn->progressMutex);
         try {
-          terminalResult =
-              xfer.conn->engine->adaptor->test(xfer.flushRequest, &done, NULL);
+          do {
+            ++polls;
+            terminalResult =
+                conn->engine->adaptor->test(xfer.flushRequest, &done, NULL);
+          } while (!done &&
+                   (terminalResult == flagcxSuccess ||
+                    terminalResult == flagcxInProgress) &&
+                   canContinue());
         } catch (...) {
           // The provider may already have consumed the request.
           xfer.flushError = flagcxInternalError;
@@ -2469,19 +2498,19 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
         *madeProgress = true;
       } else if (done) {
         xfer.flushRequest = NULL;
-        if (++xfer.nextFlush == xfer.flushTargets.size())
+        if (++xfer.nextFlush == xfer.flushCount())
           terminal = true;
         else
           xfer.netPhase = FLAGCX_P2P_FLUSH_POST_PENDING;
         *madeProgress = true;
       }
-    } else {
+    } else if (xfer.netPhase == FLAGCX_P2P_FLUSH_QUIESCE_PENDING) {
       // A failed CQE may leave other NICs' loopback READs outstanding. Do not
       // release their GPU MR until all receive-side flush QPs have stopped.
       flagcxResult_t quiesceResult = flagcxNotSupported;
-      if (!xfer.conn->engine->isBarex) {
-        std::lock_guard<std::mutex> progressLock(xfer.conn->progressMutex);
-        quiesceResult = flagcxIbEngineQuiesceRecvFlush(xfer.conn->recvComm);
+      if (!conn->engine->isBarex) {
+        std::lock_guard<std::mutex> progressLock(conn->progressMutex);
+        quiesceResult = flagcxIbEngineQuiesceRecvFlush(conn->recvComm);
       }
       if (quiesceResult == flagcxSuccess) {
         terminalResult = xfer.flushError;
