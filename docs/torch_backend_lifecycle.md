@@ -147,6 +147,11 @@ Each watchdog scan covers the batches present at its start. Batches appended
 during polling trigger another scan so earlier deadlines get checked again.
 During shutdown the watchdog polls every accepted Work to a terminal outcome.
 A timeout leaves its communicator, stream wrapper and tensors owned by cleanup.
+If watchdog creation or device setup fails after the completion event was
+recorded, shutdown checks that event and all available communicator health
+queries before releasing the batch. A later successful drain preserves the
+original Work error. If recording the event failed, cleanup retains the
+batch because it cannot verify completion.
 
 ```text
 caller C: produce -> record(R)
