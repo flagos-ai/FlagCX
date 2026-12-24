@@ -361,6 +361,8 @@ struct FlagcxP2pEngine {
 };
 
 struct FlagcxP2pNetTransfer;
+using FlagcxP2pXferMap =
+    std::unordered_map<uint64_t, std::shared_ptr<FlagcxP2pXferRecord>>;
 
 struct FlagcxP2pConn {
   FlagcxP2pEngine *engine;
@@ -393,7 +395,11 @@ struct FlagcxP2pConn {
   // One retired single-slice IBRC transfer, protected by worker->mutex.
   std::unique_ptr<FlagcxP2pNetTransfer> cachedNetTransfer;
   // Consumed single-slice IBRC result, protected by gXferMutex.
+#ifdef __cpp_lib_node_extract
+  FlagcxP2pXferMap::node_type cachedRecord;
+#else
   std::shared_ptr<FlagcxP2pXferRecord> cachedRecord;
+#endif
 };
 
 struct FlagcxP2pMemRegEntry {
@@ -593,9 +599,8 @@ static std::mutex &notifyMutex() {
   return mu;
 }
 
-static std::unordered_map<uint64_t, std::shared_ptr<FlagcxP2pXferRecord>> &
-xferMap() {
-  static std::unordered_map<uint64_t, std::shared_ptr<FlagcxP2pXferRecord>> map;
+static FlagcxP2pXferMap &xferMap() {
+  static FlagcxP2pXferMap map;
   return map;
 }
 
@@ -695,10 +700,22 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
   bool wake = false;
   try {
     const bool reusable = xfer.net && xfer.net->cacheEligible;
+#ifdef __cpp_lib_node_extract
+    FlagcxP2pXferMap::node_type node;
+#endif
     std::unique_lock<std::mutex> lock(gXferMutex, std::defer_lock);
     if (reusable) {
       lock.lock();
+#ifdef __cpp_lib_node_extract
+      node = std::move(conn->cachedRecord);
+      if (node) {
+        node.key() = id;
+        // Retain a reference for rollback if insertion or enqueue fails.
+        record = node.mapped();
+      }
+#else
       record = std::move(conn->cachedRecord);
+#endif
       if (!record)
         lock.unlock();
     }
@@ -718,7 +735,14 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
       if (!lock.owns_lock())
         lock.lock();
       std::lock_guard<std::mutex> workerLock(conn->worker->mutex);
-      if (!conn->worker->accepting() || !gXferMap.emplace(id, record).second) {
+      auto publish = [&] {
+#ifdef __cpp_lib_node_extract
+        if (node)
+          return gXferMap.insert(std::move(node)).inserted;
+#endif
+        return gXferMap.emplace(id, record).second;
+      };
+      if (!conn->worker->accepting() || !publish()) {
         // The IPC rollback guard still owns the unpublished copy.
         xfer = std::move(record->xfer);
         return false;
@@ -1183,17 +1207,22 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
   if (!xfer.net)
     xfer.net.reset(new FlagcxP2pNetTransfer);
   xfer.net->cacheEligible = useSingleSpec;
-  // TransferInit copies the operations. Only the referenced storage persists.
-  flagcxP2pTransferOp singleOp;
-  std::vector<flagcxP2pTransferOp> batch;
-  if (sliceCount > 1) {
-    xfer.net->extra.resize(sliceCount - 1);
-    batch.resize(sliceCount);
-  }
-  auto *ops = batch.empty() ? &singleOp : batch.data();
-  std::unordered_map<void *, size_t> flushTargetByMr;
+  struct flagcxP2pTransferBackend backend = {};
+  if (flagcxP2pNetBackendInit(
+          &xfer.net->backend, conn->engine->adaptor, conn->sendComm,
+          &conn->progressMutex, write ? 1 : 0, &backend,
+          conn->engine->isBarex ? NULL : flagcxIbEngineQuiesceSend) !=
+      flagcxSuccess)
+    return -1;
+#ifdef USE_ACCL_BAREX
+  if (conn->engine->isBarex)
+    xfer.net->backend.testRequest = flagcxBarexRuntimeP2pTest;
+#endif
 
-  for (size_t i = 0; i < sliceCount; ++i) {
+  // TransferInit copies the operations. The provider borrows only the
+  // addresses in xfer.net, which stay stable across queue publication.
+  auto prepareOp = [&](size_t i, flagcxP2pTransferOp &op) {
+    FlagcxP2pFlushTarget target{};
     const FlagcxP2pSliceSpec &spec = specs[i];
     const FlagcxP2pMemRegEntry &local = localEntries[spec.iov];
     const flagcxP2pMrSegment &localSegment =
@@ -1206,43 +1235,66 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       storage.src.init(localSegment.base, localSegment.size, localSegment.keys,
                        localSegment.adaptorMr);
       storage.dst.init(spec.remoteBase, spec.remoteSize, spec.remoteInfo, NULL);
-      ops[i].srcOffset = localAddress + spec.offset - localSegment.base;
-      ops[i].dstOffset = remoteAddress - spec.remoteBase;
-      ops[i].srcMr = &storage.src.handle;
-      ops[i].dstMr = &storage.dst.handle;
+      op.srcOffset = localAddress + spec.offset - localSegment.base;
+      op.dstOffset = remoteAddress - spec.remoteBase;
+      op.srcMr = &storage.src.handle;
+      op.dstMr = &storage.dst.handle;
     } else {
       storage.src.init(spec.remoteBase, spec.remoteSize, spec.remoteInfo, NULL);
       storage.dst.init(localSegment.base, localSegment.size, localSegment.keys,
                        localSegment.adaptorMr);
-      ops[i].srcOffset = remoteAddress - spec.remoteBase;
-      ops[i].dstOffset = localAddress + spec.offset - localSegment.base;
-      ops[i].srcMr = &storage.src.handle;
-      ops[i].dstMr = &storage.dst.handle;
+      op.srcOffset = remoteAddress - spec.remoteBase;
+      op.dstOffset = localAddress + spec.offset - localSegment.base;
+      op.srcMr = &storage.src.handle;
+      op.dstMr = &storage.dst.handle;
       if (needGpuReadFlush && local.ptrType == FLAGCX_PTR_CUDA) {
-        void *flushData = reinterpret_cast<void *>(localAddress + spec.offset);
-        void *flushMr = localSegment.adaptorMr;
-        if (sliceCount == 1) {
-          xfer.singleFlush = {flushData, flushMr};
-        } else {
-          const auto inserted =
-              flushTargetByMr.emplace(flushMr, xfer.flushTargets.size());
-          if (inserted.second)
-            xfer.flushTargets.push_back({flushData, flushMr});
-          else
-            xfer.flushTargets[inserted.first->second].data = flushData;
-        }
+        target = {reinterpret_cast<void *>(localAddress + spec.offset),
+                  localSegment.adaptorMr};
       }
     }
-    ops[i].size = spec.size;
+    op.size = spec.size;
     // IBRC's default QP 0 targets remote port 0, the only key carried by
     // a legacy descriptor. Other IOVs can still use independent QPs.
     const bool legacyIb =
         !conn->engine->isBarex && isLegacySingleKeyDesc(descs[spec.iov]);
-    ops[i].orderingKey = legacyIb ? 0 : flagcxP2pEngineOrderingKey(xferId, i);
-    ops[i].submitFlags = FLAGCX_NET_SUBMIT_DATA;
+    op.orderingKey = legacyIb ? 0 : flagcxP2pEngineOrderingKey(xferId, i);
+    op.submitFlags = FLAGCX_NET_SUBMIT_DATA;
     if (!legacyIb)
-      ops[i].submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
-    ops[i].laneMask = &storage.laneMask;
+      op.submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
+    op.laneMask = &storage.laneMask;
+    return target;
+  };
+
+  if (sliceCount == 1) {
+    flagcxP2pTransferOp op;
+    xfer.singleFlush = prepareOp(0, op);
+    if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, &op, 1, 1, 1,
+                              xferId, 1) != flagcxSuccess)
+      return -1;
+  } else {
+    xfer.net->extra.resize(sliceCount - 1);
+    std::vector<flagcxP2pTransferOp> batch(sliceCount);
+    std::unordered_map<void *, size_t> flushTargetByMr;
+    for (size_t i = 0; i < sliceCount; ++i) {
+      const auto target = prepareOp(i, batch[i]);
+      if (!target.data)
+        continue;
+      const auto inserted =
+          flushTargetByMr.emplace(target.mhandle, xfer.flushTargets.size());
+      if (inserted.second)
+        xfer.flushTargets.push_back(target);
+      else
+        xfer.flushTargets[inserted.first->second].data = target.data;
+    }
+    const FlagcxP2pGlobalConfig &config = flagcxP2pGlobalConfig();
+    const uint32_t maxInFlight = static_cast<uint32_t>(
+        std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxRequests)));
+    const uint32_t maxPostBatch = static_cast<uint32_t>(
+        std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxWrPerPost)));
+    if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, batch.data(),
+                              sliceCount, maxInFlight, maxPostBatch, xferId,
+                              1) != flagcxSuccess)
+      return -1;
   }
 
   if (numIovs > 1)
@@ -1263,27 +1315,6 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     else
       xfer.mrPins.push_back(std::move(pin));
   }
-
-  struct flagcxP2pTransferBackend backend = {};
-  if (flagcxP2pNetBackendInit(
-          &xfer.net->backend, conn->engine->adaptor, conn->sendComm,
-          &conn->progressMutex, write ? 1 : 0, &backend,
-          conn->engine->isBarex ? NULL : flagcxIbEngineQuiesceSend) !=
-      flagcxSuccess)
-    return -1;
-#ifdef USE_ACCL_BAREX
-  if (conn->engine->isBarex)
-    xfer.net->backend.testRequest = flagcxBarexRuntimeP2pTest;
-#endif
-  const FlagcxP2pGlobalConfig &config = flagcxP2pGlobalConfig();
-  const uint32_t maxInFlight = static_cast<uint32_t>(
-      std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxRequests)));
-  const uint32_t maxPostBatch = static_cast<uint32_t>(
-      std::max<size_t>(1, std::min<size_t>(sliceCount, config.maxWrPerPost)));
-  if (flagcxP2pTransferInit(&xfer.net->transfer, &backend, ops, sliceCount,
-                            maxInFlight, maxPostBatch, xferId,
-                            1) != flagcxSuccess)
-    return -1;
 
   // The worker performs the first post too. A transport failure after this
   // point is an asynchronous transfer result, not a submission error.
@@ -4939,10 +4970,17 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
   // done publishes the worker's last access. The map lock excludes new
   // borrowers, and a worker still dropping its reference just costs a miss.
   if (record->reusable && *transferResult == flagcxSuccess &&
-      record.use_count() == 1 && !conn->cachedRecord)
+      record.use_count() == 1 && !conn->cachedRecord) {
+#ifdef __cpp_lib_node_extract
+    // Detach only after consumption. No live ID can name this node again.
+    conn->cachedRecord = gXferMap.extract(it);
+    return true;
+#else
     conn->cachedRecord = std::move(it->second);
-  else
+#endif
+  } else {
     retired = std::move(it->second);
+  }
   gXferMap.erase(it);
   return true;
 }
