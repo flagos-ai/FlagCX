@@ -37,6 +37,23 @@ inline size_t channelForTicket(uint64_t ticket, size_t ordinal,
   return static_cast<size_t>((ticket + ordinal) % channelCount);
 }
 
+// A hint can only confirm pending work. A collision falls back to the
+// transfer map, and a late completion must not clear a newer transfer.
+struct PendingWrite {
+  std::atomic<uint64_t> id{0};
+
+  void publish(uint64_t transferId) {
+    id.store(transferId, std::memory_order_release);
+  }
+  bool matches(uint64_t transferId) const {
+    return transferId && id.load(std::memory_order_acquire) == transferId;
+  }
+  void retire(uint64_t transferId) {
+    id.compare_exchange_strong(transferId, 0, std::memory_order_release,
+                               std::memory_order_relaxed);
+  }
+};
+
 struct CompletionTracker {
   std::atomic<int> pending{0};
   std::atomic<int> failed{0};

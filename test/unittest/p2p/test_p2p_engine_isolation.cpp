@@ -1,12 +1,26 @@
 #include "p2p_activity.h"
 #include "p2p_listener.h"
 #include "p2p_mr_owners.h"
+#include "p2p_scheduler.h"
 #include <chrono>
 #include <future>
 #include <gtest/gtest.h>
 #include <thread>
 
 namespace {
+
+TEST(P2pIsolation, LateWriteCompletionPreservesNewerPendingHint) {
+  flagcxP2pScheduling::PendingWrite slot;
+  EXPECT_FALSE(slot.matches(0));
+  slot.publish(1);
+  EXPECT_TRUE(slot.matches(1));
+  slot.publish(257);
+  EXPECT_FALSE(slot.matches(1));
+  slot.retire(1);
+  EXPECT_TRUE(slot.matches(257));
+  slot.retire(257);
+  EXPECT_FALSE(slot.matches(257));
+}
 
 TEST(P2pIsolation, ConcurrentDrainRollsBackRejectedSubmission) {
   struct Engine {

@@ -521,6 +521,8 @@ struct FlagcxP2pXferRecord {
   // Only asynchronous, unborrowed IBRC records can be recycled. Protected
   // by gXferMutex, including when a blocking caller takes a reference.
   bool reusable = false;
+  // Installed and retired under waitMutex. The slot outlives the record.
+  flagcxP2pScheduling::PendingWrite *pendingWrite = nullptr;
   uint64_t id = 0;
   FlagcxP2pXfer xfer{};
   std::atomic<bool> done{false};
@@ -691,6 +693,33 @@ static bool bindP2pWorker(FlagcxP2pConn *conn) try {
   WARN("P2P allocation or setup failure: %s", error.what());
   return false;
 }
+
+// IDs are never reissued. Do not dereference a caller's connection or
+// retain a record past consumption just to answer repeated pending polls.
+struct LastWrite {
+  uintptr_t connection;
+  uint64_t id;
+  flagcxP2pScheduling::PendingWrite *slot;
+  bool seenPending;
+
+  // Only repeated pending polls justify sharing a cache line with the worker.
+  // Never wait for the worker while holding the transfer map lock.
+  void observePending(FlagcxP2pXferRecord &record) {
+    if (!seenPending) {
+      seenPending = true;
+      return;
+    }
+    std::unique_lock<std::mutex> lock(record.waitMutex, std::try_to_lock);
+    if (!lock || record.done.load(std::memory_order_relaxed))
+      return;
+    constexpr size_t slotCount = 256;
+    static flagcxP2pScheduling::PendingWrite slots[slotCount];
+    slot = &slots[id % slotCount];
+    record.pendingWrite = slot;
+    slot->publish(id);
+  }
+};
+static thread_local LastWrite lastWrite{};
 
 static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
                                 FlagcxP2pXfer &&xfer) {
@@ -1053,7 +1082,8 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
                             const size_t *sizeVec,
                             const FlagcxP2pRdmaDesc *descs,
                             FlagcxP2pMemRegEntry *localEntries, int numIovs,
-                            bool write, uint64_t *transferId) {
+                            bool write, uint64_t *transferId,
+                            LastWrite *hint = nullptr) {
   if (conn == NULL || conn->engine == NULL || conn->sendComm == NULL ||
       !conn->worker || !conn->worker->accepting() || transferId == NULL ||
       numIovs <= 0)
@@ -1318,9 +1348,10 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
   // The worker performs the first post too. A transport failure after this
   // point is an asynchronous transfer result, not a submission error.
-  if (!registerP2pTransfer(conn, xferId, std::move(xfer))) {
+  if (!registerP2pTransfer(conn, xferId, std::move(xfer)))
     return -1;
-  }
+  if (hint && useSingleSpec)
+    *hint = {reinterpret_cast<uintptr_t>(conn), xferId, nullptr, false};
   *transferId = xferId;
   return 0;
 }
@@ -2591,6 +2622,11 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     {
       // Late waiters check done under the same lock before sleeping.
       std::lock_guard<std::mutex> waitLock(record->waitMutex);
+      // Invalidate under the same lock as hint installation, before done.
+      if (record->pendingWrite) {
+        record->pendingWrite->retire(record->id);
+        record->pendingWrite = nullptr;
+      }
       notifyWaiters = record->waiters != 0;
       record->done.store(true, std::memory_order_release);
     }
@@ -4847,7 +4883,7 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
     return -1;
 
   return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, true,
-                          transferId);
+                          transferId, &lastWrite);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4947,6 +4983,10 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
   *transferResult = flagcxSuccess;
   if (transferId == 0)
     return true;
+  const bool recent = lastWrite.id == transferId &&
+                      lastWrite.connection == reinterpret_cast<uintptr_t>(conn);
+  if (recent && lastWrite.slot && lastWrite.slot->matches(transferId))
+    return false;
   // Declare before the guard so the last reference is released after
   // unlocking. Pending polls only borrow the map entry.
   std::shared_ptr<FlagcxP2pXferRecord> retired;
@@ -4964,8 +5004,11 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
     *transferResult = flagcxInvalidArgument;
     return true;
   }
-  if (!record->done.load(std::memory_order_acquire))
+  if (!record->done.load(std::memory_order_acquire)) {
+    if (recent && !lastWrite.slot)
+      lastWrite.observePending(*record);
     return false;
+  }
   *transferResult = record->progressError.load(std::memory_order_relaxed);
   // done publishes the worker's last access. The map lock excludes new
   // borrowers, and a worker still dropping its reference just costs a miss.
