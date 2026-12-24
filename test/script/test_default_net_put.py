@@ -403,6 +403,16 @@ int main() {
   DeviceAPI::SymPeerLayout layout[] = {{0,8}, {8,8}, {16,8}, {0,8}};
   win.symPeerLayouts = layout;
   win.viewSize = 8;
+  // A wrapped rank * stride would alias rank zero even with valid view bounds.
+  assert(flagcxValidByteProduct(0, SIZE_MAX));
+  assert(!flagcxValidByteProduct(0, 0));
+  assert(flagcxValidByteProduct(2, SIZE_MAX / 2));
+  assert(!flagcxValidByteProduct(2, SIZE_MAX / 2 + 1));
+  auto wrapped = win;
+  wrapped.allocSize = SIZE_MAX / 2 + 1;
+  assert(wrapped.validRange(0, 1, 0));
+  assert(!wrapped.validRange(0, 1, 2));
+  assert(!wrapped.getIntraPointer(0, 2));
   auto &src = storage[1][1];
   auto &dst = storage[2][2];
   src = 7;

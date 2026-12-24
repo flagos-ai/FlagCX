@@ -25,6 +25,19 @@
 #include "sym_heap.h"
 #endif
 
+// MCC 5.2 cannot lower the i64 overflow intrinsic produced by the division
+// check on mp_31. The product fits exactly when its high half is zero.
+static FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidByteProduct(size_t count,
+                                                             size_t width) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ > 0
+  static_assert(sizeof(size_t) == sizeof(uint64_t),
+                "MUSA requires 64-bit sizes");
+  return width && __umul64hi(count, width) == 0;
+#else
+  return width && count <= SIZE_MAX / width;
+#endif
+}
+
 // Default Net contract shared by every platform using DefaultBackend.
 // A platform adapter supplies GDA resources and operation implementations.
 enum DefaultNetGdaCapability {
@@ -278,8 +291,8 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
                                 UINTPTR_MAX - reinterpret_cast<uintptr_t>(
                                                   ipcBasePtrs[index]));
       }
-      if (index >= intraSize || !flatBasePtr || !allocSize ||
-          size_t(index) > SIZE_MAX / allocSize)
+      if (index >= intraSize || !flatBasePtr ||
+          !flagcxValidByteProduct(size_t(index), allocSize))
         return false;
       const size_t slot = size_t(index) * allocSize;
       size_t start = 0, limit = allocSize;
@@ -1038,7 +1051,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
                     size_t count, flagcxDataType_t datatype, int peer) const {
       // The FIFO carries an element count, but the view is bounded in bytes.
       const size_t width = flagcxDeviceTypeSize(datatype);
-      if (!width || count > SIZE_MAX / width ||
+      if (!flagcxValidByteProduct(count, width) ||
           count > flagcxTriggerMask(flagcxDeviceTriggerBitsCount) || peer < 0 ||
           peer >= _dc.getSize() ||
           uint64_t(peer) > flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||

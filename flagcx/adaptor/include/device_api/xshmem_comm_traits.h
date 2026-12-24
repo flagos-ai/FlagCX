@@ -223,8 +223,8 @@ struct CommTraits<XshmemBackend> {
         return nullptr;
       if (team.nRanks == intraSize && team.rank == intraRank &&
           team.stride == 1)
-        return getIntraPointer(offset, peer, intent);
-      return mappedPointer(
+        return this->getIntraPointer(offset, peer, intent);
+      return this->mappedPointer(
           offset, flagcxResolvePeer(team, peer, flagcxXshmemDevice::myPe()),
           intent);
     }
@@ -235,7 +235,7 @@ struct CommTraits<XshmemBackend> {
       if (!flagcxValidAccessIntent(intent) || !intraPeMap || peer < 0 ||
           peer >= intraSize)
         return nullptr;
-      return mappedPointer(offset, intraPeMap[peer], intent);
+      return this->mappedPointer(offset, intraPeMap[peer], intent);
     }
 
     // The legacy no-intent API requires RW, which C2C cannot provide.
@@ -249,13 +249,13 @@ struct CommTraits<XshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR void *
     getIntraPointer(size_t offset, int peer) const {
-      return getPeerPointer(offset, Team{intraSize, intraRank, 1}, peer);
+      return this->getPeerPointer(offset, Team{intraSize, intraRank, 1}, peer);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR void *
     mappedPointer(size_t offset, int pe,
                   flagcxDeviceMemoryAccessIntent_t intent) const {
-      if (pe < 0 || !validRange(offset, 1, 0))
+      if (pe < 0 || !this->validRange(offset, 1, 0))
         return nullptr;
       auto ptr = (FLAGCX_DEVICE_GLOBAL_PTR char *)symBase + offset;
       if (intent == flagcxDeviceMemoryAccessIntentWriteOnly)
@@ -437,11 +437,11 @@ struct CommTraits<XshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC bool supportsGet(const Team &team,
                                                int peer) const {
-      return isValid() && resolvePE(_dc, team, peer) == _dc.rank;
+      return this->isValid() && resolvePE(_dc, team, peer) == _dc.rank;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC bool canSignal(int) const {
-      return isValid() && _dc.isOneSidedTransportReady();
+      return this->isValid() && _dc.isOneSidedTransportReady();
     }
 
     FLAGCX_DEVICE_INLINE_FUNC bool isValid() const {
