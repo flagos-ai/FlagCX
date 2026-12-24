@@ -79,6 +79,13 @@ int main() {
     }
     assert(net.writes == lanes * 3 && net.signals == lanes * 2);
     assert(net.counters == lanes && net.lastValue == 2 && syncs == lanes * 6);
+    Coop leader{0, &syncs};
+    net.proxyPut(Team{}, 1, Window{}, 0, Window{}, 0, 0, Signal{1, true},
+                 Counter{}, leader, None{}, 0, 0);
+    net.proxyPut(Team{}, 1, Window{}, 0, Window{}, 0, 0, None{},
+                 Counter{}, leader, None{}, 0, 0);
+    assert(net.writes == lanes * 3 && net.signals == lanes * 2 + 1);
+    assert(net.counters == lanes + 2 && syncs == lanes * 6 + 4);
   }
 }
 """
@@ -571,6 +578,75 @@ int main() {
 #define INTER FLAGCX_TEAM_INTER,0,0,FLAGCX_COOP_THREAD,flagcxDeviceScopeSystem,flagcxDeviceMemoryOrderAcqRel
   c.netSignalReady = 1;
   net = flagcxDevNet(dc, 0);
+  {
+    // INTER 0 maps to WORLD 1. A short registration there must not
+    // restrict transfers to WORLD 2 or affect the local operand on rank 5.
+    auto remote = mem;
+    auto local = mem;
+    unsigned char data[64] = {};
+    size_t limits[] = {64,8,64,64,64,64,64,64};
+    auto &r = remote._winBase;
+    auto &l = local._winBase;
+    r.mrBase = l.mrBase = uintptr_t(data);
+    r.rawPtr = l.rawPtr = data;
+    r.viewSize = l.viewSize = sizeof(data);
+    r.mrPeerLimits = l.mrPeerLimits = limits;
+    r.mrPeerCount = l.mrPeerCount = 8;
+    uint64_t entries[flagcxFifoIdxData + 3 * 8] = {};
+    entries[flagcxFifoIdxCapacity] = 8;
+    c.fifoBuffers[0] = entries;
+    net = flagcxDevNet(dc, 0);
+    flagcxDevPut_RSigInc_LCtrInc(&dc,&remote,0,&local,0,16,INTER,0,0);
+    flagcxDevGet(&dc,&remote,0,&local,0,16,INTER);
+    flagcxDevPutValue_RSigInc(&dc,&remote,1,7,INTER,0);
+    flagcxDevPut(&dc,&remote,1,&local,0,8,INTER);
+    flagcxDevGet(&dc,&remote,1,&local,0,8,INTER);
+    limits[5] = 8;
+    net.put(flagcxTeamWorld(dc),2,remote,0,local,1,8);
+    net.get(flagcxTeamWorld(dc),2,remote,0,local,1,8);
+    limits[5] = 64;
+    assert(entries[flagcxFifoIdxProduced] == 0);
+    assert(net.validProxyWindow(r,8,0,1));
+    assert(!net.validProxyWindow(r,9,0,1));
+    assert(!net.validProxyWindow(r,0,1,8));
+    assert(!net.validProxyWindow(r,0,1,-1));
+    r.mrPeerLimits = nullptr;
+    assert(!net.validProxyWindow(r,0,1,1));
+    r.mrPeerLimits = limits;
+    // The local operand is allowed beyond WORLD 1's eight-byte limit.
+    flagcxDevPut(&dc,&remote,0,&local,16,8,INTER);
+    flagcxDevGet(&dc,&remote,0,&local,16,8,INTER);
+    flagcxDevPutValue(&dc,&remote,0,7,INTER);
+    assert(entries[flagcxFifoIdxProduced] == 3);
+    net.put(flagcxTeamWorld(dc),2,remote,0,local,0,16);
+    net.get(flagcxTeamWorld(dc),2,remote,0,local,0,16);
+    assert(entries[flagcxFifoIdxProduced] == 5);
+    r.rawPtr = data + 4;
+    r.viewSize -= 4;
+    flagcxDevPut(&dc,&remote,0,&local,0,5,INTER);
+    flagcxDevGet(&dc,&remote,0,&local,0,5,INTER);
+    flagcxDevPutValue(&dc,&remote,0,7,INTER);
+    assert(entries[flagcxFifoIdxProduced] == 5);
+    flagcxDevPut(&dc,&remote,0,&local,0,4,INTER);
+    flagcxDevGet(&dc,&remote,0,&local,0,4,INTER);
+    assert(entries[flagcxFifoIdxProduced] == 7);
+    flagcxDevPut_RSigInc(&dc,&remote,5,&local,0,0,INTER,0);
+    assert(entries[flagcxFifoIdxProduced] == 7);
+    flagcxDevPut_RSigInc(&dc,&remote,4,&local,0,0,INTER,0);
+    assert(entries[flagcxFifoIdxProduced] == 8);
+    auto control = entries[flagcxFifoIdxData + 3*7 + 2];
+    assert(((control >> flagcxDeviceTriggerOffPrim) & 15) == flagcxDevicePrimSignal);
+    assert(((control >> flagcxDeviceTriggerOffPeerRank) &
+            flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank)) == 1);
+    c.fifoBuffers[0] = fifo;
+    net = flagcxDevNet(dc, 0);
+  }
+  for (size_t off : {0u, 8u}) {
+    flagcxDevPut(&dc,&mem,off,&mem,off,0,INTER);
+    flagcxDevGet(&dc,&mem,off,&mem,off,0,INTER);
+  }
+  flagcxDevPut_RSigInc_LCtrInc(&dc,&mem,9,&mem,0,0,INTER,0,0);
+  assert(fifo[flagcxFifoIdxProduced] == 3);
   flagcxDevPut_RSigInc(&dc,&mem,8,&mem,0,8,INTER,0);
   flagcxDevGet(&dc,&mem,0,&mem,8,8,INTER);
   flagcxDevPutValue_RSigInc(&dc,&mem,1,11,INTER,0);
@@ -605,10 +681,10 @@ int main() {
     boundary.mrBase = 4096;
     boundary.rawPtr = reinterpret_cast<void *>(boundary.mrBase + UINT32_MAX);
     boundary.mrIndex = 127;
-    assert(net.validProxyWindow(boundary,0,1));
-    assert(!net.validProxyWindow(boundary,1,1));
+    assert(net.validProxyWindow(boundary,0,1,5));
+    assert(!net.validProxyWindow(boundary,1,1,5));
     boundary.mrIndex = 128;
-    assert(!net.validProxyWindow(boundary,0,1));
+    assert(!net.validProxyWindow(boundary,0,1,5));
   }
   // Exercise both IR families with the real Default Proxy FIFO.
   for (int mapping : {0,1,2}) {

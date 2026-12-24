@@ -264,6 +264,60 @@ void testWireAndContextIsolation() {
   assert(postedSignal.signalOffset == 4620 * 8);
 }
 
+void testEmptyProxyTransfers() {
+  Fixture f(2);
+  f.fifo.resize(flagcxFifoIdxData + 3 * 8);
+  f.fifo[flagcxFifoIdxCapacity] = 8;
+  f.comm.fifoBuffers[0] = f.fifo.data();
+  f.comm.nRanks = 2;
+  API::Net net(f.comm, 0);
+  API::Window win{};
+  win.mrBase = reinterpret_cast<uintptr_t>(&win);
+  win.rawPtr = &win;
+  win.mrIndex = 0;
+  API::Team team{2, 0, 1};
+  API::CoopThread coop{};
+  flagcxDevNet_None none{};
+  auto submit = [&](size_t bytes, flagcxDevNet_SignalAdd signal) {
+    net.proxyPut(team, 1, win, 0, win, 0, bytes, signal,
+                 flagcxDevNet_CounterInc{0}, coop, none,
+                 flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  };
+  assert(net.enqueueFifoPut(0, 0, 8, 1, 0, 0) == flagcxSuccess);
+  submit(0, {1, 1});
+  submit(0, {1, 65536});
+  net.proxyGet(team, 1, win, 0, win, 0, 0, coop);
+  net.proxyGet(team, 1, win, 0, win, 0, 8, coop);
+  assert(f.fifo[flagcxFifoIdxProduced] == 6);
+  auto next = [&] {
+    flagcxDeviceTrigger trigger{};
+    assert(dequeue(f.fifo.data(), &trigger) == flagcxSuccess);
+    flagcxFifoReleaseConsumed(f.fifo.data());
+    ++f.fifo[flagcxFifoIdxCompleted];
+    return trigger;
+  };
+  uint64_t counter = 0;
+  flagcxDevCommInternal dc{};
+  dc.contextCount = 1;
+  dc.signalCount = dc.counterCount = 2;
+  dc.counterBuffer = &counter;
+  assert(next().getPrim() == flagcxDevicePrimPut);
+  for (uint64_t value : {1u, 65536u}) {
+    auto signal = next();
+    assert(signal.getPrim() == uint64_t(value == 1
+                                            ? flagcxDevicePrimSignal
+                                            : flagcxDevicePrimSignalValue));
+    assert(consume(signal, &dc, 0) == flagcxSuccess);
+    assert(postedSignal.posted && postedSignal.peer == 1 &&
+           postedSignal.signalOffset == 8 && postedSignal.value == value);
+    assert(consume(next(), &dc, 0) == flagcxSuccess && !postedSignal.posted);
+  }
+  assert(counter == 2);
+  auto get = next();
+  assert(get.getPrim() == flagcxDevicePrimGet && get.getSize() == 8);
+  net.proxyFlush(coop, flagcxDeviceMemoryOrderRelaxed);
+}
+
 void testTransfersAndUnchangedPrimitives() {
   Fixture f;
   API::Net net(f.comm, 35);
@@ -735,6 +789,7 @@ int main() {
   static_assert(sizeof(flagcxDeviceTrigger) == 24,
                 "FIFO entry must stay 24 bytes");
   testWireAndContextIsolation();
+  testEmptyProxyTransfers();
   testTransfersAndUnchangedPrimitives();
   testPutValueWidth();
   testCapacityAndRejections();

@@ -1356,6 +1356,13 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
         win, devMem->rawPtr, devMem->viewSize, devMem->intraRank,
         comm ? comm->localRanks : 1, devMem->mrIndex, devMem->mrBase,
         ipc ? ipc->devPeerPtrs : nullptr, ipc ? ipc->devPeerLayouts : nullptr);
+    if (devMem->mrIndex >= 0) {
+      const auto *mr = hc->oneSideHandles[devMem->mrIndex];
+      if (mr->devRegionLimits) {
+        kWin->mrPeerLimits = mr->devRegionLimits;
+        kWin->mrPeerCount = mr->nRanks;
+      }
+    }
     if (flagcxParamDeviceOneSidedForceNet()) {
       kWin->mode = DeviceAPI::ASYMMETRIC;
       kWin->flatBasePtr = nullptr;

@@ -967,15 +967,60 @@ fail:
   return res;
 }
 
-static void flagcxOneSideFreeMrInfo(struct flagcxOneSideHandleInfo *info) {
-  if (info == NULL)
-    return;
+// The FIFO encodes offsets from the MR base, which can differ from the
+// beginning of a DevMem view. Mirror the transport's two range checks.
+flagcxResult_t flagcxOneSidePrepareProxyLimits(flagcxOneSideHandleInfo *info) {
+  if (!info || info->nRanks <= 0 || !info->regionSizes || !info->baseVas ||
+      info->devRegionLimits || size_t(info->nRanks) > SIZE_MAX / sizeof(size_t))
+    return flagcxInvalidArgument;
+  const auto limit = [info](int rank) -> size_t {
+    return std::min<size_t>(info->regionSizes[rank],
+                            UINTPTR_MAX - info->baseVas[rank]);
+  };
+  const size_t first = limit(0);
+  int i = 1;
+  while (i < info->nRanks && limit(i) == first)
+    ++i;
+  if (i == info->nRanks)
+    return flagcxSuccess;
+
+  const size_t bytes = sizeof(size_t) * size_t(info->nRanks);
+  auto *limits = static_cast<size_t *>(malloc(bytes));
+  if (!limits)
+    return flagcxSystemError;
+  for (int rank = 0; rank < info->nRanks; ++rank)
+    limits[rank] = limit(rank);
+
+  // The registration rollback owns the allocation even if the copy fails.
+  void *device = nullptr;
+  flagcxResult_t result =
+      deviceAdaptor->deviceMalloc(&device, bytes, flagcxMemDevice, nullptr);
+  info->devRegionLimits = static_cast<size_t *>(device);
+  if (result == flagcxSuccess)
+    result = device ? deviceAdaptor->deviceMemcpy(device, limits, bytes,
+                                                  flagcxMemcpyHostToDevice,
+                                                  nullptr, nullptr)
+                    : flagcxInternalError;
+  free(limits);
+  return result;
+}
+
+static flagcxResult_t
+flagcxOneSideFreeMrInfo(struct flagcxOneSideHandleInfo *info) {
+  if (info->devRegionLimits) {
+    flagcxResult_t result = deviceAdaptor->deviceFree(info->devRegionLimits,
+                                                      flagcxMemDevice, nullptr);
+    if (result != flagcxSuccess)
+      return result;
+    info->devRegionLimits = nullptr;
+  }
   free(info->mrInfos);
   free(info->regionSizes);
   free(info->baseVas);
   info->mrInfos = NULL;
   info->regionSizes = NULL;
   info->baseVas = NULL;
+  return flagcxSuccess;
 }
 
 static flagcxResult_t
@@ -1053,7 +1098,9 @@ flagcxOneSideCleanupHandle(struct flagcxHeteroComm *heteroComm,
     info->localMrHandle = NULL;
     info->ownsLocalMr = 0;
   }
-  flagcxOneSideFreeMrInfo(info);
+  flagcxResult_t release = flagcxOneSideFreeMrInfo(info);
+  if (release != flagcxSuccess)
+    return release;
   if (closeConnections) {
     flagcxResult_t result = flagcxOneSideCloseConnections(heteroComm, info);
     if (result != flagcxSuccess)
@@ -1659,7 +1706,8 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     struct flagcxOneSideHandleInfo *h = heteroComm->oneSideHandles[i];
     if (h != NULL && h->baseVas != NULL && h->regionSizes != NULL &&
         h->baseVas[heteroComm->rank] == (uintptr_t)buff) {
-      if (h->regionSizes[heteroComm->rank] != size)
+      // A failed metadata release can leave a deregistered MR pending retry.
+      if (!h->localMrHandle || h->regionSizes[heteroComm->rank] != size)
         lookupResult = flagcxInvalidUsage;
       else if (isVmm && h->registrationRoute == FLAGCX_VMM_MR_ROUTE_NONE)
         // Never attach a VMM window to an MR that was registered through the
@@ -1844,6 +1892,14 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     flagcxResult_t exchangeResult =
         flagcxOneSideExchangeMrInfo(heteroComm->bootstrap, heteroComm->rank,
                                     nranks, buff, size, &localMrInfo, info);
+#ifndef FLAGCX_DEVICE_API_VENDOR
+    // Only the data MR path with kernel Proxy QPs needs device limits.
+    // Converge allocation/copy errors before any rank publishes its slot.
+    const auto *owner = isFirstHandle ? info : heteroComm->oneSideHandles[0];
+    if (exchangeResult == flagcxSuccess && owner->nContexts > 1 &&
+        flagcxProxyAddressFits(publishSlot, 0))
+      exchangeResult = flagcxOneSidePrepareProxyLimits(info);
+#endif
     res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                       nranks, exchangeResult);
     if (res != flagcxSuccess)
@@ -1956,6 +2012,14 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
     info->windowRefs = 0;
     return flagcxSuccess;
   }
+  // A raw DevMem can match the MR by address without retaining the Window.
+  // Keep its borrowed limits alive until the view has also been destroyed.
+  if (info->devRegionLimits && heteroComm->ownerComm) {
+    for (auto *view = heteroComm->ownerComm->activeDevMems; view;
+         view = view->activeNext)
+      if (view->mrIndex == index)
+        return flagcxInvalidUsage;
+  }
   flagcxResult_t localResult = flagcxSuccess;
   if (info != NULL && info->localMrHandle != NULL) {
     if (heteroComm->netAdaptor == NULL ||
@@ -1979,8 +2043,10 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
   if (localResult != flagcxSuccess)
     return localResult;
 
+  localResult = flagcxOneSideFreeMrInfo(info);
+  if (localResult != flagcxSuccess)
+    return localResult;
   info->windowRefs = 0;
-  flagcxOneSideFreeMrInfo(info);
   if (info->ownsConnections) {
     // Slot zero remains as a connection-only owner. Later registrations and
     // signal/staging MRs still need its recvComm/PD and full-mesh QPs.

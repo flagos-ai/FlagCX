@@ -386,17 +386,19 @@ flagcxResult_t failIpcMemHandleCreate(flagcxIpcMemHandle_t *, size_t *) {
   return flagcxNotSupported;
 }
 
-flagcxOneSideHandleInfo *makeRegistration(void *buffer, void *mrHandle) {
+flagcxOneSideHandleInfo *makeRegistration(void *buffer, void *mrHandle,
+                                          int ranks = 1) {
   flagcxOneSideHandleInfo *registration =
       static_cast<flagcxOneSideHandleInfo *>(
           calloc(1, sizeof(flagcxOneSideHandleInfo)));
   if (!registration)
     return nullptr;
   registration->baseVas =
-      static_cast<uintptr_t *>(calloc(1, sizeof(uintptr_t)));
-  registration->regionSizes = static_cast<size_t *>(calloc(1, sizeof(size_t)));
+      static_cast<uintptr_t *>(calloc(ranks, sizeof(uintptr_t)));
+  registration->regionSizes =
+      static_cast<size_t *>(calloc(ranks, sizeof(size_t)));
   registration->mrInfos =
-      static_cast<flagcxNetMrInfo *>(calloc(1, sizeof(flagcxNetMrInfo)));
+      static_cast<flagcxNetMrInfo *>(calloc(ranks, sizeof(flagcxNetMrInfo)));
   if (!registration->baseVas || !registration->regionSizes ||
       !registration->mrInfos) {
     free(registration->mrInfos);
@@ -407,7 +409,7 @@ flagcxOneSideHandleInfo *makeRegistration(void *buffer, void *mrHandle) {
   }
   registration->baseVas[0] = reinterpret_cast<uintptr_t>(buffer);
   registration->regionSizes[0] = 1;
-  registration->nRanks = 1;
+  registration->nRanks = ranks;
   registration->localMrHandle = mrHandle;
   registration->localRecvComm = reinterpret_cast<void *>(0x9000);
   return registration;
@@ -1462,6 +1464,144 @@ TEST_F(DefaultDevCommCleanupTest,
   EXPECT_EQ(view->mrIndex, 127);
   EXPECT_EQ(flagcxDevMemDestroy(&comm, view), flagcxSuccess);
   EXPECT_EQ(window.devMemRefs, 0u);
+}
+
+TEST_F(DefaultDevCommCleanupTest, ProxyLimitsSkipUniformAndRollbackFailedCopy) {
+  flagcxNetAdaptor net = {};
+  net.deregMr = recordMrDeregister;
+  flagcxHeteroComm hc = {};
+  hc.netAdaptor = &net;
+  hc.nRanks = 2;
+  char data[64] = {};
+  auto *mr = makeRegistration(data, data, 2);
+  ASSERT_NE(mr, nullptr);
+  mr->regionSizes[0] = mr->regionSizes[1] = sizeof(data);
+  mr->baseVas[1] = 1024;
+  testDeviceAdaptor.deviceMalloc = injectDeviceMallocFailure;
+  testDeviceAdaptor.deviceMemcpy = [](void *, void *, size_t,
+                                      flagcxMemcpyType_t, flagcxStream_t,
+                                      void *) { return flagcxRemoteError; };
+  EXPECT_EQ(flagcxOneSidePrepareProxyLimits(mr), flagcxSuccess);
+  EXPECT_EQ(deviceMallocCallCount, 0);
+  EXPECT_EQ(mr->devRegionLimits, nullptr);
+  // The peer VA can constrain the limit even for identical lengths.
+  mr->baseVas[1] = UINTPTR_MAX - 7;
+  failDeviceMallocCall = 1;
+  EXPECT_EQ(flagcxOneSidePrepareProxyLimits(mr), flagcxSystemError);
+  EXPECT_EQ(mr->devRegionLimits, nullptr);
+  EXPECT_EQ(flagcxOneSidePrepareProxyLimits(mr), flagcxRemoteError);
+  auto *pending = mr->devRegionLimits;
+  ASSERT_NE(pending, nullptr);
+  // A failed copy never publishes the MR. Teardown retries its rollback.
+  hc.pendingOneSideCleanup = mr;
+  testDeviceAdaptor.deviceFree = failDeviceFreeAtCall;
+  failDeviceFreeCall = 1;
+  EXPECT_EQ(flagcxOneSideDeregister(&hc), flagcxRemoteError);
+  ASSERT_EQ(hc.pendingOneSideCleanup, mr);
+  EXPECT_EQ(mr->devRegionLimits, pending);
+  EXPECT_EQ(mr->localMrHandle, nullptr);
+  EXPECT_EQ(flagcxOneSideDeregister(&hc), flagcxSuccess);
+  EXPECT_EQ(hc.pendingOneSideCleanup, nullptr);
+  ASSERT_EQ(deviceFreedPtrs.size(), 1u);
+  EXPECT_EQ(deviceFreedPtrs[0], pending);
+}
+
+TEST_F(DefaultDevCommCleanupTest, ViewsBorrowWorldLimitsUntilLastMrRelease) {
+  char data[64] = {};
+  flagcxNetAdaptor net = {};
+  net.deregMr = recordMrDeregister;
+  flagcxHeteroComm hc = {};
+  flagcxProxyState proxy = {};
+  flagcxDevCommInternal dc = {};
+  flagcxComm comm = {};
+  comm.localRanks = 1;
+  comm.nranks = hc.nRanks = 3;
+  comm.heteroComm = &hc;
+  comm.devNetCommHandle = &dc;
+  hc.proxyState = &proxy;
+  hc.netAdaptor = &net;
+  proxy.kernelState.contextCount = dc.contextCount = 1;
+  dc.fifoBuffers[0] = data;
+
+  auto *mr = makeRegistration(data, data, 3);
+  ASSERT_NE(mr, nullptr);
+  mr->regionSizes[0] = mr->regionSizes[2] = sizeof(data);
+  mr->regionSizes[1] = 8;
+  mr->baseVas[1] = 1024;
+  mr->baseVas[2] = UINTPTR_MAX - 48;
+  testDeviceAdaptor.deviceMalloc = recordDeviceMalloc;
+  testDeviceAdaptor.deviceMemcpy = [](void *dst, void *src, size_t bytes,
+                                      flagcxMemcpyType_t type, flagcxStream_t,
+                                      void *) {
+    EXPECT_EQ(type, flagcxMemcpyHostToDevice);
+    memcpy(dst, src, bytes);
+    return flagcxSuccess;
+  };
+  ASSERT_EQ(flagcxOneSidePrepareProxyLimits(mr), flagcxSuccess);
+  auto *limits = mr->devRegionLimits;
+  ASSERT_NE(limits, nullptr);
+  EXPECT_EQ(limits[0], 64u);
+  EXPECT_EQ(limits[1], 8u);
+  EXPECT_EQ(limits[2], 48u);
+  mr->windowRefs = 2;
+  mr->ownsConnections = 1;
+  void *peers[] = {data, data, data};
+  void **contexts[] = {peers, peers};
+  mr->contextSendComms = contexts;
+  mr->nContexts = 2;
+  hc.oneSideHandles = &mr;
+  hc.oneSideHandleCount = 1;
+  flagcxSymWindow sym = {};
+  sym.localBase = data;
+  sym.mrBase = uintptr_t(data);
+  sym.mrIndex = 0;
+  sym.ipcSlot = -1;
+  flagcxWindow window = {};
+  window.isSymmetricDefault = true;
+  window.defaultBase = &sym;
+  window.userBase = data;
+  window.userSize = sizeof(data);
+
+  flagcxDevMem_t views[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(flagcxDevMemCreate(&comm, data + i, 8, &window, &views[i]),
+              flagcxSuccess);
+    using Traits = CommTraits<DefaultBackend<DefaultPlatform>>;
+    auto *w = static_cast<Traits::Window *>(views[i]->window);
+    ASSERT_NE(w, nullptr);
+    EXPECT_EQ(w->mrPeerLimits, limits);
+    EXPECT_EQ(w->mrPeerCount, 3);
+  }
+  for (auto view : views)
+    EXPECT_EQ(flagcxDevMemDestroy(&comm, view), flagcxSuccess);
+  hc.ownerComm = &comm;
+  flagcxDevMem_t raw = nullptr;
+  ASSERT_EQ(flagcxDevMemCreate(&comm, data, 8, nullptr, &raw), flagcxSuccess);
+  ASSERT_EQ(raw->mrIndex, 0);
+  EXPECT_EQ(flagcxOneSideDeregisterInternal(&hc, 0), flagcxSuccess);
+  EXPECT_EQ(flagcxOneSideDeregisterInternal(&hc, 0), flagcxInvalidUsage);
+  EXPECT_EQ(mr->devRegionLimits, limits);
+  ASSERT_EQ(flagcxDevMemDestroy(&comm, raw), flagcxSuccess);
+  EXPECT_EQ(mr->windowRefs, 1u);
+  EXPECT_TRUE(cleanupEvents.empty());
+
+  testDeviceAdaptor.deviceFree = failDeviceFreeAtCall;
+  failDeviceFreeCall = 1;
+  EXPECT_EQ(flagcxOneSideDeregisterInternal(&hc, 0), flagcxRemoteError);
+  EXPECT_EQ(mr->localMrHandle, nullptr);
+  EXPECT_EQ(mr->devRegionLimits, limits);
+  EXPECT_EQ(mr->windowRefs, 1u);
+  EXPECT_EQ(flagcxOneSideDeregisterInternal(&hc, 0), flagcxSuccess);
+  ASSERT_NE(mr, nullptr);
+  EXPECT_EQ(mr->devRegionLimits, nullptr);
+  EXPECT_EQ(mr->windowRefs, 0u);
+  EXPECT_EQ(mr->contextSendComms, contexts);
+  ASSERT_EQ(cleanupEvents.size(), 2u);
+  EXPECT_EQ(cleanupEvents[0].kind, CleanupEventKind::Deregister);
+  EXPECT_EQ(cleanupEvents[1].kind, CleanupEventKind::BufferFree);
+  ASSERT_EQ(deviceFreedPtrs.size(), 1u);
+  EXPECT_EQ(deviceFreedPtrs[0], limits);
+  freeRegistration(mr);
 }
 
 TEST_F(DefaultDevCommCleanupTest,

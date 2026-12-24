@@ -245,7 +245,10 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     int intraSize;      // Number of local ranks (bounds for ipcBasePtrs)
     uintptr_t mrBase;   // MR base VA (inter-node, orthogonal to mode)
     int mrIndex;        // MR table index (-1 if none)
+    int mrPeerCount;    // Zero for uniform Proxy limits
     void *rawPtr;       // Raw pointer fallback (for getLocalPointer)
+    // Borrowed from the data MR, indexed by WORLD rank.
+    flagcxDevObjectPtr<const size_t> mrPeerLimits;
 
     FLAGCX_HOST_DEVICE_INLINE_FUNC bool hasGdaWindow() const {
       return DefaultNetProviderPolicy<PlatformTag>::hasWindowAccess(*this);
@@ -432,6 +435,8 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       intraSize = intraSize_;
       mrBase = mrBase_;
       mrIndex = mrIndex_;
+      mrPeerCount = 0;
+      mrPeerLimits = nullptr;
 
       flagcxSymWindow_t d =
           (win && win->isSymmetricDefault) ? win->defaultBase : nullptr;
@@ -1366,13 +1371,22 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
     // Check before the first enqueue, including operations that publish
     // a separate signal or counter after the payload.
-    FLAGCX_DEVICE_INLINE_FUNC bool
-    validProxyWindow(const Window &win, size_t off, size_t bytes) const {
-      uintptr_t base = reinterpret_cast<uintptr_t>(win.getRawPtr());
-      return flagcxValidRange(off, bytes, win.viewSize) && win.mrBase &&
-             base >= win.mrBase &&
-             flagcxValidRange(off, bytes, UINTPTR_MAX - base) &&
-             flagcxProxyAddressFits(win.mrIndex, toDataOffset(win, off));
+    FLAGCX_DEVICE_INLINE_FUNC bool validProxyWindow(const Window &win,
+                                                    size_t off, size_t bytes,
+                                                    int worldRank) const {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(win.getRawPtr());
+      if (!flagcxValidRange(off, bytes, win.viewSize) || !win.mrBase ||
+          base < win.mrBase ||
+          !flagcxValidRange(off, bytes, UINTPTR_MAX - base))
+        return false;
+      const size_t offset = toDataOffset(win, off);
+      if (!flagcxProxyAddressFits(win.mrIndex, offset))
+        return false;
+      // A uniform MR covers the full local view on every rank.
+      return win.mrPeerCount == 0 ||
+             (win.mrPeerLimits && worldRank >= 0 &&
+              worldRank < win.mrPeerCount &&
+              flagcxValidRange(offset, bytes, win.mrPeerLimits[worldRank]));
     }
 
     template <typename RA>
@@ -1400,9 +1414,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
              (isSignal(ra) || isCounter(la))) ||
             uint64_t(target) >
                 flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
-            !validProxyWindow(src, srcOff, bytes) ||
-            !validProxyWindow(dst, dstOff, bytes) || bytes > UINT32_MAX ||
-            !validProxySignal(ra) ||
+            !validProxyWindow(src, srcOff, bytes, _dc.rank) ||
+            !validProxyWindow(dst, dstOff, bytes, target) ||
+            bytes > UINT32_MAX || !validProxySignal(ra) ||
             (isCounter(la) &&
              (getCounterIdx(la) < 0 || getCounterIdx(la) >= counterCount ||
               uint64_t(getCounterIdx(la)) >=
@@ -1425,19 +1439,23 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       int worldPeer = teamRankToWorld(team, peer);
       coop.sync();
       if (coop.threadRank() == 0) {
-        size_t srcDataOff = toDataOffset(src, srcOff);
-        size_t dstDataOff = toDataOffset(dst, dstOff);
-        if (canFuseSignal(ra)) {
-          enqueueFifoPutSignal(srcDataOff, dstDataOff, bytes, getSignalIdx(ra),
-                               (uint32_t)getSignalValue(ra), worldPeer,
-                               src.getMrIndex(), dst.getMrIndex());
-        } else {
-          enqueueFifoPut(srcDataOff, dstDataOff, bytes, worldPeer,
-                         src.getMrIndex(), dst.getMrIndex());
-          if (isSignal(ra)) {
-            validateCompletionValue(getSignalValue(ra));
-            enqueueFifoSignalAction(ra, worldPeer, 0);
-          }
+        // Empty payloads have no data MR handles at the host Proxy. Keep
+        // completion actions on the same FIFO, after any earlier transfers.
+        const bool fused = bytes != 0 && canFuseSignal(ra);
+        if (bytes != 0) {
+          const size_t srcDataOff = toDataOffset(src, srcOff);
+          const size_t dstDataOff = toDataOffset(dst, dstOff);
+          if (fused)
+            enqueueFifoPutSignal(srcDataOff, dstDataOff, bytes,
+                                 getSignalIdx(ra), (uint32_t)getSignalValue(ra),
+                                 worldPeer, src.getMrIndex(), dst.getMrIndex());
+          else
+            enqueueFifoPut(srcDataOff, dstDataOff, bytes, worldPeer,
+                           src.getMrIndex(), dst.getMrIndex());
+        }
+        if (!fused && isSignal(ra)) {
+          validateCompletionValue(getSignalValue(ra));
+          enqueueFifoSignalAction(ra, worldPeer, 0);
         }
         if (isCounter(la))
           enqueueFifoSignal(getCounterIdx(la), 1, 0, 1);
@@ -1454,8 +1472,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       if (!supportsGet(team, peer) || target < 0 ||
           uint64_t(target) >
               flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
-          !validProxyWindow(src, srcOff, bytes) ||
-          !validProxyWindow(dst, dstOff, bytes) || bytes > UINT32_MAX) {
+          !validProxyWindow(src, srcOff, bytes, target) ||
+          !validProxyWindow(dst, dstOff, bytes, _dc.rank) ||
+          bytes > UINT32_MAX) {
         return flagcxRejectDeviceOperation();
       }
       DefaultNetDispatch<PlatformTag>::template call<GetOp>(
@@ -1468,7 +1487,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
              size_t dstOff, size_t bytes, Coop coop) const {
       int worldPeer = teamRankToWorld(team, peer);
       coop.sync();
-      if (coop.threadRank() == 0) {
+      if (bytes != 0 && coop.threadRank() == 0) {
         size_t srcDataOff = toDataOffset(src, srcOff);
         size_t dstDataOff = toDataOffset(dst, dstOff);
         enqueueFifoGet(srcDataOff, dstDataOff, bytes, worldPeer,
@@ -1490,7 +1509,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
             uint64_t(target) >
                 flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
             !_dc.netPutValueReady || sizeof(T) != sizeof(uint64_t) ||
-            !validProxyWindow(dst, dstOff, sizeof(uint64_t)) ||
+            !validProxyWindow(dst, dstOff, sizeof(uint64_t), target) ||
             !validProxySignal(ra)))) {
         return flagcxRejectDeviceOperation();
       }
