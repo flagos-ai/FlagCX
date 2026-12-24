@@ -83,17 +83,6 @@ HETERO_ENV=(
     "FLAGCX_CLUSTER_SPLIT_LIST=$HETERO_CLUSTER_SPLIT_LIST"
     "FLAGCX_MEM_ENABLE=$HETERO_MEM_ENABLE"
 )
-# Trace the two stalled heterogeneous rings without adding another run.
-# CUDA keeps the Future-first baseline. PPU compares a normal Work.wait().
-# An explicit empty value disables tracing and restores the Future check.
-p2p_debug=${FLAGCX_TORCH_P2P_DEBUG-}
-if [[ -z ${FLAGCX_TORCH_P2P_DEBUG+x} && ${FLAGCX_CI_TORCH_LIFECYCLE:-0} == 1 ]]; then
-    case "${FLAGCX_ADAPTOR:-}" in
-        nvidia) p2p_debug=A ;;
-        ppu) p2p_debug=B ;;
-    esac
-fi
-[[ -z "$p2p_debug" ]] || HETERO_ENV+=("FLAGCX_TORCH_P2P_DEBUG=$p2p_debug")
 [[ -z "$HETERO_USE_HETERO_COMM" ]] || \
     HETERO_ENV+=("FLAGCX_USE_HETERO_COMM=$HETERO_USE_HETERO_COMM")
 [[ -z "$HETERO_VMM_ENABLE" ]] || \
@@ -130,6 +119,28 @@ run_torch_api_test homogeneous
 if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
     echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"
 else
+    # Compare bounded host waits against MUSA's Future-first ring. Keep the
+    # native traces in the existing attempt artifacts, including passing runs.
+    default_debug=
+    if [[ ${FLAGCX_CI_TORCH_LIFECYCLE:-0} == 1 && ${FLAGCX_TORCH_BACKEND:-vendor} == vendor ]]; then
+        case "${FLAGCX_ADAPTOR:-}" in
+            nvidia|ppu) default_debug=C ;;
+            musa) default_debug=A ;;
+        esac
+    fi
+    # An explicit empty mode restores the normal Future check without tracing.
+    p2p_debug=${FLAGCX_TORCH_P2P_DEBUG-$default_debug}
+    if [[ -n "$p2p_debug" ]]; then
+        HETERO_ENV+=("FLAGCX_TORCH_P2P_DEBUG=$p2p_debug")
+        if [[ -n "$default_debug" ]]; then
+            log_root=${FLAGCX_CI_LOG_DIR:-${TMPDIR:-/tmp}}
+            mkdir -p "$log_root"
+            trace_dir=$(mktemp -d "$log_root/torch-p2p-$FLAGCX_ADAPTOR.XXXXXX")
+            HETERO_ENV+=(FLAGCX_DEBUG=TRACE FLAGCX_DEBUG_SUBSYS=INIT,COLL,P2P,PROXY
+                         "FLAGCX_DEBUG_FILE=$trace_dir/worker-%p.log")
+            echo "[INFO] Heterogeneous P2P mode=$p2p_debug, native traces in $trace_dir"
+        fi
+    fi
     # Give the first torchrun time to release process-group state.
     sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
     run_torch_api_test heterogeneous "${HETERO_ENV[@]}"
