@@ -2281,7 +2281,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
                   pollEpoch ||
               std::chrono::steady_clock::now() >= deadline)
             break;
-          progress = flagcxP2pTransferProgress(&transfer, &status);
+          progress = flagcxP2pTransferRepollSingle(&transfer, &status);
         }
       }
       *madeProgress =

@@ -303,6 +303,27 @@ flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
 }
 
 flagcxResult_t
+flagcxP2pTransferRepollSingle(struct flagcxP2pTransfer *transfer,
+                              struct flagcxP2pTransferStatus *status) {
+  if (transfer == NULL || status == NULL || !transfer->initialized ||
+      transfer->items.size() != 1 ||
+      transfer->items.front().state != FLAGCX_P2P_TRANSFER_INFLIGHT ||
+      status->requested != 1 || status->inFlight != 1)
+    return flagcxInvalidArgument;
+
+  // There is nothing queued. An empty poll changes neither credits nor
+  // completion bookkeeping, so it needs no new scoreboard or group query.
+  const auto result = pollInflight(transfer);
+  if (result == flagcxSuccess && transfer->terminalResult == flagcxSuccess &&
+      transfer->items.front().state == FLAGCX_P2P_TRANSFER_INFLIGHT)
+    return flagcxSuccess;
+
+  recordTerminal(transfer, result);
+  const auto queryResult = flagcxP2pTransferQuery(transfer, status);
+  return result != flagcxSuccess ? result : queryResult;
+}
+
+flagcxResult_t
 flagcxP2pTransferProgressMany(struct flagcxP2pTransfer *const *transfers,
                               uint32_t count) {
   if (transfers == NULL && count != 0)
