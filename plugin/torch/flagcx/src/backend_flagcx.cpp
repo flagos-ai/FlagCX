@@ -1220,8 +1220,7 @@ private:
           return flagcxInvalidUsage;
         }
       }
-      // Entries outside the watchdog can have a recorded fence when launching
-      // the thread failed. Their original deadline still bounds cleanup.
+      // Bound any remaining event wait by both shutdown and Work deadlines.
       while (!state->snapshot().deviceComplete) {
         if (state->event->query()) {
           if (!state->recordDrained())
@@ -2106,11 +2105,14 @@ void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
     watchdog_->batches.splice(watchdog_->batches.end(), inflightTensorBatches_,
                               batch);
   } catch (...) {
-    // A thread-launch failure after a successful event record still has a
-    // usable drain proof. A failed record does not.
+    // A watchdog startup failure leaves a fence that shutdown can verify
+    // together with communicator health. A failed event record does not.
     workCompletion_->unsafe = true;
-    state->finish(flagcxExecutionResult::Error, std::current_exception(),
-                  !state->submitted.load());
+    const auto fence = state->submitted.load()
+                           ? flagcxExecutionState::Fence::RecordedOnRollback
+                           : flagcxExecutionState::Fence::Unspecified;
+    state->finish(flagcxExecutionResult::Error, std::current_exception(), true,
+                  fence);
     throw;
   }
   watchdog_->cv.notify_one();
