@@ -2376,7 +2376,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       } else {
         terminalResult =
             status.result != flagcxSuccess ? status.result : progress;
-        if (flagcxP2pTransferReset(&transfer) != flagcxSuccess) {
+        if (flagcxP2pTransferResetCompleted(&transfer) != flagcxSuccess) {
           xfer.net->cacheEligible = false;
           WARN("P2P shared transfer reset failed on worker");
         }
@@ -2482,10 +2482,14 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     std::vector<std::shared_ptr<void>>().swap(xfer.mrPins);
     {
       std::lock_guard<std::mutex> lock(worker->mutex);
-      const auto it =
-          std::find(worker->active.begin(), worker->active.end(), record);
-      if (it != worker->active.end())
-        worker->active.erase(it);
+      auto &active = worker->active;
+      if (!active.empty() && active.back() == record) {
+        active.pop_back();
+      } else {
+        const auto it = std::find(active.begin(), active.end(), record);
+        if (it != active.end())
+          active.erase(it);
+      }
       if (xfer.net && xfer.net->cacheEligible &&
           terminalResult == flagcxSuccess && !conn->cachedNetTransfer &&
           worker->accepting() && !conn->transfers.isDraining() &&

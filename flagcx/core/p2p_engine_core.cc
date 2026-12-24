@@ -401,7 +401,15 @@ flagcxResult_t flagcxP2pTransferReset(struct flagcxP2pTransfer *transfer) {
     return result;
   if (!status.done)
     return flagcxInProgress;
-  result = flagcxTransportRequestRelease(&transfer->request);
+  return flagcxP2pTransferResetCompleted(transfer);
+}
+
+flagcxResult_t
+flagcxP2pTransferResetCompleted(struct flagcxP2pTransfer *transfer) {
+  if (transfer == NULL || !transfer->initialized)
+    return flagcxInvalidArgument;
+  // RequestRelease independently rejects a request that is still in flight.
+  flagcxResult_t result = flagcxTransportRequestRelease(&transfer->request);
   if (result != flagcxSuccess)
     return result;
   transfer->items.clear();

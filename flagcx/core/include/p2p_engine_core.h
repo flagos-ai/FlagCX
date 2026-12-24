@@ -117,6 +117,11 @@ flagcxP2pTransferProgressMany(struct flagcxP2pTransfer *const *transfers,
 flagcxResult_t flagcxP2pTransferQuery(struct flagcxP2pTransfer *transfer,
                                       struct flagcxP2pTransferStatus *status);
 
+// The exclusive progress owner has just observed status.done. No further
+// progress or transfer reuse may intervene between that query and this call.
+flagcxResult_t
+flagcxP2pTransferResetCompleted(struct flagcxP2pTransfer *transfer);
+
 // Reset is legal only after every accepted backend request has completed.
 flagcxResult_t flagcxP2pTransferReset(struct flagcxP2pTransfer *transfer);
 
