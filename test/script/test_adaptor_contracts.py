@@ -635,10 +635,13 @@ struct flagcxInnerComm {};
 struct flagcxInnerDevComm {};
 using flagcxInnerComm_t = flagcxInnerComm *;
 using flagcxInnerDevComm_t = flagcxInnerDevComm *;
-struct flagcxDevCommRequirements {};
+struct flagcxDevCommRequirements {
+  int interSignalCount, interCounterCount;
+};
 struct flagcxComm { flagcxInnerComm_t homoComm; int nranks, localRanks, rank; };
 struct flagcxDevCommInternal {
   flagcxInnerDevComm_t devComm;
+  int signalCount, counterCount;
   int nInterPeers, teamRank, nTeamRanks;
 };
 using flagcxDevComm_t = flagcxDevCommInternal *;
@@ -666,7 +669,7 @@ int main() {
   flagcxInnerComm inner;
   flagcxComm comm{&inner, 4, 2, 3};
   flagcxDevCommInternal dev{};
-  flagcxDevCommRequirements reqs;
+  flagcxDevCommRequirements reqs{};
   createResult = flagcxSystemError;
   assert(pcclDevApiCommCreate(&comm, &reqs, sizeof(reqs), &dev) == flagcxSystemError);
   assert(dev.devComm == &owner);
@@ -681,7 +684,11 @@ int main() {
   assert(dev.devComm == nullptr && destroys == 3);
   assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxSuccess && destroys == 3);
   createResult = flagcxSuccess;
+  reqs.interSignalCount = 8;
+  reqs.interCounterCount = 3;
   assert(pcclDevApiCommCreate(&comm, &reqs, sizeof(reqs), &dev) == flagcxSuccess);
+  assert(dev.signalCount == reqs.interSignalCount);
+  assert(dev.counterCount == reqs.interCounterCount);
   assert(dev.nInterPeers == 1 && dev.teamRank == 1 && dev.nTeamRanks == 2);
   assert(pcclDevApiCommDestroy(&comm, &dev) == flagcxSuccess && destroys == 4);
 }

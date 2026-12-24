@@ -189,7 +189,7 @@ int main() {
 """)
     def test_reduce_dispatch_and_unsupported_types(self):
         start = COMMON.index("template <typename T, typename Enable = void>")
-        end = COMMON.index("FLAGCX_DEVICE_INLINE_DECORATOR void\nloadComputeTriggerMetadata", start)
+        end = COMMON.index("FLAGCX_DEVICE_INLINE_FUNC void\nloadComputeTriggerMetadata", start)
         guard = function((ROOT / "flagcx/runner/uni_runner.cc").read_text(), "ensureUniRunnerReduceTypeSupported")
         self.compile_and_run(COMMON[start:end] + "\nflagcxResult_t " + guard + r"""
 template<class T> void check(flagcxDataType_t datatype) {

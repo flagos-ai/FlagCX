@@ -18,7 +18,7 @@
  * Porting notes for this platform:
  *   - nvidia declares these kernels with a raw `__global__`; here the FlagCX
  *     decorator macro is used so the same file is a valid host TU as well
- *     (on Enflame `FLAGCX_GLOBAL_DECORATOR` is `__global__` in the device
+ *     (on Enflame `FLAGCX_GLOBAL_FUNC` is `__global__` in the device
  *     pass and expands to nothing in the g++ host pass).
  *   - `flagcxStream_t` on Enflame is `struct flagcxStream { topsStream_t
  *     base; }` (flagcx/adaptor/include/enflame_adaptor.h), so the launchers
@@ -105,7 +105,7 @@ static constexpr int kCompletionBits =
 // S1: Comm Queries (Scalar)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     results[0] = flagcxDevCommGetRank(devCommPtr);
@@ -124,7 +124,7 @@ void launchKernelCommQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // ---------------------------------------------------------------------------
 // S2: Coop Groups (Scalar) — block, tile_span, lanes in one launcher
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_block(int *results) {
+FLAGCX_GLOBAL_FUNC void kernelCoopGroupsS_block(int *results) {
   flagcxCoopBlock coop;
   int rank = coop.threadRank();
   int size = coop.size();
@@ -134,7 +134,7 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_block(int *results) {
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_thread(int *results) {
+FLAGCX_GLOBAL_FUNC void kernelCoopGroupsS_thread(int *results) {
   // CoopThread (Tile<1>) has real implementation - test it
   flagcxCoopThread thread;
   int rank = thread.threadRank();
@@ -146,7 +146,7 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_thread(int *results) {
   platform.sync();
   flagcxCoopAny any(thread);
   any.sync();
-  FLAGCX_SHARED int passed[ECCL_DEVICE_BLOCK_DIM][ECCL_DEVICE_THREAD_DIM];
+  FLAGCX_SCRATCHPAD_MEMORY int passed[ECCL_DEVICE_BLOCK_DIM][ECCL_DEVICE_THREAD_DIM];
   passed[threadIdx.x][FLAGCX_THREAD_IDX_X] =
       any.threadRank() == 0 && any.size() == 1 &&
       rank == 0 && size == 1 && mask == 1 && platform.threadRank() == rank &&
@@ -161,14 +161,14 @@ FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_thread(int *results) {
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_tileSpan(int *results) {
+FLAGCX_GLOBAL_FUNC void kernelCoopGroupsS_tileSpan(int *results) {
   // ECCL does not support tile_span - mark as skipped
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0 && threadIdx.x == 0) {
     results[2] = -1;  // skipped
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void kernelCoopGroupsS_lanes(int *results) {
+FLAGCX_GLOBAL_FUNC void kernelCoopGroupsS_lanes(int *results) {
   // ECCL does not support lanes cooperation - mark as skipped
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0 && threadIdx.x == 0) {
     results[3] = -1;  // skipped
@@ -196,7 +196,7 @@ void launchKernelCoopGroupsS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S3: Team Queries (Scalar)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
@@ -216,7 +216,7 @@ void launchKernelTeamQueriesS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S4: Local Pointer (Scalar)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr, void *rawBuff,
                     int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
@@ -242,7 +242,7 @@ void launchKernelLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
 // S5: Intra Pointer (Scalar)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                     const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                     const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -287,7 +287,7 @@ kernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelIntraPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                               const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                               const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -346,7 +346,7 @@ void launchKernelIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S8: Intra Barrier Sync (Scalar)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -409,7 +409,7 @@ void launchKernelIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S9: Two full INTRA syncs (Release + read + Acquire)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelIntraBarrierArriveWaitS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                               const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                               const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -476,7 +476,7 @@ void launchKernelIntraBarrierArriveWaitS(
 // S6: Peer Pointer (Scalar) — team-based peer memory access
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                    const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                    const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -521,7 +521,7 @@ kernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                              const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                              const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -584,7 +584,7 @@ void launchKernelPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S10: Intra AllReduce (Scalar) — composite using barriers + pointers
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                       const void FLAGCX_IR_GLOBAL_PTR *devMemPtr,
                       const void FLAGCX_IR_GLOBAL_PTR *helperMemPtr,
@@ -702,7 +702,7 @@ void launchKernelIntraAllReduceS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S1: Transport Handle — GetFromCommS
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                       int *results) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
@@ -722,7 +722,7 @@ void launchKernelNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S2: Signal/Counter Reset
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *results) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
   if (!net) {
@@ -778,7 +778,7 @@ void launchKernelNetResetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // then flushes.
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                           uint64_t *results, unsigned skew) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
@@ -853,7 +853,7 @@ void launchKernelNetWaitSignalFlushS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr
 // peers + waitSignalMeetShadow
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
   // TODO, gin not support now
   (void)devCommPtr;
@@ -870,7 +870,7 @@ void launchKernelNetWaitSignalMeetShadowS(
 // S12: Inter Barrier (stress test) — N iterations of inter barrier sync
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelInterBarrierStress(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                          int *devResults, int nIters) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
@@ -905,7 +905,7 @@ void launchKernelInterBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // FlushS
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -981,7 +981,7 @@ void launchKernelNetFlushDecoupleS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // increment
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                        const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
                        const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -1060,7 +1060,7 @@ void launchKernelNetPutSignalIncS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // peer)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                        const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
                        const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -1136,7 +1136,7 @@ void launchKernelNetPutSignalAddS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // signal inc and local counter inc
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                           const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
                           const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -1264,7 +1264,7 @@ void launchKernelNetCounterPipelineS(
 // S9: Signal (SigInc + SigAdd) — merged into a single kernel
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr) {
   int myRank = flagcxDevCommGetRank(devCommPtr);
   int nRanks = flagcxDevCommGetSize(devCommPtr);
@@ -1329,7 +1329,7 @@ void launchKernelNetSignalS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // one kernel)
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                    const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
                    size_t putValBase) {
@@ -1397,7 +1397,7 @@ void launchKernelNetPutValueS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // S8: GetS + FlushS — AlltoAll via one-sided get
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
               const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
               const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -1429,7 +1429,7 @@ void launchKernelNetGetS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 
 // ---------------------------------------------------------------------------
 // S13: WORLD sync, one verdict per block.
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                          int *result) {
   const void FLAGCX_IR_GLOBAL_PTR *net = flagcxDevNetGetFromCommS(devCommPtr, 0);
@@ -1451,7 +1451,7 @@ void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // barrier
 // ---------------------------------------------------------------------------
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelNetOneSidedAlltoAllS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                            const void FLAGCX_IR_GLOBAL_PTR *sendMemPtr,
                            const void FLAGCX_IR_GLOBAL_PTR *recvMemPtr,
@@ -1522,7 +1522,7 @@ void launchKernelNetOneSidedAlltoAllS(
 
 // Body-local helper the unified kernels use to decide whether a lane
 // participates in a given coop kind. nvidia:1405.
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 flagcxUnifiedIrTestCoopActive(flagcxDevCoopKind_t coopKind) {
   if (coopKind == FLAGCX_COOP_THREAD)
     return FLAGCX_THREAD_IDX_X == 0;
@@ -1548,7 +1548,7 @@ enum {
 //     [4*bytes, 5*bytes): BLOCK  + INTRA   (idx 4)
 //     [5*bytes, 6*bytes): BLOCK  + WORLD   (idx 5)
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -1666,7 +1666,7 @@ void launchKernelDevPutIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // Writes a scalar uint64 to a remote peer's buffer; 6 combos, one uint64 each.
 // Expected value at slot combo = (uint64_t)(proc * 100 + combo).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutValueIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                              int *result, size_t /*bytes*/) {
@@ -1763,7 +1763,7 @@ void launchKernelDevPutValueIntraWorldS(
 // S19: flagcxDevGet — INTRA + WORLD
 // 3 coop kinds × 2 teams = 6 combinations, buffer layout 6 × base size.
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
@@ -1884,7 +1884,7 @@ void launchKernelDevGetIntraWorldS(
 // all assertions pass.
 // nvidia expands the combos with the body-local S20_INTRA_COMBO macro (1849).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevSignalStandaloneIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                      int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
@@ -2007,7 +2007,7 @@ void launchKernelDevSignalStandaloneIntraWorldS(
 // 3 coop kinds × 2 teams = 6 combinations. Each rank writes sizeof(float) to
 // the peer's buffer at rankInTeam * sizeof(float) inside its combo region.
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -2128,7 +2128,7 @@ void launchKernelDevTeamResolutionIntraWorldS(
 // 1 iff all signal reads and payload checks pass.
 // nvidia expands the combos with the body-local S21_INTRA_COMBO macro (2089).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutSignalWaitIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -2243,7 +2243,7 @@ void launchKernelDevPutSignalWaitIntraWorldS(
 // verify payload.
 // nvidia expands the combos with the body-local S22_INTRA_COMBO macro (2200).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                             const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -2373,7 +2373,7 @@ enum {
 // assert ReadSignal. result[0] = 1 iff all assertions pass.
 // nvidia expands the combos with the body-local S23_INTRA_COMBO macro (2328).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutCounterIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -2540,7 +2540,7 @@ void launchKernelDevPutCounterIntraWorldS(
 // ReadSignal → verify the scalar payload. result[0] = 1 iff all pass.
 // nvidia expands the combos with the body-local S24_INTRA_COMBO macro (2492).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutValueRSigIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                  int *result, size_t /*bytes*/, unsigned skew) {
@@ -2656,7 +2656,7 @@ void launchKernelDevPutValueRSigIntraWorldS(
 // peer → waitSignalMeetShadow. result[0] = 1 iff all pass.
 // nvidia expands the combos with the body-local S25_INTRA_COMBO macro (2609).
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevSignalShadowFlushIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
@@ -2776,7 +2776,7 @@ void launchKernelDevSignalShadowFlushIntraWorldS(
 //   [4*bytes, 5*bytes): BLOCK + INTER    (idx 4)
 //   [5*bytes, 6*bytes): BLOCK + WORLD    (idx 5)
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -2894,7 +2894,7 @@ void launchKernelDevPutInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
 // 3 coop kinds × 2 teams = 6 combinations
 // Each combo writes a uint64_t value at a deterministic offset.
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutValueInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                              const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                              int *result, size_t bytes) {
@@ -3011,7 +3011,7 @@ void launchKernelDevPutValueInterWorldS(
 //   [4*bytes, 5*bytes): BLOCK + INTER    (idx 4)
 //   [5*bytes, 6*bytes): BLOCK + WORLD    (idx 5)
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *remoteMemPtr,
                         const void FLAGCX_IR_GLOBAL_PTR *localMemPtr,
@@ -3133,7 +3133,7 @@ void launchKernelDevGetInterWorldS(
 // 3 coop kinds × 2 signal variants × 2 teams = 12 combinations
 // WARP combos (4-7) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevSignalStandaloneInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
@@ -3256,7 +3256,7 @@ void launchKernelDevSignalStandaloneInterWorldS(
 // 9 combos: 3 coop kinds × 3 teams (INTER, WORLD, INTRA)
 // WARP combos (2,3,7) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevTeamResolutionInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                    const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -3407,7 +3407,7 @@ void launchKernelDevTeamResolutionInterWorldS(
 // 3 coop kinds × 2 signal variants × 2 teams = 12 combinations
 // WARP combos (4-7) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutSignalWaitInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                   const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -3535,7 +3535,7 @@ void launchKernelDevPutSignalWaitInterWorldS(
 // 3 coop kinds × 2 remote-signal variants × 2 teams = 12 combinations
 // WARP combos (4-7) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                             const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                             const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -3671,7 +3671,7 @@ void launchKernelDevPutRSigInterWorldS(
 // 3 coop kinds × 3 put variants × 2 teams = 18 combinations
 // WARP combos (6-11) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutCounterInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr,
@@ -3852,7 +3852,7 @@ void launchKernelDevPutCounterInterWorldS(
 // 3 coop kinds × 2 remote-signal variants × 2 teams = 12 combinations
 // WARP combos (4-7) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevPutValueRSigInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                  const void FLAGCX_IR_GLOBAL_PTR *dstMemPtr,
                                  int *result, size_t /*bytes*/, unsigned skew) {
@@ -3977,7 +3977,7 @@ void launchKernelDevPutValueRSigInterWorldS(
 // 3 coop kinds × 2 teams = 6 combinations
 // WARP combos (2,3) are commented out for Enflame
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelDevSignalShadowFlushInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
@@ -4096,7 +4096,7 @@ void launchKernelDevSignalShadowFlushInterWorldS(
 // ---------------------------------------------------------------------------
 // Signal test context count
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 kernelSignalTestContextCountS(const void FLAGCX_IR_GLOBAL_PTR *ptr,
                               int *result) {
   if (FLAGCX_BLOCK_IDX_X == 0 && FLAGCX_THREAD_IDX_X == 0)

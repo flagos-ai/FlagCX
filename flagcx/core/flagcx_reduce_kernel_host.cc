@@ -7,7 +7,7 @@
 FLAGCX_PARAM(ReduceFifoCapacity, "REDUCE_FIFO_CAPACITY", FLAGCX_FIFO_CAPACITY);
 FLAGCX_PARAM(IpcFifoCapacity, "IPC_FIFO_CAPACITY", FLAGCX_FIFO_CAPACITY);
 
-FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setValue(
+FLAGCX_HOST_FUNC void flagcxReduceTrigger::setValue(
     uint64_t fst, uint64_t snd, uint64_t out, size_t count, size_t nthreads,
     flagcxDataType_t datatype, flagcxRedOp_t redOp,
     flagcxReduceTriggerState state, uint64_t flagIn, uint64_t flagOut) {
@@ -33,7 +33,7 @@ FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setValue(
   memcpy(this->value, tmp, sizeof(tmp));
 }
 
-FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setGemmValue(
+FLAGCX_HOST_FUNC void flagcxReduceTrigger::setGemmValue(
     uint64_t a, uint64_t b, uint64_t c, uint32_t m, uint32_t n, uint32_t k,
     uint32_t lda, uint32_t ldb, uint32_t ldc, size_t nthreads,
     flagcxDataType_t datatype, int accumulate, uint32_t workerId,
@@ -72,7 +72,7 @@ FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setGemmValue(
   memcpy(this->value, tmp, sizeof(tmp));
 }
 
-FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setReduceWorkerValue(
+FLAGCX_HOST_FUNC void flagcxReduceTrigger::setReduceWorkerValue(
     uint64_t fst, uint64_t snd, uint64_t out, size_t count, size_t nthreads,
     flagcxDataType_t datatype, flagcxRedOp_t redOp, uint32_t workerId,
     uint32_t workerCount, uint64_t completionCounter,
@@ -101,13 +101,13 @@ FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setReduceWorkerValue(
   memcpy(this->value, tmp, sizeof(tmp));
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxReduceTrigger::pollState() {
+FLAGCX_HOST_FUNC uint64_t flagcxReduceTrigger::pollState() {
   uint64_t currVal = __atomic_load_n(&this->value[3], __ATOMIC_ACQUIRE);
   return currVal >> flagcxReduceTriggerOffState &
          flagcxTriggerMask(flagcxReduceTriggerBitsState);
 }
 
-FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setState(int state) {
+FLAGCX_HOST_FUNC void flagcxReduceTrigger::setState(int state) {
   uint64_t currVal = __atomic_load_n(&this->value[3], __ATOMIC_ACQUIRE);
   currVal &= ~(flagcxTriggerMask(flagcxReduceTriggerBitsState)
                << flagcxReduceTriggerOffState);
@@ -119,10 +119,12 @@ FLAGCX_HOST_DECORATOR void flagcxReduceTrigger::setState(int state) {
             flagcxTriggerMask(flagcxReduceTriggerBitsState));
 }
 
-FLAGCX_HOST_DECORATOR flagcxResult_t
-enqueue(void *fifoBuffer, uint64_t addr1, uint64_t addr2, uint64_t addr3,
-        size_t count, size_t nthreads, flagcxDataType_t datatype,
-        flagcxRedOp_t redop, uint64_t flagIn, uint64_t flagOut, int *ret) {
+FLAGCX_HOST_FUNC flagcxResult_t enqueue(void *fifoBuffer, uint64_t addr1,
+                                        uint64_t addr2, uint64_t addr3,
+                                        size_t count, size_t nthreads,
+                                        flagcxDataType_t datatype,
+                                        flagcxRedOp_t redop, uint64_t flagIn,
+                                        uint64_t flagOut, int *ret) {
   if (fifoBuffer == NULL || ret == NULL || static_cast<int>(datatype) < 0 ||
       static_cast<int>(datatype) >= flagcxNumTypes ||
       getFlagcxDataTypeSize(datatype) == 0 ||
@@ -170,7 +172,7 @@ enqueue(void *fifoBuffer, uint64_t addr1, uint64_t addr2, uint64_t addr3,
   return flagcxSuccess;
 }
 
-FLAGCX_HOST_DECORATOR flagcxResult_t enqueueReduceWorker(
+FLAGCX_HOST_FUNC flagcxResult_t enqueueReduceWorker(
     void *fifoBuffer, uint64_t addr1, uint64_t addr2, uint64_t addr3,
     size_t count, size_t nthreads, flagcxDataType_t datatype,
     flagcxRedOp_t redop, uint32_t workerId, uint32_t workerCount,
@@ -201,7 +203,7 @@ FLAGCX_HOST_DECORATOR flagcxResult_t enqueueReduceWorker(
   return flagcxSuccess;
 }
 
-FLAGCX_HOST_DECORATOR flagcxResult_t
+FLAGCX_HOST_FUNC flagcxResult_t
 enqueueGemm(void *fifoBuffer, uint64_t a, uint64_t b, uint64_t c, uint32_t m,
             uint32_t n, uint32_t k, uint32_t lda, uint32_t ldb, uint32_t ldc,
             size_t nthreads, flagcxDataType_t datatype, int accumulate,
@@ -285,7 +287,7 @@ flagcxResult_t flagcxFifo::flagcxRedFifoInit(size_t numTriggers) {
   return flagcxSuccess;
 }
 
-FLAGCX_HOST_DECORATOR flagcxResult_t
+FLAGCX_HOST_FUNC flagcxResult_t
 enqueueIpc(void *fifoBuffer, uint64_t srcOffsetBytes, uint64_t dstOffsetBytes,
            uint64_t bytes, uint64_t chunkSize,
            flagcxIpcBufferType srcBufferType, int peerLocalRank,

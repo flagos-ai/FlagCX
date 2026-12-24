@@ -34,11 +34,75 @@
 #include <cstddef>
 #include <cstdint>
 
-FLAGCX_HOST_DEVICE_INLINE constexpr bool
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
 flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
   return mode == flagcxDevNetResourceSharingDevice ||
          mode == flagcxDevNetResourceSharingBlock ||
          mode == flagcxDevNetResourceSharingThread;
+}
+
+// CCE and MUSA define their trap as unreachable. Invalid input is
+// reachable, so callers must explicitly return on these targets.
+static FLAGCX_HOST_DEVICE_INLINE_FUNC void flagcxRejectDeviceOperation() {
+#if FLAGCX_CHECK_DEVICE_CC && !defined(__CCE_IS_AICORE__) &&                   \
+    !defined(USE_MUSA_ADAPTOR)
+  FLAGCX_DEVICE_TRAP();
+#endif
+}
+
+// By-value handles use ordinary pointers on Ascend (including the host
+// constructor and IR context array). XPU requires 64-bit AS1 pointers in
+// both passes even though a generic device pointer is only 32 bits.
+template <typename T>
+#if defined(USE_KUNLUNXIN_ADAPTOR)
+using flagcxDevObjectPtr = FLAGCX_DEVICE_GLOBAL_PTR T *;
+#else
+using flagcxDevObjectPtr = T *;
+#endif
+
+// Window queries must validate the request before indexing a peer table.
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+flagcxValidAccessIntent(flagcxDeviceMemoryAccessIntent_t intent) {
+  return intent == flagcxDeviceMemoryAccessIntentReadOnly ||
+         intent == flagcxDeviceMemoryAccessIntentWriteOnly ||
+         intent == flagcxDeviceMemoryAccessIntentReadWrite;
+}
+
+template <typename Team>
+FLAGCX_HOST_DEVICE_INLINE_FUNC bool flagcxValidTeamPeer(const Team &team,
+                                                        int peer) {
+  return team.stride != 0 && team.rank >= 0 && team.rank < team.nRanks &&
+         peer >= 0 && peer < team.nRanks;
+}
+
+// Translate relative to the caller's rank in the destination namespace.
+// A world peer can be outside the local mapping even for a valid team.
+template <typename Team>
+FLAGCX_HOST_DEVICE_INLINE_FUNC int
+flagcxResolvePeer(const Team &team, int peer, int rank, int size = INT32_MAX) {
+  if (!flagcxValidTeamPeer(team, peer) || rank < 0 || rank >= size)
+    return -1;
+  int64_t index = int64_t(rank) + int64_t(peer - team.rank) * team.stride;
+  return index >= 0 && index < size ? static_cast<int>(index) : -1;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+flagcxValidRange(uint64_t offset, uint64_t bytes, uint64_t limit) {
+  return offset <= limit && bytes <= limit - offset;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+flagcxValidViewRange(size_t offset, size_t bytes, size_t viewOffset,
+                     size_t viewSize) {
+  return flagcxValidRange(offset, bytes, viewSize) &&
+         flagcxValidRange(offset, bytes, SIZE_MAX - viewOffset);
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC void *flagcxOffsetPointer(void *base,
+                                                                size_t offset) {
+  if (!base || offset > UINTPTR_MAX - reinterpret_cast<uintptr_t>(base))
+    return nullptr;
+  return static_cast<char *>(base) + offset;
 }
 
 // Primary template — each backend provides a specialization.  Unified IR uses
@@ -128,24 +192,24 @@ enum class flagcxDevNetFenceLevel : uint32_t {
   Get = 1u << 1,
 };
 
-FLAGCX_HOST_DEVICE_INLINE constexpr flagcxDevNetFenceLevel
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxDevNetFenceLevel
 operator|(flagcxDevNetFenceLevel a, flagcxDevNetFenceLevel b) {
   return static_cast<flagcxDevNetFenceLevel>(static_cast<uint32_t>(a) |
                                              static_cast<uint32_t>(b));
 }
 
-FLAGCX_HOST_DEVICE_INLINE constexpr flagcxDevNetFenceLevel
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxDevNetFenceLevel
 operator&(flagcxDevNetFenceLevel a, flagcxDevNetFenceLevel b) {
   return static_cast<flagcxDevNetFenceLevel>(static_cast<uint32_t>(a) &
                                              static_cast<uint32_t>(b));
 }
 
-FLAGCX_HOST_DEVICE_INLINE constexpr bool
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
 flagcxDevNetFenceHas(flagcxDevNetFenceLevel fence, flagcxDevNetFenceLevel bit) {
   return static_cast<uint32_t>(fence & bit) != 0;
 }
 
-FLAGCX_HOST_DEVICE_INLINE constexpr bool
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
 flagcxDevNetFenceValid(flagcxDevNetFenceLevel fence) {
   return (static_cast<uint32_t>(fence) & ~uint32_t(3)) == 0;
 }

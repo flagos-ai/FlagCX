@@ -60,38 +60,38 @@ static_assert(coopLayout<flagcxCoopThread, Traits::CoopThread>(1, 1) &&
 #endif
 
 struct Sum {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a + b;
   }
 };
 
 struct Maximum {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a > b ? a : b;
   }
 };
 
 // Order matters: a left fold of {1, 3, 6} yields 136.
 struct OrderedReduce {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a * 10 + b;
   }
 };
 
 // External groups exercise mask selection without depending on internal traits.
 struct NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
+  FLAGCX_DEVICE_INLINE_FUNC int size() const { return 3; }
 };
 struct CurrentMask : NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     return 0x25;
   }
 };
 #ifdef COMPILE_KERNEL
 // Regression only: a base type cannot guarantee the layout of another group.
 struct SparseWarp : flagcxCoopWarp {
-  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC int size() const { return 3; }
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     return 0x25;
   }
 };
@@ -100,25 +100,25 @@ static_assert(PlatformTileWidth<flagcxCoopWarp>::value == 32 &&
               "Only an exact Warp may use the full-warp mask");
 #endif
 struct LegacyMask : NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
     return 0x25;
   }
 };
 struct BothMasks : CurrentMask {
   bool *usedLegacy;
   int *reads;
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     ++*reads;
     return CurrentMask::laneMask();
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
     *usedLegacy = true;
     return 0x25;
   }
 };
 
 template <int N>
-FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
+FLAGCX_DEVICE_INLINE_FUNC bool checkTileOps(uint32_t lane) {
   Traits::CoopTile<N> tile;
   const uint32_t first = lane / N * N, last = first + N - 1;
   const int root = N <= 2 ? N - 1 : (N == 32 ? 3 : 2);
@@ -138,7 +138,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
 }
 
 // The caller selects members independently of the group's reported rank.
-FLAGCX_DEVICE_INLINE_DECORATOR bool checkSparseOps(Traits::CoopLanes lanes,
+FLAGCX_DEVICE_INLINE_FUNC bool checkSparseOps(Traits::CoopLanes lanes,
                                                    uint32_t lane, int last) {
   const int count = last == 5 ? 3 : 2;
   const int rank = lane == 0 ? 0 : (lane == 2 ? 1 : count - 1);
@@ -189,13 +189,13 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool checkSparseOps(Traits::CoopLanes lanes,
 
 // Test-side preflight. Only complete groups may enter a collective. The
 // production width check alone accepts empty masks and missing members.
-FLAGCX_DEVICE_INLINE_DECORATOR bool canParticipate(flagcxLaneMask_t declared,
+FLAGCX_DEVICE_INLINE_FUNC bool canParticipate(flagcxLaneMask_t declared,
                                                    flagcxLaneMask_t present,
                                                    int caller) {
   return declared == present && (declared & (flagcxLaneMask_t{1} << caller));
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool checkParticipation(int lane) {
+FLAGCX_DEVICE_INLINE_FUNC bool checkParticipation(int lane) {
   Traits::CoopLanes empty(0), sparse(0x25);
   Traits::CoopTile<8> tile;
   const uint32_t partialTile = 0x7fu << (lane / 8 * 8);
@@ -221,14 +221,14 @@ enum class RejectGroup {
 };
 
 template <class Group>
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t unsupportedExchange(Group group,
+FLAGCX_DEVICE_INLINE_FUNC uint32_t unsupportedExchange(Group group,
                                                             bool reduce) {
   return reduce ? Ops::reduce(group, 1u, Sum{}) : Ops::broadcast(group, 1u, 0);
 }
 
 // All 32 lanes participate. The successful launch checks the same kernel
 // before each isolated trap, so setup or launch errors cannot pass a case.
-FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
+FLAGCX_GLOBAL_FUNC void rejectCoop(RejectGroup test, bool reduce,
                                         bool control, uint32_t *output) {
   const uint32_t lane = threadIdx.x;
   Traits::CoopWarp warp;
@@ -268,7 +268,7 @@ FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
 }
 
 template <int N>
-FLAGCX_DEVICE_INLINE_DECORATOR bool coopTileContract(uint32_t *scratch,
+FLAGCX_DEVICE_INLINE_FUNC bool coopTileContract(uint32_t *scratch,
                                                      int tid) {
   Traits::CoopTile<N> group;
   Traits::CoopAny original(group), copied(original), assigned;
@@ -284,7 +284,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool coopTileContract(uint32_t *scratch,
 // Instantiate every native HGGC atomic operation for both protocol widths
 // and all four scopes, including CAS success and failure semantics.
 template <typename T, flagcxDeviceScope_t Scope>
-FLAGCX_DEVICE_DECORATOR bool atomicContract(T *word) {
+FLAGCX_DEVICE_FUNC bool atomicContract(T *word) {
   Atomic::store<T, Scope>(word, T{4}, flagcxDeviceMemoryOrderRelease);
   bool ok =
       Atomic::load<T, Scope>(word, flagcxDeviceMemoryOrderAcquire) == T{4};
@@ -313,7 +313,7 @@ FLAGCX_DEVICE_DECORATOR bool atomicContract(T *word) {
          Atomic::load<T, Scope>(word, flagcxDeviceMemoryOrderAcquire) == T{15};
 }
 
-FLAGCX_GLOBAL_DECORATOR void testPpuTraits(uint32_t *result, uint32_t *word32,
+FLAGCX_GLOBAL_FUNC void testPpuTraits(uint32_t *result, uint32_t *word32,
                                            uint64_t *word64) {
   const int tid = threadIdx.x;
   const int lane = Traits::Intrin::lane();
@@ -321,7 +321,7 @@ FLAGCX_GLOBAL_DECORATOR void testPpuTraits(uint32_t *result, uint32_t *word32,
   Traits::CoopWarp warp;
   Traits::CoopTile<8> tile;
   Traits::CoopThread thread;
-  FLAGCX_SHARED_DECORATOR uint32_t scratch[128];
+  FLAGCX_SCRATCHPAD_MEMORY uint32_t scratch[128];
   bool ok = lane == (tid % 32) && block.threadRank() == tid &&
             block.size() == 128 && warp.threadRank() == lane &&
             warp.size() == 32;
@@ -413,7 +413,7 @@ FLAGCX_GLOBAL_DECORATOR void testPpuTraits(uint32_t *result, uint32_t *word32,
 
   // IR objects can be copied through opaque storage. Queries must describe
   // the calling thread even when thread 0 constructed the stored group.
-  FLAGCX_SHARED_DECORATOR uint64_t coopStorage[3];
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t coopStorage[3];
   if (tid == 0) {
     Traits::CoopAny source(block);
     const unsigned char *srcBytes = (const unsigned char *)&source;
@@ -458,7 +458,7 @@ FLAGCX_GLOBAL_DECORATOR void testPpuTraits(uint32_t *result, uint32_t *word32,
   ok &= Atomic::load(word64, flagcxDeviceMemoryOrderAcquire) == 128;
 
   // Exercise aligned, unaligned and non-word-sized cooperative copies.
-  FLAGCX_SHARED_DECORATOR unsigned char src[67], dst[67];
+  FLAGCX_SCRATCHPAD_MEMORY unsigned char src[67], dst[67];
   for (int i = tid; i < 67; i += 128)
     src[i] = static_cast<unsigned char>(i + 1);
   block.sync();
@@ -489,7 +489,7 @@ FLAGCX_GLOBAL_DECORATOR void testPpuTraits(uint32_t *result, uint32_t *word32,
 enum class PpuAtomicCase { Load, Store, Add, Sub, Cas, Exchange, Max, Or, And };
 
 template <typename T>
-FLAGCX_GLOBAL_DECORATOR void testPpuAtomicCase(T *word, uint32_t *result,
+FLAGCX_GLOBAL_FUNC void testPpuAtomicCase(T *word, uint32_t *result,
                                                PpuAtomicCase operation) {
   Atomic::store(word, T{5}, flagcxDeviceMemoryOrderRelease);
   bool ok = true;

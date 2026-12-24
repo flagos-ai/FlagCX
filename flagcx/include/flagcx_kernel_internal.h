@@ -61,44 +61,46 @@ flagcxResult_t resolveUniRunnerStaticExecutorResidencyBudget(
     size_t activeBlocksPerSm, size_t maxThreadsPerBlock, size_t nthreads,
     size_t *maxExecutorBlocks);
 
-FLAGCX_HOST_DECORATOR flagcxResult_t dequeue(void *fifoBuffer,
-                                             flagcxDeviceTrigger_t trigger);
-FLAGCX_HOST_DECORATOR flagcxResult_t
-enqueue(void *fifoBuffer, uint64_t addr1, uint64_t addr2, uint64_t addr3,
-        size_t count, size_t nthreads, flagcxDataType_t datatype,
-        flagcxRedOp_t redop, uint64_t flagIn, uint64_t flagOut, int *idx);
-FLAGCX_HOST_DECORATOR flagcxResult_t enqueueReduceWorker(
+FLAGCX_HOST_FUNC flagcxResult_t dequeue(void *fifoBuffer,
+                                        flagcxDeviceTrigger_t trigger);
+FLAGCX_HOST_FUNC flagcxResult_t enqueue(void *fifoBuffer, uint64_t addr1,
+                                        uint64_t addr2, uint64_t addr3,
+                                        size_t count, size_t nthreads,
+                                        flagcxDataType_t datatype,
+                                        flagcxRedOp_t redop, uint64_t flagIn,
+                                        uint64_t flagOut, int *idx);
+FLAGCX_HOST_FUNC flagcxResult_t enqueueReduceWorker(
     void *fifoBuffer, uint64_t addr1, uint64_t addr2, uint64_t addr3,
     size_t count, size_t nthreads, flagcxDataType_t datatype,
     flagcxRedOp_t redop, uint32_t workerId, uint32_t workerCount,
     uint64_t completionCounter, uint64_t flagIn, uint64_t flagOut, int *idx);
-FLAGCX_HOST_DECORATOR flagcxResult_t
+FLAGCX_HOST_FUNC flagcxResult_t
 enqueueGemm(void *fifoBuffer, uint64_t a, uint64_t b, uint64_t c, uint32_t m,
             uint32_t n, uint32_t k, uint32_t lda, uint32_t ldb, uint32_t ldc,
             size_t nthreads, flagcxDataType_t datatype, int accumulate,
             uint32_t workerId, uint32_t workerCount, uint64_t completionCounter,
             uint64_t flagIn, uint64_t flagOut, int *idx);
-FLAGCX_HOST_DECORATOR flagcxResult_t
+FLAGCX_HOST_FUNC flagcxResult_t
 enqueueIpc(void *fifoBuffer, uint64_t srcOffsetBytes, uint64_t dstOffsetBytes,
            uint64_t bytes, uint64_t chunkSize,
            flagcxIpcBufferType srcBufferType, int peerLocalRank,
            uint32_t readySlot, uint64_t epoch, uint32_t parentFlagsOffset,
            uint32_t numParentFlags, uint64_t flagOut, int *idx);
 #ifdef COMPILE_KERNEL
-FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t dequeue(volatile uint64_t *buffer,
-                                                      int *idx);
+FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t dequeue(volatile uint64_t *buffer,
+                                                 int *idx);
 
 struct flagcxDevMem;
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxCollectiveKernel(void *redFifoBuffer, void *ipcFifoBuffer,
                        flagcxDevMem inputMem, flagcxDevMem outputMem,
                        flagcxDevMem readyMem, const uint64_t *ipcParentFlags,
                        int nRedBlocks, int nIpcBlocks, uint64_t avgDivisor);
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxStaticReduceKernel(flagcxReduceTrigger *triggers, uint64_t numTriggers,
                          const uint64_t *abortFlag, uint64_t avgDivisor,
                          uint64_t numNetTriggers, uint64_t numNetBlocks);
-FLAGCX_GLOBAL_DECORATOR void flagcxStaticCollectiveKernel(
+FLAGCX_GLOBAL_FUNC void flagcxStaticCollectiveKernel(
     flagcxReduceTrigger *redTriggers, uint64_t numRedTriggers,
     flagcxIpcTrigger *ipcTriggers, uint64_t numIpcTriggers,
     flagcxDevMem inputMem, flagcxDevMem outputMem, flagcxDevMem readyMem,
@@ -106,10 +108,10 @@ FLAGCX_GLOBAL_DECORATOR void flagcxStaticCollectiveKernel(
     uint64_t numRedBlocks, uint64_t numIpcBlocks, uint64_t *blocksDone,
     const uint64_t *abortFlag, flagcxStaticIpcControl ipcControl,
     uint64_t avgDivisor);
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxStaticIpcRecoveryKernel(flagcxDevMem readyMem,
                               flagcxStaticIpcControl ipcControl);
-FLAGCX_GLOBAL_DECORATOR void flagcxStaticRingDagKernel(
+FLAGCX_GLOBAL_FUNC void flagcxStaticRingDagKernel(
     flagcxRingLaneDesc *lanes, uint64_t numLanes,
     flagcxRingStepTrigger *triggers, uint64_t numTriggers,
     const void *inputBase, void *outputBase, flagcxDevMem scratchMem,

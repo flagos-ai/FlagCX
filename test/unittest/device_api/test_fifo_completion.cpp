@@ -9,6 +9,13 @@ struct PlatformCompletionWord<DefaultPlatform> {
   using type = uint32_t;
 };
 #endif
+// Model the physical thread index used by the shared-memory fallback.
+static thread_local int testThread = 0;
+#undef FLAGCX_THREAD_IDX_X
+#define FLAGCX_THREAD_IDX_X testThread
+#undef FLAGCX_BLOCK_DIM_X
+#define FLAGCX_BLOCK_DIM_X 128
+#define FLAGCX_SCRATCHPAD_MEMORY static
 #include "device_api/completion_word.h"
 #include "device_api/flagcx_device_internal.h"
 #include "kernel_proxy_completion.h"
@@ -16,9 +23,11 @@ struct PlatformCompletionWord<DefaultPlatform> {
 #include <cassert>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
@@ -45,6 +54,43 @@ struct PostedSignal {
 } postedSignal;
 
 static constexpr int FLAGCX_RMA_PUT_SIGNAL = 1;
+static constexpr int FLAGCX_RMA_PUT_VALUE = 2;
+
+// Run the real staging copy and iput call with a single mocked MR.
+static uint64_t targetWords[3];
+static int valuePosts;
+static flagcxResult_t postValue(int peer, int dstMrIdx, size_t dstOff,
+                                uint64_t putValue) {
+  uint64_t stagingWord = 0;
+  uintptr_t base = reinterpret_cast<uintptr_t>(&stagingWord);
+  struct Handle {
+    uintptr_t *baseVas;
+  } registration{&base};
+  auto *stagingH = &registration;
+  struct Mesh {
+    int rank;
+    void *oneSideHandles[1];
+  } mesh{0, {targetWords}};
+  auto *comm = &mesh;
+  struct MockNet {
+    flagcxResult_t iput(void *, size_t src, size_t dst, size_t bytes, int rank,
+                        int peer, void **from, void **to, void **) {
+      assert(peer == 1 && rank == 0 && src == 0 && dst == 8 && bytes == 8);
+      auto *mr = reinterpret_cast<Handle *>(from);
+      std::memcpy(reinterpret_cast<char *>(to) + dst,
+                  reinterpret_cast<char *>(mr->baseVas[rank]) + src, bytes);
+      ++valuePosts;
+      return flagcxSuccess;
+    }
+  } adaptor;
+  auto *net = &adaptor;
+  assert(dstMrIdx == 0);
+  void *sendComm = nullptr, *request = nullptr;
+  size_t stagingOffset = 0;
+  flagcxResult_t res;
+#include "put_value_post.inc"
+  return res;
+}
 static flagcxResult_t flagcxKernelProxyValidatePeer(flagcxHeteroComm *, int,
                                                     int) {
   return flagcxSuccess;
@@ -53,7 +99,11 @@ static flagcxResult_t
 flagcxKernelProxyPost(void *, flagcxHeteroComm *, int *, int peer, int op,
                       int context, size_t src, size_t dst, size_t bytes,
                       int srcMr, int dstMr, uint64_t signalOffset,
-                      uint64_t value, uint64_t, bool *posted) {
+                      uint64_t value, uint64_t putValue, bool *posted) {
+  if (op == FLAGCX_RMA_PUT_VALUE) {
+    *posted = true;
+    return postValue(peer, dstMr, dst, putValue);
+  }
   assert(op == FLAGCX_RMA_PUT_SIGNAL);
   postedSignal.peer = peer;
   postedSignal.context = context;
@@ -214,6 +264,60 @@ void testWireAndContextIsolation() {
   assert(postedSignal.signalOffset == 4620 * 8);
 }
 
+void testEmptyProxyTransfers() {
+  Fixture f(2);
+  f.fifo.resize(flagcxFifoIdxData + 3 * 8);
+  f.fifo[flagcxFifoIdxCapacity] = 8;
+  f.comm.fifoBuffers[0] = f.fifo.data();
+  f.comm.nRanks = 2;
+  API::Net net(f.comm, 0);
+  API::Window win{};
+  win.mrBase = reinterpret_cast<uintptr_t>(&win);
+  win.rawPtr = &win;
+  win.mrIndex = 0;
+  API::Team team{2, 0, 1};
+  API::CoopThread coop{};
+  flagcxDevNet_None none{};
+  auto submit = [&](size_t bytes, flagcxDevNet_SignalAdd signal) {
+    net.proxyPut(team, 1, win, 0, win, 0, bytes, signal,
+                 flagcxDevNet_CounterInc{0}, coop, none,
+                 flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  };
+  assert(net.enqueueFifoPut(0, 0, 8, 1, 0, 0) == flagcxSuccess);
+  submit(0, {1, 1});
+  submit(0, {1, 65536});
+  net.proxyGet(team, 1, win, 0, win, 0, 0, coop);
+  net.proxyGet(team, 1, win, 0, win, 0, 8, coop);
+  assert(f.fifo[flagcxFifoIdxProduced] == 6);
+  auto next = [&] {
+    flagcxDeviceTrigger trigger{};
+    assert(dequeue(f.fifo.data(), &trigger) == flagcxSuccess);
+    flagcxFifoReleaseConsumed(f.fifo.data());
+    ++f.fifo[flagcxFifoIdxCompleted];
+    return trigger;
+  };
+  uint64_t counter = 0;
+  flagcxDevCommInternal dc{};
+  dc.contextCount = 1;
+  dc.signalCount = dc.counterCount = 2;
+  dc.counterBuffer = &counter;
+  assert(next().getPrim() == flagcxDevicePrimPut);
+  for (uint64_t value : {1u, 65536u}) {
+    auto signal = next();
+    assert(signal.getPrim() == uint64_t(value == 1
+                                            ? flagcxDevicePrimSignal
+                                            : flagcxDevicePrimSignalValue));
+    assert(consume(signal, &dc, 0) == flagcxSuccess);
+    assert(postedSignal.posted && postedSignal.peer == 1 &&
+           postedSignal.signalOffset == 8 && postedSignal.value == value);
+    assert(consume(next(), &dc, 0) == flagcxSuccess && !postedSignal.posted);
+  }
+  assert(counter == 2);
+  auto get = next();
+  assert(get.getPrim() == flagcxDevicePrimGet && get.getSize() == 8);
+  net.proxyFlush(coop, flagcxDeviceMemoryOrderRelaxed);
+}
+
 void testTransfersAndUnchangedPrimitives() {
   Fixture f;
   API::Net net(f.comm, 35);
@@ -272,6 +376,31 @@ void testTransfersAndUnchangedPrimitives() {
   auto term = f.take();
   assert(term.getTotalCoops() == 36);
   assert(flagcxKernelProxyValidateFormat(term) == flagcxSuccess);
+}
+
+void testPutValueWidth() {
+  Fixture f(0);
+  f.comm.nRanks = 2;
+  f.comm.netOneSidedReady = f.comm.netPutValueReady = 1;
+  API::Net net(f.comm, 0);
+  API::Window view{};
+  view.rawPtr = targetWords + 1;
+  view.viewSize = sizeof(uint64_t);
+  view.mrBase = reinterpret_cast<uintptr_t>(targetWords);
+  view.mrIndex = 0;
+  targetWords[0] = 11;
+  targetWords[1] = 22;
+  targetWords[2] = 33;
+  const API::Team world{2, 0, 1};
+  const auto none = flagcxDevNet_None{};
+  net.putValue(world, 1, view, 0, UINT64_MAX, none, API::CoopThread{}, none,
+               flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  assert(f.fifo[flagcxFifoIdxProduced] == 1);
+  flagcxDevCommInternal dc{};
+  dc.contextCount = 1;
+  assert(consume(f.take(), &dc, 0) == flagcxSuccess);
+  assert(valuePosts == 1 && targetWords[0] == 11 &&
+         targetWords[1] == UINT64_MAX && targetWords[2] == 33);
 }
 
 void testCapacityAndRejections() {
@@ -364,6 +493,7 @@ struct ThreadPlatform {};
 template <>
 struct PlatformTraits<ThreadPlatform> : PlatformTraits<DefaultPlatform> {
   struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static constexpr int simtWidth = 64;
     static void spinBackoff(int) { std::this_thread::yield(); }
   };
 };
@@ -371,6 +501,187 @@ template <>
 struct PlatformCompletionWord<ThreadPlatform>
     : PlatformCompletionWord<DefaultPlatform> {};
 using ThreadApi = CommTraits<DefaultBackend<ThreadPlatform>>;
+
+// A reusable barrier for two disjoint groups in a single simulated block.
+struct Rendezvous {
+  std::mutex mutex;
+  std::condition_variable cv;
+  int arrived = 0, generation = 0;
+  void sync(int count) {
+    std::unique_lock<std::mutex> lock(mutex);
+    int round = generation;
+    if (++arrived == count) {
+      arrived = 0;
+      ++generation;
+      cv.notify_all();
+    } else {
+      cv.wait(lock, [&] { return generation != round; });
+    }
+  }
+};
+
+struct TestGroup {
+  Rendezvous *barrier;
+  int rank, count;
+  int threadRank() const { return rank; }
+  int size() const { return count; }
+  void sync() { barrier->sync(count); }
+};
+// Iluvatar exposes a full wave mask even for a multi-wave CoopBlock.
+struct MultiWaveBlock {
+  Rendezvous *barrier;
+  flagcxLaneMask_t laneMask() const { return ~flagcxLaneMask_t{0}; }
+  int threadRank() const { return testThread; }
+  int size() const { return FLAGCX_BLOCK_DIM_X; }
+  void sync() { barrier->sync(size()); }
+};
+
+struct SparseGroup {
+  Rendezvous *barrier;
+  flagcxLaneMask_t laneMask() const { return (testThread & 1) ? 0xaa : 0x55; }
+  int threadRank() const { return testThread / 2; }
+  int size() const { return 4; }
+  void sync() { barrier->sync(size()); }
+};
+
+template <class Coop>
+void checkTwoSided(Coop coop, const ThreadApi::Net &net,
+                   ThreadApi::Window window, flagcxResult_t expected) {
+  assert(net.send(coop, window, 0, 1, flagcxUint8, 1) == expected);
+  assert(net.recv(coop, window, 0, 1, flagcxUint8, 1) == expected);
+  assert(net.term(coop) == expected);
+  assert(net.wait(coop) == expected);
+  assert(net.send(coop, window, 1, 1, flagcxUint8, 1) == flagcxInvalidArgument);
+}
+
+void testMultiWaveBlock() {
+  Fixture f;
+  ThreadApi::Comm dc{};
+  dc.nRanks = 2;
+  dc.contextCount = 1;
+  dc.fifoBuffers[0] = f.fifo.data();
+  f.fifo[flagcxFifoIdxTerminalStatus] = flagcxRemoteError;
+  f.fifo[flagcxFifoIdxProducerState] =
+      flagcxFifoProducerClosedMask<ThreadApi::CompletionWord>();
+  ThreadApi::Net net(dc, 0);
+  ThreadApi::Window w{};
+  w.rawPtr = targetWords;
+  w.viewSize = 1;
+  Rendezvous barrier;
+  std::vector<std::thread> workers;
+  for (int tid = 0; tid < FLAGCX_BLOCK_DIM_X; ++tid) {
+    workers.emplace_back([&, tid] {
+      testThread = tid;
+      MultiWaveBlock block{&barrier};
+      checkTwoSided(block, net, w, flagcxRemoteError);
+      checkTwoSided(PlatformCoop(block), net, w, flagcxRemoteError);
+    });
+  }
+  for (auto &thread : workers)
+    thread.join();
+  assert(f.fifo[flagcxFifoIdxProduced] == 0);
+}
+
+void testTwoSidedGroups() {
+  for (int mode = 0; mode < 4; ++mode) {
+    uint64_t queues[2][flagcxFifoIdxData + 3 * 3] = {};
+    Rendezvous groups[2];
+    for (int i = 0; i < 2; ++i) {
+      queues[i][flagcxFifoIdxCapacity] = 3;
+      queues[i][flagcxFifoIdxTerminalStatus] =
+          i ? flagcxRemoteError : flagcxSystemError;
+      queues[i][flagcxFifoIdxProducerState] =
+          flagcxFifoProducerClosedMask<ThreadApi::CompletionWord>();
+    }
+    std::vector<std::thread> workers;
+    for (int tid = 0; tid < 8; ++tid) {
+      workers.emplace_back([&, tid] {
+        testThread = tid;
+        const int id = mode == 0 ? 0 : mode == 1 ? tid / 4 : tid % 2;
+        ThreadApi::Comm comm{};
+        comm.nRanks = 2;
+        comm.contextCount = 1;
+        comm.fifoBuffers[0] = queues[id];
+        ThreadApi::Net net(comm, 0);
+        ThreadApi::Window w{};
+        w.rawPtr = targetWords;
+        w.viewSize = 1;
+        auto error = id ? flagcxRemoteError : flagcxSystemError;
+        if (mode < 2) {
+          int width = mode ? 4 : 8;
+          TestGroup group{&groups[id], tid % width, width};
+          checkTwoSided(group, net, w, error);
+          group.sync();
+          if (group.threadRank() == 0) {
+            queues[id][flagcxFifoIdxTerminalStatus] = 0;
+            queues[id][flagcxFifoIdxProducerState] = 0;
+          }
+          group.sync();
+          assert(net.send(group, w, 0, 1, flagcxUint8, 1) == flagcxSuccess);
+          assert(net.recv(group, w, 0, 1, flagcxUint8, 1) == flagcxSuccess);
+          assert(net.term(group) == flagcxSuccess);
+        } else {
+          SparseGroup group{&groups[id]};
+          if (mode == 2)
+            checkTwoSided(group, net, w, error);
+          else
+            checkTwoSided(PlatformCoop(group), net, w, error);
+        }
+      });
+    }
+    for (auto &thread : workers)
+      thread.join();
+    for (int i = 0; i < 2; ++i) {
+      assert(queues[i][flagcxFifoIdxProduced] ==
+             ((mode == 0 && i == 0) || mode == 1 ? 3u : 0u));
+    }
+  }
+}
+
+// Force a terminal transition between the last terminal check and the
+// completion load, or after a producer has already reserved a sequence.
+static uint64_t *failedQueue;
+static bool failOnCompletion;
+struct FailingPlatform {};
+template <>
+struct PlatformTraits<FailingPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Atomic : PlatformTraits<DefaultPlatform>::Atomic {
+    template <typename T>
+    static T load(T *ptr, flagcxDeviceMemoryOrder_t order) {
+      const auto index =
+          failOnCompletion ? flagcxFifoIdxCompleted : flagcxFifoIdxConsumed;
+      if (static_cast<void *>(ptr) == failedQueue + index) {
+        failedQueue[flagcxFifoIdxTerminalStatus] = flagcxRemoteError;
+        if (failOnCompletion)
+          failedQueue[flagcxFifoIdxCompleted] =
+              failedQueue[flagcxFifoIdxProduced];
+      }
+      return PlatformTraits<DefaultPlatform>::Atomic::load(ptr, order);
+    }
+  };
+};
+template <>
+struct PlatformCompletionWord<FailingPlatform>
+    : PlatformCompletionWord<DefaultPlatform> {};
+
+void testTwoSidedTerminal() {
+  using A = CommTraits<DefaultBackend<FailingPlatform>>;
+  uint64_t fifo[flagcxFifoIdxData + 3] = {};
+  failedQueue = fifo;
+  fifo[flagcxFifoIdxCapacity] = 1;
+  A::Comm dc{};
+  dc.contextCount = 1;
+  dc.fifoBuffers[0] = fifo;
+  A::Net net(dc, 0);
+  failOnCompletion = false;
+  assert(net.term(A::CoopThread{}) == flagcxRemoteError);
+  assert(fifo[flagcxFifoIdxProduced] == 1 && !fifo[flagcxFifoIdxProducerState]);
+  assert(!fifo[flagcxFifoIdxData + 2]);
+  fifo[flagcxFifoIdxTerminalStatus] = 0;
+  failOnCompletion = true;
+  assert(net.wait(A::CoopThread{}) == flagcxRemoteError);
+  assert(fifo[flagcxFifoIdxCompleted] == 1);
+}
 
 // Four ranks model two nodes with two rails. Only the transport is simulated:
 // the Default barriers publish real FIFO requests and wait on real signal and
@@ -478,8 +789,13 @@ int main() {
   static_assert(sizeof(flagcxDeviceTrigger) == 24,
                 "FIFO entry must stay 24 bytes");
   testWireAndContextIsolation();
+  testEmptyProxyTransfers();
   testTransfersAndUnchangedPrimitives();
+  testPutValueWidth();
   testCapacityAndRejections();
+  testTwoSidedTerminal();
+  testTwoSidedGroups();
+  testMultiWaveBlock();
   testProxyBarriers();
   std::printf("FIFO v1: 24-bit IDs, 36 contexts, bounds/isolation, %zu-bit "
               "controls and 2x2 barriers PASS\n",

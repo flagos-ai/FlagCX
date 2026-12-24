@@ -28,8 +28,8 @@ template <flagcxDeviceMemorySpace_t Src, flagcxDeviceMemorySpace_t Dst>
 struct AsyncCopy;
 template <>
 struct AsyncCopy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad> {
-  static FLAGCX_DEVICE_INLINE_DECORATOR void issue(void *dst, const void *src,
-                                                   size_t bytes) {
+  static FLAGCX_DEVICE_INLINE_FUNC void issue(void *dst, const void *src,
+                                              size_t bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     auto d = Address<flagcxDeviceMemoryScratchpad>::get(dst);
     auto s = Address<flagcxDeviceMemoryGlobal>::get(src);
@@ -47,14 +47,14 @@ struct AsyncCopy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad> {
     FLAGCX_DEVICE_TRAP();
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void commit() {
+  static FLAGCX_DEVICE_INLINE_FUNC void commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;" ::: "memory");
 #else
     FLAGCX_DEVICE_TRAP();
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void wait() {
+  static FLAGCX_DEVICE_INLINE_FUNC void wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 #else
@@ -64,8 +64,8 @@ struct AsyncCopy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryScratchpad> {
 };
 template <>
 struct AsyncCopy<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal> {
-  static FLAGCX_DEVICE_INLINE_DECORATOR void issue(void *dst, const void *src,
-                                                   size_t bytes) {
+  static FLAGCX_DEVICE_INLINE_FUNC void issue(void *dst, const void *src,
+                                              size_t bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     auto d = Address<flagcxDeviceMemoryGlobal>::get(dst);
     auto s = Address<flagcxDeviceMemoryScratchpad>::get(src);
@@ -88,14 +88,14 @@ struct AsyncCopy<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal> {
     FLAGCX_DEVICE_TRAP();
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void commit() {
+  static FLAGCX_DEVICE_INLINE_FUNC void commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     asm volatile("cp.async.bulk.commit_group;" ::: "memory");
 #else
     FLAGCX_DEVICE_TRAP();
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void wait() {
+  static FLAGCX_DEVICE_INLINE_FUNC void wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 #else
@@ -117,12 +117,14 @@ struct PlatformTraits<NvidiaPlatform> {
   // ==============================================================
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
-    static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr flagcxLaneMask_t
+    fullMask() {
       return 0xffffffffull;
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR uint32_t
-    shuffle(flagcxLaneMask_t mask, uint32_t word, int sourceLane) {
+    static FLAGCX_DEVICE_INLINE_FUNC uint32_t shuffle(flagcxLaneMask_t mask,
+                                                      uint32_t word,
+                                                      int sourceLane) {
 #if defined(__CUDA_ARCH__)
       validateMask(mask);
       return __shfl_sync(static_cast<uint32_t>(mask), word, sourceLane);
@@ -135,45 +137,44 @@ struct PlatformTraits<NvidiaPlatform> {
     }
 
 #if defined(__CUDACC__)
-    static FLAGCX_DEVICE_INLINE_DECORATOR int lane() {
+    static FLAGCX_DEVICE_INLINE_FUNC int lane() {
       int l;
       asm("mov.u32 %0, %%laneid;" : "=r"(l));
       return l;
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t lanemaskLt() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t lanemaskLt() {
       uint32_t m;
       asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
       return static_cast<flagcxLaneMask_t>(m);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t activemask() {
+    static FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t activemask() {
       return static_cast<flagcxLaneMask_t>(__activemask());
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    validateMask(flagcxLaneMask_t mask) {
+    static FLAGCX_DEVICE_INLINE_FUNC void validateMask(flagcxLaneMask_t mask) {
       if ((mask & ~fullMask()) != 0)
         __trap();
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     syncwarp(flagcxLaneMask_t mask = fullMask()) {
       validateMask(mask);
       __syncwarp(static_cast<uint32_t>(mask));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR int popc(flagcxLaneMask_t x) {
+    static FLAGCX_DEVICE_INLINE_FUNC int popc(flagcxLaneMask_t x) {
       validateMask(x);
       return __popc(static_cast<uint32_t>(x));
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void namedBarrierSync(int id,
-                                                                int nThreads) {
+    static FLAGCX_DEVICE_INLINE_FUNC void namedBarrierSync(int id,
+                                                           int nThreads) {
       __barrier_sync_count(id, nThreads);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR void spinBackoff(int iter) {
+    static FLAGCX_DEVICE_INLINE_FUNC void spinBackoff(int iter) {
       int delay = 1 << (iter < 15 ? iter : 15);
 #if __CUDA_ARCH__ >= 700
       __nanosleep(delay);
@@ -186,12 +187,12 @@ struct PlatformTraits<NvidiaPlatform> {
 
     // System-level fence: ensures stores are visible across all system agents
     // (including other processes via IPC). Maps to PTX membar.sys.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceSystem() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceSystem() {
       __threadfence_system();
     }
 
     // Device-level fence: ordering within this GPU only. Maps to membar.gl.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void threadfenceDevice() {
+    static FLAGCX_DEVICE_INLINE_FUNC void threadfenceDevice() {
       __threadfence();
     }
 
@@ -200,7 +201,7 @@ struct PlatformTraits<NvidiaPlatform> {
     // synchronization.
     template <flagcxDeviceMemorySpace_t SrcSpace,
               flagcxDeviceMemorySpace_t DstSpace>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     copyBytes(void *dstIn, const void *srcIn, size_t bytes) {
       if (bytes == 0)
         return;
@@ -300,8 +301,8 @@ struct PlatformTraits<NvidiaPlatform> {
 #endif // __CUDACC__
 
     // Generic-pointer compatibility entry: classify once per contiguous range.
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    copyBytes(void *dst, const void *src, size_t bytes) {
+    static FLAGCX_DEVICE_INLINE_FUNC void copyBytes(void *dst, const void *src,
+                                                    size_t bytes) {
       if (bytes == 0)
         return;
       switch (flagcxNvidiaMemory::spaceOf(src)) {
@@ -331,7 +332,7 @@ struct PlatformTraits<NvidiaPlatform> {
     // source/destination spaces as the issued copies. No synchronous fallback.
     template <flagcxDeviceMemorySpace_t SrcSpace,
               flagcxDeviceMemorySpace_t DstSpace>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     copyBytesAsync(void *dst, const void *src, size_t bytes) {
       validateAsyncCopyDirection<SrcSpace, DstSpace>();
       if (bytes == 0)
@@ -344,14 +345,14 @@ struct PlatformTraits<NvidiaPlatform> {
 
     template <flagcxDeviceMemorySpace_t SrcSpace,
               flagcxDeviceMemorySpace_t DstSpace>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void commitAsync() {
+    static FLAGCX_DEVICE_INLINE_FUNC void commitAsync() {
       validateAsyncCopyDirection<SrcSpace, DstSpace>();
       flagcxNvidiaMemory::AsyncCopy<SrcSpace, DstSpace>::commit();
     }
 
     template <flagcxDeviceMemorySpace_t SrcSpace,
               flagcxDeviceMemorySpace_t DstSpace>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void waitAsync() {
+    static FLAGCX_DEVICE_INLINE_FUNC void waitAsync() {
       validateAsyncCopyDirection<SrcSpace, DstSpace>();
       flagcxNvidiaMemory::AsyncCopy<SrcSpace, DstSpace>::wait();
     }
@@ -359,7 +360,7 @@ struct PlatformTraits<NvidiaPlatform> {
   private:
     template <flagcxDeviceMemorySpace_t SrcSpace,
               flagcxDeviceMemorySpace_t DstSpace>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void validateAsyncCopyDirection() {
+    static FLAGCX_DEVICE_INLINE_FUNC void validateAsyncCopyDirection() {
       static_assert((SrcSpace == flagcxDeviceMemoryGlobal &&
                      DstSpace == flagcxDeviceMemoryScratchpad) ||
                         (SrcSpace == flagcxDeviceMemoryScratchpad &&
@@ -380,8 +381,8 @@ struct PlatformTraits<NvidiaPlatform> {
 
     template <flagcxDeviceMemorySpace_t SrcSpace, typename DstPtr,
               typename SrcPtr>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
-    copyBytesFrom(DstPtr dst, SrcPtr src, size_t bytes) {
+    static FLAGCX_DEVICE_INLINE_FUNC void copyBytesFrom(DstPtr dst, SrcPtr src,
+                                                        size_t bytes) {
       switch (flagcxNvidiaMemory::spaceOf(dst)) {
         case flagcxDeviceMemoryGlobal:
           copyBytes<SrcSpace, flagcxDeviceMemoryGlobal>(dst, src, bytes);
@@ -403,7 +404,7 @@ struct PlatformTraits<NvidiaPlatform> {
                   flagcxDeviceMemoryAccessKindNormal,
               flagcxDeviceLoadIntent_t Intent = flagcxDeviceLoadIntentOrdinary,
               flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T load(const T *src) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(const T *src) {
       return flagcxNvidiaMemory::Load<T, Shape, Space, Order, Scope, Kind,
                                       Intent, CacheHint>::run(src);
     }
@@ -414,7 +415,7 @@ struct PlatformTraits<NvidiaPlatform> {
               flagcxDeviceMemoryAccessKind_t Kind =
                   flagcxDeviceMemoryAccessKindNormal,
               flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(T *dst, T value) {
+    static FLAGCX_DEVICE_INLINE_FUNC void store(T *dst, T value) {
       flagcxNvidiaMemory::Store<T, Shape, Space, Order, Scope, Kind,
                                 CacheHint>::run(dst, value);
     }
@@ -435,7 +436,7 @@ struct PlatformTraits<NvidiaPlatform> {
         flagcxDeviceLoadIntent_t SrcIntent = flagcxDeviceLoadIntentOrdinary,
         flagcxDeviceCacheHint_t SrcCacheHint = flagcxDeviceCacheHintNone,
         flagcxDeviceCacheHint_t DstCacheHint = flagcxDeviceCacheHintNone>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void copy(T *dst, const T *src) {
+    static FLAGCX_DEVICE_INLINE_FUNC void copy(T *dst, const T *src) {
       T value = load<T, SrcShape, SrcSpace, SrcOrder, SrcScope, SrcKind,
                      SrcIntent, SrcCacheHint>(src);
       store<T, DstShape, DstSpace, DstOrder, DstScope, DstKind, DstCacheHint>(
@@ -443,7 +444,7 @@ struct PlatformTraits<NvidiaPlatform> {
     }
 
     template <typename T>
-    static FLAGCX_HOST_DEVICE_INLINE T byteSwap(T value) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC T byteSwap(T value) {
       static_assert(std::is_integral<T>::value && std::is_unsigned<T>::value &&
                         !std::is_same<T, bool>::value &&
                         (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 ||
@@ -459,8 +460,8 @@ struct PlatformTraits<NvidiaPlatform> {
 
     template <typename T,
               flagcxDeviceFunnelShiftMode_t Mode = flagcxDeviceFunnelShiftWrap>
-    static FLAGCX_HOST_DEVICE_INLINE T funnelShiftRight(T lo, T hi,
-                                                        unsigned shift) {
+    static FLAGCX_HOST_DEVICE_INLINE_FUNC T funnelShiftRight(T lo, T hi,
+                                                             unsigned shift) {
       static_assert(std::is_integral<T>::value && std::is_unsigned<T>::value &&
                         (sizeof(T) == 4 || sizeof(T) == 8),
                     "funnelShiftRight requires an unsigned 32/64-bit integer");
@@ -493,49 +494,49 @@ struct PlatformTraits<NvidiaPlatform> {
   // ==============================================================
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
-    load(T *ptr, flagcxDeviceMemoryOrder_t order) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.load(toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR void
+    static FLAGCX_DEVICE_INLINE_FUNC void
     store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       ref_t{*ptr}.store(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_add(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_sub(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchOr(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_or(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.fetch_and(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     fetchMax(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
       static_assert(std::is_integral<T>::value &&
                         !std::is_same<T, bool>::value &&
@@ -561,14 +562,14 @@ struct PlatformTraits<NvidiaPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR T
+    static FLAGCX_DEVICE_INLINE_FUNC T
     exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
       return ref_t{*ptr}.exchange(val, toOrder(order));
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_DECORATOR bool
+    static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t order) {
       using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
@@ -577,7 +578,7 @@ struct PlatformTraits<NvidiaPlatform> {
     }
 
   private:
-    static FLAGCX_DEVICE_INLINE_DECORATOR cuda::memory_order
+    static FLAGCX_DEVICE_INLINE_FUNC cuda::memory_order
     toOrder(flagcxDeviceMemoryOrder_t o) {
       switch (o) {
         case flagcxDeviceMemoryOrderRelaxed:
@@ -603,17 +604,16 @@ struct PlatformTraits<NvidiaPlatform> {
   public:
     // Public conversion helpers for vendor code that passes native enums
     // to NCCL/CUDA functions.
-    static FLAGCX_DEVICE_INLINE_DECORATOR cuda::memory_order
+    static FLAGCX_DEVICE_INLINE_FUNC cuda::memory_order
     toNativeOrder(flagcxDeviceMemoryOrder_t o) {
       return toOrder(o);
     }
 
-    static FLAGCX_DEVICE_INLINE_DECORATOR cuda::thread_scope
+    static FLAGCX_DEVICE_INLINE_FUNC cuda::thread_scope
     toNativeScope(flagcxDeviceScope_t s) {
-      FLAGCX_MAYBE_UNUSED static FLAGCX_DEVICE_CONSTANT_DECORATOR
-          cuda::thread_scope map[] = {
-              cuda::thread_scope_system, cuda::thread_scope_device,
-              cuda::thread_scope_block, cuda::thread_scope_thread};
+      FLAGCX_MAYBE_UNUSED static FLAGCX_CONSTANT_MEMORY cuda::thread_scope
+          map[] = {cuda::thread_scope_system, cuda::thread_scope_device,
+                   cuda::thread_scope_block, cuda::thread_scope_thread};
       return map[s];
     }
 
@@ -648,28 +648,26 @@ struct PlatformTraits<NvidiaPlatform> {
   // ==============================================================
 
   struct CoopBlock {
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return FLAGCX_BLOCK_DIM_X;
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return FLAGCX_BLOCK_DIM_X; }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { FLAGCX_DEVICE_SYNC_THREADS(); }
   };
 
   template <int N>
   struct CoopTile {
     static_assert(N > 0 && (N & (N - 1)) == 0 && N <= Intrin::simtWidth,
                   "N must be power of 2 and <= simtWidth");
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::lane() % N;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return N; }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return N; }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return (Intrin::fullMask() >> (Intrin::simtWidth - N))
              << (Intrin::lane() & -N);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       if (N > 1)
         Intrin::syncwarp(laneMask());
     }
@@ -680,37 +678,35 @@ struct PlatformTraits<NvidiaPlatform> {
 
   struct CoopTileSpan {
     uint32_t t0 : 8, nTiles : 8, id : 8;
-    FLAGCX_DEVICE_INLINE_DECORATOR CoopTileSpan(int t0, int nTiles, int id)
+    FLAGCX_DEVICE_INLINE_FUNC CoopTileSpan(int t0, int nTiles, int id)
         : t0(t0), nTiles(nTiles), id(platformSpanId<Intrin>(t0, nTiles, id)) {}
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return FLAGCX_THREAD_IDX_X - Intrin::simtWidth * t0;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const {
       return Intrin::simtWidth * nTiles;
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() {
+    FLAGCX_DEVICE_INLINE_FUNC void sync() {
       Intrin::namedBarrierSync(1 + id, Intrin::simtWidth * nTiles);
     }
   };
 
   struct CoopLanes {
     flagcxLaneMask_t lmask;
-    FLAGCX_DEVICE_INLINE_DECORATOR
+    FLAGCX_DEVICE_INLINE_FUNC
     CoopLanes(flagcxLaneMask_t lmask = Intrin::fullMask()) : lmask(lmask) {
       platformValidateLanes<Intrin>(lmask);
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int threadRank() const {
+    FLAGCX_DEVICE_INLINE_FUNC int threadRank() const {
       return Intrin::popc(lmask & Intrin::lanemaskLt());
     }
-    FLAGCX_DEVICE_INLINE_DECORATOR int size() const {
-      return Intrin::popc(lmask);
-    }
-    FLAGCX_DEVICE_INLINE_DECORATOR void sync() { Intrin::syncwarp(lmask); }
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+    FLAGCX_DEVICE_INLINE_FUNC int size() const { return Intrin::popc(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC void sync() { Intrin::syncwarp(lmask); }
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
       return lmask;
     }
     FLAGCX_DEVICE_API_DEPRECATED("use laneMask()")
-    FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+    FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
       return laneMask();
     }
   };
@@ -726,7 +722,7 @@ struct PlatformTileWidth<PlatformTraits<NvidiaPlatform>::CoopTile<N>> {
 struct PlatformTraits<NvidiaPlatform>::Clock {
   using tick_t = uint64_t;
 
-  static FLAGCX_DEVICE_INLINE_DECORATOR tick_t now() {
+  static FLAGCX_DEVICE_INLINE_FUNC tick_t now() {
 #if defined(__CUDA_ARCH__)
     // PTX defines nanoseconds, but documents this register as target-specific.
     tick_t value;
@@ -738,7 +734,8 @@ struct PlatformTraits<NvidiaPlatform>::Clock {
 #endif
   }
 
-  static FLAGCX_HOST_DEVICE_INLINE tick_t elapsedNs(tick_t start, tick_t end) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC tick_t elapsedNs(tick_t start,
+                                                         tick_t end) {
     return end - start;
   }
 };
@@ -759,7 +756,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
       flagcxDeviceLoadIntent_t Intent = flagcxDeviceLoadIntentOrdinary,
       flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone,
       typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T load(Coop coop, const T *src) {
+  static FLAGCX_DEVICE_INLINE_FUNC T load(Coop coop, const T *src) {
     (void)coop;
     return Platform::Intrin::template load<T, Shape, Space, Order, Scope, Kind,
                                            Intent, CacheHint>(src);
@@ -772,7 +769,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
       flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
       flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone,
       typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void store(Coop coop, T *dst, T value) {
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Coop coop, T *dst, T value) {
     (void)coop;
     Platform::Intrin::template store<T, Shape, Space, Order, Scope, Kind,
                                      CacheHint>(dst, value);
@@ -783,7 +780,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   // tail.
   template <flagcxDeviceMemorySpace_t SrcSpace,
             flagcxDeviceMemorySpace_t DstSpace, typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   copyBytes(Coop coop, void *dstIn, const void *srcIn, size_t bytes) {
     if (coop.size() <= 0 || coop.threadRank() < 0 ||
         coop.threadRank() >= coop.size())
@@ -813,8 +810,8 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   // Generic pointers retain their address-space semantics. Local storage can
   // only be copied by its owning thread, including a type-erased thread group.
   template <typename Coop, typename DstPtr, typename SrcPtr>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
-  copyBytes(Coop coop, DstPtr dst, SrcPtr src, size_t bytes) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copyBytes(Coop coop, DstPtr dst,
+                                                  SrcPtr src, size_t bytes) {
     if (coop.size() <= 0 || coop.threadRank() < 0 ||
         coop.threadRank() >= coop.size())
       reject();
@@ -860,8 +857,8 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
             flagcxDeviceCacheHint_t SrcCacheHint = flagcxDeviceCacheHintNone,
             flagcxDeviceCacheHint_t DstCacheHint = flagcxDeviceCacheHintNone,
             typename Coop, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, T *dst,
-                                                  const T *src, Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, T *dst, const T *src,
+                                             Count count) {
     static_assert(std::is_integral<Count>::value, "count must be integral");
     if (negativeCount(count, typename std::is_signed<Count>::type()))
       reject();
@@ -891,33 +888,32 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   template <flagcxDeviceMemorySpace_t SrcSpace,
             flagcxDeviceMemorySpace_t DstSpace, typename Coop, typename DstPtr,
             typename SrcPtr, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
-                                                  SrcPtr src, Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, DstPtr dst, SrcPtr src,
+                                             Count count) {
     copyBytes<SrcSpace, DstSpace>(coop, dst, src,
                                   copySize<DstPtr, SrcPtr>(count));
   }
 
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void copy(Coop coop, DstPtr dst,
-                                                  SrcPtr src, Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, DstPtr dst, SrcPtr src,
+                                             Count count) {
     copyBytes(coop, dst, src, copySize<DstPtr, SrcPtr>(count));
   }
 
   template <typename Coop, typename T>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T broadcast(Coop coop, T value,
-                                                    int root) {
+  static FLAGCX_DEVICE_INLINE_FUNC T broadcast(Coop coop, T value, int root) {
     static_assert(std::is_trivially_copyable<T>::value && sizeof(T) <= 8,
                   "broadcast supports trivially copyable values up to 8 bytes");
     return PlatformCoopOps<Platform::Intrin>::broadcast(&coop, value, root);
   }
 
   template <typename Coop, typename T, typename RedOp>
-  static FLAGCX_DEVICE_INLINE_DECORATOR T reduce(Coop coop, T value, RedOp op) {
+  static FLAGCX_DEVICE_INLINE_FUNC T reduce(Coop coop, T value, RedOp op) {
     return PlatformCoopOps<Platform::Intrin>::reduce(&coop, value, op);
   }
 
   template <typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   fence(Coop coop, flagcxDeviceMemoryOrder_t order, flagcxDeviceScope_t scope) {
     (void)coop;
     if (scope < flagcxDeviceScopeSystem || scope > flagcxDeviceScopeThread)
@@ -956,7 +952,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
   // Neither direction performs a group synchronization inside this call.
   template <flagcxDeviceMemorySpace_t SrcSpace,
             flagcxDeviceMemorySpace_t DstSpace, typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   copyBytesAsync(Coop coop, void *dst, const void *src, size_t bytes) {
     static_assert((SrcSpace == flagcxDeviceMemoryGlobal &&
                    DstSpace == flagcxDeviceMemoryScratchpad) ||
@@ -997,7 +993,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
       flagcxDeviceMemorySpace_t Space = flagcxDeviceMemoryGlobal,
       flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
       flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   storeAsync(Coop coop, Ptr dst, T value, flagcxDeviceMemoryOrder_t order) {
     (void)coop;
     (void)dst;
@@ -1063,7 +1059,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
       flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
       flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem,
       flagcxDeviceMemoryOrder_t Order>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   storeAsync(Coop coop, Ptr dst, T value,
              std::integral_constant<flagcxDeviceMemoryOrder_t, Order>) {
     static_assert(Order == flagcxDeviceMemoryOrderRelease,
@@ -1074,7 +1070,7 @@ struct PlatformTraits<NvidiaPlatform>::CoopOps {
 private:
   template <flagcxDeviceMemorySpace_t SrcSpace,
             flagcxDeviceMemorySpace_t DstSpace, size_t Width, typename Coop>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void
+  static FLAGCX_DEVICE_INLINE_FUNC void
   copyBytesUnits(Coop coop, unsigned char *dst, const unsigned char *src,
                  size_t bytes) {
 #if defined(__CUDA_ARCH__)
@@ -1099,7 +1095,7 @@ private:
           dst + copied, src + copied, bytes - copied);
   }
 
-  static FLAGCX_DEVICE_INLINE_DECORATOR void reject() {
+  static FLAGCX_DEVICE_INLINE_FUNC void reject() {
 #if defined(__CUDA_ARCH__)
     __trap();
 #else
@@ -1108,7 +1104,7 @@ private:
   }
 
   template <typename DstPtr, typename SrcPtr, typename Count>
-  static FLAGCX_DEVICE_INLINE_DECORATOR size_t copySize(Count count) {
+  static FLAGCX_DEVICE_INLINE_FUNC size_t copySize(Count count) {
     static_assert(std::is_pointer<DstPtr>::value &&
                       std::is_pointer<SrcPtr>::value,
                   "copy requires typed source and destination pointers");
@@ -1136,13 +1132,14 @@ private:
   }
 
   template <typename Count>
-  static FLAGCX_HOST_DEVICE_INLINE bool negativeCount(Count count,
-                                                      std::true_type) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC bool negativeCount(Count count,
+                                                           std::true_type) {
     return count < 0;
   }
 
   template <typename Count>
-  static FLAGCX_HOST_DEVICE_INLINE bool negativeCount(Count, std::false_type) {
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC bool negativeCount(Count,
+                                                           std::false_type) {
     return false;
   }
 };

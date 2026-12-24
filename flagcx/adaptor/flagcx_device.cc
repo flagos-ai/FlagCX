@@ -148,6 +148,21 @@ flagcxResult_t flagcxDevCommRetryPendingCleanup(flagcxComm_t comm) {
   return result;
 }
 
+static flagcxResult_t flagcxCheckDeviceTopology(flagcxComm_t comm,
+                                                bool interBarrier) {
+  if (devApiBackend->kind != flagcxDevApiDefault)
+    return flagcxSuccess;
+  if (comm->hasNonContiguousRanks) {
+    WARN("Default Device API requires contiguous WORLD ranks on each node");
+    return flagcxNotSupported;
+  }
+  if (interBarrier && comm->hasUnequalNodeSizes) {
+    WARN("Default INTER barriers require equal rank counts on all nodes");
+    return flagcxNotSupported;
+  }
+  return flagcxSuccess;
+}
+
 static flagcxResult_t
 flagcxDevCommCreateInternal(flagcxComm_t comm,
                             const struct flagcxDevCommRequirements *reqs,
@@ -157,28 +172,25 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *devComm = nullptr;
   FLAGCXCHECK(flagcxCommCheckSubmission(comm));
+  flagcxResult_t preflight =
+      flagcxCheckDeviceTopology(comm, reqs->interBarrierCount > 0);
   if (devApiBackend->kind == flagcxDevApiDefault &&
       comm->commType == flagcxCommunicatorHomo && !useHeteroComm())
     return flagcxNotSupported;
-  // Select this before rank-local allocation can fail. Pure vendor backends
-  // keep their own resource lifetime; mixed communicators must agree even on
-  // ranks that do not themselves allocate default-backend exporter storage.
+  // Keep the existing cleanup agreement. A mixed communicator must also
+  // agree on topology rejection before any backend allocates resources.
   if (comm->commType != flagcxCommunicatorHomo || comm->heteroComm != nullptr ||
       strcmp(devApiBackend->name, "default") == 0)
     comm->internalBuffersNeedPeerClose = true;
-  flagcxResult_t pendingCleanup = flagcxDevCommRetryPendingCleanup(comm);
+  if (preflight == flagcxSuccess)
+    preflight = flagcxDevCommRetryPendingCleanup(comm);
   if (comm->internalBuffersNeedPeerClose && comm->bootstrap != nullptr) {
-    flagcxResult_t commonCleanup = flagcxSuccess;
-    FLAGCXCHECK(
-        flagcxConvergeBootstrapStatus(comm, pendingCleanup, &commonCleanup));
-    pendingCleanup = commonCleanup;
+    flagcxResult_t common = flagcxSuccess;
+    FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, preflight, &common));
+    preflight = common;
   }
-  {
-    flagcxResult_t cleanupStatus = (pendingCleanup);
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
-  }
+  if (preflight != flagcxSuccess)
+    return preflight;
   if (comm->devCommCount == INT_MAX)
     return flagcxInvalidUsage;
 
@@ -488,6 +500,22 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
       buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess;
   if (win != nullptr && win->cleanupStarted)
     localPrepare = flagcxInvalidUsage;
+
+  // A valid allocation may contain several separately registered Windows.
+  // Validate the requested view before taking any IPC or Window references.
+  const uintptr_t address = reinterpret_cast<uintptr_t>(buff);
+  if (localPrepare == flagcxSuccess && size > UINTPTR_MAX - address)
+    localPrepare = flagcxInvalidUsage;
+  if (localPrepare == flagcxSuccess && win &&
+      (win->userBase || win->userSize)) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(win->userBase);
+    if (!base || win->userSize > UINTPTR_MAX - base || address < base ||
+        address - base > win->userSize ||
+        size > win->userSize - (address - base))
+      localPrepare = flagcxInvalidUsage;
+  }
+  if (localPrepare == flagcxSuccess)
+    localPrepare = flagcxCheckDeviceTopology(comm, false);
   flagcxDevMem_t handle = nullptr;
   if (localPrepare == flagcxSuccess) {
     handle = (flagcxDevMem_t)malloc(sizeof(struct flagcxDevMemInternal));
@@ -558,9 +586,9 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
       return flagcxInvalidUsage;
     }
     auto &entry = comm->ipcTable[preparedIpcSlot];
-    if (!entry.inUse || entry.ownerHeld || entry.basePtr != buff ||
-        entry.size < size || entry.hostPeerPtrs == nullptr ||
-        entry.devPeerPtrs == nullptr || entry.refCount == SIZE_MAX) {
+    if (!entry.hasDeviceTables(comm->localRanks) || entry.ownerHeld ||
+        entry.basePtr != buff || entry.size < size ||
+        entry.hostPeerPtrs == nullptr || entry.refCount == SIZE_MAX) {
       freeUnboundDevMem(handle);
       return flagcxInvalidUsage;
     }
@@ -810,6 +838,7 @@ flagcxResult_t releaseIpcTableEntry(struct flagcxIpcTableEntry *e,
   // Once teardown starts, no caller may consume or deduplicate this mapping.
   // Failed closes/frees retain ownership, but never restore readiness.
   e->inUse = false;
+  e->devPeerLayouts = nullptr;
   if (e->hostPeerBasePtrs != nullptr) {
     for (int i = 0; i < e->nPeers; i++) {
       if (e->hostPeerBasePtrs[i] != nullptr) {
@@ -917,7 +946,8 @@ flagcxResult_t flagcxResolveIpcPeerAddress(void *importedBase,
     return flagcxInvalidUsage;
   }
   uintptr_t mappingBase = reinterpret_cast<uintptr_t>(importedBase);
-  if (userOffset > UINTPTR_MAX - mappingBase) {
+  if (userOffset > UINTPTR_MAX - mappingBase ||
+      userSize > UINTPTR_MAX - mappingBase - userOffset) {
     WARN("IPC peer mapping address overflow for base %p offset %zu",
          importedBase, userOffset);
     return flagcxInvalidUsage;
@@ -1000,6 +1030,18 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   void **hostPeerPtrs = nullptr;
   void **hostPeerBasePtrs = nullptr;
   void **devPeerPtrs = nullptr;
+  // Keep the pointer array at the front for existing consumers. The same
+  // allocation owns the aligned layout array on both host and device.
+  static_assert(sizeof(void *) % alignof(flagcxPeerLayout) == 0,
+                "IPC pointer table must end on a peer layout boundary");
+  constexpr size_t bytesPerPeer = sizeof(void *) + sizeof(flagcxPeerLayout);
+  size_t tableBytes = 0;
+  if (localRanks <= 0 || size_t(localRanks) > SIZE_MAX / bytesPerPeer ||
+      !localRankToRank)
+    res = flagcxInvalidArgument;
+  else
+    tableBytes = size_t(localRanks) * bytesPerPeer;
+  flagcxPeerLayout *hostLayouts = nullptr;
 
   // Step 1: Get IPC handle for existing user buffer.
   struct flagcxIpcPeerDesc myIpcDesc;
@@ -1090,6 +1132,10 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   // would leave its local peers blocked in this collective.
   for (int lr = 0; lr < localRanks; lr++) {
     int globalR = localRankToRank[lr];
+    if (globalR < 0 || globalR >= nRanks) {
+      res = flagcxInvalidUsage;
+      goto fail;
+    }
     struct flagcxIpcPeerDesc *pd = &allDescs[globalR];
     if (!pd->valid) {
       INFO(FLAGCX_INIT,
@@ -1112,12 +1158,12 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   }
 
   // Step 3: Open peer IPC handles
-  hostPeerPtrs = (void **)malloc(localRanks * sizeof(void *));
+  hostPeerPtrs = (void **)calloc(1, tableBytes);
   if (!hostPeerPtrs) {
     res = flagcxSystemError;
     goto fail;
   }
-  memset(hostPeerPtrs, 0, localRanks * sizeof(void *));
+  hostLayouts = reinterpret_cast<flagcxPeerLayout *>(hostPeerPtrs + localRanks);
   hostPeerBasePtrs = (void **)malloc(localRanks * sizeof(void *));
   if (!hostPeerBasePtrs) {
     res = flagcxSystemError;
@@ -1129,6 +1175,7 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   comm->ipcTable[slot].hostPeerBasePtrs = hostPeerBasePtrs;
   for (int lr = 0; lr < localRanks; lr++) {
     int globalR = localRankToRank[lr];
+    hostLayouts[lr] = {0, allDescs[globalR].userSize};
     if (globalR == myRank) {
       hostPeerPtrs[lr] = buff;
     } else {
@@ -1156,20 +1203,25 @@ flagcxIpcBuildResult buildIpcPeerPointers(flagcxComm_t comm, void *buff,
   free(allDescs);
   allDescs = nullptr;
 
-  // Step 4: Build device-side peer pointer array
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc((void **)&devPeerPtrs,
-                                              localRanks * sizeof(void *),
+  // Publish the pointers and bounds together, after the entire copy succeeds.
+  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc((void **)&devPeerPtrs, tableBytes,
                                               flagcxMemDevice, NULL),
                   res, fail);
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMemcpy(
-                      devPeerPtrs, hostPeerPtrs, localRanks * sizeof(void *),
-                      flagcxMemcpyHostToDevice, NULL, NULL),
-                  res, fail);
+  if (!devPeerPtrs) {
+    res = flagcxSystemError;
+    goto fail;
+  }
+  FLAGCXCHECKGOTO(
+      deviceAdaptor->deviceMemcpy(devPeerPtrs, hostPeerPtrs, tableBytes,
+                                  flagcxMemcpyHostToDevice, NULL, NULL),
+      res, fail);
 
   // Store in comm->ipcTable
   comm->ipcTable[slot].hostPeerPtrs = hostPeerPtrs;
   comm->ipcTable[slot].hostPeerBasePtrs = hostPeerBasePtrs;
   comm->ipcTable[slot].devPeerPtrs = devPeerPtrs;
+  comm->ipcTable[slot].devPeerLayouts =
+      reinterpret_cast<const flagcxPeerLayout *>(devPeerPtrs + localRanks);
   comm->ipcTable[slot].nPeers = localRanks;
   comm->ipcTable[slot].basePtr = buff;
   comm->ipcTable[slot].size = size;
@@ -1212,10 +1264,17 @@ flagcxIpcBuildResult flagcxCommWindowRegisterIpcInternal(flagcxComm_t comm,
   if (comm == nullptr)
     return {flagcxInvalidArgument, flagcxSuccess, -1};
   flagcxResult_t common = flagcxSuccess;
-  flagcxResult_t agreement = flagcxConvergeBootstrapStatus(
-      comm,
-      buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess,
-      &common);
+  flagcxResult_t local =
+      buff == nullptr || size == 0 ? flagcxInvalidArgument : flagcxSuccess;
+  // For combined registration and DevMem creation, agree on eligibility
+  // before exporting any IPC handle. Standalone registration is unaffected.
+  if (uniRunnerIpc && local == flagcxSuccess) {
+    local = flagcxCommCheckSubmission(comm);
+    if (local == flagcxSuccess)
+      local = flagcxCheckDeviceTopology(comm, false);
+  }
+  flagcxResult_t agreement =
+      flagcxConvergeBootstrapStatus(comm, local, &common);
   if (agreement != flagcxSuccess || common != flagcxSuccess)
     return {agreement != flagcxSuccess ? agreement : common,
             agreement != flagcxSuccess ? agreement : flagcxSuccess, -1};

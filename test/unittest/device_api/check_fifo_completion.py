@@ -27,7 +27,7 @@ def main():
         out = Path(temporary)
         (out / "trigger_accessors.inc").write_text(accessors)
         (out / "fifo_dequeue.inc").write_text(
-            source[source.index("FLAGCX_HOST_DECORATOR flagcxResult_t dequeue("):])
+            source[source.index("FLAGCX_HOST_FUNC flagcxResult_t dequeue("):])
         proxy = (root / "flagcx/core/proxy.cc").read_text()
         progress = proxy[proxy.index("static flagcxResult_t flagcxKernelWorkerProgressOnce") :]
         guard_start = progress.index("  if (res == flagcxSuccess) {\n    res = flagcxKernelProxyValidateFormat")
@@ -35,7 +35,11 @@ def main():
         signals_start = progress.index("      case flagcxDevicePrimSignal:")
         signals_end = progress.index("      case flagcxDevicePrimWaitSignal:", signals_start)
         put_start = progress.index("      case flagcxDevicePrimPutSignal:")
-        put_end = progress.index("      case flagcxDevicePrimPutValue:", put_start)
+        put_end = progress.index("      case flagcxDevicePrimGet:", put_start)
+        staging = proxy.index("        volatile uint64_t *staging =",
+                              proxy.index("case FLAGCX_RMA_PUT_VALUE:"))
+        (out / "put_value_post.inc").write_text(
+            proxy[staging:proxy.index("        break;", staging)])
         # Execute the real worker branches with only the network submission
         # mocked. This catches missing/double context expansion at the call site.
         (out / "completion_consumer.inc").write_text(

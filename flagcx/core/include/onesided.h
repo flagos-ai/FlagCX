@@ -36,6 +36,10 @@ flagcxResult_t flagcxOneSideSelectCommonPublishSlot(const uint8_t *occupancy,
 // registration entry points retain their ordinary-memory behavior on a miss.
 bool flagcxOneSideRegistryRangeIsVmm(const void *buff, size_t size);
 
+// Prepare a new data MR after exchanging metadata and before publishing it.
+// The MR retains any device allocation for rollback, including on copy error.
+flagcxResult_t flagcxOneSidePrepareProxyLimits(flagcxOneSideHandleInfo *info);
+
 // Register one local MR using the common VMM route policy. Kept internal but
 // exposed here so transport-independent unit tests can inject adaptor vtables
 // and verify DMA-BUF-to-VA fallback behavior without hardware.

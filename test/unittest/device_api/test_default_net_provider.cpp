@@ -220,7 +220,14 @@ int main() {
   proxyComm.counterBuffer = &counter;
   proxyComm.fifoBuffers[0] = &fifo;
   assert(DeviceAPI::Net(proxyComm, 0).isValid());
+  DeviceAPI::Team world{2, 0, 1};
+  // A live FIFO supports Get even before the first MR is registered.
+  // Actual submissions still validate both Windows.
+  assert(DeviceAPI::Net(proxyComm, 0).supportsGet(world, 1));
+  proxyComm.netOneSidedReady = 1;
+  assert(DeviceAPI::Net(proxyComm, 0).supportsGet(world, 1));
   proxyComm.fifoBuffers[0] = nullptr;
+  assert(!DeviceAPI::Net(proxyComm, 0).supportsGet(world, 1));
   assert(!DeviceAPI::Net(proxyComm, 0).isValid());
   assert(DeviceAPI::Net(proxyComm, 0).term(DeviceAPI::CoopThread{}) ==
          flagcxInvalidUsage);
@@ -237,14 +244,36 @@ int main() {
   typedef CommTraits<DefaultBackend<MockGdaPlatform>> MockGdaApi;
   MockGdaApi::Comm gdaComm{};
   gdaComm.contextCount = 1;
+  gdaComm.netOneSidedReady = 1;
 
   gdaComm.netUseGda = true;
   gdaComm.gdaDeviceContext = reinterpret_cast<void *>(0x1000);
   MockGdaApi::Net gdaNet(gdaComm, 0);
   assert(gdaNet.fifoBuffer == nullptr);
   assert(gdaNet.isValid());
+  assert(!gdaNet.supportsGet(MockGdaApi::Team{2, 0, 1}, 1));
   MockGdaApi::CoopThread gdaThread;
   MockGdaApi::Window gdaWindow{};
+  // A GDA registration can have a different length on the remote rank.
+  // The provider validates that region, but local accesses stay bounded.
+  MockGdaApi::Window registered{};
+  registered.viewSize = 32;
+  assert(!registered.validRange(64, 16, -1));
+  Policy::publishWindow(registered, &registered);
+  registered.intraSize = 2;
+  assert(registered.usesGdaForWrite(-1));
+  assert(registered.usesGdaForWrite(1));
+  assert(!registered.validRange(24, 16, 0));
+  void *mappings[] = {nullptr, &registered};
+  registered.ipcBasePtrs = mappings;
+  assert(!registered.usesGdaForWrite(1));
+  assert(!registered.usesGdaForWrite(2));
+  MockGdaApi::SymPeerLayout ipcLimits[] = {{0, 32}, {0, 8}};
+  registered.symPeerLayouts = ipcLimits;
+  assert(registered.validRange(0, 8, 1));
+  assert(!registered.validRange(0, 16, 1));
+  assert(!registered.validRange(64, 16, 1));
+  assert(!registered.validRange(SIZE_MAX, 1, -1));
   assert(gdaNet.send(gdaThread, gdaWindow, 0, 0, flagcxInt32, 0) ==
          flagcxNotSupported);
   assert(gdaNet.recv(gdaThread, gdaWindow, 0, 0, flagcxInt32, 0) ==
@@ -294,6 +323,23 @@ int main() {
   barrierComm.teamRank = 0;
   barrierComm.intraSize = 1;
   barrierComm.intraRank = 0;
+  // An invalid peer or missing Window must reach the GDA provider for
+  // collective validation. An unready communicator must never reach it.
+  MockGdaApi::Team gdaTeam{2, 0, 1};
+  auto submit = [&](int peer) {
+    MockGdaApi::Net(barrierComm, 1)
+        .put(gdaTeam, peer, gdaWindow, 0, gdaWindow, 0, 16, flagcxDevNet_None{},
+             flagcxDevNet_None{}, MockGdaApi::CoopBlock{}, flagcxDevNet_None{},
+             flagcxDeviceScopeThread, flagcxDeviceScopeDevice);
+  };
+  submit(1);
+  assert(mockBarrierCallCount == 0);
+  barrierComm.netOneSidedReady = 1;
+  submit(-1);
+  submit(2);
+  submit(1);
+  assert(mockBarrierCallCount == 3);
+  mockBarrierCallCount = 0;
   MockGdaApi::Net barrierNet(barrierComm, 1);
   MockGdaApi::Comm gdaWorldComm = barrierComm;
   gdaWorldComm.rank = 1;

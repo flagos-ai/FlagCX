@@ -52,6 +52,79 @@ elif "all" in args:
 '''
 
 
+
+class DeviceQualifierTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("clang++"), "Clang preprocessor required")
+    def test_native_and_exported_pointer_qualifiers(self):
+        # Only the vendor includes are stubbed. Expand the actual public
+        # header separately for each compiler pass, including the CAST target.
+        devices = {
+            "NVIDIA": "__CUDACC__", "PPU": "__HGGCCC__", "DU": "__HIPCC__",
+            "ENFLAME": "__TOPSCC__", "MUSA": "__MUSACC__", "KUNLUNXIN": "__xpu__",
+            "METAX": "__MACACC__", "ILUVATAR": "FLAGCX_ILUVATAR_DEVICE_COMPILE",
+            "ASCEND": "__CCE_IS_AICORE__",
+        }
+        header = ROOT / "flagcx/adaptor/include/device_utils.h"
+        probe = r"""
+#include "device_utils.h"
+#define STRING_(...) #__VA_ARGS__
+#define STRING(...) STRING_(__VA_ARGS__)
+native STRING(FLAGCX_DEVICE_GLOBAL_PTR)
+param STRING(FLAGCX_IR_GLOBAL_PTR)
+result STRING(FLAGCX_IR_GLOBAL_RETURN_PTR)
+cast STRING(FLAGCX_IR_GLOBAL_PTR_CAST(void, p))
+offset STRING(FLAGCX_IR_OFFSET_TYPE)
+descriptor STRING(FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR)
+"""
+        pairs = (("HOST_DECORATOR", "HOST_FUNC"), ("DEVICE_DECORATOR", "DEVICE_FUNC"),
+                 ("GLOBAL_DECORATOR", "GLOBAL_FUNC"),
+                 ("DEVICE_INLINE_DECORATOR", "DEVICE_INLINE_FUNC"),
+                 ("HOST_DEVICE_INLINE", "HOST_DEVICE_INLINE_FUNC"),
+                 ("DEVICE_CONSTANT_DECORATOR", "CONSTANT_MEMORY"),
+                 ("SHARED_DECORATOR", "SCRATCHPAD_MEMORY"))
+        for old, new in pairs:
+            probe += f"{old} STRING(FLAGCX_{old})\n{new} STRING(FLAGCX_{new})\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for line in header.read_text().splitlines():
+                if line.startswith("#include ") and "stdint.h" not in line:
+                    stub = Path(tmp) / line.split()[1][1:-1]
+                    stub.parent.mkdir(parents=True, exist_ok=True)
+                    stub.touch()
+            for device, marker in devices.items():
+                for mode in ("host", "native", "bitcode"):
+                    with self.subTest(device=device, mode=mode):
+                        flags = [f"-DUSE_{device}_ADAPTOR"]
+                        if mode != "host":
+                            flags.append(f"-D{marker}")
+                        if mode == "bitcode":
+                            flags.append("-D__clang_llvm_bitcode_lib__")
+                        output = subprocess.check_output(
+                            ["clang++", "-std=c++11", "-E", "-P", "-x", "c++",
+                             "-I", tmp, "-I", str(header.parent), *flags, "-"],
+                            input=probe, text=True)
+                        values = dict(line.split(' "', 1) for line in output.splitlines()
+                                      if ' "' in line and line.endswith('"'))
+                        values = {key: value[:-1] for key, value in values.items()}
+                        xpu = device == "KUNLUNXIN" and mode != "host"
+                        gm = device == "ASCEND" and mode != "host"
+                        as1 = ((device == "ILUVATAR" and mode != "host") or
+                               (xpu and mode == "bitcode"))
+                        param = "__attribute__((address_space(1)))" if as1 else ""
+                        result = param or ("__global_ptr__" if xpu else "")
+                        self.assertEqual(values["native"], "__gm__" if gm else
+                                         "__global_ptr__" if xpu else "")
+                        self.assertEqual(values["param"], param)
+                        self.assertEqual(values["result"], result)
+                        self.assertEqual(values["cast"].replace(" ", ""),
+                                         f"(({result}void*)(p))")
+                        self.assertEqual(values["descriptor"], str(int(xpu)))
+                        self.assertEqual(values["offset"],
+                                         "int64_t" if xpu and as1 else "size_t")
+                        for old, new in pairs:
+                            self.assertNotEqual(values[new], "FLAGCX_" + new)
+                            self.assertEqual(values[old], values[new])
+
+
 class PerfBackendBuildTest(unittest.TestCase):
     def test_parallel_backend_switch_and_retry(self):
         # Run the actual perf dispatcher and NVIDIA leaf against a compiler

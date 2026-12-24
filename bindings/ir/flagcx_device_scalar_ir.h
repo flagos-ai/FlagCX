@@ -46,16 +46,16 @@
  * ================================================================ */
 
 /** @brief Get this rank's global index within the communicator. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevCommGetRank(const void FLAGCX_IR_GLOBAL_PTR *comm);
 /** @brief Get total number of ranks in the communicator. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevCommGetSize(const void FLAGCX_IR_GLOBAL_PTR *comm);
 /** @brief Get this rank's index within its intra-node group. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevCommGetIntraRank(const void FLAGCX_IR_GLOBAL_PTR *comm);
 /** @brief Get number of ranks in this rank's intra-node group. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevCommGetIntraSize(const void FLAGCX_IR_GLOBAL_PTR *comm);
 
 /* ================================================================
@@ -74,29 +74,29 @@ flagcxDevCommGetIntraSize(const void FLAGCX_IR_GLOBAL_PTR *comm);
  * ================================================================ */
 
 /** @brief Thread rank within the cooperative group (basic kinds only). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxCoopThreadRankS(flagcxCoopKind_t kind);
 
 /** @brief Number of threads in the cooperative group (basic kinds only). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxCoopSizeS(flagcxCoopKind_t kind);
 
 /** @brief Synchronize the cooperative group (basic kinds only). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxCoopSyncS(flagcxCoopKind_t kind);
 
 /** @brief Thread rank within the cooperative group (extended kinds). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxCoopThreadRankExS(flagcxCoopKind_t kind, uint64_t param0, uint32_t param1,
                         uint32_t param2);
 
 /** @brief Group size for extended kinds. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxCoopSizeExS(flagcxCoopKind_t kind, uint64_t param0, uint32_t param1,
                   uint32_t param2);
 
 /** @brief Synchronize the cooperative group (extended kinds). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxCoopSyncExS(flagcxCoopKind_t kind, uint64_t param0, uint32_t param1,
                   uint32_t param2);
 
@@ -112,12 +112,12 @@ flagcxCoopSyncExS(flagcxCoopKind_t kind, uint64_t param0, uint32_t param1,
  * ================================================================ */
 
 /** @brief Convert a team-local rank to a world rank. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxTeamRankToWorldS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                        flagcxTeamKind_t teamKind, int rank);
 
 /** @brief Convert a team-local rank to an intra-node rank. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxTeamRankToIntraS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                        flagcxTeamKind_t teamKind, int rank);
 
@@ -134,13 +134,13 @@ flagcxTeamRankToIntraS(const void FLAGCX_IR_GLOBAL_PTR *comm,
  * ================================================================ */
 
 /** @brief Get a read-write pointer to a peer's memory region. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetPeerPointerS(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
                       const void FLAGCX_IR_GLOBAL_PTR *comm,
                       flagcxTeamKind_t teamKind, int peer);
 
 /** @brief Get a peer pointer for an explicit access intent. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *mem,
                                 size_t offset,
                                 const void FLAGCX_IR_GLOBAL_PTR *comm,
@@ -148,22 +148,22 @@ flagcxGetPeerPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *mem,
                                 flagcxDevPeerAccess_t access);
 
 /** @brief Get a pointer to the local memory region at the given offset. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetLocalPointerS(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset);
 
 /** @brief Get a pointer to an intra-node peer's memory region. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerS(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
                        int peer);
 
 /** @brief Get an intra-node peer pointer for an explicit access intent. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerWithAccessS(const void FLAGCX_IR_GLOBAL_PTR *mem,
                                  size_t offset, int peer,
                                  flagcxDevPeerAccess_t access);
 
 /** @brief Get a multicast pointer spanning all ranks in the comm. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetMulticastPointerS(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
                            const void FLAGCX_IR_GLOBAL_PTR *comm);
 
@@ -173,7 +173,7 @@ flagcxGetMulticastPointerS(const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
 
 /** @brief Get byte size of a flagcxDataType_t element.
  *  @param dt  Data type enum value. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR size_t
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC size_t
 flagcxDataTypeSizeDevice(flagcxDataType_t dt);
 
 /* ================================================================
@@ -190,22 +190,22 @@ flagcxDataTypeSizeDevice(flagcxDataType_t dt);
  * ================================================================ */
 
 /** @brief Signal arrival at intra-node barrier. */
-FLAGCX_DEPRECATED("use flagcxDevIntraBarrierArrive")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_DEPRECATED("use flagcxDevBarrierArrive with FLAGCX_TEAM_INTRA")
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxIntraBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                           flagcxCoopKind_t coopKind, uint32_t index,
                           bool multimem, flagcxDeviceMemoryOrder_t order);
 
 /** @brief Wait for all peers at intra-node barrier. */
-FLAGCX_DEPRECATED("use flagcxDevIntraBarrierWait")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_DEPRECATED("use flagcxDevBarrierWait with FLAGCX_TEAM_INTRA")
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxIntraBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order);
 
 /** @brief Arrive + wait (full sync) at intra-node barrier. */
 FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_INTRA")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order);
@@ -222,7 +222,7 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *comm,
 
 /** @brief Synchronize at inter-node barrier. */
 FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_INTER")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         flagcxDeviceMemoryOrder_t order,
@@ -244,7 +244,7 @@ flagcxInterBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
 
 /** @brief Synchronize at world barrier (intra + inter). */
 FLAGCX_DEPRECATED("use flagcxDevBarrierSync with FLAGCX_TEAM_WORLD")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxWorldBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order,
@@ -262,7 +262,7 @@ flagcxWorldBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *net,
  * ================================================================ */
 
 FLAGCX_IR_EXTERN_C
-FLAGCX_DEVICE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR const void *
+FLAGCX_DEVICE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR const void *
 flagcxDevNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *comm, int idx);
 
 /* ================================================================
@@ -284,34 +284,32 @@ flagcxDevNetGetFromCommS(const void FLAGCX_IR_GLOBAL_PTR *comm, int idx);
 
 /** @brief Read a signal value (non-blocking). */
 FLAGCX_DEPRECATED("use flagcxDevReadSignal")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR uint64_t flagcxDevNetReadSignalS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC uint64_t flagcxDevNetReadSignalS(
     const void FLAGCX_IR_GLOBAL_PTR *net, flagcxDevSignal_t signalId, int bits,
     flagcxDeviceMemoryOrder_t order);
 
 /** @brief Spin-wait until signal >= least. */
 FLAGCX_DEPRECATED("use flagcxDevWaitSignal")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetWaitSignalS(const void FLAGCX_IR_GLOBAL_PTR *net,
                         flagcxCoopKind_t coopKind, flagcxDevSignal_t signalId,
                         uint64_t least, int bits,
                         flagcxDeviceMemoryOrder_t order);
 
 /** @brief Spin-wait until signal meets its shadow value. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetWaitSignalMeetShadowS(const void FLAGCX_IR_GLOBAL_PTR *net,
-                                  flagcxCoopKind_t coopKind,
-                                  flagcxDevSignal_t signalId, int bits,
-                                  flagcxDeviceMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetWaitSignalMeetShadowS(
+    const void FLAGCX_IR_GLOBAL_PTR *net, flagcxCoopKind_t coopKind,
+    flagcxDevSignal_t signalId, int bits, flagcxDeviceMemoryOrder_t order);
 
 /** @brief Read a counter value (non-blocking). */
 FLAGCX_DEPRECATED("use flagcxDevReadCounter")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR uint64_t flagcxDevNetReadCounterS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC uint64_t flagcxDevNetReadCounterS(
     const void FLAGCX_IR_GLOBAL_PTR *net, flagcxDevCounter_t counterId,
     int bits, flagcxDeviceMemoryOrder_t order);
 
 /** @brief Spin-wait until counter >= least. */
 FLAGCX_DEPRECATED("use flagcxDevWaitCounter")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetWaitCounterS(const void FLAGCX_IR_GLOBAL_PTR *net,
                          flagcxCoopKind_t coopKind,
                          flagcxDevCounter_t counterId, uint64_t least, int bits,
@@ -319,27 +317,31 @@ flagcxDevNetWaitCounterS(const void FLAGCX_IR_GLOBAL_PTR *net,
 
 /** @brief Flush pending RDMA/network writes. */
 FLAGCX_DEPRECATED("use flagcxDevFlush")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetFlushS(const void FLAGCX_IR_GLOBAL_PTR *net,
                    flagcxCoopKind_t coopKind, flagcxDeviceMemoryOrder_t order);
 
 /* Reset / Shadow (no coop needed — shared with C API) */
 
 /** @brief Reset a signal slot and its local shadow to zero. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetResetSignal(const void FLAGCX_IR_GLOBAL_PTR *net,
                         flagcxDevSignal_t slot);
 /** @brief Reset a counter slot to zero. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetResetCounter(const void FLAGCX_IR_GLOBAL_PTR *net,
                          flagcxDevCounter_t slot);
 /** @brief Increase the local shadow for a signal (for MeetShadow waits). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetIncreaseSignalShadow(const void FLAGCX_IR_GLOBAL_PTR *net,
                                  flagcxDevSignal_t slot, uint64_t delta);
 
 /* ================================================================
  * Category 11: Net — Two-Sided (scalar coop) (4)
+ *
+ * All members of a group must issue the same operation in the same order,
+ * with identical transport, buffer, offset, count, type and peer arguments.
+ * The Default Proxy returns the leader's result to every member.
  *
  * @param net       Opaque pointer to flagcxDevNet (transport handle).
  * @param coopKind  Cooperation level.
@@ -352,26 +354,26 @@ flagcxDevNetIncreaseSignalShadow(const void FLAGCX_IR_GLOBAL_PTR *net,
  * ================================================================ */
 
 /** @brief Initiate a send operation. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevNetSendS(const void FLAGCX_IR_GLOBAL_PTR *net,
                   flagcxCoopKind_t coopKind,
                   const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
                   size_t count, flagcxDataType_t datatype, int peer);
 
 /** @brief Initiate a receive operation. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevNetRecvS(const void FLAGCX_IR_GLOBAL_PTR *net,
                   flagcxCoopKind_t coopKind,
                   const void FLAGCX_IR_GLOBAL_PTR *mem, size_t offset,
                   size_t count, flagcxDataType_t datatype, int peer);
 
 /** @brief Wait for all pending two-sided operations to complete. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevNetWaitS(const void FLAGCX_IR_GLOBAL_PTR *net,
                   flagcxCoopKind_t coopKind);
 
 /** @brief Terminate the transport session (release resources). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR int
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC int
 flagcxDevNetTermS(const void FLAGCX_IR_GLOBAL_PTR *net,
                   flagcxCoopKind_t coopKind);
 
@@ -401,7 +403,7 @@ flagcxDevNetTermS(const void FLAGCX_IR_GLOBAL_PTR *net,
 
 /* (None, None) */
 FLAGCX_DEPRECATED("use flagcxDevPut")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -409,7 +411,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS(
 
 /* (SigInc, None) */
 FLAGCX_DEPRECATED("use flagcxDevPut_RSigInc")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -417,7 +419,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RSigInc(
 
 /* (SigAdd, None) */
 FLAGCX_DEPRECATED("use flagcxDevPut_RSigAdd")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -428,7 +430,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RSigAdd(
 
 /* (CtrInc, None) */
 FLAGCX_DEPRECATED("migrate to flagcxDev* unified one-sided operations")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -436,7 +438,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_RCtrInc(
 
 /* (None, SigInc) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -444,8 +446,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LSigInc(
 
 /* (SigInc, SigInc) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigInc_LSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -454,8 +455,7 @@ flagcxDevNetPutS_RSigInc_LSigInc(
 
 /* (SigAdd, SigInc) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigAdd_LSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigAdd_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -464,8 +464,7 @@ flagcxDevNetPutS_RSigAdd_LSigInc(
 
 /* (CtrInc, SigInc) */
 FLAGCX_DEPRECATED("migrate to flagcxDev* unified one-sided operations")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RCtrInc_LSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RCtrInc_LSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -474,7 +473,7 @@ flagcxDevNetPutS_RCtrInc_LSigInc(
 
 /* (None, SigAdd) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -483,8 +482,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LSigAdd(
 
 /* (SigInc, SigAdd) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigInc_LSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -493,8 +491,7 @@ flagcxDevNetPutS_RSigInc_LSigAdd(
 
 /* (SigAdd, SigAdd) */
 FLAGCX_DEPRECATED("migrate to local-counter completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigAdd_LSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigAdd_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -503,8 +500,7 @@ flagcxDevNetPutS_RSigAdd_LSigAdd(
 
 /* (CtrInc, SigAdd) */
 FLAGCX_DEPRECATED("migrate to flagcxDev* unified one-sided operations")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RCtrInc_LSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RCtrInc_LSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -513,7 +509,7 @@ flagcxDevNetPutS_RCtrInc_LSigAdd(
 
 /* (None, CtrInc) */
 FLAGCX_DEPRECATED("use flagcxDevPut_LCtrInc")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -521,8 +517,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutS_LCtrInc(
 
 /* (CtrInc, CtrInc) */
 FLAGCX_DEPRECATED("migrate to flagcxDev* unified one-sided operations")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RCtrInc_LCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RCtrInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -531,8 +526,7 @@ flagcxDevNetPutS_RCtrInc_LCtrInc(
 
 /* (SigAdd, CtrInc) */
 FLAGCX_DEPRECATED("use flagcxDevPut_RSigAdd")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigAdd_LCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigAdd_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -541,8 +535,7 @@ flagcxDevNetPutS_RSigAdd_LCtrInc(
 
 /* (SigInc, CtrInc) */
 FLAGCX_DEPRECATED("use flagcxDevPut_RSigInc")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
-flagcxDevNetPutS_RSigInc_LCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutS_RSigInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
@@ -565,21 +558,21 @@ flagcxDevNetPutS_RSigInc_LCtrInc(
  * ================================================================ */
 
 /** @brief Increment a remote peer's signal slot by 1. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
 flagcxDevNetSignalSigIncS(const void FLAGCX_IR_GLOBAL_PTR *net,
                           const void FLAGCX_IR_GLOBAL_PTR *comm,
                           flagcxTeamKind_t teamKind, int peer,
                           flagcxCoopKind_t coopKind, flagcxDevSignal_t signal);
 
 /** @brief Add a value to a remote peer's signal slot. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetSignalSigAddS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetSignalSigAddS(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, flagcxCoopKind_t coopKind,
     flagcxDevSignal_t signal, uint64_t value);
 
 /** @brief Increment a remote counter (deprecated compatibility entry point). */
 FLAGCX_DEPRECATED("migrate to signal completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetSignalCtrIncS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetSignalCtrIncS(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, flagcxCoopKind_t coopKind,
     flagcxDevCounter_t counter);
@@ -604,20 +597,20 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetSignalCtrIncS(
  * ================================================================ */
 
 /** @brief Put a scalar value to a remote peer (no completion action). */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutValueS(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, uint64_t value, flagcxCoopKind_t coopKind);
 
 /** @brief Put a scalar value + increment remote signal. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS_RSigInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutValueS_RSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, uint64_t value, flagcxCoopKind_t coopKind,
     flagcxDevSignal_t remoteSignal);
 
 /** @brief Put a scalar value + add to remote signal. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS_RSigAdd(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutValueS_RSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, uint64_t value, flagcxCoopKind_t coopKind,
@@ -625,7 +618,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS_RSigAdd(
 
 /** @brief Put a value + increment remote counter (deprecated compatibility). */
 FLAGCX_DEPRECATED("migrate to signal completion in the Unified IR API")
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS_RCtrInc(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetPutValueS_RCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
     size_t dstOffset, uint64_t value, flagcxCoopKind_t coopKind,
@@ -647,7 +640,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetPutValueS_RCtrInc(
  * ================================================================ */
 
 /** @brief One-sided get: read from a remote peer's memory into local. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_DECORATOR void flagcxDevNetGetS(
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevNetGetS(
     const void FLAGCX_IR_GLOBAL_PTR *net, const void FLAGCX_IR_GLOBAL_PTR *comm,
     flagcxTeamKind_t teamKind, int peer, const void FLAGCX_IR_GLOBAL_PTR *src,
     size_t srcOffset, const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,

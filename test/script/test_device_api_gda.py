@@ -251,7 +251,7 @@ int main() {
     def test_actual_alltoall_checks_cached_payload_before_flush(self):
         source = (ROOT / "test/kernel/nvidia/device_api_gda.cu").read_text()
         start = source.index("flagcxInterGdaAlltoAllKernel(")
-        start = source.rfind("FLAGCX_GLOBAL_DECORATOR", 0, start)
+        start = source.rfind("FLAGCX_GLOBAL_FUNC", 0, start)
         opening = source.index("{", start)
         depth, end = 1, opening + 1
         while depth:
@@ -272,7 +272,7 @@ int main() {
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#define FLAGCX_GLOBAL_DECORATOR
+#define FLAGCX_GLOBAL_FUNC
 #define FLAGCX_DEVICE_TRAP() std::abort()
 enum { flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
        flagcxDeviceMemoryOrderRelaxed, flagcxDeviceMemoryOrderWeak,

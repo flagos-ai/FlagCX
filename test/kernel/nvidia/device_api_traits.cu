@@ -54,7 +54,7 @@ static_assert(
 
 // Compile every NVIDIA default Net dispatch entry and the Inter Barrier
 // path without requiring an NIC in this single-GPU test executable.
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 compileDefaultNetProvider(DeviceAPI::Comm comm, DeviceAPI::Window window) {
   DeviceAPI::Net net(comm, 0);
   DeviceAPI::Net threadNet(comm, 0, flagcxDevNetResourceSharingThread);
@@ -91,38 +91,38 @@ compileDefaultNetProvider(DeviceAPI::Comm comm, DeviceAPI::Window window) {
 }
 
 struct Sum {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a + b;
   }
 };
 
 struct Maximum {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a > b ? a : b;
   }
 };
 
 // Order matters: a left fold of {1, 3, 6} yields 136.
 struct OrderedReduce {
-  FLAGCX_DEVICE_DECORATOR uint32_t operator()(uint32_t a, uint32_t b) const {
+  FLAGCX_DEVICE_FUNC uint32_t operator()(uint32_t a, uint32_t b) const {
     return a * 10 + b;
   }
 };
 
 // External groups exercise mask selection without depending on internal traits.
 struct NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
+  FLAGCX_DEVICE_INLINE_FUNC int size() const { return 3; }
 };
 struct CurrentMask : NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     return 0x25;
   }
 };
 #ifdef COMPILE_KERNEL
 // Regression only: a base type cannot guarantee the layout of another group.
 struct SparseWarp : flagcxCoopWarp {
-  FLAGCX_DEVICE_INLINE_DECORATOR int size() const { return 3; }
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC int size() const { return 3; }
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     return 0x25;
   }
 };
@@ -131,25 +131,25 @@ static_assert(PlatformTileWidth<flagcxCoopWarp>::value == 32 &&
               "Only an exact Warp may use the full-warp mask");
 #endif
 struct LegacyMask : NoMask {
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
     return 0x25;
   }
 };
 struct BothMasks : CurrentMask {
   bool *usedLegacy;
   int *reads;
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t laneMask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t laneMask() const {
     ++*reads;
     return CurrentMask::laneMask();
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR flagcxLaneMask_t getLmask() const {
+  FLAGCX_DEVICE_INLINE_FUNC flagcxLaneMask_t getLmask() const {
     *usedLegacy = true;
     return 0x25;
   }
 };
 
 template <int N>
-FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
+FLAGCX_DEVICE_INLINE_FUNC bool checkTileOps(uint32_t lane) {
   NvidiaTraits::CoopTile<N> tile;
   const uint32_t first = lane / N * N, last = first + N - 1;
   const int root = N <= 2 ? N - 1 : (N == 32 ? 3 : 2);
@@ -169,7 +169,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool checkTileOps(uint32_t lane) {
 }
 
 // The caller selects members independently of the group's reported rank.
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
   const int count = last == 5 ? 3 : 2;
   const int rank = lane == 0 ? 0 : (lane == 2 ? 1 : count - 1);
@@ -224,13 +224,13 @@ checkSparseOps(NvidiaTraits::CoopLanes lanes, uint32_t lane, int last) {
 
 // Test-side preflight. Only complete groups may enter a collective. The
 // production width check alone accepts empty masks and missing members.
-FLAGCX_DEVICE_INLINE_DECORATOR bool canParticipate(flagcxLaneMask_t declared,
+FLAGCX_DEVICE_INLINE_FUNC bool canParticipate(flagcxLaneMask_t declared,
                                                    flagcxLaneMask_t present,
                                                    int caller) {
   return declared == present && (declared & (flagcxLaneMask_t{1} << caller));
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool checkParticipation(int lane) {
+FLAGCX_DEVICE_INLINE_FUNC bool checkParticipation(int lane) {
   NvidiaTraits::CoopLanes empty(0), sparse(0x25);
   NvidiaTraits::CoopTile<8> tile;
   const uint32_t partialTile = 0x7fu << (lane / 8 * 8);
@@ -259,14 +259,14 @@ enum class RejectGroup {
 };
 
 template <class Group>
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t unsupportedExchange(Group group,
+FLAGCX_DEVICE_INLINE_FUNC uint32_t unsupportedExchange(Group group,
                                                             bool reduce) {
   return reduce ? Ops::reduce(group, 1u, Sum{}) : Ops::broadcast(group, 1u, 0);
 }
 
 // All 32 lanes participate. The successful launch checks the same kernel
 // before each isolated trap, so setup or launch errors cannot pass a case.
-FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
+FLAGCX_GLOBAL_FUNC void rejectCoop(RejectGroup test, bool reduce,
                                         bool control, uint32_t *output) {
   const uint32_t lane = threadIdx.x;
   NvidiaTraits::CoopWarp warp;
@@ -315,8 +315,8 @@ FLAGCX_GLOBAL_DECORATOR void rejectCoop(RejectGroup test, bool reduce,
   output[lane] = value;
 }
 
-FLAGCX_GLOBAL_DECORATOR void checkSpan(uint32_t *results) {
-  FLAGCX_SHARED_DECORATOR uint32_t values[128];
+FLAGCX_GLOBAL_FUNC void checkSpan(uint32_t *results) {
+  FLAGCX_SCRATCHPAD_MEMORY uint32_t values[128];
   const int tid = threadIdx.x;
   NvidiaTraits::CoopBlock block;
   NvidiaTraits::CoopAny all(block);
@@ -341,7 +341,7 @@ FLAGCX_GLOBAL_DECORATOR void checkSpan(uint32_t *results) {
     results[tid] |= 8192u;
 }
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
            uint32_t *dstSingle, uint32_t *dstBytes, uint32_t *results,
            uint32_t *atomicWord, uint64_t *elapsed) {
@@ -397,7 +397,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
   if (!ok)
     results[lane] |= 8u;
 
-  FLAGCX_SHARED_DECORATOR uint32_t values[32];
+  FLAGCX_SCRATCHPAD_MEMORY uint32_t values[32];
   const uint32_t masks[] = {0xffffu, 0x25u, 0x80000001u};
   for (unsigned i = 0; i < 3; ++i) {
     const uint32_t mask = masks[i];
@@ -448,7 +448,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
     results[lane] |= 64u;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  FLAGCX_SHARED_DECORATOR uint32_t scratch[32];
+  FLAGCX_SCRATCHPAD_MEMORY uint32_t scratch[32];
   scratch[lane] = uint32_t(lane);
   block.sync();
   const uint32_t local =
@@ -570,7 +570,7 @@ testTraits(uint32_t *src, uint32_t *dst, uint32_t *dstWarp, uint32_t *dstThread,
 
 enum CopyTestStatus { CopyFailed = -1, CopySkipped = 0, CopyPassed = 1 };
 
-FLAGCX_GLOBAL_DECORATOR void reportCompiledArch(int *arch) {
+FLAGCX_GLOBAL_FUNC void reportCompiledArch(int *arch) {
 #ifdef __CUDA_ARCH__
   *arch = __CUDA_ARCH__;
 #endif
@@ -597,9 +597,9 @@ static bool checkCopyStatus(const char *direction, int status, int arch,
   return true;
 }
 
-FLAGCX_GLOBAL_DECORATOR void testBulkCopy(uint32_t *dst, int *ran) {
+FLAGCX_GLOBAL_FUNC void testBulkCopy(uint32_t *dst, int *ran) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-  alignas(16) FLAGCX_SHARED_DECORATOR uint32_t scratch[64];
+  alignas(16) FLAGCX_SCRATCHPAD_MEMORY uint32_t scratch[64];
   const int lane = threadIdx.x;
   scratch[lane] = uint32_t(lane + 1001);
   scratch[lane + 32] = uint32_t(lane + 1033);
@@ -673,7 +673,7 @@ FLAGCX_GLOBAL_DECORATOR void testBulkCopy(uint32_t *dst, int *ran) {
 constexpr size_t kAsyncLoadMaxBytes = 4112;
 constexpr size_t kAsyncLoadStride = kAsyncLoadMaxBytes + 32;
 
-FLAGCX_GLOBAL_DECORATOR void testAsyncGlobalToShared(const uint8_t *src,
+FLAGCX_GLOBAL_FUNC void testAsyncGlobalToShared(const uint8_t *src,
                                                      int *status,
                                                      size_t bytes, int mode) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -740,7 +740,7 @@ FLAGCX_GLOBAL_DECORATOR void testAsyncGlobalToShared(const uint8_t *src,
 #endif
 }
 
-FLAGCX_GLOBAL_DECORATOR void testAsyncStore(uint32_t *dst, int *ran) {
+FLAGCX_GLOBAL_FUNC void testAsyncStore(uint32_t *dst, int *ran) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 &&                         \
     (__CUDACC_VER_MAJOR__ > 12 ||                                              \
      (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
@@ -758,7 +758,7 @@ FLAGCX_GLOBAL_DECORATOR void testAsyncStore(uint32_t *dst, int *ran) {
 
 // Compile-only probe. A real NIC BAR mapping is required before either MMIO
 // branch may be executed; this kernel is deliberately never launched.
-FLAGCX_GLOBAL_DECORATOR void compileMmio(uint32_t *mappedBar, bool enabled) {
+FLAGCX_GLOBAL_FUNC void compileMmio(uint32_t *mappedBar, bool enabled) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 &&                          \
     (__CUDACC_VER_MAJOR__ > 12 ||                                              \
      (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 2))
@@ -788,7 +788,7 @@ FLAGCX_GLOBAL_DECORATOR void compileMmio(uint32_t *mappedBar, bool enabled) {
 
 // Exercise each supported value format with real device memory. The 16/32-byte
 // paths are guarded by the target and toolkit that can assemble their PTX.
-FLAGCX_GLOBAL_DECORATOR void testPtxShapes(uint8_t *bytes, uint16_t *halves,
+FLAGCX_GLOBAL_FUNC void testPtxShapes(uint8_t *bytes, uint16_t *halves,
                                            uint64_t *wide, float *floats,
                                            Bulk16 *b16, Bulk32 *b32, int *ran) {
   if (threadIdx.x != 0)
@@ -839,7 +839,7 @@ FLAGCX_GLOBAL_DECORATOR void testPtxShapes(uint8_t *bytes, uint16_t *halves,
   Ops::store<Bulk16, Scalar, flagcxDeviceMemoryGlobal>(
       thread, b16 + 4,
       Ops::load<Bulk16, Scalar, flagcxDeviceMemoryGlobal>(thread, b16));
-  FLAGCX_SHARED_DECORATOR Bulk16 sharedBlock;
+  FLAGCX_SCRATCHPAD_MEMORY Bulk16 sharedBlock;
   NvidiaTraits::Intrin::copy<Bulk16, Scalar, Scalar, flagcxDeviceMemoryGlobal,
                              flagcxDeviceMemoryScratchpad>(&sharedBlock, b16);
   NvidiaTraits::Intrin::copy<Bulk16, Scalar, Scalar,
@@ -874,7 +874,7 @@ FLAGCX_GLOBAL_DECORATOR void testPtxShapes(uint8_t *bytes, uint16_t *halves,
 #endif
 }
 
-FLAGCX_GLOBAL_DECORATOR void testFetchMaxContention(uint32_t *word) {
+FLAGCX_GLOBAL_FUNC void testFetchMaxContention(uint32_t *word) {
   DeviceAPI::Atomic::fetchMax(word, uint32_t(threadIdx.x),
                               flagcxDeviceMemoryOrderAcqRel);
 }
@@ -909,7 +909,7 @@ enum ByteCopyMode {
 };
 constexpr int kByteCopyCases = 16 * 16 * kByteCopyLengthCount;
 
-FLAGCX_GLOBAL_DECORATOR void testByteCopyRanges(const uint8_t *src,
+FLAGCX_GLOBAL_FUNC void testByteCopyRanges(const uint8_t *src,
                                                uint8_t *dst,
                                                uint32_t *failures,
                                                ByteCopyMode mode) {
@@ -1057,7 +1057,7 @@ constexpr int kSpaceCopyCases = 16 * 16 * kSpaceCopyLengthCount;
 
 template <flagcxDeviceMemorySpace_t SrcSpace,
           flagcxDeviceMemorySpace_t DstSpace, bool Cooperative>
-FLAGCX_GLOBAL_DECORATOR void testSpaceCopies(uint8_t *globalSrc,
+FLAGCX_GLOBAL_FUNC void testSpaceCopies(uint8_t *globalSrc,
                                              uint8_t *globalDst,
                                              uint32_t *failures, int mode) {
   const size_t lengths[kSpaceCopyLengthCount] = {

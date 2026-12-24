@@ -169,9 +169,11 @@ barrier-contract-test: test_barrier_contract.cpp
 # Provider dispatch is host-testable without a GPU or a FlagCX library link.
 PROVIDER_TEST_TARGET := $(BINDIR)/test_default_net_provider
 .PHONY: provider_test
-$(PROVIDER_TEST_TARGET): test_default_net_provider.cpp
+$(PROVIDER_TEST_TARGET): test_default_net_provider.cpp Makefile
 	@mkdir -p $(BINDIR)
-	@$(HOST_CXX) -std=c++11 -o $@ $< $(FLAGCX_INCLUDES)
+	@$(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 -o $@ $< $(FLAGCX_INCLUDES) \
+	    -MMD -MP -MF $@.d -MT $@
+-include $(PROVIDER_TEST_TARGET).d
 
 provider_test: $(PROVIDER_TEST_TARGET)
 	@$(PROVIDER_TEST_TARGET)
@@ -456,12 +458,19 @@ $(UNIT_CONFIG_STAMP): unit_config_force
 $(UNIT_OBJ): $(OBJDIR)/%.o: %.cpp $(UNIT_CONFIG_STAMP)
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(HOST_CXX) $< -o $@ -c $(UNIT_CXXFLAGS) $(UNIT_INCLUDES)
+	@$(HOST_CXX) $< -o $@ -c $(UNIT_CXXFLAGS) $(UNIT_INCLUDES) -MMD -MP
+-include $(UNIT_OBJ:.o=.d)
 
 $(UNIT_TARGET): $(UNIT_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
 	@$(HOST_CXX) $(filter-out $(TEST_LINK_DEPS),$^) -o $@ $(FLAGCX_LINK) $(DEVICE_LINK) $(UNIT_RPATH) $(GTEST_LINK)
+
+$(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_api_inter.o: \
+    $(PROJECT_ROOT)/flagcx/core/include/global_comm.h \
+    $(PROJECT_ROOT)/flagcx/core/include/dev_comm_state.h
+$(OBJDIR)/test_device_api_inter.o: \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/flagcx_device_internal.h
 
 $(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_inter.o \
     $(OBJDIR)/test_device_ir_unified_inter.o $(OBJDIR)/test_device_api_inter_enflame.o \

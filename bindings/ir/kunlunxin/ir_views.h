@@ -6,7 +6,7 @@
 using KlxCommPtr = const flagcxDevComm FLAGCX_IR_GLOBAL_PTR *;
 using KlxMemPtr = const flagcxDevMem FLAGCX_IR_GLOBAL_PTR *;
 
-static FLAGCX_DEVICE_INLINE_DECORATOR flagcxCoopAny
+static FLAGCX_DEVICE_INLINE_FUNC flagcxCoopAny
 klxMakeCoopFromKind(flagcxCoopKind_t kind) {
   switch (kind) {
     case FLAGCX_COOP_BLOCK:
@@ -22,15 +22,15 @@ klxMakeCoopFromKind(flagcxCoopKind_t kind) {
 struct KlxCommView {
   KlxCommPtr p;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int intraRank() const {
+  FLAGCX_DEVICE_INLINE_FUNC int intraRank() const {
     return p->_commBase.intraRank;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int intraSize() const {
+  FLAGCX_DEVICE_INLINE_FUNC int intraSize() const {
     return p->_commBase.intraSize;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void arrive(flagcxCoopAny &coop) const {
+  FLAGCX_DEVICE_INLINE_FUNC void arrive(flagcxCoopAny &coop) const {
     if (p->_commBase.gridSyncState && p->_commBase.intraSize > 0) {
       xshmemGridArrive(coop, p->_commBase.gridSyncState, 0,
                        p->_commBase.intraSize, 1, p->_commBase.intraRank,
@@ -38,13 +38,13 @@ struct KlxCommView {
     }
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void wait(flagcxCoopAny &coop) const {
+  FLAGCX_DEVICE_INLINE_FUNC void wait(flagcxCoopAny &coop) const {
     if (p->_commBase.gridSyncState && p->_commBase.intraSize > 0) {
       xshmemGridWait(coop, p->_commBase.gridSyncState, p->_commBase.intraSize);
     }
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void sync(flagcxCoopAny &coop) const {
+  FLAGCX_DEVICE_INLINE_FUNC void sync(flagcxCoopAny &coop) const {
     arrive(coop);
     wait(coop);
   }
@@ -53,24 +53,21 @@ struct KlxCommView {
 struct KlxMemView {
   KlxMemPtr p;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int worldPeer(int peer) const {
-    return p->_winBase.intraPeMap[peer];
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR XSHMEM_FGP char *
-  symmetricAddress(FLAGCX_IR_OFFSET_TYPE offset) const {
-    return (XSHMEM_FGP char *)p->_winBase.symBase + offset;
-  }
-
-  FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+  FLAGCX_DEVICE_INLINE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
   intraPointer(FLAGCX_IR_OFFSET_TYPE offset, int peer) const {
-    return flagcxXshmemDevice::peerWritePtr(symmetricAddress(offset),
-                                            worldPeer(peer));
+    // Do not pass the i64 byte offset through xpu3's 32-bit size_t.
+    if (!p || !p->_winBase.symBase || !p->_winBase.intraPeMap || peer < 0 ||
+        peer >= p->_winBase.intraSize ||
+        static_cast<uint64_t>(offset) >= p->_winBase.allocSize)
+      return nullptr;
+    return flagcxXshmemDevice::peerWritePtr(
+        (FLAGCX_DEVICE_GLOBAL_PTR char *)p->_winBase.symBase + offset,
+        p->_winBase.intraPeMap[peer]);
   }
 };
 
 FLAGCX_IR_EXTERN_C
-FLAGCX_DEVICE_INLINE_DECORATOR FLAGCX_IR_GLOBAL_RETURN_PTR void *
+FLAGCX_DEVICE_INLINE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
 flagcxGetIntraPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                                  FLAGCX_IR_OFFSET_TYPE offset, int peer,
                                  flagcxDevPeerAccess_t access) {
@@ -82,8 +79,10 @@ flagcxGetIntraPointerWithAccessC(const void FLAGCX_IR_GLOBAL_PTR *opaque,
 // flagcxMakeTeamFromKind, which lives in flagcx_device_scalar_ir_impl.h and is
 // not visible in this branch. Reads the address-space-1 comm directly; the
 // arithmetic is the one in flagcx_device_core.h's team accessors.
-static FLAGCX_DEVICE_INLINE_DECORATOR flagcxTeam
+static FLAGCX_DEVICE_INLINE_FUNC flagcxTeam
 klxTeamFromKind(KlxCommPtr p, flagcxDevTeamKind_t kind) {
+  if (!p || p->_commBase.intraSize <= 0)
+    return flagcxTeam{};
   int rank = p->_commBase.rank;
   int nRanks = p->_commBase.nRanks;
   int intraSize = p->_commBase.intraSize;
@@ -93,8 +92,9 @@ klxTeamFromKind(KlxCommPtr p, flagcxDevTeamKind_t kind) {
     case FLAGCX_TEAM_INTER:
       return flagcxTeam(nRanks / intraSize, rank / intraSize, intraSize);
     case FLAGCX_TEAM_INTRA:
-    default:
       return flagcxTeam(intraSize, p->_commBase.intraRank, 1);
+    default:
+      return flagcxTeam{};
   }
 }
 
@@ -106,23 +106,23 @@ struct KlxNetView {
   KlxCommPtr p;
   int contextId;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR
+  FLAGCX_DEVICE_INLINE_FUNC
   KlxNetView(const void FLAGCX_IR_GLOBAL_PTR *opaque, int context)
       : p(static_cast<KlxCommPtr>(opaque)),
-        contextId(p->_contextCount > 0 ? context % p->_contextCount : 0) {}
+        contextId(p && p->_contextCount > 0
+                      ? unsigned(context) % unsigned(p->_contextCount)
+                      : 0) {}
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int nRanks() const {
-    return p->_commBase.nRanks;
-  }
+  FLAGCX_DEVICE_INLINE_FUNC int nRanks() const { return p->_commBase.nRanks; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR XSHMEM_FGP uint64_t *
+  FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
   signalSlot(flagcxDevSignal_t signal, int index) const {
     int base = (contextId * p->_commBase.signalCount + (int)signal) *
                FLAGCX_XSHMEM_SIGNAL_SLOTS(nRanks());
     return &p->_commBase.signalBuffer[base + index];
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR XSHMEM_FGP uint64_t *
+  FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
   counterSlot(flagcxDevCounter_t counter, int index) const {
     int base = (contextId * p->_commBase.counterCount + (int)counter) *
                FLAGCX_XSHMEM_SIGNAL_SLOTS(nRanks());
@@ -131,8 +131,7 @@ struct KlxNetView {
 
   // Logical value: every source's ticket, less what a local reset wrote off,
   // plus this PE's own slot.
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
-  sumSignal(flagcxDevSignal_t signal) const {
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t sumSignal(flagcxDevSignal_t signal) const {
     int n = nRanks();
     uint64_t total = 0;
     for (int src = 0; src < n; ++src)
@@ -142,7 +141,7 @@ struct KlxNetView {
     return total + *(XshmemGMWord *)signalSlot(signal, 2 * n);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t
   sumCounter(flagcxDevCounter_t counter) const {
     int n = nRanks();
     uint64_t total = 0;
@@ -153,62 +152,66 @@ struct KlxNetView {
     return total + *(XshmemGMWord *)counterSlot(counter, 2 * n);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR int resolvePE(flagcxTeam team,
-                                               int peer) const {
-    XSHMEM_FGP int *map = p->_commBase.intraPeMap;
+  FLAGCX_DEVICE_INLINE_FUNC int resolvePE(flagcxTeam team, int peer) const {
+    if (!flagcxValidTeamPeer(team._teamBase, peer))
+      return -1;
+    FLAGCX_DEVICE_GLOBAL_PTR int *map = p->_commBase.intraPeMap;
     if (map != nullptr && team.nRanks() == p->_commBase.intraSize &&
         team.rank() == p->_commBase.intraRank && team.stride() == 1)
       return map[peer];
-    int base = p->_commBase.rank - team.rank() * team.stride();
-    return base + peer * team.stride();
+    return flagcxResolvePeer(team._teamBase, peer, p->_commBase.rank, nRanks());
   }
 
   // SET is the only signal op P800 has, so publish the running total this PE
   // owes `pe`. That ticket slot has a single writer, hence the plain
   // read-add-write.
-  FLAGCX_DEVICE_INLINE_DECORATOR void sendTicket(XSHMEM_FGP uint64_t *sentSlot,
-                                                 XSHMEM_FGP uint64_t *ownSlot,
-                                                 uint64_t delta, int pe) const {
+  FLAGCX_DEVICE_INLINE_FUNC void
+  sendTicket(FLAGCX_DEVICE_GLOBAL_PTR uint64_t *sentSlot,
+             FLAGCX_DEVICE_GLOBAL_PTR uint64_t *ownSlot, uint64_t delta,
+             int pe) const {
     XshmemGMWord *sent = (XshmemGMWord *)sentSlot;
     uint64_t ticket = *sent + delta;
     *sent = ticket;
     flagcxXshmemDevice::signalOp(ownSlot, ticket, XSHMEM_SIGNAL_SET, pe);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void signal(flagcxCoopAny &coop,
-                                             flagcxTeam team, int peer,
-                                             flagcxDevSignal_t slot,
-                                             uint64_t delta) const {
+  FLAGCX_DEVICE_INLINE_FUNC void signal(flagcxCoopAny &coop, flagcxTeam team,
+                                        int peer, flagcxDevSignal_t slot,
+                                        uint64_t delta) const {
+    int pe = resolvePE(team, peer);
+    if (pe < 0 || pe >= nRanks() || !p->_commBase.signalBuffer ||
+        p->_commBase.signalCount <= 0 ||
+        slot >= unsigned(p->_commBase.signalCount))
+      return flagcxRejectDeviceOperation();
     coop.sync();
     if (coop.threadRank() == 0) {
-      int pe = resolvePE(team, peer);
       sendTicket(signalSlot(slot, nRanks() + pe),
                  signalSlot(slot, p->_commBase.rank), delta, pe);
     }
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void spinSignal(flagcxDevSignal_t slot,
-                                                 uint64_t least) const {
+  FLAGCX_DEVICE_INLINE_FUNC void spinSignal(flagcxDevSignal_t slot,
+                                            uint64_t least) const {
     int iter = 0;
     while (sumSignal(slot) < least)
       DeviceAPI::Intrin::spinBackoff(iter++);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void waitSignal(flagcxCoopAny &coop,
-                                                 flagcxDevSignal_t slot,
-                                                 uint64_t least) const {
+  FLAGCX_DEVICE_INLINE_FUNC void waitSignal(flagcxCoopAny &coop,
+                                            flagcxDevSignal_t slot,
+                                            uint64_t least) const {
     coop.sync();
     if (coop.threadRank() == 0)
       spinSignal(slot, least);
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void
+  FLAGCX_DEVICE_INLINE_FUNC void
   waitSignalMeetShadow(flagcxCoopAny &coop, flagcxDevSignal_t slot) const {
     coop.sync();
     if (coop.threadRank() == 0) {
-      XSHMEM_FGP uint64_t *shadow =
+      FLAGCX_DEVICE_GLOBAL_PTR uint64_t *shadow =
           &p->_commBase
                .shadowBuffer[contextId * p->_commBase.signalCount + (int)slot];
       spinSignal(slot, *(XshmemGMWord *)shadow);
@@ -216,9 +219,9 @@ struct KlxNetView {
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR void waitCounter(flagcxCoopAny &coop,
-                                                  flagcxDevCounter_t counter,
-                                                  uint64_t least) const {
+  FLAGCX_DEVICE_INLINE_FUNC void waitCounter(flagcxCoopAny &coop,
+                                             flagcxDevCounter_t counter,
+                                             uint64_t least) const {
     coop.sync();
     if (coop.threadRank() == 0) {
       int iter = 0;
@@ -233,30 +236,34 @@ struct KlxNetView {
 // flagcx_device_wrapper_impl.h, which includes this header; only the symbols
 // listed in kunlunxin/Makefile leave the bitcode. bits and order are unused
 // because the generic xshmem Net discards them too.
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevSignalInc(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                    flagcxDevTeamKind_t teamKind, int peer,
                    flagcxDevSignal_t signal, flagcxDevContext_t contextId,
                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope) {
   (void)scope;
+  if (!opaque)
+    return flagcxRejectDeviceOperation();
   KlxNetView net(opaque, (int)contextId);
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   net.signal(coop, klxTeamFromKind(net.p, teamKind), peer, signal, (uint64_t)1);
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevSignalAdd(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                    flagcxDevTeamKind_t teamKind, int peer,
                    flagcxDevSignal_t signal, uint64_t value,
                    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
                    flagcxDevMemoryScope_t scope) {
   (void)scope;
+  if (!opaque)
+    return flagcxRejectDeviceOperation();
   KlxNetView net(opaque, (int)contextId);
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   net.signal(coop, klxTeamFromKind(net.p, teamKind), peer, signal, value);
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevWaitSignal(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                     flagcxDevSignal_t signal, uint64_t least, int bits,
                     flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
@@ -268,12 +275,10 @@ flagcxDevWaitSignal(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   net.waitSignal(coop, signal, least);
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxDevWaitSignalMeetShadow(const void FLAGCX_IR_GLOBAL_PTR *opaque,
-                              flagcxDevContext_t contextId,
-                              flagcxDevSignal_t slot, int bits,
-                              flagcxDevCoopKind_t coopKind,
-                              flagcxDevMemoryOrder_t order) {
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevWaitSignalMeetShadow(
+    const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevContext_t contextId,
+    flagcxDevSignal_t slot, int bits, flagcxDevCoopKind_t coopKind,
+    flagcxDevMemoryOrder_t order) {
   (void)bits;
   (void)order;
   KlxNetView net(opaque, (int)contextId);
@@ -281,7 +286,7 @@ flagcxDevWaitSignalMeetShadow(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   net.waitSignalMeetShadow(coop, slot);
 }
 
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                      flagcxDevCounter_t counter, uint64_t least, int bits,
                      flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
@@ -296,7 +301,7 @@ flagcxDevWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *opaque,
 // One bind per kernel, per the vendor contract. XTDK's __local__ is only an
 // alignment attribute, so the LM scratch must be an alloca in the kernel's own
 // frame and the caller passes it in; only the shared halves can be statics.
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevInit(const void FLAGCX_IR_GLOBAL_PTR *opaque, char *localBuf) {
   static __shared__ __simd__ xshmemi_device_host_state_t klxXshmemState;
   static __shared__ __simd__ char klxXshmemFcWindow[XSHMEMI_FC_BUFFER_LEN];

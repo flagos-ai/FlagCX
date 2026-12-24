@@ -42,6 +42,7 @@
 
 #include "check.h"
 #include "device_api.h"
+#include "device_api/flagcx_device_internal.h"
 #include "device_api_inter_topology.h"
 #include "device_api_report.h"
 #include "device_api_test_session.hpp"
@@ -54,6 +55,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unistd.h>
@@ -166,7 +168,21 @@ static int runDeviceApiTest(int argc, char *argv[],
   int nGpu;
   resources.check(devHandle->getDeviceCount(&nGpu));
   resources.check(nGpu > 0 ? flagcxSuccess : flagcxInvalidArgument);
-  resources.check(devHandle->setDevice(worldRank % nGpu));
+  int interleaved = 0;
+  if (worldRank == 0) {
+    const char *value = std::getenv("FLAGCX_TEST_INTERLEAVED_RANKS");
+    interleaved = value && std::strcmp(value, "1") == 0;
+  }
+  MPI_Bcast(&interleaved, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  int deviceRank = worldRank;
+  if (interleaved) {
+    MPI_Comm local;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, worldRank,
+                        MPI_INFO_NULL, &local);
+    MPI_Comm_rank(local, &deviceRank);
+    MPI_Comm_free(&local);
+  }
+  resources.check(devHandle->setDevice(deviceRank % nGpu));
 
   flagcxResult_t uniqueStatus = flagcxSuccess;
   if (proc == 0)
@@ -176,6 +192,31 @@ static int runDeviceApiTest(int argc, char *argv[],
   MPI_Barrier(MPI_COMM_WORLD);
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
+
+  // The positive INTER fixture requires contiguous nodes. Test rejection
+  // directly here, before that fixture can mask a production regression.
+  if (interleaved) {
+    resources.check(comm->hasNonContiguousRanks ? flagcxSuccess
+                                                : flagcxInvalidUsage);
+    resources.check(
+        flagcxMemAlloc(&resources.sendBuff, 64, resources.memAllocator));
+    auto checkRejected = [&](flagcxResult_t result) {
+      resources.check(result == flagcxNotSupported && !resources.devComm &&
+                              !resources.sendMem
+                          ? flagcxSuccess
+                          : flagcxInternalError);
+    };
+    checkRejected(flagcxDevMemCreate(comm, resources.sendBuff, 64, nullptr,
+                                     &resources.sendMem));
+    checkRejected(flagcxIpcWindowRegisterAndDevMemCreate(
+        comm, resources.sendBuff, 64, &resources.sendMem));
+    flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    checkRejected((flagcxDevCommCreate)(comm, &reqs, &resources.devComm));
+    checkRejected(flagcxDevCommCreateSized(comm, &reqs, sizeof(reqs),
+                                           &resources.devComm));
+    printResult("Interleaved rank rejection", true, proc);
+    return 0;
+  }
 
   const int intraSize = comm->localRanks;
   if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank)) {

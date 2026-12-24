@@ -142,60 +142,60 @@ static_assert(kRingSimpleChunkSteps == 4, "Ring/Simple chunk steps changed");
 static_assert(kRingSimpleSlicesPerChunk == 2,
               "A RingStep must execute exactly two Simple slices");
 
-FLAGCX_DEVICE_INLINE_DECORATOR flagcxStreamFlagState
+FLAGCX_DEVICE_INLINE_FUNC flagcxStreamFlagState
 loadStreamFlagState(uint64_t flagAddr) {
   return static_cast<flagcxStreamFlagState>(DeviceAPI::Atomic::load(
       reinterpret_cast<uint64_t *>(flagAddr), flagcxDeviceMemoryOrderAcquire));
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 isStreamFlagStatePending(flagcxStreamFlagState state) {
   return state == flagcxStreamFlagIdle || state == flagcxStreamFlagPend;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 isStreamFlagStateDone(flagcxStreamFlagState state) {
   return state == flagcxStreamFlagDone;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getInput1() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getInput1() {
   return value[0];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getInput2() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getInput2() {
   return value[1];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getOutput() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getOutput() {
   return value[2];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getCount() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getCount() {
   return value[3] >> flagcxReduceTriggerOffCount &
          flagcxTriggerMask(flagcxReduceTriggerBitsCount);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getNThreads() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getNThreads() {
   return value[3] >> flagcxReduceTriggerOffNThreads &
          flagcxTriggerMask(flagcxReduceTriggerBitsNThreads);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getDatatype() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getDatatype() {
   return value[3] >> flagcxReduceTriggerOffDatatype &
          flagcxTriggerMask(flagcxReduceTriggerBitsDatatype);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getRedop() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getRedop() {
   return value[3] >> flagcxReduceTriggerOffRedop &
          flagcxTriggerMask(flagcxReduceTriggerBitsRedop);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getState() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getState() {
   return value[3] >> flagcxReduceTriggerOffState &
          flagcxTriggerMask(flagcxReduceTriggerBitsState);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getComputeType() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getComputeType() {
   return value[3] >> flagcxReduceTriggerOffComputeType &
          flagcxTriggerMask(flagcxReduceTriggerBitsComputeType);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::setComplete() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::setComplete() {
   publishOutputDone();
   recycle();
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::publishOutputDone() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::publishOutputDone() {
   uint64_t flagOut = getFlagOut();
   if (flagOut != 0) {
     flagcxStreamFlagState flagState = loadStreamFlagState(flagOut);
@@ -206,7 +206,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::publishOutputDone() {
     }
   }
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::recycle() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::recycle() {
   uint64_t currVal =
       DeviceAPI::Atomic::load(value + 3, flagcxDeviceMemoryOrderAcquire);
   currVal &= ~(flagcxTriggerMask(flagcxReduceTriggerBitsState)
@@ -216,7 +216,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::recycle() {
              << flagcxReduceTriggerOffState;
   DeviceAPI::Atomic::store(value + 3, currVal, flagcxDeviceMemoryOrderRelease);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::completeGemmWorker() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::completeGemmWorker() {
   uint64_t workerCount = getGemmWorkerCount();
   if (workerCount == 1) {
     publishOutputDone();
@@ -233,28 +233,25 @@ FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::completeGemmWorker() {
   }
   recycle();
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getFlagIn() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getFlagIn() {
   return value[4];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getFlagOut() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getFlagOut() {
   return value[5];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
-flagcxReduceTrigger::getReduceWorkerId() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getReduceWorkerId() {
   return value[6] >> flagcxReduceWorkerOffWorkerId &
          flagcxTriggerMask(flagcxReduceWorkerBitsWorkerId);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
-flagcxReduceTrigger::getReduceWorkerCount() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getReduceWorkerCount() {
   return value[6] >> flagcxReduceWorkerOffWorkerCount &
          flagcxTriggerMask(flagcxReduceWorkerBitsWorkerCount);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+FLAGCX_DEVICE_INLINE_FUNC uint64_t
 flagcxReduceTrigger::getReduceCompletionCounter() {
   return value[7];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxReduceTrigger::completeReduceWorker() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::completeReduceWorker() {
   uint64_t workerCount = getReduceWorkerCount();
   if (workerCount <= 1) {
     publishOutputDone();
@@ -272,45 +269,42 @@ flagcxReduceTrigger::completeReduceWorker() {
   }
   recycle();
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmM() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmM() {
   return value[6] >> 32;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmN() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmN() {
   return value[6] & 0xffffffffull;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmK() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmK() {
   return value[7] >> 32;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmLda() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmLda() {
   return value[7] & 0xffffffffull;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmLdb() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmLdb() {
   return value[8] >> 32;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmLdc() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmLdc() {
   return value[8] & 0xffffffffull;
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
-flagcxReduceTrigger::getGemmAccumulate() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmAccumulate() {
   return value[9] >> flagcxGemmTriggerOffAccumulate &
          flagcxTriggerMask(flagcxGemmTriggerBitsAccumulate);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getGemmWorkerId() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmWorkerId() {
   return value[9] >> flagcxGemmTriggerOffWorkerId &
          flagcxTriggerMask(flagcxGemmTriggerBitsWorkerId);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
-flagcxReduceTrigger::getGemmWorkerCount() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getGemmWorkerCount() {
   return value[9] >> flagcxGemmTriggerOffWorkerCount &
          flagcxTriggerMask(flagcxGemmTriggerBitsWorkerCount);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+FLAGCX_DEVICE_INLINE_FUNC uint64_t
 flagcxReduceTrigger::getGemmCompletionCounter() {
   return value[10];
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t dequeue(uint64_t *buffer,
-                                                      int *idx) {
+FLAGCX_DEVICE_INLINE_FUNC flagcxResult_t dequeue(uint64_t *buffer, int *idx) {
   while (true) {
     uint64_t oldConsumed = DeviceAPI::Atomic::load(
         buffer + flagcxFifoIdxConsumed, flagcxDeviceMemoryOrderAcquire);
@@ -335,19 +329,15 @@ FLAGCX_DEVICE_INLINE_DECORATOR flagcxResult_t dequeue(uint64_t *buffer,
 
 template <typename T, typename Enable = void>
 struct uniRunnerReduceTraits {
-  FLAGCX_DEVICE_INLINE_DECORATOR static T sum(T a, T b) { return a + b; }
+  FLAGCX_DEVICE_INLINE_FUNC static T sum(T a, T b) { return a + b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T prod(T a, T b) { return a * b; }
+  FLAGCX_DEVICE_INLINE_FUNC static T prod(T a, T b) { return a * b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T max(T a, T b) {
-    return a > b ? a : b;
-  }
+  FLAGCX_DEVICE_INLINE_FUNC static T max(T a, T b) { return a > b ? a : b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T min(T a, T b) {
-    return a < b ? a : b;
-  }
+  FLAGCX_DEVICE_INLINE_FUNC static T min(T a, T b) { return a < b ? a : b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T avg(T a, T b, uint64_t divisor) {
+  FLAGCX_DEVICE_INLINE_FUNC static T avg(T a, T b, uint64_t divisor) {
     return static_cast<T>((a + b) / static_cast<T>(divisor));
   }
 };
@@ -357,23 +347,19 @@ struct uniRunnerReduceTraits<
     T, typename std::enable_if<std::is_integral<T>::value>::type> {
   using U = typename std::make_unsigned<T>::type;
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T sum(T a, T b) {
+  FLAGCX_DEVICE_INLINE_FUNC static T sum(T a, T b) {
     return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T prod(T a, T b) {
+  FLAGCX_DEVICE_INLINE_FUNC static T prod(T a, T b) {
     return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T max(T a, T b) {
-    return a > b ? a : b;
-  }
+  FLAGCX_DEVICE_INLINE_FUNC static T max(T a, T b) { return a > b ? a : b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T min(T a, T b) {
-    return a < b ? a : b;
-  }
+  FLAGCX_DEVICE_INLINE_FUNC static T min(T a, T b) { return a < b ? a : b; }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static T avg(T a, T b, uint64_t divisor) {
+  FLAGCX_DEVICE_INLINE_FUNC static T avg(T a, T b, uint64_t divisor) {
     T value = sum(a, b);
     if constexpr (std::is_signed<T>::value) {
       return static_cast<T>(static_cast<int64_t>(value) /
@@ -386,40 +372,38 @@ struct uniRunnerReduceTraits<
 
 template <>
 struct uniRunnerReduceTraits<float> {
-  FLAGCX_DEVICE_INLINE_DECORATOR static float sum(float a, float b) {
-    return a + b;
-  }
-  FLAGCX_DEVICE_INLINE_DECORATOR static float prod(float a, float b) {
+  FLAGCX_DEVICE_INLINE_FUNC static float sum(float a, float b) { return a + b; }
+  FLAGCX_DEVICE_INLINE_FUNC static float prod(float a, float b) {
     return a * b;
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static float max(float a, float b) {
+  FLAGCX_DEVICE_INLINE_FUNC static float max(float a, float b) {
     return fmaxf(a, b);
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static float min(float a, float b) {
+  FLAGCX_DEVICE_INLINE_FUNC static float min(float a, float b) {
     return fminf(a, b);
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static float avg(float a, float b,
-                                                  uint64_t divisor) {
+  FLAGCX_DEVICE_INLINE_FUNC static float avg(float a, float b,
+                                             uint64_t divisor) {
     return (a + b) / static_cast<float>(divisor);
   }
 };
 
 template <>
 struct uniRunnerReduceTraits<double> {
-  FLAGCX_DEVICE_INLINE_DECORATOR static double sum(double a, double b) {
+  FLAGCX_DEVICE_INLINE_FUNC static double sum(double a, double b) {
     return a + b;
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static double prod(double a, double b) {
+  FLAGCX_DEVICE_INLINE_FUNC static double prod(double a, double b) {
     return a * b;
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static double max(double a, double b) {
+  FLAGCX_DEVICE_INLINE_FUNC static double max(double a, double b) {
     return fmax(a, b);
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static double min(double a, double b) {
+  FLAGCX_DEVICE_INLINE_FUNC static double min(double a, double b) {
     return fmin(a, b);
   }
-  FLAGCX_DEVICE_INLINE_DECORATOR static double avg(double a, double b,
-                                                   uint64_t divisor) {
+  FLAGCX_DEVICE_INLINE_FUNC static double avg(double a, double b,
+                                              uint64_t divisor) {
     return (a + b) / static_cast<double>(divisor);
   }
 };
@@ -427,24 +411,24 @@ struct uniRunnerReduceTraits<double> {
 #if defined(USE_NVIDIA_ADAPTOR)
 template <>
 struct uniRunnerReduceTraits<__half> {
-  FLAGCX_DEVICE_INLINE_DECORATOR static __half sum(__half a, __half b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __half sum(__half a, __half b) {
     return __hadd(a, b);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __half prod(__half a, __half b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __half prod(__half a, __half b) {
     return __hmul(a, b);
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __half max(__half a, __half b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __half max(__half a, __half b) {
     return __half2float(a) > __half2float(b) ? a : b;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __half min(__half a, __half b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __half min(__half a, __half b) {
     return __half2float(a) < __half2float(b) ? a : b;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __half avg(__half a, __half b,
-                                                   uint64_t divisor) {
+  FLAGCX_DEVICE_INLINE_FUNC static __half avg(__half a, __half b,
+                                              uint64_t divisor) {
     return __float2half((__half2float(__hadd(a, b))) /
                         static_cast<float>(divisor));
   }
@@ -452,27 +436,27 @@ struct uniRunnerReduceTraits<__half> {
 
 template <>
 struct uniRunnerReduceTraits<__nv_bfloat16> {
-  FLAGCX_DEVICE_INLINE_DECORATOR static __nv_bfloat16 sum(__nv_bfloat16 a,
-                                                          __nv_bfloat16 b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __nv_bfloat16 sum(__nv_bfloat16 a,
+                                                     __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) + __bfloat162float(b));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __nv_bfloat16 prod(__nv_bfloat16 a,
-                                                           __nv_bfloat16 b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __nv_bfloat16 prod(__nv_bfloat16 a,
+                                                      __nv_bfloat16 b) {
     return __float2bfloat16(__bfloat162float(a) * __bfloat162float(b));
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __nv_bfloat16 max(__nv_bfloat16 a,
-                                                          __nv_bfloat16 b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __nv_bfloat16 max(__nv_bfloat16 a,
+                                                     __nv_bfloat16 b) {
     return __bfloat162float(a) > __bfloat162float(b) ? a : b;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __nv_bfloat16 min(__nv_bfloat16 a,
-                                                          __nv_bfloat16 b) {
+  FLAGCX_DEVICE_INLINE_FUNC static __nv_bfloat16 min(__nv_bfloat16 a,
+                                                     __nv_bfloat16 b) {
     return __bfloat162float(a) < __bfloat162float(b) ? a : b;
   }
 
-  FLAGCX_DEVICE_INLINE_DECORATOR static __nv_bfloat16
+  FLAGCX_DEVICE_INLINE_FUNC static __nv_bfloat16
   avg(__nv_bfloat16 a, __nv_bfloat16 b, uint64_t divisor) {
     return __float2bfloat16((__bfloat162float(a) + __bfloat162float(b)) /
                             static_cast<float>(divisor));
@@ -481,8 +465,7 @@ struct uniRunnerReduceTraits<__nv_bfloat16> {
 #endif
 
 template <typename T, flagcxRedOp_t Op>
-FLAGCX_DEVICE_INLINE_DECORATOR T uniRunnerApplyReduce(T a, T b,
-                                                      uint64_t divisor) {
+FLAGCX_DEVICE_INLINE_FUNC T uniRunnerApplyReduce(T a, T b, uint64_t divisor) {
   if constexpr (Op == flagcxSum) {
     return uniRunnerReduceTraits<T>::sum(a, b);
   } else if constexpr (Op == flagcxProd) {
@@ -497,7 +480,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR T uniRunnerApplyReduce(T a, T b,
 }
 
 template <typename T, flagcxRedOp_t Op>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 uniRunnerReduceTyped(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
                      uint64_t nthreads, uint64_t avgDivisor) {
   const T *fstPtr = reinterpret_cast<const T *>(fst);
@@ -514,7 +497,7 @@ uniRunnerReduceTyped(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
 }
 
 template <typename T>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 uniRunnerDispatchReduceOp(uint64_t fst, uint64_t snd, uint64_t out,
                           uint64_t count, uint64_t nthreads, uint64_t redOp,
                           uint64_t avgDivisor) {
@@ -544,7 +527,7 @@ uniRunnerDispatchReduceOp(uint64_t fst, uint64_t snd, uint64_t out,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxReduceKernel(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
                    uint64_t nthreads, uint64_t datatype, uint64_t redOp,
                    uint64_t avgDivisor) {
@@ -601,7 +584,7 @@ flagcxReduceKernel(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 loadComputeTriggerMetadata(flagcxReduceTrigger *trigger, uint64_t *shm) {
   shm[COMPUTE_TYPE_IDX] = trigger->getComputeType();
   if (shm[COMPUTE_TYPE_IDX] == flagcxComputeTriggerGemm) {
@@ -616,7 +599,7 @@ loadComputeTriggerMetadata(flagcxReduceTrigger *trigger, uint64_t *shm) {
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t
+FLAGCX_DEVICE_INLINE_FUNC uint64_t
 computeReduceElementBytes(uint64_t datatype) {
   switch (static_cast<flagcxDataType_t>(datatype)) {
     case flagcxInt8:
@@ -638,10 +621,10 @@ computeReduceElementBytes(uint64_t datatype) {
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void executeComputeTrigger(const uint64_t *shm,
-                                                          uint64_t avgDivisor,
-                                                          float *sharedA,
-                                                          float *sharedB) {
+FLAGCX_DEVICE_INLINE_FUNC void executeComputeTrigger(const uint64_t *shm,
+                                                     uint64_t avgDivisor,
+                                                     float *sharedA,
+                                                     float *sharedB) {
   const uint64_t workerInfo = shm[WORKER_INFO_IDX];
   const uint64_t workerId = workerInfo & 0xffffffffull;
   if (shm[COMPUTE_TYPE_IDX] == flagcxComputeTriggerGemm) {
@@ -675,8 +658,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void executeComputeTrigger(const uint64_t *shm,
                      shm[DATATYPE_IDX], shm[REDOP_IDX], avgDivisor);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-completeComputeTrigger(const uint64_t *shm) {
+FLAGCX_DEVICE_INLINE_FUNC void completeComputeTrigger(const uint64_t *shm) {
   uint64_t workerCount =
       shm[WORKER_INFO_IDX] >> flagcxReduceWorkerOffWorkerCount;
   if (shm[COMPUTE_TYPE_IDX] == flagcxComputeTriggerGemm) {
@@ -700,12 +682,12 @@ completeComputeTrigger(const uint64_t *shm) {
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void runReduceExecutor(void *fifoBuffer,
-                                                      uint64_t avgDivisor) {
-  FLAGCX_SHARED_DECORATOR uint64_t shm[COMPUTE_SHM_WORDS];
-  FLAGCX_SHARED_DECORATOR float
+FLAGCX_DEVICE_INLINE_FUNC void runReduceExecutor(void *fifoBuffer,
+                                                 uint64_t avgDivisor) {
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t shm[COMPUTE_SHM_WORDS];
+  FLAGCX_SCRATCHPAD_MEMORY float
       sharedA[kUniRunnerGemmTileM * kUniRunnerGemmTileK];
-  FLAGCX_SHARED_DECORATOR float
+  FLAGCX_SCRATCHPAD_MEMORY float
       sharedB[kUniRunnerGemmTileK * kUniRunnerGemmTileN];
   uint64_t *vBuf = (uint64_t *)fifoBuffer;
   int emptyIter = 0; // backoff counter
@@ -824,19 +806,18 @@ FLAGCX_DEVICE_INLINE_DECORATOR void runReduceExecutor(void *fifoBuffer,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 isStaticAbortRequested(const uint64_t *abortFlag) {
   return DeviceAPI::Atomic::load(const_cast<uint64_t *>(abortFlag),
                                  flagcxDeviceMemoryOrderAcquire) != 0;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-requestStaticAbort(const uint64_t *abortFlag) {
+FLAGCX_DEVICE_INLINE_FUNC void requestStaticAbort(const uint64_t *abortFlag) {
   DeviceAPI::Atomic::store(const_cast<uint64_t *>(abortFlag), uint64_t(1),
                            flagcxDeviceMemoryOrderRelease);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 publishStaticReduceAbort(flagcxReduceTrigger *triggers, uint64_t firstOrdinal,
                          uint64_t numTriggers, uint64_t stride) {
   if (FLAGCX_THREAD_IDX_X == 0) {
@@ -858,13 +839,13 @@ publishStaticReduceAbort(flagcxReduceTrigger *triggers, uint64_t firstOrdinal,
   FLAGCX_DEVICE_SYNC_THREADS();
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
                         const uint64_t *abortFlag, uint64_t avgDivisor,
                         uint64_t firstOrdinal, uint64_t stride, uint64_t *shm) {
-  FLAGCX_SHARED_DECORATOR float
+  FLAGCX_SCRATCHPAD_MEMORY float
       sharedA[kUniRunnerGemmTileM * kUniRunnerGemmTileK];
-  FLAGCX_SHARED_DECORATOR float
+  FLAGCX_SCRATCHPAD_MEMORY float
       sharedB[kUniRunnerGemmTileK * kUniRunnerGemmTileN];
   const int tid = FLAGCX_THREAD_IDX_X;
 
@@ -928,11 +909,11 @@ runStaticReduceExecutor(flagcxReduceTrigger *triggers, uint64_t numTriggers,
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxStaticReduceKernel(flagcxReduceTrigger *triggers, uint64_t numTriggers,
                          const uint64_t *abortFlag, uint64_t avgDivisor,
                          uint64_t numNetTriggers, uint64_t numNetBlocks) {
-  FLAGCX_SHARED_DECORATOR uint64_t shm[COMPUTE_SHM_WORDS];
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t shm[COMPUTE_SHM_WORDS];
   const uint64_t block = static_cast<uint64_t>(FLAGCX_BLOCK_IDX_X);
   const uint64_t blocks = static_cast<uint64_t>(FLAGCX_GRID_DIM_X);
   if (numNetBlocks == 0) {
@@ -958,8 +939,8 @@ struct alignas(16) flagcxIpcVector128 {
   uint64_t y;
 };
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-waitIpcParents(const flagcxIpcTrigger &trigger, const uint64_t *parentFlags) {
+FLAGCX_DEVICE_INLINE_FUNC void waitIpcParents(const flagcxIpcTrigger &trigger,
+                                              const uint64_t *parentFlags) {
   if (FLAGCX_THREAD_IDX_X != 0)
     return;
   for (uint32_t i = 0; i < trigger.numParentFlags; ++i) {
@@ -971,8 +952,8 @@ waitIpcParents(const flagcxIpcTrigger &trigger, const uint64_t *parentFlags) {
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void copyIpcBytes(void *dst, const void *src,
-                                                 size_t bytes) {
+FLAGCX_DEVICE_INLINE_FUNC void copyIpcBytes(void *dst, const void *src,
+                                            size_t bytes) {
   uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dst);
   uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
   size_t vectorBytes = 0;
@@ -995,13 +976,13 @@ FLAGCX_DEVICE_INLINE_DECORATOR void copyIpcBytes(void *dst, const void *src,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t *
+FLAGCX_DEVICE_INLINE_FUNC uint64_t *
 getStaticIpcReadyPointer(const flagcxDevMem &readyMem, uint64_t slot) {
   return static_cast<uint64_t *>(
       flagcxGetLocalPointer(readyMem, slot * sizeof(uint64_t)));
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 publishStaticIpcControlValue(const flagcxDevMem &readyMem, uint64_t slot,
                              uint64_t value, uint32_t localRanks) {
   for (uint32_t peer = 0; peer < localRanks; ++peer) {
@@ -1011,7 +992,7 @@ publishStaticIpcControlValue(const flagcxDevMem &readyMem, uint64_t slot,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool
+FLAGCX_DEVICE_INLINE_FUNC bool
 isStaticIpcAbortRequested(const uint64_t *abortFlag,
                           const flagcxDevMem &readyMem,
                           const flagcxStaticIpcControl &control) {
@@ -1028,14 +1009,14 @@ isStaticIpcAbortRequested(const uint64_t *abortFlag,
   return false;
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 publishStaticIpcRemoteAbort(const flagcxDevMem &readyMem,
                             const flagcxStaticIpcControl &control) {
   publishStaticIpcControlValue(readyMem, control.abortSlot, control.epoch,
                                control.localRanks);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 publishStaticIpcAbortCompletion(const flagcxDevMem &readyMem,
                                 const uint64_t *abortFlag,
                                 const flagcxStaticIpcControl &control) {
@@ -1049,9 +1030,10 @@ publishStaticIpcAbortCompletion(const flagcxDevMem &readyMem,
                                control.localRanks);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-publishStaticIpcAbort(flagcxIpcTrigger *triggers, uint64_t numTriggers,
-                      uint64_t firstOrdinal, uint64_t stride) {
+FLAGCX_DEVICE_INLINE_FUNC void publishStaticIpcAbort(flagcxIpcTrigger *triggers,
+                                                     uint64_t numTriggers,
+                                                     uint64_t firstOrdinal,
+                                                     uint64_t stride) {
   if (FLAGCX_THREAD_IDX_X == 0) {
     for (uint64_t ordinal = firstOrdinal; ordinal < numTriggers;
          ordinal += stride) {
@@ -1072,7 +1054,7 @@ publishStaticIpcAbort(flagcxIpcTrigger *triggers, uint64_t numTriggers,
   FLAGCX_DEVICE_SYNC_THREADS();
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 abortStaticIpcExecutor(flagcxIpcTrigger *triggers, uint64_t numTriggers,
                        const flagcxDevMem &readyMem,
                        const flagcxStaticIpcControl &control,
@@ -1089,7 +1071,7 @@ abortStaticIpcExecutor(flagcxIpcTrigger *triggers, uint64_t numTriggers,
 // assigned to local IPC block c % numIpcBlocks. The per-trigger state and
 // completedChunks fields form software phase gates; no grid barrier or
 // dynamic chunk claim is needed.
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 runStaticIpcExecutor(flagcxIpcTrigger *triggers, uint64_t numTriggers,
                      const flagcxDevMem &inputMem,
                      const flagcxDevMem &outputMem,
@@ -1309,7 +1291,7 @@ runStaticIpcExecutor(flagcxIpcTrigger *triggers, uint64_t numTriggers,
   }
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void finishStaticCollectiveExecution(
+FLAGCX_DEVICE_INLINE_FUNC void finishStaticCollectiveExecution(
     const flagcxDevMem &readyMem, uint64_t *blocksDone,
     uint64_t numExecutorBlocks, const uint64_t *abortFlag,
     const flagcxStaticIpcControl &control, uint64_t *shm) {
@@ -1367,13 +1349,14 @@ FLAGCX_DEVICE_INLINE_DECORATOR void finishStaticCollectiveExecution(
   FLAGCX_DEVICE_SYNC_THREADS();
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
-runIpcExecutor(void *fifoBuffer, const flagcxDevMem &inputMem,
-               const flagcxDevMem &outputMem, const flagcxDevMem &readyMem,
-               const uint64_t *parentFlags) {
-  FLAGCX_SHARED_DECORATOR uint64_t activeIdx;
-  FLAGCX_SHARED_DECORATOR uint64_t claimedChunk;
-  FLAGCX_SHARED_DECORATOR int finalChunk;
+FLAGCX_DEVICE_INLINE_FUNC void runIpcExecutor(void *fifoBuffer,
+                                              const flagcxDevMem &inputMem,
+                                              const flagcxDevMem &outputMem,
+                                              const flagcxDevMem &readyMem,
+                                              const uint64_t *parentFlags) {
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t activeIdx;
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t claimedChunk;
+  FLAGCX_SCRATCHPAD_MEMORY int finalChunk;
   uint64_t *buffer = static_cast<uint64_t *>(fifoBuffer);
   int capacity = static_cast<int>(buffer[flagcxFifoIdxCapacity]);
   int emptyIter = 0;
@@ -1513,7 +1496,7 @@ runIpcExecutor(void *fifoBuffer, const flagcxDevMem &inputMem,
   }
 }
 
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxCollectiveKernel(void *redFifoBuffer, void *ipcFifoBuffer,
                        flagcxDevMem inputMem, flagcxDevMem outputMem,
                        flagcxDevMem readyMem, const uint64_t *ipcParentFlags,
@@ -1532,8 +1515,8 @@ struct alignas(16) flagcxRingVector128 {
 };
 
 template <typename T, flagcxRedOp_t Op>
-FLAGCX_DEVICE_INLINE_DECORATOR T ringReduceValue(T remote, T local, bool postOp,
-                                                 uint64_t avgDivisor) {
+FLAGCX_DEVICE_INLINE_FUNC T ringReduceValue(T remote, T local, bool postOp,
+                                            uint64_t avgDivisor) {
   if constexpr (Op == flagcxAvg) {
     return postOp
                ? uniRunnerApplyReduce<T, flagcxAvg>(remote, local, avgDivisor)
@@ -1544,7 +1527,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR T ringReduceValue(T remote, T local, bool postOp,
 }
 
 template <typename T, flagcxRedOp_t Op, bool Reduce, bool Fanout>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 ringReduceCopy(T *dst0, T *dst1, const T *src0, const T *src1, uint64_t count,
                uint64_t nworkers, bool postOp, uint64_t avgDivisor) {
   const uint64_t tid = static_cast<uint64_t>(FLAGCX_THREAD_IDX_X);
@@ -1588,7 +1571,7 @@ ringReduceCopy(T *dst0, T *dst1, const T *src0, const T *src1, uint64_t count,
 }
 
 template <typename T, flagcxRedOp_t Op>
-FLAGCX_DEVICE_INLINE_DECORATOR bool executeRingStep(
+FLAGCX_DEVICE_INLINE_FUNC bool executeRingStep(
     const flagcxRingStepTrigger &trigger, const flagcxRingLaneDesc &lane,
     const void *inputBase, void *outputBase, const flagcxDevMem &scratchMem,
     const flagcxDevMem &readyMem, flagcxRingChannelProgress *localProgress,
@@ -1708,7 +1691,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool executeRingStep(
 }
 
 template <typename T, flagcxRedOp_t Op>
-FLAGCX_DEVICE_INLINE_DECORATOR void runStaticRingDagLane(
+FLAGCX_DEVICE_INLINE_FUNC void runStaticRingDagLane(
     flagcxRingLaneDesc *lanes, uint64_t numLanes,
     flagcxRingStepTrigger *triggers, uint64_t numTriggers,
     const void *inputBase, void *outputBase, const flagcxDevMem &scratchMem,
@@ -1772,7 +1755,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void runStaticRingDagLane(
 }
 
 template <typename T>
-FLAGCX_DEVICE_INLINE_DECORATOR void dispatchStaticRingOp(
+FLAGCX_DEVICE_INLINE_FUNC void dispatchStaticRingOp(
     uint32_t redOp, flagcxRingLaneDesc *lanes, uint64_t numLanes,
     flagcxRingStepTrigger *triggers, uint64_t numTriggers,
     const void *inputBase, void *outputBase, const flagcxDevMem &scratchMem,
@@ -1807,7 +1790,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void dispatchStaticRingOp(
 #undef FLAGCX_RUN_RING
 }
 
-FLAGCX_GLOBAL_DECORATOR void flagcxStaticRingDagKernel(
+FLAGCX_GLOBAL_FUNC void flagcxStaticRingDagKernel(
     flagcxRingLaneDesc *lanes, uint64_t numLanes,
     flagcxRingStepTrigger *triggers, uint64_t numTriggers,
     const void *inputBase, void *outputBase, flagcxDevMem scratchMem,
@@ -1815,7 +1798,7 @@ FLAGCX_GLOBAL_DECORATOR void flagcxStaticRingDagKernel(
     uint32_t datatype, uint32_t redOp, uint64_t avgDivisor,
     uint64_t *blocksDone, const uint64_t *abortFlag,
     flagcxStaticIpcControl ipcControl) {
-  FLAGCX_SHARED_DECORATOR uint64_t shm[16];
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t shm[16];
 #define FLAGCX_DISPATCH_RING_TYPE(TYPE)                                        \
   dispatchStaticRingOp<TYPE>(redOp, lanes, numLanes, triggers, numTriggers,    \
                              inputBase, outputBase, scratchMem, progressMem,   \
@@ -1863,7 +1846,7 @@ FLAGCX_GLOBAL_DECORATOR void flagcxStaticRingDagKernel(
                                   ipcControl, shm);
 }
 
-FLAGCX_GLOBAL_DECORATOR void flagcxStaticCollectiveKernel(
+FLAGCX_GLOBAL_FUNC void flagcxStaticCollectiveKernel(
     flagcxReduceTrigger *redTriggers, uint64_t numRedTriggers,
     flagcxIpcTrigger *ipcTriggers, uint64_t numIpcTriggers,
     flagcxDevMem inputMem, flagcxDevMem outputMem, flagcxDevMem readyMem,
@@ -1871,7 +1854,7 @@ FLAGCX_GLOBAL_DECORATOR void flagcxStaticCollectiveKernel(
     uint64_t numRedBlocks, uint64_t numIpcBlocks, uint64_t *blocksDone,
     const uint64_t *abortFlag, flagcxStaticIpcControl ipcControl,
     uint64_t avgDivisor) {
-  FLAGCX_SHARED_DECORATOR uint64_t shm[COMPUTE_SHM_WORDS];
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t shm[COMPUTE_SHM_WORDS];
   const uint64_t globalBlock = static_cast<uint64_t>(FLAGCX_BLOCK_IDX_X);
   if (globalBlock < numRedBlocks) {
     runStaticReduceExecutor(redTriggers, numRedTriggers, abortFlag, avgDivisor,
@@ -1890,7 +1873,7 @@ FLAGCX_GLOBAL_DECORATOR void flagcxStaticCollectiveKernel(
 // Error-only launch used when the cooperative collective kernel did not start
 // on this rank. It propagates the failed epoch and joins the same cross-rank
 // quiescence barrier as successfully launched peers.
-FLAGCX_GLOBAL_DECORATOR void
+FLAGCX_GLOBAL_FUNC void
 flagcxStaticIpcRecoveryKernel(flagcxDevMem readyMem,
                               flagcxStaticIpcControl ipcControl) {
   if (FLAGCX_THREAD_IDX_X != 0) {

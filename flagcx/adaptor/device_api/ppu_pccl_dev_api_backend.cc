@@ -8,6 +8,7 @@
 #include "adaptor.h"
 #include "dev_api_backend.h"
 #include "device_api/flagcx_device.h"
+#include "vendor_dev_mem.h"
 
 #include <cstddef>
 #include <type_traits>
@@ -47,6 +48,10 @@ pcclDevApiCommCreate(flagcxComm_t comm,
   flagcxResult_t ret = adaptor->devCommCreate(innerComm, reqs, &innerDevComm);
   // Retain the adaptor's owner on failure for common rollback cleanup.
   devComm->devComm = innerDevComm;
+  // The native GIN allocation uses these limits. Keep them in the existing
+  // wrapper fields so IR can validate both actions before copying data.
+  devComm->signalCount = reqs->interSignalCount;
+  devComm->counterCount = reqs->interCounterCount;
   if (ret != flagcxSuccess)
     return ret;
   if (innerDevComm == nullptr)
@@ -80,58 +85,6 @@ static flagcxResult_t pcclDevApiCommDestroy(flagcxComm_t comm,
   if (result != flagcxSuccess)
     return result;
   devComm->devComm = nullptr;
-  return flagcxSuccess;
-}
-
-static flagcxResult_t pcclDevApiMemCreate(flagcxComm_t comm, void *buff,
-                                          size_t size, flagcxWindow_t win,
-                                          flagcxDevMem_t devMem) {
-  if (buff == nullptr || size == 0 || devMem == nullptr)
-    return flagcxInvalidArgument;
-  if (win != nullptr) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(win->userBase);
-    const uintptr_t ptr = reinterpret_cast<uintptr_t>(buff);
-    // Subtract only after checking order, and avoid overflowing end pointers.
-    if (win->isSymmetricDefault || win->vendorBase == nullptr ||
-        win->vendorBase->base == nullptr || win->userBase == nullptr ||
-        win->userSize > UINTPTR_MAX - base || ptr < base ||
-        ptr - base >= win->userSize || size > win->userSize - (ptr - base))
-      return flagcxInvalidUsage;
-  }
-
-  // GIN owns the transport; retain the registered window and view displacement
-  // without exchanging IPC peer pointers.
-  if (comm != nullptr) {
-    devMem->intraRank = comm->localRank;
-  }
-
-  if (win != nullptr && !win->isSymmetricDefault && win->vendorBase) {
-    devMem->hasWindow = true;
-    devMem->isSymmetric = (win->winFlags & FLAGCX_WIN_COLL_SYMMETRIC) != 0;
-    devMem->winHandle = (void *)win;
-  }
-
-  // Allocate and populate kernel Window (wraps pcclWindow_t)
-  auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
-  if (kWin == nullptr) {
-    return flagcxSystemError;
-  }
-  kWin->populateFromHost(win, devMem->rawPtr, devMem->intraRank,
-                         devMem->mrIndex, devMem->mrBase, devMem->ipcIndex,
-                         nullptr);
-  devMem->window = kWin;
-  devMem->hasWindow = kWin->hasAccess();
-
-  return flagcxSuccess;
-}
-
-static flagcxResult_t pcclDevApiMemDestroy(flagcxComm_t comm,
-                                           flagcxDevMem_t devMem) {
-  (void)comm;
-  if (devMem != nullptr && devMem->window != nullptr) {
-    delete static_cast<typename DeviceAPI::Window *>(devMem->window);
-    devMem->window = nullptr;
-  }
   return flagcxSuccess;
 }
 
@@ -319,8 +272,8 @@ static struct flagcxDevApiBackend ppuPcclBackend = {
     .name = "ppu_pccl",
     .devCommCreate = pcclDevApiCommCreate,
     .devCommDestroy = pcclDevApiCommDestroy,
-    .devMemCreate = pcclDevApiMemCreate,
-    .devMemDestroy = pcclDevApiMemDestroy,
+    .devMemCreate = flagcxVendorDevMemCreate,
+    .devMemDestroy = flagcxVendorDevMemDestroy,
     .devCommGetDevicePtr = pcclDevApiCommGetDevicePtr,
     .devCommFreeDevicePtr = pcclDevApiCommFreeDevicePtr,
     .devMemGetDevicePtr = pcclDevApiMemGetDevicePtr,

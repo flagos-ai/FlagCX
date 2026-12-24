@@ -317,6 +317,36 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     self.assertNotIn(f"{label}|", calls)
                 self.assertIn(f"{suite} unit tests|", calls)
 
+    def test_socket_interface_default_is_scoped_to_p2p(self):
+        env_script = REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"
+        with tempfile.TemporaryDirectory() as ccl_home:
+            for name in ("include", "so"):
+                (Path(ccl_home) / name).mkdir()
+            for suite, configured, expected in (
+                ("p2p", None, "^lo,docker,br-,veth"),
+                ("p2p", "", "^lo,docker,br-,veth"),
+                ("p2p", "=bond0", "=bond0"),
+                ("core", None, "unset"),
+                ("core", "=bond0", "=bond0"),
+            ):
+                with self.subTest(suite=suite, configured=configured):
+                    env = {**os.environ, "CCL_HOME": ccl_home}
+                    env.pop("FLAGCX_SOCKET_IFNAME", None)
+                    if configured is not None:
+                        env["FLAGCX_SOCKET_IFNAME"] = configured
+                    result = subprocess.run(
+                        ["bash", "-c", """
+source "$1"
+mpicxx() { :; }
+mpirun() { :; }
+xpu-smi() { :; }
+flagcx_ci_prepare "$2" >/dev/null
+bash -c 'echo "${FLAGCX_SOCKET_IFNAME-unset}"'
+""", "bash", str(env_script), suite],
+                        env=env, check=True, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_non_device_suites_leave_shmem_disabled(self):
         env_script = REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"
         for suite in ("core", "device_api_host"):

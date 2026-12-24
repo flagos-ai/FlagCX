@@ -28,8 +28,8 @@
 /* ================================================================
  * Device IR ABI
  *
- * Version 2 removes INTER/WORLD split barriers. Unified split calls
- * use INTRA-specific entry points without a team argument.
+ * Version 2 restricts split barriers to INTRA. Unified Arrive, Wait and
+ * Sync take the same team argument. Only Sync accepts INTER and WORLD.
  *
  * Lane masks are part of the public C++ and LLVM IR interfaces. Keep a
  * fixed-width type so platforms with up to 64 hardware lanes share one ABI.

@@ -582,6 +582,9 @@ defaultDevApiCommCreate(flagcxComm_t comm,
         return res;
     }
   }
+  // A fixed-stride INTER team cannot represent unequal node sizes.
+  if (comm->hasUnequalNodeSizes)
+    devComm->teamRank = -1;
   if (reqs->interBarrierCount > 0 && comm->heteroComm != nullptr &&
       comm->heteroComm->nNodes > 1 &&
       (devComm->nInterPeers <= 0 || devComm->nTeamRanks <= 1)) {
@@ -1206,6 +1209,33 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
 // DevMem Create
 // ==========================================================================
 
+// Slot zero owns the QPs even after its original MR is deregistered.
+// Registrations are published only after all peers have connected. A DevMem
+// created later can therefore carry a valid MR into an already cached Net.
+static bool defaultProxyMrUsable(const flagcxHeteroComm *hc, int index,
+                                 uintptr_t base, const void *buff,
+                                 size_t size) {
+  if (!hc || !hc->oneSideHandles || index < 0 ||
+      index >= hc->oneSideHandleCount || hc->rank < 0 ||
+      hc->rank >= hc->nRanks || !hc->proxyState || !base)
+    return false;
+  const auto *owner = hc->oneSideHandles[0];
+  const auto *mr = hc->oneSideHandles[index];
+  const int contexts = hc->proxyState->kernelState.contextCount;
+  if (!owner || owner->nRanks != hc->nRanks || !owner->contextSendComms ||
+      contexts <= 0 || owner->nContexts <= contexts || !mr ||
+      mr->nRanks != hc->nRanks || !mr->localMrHandle || !mr->mrInfos ||
+      !mr->baseVas || !mr->regionSizes || mr->baseVas[hc->rank] != base)
+    return false;
+  // Context zero is reserved for the host RMA proxy.
+  for (int i = 1; i <= contexts; ++i)
+    if (!owner->contextSendComms[i])
+      return false;
+  const uintptr_t address = reinterpret_cast<uintptr_t>(buff);
+  return address >= base && flagcxProxyAddressFits(index, address - base) &&
+         flagcxValidRange(address - base, size, mr->regionSizes[hc->rank]);
+}
+
 static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
                                              size_t size, flagcxWindow_t win,
                                              flagcxDevMem_t devMem) {
@@ -1213,15 +1243,21 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       win->gdaDeviceView == nullptr)
     return flagcxInvalidUsage;
 
-  // ---- Per-comm MR layer: lookup buff in heteroComm->oneSideHandles ----
+  // Explicit registrations are authoritative, including for interior views.
   devMem->mrIndex = -1;
   devMem->mrBase = 0;
-  if (comm != nullptr && comm->heteroComm != nullptr) {
-    struct flagcxHeteroComm *hc = comm->heteroComm;
+  const auto *hc = comm ? comm->heteroComm : nullptr;
+  flagcxSymWindow_t d =
+      win && win->isSymmetricDefault ? win->defaultBase : nullptr;
+  if (d && d->mrIndex >= 0) {
+    devMem->mrIndex = d->mrIndex;
+    devMem->mrBase = d->mrBase;
+  } else if (hc && hc->oneSideHandles && hc->rank >= 0 &&
+             hc->rank < hc->nRanks) {
     for (int i = 0; i < hc->oneSideHandleCount; i++) {
       struct flagcxOneSideHandleInfo *info = hc->oneSideHandles[i];
       if (info != NULL && info->baseVas != NULL) {
-        uintptr_t base = info->baseVas[comm->rank];
+        uintptr_t base = info->baseVas[hc->rank];
         if ((uintptr_t)buff == base) {
           devMem->mrIndex = i;
           devMem->mrBase = base;
@@ -1240,23 +1276,20 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
 
     // ---- Priority 1 & 2: Symmetric default window (VMM or IPC fallback) ----
     if (win != nullptr && win->isSymmetricDefault) {
-      flagcxSymWindow_t d = win->defaultBase;
       devMem->hasWindow = true;
       devMem->isSymmetric = win->winFlags == FLAGCX_WIN_SYMMETRIC;
       devMem->winHandle = (void *)win;
-      if (d != nullptr && d->mrIndex >= 0) {
-        devMem->mrIndex = d->mrIndex;
-        devMem->mrBase = d->mrBase;
-      }
       if ((d == nullptr || flagcxSymWindowCanUseLegacyIpc(d)) &&
           !flagcxParamDeviceOneSidedForceNet()) {
         // Window registration already exchanged the IPC handles. Borrow its
         // mapping without another cross-rank operation.
         if (d != nullptr && d->ipcSlot >= 0) {
+          if (d->ipcSlot >= comm->ipcTableCapacity)
+            return flagcxInvalidUsage;
           auto &entry = comm->ipcTable[d->ipcSlot];
           const uintptr_t base = reinterpret_cast<uintptr_t>(entry.basePtr);
           const uintptr_t view = reinterpret_cast<uintptr_t>(buff);
-          if (!entry.inUse || !entry.ownerHeld ||
+          if (!entry.hasDeviceTables(comm->localRanks) || !entry.ownerHeld ||
               entry.basePtr != d->localBase || entry.refCount == SIZE_MAX ||
               view < base || view - base > entry.size ||
               size > entry.size - (view - base))
@@ -1279,10 +1312,11 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
              !flagcxParamDeviceOneSidedForceNet()) {
       int existingIdx = -1;
       for (int i = 0; i < comm->ipcTableCapacity; i++) {
-        if (comm->ipcTable[i].inUse && comm->ipcTable[i].basePtr == buff &&
-            comm->ipcTable[i].size >= size && comm->ipcTable[i].ownerHeld &&
-            comm->ipcTable[i].hostPeerPtrs != nullptr &&
-            comm->ipcTable[i].devPeerPtrs != nullptr) {
+        const auto &entry = comm->ipcTable[i];
+        if (entry.inUse && entry.basePtr == buff && entry.size >= size &&
+            entry.ownerHeld && entry.hostPeerPtrs && entry.devPeerPtrs) {
+          if (!entry.hasDeviceTables(comm->localRanks))
+            return flagcxInvalidUsage;
           existingIdx = i;
           break;
         }
@@ -1296,6 +1330,22 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
   }
 
+  // A local/IPC mapping remains usable if optional NET registration failed.
+  if (devMem->mrIndex >= 0 &&
+      !defaultProxyMrUsable(hc, devMem->mrIndex, devMem->mrBase, buff, size)) {
+    devMem->mrIndex = -1;
+    devMem->mrBase = 0;
+  }
+
+  // All three IPC attachment paths borrow the same slot-owned table.
+  if (devMem->ipcIndex >= 0 &&
+      (!comm || devMem->ipcIndex >= comm->ipcTableCapacity))
+    return flagcxInvalidUsage;
+  const auto *ipc =
+      devMem->ipcIndex >= 0 ? &comm->ipcTable[devMem->ipcIndex] : nullptr;
+  if (ipc && !ipc->hasDeviceTables(comm->localRanks))
+    return flagcxInvalidUsage;
+
   // Allocate and populate kernel Window uniformly via traits
   {
     auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
@@ -1303,16 +1353,22 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       WARN("flagcxDevMemCreate: failed to allocate DeviceAPI::Window");
       return flagcxSystemError;
     }
-    kWin->populateFromHost(win, devMem->rawPtr, devMem->intraRank,
-                           comm ? comm->localRanks : 1, devMem->mrIndex,
-                           devMem->mrBase, devMem->ipcIndex,
-                           (devMem->ipcIndex >= 0 && comm)
-                               ? comm->ipcTable[devMem->ipcIndex].devPeerPtrs
-                               : nullptr);
+    kWin->populateFromHost(
+        win, devMem->rawPtr, devMem->viewSize, devMem->intraRank,
+        comm ? comm->localRanks : 1, devMem->mrIndex, devMem->mrBase,
+        ipc ? ipc->devPeerPtrs : nullptr, ipc ? ipc->devPeerLayouts : nullptr);
+    if (devMem->mrIndex >= 0) {
+      const auto *mr = hc->oneSideHandles[devMem->mrIndex];
+      if (mr->devRegionLimits) {
+        kWin->mrPeerLimits = mr->devRegionLimits;
+        kWin->mrPeerCount = mr->nRanks;
+      }
+    }
     if (flagcxParamDeviceOneSidedForceNet()) {
       kWin->mode = DeviceAPI::ASYMMETRIC;
       kWin->flatBasePtr = nullptr;
       kWin->ipcBasePtrs = nullptr;
+      kWin->symPeerLayouts = nullptr;
     }
 
     bool hasP2pAccess =
@@ -1334,16 +1390,19 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     bool hasRemotePeers = comm != nullptr && comm->heteroComm != nullptr &&
                           comm->heteroComm->nNodes > 1;
     bool needsNetFallback = !hasP2pAccess || hasRemotePeers;
+    // PutValue staging and completion buffers are operation-specific.
+    // A plain Put/Get needs only a registered view and a live FIFO.
+    bool proxyReady =
+        dc != nullptr && devMem->mrIndex >= 0 && dc->contextCount > 0;
+    for (int i = 0; proxyReady && i < dc->contextCount; ++i)
+      proxyReady = dc->fifoBuffers[i] != nullptr;
+    const bool netFallbackReady =
+        dc != nullptr && (dc->gdaDeviceContext != nullptr || proxyReady);
     if (win != nullptr && win->isSymmetricDefault && needsNetFallback) {
-      bool netFallbackReady =
-          dc != nullptr && (dc->gdaDeviceContext != nullptr ||
-                            (dc->netOneSidedReady && dc->netPutValueReady &&
-                             devMem->mrIndex >= 0));
       if (!netFallbackReady) {
         WARN("flagcxDevMemCreate: Net fallback is required but incomplete "
-             "(mrIndex=%d, net=%d, putValue=%d)",
-             devMem->mrIndex, dc ? dc->netOneSidedReady : 0,
-             dc ? dc->netPutValueReady : 0);
+             "(mrIndex=%d, contexts=%d, proxyReady=%d)",
+             devMem->mrIndex, dc ? dc->contextCount : 0, proxyReady);
         delete kWin;
         return flagcxInvalidUsage;
       }
@@ -1355,7 +1414,6 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       devMem->hasWindow = true;
 
     if (!devMem->hasWindow && win != nullptr && win->isSymmetricDefault) {
-      flagcxSymWindow_t d = win->defaultBase;
       WARN("flagcxDevMemCreate: kWin->hasAccess() returned false for symmetric "
            "default window. ipcIndex=%d, intraRank=%d, "
            "defaultBase=%p, hasFlatMapping=%d, flatBase=%p, ipcDevPeerPtrs=%p",
@@ -1370,26 +1428,20 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
     }
 
     if (flagcxParamDeviceOneSidedForceNet()) {
-      if (dc == nullptr || (dc->gdaDeviceContext == nullptr &&
-                            (devMem->mrIndex < 0 || !dc->netOneSidedReady ||
-                             !dc->netPutValueReady))) {
+      if (!netFallbackReady) {
         WARN("flagcxDevMemCreate: forced Net fallback is incomplete for buff "
-             "%p (mrIndex=%d, net=%d, putValue=%d)",
-             buff, devMem->mrIndex, dc ? dc->netOneSidedReady : 0,
-             dc ? dc->netPutValueReady : 0);
+             "%p (mrIndex=%d, contexts=%d, proxyReady=%d)",
+             buff, devMem->mrIndex, dc ? dc->contextCount : 0, proxyReady);
         delete kWin;
         devMem->window = nullptr;
         return flagcxInvalidUsage;
       }
     }
 
-    flagcxSymWindow_t d = (win != nullptr && win->isSymmetricDefault)
-                              ? win->defaultBase
-                              : nullptr;
     if (d != nullptr && d->rankLayouts != nullptr &&
         kWin->mode == DeviceAPI::SYMMETRIC) {
       const int nPeers = comm->localRanks;
-      if (d->rankLayouts == nullptr || nPeers <= 0 || d->slotStride == 0 ||
+      if (nPeers <= 0 || d->slotStride == 0 ||
           (size_t)nPeers > std::numeric_limits<size_t>::max() /
                                sizeof(typename DeviceAPI::SymPeerLayout)) {
         delete kWin;

@@ -738,7 +738,7 @@ int main() {
 #include <cstdint>
 #include <cassert>
 #define FLAGCX_IR_EXTERN_C
-#define FLAGCX_DEVICE_INLINE_DECORATOR
+#define FLAGCX_DEVICE_INLINE_FUNC
 #define FLAGCX_IR_GLOBAL_PTR
 using flagcxDevSignal_t = int;
 using flagcxDevCounter_t = int;
@@ -780,7 +780,10 @@ void threadfenceDevice() { ++fences; }
 } }
 struct flagcxDevNet {
   int context;
-  flagcxDevNet(const flagcxDevComm &, int id) : context(id) {}
+  bool ready;
+  flagcxDevNet(const flagcxDevComm &dc, int id)
+      : context(id), ready(dc._commBase.isOneSidedTransportReady()) {}
+  bool isDataTransportReady() const { return ready; }
   void record(int coop, int slot, uint64_t least, int bits, int order) const {
     seenContext = context; seenCoop = coop; seenSlot = slot;
     seenLeast = least; seenBits = bits; seenOrder = order; ++calls;
@@ -803,7 +806,7 @@ struct flagcxDevNet {
 };
 const void *flagcxDevNetGetFromCommS(const void *comm, int context) {
   static flagcxDevNet net(*(const flagcxDevComm *)comm, 0);
-  net.context = context; return &net;
+  net = flagcxDevNet(*(const flagcxDevComm *)comm,context); return &net;
 }
 // Reintroducing a dependency on any legacy entry must fail this compilation.
 __attribute__((deprecated)) void flagcxDevNetWaitSignalS(const void *, int, int, uint64_t, int, int);
@@ -893,7 +896,7 @@ int main() {
         utils = (ROOT / "flagcx/adaptor/include/device_utils.h").read_text()
         macros = utils[utils.index("#if FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR"):
                        utils.index("// IR extern")]
-        names = ["flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait",
+        names = ["flagcxDevBarrierArrive", "flagcxDevBarrierWait",
                  "flagcxDevBarrierSync"]
         legacy = "\n".join(
             f"__attribute__((deprecated)) void flagcx{team}Barrier{op}S(...);"
@@ -902,8 +905,9 @@ int main() {
 #include <cassert>
 #include <cstdint>
 #define FLAGCX_IR_EXTERN_C
-#define FLAGCX_DEVICE_INLINE_DECORATOR
+#define FLAGCX_DEVICE_INLINE_FUNC
 #define FLAGCX_IR_GLOBAL_PTR
+void flagcxRejectDeviceOperation() { assert(false); }
 using flagcxDevTeamKind_t = int;
 using flagcxDevContext_t = int;
 using flagcxDevCoopKind_t = int;
@@ -917,12 +921,18 @@ struct flagcxTeamTagWorld { enum { kind = 2 }; };
 struct flagcxCoopAny { int kind; };
 flagcxCoopAny flagcxMakeCoopFromKind(int kind) { return {kind}; }
 struct CommBase {
+  int teamRank = 2;
   int getRank() const { return 9; }
   int getSize() const { return 16; }
   int getIntraSize() const { return 4; }
 };
 struct flagcxDevComm { CommBase _commBase; };
-struct flagcxTeam { struct { int nRanks, rank, stride; } _teamBase; };
+namespace DeviceAPI { using Comm = CommBase; }
+struct flagcxTeam {
+  struct { int nRanks, rank, stride; } _teamBase;
+  flagcxTeam(int n, int r, int s) : _teamBase{n, r, s} {}
+  flagcxTeam(decltype(_teamBase) team) : _teamBase(team) {}
+};
 flagcxTeam flagcxTeamIntra(const flagcxDevComm &) { return {{4, 1, 1}}; }
 struct flagcxDevNet {
   CommBase _dc;
@@ -984,8 +994,8 @@ int main() {
   for (int team = 0; team < 3; ++team)
     for (int op = team == FLAGCX_TEAM_INTRA ? 0 : 2; op < 3; ++op)
     for (int coop = 0; coop < 3; ++coop) for (int scope = 0; scope < 4; ++scope) {
-      if (op == 0) flagcxDevIntraBarrierArrive(&comm, 7, 5, coop, 4, scope);
-      if (op == 1) flagcxDevIntraBarrierWait(&comm, 7, 5, coop, 4, scope);
+      if (op == 0) flagcxDevBarrierArrive(&comm, team, 7, 5, coop, 4, scope);
+      if (op == 1) flagcxDevBarrierWait(&comm, team, 7, 5, coop, 4, scope);
       if (op == 2) flagcxDevBarrierSync(&comm, team, 7, 5, coop, 4, scope);
       assert(seen.team == team && seen.coop == coop && seen.op == op);
       assert(seen.context == (team == FLAGCX_TEAM_INTRA ? -1 : 5));
@@ -998,10 +1008,12 @@ int main() {
 }
 """
         # A long IR signature can wrap immediately after its return type.
-        source = source.replace("FLAGCX_DEVICE_INLINE_DECORATOR void\n",
-                                "FLAGCX_DEVICE_INLINE_DECORATOR void ")
+        source = source.replace("FLAGCX_DEVICE_INLINE_FUNC void\n",
+                                "FLAGCX_DEVICE_INLINE_FUNC void ")
         bodies = "\n".join(function(source, name) for name in names)
-        helper = "\nflagcxTeam " + function(scalar, "flagcxMakeInterTeamFromNet")
+        core = (ROOT / "flagcx/adaptor/include/device_api/flagcx_device_core.h").read_text()
+        helper = ("\nflagcxTeam " + function(core, "flagcxInterTeamFromComm") +
+                  "\nflagcxTeam " + function(scalar, "flagcxMakeInterTeamFromNet"))
         for local in (0, 1):
             with self.subTest(local_descriptor=local):
                 self.compile_run(self_source + macros + legacy + helper + bodies + main,

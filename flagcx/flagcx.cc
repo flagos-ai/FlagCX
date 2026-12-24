@@ -35,6 +35,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 flagcxRegPool globalRegPool;
@@ -966,15 +967,72 @@ fail:
   return res;
 }
 
-static void flagcxOneSideFreeMrInfo(struct flagcxOneSideHandleInfo *info) {
-  if (info == NULL)
-    return;
+// The FIFO encodes offsets from the MR base, which can differ from the
+// beginning of a DevMem view. Mirror the transport's two range checks.
+flagcxResult_t flagcxOneSidePrepareProxyLimits(flagcxOneSideHandleInfo *info) {
+  if (!info || info->nRanks <= 0 || !info->regionSizes || !info->baseVas ||
+      info->devRegionLimits || size_t(info->nRanks) > SIZE_MAX / sizeof(size_t))
+    return flagcxInvalidArgument;
+  const auto limit = [info](int rank) -> size_t {
+    return std::min<size_t>(info->regionSizes[rank],
+                            UINTPTR_MAX - info->baseVas[rank]);
+  };
+  const size_t first = limit(0);
+  int i = 1;
+  while (i < info->nRanks && limit(i) == first)
+    ++i;
+  if (i == info->nRanks)
+    return flagcxSuccess;
+
+  const size_t bytes = sizeof(size_t) * size_t(info->nRanks);
+  auto *limits = static_cast<size_t *>(malloc(bytes));
+  if (!limits)
+    return flagcxSystemError;
+  for (int rank = 0; rank < info->nRanks; ++rank)
+    limits[rank] = limit(rank);
+
+  // The registration rollback owns the allocation even if the copy fails.
+  void *device = nullptr;
+  flagcxResult_t result =
+      deviceAdaptor->deviceMalloc(&device, bytes, flagcxMemDevice, nullptr);
+  info->devRegionLimits = static_cast<size_t *>(device);
+  if (result == flagcxSuccess)
+    result = device ? deviceAdaptor->deviceMemcpy(device, limits, bytes,
+                                                  flagcxMemcpyHostToDevice,
+                                                  nullptr, nullptr)
+                    : flagcxInternalError;
+  free(limits);
+  return result;
+}
+
+static flagcxResult_t
+flagcxOneSideReleaseLocalMr(struct flagcxHeteroComm *heteroComm,
+                            struct flagcxOneSideHandleInfo *info) {
+  if (info->localMrHandle != NULL) {
+    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
+        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
+      return flagcxInternalError;
+    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
+        info->localRecvComm, info->localMrHandle);
+    if (result != flagcxSuccess)
+      return result;
+    info->localMrHandle = NULL;
+    info->ownsLocalMr = 0;
+  }
+  if (info->devRegionLimits) {
+    flagcxResult_t result = deviceAdaptor->deviceFree(info->devRegionLimits,
+                                                      flagcxMemDevice, nullptr);
+    if (result != flagcxSuccess)
+      return result;
+    info->devRegionLimits = nullptr;
+  }
   free(info->mrInfos);
   free(info->regionSizes);
   free(info->baseVas);
   info->mrInfos = NULL;
   info->regionSizes = NULL;
   info->baseVas = NULL;
+  return flagcxSuccess;
 }
 
 static flagcxResult_t
@@ -1041,18 +1099,9 @@ flagcxOneSideCleanupHandle(struct flagcxHeteroComm *heteroComm,
   FLAGCXCHECK(pending);
   if (pending == flagcxInProgress)
     return pending;
-  if (info->localMrHandle != NULL) {
-    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
-      return flagcxInternalError;
-    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
-        info->localRecvComm, info->localMrHandle);
-    if (result != flagcxSuccess)
-      return result;
-    info->localMrHandle = NULL;
-    info->ownsLocalMr = 0;
-  }
-  flagcxOneSideFreeMrInfo(info);
+  flagcxResult_t release = flagcxOneSideReleaseLocalMr(heteroComm, info);
+  if (release != flagcxSuccess)
+    return release;
   if (closeConnections) {
     flagcxResult_t result = flagcxOneSideCloseConnections(heteroComm, info);
     if (result != flagcxSuccess)
@@ -1658,7 +1707,8 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     struct flagcxOneSideHandleInfo *h = heteroComm->oneSideHandles[i];
     if (h != NULL && h->baseVas != NULL && h->regionSizes != NULL &&
         h->baseVas[heteroComm->rank] == (uintptr_t)buff) {
-      if (h->regionSizes[heteroComm->rank] != size)
+      // A failed metadata release can leave a deregistered MR pending retry.
+      if (!h->localMrHandle || h->regionSizes[heteroComm->rank] != size)
         lookupResult = flagcxInvalidUsage;
       else if (isVmm && h->registrationRoute == FLAGCX_VMM_MR_ROUTE_NONE)
         // Never attach a VMM window to an MR that was registered through the
@@ -1775,17 +1825,18 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   bool isFirstHandle = (publishSlot == 0);
 
+  bool registrationStarted = false;
   res = flagcxCalloc(&info, 1);
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_info;
+    goto rollback;
 
   // First handle for this heteroComm: build a new full-mesh IB connection set
   if (isFirstHandle) {
     res = flagcxOneSideBuildFullMesh(heteroComm, info);
     if (res != flagcxSuccess)
-      goto fail_info;
+      goto rollback;
   }
 
   // Use self recvComm for MR registration (PD match)
@@ -1798,6 +1849,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     regComm = selfRecvComm;
   }
 
+  registrationStarted = true;
   res = flagcxOneSideRegisterMr(heteroComm, regComm, buff, size,
                                 FLAGCX_PTR_CUDA, isVmm, FLAGCX_NET_MR_FLAG_NONE,
                                 &mrHandle, &selectedRoute, mrRangeSegmentCount);
@@ -1834,7 +1886,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_mr;
+    goto rollback;
 
   // Allgather MR info
   {
@@ -1843,10 +1895,18 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     flagcxResult_t exchangeResult =
         flagcxOneSideExchangeMrInfo(heteroComm->bootstrap, heteroComm->rank,
                                     nranks, buff, size, &localMrInfo, info);
+#ifndef FLAGCX_DEVICE_API_VENDOR
+    // Only the data MR path with kernel Proxy QPs needs device limits.
+    // Converge allocation/copy errors before any rank publishes its slot.
+    const auto *owner = isFirstHandle ? info : heteroComm->oneSideHandles[0];
+    if (exchangeResult == flagcxSuccess && owner->nContexts > 1 &&
+        flagcxProxyAddressFits(publishSlot, 0))
+      exchangeResult = flagcxOneSidePrepareProxyLimits(info);
+#endif
     res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                       nranks, exchangeResult);
     if (res != flagcxSuccess)
-      goto fail_mr;
+      goto rollback;
 
     int slot = publishSlot;
     if (replaceHandleArray) {
@@ -1881,41 +1941,26 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   return flagcxSuccess;
 
-fail_mr : {
-  flagcxResult_t localCleanupResult = flagcxSuccess;
-  if (info != NULL) {
-    localCleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (localCleanupResult != flagcxSuccess) {
-      WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
-           (int)localCleanupResult);
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      info = NULL;
-    }
+rollback:
+  flagcxResult_t cleanup =
+      flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
+  if (cleanup == flagcxSuccess) {
+    free(info);
+  } else {
+    WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
+         (int)cleanup);
+    flagcxOneSideRetainCleanup(heteroComm, info);
   }
-  flagcxResult_t commonCleanupResult =
-      flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
-                                  heteroComm->nRanks, localCleanupResult);
-  if (commonCleanupResult != flagcxSuccess) {
-    // Every symmetric-window caller keeps a cleanup token, including ranks
-    // whose local MR rollback already completed, so its later collective
-    // deregistration cannot leave the failing rank alone in convergence.
-    if (rollbackPending != NULL)
+  if (registrationStarted) {
+    // Once registration starts, even ranks that released their MR must keep
+    // a cleanup token if a peer needs to retry collective deregistration.
+    cleanup = flagcxOneSideConvergeStatus(
+        heteroComm->bootstrap, heteroComm->rank, heteroComm->nRanks, cleanup);
+    if (cleanup != flagcxSuccess && rollbackPending != NULL)
       *rollbackPending = true;
-    res = commonCleanupResult;
   }
-}
-fail_info:
-  if (info != NULL) {
-    flagcxResult_t cleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (cleanupResult != flagcxSuccess) {
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      res = cleanupResult;
-    } else {
-      free(info);
-    }
-  }
+  if (cleanup != flagcxSuccess)
+    res = cleanup;
   if (replaceHandleArray)
     free(publishHandles);
   return res;
@@ -1955,31 +2000,22 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
     info->windowRefs = 0;
     return flagcxSuccess;
   }
-  flagcxResult_t localResult = flagcxSuccess;
-  if (info != NULL && info->localMrHandle != NULL) {
-    if (heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL ||
-        info->localRecvComm == NULL) {
-      localResult = flagcxInternalError;
-    } else {
-      localResult = heteroComm->netAdaptor->deregMr(info->localRecvComm,
-                                                    info->localMrHandle);
-      if (localResult == flagcxSuccess) {
-        info->localMrHandle = NULL;
-        info->ownsLocalMr = 0;
-      }
-    }
+  // A raw DevMem can match the MR by address without retaining the Window.
+  // Protect the borrowed slot even when uniform limits need no device table.
+  if (heteroComm->ownerComm) {
+    for (auto *view = heteroComm->ownerComm->activeDevMems; view;
+         view = view->activeNext)
+      if (view->mrIndex == index)
+        return flagcxInvalidUsage;
   }
-
   // Deregistration is deliberately rank-local. Communicator teardown can be
   // called serially by ranks in one process, and a collective here would
   // deadlock that valid lifecycle. A failed rank keeps the exact MR object and
   // its window so that rank can retry; successful ranks may release theirs.
+  flagcxResult_t localResult = flagcxOneSideReleaseLocalMr(heteroComm, info);
   if (localResult != flagcxSuccess)
     return localResult;
-
   info->windowRefs = 0;
-  flagcxOneSideFreeMrInfo(info);
   if (info->ownsConnections) {
     // Slot zero remains as a connection-only owner. Later registrations and
     // signal/staging MRs still need its recvComm/PD and full-mesh QPs.
@@ -3552,6 +3588,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     if (res != flagcxSuccess && res != flagcxNotSupported)
       goto fail;
     if (res == flagcxSuccess) {
+      state->sendStagedWin->userBase = state->sendStagedBuff;
+      state->sendStagedWin->userSize = state->stagedBuffSize;
       state->sendStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       FLAGCXCHECKGOTO(flagcxCalloc(&state->recvStagedWin, 1), res, fail);
       res = cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister(
@@ -3560,6 +3598,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
       if (res != flagcxSuccess && res != flagcxNotSupported)
         goto fail;
       if (res == flagcxSuccess) {
+        state->recvStagedWin->userBase = state->recvStagedBuff;
+        state->recvStagedWin->userSize = state->stagedBuffSize;
         state->recvStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       } else {
         free(state->recvStagedWin);
@@ -4018,6 +4058,27 @@ static flagcxResult_t flagcxCommInitHost(flagcxComm_t comm) {
   return agree(properties == flagcxSuccess ? local : properties);
 }
 
+// Every rank sees the same ordered host hashes. Check all runs, including
+// those on remote nodes, before discarding the bootstrap snapshot.
+static void flagcxCheckRankLayout(flagcxComm_t comm, const uint64_t *hosts) {
+  comm->hasNonContiguousRanks = false;
+  comm->hasUnequalNodeSizes = false;
+  std::unordered_set<uint64_t> seen;
+  int firstSize = 0;
+  for (int begin = 0; begin < comm->nranks;) {
+    int end = begin + 1;
+    while (end < comm->nranks && hosts[end] == hosts[begin])
+      ++end;
+    if (!seen.insert(hosts[begin]).second)
+      comm->hasNonContiguousRanks = true;
+    if (begin == 0)
+      firstSize = end;
+    else if (end - begin != firstSize)
+      comm->hasUnequalNodeSizes = true;
+    begin = end;
+  }
+}
+
 static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
                                                  flagcxUniqueId_t commId,
                                                  int rank) {
@@ -4136,6 +4197,7 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
         lr++;
       }
     }
+    flagcxCheckRankLayout(*comm, hostHashes);
     free(hostHashes);
     INFO(FLAGCX_INIT, "Intra-node topology: localRank=%d localRanks=%d",
          (*comm)->localRank, (*comm)->localRanks);

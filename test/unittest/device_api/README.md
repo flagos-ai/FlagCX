@@ -26,11 +26,11 @@ The following changes apply when migrating from v1 to v2.
 * Scalar IR removes `flagcxInterBarrierArriveS`, `flagcxInterBarrierWaitS`,
   `flagcxWorldBarrierArriveS` and `flagcxWorldBarrierWaitS`. Use
   `flagcxInterBarrierSyncS` or `flagcxWorldBarrierSyncS`.
-* Unified IR keeps `flagcxDevBarrierSync` for all teams. Replace
-  `flagcxDevBarrierArrive` and `flagcxDevBarrierWait` on INTRA with
-  `flagcxDevIntraBarrierArrive` and `flagcxDevIntraBarrierWait` and remove
-  the team argument. This prevents dynamic INTER/WORLD misuse even on targets
-  without a reliable device trap.
+* Unified IR takes `teamKind` as the second argument of all three calls.
+  Pass `FLAGCX_TEAM_INTRA` to `flagcxDevBarrierArrive` and
+  `flagcxDevBarrierWait`. Use `flagcxDevBarrierSync` for INTER and WORLD.
+  Validate the team before launching the kernel. Unsupported split calls
+  trap where supported and otherwise return without synchronizing.
 
 K8 and K9 check INTRA sync and split separately. On the six SIMT platforms
 with independent CTA barriers, payloads of at least 32 bytes also exercise
@@ -42,6 +42,25 @@ ranks participate in both barriers. The MPI watchdog bounds this protocol.
 NVSHMEM arrival only collects local blocks. K9 and the S16 INTRA split case
 explicitly skip that backend. Scalar S9 uses two full synchronizations
 around a peer read.
+
+The default Device API requires each node's ranks to form one contiguous
+interval in the FlagCX communicator. For example, `A A B B` is supported and
+`A B A B` returns `flagcxNotSupported` on DevComm and DevMem creation.
+Ordinary communicator initialization remains available. INTER teams also
+require equal rank counts per node. With unequal counts, an INTER barrier
+request fails at DevComm creation. WORLD and INTRA operations that do not
+require an INTER barrier are still eligible.
+
+For the Default backend negative case, use two nodes with two GPUs each.
+Run `FLAGCX_USE_HETERO_COMM=1 FLAGCX_TEST_INTERLEAVED_RANKS=1 mpirun -np 4 --map-by node --rank-by node ./test_device_api_inter -R 2`
+with Open MPI. The test binds by node-local MPI rank, requires interleaved
+WORLD ranks, and checks DevMem, combined IPC registration, and both DevComm
+entry points immediately after normal communicator initialization.
+
+For the NCCL staging regression, build the NVIDIA CCL backend with custom
+AllReduce support and run `FLAGCX_CUSTOM_OP_ENABLE=1 mpirun -np 2 ./test_device_api_intra -R 2`
+on one node. The test checks the registered callback and both staged views
+after communicator initialization.
 
 INTER tests require at least two logical nodes with the same number of
 ranks per node. Within the test communicator, ranks for each node must be
@@ -111,6 +130,21 @@ make -C test/unittest/device_api USE_NVIDIA=1 barrier-contract-test fifo-complet
 python3 -m unittest discover -s test/script -p test_device_api_buffers.py
 python3 -m unittest discover -s test/script -p test_device_api_session_mpi.py
 ```
+
+## Default one-sided transfers
+
+- Proxy `putValue<T>` accepts only eight-byte values. A narrower value,
+  including a 32-bit integer literal, is rejected before either the write or
+  its signal enters the FIFO. Use `uint64_t` only for an eight-byte target.
+- Plain Proxy Put/Get can use buffers registered after DevComm creation,
+  including when the device pointer was already cached. Create DevMem after
+  registration for both buffers. Existing views do not acquire a new MR.
+  Flush waits for the selected context. Signals, counters and PutValue still
+  require their own resources.
+- A GDA NET write uses the destination rank's registered length even on the
+  same node with `FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1`. Local reads and direct
+  mappings remain bounded by their views. The synthetic NVIDIA queue tests
+  cover both registration length orders through C++, Scalar IR and Unified IR.
 
 ## Device API GDA inter tests
 
