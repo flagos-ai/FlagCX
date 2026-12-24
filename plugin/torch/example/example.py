@@ -175,7 +175,8 @@ def _check_p2p_batch(op_list, y, *, peer=None):
     def trace(phase):
         if mode:
             target = "" if peer is None else f" peer={peer}"
-            print(f"[P2P rank={MY_RANK} mode={mode}{target}] {phase}", file=sys.stderr, flush=True)
+            sys.stderr.write(f"[P2P rank={MY_RANK} mode={mode}{target}] {phase}\n")
+            sys.stderr.flush()
 
     # Limit native tracing to this batch. Only the ring exercises mode D.
     key = "FLAGCX_TORCH_P2P_TRACE"
@@ -186,6 +187,8 @@ def _check_p2p_batch(op_list, y, *, peer=None):
         trace("batch_isend_irecv begin")
         reqs = dist.batch_isend_irecv(op_list)
         trace(f"batch_isend_irecv returned works={len(reqs)}")
+        if not reqs and os.environ.get("FLAGCX_TORCH_P2P_COMPARE") == "1":
+            raise RuntimeError("P2P comparison requires at least one Work to wait on")
     finally:
         if mode:
             if previous is None:
@@ -220,6 +223,7 @@ def _check_p2p_batch(op_list, y, *, peer=None):
     torch.testing.assert_close(received, expected)
     if not work_first:
         wait_work()
+    trace("verified")
 
 
 def test_sendrecv():
@@ -262,8 +266,9 @@ def test_pair_teardown():
             recv = torch.empty_like(send)
             operations = [dist.P2POp(dist.isend, send, peer, group=group),
                           dist.P2POp(dist.irecv, recv, peer, group=group)]
-            if os.environ.get("FLAGCX_TORCH_P2P_DEBUG") in ("B", "C"):
-                # Compare the same two wait modes on every edge, including
+            if (os.environ.get("FLAGCX_TORCH_P2P_DEBUG") in ("B", "C") or
+                    os.environ.get("FLAGCX_TORCH_P2P_COMPARE") == "1"):
+                # Compare the same wait modes on every edge, including
                 # cross-cluster pairs. Capture the caller even without gdb.
                 import faulthandler
                 faulthandler.dump_traceback_later(35)

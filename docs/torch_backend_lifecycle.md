@@ -536,6 +536,18 @@ workflow takes `platforms`, `repository` and `ref`. It sets
 `FLAGCX_TORCH_BACKEND=vendor` for hardware jobs. Each hardware image must
 provide its platform's vendor runtime.
 Skipped modes are logged as unvalidated.
+
+CUDA vendor CI runs the heterogeneous API example in three separate
+four-rank launches when `sendrecv` is enabled. `FLAGCX_TORCH_P2P_DEBUG=ABC`
+selects this comparison. A waits on the Future before CPU readback, B calls
+ordinary `Work.wait()`, and C calls `Work.wait(timeout=30s)`. All three check
+the ring and every pair. Each launch has a five-minute default budget.
+The CI log and step summary report each exit code and the last observed
+step per rank. The attempt artifact includes `comparison.md`, the three
+launch logs and native traces. A failed mode still fails the job after the
+remaining modes and lifecycle checks run. Set the variable to a single
+mode for an isolated run, or to an empty string to disable tracing.
+
 The default PG registers only the device FlagCX backend, so the tested barrier
 routes to FlagCX. A separate Gloo group handles every CPU control rendezvous;
 barrier device routing is checked with the real public Torch API and backend
