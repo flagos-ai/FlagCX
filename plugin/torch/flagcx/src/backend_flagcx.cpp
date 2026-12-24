@@ -1571,9 +1571,9 @@ flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
       work->registration_ = flagcxWork::Registration::MultiOutput;
     }
   }
-  // The functional dispatcher can register a single result after we return,
-  // even outside the graph-input context. Keep only a weak handle for shutdown.
-  if (returnWork && !outputs.empty())
+  // c10d registers graph-input barriers against a temporary dispatch tensor
+  // even with no outputs. Functional ops may register outside that mode.
+  if (returnWork && (work->graphInput_ || !outputs.empty()))
     trackRegistration(work);
   if (returnWork || coalescingActive_)
     publishWorkFuture(work, outputs);
@@ -1591,8 +1591,12 @@ flagcxBackend::collectiveResult(const c10::intrusive_ptr<flagcxWork> &work,
 
 void flagcxBackend::validateDevice(at::Device dev) const {
   TORCH_CHECK(dev.type() == flagcxTorchRuntime::deviceType() &&
-                  dev.index() >= 0,
-              "FlagCX requires a tensor on the selected Torch device backend");
+                  dev.index() >= 0 && dev.index() < deviceCount_,
+              "Invalid FlagCX device ", dev, ", visible device count ",
+              deviceCount_);
+  if (const auto bound = getBoundDeviceId())
+    TORCH_CHECK(*bound == dev, "FlagCX device ", dev,
+                " conflicts with the process group binding to ", *bound);
   TORCH_CHECK(!boundDevice_ || *boundDevice_ == dev,
               "A FlagCX process group supports one device");
 }
@@ -3135,15 +3139,19 @@ c10::intrusive_ptr<Work> flagcxBackend::barrier(const BarrierOptions &opts) {
   TORCH_CHECK(opts.device_ids.size() <= 1,
               "FlagCX barrier supports one device");
   const auto device = [&] {
-    if (opts.device_ids.empty())
-      return boundDevice_.value_or(flagcxTorchRuntime::currentDevice());
-    const auto index = opts.device_ids.front();
-    TORCH_CHECK(index >= 0 && index < deviceCount_ &&
-                    index <= std::numeric_limits<c10::DeviceIndex>::max(),
-                "Invalid FlagCX barrier device index ", index,
-                ", visible device count ", deviceCount_);
-    return c10::Device(flagcxTorchRuntime::deviceType(),
-                       static_cast<c10::DeviceIndex>(index));
+    if (!opts.device_ids.empty()) {
+      const auto index = opts.device_ids.front();
+      TORCH_CHECK(index >= 0 && index < deviceCount_ &&
+                      index <= std::numeric_limits<c10::DeviceIndex>::max(),
+                  "Invalid FlagCX barrier device index ", index,
+                  ", visible device count ", deviceCount_);
+      return c10::Device(flagcxTorchRuntime::deviceType(),
+                         static_cast<c10::DeviceIndex>(index));
+    }
+    // c10d dispatches on the bound device but forwards only explicit IDs.
+    if (const auto bound = getBoundDeviceId())
+      return *bound;
+    return boundDevice_ ? *boundDevice_ : flagcxTorchRuntime::currentDevice();
   }();
   const bool async = opts.asyncOp;
   auto slot = region.prepareCollective(device, async);
