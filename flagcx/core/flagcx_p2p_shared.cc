@@ -2451,11 +2451,15 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     if (terminalResult != flagcxSuccess)
       WARN("P2P shared transfer %llu completed with error %d",
            (unsigned long long)record->id, (int)terminalResult);
+    bool notifyWaiters;
     {
+      // Late waiters check done under the same lock before sleeping.
       std::lock_guard<std::mutex> waitLock(record->waitMutex);
       record->done.store(true, std::memory_order_release);
+      notifyWaiters = record->waiters != 0;
     }
-    (void)pthread_cond_broadcast(&record->waitCond);
+    if (notifyWaiters)
+      (void)pthread_cond_broadcast(&record->waitCond);
     *madeProgress = true;
   }
   return terminal;
