@@ -1625,7 +1625,9 @@ flagcxResult_t flagcxHeteroRmaProxyStart(flagcxHeteroComm_t comm) {
   proxy->doneSeqsCpu = NULL;
   proxy->readySeqsDev = NULL;
   proxy->readySeqsCpu = NULL;
-  if (deviceAdaptor->gdrMemAlloc != NULL) {
+  const bool streamOpsRequested =
+      flagcxParamRmaStreamOps() == 1 && deviceAdaptor->gdrPtrMmap != NULL;
+  if (streamOpsRequested && deviceAdaptor->gdrMemAlloc != NULL) {
     flagcxResult_t memRes = deviceAdaptor->gdrMemAlloc(
         (void **)&proxy->doneSeqsDev, nRanks * sizeof(uint64_t), NULL);
     if (memRes != flagcxSuccess)
@@ -1681,11 +1683,8 @@ flagcxResult_t flagcxHeteroRmaProxyStart(flagcxHeteroComm_t comm) {
   // (so proxy thread can write doneSeqsDev from CPU via the mmap'd pointer).
   // If mmap failed, doneSeqsCpu/readySeqsCpu are separate host allocations
   // and STREAM_OPS would hang (GPU waits on device memory proxy never updates).
-  proxy->useStreamOps =
-      (flagcxParamRmaStreamOps() == 1 && proxy->doneSeqsDev != NULL &&
-       proxy->readySeqsDev != NULL && mmapDone && mmapReady)
-          ? 1
-          : 0;
+  proxy->useStreamOps = streamOpsRequested && proxy->doneSeqsDev != NULL &&
+                        proxy->readySeqsDev != NULL && mmapDone && mmapReady;
   INFO(FLAGCX_INIT, "RMA proxy sync method: %s",
        proxy->useStreamOps ? "STREAM_OPS" : "HOST_FUNC");
 
