@@ -126,7 +126,7 @@ else
     default_debug=
     if [[ ${FLAGCX_CI_TORCH_LIFECYCLE:-0} == 1 && ${FLAGCX_TORCH_BACKEND:-vendor} == vendor ]]; then
         case "${FLAGCX_ADAPTOR:-}" in
-            nvidia) default_debug=ABCE ;;
+            nvidia) default_debug=ABCEFG ;;
             ppu) default_debug=C ;;
             musa) default_debug=A ;;
         esac
@@ -134,7 +134,7 @@ else
     # An explicit empty mode restores the normal Future check without tracing.
     p2p_debug=${FLAGCX_TORCH_P2P_DEBUG-$default_debug}
     comparison_modes=
-    if [[ "$p2p_debug" == ABC || "$p2p_debug" == ABCE ]]; then
+    if [[ "$p2p_debug" =~ ^(ABC|ABCE|ABCEFG|FG)$ ]]; then
         if [[ ",$HETERO_SKIP_OPS," == *,sendrecv,* ]]; then
             echo "[INFO] Skipping P2P comparison because sendrecv is excluded"
             p2p_debug=
@@ -166,7 +166,7 @@ else
             if (( comparison_status == 0 )); then comparison_status=$rc; fi
         done
         "$PYTHON_BIN" "$REPO_ROOT/.github/scripts/ci/summarize_torch_p2p.py" \
-            "$trace_dir" "${results[@]}" | tee "$trace_dir/comparison.md"
+            "$trace_dir" "$comparison_modes" "${results[@]}" | tee "$trace_dir/comparison.md"
         if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             cat "$trace_dir/comparison.md" >> "$GITHUB_STEP_SUMMARY"
         fi
