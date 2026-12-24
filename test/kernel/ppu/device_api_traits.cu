@@ -570,6 +570,7 @@ int runPpuAtomicCase(bool hostMapped, PpuAtomicCase operation) {
   }
   SDK_CHECK(
       hggcMalloc(reinterpret_cast<void **>(&result), 2 * sizeof(uint32_t)));
+  SDK_CHECK(hggcMemset(result, 0xff, 2 * sizeof(uint32_t)));
   testPpuAtomicCase<T><<<1, 1>>>(deviceWord, result, operation);
   SDK_CHECK(hggcGetLastError());
   SDK_CHECK(hggcDeviceSynchronize());
@@ -674,6 +675,8 @@ int main(int argc, char **argv) {
       hggcMalloc(reinterpret_cast<void **>(&results), 128 * sizeof(uint32_t)));
   SDK_CHECK(hggcMalloc(reinterpret_cast<void **>(&word32), sizeof(uint32_t)));
   SDK_CHECK(hggcMalloc(reinterpret_cast<void **>(&word64), sizeof(uint64_t)));
+  // An unwritten result must fail even when the allocator returns zeroes.
+  SDK_CHECK(hggcMemset(results, 0xff, 128 * sizeof(uint32_t)));
   testPpuTraits<<<1, 128>>>(results, word32, word64);
   SDK_CHECK(hggcGetLastError());
   SDK_CHECK(hggcDeviceSynchronize());
@@ -690,6 +693,6 @@ int main(int argc, char **argv) {
   SDK_CHECK(hggcFree(results));
   SDK_CHECK(hggcFree(word32));
   SDK_CHECK(hggcFree(word64));
-  printf("PPU SDK platform traits: %s\n", ok ? "PASS" : "FAIL");
+  printf("PPU SDK platform traits (128 threads): %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

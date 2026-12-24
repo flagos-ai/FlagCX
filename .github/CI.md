@@ -125,6 +125,15 @@ inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
 `DEVICE_API_BACKEND=default`. Existing device suites continue to use
 `COMPILE_KERNEL=1` with their platform backend settings.
 
+CUDA, PPU, and Ascend run `device_api_traits` as standalone hardware jobs
+with `DEVICE_API_BACKEND=default COMPILE_KERNEL=1`. The common runner builds
+`device_api_traits_build` in the platform kernel directory. CUDA runs
+`device_api_traits_gpu_ci` including PTX JIT and rejection tests. PPU and
+Ascend run `device_api_traits_run` without MPI. The PPU job runs the full
+HGGC traits, tile, atomic and rejection checks. The stream compatibility
+check stays in `device_api`. Ascend runs a single-device AICore GM read/write
+probe with guard checks and has no cann-shmem dependency in this suite.
+
 Ascend's ordinary `device_api` suite first compiles the default-backend library
 with `USE_ASCEND=1 DEVICE_API_BACKEND=default COMPILE_KERNEL=1` in a fresh output directory.
 The helper requires `device_api_host_helpers.asc`, its compiled object, and the

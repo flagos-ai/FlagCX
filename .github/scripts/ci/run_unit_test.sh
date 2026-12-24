@@ -359,10 +359,22 @@ build_project() {
   flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
+if [[ "$SUITE" == device_api_traits ]]; then
+  traits_target=device_api_traits_run
+  case "$platform_from_script" in
+    cuda)
+      traits_dir="$PROJECT_ROOT/test/kernel/nvidia"
+      traits_target=device_api_traits_gpu_ci
+      ;;
+    ascend|ppu) traits_dir="$PROJECT_ROOT/test/kernel/$platform_from_script" ;;
+    *) echo "Unsupported traits platform: $platform_from_script" >&2; exit 2 ;;
+  esac
+fi
+
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_traits ]]; then
-    flagcx_ci_run build-tests make -C "$PROJECT_ROOT/test/kernel/nvidia" \
+    flagcx_ci_run build-tests make -C "$traits_dir" \
       device_api_traits_build "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
     return
   fi
@@ -1638,11 +1650,9 @@ run_suite() {
       run_device_api_unified_ir_shmem
       ;;
     device_api_traits)
-      local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
       FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_BUILD_TEST_TIMEOUT" \
-      FLAGCX_CI_TEST_LABEL="NVIDIA device API traits" \
-        "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/nvidia" \
-          device_api_traits_gpu_ci "${args[@]}"
+      FLAGCX_CI_TEST_LABEL="$platform_from_script device API traits" \
+        "$TEST_RUNNER" make -C "$traits_dir" "$traits_target" "${args[@]}"
       ;;
     *)
       echo "Unsupported unit test suite: $SUITE" >&2

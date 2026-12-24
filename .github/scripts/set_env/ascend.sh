@@ -71,13 +71,13 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     # (device_api_unified_ir) and its own runner path (MC952 review P1).
     UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
     export UNIFIED_IR_NP
-    # The device_api* suites hard-require this (flagcx_ci_configure_suite).
+    # The two cross-rank Device API suites require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
   else
-    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and the device_api suites will fail" >&2
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and device_api and device_api_unified_ir will fail" >&2
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
         >> "$GITHUB_STEP_SUMMARY"
@@ -87,6 +87,12 @@ fi
 
 flagcx_ci_configure_suite() {
   case "$1" in
+    device_api_traits)
+      # Single-device AICore tests use local GM and need no SHMEM runtime.
+      FLAGCX_CI_DEVICE_API_BACKEND=default
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      ;;
     device_api|device_api_unified_ir)
       # MC952 review P2: these suites exist to certify the cann-shmem backend.
       # Without it the IPC-gated build grades only partial cases and the
