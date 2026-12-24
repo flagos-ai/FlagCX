@@ -622,6 +622,12 @@ vendor and Torch-FL validation still requires device ordering, allocator reuse
 and cross-rank progress on the deployed runtime. Each CI version builds with
 the ABI, standard and headers of its own wheel.
 
+Collectives, P2P and barriers check the selected device against both the
+c10d process group binding and any device already in use by the backend.
+A conflicting tensor is rejected before lazy communicator creation.
+A barrier uses an explicit `device_ids` entry first, then the c10d binding,
+then the backend's device. If none is set, it uses the caller's current device.
+
 Standalone and coalesced Torch barriers use a one-element FP32 SUM all-reduce.
 When the selected Torch stream differs from the producer stream, the plugin
 orders it after the producer. It allocates, registers and initializes the marker
@@ -631,6 +637,9 @@ follow successful GroupEnd and post-copies.
 The aggregate returns an empty TensorList, with the marker's WeakStorage
 providing Future event coverage. Barrier's host-wait flag propagates to the
 aggregate. A standalone barrier uses its own Work fence.
+In graph-input mode, c10d can register the Work on a temporary dispatch
+tensor despite the empty result. The backend keeps a weak reference so
+shutdown can unregister a terminal Work even if the caller never waited.
 
 Controlled C++ tests exercise barrier-only and both collective/barrier orders,
 using native groups and heterogeneous logical batches, pool/native handle
