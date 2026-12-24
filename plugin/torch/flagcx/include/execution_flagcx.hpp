@@ -28,6 +28,10 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.push_back(std::move(entry));
   }
+  c10::Storage pinFirstStorage() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.empty() ? c10::Storage{} : entries_.front().storage;
+  }
   std::vector<c10::ivalue::Future::WeakStorage> weakStorages(
       std::vector<c10::ivalue::Future::WeakStorage> result = {}) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -87,8 +91,7 @@ struct flagcxExecutionState {
   };
   explicit flagcxExecutionState(std::shared_ptr<flagcxStreamSlot> slot,
                                 uint64_t sequence = 0)
-      : slot(std::move(slot)),
-        event(std::make_shared<flagcxEvent>(this->slot->device().type())),
+      : slot(std::move(slot)), event(this->slot->device().type()),
         shelf(std::make_shared<flagcxTensorShelf>(sequence)),
         resultFuture(
             c10::make_intrusive<c10::ivalue::Future>(c10::IntType::get())) {}
@@ -193,7 +196,7 @@ struct flagcxExecutionState {
   }
   std::shared_ptr<std::atomic<bool>> submissionGate;
   std::shared_ptr<flagcxStreamSlot> slot;
-  std::shared_ptr<flagcxEvent> event;
+  flagcxEvent event;
   std::shared_ptr<flagcxTensorShelf> shelf;
   // After submission only pollers holding the core mutex may access this list.
   std::vector<flagcxComm_t> healthComms;
