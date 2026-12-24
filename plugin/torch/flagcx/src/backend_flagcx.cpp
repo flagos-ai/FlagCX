@@ -662,7 +662,7 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
   }
 }
 
-// A submitted prefix chain is immutable. Collect it once per blocking wait,
+// A submitted prefix chain is immutable. Collect it once per wait,
 // without adding a recursive walk to the watchdog's ordered scan.
 auto pendingPredecessors(const std::shared_ptr<flagcxExecutionState> &state,
                          FlagcxDeadline deadline) {
@@ -714,8 +714,13 @@ void flagcxWork::ensureSubmitted(FlagcxDeadline deadline) {
 }
 void flagcxWork::waitOnCurrentStream(FlagcxDeadline deadline) {
   ensureSubmitted(deadline);
-  // The watchdog may not yet have seen a native failure. A stream wait
-  // cannot be retracted once it has been enqueued.
+  // A stream wait cannot be retracted. Propagate known failures in submission
+  // order even if the watchdog hasn't reached the intermediate prefixes yet.
+  if (state_->predecessor) {
+    auto pending = pendingPredecessors(state_, FlagcxDeadline::max());
+    for (auto it = pending.rbegin(); it != pending.rend(); ++it)
+      pollFlagcxState(*it, completion_);
+  }
   pollFlagcxState(state_, completion_, deadline);
   const auto observed = state_->snapshot();
   if (observed.exception)
@@ -1349,12 +1354,13 @@ void flagcxBackend::shutdown() {
     TORCH_CHECK(closing.try_lock_until(deadline),
                 "FlagCX shutdown timed out waiting for submissions");
     if (shutdownStarted_) {
-      if (onWatchdog)
+      // A callback or deleter in group rollback can reenter on this thread.
+      // Only the outer caller may drain until it has handed off all owners.
+      if (!state->watchdog || onWatchdog)
         return;
     } else {
       checkCoalescingOwner();
       shutdownStarted_ = true;
-      state->watchdog = watchdog_;
       state->closeStore = store_;
       state->completion = workCompletion_;
       state->timeout = budget;
@@ -1387,6 +1393,7 @@ void flagcxBackend::shutdown() {
 
       comm_ = nullptr;
       status_ = 0;
+      state->watchdog = watchdog_; // Publish the completed handoff.
     }
   }
   // The list is immutable once submissions stop. Every caller can retire
@@ -1977,7 +1984,10 @@ void flagcxBackend::WatchdogState::run(
   std::unique_lock<std::mutex> lock(mutex);
   for (;;) {
     bool pending = false;
-    for (auto it = batches.begin(); it != batches.end();) {
+    // Only this worker removes entries. Appends during polling must not
+    // postpone the next deadline check for earlier batches indefinitely.
+    auto it = batches.begin();
+    for (auto remaining = batches.size(); remaining > 0; --remaining) {
       auto state = it->state;
       lock.unlock();
       const char *health = "not-observed";
@@ -2007,6 +2017,9 @@ void flagcxBackend::WatchdogState::run(
         ++it;
       }
     }
+    // A notification for newly appended work may have arrived while unlocked.
+    if (it != batches.end())
+      continue;
     if (stop && !pending)
       break;
     if (pending) {

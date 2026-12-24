@@ -163,7 +163,7 @@ def test_allreduce():
     cm.wait()
     print(f"rank {MY_RANK} after all_reduce_coalesced async sum with FLAGCX_GROUP1: x = {x}, y = {y}")
 
-def _check_p2p_batch(op_list, y):
+def _check_p2p_batch(op_list, y, *, peer=None):
     # A is the regular Future test. B/C change only the wait before readback.
     # D changes only native group timing and keeps A's Future ordering.
     mode = os.environ.get("FLAGCX_TORCH_P2P_DEBUG", "")
@@ -174,9 +174,10 @@ def _check_p2p_batch(op_list, y):
 
     def trace(phase):
         if mode:
-            print(f"[P2P rank={MY_RANK} mode={mode}] {phase}", file=sys.stderr, flush=True)
+            target = "" if peer is None else f" peer={peer}"
+            print(f"[P2P rank={MY_RANK} mode={mode}{target}] {phase}", file=sys.stderr, flush=True)
 
-    # Limit native tracing and D's early GroupStart to this one ring batch.
+    # Limit native tracing to this batch. Only the ring exercises mode D.
     key = "FLAGCX_TORCH_P2P_TRACE"
     previous = os.environ.get(key)
     if mode:
@@ -214,7 +215,9 @@ def _check_p2p_batch(op_list, y):
     trace("y.cpu begin")
     received = y.cpu()
     trace("y.cpu end")
-    torch.testing.assert_close(received, torch.full(y.shape, PREV_RANK, dtype=y.dtype))
+    expected = (torch.full(y.shape, PREV_RANK, dtype=y.dtype) if peer is None
+                else torch.full((8,), peer, dtype=torch.int32))
+    torch.testing.assert_close(received, expected)
     if not work_first:
         wait_work()
 
@@ -259,9 +262,19 @@ def test_pair_teardown():
             recv = torch.empty_like(send)
             operations = [dist.P2POp(dist.isend, send, peer, group=group),
                           dist.P2POp(dist.irecv, recv, peer, group=group)]
-            for work in dist.batch_isend_irecv(operations):
-                work.wait()
-            torch.testing.assert_close(recv.cpu(), torch.full((8,), peer, dtype=torch.int32))
+            if os.environ.get("FLAGCX_TORCH_P2P_DEBUG") in ("B", "C"):
+                # Compare the same two wait modes on every edge, including
+                # cross-cluster pairs. Capture the caller even without gdb.
+                import faulthandler
+                faulthandler.dump_traceback_later(35)
+                try:
+                    _check_p2p_batch(operations, recv, peer=peer)
+                finally:
+                    faulthandler.cancel_dump_traceback_later()
+            else:
+                for work in dist.batch_isend_irecv(operations):
+                    work.wait()
+                torch.testing.assert_close(recv.cpu(), torch.full((8,), peer, dtype=torch.int32))
         dist.barrier(group=control)
     backend = group._get_backend(device)
     # Check rejection on the closed backend without running DETAIL collectives.
