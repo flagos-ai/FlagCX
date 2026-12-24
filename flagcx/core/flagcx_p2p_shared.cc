@@ -1616,14 +1616,14 @@ static flagcxMemcpyType_t chooseMemcpyType(bool srcIsCuda, bool dstIsCuda) {
   return dstIsCuda ? flagcxMemcpyHostToDevice : flagcxMemcpyDeviceToHost;
 }
 
-static int submitIpcCopies(
-    FlagcxP2pXfer &xfer, flagcxP2pIpcRollback<FlagcxP2pXfer> &rollback,
-    uint64_t &xferId, const std::vector<FlagcxP2pMemRegEntry> &localEntries,
-    const std::vector<FlagcxP2pMemRegEntry> &remoteEntries,
-    const std::vector<bool> &haveRemoteEntry,
-    const std::vector<void *> &localVec, const std::vector<size_t> &sizeVec,
-    const std::vector<FlagcxP2pRdmaDesc> &descs,
-    const std::vector<char *> &ipcBufs, bool isWrite) {
+static int
+submitIpcCopies(FlagcxP2pXfer &xfer,
+                flagcxP2pIpcRollback<FlagcxP2pXfer> &rollback, uint64_t &xferId,
+                const std::vector<FlagcxP2pMemRegEntry> &localEntries,
+                const std::vector<FlagcxP2pMemRegEntry> &remoteEntries,
+                const std::vector<bool> &haveRemoteEntry, void *const *localVec,
+                const size_t *sizeVec, const FlagcxP2pRdmaDesc *descs,
+                const std::vector<char *> &ipcBufs, bool isWrite) {
   auto *conn = xfer.conn;
   const int numIovs = xfer.total;
   std::vector<FlagcxP2pIpcInfo> ipcInfos;
@@ -2150,21 +2150,17 @@ static int connectNotifSocket(FlagcxP2pConn *conn,
 
 enum class LocalTransferOp { Read, Write, WriteVector };
 
-static int startLocalTransfer(FlagcxP2pConn *conn,
-                              const std::vector<FlagcxP2pMr> &localMrs,
-                              const std::vector<void *> &localVec,
-                              const std::vector<size_t> &sizeVec,
-                              const std::vector<FlagcxP2pRdmaDesc> &descs,
-                              int numIovs, uint64_t *transferId,
+// Vector callers validate lengths before passing their arrays. Asynchronous
+// copies retain the MR pins and IPC mappings without borrowing these arrays.
+static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
+                              void *const *localVec, const size_t *sizeVec,
+                              const FlagcxP2pRdmaDesc *descs, int numIovs,
+                              uint64_t *transferId,
                               const std::vector<char *> &ipcBufs,
                               LocalTransferOp op) try {
   const bool isWrite = op != LocalTransferOp::Read;
   if (conn == NULL || conn->engine == NULL || transferId == NULL ||
-      !conn->worker || !conn->worker->accepting() || numIovs <= 0 ||
-      localMrs.size() < static_cast<size_t>(numIovs) ||
-      localVec.size() < static_cast<size_t>(numIovs) ||
-      sizeVec.size() < static_cast<size_t>(numIovs) ||
-      descs.size() < static_cast<size_t>(numIovs))
+      !conn->worker || !conn->worker->accepting() || numIovs <= 0)
     return -1;
 
   *transferId = 0;
@@ -4654,21 +4650,15 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
         (int)conn->sameProcess, (int)conn->isLocal,
         conn->sameProcess && conn->isLocal ? "same-process-d2d" : "rdma");
 
-  if (conn->sameProcess && conn->isLocal) {
-    std::vector<FlagcxP2pMr> localMrs(1, mr);
-    std::vector<void *> localVec(1, const_cast<void *>(data));
-    std::vector<size_t> sizeVec(1, size);
-    std::vector<FlagcxP2pRdmaDesc> descs(1, desc);
-    std::vector<char *> ipcBufs;
-    return startLocalTransfer(conn, localMrs, localVec, sizeVec, descs, 1,
-                              transferId, ipcBufs, LocalTransferOp::Read);
-  }
+  void *localData = const_cast<void *>(data);
+  if (conn->sameProcess && conn->isLocal)
+    return startLocalTransfer(conn, &mr, &localData, &size, &desc, 1,
+                              transferId, {}, LocalTransferOp::Read);
 
   FlagcxP2pMemRegEntry localEntry;
   if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
 
-  void *localData = const_cast<void *>(data);
   return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, false,
                           transferId);
 } catch (const std::exception &error) {
@@ -4693,7 +4683,8 @@ static int readVectorImpl(FlagcxP2pConn *conn,
   if (!operation)
     return -1;
 
-  if (dstVec.size() < static_cast<size_t>(numIovs) ||
+  if (mrIds.size() < static_cast<size_t>(numIovs) ||
+      dstVec.size() < static_cast<size_t>(numIovs) ||
       sizeVec.size() < static_cast<size_t>(numIovs) ||
       descs.size() < static_cast<size_t>(numIovs)) {
     WARN("P2P ReadVector vector length mismatch: numIovs=%d", numIovs);
@@ -4701,15 +4692,11 @@ static int readVectorImpl(FlagcxP2pConn *conn,
   }
   if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
     TRACE(FLAGCX_P2P, "P2P ReadVector using local path: numIovs=%d", numIovs);
-    int rc = startLocalTransfer(conn, mrIds, dstVec, sizeVec, descs, numIovs,
+    int rc = startLocalTransfer(conn, mrIds.data(), dstVec.data(),
+                                sizeVec.data(), descs.data(), numIovs,
                                 transferId, ipcBufs, LocalTransferOp::Read);
     TRACE(FLAGCX_P2P, "P2P ReadVector local path returned: rc=%d", rc);
     return rc;
-  }
-
-  if (mrIds.size() < static_cast<size_t>(numIovs)) {
-    WARN("P2P ReadVector MR vector length mismatch: numIovs=%d", numIovs);
-    return -1;
   }
 
   std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
@@ -4758,21 +4745,15 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   if (!operation)
     return -1;
 
-  if (conn->sameProcess && conn->isLocal) {
-    std::vector<FlagcxP2pMr> localMrs(1, mr);
-    std::vector<void *> localVec(1, const_cast<void *>(data));
-    std::vector<size_t> sizeVec(1, size);
-    std::vector<FlagcxP2pRdmaDesc> descs(1, desc);
-    std::vector<char *> ipcBufs;
-    return startLocalTransfer(conn, localMrs, localVec, sizeVec, descs, 1,
-                              transferId, ipcBufs, LocalTransferOp::Write);
-  }
+  void *localData = const_cast<void *>(data);
+  if (conn->sameProcess && conn->isLocal)
+    return startLocalTransfer(conn, &mr, &localData, &size, &desc, 1,
+                              transferId, {}, LocalTransferOp::Write);
 
   FlagcxP2pMemRegEntry localEntry;
   if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
 
-  void *localData = const_cast<void *>(data);
   return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, true,
                           transferId);
 } catch (const std::exception &error) {
@@ -4791,19 +4772,17 @@ static int submitWriteVector(FlagcxP2pConn *conn,
   *transferId = 0;
   if (numIovs <= 0)
     return -1;
-  if (dstVec.size() < static_cast<size_t>(numIovs) ||
+  if (mrIds.size() < static_cast<size_t>(numIovs) ||
+      dstVec.size() < static_cast<size_t>(numIovs) ||
       sizeVec.size() < static_cast<size_t>(numIovs) ||
       descs.size() < static_cast<size_t>(numIovs))
     return -1;
 
   if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
-    return startLocalTransfer(conn, mrIds, dstVec, sizeVec, descs, numIovs,
-                              transferId, ipcBufs,
+    return startLocalTransfer(conn, mrIds.data(), dstVec.data(), sizeVec.data(),
+                              descs.data(), numIovs, transferId, ipcBufs,
                               LocalTransferOp::WriteVector);
   }
-
-  if (mrIds.size() < static_cast<size_t>(numIovs))
-    return -1;
 
   std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
   for (int i = 0; i < numIovs; i++) {
