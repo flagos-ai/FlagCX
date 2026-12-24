@@ -2013,8 +2013,8 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
     return flagcxSuccess;
   }
   // A raw DevMem can match the MR by address without retaining the Window.
-  // Keep its borrowed limits alive until the view has also been destroyed.
-  if (info->devRegionLimits && heteroComm->ownerComm) {
+  // Protect the borrowed slot even when uniform limits need no device table.
+  if (heteroComm->ownerComm) {
     for (auto *view = heteroComm->ownerComm->activeDevMems; view;
          view = view->activeNext)
       if (view->mrIndex == index)

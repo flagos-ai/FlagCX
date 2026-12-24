@@ -1506,6 +1506,58 @@ TEST_F(DefaultDevCommCleanupTest, ProxyLimitsSkipUniformAndRollbackFailedCopy) {
   EXPECT_EQ(deviceFreedPtrs[0], pending);
 }
 
+TEST_F(DefaultDevCommCleanupTest, RawViewRetainsUniformProxyMrSlot) {
+  char data[64] = {};
+  flagcxNetAdaptor net = {};
+  net.deregMr = recordMrDeregister;
+  flagcxComm comm = {};
+  flagcxHeteroComm hc = {};
+  flagcxProxyState proxy = {};
+  flagcxDevCommInternal dc = {};
+  comm.localRanks = 1;
+  comm.nranks = hc.nRanks = 2;
+  comm.heteroComm = &hc;
+  comm.devNetCommHandle = &dc;
+  hc.ownerComm = &comm;
+  hc.proxyState = &proxy;
+  hc.netAdaptor = &net;
+  proxy.kernelState.contextCount = dc.contextCount = 1;
+  dc.fifoBuffers[0] = data;
+
+  // Slot zero owns the connections. Slot one can be reused on deregistration.
+  flagcxOneSideHandleInfo owner = {};
+  void *peers[] = {data, data};
+  void **contexts[] = {peers, peers};
+  owner.contextSendComms = contexts;
+  owner.nContexts = 2;
+  owner.nRanks = hc.nRanks;
+  auto *mr = makeRegistration(data, data, hc.nRanks);
+  ASSERT_NE(mr, nullptr);
+  mr->windowRefs = 1;
+  mr->baseVas[1] = 1024;
+  mr->regionSizes[0] = mr->regionSizes[1] = sizeof(data);
+  ASSERT_EQ(flagcxOneSidePrepareProxyLimits(mr), flagcxSuccess);
+  ASSERT_EQ(mr->devRegionLimits, nullptr);
+  flagcxOneSideHandleInfo *slots[] = {&owner, mr};
+  hc.oneSideHandles = slots;
+  hc.oneSideHandleCount = 2;
+
+  flagcxDevMem_t raw = nullptr;
+  ASSERT_EQ(flagcxDevMemCreate(&comm, data, sizeof(data), nullptr, &raw),
+            flagcxSuccess);
+  ASSERT_EQ(raw->mrIndex, 1);
+  ASSERT_EQ(raw->boundWindow, nullptr);
+  ASSERT_EQ(flagcxOneSideDeregisterInternal(&hc, 1), flagcxInvalidUsage);
+  ASSERT_EQ(slots[1], mr);
+  EXPECT_EQ(mr->windowRefs, 1u);
+  EXPECT_TRUE(cleanupEvents.empty());
+  ASSERT_EQ(flagcxDevMemDestroy(&comm, raw), flagcxSuccess);
+  ASSERT_EQ(flagcxOneSideDeregisterInternal(&hc, 1), flagcxSuccess);
+  EXPECT_EQ(slots[1], nullptr);
+  ASSERT_EQ(cleanupEvents.size(), 1u);
+  EXPECT_EQ(cleanupEvents[0].kind, CleanupEventKind::Deregister);
+}
+
 TEST_F(DefaultDevCommCleanupTest, ViewsBorrowWorldLimitsUntilLastMrRelease) {
   char data[64] = {};
   flagcxNetAdaptor net = {};

@@ -116,6 +116,61 @@ int main() {
                  "-x", "c++", "-", "-o", str(exe)], input=source, text=True, check=True)
             subprocess.run([str(exe)], check=True, timeout=15)
 
+    def test_xpu_byte_copy_terminates_at_32_bit_limit(self):
+        unified = (API.parents[3] / "bindings/ir/flagcx_device_unified_ir_impl.h").read_text()
+        copy = unified[unified.index("#if !defined(USE_NVIDIA_ADAPTOR)"):
+                       unified.index("// DefaultBackend owns the completion-word width")]
+        self.compile_and_run(r"""
+#include <cstddef>
+#define FLAGCX_SIMT_WIDTH 16
+#define FLAGCX_DEVICE_THREAD_FENCE()
+#define FLAGCX_DEVICE_GLOBAL_PTR
+enum flagcxDeviceScope_t {flagcxDeviceScopeSystem};
+using flagcxDeviceMemoryOrder_t = int;
+#define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) (ptr)
+#define FLAGCX_IR_GLOBAL_PTR_CAST(T, ptr) (ptr)
+// Model the xpu3 device ABI without allocating a multi-GiB buffer.
+#define size_t uint32_t
+#include "kunlunxin_platform_traits.h"
+using DeviceAPI = PlatformTraits<KunlunxinPlatform>;
+using flagcxDevCoopKind_t = int;
+struct flagcxCoopAny {
+  int threadRank() const { return core; }
+  int size() const { return cores; }
+};
+flagcxCoopAny flagcxMakeCoopFromKind(int) { return {}; }
+#define __xpu__
+""" + copy + r"""
+#undef size_t
+struct Source { char operator[](uint64_t) const { return 1; } };
+struct Sink {
+  uint64_t *next;
+  char value;
+  char &operator[](uint64_t i) {
+    assert(i == *next);
+    *next += cores;
+    return value;
+  }
+};
+int main() {
+  auto check = [](uint32_t bytes, int rank, int stride) {
+    core = rank;
+    cores = stride;
+    uint64_t next = rank;
+    flagcxCoopMemcpy(0, Sink{&next, 0}, Source{}, bytes, true);
+    assert(next >= bytes && (next == uint64_t(rank) || next - stride < bytes));
+  };
+  for (int rank = 0; rank < 16; ++rank) {
+    check(0, rank, 16);
+    check(16, rank, 16);
+    check(17, rank, 16);
+    // Reach the final 32-bit increment in four iterations.
+    check(0xfffffffcu, rank, 1 << 30);
+    check(UINT32_MAX, rank, 1 << 30);
+  }
+}
+""")
+
     def test_xpu_cluster_membership_before_put_and_quiet(self):
         shmem = (API / "xshmem_comm_traits.h").read_text()
         selection = shmem[shmem.index("template <typename Coop>\nFLAGCX_DEVICE_INLINE_FUNC bool usesCluster"):
@@ -136,6 +191,7 @@ enum flagcxDeviceScope_t {flagcxDeviceScopeSystem};
 using flagcxDeviceMemoryOrder_t = int;
 #include "kunlunxin_platform_traits.h"
 using P = PlatformTraits<KunlunxinPlatform>;
+using Intrin = P::Intrin;
 int clusterQuiet = 0, coreQuiet = 0, lookups = 0;
 bool pending = false, fenced = false;
 int issued = 0, visible = 0;

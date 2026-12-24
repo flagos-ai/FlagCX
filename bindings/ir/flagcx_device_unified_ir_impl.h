@@ -82,8 +82,8 @@ flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
   flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
 #if defined(__xpu__)
   if (byteCopy)
-    return flagcxCoopCopyBytesInternal<DeviceAPI::Intrin>(
-        dst, src, bytes, coop.threadRank(), coop.size(), 0L);
+    return DeviceAPI::Intrin::coopCopyUnaligned(dst, src, bytes,
+                                                coop.threadRank(), coop.size());
 #else
   (void)byteCopy;
 #endif

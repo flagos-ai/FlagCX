@@ -96,12 +96,23 @@ struct PlatformTraits<KunlunxinPlatform> {
       FLAGCX_DEVICE_THREAD_FENCE();
     }
 
-    // Cooperative strided copy between two device-memory buffers.
-    //
-    // A device-memory pointer cannot be converted to an integer on the xpu3
-    // device pass, so the chunk width is chosen from the byte count alone
-    // rather than from the address alignment. Both operands come from the
-    // symmetric heap and are therefore at least 64B aligned.
+    template <typename DstPtr, typename SrcPtr>
+    FLAGCX_DEVICE_INLINE_FUNC static void
+    coopCopyUnaligned(DstPtr dst, SrcPtr src, size_t bytes, int rank,
+                      int size) {
+      auto db = FLAGCX_DEVICE_GLOBAL_PTR_CAST(char, dst);
+      auto sb = FLAGCX_DEVICE_GLOBAL_PTR_CAST(const char, src);
+      const size_t stride = (size_t)size;
+      for (size_t i = (size_t)rank; i < bytes; i += stride) {
+        db[i] = sb[i];
+        // xpu3 has a 32-bit size_t. Stop before the final increment can wrap.
+        if (bytes - i <= stride)
+          break;
+      }
+    }
+
+    // Callers with unaligned views use coopCopyUnaligned directly. The xpu3
+    // device pass cannot cast a global pointer to an integer to check it here.
     template <typename DstPtr, typename SrcPtr>
     FLAGCX_DEVICE_INLINE_FUNC static void
     coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank, int size) {
@@ -113,10 +124,7 @@ struct PlatformTraits<KunlunxinPlatform> {
           dw[i] = sw[i];
         return;
       }
-      auto db = FLAGCX_DEVICE_GLOBAL_PTR_CAST(char, dst);
-      auto sb = FLAGCX_DEVICE_GLOBAL_PTR_CAST(const char, src);
-      for (size_t i = (size_t)rank; i < bytes; i += (size_t)size)
-        db[i] = sb[i];
+      coopCopyUnaligned(dst, src, bytes, rank, size);
     }
   };
 

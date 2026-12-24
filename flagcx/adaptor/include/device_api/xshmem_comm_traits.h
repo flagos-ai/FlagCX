@@ -555,9 +555,8 @@ struct CommTraits<XshmemBackend> {
                i += (size_t)coop.size())
             rw[i] = lw[i];
         } else {
-          for (size_t i = (size_t)coop.threadRank(); i < bytes;
-               i += (size_t)coop.size())
-            remote[i] = local[i];
+          Intrin::coopCopyUnaligned(remote, local, bytes, coop.threadRank(),
+                                    coop.size());
         }
         return completePut(pe, ra, la, coop);
       }
@@ -806,9 +805,8 @@ struct CommTraits<XshmemBackend> {
             __builtin_trap();
           return;
         }
-        for (size_t i = (size_t)coop.threadRank(); i < bytes;
-             i += (size_t)coop.size())
-          local[i] = remote[i];
+        Intrin::coopCopyUnaligned(local, remote, bytes, coop.threadRank(),
+                                  coop.size());
       }
       flagcxXshmemDevice::threadFence();
       coop.sync();
