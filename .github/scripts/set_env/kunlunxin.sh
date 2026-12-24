@@ -110,6 +110,11 @@ flagcx_ci_validate_rdma() {
 flagcx_ci_prepare() {
   local suite=$1
   echo "Preparing KunlunXin environment for CI workload: $suite"
+  if [[ "$suite" == p2p ]]; then
+    # Keep P2P notification connections off container bridges by default.
+    export FLAGCX_SOCKET_IFNAME="${FLAGCX_SOCKET_IFNAME:-^lo,docker,br-,veth}"
+    echo "KunlunXin P2P FLAGCX_SOCKET_IFNAME=$FLAGCX_SOCKET_IFNAME"
+  fi
   command -v mpicxx
   command -v mpirun
   mpirun --version
