@@ -2268,17 +2268,21 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       if (pollEpoch && status.inFlight && status.requested == 1 &&
           !conn->engine->isBarex &&
           record->progressError.load() == flagcxSuccess) {
-        constexpr unsigned kMaxPollRounds = 8;
+        constexpr unsigned kMaxPollRounds = 32;
+        constexpr unsigned kClockCheckInterval = 4;
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::microseconds(5);
+            std::chrono::steady_clock::now() + std::chrono::microseconds(10);
         // The first pass polled once only if this slice was already posted.
+        // Sample the soft deadline every four polls, but yield to newly
+        // queued work and shutdown on every iteration.
         for (unsigned polls = submitted; polls < kMaxPollRounds; ++polls) {
           if (progress != flagcxSuccess || status.result != flagcxSuccess ||
               !status.inFlight || !worker->accepting() ||
               conn->transfers.isDraining() ||
               conn->engine->transfers.isDraining() ||
-              worker->enqueueEpoch.load(std::memory_order_acquire) !=
-                  pollEpoch ||
+              worker->enqueueEpoch.load(std::memory_order_acquire) != pollEpoch)
+            break;
+          if (polls && polls % kClockCheckInterval == 0 &&
               std::chrono::steady_clock::now() >= deadline)
             break;
           progress = flagcxP2pTransferRepollSingle(&transfer, &status);
