@@ -57,4 +57,10 @@ unit_test_suites:
   - symmem
 
 # Platform exclusions; every entry must document its reason.
-ignore_test: {}
+ignore_test:
+  phases:
+    - suite: runner
+      name: runner-mpi
+      when:
+        FLAGCX_CI_HAS_RDMA: '0'
+      reason: No active RDMA port is available. Multi-node runner MPI tests require an active RoCE or InfiniBand connection.

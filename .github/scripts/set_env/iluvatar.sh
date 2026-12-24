@@ -114,6 +114,14 @@ flagcx_ci_prepare() {
   mpirun --version
   clang --version
   timeout --signal=TERM --kill-after=5s 30s ixsmi
+  if [[ "$suite" == runner ]]; then
+    if flagcx_ci_validate_rdma "$suite"; then
+      export FLAGCX_CI_HAS_RDMA=1
+    else
+      export FLAGCX_CI_HAS_RDMA=0
+      echo "No active Iluvatar RDMA port. Runner MPI coverage will be skipped"
+    fi
+  fi
   local library
   for library in libcuda.so.1 libixml.so libcudart.so libnccl.so; do
     if [[ -e "/usr/local/corex/lib/$library" ]]; then

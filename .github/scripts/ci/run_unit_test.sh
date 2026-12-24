@@ -236,6 +236,12 @@ flagcx_ci_require_rdma() {
     return 0
   fi
 
+  if [[ "$platform_name" == iluvatar && "$suite" == runner &&
+        "${FLAGCX_CI_HAS_RDMA:-}" =~ ^[01]$ ]]; then
+    echo "Iluvatar runner RDMA capability was validated during environment preparation"
+    return 0
+  fi
+
   echo "Running $platform_name static RDMA preflight for unit-test suite: $suite"
   if ! declare -F flagcx_ci_validate_rdma >/dev/null; then
     echo "$platform_name does not provide the required static RDMA validator." >&2
