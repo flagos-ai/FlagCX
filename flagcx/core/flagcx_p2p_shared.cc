@@ -828,6 +828,12 @@ static bool isLegacySingleKeyDesc(const FlagcxP2pRdmaDesc &desc) {
   return desc.rid == 0 && desc.idx == 0 && desc.nmsgs == 0;
 }
 
+static bool sameRemoteKeys(const flagcxNetMrInfo &keys,
+                           const flagcxNetMrInfo &registered) {
+  return keys.nKeys == registered.nKeys &&
+         !memcmp(keys.rkeys, registered.rkeys, keys.nKeys * sizeof(uint32_t));
+}
+
 static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
                           size_t size, const FlagcxP2pRdmaDesc *desc) {
   if (!memRegContains(entry, addr, size) || !entry.record)
@@ -837,11 +843,11 @@ static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
   // Only the legacy single-key encoding lacks a registration ID. Keep
   // checking generations for v5 even when the provider reuses an rkey.
   const bool legacy = isLegacySingleKeyDesc(*desc);
-  if (!legacy && (!desc->idx || desc->idx != entry.mrId))
+  if (!legacy && (!desc->nmsgs || !desc->idx || desc->idx != entry.mrId))
     return false;
   if (desc->rid == kCachedRkeysRid)
     return true;
-  if (desc->rid != kEmbeddedRkeysRid && desc->rid != 0)
+  if (!legacy && desc->rid != kEmbeddedRkeysRid)
     return false;
   const auto *segment = findMrSegmentForRange(*entry.record, addr, size);
   if (!segment || !rangeFitsMrSegment(*segment, addr, size))
@@ -850,9 +856,7 @@ static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
   if (legacy && entry.ibDevN >= 0)
     return segment->keys.nKeys > 0 && desc->rkey == segment->keys.rkeys[0];
   flagcxNetMrInfo keys;
-  return descMrInfo(*desc, &keys) && keys.nKeys == segment->keys.nKeys &&
-         !memcmp(keys.rkeys, segment->keys.rkeys,
-                 keys.nKeys * sizeof(uint32_t));
+  return descMrInfo(*desc, &keys) && sameRemoteKeys(keys, segment->keys);
 }
 
 // The hash registry permits nested ranges. Check the entire request and
@@ -942,6 +946,34 @@ struct FlagcxP2pSliceSpec {
 static bool refreshRemoteRange(FlagcxP2pConn *conn,
                                const FlagcxP2pRdmaDesc &desc);
 
+// A single embedded key table must cover the entire descriptor in one
+// segment. Look up its generation without materializing a remote MR record.
+static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
+                                 const FlagcxP2pRdmaDesc &desc,
+                                 const flagcxNetMrInfo &keys) {
+  if (conn->sameProcess) {
+    FlagcxP2pMemRegEntry entry;
+    return findMemRegForEngine(conn->peerEngine, desc.addr, desc.size, &entry,
+                               &desc);
+  }
+  std::unique_lock<std::mutex> lock(conn->remoteMrMutex);
+  auto lookup = [&] {
+    return flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
+                                    desc.idx);
+  };
+  const auto *region = lookup();
+  if (!region) {
+    // Registrations made after the handshake are queried only on a miss.
+    lock.unlock();
+    if (!refreshRemoteRange(conn, desc))
+      return false;
+    lock.lock();
+    region = lookup();
+  }
+  return region && desc.addr + desc.size <= region->baseAddr + region->size &&
+         sameRemoteKeys(keys, region->info);
+}
+
 // Input arrays are borrowed only while preparing the transfer. The worker
 // receives its own handles, offsets and MR references.
 static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
@@ -1019,10 +1051,12 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       return -1;
 
     // Independent QPs can use any negotiated port. Legacy IBRC only uses QP 0.
-    const uint32_t requiredKeys =
-        isLegacySingleKeyDesc(descs[i]) ? 1 : static_cast<uint32_t>(ibPorts);
+    const bool legacy = isLegacySingleKeyDesc(descs[i]);
+    if (!legacy && (!descs[i].idx || !descs[i].nmsgs))
+      return -1;
+    const uint32_t requiredKeys = legacy ? 1 : static_cast<uint32_t>(ibPorts);
     if (descs[i].rid == kCachedRkeysRid) {
-      if (descs[i].idx == 0 || !refreshRemoteRange(conn, descs[i]))
+      if (!refreshRemoteRange(conn, descs[i]))
         return -1;
       {
         std::lock_guard<std::mutex> remoteLock(conn->remoteMrMutex);
@@ -1037,8 +1071,9 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
           if (segment.keys.nKeys < requiredKeys)
             return -1;
       }
-    } else if (descs[i].rid == 0 || descs[i].rid == kEmbeddedRkeysRid) {
-      if (descriptorInfo.nKeys < requiredKeys)
+    } else if (legacy || descs[i].rid == kEmbeddedRkeysRid) {
+      if (descriptorInfo.nKeys < requiredKeys ||
+          (!legacy && !validateEmbeddedDesc(conn, descs[i], descriptorInfo)))
         return -1;
       flagcxP2pMrSegment segment;
       segment.base = descs[i].addr;
@@ -2691,10 +2726,10 @@ static bool hasUsableRemoteKey(const struct flagcxNetMrInfo &info) {
 
 static bool refreshRemoteRange(FlagcxP2pConn *conn,
                                const FlagcxP2pRdmaDesc &desc) {
-  if (conn == NULL || desc.rid != kCachedRkeysRid || desc.idx == 0 ||
-      desc.size == 0)
+  if (!conn || (desc.rid != kCachedRkeysRid && desc.rid != kEmbeddedRkeysRid) ||
+      !desc.idx || !desc.size)
     return false;
-  {
+  if (desc.rid == kCachedRkeysRid) {
     std::lock_guard<std::mutex> lock(conn->remoteMrMutex);
     if (flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
                                  desc.idx))

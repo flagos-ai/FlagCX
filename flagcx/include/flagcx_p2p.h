@@ -55,6 +55,8 @@ typedef uint64_t FlagcxP2pMr;
 /*  The remaining fields (nmsgs, rid, idx) are reserved for internal  */
 /*  bookkeeping by the transport implementation.                      */
 /*  Exchange the full descriptor to preserve registration identity.   */
+/*  Peer registration tables are cached. Stop all initiators before  */
+/*  deregistration and discard their old descriptors before reuse.   */
 /*  With nmsgs, rid and idx all zero, shared IBRC uses the first      */
 /*  port's rkey and QP 0. This legacy encoding cannot distinguish     */
 /*  registrations that reuse the same address and key.                */
