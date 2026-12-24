@@ -27,6 +27,9 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
                 "CUDA_HOME": "/opt/cuda",
                 "NEUWARE_HOME": "/opt/neuware",
                 "CMAKE_TANG_TOOLKIT_DIR": "/opt/tangrt",
+                # Keep host CANN installations from changing this vendor path
+                # expectation. The CANN include branch has its own coverage.
+                "ASCEND_HOME_PATH": "",
             },
             clear=False,
         )
