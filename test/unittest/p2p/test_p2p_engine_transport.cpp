@@ -69,6 +69,23 @@ TEST(P2pEngineTransportTest, OverlappingRemoteMrsPreserveSegmentKeys) {
   EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1000, UINT64_MAX), nullptr);
 }
 
+TEST(P2pEngineTransportTest, CachedPrefixRequiresFullDescriptorCoverage) {
+  std::vector<flagcxP2pRemoteRegion> regions{
+      {0x1000, 0x100, 7, makeSegment(0x1000, 0x100).keys, 0, 0},
+      {0x1100, 0x100, 7, makeSegment(0x1100, 0x100).keys, 0, 0}};
+  flagcxP2pIndexRemoteRegions(regions);
+  flagcxP2pMrRecord record;
+  EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x10f0, 0x111, 7, &record, 1),
+            nullptr);
+  EXPECT_TRUE(record.segments.empty());
+  ASSERT_NE(flagcxP2pFindRemoteRange(regions, 0x10f0, 0x110, 7, &record, 16),
+            nullptr);
+  EXPECT_EQ(record.segments.size(), 1u);
+  ASSERT_NE(flagcxP2pFindRemoteRange(regions, 0x10f0, 0x110, 7, &record, 17),
+            nullptr);
+  EXPECT_EQ(record.segments.size(), 2u);
+}
+
 TEST(P2pEngineTransportTest, EarlyEmbeddedKeysRequireOneCoveringSegment) {
   const auto keys = makeSegment(0x1000, 0x100, 2).keys;
   auto other = keys;

@@ -52,7 +52,8 @@ flagcxP2pIndexRemoteRegions(std::vector<flagcxP2pRemoteRegion> &regions) {
 inline const flagcxP2pRemoteRegion *
 flagcxP2pFindRemoteRange(const std::vector<flagcxP2pRemoteRegion> &regions,
                          uint64_t address, uint64_t size, uint64_t mrId = 0,
-                         flagcxP2pMrRecord *record = nullptr) {
+                         flagcxP2pMrRecord *record = nullptr,
+                         uint64_t recordSize = UINT64_MAX) {
   if (address > UINT64_MAX - size)
     return nullptr;
   const uint64_t end = address + size;
@@ -69,9 +70,10 @@ flagcxP2pFindRemoteRange(const std::vector<flagcxP2pRemoteRegion> &regions,
     if (cursor < address || (size && cursor == address))
       continue;
 
-    // Only materialize segments for the selected MR. Descriptor lookups
-    // need no forward scan, even when many nested MRs cover the start.
+    // The full range is covered. Copy only the segments needed for the
+    // transfer prefix, which can be shorter than the descriptor.
     if (record) {
+      const uint64_t recordEnd = address + std::min(size, recordSize);
       record->id = it->mrId;
       record->base = it->baseAddr;
       record->segments.clear();
@@ -87,10 +89,10 @@ flagcxP2pFindRemoteRange(const std::vector<flagcxP2pRemoteRegion> &regions,
         segment.keys = seg->info;
         record->segments.push_back(segment);
         cursor += seg->size;
-        if (cursor >= end)
+        if (cursor >= recordEnd)
           break;
       }
-      if (cursor < end)
+      if (cursor < recordEnd)
         return nullptr;
       record->size = cursor - it->baseAddr;
     }

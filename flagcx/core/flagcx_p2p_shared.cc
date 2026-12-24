@@ -405,7 +405,6 @@ struct FlagcxP2pMemRegEntry {
   bool hasIpc;
   uint32_t ipcHandleSize;
   alignas(8) char ipcHandle[FLAGCX_P2P_IPC_HANDLE_BYTES];
-  char descBuf[FLAGCX_P2P_DESC_SIZE];
   std::shared_ptr<struct flagcxP2pMrRecord> record;
   FlagcxP2pEngine *pinOwner = nullptr;
   uint64_t pinEpoch = 0;
@@ -953,18 +952,22 @@ struct FlagcxP2pSliceSpec {
 static bool refreshRemoteRange(FlagcxP2pConn *conn,
                                const FlagcxP2pRdmaDesc &desc);
 
-// A single embedded key table must cover the entire descriptor in one
-// segment. Look up its generation without materializing a remote MR record.
-static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
-                                 const FlagcxP2pRdmaDesc &desc,
-                                 const flagcxNetMrInfo &keys) {
-  if (conn->sameProcess) {
+// Validate the full descriptor. Only cached descriptors need a copy of
+// the keys for each segment touched by the requested prefix.
+static bool resolveRemoteDesc(FlagcxP2pConn *conn,
+                              const FlagcxP2pRdmaDesc &desc,
+                              const flagcxNetMrInfo &keys, size_t size,
+                              flagcxP2pMrRecord &record) {
+  const bool cached = desc.rid == kCachedRkeysRid;
+  if (!desc.nmsgs || (!cached && desc.rid != kEmbeddedRkeysRid))
+    return false;
+  if (!cached && conn->sameProcess) {
     FlagcxP2pMemRegEntry entry;
     return findMemRegForEngine(conn->peerEngine, desc.addr, desc.size, &entry,
                                &desc);
   }
   // Only earlier v5 peers can omit the ID for embedded keys.
-  if (!desc.idx && conn->peerSendsEmbeddedMrId)
+  if (!desc.idx && (cached || conn->peerSendsEmbeddedMrId))
     return false;
   std::unique_lock<std::mutex> lock(conn->remoteMrMutex);
   if (!desc.idx)
@@ -972,7 +975,7 @@ static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
                                            desc.size, keys);
   auto lookup = [&] {
     return flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
-                                    desc.idx);
+                                    desc.idx, cached ? &record : nullptr, size);
   };
   const auto *region = lookup();
   if (!region) {
@@ -983,8 +986,9 @@ static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
     lock.lock();
     region = lookup();
   }
-  return region && desc.addr + desc.size <= region->baseAddr + region->size &&
-         flagcxP2pSameRemoteKeys(keys, region->info);
+  return region &&
+         (cached || (desc.addr + desc.size <= region->baseAddr + region->size &&
+                     flagcxP2pSameRemoteKeys(keys, region->info)));
 }
 
 // A single local entry may donate its pin after the last segment access.
@@ -1065,29 +1069,20 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
     // Independent QPs can use any negotiated port. Legacy IBRC only uses QP 0.
     const bool legacy = isLegacySingleKeyDesc(descs[i]);
-    if (!legacy && !descs[i].nmsgs)
-      return -1;
+    const bool cached = descs[i].rid == kCachedRkeysRid;
     const uint32_t requiredKeys = legacy ? 1 : static_cast<uint32_t>(ibPorts);
-    if (descs[i].rid == kCachedRkeysRid) {
-      if (!refreshRemoteRange(conn, descs[i]))
-        return -1;
-      {
-        std::lock_guard<std::mutex> remoteLock(conn->remoteMrMutex);
-        // A retargeted cached descriptor may start on a different segment.
-        // Resolve the requested generation's keys for each segment.
-        if (!flagcxP2pFindRemoteRange(conn->remoteRegions, descs[i].addr,
-                                      sizeVec[i], descs[i].idx, &remoteRecord))
-          return -1;
-      }
+    if (!cached && descriptorInfo.nKeys < requiredKeys)
+      return -1;
+    if (!legacy && !resolveRemoteDesc(conn, descs[i], descriptorInfo,
+                                      sizeVec[i], remoteRecord))
+      return -1;
+    if (cached) {
       if (requiredKeys > 1) {
         for (const auto &segment : remoteRecord.segments)
           if (segment.keys.nKeys < requiredKeys)
             return -1;
       }
-    } else if (legacy || descs[i].rid == kEmbeddedRkeysRid) {
-      if (descriptorInfo.nKeys < requiredKeys ||
-          (!legacy && !validateEmbeddedDesc(conn, descs[i], descriptorInfo)))
-        return -1;
+    } else {
       flagcxP2pMrSegment segment;
       segment.base = descs[i].addr;
       segment.size = descs[i].size;
@@ -1111,8 +1106,6 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       remoteRecord.base = segment.base;
       remoteRecord.size = segment.size;
       remoteRecord.segments.push_back(segment);
-    } else {
-      return -1;
     }
 
     std::vector<flagcxP2pMrPairSlice> pairSlices;
@@ -2830,12 +2823,6 @@ static bool refreshRemoteRange(FlagcxP2pConn *conn,
   if (!conn || (desc.rid != kCachedRkeysRid && desc.rid != kEmbeddedRkeysRid) ||
       !desc.idx || !desc.size)
     return false;
-  if (desc.rid == kCachedRkeysRid) {
-    std::lock_guard<std::mutex> lock(conn->remoteMrMutex);
-    if (flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
-                                 desc.idx))
-      return true;
-  }
   if (conn->sameProcess)
     return false;
 
@@ -4526,7 +4513,6 @@ int flagcxP2pEnginePrepareDesc(FlagcxP2pEngine *engine, FlagcxP2pMr mr,
           reinterpret_cast<void *>((uintptr_t)desc.addr), desc.size, desc.rkey,
           desc.nmsgs);
     flagcxP2pSerializeRdmaDesc(desc, descBuf);
-    memcpy(entry->descBuf, descBuf, FLAGCX_P2P_DESC_SIZE);
     return 0;
   }
 
