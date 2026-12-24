@@ -141,6 +141,10 @@ When the owner shuts down a healthy open collective batch, it finishes the
 group and deferred copies, records the fence and publishes the child Futures
 before draining the backend. Shutdown discards queued pair and
 world P2P operations that have not reached native submission.
+If a Tensor deleter reenters shutdown during that handoff, the outer caller
+finishes transferring ownership before anyone drains the watchdog queues.
+Each watchdog scan covers the batches present at its start. Batches appended
+during polling trigger another scan so earlier deadlines get checked again.
 During shutdown the watchdog polls every accepted Work to a terminal outcome.
 A timeout leaves its communicator, stream wrapper and tensors owned by cleanup.
 
@@ -306,8 +310,10 @@ coalescing region the manager calls `wait()` on the aggregate, so the option
 applies there. Each collective uses the operation timeout passed by c10d,
 falling back to the PG timeout when unset. Operations sharing a batch use
 the earliest absolute deadline in that batch.
-If earlier parts of the group were submitted separately, a blocking wait
-polls pending predecessors in submission order before checking its own Work.
+If earlier parts of the group were submitted separately, an ordinary wait
+checks pending predecessors once in submission order before inserting a
+consumer-stream wait. A blocking wait repeats these checks until completion
+or timeout.
 The caller's wait budget limits polling without shortening a predecessor's
 deadline. A failed predecessor propagates its error to the waiting Work.
 Exceptions remain available through `Work.exception()`/`wait()`.
