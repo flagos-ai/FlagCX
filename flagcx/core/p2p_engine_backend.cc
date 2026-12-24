@@ -89,6 +89,13 @@ flagcxResult_t test(void *opaque, void *request, int *done) {
       context->progressMutex == NULL || done == NULL)
     return flagcxInvalidArgument;
   std::lock_guard<std::mutex> lock(*context->progressMutex);
+  return flagcxP2pNetTestLocked(context, request, done);
+}
+
+} // namespace
+
+flagcxResult_t flagcxP2pNetTestLocked(void *opaque, void *request, int *done) {
+  auto *context = static_cast<flagcxP2pNetBackendContext *>(opaque);
   flagcxResult_t result = context->fenceError;
   if (result == flagcxSuccess) {
     *done = 0;
@@ -115,8 +122,6 @@ flagcxResult_t test(void *opaque, void *request, int *done) {
   }
   return result;
 }
-
-} // namespace
 
 flagcxResult_t
 flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,

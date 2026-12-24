@@ -102,10 +102,12 @@ flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
                           struct flagcxP2pTransferStatus *status);
 
 // Repoll the sole accepted request under uninterrupted worker ownership.
-// Reuse the preceding Progress snapshot until completion or error.
+// The supplied test uses the same backend context with its progress lock
+// already held. Reuse the preceding snapshot until completion or error.
 flagcxResult_t
 flagcxP2pTransferRepollSingle(struct flagcxP2pTransfer *transfer,
-                              struct flagcxP2pTransferStatus *status);
+                              struct flagcxP2pTransferStatus *status,
+                              flagcxP2pTransferTestFn test);
 
 // Drive transfers that share provider progress resources. Polling one logical
 // transfer can thereby release communicator-wide native request slots needed

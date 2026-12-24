@@ -23,6 +23,10 @@ struct flagcxP2pNetBackendContext {
   flagcxResult_t (*quiesce)(void *sendComm) = NULL;
 };
 
+// For a bounded repoll batch only. The caller holds the context's
+// progressMutex across every invocation.
+flagcxResult_t flagcxP2pNetTestLocked(void *opaque, void *request, int *done);
+
 flagcxResult_t
 flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,
                         struct flagcxNetAdaptor *adaptor, void *sendComm,

@@ -2337,6 +2337,9 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       if (pollEpoch && status.inFlight && status.requested == 1 &&
           !conn->engine->isBarex &&
           record->progressError.load() == flagcxSuccess) {
+        // The backend shares this lock with post, flush and recovery. Hold it
+        // once for the bounded IBRC batch and release it before retirement.
+        std::lock_guard<std::mutex> progressLock(conn->progressMutex);
         constexpr unsigned kMaxPollRounds = 32;
         constexpr unsigned kClockCheckInterval = 4;
         const auto deadline =
@@ -2354,7 +2357,8 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
           if (polls && polls % kClockCheckInterval == 0 &&
               std::chrono::steady_clock::now() >= deadline)
             break;
-          progress = flagcxP2pTransferRepollSingle(&transfer, &status);
+          progress = flagcxP2pTransferRepollSingle(&transfer, &status,
+                                                   flagcxP2pNetTestLocked);
         }
       }
       *madeProgress =

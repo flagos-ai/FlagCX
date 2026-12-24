@@ -59,14 +59,15 @@ flagcxResult_t failQueued(struct flagcxP2pTransfer *transfer,
   return flagcxSuccess;
 }
 
-flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer) {
+flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer,
+                            flagcxP2pTransferTestFn test) {
   for (uint32_t i = 0; i < transfer->items.size(); ++i) {
     struct flagcxP2pTransferItem &item = transfer->items[i];
     if (item.state != FLAGCX_P2P_TRANSFER_INFLIGHT)
       continue;
     int done = 0;
     flagcxResult_t testResult =
-        transfer->backend.test(transfer->backend.context, item.request, &done);
+        test(transfer->backend.context, item.request, &done);
     if (!done) {
       // A polling failure does not cancel an accepted native request. Keep
       // its credit and buffers until the backend confirms completion.
@@ -292,7 +293,7 @@ flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
                           struct flagcxP2pTransferStatus *status) {
   if (transfer == NULL || status == NULL || !transfer->initialized)
     return flagcxInvalidArgument;
-  flagcxResult_t result = pollInflight(transfer);
+  flagcxResult_t result = pollInflight(transfer, transfer->backend.test);
   if (result == flagcxSuccess)
     result = postQueued(transfer);
   if (result != flagcxSuccess)
@@ -304,16 +305,17 @@ flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
 
 flagcxResult_t
 flagcxP2pTransferRepollSingle(struct flagcxP2pTransfer *transfer,
-                              struct flagcxP2pTransferStatus *status) {
+                              struct flagcxP2pTransferStatus *status,
+                              flagcxP2pTransferTestFn test) {
   if (transfer == NULL || status == NULL || !transfer->initialized ||
-      transfer->items.size() != 1 ||
+      test == NULL || transfer->items.size() != 1 ||
       transfer->items.front().state != FLAGCX_P2P_TRANSFER_INFLIGHT ||
       status->requested != 1 || status->inFlight != 1)
     return flagcxInvalidArgument;
 
   // There is nothing queued. An empty poll changes neither credits nor
   // completion bookkeeping, so it needs no new scoreboard or group query.
-  const auto result = pollInflight(transfer);
+  const auto result = pollInflight(transfer, test);
   if (result == flagcxSuccess && transfer->terminalResult == flagcxSuccess &&
       transfer->items.front().state == FLAGCX_P2P_TRANSFER_INFLIGHT)
     return flagcxSuccess;
