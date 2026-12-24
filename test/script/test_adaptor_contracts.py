@@ -2838,8 +2838,20 @@ int main() {
     for (unsigned i = 1; i < interval; ++i)
       assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
     assert(!checkedLane);
-    assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+    assert(barexTest(req, &done, nullptr) == flagcxSuccess);
+    assert(done == (kind == earlyImm));
     assert(checkedLane && !pool.released && comm->activeCallbacks == 1);
+    if (kind == earlyImm) {
+      // The payload is complete. Only the control buffer is still in use.
+      assert(comm->allocRequest() == req);
+      channel->late(flagcxRemoteError);
+      assert(req->state == BAREX_REQ_PENDING && !comm->activeCallbacks);
+      assert(comm->firstError == flagcxRemoteError && pool.released == 1);
+      barexReleaseRequest(req);
+      assert(barexCloseComm(comm) == flagcxSuccess);
+      busy = false;
+      continue;
+    }
     // A failing probe must leave the callback armed until death is confirmed.
     channelDead = true;
     throwDead = true;
@@ -2860,7 +2872,7 @@ int main() {
     barexReleaseRequest(req);
     assert(barexCloseComm(comm) == flagcxSuccess);
     channel->late(flagcxSuccess);
-    assert(pool.released == (kind == cts || kind == earlyImm));
+    assert(pool.released == (kind == cts));
     channelDead = busy = false;
   }
 }

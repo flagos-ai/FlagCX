@@ -217,8 +217,7 @@ enum BarexReqState : int {
   BAREX_REQ_DONE = 2,
   BAREX_REQ_ERROR = 3,
   BAREX_REQ_COMPLETING = 4,
-  // A receive slot cannot be recycled while its CTS callback can still
-  // access it, even when the peer's write-with-imm arrives first.
+  // Test may detach a retained CTS callback once the immediate arrives.
   BAREX_REQ_WAIT_CTS = 5,
   BAREX_REQ_IMM_RECEIVED = 6,
   BAREX_REQ_CTS_UNKNOWN = 7,
@@ -260,6 +259,7 @@ struct BarexRequest {
   // Only the request's poller updates this counter. Close probes immediately.
   static constexpr unsigned kDeathProbeInterval = 64;
   unsigned pendingPolls = 0;
+  char *ctsBuffer = nullptr;
   char *abandonedBuffer = nullptr;
   std::shared_ptr<void> abandonedBatch;
 };
@@ -328,6 +328,13 @@ struct BarexComm {
   // lookup and removal even when the local reservation counters wrap past 32
   // bits.
   std::map<uint32_t, BarexCtsMsg> ctsPending;
+  // The SDK can retain a CTS after the corresponding receive slot is reused.
+  // Key by its still-owned control buffer, never by the reusable slot.
+  struct DetachedCts {
+    std::weak_ptr<BarexCallbackControl> callback;
+    bool abandoned;
+  };
+  std::map<char *, DetachedCts> detachedCts;
   unsigned missingCtsPolls = 0;
   uint64_t recvSeq = 0;         /* receiver: next CTS seq to stamp */
   uint64_t sendExpectedSeq = 0; /* sender: next CTS seq to consume */
@@ -536,6 +543,7 @@ static void barexReleaseRequest(BarexRequest *request) {
   request->closingLane = nullptr;
   request->uncertain = false;
   request->pendingPolls = 0;
+  request->ctsBuffer = nullptr;
   request->abandonedBatch.reset();
   request->size = 0;
   request->result.store(flagcxSuccess, std::memory_order_relaxed);
@@ -681,6 +689,65 @@ static void barexReleaseCtsBuffer(BarexComm *comm, char *buffer) noexcept {
       comm->fail(flagcxSystemError);
   } catch (...) {
     comm->fail(flagcxSystemError);
+  }
+}
+
+// Test only sees a published request after Send returned. The callback claims
+// first, then takes mu to check for detachment before touching the slot.
+static void barexDetachDeliveredCts(BarexRequest *req) noexcept {
+  auto *comm = req->comm;
+  auto callback = req->callback.lock();
+  if (!callback || !req->ctsBuffer)
+    return;
+  try {
+    std::lock_guard<std::mutex> lock(comm->mu);
+    if (callback->claimed.load() || comm->state.load() != BAREX_COMM_ACTIVE)
+      return;
+    if (comm->detachedCts.size() < kMaxRequests &&
+        comm->detachedCts
+            .emplace(req->ctsBuffer, BarexComm::DetachedCts{callback, false})
+            .second) {
+      barexCompleteRequest(req, flagcxSuccess);
+      return;
+    }
+  } catch (...) {
+    // Keep the slot and its callback paired if tracking failed.
+  }
+  comm->fail(flagcxSystemError);
+  comm->recvStopRequested.store(true, std::memory_order_release);
+}
+
+// Stop the channel before reclaiming control buffers without a callback.
+// A successful claim after the fence prevents a late SDK copy from accessing
+// the communicator. A callback already running owns its own cleanup.
+static bool barexCloseDetachedCts(BarexComm *comm) {
+  {
+    std::lock_guard<std::mutex> lock(comm->mu);
+    if (comm->detachedCts.empty())
+      return true;
+  }
+  if (!barexReceiveChannelDead(comm, true))
+    return false;
+  for (;;) {
+    char *buffer;
+    bool claimed = false;
+    {
+      std::lock_guard<std::mutex> lock(comm->mu);
+      if (comm->detachedCts.empty())
+        return true;
+      auto it = comm->detachedCts.begin();
+      buffer = it->first;
+      if (!it->second.abandoned) {
+        auto callback = it->second.callback.lock();
+        if (!callback || callback->claimed.exchange(true))
+          return false;
+        claimed = true;
+      }
+      comm->detachedCts.erase(it);
+    }
+    barexReleaseCtsBuffer(comm, buffer);
+    if (claimed)
+      comm->endCallback();
   }
 }
 
@@ -1944,6 +2011,8 @@ static flagcxResult_t barexCloseComm(BarexComm *comm) {
   BarexRuntime *e = comm->runtime;
   comm->beginClose();
   barexProgressReceiveStop(comm);
+  if (!comm->isSend && !barexCloseDetachedCts(comm))
+    return flagcxInProgress;
   for (auto &req : comm->requests) {
     const int state = req.state.load(std::memory_order_acquire);
     if (state == BAREX_REQ_PENDING || state == BAREX_REQ_WAIT_CTS ||
@@ -2444,6 +2513,7 @@ static flagcxResult_t barexIrecv(void *recvComm, int n, void **data,
   // Send only auto-releases on success. Keep ownership explicit for both
   // outcomes, including an inline completion before Send returns.
   char *buffer = reservation.buffer;
+  req->ctsBuffer = buffer;
   req->state.store(BAREX_REQ_WAIT_CTS, std::memory_order_release);
   const auto result = barexSubmit(
       comm, &req, 1, nullptr,
@@ -2452,6 +2522,20 @@ static flagcxResult_t barexIrecv(void *recvComm, int n, void **data,
                                    true);
       },
       [comm, req, buffer](flagcxResult_t status, BarexCompletion completion) {
+        {
+          std::unique_lock<std::mutex> lock(comm->mu);
+          auto it = comm->detachedCts.find(buffer);
+          if (it != comm->detachedCts.end()) {
+            if (completion == BarexCompletion::abandoned) {
+              it->second.abandoned = true;
+            } else {
+              comm->detachedCts.erase(it);
+              lock.unlock();
+              barexReleaseCtsBuffer(comm, buffer);
+            }
+            return;
+          }
+        }
         if (completion == BarexCompletion::abandoned) {
           req->abandonedBuffer = buffer;
           int expected = BAREX_REQ_WAIT_CTS;
@@ -2527,6 +2611,10 @@ static flagcxResult_t barexTestImpl(void *request, int *done, int *sizes,
     // Probe periodically so Test can retire it before teardown reaches Close.
     barexCancelStoppedCallback(*req);
     st = req->state.load(std::memory_order_acquire);
+    if (st == BAREX_REQ_IMM_RECEIVED && !req->uncertain) {
+      barexDetachDeliveredCts(req);
+      st = req->state.load(std::memory_order_acquire);
+    }
   }
   if (st == BAREX_REQ_ABANDONED || st == BAREX_REQ_CTS_ABANDONED) {
     // Only shared P2P can report the abandonment before DMA stops. The
