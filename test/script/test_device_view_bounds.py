@@ -1,6 +1,7 @@
 """Run host layout and vendor Window checks without an accelerator SDK."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,10 +12,18 @@ API = ROOT / "adaptor/include/device_api"
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 
 
-def section(path, first, following):
-    source = path.read_text()
-    start = source.index(first)
-    return source[start:source.index(following, start)]
+def definition(source, declaration):
+    """Isolate one definition for SDK shims without depending on adjacent code."""
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.S)
+    start = re.search(declaration, source)
+    if not start:
+        raise AssertionError(f"missing declaration {declaration}")
+    depth = 0
+    for brace in re.finditer(r"[{}]", source[start.start():]):
+        depth += 1 if brace.group() == "{" else -1
+        if not depth:
+            return source[start.start():start.start() + brace.end()] + "\n"
+    raise AssertionError(f"unterminated definition {declaration}")
 
 
 @unittest.skipUnless(CXX, "C++ compiler required")
@@ -24,17 +33,18 @@ class DeviceViewBounds(unittest.TestCase):
             exe = Path(tmp) / "check"
             result = subprocess.run(
                 [CXX, "-std=c++17", "-x", "c++", "-", "-o", str(exe),
+                 "-DFLAGCX_DEVICE_COMPILE", "-I", str(ROOT / "include"),
+                 "-I", str(API.parent), "-I", str(API),
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
                 input=code, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(exe)], check=True, timeout=15)
 
     def test_all_nodes_see_the_same_layout(self):
-        check = section(ROOT / "flagcx.cc", "static void flagcxCheckRankLayout",
-                        "static flagcxResult_t flagcxCommInitRankInternal")
-        policy = section(ROOT / "adaptor/flagcx_device.cc",
-                         "static flagcxResult_t flagcxCheckDeviceTopology",
-                         "static flagcxResult_t\nflagcxDevCommCreateInternal")
+        check = definition((ROOT / "flagcx.cc").read_text(),
+                           r"static\s+void\s+flagcxCheckRankLayout\s*\(")
+        policy = definition((ROOT / "adaptor/flagcx_device.cc").read_text(),
+                            r"static\s+flagcxResult_t\s+flagcxCheckDeviceTopology\s*\(")
         self.run_cpp(r"""
 #include <cassert>
 #include <cstdint>
@@ -71,33 +81,24 @@ int main() {
 """)
 
     def test_shmem_signal_validates_resolved_pe_before_sync(self):
-        helpers = section(API / "comm_traits.h", "template <typename Team>\n"
-                          "FLAGCX_HOST_DEVICE_INLINE_FUNC bool flagcxValidTeamPeer",
-                          "static FLAGCX_HOST_DEVICE_INLINE_FUNC bool\nflagcxValidRange")
-        scalar = section(ROOT.parent / "bindings/ir/flagcx_device_scalar_ir_impl.h",
-                         "flagcxDevNetSignalSigIncS(", "/* ===")
+        ir = (ROOT.parent / "bindings/ir/flagcx_device_scalar_ir_impl.h").read_text()
+        scalar = "".join(definition(ir, rf"void\s+flagcxDevNetSignalSig{op}S\s*\(")
+                         for op in ("Inc", "Add"))
         for tag in ("xshmem", "aclshmem", "nvshmem", "dushmem"):
-            source = (API / (tag + "_comm_traits.h")).read_text()
-            sig = source.index("void signal(Team team, int peer")
-            start = source.rindex("    template <", 0, sig)
-            signal = source[start:source.index("\n    }", sig) + 6]
-            pos = source.rindex("int resolvePE(", 0, start)
-            resolver = source[source.rindex("\n", 0, pos):source.index("\n    }", pos) + 6]
+            traits = (API / (tag + "_comm_traits.h")).read_text()
+            net = definition(traits, r"struct\s+Net\s*\{")
+            resolver = definition(net, r"(?:static\s+)?FLAGCX_DEVICE_INLINE_FUNC\s+int\s+resolvePE\s*\(")
+            signal = definition(net, r"template\s*<[^>]+>\s*FLAGCX_DEVICE_INLINE_FUNC\s+void\s+signal\s*\(")
             with self.subTest(backend=tag):
                 self.run_cpp(r"""
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
-#define FLAGCX_HOST_DEVICE_INLINE_FUNC
-#define FLAGCX_DEVICE_INLINE_FUNC
-#define FLAGCX_IR_GLOBAL_PTR
-#define FLAGCX_IR_EXTERN_C
-using flagcxDeviceScope_t = int;
-using flagcxDevSignal_t = uint32_t;
+#include "flagcx.h"
+#include "device_api/comm_traits.h"
+namespace mock {
 using flagcxCoopKind_t = int;
 using flagcxTeamKind_t = int;
-struct flagcxDevNet_SignalInc { unsigned signal; };
-struct flagcxDevNet_SignalAdd { unsigned signal; uint64_t value; };
 struct Team { int nRanks, rank, stride; };
 using flagcxTeam = Team;
 struct Comm { int rank, nRanks, intraRank, intraSize; int *intraPeMap; };
@@ -111,7 +112,6 @@ struct flagcxCoopAny {
 Team flagcxMakeTeamFromKind(Comm c, int) { return {c.intraSize,c.intraRank,1}; }
 flagcxCoopAny flagcxMakeCoopFromKind(int) { return {}; }
 void flagcxRejectDeviceOperation() { ++rejected; }
-""" + helpers + r"""
 struct Net {
   Comm _dc;
   // Model the transport at its call boundary, including the XSHMEM
@@ -125,13 +125,12 @@ struct Net {
   template<class A> void signalImpl(int pe, A a) const { remoteActionImpl(pe,a); }
 """ + resolver + signal + r"""
   template<class A> void signal(Team t, int p, A a, flagcxCoopAny coop) const {
-    signal(t,p,a,coop,0,0,0);
+    signal(t,p,a,coop,0,flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
   }
 };
 using flagcxDevNet = Net;
-void
 """ + scalar + r"""
-int main() {
+void check() {
   int map[] = {0,3};
   Comm dc{0,4,0,2,map};
   Net net{dc};
@@ -155,35 +154,32 @@ int main() {
   flagcxDevNetSignalSigAddS(&net,&dc,0,1,0,0,5);
   assert(posts == 1 && syncs == 2 && slots[mapped ? 7 : 5] == 5);
 }
+}
+int main() { mock::check(); }
 """)
 
     def test_vendor_views(self):
-        helpers = section(API / "comm_traits.h", "// Window queries",
-                          "// Primary template")
-        local = section(API / "flagcx_device_core.h",
-                        "FLAGCX_DEVICE_INLINE_FUNC auto flagcxGetLocalPointer(",
-                        "FLAGCX_DEVICE_INLINE_FUNC auto\nflagcxGetMulticastPointer")
-        create = section(ROOT / "adaptor/device_api/vendor_dev_mem.h",
-                         "static flagcxResult_t flagcxVendorDevMemCreate", "#endif")
+        local = definition((API / "flagcx_device_core.h").read_text(),
+                           r"auto\s+flagcxGetLocalPointer\s*\(")
+        host = (ROOT / "adaptor/device_api/vendor_dev_mem.h").read_text()
+        create = "".join(definition(host, rf"static\s+flagcxResult_t\s+flagcxVendorDevMem{op}\s*\(")
+                         for op in ("Create", "Destroy"))
         for tag in ("nccl", "eccl", "ppu_pccl"):
             with self.subTest(backend=tag):
-                window = section(API / (tag + "_comm_traits.h"),
-                                 "  struct Window {", "  // ---- Comm:")
+                window = definition((API / (tag + "_comm_traits.h")).read_text(),
+                                    r"struct\s+Window\s*\{") + ";"
                 self.run_cpp(r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <initializer_list>
-#define FLAGCX_HOST_DEVICE_INLINE_FUNC
-#define FLAGCX_DEVICE_INLINE_FUNC
+#include "flagcx.h"
+#include "device_api/comm_traits.h"
+#undef FLAGCX_CHECK_DEVICE_CC
 #define FLAGCX_CHECK_DEVICE_CC 1
 #define FLAGCX_COMM_TRAITS_CCL
-enum flagcxDeviceMemoryAccessIntent_t {
-  flagcxDeviceMemoryAccessIntentReadOnly, flagcxDeviceMemoryAccessIntentWriteOnly,
-  flagcxDeviceMemoryAccessIntentReadWrite
-};
-""" + helpers + r"""
+namespace mock {
 struct Team { int nRanks, rank, stride; };
 struct Multimem { int _impl; };
 using sdkTeam_t = Team;
@@ -199,9 +195,6 @@ namespace DeviceAPI {
 """ + window.replace(tag.split("_")[-1], "sdk") + r"""
 }
 struct flagcxDevMem { DeviceAPI::Window _winBase; void *_rawPtr; };
-enum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage,
-                      flagcxSystemError };
-enum { FLAGCX_WIN_SYMMETRIC = 1 };
 struct Native { void *base; };
 struct Registration { bool isSymmetricDefault; Native *vendorBase;
                       void *userBase; unsigned winFlags; };
@@ -212,7 +205,7 @@ using flagcxComm_t = Comm *;
 using flagcxWindow_t = Registration *;
 using flagcxDevMem_t = View *;
 """ + create + local + r"""
-int main() {
+void check() {
   char storage[64] = {};
   Native native{storage};
   Registration reg{false, &native, storage, FLAGCX_WIN_SYMMETRIC};
@@ -237,4 +230,6 @@ int main() {
     assert(flagcxVendorDevMemDestroy(nullptr, &view) == flagcxSuccess);
   }
 }
+}
+int main() { mock::check(); }
 """)
