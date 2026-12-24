@@ -579,6 +579,87 @@ int main() {
   c.netSignalReady = 1;
   net = flagcxDevNet(dc, 0);
   {
+    uint64_t entries[flagcxFifoIdxData + 3 * 16] = {};
+    entries[flagcxFifoIdxCapacity] = 16;
+    auto &produced = entries[flagcxFifoIdxProduced];
+    auto check = [&](unsigned i, flagcxDevicePrim prim, unsigned type) {
+      assert(i < produced);
+      auto control = entries[flagcxFifoIdxData + 3*i + 2];
+      assert(((control >> flagcxDeviceTriggerOffPrim) &
+              flagcxTriggerMask(flagcxDeviceTriggerBitsPrim)) == prim);
+      if (prim == flagcxDevicePrimSignal)
+        assert(((control >> flagcxDeviceTriggerOffBufferType) &
+                flagcxTriggerMask(flagcxDeviceTriggerBitsBufferType)) == type);
+    };
+    // Cache the Net before data registration, with only a local counter.
+    auto saved = c;
+    c.fifoBuffers[0] = entries;
+    c.netOneSidedReady = c.netSignalReady = c.netPutValueReady = 0;
+    c.signalCount = dc._signalCount = 0;
+    c.signalBuffer = nullptr;
+    net = flagcxDevNet(dc, 0);
+    flagcxDevPut(&dc,&mem,0,&mem,0,8,INTER);
+    assert(produced == 1);
+    check(0, flagcxDevicePrimPut, 0);
+    flagcxDevPut_LCtrInc(&dc,&mem,0,&mem,0,8,INTER,0);
+    assert(produced == 3);
+    check(1, flagcxDevicePrimPut, 0);
+    check(2, flagcxDevicePrimSignal, 1);
+    flagcxDevPut_LCtrInc(&dc,&mem,8,&mem,8,0,INTER,0);
+    assert(produced == 4);
+    check(3, flagcxDevicePrimSignal, 1);
+    flagcxDevPut_LCtrInc(&dc,&mem,0,&mem,0,8,INTER,1);
+    flagcxDevPut_RSigInc(&dc,&mem,0,&mem,0,8,INTER,0);
+    flagcxDevPut_RSigInc_LCtrInc(&dc,&mem,0,&mem,0,8,INTER,0,0);
+    flagcxDevPutValue(&dc,&mem,0,7,INTER);
+    auto unregistered = mem;
+    unregistered._winBase.mrIndex = -1;
+    flagcxDevPut_LCtrInc(&dc,&unregistered,0,&mem,0,8,INTER,0);
+    c.counterBuffer = nullptr;
+    net = flagcxDevNet(dc, 0);
+    flagcxDevPut_LCtrInc(&dc,&mem,0,&mem,0,8,INTER,0);
+    assert(produced == 4);
+
+    c = saved;
+    dc._signalCount = c.signalCount;
+    c.fifoBuffers[0] = entries;
+    net = flagcxDevNet(dc, 0);
+#if SIZE_MAX > UINT32_MAX
+    // Only metadata and FIFO entries are accessed, never the 4 GiB payload.
+    const size_t end = size_t(UINT32_MAX) + 1;
+    auto big = mem;
+    auto &w = big._winBase;
+    w.viewSize = end;
+    flagcxDevPut(&dc,&big,end,&big,end,0,INTER);
+    flagcxDevGet(&dc,&big,end,&big,end,0,INTER);
+    assert(net.validProxyWindow(w,end,0,1) && produced == 4);
+    flagcxDevPut_RSigInc(&dc,&big,end,&big,0,0,INTER,0);
+    flagcxDevPut_LCtrInc(&dc,&big,0,&big,end,0,INTER,0);
+    flagcxDevPut_RSigInc_LCtrInc(&dc,&big,end,&big,end,0,INTER,0,0);
+    assert(produced == 8);
+    check(4, flagcxDevicePrimSignal, 0);
+    check(5, flagcxDevicePrimSignal, 1);
+    check(6, flagcxDevicePrimSignal, 0);
+    check(7, flagcxDevicePrimSignal, 1);
+    flagcxDevPut_RSigInc(&dc,&big,end+1,&big,0,0,INTER,0);
+    w.viewSize = end + 1;
+    flagcxDevPut(&dc,&big,end,&big,0,1,INTER);
+    size_t limits[] = {end,end-1,end,end,end,end,end,end};
+    w.mrPeerCount = 8;
+    w.mrPeerLimits = limits;
+    flagcxDevPut_RSigInc(&dc,&big,end,&big,0,0,INTER,0);
+    assert(produced == 8);
+    limits[1] = end;
+    flagcxDevPut(&dc,&big,end-1,&big,0,1,INTER);
+    assert(produced == 9);
+    check(8, flagcxDevicePrimPut, 0);
+    w.mrIndex = 128;
+    assert(!net.validProxyWindow(w,end,0,1));
+#endif
+    c = saved;
+    net = flagcxDevNet(dc, 0);
+  }
+  {
     // INTER 0 maps to WORLD 1. A short registration there must not
     // restrict transfers to WORLD 2 or affect the local operand on rank 5.
     auto remote = mem;

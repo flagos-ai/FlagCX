@@ -1380,7 +1380,9 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
           !flagcxValidRange(off, bytes, UINTPTR_MAX - base))
         return false;
       const size_t offset = toDataOffset(win, off);
-      if (!flagcxProxyAddressFits(win.mrIndex, offset))
+      // Empty transfers emit no data trigger. Keep the real offset for
+      // peer bounds below, but only check the MR index for FIFO encoding.
+      if (!flagcxProxyAddressFits(win.mrIndex, bytes ? offset : 0))
         return false;
       // A uniform MR covers the full local view on every rank.
       return win.mrPeerCount == 0 ||
@@ -1409,9 +1411,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       int target = teamRankToWorld(team, peer);
       if (!isDataTransportReady() ||
           (!context().useGda &&
-           (target < 0 ||
-            (!_dc.isOneSidedTransportReady() &&
-             (isSignal(ra) || isCounter(la))) ||
+           (target < 0 || (!_dc.isOneSidedTransportReady() && isSignal(ra)) ||
             uint64_t(target) >
                 flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank) ||
             !validProxyWindow(src, srcOff, bytes, _dc.rank) ||
