@@ -333,7 +333,7 @@ def main():
              'flagcxInterTestFlushDecoupleKernel', 'flagcxInterTestPutValueKernel',
              'flagcxInterTestSignalKernel', 'flagcxInterTestWaitSignalFlushKernel',
              'flagcxInterOneSidedAlltoAllKernel']
-    reference = None
+    legacy = None
     normalized_reference = None
     for platform, extension in [('nvidia', 'cu'), ('du', 'hip'),
                                  ('ppu', 'cu'), ('iluvatar', 'cu'),
@@ -345,21 +345,26 @@ def main():
             raise ValueError(f'{platform}: legacy protocol differs from NVIDIA')
         normalized_reference = normalized
         if platform == 'nvidia':
-            reference = bodies
+            legacy = bodies
     irnames = ['kernelNetResetS', 'kernelNetPutSignalIncS',
                'kernelNetPutSignalAddS', 'kernelNetCounterPipelineS',
                'kernelNetFlushDecoupleS', 'kernelNetPutValueS', 'kernelNetSignalS',
                'kernelNetWaitSignalFlushS', 'kernelNetOneSidedAlltoAllS']
+    put_variants = ['PutSignalWait', 'PutRSig', 'PutCounter', 'PutValueRSig']
     irnames += [f'kernelDev{variant}{team}WorldS'
                 for team in ['Intra', 'Inter']
-                for variant in ['SignalStandalone', 'PutSignalWait', 'PutRSig',
-                                'PutCounter', 'PutValueRSig', 'SignalShadowFlush']]
+                for variant in ['SignalStandalone', *put_variants, 'SignalShadowFlush']]
     # Compile the changed launcher calls as ordinary host calls as well: an
     # omitted round argument must fail here even without a device compiler.
     irnames += [f'launchKernelDev{variant}{team}WorldS'
                 for team in ['Intra', 'Inter']
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
-    ir_reference = None
+    # CUDA loops over S21-S24 slots. Compare the other platforms' expanded
+    # kernels with one another and run both forms through the same model.
+    loop_kernels = {f'kernelDev{variant}{team}WorldS'
+                    for team in ['Intra', 'Inter'] for variant in put_variants}
+    ir_reference = {}
+    ir_models = {}
     for platform, extension in [('nvidia', 'cu'), ('du', 'hip'),
                                  ('ppu', 'cu'), ('iluvatar', 'cu'),
                                  ('musa', 'mu'), ('maca', 'cu')]:
@@ -378,14 +383,22 @@ def main():
             # PPU materializes macro arguments to work around its compiler.
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')
-        normalized = [normalize(body) for body in bodies]
-        if ir_reference is not None and normalized != ir_reference:
-            raise ValueError(f'{platform}: scalar/unified protocol differs from NVIDIA')
-        ir_reference = normalized
-        if platform == 'nvidia':
-            ir_bodies = [re.sub(r'<<<.*?>>>', '', body, flags=re.S)
-                         for body in bodies]
-    reference += ir_bodies
+        for name, body in zip(irnames, bodies):
+            if platform == 'nvidia' and name in loop_kernels:
+                continue
+            normalized = normalize(body)
+            if ir_reference.setdefault(name, normalized) != normalized:
+                raise ValueError(f'{platform}: protocol differs for {name}')
+        if platform in ('nvidia', 'du'):
+            helpers = []
+            if platform == 'nvidia':
+                helpers = ['flagcxDevCoopKind_t ' + definition(source, 'unifiedPutCoop'),
+                           'int ' + definition(source, 'unifiedPutPeer')]
+                helpers += ['void ' + definition(source, 'run' + variant)
+                            for variant in put_variants]
+            ir_models[platform] = helpers + [
+                re.sub(r'<<<.*?>>>', '', body, flags=re.S) for body in bodies]
+    reference = []
     source = (root / 'test/kernel/klx/device_ir.xpu').read_text()
     for result, name in [('bool', 'irCoopActive'),
                          ('bool', 'irPutCoopSupported'),
@@ -419,18 +432,22 @@ def main():
         reference.append('}')
     with tempfile.TemporaryDirectory(prefix='flagcx-signal-') as directory:
         temporary = Path(directory)
-        (temporary / 'signal_test_kernels.inc').write_text('\n\n'.join(reference))
         binary = temporary / 'signal_kernel_sim'
         sanitizer = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
         check_iluvatar_bridges(root, args.cxx, temporary, sanitizer)
         check_enflame_inter_launchers(root, args.cxx, temporary, sanitizer)
-        subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
-                        '-I' + str(temporary),
-                        '-I' + str(root / 'test/kernel/include'),
-                        str(Path(__file__).with_name('signal_kernel_sim.cpp')),
-                        '-o', str(binary)], check=True)
-        subprocess.run([str(binary)], check=True, timeout=60)
-        check_ascend(root, temporary, reference, args, sanitizer)
+        for platform, ir_bodies in ir_models.items():
+            print(f'Checking {platform} IR kernels', flush=True)
+            kernels = legacy + ir_bodies + reference
+            (temporary / 'signal_test_kernels.inc').write_text('\n\n'.join(kernels))
+            subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
+                            '-I' + str(temporary),
+                            '-I' + str(root / 'test/kernel/include'),
+                            str(Path(__file__).with_name('signal_kernel_sim.cpp')),
+                            '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=60)
+        check_ascend(root, temporary, legacy + ir_models['nvidia'] + reference,
+                     args, sanitizer)
 
 
 if __name__ == '__main__':
