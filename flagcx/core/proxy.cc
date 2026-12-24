@@ -166,7 +166,7 @@ flagcxResult_t flagcxProxyRecordCopy(struct flagcxProxyArgs *args,
 
 #ifdef USE_ACCL_BAREX
 __attribute__((visibility("hidden"))) void
-flagcxBarexCancelRecv(void *request, flagcxResult_t reason);
+flagcxBarexCancelRequest(void *request, flagcxResult_t reason);
 #endif
 
 // Cancellation stops new posting. Already accepted copies and native requests
@@ -202,11 +202,11 @@ proxyRetireAccepted(flagcxProxyConnection *connection, flagcxProxyArgs *args,
               : ((recvNetResources *)connection->transportResources)
                     ->netAdaptor;
 #ifdef USE_ACCL_BAREX
-      // A retained CTS callback can depend on channel teardown. closeRecv
-      // runs only after this worker exits, so let Test drive the stop now.
-      if (!connection->send && net == &flagcxNetBarex &&
-          cancelReason != flagcxSuccess && cancelReason != flagcxInProgress)
-        flagcxBarexCancelRecv(request, cancelReason);
+      // Both send and CTS callbacks can depend on channel teardown. The
+      // transport closes connections only after this worker has retired.
+      if (net == &flagcxNetBarex && cancelReason != flagcxSuccess &&
+          cancelReason != flagcxInProgress)
+        flagcxBarexCancelRequest(request, cancelReason);
 #endif
       int done = 0, sizes = 0;
       flagcxResult_t result = net->test(request, &done, &sizes);

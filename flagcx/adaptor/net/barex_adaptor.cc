@@ -3053,15 +3053,27 @@ flagcxResult_t flagcxBarexRuntimeResetConnect(void *opaqueHandle) {
   return barexnet::barexResetConnect(opaqueHandle);
 }
 
-// The proxy still owns this request. Test and the last submitter handle
-// channel retirement and keep the receive buffers pinned until it is safe.
+// The proxy serializes cancellation with Test, which still owns the request.
+// Stop new submissions before retiring channels that may retain callbacks.
 __attribute__((visibility("hidden"))) void
-flagcxBarexCancelRecv(void *request, flagcxResult_t reason) {
+flagcxBarexCancelRequest(void *request, flagcxResult_t reason) {
   auto *comm = static_cast<barexnet::BarexRequest *>(request)->comm;
-  if (comm->recvStopRequested.load(std::memory_order_acquire))
-    return;
   comm->fail(reason);
-  comm->recvStopRequested.store(true, std::memory_order_release);
+  if (!comm->isSend) {
+    comm->recvStopRequested.store(true, std::memory_order_release);
+    return;
+  }
+
+  // Unlike beginClose(), leave the worker free to progress other requests
+  // while a submitter is still using a lane. Retry on the next visit.
+  {
+    std::lock_guard<std::mutex> lock(comm->callbackMu);
+    if (comm->activeSubmissions)
+      return;
+    comm->state.store(barexnet::BAREX_COMM_CLOSING, std::memory_order_release);
+  }
+  // Closing bypasses the normal drain grace period but keeps its retry delay.
+  barexnet::barexProgressP2pDrain(comm, false);
 }
 
 flagcxResult_t flagcxBarexRuntimeP2pTest(void *request, int *done, int *sizes) {
