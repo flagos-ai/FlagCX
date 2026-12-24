@@ -1243,11 +1243,17 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       win->gdaDeviceView == nullptr)
     return flagcxInvalidUsage;
 
-  // ---- Per-comm MR layer: lookup buff in heteroComm->oneSideHandles ----
+  // Explicit registrations are authoritative, including for interior views.
   devMem->mrIndex = -1;
   devMem->mrBase = 0;
   const auto *hc = comm ? comm->heteroComm : nullptr;
-  if (hc && hc->oneSideHandles && hc->rank >= 0 && hc->rank < hc->nRanks) {
+  flagcxSymWindow_t d =
+      win && win->isSymmetricDefault ? win->defaultBase : nullptr;
+  if (d && d->mrIndex >= 0) {
+    devMem->mrIndex = d->mrIndex;
+    devMem->mrBase = d->mrBase;
+  } else if (hc && hc->oneSideHandles && hc->rank >= 0 &&
+             hc->rank < hc->nRanks) {
     for (int i = 0; i < hc->oneSideHandleCount; i++) {
       struct flagcxOneSideHandleInfo *info = hc->oneSideHandles[i];
       if (info != NULL && info->baseVas != NULL) {
@@ -1270,14 +1276,9 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
 
     // ---- Priority 1 & 2: Symmetric default window (VMM or IPC fallback) ----
     if (win != nullptr && win->isSymmetricDefault) {
-      flagcxSymWindow_t d = win->defaultBase;
       devMem->hasWindow = true;
       devMem->isSymmetric = win->winFlags == FLAGCX_WIN_SYMMETRIC;
       devMem->winHandle = (void *)win;
-      if (d != nullptr && d->mrIndex >= 0) {
-        devMem->mrIndex = d->mrIndex;
-        devMem->mrBase = d->mrBase;
-      }
       if ((d == nullptr || flagcxSymWindowCanUseLegacyIpc(d)) &&
           !flagcxParamDeviceOneSidedForceNet()) {
         // Window registration already exchanged the IPC handles. Borrow its
@@ -1413,7 +1414,6 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       devMem->hasWindow = true;
 
     if (!devMem->hasWindow && win != nullptr && win->isSymmetricDefault) {
-      flagcxSymWindow_t d = win->defaultBase;
       WARN("flagcxDevMemCreate: kWin->hasAccess() returned false for symmetric "
            "default window. ipcIndex=%d, intraRank=%d, "
            "defaultBase=%p, hasFlatMapping=%d, flatBase=%p, ipcDevPeerPtrs=%p",
@@ -1438,13 +1438,10 @@ static flagcxResult_t defaultDevApiMemCreate(flagcxComm_t comm, void *buff,
       }
     }
 
-    flagcxSymWindow_t d = (win != nullptr && win->isSymmetricDefault)
-                              ? win->defaultBase
-                              : nullptr;
     if (d != nullptr && d->rankLayouts != nullptr &&
         kWin->mode == DeviceAPI::SYMMETRIC) {
       const int nPeers = comm->localRanks;
-      if (d->rankLayouts == nullptr || nPeers <= 0 || d->slotStride == 0 ||
+      if (nPeers <= 0 || d->slotStride == 0 ||
           (size_t)nPeers > std::numeric_limits<size_t>::max() /
                                sizeof(typename DeviceAPI::SymPeerLayout)) {
         delete kWin;

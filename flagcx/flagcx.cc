@@ -1006,7 +1006,19 @@ flagcxResult_t flagcxOneSidePrepareProxyLimits(flagcxOneSideHandleInfo *info) {
 }
 
 static flagcxResult_t
-flagcxOneSideFreeMrInfo(struct flagcxOneSideHandleInfo *info) {
+flagcxOneSideReleaseLocalMr(struct flagcxHeteroComm *heteroComm,
+                            struct flagcxOneSideHandleInfo *info) {
+  if (info->localMrHandle != NULL) {
+    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
+        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
+      return flagcxInternalError;
+    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
+        info->localRecvComm, info->localMrHandle);
+    if (result != flagcxSuccess)
+      return result;
+    info->localMrHandle = NULL;
+    info->ownsLocalMr = 0;
+  }
   if (info->devRegionLimits) {
     flagcxResult_t result = deviceAdaptor->deviceFree(info->devRegionLimits,
                                                       flagcxMemDevice, nullptr);
@@ -1087,18 +1099,7 @@ flagcxOneSideCleanupHandle(struct flagcxHeteroComm *heteroComm,
   FLAGCXCHECK(pending);
   if (pending == flagcxInProgress)
     return pending;
-  if (info->localMrHandle != NULL) {
-    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
-      return flagcxInternalError;
-    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
-        info->localRecvComm, info->localMrHandle);
-    if (result != flagcxSuccess)
-      return result;
-    info->localMrHandle = NULL;
-    info->ownsLocalMr = 0;
-  }
-  flagcxResult_t release = flagcxOneSideFreeMrInfo(info);
+  flagcxResult_t release = flagcxOneSideReleaseLocalMr(heteroComm, info);
   if (release != flagcxSuccess)
     return release;
   if (closeConnections) {
@@ -1824,17 +1825,18 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   bool isFirstHandle = (publishSlot == 0);
 
+  bool registrationStarted = false;
   res = flagcxCalloc(&info, 1);
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_info;
+    goto rollback;
 
   // First handle for this heteroComm: build a new full-mesh IB connection set
   if (isFirstHandle) {
     res = flagcxOneSideBuildFullMesh(heteroComm, info);
     if (res != flagcxSuccess)
-      goto fail_info;
+      goto rollback;
   }
 
   // Use self recvComm for MR registration (PD match)
@@ -1847,6 +1849,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     regComm = selfRecvComm;
   }
 
+  registrationStarted = true;
   res = flagcxOneSideRegisterMr(heteroComm, regComm, buff, size,
                                 FLAGCX_PTR_CUDA, isVmm, FLAGCX_NET_MR_FLAG_NONE,
                                 &mrHandle, &selectedRoute, mrRangeSegmentCount);
@@ -1883,7 +1886,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_mr;
+    goto rollback;
 
   // Allgather MR info
   {
@@ -1903,7 +1906,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                       nranks, exchangeResult);
     if (res != flagcxSuccess)
-      goto fail_mr;
+      goto rollback;
 
     int slot = publishSlot;
     if (replaceHandleArray) {
@@ -1938,41 +1941,26 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   return flagcxSuccess;
 
-fail_mr : {
-  flagcxResult_t localCleanupResult = flagcxSuccess;
-  if (info != NULL) {
-    localCleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (localCleanupResult != flagcxSuccess) {
-      WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
-           (int)localCleanupResult);
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      info = NULL;
-    }
+rollback:
+  flagcxResult_t cleanup =
+      flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
+  if (cleanup == flagcxSuccess) {
+    free(info);
+  } else {
+    WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
+         (int)cleanup);
+    flagcxOneSideRetainCleanup(heteroComm, info);
   }
-  flagcxResult_t commonCleanupResult =
-      flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
-                                  heteroComm->nRanks, localCleanupResult);
-  if (commonCleanupResult != flagcxSuccess) {
-    // Every symmetric-window caller keeps a cleanup token, including ranks
-    // whose local MR rollback already completed, so its later collective
-    // deregistration cannot leave the failing rank alone in convergence.
-    if (rollbackPending != NULL)
+  if (registrationStarted) {
+    // Once registration starts, even ranks that released their MR must keep
+    // a cleanup token if a peer needs to retry collective deregistration.
+    cleanup = flagcxOneSideConvergeStatus(
+        heteroComm->bootstrap, heteroComm->rank, heteroComm->nRanks, cleanup);
+    if (cleanup != flagcxSuccess && rollbackPending != NULL)
       *rollbackPending = true;
-    res = commonCleanupResult;
   }
-}
-fail_info:
-  if (info != NULL) {
-    flagcxResult_t cleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (cleanupResult != flagcxSuccess) {
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      res = cleanupResult;
-    } else {
-      free(info);
-    }
-  }
+  if (cleanup != flagcxSuccess)
+    res = cleanup;
   if (replaceHandleArray)
     free(publishHandles);
   return res;
@@ -2020,30 +2008,11 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
       if (view->mrIndex == index)
         return flagcxInvalidUsage;
   }
-  flagcxResult_t localResult = flagcxSuccess;
-  if (info != NULL && info->localMrHandle != NULL) {
-    if (heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL ||
-        info->localRecvComm == NULL) {
-      localResult = flagcxInternalError;
-    } else {
-      localResult = heteroComm->netAdaptor->deregMr(info->localRecvComm,
-                                                    info->localMrHandle);
-      if (localResult == flagcxSuccess) {
-        info->localMrHandle = NULL;
-        info->ownsLocalMr = 0;
-      }
-    }
-  }
-
   // Deregistration is deliberately rank-local. Communicator teardown can be
   // called serially by ranks in one process, and a collective here would
   // deadlock that valid lifecycle. A failed rank keeps the exact MR object and
   // its window so that rank can retry; successful ranks may release theirs.
-  if (localResult != flagcxSuccess)
-    return localResult;
-
-  localResult = flagcxOneSideFreeMrInfo(info);
+  flagcxResult_t localResult = flagcxOneSideReleaseLocalMr(heteroComm, info);
   if (localResult != flagcxSuccess)
     return localResult;
   info->windowRefs = 0;

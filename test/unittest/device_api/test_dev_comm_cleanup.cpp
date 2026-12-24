@@ -1464,6 +1464,75 @@ TEST_F(DefaultDevCommCleanupTest,
   EXPECT_EQ(view->mrIndex, 127);
   EXPECT_EQ(flagcxDevMemDestroy(&comm, view), flagcxSuccess);
   EXPECT_EQ(window.devMemRefs, 0u);
+
+  // With no explicit index the same window can use the address match.
+  sym.mrIndex = -1;
+  ASSERT_EQ(flagcxDevMemCreate(&comm, data, size, &window, &view),
+            flagcxSuccess);
+  EXPECT_EQ(view->mrIndex, 127);
+  EXPECT_EQ(flagcxDevMemDestroy(&comm, view), flagcxSuccess);
+}
+
+TEST_F(DefaultDevCommCleanupTest, RegistrationRollbackOnlyRetainsFailedMr) {
+  bootstrapCollState coll = {};
+  coll.nranks = 1;
+  bootstrapState bootstrap = {};
+  bootstrap.mode = FLAGCX_BOOTSTRAP_COLL;
+  bootstrap.coll = &coll;
+  flagcxHeteroComm hc = {};
+  hc.bootstrap = &bootstrap;
+  hc.nRanks = 1;
+  // Reuse an existing connection so registration needs no device or network.
+  char data[8] = {};
+  void *recv[] = {data};
+  flagcxOneSideHandleInfo owner = {};
+  owner.fullRecvComms = recv;
+  flagcxOneSideHandleInfo *slots[] = {&owner, nullptr};
+  hc.oneSideHandles = slots;
+  hc.oneSideHandleCount = 1;
+  hc.oneSideHandleCapacity = 2;
+
+  testDeviceAdaptor.symPhysSegmentCount = nullptr;
+  flagcxNetAdaptor net = {};
+  hc.netAdaptor = &net;
+  net.iput = [](void *, uint64_t, uint64_t, size_t, int, int, void **, void **,
+                void **) { return flagcxNotSupported; };
+  net.getMrInfo = [](void *, flagcxNetMrInfo *) { return flagcxNotSupported; };
+  net.regMr = [](void *, void *ptr, size_t, int, int, void **handle) {
+    *handle = ptr;
+    return flagcxSystemError;
+  };
+  net.deregMr = recordMrDeregister;
+  bool pending = true;
+  int slot = 0;
+  auto registerMr = [&]() {
+    return flagcxOneSideRegisterInternal(&hc, data, sizeof(data), false, true,
+                                         &slot, &pending);
+  };
+  EXPECT_EQ(registerMr(), flagcxSystemError);
+  EXPECT_FALSE(pending);
+  EXPECT_EQ(slot, -1);
+  EXPECT_EQ(hc.pendingOneSideCleanup, nullptr);
+  ASSERT_EQ(cleanupEvents.size(), 1u);
+  EXPECT_EQ(cleanupEvents[0].ptr, data);
+
+  net.deregMr = [](void *, void *) { return flagcxRemoteError; };
+  EXPECT_EQ(registerMr(), flagcxRemoteError);
+  EXPECT_TRUE(pending);
+  EXPECT_EQ(slot, -1);
+  EXPECT_EQ(hc.oneSideHandleCount, 1);
+  EXPECT_EQ(slots[1], nullptr);
+  auto *retained = hc.pendingOneSideCleanup;
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ(retained->localMrHandle, data);
+  EXPECT_EQ(retained->cleanupNext, nullptr);
+  EXPECT_EQ(flagcxOneSideRetryPendingCleanup(&hc), flagcxRemoteError);
+  EXPECT_EQ(hc.pendingOneSideCleanup, retained);
+  net.deregMr = recordMrDeregister;
+  EXPECT_EQ(flagcxOneSideRetryPendingCleanup(&hc), flagcxSuccess);
+  EXPECT_EQ(hc.pendingOneSideCleanup, nullptr);
+  ASSERT_EQ(cleanupEvents.size(), 2u);
+  EXPECT_EQ(cleanupEvents[1].ptr, data);
 }
 
 TEST_F(DefaultDevCommCleanupTest, ProxyLimitsSkipUniformAndRollbackFailedCopy) {
