@@ -31,7 +31,7 @@ class TorchLifecycleCiTest(unittest.TestCase):
             python.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os, subprocess, sys\n"
-                "if sys.argv[1] == '-c' or sys.argv[1].endswith('ignore_test.py'):\n"
+                "if sys.argv[1].endswith('ignore_test.py'):\n"
                 "    sys.exit(subprocess.call([sys.executable, *sys.argv[1:]]))\n"
                 "elif '--device-count' in sys.argv:\n"
                 "    print('FLAGCX_DEVICE_COUNT=' + os.environ['TEST_DEVICES'])\n"
@@ -126,12 +126,13 @@ class TorchLifecycleCiTest(unittest.TestCase):
         self.assertEqual(entries[3]["args"][-1], "hybrid")
         self.assertEqual(entries[3]["host"], "0")
         for entry in entries:
-            self.assertIn("--master_addr=127.0.0.1", entry["args"])
             self.assertIn("--nnodes=1", entry["args"])
-            self.assertIn("--node_rank=0", entry["args"])
+            self.assertIn("--rdzv-backend=c10d", entry["args"])
+            self.assertIn("--rdzv-endpoint=127.0.0.1:0", entry["args"])
+            self.assertIn("--local-addr=127.0.0.1", entry["args"])
             self.assertNotIn("--standalone", entry["args"])
-            port, = (arg.split("=")[1] for arg in entry["args"] if arg.startswith("--master_port="))
-            self.assertTrue(0 < int(port) < 65536)
+            self.assertFalse(any(arg.startswith(("--master_port", "--master-port"))
+                                 for arg in entry["args"]))
         self.assertEqual(entries[3]["hetero"], "0")
         self.assertEqual(entries[3]["split"], "2")
         self.assertIn("--nproc_per_node=4", entries[3]["args"])
