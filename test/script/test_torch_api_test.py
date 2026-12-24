@@ -89,10 +89,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                     """\
                     #!/usr/bin/env bash
                     set -euo pipefail
-                    if [[ "${1:-}" == "-c" ]]; then
-                      echo 29500
-                      exit 0
-                    fi
+                    [[ "$1" == "-m" ]]
                     [[ -z "${UCX_HOME+x}" ]]
                     [[ "$LD_LIBRARY_PATH" == /sdk/ucx/lib:/sdk/mpi/lib ]]
                     printf '%s|%s|%s|%s|%s|%s|%s\\n' \\
@@ -164,7 +161,7 @@ class TorchApiEnvironmentTest(unittest.TestCase):
             python.write_text(
                 '#!/bin/sh\ncase "$1" in\n'
                 '  */runtime_contract_probe.py) echo FLAGCX_DEVICE_COUNT=4;;\n'
-                '  -c) echo 29500;;\n'
+                '  -c) test "$2" = "import torch";;\n'
                 '  -m) echo "${FLAGCX_TORCH_SKIP_OPS-}|gather=${FLAGCX_TORCH_SKIP_GATHER-}|$*" >> "$TEST_TORCH_CALLS";;\n'
                 '  */ignore_test.py) exec "$TEST_HOST_PYTHON" "$@";;\n'
                 'esac\n'
@@ -191,7 +188,9 @@ class TorchApiEnvironmentTest(unittest.TestCase):
                     launches = calls.read_text().splitlines()
                     self.assertEqual(len(launches), 4)
                     for launch in launches:
-                        self.assertIn("--master_addr=127.0.0.1 --master_port=29500", launch)
+                        self.assertIn("--rdzv-backend=c10d", launch)
+                        self.assertIn("--rdzv-endpoint=127.0.0.1:0", launch)
+                        self.assertIn("--local-addr=127.0.0.1", launch)
                     self.assertTrue(launches[0].startswith("|"))
                     self.assertIn("example.py", launches[0])
                     self.assertTrue(launches[1].startswith("reduce,allreduce|"))
