@@ -2747,6 +2747,78 @@ static bool hasUsableRemoteKey(const struct flagcxNetMrInfo &info) {
   return false;
 }
 
+enum class RemoteMrQueryResult { Found, NotFound, Error };
+
+// Caller holds notifMutex across the exchange. Always ask the peer, even
+// when revalidating a generation that is still present in the local cache.
+static RemoteMrQueryResult
+queryRemoteRangeLocked(FlagcxP2pConn *conn, uint64_t addr, uint64_t size,
+                       uint64_t mrId,
+                       std::vector<flagcxP2pRemoteRegion> &regions) {
+  auto failControlExchange = [&]() {
+    flagcxSocketClose(&conn->notifSock);
+    conn->notifSockConnected = false;
+    return RemoteMrQueryResult::Error;
+  };
+
+  FlagcxP2pMrQueryWire query = {};
+  query.magic = FLAGCX_P2P_MR_QUERY_MAGIC;
+  query.addr = addr;
+  query.size = size;
+  query.mrId = mrId;
+  if (!flagcxP2pControl::send(conn->notifSock.fd, &query, sizeof(query),
+                              conn->engine->stopNotif))
+    return failControlExchange();
+
+  FlagcxP2pMrReplyWire reply = {};
+  if (!flagcxP2pControl::receive(conn->notifSock.fd, &reply, sizeof(reply),
+                                 conn->engine->stopNotif) ||
+      reply.magic != FLAGCX_P2P_MR_REPLY_MAGIC || reply.reserved != 0 ||
+      reply.count > 65536)
+    return failControlExchange();
+  // A well-formed negative reply means that the requested MR/range is no
+  // longer published. It rejects this descriptor, but does not corrupt the
+  // shared notification/control stream used by later descriptors.
+  if (reply.status != 0) {
+    if (reply.count != 0)
+      return failControlExchange();
+    return RemoteMrQueryResult::NotFound;
+  }
+  if (reply.count == 0)
+    return failControlExchange();
+
+  std::vector<FlagcxP2pMemRegWire> wireRegions;
+  try {
+    wireRegions.resize(reply.count);
+    regions.clear();
+    regions.reserve(reply.count);
+  } catch (const std::bad_alloc &) {
+    // The unread body would be mistaken for the next reply header.
+    return failControlExchange();
+  }
+  if (!flagcxP2pControl::receive(conn->notifSock.fd, wireRegions.data(),
+                                 wireRegions.size() * sizeof(wireRegions[0]),
+                                 conn->engine->stopNotif))
+    return failControlExchange();
+
+  for (const FlagcxP2pMemRegWire &wire : wireRegions) {
+    flagcxP2pRemoteRegion region;
+    if (wire.mrId != mrId || !decodeRemoteRegion(wire, &region))
+      return failControlExchange();
+    // BAREX keys are indexed by physical NIC id. ACCL_USE_NICS may therefore
+    // leave holes in an otherwise valid table; the selected channel validates
+    // its own peer-NIC key before posting.
+    if (!hasUsableRemoteKey(region.info))
+      return failControlExchange();
+    regions.push_back(region);
+  }
+  flagcxP2pIndexRemoteRegions(regions);
+  if (!flagcxP2pFindRemoteRange(regions, addr, size, mrId))
+    return failControlExchange();
+
+  return RemoteMrQueryResult::Found;
+}
+
 static bool refreshRemoteRange(FlagcxP2pConn *conn,
                                const FlagcxP2pRdmaDesc &desc) {
   if (!conn || (desc.rid != kCachedRkeysRid && desc.rid != kEmbeddedRkeysRid) ||
@@ -2771,84 +2843,65 @@ static bool refreshRemoteRange(FlagcxP2pConn *conn,
   if (!conn->notifSockConnected)
     return false;
 
-  auto failControlExchange = [&]() {
-    flagcxSocketClose(&conn->notifSock);
-    conn->notifSockConnected = false;
-    return false;
-  };
-
-  FlagcxP2pMrQueryWire query = {};
-  query.magic = FLAGCX_P2P_MR_QUERY_MAGIC;
-  query.addr = desc.addr;
-  query.size = desc.size;
-  query.mrId = desc.idx;
-  if (!flagcxP2pControl::send(conn->notifSock.fd, &query, sizeof(query),
-                              conn->engine->stopNotif))
-    return failControlExchange();
-
-  FlagcxP2pMrReplyWire reply = {};
-  if (!flagcxP2pControl::receive(conn->notifSock.fd, &reply, sizeof(reply),
-                                 conn->engine->stopNotif) ||
-      reply.magic != FLAGCX_P2P_MR_REPLY_MAGIC || reply.reserved != 0 ||
-      reply.count > 65536)
-    return failControlExchange();
-  // A well-formed negative reply means that the requested MR/range is no
-  // longer published. It rejects this descriptor, but does not corrupt the
-  // shared notification/control stream used by later descriptors.
-  if (reply.status != 0) {
-    if (reply.count != 0)
-      return failControlExchange();
-    return false;
-  }
-  if (reply.count == 0)
-    return failControlExchange();
-
-  std::vector<FlagcxP2pMemRegWire> wireRegions;
-  try {
-    wireRegions.resize(reply.count);
-  } catch (const std::bad_alloc &) {
-    // The unread body would be mistaken for the next reply header.
-    return failControlExchange();
-  }
-  if (!flagcxP2pControl::receive(conn->notifSock.fd, wireRegions.data(),
-                                 wireRegions.size() * sizeof(wireRegions[0]),
-                                 conn->engine->stopNotif))
-    return failControlExchange();
-
   std::vector<flagcxP2pRemoteRegion> regions;
-  regions.reserve(wireRegions.size());
-  for (const FlagcxP2pMemRegWire &wire : wireRegions) {
-    flagcxP2pRemoteRegion region;
-    if (wire.mrId != desc.idx || !decodeRemoteRegion(wire, &region))
-      return failControlExchange();
-    // BAREX keys are indexed by physical NIC id. ACCL_USE_NICS may therefore
-    // leave holes in an otherwise valid table; the selected channel validates
-    // its own peer-NIC key before posting.
-    if (!hasUsableRemoteKey(region.info))
-      return failControlExchange();
-    regions.push_back(region);
-  }
-  flagcxP2pIndexRemoteRegions(regions);
-  if (!flagcxP2pFindRemoteRange(regions, desc.addr, desc.size, desc.idx))
-    return failControlExchange();
+  if (queryRemoteRangeLocked(conn, desc.addr, desc.size, desc.idx, regions) !=
+      RemoteMrQueryResult::Found)
+    return false;
 
-  std::lock_guard<std::mutex> lock(conn->remoteMrMutex);
-  // A dynamic reply only describes one generation. Keep the existing
-  // invalidation rule for reused addresses: old keys in the refreshed range
-  // may have been retired. Disjoint cached segments remain available.
   const uint64_t first = regions.front().baseAddr;
   const uint64_t last = regions.back().baseAddr + regions.back().size;
+  auto overlaps = [first, last](const flagcxP2pRemoteRegion &region) {
+    return region.baseAddr < last && first < region.baseAddr + region.size;
+  };
+
+  // Registrations can be nested. An MR ID identifies an immutable segment
+  // table, so one overlapping segment suffices to check each older ID.
   auto &cached = conn->remoteRegions;
+  std::unique_lock<std::mutex> lock(conn->remoteMrMutex);
   cached.reserve(cached.size() + regions.size());
+  std::unordered_map<uint64_t, flagcxP2pRemoteRegion> conflicts;
+  for (const auto &region : cached)
+    if (region.mrId != desc.idx && overlaps(region))
+      conflicts.insert({region.mrId, region});
+
+  bool success = true;
+  if (!conflicts.empty()) {
+    // notifMutex serializes cache writers. Allow unrelated cache hits while
+    // waiting for the peer, then publish all changes under remoteMrMutex.
+    lock.unlock();
+    std::vector<flagcxP2pRemoteRegion> verified;
+    for (auto it = conflicts.begin(); it != conflicts.end();) {
+      const auto &old = it->second;
+      const auto result = queryRemoteRangeLocked(conn, old.baseAddr, old.size,
+                                                 old.mrId, verified);
+      if (result == RemoteMrQueryResult::NotFound) {
+        ++it;
+        continue;
+      }
+      if (result == RemoteMrQueryResult::Error || verified.size() != 1 ||
+          verified.front().baseAddr != old.baseAddr ||
+          verified.front().size != old.size ||
+          !sameRemoteKeys(verified.front().info, old.info)) {
+        // Discard unconfirmed IDs and fail this transfer on a broken probe.
+        success = false;
+        break;
+      }
+      it = conflicts.erase(it);
+    }
+    lock.lock();
+  }
+
   cached.erase(std::remove_if(cached.begin(), cached.end(),
                               [&](const flagcxP2pRemoteRegion &region) {
-                                return region.baseAddr < last &&
-                                       first < region.baseAddr + region.size;
+                                if (region.mrId == desc.idx)
+                                  return success && overlaps(region);
+                                return conflicts.count(region.mrId) != 0;
                               }),
                cached.end());
-  cached.insert(cached.end(), regions.begin(), regions.end());
+  if (success)
+    cached.insert(cached.end(), regions.begin(), regions.end());
   flagcxP2pIndexRemoteRegions(cached);
-  return true;
+  return success;
 }
 
 static int bootstrapExchangeDescTable(struct bootstrapState *bsState,
