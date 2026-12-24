@@ -476,6 +476,20 @@ endif
 TARGET = libflagcx.so
 all: $(LIBDIR)/$(TARGET) $(BUILD_PUBLIC_HEADERS)
 
+# Opt-in host comparison, e.g. make -j8 USE_NVIDIA=1 p2p-host-compare.
+# Build both engines with the same host optimization in separate directories.
+.PHONY: p2p-host-compare
+p2p-host-compare:
+ifeq ($(FLAGCX_COVERAGE),1)
+	$(error p2p-host-compare requires FLAGCX_COVERAGE=0)
+endif
+	$(MAKE) all USE_SHARED_P2P_ENGINE=0 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/legacy" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
+	$(MAKE) all USE_SHARED_P2P_ENGINE=1 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/shared" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
+
 ifeq ($(USE_ILUVATAR), 1)
 ILUVATAR_VMM_DIAGNOSTICS_DIR ?= $(BUILDDIR)/iluvatar-vmm-sdk
 .PHONY: iluvatar-vmm-diagnostics
