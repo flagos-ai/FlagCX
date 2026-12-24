@@ -12,6 +12,14 @@ separate `build-p2p-legacy` directories with `USE_SHARED_P2P_ENGINE=0`.
 The `p2p-legacy-unit` exclusion applies only to the v3 unit tests.
 The regular P2P suite runs `perf_p2p_engine` with two
 MPI ranks for shared WRITE, shared READ and legacy WRITE (4 KiB to 64 MiB).
+CUDA uses `make p2p-host-compare` for both timed libraries with the same
+host `-O2` flags. The unit builds stay unchanged. Set
+`FLAGCX_CI_P2P_HOST_COMPARE=0` to reproduce timings with the unit libraries.
+Compare runs with matching build flags. Check the compiler line and the
+benchmark's loaded library path in the logs.
+CUDA shared IBRC benchmarks default to `FLAGCX_P2P_WORKER_AFFINITY=1`
+for NIC-local placement. Set it to `0` to keep inherited affinity or `2`
+to assign individual logical CPUs when the pool has enough CPUs.
 KunlunXin skips `p2p-engine-perf` until P800 device memory registration
 is validated. Both engine unit tests remain enabled.
 Look for `p2p <engine>-engine perf <op>` in the suite log. Coverage builds

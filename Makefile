@@ -483,6 +483,8 @@ p2p-host-compare:
 ifeq ($(FLAGCX_COVERAGE),1)
 	$(error p2p-host-compare requires FLAGCX_COVERAGE=0)
 endif
+	@$(HOST_COMPILER) --version | head -n 1
+	@echo $(call build_state_quote,P2P host comparison: $(HOST_COMPILER) $(HOST_CXX_STANDARD) $(strip $(HOST_CXXFLAGS) -O2))
 	$(MAKE) all USE_SHARED_P2P_ENGINE=0 \
 		BUILDDIR="$(BUILDDIR)/p2p-compare/legacy" \
 		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))

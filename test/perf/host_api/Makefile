@@ -43,6 +43,7 @@ $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS)
 
 include ../../p2p_mode.mk
 $(BINDIR)/perf_p2p_engine: $(P2P_MODE_FILE)
+$(BINDIR)/perf_p2p_engine: ALL_LINK += -ldl
 
 clean:
 	@rm -rf $(BUILDDIR)

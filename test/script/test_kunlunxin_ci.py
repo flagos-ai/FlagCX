@@ -152,6 +152,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             env.pop('DEVICE_API_BACKEND', None)
             env.pop("USE_SHARED_P2P_ENGINE", None)
             env.pop("FLAGCX_CI_TEST_BOTH_P2P_ENGINES", None)
+            env.pop("FLAGCX_P2P_WORKER_AFFINITY", None)
             if extra_env and 'DEVICE_API_BACKEND' in extra_env:
                 with platform.open('a') as script:
                     script.write('flagcx_ci_configure_suite() {\n'
@@ -350,6 +351,32 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         self.assertTrue(lib.endswith(f"/{build}/lib"))
                         self.assertIn(f"-x FLAGCX_P2P_PERF_OP={op} ", command)
                         self.assertIn(f"/host_api/{build}/bin/perf_p2p_engine ", command)
+
+    def test_cuda_p2p_compare_keeps_unit_libraries_separate(self):
+        for optimized, affinity in (("1", None), ("1", "0"), ("0", "2")):
+            env = {"FLAGCX_CI_P2P_HOST_COMPARE": optimized}
+            if affinity is not None:
+                env["FLAGCX_P2P_WORKER_AFFINITY"] = affinity
+            result, calls = self.run_mock_suite(
+                "p2p", "", unified_ir_platform="cuda", extra_env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.count("p2p-host-compare"), int(optimized))
+            perf = [s.split("|") for s in calls.splitlines() if "-engine perf " in s]
+            self.assertEqual(len(perf), 3)
+            for label, lib, command in perf:
+                engine = "shared" if "shared" in label else "legacy"
+                if engine == "shared":
+                    self.assertIn(f"-x FLAGCX_P2P_WORKER_AFFINITY={affinity or '1'} ", command)
+                else:
+                    self.assertNotIn("FLAGCX_P2P_WORKER_AFFINITY", command)
+                build = "build" if engine == "shared" else "build-p2p-legacy"
+                if optimized == "1":
+                    build = f"build/p2p-compare/{engine}"
+                self.assertTrue(lib.endswith(f"/{build}/lib"), lib)
+                self.assertIn(f"/host_api/{build}/bin/perf_p2p_engine ", command)
+            for line in calls.splitlines():
+                if "-engine unit tests" in line or "WRITE MPI tests" in line:
+                    self.assertNotIn("p2p-compare", line)
 
     def test_mpi_phase_skips_do_not_launch_mpi_commands(self):
         for suite, forbidden_labels in (

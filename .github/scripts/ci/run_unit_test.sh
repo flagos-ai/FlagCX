@@ -337,8 +337,7 @@ flagcx_ci_prepare_p2p_args() {
   FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_P2P_TEST_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
 }
 
-# Reuse each P2P unit build for the two-rank benchmark. Keep the existing
-# CUDA matrix of shared WRITE/READ and legacy WRITE on supported platforms.
+# Each benchmark binary must link and run with its matching engine library.
 flagcx_ci_run_p2p_perf() {
   local engine=$1 build=$2
   local perf_dir="$PROJECT_ROOT/test/perf/host_api"
@@ -351,6 +350,9 @@ flagcx_ci_run_p2p_perf() {
   if [[ "$engine" == shared ]]; then
     mode=1
     operations+=(read)
+    if [[ -n "${FLAGCX_P2P_WORKER_AFFINITY:-}" ]]; then
+      mpi_env+=(-x FLAGCX_P2P_WORKER_AFFINITY="$FLAGCX_P2P_WORKER_AFFINITY")
+    fi
   fi
   if [[ -n "${FLAGCX_P2P_TRANSPORT:-}" ]]; then
     mpi_env+=(-x FLAGCX_P2P_TRANSPORT="$FLAGCX_P2P_TRANSPORT")
@@ -1038,9 +1040,19 @@ run_suite() {
         if [[ "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
           flagcx_ci_report_skipped_suite "perf_p2p_engine" "No active RDMA HCA"
         elif flagcx_ci_phase_supported p2p-engine-perf; then
-          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" build || perf_status=$?
+          local primary_build=build legacy_build=build-p2p-legacy
+          if [[ "${FLAGCX_CI_P2P_HOST_COMPARE:-0}" == 1 && "$legacy_built" == 1 ]]; then
+            # Leave both unit builds intact. Never mix an optimized library
+            # with a unit build or silently time stale binaries after failure.
+            flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
+              "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" BUILDDIR="$PROJECT_ROOT/build" \
+              p2p-host-compare || return $?
+            primary_build=build/p2p-compare/shared
+            legacy_build=build/p2p-compare/legacy
+          fi
+          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" "$primary_build" || perf_status=$?
           if ((legacy_built)); then
-            flagcx_ci_run_p2p_perf legacy build-p2p-legacy || legacy_perf_status=$?
+            flagcx_ci_run_p2p_perf legacy "$legacy_build" || legacy_perf_status=$?
           fi
         fi
       fi

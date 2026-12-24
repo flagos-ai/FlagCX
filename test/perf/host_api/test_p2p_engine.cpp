@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -299,6 +300,10 @@ int main(int argc, char *argv[]) {
 
   MPI_Barrier(MPI_COMM_WORLD);
 
+  Dl_info library{};
+  void *versionSymbol = dlsym(RTLD_DEFAULT, "flagcxGetVersion");
+  if (versionSymbol && dladdr(versionSymbol, &library))
+    printf("P2P rank %d loaded %s\n", worldRank, library.dli_fname);
   if (worldRank == 0) {
     printf("P2P Engine Perf Benchmark\n");
     printf("  Local session:  %s\n", localSession);
