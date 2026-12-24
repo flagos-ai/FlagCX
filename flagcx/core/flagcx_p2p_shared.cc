@@ -392,6 +392,8 @@ struct FlagcxP2pConn {
   FlagcxP2pWorkerState *worker = NULL;
   // One retired single-slice IBRC transfer, protected by worker->mutex.
   std::unique_ptr<FlagcxP2pNetTransfer> cachedNetTransfer;
+  // Consumed single-slice IBRC result, protected by gXferMutex.
+  std::shared_ptr<FlagcxP2pXferRecord> cachedRecord;
 };
 
 struct FlagcxP2pMemRegEntry {
@@ -505,6 +507,9 @@ struct FlagcxP2pXferRecord {
       ++ipcQueryErrors;
   }
 
+  // Only asynchronous, unborrowed IBRC records can be recycled. Protected
+  // by gXferMutex, including when a blocking caller takes a reference.
+  bool reusable = false;
   uint64_t id = 0;
   FlagcxP2pXfer xfer{};
   std::atomic<bool> done{false};
@@ -529,6 +534,7 @@ struct FlagcxP2pWorkerState {
   pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
   std::vector<std::shared_ptr<FlagcxP2pXferRecord>> active;
   std::atomic<uint64_t> enqueueEpoch{0};
+  bool sleeping = false; // Protected by mutex across the wait transition.
   bool recentlyCompleted = false; // Worker thread only.
   size_t cursor = 0;
   enum class State { running, recovering, stopped };
@@ -681,12 +687,31 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
   if (conn->worker == NULL)
     return false;
   std::shared_ptr<FlagcxP2pXferRecord> record;
+  bool wake = false;
   try {
-    record = std::make_shared<FlagcxP2pXferRecord>();
+    const bool reusable = xfer.net && xfer.net->cacheEligible;
+    std::unique_lock<std::mutex> lock(gXferMutex, std::defer_lock);
+    if (reusable) {
+      lock.lock();
+      record = std::move(conn->cachedRecord);
+      if (!record)
+        lock.unlock();
+    }
+    if (record) {
+      // Only successful network records enter the cache. No IPC state,
+      // waiters or pending error can survive across submissions.
+      record->done.store(false, std::memory_order_relaxed);
+      record->owner = FlagcxP2pXferRecord::Owner::idle;
+    } else {
+      // Keep allocation outside the global lock on misses and bulk transfers.
+      record = std::make_shared<FlagcxP2pXferRecord>();
+      record->reusable = reusable;
+    }
     record->id = id;
     record->xfer = std::move(xfer);
     {
-      std::lock_guard<std::mutex> lock(gXferMutex);
+      if (!lock.owns_lock())
+        lock.lock();
       std::lock_guard<std::mutex> workerLock(conn->worker->mutex);
       if (!conn->worker->accepting() || !gXferMap.emplace(id, record).second) {
         // The IPC rollback guard still owns the unpublished copy.
@@ -695,6 +720,7 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
       }
       try {
         conn->worker->active.push_back(std::move(record));
+        wake = conn->worker->sleeping;
         conn->worker->enqueueEpoch.fetch_add(1, std::memory_order_release);
       } catch (...) {
         gXferMap.erase(id);
@@ -706,7 +732,8 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
       xfer = std::move(record->xfer);
     return false;
   }
-  (void)pthread_cond_signal(&conn->worker->cond);
+  if (wake)
+    (void)pthread_cond_signal(&conn->worker->cond);
   return true;
 }
 
@@ -2504,8 +2531,8 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     {
       // Late waiters check done under the same lock before sleeping.
       std::lock_guard<std::mutex> waitLock(record->waitMutex);
-      record->done.store(true, std::memory_order_release);
       notifyWaiters = record->waiters != 0;
+      record->done.store(true, std::memory_order_release);
     }
     if (notifyWaiters)
       (void)pthread_cond_broadcast(&record->waitCond);
@@ -2558,8 +2585,10 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
         deadline.tv_nsec -= 1000 * 1000 * 1000;
         ++deadline.tv_sec;
       }
+      worker->sleeping = true;
       (void)pthread_cond_timedwait(&worker->cond, worker->mutex.native_handle(),
                                    &deadline);
+      worker->sleeping = false;
       record = worker->claimNext(pollEpoch);
     }
     *outstanding = !worker->active.empty();
@@ -2569,9 +2598,10 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
 
   using Owner = FlagcxP2pXferRecord::Owner;
   try {
+    const bool network = record->xfer.kind == FLAGCX_P2P_XFER_NET;
     if (progressP2pRecord(record, madeProgress, nullptr,
                           stopping ? 0 : pollEpoch)) {
-      worker->recentlyCompleted = record->xfer.kind == FLAGCX_P2P_XFER_NET;
+      worker->recentlyCompleted = network;
       return flagcxSuccess;
     }
   } catch (...) {
@@ -4035,6 +4065,7 @@ static void drainConnectionTransfers(FlagcxP2pConn *conn) {
       for (const auto &entry : gXferMap) {
         if (entry.second->xfer.conn == conn) {
           record = entry.second;
+          record->reusable = false;
           break;
         }
       }
@@ -4066,6 +4097,7 @@ static void drainEngineTransfers(FlagcxP2pEngine *engine) {
         if (entry.second->xfer.conn != NULL &&
             entry.second->xfer.conn->engine == engine) {
           record = entry.second;
+          record->reusable = false;
           break;
         }
       }
@@ -4875,7 +4907,13 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
   if (!record->done.load(std::memory_order_acquire))
     return false;
   *transferResult = record->progressError.load(std::memory_order_relaxed);
-  retired = std::move(it->second);
+  // done publishes the worker's last access. The map lock excludes new
+  // borrowers, and a worker still dropping its reference just costs a miss.
+  if (record->reusable && *transferResult == flagcxSuccess &&
+      record.use_count() == 1 && !conn->cachedRecord)
+    conn->cachedRecord = std::move(it->second);
+  else
+    retired = std::move(it->second);
   gXferMap.erase(it);
   return true;
 }
@@ -4890,6 +4928,7 @@ static flagcxResult_t waitEngineTransfer(FlagcxP2pConn *conn,
       if (it->second->xfer.conn != conn)
         return flagcxInvalidArgument;
       record = it->second;
+      record->reusable = false;
     }
   }
   if (record)

@@ -728,6 +728,26 @@ TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
   ASSERT_TRUE(
       pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
   EXPECT_EQ(memcmp(localDestination.get(), remoteSource.get(), kBytes), 0);
+
+  // Reuse the connection in the opposite direction. Polling a stale ID or
+  // a different connection must not consume the new WRITE's completion.
+  for (int round = 0; round < 3; ++round) {
+    const uint64_t previous = transferId;
+    memset(localDestination.get(), 0x50 + round, kBytes);
+    ASSERT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(),
+                                   kBytes, remoteDesc, &transferId),
+              0);
+    ASSERT_NE(transferId, 0u);
+    ASSERT_NE(transferId, previous);
+    int done = 0;
+    EXPECT_EQ(flagcxP2pEngineTest(serverConn, previous, &done),
+              flagcxInvalidArgument);
+    EXPECT_EQ(flagcxP2pEngineTest(clientConn, transferId, &done),
+              flagcxInvalidArgument);
+    ASSERT_TRUE(
+        pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
+    EXPECT_EQ(memcmp(localDestination.get(), remoteSource.get(), kBytes), 0);
+  }
 }
 
 TEST_F(FlagcxP2pEngineReadTest,
