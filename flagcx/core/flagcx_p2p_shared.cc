@@ -693,7 +693,7 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
         return false;
       }
       try {
-        conn->worker->active.push_back(record);
+        conn->worker->active.push_back(std::move(record));
         conn->worker->enqueueEpoch.fetch_add(1, std::memory_order_release);
       } catch (...) {
         gXferMap.erase(id);
@@ -4827,6 +4827,9 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
   *transferResult = flagcxSuccess;
   if (transferId == 0)
     return true;
+  // Declare before the guard so the last reference is released after
+  // unlocking. Pending polls only borrow the map entry.
+  std::shared_ptr<FlagcxP2pXferRecord> retired;
   std::lock_guard<std::mutex> lock(gXferMutex);
   auto it = gXferMap.find(transferId);
   if (it == gXferMap.end()) {
@@ -4844,6 +4847,7 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
   if (!record->done.load(std::memory_order_acquire))
     return false;
   *transferResult = record->progressError.load(std::memory_order_relaxed);
+  retired = std::move(it->second);
   gXferMap.erase(it);
   return true;
 }
