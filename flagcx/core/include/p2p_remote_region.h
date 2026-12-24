@@ -99,4 +99,35 @@ flagcxP2pFindRemoteRange(const std::vector<flagcxP2pRemoteRegion> &regions,
   return nullptr;
 }
 
+inline bool flagcxP2pSameRemoteKeys(const flagcxNetMrInfo &keys,
+                                    const flagcxNetMrInfo &registered) {
+  return keys.nKeys == registered.nKeys &&
+         std::equal(keys.rkeys, keys.rkeys + keys.nKeys, registered.rkeys);
+}
+
+// Earlier v5 embedded descriptors lack an MR ID. A matching key table must
+// identify exactly one segment covering the entire descriptor, even when
+// the closest covering MR is nested inside another registration.
+inline bool flagcxP2pHasUniqueRemoteSegment(
+    const std::vector<flagcxP2pRemoteRegion> &regions, uint64_t address,
+    uint64_t size, const flagcxNetMrInfo &keys) {
+  const auto *region = flagcxP2pFindRemoteRange(regions, address, size);
+  if (!region)
+    return false;
+  const uint64_t end = address + size;
+  bool matched = false;
+  while (region->prefixEnd >= end) {
+    if (region->baseAddr + region->size >= end &&
+        flagcxP2pSameRemoteKeys(keys, region->info)) {
+      if (matched)
+        return false;
+      matched = true;
+    }
+    if (region == regions.data())
+      break;
+    --region;
+  }
+  return matched;
+}
+
 #endif

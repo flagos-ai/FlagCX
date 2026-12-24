@@ -213,6 +213,7 @@ enum {
   FLAGCX_P2P_MR_REPLY_MAGIC = 0x46584D52u,  // FXMR
   FLAGCX_P2P_CTRL_FLAG_LOCAL = 1u << 0,
   FLAGCX_P2P_CTRL_FLAG_SAME_PROCESS = 1u << 1,
+  FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID = 1u << 2,
   FLAGCX_P2P_IPC_FLAG_CUDA = 1u << 0,
 };
 
@@ -374,6 +375,7 @@ struct FlagcxP2pConn {
   int remoteNotifPort;
   bool isLocal;
   bool sameProcess;
+  bool peerSendsEmbeddedMrId = true;
   struct flagcxSocket notifSock;
   bool notifSockConnected = false;
   std::vector<flagcxP2pRemoteRegion> remoteRegions;
@@ -824,20 +826,13 @@ static bool isLegacySingleKeyDesc(const FlagcxP2pRdmaDesc &desc) {
   return desc.rid == 0 && desc.idx == 0 && desc.nmsgs == 0;
 }
 
-static bool sameRemoteKeys(const flagcxNetMrInfo &keys,
-                           const flagcxNetMrInfo &registered) {
-  return keys.nKeys == registered.nKeys &&
-         !memcmp(keys.rkeys, registered.rkeys, keys.nKeys * sizeof(uint32_t));
-}
-
 static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
                           size_t size, const FlagcxP2pRdmaDesc *desc) {
   if (!memRegContains(entry, addr, size) || !entry.record)
     return false;
   if (!desc)
     return true;
-  // Only the legacy single-key encoding lacks a registration ID. Keep
-  // checking generations for v5 even when the provider reuses an rkey.
+  // Same-process v5 descriptors always carry the registration ID.
   const bool legacy = isLegacySingleKeyDesc(*desc);
   if (!legacy && (!desc->nmsgs || !desc->idx || desc->idx != entry.mrId))
     return false;
@@ -852,7 +847,8 @@ static bool matchesMemReg(const FlagcxP2pMemRegEntry &entry, uintptr_t addr,
   if (legacy && entry.ibDevN >= 0)
     return segment->keys.nKeys > 0 && desc->rkey == segment->keys.rkeys[0];
   flagcxNetMrInfo keys;
-  return descMrInfo(*desc, &keys) && sameRemoteKeys(keys, segment->keys);
+  return descMrInfo(*desc, &keys) &&
+         flagcxP2pSameRemoteKeys(keys, segment->keys);
 }
 
 // The hash registry permits nested ranges. Check the entire request and
@@ -967,7 +963,13 @@ static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
     return findMemRegForEngine(conn->peerEngine, desc.addr, desc.size, &entry,
                                &desc);
   }
+  // Only earlier v5 peers can omit the ID for embedded keys.
+  if (!desc.idx && conn->peerSendsEmbeddedMrId)
+    return false;
   std::unique_lock<std::mutex> lock(conn->remoteMrMutex);
+  if (!desc.idx)
+    return flagcxP2pHasUniqueRemoteSegment(conn->remoteRegions, desc.addr,
+                                           desc.size, keys);
   auto lookup = [&] {
     return flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
                                     desc.idx);
@@ -982,7 +984,7 @@ static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
     region = lookup();
   }
   return region && desc.addr + desc.size <= region->baseAddr + region->size &&
-         sameRemoteKeys(keys, region->info);
+         flagcxP2pSameRemoteKeys(keys, region->info);
 }
 
 // A single local entry may donate its pin after the last segment access.
@@ -1063,7 +1065,7 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
     // Independent QPs can use any negotiated port. Legacy IBRC only uses QP 0.
     const bool legacy = isLegacySingleKeyDesc(descs[i]);
-    if (!legacy && (!descs[i].idx || !descs[i].nmsgs))
+    if (!legacy && !descs[i].nmsgs)
       return -1;
     const uint32_t requiredKeys = legacy ? 1 : static_cast<uint32_t>(ibPorts);
     if (descs[i].rid == kCachedRkeysRid) {
@@ -2643,10 +2645,14 @@ static void finishP2pWorker(void *opaque) {
 // ============================================================================
 
 static flagcxResult_t bootstrapExchangeCtrlMeta(struct bootstrapState *bsState,
+                                                FlagcxP2pConn *conn,
                                                 FlagcxP2pCtrlMeta *localMeta,
                                                 FlagcxP2pCtrlMeta *remoteMeta) {
+  localMeta->flags |= FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID;
   FLAGCXCHECK(bootstrapExchange(bsState, 0, 1, localMeta, sizeof(*localMeta),
                                 remoteMeta, sizeof(*remoteMeta)));
+  conn->peerSendsEmbeddedMrId =
+      (remoteMeta->flags & FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID) != 0;
   return flagcxSuccess;
 }
 
@@ -2881,7 +2887,7 @@ static bool refreshRemoteRange(FlagcxP2pConn *conn,
       if (result == RemoteMrQueryResult::Error || verified.size() != 1 ||
           verified.front().baseAddr != old.baseAddr ||
           verified.front().size != old.size ||
-          !sameRemoteKeys(verified.front().info, old.info)) {
+          !flagcxP2pSameRemoteKeys(verified.front().info, old.info)) {
         // Discard unconfirmed IDs and fail this transfer on a broken probe.
         success = false;
         break;
@@ -3646,7 +3652,7 @@ FlagcxP2pConn *flagcxP2pEngineConnect(FlagcxP2pEngine *engine,
 
   FlagcxP2pCtrlMeta remoteMeta;
   memset(&remoteMeta, 0, sizeof(remoteMeta));
-  if (bootstrapExchangeCtrlMeta(bsConn, &localMeta, &remoteMeta) !=
+  if (bootstrapExchangeCtrlMeta(bsConn, conn, &localMeta, &remoteMeta) !=
       flagcxSuccess) {
     return NULL;
   }
@@ -3835,7 +3841,7 @@ flagcxP2pEngineAcceptImpl(FlagcxP2pEngine *engine, char *ipAddrBuf,
 
   FlagcxP2pCtrlMeta remoteMeta;
   memset(&remoteMeta, 0, sizeof(remoteMeta));
-  if (bootstrapExchangeCtrlMeta(bsConn, &localMeta, &remoteMeta) !=
+  if (bootstrapExchangeCtrlMeta(bsConn, conn, &localMeta, &remoteMeta) !=
       flagcxSuccess) {
     return NULL;
   }

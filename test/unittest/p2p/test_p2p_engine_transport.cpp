@@ -69,6 +69,24 @@ TEST(P2pEngineTransportTest, OverlappingRemoteMrsPreserveSegmentKeys) {
   EXPECT_EQ(flagcxP2pFindRemoteRange(regions, 0x1000, UINT64_MAX), nullptr);
 }
 
+TEST(P2pEngineTransportTest, EarlyEmbeddedKeysRequireOneCoveringSegment) {
+  const auto keys = makeSegment(0x1000, 0x100, 2).keys;
+  auto other = keys;
+  ++other.rkeys[1];
+  std::vector<flagcxP2pRemoteRegion> regions{{0x1000, 0x100, 7, keys, 0, 0},
+                                             {0x1100, 0x100, 7, keys, 0, 0},
+                                             {0x1080, 0x40, 8, other, 0, 0}};
+  flagcxP2pIndexRemoteRegions(regions);
+  EXPECT_TRUE(flagcxP2pHasUniqueRemoteSegment(regions, 0x1080, 8, keys));
+  EXPECT_TRUE(flagcxP2pHasUniqueRemoteSegment(regions, 0x1080, 8, other));
+  EXPECT_FALSE(flagcxP2pHasUniqueRemoteSegment(regions, 0x1080, 0x41, other));
+  // Equal keys on adjacent segments cannot turn them into one segment.
+  EXPECT_FALSE(flagcxP2pHasUniqueRemoteSegment(regions, 0x10ff, 2, keys));
+  regions[1].info = keys;
+  EXPECT_FALSE(flagcxP2pHasUniqueRemoteSegment(regions, 0x1080, 8, keys));
+  EXPECT_TRUE(flagcxP2pHasUniqueRemoteSegment(regions, 0x1080, 0x41, keys));
+}
+
 TEST(P2pEngineTransportTest, NestedRemoteMrsUseIndexedContiguousEnds) {
   constexpr uint64_t count = 4096, base = 0x1000;
   constexpr uint64_t start = base + count, split = start + 1,
