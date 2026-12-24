@@ -66,6 +66,11 @@ struct flagcxP2pMrOwners {
   int gpu = -1;
   int ptrType = 0;
   std::shared_ptr<void> handle;
+
+  bool hasOwner(FlagcxP2pEngine *engine) const {
+    const auto it = refs.find(engine);
+    return it != refs.end() && it->second != 0;
+  }
 };
 
 static std::unordered_map<FlagcxP2pMr, flagcxP2pMrOwners> &mrOwners() {
@@ -176,8 +181,7 @@ static bool retainMrOwner(FlagcxP2pMr mr, FlagcxP2pEngine *engine, int netDev,
 static std::shared_ptr<void> pinMr(FlagcxP2pEngine *engine, FlagcxP2pMr mr) {
   std::lock_guard<std::mutex> lock(mrOwnerMutex());
   auto it = mrOwners().find(mr);
-  if (it == mrOwners().end() || !it->second.refs.count(engine) ||
-      it->second.refs.at(engine) == 0)
+  if (it == mrOwners().end() || !it->second.hasOwner(engine))
     return {};
   return it->second.handle;
 }
@@ -190,8 +194,7 @@ static void restoreMrOwner(FlagcxP2pMr mr, FlagcxP2pEngine *engine) {
 static bool engineOwnsMr(FlagcxP2pEngine *engine, FlagcxP2pMr mr) {
   std::lock_guard<std::mutex> lock(mrOwnerMutex());
   auto mrIt = mrOwners().find(mr);
-  return mrIt != mrOwners().end() && mrIt->second.refs.count(engine) &&
-         mrIt->second.refs.at(engine) != 0;
+  return mrIt != mrOwners().end() && mrIt->second.hasOwner(engine);
 }
 
 // Drop one registration reference. The provider MR remains live until the

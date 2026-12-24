@@ -817,10 +817,6 @@ static bool pinSortedMemReg(FlagcxP2pEngine *engine, const flagcxMrEntry &entry,
   out->size = entry.size;
   out->ibDevN = entry.ibDevN;
   out->ptrType = entry.ptrType;
-  out->hasIpc = ext.p2p.hasIpc;
-  out->ipcAllocationBase = ext.p2p.ipcAllocationBase;
-  out->ipcHandleSize = ext.p2p.ipcHandleSize;
-  memcpy(out->ipcHandle, ext.p2p.ipcHandle, FLAGCX_P2P_IPC_HANDLE_BYTES);
   return pinMrRecord(engine, *out);
 }
 
@@ -886,10 +882,17 @@ static bool findMemRegForEngine(FlagcxP2pEngine *engine, uintptr_t addr,
   flagcxMrEntry entry{};
   flagcxMrExtension ext{};
   flagcxMrExtension *exts[FLAGCX_MR_OWNER_COUNT] = {&ext};
-  return flagcxMrRegistryLookup(flagcxGlobalMrRegistry, addr, &entry, exts) ==
-             flagcxSuccess &&
-         pinSortedMemReg(engine, entry, ext, out) &&
-         matchesMemReg(*out, addr, size, desc);
+  if (flagcxMrRegistryLookup(flagcxGlobalMrRegistry, addr, &entry, exts) !=
+          flagcxSuccess ||
+      !pinSortedMemReg(engine, entry, ext, out) ||
+      !matchesMemReg(*out, addr, size, desc))
+    return false;
+  // Only address lookups can serve EngineGetIpcInfo.
+  out->hasIpc = ext.p2p.hasIpc;
+  out->ipcAllocationBase = ext.p2p.ipcAllocationBase;
+  out->ipcHandleSize = ext.p2p.ipcHandleSize;
+  memcpy(out->ipcHandle, ext.p2p.ipcHandle, FLAGCX_P2P_IPC_HANDLE_BYTES);
+  return true;
 }
 
 static bool findMemRegBatch(FlagcxP2pEngine *engine, const uint64_t *addrs,
@@ -920,7 +923,15 @@ static bool findMemRegByMr(FlagcxP2pEngine *engine, FlagcxP2pMr mr,
     auto entryIt = gMemRegInfo.find(mrIt->second);
     if (entryIt == gMemRegInfo.end() || entryIt->second.mrId != mr)
       return false;
-    *out = entryIt->second;
+    // A local transfer needs only the range and device metadata. pinMrRecord
+    // acquires the owning reference without copying the registry's pin.
+    const auto &entry = entryIt->second;
+    out->mrId = mr;
+    out->mhandle = entry.mhandle;
+    out->baseAddr = entry.baseAddr;
+    out->size = entry.size;
+    out->ibDevN = entry.ibDevN;
+    out->ptrType = entry.ptrType;
     return pinMrRecord(engine, *out);
   }
 
@@ -974,13 +985,13 @@ static bool validateEmbeddedDesc(FlagcxP2pConn *conn,
          sameRemoteKeys(keys, region->info);
 }
 
-// Input arrays are borrowed only while preparing the transfer. The worker
-// receives its own handles, offsets and MR references.
+// A single local entry may donate its pin after the last segment access.
+// The worker never borrows the caller's arrays.
 static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
                             const size_t *sizeVec,
                             const FlagcxP2pRdmaDesc *descs,
-                            const FlagcxP2pMemRegEntry *localEntries,
-                            int numIovs, bool write, uint64_t *transferId) {
+                            FlagcxP2pMemRegEntry *localEntries, int numIovs,
+                            bool write, uint64_t *transferId) {
   if (conn == NULL || conn->engine == NULL || conn->sendComm == NULL ||
       !conn->worker || !conn->worker->accepting() || transferId == NULL ||
       numIovs <= 0)
@@ -1134,21 +1145,6 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
   FlagcxP2pXfer xfer;
   xfer.kind = FLAGCX_P2P_XFER_NET;
-  if (numIovs > 1)
-    xfer.mrPins.reserve(numIovs);
-  for (int i = 0; i < numIovs; ++i) {
-    const auto &entry = localEntries[i];
-    const bool reusePin =
-        numIovs == 1 && entry.pinOwner == conn->engine &&
-        entry.pinEpoch == mrOwnerReleaseEpoch().load(std::memory_order_acquire);
-    auto pin = reusePin ? entry.record : pinMr(conn->engine, entry.mrId);
-    if (!pin || pin.get() != entry.record.get())
-      return -1;
-    if (numIovs == 1)
-      xfer.singleMrPin = std::move(pin);
-    else
-      xfer.mrPins.push_back(std::move(pin));
-  }
   xfer.conn = conn;
   xfer.total = static_cast<int>(sliceCount);
   xfer.stream = NULL;
@@ -1220,6 +1216,25 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     if (!legacyIb)
       ops[i].submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
     ops[i].laneMask = &storage.laneMask;
+  }
+
+  if (numIovs > 1)
+    xfer.mrPins.reserve(numIovs);
+  for (int i = 0; i < numIovs; ++i) {
+    auto &entry = localEntries[i];
+    if (numIovs == 1 && entry.pinOwner == conn->engine &&
+        entry.pinEpoch ==
+            mrOwnerReleaseEpoch().load(std::memory_order_acquire)) {
+      xfer.singleMrPin = std::move(entry.record);
+      break;
+    }
+    auto pin = pinMr(conn->engine, entry.mrId);
+    if (!pin || pin.get() != entry.record.get())
+      return -1;
+    if (numIovs == 1)
+      xfer.singleMrPin = std::move(pin);
+    else
+      xfer.mrPins.push_back(std::move(pin));
   }
 
   struct flagcxP2pTransferBackend backend = {};
