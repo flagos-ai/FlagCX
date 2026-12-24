@@ -338,7 +338,7 @@ flagcx_ci_prepare_p2p_args() {
 }
 
 # Reuse each P2P unit build for the two-rank benchmark. Keep the existing
-# CUDA matrix of shared WRITE/READ and legacy WRITE on every platform.
+# CUDA matrix of shared WRITE/READ and legacy WRITE on supported platforms.
 flagcx_ci_run_p2p_perf() {
   local engine=$1 build=$2
   local perf_dir="$PROJECT_ROOT/test/perf/host_api"
@@ -1037,7 +1037,7 @@ run_suite() {
       if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
         if [[ "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
           flagcx_ci_report_skipped_suite "perf_p2p_engine" "No active RDMA HCA"
-        else
+        elif flagcx_ci_phase_supported p2p-engine-perf; then
           flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" build || perf_status=$?
           if ((legacy_built)); then
             flagcx_ci_run_p2p_perf legacy build-p2p-legacy || legacy_perf_status=$?

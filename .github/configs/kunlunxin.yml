@@ -94,6 +94,10 @@ ignore_test:
     name: p2p-write-mpi
     reason: KunlunXin P2P WRITE MPI tests fail on both ranks while allocating the GPU test buffer; restore
       after the device allocation path is validated.
+  - suite: p2p
+    name: p2p-engine-perf
+    reason: IBRC cannot register P800 device memory on the current runner. Restore after XDR mapping
+      and device memory registration are validated.
   - suite: perf
     name: heterogeneous
     reason: XRE cudaLaunchHostFunc is unsupported
