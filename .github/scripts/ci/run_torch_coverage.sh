@@ -7,6 +7,8 @@ report_path=${FLAGCX_CI_COVERAGE_REPORT:-coverage-${FLAGCX_CI_PLATFORM:-cuda}-gp
 cd "$project_root"
 export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$PYTHONPATH}"
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
+# These tests measure Python API code and do not need the platform extension.
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 
 status=0
 FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
