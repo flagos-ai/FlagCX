@@ -1,18 +1,24 @@
 import ctypes
 import ctypes.util
+import importlib.util
 import os
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import torch
 from torch.distributed import ReduceOp
 
-from flagcx.api import (
-    FLAGCX_UNIQUE_ID_BYTES,
-    FLAGCXLibrary,
-    flagcxDataTypeEnum,
-    flagcxRedOpTypeEnum,
-)
+API_PATH = Path(__file__).resolve().parents[4] / "src" / "flagcx" / "api.py"
+API_SPEC = importlib.util.spec_from_file_location("flagcx_api_coverage_existing", API_PATH)
+api = importlib.util.module_from_spec(API_SPEC)
+sys.modules[API_SPEC.name] = api
+API_SPEC.loader.exec_module(api)
+FLAGCX_UNIQUE_ID_BYTES = api.FLAGCX_UNIQUE_ID_BYTES
+FLAGCXLibrary = api.FLAGCXLibrary
+flagcxDataTypeEnum = api.flagcxDataTypeEnum
+flagcxRedOpTypeEnum = api.flagcxRedOpTypeEnum
 
 
 class TorchEnumConversionTest(unittest.TestCase):
