@@ -405,6 +405,8 @@ struct FlagcxP2pMemRegEntry {
   alignas(8) char ipcHandle[FLAGCX_P2P_IPC_HANDLE_BYTES];
   char descBuf[FLAGCX_P2P_DESC_SIZE];
   std::shared_ptr<struct flagcxP2pMrRecord> record;
+  FlagcxP2pEngine *pinOwner = nullptr;
+  uint64_t pinEpoch = 0;
 };
 
 struct FlagcxP2pTransferMr {
@@ -480,6 +482,7 @@ struct FlagcxP2pXfer {
   flagcxStream_t stream;
   flagcxEvent_t event;
   std::vector<void *> openedIpcPtrs;
+  std::shared_ptr<void> singleMrPin;
   std::vector<std::shared_ptr<void>> mrPins;
   std::unique_ptr<FlagcxP2pNetTransfer> net;
 };
@@ -590,9 +593,14 @@ static std::mutex &xferMutex() {
 }
 
 static uint64_t flagcxP2pAllocateTransferId() {
-  std::lock_guard<std::mutex> lock(xferMutex());
-  static uint64_t next = 1;
-  return next ? next++ : 0;
+  // Publication is synchronized by the transfer map. Zero stays reserved
+  // after exhaustion so an old transfer ID can never be issued again.
+  static std::atomic<uint64_t> next{1};
+  auto id = next.load(std::memory_order_relaxed);
+  while (id &&
+         !next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed)) {
+  }
+  return id;
 }
 
 #define gNotifyList notifyList()
@@ -783,6 +791,8 @@ static bool descMrInfo(const FlagcxP2pRdmaDesc &desc,
 // submitting engine and acquire the provider reference together after lookup.
 // A racing final deregistration must either lose to this pin or reject the IOV.
 static bool pinMrRecord(FlagcxP2pEngine *engine, FlagcxP2pMemRegEntry &entry) {
+  // Sample before pinning so a release racing the lookup cannot go unnoticed.
+  const auto epoch = mrOwnerReleaseEpoch().load(std::memory_order_acquire);
   auto record =
       std::static_pointer_cast<flagcxP2pMrRecord>(pinMr(engine, entry.mrId));
   if (!record || record->id != entry.mrId || record->base != entry.baseAddr ||
@@ -790,6 +800,8 @@ static bool pinMrRecord(FlagcxP2pEngine *engine, FlagcxP2pMemRegEntry &entry) {
       record->segments.front().adaptorMr != entry.mhandle)
     return false;
   entry.record = std::move(record);
+  entry.pinOwner = engine;
+  entry.pinEpoch = epoch;
   return true;
 }
 
@@ -1087,13 +1099,20 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
   FlagcxP2pXfer xfer;
   xfer.kind = FLAGCX_P2P_XFER_NET;
-  xfer.mrPins.reserve(numIovs);
+  if (numIovs > 1)
+    xfer.mrPins.reserve(numIovs);
   for (int i = 0; i < numIovs; ++i) {
     const auto &entry = localEntries[i];
-    auto pin = pinMr(conn->engine, entry.mrId);
+    const bool reusePin =
+        numIovs == 1 && entry.pinOwner == conn->engine &&
+        entry.pinEpoch == mrOwnerReleaseEpoch().load(std::memory_order_acquire);
+    auto pin = reusePin ? entry.record : pinMr(conn->engine, entry.mrId);
     if (!pin || pin.get() != entry.record.get())
       return -1;
-    xfer.mrPins.push_back(std::move(pin));
+    if (numIovs == 1)
+      xfer.singleMrPin = std::move(pin);
+    else
+      xfer.mrPins.push_back(std::move(pin));
   }
   xfer.conn = conn;
   xfer.total = static_cast<int>(sliceCount);
@@ -2409,6 +2428,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     std::vector<void *>().swap(xfer.openedIpcPtrs);
     // Completion includes provider retirement when the caller already
     // released the final registration reference.
+    xfer.singleMrPin.reset();
     std::vector<std::shared_ptr<void>>().swap(xfer.mrPins);
     {
       std::lock_guard<std::mutex> lock(worker->mutex);

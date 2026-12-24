@@ -8,6 +8,7 @@
 #include "flagcx_net.h"
 #include "flagcx_net_adaptor.h"
 #include "flagcx_p2p.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -74,6 +75,13 @@ static std::unordered_map<FlagcxP2pMr, flagcxP2pMrOwners> &mrOwners() {
 static std::mutex &mrOwnerMutex() {
   static std::mutex mu;
   return mu;
+}
+
+// A lookup pin can be reused at submission until an Engine loses its last
+// reference to any MR. Unrelated removals only force a fresh owner check.
+static std::atomic<uint64_t> &mrOwnerReleaseEpoch() {
+  static std::atomic<uint64_t> epoch{0};
+  return epoch;
 }
 
 // Membership only. Reference counts stay in mrOwners(). Both indexes are
@@ -202,6 +210,7 @@ static bool releaseMrOwner(FlagcxP2pMr mr, FlagcxP2pEngine *engine,
     return false;
   if (--ownerIt->second != 0)
     return true;
+  mrOwnerReleaseEpoch().fetch_add(1, std::memory_order_release);
   if (mrIt->second.refs.size() > 1) {
     unindexMrLocked(engine, mr);
     mrIt->second.refs.erase(ownerIt);
