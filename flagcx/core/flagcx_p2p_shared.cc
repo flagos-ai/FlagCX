@@ -17,7 +17,6 @@
 #include "barex_runtime.h"
 #endif
 #include "bootstrap.h"
-#include "cpuset.h"
 #include "debug.h"
 #include "flagcx_mr_registry.h"
 #include "flagcx_net.h"
@@ -38,6 +37,7 @@
 #include "p2p_scheduler.h"
 #include "p2p_topo.h"
 #include "p2p_visibility.h"
+#include "p2p_worker_affinity.h"
 #include "param.h"
 #include "socket.h"
 #include "worker_pool.h"
@@ -78,6 +78,7 @@ namespace {
 
 FLAGCX_PARAM(P2pQpsPerConn, "P2P_QPS_PER_CONN", 4);
 FLAGCX_PARAM(P2pWorkersPerPool, "P2P_WORKERS_PER_POOL", 4);
+FLAGCX_PARAM(P2pWorkerAffinity, "P2P_WORKER_AFFINITY", 0);
 FLAGCX_PARAM(P2pShardCount, "P2P_SHARD_COUNT", 8);
 FLAGCX_PARAM(P2pCqDepth, "P2P_CQ_DEPTH", 4096);
 FLAGCX_PARAM(P2pMaxWrPerPost, "P2P_MAX_WR_PER_POST", 256);
@@ -532,7 +533,9 @@ struct FlagcxP2pXferRecord {
   pthread_cond_t waitCond = PTHREAD_COND_INITIALIZER;
   // Guarded by waitMutex. Never hold it across provider calls.
   enum class Owner { idle, worker, waiter, retirement, handoff, workerHandoff };
-  unsigned waiters = 0;
+  // Changes still hold waitMutex. A network worker only needs a hint to
+  // disable extra polls and never takes ownership from a waiter.
+  std::atomic<unsigned> waiters{0};
   int ipcQueryErrors = 0;
   // Keep backoff across changes of owner. Only blocking threads sleep.
   int retryDelayMs = 1;
@@ -543,6 +546,10 @@ struct FlagcxP2pXferRecord {
 struct FlagcxP2pWorkerState {
   ~FlagcxP2pWorkerState() { (void)pthread_cond_destroy(&cond); }
   int index = -1;
+#ifdef __linux__
+  int netDev = -1;
+  cpu_set_t nicCpus{};
+#endif
   std::mutex mutex;
   pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
   std::vector<std::shared_ptr<FlagcxP2pXferRecord>> active;
@@ -562,15 +569,19 @@ struct FlagcxP2pWorkerState {
       if (cursor >= active.size())
         cursor = 0;
       const auto &record = active[cursor++];
+      // Only this worker progresses network records, including recovery.
+      // Retirement removes them under mutex before publishing completion.
+      if (record->xfer.kind == FLAGCX_P2P_XFER_NET) {
+        if (active.size() == 1 &&
+            record->waiters.load(std::memory_order_relaxed) == 0)
+          pollEpoch = enqueueEpoch.load(std::memory_order_relaxed);
+        return record;
+      }
       std::lock_guard<std::mutex> lock(record->waitMutex);
       if ((record->owner == Owner::idle ||
            record->owner == Owner::workerHandoff) &&
           !record->done.load()) {
         record->owner = Owner::worker;
-        // Zero disables extra polls. Enqueue increments the epoch before
-        // the first claim and invalidates this snapshot if more work arrives.
-        if (active.size() == 1 && record->waiters == 0)
-          pollEpoch = enqueueEpoch.load(std::memory_order_relaxed);
         return record;
       }
     }
@@ -652,6 +663,66 @@ selectP2pWorker(FlagcxP2pConn *conn,
   return false;
 }
 
+#ifdef __linux__
+// All ports of a merged IB device share a pool. Do not privilege port zero
+// if the ports are on different NUMA nodes.
+static bool workerLocalCpus(int netDev, cpu_set_t *local) {
+  if (netDev < 0 || netDev >= flagcxNMergedIbDevs || netDev >= MAX_IB_VDEVS)
+    return false;
+  const auto &merged = flagcxIbMergedDevs[netDev];
+  if (merged.ndevs < 1 || merged.ndevs > FLAGCX_IB_MAX_DEVS_PER_NIC)
+    return false;
+  for (int i = 0; i < merged.ndevs; ++i) {
+    const int dev = merged.devs[i];
+    if (dev < 0 || dev >= flagcxNIbDevs || dev >= MAX_IB_DEVS)
+      return false;
+    char path[256], line[CPU_SET_N_U32 * 9 + 2];
+    snprintf(path, sizeof(path), "/sys/class/infiniband/%.*s/device/local_cpus",
+             MAXNAMESIZE, flagcxIbDevs[dev].devName);
+    FILE *file = fopen(path, "r");
+    if (!file)
+      return false;
+    const bool ok = fgets(line, sizeof(line), file) != nullptr;
+    fclose(file);
+    cpu_set_t port;
+    if (!ok || !flagcxP2pAffinity::parseLocalCpus(line, &port))
+      return false;
+    if (i == 0)
+      *local = port;
+    else
+      CPU_AND(local, local, &port);
+  }
+  return CPU_COUNT(local) != 0;
+}
+
+static flagcxResult_t initP2pWorker(void *opaque) {
+  auto *worker = static_cast<FlagcxP2pWorkerState *>(opaque);
+  cpu_set_t inherited;
+  if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0) {
+    WARN("P2P worker sched_getaffinity failed errno=%d", errno);
+    return flagcxSuccess;
+  }
+  cpu_set_t target =
+      flagcxP2pAffinity::workerMask(worker->nicCpus, inherited, worker->index,
+                                    flagcxP2pGlobalConfig().workersPerPool,
+                                    flagcxParamP2pWorkerAffinity() == 2);
+  if (!CPU_COUNT(&target) || CPU_EQUAL(&target, &inherited)) {
+    INFO(FLAGCX_INIT,
+         "P2P netDev=%d worker=%d keeps inherited affinity (%d CPUs)",
+         worker->netDev, worker->index, CPU_COUNT(&inherited));
+  } else if (sched_setaffinity(0, sizeof(target), &target) != 0) {
+    WARN("P2P netDev=%d worker=%d sched_setaffinity failed errno=%d",
+         worker->netDev, worker->index, errno);
+  } else {
+    char mask[CPU_SET_N_U32 * 9];
+    flagcxCpusetToStr(&target, mask);
+    INFO(FLAGCX_INIT, "P2P netDev=%d worker=%d NIC-local affinity=%s",
+         worker->netDev, worker->index, mask);
+  }
+  return flagcxSuccess;
+}
+#endif
+
 static bool bindP2pWorker(FlagcxP2pConn *conn) try {
   using Key = std::pair<bool, int>;
   static std::mutex registryMutex;
@@ -670,11 +741,25 @@ static bool bindP2pWorker(FlagcxP2pConn *conn) try {
   group = std::make_shared<FlagcxP2pWorkerGroup>();
   const int count = flagcxP2pGlobalConfig().workersPerPool;
   group->workers.reserve(count);
-  const flagcxWorkerOps ops = {NULL, progressP2pWorker, finishP2pWorker};
+  flagcxWorkerOps ops = {NULL, progressP2pWorker, finishP2pWorker};
+#ifdef __linux__
+  cpu_set_t local{};
+  const auto mode = flagcxParamP2pWorkerAffinity();
+  if (!engine->isBarex && (mode == 1 || mode == 2)) {
+    if (workerLocalCpus(netDev, &local))
+      ops.initOnThread = initP2pWorker;
+    else
+      INFO(FLAGCX_INIT, "P2P netDev=%d no common NIC-local CPU set", netDev);
+  }
+#endif
   for (int i = 0; i < count; ++i) {
     group->workers.emplace_back(new FlagcxP2pWorkerState);
     FlagcxP2pWorkerState *state = group->workers.back().get();
     state->index = i;
+#ifdef __linux__
+    state->netDev = netDev;
+    state->nicCpus = local;
+#endif
     flagcxWorkerPool::Worker *handle = NULL;
     const flagcxResult_t startResult = group->pool.start(&ops, state, &handle);
     if (startResult != flagcxSuccess) {
@@ -2693,8 +2778,8 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
     return flagcxSuccess;
 
   using Owner = FlagcxP2pXferRecord::Owner;
+  const bool network = record->xfer.kind == FLAGCX_P2P_XFER_NET;
   try {
-    const bool network = record->xfer.kind == FLAGCX_P2P_XFER_NET;
     if (progressP2pRecord(record, madeProgress, nullptr,
                           stopping ? 0 : pollEpoch)) {
       worker->recentlyCompleted = network;
@@ -2706,7 +2791,7 @@ static flagcxResult_t progressP2pWorker(void *opaque, bool stopping,
     // Another failing request must not abort recovery of its siblings.
     record->rememberError(flagcxInternalError);
   }
-  {
+  if (!network) {
     std::lock_guard<std::mutex> lock(record->waitMutex);
     if (record->ipcQueryErrors >= flagcxP2pIpcWait::queryErrorLimit &&
         record->xfer.conn->engine->ipcRetirement.submit(record)) {
@@ -4130,9 +4215,12 @@ waitForP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record) {
   std::unique_lock<std::mutex> lock(record->waitMutex);
   using Owner = FlagcxP2pXferRecord::Owner;
   auto ready = [&] {
-    return record->done.load() || record->owner == Owner::handoff ||
+    if (record->done.load())
+      return true;
+    if (record->xfer.kind == FLAGCX_P2P_XFER_NET)
+      return false;
+    return record->owner == Owner::handoff ||
            (record->owner == Owner::idle &&
-            record->xfer.kind == FLAGCX_P2P_XFER_IPC &&
             record->progressError.load() != flagcxSuccess);
   };
   // Keep backoff and diagnostics across handoffs if both threads fail.

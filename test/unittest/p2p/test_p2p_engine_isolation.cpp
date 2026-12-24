@@ -2,12 +2,52 @@
 #include "p2p_listener.h"
 #include "p2p_mr_owners.h"
 #include "p2p_scheduler.h"
+#include "p2p_worker_affinity.h"
 #include <chrono>
 #include <future>
 #include <gtest/gtest.h>
 #include <thread>
 
 namespace {
+
+#ifdef __linux__
+TEST(P2pIsolation, WorkerLocalCpusRejectsInvalidOrOversizedMasks) {
+  cpu_set_t mask;
+  ASSERT_TRUE(flagcxP2pAffinity::parseLocalCpus("2,00000005\n", &mask));
+  EXPECT_EQ(CPU_COUNT(&mask), 3);
+  EXPECT_TRUE(CPU_ISSET(0, &mask));
+  EXPECT_TRUE(CPU_ISSET(2, &mask));
+  EXPECT_TRUE(CPU_ISSET(33, &mask));
+  for (const char *invalid : {"", "0", "1,", "1,,1", "100000000", "zz"}) {
+    EXPECT_FALSE(flagcxP2pAffinity::parseLocalCpus(invalid, &mask));
+  }
+  std::string overflow = "1";
+  for (size_t i = 0; i < CPU_SET_N_U32; ++i)
+    overflow += ",1";
+  EXPECT_FALSE(flagcxP2pAffinity::parseLocalCpus(overflow.c_str(), &mask));
+}
+
+TEST(P2pIsolation, WorkerAffinityRespectsInheritedCpusAndPoolSize) {
+  using namespace flagcxP2pAffinity;
+  cpu_set_t inherited, local;
+  ASSERT_TRUE(parseLocalCpus("5c", &inherited)); // 2, 3, 4, 6
+  ASSERT_TRUE(parseLocalCpus("79", &local));     // 0, 3, 4, 5, 6
+  auto pool = workerMask(local, inherited, 0, 2, false);
+  EXPECT_EQ(CPU_COUNT(&pool), 3);
+  EXPECT_TRUE(CPU_ISSET(6, &pool));
+  auto first = workerMask(local, inherited, 0, 2, true);
+  auto second = workerMask(local, inherited, 1, 2, true);
+  EXPECT_EQ(CPU_COUNT(&first), 1);
+  EXPECT_TRUE(CPU_ISSET(3, &first));
+  EXPECT_EQ(CPU_COUNT(&second), 1);
+  EXPECT_TRUE(CPU_ISSET(4, &second));
+  auto constrained = workerMask(local, inherited, 1, 3, true);
+  EXPECT_TRUE(CPU_EQUAL(&pool, &constrained));
+  ASSERT_TRUE(parseLocalCpus("3", &local));
+  auto disjoint = workerMask(local, inherited, 0, 1, true);
+  EXPECT_EQ(CPU_COUNT(&disjoint), 0);
+}
+#endif
 
 TEST(P2pIsolation, LateWriteCompletionPreservesNewerPendingHint) {
   flagcxP2pScheduling::PendingWrite slot;
