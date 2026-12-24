@@ -669,13 +669,12 @@ static void barexProgressReceiveStop(BarexComm *comm) noexcept {
   }
   for (auto &req : comm->requests) {
     const int state = req.state.load(std::memory_order_acquire);
-    // The SDK may hold the CTS callback until Destroy, even after IMM.
-    // Do not interrupt a healthy receive while the comm is still in use.
-    const bool closingCts =
-        commState == BAREX_COMM_CLOSING &&
-        (state == BAREX_REQ_WAIT_CTS || state == BAREX_REQ_IMM_RECEIVED);
-    if (closingCts || state == BAREX_REQ_CTS_UNKNOWN ||
-        state == BAREX_REQ_CTS_ABANDONED) {
+    // After a failure (including a detached CTS callback failure), Test
+    // cannot detach another delivered CTS. Its callback may need Destroy.
+    // Keep waiting for a late IMM on ordinary receives until close.
+    if (state == BAREX_REQ_IMM_RECEIVED ||
+        (commState == BAREX_COMM_CLOSING && state == BAREX_REQ_WAIT_CTS) ||
+        state == BAREX_REQ_CTS_UNKNOWN || state == BAREX_REQ_CTS_ABANDONED) {
       (void)barexReceiveChannelDead(comm, true);
       return;
     }
@@ -1897,8 +1896,21 @@ static flagcxResult_t barexAccept(void *listenComm, void **recvComm) {
 // may itself be retained until destruction, so retire those lanes locally.
 // The caller has stopped submissions and serializes this with Test.
 static flagcxResult_t barexProgressSendClose(BarexComm *comm) {
+  if (!comm->isSend)
+    return flagcxSuccess;
+  // An ambiguous deletion makes the lane unqueryable. Probe every pending
+  // callback first, including siblings that share the same lane.
+  for (auto &req : comm->requests) {
+    if (!req.lane)
+      continue;
+    if (req.state.load() == BAREX_REQ_PENDING)
+      barexCancelStoppedCallback(req);
+    const int state = req.state.load();
+    if (state == BAREX_REQ_ABANDONED)
+      barexRetireAbandoned(&req, state);
+  }
   auto *runtime = comm->runtime;
-  if (!comm->isSend || !runtime || comm->connectorDev < 0 ||
+  if (!runtime || comm->connectorDev < 0 ||
       comm->connectorDev >= static_cast<int>(runtime->connectors.size()))
     return flagcxSuccess;
   auto *connector = runtime->connectors[comm->connectorDev];
@@ -2010,17 +2022,20 @@ static flagcxResult_t barexCloseComm(BarexComm *comm) {
     return flagcxSuccess;
   BarexRuntime *e = comm->runtime;
   comm->beginClose();
-  barexProgressReceiveStop(comm);
-  if (!comm->isSend && !barexCloseDetachedCts(comm))
-    return flagcxInProgress;
-  for (auto &req : comm->requests) {
-    const int state = req.state.load(std::memory_order_acquire);
-    if (state == BAREX_REQ_PENDING || state == BAREX_REQ_WAIT_CTS ||
-        state == BAREX_REQ_IMM_RECEIVED)
-      barexCancelStoppedCallback(req);
+  if (comm->isSend) {
+    if (barexProgressSendClose(comm) == flagcxInProgress)
+      return flagcxInProgress;
+  } else {
+    barexProgressReceiveStop(comm);
+    if (!barexCloseDetachedCts(comm))
+      return flagcxInProgress;
+    for (auto &req : comm->requests) {
+      const int state = req.state.load(std::memory_order_acquire);
+      if (state == BAREX_REQ_PENDING || state == BAREX_REQ_WAIT_CTS ||
+          state == BAREX_REQ_IMM_RECEIVED)
+        barexCancelStoppedCallback(req);
+    }
   }
-  if (barexProgressSendClose(comm) == flagcxInProgress)
-    return flagcxInProgress;
   {
     std::lock_guard<std::mutex> lock(comm->callbackMu);
     if (comm->activeCallbacks)
