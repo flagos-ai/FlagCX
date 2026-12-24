@@ -66,7 +66,7 @@ void testStatusCallbackFailures() {
     auto first = std::make_shared<flagcxExecutionState>(slot);
     auto second = std::make_shared<flagcxExecutionState>(slot);
     for (auto &state : {first, second}) {
-      state->event->record(slot);
+      state->event.record(slot);
       state->submitted = true;
       watchdog.batches.push_back({state});
     }
@@ -121,7 +121,7 @@ void testWatchdogDevice(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
     std::vector<std::shared_ptr<flagcxExecutionState>> states;
     for (int i = 0; i < 2; ++i) {
       auto state = std::make_shared<flagcxExecutionState>(slot);
-      state->event->record(slot);
+      state->event.record(slot);
       state->submitted = true;
       state->healthComms.push_back(&comm);
       states.push_back(state);
@@ -156,7 +156,7 @@ void testHealthQuerySupport(
   auto makePending = [&](std::vector<flagcxComm_t> comms) {
     auto state = std::make_shared<flagcxExecutionState>(slot);
     state->healthComms = std::move(comms);
-    state->event->record(slot);
+    state->event.record(slot);
     state->submitted = true;
     return c10::make_intrusive<flagcxWork>(
         OpType::ALLREDUCE, state, std::make_shared<flagcxWorkCompletion>());
@@ -251,10 +251,10 @@ void testPrefixOutcome(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
     for (auto outcome : {Result::Success, Result::Timeout, Result::Error}) {
       auto first = std::make_shared<flagcxExecutionState>(slot);
       auto next = std::make_shared<flagcxExecutionState>(slot);
-      first->event->record(slot);
+      first->event.record(slot);
       first->submitted = true;
       next->predecessor = first;
-      next->event->record(slot);
+      next->event.record(slot);
       next->submitted = true;
       if (drained)
         assert(next->recordDrained()); // shutdown verified its own fence
@@ -314,7 +314,7 @@ void testPrefixOutcome(const std::shared_ptr<c10d::flagcxStreamSlot> &slot) {
     auto next = std::make_shared<flagcxExecutionState>(slot, 2);
     next->predecessor = first;
     for (auto state : {first, next}) {
-      state->event->record(slot);
+      state->event.record(slot);
       state->submitted = true;
     }
     auto error = std::make_exception_ptr(std::runtime_error("failed prefix"));

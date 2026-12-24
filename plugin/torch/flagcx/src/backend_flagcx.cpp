@@ -192,15 +192,15 @@ at::Tensor newLikeFlatOnStream(const std::vector<at::Tensor> &tensors,
   sizes.insert(sizes.end(), first.sizes().begin(), first.sizes().end());
   return at::empty(sizes, first.options(), at::MemoryFormat::Contiguous);
 }
-void copyTensorOnStream(at::Tensor dst, const at::Tensor &src,
+// retainedTensorBatch::add already registered both storages on this slot,
+// including the backing storage of any flat buffer slices.
+void copyRetainedTensor(at::Tensor dst, const at::Tensor &src,
                         const std::shared_ptr<flagcxStreamSlot> &slot) {
   TORCH_CHECK(dst.numel() == src.numel() &&
                   dst.scalar_type() == src.scalar_type(),
               "FlagCX tensor copy shape/type mismatch");
-  c10::StreamGuard guard(slot->torchStream());
-  auto torchStream = slot->torchStream();
-  flagcxTorchRuntime::record(src.storage().data_ptr(), torchStream);
-  flagcxTorchRuntime::record(dst.storage().data_ptr(), torchStream);
+  const auto torchStream = slot->torchStream();
+  c10::StreamGuard guard(torchStream);
   {
     // Packing and unpacking are backend transfers, including writes to leaves.
     at::NoGradGuard noGrad;
@@ -630,7 +630,7 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
     if (!currentWatchdog ||
         flagcxTorchRuntime::currentDevice() != state->slot->device())
       queryDevice.emplace(state->slot->device());
-    const bool fenceReady = observed.fenceReady || state->event->query();
+    const bool fenceReady = observed.fenceReady || state->event.query();
     if (fenceReady && !observed.fenceReady)
       state->noteReadyFence();
     auto health = queryFlagcxHealth(state, lifetime);
@@ -726,7 +726,7 @@ void flagcxWork::waitOnCurrentStream(FlagcxDeadline deadline) {
   if (observed.exception)
     std::rethrow_exception(observed.exception);
   if (!observed.deviceComplete)
-    state_->event->block(state_->slot->device().index());
+    state_->event.block(state_->slot->device().index());
 }
 void flagcxWork::blockCurrentStream() {
   waitOnCurrentStream(FlagcxDeadline::max());
@@ -1055,9 +1055,8 @@ struct flagcxBackend::ShutdownState {
       const auto &slot = failedGroupBatch->slot;
       const auto &submitted = failedGroupBatch->healthComms;
       if (submitted.size() > 1) {
-        // Only pair batches span communicators. The submission loop appends
-        // each peer before GroupStart and stops at the pending GroupEnd.
-        // Rebuild the missed stream joins using just those communicator keys.
+        // Only pair batches span communicators. Rebuild the missed stream
+        // joins for the submitted peers, excluding any unopened groups.
         std::unordered_set<flagcxComm_t> remaining(submitted.begin(),
                                                    submitted.end());
         std::unordered_set<c10::StreamId> joined{slot->torchStream().id()};
@@ -1073,7 +1072,7 @@ struct flagcxBackend::ShutdownState {
         if (!remaining.empty())
           return flagcxInvalidUsage;
       }
-      failedGroupBatch->event->record(slot);
+      failedGroupBatch->event.record(slot);
       failedGroupBatch->recordGroupRecoveryFence();
       failedGroupBatch.reset();
     }
@@ -1207,7 +1206,7 @@ private:
           return flagcxInvalidUsage;
         }
         try {
-          if (!state->event->query() ||
+          if (!state->event.query() ||
               queryFlagcxHealth(state, completion) != CommHealth::Ready)
             return flagcxInProgress;
         } catch (...) {
@@ -1222,7 +1221,7 @@ private:
       }
       // Bound any remaining event wait by both shutdown and Work deadlines.
       while (!state->snapshot().deviceComplete) {
-        if (state->event->query()) {
+        if (state->event.query()) {
           if (!state->recordDrained())
             return flagcxInvalidUsage;
           break;
@@ -1540,7 +1539,7 @@ flagcxBackend::selectCollectiveStream(c10::Stream caller, void *native,
     auto previous = lastPrefix_->state_;
     previous->rethrow();
     if (previous->slot->torchStream() != selected)
-      previous->event->block(slot);
+      previous->event.block(slot);
   }
   return slot;
 }
@@ -2096,7 +2095,7 @@ void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
       batch->traceRank = rank_;
       flagcxP2PTrace("completion event record begin");
     }
-    state->event->record(state->slot);
+    state->event.record(state->slot);
     if (batchKind_ == BatchKind::P2P)
       flagcxP2PTrace("completion event recorded");
     state->submitted = true;
@@ -2215,7 +2214,7 @@ flagcxBackend::retainedTensorBatch::packInput(const at::Tensor &tensor) {
   auto buffer = contiguousBuffer(tensor);
   if (!buffer.is_same(tensor)) {
     markStaging();
-    copyTensorOnStream(buffer, tensor, batch_->state->slot);
+    copyRetainedTensor(buffer, tensor, batch_->state->slot);
   }
   return buffer;
 }
@@ -2281,22 +2280,26 @@ void flagcxBackend::publishWorkFuture(
   // Future derives the event device from live storages. A child wait can
   // release even the last temporary (e.g. a grouped barrier marker). Pin one
   // live storage through markCompleted or supply a carrier for an empty result.
-  c10::intrusive_ptr<c10::StorageImpl> eventStorage;
+  c10::Storage eventStorage;
   if (outputs.empty()) {
     for (const auto &storage : storages) {
-      eventStorage = storage.lock();
+      eventStorage = c10::Storage(storage.lock());
       if (eventStorage)
         break;
     }
-  }
-  at::Tensor carrier;
-  if (outputs.empty() && !eventStorage) {
-    carrier = at::empty(
-        {1},
-        at::TensorOptions().device(state->slot->device()).dtype(at::kByte));
-    flagcxTorchRuntime::record(carrier.storage().data_ptr(),
-                               state->slot->torchStream());
-    storages.push_back(carrier.storage().getWeakStorageImpl());
+    if (!eventStorage) {
+      // A standalone barrier already owns a marker on this device.
+      eventStorage = state->shelf->pinFirstStorage();
+      if (!eventStorage) {
+        auto carrier = at::empty(
+            {1},
+            at::TensorOptions().device(state->slot->device()).dtype(at::kByte));
+        eventStorage = carrier.storage();
+        flagcxTorchRuntime::record(eventStorage.data_ptr(),
+                                   state->slot->torchStream());
+      }
+      storages.push_back(eventStorage.getWeakStorageImpl());
+    }
   }
   work->future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()),
@@ -2499,7 +2502,7 @@ void flagcxBackend::abortCollectiveGroup(bool fenceAcceptedPrefix,
         // Deferred result copies are abandoned. Fence only the accepted work.
         auto error = std::make_exception_ptr(
             std::runtime_error("FlagCX group was aborted"));
-        state->event->record(state->slot);
+        state->event.record(state->slot);
         state->finish(flagcxExecutionResult::Error, error, true,
                       flagcxExecutionState::Fence::RecordedOnRollback);
       } catch (...) {
@@ -2517,10 +2520,10 @@ void flagcxBackend::copyAfterCollective(
     // Preserve the submitted views even if the caller rebinds a TensorImpl.
     collectivePostCopies_.emplace_back(
         [dst = dst.detach(), src = src.detach(), slot] {
-          copyTensorOnStream(dst, src, slot);
+          copyRetainedTensor(dst, src, slot);
         });
   } else {
-    copyTensorOnStream(dst, src, slot);
+    copyRetainedTensor(dst, src, slot);
   }
 }
 // Normally only the owner closing the logical batch submits its saved views.
@@ -2546,10 +2549,16 @@ void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
     if (deadline == FlagcxDeadline::max()) {
       core.lock();
     } else if (!core.try_lock_until(deadline)) {
+      // Earlier peer groups closed successfully. Shutdown can join their
+      // streams and record a recovery fence without replaying GroupEnd.
+      if (begin != 0)
+        shutdownState_->failedGroupBatch = state;
       throw FlagcxSubmissionTimeout(
           {__func__, __FILE__, __LINE__},
           "FlagCX timed out acquiring the core lock for GroupStart");
     }
+    if (usePairComm_)
+      state->healthComms.push_back(comm);
     flagcxP2PTrace("GroupStart begin");
     flagcxNativeGroup group(*this, comm, state, deadline);
     core.unlock();
@@ -2577,7 +2586,6 @@ void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
   for (size_t i = 0; i < ops.size();) {
     const int peer = ops[i].peer;
     auto comm = getOrCreatePairComm(peer);
-    state->healthComms.push_back(comm);
     const auto begin = i;
     while (i < ops.size() && ops[i].peer == peer)
       ++i;
@@ -2755,7 +2763,7 @@ c10::intrusive_ptr<Work> flagcxBackend::collectiveCoalesced(
   for (const auto i : c10::irange(packed.size())) {
     if (!packed[i].is_same(inputs[i])) {
       retained.markStaging();
-      copyTensorOnStream(packed[i], inputs[i], slot);
+      copyRetainedTensor(packed[i], inputs[i], slot);
     }
   }
   auto &send = packed.empty() ? inputs : packed;
@@ -2824,7 +2832,7 @@ flagcxBackend::allgather(std::vector<std::vector<at::Tensor>> &outputTensors,
           retained.contiguousBuffer(outputTensorsTmp[i], i == rank_ && alias));
     if (!buffers[rank_].is_same(inputTensor)) {
       retained.markStaging();
-      copyTensorOnStream(buffers[rank_], inputTensor, slot);
+      copyRetainedTensor(buffers[rank_], inputTensor, slot);
     }
     retained.markSubmitted();
     for (int i = 0; i < size_; ++i) {
@@ -3035,7 +3043,7 @@ flagcxBackend::alltoall(std::vector<at::Tensor> &outputTensors,
   {
     c10::StreamGuard guard(slot->torchStream());
     for (const auto j : c10::irange(inputTensors.size())) {
-      copyTensorOnStream(inputFlattened[j], inputTensors[j], slot);
+      copyRetainedTensor(inputFlattened[j], inputTensors[j], slot);
     }
   }
 
@@ -3330,7 +3338,7 @@ c10::intrusive_ptr<Work> flagcxBackend::reduce_scatter(
   {
     c10::StreamGuard guard(slot->torchStream());
     for (const auto j : c10::irange(inputTensorsTmp.size())) {
-      copyTensorOnStream(inputFlattened[j], inputTensorsTmp[j], slot);
+      copyRetainedTensor(inputFlattened[j], inputTensorsTmp[j], slot);
     }
   }
 
@@ -3475,7 +3483,7 @@ flagcxBackend::scatter(std::vector<at::Tensor> &outputTensors,
     retained.markStaging();
     c10::StreamGuard guard(slot->torchStream());
     for (const auto j : c10::irange(inputTensorsTmp.size())) {
-      copyTensorOnStream(inputFlattened[j], inputTensorsTmp[j], slot);
+      copyRetainedTensor(inputFlattened[j], inputTensorsTmp[j], slot);
     }
   }
 

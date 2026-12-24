@@ -106,6 +106,8 @@ outputs       E   shelf result Future (0=success, 1=timeout, 2=error)
 result Future F -> TensorList value + WeakStorage + Torch Future events FE
 ```
 
+Work and the tracker share an ExecutionState that owns its completion event E
+directly. The stream slot outlives E, even if Work outlives the PG.
 ExecutionState has three independent properties: whether submission has a
 recorded fence, the sticky logical result, and whether resource completion is
 known. Timeout/error never authorize resource release. The result Future F is
@@ -168,8 +170,10 @@ blocking caller wait: release this shelf after confirmed success
 caller PG entry:      drain remaining completed shelves
 ```
 
-All input, output and temporary DataPtrs are registered on the selected Torch
-stream before their uses. A post-copy belonging to a native collective group
+The batch registers input, output and temporary DataPtrs on the selected Torch
+stream before use. Packing and unpacking on that stream reuse the registrations
+of the original tensors and flat buffers. Future consumers register their own
+streams separately. A post-copy belonging to a native collective group
 is deferred until GroupEnd succeeds. Its tensors remain on the shared shelf.
 Heterogeneous DAG/C2C collectives, which reject native collective grouping,
 use the same logical batch with individual submits and one final fence.
@@ -183,6 +187,11 @@ submits each peer group on its own cached stream. After all groups close, the
 first peer's stream waits on the other participating streams before recording
 the aggregate Work and Future events. GroupEnd returning InProgress
 must resolve before a completion fence or result Future is published.
+
+If the Core lock times out before a later peer's GroupStart, shutdown joins
+only the streams of groups that closed successfully. It records a cleanup
+fence and verifies completion before releasing their shelf. It never replays
+GroupEnd or submits the remaining peers. Work keeps its original timeout.
 
 The plugin uses `flagcxGroupEnd` and `flagcxCommGetAsyncError`. A device
 group consumes its boundary even when submission is pending. The plugin polls
@@ -634,9 +643,12 @@ orders it after the producer. It allocates, registers and initializes the marker
 on the selected stream and flushes vendor software queues before submission.
 The shared TensorShelf retains the marker. Aggregate Work and Future fences
 follow successful GroupEnd and post-copies.
-The aggregate returns an empty TensorList, with the marker's WeakStorage
-providing Future event coverage. Barrier's host-wait flag propagates to the
-aggregate. A standalone barrier uses its own Work fence.
+Barrier Futures return an empty TensorList. A standalone barrier uses its
+marker to supply the device for the Future event. For an empty result the
+plugin pins a live storage through publication, using a temporary byte tensor
+only when no supplied or retained storage survives an earlier wait.
+Barrier's host-wait flag propagates to the aggregate. A standalone barrier
+uses its own Work fence.
 In graph-input mode, c10d can register the Work on a temporary dispatch
 tensor despite the empty result. The backend keeps a weak reference so
 shutdown can unregister a terminal Work even if the caller never waited.
