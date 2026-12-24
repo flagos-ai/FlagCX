@@ -24,6 +24,7 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
             os.environ,
             {
                 "FLAGCX_TORCH_BACKEND": "vendor",
+                "CUDA_PATH": "",
                 "CUDA_HOME": "/opt/cuda",
                 "NEUWARE_HOME": "/opt/neuware",
                 "CMAKE_TANG_TOOLKIT_DIR": "/opt/tangrt",
@@ -214,7 +215,7 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
         finally:
             sys.argv[:] = original_argv
 
-    def test_flagos_paths_require_both_runtime_files(self):
+    def test_flagos_paths_report_missing_header(self):
         with self.assertRaisesRegex(RuntimeError, "requires flagos.h"):
             with mock.patch.dict(
                 os.environ,
@@ -225,6 +226,27 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
                     "ASCEND_HOME_PATH": "/opt/ascend",
                 },
                 clear=False,
+            ), mock.patch.object(
+                build_config.os.path, "isfile", return_value=False
+            ):
+                build_config.get_device_config(build_config.ADAPTOR_MAP["ascend"])
+
+    def test_flagos_paths_report_missing_library(self):
+        def runtime_file_exists(path):
+            return path == "/opt/flagos/include/flagos.h"
+
+        with self.assertRaisesRegex(RuntimeError, "requires libflagos.so"):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FLAGCX_TORCH_BACKEND": "flagos",
+                    "FLAGOS_INCLUDE_DIR": "/opt/flagos/include",
+                    "FLAGOS_LIBRARY_DIR": "/opt/flagos/lib",
+                    "ASCEND_HOME_PATH": "/opt/ascend",
+                },
+                clear=False,
+            ), mock.patch.object(
+                build_config.os.path, "isfile", side_effect=runtime_file_exists
             ):
                 build_config.get_device_config(build_config.ADAPTOR_MAP["ascend"])
 

@@ -88,14 +88,35 @@ class DefaultLibraryDiscoveryTest(unittest.TestCase):
             "/opt/flagcx/build/lib/libflagcx.so",
             "/opt/flagcx/lib/libflagcx.so.0",
         ]
-        for expected_path in candidates:
+        with mock.patch.dict(os.environ, {"FLAGCX_PATH": "/opt/flagcx"}), \
+                mock.patch(
+                    "os.path.isfile", side_effect=lambda path: path in candidates
+                ), \
+                mock.patch.object(ctypes.util, "find_library") as find_library:
+            self.assertEqual(FLAGCXLibrary._find_default_library(), candidates[0])
+            find_library.assert_not_called()
+
+        for index, expected_path in enumerate(candidates[1:], start=1):
+            available_paths = set(candidates[index:])
             with self.subTest(expected_path=expected_path), \
                     mock.patch.dict(os.environ, {"FLAGCX_PATH": "/opt/flagcx"}), \
                     mock.patch("os.path.isfile",
-                               side_effect=lambda path: path == expected_path), \
+                               side_effect=lambda path: path in available_paths), \
                     mock.patch.object(ctypes.util, "find_library") as find_library:
                 self.assertEqual(FLAGCXLibrary._find_default_library(), expected_path)
                 find_library.assert_not_called()
+
+    def test_package_library_is_checked_before_system_lookup(self):
+        package_library = os.path.join(
+            os.path.dirname(os.path.abspath(api.__file__)), "lib", "libflagcx.so"
+        )
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch(
+                    "os.path.isfile", side_effect=lambda path: path == package_library
+                ), \
+                mock.patch.object(ctypes.util, "find_library") as find_library:
+            self.assertEqual(FLAGCXLibrary._find_default_library(), package_library)
+            find_library.assert_not_called()
 
     def test_system_library_lookup_is_used_after_package_paths(self):
         with mock.patch.dict(os.environ, {}, clear=True), \
