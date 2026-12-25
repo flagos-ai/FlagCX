@@ -3,7 +3,6 @@
  ************************************************************************/
 
 #include "c2c_algo.h"
-#include "p2p_trace.h"
 #include "runner.h"
 #include "runner_result.h"
 
@@ -299,13 +298,8 @@ flagcxResult_t hybridRunnerGroupStart() {
 }
 
 flagcxResult_t hybridRunnerGroupEnd() {
-  flagcxP2PTrace("HybridRunner device CCL GroupEnd begin");
   flagcxResult_t result = cclAdaptors[flagcxCCLAdaptorDevice]->groupEnd();
-  flagcxP2PTrace("HybridRunner device CCL GroupEnd end", -1, result);
-  flagcxP2PTrace("HybridRunner Hetero GroupEnd begin");
-  const auto hetero = flagcxHeteroGroupEnd();
-  flagcxP2PTrace("HybridRunner Hetero GroupEnd end", -1, hetero);
-  flagcxRunnerRecordFirstError(hetero, &result);
+  flagcxRunnerRecordFirstError(flagcxHeteroGroupEnd(), &result);
   return result;
 }
 

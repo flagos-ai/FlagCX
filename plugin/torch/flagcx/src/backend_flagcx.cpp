@@ -5,14 +5,13 @@
  ************************************************************************/
 #include "backend_flagcx.hpp"
 #include "group_runner.h"
-#include "p2p_trace.h"
 #include "utils_flagcx.hpp"
+#include <ATen/Parallel.h>
 #include <ATen/core/grad_mode.h>
 #include <algorithm>
 #include <c10/util/ScopeExit.h>
 #include <c10/util/SmallVector.h>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -595,8 +594,7 @@ queryFlagcxHealth(const std::shared_ptr<flagcxExecutionState> &state,
 void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
                      const std::shared_ptr<flagcxWorkCompletion> &lifetime,
                      std::chrono::steady_clock::time_point callerDeadline =
-                         std::chrono::steady_clock::time_point::max(),
-                     const char **traceHealth = nullptr) {
+                         std::chrono::steady_clock::time_point::max()) {
   const auto observed = state->snapshot();
   if (observed.result != flagcxExecutionResult::Pending ||
       (!observed.deviceComplete && !state->submitted))
@@ -635,12 +633,6 @@ void pollFlagcxState(const std::shared_ptr<flagcxExecutionState> &state,
       state->noteReadyFence();
     auto health = queryFlagcxHealth(state, lifetime);
     queryDevice.reset();
-    if (traceHealth) {
-      // Ready can include transports without native async error queries.
-      *traceHealth = health == CommHealth::Pending    ? "pending"
-                     : health == CommHealth::Deferred ? "deferred"
-                                                      : "no-error-reported";
-    }
     const bool canComplete = health == CommHealth::Ready && !predecessorPending;
     // A predecessor gates success. An explicit InProgress still subjects
     // this prefix to its own deadline, even after its device fence is ready.
@@ -821,12 +813,74 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   state_->rethrow();
   return true;
 }
+namespace {
+using OutputFuture = c10::intrusive_ptr<c10::ivalue::Future>;
+
+void failOutputFuture(const OutputFuture &future,
+                      std::exception_ptr error) noexcept {
+  try {
+    if (!future->completed())
+      future->setError(std::move(error));
+  } catch (...) {
+    // An inline callback can throw after the Future is already terminal.
+  }
+}
+
+} // namespace
+
+void flagcxExecutionState::P2POutput::publish(
+    c10::Stream submission, flagcxExecutionResult result,
+    std::exception_ptr error) noexcept {
+  try {
+    c10::DeviceGuard device(submission.device());
+    if (error) {
+      failOutputFuture(future, error);
+      return;
+    }
+    TORCH_CHECK(result == flagcxExecutionResult::Success,
+                "FlagCX P2P batch failed");
+    // The original fence has completed. Recording the Future event at the
+    // submission stream's new tail could include a later unmatched receive.
+    auto stream = flagcxTorchRuntime::pool(submission.device());
+    if (stream == submission)
+      stream = flagcxTorchRuntime::pool(submission.device());
+    TORCH_CHECK(stream != submission,
+                "FlagCX P2P Future needs a distinct Torch pool stream");
+    c10::StreamGuard guard(stream);
+    flagcxTorchRuntime::flush(stream.device());
+    future->markCompleted(std::move(value), std::move(storages));
+  } catch (...) {
+    failOutputFuture(future, error ? error : std::current_exception());
+  }
+}
+
+void flagcxExecutionState::P2POutput::dispatch(
+    c10::Stream submission, flagcxExecutionResult result,
+    std::exception_ptr error) noexcept {
+  // markCompleted and setError execute user callbacks on the publishing
+  // thread. Keep them off the watchdog, including during shutdown.
+  auto target = future;
+  try {
+    at::launch(
+        [output = std::move(*this), submission, result, error]() mutable {
+          output.publish(submission, result, error);
+        });
+  } catch (...) {
+    failOutputFuture(target, error ? error : std::current_exception());
+  }
+}
+
 c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
   if (submitPrefix_) {
     ensureGroupedResultPublished();
-    state_->rethrow();
+    if (!deferredOutput_)
+      state_->rethrow();
   }
   TORCH_CHECK(future_, "Future is available only after the batch is submitted");
+  if (deferredOutput_) {
+    std::call_once(deferredOutput_->subscribed,
+                   [&] { state_->subscribe(deferredOutput_->output); });
+  }
   return future_;
 }
 
@@ -1751,10 +1805,8 @@ void flagcxBackend::closeNativeGroup(
     }
     flagcxGroupClose close(comm, deadline);
     for (;;) {
-      flagcxP2PTrace("flagcxGroupEnd begin");
       auto result = close.attempt();
       core.unlock();
-      flagcxP2PTrace("flagcxGroupEnd end", -1, result);
       if (close.detached()) {
         shutdownState_->detachGroup();
         if (close.timedOut() && failure == flagcxSuccess)
@@ -1919,42 +1971,6 @@ void flagcxBackend::WatchdogState::releaseBeforeBarrier(
   }
 }
 
-// Only the watchdog writes the trace counters, outside the queue and Core
-// locks. Reuse its poll, including when Python has already entered y.cpu().
-void flagcxBackend::inflightTensorBatch::tracePoll(
-    const char *health) noexcept {
-  const auto observed = state->snapshot();
-  const auto now = std::chrono::steady_clock::now();
-  if (observed.result == flagcxExecutionResult::Pending && now < nextTrace &&
-      observed.fenceReady == tracedReady && lastHealth &&
-      std::strcmp(lastHealth, health) == 0)
-    return;
-  const char *status = "pending";
-  switch (observed.result) {
-    case flagcxExecutionResult::Success:
-      status = "success";
-      break;
-    case flagcxExecutionResult::Timeout:
-      status = "timeout";
-      break;
-    case flagcxExecutionResult::Error:
-      status = "error";
-      break;
-    case flagcxExecutionResult::Pending:
-      break;
-  }
-  std::fprintf(stderr,
-               "[P2P rank=%d mode=%c] watchdog event=%s health=%s Work=%s\n",
-               traceRank, traceMode, observed.fenceReady ? "ready" : "pending",
-               health, status);
-  std::fflush(stderr);
-  lastHealth = health;
-  tracedReady = observed.fenceReady;
-  nextTrace = now + std::chrono::seconds(30);
-  if (observed.result != flagcxExecutionResult::Pending)
-    traceMode = 0;
-}
-
 void flagcxBackend::WatchdogState::run(
     std::shared_ptr<flagcxWorkCompletion> lifetime,
     c10::Device device) noexcept {
@@ -1992,11 +2008,7 @@ void flagcxBackend::WatchdogState::run(
     for (auto remaining = batches.size(); remaining > 0; --remaining) {
       auto state = it->state;
       lock.unlock();
-      const char *health = "not-observed";
-      pollFlagcxState(state, lifetime, FlagcxDeadline::max(),
-                      it->traceMode ? &health : nullptr);
-      if (it->traceMode)
-        it->tracePoll(health);
+      pollFlagcxState(state, lifetime);
       lock.lock();
       const auto observed = state->snapshot();
       if (observed.completionUncertain) {
@@ -2069,6 +2081,10 @@ c10::intrusive_ptr<flagcxWork>
 flagcxBackend::makeWork(OpType type, inflightTensorIter batch) {
   auto state = batch->state;
   auto work = c10::make_intrusive<flagcxWork>(type, state, workCompletion_);
+  // A default-stream host read can stall heterogeneous P2P progress.
+  // Wait for this batch's fence on consumption, never during submission.
+  if (isHeterogeneousP2PBatch())
+    work->blockingWait_ = true;
   state->isBarrier |= type == OpType::BARRIER;
   work->isBarrierOp_ = state->isBarrier;
   if (work->isBarrierOp_) {
@@ -2090,14 +2106,7 @@ void flagcxBackend::finishTensorBatch(inflightTensorIter batch, bool force) {
     return;
   auto state = batch->state;
   try {
-    if (batchKind_ == BatchKind::P2P) {
-      batch->traceMode = flagcxP2PTraceMode();
-      batch->traceRank = rank_;
-      flagcxP2PTrace("completion event record begin");
-    }
     state->event.record(state->slot);
-    if (batchKind_ == BatchKind::P2P)
-      flagcxP2PTrace("completion event recorded");
     state->submitted = true;
     std::lock_guard<std::mutex> lock(watchdog_->mutex);
     if (watchdog_->startupError)
@@ -2272,11 +2281,20 @@ void flagcxBackend::publishWorkFuture(
   }
   auto state = work->state_;
   work->outputs_ = outputs;
-  c10::StreamGuard guard(state->slot->torchStream());
   TORCH_CHECK(state->submitted,
               "Cannot publish a Future before final submission");
   for (const auto &tensor : outputs)
     storages.push_back(tensor.storage().getWeakStorageImpl());
+  work->future_ = c10::make_intrusive<c10::ivalue::Future>(
+      c10::ListType::create(c10::TensorType::get()),
+      std::vector<c10::Device>{state->slot->device()});
+  if (isHeterogeneousP2PBatch()) {
+    work->deferredOutput_ = std::make_unique<flagcxWork::DeferredOutput>();
+    work->deferredOutput_->output = {work->future_, c10::IValue(outputs),
+                                     std::move(storages)};
+    return;
+  }
+  c10::StreamGuard guard(state->slot->torchStream());
   // Future derives the event device from live storages. A child wait can
   // release even the last temporary (e.g. a grouped barrier marker). Pin one
   // live storage through markCompleted or supply a carrier for an empty result.
@@ -2301,9 +2319,6 @@ void flagcxBackend::publishWorkFuture(
       storages.push_back(eventStorage.getWeakStorageImpl());
     }
   }
-  work->future_ = c10::make_intrusive<c10::ivalue::Future>(
-      c10::ListType::create(c10::TensorType::get()),
-      std::vector<c10::Device>{state->slot->device()});
   flagcxTorchRuntime::flush(state->slot->device());
   work->future_->markCompleted(c10::IValue(outputs), std::move(storages));
   if (work->future_->hasError())
@@ -2317,12 +2332,6 @@ void flagcxBackend::checkCoalescingOwner() const {
 }
 void flagcxBackend::resetCoalescing(bool fenceAcceptedPrefix,
                                     FlagcxDeadline deadline) noexcept {
-  // Mode D can fail between native GroupStart and the Python end call.
-  // Hand the open world group and its shelf to the existing rollback path.
-  if (batchKind_ == BatchKind::P2P && nativeGroupOwner == this) {
-    collectiveGroupOpen_ = true;
-    collectiveBatch_ = std::exchange(p2pBatch_, std::nullopt);
-  }
   c10::OptionalDeviceGuard rollbackDevice;
   if (collectiveGroupOpen_) {
     try {
@@ -2451,23 +2460,6 @@ void flagcxBackend::startCoalescing() {
   coalescingOwner_ = std::this_thread::get_id();
   coalescingActive_ = true;
   batchKind_ = BatchKind::None;
-  // Diagnostic D reproduces main's heterogeneous submission timing only.
-  // Keep the current streams, shelf, completion event and aggregate Future.
-  if (flagcxP2PTraceMode() == 'D') {
-    try {
-      TORCH_CHECK(!usePairComm_ && comm_ && !flagcxGroupIsOpen(),
-                  "P2P diagnostic D requires an ungrouped hetero communicator");
-      c10::OptionalDeviceGuard device(boundDevice_);
-      flagcxP2PTrace("GroupStart begin");
-      threadRegions.startGroup(comm_);
-      nativeGroupOwner = this;
-      batchKind_ = BatchKind::P2P;
-      flagcxP2PTrace("GroupStart end");
-    } catch (...) {
-      resetCoalescing();
-      throw;
-    }
-  }
 }
 static void checkP2PGroup() {
   TORCH_CHECK(!flagcxGroupIsOpen(),
@@ -2526,18 +2518,11 @@ void flagcxBackend::copyAfterCollective(
     copyRetainedTensor(dst, src, slot);
   }
 }
-// Normally only the owner closing the logical batch submits its saved views.
+// Never leave an open native P2P group across calls into Python. Only the
+// owner closing the logical batch may submit its saved tensor views.
 void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
                                    FlagcxDeadline deadline) {
   checkSubmissionHealthy();
-  if (nativeGroupOwner == this) {
-    // D submitted each child inline. The close protocol owns any retry.
-    nativeGroupOwner = nullptr;
-    flagcxP2PTrace("GroupEnd begin");
-    closeNativeGroup(comm_, batch->state, true, deadline);
-    flagcxP2PTrace("GroupEnd end");
-    return;
-  }
   // The caller may have opened an external group after queuing the last peer.
   checkP2PGroup();
   auto ops = std::move(pendingP2POps_);
@@ -2559,16 +2544,12 @@ void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
     }
     if (usePairComm_)
       state->healthComms.push_back(comm);
-    flagcxP2PTrace("GroupStart begin");
     flagcxNativeGroup group(*this, comm, state, deadline);
     core.unlock();
-    flagcxP2PTrace("GroupStart end");
     state->submissionStarted = true;
     for (size_t i = begin; i < end; ++i)
       ops[i].submit(comm);
-    flagcxP2PTrace("GroupEnd begin");
     group.close();
-    flagcxP2PTrace("GroupEnd end");
   };
   if (!usePairComm_) {
     // The world communicator must see sends and receives in caller order.
@@ -2630,7 +2611,7 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     }
     return std::move(lastPrefix_);
   }
-  if (batchKind_ == BatchKind::P2P && !p2pBatch_)
+  if (batchKind_ == BatchKind::P2P && pendingP2POps_.empty())
     return nullptr;
   c10::OptionalDeviceGuard operationDeviceGuard(boundDevice_);
   c10::intrusive_ptr<flagcxWork> work;
@@ -2660,9 +2641,7 @@ flagcxBackend::endCoalescingUntil(FlagcxDeadline deadline,
     auto batch = *p2pBatch_;
     work = makeWork(OpType::COALESCED, batch);
     try {
-      flagcxP2PTrace("submitP2PBatch begin");
       submitP2PBatch(batch, deadline);
-      flagcxP2PTrace("submitP2PBatch end");
     } catch (const FlagcxSubmissionTimeout &) {
       // Before the first native submit no storage is in flight. After that
       // point the close protocol owns any retry and the shelf must survive.
@@ -3540,10 +3519,7 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
   TORCH_CHECK(!requiresStaging(tensor),
               "FlagCX P2P requires contiguous tensors without lazy view bits");
   validateDevice(tensor.device());
-  const bool inlineP2P =
-      batchKind_ == BatchKind::P2P && nativeGroupOwner == this;
-  if (!inlineP2P)
-    checkP2PGroup();
+  checkP2PGroup();
   c10::OptionalDeviceGuard operationDeviceGuard(tensor.device());
   auto flagcxDataType = getFlagcxDataType(tensor.scalar_type());
   if (usePairComm_) {
@@ -3572,16 +3548,13 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
 #endif
 
   auto submit = [ptr = tensor.data_ptr(), count = tensor.numel(),
-                 flagcxDataType, slot, type,
-                 peer](flagcxComm_t comm, int rank) {
-    flagcxP2PTrace(type == OpType::SEND ? "Send begin" : "Recv begin", peer);
+                 flagcxDataType, slot, type](flagcxComm_t comm, int rank) {
     C10D_FLAGCX_CHECK(type == OpType::SEND
                           ? flagcxSend(ptr, count, flagcxDataType, rank, comm,
                                        slot->wrapped())
                           : flagcxRecv(ptr, count, flagcxDataType, rank, comm,
                                        slot->wrapped()),
                       std::nullopt);
-    flagcxP2PTrace(type == OpType::SEND ? "Send end" : "Recv end", peer);
   };
   const int commPeer = usePairComm_ ? static_cast<int>(rank_ < peer) : peer;
   auto makeP2PWork = [&](inflightTensorIter batch) {
@@ -3601,14 +3574,9 @@ flagcxBackend::submitP2P(std::vector<at::Tensor> &tensors, int peer,
     // All children share the batch fence and stay unpublished until GroupEnd.
     auto child = makeP2PWork(batch);
     batch->state->shelf->stash(tensor);
-    if (inlineP2P) {
-      batch->state->submissionStarted = true;
-      submit(comm_, commPeer);
-    } else {
-      pendingP2POps_.push_back({peer, [commPeer, submit](flagcxComm_t comm) {
-                                  submit(comm, commPeer);
-                                }});
-    }
+    pendingP2POps_.push_back({peer, [commPeer, submit](flagcxComm_t comm) {
+                                submit(comm, commPeer);
+                              }});
     publishWorkFuture(child, tensors);
     return child;
   }
