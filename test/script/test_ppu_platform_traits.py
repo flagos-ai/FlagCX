@@ -626,16 +626,15 @@ int main() { checkRetry<uint32_t>(); checkRetry<uint64_t>(); }
     def test_traits_probe_is_built_by_ppu_ci(self):
         result = subprocess.run(
             ["make", "-n", "-B", "-C", str(ROOT / "test/kernel/ppu"),
-             "device_traits", "USE_PPU=1", "COMPILE_KERNEL=1"],
+             "device_api_traits_run", "USE_PPU=1", "COMPILE_KERNEL=1"],
             text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("device_api_traits.cu", result.stdout)
         self.assertIn("-DUSE_PPU_ADAPTOR", result.stdout)
         self.assertIn("/bin/test_device_api_traits", result.stdout)
-        script = (ROOT / ".github/scripts/set_env/ppu.sh").read_text()
-        self.assertIn('"$PROJECT_ROOT/test/kernel/ppu"', script)
-        self.assertIn('device_traits "${args[@]}"', script)
+        for case in ("--atomic", "TEST_WIDTH", "--reject-broadcast trap", "for op in broadcast reduce"):
+            self.assertIn(case, result.stdout)
 
 
 class PpuKernelBuildRegressionTest(unittest.TestCase):

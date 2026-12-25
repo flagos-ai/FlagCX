@@ -1041,7 +1041,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         )
         self.assertIn('"$SUITE" == device_api_traits', unit_runner)
         self.assertIn('"$PROJECT_ROOT/test/kernel/nvidia"', unit_runner)
-        self.assertIn('          device_api_traits_gpu_ci "${args[@]}"', unit_runner)
+        self.assertIn("traits_target=device_api_traits_gpu_ci", unit_runner)
         self.assertIn("device_api_traits: device_api_traits_build", kernel_makefile)
         self.assertIn("device_api_traits_build: $(BINDIR)/test_device_api_traits", kernel_makefile)
         self.assertIn("@$(BINDIR)/test_device_api_traits", kernel_makefile)
@@ -1192,6 +1192,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1286,6 +1287,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",

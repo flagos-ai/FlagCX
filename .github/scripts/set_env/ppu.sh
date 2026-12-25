@@ -82,14 +82,17 @@ flagcx_ci_configure_suite() {
     device_api_host)
       export FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-2}
       ;;
-    device_api|device_api_unified_ir)
+    device_api|device_api_unified_ir|device_api_traits)
       FLAGCX_CI_DEVICE_API_BACKEND=default
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"
+      if [[ "$suite" == device_api_traits ]]; then
+        return 0
+      fi
       # BAREX has no remote signal atomic for Device API inter tests yet.
       # Keep the normal intra runs; forced-Net intra also needs that atomic.
       FLAGCX_CI_DEVICE_API_INTRA_ONLY=1
-      export CUDA_VISIBLE_DEVICES="$FLAGCX_CI_PPU_FOUR_GPU_DEVICES"
       FLAGCX_CI_DEVICE_API_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
       FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES)
       ;;
@@ -128,10 +131,7 @@ flagcx_ci_run_suite_override() {
   if [[ "$suite" == device_api ]]; then
     FLAGCX_CI_TEST_LABEL="PPU native/Torch stream interoperability" \
       "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/ppu" \
-        stream_compat "${args[@]}"
-    FLAGCX_CI_TEST_LABEL="PPU SDK platform traits" \
-      "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/ppu" \
-        device_traits "${args[@]}"
+        stream_compat "${args[@]}" || return $?
   fi
 
   if [[ "$suite" == "runner" ]]; then

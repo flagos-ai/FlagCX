@@ -337,17 +337,23 @@ void runIrTests(flagcxDevComm &dc, flagcxDevMem send, flagcxDevMem recv) {
   prepare();
   stage = "kernelNetWaitSignalFlushS";
   std::memset(results, 0, sizeof(results));
-  run([&] { kernelNetWaitSignalFlushS(comm, results[simRank], 1000); });
-  for (auto &r : results)
+  // Start the last CTA after CTA 0 completes on the same rank. All ranks
+  // can still enter CTA 0's world barrier without waiting for the last CTA.
+  Channel stagger[ranks];
+  run([&] {
+    if (simCta == ctas - 1)
+      stagger[simRank].sync(2);
+    kernelNetWaitSignalFlushS(comm, results[simRank], 0);
+    if (simCta == 0)
+      stagger[simRank].sync(2);
+  });
+  for (auto &r : results) {
     for (int b = 0; b < ctas; ++b)
       assert(r[kFlagcxTestWaitResultWords * b] == 0 &&
              r[kFlagcxTestWaitResultWords * b + 1] == 6 &&
              r[kFlagcxTestWaitResultWords * b + 2] == 1);
-  bool observed = false;
-  for (auto &r : results)
-    for (int b = 0; b < ctas; ++b)
-      observed |= r[kFlagcxTestWaitResultWords * b + 3] != 0;
-  assert(observed);
+    assert(r[kFlagcxTestWaitResultWords * (ctas - 1) + 3] != 0);
+  }
   prepare();
   stage = "kernelNetOneSidedAlltoAllS";
   run([&] { kernelNetOneSidedAlltoAllS(comm, src, dst, words, 100); });

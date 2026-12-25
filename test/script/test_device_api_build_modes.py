@@ -26,6 +26,7 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["BUILD_MODE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "kernel": os.getenv("COMPILE_KERNEL"),
+                          "timeout": os.getenv("FLAGCX_CI_TEST_TIMEOUT"),
                           "gtest": os.getenv("FLAGCX_CI_REQUIRE_GTEST_PASS"),
                           "diagnostics": os.getenv("FLAGCX_CI_TEST_DIAGNOSTICS_AFTER")}) + "\n")
 if os.getenv("FAIL_MAKE_TARGET") in args:
@@ -315,7 +316,7 @@ FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=0 COMPILE_KERNEL=0)
             if platform == "enflame":  # Device SDK coverage belongs to a later PR.
                 continue
             suites = ["device_api", "device_api_unified_ir"]
-            if platform == "cuda":
+            if platform in ("cuda", "ppu", "ascend"):
                 suites.append("device_api_traits")
             if platform == "hygon":
                 suites += ["device_api_shmem", "device_api_unified_ir_shmem"]
@@ -331,7 +332,8 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
 ''', "bash", str(self.platform(platform)), suite],
                         env=self.env, text=True, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    shmem = platform in ("ascend", "kunlunxin") or suite.endswith("_shmem")
+                    shmem = (suite.endswith("_shmem") or
+                             (suite != "device_api_traits" and platform in ("ascend", "kunlunxin")))
                     backend = "shmem" if shmem else "default"
                     self.assertIn(f"backend:{backend}", result.stdout.splitlines())
                     for stage in ("project", "test"):
@@ -340,6 +342,68 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
                         self.assertIn("COMPILE_KERNEL=1", args)
                         self.assertNotIn("COMPILE_KERNEL=0", args)
                         self.assertFalse(any(a.startswith("DEVICE_API_BACKEND") for a in args))
+
+    def test_traits_suite_builds_and_runs_selected_platform(self):
+        for platform, directory, target in (
+            ("cuda", "nvidia", "device_api_traits_gpu_ci"),
+            ("ppu", "ppu", "device_api_traits_run"),
+            ("ascend", "ascend", "device_api_traits_run"),
+        ):
+            script = self.platform(platform, "FLAGCX_CI_ASCEND_SHMEM_READY=0")
+            for fail in ("", "device_api_traits_build", target):
+                with self.subTest(platform=platform, fail=fail):
+                    self.log.unlink(missing_ok=True)
+                    result = self.run_script("run_unit_test.sh", script, "device_api_traits",
+                                             FAIL_MAKE_TARGET=fail)
+                    self.assertEqual(result.returncode == 0, not fail, result.stdout + result.stderr)
+                    calls = [r["args"] for r in self.records()]
+                    expected = ["device_api_traits_build"]
+                    if fail != expected[0]:
+                        expected.append(target)
+                    self.assertEqual(len(calls), 1 + len(expected), calls)
+                    for args in calls:
+                        self.assertIn("COMPILE_KERNEL=1", args)
+                        self.assertIn("DEVICE_API_BACKEND=default", args)
+                    for args, goal in zip(calls[1:], expected):
+                        self.assertEqual(args[:3],
+                                         ["-C", str(self.root / "test/kernel" / directory), goal])
+
+    def test_cuda_device_api_mpi_build_timeout(self):
+        for suite in ("device_api", "device_api_unified_ir"):
+            with self.subTest(suite=suite):
+                self.log.unlink(missing_ok=True)
+                # Stop after recording the test build, before launching MPI.
+                result = self.run_script("run_unit_test.sh", self.platform("cuda"),
+                                         suite, FAIL_MAKE_TARGET="mpi")
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertEqual([r["timeout"] for r in self.records()], ["15m", "10m"])
+
+    def test_cuda_build_test_timeout_precedence_and_scope(self):
+        common = {"FLAGCX_CI_BUILD_TEST_TIMEOUT": "675s"}
+        cuda = {"FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT": "725s"}
+        for platform, overrides, expected in (
+            ("cuda", {}, "10m"),
+            ("cuda", common, "675s"),
+            ("cuda", {**common, **cuda}, "725s"),
+            ("ppu", cuda, "10m"),
+            ("ascend", {**common, **cuda}, "675s"),
+        ):
+            with self.subTest(platform=platform, overrides=overrides):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script("run_unit_test.sh", self.platform(platform),
+                                         "device_api_traits", **overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # Project build, traits build, traits execution.
+                self.assertEqual([r["timeout"] for r in self.records()],
+                                 ["15m", expected, expected])
+
+    def test_unknown_traits_platform_fails_before_build(self):
+        script = self.platform("cuda")
+        unknown = script.rename(script.with_name("unknown.sh"))
+        result = self.run_script("run_unit_test.sh", unknown, "device_api_traits")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Unsupported traits platform: unknown", result.stderr)
+        self.assertFalse(self.log.exists())
 
     def test_device_backend_overrides_inherited_makeflags_and_matches_mpi(self):
         # Use real Make in both directories, including a recursive kernel build.

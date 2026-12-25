@@ -12,6 +12,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class PpuCiRegressionTest(unittest.TestCase):
+    def test_device_api_override_only_runs_stream_compat(self):
+        for status in (0, 7):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ['bash', '-u', '-c', """
+source "$1"
+PROJECT_ROOT=/project
+TEST_RUNNER=record
+record() { echo "$*"; return "$PROBE_STATUS"; }
+flagcx_ci_run_suite_override device_api /suite USE_PPU=1
+""", "bash", str(REPO_ROOT / ".github/scripts/set_env/ppu.sh")],
+                    env={**os.environ, "BASH_ENV": "", "PROBE_STATUS": str(status)},
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["make -C /project/test/kernel/ppu stream_compat USE_PPU=1"])
+
     def test_sdk_and_pccl_paths_support_both_layouts_and_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

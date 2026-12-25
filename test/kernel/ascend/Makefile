@@ -44,11 +44,41 @@ endif
 device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 
-# The IPC and SHMEM passes share filenames. Each object can be requested
-# independently, so compare it against its own last successful build.
+# The probe has its own host entry point. Keep it out of the MPI test objects.
+ifneq ($(filter device_api_traits% %/test_device_api_traits,$(MAKECMDGOALS)),)
+ifneq ($(DEVICE_API_BACKEND),default)
+$(error Ascend traits tests require DEVICE_API_BACKEND=default)
+endif
+endif
+
+.PHONY: device_api_traits_build device_api_traits_run
+device_api_traits_build: $(BINDIR)/test_device_api_traits
+device_api_traits_run: $(BINDIR)/test_device_api_traits
+	$<
+
 ASCEND_CONFIG := $(DEVICE_COMPILER) $(ASCEND_TEST_FLAGS) $(ALL_INCLUDES) \
 	-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
-ASCEND_CHANGED := $(call test_config_changed,$(ASCEND_OBJECTS),$(ASCEND_CONFIG))
+TRAITS_OBJ := $(OBJDIR)/device_api_traits.o
+# A rapid SoC switch can give the rebuilt object and old binary the same mtime.
+TRAITS_CONFIG := $(ASCEND_CONFIG) $(CXX) $(CXXFLAGS) $(DEVICE_LINK)
+TRAITS_HEADERS := $(wildcard $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/*.h) \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_utils.h \
+    $(PROJECT_ROOT)/flagcx/core/include/mem_alloc_provenance.h \
+    $(PROJECT_ROOT)/flagcx/service/include/shmutils.h \
+    $(wildcard $(PROJECT_ROOT)/flagcx/include/flagcx*.h)
+ifneq ($(call test_config_changed,$(BINDIR)/test_device_api_traits,$(TRAITS_CONFIG)),)
+$(BINDIR)/test_device_api_traits: ascend_config_force
+endif
+$(TRAITS_OBJ): $(TRAITS_HEADERS)
+$(BINDIR)/test_device_api_traits: $(TRAITS_OBJ) $(MAKEFILE_LIST)
+	@mkdir -p $(BINDIR)
+	@rm -f $@.config
+	@$(CXX) $(CXXFLAGS) $< -o $@ $(DEVICE_LINK)
+	@$(call test_config_save,$(TRAITS_CONFIG))
+
+# The IPC and SHMEM passes share filenames. Each object can be requested
+# independently, so compare it against its own last successful build.
+ASCEND_CHANGED := $(call test_config_changed,$(ASCEND_OBJECTS) $(TRAITS_OBJ),$(ASCEND_CONFIG))
 .PHONY: ascend_config_force
 ifneq ($(ASCEND_CHANGED),)
 $(ASCEND_CHANGED): ascend_config_force
@@ -64,7 +94,7 @@ ifeq ($(DEVICE_API_BACKEND),shmem)
 $(OBJDIR)/device_ir.o: $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
 endif
 
-$(ASCEND_OBJECTS): $(OBJDIR)/%.o: %.asc Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/ascend.mk
+$(ASCEND_OBJECTS) $(TRAITS_OBJ): $(OBJDIR)/%.o: %.asc Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/ascend.mk
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $< (Ascend/CANN)"
 	@rm -f $@.config
