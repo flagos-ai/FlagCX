@@ -59,16 +59,17 @@ paths; see the [CI guide](./.github/CI.md) for labels and manual test commands.
 ### P2P engine selection
 
 The default build selects the shared P2P engine with control protocol v5.
-Both endpoints must use the same engine and transport. Upgrade them together
-and reconnect. To connect to a legacy v3 endpoint, build both the library and
-its tests with `USE_SHARED_P2P_ENGINE=0`. For example, add that assignment to
-your platform's `make` commands. Set it to `1` to return to the shared engine.
+Use the same shared engine version and transport on both endpoints. Upgrade
+both peers together and reconnect. The handshake requires support for MR IDs
+in embedded descriptors. IBRC also requires both peers to advertise their
+port and QP configuration. To use legacy v3, build both the library and its
+tests with `USE_SHARED_P2P_ENGINE=0` on both endpoints. Set it to `1` to
+return to the shared engine.
 
-The shared engine uses IBRC by default. Updated v5 peers negotiate the smaller
-QP count per port and use the first port on both sides when merged port
-counts differ. Keep the same data splitting mode on both peers. Earlier v5
-peers without this capability require matching QP geometry. When PCI topology
-is available, the selected NIC must be usable for both registration and
+The shared engine uses IBRC by default. Peers negotiate the smaller QP count
+per port and use the first port on both sides when merged port counts differ.
+Keep the same data splitting mode on both peers. When PCI topology is
+available, the selected NIC must be usable for both registration and
 connection setup.
 
 On Linux, shared IBRC workers automatically use the intersection of their

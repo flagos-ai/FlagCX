@@ -57,9 +57,7 @@ typedef uint64_t FlagcxP2pMr;
 /*  Exchange the full descriptor to preserve registration identity.   */
 /*  Peer registration tables are cached. Stop all initiators before  */
 /*  deregistration and discard their old descriptors before reuse.   */
-/*  Early shared v5 peers omitted the ID for embedded keys. Such     */
-/*  descriptors require a unique matching remote segment and cannot  */
-/*  distinguish registrations that reuse the same address and keys.  */
+/*  Shared Embedded and Cached descriptors require a nonzero MR ID.  */
 /*  With nmsgs, rid and idx all zero, shared IBRC uses the first      */
 /*  port's rkey and QP 0. This legacy encoding cannot distinguish     */
 /*  registrations that reuse the same address and key.                */
@@ -619,6 +617,9 @@ int flagcxP2pEngineUpdateIpcInfo(char *ipcBuf, uintptr_t addr,
 /*  Global runtime configuration                                      */
 /* ================================================================== */
 
+/* Shared keeps the public layout but ignores the Legacy-only settings
+   shardCount, sharedCqDepth, batchPollSize, maxSge, maxInline, notifMaxPeers
+   and enableDestDeviceAffinity. These fields retain their defaults. */
 struct FlagcxP2pGlobalConfig {
   /* Worker pool / QP topology */
   int qpsPerConn = 4;     /* FLAGCX_P2P_QPS_PER_CONN          */

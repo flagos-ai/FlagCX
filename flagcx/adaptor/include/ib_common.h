@@ -725,7 +725,6 @@ flagcxResult_t flagcxIbEngineRegMr(int netDev, void *data, size_t size,
 // private retry list, so callers must not free or resubmit the same pointer.
 flagcxResult_t flagcxIbEngineDeregMr(void *mhandle);
 flagcxResult_t flagcxIbEngineDrainDeferredMrs(void);
-flagcxResult_t flagcxIbEngineAbortListen(void *listenComm);
 // Stop every data QP before an Engine reports a communicator-wide failure as
 // terminal. The send communicator remains owned by its normal close path.
 flagcxResult_t flagcxIbEngineQuiesceSend(void *sendComm);

@@ -17,6 +17,7 @@
 #include <string>
 #include <strings.h>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -870,6 +871,70 @@ TEST_F(FlagcxP2pEngineReadTest, RejectsOutOfBoundsReadBeforeSubmission) {
   EXPECT_EQ(transferId, 0u);
 }
 
+TEST_F(FlagcxP2pEngineReadTest, WriteVectorPublishesIdAfterReadingInputs) {
+  if (usesCannAdaptor())
+    GTEST_SKIP()
+        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
+  ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata(true));
+
+  constexpr size_t kBytes = 4096;
+  ScopedAllocation src, dst;
+  allocHostBuffer(&src, kBytes, kServerGpuIdx, serverStream);
+  allocHostBuffer(&dst, kBytes, kClientGpuIdx, clientStream);
+  FlagcxP2pMr localMr = 0, remoteMr = 0;
+  ScopedMr localGuard, remoteGuard;
+  ASSERT_EQ(flagcxP2pEngineReg(serverEngine,
+                               reinterpret_cast<uintptr_t>(src.get()), kBytes,
+                               localMr),
+            0);
+  localGuard.set(serverEngine, localMr);
+  ASSERT_EQ(flagcxP2pEngineReg(clientEngine,
+                               reinterpret_cast<uintptr_t>(dst.get()), kBytes,
+                               remoteMr),
+            0);
+  remoteGuard.set(clientEngine, remoteMr);
+  char buf[FLAGCX_P2P_DESC_SIZE]{};
+  ASSERT_EQ(flagcxP2pEnginePrepareDesc(clientEngine, remoteMr, dst.get(),
+                                       kBytes, buf),
+            0);
+  FlagcxP2pRdmaDesc full;
+  flagcxP2pDeserializeRdmaDesc(buf, &full);
+  auto *data = src.as<uint8_t>();
+  std::vector<void *> inputs{data, data + 1, data + 2};
+  std::vector<FlagcxP2pRdmaDesc> descs(3, full);
+  for (int i = 0; i < 3; ++i) {
+    data[i] = 41 + i;
+    ASSERT_EQ(flagcxP2pEngineUpdateDesc(descs[i], full.addr + i, 1), 0);
+  }
+
+  // Overwriting the middle length early silently skips only that byte.
+  std::vector<FlagcxP2pMr> ids(3, localMr);
+  std::vector<size_t> sizes(3, 1);
+  auto check = [&](uint64_t *output) {
+    memset(dst.get(), 0, kBytes);
+    ASSERT_EQ(flagcxP2pEngineWriteVector(serverConn, ids, inputs, sizes, descs,
+                                         3, output),
+              0);
+    ASSERT_TRUE(
+        pollTransferDone(serverConn, *output, std::chrono::seconds(10)));
+    EXPECT_EQ(memcmp(dst.get(), data, 3), 0);
+    EXPECT_EQ(dst.as<uint8_t>()[3], 0);
+  };
+  if (std::is_same<size_t, uint64_t>::value) {
+    ASSERT_NO_FATAL_FAILURE(check(reinterpret_cast<uint64_t *>(&sizes[1])));
+    sizes[1] = 1;
+  }
+  ASSERT_NO_FATAL_FAILURE(check(&ids[1]));
+  ids[1] = localMr;
+  ASSERT_NO_FATAL_FAILURE(check(&descs[1].idx));
+  descs[1].idx = full.idx;
+  sizes[1] = 2;
+  EXPECT_EQ(flagcxP2pEngineWriteVector(serverConn, ids, inputs, sizes, descs, 3,
+                                       &ids[1]),
+            -1);
+  EXPECT_EQ(ids[1], 0u);
+}
+
 #ifdef USE_SHARED_P2P_ENGINE
 TEST_F(FlagcxP2pEngineReadTest,
        SameProcessCopyValidatesBothRangesAndLocalMrIdentity) {
@@ -929,6 +994,38 @@ TEST_F(FlagcxP2pEngineReadTest,
                                 kBytes, pastRemoteEnd, &transferId),
             -1);
   EXPECT_EQ(transferId, 0u);
+
+  // The prefix fits, but the full descriptor extends beyond its registration.
+  auto oversized = remoteDesc;
+  ++oversized.size;
+  remoteSource.as<uint8_t>()[0] = 31;
+  localDestination.as<uint8_t>()[0] = 47;
+  EXPECT_EQ(flagcxP2pEngineRead(serverConn, localMr, localDestination.get(), 1,
+                                oversized, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(localDestination.as<uint8_t>()[0], 47);
+  EXPECT_EQ(flagcxP2pEngineWriteVector(
+                serverConn, {localMr, localMr},
+                {localDestination.get(), localDestination.get()}, {1, 1},
+                {remoteDesc, oversized}, 2, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 31);
+
+  auto missingId = remoteDesc;
+  missingId.idx = 0;
+  EXPECT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(), 1,
+                                 missingId, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 31);
+  ASSERT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(), 1,
+                                 remoteDesc, &transferId),
+            0);
+  ASSERT_TRUE(
+      pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 47);
 
   ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
   FlagcxP2pEngine *thirdEngine = flagcxP2pEngineCreate();

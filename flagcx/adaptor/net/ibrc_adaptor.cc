@@ -130,9 +130,6 @@ flagcxResult_t flagcxIbEngineNegotiate(int dev, const void *frame) {
   FLAGCXCHECK(localGeometry(dev, &local));
   memcpy(&peer, static_cast<const char *>(frame) + flagcxIbEngineGeometryOffset,
          sizeof(peer));
-  // Earlier v5 peers send zero padding. Preserve their strict IB handshake.
-  if (!peer.version && !peer.ports && !peer.qpsPerPort && !peer.split)
-    return flagcxSuccess;
   if (!validGeometry(peer) || peer.split != local.split) {
     WARN("NET/IBRC: incompatible P2P offer v%u ports=%u qps=%u split=%u "
          "(local split=%u)",
@@ -2450,14 +2447,6 @@ flagcxResult_t flagcxIbEngineDrainDeferredMrs(void) {
     pthread_mutex_unlock(&flagcxIbEngineDeferredMutex);
   }
   return firstError;
-}
-
-flagcxResult_t flagcxIbEngineAbortListen(void *listenComm) {
-  if (listenComm == NULL)
-    return flagcxSuccess;
-  struct flagcxIbListenComm *comm =
-      static_cast<struct flagcxIbListenComm *>(listenComm);
-  return flagcxSocketClose(&comm->sock);
 }
 
 flagcxResult_t flagcxIbEngineQuiesceSend(void *sendComm) {

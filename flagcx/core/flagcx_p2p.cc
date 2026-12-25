@@ -3778,16 +3778,15 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
                                     {size}, {desc}, 1, transferId, {});
 }
 
-int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
-                               const std::vector<FlagcxP2pMr> &mrIds,
-                               const std::vector<void *> &dstVec,
-                               const std::vector<size_t> &sizeVec,
-                               const std::vector<FlagcxP2pRdmaDesc> &descs,
-                               int numIovs, uint64_t *transferId,
-                               const std::vector<char *> &ipcBufs) {
-  if (conn == NULL || numIovs <= 0 || transferId == NULL)
+static int writeVectorImpl(FlagcxP2pConn *conn,
+                           const std::vector<FlagcxP2pMr> &mrIds,
+                           const std::vector<void *> &dstVec,
+                           const std::vector<size_t> &sizeVec,
+                           const std::vector<FlagcxP2pRdmaDesc> &descs,
+                           int numIovs, uint64_t *transferId,
+                           const std::vector<char *> &ipcBufs) {
+  if (conn == NULL || numIovs <= 0)
     return -1;
-  *transferId = 0;
 
   if (dstVec.size() < static_cast<size_t>(numIovs) ||
       sizeVec.size() < static_cast<size_t>(numIovs) ||
@@ -3838,6 +3837,23 @@ int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
 
   *transferId = registerPoolXfer(task);
   return 0;
+}
+
+int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
+                               const std::vector<FlagcxP2pMr> &mrIds,
+                               const std::vector<void *> &dstVec,
+                               const std::vector<size_t> &sizeVec,
+                               const std::vector<FlagcxP2pRdmaDesc> &descs,
+                               int numIovs, uint64_t *transferId,
+                               const std::vector<char *> &ipcBufs) {
+  if (!transferId)
+    return -1;
+  // Publish after the last vector access. The output can alias an element.
+  uint64_t id = 0;
+  const int rc = writeVectorImpl(conn, mrIds, dstVec, sizeVec, descs, numIovs,
+                                 &id, ipcBufs);
+  *transferId = rc == 0 ? id : 0;
+  return rc;
 }
 
 int flagcxP2pEngineSend(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,

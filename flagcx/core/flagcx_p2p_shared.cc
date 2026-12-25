@@ -78,22 +78,15 @@ namespace {
 
 FLAGCX_PARAM(P2pQpsPerConn, "P2P_QPS_PER_CONN", 4);
 FLAGCX_PARAM(P2pWorkersPerPool, "P2P_WORKERS_PER_POOL", 4);
-FLAGCX_PARAM(P2pShardCount, "P2P_SHARD_COUNT", 8);
-FLAGCX_PARAM(P2pCqDepth, "P2P_CQ_DEPTH", 4096);
 FLAGCX_PARAM(P2pMaxWrPerPost, "P2P_MAX_WR_PER_POST", 256);
 FLAGCX_PARAM(P2pMaxRequests, "P2P_MAX_REQUESTS", 256);
-FLAGCX_PARAM(P2pBatchPollSize, "P2P_BATCH_POLL_SIZE", 64);
 FLAGCX_PARAM(P2pSliceSize, "P2P_SLICE_SIZE", 1LL << 30);
 FLAGCX_PARAM(P2pFragmentLimit, "P2P_FRAGMENT_LIMIT", 4096);
-FLAGCX_PARAM(P2pMaxSge, "P2P_MAX_SGE", 4);
-FLAGCX_PARAM(P2pMaxInline, "P2P_MAX_INLINE", 64);
 FLAGCX_PARAM(P2pIbPort, "P2P_IB_PORT", 1);
 FLAGCX_PARAM(P2pGidIndex, "P2P_GID_INDEX", -1);
 FLAGCX_PARAM(P2pMtu, "P2P_MTU", 4096);
 FLAGCX_PARAM(P2pIbTc, "P2P_IB_TC", -1);
 FLAGCX_PARAM(P2pRetryCnt, "P2P_RETRY_CNT", 7);
-FLAGCX_PARAM(P2pNotifMaxPeers, "P2P_NOTIF_MAX_PEERS", 64);
-FLAGCX_PARAM(P2pDestDevAffinity, "P2P_DEST_DEV_AFFINITY", 0);
 FLAGCX_PARAM(P2pConnectTimeout, "P2P_CONNECT_TIMEOUT", 30);
 FLAGCX_PARAM(MrSortedLookup, "MR_SORTED_LOOKUP", 0);
 
@@ -115,25 +108,14 @@ void loadGlobalConfig(FlagcxP2pGlobalConfig &c) {
   c.workersPerPool = clampParam<int>(flagcxParamP2pWorkersPerPool(), 1, 8, 4,
                                      "P2P_WORKERS_PER_POOL");
   c.workersPerPool = std::min(c.workersPerPool, c.qpsPerConn);
-  c.shardCount =
-      clampParam<int>(flagcxParamP2pShardCount(), 1, 64, 8, "P2P_SHARD_COUNT");
-  c.shardCount = std::max(c.shardCount, c.workersPerPool);
-  c.sharedCqDepth = clampParam<size_t>(flagcxParamP2pCqDepth(), 1, 1u << 20,
-                                       4096, "P2P_CQ_DEPTH");
   c.maxWrPerPost = clampParam<size_t>(flagcxParamP2pMaxWrPerPost(), 1, 1024,
                                       256, "P2P_MAX_WR_PER_POST");
   c.maxRequests = clampParam<size_t>(flagcxParamP2pMaxRequests(), 1, 1u << 16,
                                      256, "P2P_MAX_REQUESTS");
-  c.batchPollSize = clampParam<size_t>(flagcxParamP2pBatchPollSize(), 1, 256,
-                                       64, "P2P_BATCH_POLL_SIZE");
   c.sliceSize = clampParam<size_t>(flagcxParamP2pSliceSize(), 0, 1u << 30,
                                    1u << 30, "P2P_SLICE_SIZE");
   c.fragmentLimit = clampParam<size_t>(flagcxParamP2pFragmentLimit(), 0,
                                        c.sliceSize, 4096, "P2P_FRAGMENT_LIMIT");
-  c.maxSge =
-      clampParam<size_t>(flagcxParamP2pMaxSge(), 1, 32, 4, "P2P_MAX_SGE");
-  c.maxInline = clampParam<size_t>(flagcxParamP2pMaxInline(), 0, 1024, 64,
-                                   "P2P_MAX_INLINE");
   c.ibPort =
       clampParam<uint8_t>(flagcxParamP2pIbPort(), 1, 255, 1, "P2P_IB_PORT");
   c.gidIndex =
@@ -153,9 +135,6 @@ void loadGlobalConfig(FlagcxP2pGlobalConfig &c) {
       clampParam<int>(flagcxParamP2pIbTc(), -1, 255, -1, "P2P_IB_TC");
   c.retryCnt =
       clampParam<int>(flagcxParamP2pRetryCnt(), 0, 7, 7, "P2P_RETRY_CNT");
-  c.notifMaxPeers = clampParam<int>(flagcxParamP2pNotifMaxPeers(), 1, 1024, 64,
-                                    "P2P_NOTIF_MAX_PEERS");
-  c.enableDestDeviceAffinity = (flagcxParamP2pDestDevAffinity() != 0);
 }
 
 void dumpGlobalConfigImpl(const FlagcxP2pGlobalConfig &c);
@@ -172,20 +151,15 @@ FlagcxP2pGlobalConfig &mutableGlobalConfig() {
 
 void dumpGlobalConfigImpl(const FlagcxP2pGlobalConfig &c) {
   INFO(FLAGCX_INIT, "=== FlagCX P2P GlobalConfig ===");
-  INFO(FLAGCX_INIT, "qpsPerConn=%d workersPerPool=%d shardCount=%d",
-       c.qpsPerConn, c.workersPerPool, c.shardCount);
-  INFO(FLAGCX_INIT,
-       "sharedCqDepth=%zu maxWrPerPost=%zu maxRequests=%zu batchPollSize=%zu",
-       c.sharedCqDepth, c.maxWrPerPost, c.maxRequests, c.batchPollSize);
+  INFO(FLAGCX_INIT, "qpsPerConn=%d workersPerPool=%d", c.qpsPerConn,
+       c.workersPerPool);
+  INFO(FLAGCX_INIT, "maxWrPerPost=%zu maxRequests=%zu", c.maxWrPerPost,
+       c.maxRequests);
   INFO(FLAGCX_INIT, "sliceSize=%zu fragmentLimit=%zu", c.sliceSize,
        c.fragmentLimit);
-  INFO(FLAGCX_INIT,
-       "ibPort=%u gidIndex=%d mtu=%d tc=%d retry=%d "
-       "maxSge=%zu maxInline=%zu",
+  INFO(FLAGCX_INIT, "ibPort=%u gidIndex=%d mtu=%d tc=%d retry=%d",
        (unsigned)c.ibPort, c.gidIndex, c.mtuLength, c.ibTrafficClass,
-       c.retryCnt, c.maxSge, c.maxInline);
-  INFO(FLAGCX_INIT, "notifMaxPeers=%d destDevAffinity=%d", c.notifMaxPeers,
-       (int)c.enableDestDeviceAffinity);
+       c.retryCnt);
 }
 
 } // namespace
@@ -291,11 +265,6 @@ struct FlagcxP2pNotifConn {
   std::vector<char> inBuf;
 };
 
-struct FlagcxP2pListener {
-  void *listenComm;
-  char handle[FLAGCX_NET_HANDLE_MAXSIZE];
-};
-
 struct FlagcxP2pWorkerGroup;
 struct FlagcxP2pWorkerState;
 struct FlagcxP2pXferRecord;
@@ -323,9 +292,8 @@ struct FlagcxP2pEngine {
   int nDevs;
   int localGpuIdx = 0;
   bool hostOnly = false;
-  // Registration outlives admission. StopAccept may close all BAREX listeners.
+  // Device selection survives StopAccept and is shared by all handshakes.
   int registrationNetDev = -1;
-  FlagcxP2pListener listeners[MAX_IB_VDEVS];
 
   struct flagcxSocket notifListenSock;
   bool notifListenActive;
@@ -377,7 +345,6 @@ struct FlagcxP2pConn {
   int remoteNotifPort;
   bool isLocal;
   bool sameProcess;
-  bool peerSendsEmbeddedMrId = true;
   struct flagcxSocket notifSock;
   bool notifSockConnected = false;
   std::vector<flagcxP2pRemoteRegion> remoteRegions;
@@ -440,7 +407,6 @@ struct FlagcxP2pTransferMr {
 struct FlagcxP2pTransferStorage {
   struct FlagcxP2pTransferMr src;
   struct FlagcxP2pTransferMr dst;
-  uint64_t laneMask = 0;
 };
 
 enum FlagcxP2pXferKind {
@@ -460,7 +426,7 @@ struct FlagcxP2pFlushTarget {
   void *mhandle;
 };
 
-// Submit contexts borrow the handles and lane masks until retirement. Keep
+// Submit contexts borrow the handles until retirement. Keep
 // their addresses stable when the owning xfer moves into the worker queue.
 struct FlagcxP2pNetTransfer {
   flagcxP2pNetBackendContext backend;
@@ -475,7 +441,6 @@ struct FlagcxP2pNetTransfer {
     backend = {};
     first.src.handle = {};
     first.dst.handle = {};
-    first.laneMask = 0;
   }
 };
 
@@ -1089,8 +1054,8 @@ static bool findMemRegByMr(FlagcxP2pEngine *engine, FlagcxP2pMr mr,
     auto entryIt = gMemRegInfo.find(mrIt->second);
     if (entryIt == gMemRegInfo.end() || entryIt->second.mrId != mr)
       return false;
-    // A local transfer needs only the range and device metadata. pinMrRecord
-    // acquires the owning reference without copying the registry's pin.
+    // Copy only range and device metadata. pinMrRecord acquires the
+    // owning reference without copying the registry's pin.
     const auto &entry = entryIt->second;
     out->mrId = mr;
     out->mhandle = entry.mhandle;
@@ -1130,20 +1095,14 @@ static bool resolveRemoteDesc(FlagcxP2pConn *conn,
                               const flagcxNetMrInfo &keys, size_t size,
                               flagcxP2pMrRecord &record) {
   const bool cached = desc.rid == kCachedRkeysRid;
-  if (!desc.nmsgs || (!cached && desc.rid != kEmbeddedRkeysRid))
+  if (!desc.idx || !desc.nmsgs || (!cached && desc.rid != kEmbeddedRkeysRid))
     return false;
   if (!cached && conn->sameProcess) {
     FlagcxP2pMemRegEntry entry;
     return findMemRegForEngine(conn->peerEngine, desc.addr, desc.size, &entry,
                                &desc);
   }
-  // Only earlier v5 peers can omit the ID for embedded keys.
-  if (!desc.idx && (cached || conn->peerSendsEmbeddedMrId))
-    return false;
   std::unique_lock<std::mutex> lock(conn->remoteMrMutex);
-  if (!desc.idx)
-    return flagcxP2pHasUniqueRemoteSegment(conn->remoteRegions, desc.addr,
-                                           desc.size, keys);
   auto lookup = [&] {
     return flagcxP2pFindRemoteRange(conn->remoteRegions, desc.addr, desc.size,
                                     desc.idx, cached ? &record : nullptr, size);
@@ -1377,7 +1336,6 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     op.submitFlags = FLAGCX_NET_SUBMIT_DATA;
     if (!legacyIb)
       op.submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;
-    op.laneMask = &storage.laneMask;
     return target;
   };
 
@@ -1580,11 +1538,24 @@ static int chooseEngineNetDev(FlagcxP2pEngine *engine) {
     return true;
   };
 
+  // Each handshake owns its own listener. Probe availability without
+  // retaining a socket or provider state for every candidate device.
+  auto usable = [&](int d) {
+    if (!usesConfiguredPort(d))
+      return false;
+    alignas(flagcxIbHandle) char handle[FLAGCX_NET_HANDLE_MAXSIZE]{};
+    void *listener = nullptr;
+    const auto result = engine->adaptor->listen(d, handle, &listener);
+    if (!listener)
+      return false;
+    const auto closed = engine->adaptor->closeListen(listener);
+    return result == flagcxSuccess && closed == flagcxSuccess;
+  };
+
   if (engine->topoMgr && !engine->hostOnly) {
-    // Rank only live listeners, even when no IB port was requested.
     bool eligible[MAX_IB_VDEVS]{};
     for (int d = 0; d < engine->nDevs; ++d)
-      eligible[d] = engine->listeners[d].listenComm && usesConfiguredPort(d);
+      eligible[d] = usable(d);
 
     int netDev = -1;
     if (flagcxP2pTopoGetNetDevFiltered(engine->topoMgr, engine->localGpuIdx,
@@ -1607,7 +1578,7 @@ static int chooseEngineNetDev(FlagcxP2pEngine *engine) {
   }
 
   for (int d = 0; d < engine->nDevs; d++) {
-    if (engine->listeners[d].listenComm != NULL && usesConfiguredPort(d))
+    if (usable(d))
       return d;
   }
   if (portWasConfigured)
@@ -1801,8 +1772,8 @@ submitIpcCopies(FlagcxP2pXfer &xfer,
                 flagcxP2pIpcRollback<FlagcxP2pXfer> &rollback, uint64_t &xferId,
                 const std::vector<FlagcxP2pMemRegEntry> &localEntries,
                 const std::vector<FlagcxP2pMemRegEntry> &remoteEntries,
-                const std::vector<bool> &haveRemoteEntry, void *const *localVec,
-                const size_t *sizeVec, const FlagcxP2pRdmaDesc *descs,
+                void *const *localVec, const size_t *sizeVec,
+                const FlagcxP2pRdmaDesc *descs,
                 const std::vector<char *> &ipcBufs, bool isWrite) {
   auto *conn = xfer.conn;
   const int numIovs = xfer.total;
@@ -1833,8 +1804,7 @@ submitIpcCopies(FlagcxP2pXfer &xfer,
   }
 
   const auto remoteIsCuda = [&](int i) {
-    return !conn->sameProcess ||
-           (haveRemoteEntry[i] && remoteEntries[i].ptrType == FLAGCX_PTR_CUDA);
+    return !conn->sameProcess || remoteEntries[i].ptrType == FLAGCX_PTR_CUDA;
   };
   bool needsStream = false;
   for (int i = 0; i < numIovs; ++i)
@@ -1884,9 +1854,9 @@ submitIpcCopies(FlagcxP2pXfer &xfer,
         (long long)((intptr_t)(uintptr_t)localVec[i] -
                     (intptr_t)localEntries[i].baseAddr);
     const long long remoteOffset =
-        haveRemoteEntry[i] ? (long long)((intptr_t)(uintptr_t)remotePtr -
-                                         (intptr_t)remoteEntries[i].baseAddr)
-                           : 0;
+        conn->sameProcess ? (long long)((intptr_t)(uintptr_t)remotePtr -
+                                        (intptr_t)remoteEntries[i].baseAddr)
+                          : 0;
     TRACE(FLAGCX_P2P,
           "P2P local transfer iov=%d local=%p localMr=%llu "
           "localBase=%p localSize=%zu localOffset=%lld descAddr=%p "
@@ -1898,11 +1868,11 @@ submitIpcCopies(FlagcxP2pXfer &xfer,
           localEntries[i].size, localOffset,
           reinterpret_cast<void *>((uintptr_t)descs[i].addr), descs[i].size,
           remotePtr,
-          (unsigned long long)(haveRemoteEntry[i] ? remoteEntries[i].mrId : 0),
-          reinterpret_cast<void *>(
-              haveRemoteEntry[i] ? remoteEntries[i].baseAddr : 0),
-          haveRemoteEntry[i] ? remoteEntries[i].size : 0, remoteOffset, src,
-          dst, sizeVec[i], (int)srcIsCuda, (int)dstIsCuda);
+          (unsigned long long)(conn->sameProcess ? remoteEntries[i].mrId : 0),
+          reinterpret_cast<void *>(conn->sameProcess ? remoteEntries[i].baseAddr
+                                                     : 0),
+          conn->sameProcess ? remoteEntries[i].size : 0, remoteOffset, src, dst,
+          sizeVec[i], (int)srcIsCuda, (int)dstIsCuda);
 
     if (!srcIsCuda && !dstIsCuda) {
       memcpy(dst, src, sizeVec[i]);
@@ -2353,7 +2323,6 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
 
   std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
   std::vector<FlagcxP2pMemRegEntry> remoteEntries(numIovs);
-  std::vector<bool> haveRemoteEntry(numIovs, false);
 
   bool hasData = false;
   for (int i = 0; i < numIovs; ++i) {
@@ -2374,10 +2343,13 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
 
   if (conn->sameProcess) {
     for (int i = 0; i < numIovs; i++) {
-      if (findMemRegForEngine(conn->peerEngine, descs[i].addr, sizeVec[i],
-                              &remoteEntries[i], &descs[i]))
-        haveRemoteEntry[i] = true;
-      if (sizeVec[i] != 0 && !haveRemoteEntry[i])
+      if (!sizeVec[i])
+        continue;
+      // Validate the entire advertised MR range before copying any prefix.
+      const size_t range =
+          isLegacySingleKeyDesc(descs[i]) ? sizeVec[i] : descs[i].size;
+      if (!findMemRegForEngine(conn->peerEngine, descs[i].addr, range,
+                               &remoteEntries[i], &descs[i]))
         return -1;
     }
   }
@@ -2402,7 +2374,7 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
     xfer.openedIpcPtrs.reserve(numIovs);
   for (int i = 0; i < numIovs; ++i) {
     xfer.mrPins.push_back(localEntries[i].record);
-    if (haveRemoteEntry[i])
+    if (remoteEntries[i].record)
       xfer.mrPins.push_back(remoteEntries[i].record);
   }
   xfer.conn = conn;
@@ -2413,8 +2385,7 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
                                                isWrite);
   uint64_t xferId = 0;
   if (submitIpcCopies(xfer, rollback, xferId, localEntries, remoteEntries,
-                      haveRemoteEntry, localVec, sizeVec, descs, ipcBufs,
-                      isWrite) != 0)
+                      localVec, sizeVec, descs, ipcBufs, isWrite) != 0)
     return -1;
   if (!xfer.stream)
     return 0;
@@ -2846,14 +2817,15 @@ static void finishP2pWorker(void *opaque) {
 // ============================================================================
 
 static flagcxResult_t bootstrapExchangeCtrlMeta(struct bootstrapState *bsState,
-                                                FlagcxP2pConn *conn,
                                                 FlagcxP2pCtrlMeta *localMeta,
                                                 FlagcxP2pCtrlMeta *remoteMeta) {
   localMeta->flags |= FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID;
   FLAGCXCHECK(bootstrapExchange(bsState, 0, 1, localMeta, sizeof(*localMeta),
                                 remoteMeta, sizeof(*remoteMeta)));
-  conn->peerSendsEmbeddedMrId =
-      (remoteMeta->flags & FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID) != 0;
+  if (!(remoteMeta->flags & FLAGCX_P2P_CTRL_FLAG_EMBEDDED_MR_ID)) {
+    WARN("Shared P2P requires embedded MR IDs. Upgrade both peers together");
+    return flagcxInvalidUsage;
+  }
   return flagcxSuccess;
 }
 
@@ -2901,8 +2873,6 @@ static bool acceptP2pProtocol(struct bootstrapState *bsState,
   return flagcxP2pControl::protocolCompatible(local, remote);
 }
 
-// Both v5 roles exchange a full listen frame, including the zero padding
-// used by peers that predate IB geometry negotiation.
 static flagcxResult_t exchangeP2pListenHandles(bootstrapState *state,
                                                void *local, void *remote) {
   constexpr int tag = 4;
@@ -3289,7 +3259,6 @@ FlagcxP2pEngine *flagcxP2pEngineCreate() try {
   engine->bsListenPort = 0;
   engine->stopAccept = false;
   engine->acceptAbortFlag = 0;
-  memset(engine->listeners, 0, sizeof(engine->listeners));
   memset(&engine->notifListenSock, 0, sizeof(engine->notifListenSock));
   engine->notifListenSock.fd = -1;
   engine->notifListenSock.acceptFd = -1;
@@ -3315,9 +3284,7 @@ FlagcxP2pEngine *flagcxP2pEngineCreate() try {
     return nullptr;
   }
 
-  // Listener handles advertise the connection geometry. Use the same scoped
-  // configuration mechanism here and around connect/accept so both peers
-  // negotiate identical QP/channel counts.
+  // Probe with the same provider configuration used during handshakes.
   FlagcxP2pConnectionConfigScope connectionConfig(engine);
   if (connectionConfig.result() != flagcxSuccess)
     return nullptr;
@@ -3330,13 +3297,6 @@ FlagcxP2pEngine *flagcxP2pEngineCreate() try {
   topology.release();
   std::unique_ptr<FlagcxP2pEngine, decltype(&flagcxP2pEngineDestroy)> owner(
       initial.release(), flagcxP2pEngineDestroy);
-  for (int d = 0; d < engine->nDevs; d++) {
-    if (engine->adaptor->listen(d, engine->listeners[d].handle,
-                                &engine->listeners[d].listenComm) !=
-        flagcxSuccess) {
-      engine->listeners[d].listenComm = NULL;
-    }
-  }
   engine->registrationNetDev = chooseEngineNetDev(engine);
   if (engine->registrationNetDev < 0) {
     WARN("NET/%s_P2P : no data listener could be initialized",
@@ -3506,13 +3466,6 @@ void flagcxP2pEngineDestroy(FlagcxP2pEngine *engine) try {
   }
 #endif
 
-  for (int d = 0; d < engine->nDevs; d++) {
-    if (engine->listeners[d].listenComm) {
-      engine->adaptor->closeListen(engine->listeners[d].listenComm);
-      engine->listeners[d].listenComm = NULL;
-    }
-  }
-
   {
     std::lock_guard<std::mutex> lock(engine->sessionMutex);
     for (std::unordered_map<std::string, FlagcxP2pConn *>::iterator it =
@@ -3585,17 +3538,6 @@ void flagcxP2pEngineStopAccept(FlagcxP2pEngine *engine) {
     std::unique_lock<std::shared_timed_mutex> guard(engine->listenerLock);
     if (engine->bsListenState && engine->bsListenState->p2p) {
       flagcxSocketClose(&engine->bsListenState->p2p->sock);
-    }
-
-    for (int d = 0; d < engine->nDevs; d++) {
-      if (engine->listeners[d].listenComm) {
-        if (engine->isBarex) {
-          engine->adaptor->closeListen(engine->listeners[d].listenComm);
-          engine->listeners[d].listenComm = NULL;
-        } else {
-          flagcxIbEngineAbortListen(engine->listeners[d].listenComm);
-        }
-      }
     }
   }
   std::lock_guard<std::mutex> lock(engine->rpcThreadMutex);
@@ -3847,7 +3789,7 @@ FlagcxP2pConn *flagcxP2pEngineConnect(FlagcxP2pEngine *engine,
 
   FlagcxP2pCtrlMeta remoteMeta;
   memset(&remoteMeta, 0, sizeof(remoteMeta));
-  if (bootstrapExchangeCtrlMeta(bsConn, conn, &localMeta, &remoteMeta) !=
+  if (bootstrapExchangeCtrlMeta(bsConn, &localMeta, &remoteMeta) !=
       flagcxSuccess) {
     return NULL;
   }
@@ -3906,8 +3848,7 @@ flagcxP2pEngineAcceptImpl(FlagcxP2pEngine *engine, char *ipAddrBuf,
   const int dev = engine->registrationNetDev;
   if (engine->bsListenState == NULL)
     return NULL;
-  if (dev < 0 || dev >= engine->nDevs ||
-      engine->listeners[dev].listenComm == NULL)
+  if (dev < 0 || dev >= engine->nDevs)
     return NULL;
 
   // Step 1: Accept bootstrap P2P connection from connector
@@ -3931,8 +3872,8 @@ flagcxP2pEngineAcceptImpl(FlagcxP2pEngine *engine, char *ipAddrBuf,
     return NULL;
   }
 
-  // The first bootstrap frame distinguishes legacy connect (tag 4) from
-  // runtime control. Do not establish any QP/MR state for a control request.
+  // Distinguish the protocol hello from runtime control before creating
+  // any QP or MR state for a data connection.
   int header[2] = {};
   const int fd = bsConn->p2p->sock.fd;
   if (!flagcxP2pControl::receive(fd, header, sizeof(header), engine->stopAccept,
@@ -4036,7 +3977,7 @@ flagcxP2pEngineAcceptImpl(FlagcxP2pEngine *engine, char *ipAddrBuf,
 
   FlagcxP2pCtrlMeta remoteMeta;
   memset(&remoteMeta, 0, sizeof(remoteMeta));
-  if (bootstrapExchangeCtrlMeta(bsConn, conn, &localMeta, &remoteMeta) !=
+  if (bootstrapExchangeCtrlMeta(bsConn, &localMeta, &remoteMeta) !=
       flagcxSuccess) {
     return NULL;
   }
@@ -4681,156 +4622,45 @@ fail:
   restoreMrOwner(mr, engine);
 }
 
+static int encodeRdmaDesc(FlagcxP2pRdmaDesc *desc, uint64_t addr, uint32_t size,
+                          FlagcxP2pMr mr, const flagcxNetMrInfo &keys,
+                          bool embedded) {
+  *desc = {};
+  desc->addr = addr;
+  desc->size = size;
+  if (flagcxP2pDescSetKeys(desc, keys.rkeys, keys.nKeys) != flagcxSuccess)
+    return -1;
+  desc->idx = mr;
+  desc->rid = embedded ? kEmbeddedRkeysRid : kCachedRkeysRid;
+  return 0;
+}
+
 int flagcxP2pEnginePrepareDesc(FlagcxP2pEngine *engine, FlagcxP2pMr mr,
                                const void *data, size_t size, char *descBuf) {
-  if (engine == NULL || data == NULL || descBuf == NULL)
+  if (!engine || !data || !descBuf || size > UINT32_MAX)
     return -1;
-  if (!engineOwnsMr(engine, mr))
+  // Resolve by ID so a zero-byte range at the end of an MR cannot select
+  // the adjacent registration. The pin keeps the segment keys alive.
+  FlagcxP2pMemRegEntry entry;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+  if (!findMemRegByMr(engine, mr, &entry) || !memRegContains(entry, addr, size))
     return -1;
-
-  if (!flagcxParamMrSortedLookup()) {
-    /* Legacy: mutex + hash lookup */
-    std::lock_guard<std::mutex> lock(gMemMutex);
-    auto mrIt = gMrToBaseAddr.find(mr);
-    if (mrIt == gMrToBaseAddr.end())
-      return -1;
-    auto entryIt = gMemRegInfo.find(mrIt->second);
-    if (entryIt == gMemRegInfo.end())
-      return -1;
-    FlagcxP2pMemRegEntry *entry = &entryIt->second;
-    if (!memRegContains(*entry, reinterpret_cast<uintptr_t>(data), size) ||
-        size > UINT32_MAX || entry->record == nullptr)
-      return -1;
-    const uintptr_t dataAddr = reinterpret_cast<uintptr_t>(data);
-    const flagcxP2pMrSegment *segment =
-        findMrSegmentForRange(*entry->record, dataAddr, size);
-    if (segment == nullptr)
-      return -1;
-    FlagcxP2pRdmaDesc desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.addr = (uint64_t)(uintptr_t)data;
-    desc.size = (uint32_t)size;
-    if (flagcxP2pDescSetKeys(&desc, segment->keys.rkeys, segment->keys.nKeys) !=
-        flagcxSuccess)
-      return -1;
-    desc.idx = entry->record->id;
-    desc.rid = rangeFitsMrSegment(*segment, dataAddr, size) ? kEmbeddedRkeysRid
-                                                            : kCachedRkeysRid;
-    TRACE(FLAGCX_P2P,
-          "P2P descriptor trace path=legacy engine=%p gpu=%d mr=%llu "
-          "registryBase=%p registrySize=%zu data=%p dataOffset=%zu size=%zu "
-          "descAddr=%p descSize=%u rkey=0x%x nkeys=%u",
-          engine, engine->localGpuIdx, (unsigned long long)mr,
-          reinterpret_cast<void *>(entry->baseAddr), entry->size, data,
-          (size_t)((uintptr_t)data - entry->baseAddr), size,
-          reinterpret_cast<void *>((uintptr_t)desc.addr), desc.size, desc.rkey,
-          desc.nmsgs);
-    flagcxP2pSerializeRdmaDesc(desc, descBuf);
-    return 0;
-  }
-
-  /* New: single read-lock + containment search */
-  uintptr_t dataAddr = (uintptr_t)data;
-
-  if (flagcxMrRegistryRdLock(flagcxGlobalMrRegistry) != flagcxSuccess)
-    return -1;
-
-  int count = flagcxMrRegistryCount(flagcxGlobalMrRegistry);
-  if (count == 0) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
-    return -1;
-  }
-  struct flagcxMrEntry *entries =
-      flagcxMrRegistryEntries(flagcxGlobalMrRegistry);
-
-  /* Find the rightmost entry beginning at or before the requested address. */
-  int idx = -1;
-  if (count == 1) {
-    if (entries[0].baseAddr <= dataAddr)
-      idx = 0;
-  } else {
-    /* O(log n) containment: find rightmost entry with baseAddr <= dataAddr */
-    int lo = 0, hi = count - 1;
-    while (lo <= hi) {
-      int mid = lo + (hi - lo) / 2;
-      if (entries[mid].baseAddr <= dataAddr) {
-        idx = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-  }
-
-  auto matchesRequestedMr = [&](int candidate) {
-    if (candidate < 0 || entries[candidate].baseAddr > dataAddr)
-      return false;
-    const uintptr_t offset = dataAddr - entries[candidate].baseAddr;
-    return offset <= entries[candidate].size &&
-           size <= entries[candidate].size - offset &&
-           (entries[candidate].ownerMask & FLAGCX_MR_OWNER_P2P) &&
-           entries[candidate].p2p != NULL &&
-           entries[candidate].p2p->mrId == static_cast<uint64_t>(mr);
-  };
-
-  // At an adjacent MR boundary the binary search selects the following MR.
-  // A zero-byte descriptor also belongs to the requested MR's end, so check
-  // the predecessor before rejecting it.
-  if (!matchesRequestedMr(idx) && size == 0 && idx > 0 &&
-      matchesRequestedMr(idx - 1))
-    --idx;
-
-  if (!matchesRequestedMr(idx)) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
-    return -1;
-  }
-
-  std::shared_ptr<struct flagcxP2pMrRecord> record =
-      findMrRecord(entries[idx].p2p->mrId);
-  if (record == nullptr) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
-    return -1;
-  }
-
-  /* Verify (data, size) fits within the MR region (overflow-safe) */
-  size_t offset = (size_t)(dataAddr - entries[idx].baseAddr);
-  if (size > entries[idx].size - offset) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
-    return -1;
-  }
-
-  if (size > UINT32_MAX) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
-    return -1;
-  }
-
+  const auto *segment = findMrSegmentForRange(*entry.record, addr, size);
   FlagcxP2pRdmaDesc desc;
-  memset(&desc, 0, sizeof(desc));
-  desc.addr = (uint64_t)dataAddr;
-  desc.size = (uint32_t)size;
-  const flagcxP2pMrSegment *segment =
-      findMrSegmentForRange(*record, dataAddr, size);
-  if (segment == nullptr ||
-      flagcxP2pDescSetKeys(&desc, segment->keys.rkeys, segment->keys.nKeys) !=
-          flagcxSuccess) {
-    flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
+  if (!segment || encodeRdmaDesc(&desc, addr, static_cast<uint32_t>(size), mr,
+                                 segment->keys,
+                                 rangeFitsMrSegment(*segment, addr, size)) != 0)
     return -1;
-  }
-  desc.idx = record->id;
-  desc.rid = rangeFitsMrSegment(*segment, dataAddr, size) ? kEmbeddedRkeysRid
-                                                          : kCachedRkeysRid;
-
   TRACE(FLAGCX_P2P,
-        "P2P descriptor trace path=registry engine=%p gpu=%d mr=%llu "
+        "P2P descriptor trace engine=%p gpu=%d mr=%llu "
         "registryBase=%p registrySize=%zu data=%p dataOffset=%zu size=%zu "
         "descAddr=%p descSize=%u rkey=0x%x nkeys=%u",
         engine, engine->localGpuIdx, (unsigned long long)mr,
-        reinterpret_cast<void *>(entries[idx].baseAddr), entries[idx].size,
-        data, offset, size, reinterpret_cast<void *>((uintptr_t)desc.addr),
-        desc.size, desc.rkey, desc.nmsgs);
-
+        reinterpret_cast<void *>(entry.baseAddr), entry.size, data,
+        (size_t)(addr - entry.baseAddr), size,
+        reinterpret_cast<void *>((uintptr_t)desc.addr), desc.size, desc.rkey,
+        desc.nmsgs);
   flagcxP2pSerializeRdmaDesc(desc, descBuf);
-  flagcxMrRegistryRdUnlock(flagcxGlobalMrRegistry);
   return 0;
 }
 
@@ -4986,7 +4816,6 @@ static int submitWriteVector(FlagcxP2pConn *conn,
                              const std::vector<FlagcxP2pRdmaDesc> &descs,
                              int numIovs, uint64_t *transferId,
                              const std::vector<char *> &ipcBufs) {
-  *transferId = 0;
   if (numIovs <= 0)
     return -1;
   if (mrIds.size() < static_cast<size_t>(numIovs) ||
@@ -5020,13 +4849,16 @@ int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
                                const std::vector<char *> &ipcBufs) try {
   if (!transferId)
     return -1;
-  *transferId = 0;
+  // Publish after the last vector access. The output can alias an element.
+  uint64_t id = 0;
   flagcxP2pTransferGuard operation(conn);
-  if (!operation)
-    return -1;
-  return submitWriteVector(conn, mrIds, dstVec, sizeVec, descs, numIovs,
-                           transferId, ipcBufs);
+  const int rc = operation ? submitWriteVector(conn, mrIds, dstVec, sizeVec,
+                                               descs, numIovs, &id, ipcBufs)
+                           : -1;
+  *transferId = rc == 0 ? id : 0;
+  return rc;
 } catch (const std::exception &error) {
+  *transferId = 0;
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
 }
@@ -5214,7 +5046,7 @@ int flagcxP2pEngineStartRpcServer(FlagcxP2pEngine *engine) {
       engine->bsListenPort <= 0 ||
       !flagcxP2pListening(engine->bsListenState->p2p->sock.fd) ||
       engine->registrationNetDev < 0 ||
-      !engine->listeners[engine->registrationNetDev].listenComm)
+      engine->registrationNetDev >= engine->nDevs)
     return -1;
   std::lock_guard<std::mutex> lock(engine->rpcThreadMutex);
   if (engine->rpcServerThread.joinable())
@@ -5306,20 +5138,10 @@ int flagcxP2pEngineMakeDesc(FlagcxP2pConn *conn, uint64_t remoteVa,
       flagcxP2pFindRemoteRange(conn->remoteRegions, remoteVa, size);
   if (!initial)
     return -1;
-  memset(desc, 0, sizeof(*desc));
-  desc->addr = remoteVa;
-  desc->size = size;
-  if (flagcxP2pDescSetKeys(desc, initial->info.rkeys, initial->info.nKeys) !=
-      flagcxSuccess)
-    return -1;
-  const uint64_t initialOffset = remoteVa - initial->baseAddr;
-  desc->idx = initial->mrId;
-  if (initialOffset <= initial->size && size <= initial->size - initialOffset) {
-    desc->rid = kEmbeddedRkeysRid;
-  } else {
-    desc->rid = kCachedRkeysRid;
-  }
-  return 0;
+  const uint64_t offset = remoteVa - initial->baseAddr;
+  return encodeRdmaDesc(desc, remoteVa, size, initial->mrId, initial->info,
+                        offset <= initial->size &&
+                            size <= initial->size - offset);
 }
 
 int flagcxP2pEngineWriteVectorSync(
