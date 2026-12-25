@@ -359,8 +359,9 @@ def main():
     irnames += [f'launchKernelDev{variant}{team}WorldS'
                 for team in ['Intra', 'Inter']
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
-    # CUDA loops over S21-S24 slots. Compare the other platforms' expanded
-    # kernels with one another and run both forms through the same model.
+    # Compare S21-S24 kernels within each implementation (loop or macro).
+    # All other kernels and launcher signatures still share one reference.
+    loop_platforms = ('nvidia', 'ppu')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
                     for team in ['Intra', 'Inter'] for variant in put_variants}
     ir_reference = {}
@@ -383,15 +384,15 @@ def main():
             # PPU materializes macro arguments to work around its compiler.
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')
+        uses_loops = platform in loop_platforms
         for name, body in zip(irnames, bodies):
-            if platform == 'nvidia' and name in loop_kernels:
-                continue
+            key = (name, uses_loops and name in loop_kernels)
             normalized = normalize(body)
-            if ir_reference.setdefault(name, normalized) != normalized:
+            if ir_reference.setdefault(key, normalized) != normalized:
                 raise ValueError(f'{platform}: protocol differs for {name}')
-        if platform in ('nvidia', 'du'):
+        if uses_loops or platform == 'du':
             helpers = []
-            if platform == 'nvidia':
+            if uses_loops:
                 helpers = ['flagcxDevCoopKind_t ' + definition(source, 'unifiedPutCoop'),
                            'int ' + definition(source, 'unifiedPutPeer')]
                 helpers += ['void ' + definition(source, 'run' + variant)
