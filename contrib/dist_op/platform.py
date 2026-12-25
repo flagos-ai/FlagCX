@@ -22,17 +22,22 @@ import triton
 
 from ._device_ops import _recv_load, _remote_store, _signal, _wait
 
-__all__ = ["Platform", "PpuPlatform", "HcuPlatform", "detect_platform", "ppu810e_rings", "phys_ids"]
+__all__ = ["Platform", "PpuPlatform", "HcuPlatform", "detect_platform", "ppu810e_rings",
+           "ppu810e_8gpu_rings", "phys_ids"]
+
+
+def _load_ppu810e_topology():
+    import yaml
+
+    path = Path(__file__).resolve().parent / "config" / "topology" / "ppu810e.yml"
+    with path.open(encoding="utf-8") as f:
+        return yaml.safe_load(f)
 
 
 def ppu810e_rings(phys_ids: Sequence[int]) -> List[List[int]]:
     """pccl's 810E rings restricted to the PPUs of the group (rank i = phys_ids[i]).
     Keeps the rings whose every hop is still an ICN link; returns rank-space rings."""
-    import yaml
-
-    path = Path(__file__).resolve().parent / "config" / "topology" / "ppu810e.yml"
-    with path.open(encoding="utf-8") as f:
-        topology = yaml.safe_load(f)
+    topology = _load_ppu810e_topology()
     neighbors = topology["icn_neighbors"]
     where = {d: i for i, d in enumerate(phys_ids)}
     rings, fallback = [], []
@@ -41,6 +46,16 @@ def ppu810e_rings(phys_ids: Sequence[int]) -> List[List[int]]:
         ok = all(r[(i + 1) % len(r)] in neighbors[r[i]] for i in range(len(r)))
         (rings if ok else fallback).append([where[d] for d in r])
     return rings or fallback
+
+
+def ppu810e_8gpu_rings(phys_ids: Sequence[int]) -> List[List[int]]:
+    """Interleaved 6-ring schedule for the front 8 PPUs (0..7), mapped to rank space."""
+    topology = _load_ppu810e_topology()
+    phys = list(phys_ids)
+    if set(phys) != set(range(8)):
+        raise ValueError(f"ppu810e_8gpu_rings expects physical PPUs 0..7, got {phys}")
+    where = {d: i for i, d in enumerate(phys)}
+    return [[where[d] for d in r] for r in topology["rings_8gpu"]]
 
 
 def phys_ids(world: int) -> List[int]:
@@ -142,7 +157,7 @@ class Platform:
     """Host runtime policy and device callbacks. The CUDA defaults are the NVIDIA path."""
 
     name = "cuda"
-    default_mode = "twoshot"
+    default_mode = "ring"
     device_type = "cuda"
     ipc_supported = True
     fp8_supported = False

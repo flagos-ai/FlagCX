@@ -37,7 +37,7 @@ default, takes it when it is built); 0 uses vector I/O.
 """
 
 import os
-from typing import List, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -68,6 +68,7 @@ from .platform import (
     PpuPlatform,
     detect_platform,
     phys_ids,
+    ppu810e_8gpu_rings,
 )
 
 __all__ = ["MhcPpuPlatform", "MhcHcuPlatform", "detect_mhc_platform", "fused_rs_mhc_prenorm_ag", "pad_fn"]
@@ -315,29 +316,6 @@ _KERNEL_DO_NOT_SPECIALIZE = [
     "par_off", "flag_off", "rank", "nchan", "rms_eps", "pre_eps", "sk_eps", "post_mult",
     "norm_eps", "fbase", "max_spin", "dev_mem_ptr",
 ]
-
-# Front 8 PPUs (0..7) on 810E decompose into two edge-disjoint Hamiltonian rings:
-#   fast (106 GB/s bidirectional): 0-1-2-6-5-4-7-3-0  (F+, F-)
-#   slow ( 53 GB/s bidirectional): 0-2-3-1-5-7-6-4-0  (S+, S-)
-# Interleaving [F+, F-, S+, F+, F-, S-] matches the 2:2:1:1 bandwidth ratio and keeps
-# remainder channels balanced when grid is not a multiple of 6 (e.g. grid=32/64).
-PPU810E_8GPU_RINGS = [
-    [0, 1, 2, 6, 5, 4, 7, 3],  # F+ (106 GB/s)
-    [0, 3, 7, 4, 5, 6, 2, 1],  # F- (106 GB/s)
-    [0, 2, 3, 1, 5, 7, 6, 4],  # S+ ( 53 GB/s)
-    [0, 1, 2, 6, 5, 4, 7, 3],  # F+ (106 GB/s)
-    [0, 3, 7, 4, 5, 6, 2, 1],  # F- (106 GB/s)
-    [0, 4, 6, 7, 5, 1, 3, 2],  # S- ( 53 GB/s)
-]
-
-
-def ppu810e_8gpu_rings(phys_ids: Sequence[int]) -> List[List[int]]:
-    """Interleaved 6-ring schedule for the front 8 PPUs (0..7), mapped to rank space."""
-    phys = list(phys_ids)
-    if set(phys) != set(range(8)):
-        raise ValueError(f"ppu810e_8gpu_rings expects physical PPUs 0..7, got {phys}")
-    where = {d: i for i, d in enumerate(phys)}
-    return [[where[d] for d in r] for r in PPU810E_8GPU_RINGS]
 
 
 @triton.jit

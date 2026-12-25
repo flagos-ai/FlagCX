@@ -8,6 +8,20 @@ rings:
   - [0, 9, 11, 10, 8, 12, 13, 4, 6, 15, 14, 7, 5, 1, 3, 2]
   - [0, 4, 13, 15, 12, 14, 10, 9, 8, 11, 2, 1, 5, 6, 7, 3]
 
+# Front 8 PPUs (0..7) on 810E decompose into two edge-disjoint Hamiltonian rings:
+#   fast (106 GB/s bidirectional): 0-1-2-6-5-4-7-3-0  (F+, F-)
+#   slow ( 53 GB/s bidirectional): 0-2-3-1-5-7-6-4-0  (S+, S-)
+# Interleaving [F+, F-, S+, F+, F-, S-] matches the 2:2:1:1 bandwidth ratio and keeps
+# remainder channels balanced when grid is not a multiple of 6 (e.g. grid=32/64).
+# Used by the mHC ring schedule (rs_mhc_ag).
+rings_8gpu:
+  - [0, 1, 2, 6, 5, 4, 7, 3]  # F+ (106 GB/s)
+  - [0, 3, 7, 4, 5, 6, 2, 1]  # F- (106 GB/s)
+  - [0, 2, 3, 1, 5, 7, 6, 4]  # S+ ( 53 GB/s)
+  - [0, 1, 2, 6, 5, 4, 7, 3]  # F+ (106 GB/s)
+  - [0, 3, 7, 4, 5, 6, 2, 1]  # F- (106 GB/s)
+  - [0, 4, 6, 7, 5, 1, 3, 2]  # S- ( 53 GB/s)
+
 # ICN neighbours by physical PPU ID (topo_rank0000.xml).
 icn_neighbors:
   0: [1, 2, 3, 4, 9]
