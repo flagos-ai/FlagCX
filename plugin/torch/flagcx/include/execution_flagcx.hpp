@@ -100,32 +100,6 @@ struct flagcxExecutionState {
     return resultFuture;
   }
 
-  // Only getFuture() subscribes. The payload must survive dropped Work
-  // handles without keeping the PG or this execution state alive.
-  struct P2POutput {
-    c10::intrusive_ptr<c10::ivalue::Future> future;
-    c10::IValue value;
-    std::vector<c10::ivalue::Future::WeakStorage> storages;
-
-    void publish(c10::Stream submission, flagcxExecutionResult result,
-                 std::exception_ptr error) noexcept;
-    void dispatch(c10::Stream submission, flagcxExecutionResult result,
-                  std::exception_ptr error) noexcept;
-  };
-
-  void subscribe(P2POutput &output) {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (result == flagcxExecutionResult::Pending) {
-        pendingOutputs.push_back(std::move(output));
-        return;
-      }
-    }
-    // First getFuture() after completion. No callback can be registered
-    // yet, so a caller on the inter-op pool can safely publish inline.
-    output.publish(slot->torchStream(), result, exception);
-  }
-
   enum class Fence {
     Unspecified,
     RequirePending,
@@ -135,7 +109,6 @@ struct flagcxExecutionState {
   };
   bool finish(flagcxExecutionResult next, std::exception_ptr error = nullptr,
               bool uncertain = false, Fence fence = Fence::Unspecified) {
-    std::vector<P2POutput> outputs;
     {
       std::lock_guard<std::mutex> lock(mutex);
       const bool inherited = fence == Fence::FailedPredecessor ||
@@ -166,11 +139,7 @@ struct flagcxExecutionState {
       exception = std::move(error);
       deviceComplete |= next == flagcxExecutionResult::Success;
       completionUncertain = uncertain && !deviceComplete;
-      outputs.swap(pendingOutputs);
     }
-    // Dispatch before public status callbacks, which may consume the outputs.
-    for (auto &output : outputs)
-      output.dispatch(slot->torchStream(), next, exception);
     publishResultNoThrow(next);
     return true;
   }
@@ -272,7 +241,6 @@ private:
     }
   }
   const c10::intrusive_ptr<c10::ivalue::Future> resultFuture;
-  std::vector<P2POutput> pendingOutputs;
 
   mutable std::mutex mutex;
   FlagcxDeadline deadline_ = FlagcxDeadline::max();

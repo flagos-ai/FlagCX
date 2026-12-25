@@ -65,10 +65,10 @@ after native group closure, before recording the completion event. P2P requires
 contiguous buffers with no pending conjugate or negative view transformations.
 
 Producer events order the caller stream before communication. Completion fences
-cover group submission and all post-copies. The usual path publishes device
-Futures on the submission stream. [Heterogeneous batched P2P](#waiting-for-batched-p2p)
-defers publication until device completion. Both paths preserve TensorList
-values and storage coverage even for empty aggregate results.
+cover group submission and all post-copies. The backend records device Future events on
+the submission stream at that boundary, including for empty aggregate results.
+For [heterogeneous batched P2P](#waiting-for-batched-p2p), the Work waits for
+device completion before returning this Future to its caller.
 
 Work and the in-flight tracker share execution state. A result Future can
 complete before the device finishes. Errors and deadlines terminate the logical operation but
@@ -189,10 +189,11 @@ first peer's stream waits on the other participating streams before recording
 the aggregate Work and Future events. GroupEnd returning InProgress
 must resolve before a completion fence or result Future is published.
 
-If the Core lock times out before a later peer's GroupStart, shutdown joins
-only the streams of groups that closed successfully. It records a cleanup
-fence and verifies completion before releasing their shelf. It never replays
-GroupEnd or submits the remaining peers. Work keeps its original timeout.
+If a later peer fails to initialize or the Core lock times out before its
+GroupStart, shutdown joins only the streams of successfully closed groups.
+It records a cleanup fence and verifies completion before releasing their
+shelf. It never replays GroupEnd or submits the remaining peers. Work keeps
+its original error or timeout.
 
 The plugin uses `flagcxGroupEnd` and `flagcxCommGetAsyncError`. A device
 group consumes its boundary even when submission is pending. The plugin polls
@@ -318,7 +319,9 @@ retained when completion cannot be verified.
 Ordinary `Work.wait()` orders the consumer stream without waiting on the host.
 A positive wait timeout, a barrier, a heterogeneous P2P batch or
 `FLAGCX_BLOCKING_WAIT=1` enables host polling in `Work.wait()`.
-The option is sampled when the Work is created.
+The option is sampled when the Work is created. Setting it to 1 also enables
+host polling in `get_future()` for every Work. A barrier or an explicit
+`wait(timeout)` alone does not enable this behavior in `get_future()`.
 Ordinary synchronous collectives returning no Work do not call `Work.wait()`.
 They preserve ordering on the caller stream by submitting there directly or
 by inserting a wait for the pool stream's completion event. In a synchronous
@@ -352,22 +355,21 @@ process exit.
 ## Waiting for batched P2P
 
 For heterogeneous P2P batches using the world communicator, a default-stream
-host read can stall communication progress. Both the aggregate and its children
-wait for the batch's execution result in `Work.wait()`. Submission and
-`get_future()` remain asynchronous. Standalone sends and receives, pair
-communicators and ordinary collectives keep their existing behavior.
+host read can stall communication progress. Submission remains asynchronous.
+Submit all matching operations before calling `wait()` or `get_future()` on
+the aggregate or any child. Both calls wait for the execution result on the
+host. Standalone P2P and homogeneous pair batches only enable this policy
+when `FLAGCX_BLOCKING_WAIT=1`.
 
-The first `get_future()` subscribes to the shared execution state. The winning
-poller dispatches subscribed outputs to Torch's inter-op pool before notifying
-status callbacks. The task holds the Future, submitted values and weak storage
-references, so the caller may drop the Work. A first subscription after
-completion publishes inline before exposing the Future. Errors and timeouts
-propagate to each subscribed output even if a later cleanup succeeds.
+The aggregate Future contains an empty TensorList. Each child Future carries
+its submitted views. The backend prepares these Futures when the group closes.
+A late `get_future()` reuses the original events, so no later receive on a
+reused pool stream can extend the wait.
 
-On success, Torch records the Future event on a different pool stream. Recording
-it at the new tail of the communication stream could pull a later unmatched
-receive into the earlier wait. If the pool returns the submission stream twice,
-the Future reports an error. The aggregate still returns an empty TensorList.
+When host polling is enabled, `get_future()` releases the Python GIL while
+polling and raises any execution error or timeout directly. It leaves the
+shelf and graph registrations for the normal Work lifecycle. The separate
+execution status Future remains available through `get_future_result()`.
 
 With `torch.distributed.batch_isend_irecv`, wait on the aggregate Work
 returned by the FlagCX wrapper before reusing the buffers on the current

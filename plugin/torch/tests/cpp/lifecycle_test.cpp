@@ -32,11 +32,13 @@ int main(int argc, char **argv) {
     pg->startCoalescing();
     pg->recv(buffers, 0, 0);
     auto batch = pg->endCoalescing();
-    auto output = batch->getFuture();
-    assert(!output->completed());
     nativeError = flagcxRemoteError;
-    output->wait();
-    assert(output->hasError() && output->exception_ptr() == batch->exception());
+    try {
+      batch->getFuture();
+      assert(false);
+    } catch (...) {
+      assert(std::current_exception() == batch->exception());
+    }
     batch->getFutureResult()->waitAndThrow();
     assert(batch->getFutureResult()->value().toInt() == 2);
     nativeError = flagcxSuccess;
@@ -528,16 +530,24 @@ int main(int argc, char **argv) {
     impl->set_storage_keep_dtype(tensor().storage());
     impl->set_storage_offset(0);
     impl->set_sizes_contiguous({4});
+    std::vector<EventUse> submitted;
+    eventTrace = &submitted;
     auto heteroP2P = hetero->endCoalescing();
+    eventTrace = nullptr;
+    assert(!ready && !heteroP2P->isCompleted());
     assert(count("groupStart") == 1 && count("groupEnd") == 1 &&
            count("submit") == 2);
     assert(lastSendBuffer == original && lastRecvBuffer == original);
     assert(lastSendCount == 2 && lastRecvCount == 2);
     assert(lastSendStream == worldStream && lastRecvStream == worldStream);
     assert(groupDepth == 0 && heteroP2P);
+    BarrierProbe probe;
+    barrierProbe = &probe;
     auto output = heteroP2P->getFuture();
+    barrierProbe = nullptr;
+    assert(ready && probe.callerQueries >= 2);
     auto childOutput = receiver->getFuture();
-    assert(!output->completed() && !childOutput->completed());
+    assert(output->completed() && childOutput->completed());
     assert(heteroP2P->getFuture() == output &&
            receiver->getFuture() == childOutput);
     auto status = heteroP2P->getFutureResult();
@@ -546,15 +556,12 @@ int main(int argc, char **argv) {
           assert(ready && currentDevice == 1 &&
                  f.value().toTensorVector().empty());
           assert(lastRegisteredAllocation == allocation);
-          // The watchdog must be free to publish status while this callback
-          // runs.
           status->waitAndThrow();
           return status->value();
         },
         c10::IntType::get());
     receiver.reset();
     heteroP2P.reset();
-    ready = true;
     consumer->waitAndThrow();
     assert(consumer->value().toInt() == 0);
     childOutput->waitAndThrow();
@@ -562,18 +569,30 @@ int main(int argc, char **argv) {
     assert(received.data_ptr() == original && received.numel() == 2 &&
            lastRegisteredAllocation == allocation);
     hetero->shutdown();
-    // Subscribe after the PG is closed. Model pool wraparound on the
-    // first draw and check that the Future excludes later work on S.
+    // A late consumer must wait on the original submission, even when
+    // the next available pool stream carries another PG's pending receive.
+    ready = false;
+    auto other = c10::make_intrusive<flagcxBackend>(store, 0, 1);
+    std::vector<at::Tensor> pendingBuffers{tensor()};
+    auto pending = other->recv(pendingBuffers, 0, 0);
     const auto submission = reinterpret_cast<uintptr_t>(worldStream) - 4096;
-    poolIndex = submission - 101;
+    poolIndex = reinterpret_cast<uintptr_t>(lastRecvStream) - 4096 - 101;
+    const int draws = poolIndex;
     std::vector<EventUse> trace;
     eventTrace = &trace;
     auto late = sender->getFuture();
+    late->waitAndThrow();
     eventTrace = nullptr;
-    assert(late->completed() &&
-           late->value().toTensorVector()[0].data_ptr() == original);
-    assert(trace.size() == 1 && trace[0].record &&
-           trace[0].stream != submission);
+    assert(late->value().toTensorVector()[0].data_ptr() == original);
+    assert(poolIndex == draws && !pending->isCompleted());
+    assert(trace.size() == 1 && !trace[0].record);
+    assert(
+        std::any_of(submitted.begin(), submitted.end(), [&](const auto &use) {
+          return use.record && use.event == trace[0].event &&
+                 use.stream == submission;
+        }));
+    ready = true;
+    other->shutdown();
     heteroWork.reset();
     sender.reset();
     hetero.reset();
@@ -619,6 +638,8 @@ int main(int argc, char **argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     ready = true;
   });
+  auto blockingOutput = blockingWork->getFuture();
+  assert(ready && blockingOutput->completed() && !blockingStorage.expired());
   std::thread secondWaiter([&] {
     applicationThread = true;
     assert(blockingWork->wait());
@@ -638,6 +659,7 @@ int main(int argc, char **argv) {
   testChildWaitDuringGroupEnd(store);
   testUnavailableRollback(store);
   testPendingSubmissionRetry(store);
+  testPeerInitRecovery();
   testPendingPeerRecovery(store, 2, 1);
   testPendingPeerRecovery(store, 2, 2);
   testPendingPeerRecovery(store, 3, 2);
