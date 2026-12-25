@@ -350,9 +350,6 @@ flagcx_ci_run_p2p_perf() {
   if [[ "$engine" == shared ]]; then
     mode=1
     operations+=(read)
-    if [[ -n "${FLAGCX_P2P_WORKER_AFFINITY:-}" ]]; then
-      mpi_env+=(-x FLAGCX_P2P_WORKER_AFFINITY="$FLAGCX_P2P_WORKER_AFFINITY")
-    fi
   fi
   if [[ -n "${FLAGCX_P2P_TRANSPORT:-}" ]]; then
     mpi_env+=(-x FLAGCX_P2P_TRANSPORT="$FLAGCX_P2P_TRANSPORT")

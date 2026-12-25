@@ -27,24 +27,23 @@ TEST(P2pIsolation, WorkerLocalCpusRejectsInvalidOrOversizedMasks) {
   EXPECT_FALSE(flagcxP2pAffinity::parseLocalCpus(overflow.c_str(), &mask));
 }
 
-TEST(P2pIsolation, WorkerAffinityRespectsInheritedCpusAndPoolSize) {
+TEST(P2pIsolation, WorkerAffinityUsesAllAllowedNicLocalCpus) {
   using namespace flagcxP2pAffinity;
   cpu_set_t inherited, local;
   ASSERT_TRUE(parseLocalCpus("5c", &inherited)); // 2, 3, 4, 6
   ASSERT_TRUE(parseLocalCpus("79", &local));     // 0, 3, 4, 5, 6
-  auto pool = workerMask(local, inherited, 0, 2, false);
+  auto pool = workerMask(local, inherited);
   EXPECT_EQ(CPU_COUNT(&pool), 3);
+  EXPECT_TRUE(CPU_ISSET(3, &pool));
+  EXPECT_TRUE(CPU_ISSET(4, &pool));
   EXPECT_TRUE(CPU_ISSET(6, &pool));
-  auto first = workerMask(local, inherited, 0, 2, true);
-  auto second = workerMask(local, inherited, 1, 2, true);
-  EXPECT_EQ(CPU_COUNT(&first), 1);
-  EXPECT_TRUE(CPU_ISSET(3, &first));
-  EXPECT_EQ(CPU_COUNT(&second), 1);
-  EXPECT_TRUE(CPU_ISSET(4, &second));
-  auto constrained = workerMask(local, inherited, 1, 3, true);
-  EXPECT_TRUE(CPU_EQUAL(&pool, &constrained));
+
+  ASSERT_TRUE(parseLocalCpus("ff", &local));
+  auto unchanged = workerMask(local, inherited);
+  EXPECT_TRUE(CPU_EQUAL(&unchanged, &inherited));
+
   ASSERT_TRUE(parseLocalCpus("3", &local));
-  auto disjoint = workerMask(local, inherited, 0, 1, true);
+  auto disjoint = workerMask(local, inherited);
   EXPECT_EQ(CPU_COUNT(&disjoint), 0);
 }
 #endif

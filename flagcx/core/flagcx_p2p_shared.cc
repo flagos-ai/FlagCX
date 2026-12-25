@@ -78,7 +78,6 @@ namespace {
 
 FLAGCX_PARAM(P2pQpsPerConn, "P2P_QPS_PER_CONN", 4);
 FLAGCX_PARAM(P2pWorkersPerPool, "P2P_WORKERS_PER_POOL", 4);
-FLAGCX_PARAM(P2pWorkerAffinity, "P2P_WORKER_AFFINITY", 0);
 FLAGCX_PARAM(P2pShardCount, "P2P_SHARD_COUNT", 8);
 FLAGCX_PARAM(P2pCqDepth, "P2P_CQ_DEPTH", 4096);
 FLAGCX_PARAM(P2pMaxWrPerPost, "P2P_MAX_WR_PER_POST", 256);
@@ -702,13 +701,16 @@ static flagcxResult_t initP2pWorker(void *opaque) {
     WARN("P2P worker sched_getaffinity failed errno=%d", errno);
     return flagcxSuccess;
   }
-  cpu_set_t target =
-      flagcxP2pAffinity::workerMask(worker->nicCpus, inherited, worker->index,
-                                    flagcxP2pGlobalConfig().workersPerPool,
-                                    flagcxParamP2pWorkerAffinity() == 2);
-  if (!CPU_COUNT(&target) || CPU_EQUAL(&target, &inherited)) {
+  cpu_set_t target = flagcxP2pAffinity::workerMask(worker->nicCpus, inherited);
+  if (!CPU_COUNT(&target)) {
     INFO(FLAGCX_INIT,
-         "P2P netDev=%d worker=%d keeps inherited affinity (%d CPUs)",
+         "P2P netDev=%d worker=%d no NIC-local CPUs in inherited affinity "
+         "(%d CPUs), keeping inherited affinity",
+         worker->netDev, worker->index, CPU_COUNT(&inherited));
+  } else if (CPU_EQUAL(&target, &inherited)) {
+    INFO(FLAGCX_INIT,
+         "P2P netDev=%d worker=%d inherited affinity already NIC-local (%d "
+         "CPUs)",
          worker->netDev, worker->index, CPU_COUNT(&inherited));
   } else if (sched_setaffinity(0, sizeof(target), &target) != 0) {
     WARN("P2P netDev=%d worker=%d sched_setaffinity failed errno=%d",
@@ -744,8 +746,7 @@ static bool bindP2pWorker(FlagcxP2pConn *conn) try {
   flagcxWorkerOps ops = {NULL, progressP2pWorker, finishP2pWorker};
 #ifdef __linux__
   cpu_set_t local{};
-  const auto mode = flagcxParamP2pWorkerAffinity();
-  if (!engine->isBarex && (mode == 1 || mode == 2)) {
+  if (!engine->isBarex) {
     if (workerLocalCpus(netDev, &local))
       ops.initOnThread = initP2pWorker;
     else

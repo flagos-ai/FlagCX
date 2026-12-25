@@ -71,16 +71,12 @@ peers without this capability require matching QP geometry. When PCI topology
 is available, the selected NIC must be usable for both registration and
 connection setup.
 
-On Linux, set `FLAGCX_P2P_WORKER_AFFINITY` before creating the first shared
-IBRC worker pool. The default (`0`) keeps the inherited CPU affinity.
-Mode `1` restricts each worker to the intersection of its inherited CPU set
-and the local CPUs of every port in the merged NIC. Mode `2` assigns workers
-in pool order to distinct logical CPUs in that intersection, lowest first.
-If the intersection has no more CPUs than workers, mode `2` uses mode `1`.
-Missing topology, an empty intersection or a failed affinity call leaves the
-worker on its inherited CPU set. Check `FLAGCX_DEBUG=INFO` for placement.
-The caller's affinity is unchanged. CPU assignments are per pool and do
-not reserve physical cores across ranks.
+On Linux, shared IBRC workers automatically use the intersection of their
+inherited CPU affinity and the CPUs local to every port in the merged NIC.
+All workers in a pool can use the full intersection. If topology is unavailable,
+the intersection is empty or the affinity call fails, workers keep their
+inherited CPU set. The caller's affinity stays unchanged. Set
+`FLAGCX_DEBUG=INFO` to check placement.
 
 Build with `USE_ACCL_BAREX=1` for
 BAREX support and select it at runtime with `FLAGCX_P2P_TRANSPORT=barex`

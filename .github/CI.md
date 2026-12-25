@@ -17,9 +17,6 @@ host `-O2` flags. The unit builds stay unchanged. Set
 `FLAGCX_CI_P2P_HOST_COMPARE=0` to reproduce timings with the unit libraries.
 Compare runs with matching build flags. Check the compiler line and the
 benchmark's loaded library path in the logs.
-CUDA shared IBRC benchmarks default to `FLAGCX_P2P_WORKER_AFFINITY=1`
-for NIC-local placement. Set it to `0` to keep inherited affinity or `2`
-to assign individual logical CPUs when the pool has enough CPUs.
 KunlunXin skips `p2p-engine-perf` until P800 device memory registration
 is validated. Both engine unit tests remain enabled.
 Look for `p2p <engine>-engine perf <op>` in the suite log. Coverage builds

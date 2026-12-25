@@ -2,8 +2,8 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  ************************************************************************/
 
-#ifndef FLAGCX_P2P_WORKER_AFFINITY_H_
-#define FLAGCX_P2P_WORKER_AFFINITY_H_
+#ifndef FLAGCX_P2P_NIC_AFFINITY_H_
+#define FLAGCX_P2P_NIC_AFFINITY_H_
 
 #ifdef __linux__
 #include <sched.h>
@@ -35,20 +35,10 @@ inline bool parseLocalCpus(const char *line, cpu_set_t *mask) {
          CPU_COUNT(mask) != 0;
 }
 
-inline cpu_set_t workerMask(const cpu_set_t &local, const cpu_set_t &inherited,
-                            int index, int workers, bool pinOne) {
+inline cpu_set_t workerMask(const cpu_set_t &local,
+                            const cpu_set_t &inherited) {
   cpu_set_t target;
   CPU_AND(&target, &local, &inherited);
-  // Leave room for the submitter. Never wrap workers onto the same CPU.
-  if (pinOne && CPU_COUNT(&target) > workers) {
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-      if (CPU_ISSET(cpu, &target) && index-- == 0) {
-        CPU_ZERO(&target);
-        CPU_SET(cpu, &target);
-        break;
-      }
-    }
-  }
   return target;
 }
 
