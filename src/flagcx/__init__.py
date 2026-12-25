@@ -6,6 +6,10 @@ os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 import torch
 os.environ.pop('TORCH_DEVICE_BACKEND_AUTOLOAD')
 
+from ._torch_version import validate_torch_version as _validate_torch_version
+
+_validate_torch_version(torch.__version__)
+
 from ._backend_loader import load_torch_device_backend
 
 # Pre-import the device backend (if any) before loading _C.so.
@@ -16,10 +20,20 @@ from ._backend_loader import load_torch_device_backend
 # "Two accelerators cannot be used at the same time" error.
 load_torch_device_backend()
 
+from contextlib import contextmanager
 from functools import wraps
 import torch.distributed as dist
-from torch.distributed.distributed_c10d import _coalescing_manager
 
+
+def _original_hook(fn):
+    # reload() reuses this module's globals while dist still holds our hooks.
+    return getattr(fn, "_flagcx_original", fn)
+
+
+_original_batch_isend_irecv = _original_hook(dist.batch_isend_irecv)
+_original_coalescing_manager = _original_hook(dist.distributed_c10d._coalescing_manager)
+
+from . import _C
 from ._C import *
 
 # ptpu only: torch_ptpu auto-registers "pccl" for "ptpu" during its import
@@ -44,42 +58,115 @@ def replace_prefix(arg):
 def replace_device_args(fn):
     @wraps(fn)
     def wrapper_fn(*args, **kwargs):
-        if args:
+        if len(args) > 1:
             args = list(args)
-            args[1]=replace_prefix(args[1])
+            args[1] = replace_prefix(args[1])
+        elif "prefix" in kwargs:
+            kwargs["prefix"] = replace_prefix(kwargs["prefix"])
         return fn(*args, **kwargs)
     return wrapper_fn
 
 def replace_device(module, fn_name):
     fn = getattr(module, fn_name)
-    if fn:
-        setattr(module, fn_name, replace_device_args(fn))
+    if fn and _original_hook(fn) is fn:
+        wrapper = replace_device_args(fn)
+        wrapper._flagcx_original = fn
+        setattr(module, fn_name, wrapper)
+
+
+def _unwrap_backend(backend):
+    # DETAIL forwards ordinary calls, but native bindings need the actual PG.
+    wrapper = getattr(dist.distributed_c10d, "_ProcessGroupWrapper", ())
+    while isinstance(backend, wrapper):
+        backend = backend.wrapped_pg
+    return backend
+
+
+def shutdown_backend(backend):
+    return _C.shutdown_backend(_unwrap_backend(backend))
+
+
+def _rollback_coalescing(backend, error):
+    try:
+        _C._abort_coalescing(_unwrap_backend(backend))
+    except BaseException as cleanup_error:
+        if hasattr(error, "add_note"):
+            error.add_note(f"FlagCX coalescing rollback failed: {cleanup_error}")
+
 
 def _batch_isend_irecv(p2p_op_list):
-    if not isinstance(p2p_op_list, list) or not all(
+    if not isinstance(p2p_op_list, list) or not p2p_op_list or not all(
         isinstance(p2p_op, dist.P2POp) for p2p_op in p2p_op_list
     ):
+        return _original_batch_isend_irecv(p2p_op_list)
+
+    first = p2p_op_list[0]
+    pg = first.group if first.group is not None else dist.distributed_c10d._get_default_group()
+    device = first.tensor.device
+    backend = pg._get_backend(device) if hasattr(pg, "_get_backend") else None
+    if backend is None or backend.name() != "flagcx":
+        return _original_batch_isend_irecv(p2p_op_list)
+    if any(op.group != first.group or op.tensor.device != device for op in p2p_op_list):
+        raise ValueError("FlagCX batched P2P requires a single group and device")
+
+    # Direct native grouping bypasses the equivalent check in c10d's manager.
+    if dist.distributed_c10d._world.pg_coalesce_state.get(pg):
         raise ValueError(
-            "Invalid ``p2p_op_list``. Each op is expected to "
-            "to be of type ``torch.distributed.P2POp``."
+            "ProcessGroup has non-empty op list at the start of coalescing"
         )
 
-    group = p2p_op_list[0].group
-    device = p2p_op_list[0].tensor.device
-    if not all(group == p2p_op.group for p2p_op in p2p_op_list):
-        raise ValueError("All ops need to use the same group.")
+    pg._start_coalescing(device)
+    try:
+        for op in p2p_op_list:
+            if hasattr(op, "group_peer"):
+                peer_key = "group_dst" if op.op == dist.isend else "group_src"
+                op.op(op.tensor, group=op.group, tag=op.tag, **{peer_key: op.group_peer})
+            else:
+                op.op(op.tensor, op.peer, op.group, op.tag)
+        work = pg._end_coalescing(device)
+        # Only this entry point knows that wait() consumes the entire batch.
+        _C._mark_explicit_batch(work)
+        return [work]
+    except BaseException as error:
+        _rollback_coalescing(backend, error)
+        raise
 
-    # we adopt the implementation of PyTorch 2.5
-    with _coalescing_manager(group, device, async_ops=True) as cm:
-        for p2p_op in p2p_op_list:
-            p2p_op.op(
-                p2p_op.tensor,
-                p2p_op.peer,
-                p2p_op.group,
-                p2p_op.tag
-            )
-    return cm.works
+
+@wraps(_original_coalescing_manager)
+@contextmanager
+def _coalescing_manager(group=None, device=None, async_ops=False):
+    manager = _original_coalescing_manager(group, device, async_ops)
+    pg = group if group is not None else dist.distributed_c10d._get_default_group()
+    backend = pg._get_backend(device) if device is not None else None
+    if device is not None and (backend is None or backend.name() != "flagcx"):
+        with manager as batch:
+            yield batch
+        return
+
+    # Torch uses this list to capture operations before dispatch. Remember its
+    # identity so a failed nested entry cannot discard the enclosing region.
+    captures = dist.distributed_c10d._world.pg_coalesce_state
+    new_capture = []
+    capture = captures.setdefault(pg, new_capture)
+    entered = False
+    try:
+        with manager as batch:
+            entered = True
+            yield batch
+    except BaseException as error:
+        current = captures.get(pg)
+        if backend is not None and entered and (current is capture or current is None):
+            _rollback_coalescing(backend, error)
+        if capture is new_capture and captures.get(pg) is capture:
+            captures.pop(pg, None)
+        raise
+
+
+_coalescing_manager._flagcx_original = _original_coalescing_manager
+dist._coalescing_manager = _coalescing_manager
+dist.distributed_c10d._coalescing_manager = _coalescing_manager
 
 # A lightweight hook to support batch_isend_irecv in PyTorch 2.7 and newer
-torch.distributed.batch_isend_irecv = _batch_isend_irecv
+_batch_isend_irecv._flagcx_original = _original_batch_isend_irecv
+dist.batch_isend_irecv = _batch_isend_irecv
 replace_device(dist.distributed_c10d.PrefixStore, "__init__")

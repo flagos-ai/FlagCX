@@ -51,8 +51,8 @@ case "$workload" in
     export FLAGCX_DEBUG=INFO
     export FLAGCX_DEBUG_SUBSYS=ALL
     export USE_METAX=1
-    export PATH="/flagos/bin:$PATH"
-    export PYTHON_BIN=/flagos/bin/python3
+    export PYTHON_BIN=${PYTHON_BIN:-/flagos/bin/python3}
+    export PATH="${PYTHON_BIN%/*}:$PATH"
 
     flagcx_ci_run preflight "$PYTHON_BIN" - <<'PY'
 import sys
@@ -72,6 +72,10 @@ PY
     )
 
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ -z "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" \
+        --adaptor metax --extension
+    fi
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --break-system-packages --quiet coverage==7.10.7

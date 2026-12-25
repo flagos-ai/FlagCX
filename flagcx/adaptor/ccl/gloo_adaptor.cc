@@ -11,9 +11,30 @@
 
 FLAGCX_PARAM(GlooIbDisable, "GLOO_IB_DISABLE", 0);
 
-static int groupDepth = 0;
-// Borrow each posting owner through the outermost close, including retries.
-static std::vector<flagcxInnerComm_t> groupParticipants;
+static thread_local int groupDepth = 0;
+
+// Keep the participant list until the outer close, including a close from
+// another TLS destructor. A retry must see the same owners and counts.
+struct glooGroupParticipants {
+  std::vector<flagcxInnerComm_t> *owners = nullptr;
+
+  size_t size() const { return owners ? owners->size() : 0; }
+  flagcxInnerComm_t *begin() const { return owners ? owners->data() : nullptr; }
+  flagcxInnerComm_t *end() const { return size() ? begin() + size() : begin(); }
+
+  void push_back(flagcxInnerComm_t comm) {
+    if (!owners)
+      owners = new std::vector<flagcxInnerComm_t>;
+    owners->push_back(comm);
+  }
+
+  void clear() {
+    delete owners;
+    owners = nullptr;
+  }
+};
+
+static thread_local glooGroupParticipants groupParticipants;
 static constexpr std::chrono::milliseconds flagcxGlooDefaultTimeout =
     std::chrono::seconds(10000);
 // TODO: unsupported
@@ -59,7 +80,7 @@ static flagcxResult_t glooCleanupOwner(flagcxInnerComm_t comm) {
     return flagcxRemoteError;
   if (!comm->base)
     return flagcxSuccess;
-  if (glooInGroup(comm) || glooHasPending(comm))
+  if (comm->base->sendCursor.grouped || glooHasPending(comm))
     return flagcxInProgress;
   auto status = glooReleaseStagedBuffers(comm->base->sendBuffers);
   if (status != flagcxSuccess)
@@ -92,6 +113,8 @@ flagcxResult_t glooAdaptorGetStagedBuffer(const flagcxInnerComm_t comm,
     return flagcxInvalidArgument;
   if (comm->sendUncertain || comm->recvUncertain)
     return flagcxRemoteError;
+  if (comm->base->sendCursor.grouped && !glooInGroup(comm))
+    return flagcxInvalidUsage;
   auto &buffers = stageKind == flagcxHostStageSend ? comm->base->sendBuffers
                                                    : comm->base->recvBuffers;
   auto &cursor = stageKind == flagcxHostStageSend ? comm->base->sendCursor
@@ -157,6 +180,7 @@ static void glooDetachFailedGroup(struct flagcxGroupWait *scope,
   // A failed post may have reached the transport without incrementing cnt.
   // Do not wait on other outstanding requests or reuse their registrations.
   for (auto *participant : groupParticipants) {
+    participant->base->sendCursor.grouped = false;
     if (participant == owner || participant->sendUncertain ||
         participant->recvUncertain || glooHasPending(participant)) {
       participant->sendUncertain = participant->recvUncertain = true;
@@ -221,10 +245,14 @@ static flagcxResult_t glooWaitForBuffer(flagcxInnerComm_t owner,
 static flagcxResult_t glooPreparePost(flagcxInnerComm_t comm, int peer,
                                       bool recv, uint32_t **tag) {
   try {
+    if (comm->base->sendCursor.grouped && !glooInGroup(comm))
+      return flagcxInvalidUsage;
     auto &tags = recv ? comm->base->recvTags : comm->base->sendTags;
     *tag = &tags[peer];
-    if (groupDepth && !glooInGroup(comm))
+    if (groupDepth && !comm->base->sendCursor.grouped) {
       groupParticipants.push_back(comm);
+      comm->base->sendCursor.grouped = true;
+    }
     return flagcxSuccess;
   } catch (const std::bad_alloc &) {
     return flagcxSystemError;
@@ -678,6 +706,8 @@ flagcxResult_t glooAdaptorAlltoAllv(const void *sendbuff, size_t *sendcounts,
 }
 
 flagcxResult_t glooAdaptorGroupStart() {
+  if (groupDepth == INT_MAX)
+    return flagcxInvalidUsage;
   groupDepth++;
   return flagcxSuccess;
 }
@@ -728,6 +758,7 @@ flagcxResult_t glooAdaptorGroupEnd() {
   }
   // Peer tags span groups because the two ranks can batch differently.
   for (auto *owner : groupParticipants) {
+    owner->base->sendCursor.grouped = false;
     owner->base->sendCursor.index = owner->base->recvCursor.index = 0;
     for (auto *pool : {&owner->base->sendBuffers, &owner->base->recvBuffers})
       for (auto &buff : *pool)

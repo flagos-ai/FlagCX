@@ -96,3 +96,14 @@ ignore_test:
   - suite: symmem
     name: vmm-net-data
     reason: PPU BAREX has no validated VMM-capable MR route
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: thead-ppu2.1.0
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0@sha256:0efd1ab490c6880c18bac9bc2ec991c816882d651053021bc59e29a1eb6bcfed
+    wheels:
+      - '2.10.0+v0.1.0.ppu2.1.1'
+  - runtime: thead-ppu2.2.1
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0@sha256:7067a182e5e5a397933c28a1c5ea5fbe7a6f5e15af0f6597f5fae39dcba61578
+    wheels:
+      - '2.13.0+v0.2.0.ppu2.2.1'

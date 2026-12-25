@@ -20,6 +20,7 @@ class IluvatarWorkloadTest(unittest.TestCase):
             for relative in (
                 ".github/scripts/ci/run_hardware_workload.sh",
                 ".github/scripts/ci/run_iluvatar_workload.sh",
+                ".github/scripts/ci/torch_runtime_preflight.py",
                 ".github/scripts/ci/run_with_timeout.sh",
                 ".github/scripts/ci/timeouts.sh",
                 ".github/scripts/ci/rdma_static_preflight.sh",
@@ -35,7 +36,7 @@ class IluvatarWorkloadTest(unittest.TestCase):
             mock_bin = root / "bin"
             mock_bin.mkdir()
             logger = f'''#!{sys.executable}
-import json, os, sys, time, types
+import json, os, runpy, sys, time, types
 from pathlib import Path
 kind = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -54,7 +55,8 @@ if kind == "make":
 if kind == "python":
     if args[:2] == ["-m", "pip"]:
         sys.exit(0)
-    if args[:1] == ["-c"] and "import torch" in args[1]:
+    if args and args[0].endswith("torch_runtime_preflight.py"):
+        if "--extension" in args and failure == "import": sys.exit(23)
         module = types.ModuleType("torch")
         module.__version__, module.__file__ = "mock CoreX", "mock/corex/torch"
         module.cuda = types.SimpleNamespace(
@@ -64,9 +66,12 @@ if kind == "python":
         module.ones = lambda *a, **kw: types.SimpleNamespace(
             sum=lambda: types.SimpleNamespace(item=lambda: 0 if failure == "compute" else 4))
         sys.modules["torch"] = module
-        exec(args[1])
-    if args[:1] == ["-c"] and "import flagcx" in args[1] and failure == "import":
-        sys.exit(23)
+        extension = types.ModuleType("flagcx._C")
+        extension._torch_backend = os.environ["FLAGCX_TORCH_BACKEND"]
+        extension.__file__ = "mock/flagcx.so"
+        sys.modules["flagcx._C"] = extension
+        sys.argv = args
+        runpy.run_path(args[0], run_name="__main__")
     if args[:1] == ["setup.py"] and failure == "extension":
         sys.exit(24)
 '''
@@ -106,6 +111,7 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
                 "FLAGCX_CI_BUILD_TIMEOUT": "1s" if failure == "timeout" else "10s",
                 "FLAGCX_CI_TEST_KILL_AFTER": "0.1s",
                 "FLAGCX_CI_TORCH_COVERAGE": str(int(coverage)),
+                "FLAGCX_TORCH_BACKEND": "vendor",
             })
             result = subprocess.run(
                 ["bash", str(root / ".github/scripts/ci/run_hardware_workload.sh"),
@@ -199,11 +205,13 @@ class IluvatarWorkflowTest(unittest.TestCase):
                 steps = {step.get("name"): step for step in job["steps"]}
                 workload = "perf" if kind == "perf-test" else "torch-api"
                 run = steps[f"Run {kind} (iluvatar) in configured container"]
-                self.assertIn("iluvatar_ci_image", run["env"]["FLAGCX_CI_IMAGE"])
+                image = "needs.load-hardware-container-configs.outputs.iluvatar_ci_image"
+                self.assertEqual(run["env"]["FLAGCX_CI_IMAGE"], "${{ " + image + " }}")
                 self.assertIn("pipefail", run["run"])
                 self.assertIn(f"iluvatar {workload}", run["run"])
                 self.assertEqual(steps["Upload test attempt logs"]["if"], "always()")
-                self.assertEqual(steps[f"Cleanup {kind} (iluvatar) container"]["if"], "always()")
+                cleanup = "Cleanup Torch container" if workload == "torch-api" else f"Cleanup {kind} (iluvatar) container"
+                self.assertEqual(steps[cleanup]["if"], "always()")
 
     def test_container_failure_survives_log_pipeline(self):
         for filename, kind in (("test.yml", "perf-test"), ("torch-api-test.yml", "torch-api-test")):

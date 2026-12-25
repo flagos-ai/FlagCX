@@ -507,7 +507,8 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn("ppu perf-test-experimental", perf_workflow)
         self.assertIn("PPU_EXPERIMENTAL_RESULT:", perf_workflow)
         self.assertIn("torch-api-test-ppu:", torch_workflow)
-        self.assertIn("name: torch-api-test (ppu)", torch_workflow)
+        self.assertEqual(yaml.safe_load(torch_workflow)["jobs"]["torch-api-test-ppu"]["name"],
+                         "torch-api-test (ppu)")
         self.assertIn("run_hardware_container.sh\"", torch_workflow)
         self.assertIn("ppu torch-api", torch_workflow)
 

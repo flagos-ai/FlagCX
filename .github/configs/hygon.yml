@@ -68,3 +68,14 @@ ignore_test:
   - suite: symmem
     name: vmm-net-data
     reason: Hygon VMM MR data path is independently covered by RMA visibility tests
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: hygon-dtk26.04
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.04:2.3.0@sha256:1f54fcf758dd6bcde7217b6080f9ec1b0fd143c85a2760d5077016786cc22c03
+    wheels:
+      - '2.10.0+das.opt1.dtk2604.2608131652.g28498c'
+  - runtime: hygon-dtk26.10
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0@sha256:d28b3182446b291b97af7c23777d504429301dfec415e4275d95e5611d524a1b
+    wheels:
+      - '2.13.0+dtk2610.2610261432.gefb4e1'

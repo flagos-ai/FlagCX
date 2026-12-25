@@ -378,7 +378,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("mpirun -np 8", perf_workflow)
         self.assertNotIn("-n 8", device_makefile)
         self.assertNotIn("-n 4 $(INTER_ENV)", device_makefile)
-        self.assertIn("--nproc_per_node 4", torch_script)
+        self.assertIn('local_torchrun "$PYTHON_BIN" 4', torch_script)
         # Inter-node ranks default to 2 per logical node; the Ascend shmem
         # delivery overrides INTER_NP to 4 for its 2x4 world, so the assert
         # follows the variable instead of the old hard-coded count.
@@ -1421,7 +1421,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ascend_command,
         )
         self.assertIn("ascend torch-api", torch_workflow)
-        self.assertIn("import torch, torch_npu", ascend_handler)
+        self.assertIn('torch_runtime_preflight.py" --adaptor ascend', ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
                       ascend_handler)
         self.assertIn('export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1', ascend_handler)
@@ -1473,8 +1473,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         workflow,
                     )
                     self.assertIn(
-                        f"FLAGCX_CI_IMAGE: "
-                        f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                        f"FLAGCX_CI_IMAGE: ${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
                         workflow,
                     )
                     self.assertIn(f"{platform} {workload}", workflow)

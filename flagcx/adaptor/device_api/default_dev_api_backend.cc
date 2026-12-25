@@ -1747,12 +1747,15 @@ static flagcxResult_t defaultCommCleanup(flagcxComm_t comm) {
   struct flagcxHeteroComm *hetero = comm->heteroComm;
   if (hetero != nullptr && hetero->relayInitialized &&
       hetero->nInterPeers > 0) {
-    // Preserve the existing relay shutdown rendezvous. The local quiesce phase
-    // has already retired FIFO-native requests before reaching this point.
-    FLAGCXCHECK(bootstrapCollBarrier(comm->bootstrap, comm->rank, comm->nranks,
-                                     0x7f01));
+    // The managed pre-cleanup vote already rendezvoused all ranks after
+    // quiescence. A second blocking barrier would hold the Torch Core lock.
+    if (!comm->closeProgress.relayCleanupAgreed) {
+      FLAGCXCHECK(bootstrapCollBarrier(comm->bootstrap, comm->rank,
+                                       comm->nranks, 0x7f01));
+    }
     free(hetero->interPeerRanks);
     hetero->interPeerRanks = nullptr;
+    hetero->nInterPeers = 0;
     hetero->relayInitialized = false;
   }
 

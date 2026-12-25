@@ -759,6 +759,60 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             [step.get("name") for step in jobs["perf_complete"]["steps"]],
         )
 
+    def test_torch_ci_images_and_vendor_release_catalog(self):
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text())["jobs"]
+        expected = {
+            "cuda": ["2.13.0", "2.13.0"],
+            "ascend": ["2.10.0", "2.13.0"],
+            "hygon": ["2.10.0", "2.13.0"],
+            "iluvatar": ["2.10.0", "2.13.0"],
+            "kunlunxin": ["2.9.0"],
+            "metax": ["2.10.0", "2.13.0"],
+            "mthreads": ["2.9.1", "2.13.0.post1"],
+            "ppu": ["2.10.0", "2.13.0"],
+        }
+        hardware = {job.removeprefix("torch-api-test-") for job in jobs if job.startswith("torch-api-test-")}
+        self.assertEqual(hardware, set(expected))
+        for platform, versions in expected.items():
+            job_id = f"torch-api-test-{platform}"
+            job = jobs[job_id]
+            steps = {step["name"]: step for step in job["steps"]}
+            logs = steps["Upload test attempt logs"]
+            self.assertEqual(logs["if"], "always()")
+            self.assertEqual(logs["with"]["name"],
+                             "attempts-${{ github.job }}-${{ github.run_attempt }}")
+            if platform != "kunlunxin":
+                self.assertIn(f"flagcx-{platform}-torch_api-", job["env"]["FLAGCX_CI_CONTAINER_NAME"])
+                self.assertIn("github.run_attempt", job["env"]["FLAGCX_CI_CONTAINER_NAME"])
+                self.assertEqual(steps["Cleanup Torch container"]["if"], "always()")
+                self.assertIn('docker rm --force "$FLAGCX_CI_CONTAINER_NAME"',
+                              steps["Cleanup Torch container"]["run"])
+                image = next(step["env"]["FLAGCX_CI_IMAGE"] for step in job["steps"]
+                             if "FLAGCX_CI_IMAGE" in step.get("env", {}))
+            else:
+                image = job["container"]["image"]
+            self.assertEqual(image, f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}")
+            self.assertNotIn("strategy", job)
+            self.assertNotIn("FLAGCX_EXPECT_TORCH", job.get("env", {}))
+            loader = ["ruby", ".github/scripts/ci/load_platform_config.rb", platform]
+            env = {**os.environ, "GITHUB_OUTPUT": ""}
+            default = json.loads(subprocess.check_output(loader, cwd=REPO_ROOT, env=env))
+            self.assertNotIn("torch_matrix", default)
+            config = json.loads(subprocess.check_output([*loader, "--torch-matrix"],
+                                                        cwd=REPO_ROOT, env=env))
+            rows = json.loads(config["torch_matrix"])["include"]
+            for row in rows:
+                prefix = f"harbor.baai.ac.cn/flagos-runtime/flagos-runtime-{row['runtime']}:2.3.0@sha256:"
+                self.assertTrue(row["image"].startswith(prefix), row["image"])
+                self.assertRegex(row["image"].removeprefix(prefix), r"^[0-9a-f]{64}$")
+            if platform == "cuda":
+                self.assertEqual([(row["runtime"], row["torch"]) for row in rows],
+                                 [("nvidia-cuda13.0.3", "2.13.0+cu130"),
+                                  ("nvidia-cuda13.3", "2.13.0+cu130")])
+            self.assertEqual([row["torch"].split("+")[0] for row in rows], versions)
+            self.assertTrue(all("+" in row["torch"] and row["runtime"] for row in rows))
+            self.assertIn(job_id, jobs["torch_api_complete"]["needs"])
+
     def test_kunlunxin_torch_api_job_uses_platform_config_and_hardware_runner(self):
         workflow = yaml.safe_load(
             (REPO_ROOT / ".github/workflows/torch-api-test.yml").read_text()
@@ -778,6 +832,8 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
             job["container"]["image"],
             "${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}",
         )
+        self.assertEqual(jobs["load-hardware-container-configs"]["outputs"]["kunlunxin_container_options"],
+                         "${{ steps.kunlunxin.outputs.mounted_container_options }}")
         self.assertIn("kunlunxin torch-api", run_step["run"])
         self.assertIn("torch-api-test-kunlunxin", jobs["torch_api_complete"]["needs"])
         self.assertIn(
@@ -798,7 +854,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
-        for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar"):
+        for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar", "mthreads"):
             with self.subTest(platform=platform):
                 job = workflow["jobs"][f"torch-api-test-{platform}"]
                 steps = {step.get("name"): step for step in job["steps"]}
@@ -806,17 +862,24 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 upload = steps["Upload coverage report to FlagCICD"]
                 self.assertTrue(upload["continue-on-error"])
                 self.assertEqual(upload["with"]["file_type"], "coverage")
-                self.assertEqual(upload["with"]["job_name"], report.removesuffix(".json"))
-                self.assertEqual(upload["with"]["report_path"], report)
+                artifact_name = report.removesuffix(".json")
+                self.assertEqual(job["env"]["COVERAGE_REPORT"], report)
+                self.assertEqual(job["env"]["COVERAGE_ARTIFACT"], artifact_name)
+                self.assertEqual(upload["with"]["job_name"], "${{ env.COVERAGE_ARTIFACT }}")
+                archive = steps["Archive Python coverage report"]["with"]
+                self.assertEqual(archive["name"], upload["with"]["job_name"])
+                self.assertEqual(upload["with"]["report_path"], "${{ env.COVERAGE_REPORT }}")
                 self.assertEqual(upload["with"]["fail_on_error"], "false")
                 self.assertIn("FLAGCICD_TOKEN_SET == 'true'", upload["if"])
-                self.assertIn(f"hashFiles('{report}')", upload["if"])
+                self.assertIn("hashFiles(env.COVERAGE_REPORT)", upload["if"])
                 self.assertIn("github.event.issue.number", upload["with"]["pr_id"])
                 self.assertNotIn("container", job)
                 self.assertIn("Collect Python coverage report", steps)
-                self.assertIn(report, steps["Collect Python coverage report"]["run"])
-                self.assertEqual(steps["Archive Python coverage report"]["with"]["path"], report)
-                workload = steps[f"Run torch-api-test ({platform}) in configured container"]
+                self.assertIn('cp "$FLAGCX_CI_LOG_DIR/$COVERAGE_REPORT" "$COVERAGE_REPORT"',
+                              steps["Collect Python coverage report"]["run"])
+                self.assertEqual(archive["path"], upload["with"]["report_path"])
+                display = "musa" if platform == "mthreads" else platform
+                workload = steps[f"Run torch-api-test ({display}) in configured container"]
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
                 runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
                 self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)
@@ -824,7 +887,7 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)
         runner = (REPO_ROOT / ".github/scripts/ci/run_torch_coverage.sh").read_text()
-        self.assertIn("-m coverage run -m unittest discover", runner)
+        self.assertIn('-m coverage run -m unittest "${tests[@]}"', runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())

@@ -125,7 +125,9 @@ args = sys.argv[1:]
 if pathlib.Path(sys.argv[0]).name == "make":
     kind = "make"
 elif args[0] == "-c":
-    kind = "probe" if "device_count" in args[1] else "import"
+    kind = "import"
+elif pathlib.Path(args[0]).name == "torch_runtime_preflight.py":
+    kind = "extension" if "--extension" in args else "probe"
 elif args[:2] == ["-m", "pip"]:
     kind = "coverage-install" if "coverage==7.10.7" in args else "pip"
 elif args[0] == "setup.py":
@@ -169,7 +171,7 @@ sys.exit(29)
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 19 if failure else 0, result.stderr)
                 calls = [json.loads(line) for line in capture.read_text().splitlines()]
-                expected = ["probe", "make", "pip", "build", "suite", "coverage-install", "coverage"]
+                expected = ["probe", "make", "pip", "build", "extension", "suite", "coverage-install", "coverage"]
                 if failure:
                     expected = expected[:expected.index(failure) + 1]
                 if selection == "venv":
@@ -180,7 +182,7 @@ sys.exit(29)
                         self.assertEqual(call["executable"], str(python))
                     if call["kind"] != "import":
                         self.assertEqual(call["selected"], str(python))
-                    if call["kind"] == "build":
+                    if call["kind"] in ("import", "build"):
                         self.assertEqual(call["autoload"], "0")
 
     def load_mthreads_config(self):

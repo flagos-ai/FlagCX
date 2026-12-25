@@ -533,6 +533,7 @@ struct Comm {
   void *activeDevMems, *internalBuffers;
   DevComm *devNetCommHandle, *pendingDevCommCleanup, *activeDevComms;
   DevComm *retiredDevComms;
+  struct { bool managed, active, postPending, ownerPending; } closeProgress;
 };
 typedef Comm *flagcxComm_t;
 // Match the production macro: InProgress needs an explicit return check.
@@ -622,7 +623,8 @@ flagcxResult_t flagcxCommAgreeIpcClose(Comm *, flagcxResult_t local) {
 }
 flagcxResult_t flagcxHeteroCommRollbackInit(Hetero **) { return flagcxSuccess; }
 flagcxResult_t flagcxCommCatalogNativeOwners(Comm *) { return flagcxSuccess; }
-""" + function(source, "flagcxCommFinalizeInternal") + "\n" + function(
+""" + function(source, "flagcxCommRunClosePhases") + "\n" + function(
+            source, "flagcxCommFinalizeInternal") + "\n" + function(
             source, "flagcxCommRollbackInit") + r"""
 flagcxResult_t drainBeforeDestroy(Comm *comm, DevComm *devComm) {
 """ + admission + r"""
@@ -1043,6 +1045,7 @@ int main() {
 #include <stdexcept>
 #include <cassert>
 enum flagcxResult_t { flagcxSuccess = 0, flagcxRemoteError = 6 };
+template <class F> auto flagcxTorchCoreCall(F fn) -> decltype(fn()) { return fn(); }
 static int seenError = -1, reasonCalls = 0, commandCalls = 0;
 std::string getFlagcxErrorDetailStr(flagcxResult_t value, int reason) {
   seenError = value; assert(reason == 42); return "failure";

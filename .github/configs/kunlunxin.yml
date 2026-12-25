@@ -142,3 +142,11 @@ ignore_test:
     - homogeneous
     - heterogeneous
     reason: Gather is unsupported and heterogeneous collectives require unsupported cudaLaunchHostFunc
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: kunlunxin-xre5.37.1
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:3913e651d58d4948beac63c406701402b67f6e098203bc9dbc32c06208905259
+    wheels:
+      - '2.9.0+cu129'
+    providers: 'torch_plugin==0.1.0 torch_xray==2.0.7'

@@ -552,12 +552,11 @@ class KunlunXinWorkloadTest(unittest.TestCase):
         module = ast.fix_missing_locations(ast.Module(body=[gather], type_ignores=[]))
 
         class TorchProbe:
-            class cuda:
-                @staticmethod
-                def is_available():
-                    raise RuntimeError("gather reached accelerator path")
+            @staticmethod
+            def rand(*args, **kwargs):
+                raise RuntimeError("gather reached accelerator path")
 
-        namespace = {"os": os, "torch": TorchProbe}
+        namespace = {"os": os, "torch": TorchProbe, "WORLD_SIZE": 2, "local_device": "cuda:0"}
         exec(compile(module, "example.py", "exec"), namespace)
         from unittest.mock import patch
         with patch.dict(os.environ, {"FLAGCX_TORCH_SKIP_GATHER": "1"}):
