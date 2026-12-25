@@ -26,6 +26,7 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["BUILD_MODE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "kernel": os.getenv("COMPILE_KERNEL"),
+                          "timeout": os.getenv("FLAGCX_CI_TEST_TIMEOUT"),
                           "gtest": os.getenv("FLAGCX_CI_REQUIRE_GTEST_PASS"),
                           "diagnostics": os.getenv("FLAGCX_CI_TEST_DIAGNOSTICS_AFTER")}) + "\n")
 if os.getenv("FAIL_MAKE_TARGET") in args:
@@ -366,6 +367,35 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
                     for args, goal in zip(calls[1:], expected):
                         self.assertEqual(args[:3],
                                          ["-C", str(self.root / "test/kernel" / directory), goal])
+
+    def test_cuda_device_api_mpi_build_timeout(self):
+        for suite in ("device_api", "device_api_unified_ir"):
+            with self.subTest(suite=suite):
+                self.log.unlink(missing_ok=True)
+                # Stop after recording the test build, before launching MPI.
+                result = self.run_script("run_unit_test.sh", self.platform("cuda"),
+                                         suite, FAIL_MAKE_TARGET="mpi")
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertEqual([r["timeout"] for r in self.records()], ["15m", "10m"])
+
+    def test_cuda_build_test_timeout_precedence_and_scope(self):
+        common = {"FLAGCX_CI_BUILD_TEST_TIMEOUT": "675s"}
+        cuda = {"FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT": "725s"}
+        for platform, overrides, expected in (
+            ("cuda", {}, "10m"),
+            ("cuda", common, "675s"),
+            ("cuda", {**common, **cuda}, "725s"),
+            ("ppu", cuda, "10m"),
+            ("ascend", {**common, **cuda}, "675s"),
+        ):
+            with self.subTest(platform=platform, overrides=overrides):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script("run_unit_test.sh", self.platform(platform),
+                                         "device_api_traits", **overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # Project build, traits build, traits execution.
+                self.assertEqual([r["timeout"] for r in self.records()],
+                                 ["15m", expected, expected])
 
     def test_unknown_traits_platform_fails_before_build(self):
         script = self.platform("cuda")

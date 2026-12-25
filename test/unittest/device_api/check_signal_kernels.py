@@ -364,13 +364,18 @@ def main():
     loop_platforms = ('nvidia', 'ppu')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
                     for team in ['Intra', 'Inter'] for variant in put_variants}
+    # The loop kernels delegate the protocol to these helpers. Compare the
+    # same definitions we compile, in dependency order.
+    loop_helpers = [('flagcxDevCoopKind_t', 'unifiedPutCoop'),
+                    ('int', 'unifiedPutPeer')]
+    loop_helpers += [('void', 'run' + variant) for variant in put_variants]
+    ir_functions = [('void', name) for name in irnames]
     ir_reference = {}
     ir_models = {}
     for platform, extension in [('nvidia', 'cu'), ('du', 'hip'),
                                  ('ppu', 'cu'), ('iluvatar', 'cu'),
                                  ('musa', 'mu'), ('maca', 'cu')]:
         source = (root / f'test/kernel/{platform}/device_ir.{extension}').read_text()
-        bodies = ['void ' + definition(source, name) for name in irnames]
         # A flush by an early CTA cannot cover a late CTA's future requests.
         for team in ['Intra', 'Inter']:
             for variant in ['Put', 'PutValue', 'Get']:
@@ -385,19 +390,17 @@ def main():
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')
         uses_loops = platform in loop_platforms
-        for name, body in zip(irnames, bodies):
+        functions = loop_helpers + ir_functions if uses_loops else ir_functions
+        bodies = []
+        for result, name in functions:
+            body = result + ' ' + definition(source, name)
             key = (name, uses_loops and name in loop_kernels)
             normalized = normalize(body)
             if ir_reference.setdefault(key, normalized) != normalized:
                 raise ValueError(f'{platform}: protocol differs for {name}')
+            bodies.append(body)
         if uses_loops or platform == 'du':
-            helpers = []
-            if uses_loops:
-                helpers = ['flagcxDevCoopKind_t ' + definition(source, 'unifiedPutCoop'),
-                           'int ' + definition(source, 'unifiedPutPeer')]
-                helpers += ['void ' + definition(source, 'run' + variant)
-                            for variant in put_variants]
-            ir_models[platform] = helpers + [
+            ir_models[platform] = [
                 re.sub(r'<<<.*?>>>', '', body, flags=re.S) for body in bodies]
     reference = []
     source = (root / 'test/kernel/klx/device_ir.xpu').read_text()
