@@ -294,20 +294,20 @@ void testHeteroP2PRollback(const c10::intrusive_ptr<c10d::HashStore> &store) {
     } else if (mode == Mode::Submitted) {
       nextGroupInProgress = true;
       auto batch = pg->endCoalescing();
-      auto output = batch->getFuture();
-      assert(!output->completed());
       try {
         batch->wait(std::chrono::milliseconds(5));
         assert(false);
       } catch (const std::exception &) {
         assert(batch->exception());
       }
-      output->wait();
-      assert(output->hasError() &&
-             output->exception_ptr() == batch->exception());
-      auto late = child->getFuture();
-      late->wait();
-      assert(late->hasError() && late->exception_ptr() == batch->exception());
+      for (const auto &work : {batch, child}) {
+        try {
+          work->getFuture();
+          assert(false);
+        } catch (...) {
+          assert(std::current_exception() == batch->exception());
+        }
+      }
     } else if (mode != Mode::Shutdown) {
       deviceUnavailable = mode == Mode::Unavailable;
       pg->abortCoalescing();

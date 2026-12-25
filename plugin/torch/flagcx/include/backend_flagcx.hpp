@@ -96,16 +96,12 @@ private:
   void ensureGroupedResultPublished();
   void ensureSubmitted(FlagcxDeadline deadline);
   void waitOnCurrentStream(FlagcxDeadline deadline);
+  void waitForCompletion(FlagcxDeadline deadline);
   void synchronizeUntil(FlagcxDeadline deadline, bool hostWait);
   void unregisterGraphWorks();
   std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
-  struct DeferredOutput {
-    std::once_flag subscribed;
-    flagcxExecutionState::P2POutput output;
-  };
-  std::unique_ptr<DeferredOutput> deferredOutput_;
   std::vector<at::Tensor> outputs_;
   // Capture this before c10d registers the returned Work. A wait can run
   // outside the graph-input context, including after a watchdog failure.
@@ -117,7 +113,6 @@ private:
   // alive after the last strong Work reference. The PG owns in-flight state.
   void release_resources() noexcept override {
     future_.reset();
-    deferredOutput_.reset();
     outputs_.clear();
     submitPrefix_ = nullptr;
     state_.reset();

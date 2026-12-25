@@ -589,6 +589,42 @@ void testPendingSubmissionRetry(
                     "groupEnd") == 2);
 }
 
+void testPeerInitRecovery() {
+  using namespace c10d;
+  struct FailingStore : HashStore {
+    void set(const std::string &key,
+             const std::vector<uint8_t> &value) override {
+      if (key.find("flagcx/p2p/0:3/") == 0)
+        throw std::runtime_error("injected pair store failure");
+      HashStore::set(key, value);
+    }
+  };
+  auto pg = c10::make_intrusive<flagcxBackend>(
+      c10::make_intrusive<FailingStore>(), 0, 4);
+  const int destroyed = commDestroys;
+  const auto before = logEntries.size();
+  ready = false;
+  std::vector<at::Tensor> input{tensor()};
+  auto storage = input.front().storage().getWeakStorageImpl();
+  pg->startCoalescing();
+  for (int peer = 1; peer <= 3; ++peer)
+    pg->send(input, peer, 0);
+  input.clear();
+  try {
+    pg->endCoalescing();
+    assert(false);
+  } catch (const std::runtime_error &e) {
+    assert(std::string(e.what()) == "injected pair store failure");
+  }
+  assert(!storage.expired() && commDestroys == destroyed);
+  ready = true;
+  pg->shutdown();
+  pg->shutdown();
+  assert(storage.expired() && commDestroys == destroyed + 2);
+  assert(std::count(logEntries.begin() + before, logEntries.end(),
+                    "groupEnd") == 2);
+}
+
 void testPendingPeerRecovery(const c10::intrusive_ptr<c10d::HashStore> &store,
                              int peers, int pendingPeer, bool alias = false,
                              bool nativeFailure = false) {

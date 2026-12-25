@@ -6,7 +6,6 @@
 #include "backend_flagcx.hpp"
 #include "group_runner.h"
 #include "utils_flagcx.hpp"
-#include <ATen/Parallel.h>
 #include <ATen/core/grad_mode.h>
 #include <algorithm>
 #include <c10/util/ScopeExit.h>
@@ -726,29 +725,32 @@ void flagcxWork::blockCurrentStream() {
 void flagcxWork::synchronize() {
   synchronizeUntil(FlagcxDeadline::max(), /*hostWait=*/false);
 }
+void flagcxWork::waitForCompletion(FlagcxDeadline deadline) {
+  // A timed-out host wait cannot retract a consumer stream dependency.
+  // Poll after submitting the prefix. Success already proves completion.
+  ensureSubmitted(deadline);
+  auto pending = pendingPredecessors(state_, deadline);
+  while (state_->status() == flagcxExecutionResult::Pending) {
+    // The caller's budget limits this walk, not the lifetime of a prefix.
+    for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        break;
+      pollFlagcxState(*it, completion_);
+    }
+    pollFlagcxState(state_, completion_, deadline);
+    const bool expired = std::chrono::steady_clock::now() >= deadline;
+    if (state_->status() != flagcxExecutionResult::Pending)
+      break;
+    TORCH_CHECK(!expired, "FlagCX wait budget expired while checking "
+                          "communicator health");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  state_->rethrow();
+}
 void flagcxWork::synchronizeUntil(FlagcxDeadline deadline, bool hostWait) {
   try {
     if (hostWait) {
-      // A timed-out host wait cannot retract a consumer stream dependency.
-      // Poll after submitting the prefix. Success already proves completion.
-      ensureSubmitted(deadline);
-      auto pending = pendingPredecessors(state_, deadline);
-      while (state_->status() == flagcxExecutionResult::Pending) {
-        // The caller's budget limits this walk, not the lifetime of a prefix.
-        for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
-          if (std::chrono::steady_clock::now() >= deadline)
-            break;
-          pollFlagcxState(*it, completion_);
-        }
-        pollFlagcxState(state_, completion_, deadline);
-        const bool expired = std::chrono::steady_clock::now() >= deadline;
-        if (state_->status() != flagcxExecutionResult::Pending)
-          break;
-        TORCH_CHECK(!expired, "FlagCX wait budget expired while checking "
-                              "communicator health");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-      state_->rethrow();
+      waitForCompletion(deadline);
     } else {
       waitOnCurrentStream(deadline);
     }
@@ -813,73 +815,19 @@ bool flagcxWork::wait(std::chrono::milliseconds timeout) {
   state_->rethrow();
   return true;
 }
-namespace {
-using OutputFuture = c10::intrusive_ptr<c10::ivalue::Future>;
-
-void failOutputFuture(const OutputFuture &future,
-                      std::exception_ptr error) noexcept {
-  try {
-    if (!future->completed())
-      future->setError(std::move(error));
-  } catch (...) {
-    // An inline callback can throw after the Future is already terminal.
-  }
-}
-
-} // namespace
-
-void flagcxExecutionState::P2POutput::publish(
-    c10::Stream submission, flagcxExecutionResult result,
-    std::exception_ptr error) noexcept {
-  try {
-    c10::DeviceGuard device(submission.device());
-    if (error) {
-      failOutputFuture(future, error);
-      return;
-    }
-    TORCH_CHECK(result == flagcxExecutionResult::Success,
-                "FlagCX P2P batch failed");
-    // The original fence has completed. Recording the Future event at the
-    // submission stream's new tail could include a later unmatched receive.
-    auto stream = flagcxTorchRuntime::pool(submission.device());
-    if (stream == submission)
-      stream = flagcxTorchRuntime::pool(submission.device());
-    TORCH_CHECK(stream != submission,
-                "FlagCX P2P Future needs a distinct Torch pool stream");
-    c10::StreamGuard guard(stream);
-    flagcxTorchRuntime::flush(stream.device());
-    future->markCompleted(std::move(value), std::move(storages));
-  } catch (...) {
-    failOutputFuture(future, error ? error : std::current_exception());
-  }
-}
-
-void flagcxExecutionState::P2POutput::dispatch(
-    c10::Stream submission, flagcxExecutionResult result,
-    std::exception_ptr error) noexcept {
-  // markCompleted and setError execute user callbacks on the publishing
-  // thread. Keep them off the watchdog, including during shutdown.
-  auto target = future;
-  try {
-    at::launch(
-        [output = std::move(*this), submission, result, error]() mutable {
-          output.publish(submission, result, error);
-        });
-  } catch (...) {
-    failOutputFuture(target, error ? error : std::current_exception());
-  }
-}
-
 c10::intrusive_ptr<c10::ivalue::Future> flagcxWork::getFuture() {
   if (submitPrefix_) {
     ensureGroupedResultPublished();
-    if (!deferredOutput_)
-      state_->rethrow();
+    state_->rethrow();
   }
   TORCH_CHECK(future_, "Future is available only after the batch is submitted");
-  if (deferredOutput_) {
-    std::call_once(deferredOutput_->subscribed,
-                   [&] { state_->subscribe(deferredOutput_->output); });
+  if (blockingWait_) {
+    // The Future event already marks the original submission boundary. Gate
+    // delivery without consuming graph registrations or releasing the shelf.
+    std::optional<py::gil_scoped_release> release;
+    if (Py_IsInitialized() && PyGILState_Check())
+      release.emplace();
+    waitForCompletion(state_->deadline());
   }
   return future_;
 }
@@ -2285,16 +2233,10 @@ void flagcxBackend::publishWorkFuture(
               "Cannot publish a Future before final submission");
   for (const auto &tensor : outputs)
     storages.push_back(tensor.storage().getWeakStorageImpl());
+  c10::StreamGuard guard(state->slot->torchStream());
   work->future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()),
       std::vector<c10::Device>{state->slot->device()});
-  if (isHeterogeneousP2PBatch()) {
-    work->deferredOutput_ = std::make_unique<flagcxWork::DeferredOutput>();
-    work->deferredOutput_->output = {work->future_, c10::IValue(outputs),
-                                     std::move(storages)};
-    return;
-  }
-  c10::StreamGuard guard(state->slot->torchStream());
   // Future derives the event device from live storages. A child wait can
   // release even the last temporary (e.g. a grouped barrier marker). Pin one
   // live storage through markCompleted or supply a carrier for an empty result.
@@ -2566,7 +2508,16 @@ void flagcxBackend::submitP2PBatch(inflightTensorIter batch,
   std::vector<flagcxEvent *> peerEnds;
   for (size_t i = 0; i < ops.size();) {
     const int peer = ops[i].peer;
-    auto comm = getOrCreatePairComm(peer);
+    flagcxComm_t comm = nullptr;
+    try {
+      comm = getOrCreatePairComm(peer);
+    } catch (...) {
+      // Only earlier peers have closed groups. Shutdown can join those
+      // streams without querying the failed peer or replaying submissions.
+      if (i != 0)
+        shutdownState_->failedGroupBatch = state;
+      throw;
+    }
     const auto begin = i;
     while (i < ops.size() && ops[i].peer == peer)
       ++i;
