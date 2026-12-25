@@ -11,6 +11,9 @@ kernel.
 """
 
 import os
+import shlex
+import sys
+import textwrap
 from pathlib import Path
 from typing import List, Sequence
 
@@ -44,6 +47,70 @@ def phys_ids(world: int) -> List[int]:
     """Physical device IDs of the first `world` ranks, from CUDA_VISIBLE_DEVICES."""
     vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     return [int(d) for d in vis.split(",")][:world] if vis else list(range(world))
+
+
+# The PPU Triton pipeline hands its module to ppu-llc as typed-pointer text. A warp bulk
+# intrinsic takes a <4 x i32> pointer; after that conversion its `ptr addrspace(1)` operand
+# reads `i8 addrspace(1)*` and ppu-llc stops with "Intrinsic has incorrect argument type".
+# This script restores the element type on the lines that name a bulk intrinsic.
+_PPU_BULK_IR_FIX = textwrap.dedent(r'''
+    import re, sys
+    p = sys.argv[1]
+    s = open(p).read()
+    NAME = re.compile(r"@llvm\.ppu\.[\w.]*bulk[\w.]*?(b32x4|v4i32|b32x2|v2i32)[\w.]*\(")
+    P8 = "i8 addrspace(1)*"
+    out, n = [], 0
+    for line in s.split("\n"):
+        m = NAME.search(line)
+        if P8 in line and m:
+            P = "<%s x i32> addrspace(1)*" % ("4" if m.group(1) in ("b32x4", "v4i32") else "2")
+            if line.lstrip().startswith("declare"):
+                line = line.replace(P8, P)
+            else:
+                ind = line[: len(line) - len(line.lstrip())]
+                for v in re.findall(re.escape(P8) + r" (%[\w.]+)", line):
+                    c = "%%bulkc%d" % n
+                    n += 1
+                    out.append("%s%s = bitcast %s %s to %s" % (ind, c, P8, v, P))
+                    line = line.replace("%s %s" % (P8, v), "%s %s" % (P, c), 1)
+        out.append(line)
+    open(p, "w").write("\n".join(out))
+    ''')
+
+
+def _install_ppu_bulk_ir_fix() -> None:
+    """Wrap the PPU backend's irformatter so its output gets the bulk pointer types back.
+    Only lines calling or declaring bulk intrinsics change. Stays for the life of the
+    process, like the tutorial's own workaround."""
+    import triton.backends.ppu.compiler as ppu_compiler
+
+    if getattr(ppu_compiler.get_irformatter, "_flagcx_bulk_fix", False):
+        return
+
+    real = shlex.quote(str(ppu_compiler.get_irformatter()))
+    d = os.path.abspath(os.path.expanduser(
+        os.environ.get("FLAGCX_PPU_BULK_FIX_DIR") or "~/.cache/flagcx/ppu_bulk_ir_fix"))
+    os.makedirs(d, exist_ok=True)
+    fix = os.path.join(d, "bulk_ir_fix.py")
+    wrap = os.path.join(d, f"irformatter_bulk_{os.getpid()}.sh")
+    with open(fix + f".{os.getpid()}", "w") as f:
+        f.write(_PPU_BULK_IR_FIX)
+    os.replace(fix + f".{os.getpid()}", fix)
+    with open(wrap, "w") as f:
+        f.write(
+            "#!/usr/bin/env bash\n"
+            f'{real} "$@" || exit $?\n'
+            'out=""; prev=""\n'
+            'for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n'
+            f'exec {shlex.quote(sys.executable)} {shlex.quote(fix)} "$out"\n'
+        )
+    os.chmod(wrap, 0o755)
+
+    def get_irformatter():
+        return shlex.quote(wrap)
+
+    get_irformatter._flagcx_bulk_fix = True
+    ppu_compiler.get_irformatter = get_irformatter
 
 
 class _EnvScopedKernel:
@@ -124,15 +191,18 @@ class PpuPlatform(Platform):
                 raise RuntimeError("PPU bulk requires an 810E target")
             return None
         try:
-            return ppu_bulk_bitcode_path()
+            path = ppu_bulk_bitcode_path()
         except FileNotFoundError:
             if mode == "1":
                 raise
             return None
+        _install_ppu_bulk_ir_fix()
+        return path
 
 
 class HcuPlatform(Platform):
-    name, device_type = "hcu", "hip"
+    # torch.cuda is the device API of the DTK build too: there is no torch.hip
+    name = "hcu"
     default_mode = "ring"
     fp8_supported = True
 

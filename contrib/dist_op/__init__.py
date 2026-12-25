@@ -27,6 +27,11 @@ the slots and the channels of its own ring::
 
     with dist_op.fused_rs_mhc_prenorm_ag(tp_group, device, max_tokens) as mhc:
         y = mhc(x, residual, post, comb, fn, hc_scale, hc_base, norm_weight, *eps_and_factors)
+
+The device bitcode is built for the platform, ``make <platform>=1 device_bitcode
+DEVICE_BITCODE_ARCH=<arch>``. On BW1101 the arch has to be ``gfx938:xnack-``: the plain
+``gfx938`` build carries ``sramecc+``, and the HCU Triton backend assembles with
+``-mcpu=gfx938:xnack-`` and rejects it.
 """
 
 from .comm import FusedComm
