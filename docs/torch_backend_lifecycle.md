@@ -65,19 +65,20 @@ after native group closure, before recording the completion event. P2P requires
 contiguous buffers with no pending conjugate or negative view transformations.
 
 Producer events order the caller stream before communication. Completion fences
-cover group submission and all post-copies. Device Futures are published under
-the guard of the actual submission stream, with TensorList values and storage coverage
-even for empty aggregate results.
+cover group submission and all post-copies. The usual path publishes device
+Futures on the submission stream. [Heterogeneous batched P2P](#waiting-for-batched-p2p)
+defers publication until device completion. Both paths preserve TensorList
+values and storage coverage even for empty aggregate results.
 
-Work and the in-flight tracker share execution state. Host Future completion is
-not device completion. Errors and deadlines terminate the logical operation but
+Work and the in-flight tracker share execution state. A result Future can
+complete before the device finishes. Errors and deadlines terminate the logical operation but
 do not prove that device accesses have stopped. Uncertain owners remain retained
 for explicit cleanup/retry.
 
 Work and the tracker share a TensorShelf that pins each submitted Storage even
 when the caller rebinds its Tensor. Deferred P2P operations retain the original
-view pointer and count. Work.wait
-inserts a consumer-stream dependency. A live or dropped Work remains
+view pointer and count. Ordinary nonblocking waits insert a consumer-stream
+dependency. A live or dropped Work remains
 tracked. Completed shelves are transferred to a caller-thread release queue.
 P2P registers the actual use stream with the allocator and retains deferred
 submission tensors through device completion. Future WeakStorage
@@ -111,7 +112,7 @@ directly. The stream slot outlives E, even if Work outlives the PG.
 ExecutionState has three independent properties: whether submission has a
 recorded fence, the sticky logical result, and whether resource completion is
 known. Timeout/error never authorize resource release. The result Future F is
-published on the host after submission and may already be completed while the
+usually published on the host after submission and may already be completed while the
 device is still running. `getFutureResult()` carries the separate execution
 result on Torch versions exposing that Work API.
 
@@ -315,8 +316,9 @@ failed group close or failed event record leaves the affected resources
 retained when completion cannot be verified.
 
 Ordinary `Work.wait()` orders the consumer stream without waiting on the host.
-A positive wait timeout, a barrier Work, or `FLAGCX_BLOCKING_WAIT=1` enables
-host polling in `Work.wait()`. The option is sampled when the Work is created.
+A positive wait timeout, a barrier, a heterogeneous P2P batch or
+`FLAGCX_BLOCKING_WAIT=1` enables host polling in `Work.wait()`.
+The option is sampled when the Work is created.
 Ordinary synchronous collectives returning no Work do not call `Work.wait()`.
 They preserve ordering on the caller stream by submitting there directly or
 by inserting a wait for the pool stream's completion event. In a synchronous
@@ -348,6 +350,24 @@ a cleanup retry fails, the backend retains the remaining resources until
 process exit.
 
 ## Waiting for batched P2P
+
+For heterogeneous P2P batches using the world communicator, a default-stream
+host read can stall communication progress. Both the aggregate and its children
+wait for the batch's execution result in `Work.wait()`. Submission and
+`get_future()` remain asynchronous. Standalone sends and receives, pair
+communicators and ordinary collectives keep their existing behavior.
+
+The first `get_future()` subscribes to the shared execution state. The winning
+poller dispatches subscribed outputs to Torch's inter-op pool before notifying
+status callbacks. The task holds the Future, submitted values and weak storage
+references, so the caller may drop the Work. A first subscription after
+completion publishes inline before exposing the Future. Errors and timeouts
+propagate to each subscribed output even if a later cleanup succeeds.
+
+On success, Torch records the Future event on a different pool stream. Recording
+it at the new tail of the communication stream could pull a later unmatched
+receive into the earlier wait. If the pool returns the submission stream twice,
+the Future reports an error. The aggregate still returns an empty TensorList.
 
 With `torch.distributed.batch_isend_irecv`, wait on the aggregate Work
 returned by the FlagCX wrapper before reusing the buffers on the current
@@ -536,31 +556,6 @@ workflow takes `platforms`, `repository` and `ref`. It sets
 `FLAGCX_TORCH_BACKEND=vendor` for hardware jobs. Each hardware image must
 provide its platform's vendor runtime.
 Skipped modes are logged as unvalidated.
-
-CUDA vendor CI runs the heterogeneous API example in six separate
-four-rank launches when `sendrecv` is enabled. The default comparison is
-`FLAGCX_TORCH_P2P_DEBUG=ABCEFG`. A waits on the Future before CPU readback
-on the default CUDA stream, B calls ordinary `Work.wait()`, and C calls
-`Work.wait(timeout=30s)`. E, F and G keep A's Future wait and readback order.
-
-| Mode | Caller at batch submission | Future.wait() and y.cpu() |
-|---|---|---|
-| A | Default | Default |
-| E | Side | Same side |
-| F | Default | Side |
-| G | Side | Default |
-
-E and G make the side stream wait for input production before submission.
-F and G rely on the Future for consumer ordering. The stream handles in the
-summary belong to the caller. The backend still uses its own communication
-stream. Set `FLAGCX_TORCH_P2P_DEBUG=FG` for just the two cross-stream cases.
-`ABC` and `ABCE` remain available. Each mode checks the ring and every pair
-with a five-minute default budget per launch.
-The CI log and step summary report each exit code and the last observed
-step per rank. The attempt artifact includes `comparison.md`, the
-launch logs and native traces. A failed mode still fails the job after the
-remaining modes and lifecycle checks run. Set the variable to a single
-mode for an isolated run, or to an empty string to disable tracing.
 
 The default PG registers only the device FlagCX backend, so the tested barrier
 routes to FlagCX. A separate Gloo group handles every CPU control rendezvous;

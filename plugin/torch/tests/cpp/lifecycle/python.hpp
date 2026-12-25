@@ -210,6 +210,14 @@ void testPythonGroupedRegistrations() {
     auto storage = input.storage().getWeakStorageImpl();
     scope["source"] = py::cast(input);
     input = at::Tensor();
+    scope["hetero"] = hetero;
+    scope["wait_for_batch"] = py::cpp_function([](py::function wait) {
+      BarrierProbe probe;
+      barrierProbe = &probe;
+      auto restore = c10::make_scope_exit([] { barrierProbe = nullptr; });
+      wait();
+      assert(ready && probe.callerQueries >= 2);
+    });
     scope["wait_on_stream"] = py::cpp_function(
         [](py::function wait, py::object result, c10::StreamId stream) {
           std::vector<EventUse> uses;
@@ -355,11 +363,17 @@ if hasattr(ops, "batch_p2p_ops"):
                                               async_ops=True) as manager:
                     sent = ops.isend(source, 0, 0, name)
                     received = ops.irecv(dest, 0, 0, name)
-                manager.wait()
                 assert size() == before + 3, ("P2P child registrations", before, size())
-                first = wait_on_stream(ops.wait_tensor, sent, 41)
-                assert wait_on_stream(ops.wait_tensor, received, 42) == first
-                assert wait_on_stream(ops.wait_tensor, source, 43) == first
+                if hetero:
+                    wait_for_batch(manager.wait)
+                    for result in (sent, received, source):
+                        ops.wait_tensor(result)
+                else:
+                    manager.wait()
+                    assert size() == before + 3
+                    first = wait_on_stream(ops.wait_tensor, sent, 41)
+                    assert wait_on_stream(ops.wait_tensor, received, 42) == first
+                    assert wait_on_stream(ops.wait_tensor, source, 43) == first
                 assert size() == before
             finally:
                 set_ready(True)
@@ -384,9 +398,14 @@ if hasattr(ops, "batch_p2p_ops"):
             try:
                 x, y = ops.batch_p2p_ops(
                     ["irecv", "irecv"], [0, 0], [0, 0], [source, dest], name)
-                first = wait_on_stream(ops.wait_tensor, x, 41)
                 assert c10d._get_work_registry_size() > before
-                assert wait_on_stream(ops.wait_tensor, y, 42) == first
+                if hetero:
+                    wait_for_batch(lambda: ops.wait_tensor(x))
+                    ops.wait_tensor(y)
+                else:
+                    first = wait_on_stream(ops.wait_tensor, x, 41)
+                    assert c10d._get_work_registry_size() > before
+                    assert wait_on_stream(ops.wait_tensor, y, 42) == first
                 assert c10d._get_work_registry_size() == before
             finally:
                 set_ready(True)

@@ -101,6 +101,11 @@ private:
   std::shared_ptr<flagcxExecutionState> state_;
   std::shared_ptr<flagcxWorkCompletion> completion_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
+  struct DeferredOutput {
+    std::once_flag subscribed;
+    flagcxExecutionState::P2POutput output;
+  };
+  std::unique_ptr<DeferredOutput> deferredOutput_;
   std::vector<at::Tensor> outputs_;
   // Capture this before c10d registers the returned Work. A wait can run
   // outside the graph-input context, including after a watchdog failure.
@@ -112,6 +117,7 @@ private:
   // alive after the last strong Work reference. The PG owns in-flight state.
   void release_resources() noexcept override {
     future_.reset();
+    deferredOutput_.reset();
     outputs_.clear();
     submitPrefix_ = nullptr;
     state_.reset();
@@ -405,13 +411,6 @@ protected:
       std::make_shared<flagcxWorkCompletion>();
   struct inflightTensorBatch {
     std::shared_ptr<flagcxExecutionState> state;
-    // Captured before the Python ring restores its temporary trace mode.
-    char traceMode = 0;
-    int traceRank = -1;
-    FlagcxDeadline nextTrace{};
-    bool tracedReady = false;
-    const char *lastHealth = nullptr;
-    void tracePoll(const char *health) noexcept;
   };
   std::list<inflightTensorBatch> inflightTensorBatches_;
   std::atomic<uint64_t> collectiveSequence_{0};
@@ -474,6 +473,9 @@ protected:
   };
 
   BatchKind batchKind_ = BatchKind::None;
+  bool isHeterogeneousP2PBatch() const {
+    return batchKind_ == BatchKind::P2P && !usePairComm_;
+  }
   bool collectiveGroupOpen_ = false;
   std::vector<std::function<void()>> collectivePostCopies_;
   void copyAfterCollective(at::Tensor dst, at::Tensor src,

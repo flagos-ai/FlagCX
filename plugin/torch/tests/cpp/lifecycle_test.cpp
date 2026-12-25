@@ -23,6 +23,23 @@ int main(int argc, char **argv) {
     testTerminalWorkCleanup(c10::make_intrusive<HashStore>());
     testLateTimeoutDrain(c10::make_intrusive<HashStore>(), true);
     testDetachedHostGroup(c10::make_intrusive<HashStore>());
+    // A terminal transport failure must wake a Future-only consumer.
+    setenv("FLAGCX_CLUSTER_SPLIT_LIST", "2", 1);
+    ready = false;
+    auto pg = c10::make_intrusive<flagcxBackend>(
+        c10::make_intrusive<HashStore>(), 0, 1);
+    std::vector<at::Tensor> buffers{tensor()};
+    pg->startCoalescing();
+    pg->recv(buffers, 0, 0);
+    auto batch = pg->endCoalescing();
+    auto output = batch->getFuture();
+    assert(!output->completed());
+    nativeError = flagcxRemoteError;
+    output->wait();
+    assert(output->hasError() && output->exception_ptr() == batch->exception());
+    batch->getFutureResult()->waitAndThrow();
+    assert(batch->getFutureResult()->value().toInt() == 2);
+    nativeError = flagcxSuccess;
     return 0;
   }
   if (argc > 1 && std::string(argv[1]) == "--python-shutdown") {
@@ -494,11 +511,15 @@ int main(int argc, char **argv) {
     hetero->allreduce(xs);
     auto worldStream = lastAllreduceStream;
     const auto before = logEntries.size();
+    ready = false;
     hetero->startCoalescing();
     std::vector<at::Tensor> buffers{tensor().as_strided({2}, {1}, 1)};
     auto original = buffers.front().data_ptr();
-    checkGroupedChild(hetero->send(buffers, 0, 0));
-    checkGroupedChild(hetero->recv(buffers, 0, 0));
+    auto allocation = buffers.front().storage().data_ptr().get();
+    auto sender = hetero->send(buffers, 0, 0);
+    checkGroupedChild(sender);
+    auto receiver = hetero->recv(buffers, 0, 0);
+    checkGroupedChild(receiver);
     auto count = [&](const char *entry) {
       return std::count(logEntries.begin() + before, logEntries.end(), entry);
     };
@@ -514,9 +535,47 @@ int main(int argc, char **argv) {
     assert(lastSendCount == 2 && lastRecvCount == 2);
     assert(lastSendStream == worldStream && lastRecvStream == worldStream);
     assert(groupDepth == 0 && heteroP2P);
-    hetero->shutdown();
-    heteroWork.reset();
+    auto output = heteroP2P->getFuture();
+    auto childOutput = receiver->getFuture();
+    assert(!output->completed() && !childOutput->completed());
+    assert(heteroP2P->getFuture() == output &&
+           receiver->getFuture() == childOutput);
+    auto status = heteroP2P->getFutureResult();
+    auto consumer = output->then(
+        [&](c10::ivalue::Future &f) {
+          assert(ready && currentDevice == 1 &&
+                 f.value().toTensorVector().empty());
+          assert(lastRegisteredAllocation == allocation);
+          // The watchdog must be free to publish status while this callback
+          // runs.
+          status->waitAndThrow();
+          return status->value();
+        },
+        c10::IntType::get());
+    receiver.reset();
     heteroP2P.reset();
+    ready = true;
+    consumer->waitAndThrow();
+    assert(consumer->value().toInt() == 0);
+    childOutput->waitAndThrow();
+    auto received = childOutput->value().toTensorVector().at(0);
+    assert(received.data_ptr() == original && received.numel() == 2 &&
+           lastRegisteredAllocation == allocation);
+    hetero->shutdown();
+    // Subscribe after the PG is closed. Model pool wraparound on the
+    // first draw and check that the Future excludes later work on S.
+    const auto submission = reinterpret_cast<uintptr_t>(worldStream) - 4096;
+    poolIndex = submission - 101;
+    std::vector<EventUse> trace;
+    eventTrace = &trace;
+    auto late = sender->getFuture();
+    eventTrace = nullptr;
+    assert(late->completed() &&
+           late->value().toTensorVector()[0].data_ptr() == original);
+    assert(trace.size() == 1 && trace[0].record &&
+           trace[0].stream != submission);
+    heteroWork.reset();
+    sender.reset();
     hetero.reset();
     unsetenv("FLAGCX_USE_HETERO_COMM");
     homogeneous = true;
