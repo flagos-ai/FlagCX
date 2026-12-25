@@ -29,6 +29,9 @@ struct PerfContext {
   flagcxRedOp_t redOp;
   size_t typeSize;
   bool accuracyFailed;
+  // Host arrays owned by the AlltoAllv benchmark, read after verification.
+  const size_t *sendcounts = nullptr, *recvcounts = nullptr;
+  const size_t *sdispls = nullptr, *rdispls = nullptr;
 
   // FlagCX handles
   flagcxDeviceHandle_t devHandle;
@@ -79,8 +82,10 @@ void perfCheck(flagcxResult_t result, const char *expression, const char *file,
 // Initialize everything: parse args, MPI init, GPU setup, comm init,
 // buffer allocation. bufSizeFn is called after MPI init (when totalProcs
 // is known) to determine send/recv buffer sizes; nullptr = both maxBytes.
+// Regular CI benchmarks supply their own operation name as a string literal.
 void perfSetup(PerfContext &ctx, int argc, char **argv,
-               PerfBufSizeFn bufSizeFn = nullptr);
+               PerfBufSizeFn bufSizeFn = nullptr,
+               const char *benchmark = nullptr);
 
 // Free all buffers, destroy comm/stream, free devHandle, MPI_Finalize.
 void perfTeardown(PerfContext &ctx);

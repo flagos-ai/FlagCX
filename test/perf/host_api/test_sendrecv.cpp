@@ -37,7 +37,7 @@ static void postIterFn(PerfContext &ctx, size_t size, size_t count) {
 
 int main(int argc, char *argv[]) {
   PerfContext ctx;
-  perfSetup(ctx, argc, argv);
+  perfSetup(ctx, argc, argv, nullptr, "sendrecv");
   printf("SendRecv rank=%d send_peer=%d recv_peer=%d max_bytes=%zu\n", ctx.proc,
          (ctx.proc + 1) % ctx.totalProcs,
          (ctx.proc - 1 + ctx.totalProcs) % ctx.totalProcs, ctx.maxBytes);

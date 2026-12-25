@@ -121,6 +121,7 @@ MPI_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_mpi_with_timeout.sh"
 TEST_RUNNER="$PROJECT_ROOT/.github/scripts/ci/run_with_timeout.sh"
 ''' + source[source.index('flagcx_ci_report_skipped_suite() {'):source.index('\nif [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == kunlunxin ]]')] + '''
 run_suite() {
+''' + source[source.index('  record_phase_failure() {'):source.index('  local suite_dir=', source.index('  record_phase_failure() {'))] + '''
   case "$SUITE" in
 ''' + source[start:end] + '''  esac
 }

@@ -14,6 +14,7 @@ on:
         type: string
 
 env:
+  FLAGCX_CI_REQUESTED_REF: ${{ inputs.ref }}
   FLAGCX_CI_TEST_MAX_ATTEMPTS: 1
   FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
   FLAGCX_CI_TEST_TIMEOUT: 3m
@@ -60,6 +61,12 @@ jobs:
       ascend_set_env: ${{ steps.ascend.outputs.set_env }}
       ascend_ignore_test: ${{ steps.ascend.outputs.ignore_test }}
       ascend_runs_on: ${{ steps.ascend.outputs.runs_on }}
+      enflame_ci_image: ${{ steps.enflame.outputs.ci_image }}
+      enflame_container_options: ${{ steps.enflame.outputs.container_options }}
+      enflame_container_volumes: ${{ steps.enflame.outputs.container_volumes }}
+      enflame_runs_on: ${{ steps.enflame.outputs.runs_on }}
+      enflame_set_env: ${{ steps.enflame.outputs.set_env }}
+      enflame_ignore_test: ${{ steps.enflame.outputs.ignore_test }}
       kunlunxin_ci_image: ${{ steps.kunlunxin.outputs.ci_image }}
       kunlunxin_docker_args: ${{ steps.kunlunxin.outputs.docker_args }}
       kunlunxin_container_options: ${{ steps.kunlunxin.outputs.container_options }}
@@ -102,6 +109,10 @@ jobs:
       - name: Load Ascend configuration
         id: ascend
         run: ruby .github/scripts/ci/load_platform_config.rb ascend
+
+      - name: Load Enflame configuration
+        id: enflame
+        run: ruby .github/scripts/ci/load_platform_config.rb enflame
 
       - name: Load KunlunXin configuration
         id: kunlunxin
@@ -166,10 +177,21 @@ jobs:
     name: perf-test (iluvatar)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.iluvatar_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: iluvatar
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.iluvatar_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.iluvatar_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
+      - &perf_checkout
+        name: Checkout Code
+        id: checkout
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository }}
@@ -178,39 +200,57 @@ jobs:
           persist-credentials: false
           set-safe-directory: true
 
-      - name: Check Docker
+      - &perf_revision
+        name: Record perf checkout
+        id: revision
+        shell: bash
+        run: |
+          checkout_sha=$(git -c "safe.directory=$GITHUB_WORKSPACE" rev-parse --verify HEAD)
+          if [[ ! "$checkout_sha" =~ ^[0-9a-f]{40}$ || "$checkout_sha" != "$FLAGCX_CI_REQUESTED_REF" ]]; then
+            echo "Unexpected perf checkout HEAD=$checkout_sha requested=$FLAGCX_CI_REQUESTED_REF" >&2
+            exit 1
+          fi
+          echo "FLAGCX_CI_CHECKOUT_SHA=$checkout_sha" >> "$GITHUB_ENV"
+
+      - &perf_docker_check
+        name: Check Docker
         shell: bash
         run: docker version
 
       - name: Run perf-test (iluvatar) in configured container
+        id: perf_run
         shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.iluvatar_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.iluvatar_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.iluvatar_ignore_test }}
         run: |
           set -euo pipefail
           mkdir -p "$FLAGCX_CI_LOG_DIR"
           bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh" \
             iluvatar perf 2>&1 | tee "$FLAGCX_CI_LOG_DIR/iluvatar-perf.log"
 
-      - name: Cleanup perf-test (iluvatar) container
+      - &perf_docker_cleanup
+        name: Cleanup perf container
         if: always()
         shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+        run: timeout --signal=KILL 30s docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
 
-      - name: Upload test attempt logs
+      - &perf_validation
+        name: Validate regular perf evidence
+        id: perf_check
+        if: always() && steps.checkout.outcome == 'success' && steps.revision.outcome == 'success'
+        env:
+          FLAGCX_CI_PERF_RUN_OUTCOME: ${{ steps.perf_run.outcome }}
+          FLAGCX_CI_RUNNER_IP: ${{ steps.perf_run.outputs.runner_ip }}
+          FLAGCX_CI_IP_SOURCE: ${{ steps.perf_run.outputs.ip_source }}
+        run: python3 -B .github/scripts/ci/check_perf_results.py "$FLAGCX_CI_PLATFORM"
+
+      - &perf_upload
+        name: Upload test attempt logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: attempts-perf-test-iluvatar-${{ github.run_attempt }}
+          name: attempts-perf-test-${{ env.FLAGCX_CI_PLATFORM }}-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   perf-test-hygon:
@@ -218,50 +258,37 @@ jobs:
     name: perf-test (hygon)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.hygon_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: hygon
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.hygon_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_revision
 
-      - name: Run perf-test (hygon) in configured container
+      - *perf_docker_check
+
+      - &perf_docker_run
+        name: Run regular perf in configured container
+        id: perf_run
         shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.hygon_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.hygon_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.hygon_ignore_test }}
         run: >-
           bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          hygon perf
+          "$FLAGCX_CI_PLATFORM" perf
 
-      - name: Cleanup perf-test (hygon) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-hygon-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_cleanup
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-hygon-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-experimental-hygon:
     if: contains(fromJSON(inputs.platforms), 'hygon')
@@ -318,10 +345,20 @@ jobs:
     name: perf-test (cuda)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.cuda_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: cuda
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.cuda_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.cuda_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.cuda_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.cuda_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
       - name: Checkout Code
+        id: checkout
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository }}
@@ -330,92 +367,52 @@ jobs:
           persist-credentials: false
           set-safe-directory: true
 
+      - *perf_revision
+
       - name: Checkout CUDA submodules with retries
         shell: bash
         run: bash .github/scripts/ci/checkout_submodules.sh
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_docker_check
 
-      - name: Run perf-test (cuda) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.cuda_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.cuda_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.cuda_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.cuda_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          cuda perf
+      - *perf_docker_run
 
-      - name: Cleanup perf-test (cuda) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-cuda-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_cleanup
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-cuda-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-metax:
     if: contains(fromJSON(inputs.platforms), 'metax')
     name: perf-test (metax)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.metax_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: metax
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.metax_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-metax-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.metax_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.metax_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.metax_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_revision
 
-      - name: Run perf-test (metax) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.metax_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.metax_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.metax_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.metax_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          metax perf
+      - *perf_docker_check
 
-      - name: Cleanup perf-test (metax) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-metax-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_run
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-metax-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_docker_cleanup
+
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-experimental-metax:
     if: contains(fromJSON(inputs.platforms), 'metax')
@@ -472,50 +469,31 @@ jobs:
     name: perf-test (ppu)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ppu_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: ppu
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ppu_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ppu_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ppu_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ppu_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_revision
 
-      - name: Run perf-test (ppu) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ppu_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ppu_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ppu_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ppu_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          ppu perf
+      - *perf_docker_check
 
-      - name: Cleanup perf-test (ppu) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ppu-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_run
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-ppu-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_docker_cleanup
+
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-experimental-ppu:
     if: contains(fromJSON(inputs.platforms), 'ppu')
@@ -572,50 +550,31 @@ jobs:
     name: perf-test (musa)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.mthreads_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: mthreads
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.mthreads_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.mthreads_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.mthreads_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_revision
 
-      - name: Run perf-test (musa) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.mthreads_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.mthreads_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.mthreads_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.mthreads_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          mthreads perf
+      - *perf_docker_check
 
-      - name: Cleanup perf-test (musa) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-mthreads-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_run
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-mthreads-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_docker_cleanup
+
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-experimental-mthreads:
     if: contains(fromJSON(inputs.platforms), 'mthreads')
@@ -672,61 +631,48 @@ jobs:
     name: perf-test (ascend)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.ascend_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 190
+    env:
+      FLAGCX_CI_PLATFORM: ascend
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ascend_ignore_test }}
+      FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-perf-${{ github.run_id }}-${{ github.run_attempt }}
+      FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ascend_docker_args }}
+      FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ascend_ci_image }}
+      FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ascend_set_env }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
 
-      - name: Check Docker
-        shell: bash
-        run: docker version
+      - *perf_revision
 
-      - name: Run perf-test (ascend) in configured container
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-perf-${{ github.run_id }}-${{ github.run_attempt }}
-          FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ascend_docker_args }}
-          FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ascend_ci_image }}
-          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ascend_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.ascend_ignore_test }}
-        run: >-
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci/run_hardware_container.sh"
-          ascend perf
+      - *perf_docker_check
 
-      - name: Cleanup perf-test (ascend) container
-        if: always()
-        shell: bash
-        env:
-          FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker rm --force "$FLAGCX_CI_CONTAINER_NAME" >/dev/null 2>&1 || true
+      - *perf_docker_run
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: attempts-perf-test-ascend-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+      - *perf_docker_cleanup
+
+      - *perf_validation
+
+      - *perf_upload
 
   perf-test-kunlunxin:
     if: contains(fromJSON(inputs.platforms), 'kunlunxin')
     name: perf-test (kunlunxin)
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
-    timeout-minutes: 65
+    timeout-minutes: 140
+    env:
+      FLAGCX_CI_PLATFORM: kunlunxin
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ignore_test }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
     container:
       image: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}
       options: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_container_options }}
-      volumes: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_container_volumes) }}
+      volumes:
+        - ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_container_volumes)[0] }}
 
     steps:
       - name: Trust workspace and submodules for checkout
@@ -736,20 +682,15 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/googletest"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
 
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ inputs.repository }}
-          ref: ${{ inputs.ref }}
-          submodules: recursive
-          persist-credentials: false
-          set-safe-directory: true
+      - *perf_checkout
+
+      - *perf_revision
 
       - name: Run perf-test (kunlunxin) in job container
+        id: perf_run
         shell: bash
         env:
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_set_env }}
-          FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ignore_test }}
         run: |
           set -euo pipefail
           git clean -ffdX
@@ -758,15 +699,102 @@ jobs:
           bash .github/scripts/ci/run_in_host_network.sh \
             bash .github/scripts/ci/run_hardware_workload.sh kunlunxin perf "$FLAGCX_CI_SET_ENV" '' 2>&1 | tee "$FLAGCX_CI_LOG_DIR/perf.log"
 
-      - name: Upload test attempt logs
-        if: always()
-        uses: actions/upload-artifact@v7
+      - *perf_validation
+
+      - *perf_upload
+
+  perf-test-enflame:
+    if: contains(fromJSON(inputs.platforms), 'enflame')
+    name: perf-test (enflame)
+    needs: load-hardware-container-configs
+    runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.enflame_runs_on) }}
+    timeout-minutes: 140
+    env:
+      FLAGCX_CI_PLATFORM: enflame
+      FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.enflame_ignore_test }}
+    outputs:
+      coverage: ${{ steps.perf_check.outputs.coverage }}
+    container:
+      image: ${{ needs.load-hardware-container-configs.outputs.enflame_ci_image }}
+      options: ${{ needs.load-hardware-container-configs.outputs.enflame_container_options }}
+      volumes:
+        - ${{ fromJSON(needs.load-hardware-container-configs.outputs.enflame_container_volumes)[0] }}
+        - ${{ fromJSON(needs.load-hardware-container-configs.outputs.enflame_container_volumes)[1] }}
+        - ${{ fromJSON(needs.load-hardware-container-configs.outputs.enflame_container_volumes)[2] }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Git for repository checkout
+        shell: bash
+        run: |
+          # This runs before checkout, so repository helpers are not available yet.
+          git_version_supported() {
+            local version
+            version=$(git --version 2>/dev/null) || return 1
+            [[ "$version" =~ ^git[[:space:]]version[[:space:]]([0-9]+)\.([0-9]+) ]] || return 1
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 18) ))
+          }
+          if ! git_version_supported; then
+            if command -v apt-get >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y git
+            elif command -v dnf >/dev/null 2>&1; then
+              dnf install -y git
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y git
+            else
+              echo "Git 2.18+ required and no supported package manager is available" >&2
+              exit 1
+            fi
+            git_version_supported || { echo "Git 2.18+ required after installation" >&2; exit 1; }
+          fi
+          git --version
+      - name: Checkout code
+        id: checkout
+        uses: actions/checkout@v7
         with:
-          name: attempts-perf-test-kunlunxin-${{ github.run_attempt }}
-          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          submodules: false
+          persist-credentials: false
+          set-safe-directory: true
+
+      - *perf_revision
+
+      - name: Checkout submodules with retries
+        id: submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          bash .github/scripts/ci/checkout_submodules.sh 2>&1 | tee -a "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Record checkout outcome
+        if: always()
+        shell: bash
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SUBMODULE_OUTCOME: ${{ steps.submodules.outcome }}
+        run: |
+          mkdir -p "$FLAGCX_CI_LOG_DIR"
+          printf 'checkout=%s submodules=%s\n' "$CHECKOUT_OUTCOME" "$SUBMODULE_OUTCOME" >> "$FLAGCX_CI_LOG_DIR/checkout.log"
+
+      - name: Trust workspace and submodules
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/googletest"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
+      - name: Run perf-test (enflame) in job container
+        id: perf_run
+        env:
+          FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.enflame_set_env }}
+          FLAGCX_CI_MAPPED_IP: ${{ fromJSON(vars.FLAGCX_RUNNER_IPS || '{}')[runner.name] }}
+        run: bash .github/scripts/ci/run_hardware_workload.sh enflame perf "$FLAGCX_CI_SET_ENV" ''
+
+      - *perf_validation
+
+      - *perf_upload
 
   perf_complete:
     name: Validate selected performance jobs
@@ -784,25 +812,13 @@ jobs:
       - perf-test-experimental-ppu
       - perf-test-ascend
       - perf-test-kunlunxin
+      - perf-test-enflame
       - perf-test-mthreads
       - perf-test-experimental-mthreads
     runs-on: ubuntu-latest
     env:
-      ILUVATAR_RESULT: ${{ needs['perf-test-iluvatar'].result }}
       PLATFORMS: ${{ inputs.platforms }}
-      CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
-      CUDA_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-cuda'].result }}
-      CUDA_RESULT: ${{ needs['perf-test-cuda'].result }}
-      HYGON_RESULT: ${{ needs['perf-test-hygon'].result }}
-      HYGON_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-hygon'].result }}
-      METAX_RESULT: ${{ needs['perf-test-metax'].result }}
-      METAX_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-metax'].result }}
-      PPU_RESULT: ${{ needs['perf-test-ppu'].result }}
-      PPU_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-ppu'].result }}
-      KUNLUNXIN_RESULT: ${{ needs['perf-test-kunlunxin'].result }}
-      ASCEND_RESULT: ${{ needs['perf-test-ascend'].result }}
-      MTHREADS_RESULT: ${{ needs['perf-test-mthreads'].result }}
-      MTHREADS_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-mthreads'].result }}
+      PERF_NEEDS: ${{ toJSON(needs) }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -812,35 +828,4 @@ jobs:
           persist-credentials: false
 
       - name: Validate selected performance jobs
-        run: >-
-          bash .github/scripts/ci/check_platform_workflow.sh
-          "$PLATFORMS" "$CONFIG_RESULT" "$CUDA_EXPERIMENTAL_RESULT" "$CUDA_RESULT"
-          "$HYGON_RESULT" "$HYGON_EXPERIMENTAL_RESULT" "$METAX_RESULT"
-          "$PPU_RESULT" "$PPU_EXPERIMENTAL_RESULT" "$ASCEND_RESULT"
-
-      - name: Validate selected KunlunXin performance job
-        env:
-          PLATFORMS: ${{ inputs.platforms }}
-          CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
-          KUNLUNXIN_RESULT: ${{ needs['perf-test-kunlunxin'].result }}
-        shell: bash
-        run: |
-          if python3 -c 'import json, os, sys; sys.exit(0 if "kunlunxin" in json.loads(os.environ["PLATFORMS"]) else 1)'; then
-            [[ "$CONFIG_RESULT" == success ]] || { echo "KunlunXin configuration loading ended with: $CONFIG_RESULT" >&2; exit 1; }
-            [[ "$KUNLUNXIN_RESULT" == success ]] || { echo "KunlunXin performance job ended with: $KUNLUNXIN_RESULT" >&2; exit 1; }
-          fi
-
-      - name: Validate selected Mthreads performance jobs
-        env:
-          PLATFORMS: ${{ inputs.platforms }}
-          CONFIG_RESULT: ${{ needs['load-hardware-container-configs'].result }}
-          MTHREADS_RESULT: ${{ needs['perf-test-mthreads'].result }}
-          MTHREADS_EXPERIMENTAL_RESULT: ${{ needs['perf-test-experimental-mthreads'].result }}
-        shell: bash
-        run: |
-          if python3 -c 'import json, os, sys; sys.exit(0 if "mthreads" in json.loads(os.environ["PLATFORMS"]) else 1)'; then
-            [[ "$CONFIG_RESULT" == success ]] || { echo "Mthreads configuration loading ended with: $CONFIG_RESULT" >&2; exit 1; }
-            [[ "$MTHREADS_RESULT" == success ]] || { echo "MUSA performance job ended with: $MTHREADS_RESULT" >&2; exit 1; }
-            [[ "$MTHREADS_EXPERIMENTAL_RESULT" == success ]] || { echo "MUSA experimental performance job ended with: $MTHREADS_EXPERIMENTAL_RESULT" >&2; exit 1; }
-            echo "MUSA ordinary and experimental performance CI passed."
-          fi
+        run: python3 -B .github/scripts/ci/check_perf_results.py gate

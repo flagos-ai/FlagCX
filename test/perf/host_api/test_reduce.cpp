@@ -36,7 +36,7 @@ static void postIterFn(PerfContext &ctx, size_t, size_t count, int root) {
 
 int main(int argc, char *argv[]) {
   PerfContext ctx;
-  perfSetup(ctx, argc, argv);
+  perfSetup(ctx, argc, argv, nullptr, "reduce");
   perfWarmup(ctx, warmupFn);
   perfRootBenchmarkLoop(ctx, collFn, nullptr, dataInitFn, postIterFn);
   const int result = ctx.accuracyFailed ? 1 : 0;

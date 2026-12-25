@@ -106,3 +106,12 @@ ignore_test:
     - runner heterogeneous
     - runner forced NET
     reason: C2C refresh deviceMemset fails before transfer
+  perf:
+    - mode: hybrid
+      operations: [allreduce, reducescatter, reduce]
+      status: TEMP_SKIP
+      owner: FlagCX test maintainers
+      expires: "2027-03-31"
+      reason: Ascend heterogeneous runner and Torch tests report C2C refresh deviceMemset failures for reductions
+      evidence: ".github/configs/ascend.yml#L79-L106"
+      restore_when: Restore each operation after four-rank HybridRunner FP32 SUM verification passes at all baseline sizes on the Ascend CI image

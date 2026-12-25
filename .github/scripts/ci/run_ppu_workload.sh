@@ -9,7 +9,6 @@ fi
 workload=$1
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
-perf_runner="$project_root/.github/scripts/ci/run_host_perf_suite.sh"
 : "${FLAGCX_CI_SET_ENV:?The platform configuration must provide set_env}"
 
 # shellcheck source=/dev/null
@@ -66,15 +65,8 @@ case "$workload" in
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
       USE_PPU=1 USE_ACCL_BAREX=1
 
-    export FLAGCX_CI_PERF_PLATFORM=PPU
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    "$perf_runner" homogeneous "$perf_bin" \
-      -x LD_LIBRARY_PATH -x LD_PRELOAD -x FLAGCX_DEBUG \
-      -x FLAGCX_DEBUG_SUBSYS
-    "$perf_runner" heterogeneous "$perf_bin" \
-      -x LD_LIBRARY_PATH -x LD_PRELOAD -x FLAGCX_DEBUG \
-      -x FLAGCX_DEBUG_SUBSYS -x FLAGCX_VMM_ENABLE=0 \
-      -x FLAGCX_P2P_TRANSPORT=accl -x FLAGCX_IB_DISABLE=0
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   perf-test-experimental)
     source "$project_root/.github/scripts/ci/run_ppu_perf_experimental.sh"

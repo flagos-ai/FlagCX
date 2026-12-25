@@ -9,7 +9,6 @@ fi
 workload=$1
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
-perf_runner="$project_root/.github/scripts/ci/run_host_perf_suite.sh"
 : "${FLAGCX_CI_SET_ENV:?The platform configuration must provide set_env}"
 
 # shellcheck source=/dev/null
@@ -40,15 +39,8 @@ case "$workload" in
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
       "${FLAGCX_CI_TEST_MAKE_ARGS[@]}" MPI_HOME="$MPI_HOME"
 
-    export FLAGCX_CI_PERF_PLATFORM=Ascend
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    "$perf_runner" homogeneous "$perf_bin"
-    # Exercise local IPC as well as the already validated forced NET route.
-    "$perf_runner" heterogeneous "$perf_bin"
-    # Force the relaxed-ordering MR path validated for Ascend NPU memory.
-    FLAGCX_CI_ATTEMPT_FAILURE_HOOK="$project_root/.github/scripts/ci/ascend_rdma_attempt_inventory.sh" \
-      "$perf_runner" heterogeneous "$perf_bin" \
-      -x FLAGCX_P2P_DISABLE=1 -x FLAGCX_IB_PCI_RELAXED_ORDERING=1
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     export FLAGCX_ADAPTOR=ascend

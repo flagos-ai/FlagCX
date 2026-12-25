@@ -52,14 +52,8 @@ case "$workload" in
     FLAGCX_CI_TEST_LABEL="Iluvatar build host perf" \
       flagcx_ci_run build-tests make -C "$project_root/test/perf" host_api --jobs="$(nproc)" \
         "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
-    export FLAGCX_CI_PERF_PLATFORM=Iluvatar
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    result=0
-    bash "$project_root/.github/scripts/ci/run_host_perf_suite.sh" \
-      homogeneous "$perf_bin" -x FLAGCX_VMM_ENABLE=0 || result=$?
-    bash "$project_root/.github/scripts/ci/run_host_perf_suite.sh" \
-      heterogeneous "$perf_bin" -x FLAGCX_VMM_ENABLE=0 || result=$?
-    exit "$result"
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     export PIP_BREAK_SYSTEM_PACKAGES=1

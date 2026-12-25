@@ -18,9 +18,15 @@ class IluvatarWorkloadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative in (
+                ".github/configs/iluvatar.yml",
                 ".github/scripts/ci/run_hardware_workload.sh",
                 ".github/scripts/ci/run_iluvatar_workload.sh",
+                ".github/scripts/ci/run_perf_modes.sh",
+                ".github/scripts/ci/perf_plan.py",
+                ".github/scripts/ci/perf_execution.py",
+                ".github/scripts/ci/ignore_test.py",
                 ".github/scripts/ci/run_with_timeout.sh",
+                ".github/scripts/ci/timeout_helper.py",
                 ".github/scripts/ci/timeouts.sh",
                 ".github/scripts/ci/rdma_static_preflight.sh",
                 ".github/scripts/set_env/iluvatar.sh",
@@ -35,7 +41,7 @@ class IluvatarWorkloadTest(unittest.TestCase):
             mock_bin = root / "bin"
             mock_bin.mkdir()
             logger = f'''#!{sys.executable}
-import json, os, sys, time, types
+import json, os, sys, types
 from pathlib import Path
 kind = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -48,9 +54,7 @@ with open(os.environ["CALLS"], "a") as output:
         "kernel": os.environ.get("COMPILE_KERNEL"),
         "adaptor": os.environ.get("FLAGCX_ADAPTOR")}}) + "\\n")
 failure = os.environ.get("FAILURE", "")
-if kind == "make":
-    if failure == "build": sys.exit(19)
-    if failure == "timeout": time.sleep(5)
+if kind == "make" and failure == "build": sys.exit(19)
 if kind == "python":
     if args[:2] == ["-m", "pip"]:
         sys.exit(0)
@@ -72,19 +76,24 @@ if kind == "python":
 '''
             for tool in ("make", "python"):
                 target = mock_bin / tool
-                target.write_text(logger)
+                if tool == "make" and failure == "timeout":
+                    # Log before the one-second watchdog can interrupt Python startup.
+                    target.write_text('#!/bin/sh\necho \'{"kind":"make"}\' >> "$CALLS"\nexec sleep 5\n')
+                else:
+                    target.write_text(logger)
                 target.chmod(0o755)
             # Actual handler calls these shared suites; log calls and inject
             # failures rather than reproducing their implementation here.
             suites = {
-                ".github/scripts/ci/run_host_perf_suite.sh": "perf",
+                ".github/scripts/ci/run_perf.py": "perf",
                 "test/script/torch_api_test.sh": "api",
                 ".github/scripts/ci/run_torch_coverage.sh": "coverage",
             }
             for relative, kind in suites.items():
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.with_suffix(target.suffix + ".py").write_text(f'''#!{sys.executable}
+                mock = target if kind == "perf" else target.with_suffix(target.suffix + ".py")
+                mock.write_text(f'''#!{sys.executable}
 import json, os, sys
 with open(os.environ["CALLS"], "a") as output:
     output.write(json.dumps({{"kind": "{kind}", "args": sys.argv[1:]}}) + "\\n")
@@ -92,19 +101,24 @@ failure = os.environ.get("FAILURE", "")
 if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == failure):
     sys.exit(32 if "{kind}" == "coverage" else 31)
 ''')
-                # These are invoked with bash, so use the selected interpreter.
-                target.write_text(f'#!/bin/bash\nexec "{sys.executable}" "{target}.py" "$@"\n')
+                if kind != "perf":
+                    target.write_text(f'#!/bin/bash\nexec "{sys.executable}" "{target}.py" "$@"\n')
             calls = root / "calls.jsonl"
             env = os.environ.copy()
             env.update({
                 "PATH": f"{mock_bin}:{env['PATH']}",
+                "GITHUB_ACTIONS": "true", "GITHUB_SHA": "e" * 40,
+                "FLAGCX_CI_RUNNER_IP": "192.0.2.4",
+                "FLAGCX_CI_CHECKOUT_SHA": "a" * 40,
+                "FLAGCX_CI_REQUESTED_REF": "a" * 40,
                 "GITHUB_WORKSPACE": str(root), "CALLS": str(calls),
                 "FAILURE": failure, "DEVICES": str(devices),
                 "PYTHON_BIN": str(mock_bin / "python"),
                 "FLAGCX_CI_LOG_DIR": str(root / "logs"),
                 "FLAGCX_CI_TEST_TIMEOUT": "10s",
                 "FLAGCX_CI_BUILD_TIMEOUT": "1s" if failure == "timeout" else "10s",
-                "FLAGCX_CI_TEST_KILL_AFTER": "0.1s",
+                # Perf also uses the grace period to start Python and publish the workload outcome.
+                "FLAGCX_CI_TEST_KILL_AFTER": "1s" if workload == "perf" else "0.1s",
                 "FLAGCX_CI_TORCH_COVERAGE": str(int(coverage)),
             })
             result = subprocess.run(
@@ -115,11 +129,12 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
             logs = [log.read_text() for log in (root / "logs").glob("*/attempt-*.log")]
             return result, records, logs
 
-    def test_perf_runs_both_modes_with_platform_build_and_visibility(self):
+    def test_perf_runs_five_groups_with_platform_build_and_visibility(self):
         result, calls, logs = self.run_workload("perf")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([call["args"][0] for call in calls if call["kind"] == "perf"],
-                         ["homogeneous", "heterogeneous"])
+        self.assertEqual([call["args"][:2] for call in calls if call["kind"] == "perf"],
+                         [["homo", "default"], ["hybrid", "default"], ["hybrid", "forced-net"],
+                          ["unirunner", "default"], ["unirunner", "forced-net"]])
         builds = [call for call in calls if call["kind"] == "make"]
         self.assertEqual(len(builds), 2)
         for call in builds:
@@ -128,17 +143,14 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
             self.assertEqual(call["corex"], "all")
             self.assertEqual(call["cuda"], "4,5,14,15")
         self.assertIn("host_api", builds[1]["args"])
-        for call in calls:
-            if call["kind"] == "perf":
-                self.assertEqual(call["args"][-2:], ["-x", "FLAGCX_VMM_ENABLE=0"])
         self.assertEqual(len(logs), 3)
 
-    def test_perf_failure_in_either_mode_is_not_hidden(self):
-        for failure in ("homogeneous", "heterogeneous"):
+    def test_perf_failure_in_any_mode_is_not_hidden(self):
+        for failure in ("homo", "hybrid", "unirunner"):
             with self.subTest(failure=failure):
                 result, calls, _ = self.run_workload("perf", failure=failure)
                 self.assertEqual(result.returncode, 31)
-                self.assertEqual(sum(call["kind"] == "perf" for call in calls), 2)
+                self.assertEqual(sum(call["kind"] == "perf" for call in calls), 5)
 
     def test_build_failure_and_timeout_keep_logs_and_stop_before_tests(self):
         for failure, code in (("build", 19), ("timeout", 124)):
@@ -195,15 +207,20 @@ class IluvatarWorkflowTest(unittest.TestCase):
                 self.assertIn("'iluvatar'", job["if"])
                 self.assertIn("iluvatar_runs_on", job["runs-on"])
                 self.assertIn(name, jobs[gate]["needs"])
-                self.assertIn(name, jobs[gate]["env"]["ILUVATAR_RESULT"])
+                if kind == "perf-test":
+                    self.assertIn("PERF_NEEDS", jobs[gate]["env"])
+                else:
+                    self.assertIn(name, jobs[gate]["env"]["ILUVATAR_RESULT"])
                 steps = {step.get("name"): step for step in job["steps"]}
                 workload = "perf" if kind == "perf-test" else "torch-api"
                 run = steps[f"Run {kind} (iluvatar) in configured container"]
-                self.assertIn("iluvatar_ci_image", run["env"]["FLAGCX_CI_IMAGE"])
+                env = {**job.get("env", {}), **run.get("env", {})}
+                self.assertIn("iluvatar_ci_image", env["FLAGCX_CI_IMAGE"])
                 self.assertIn("pipefail", run["run"])
                 self.assertIn(f"iluvatar {workload}", run["run"])
                 self.assertEqual(steps["Upload test attempt logs"]["if"], "always()")
-                self.assertEqual(steps[f"Cleanup {kind} (iluvatar) container"]["if"], "always()")
+                cleanup = "Cleanup perf container" if kind == "perf-test" else f"Cleanup {kind} (iluvatar) container"
+                self.assertEqual(steps[cleanup]["if"], "always()")
 
     def test_container_failure_survives_log_pipeline(self):
         for filename, kind in (("test.yml", "perf-test"), ("torch-api-test.yml", "torch-api-test")):

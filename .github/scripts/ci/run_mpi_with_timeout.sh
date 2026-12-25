@@ -20,17 +20,23 @@ fi
 # Keep this build prefix out of UCX's runtime option parser in MPI and workers.
 unset UCX_HOME
 
-# Lifecycle conformance must be reported by every rank. Restrict this wrapper
-# to runner_mpi_tests so other MPI applications retain their existing contract.
+# Require per-rank XML for mandatory lifecycle and experimental cases only.
 args=("$@")
 runner_index=-1
+experimental_index=-1
 filter=${GTEST_FILTER:-*}
+required_filter=
 np=0
 for ((i=0; i<${#args[@]}; ++i)); do
   if [[ "${args[i]##*/}" == runner_mpi_tests ]]; then
     runner_index=$i
+  elif [[ "${args[i]##*/}" == runner_unirunner_experimental_mpi_tests ]]; then
+    experimental_index=$i
   elif [[ "${args[i]}" == --gtest_filter=* ]]; then
     filter=${args[i]#--gtest_filter=}
+    # Exclusions affect execution only. Every requested experimental test
+    # still needs a passing XML record on each rank.
+    required_filter=${filter%%-*}
     if [[ "${GTEST_FILTER:-*}" == *-* ]]; then
       if [[ "$filter" == *-* ]]; then
         filter+=":${GTEST_FILTER#*-}"
@@ -54,50 +60,29 @@ print(int(any(fnmatch.fnmatchcase(case, p) for p in (positive or "*").split(":")
 PYFILTER
   )
 fi
-if ((require_lifecycle)); then
-  lifecycle_log_root="${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flagcx-ci-attempts}"
-  result_root="$lifecycle_log_root/runner-lifecycle"
-  mkdir -p "$result_root"
-  result_dir=$(mktemp -d "$result_root/results.XXXXXX")
-  # The container runs as root, while upload-artifact runs as the host user.
-  # mktemp -d always starts at 0700, independently of the caller's umask.
-  chmod 0755 "$lifecycle_log_root" "$result_root" "$result_dir"
-  publish_lifecycle_xml() {
-    local original_status=$? permission_status=0 report
-    trap - EXIT
-    for report in "$result_dir"/rank-*.xml; do
-      [[ -f "$report" ]] || continue
-      chmod 0644 "$report" || permission_status=$?
+if ((require_lifecycle || experimental_index >= 0)); then
+  required_cases=(--case FlagCXCollTest.FinalizeThenDestroy)
+  report_type=runner-lifecycle
+  if ((experimental_index >= 0)); then
+    runner_index=$experimental_index
+    report_type=runner-experimental
+    required_cases=()
+    [[ -n "$required_filter" ]] || exit 2
+    IFS=: read -ra requested <<< "$required_filter"
+    for test_case in "${requested[@]}"; do
+      [[ "$test_case" =~ ^FlagCXCollTest\.[a-zA-Z0-9_]+$ ]] || exit 2
+      required_cases+=(--case "$test_case")
     done
-    if ((original_status != 0)); then
-      exit "$original_status"
-    fi
-    exit "$permission_status"
-  }
-  trap publish_lifecycle_xml EXIT
-  args=("${args[@]:0:runner_index}" bash "$script_dir/run_gtest_rank_xml.sh"
-        "$result_dir" "${args[@]:runner_index}")
-  status=0
-  FLAGCX_CI_TEST_TIMEOUT="$mpi_timeout" \
-    FLAGCX_CI_TEST_KILL_AFTER="$mpi_kill_after" \
-    FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-}}" \
-    FLAGCX_CI_TEST_LABEL="$mpi_label" \
-    "$test_runner" "$mpi_launcher" "${args[@]}" || status=$?
-  xml=("$result_dir"/rank-*.xml)
-  if [[ ! -f "${xml[0]}" || ${#xml[@]} -ne $np ]]; then
-    echo "$mpi_label: expected $np lifecycle XML reports in $result_dir" >&2
-    if ((status == 0)); then status=1; fi
-  else
-    python3 "$script_dir/check_required_gtests.py" \
-      --case FlagCXCollTest.FinalizeThenDestroy "${xml[@]}" || {
-        if ((status == 0)); then status=1; fi
-      }
+    (( np == 4 && ${#required_cases[@]} > 0 )) || exit 2
   fi
-  exit "$status"
+  set -- --check-rank-xml "$report_type" --ranks "$np" "${required_cases[@]}" -- \
+    "$runner_index" "$mpi_launcher" "${args[@]}"
+else
+  set -- "$mpi_launcher" "${args[@]}"
 fi
 
 FLAGCX_CI_TEST_TIMEOUT="$mpi_timeout" \
   FLAGCX_CI_TEST_KILL_AFTER="$mpi_kill_after" \
   FLAGCX_CI_TEST_DIAGNOSTICS_AFTER="${FLAGCX_CI_MPI_DIAGNOSTICS_AFTER:-${FLAGCX_CI_TEST_DIAGNOSTICS_AFTER:-}}" \
   FLAGCX_CI_TEST_LABEL="$mpi_label" \
-  exec "$test_runner" "$mpi_launcher" "${args[@]}"
+  exec "$test_runner" "$@"

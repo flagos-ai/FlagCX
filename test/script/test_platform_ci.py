@@ -356,8 +356,8 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         handler = (
             REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
         ).read_text()
-        self.assertIn("run_host_perf_suite.sh\" homogeneous", handler)
-        self.assertIn("KunlunXin heterogeneous perf skipped", handler)
+        self.assertIn("run_perf_modes.sh", handler)
+        self.assertIn("BLOCKED", (REPO_ROOT / ".github/configs/kunlunxin.yml").read_text())
 
     def test_gpu_ci_world_uses_four_ranks(self):
         for platform in ("cuda", "metax", "hygon", "ppu", "ascend", "iluvatar"):
@@ -1397,31 +1397,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         metax_handler = (
             REPO_ROOT / ".github/scripts/ci/run_metax_workload.sh"
         ).read_text()
-        self.assertIn("hygon perf", perf_workflow)
-        self.assertIn('"$perf_runner" homogeneous "$perf_bin"', hygon_handler)
-        self.assertIn('"$perf_runner" heterogeneous "$perf_bin"', hygon_handler)
-        self.assertIn("metax perf", perf_workflow)
-        self.assertIn('run_host_perf_suite.sh" heterogeneous "$perf_bin"', metax_handler)
-        self.assertIn("mthreads perf", perf_workflow)
-        mthreads_handler = (
-            REPO_ROOT / ".github/scripts/ci/run_mthreads_workload.sh"
-        ).read_text()
-        self.assertIn('"$perf_runner" homogeneous "$perf_bin"', mthreads_handler)
-        self.assertIn('"$perf_runner" heterogeneous "$perf_bin"', mthreads_handler)
+        perf_jobs = yaml.safe_load(perf_workflow)["jobs"]
+        self.assertEqual(perf_jobs["perf-test-hygon"]["env"]["FLAGCX_CI_PLATFORM"], "hygon")
+        mthreads_handler = (REPO_ROOT / ".github/scripts/ci/run_mthreads_workload.sh").read_text()
+        for handler in (hygon_handler, metax_handler, mthreads_handler, ascend_handler):
+            self.assertIn("run_perf_modes.sh", handler)
 
         self.assertIn("hygon torch-api", torch_workflow)
         self.assertIn("unset FLAGCX_SKIP_HETERO", hygon_handler)
         self.assertIn("metax torch-api", torch_workflow)
         self.assertNotIn("export FLAGCX_USE_HETERO_COMM", metax_handler)
-        self.assertIn("ascend perf", perf_workflow)
-        self.assertIn('"$perf_runner" homogeneous "$perf_bin"', ascend_handler)
-        self.assertIn('"$perf_runner" heterogeneous "$perf_bin"\n', ascend_handler)
-        ascend_command = " ".join(ascend_handler.replace("\\\n", " ").split())
-        self.assertIn(
-            '"$perf_runner" heterogeneous "$perf_bin" '
-            '-x FLAGCX_P2P_DISABLE=1 -x FLAGCX_IB_PCI_RELAXED_ORDERING=1',
-            ascend_command,
-        )
+        self.assertEqual(perf_jobs["perf-test-ascend"]["env"]["FLAGCX_CI_PLATFORM"], "ascend")
         self.assertIn("ascend torch-api", torch_workflow)
         self.assertIn("import torch, torch_npu", ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
@@ -1479,7 +1465,13 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
                         workflow,
                     )
-                    self.assertIn(f"{platform} {workload}", workflow)
+                    if workload == "perf":
+                        job = yaml.safe_load(workflow)["jobs"]["perf-test-" + platform]
+                        self.assertEqual(job["env"]["FLAGCX_CI_PLATFORM"], platform)
+                        run = next(step for step in job["steps"] if step.get("id") == "perf_run")
+                        self.assertIn('"$FLAGCX_CI_PLATFORM" perf', run["run"])
+                    else:
+                        self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "
                         f"${{{{ fromJSON(needs.load-hardware-container-configs.outputs.{platform}_runs_on) }}}}",
@@ -1493,10 +1485,8 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("name: perf-test-experimental (cuda)", perf_workflow)
         self.assertIn("name: perf-test-experimental (hygon)", perf_workflow)
         self.assertIn("name: perf-test-experimental (ppu)", perf_workflow)
-        self.assertIn("HYGON_EXPERIMENTAL_RESULT:", perf_workflow)
-        self.assertIn("PPU_EXPERIMENTAL_RESULT:", perf_workflow)
-        self.assertIn('"$HYGON_RESULT" "$HYGON_EXPERIMENTAL_RESULT"', perf_workflow)
-        self.assertIn('"$PPU_RESULT" "$PPU_EXPERIMENTAL_RESULT"', perf_workflow)
+        self.assertIn("PERF_NEEDS: ${{ toJSON(needs) }}", perf_workflow)
+        self.assertIn("check_perf_results.py gate", perf_workflow)
         self.assertNotIn("cuda_legacy_perf_runs_on", perf_workflow)
         experimental_perf_job = perf_workflow.split("  perf-test-experimental-cuda:\n", 1)[1].split(
             "\n  perf-test-hygon:", 1
@@ -1544,7 +1534,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
         ).read_text()
         self.assertIn("cuda perf-test-experimental", perf_workflow)
-        self.assertNotIn('run_host_perf_suite.sh" homogeneous "$perf_bin"', experimental_perf)
+        self.assertNotIn("run_perf_modes.sh", experimental_perf)
         self.assertIn('"$perf_bin/perf_allreduce"', experimental_perf)
         self.assertIn("for operation in put get", experimental_perf)
         self.assertIn('"$perf_bin/perf_$operation"', experimental_perf)

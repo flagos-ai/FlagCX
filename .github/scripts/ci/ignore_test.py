@@ -21,12 +21,13 @@ ADAPTOR_PLATFORMS = {
 }
 
 
-def config():
+def config(platform=None):
     raw = os.environ.get("FLAGCX_CI_IGNORE_TEST")
     if raw is None:
         # Local execution can read YAML directly. Hardware jobs receive JSON
         # from load_platform_config.rb and need no YAML package in the image.
-        platform = os.environ.get("FLAGCX_CI_PLATFORM")
+        explicit = platform is not None
+        platform = platform or os.environ.get("FLAGCX_CI_PLATFORM")
         if not platform:
             platform = ADAPTOR_PLATFORMS.get(os.environ.get("FLAGCX_ADAPTOR", ""))
         if not platform:
@@ -38,23 +39,39 @@ def config():
             )
         )
         path = config_root / f"{platform}.yml"
-        # Some lightweight test harnesses copy this helper without the full
-        # repository config tree. Keep their generic behavior unchanged; CI
-        # runners set FLAGCX_CI_CONFIG_DIR when platform exclusions are needed.
+        # An explicit platform requires a real policy. Generic callers may
+        # still run in lightweight test harnesses without the config tree.
         if not path.is_file():
+            if explicit:
+                raise FileNotFoundError(f"missing platform configuration: {path}")
             return {}
         try:
             import yaml
-
-            value = yaml.safe_load(path.read_text()).get("ignore_test", {})
         except ImportError:
             import subprocess
 
-            raw = subprocess.check_output(
-                ["ruby", "-e", 'require "yaml"; require "json"; puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0))).fetch("ignore_test", {}))', str(path)],
-                text=True,
+            reader = (
+                'require "yaml"; require "json"; '
+                'doc = YAML.safe_load(File.read(ARGV.fetch(0))); '
+                'abort "expected a YAML mapping" unless doc.is_a?(Hash); '
+                'puts JSON.generate(doc.fetch("ignore_test", {}))'
             )
-            value = json.loads(raw)
+            try:
+                raw = subprocess.check_output(
+                    ["ruby", "-e", reader, str(path)], text=True, stderr=subprocess.PIPE
+                )
+                value = json.loads(raw)
+            except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+                detail = getattr(error, "stderr", None) or str(error)
+                raise SystemExit(f"{path}: cannot load YAML policy: {detail.strip()}") from error
+        else:
+            try:
+                document = yaml.safe_load(path.read_text())
+            except yaml.YAMLError as error:
+                raise SystemExit(f"{path}: invalid YAML: {error}") from error
+            if not isinstance(document, dict):
+                raise SystemExit(f"{path}: expected a YAML mapping")
+            value = document.get("ignore_test", {})
         if not isinstance(value, dict):
             raise SystemExit(f"{path}: ignore_test must be a map")
         return value
@@ -70,14 +87,24 @@ def config():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "kind", choices=("gtest", "phase", "case", "perf", "torch", "runner")
+        "kind", choices=("gtest", "phase", "case", "perf", "torch", "runner", "export")
     )
     parser.add_argument("suite", nargs="?")
     parser.add_argument("mode", nargs="?")
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
+    if args.kind == "export":
+        if not args.suite or args.mode or args.name:
+            parser.error("export requires a platform")
+        from perf_plan import inventory
+        policy = config(args.suite)
+        inventory(args.suite, policy)  # Validate regular perf exclusions before Docker starts.
+        print(json.dumps(policy, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        return
+
     section = {"phase": "phases", "case": "cases"}.get(args.kind, args.kind)
-    data = config().get(section, {})
+    policy = config()
+    data = policy.get(section, {})
 
     if args.kind == "gtest":
         patterns = [
@@ -117,8 +144,9 @@ def main():
         return
 
     if args.kind == "perf":
-        if args.suite in data.get("modes", []):
-            print(" ".join(data.get("operations", [])))
+        from perf_plan import exclusions
+        mode = {"homogeneous": "homo", "heterogeneous": "unirunner"}.get(args.suite, args.suite)
+        print(" ".join(op for m, op in exclusions(policy) if m == mode))
         return
 
     if args.kind == "torch":

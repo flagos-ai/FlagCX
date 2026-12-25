@@ -482,7 +482,10 @@ printf 'FlagCXCollTest.\n  AllGather\n  AllReduce\n  AlltoAllvAsymmetric\n  Redu
             for name in ("ignore_test.py", "timeouts.sh"):
                 shutil.copyfile(CI / name, scripts / name)
             self.script(scripts / "run_with_timeout.sh", 'exec "$@"\n')
-            self.script(scripts / "run_ascend_diagnostics.sh", 'exit 0\n')
+            self.script(scripts / "run_ascend_diagnostics.sh", """
+test -f "$FLAGCX_CI_SUITE_CONTROL/ready"
+echo "$FLAGCX_CI_SUITE_CONTROL" > "$COMMAND_LOG.control"
+""")
             self.script(
                 scripts / "filter_supplemental_tests.sh",
                 'printf "%s\\n" "$1"\n',
@@ -512,6 +515,8 @@ flagcx_ci_validate_rdma() { return 0; }
             self.assertIn("run-mpi-ipc", log.read_text())
             self.assertIn("run-mpi-net", log.read_text())
             self.assertIn("unit=7 IPC=8 network=0", result.stderr)
+            control = Path((tmp / "commands.control").read_text().strip())
+            self.assertFalse(control.exists())
 
     def test_check_shmem_finds_the_python_wheel_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -706,6 +711,32 @@ flagcx_ci_validate_rdma() { return 0; }
                     self.assertIn("API_INTER:1", result.stdout)
                     self.assertIn("IR_INTER:0", result.stdout)
                     self.assertIn("DEVICE_API_BACKEND=shmem", result.stdout)
+
+    def test_diagnostic_replay_respects_suite_stop(self):
+        for suite in ("p2p", "symmem"):
+            for status, count in ((7, 2), (125, 1), (130, 1), (143, 1)):
+                with self.subTest(suite=suite, status=status), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "attempt-1.log").write_text("SIGSEGV")
+                    (root / "ready").touch()
+                    shutil.copy(CI / "run_ascend_diagnostics.sh", root)
+                    shutil.copy(CI / "timeouts.sh", root)
+                    self.script(root / "gdb", "exit 1")
+                    for wrapper in ("run_with_timeout.sh", "run_mpi_with_timeout.sh"):
+                        self.script(root / wrapper, """
+echo replay >> calls
+if [[ "$STATUS" != 7 ]]; then
+    rm -f "$FLAGCX_CI_SUITE_CONTROL/ready"
+    if [[ "$STATUS" != 125 ]]; then touch "$FLAGCX_CI_SUITE_CONTROL/cancelled-$STATUS"; fi
+fi
+exit "$STATUS"
+""")
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", STATUS=str(status),
+                               GITHUB_WORKSPACE=tmp, FLAGCX_CI_LOG_DIR=tmp, FLAGCX_CI_SUITE_CONTROL=tmp)
+                    result = subprocess.run(["bash", "run_ascend_diagnostics.sh", suite], cwd=root,
+                                            env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual((root / "calls").read_text().splitlines(), ["replay"] * count)
 
     def test_no_crash_does_not_start_debugger(self):
         with tempfile.TemporaryDirectory() as tmp:

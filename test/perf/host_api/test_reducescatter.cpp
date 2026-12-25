@@ -44,7 +44,7 @@ static void postIterFn(PerfContext &ctx, size_t, size_t count) {
 
 int main(int argc, char *argv[]) {
   PerfContext ctx;
-  perfSetup(ctx, argc, argv, bufSizeFn);
+  perfSetup(ctx, argc, argv, bufSizeFn, "reducescatter");
   perfWarmup(ctx, collFn);
   perfBenchmarkLoop(ctx, collFn, bwFactorFn, dataInitFn, postIterFn);
   const int result = ctx.accuracyFailed ? 1 : 0;

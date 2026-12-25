@@ -69,9 +69,11 @@ ignore_test:
     - RmaTest.IpcGetSameStreamCompletion
     reason: 'Temporary: the same-stream gate uses native stream memops, which reject finegrained allocations in the current MACA SDK'
   perf:
-    operations:
-    - allreduce
-    - reducescatter
-    modes:
-    - homogeneous
-    reason: MetaX AllReduce and ReduceScatter fail FP32 SUM data verification at 128 MiB; pending diagnosis
+    - mode: homo
+      operations: [allreduce, reducescatter]
+      status: TEMP_SKIP
+      owner: FlagCX test maintainers
+      expires: "2027-03-31"
+      evidence: "Existing MetaX perf exclusion (1bfb9eb6, metax.yml)"
+      restore_when: Four-rank FP32 SUM passes verification from 128 MiB to 1 GiB
+      reason: MetaX AllReduce and ReduceScatter fail FP32 SUM data verification at 128 MiB; pending diagnosis

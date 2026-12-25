@@ -201,7 +201,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         job = jobs["perf-test-experimental-metax"]
         self.assertIn("'metax'", job["if"])
         self.assertIn("perf-test-experimental-metax", jobs["perf_complete"]["needs"])
-        self.assertIn("METAX_EXPERIMENTAL_RESULT", jobs["perf_complete"]["env"])
+        self.assertIn("PERF_NEEDS", jobs["perf_complete"]["env"])
         uploads = [step for step in job["steps"]
                    if step.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(len(uploads), 1)
