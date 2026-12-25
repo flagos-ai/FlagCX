@@ -1,62 +1,169 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-side Triton primitives backed by FlagCX Device API LLVM bitcode.
+"""Device side of the fused ops: FlagCX peer pointers, the ring flag protocol and the PPU bulk I/O.
 
-Replaces hand-rolled IPC pointer tables (`peer_ptr`) and ad-hoc PPU bulk
-bitcode with FlagCX's exported device IR symbols:
-  - `libflagcx_device.bc`: `flagcxGetIntraPointerC`, `flagcxDevSignalInc`,
-    `flagcxDevWaitSignal` (see `bindings/ir/public_symbols.txt`)
-  - `libflagcx_ppu_bulk.bc`: `flagcxPpuBulkLoad{Lo,Hi}`,
-    `flagcxPpuBulkLoadRecv{Lo,Hi}`, `flagcxPpuBulkStore`,
-    `flagcxPpuRemoteBulkStore` (see `bindings/ir/ppu/bulk_ir.h`)
+Ported from FlagTree ``python/tutorials/tle/10-intra-node-rs-norm-ag.py`` and
+``12-intra-node-rs-mhc-prenorm-big-ag.py``. The kernels reach peer memory through
+one hook, ``PEER_PTR(dev_mem, rank, dtype, offset)``. It resolves inside the
+kernel through FlagCX Device IR ``flagcxGetIntraPointerC`` from the
+``flagcxDevMem`` descriptor of the registered workspace, so no peer address
+table, IPC handle or TLE context is passed to the kernel any more. A launch
+links the FlagCX device bitcode::
+
+    kernel[grid](..., extern_libs={"flagcx": "<libflagcx_device.bc>"})
+
+Flags keep the protocol of the tutorials: one int32 per program in the tail of
+the same registered workspace, reachable through the same hook.
+
+The PPU 810E warp bulk loads and stores are FlagCX's own device bitcode,
+``libflagcx_ppu_bulk.bc``: one warp, one common 512B-aligned base, 16B per lane
+as two int64. A launch that uses it links it next to the device bitcode.
 """
 
-from __future__ import annotations
+import triton
+import triton.language as tl
+from triton.language import core
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover - allow import on CPU-only hosts
-    triton = None
-    tl = None
+# Keys of libflagcx_device.bc and libflagcx_ppu_bulk.bc in the launch-time extern_libs.
+FLAGCX_LIB = "flagcx"
+PPU_BULK_LIB = "flagcx_ppu_bulk"
 
 
-if triton is not None:
+@core.extern
+def flagcx_intra_pointer(dev_mem, byte_offset, peer, _semantic=None):
+    """FlagCX Device IR ``flagcxGetIntraPointerC(mem, offset, peer)``: byte `offset` of
+    `peer`'s view of the DevMem at `dev_mem`, null when `peer` is not reachable.
 
-    @triton.jit
-    def intra_peer_ptr(dev_mem_ptr, byte_offset, peer_rank, elem_dtype: tl.constexpr):
-        """Resolve intra-node peer address via `flagcxGetIntraPointerC`."""
-        return tl.extern_fn(
-            "flagcxGetIntraPointerC",
-            dev_mem_ptr,
-            byte_offset.to(tl.uint64),
-            peer_rank.to(tl.int32),
-            return_type=tl.pointer_type(elem_dtype),
-        )
+    The IR ABI is ``ptr addrspace(1) (ptr addrspace(1), i64, i32)``, so the call is
+    built with exactly these operand types rather than through the type table of
+    ``extern_elementwise``.
+    """
+    dev_mem, byte_offset, peer = (_semantic.to_tensor(a) for a in (dev_mem, byte_offset, peer))
+    ptr = core.pointer_type(core.int8)
+    return core.tensor(
+        _semantic.builder.create_extern_elementwise(
+            FLAGCX_LIB, "", "flagcxGetIntraPointerC",
+            [dev_mem.handle, byte_offset.handle, peer.handle], ptr.to_ir(_semantic.builder), True),
+        ptr)
 
-    @triton.jit
-    def signal_flag(flag_ptr, value):
-        """Release-store a per-pid synchronization flag."""
-        tl.atomic_xchg(flag_ptr, value, sem="release", scope="sys")
 
-    @triton.jit
-    def wait_flag(flag_ptr, target, err_ptr, max_spin):
-        """Acquire-spin until `flag_ptr` reaches `target` (with wrap-safe diff)."""
-        spins = 0
-        v = tl.atomic_cas(flag_ptr, -1, -1, sem="acquire", scope="sys")
-        while (v - target) < 0 and spins < max_spin:
-            v = tl.atomic_cas(flag_ptr, -1, -1, sem="acquire", scope="sys")
-            spins += 1
-        if (v - target) < 0:
-            tl.atomic_add(err_ptr, 1)
+@triton.jit
+def dev_mem_view(dev_mem_ptr):
+    # int64 kernel argument -> pointer to the workspace's flagcxDevMem descriptor
+    return tl.cast(dev_mem_ptr, tl.int64).to(tl.pointer_type(tl.int8))
 
-    # ---- PPU 512B warp-bulk extern wrappers (backed by libflagcx_ppu_bulk.bc) ----
-    # TODO(migrate): bind via `core.extern` / `extern_elementwise` matching
-    # `bindings/ir/ppu/bulk_ir.h` symbols (`flagcxPpu*`).
 
-__all__ = [
-    "intra_peer_ptr",
-    "signal_flag",
-    "wait_flag",
-]
+@triton.jit
+def peer_ptr(dev_mem, rank, dtype: tl.constexpr, offset):
+    # element `offset` of `rank`'s registered workspace, as a `dtype` pointer
+    return flagcx_intra_pointer(dev_mem, tl.cast(offset, tl.int64) * (dtype.primitive_bitwidth // 8),
+                                tl.cast(rank, tl.int32)).to(tl.pointer_type(dtype))
+
+
+@triton.jit
+def peer_addr(dev_mem, rank, byte_offset):
+    # byte address of `byte_offset` in `rank`'s registered workspace, for the kernels
+    # that work on int64 addresses
+    return peer_ptr(dev_mem, rank, tl.int8, byte_offset).to(tl.int64)
+
+
+@triton.jit
+def _epoch_begin(state_ptr, host_parity, host_base, DEVICE_EPOCH: tl.constexpr):
+    # (seq, parity, base) of this call: from call_state in graph mode, host scalars otherwise
+    if DEVICE_EPOCH:
+        seq = tl.load(state_ptr, cache_modifier=".cg")
+        base = tl.load(state_ptr + 1, cache_modifier=".cg")
+        parity = seq & 1
+    else:
+        seq = host_parity
+        parity = host_parity
+        base = host_base
+    return seq, parity, base
+
+
+@triton.jit
+def _epoch_end(state_ptr, seq, base, signals, DEVICE_EPOCH: tl.constexpr):
+    # graph mode: the last program to arrive advances call_state for the next call. Every
+    # program read it at entry, before its arrival, so none of this call sees the new value;
+    # the next call is a later kernel on the same stream and does.
+    if DEVICE_EPOCH:
+        tl.debug_barrier()
+        arrived = tl.atomic_add(state_ptr + 2, 1)
+        if arrived == tl.num_programs(0) - 1:
+            tl.store(state_ptr, seq + 1)
+            tl.store(state_ptr + 1, base + signals)
+            tl.store(state_ptr + 2, 0)
+
+
+@triton.jit
+def _signal(flag, value):
+    # all stores of this program are issued before thread 0 releases the flag
+    tl.debug_barrier()
+    tl.atomic_xchg(flag, value, sem="release", scope="sys")
+
+
+@triton.jit
+def _wait(flag, target, err_ptr, max_spin):
+    # cas(-1, -1) is an acquire read that is not hoisted out of the loop; the
+    # difference keeps the compare right across int32 wrap
+    i = 0
+    v = tl.atomic_cas(flag, -1, -1, sem="acquire", scope="sys")
+    while ((v - target) < 0) & (i < max_spin):
+        v = tl.atomic_cas(flag, -1, -1, sem="acquire", scope="sys")
+        i += 1
+    if i >= max_spin:
+        tl.atomic_add(err_ptr, 1)
+    tl.debug_barrier()
+
+
+@triton.jit
+def _recv_load(ptr, mask):
+    return tl.load(ptr, mask=mask, other=0.0, cache_modifier=".cg")
+
+
+@triton.jit
+def _remote_store(ptr, value, mask):
+    tl.store(ptr, value, mask=mask)
+
+
+# ---- PPU 810E warp bulk I/O: FlagCX libflagcx_ppu_bulk.bc ----
+# A full warp supplies one common 512B-aligned base and one uint4 payload per lane,
+# passed as the two int64 lo and hi. Word j of lane l is word 32*j + l in memory.
+
+def _ext(name, args, ret, _semantic):
+    # is_pure=False: stores have no used result, peer-slot loads must stay after the wait
+    sig = (core.int64,) * len(args)
+    return core.extern_elementwise("", "", args, {sig: (name, ret)}, is_pure=False, _semantic=_semantic)
+
+
+@core.extern
+def _rbulk_st(p, lo, hi, _semantic=None):
+    # 512B to a peer's address
+    return _ext("flagcxPpuRemoteBulkStore", [p, lo, hi], core.int32, _semantic)
+
+
+@core.extern
+def _bulk_st(p, lo, hi, _semantic=None):
+    return _ext("flagcxPpuBulkStore", [p, lo, hi], core.int32, _semantic)
+
+
+@core.extern
+def _ld_lo(p, _semantic=None):
+    return _ext("flagcxPpuBulkLoadLo", [p], core.int64, _semantic)
+
+
+@core.extern
+def _ld_hi(p, _semantic=None):
+    return _ext("flagcxPpuBulkLoadHi", [p], core.int64, _semantic)
+
+
+@core.extern
+def _ldv_lo(p, _semantic=None):
+    # written by peers: bypass L1
+    return _ext("flagcxPpuBulkLoadRecvLo", [p], core.int64, _semantic)
+
+
+@core.extern
+def _ldv_hi(p, _semantic=None):
+    return _ext("flagcxPpuBulkLoadRecvHi", [p], core.int64, _semantic)
