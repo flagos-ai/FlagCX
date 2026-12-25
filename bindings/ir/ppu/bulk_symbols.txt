@@ -1,0 +1,6 @@
+flagcxPpuBulkLoadHi
+flagcxPpuBulkLoadLo
+flagcxPpuBulkLoadRecvHi
+flagcxPpuBulkLoadRecvLo
+flagcxPpuBulkStore
+flagcxPpuRemoteBulkStore

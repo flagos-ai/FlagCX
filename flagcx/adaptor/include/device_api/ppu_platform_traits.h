@@ -37,6 +37,35 @@ struct PlatformTraits<PpuPlatform> {
   // ==============================================================
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
+
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+    // One full warp, one common 512B-aligned base. Word j of lane l is
+    // word 32*j+l in memory. No implicit signal, fence or completion.
+    // Receive selects a local slot written by a peer, after an acquire.
+    template <bool Receive = false>
+    static FLAGCX_DEVICE_INLINE_DECORATOR Bulk16 bulkLoad(const void *base) {
+      const uint4 v = Receive ? __ppu_global_ldcv_bulk_b32x4(base)
+                              : __ppu_global_ldcg_bulk_b32x4(base);
+      return Bulk16{{v.x, v.y, v.z, v.w}};
+    }
+
+    static FLAGCX_DEVICE_INLINE_DECORATOR void bulkStore(void *base,
+                                                        Bulk16 data) {
+      __ppu_global_stcg_bulk_b32x4(base, make_uint4(data.words[0], data.words[1],
+                                                   data.words[2], data.words[3]));
+    }
+
+    static FLAGCX_DEVICE_INLINE_DECORATOR void remoteBulkStore(void *peerBase,
+                                                              Bulk16 data) {
+      const uint4 v = make_uint4(data.words[0], data.words[1], data.words[2],
+                                 data.words[3]);
+#if __HGGC_ARCH__ < 150
+      __ppu_remote_store_bulk_ncp_b32x4(peerBase, v);
+#else
+      __ppu_remote_store_bulk_ncp_b32x4(peerBase, v, 0);
+#endif
+    }
+#endif
     static FLAGCX_HOST_DEVICE_INLINE constexpr flagcxLaneMask_t fullMask() {
       return 0xffffffffull;
     }
