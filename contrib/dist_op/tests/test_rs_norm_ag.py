@@ -16,7 +16,9 @@ Run from the FlagCX root on one node with at least two GPUs::
 Env: H (7168), Q / KV / D (1536 / 512 / 2112, DeepSeek-V3 MLA), DTYPE (bf16 / fp16),
 TOKENS (comma list for the benchmark), ITERS, NCHANNELS, RS_NORM_AG_PLATFORM (auto / ppu / hcu /
 cuda), RS_NORM_AG_MODE (ring / twoshot), RINGS (auto / identity / ppu810e), BENCH (1: also time),
-OUT_JSON (write the benchmark there), DIST_OP_DIST_BACKEND (nccl: backend of the baseline).
+OUT_JSON (write the benchmark there), DIST_OP_DIST_BACKEND (nccl: backend of the baseline),
+DIST_OP_MAX_FRAC (1e-5: the share of elements allowed past the tolerance of the ring check; a
+16 rank ring rounds at 15 hops and needs more, e.g. 1e-4).
 """
 
 import json
@@ -49,7 +51,8 @@ def _shared_input(T, cols, dtype, seed):
     return torch.randn(T, cols, dtype=dtype, device="cuda", generator=g)
 
 
-def _assert_close(actual, expected, tol=5e-2, max_frac=1e-5, hard=0.25):
+def _assert_close(actual, expected, tol=5e-2, max_frac=float(os.environ.get("DIST_OP_MAX_FRAC", 1e-5)),
+                  hard=0.25):
     # the ring rounds the partial sum to bf16 at every one of the W - 1 hops, the reference
     # sums in fp32 once: allow a few elements past `tol`, none past `hard`
     assert actual.shape == expected.shape, (actual.shape, expected.shape)

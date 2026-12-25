@@ -33,39 +33,45 @@ PPU_BULK_LIB = "flagcx_ppu_bulk"
 @core.extern
 def flagcx_intra_pointer(dev_mem, byte_offset, peer, _semantic=None):
     """FlagCX Device IR ``flagcxGetIntraPointerC(mem, offset, peer)``: byte `offset` of
-    `peer`'s view of the DevMem at `dev_mem`, null when `peer` is not reachable.
+    `peer`'s view of the DevMem at the int64 address `dev_mem`, as an int64 address, 0
+    when `peer` is not reachable.
 
-    The IR ABI is ``ptr addrspace(1) (ptr addrspace(1), i64, i32)``, so the call is
-    built with exactly these operand types rather than through the type table of
-    ``extern_elementwise``.
+    The IR takes and returns generic pointers, ``(ptr, i64, i32) -> ptr``, so the call is
+    built with exactly these operand types. A device pointer of another address space, or
+    an int32 offset, leaves the call on a same-named declaration whose body is never
+    linked in: PPU's compiler stops at ``callee should have been handled before caller``.
     """
-    dev_mem, byte_offset, peer = (_semantic.to_tensor(a) for a in (dev_mem, byte_offset, peer))
-    ptr = core.pointer_type(core.int8)
-    return core.tensor(
+    ptr = core.pointer_type(core.int8, 0)
+    mem = core.cast(dev_mem, ptr, _semantic=_semantic)
+    byte_offset = core.cast(byte_offset, core.int64, _semantic=_semantic)
+    peer = core.cast(peer, core.int32, _semantic=_semantic)
+    out = core.tensor(
         _semantic.builder.create_extern_elementwise(
             FLAGCX_LIB, "", "flagcxGetIntraPointerC",
-            [dev_mem.handle, byte_offset.handle, peer.handle], ptr.to_ir(_semantic.builder), True),
+            [mem.handle, byte_offset.handle, peer.handle], ptr.to_ir(_semantic.builder), True),
         ptr)
+    return _semantic.cast(out, core.int64, None)
 
 
 @triton.jit
 def dev_mem_view(dev_mem_ptr):
-    # int64 kernel argument -> pointer to the workspace's flagcxDevMem descriptor
-    return tl.cast(dev_mem_ptr, tl.int64).to(tl.pointer_type(tl.int8))
+    # int64 kernel argument: the address of the workspace's flagcxDevMem descriptor
+    return tl.cast(dev_mem_ptr, tl.int64)
 
 
 @triton.jit
 def peer_ptr(dev_mem, rank, dtype: tl.constexpr, offset):
     # element `offset` of `rank`'s registered workspace, as a `dtype` pointer
-    return flagcx_intra_pointer(dev_mem, tl.cast(offset, tl.int64) * (dtype.primitive_bitwidth // 8),
-                                tl.cast(rank, tl.int32)).to(tl.pointer_type(dtype))
+    addr = flagcx_intra_pointer(dev_mem, tl.cast(offset, tl.int64) * (dtype.primitive_bitwidth // 8),
+                                tl.cast(rank, tl.int32))
+    return addr.to(tl.pointer_type(dtype))
 
 
 @triton.jit
 def peer_addr(dev_mem, rank, byte_offset):
     # byte address of `byte_offset` in `rank`'s registered workspace, for the kernels
     # that work on int64 addresses
-    return peer_ptr(dev_mem, rank, tl.int8, byte_offset).to(tl.int64)
+    return flagcx_intra_pointer(dev_mem, tl.cast(byte_offset, tl.int64), tl.cast(rank, tl.int32))
 
 
 @triton.jit
