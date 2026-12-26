@@ -536,7 +536,18 @@ static flagcxResult_t signalAtomicAgreement(flagcxComm_t comm, bool hostMapped,
   if (comm->nranks <= 1 || (!hostMapped && comm->nranks != comm->localRanks))
     return flagcxSuccess;
 
+  // Agree before probing. An unavailable mapping on any rank rules out
+  // Direct for the whole group, even when another rank has a valid mapping.
   flagcxResult_t common = flagcxSuccess;
+  FLAGCXCHECK(flagcxConvergeBootstrapStatus(
+      comm, *useP2pSignals ? flagcxSuccess : flagcxNotSupported, &common));
+  if (common == flagcxNotSupported) {
+    *useP2pSignals = 0;
+    return flagcxSuccess;
+  }
+  if (common != flagcxSuccess)
+    return common;
+
 #if defined(USE_NVIDIA_ADAPTOR)
   bool supported = false;
   flagcxResult_t status =
@@ -546,14 +557,12 @@ static flagcxResult_t signalAtomicAgreement(flagcxComm_t comm, bool hostMapped,
   FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, status, &common));
   if (common != flagcxSuccess)
     return common;
-  if (!supported)
-    *useP2pSignals = 0;
-#endif
   FLAGCXCHECK(flagcxConvergeBootstrapStatus(
-      comm, *useP2pSignals ? flagcxSuccess : flagcxNotSupported, &common));
+      comm, supported ? flagcxSuccess : flagcxNotSupported, &common));
   if (common != flagcxSuccess && common != flagcxNotSupported)
     return common;
   *useP2pSignals = common == flagcxSuccess;
+#endif
   return flagcxSuccess;
 }
 

@@ -225,7 +225,8 @@ sys.exit(29)
         self.assertIn("--runtime=mthreads", config["docker_args"])
         self.assertEqual(json.loads(config["unit_test_suites"]),
                          ["adaptor", "core", "device_api", "device_api_host",
-                          "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
+                          "device_api_unified_ir", "device_api_traits", "p2p",
+                          "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
                          "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
@@ -363,14 +364,17 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
             self.assertEqual(result.returncode == 0, expected, result.stderr)
 
     def test_environment_enables_native_kernel_only_for_kernel_suites(self):
-        for suite in ("perf", "runner", "device_api", "device_api_host", "device_api_unified_ir", "perf-test-experimental"):
+        kernel_suites = ("device_api", "device_api_unified_ir", "device_api_traits",
+                         "perf-test-experimental")
+        for suite in ("perf", "runner", "device_api_host", *kernel_suites):
             result = subprocess.run(
                 ["bash", "-c", 'set -eu; source "$1"; flagcx_ci_configure_suite "$2"; printf "%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"',
                  "bash", str(ROOT / ".github/scripts/set_env/mthreads.sh"), suite],
                 capture_output=True, text=True, check=True,
             )
             self.assertIn("USE_MUSA=1", result.stdout)
-            self.assertEqual(result.stdout.count("COMPILE_KERNEL=1"), 2 if suite in ("device_api", "device_api_unified_ir", "perf-test-experimental") else 0)
+            self.assertEqual(result.stdout.count("COMPILE_KERNEL=1"),
+                             2 if suite in kernel_suites else 0, suite)
 
     def test_native_device_suites_use_gpu_mr_with_net_enabled(self):
         for suite in ("device_api", "device_api_unified_ir"):

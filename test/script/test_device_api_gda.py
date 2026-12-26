@@ -210,15 +210,22 @@ int main() {
       posts = error = 0;
       flagcxDevSignalAdd(&dc,FLAGCX_TEAM_WORLD,1,id,5,0,kind,flagcxDeviceScopeSystem);
       assert(error == expected && posts == !id);
-      error = 0;
-      flagcxDevWaitSignal(&dc,id,7,64,0,kind,acquire);
-      assert(error == expected);
-      error = 0;
-      assert(flagcxDevReadSignal(&dc,id,64,0,acquire) == (id ? 0 : 7));
-      assert(error == expected && signals[1] == 77);
+      for (int bits : {-1,0,32,64,65}) {
+        unsigned readError = (id || bits != 64) ? XPU_NETIO_INVALID_ARGUMENT : 0;
+        error = 0;
+        flagcxDevWaitSignal(&dc,id,7,bits,0,kind,acquire);
+        assert(error == readError);
+        error = 0;
+        assert(flagcxDevReadSignal(&dc,id,bits,0,acquire) == (readError ? 0 : 7));
+        assert(error == readError && signals[1] == 77);
+      }
     }
   }
+  // Release is invalid for a load, even with provider-owned width checks.
   error = 0;
+  assert(!flagcxDevReadSignal(&dc,0,64,0,flagcxDeviceMemoryOrderRelease));
+  flagcxDevWaitSignal(&dc,0,7,0,0,FLAGCX_COOP_THREAD,flagcxDeviceMemoryOrderRelease);
+  assert(error == 0);
   assert(!flagcxDevReadCounter(&dc,0,64,0,acquire));
   assert(!flagcxDevReadSignal(nullptr,1,64,0,acquire));
   dc._netContexts = nullptr;

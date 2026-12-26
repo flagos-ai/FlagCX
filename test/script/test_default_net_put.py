@@ -229,6 +229,7 @@ template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultP
 #define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
 #define FLAGCX_DEPRECATED(msg)
 #include "flagcx_device_wrapper_impl.h"
+#include "device_ir.h"
 
 // Instantiate the real Direct path against backends with no independent
 // counter primitive. Signal-only writes may still use the peer mapping.
@@ -944,6 +945,8 @@ int main() {
   assert(completions[4] == 14 && completions[5] == 15);
   ctx.signal(flagcxTeamWorld(dc),6,flagcxDevNet_SignalInc{0});
   assert(completions[3] == 1 && !completions[0]);
+  assert(ctx.readSignal(0, 64) == 1);
+  assert(ctx.readSignal(0, 0) == 0 && ctx.readSignal(0, 65) == 0);
   assert(ctx.getSignalShadowPtr(0) == shadows+3);
   ctx.signal(flagcxTeamWorld(dc),1,flagcxDevNet_SignalInc{0});
   assert(queue[flagcxFifoIdxProduced] == 1);
@@ -964,7 +967,8 @@ int main() {
         api = ROOT / "flagcx/adaptor/include/device_api"
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "window"
-            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir")
+            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir",
+                     ROOT / "test/kernel/include")
             result = subprocess.run(
                 [CXX, "-std=c++11", "-x", "c++", "-", "-O2",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",

@@ -817,15 +817,15 @@ int main() {
     adaptor.fault = fault;
     return setupLocalBuffers(&comm, &dc, &reqs, 2, mapped, &bytes);
   };
-  // Fail either rank at each epoch / proxy / device allocation or clear.
+  // Exercise each local allocation and clear, then a peer-only failure.
   for (int fault = 1; fault <= 5; ++fault) {
     peerResult = flagcxSuccess;
     assert(create(fault) == flagcxSystemError);
     assert(votes == 1 && localResult == flagcxSystemError && adaptor.step == fault);
-    peerResult = flagcxSystemError;
-    assert(create(0) == flagcxSystemError);
-    assert(votes == 1 && localResult == flagcxSuccess && adaptor.step == 5);
   }
+  peerResult = flagcxSystemError;
+  assert(create(0) == flagcxSystemError);
+  assert(votes == 1 && localResult == flagcxSuccess && adaptor.step == 5);
   peerResult = flagcxSuccess;
   assert(create(0, true) == flagcxNotSupported && votes == 1);
   assert(create(0) == flagcxSuccess && votes == 1);
@@ -842,6 +842,54 @@ int main() {
             with self.subTest(word=word):
                 self.compile_run(program, flags=(f"-DDefaultCompletionWord={word}",))
 
+    def test_cuda_ipc_clears_only_its_own_recoverable_errors(self):
+        source = (ROOT / "flagcx/adaptor/device/cuda_adaptor.cc").read_text()
+        ipc = "\n".join(function(source, name) for name in (
+            "cudaIpcResult", "cudaAdaptorIpcMemHandleGet", "cudaAdaptorIpcMemHandleOpen"))
+        self.compile_run(r"""
+#include <cassert>
+#include <cstddef>
+#include <initializer_list>
+enum flagcxResult_t {flagcxSuccess, flagcxInvalidArgument, flagcxUnhandledDeviceError};
+enum cudaError_t {cudaSuccess, cudaErrorInvalidValue, cudaErrorInvalidDevice,
+                  cudaErrorInvalidResourceHandle, cudaErrorTooManyPeers,
+                  cudaErrorPeerAccessUnsupported, cudaErrorNotSupported, cudaErrorUnknown};
+struct Handle { int base; };
+using flagcxIpcMemHandle_t = Handle *;
+constexpr int cudaIpcMemLazyEnablePeerAccess = 1;
+cudaError_t pending, result;
+cudaError_t cudaPeekAtLastError() { return pending; }
+cudaError_t cudaGetLastError() {
+  auto err = pending; pending = cudaSuccess; return err;
+}
+cudaError_t cudaIpcGetMemHandle(int *, void *) { return pending = result; }
+cudaError_t cudaIpcOpenMemHandle(void **, int, int) { return pending = result; }
+""" + ipc + r"""
+int main() {
+  Handle handle{};
+  void *ptr = nullptr;
+  for (auto err : {cudaErrorInvalidValue, cudaErrorInvalidDevice, cudaErrorInvalidResourceHandle,
+                   cudaErrorTooManyPeers, cudaErrorPeerAccessUnsupported, cudaErrorNotSupported}) {
+    result = err;
+    assert(cudaAdaptorIpcMemHandleGet(&handle, &handle) == flagcxUnhandledDeviceError);
+    assert(pending == cudaSuccess);
+    assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxUnhandledDeviceError);
+    assert(pending == cudaSuccess);
+  }
+  pending = result = cudaErrorInvalidValue;
+  assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidValue);
+  pending = cudaSuccess;
+  result = cudaErrorUnknown;
+  assert(cudaAdaptorIpcMemHandleGet(&handle, &handle) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorUnknown);
+  assert(cudaIpcResult(cudaSuccess, cudaErrorInvalidValue) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorUnknown);
+  pending = result = cudaSuccess;
+  assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxSuccess);
+}
+""")
+
     def test_signal_atomic_agreement_uses_physical_devices(self):
         api = ROOT / "flagcx/adaptor/device_api"
         source = (api / "default_dev_api_backend.cc").read_text()
@@ -856,19 +904,22 @@ struct Comm { int rank, nranks, localRanks, commType, deviceOrdinal; bool device
 using flagcxComm_t = Comm *;
 enum {flagcxCommunicatorHomo, mixed};
 int votes = 0;
-bool peerSupported = true;
+int failVote = 0;
 flagcxResult_t peer = flagcxSuccess;
 flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local, flagcxResult_t *common) {
-  ++votes;
-  *common = peer == flagcxSuccess ? local : peer;
-#ifdef USE_NVIDIA_ADAPTOR
-  // CUDA converges runtime errors before voting on the route.
-  if (votes % 2 != 0) return flagcxSuccess;
-#endif
-  if (!peerSupported) *common = flagcxNotSupported;
+  *common = ++votes == failVote ? peer : local;
   return flagcxSuccess;
 }
 #ifdef USE_NVIDIA_ADAPTOR
+#include <cstdlib>
+#include <new>
+bool failAllocation = false;
+void *operator new(std::size_t bytes) {
+  if (!failAllocation)
+    if (void *ptr = std::malloc(bytes ? bytes : 1)) return ptr;
+  throw std::bad_alloc();
+}
+void operator delete(void *ptr) noexcept { std::free(ptr); }
 enum cudaError_t {cudaSuccess, cudaErrorInvalidDevice, cudaErrorNotSupported, cudaErrorUnknown};
 enum {cudaDevP2PAttrNativeAtomicSupported, cudaDevAttrHostNativeAtomicSupported};
 int native = 1, host = 0, queries = 0, gathers = 0, clears = 0;
@@ -877,12 +928,14 @@ cudaError_t cudaPeekAtLastError() { return pending; }
 cudaError_t cudaGetLastError() {
   auto err = pending; ++clears; pending = cudaSuccess; return err;
 }
+flagcxResult_t pciStatus = flagcxSuccess;
+flagcxResult_t pciId(char *pci, int, int dev) {
+  assert(dev == 5); pci[0] = 'a'; return pciStatus;
+}
 struct Adaptor {
-  flagcxResult_t status = flagcxSuccess;
-  flagcxResult_t getDevicePciBusId(char *pci, int, int dev) {
-    assert(dev == 5); pci[0] = 'a'; return status;
-  }
+  decltype(&pciId) getDevicePciBusId = pciId;
 } adaptor, *deviceAdaptor = &adaptor;
+char peerAddress = 'b';
 cudaError_t cudaDeviceGetByPCIBusId(int *dev, const char *pci) {
   assert(pci[0] == 'b'); *dev = 3; return pending = lookup;
 }
@@ -897,61 +950,75 @@ cudaError_t cudaDeviceGetAttribute(int *out, int kind, int dev) {
 flagcxResult_t bootstrapCollAllGather(void *, void *all, size_t stride) {
   ++gathers;
   auto *p = static_cast<char *>(all);
-  assert(p[stride] == (adaptor.status == flagcxSuccess ? 'a' : 0));
-  p[0] = 'b'; return flagcxSuccess;
+  assert(p[stride] == (deviceAdaptor->getDevicePciBusId && pciStatus == flagcxSuccess ? 'a' : 0));
+  p[0] = peerAddress; return flagcxSuccess;
 }
 #include "device_api/nvidia_signal_atomic.h"
 #endif
 """ + function(source, "signalAtomicAgreement") + r"""
 int main() {
   Comm comm{1, 2, 2, mixed, 5, true, nullptr};
-  int allowed = 1;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
-  assert(!votes);
+  int allowed;
+  auto agree = [&](bool candidate = true, bool mapped = false,
+                   int vote = 0, flagcxResult_t remote = flagcxSuccess) {
+    votes = 0;
+    failVote = vote;
+    peer = remote;
+    allowed = candidate;
+    return signalAtomicAgreement(&comm, mapped, &allowed);
+  };
+  assert(agree() == flagcxSuccess && !allowed && !votes);
   comm.commType = flagcxCommunicatorHomo;
-  allowed = 1;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && allowed);
-  assert(votes > 0);
-  peerSupported = false;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
-  peerSupported = true;
-  allowed = 1;
+  assert(agree() == flagcxSuccess && allowed && votes);
 #ifdef USE_NVIDIA_ADAPTOR
-  // A local fallback must not mask a runtime error on the other rank.
-  native = 0;
+  pending = cudaErrorUnknown;
 #endif
-  peer = flagcxSystemError;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSystemError);
-  peer = flagcxSuccess;
+  // Either rank can rule out the route. Neither should enter the probe.
+  assert(agree(false) == flagcxSuccess && !allowed && votes == 1);
+  assert(agree(true, false, 1, flagcxNotSupported) == flagcxSuccess && !allowed && votes == 1);
+  assert(agree(true, false, 1, flagcxSystemError) == flagcxSystemError && votes == 1);
 #ifdef USE_NVIDIA_ADAPTOR
-  assert(queries == 3 && gathers == 3);
-  allowed = 0;
+  assert(queries == 1 && gathers == 1 && !clears && pending == cudaErrorUnknown);
+  pending = cudaSuccess;
+  // Address storage must be ready on both ranks before all-gather.
+  failAllocation = true;
+  assert(agree() == flagcxSystemError);
+  failAllocation = false;
+  assert(agree(true, false, 2, flagcxSystemError) == flagcxSystemError);
+  assert(gathers == 1);
+  adaptor.getDevicePciBusId = nullptr;
+  assert(agree() == flagcxSuccess && !allowed);
+  adaptor.getDevicePciBusId = pciId;
+  peerAddress = 0;
+  assert(agree() == flagcxSuccess && !allowed);
+  peerAddress = 'b';
+  assert(queries == 1 && gathers == 3);
+  pciStatus = flagcxSystemError;
+  assert(agree() == flagcxSystemError);
+  pciStatus = flagcxSuccess;
+  assert(agree() == flagcxSuccess && allowed);
+  // An absent capability must not mask a remote probe failure.
+  native = 0;
+  assert(agree(true, false, 3, flagcxUnhandledDeviceError) == flagcxUnhandledDeviceError);
+  assert(agree() == flagcxSuccess && !allowed);
   native = 1;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
-  allowed = 1;
-  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
+  assert(agree(true, false, 4, flagcxNotSupported) == flagcxSuccess && !allowed);
+  assert(agree(true, true) == flagcxSuccess && !allowed);
   host = 1;
-  allowed = 1;
-  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && allowed);
-  assert(queries == 4 && gathers == 4);
+  assert(agree(true, true) == flagcxSuccess && allowed);
   lookup = cudaErrorInvalidDevice;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
+  assert(agree() == flagcxSuccess && !allowed);
   assert(pending == cudaSuccess && clears == 1);
   lookup = cudaSuccess;
   attribute = cudaErrorNotSupported;
-  allowed = 1;
-  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
+  assert(agree(true, true) == flagcxSuccess && !allowed);
   assert(pending == cudaSuccess && clears == 2);
   attribute = cudaErrorInvalidDevice;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxUnhandledDeviceError);
+  assert(agree() == flagcxUnhandledDeviceError);
   assert(pending == cudaErrorInvalidDevice && clears == 2);
   attribute = cudaSuccess;
-  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxUnhandledDeviceError);
+  assert(agree(true, true) == flagcxUnhandledDeviceError);
   assert(pending == cudaErrorInvalidDevice && clears == 2);
-  pending = cudaSuccess;
-  adaptor.status = flagcxSystemError;
-  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSystemError);
-  assert(gathers == 7);
 #endif
 }
 """

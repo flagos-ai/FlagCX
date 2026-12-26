@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <new>
 #include <vector>
 
 // Only a failed PCI lookup can mean the peer is hidden by CUDA_VISIBLE_DEVICES.
@@ -48,9 +49,21 @@ nvidiaSignalAtomicSupport(flagcxComm_t comm, bool hostMapped, bool *supported) {
   struct Address {
     char pci[32];
   };
-  std::vector<Address> addresses(comm->nranks);
+  std::vector<Address> addresses;
+  try {
+    addresses.resize(comm->nranks);
+  } catch (const std::bad_alloc &) {
+    status = flagcxSystemError;
+  }
+  flagcxResult_t common = flagcxSuccess;
+  FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, status, &common));
+  if (common != flagcxSuccess)
+    return common;
+
+  // An optional plugin callback may be absent. Publish an empty address
+  // so every rank participates in the exchange and falls back together.
   auto &mine = addresses[comm->rank];
-  if (status == flagcxSuccess && comm->deviceOrdinalValid)
+  if (comm->deviceOrdinalValid && deviceAdaptor->getDevicePciBusId)
     status =
         deviceAdaptor->getDevicePciBusId(mine.pci, sizeof(mine.pci), source);
   if (status != flagcxSuccess)

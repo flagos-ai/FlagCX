@@ -129,6 +129,8 @@ endif
 # Host-only lifecycle/provenance tests.
 # The full fixture instantiates traits unavailable on Enflame. Keep its
 # Default creation check independent of those traits and the ECCL device SDK.
+UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
+UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
 UNIT_SRC :=
 ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
   UNIT_SRC += test_dev_comm_cleanup.cpp
@@ -136,6 +138,7 @@ endif
 ifeq ($(DEVICE_API_BACKEND),default)
   ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
     UNIT_SRC += test_default_net_requirements.cpp
+    UNIT_CXXFLAGS += -DFLAGCX_TEST_DEFAULT_NO_NET
   endif
 endif
 UNIT_TARGET := $(if $(UNIT_SRC),$(BINDIR)/test_dev_comm_cleanup)
@@ -225,11 +228,6 @@ endif
 # This host-only test must not select device CommTraits: KLX's SHMEM traits are
 # compiled by xpu-clang, not g++. Pass only the allocator choice needed by the
 # provenance assertions.
-UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
-UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
-ifneq ($(filter test_default_net_requirements.cpp,$(UNIT_SRC)),)
-UNIT_CXXFLAGS += -DFLAGCX_TEST_DEFAULT_NO_NET
-endif
 UNIT_INCLUDES := $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) \
                  -I$(PROJECT_ROOT)/flagcx/adaptor/device_api
 ifneq ($(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE)),)

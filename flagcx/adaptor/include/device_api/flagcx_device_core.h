@@ -951,10 +951,12 @@ struct flagcxDevNet : DeviceAPI::Net {
   }
 
   static FLAGCX_DEVICE_INLINE_FUNC bool
-  validCompletionRead(int bits, flagcxDeviceMemoryOrder_t order) {
+  validCompletionRead(int bits, flagcxDeviceMemoryOrder_t order,
+                      bool providerChecksWidth = false) {
     constexpr int width = flagcxBackendCompletionBits<DeviceAPI>::value;
-    return flagcxAtomic::validOrder(AtomicOp::Load, order) && bits > 0 &&
-           bits <= width && (width != 32 || bits == 32);
+    return flagcxAtomic::validOrder(AtomicOp::Load, order) &&
+           (providerChecksWidth ||
+            (bits > 0 && bits <= width && (width != 32 || bits == 32)));
   }
 
   FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
@@ -962,7 +964,7 @@ struct flagcxDevNet : DeviceAPI::Net {
       int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
     if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
-        !validCompletionRead(bits, order)) {
+        !validCompletionRead(bits, order, usesGda())) {
       flagcxRejectDeviceOperation();
       return 0;
     }
@@ -982,7 +984,7 @@ struct flagcxDevNet : DeviceAPI::Net {
       int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
     if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
-        !validCompletionRead(bits, order))
+        !validCompletionRead(bits, order, usesGda()))
       return flagcxRejectDeviceOperation();
     DeviceAPI::Net::waitSignal(coop._base, signalId, least, bits, order);
   }
