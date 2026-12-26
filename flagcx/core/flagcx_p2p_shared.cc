@@ -359,9 +359,8 @@ struct FlagcxP2pConn {
   // All transfers on this connection are progressed by one P2P worker.
   std::shared_ptr<FlagcxP2pWorkerGroup> workerGroup;
   FlagcxP2pWorkerState *worker = NULL;
-  // One retired single-slice IBRC transfer, protected by worker->mutex.
-  std::unique_ptr<FlagcxP2pNetTransfer> cachedNetTransfer;
-  // Consumed single-slice IBRC result, protected by gXferMutex.
+  flagcxP2pScheduling::RetiredSlot<FlagcxP2pNetTransfer> cachedNetTransfer;
+  // Consumed single-slice result, protected by gXferMutex.
 #ifdef __cpp_lib_node_extract
   FlagcxP2pXferMap::node_type cachedRecord;
 #else
@@ -483,10 +482,11 @@ struct FlagcxP2pXferRecord {
       ++ipcQueryErrors;
   }
 
-  // Only asynchronous, unborrowed IBRC records can be recycled. Protected
+  // Only asynchronous, unborrowed network records can be recycled. Protected
   // by gXferMutex, including when a blocking caller takes a reference.
   bool reusable = false;
-  // Installed and retired under waitMutex. The slot outlives the record.
+  // Installed before worker publication, retired before done. The slot is
+  // static.
   flagcxP2pScheduling::PendingWrite *pendingWrite = nullptr;
   uint64_t id = 0;
   FlagcxP2pXfer xfer{};
@@ -751,18 +751,10 @@ struct LastWrite {
   uintptr_t connection;
   uint64_t id;
   flagcxP2pScheduling::PendingWrite *slot;
-  bool seenPending;
 
-  // Only repeated pending polls justify sharing a cache line with the worker.
-  // Never wait for the worker while holding the transfer map lock.
-  void observePending(FlagcxP2pXferRecord &record) {
-    if (!seenPending) {
-      seenPending = true;
-      return;
-    }
-    std::unique_lock<std::mutex> lock(record.waitMutex, std::try_to_lock);
-    if (!lock || record.done.load(std::memory_order_relaxed))
-      return;
+  void publish(FlagcxP2pXferRecord &record) noexcept {
+    connection = reinterpret_cast<uintptr_t>(record.xfer.conn);
+    id = record.id;
     constexpr size_t slotCount = 256;
     static flagcxP2pScheduling::PendingWrite slots[slotCount];
     slot = &slots[id % slotCount];
@@ -773,7 +765,8 @@ struct LastWrite {
 static thread_local LastWrite lastWrite{};
 
 static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
-                                FlagcxP2pXfer &&xfer) {
+                                FlagcxP2pXfer &&xfer,
+                                LastWrite *hint = nullptr) {
   if (conn->worker == NULL)
     return false;
   std::shared_ptr<FlagcxP2pXferRecord> record;
@@ -829,6 +822,10 @@ static bool registerP2pTransfer(FlagcxP2pConn *conn, uint64_t id,
       }
       try {
         conn->worker->active.push_back(std::move(record));
+        // Installation cannot throw. Both locks still exclude observers and
+        // the worker, and all fallible publication steps have succeeded.
+        if (hint)
+          hint->publish(*conn->worker->active.back());
         wake = conn->worker->sleeping;
         conn->worker->enqueueEpoch.fetch_add(1, std::memory_order_release);
       } catch (...) {
@@ -1123,12 +1120,15 @@ static bool resolveRemoteDesc(FlagcxP2pConn *conn,
 
 // A single local entry may donate its pin after the last segment access.
 // The worker never borrows the caller's arrays.
+enum class TransferOp { Read, ReadVector, Write, WriteVector };
+
 static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
                             const size_t *sizeVec,
                             const FlagcxP2pRdmaDesc *descs,
                             FlagcxP2pMemRegEntry *localEntries, int numIovs,
-                            bool write, uint64_t *transferId,
-                            LastWrite *hint = nullptr) {
+                            TransferOp operation, uint64_t *transferId) {
+  const bool write =
+      operation == TransferOp::Write || operation == TransferOp::WriteVector;
   if (conn == NULL || conn->engine == NULL || conn->sendComm == NULL ||
       !conn->worker || !conn->worker->accepting() || transferId == NULL ||
       numIovs <= 0)
@@ -1218,9 +1218,9 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
       segment.base = descs[i].addr;
       segment.size = descs[i].size;
       segment.keys = descriptorInfo;
-      // A single embedded IBRC range needs no temporary MR or slice vectors.
-      if (numIovs == 1 && !conn->engine->isBarex &&
-          descs[i].rid == kEmbeddedRkeysRid && record.segments.size() == 1 &&
+      // A single embedded range needs no temporary MR or slice vectors.
+      if (numIovs == 1 && descs[i].rid == kEmbeddedRkeysRid &&
+          record.segments.size() == 1 &&
           flagcxP2pSliceBytes(sizeVec[i], sliceSize, fragmentSize) ==
               sizeVec[i]) {
         // remoteDescContains already checked the requested prefix.
@@ -1275,10 +1275,8 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
   xfer.total = static_cast<int>(sliceCount);
   xfer.stream = NULL;
   xfer.event = NULL;
-  if (useSingleSpec) {
-    std::lock_guard<std::mutex> lock(conn->worker->mutex);
-    xfer.net = std::move(conn->cachedNetTransfer);
-  }
+  if (useSingleSpec)
+    xfer.net = conn->cachedNetTransfer.take();
   if (!xfer.net)
     xfer.net.reset(new FlagcxP2pNetTransfer);
   xfer.net->cacheEligible = useSingleSpec;
@@ -1392,10 +1390,10 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
   // The worker performs the first post too. A transport failure after this
   // point is an asynchronous transfer result, not a submission error.
-  if (!registerP2pTransfer(conn, xferId, std::move(xfer)))
+  LastWrite *hint =
+      operation == TransferOp::Write && useSingleSpec ? &lastWrite : nullptr;
+  if (!registerP2pTransfer(conn, xferId, std::move(xfer), hint))
     return -1;
-  if (hint && useSingleSpec)
-    *hint = {reinterpret_cast<uintptr_t>(conn), xferId, nullptr, false};
   *transferId = xferId;
   return 0;
 }
@@ -2301,8 +2299,6 @@ static int connectNotifSocket(FlagcxP2pConn *conn,
   return 0;
 }
 
-enum class LocalTransferOp { Read, Write, WriteVector };
-
 // Vector callers validate lengths before passing their arrays. Asynchronous
 // copies retain the MR pins and IPC mappings without borrowing these arrays.
 static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
@@ -2310,8 +2306,8 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
                               const FlagcxP2pRdmaDesc *descs, int numIovs,
                               uint64_t *transferId,
                               const std::vector<char *> &ipcBufs,
-                              LocalTransferOp op) try {
-  const bool isWrite = op != LocalTransferOp::Read;
+                              TransferOp op) try {
+  const bool isWrite = op == TransferOp::Write || op == TransferOp::WriteVector;
   if (conn == NULL || conn->engine == NULL || transferId == NULL ||
       !conn->worker || !conn->worker->accepting() || numIovs <= 0)
     return -1;
@@ -2341,7 +2337,7 @@ static int startLocalTransfer(FlagcxP2pConn *conn, const FlagcxP2pMr *localMrs,
     return -1;
   // Match the network path after validating every IOV, before selecting
   // a device, opening IPC handles or allocating a transfer ID.
-  if (op == LocalTransferOp::WriteVector && !hasData)
+  if (op == TransferOp::WriteVector && !hasData)
     return 0;
 
   if (conn->sameProcess) {
@@ -2469,18 +2465,20 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
   } else {
     auto *conn = xfer.conn;
     auto *worker = conn->worker;
-    // A lone IBRC slice shares one soft deadline and poll count across
+    // A lone slice shares one soft deadline and poll count across
     // data and visibility. Never start a second spin window at a phase edge.
     using Clock = std::chrono::steady_clock;
-    constexpr unsigned kMaxPollRounds = 32;
+    // BAREX completion runs on SDK threads. Yield sooner to those threads.
+    const bool barex = conn->engine->isBarex;
+    const unsigned maxPollRounds = barex ? 8 : 32;
     constexpr unsigned kClockCheckInterval = 4;
-    constexpr auto kPollWindow = std::chrono::microseconds(10);
+    const auto pollWindow = std::chrono::microseconds(barex ? 2 : 10);
     Clock::time_point deadline;
     unsigned polls = 0;
-    const bool lone = pollEpoch && xfer.total == 1 && !conn->engine->isBarex &&
+    const bool lone = pollEpoch && xfer.total == 1 &&
                       record->progressError.load() == flagcxSuccess;
     auto canContinue = [&](bool phaseChange = false) {
-      if (!lone || polls >= kMaxPollRounds || !worker->accepting() ||
+      if (!lone || polls >= maxPollRounds || !worker->accepting() ||
           conn->transfers.isDraining() ||
           conn->engine->transfers.isDraining() ||
           worker->enqueueEpoch.load(std::memory_order_acquire) != pollEpoch)
@@ -2497,12 +2495,12 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       const uint32_t completed = transfer.completed;
       struct flagcxP2pTransferStatus status = {};
       flagcxResult_t progress = flagcxP2pTransferProgress(&transfer, &status);
-      // Keep ownership briefly for a lone, accepted IBRC request. A queued
+      // Keep ownership briefly for a lone, accepted request. A queued
       // post under backpressure must return to the normal scheduling loop.
       if (lone && (status.inFlight || xfer.singleFlush.data)) {
         // The first pass polled once only if this slice was already posted.
         polls = submitted;
-        deadline = Clock::now() + kPollWindow;
+        deadline = Clock::now() + pollWindow;
         if (status.inFlight) {
           std::lock_guard<std::mutex> progressLock(conn->progressMutex);
           while (progress == flagcxSuccess && status.result == flagcxSuccess &&
@@ -2547,7 +2545,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
       }
     } else if (lone) {
       // A previous turn exhausted its budget or hit provider backpressure.
-      deadline = Clock::now() + kPollWindow;
+      deadline = Clock::now() + pollWindow;
     }
     if (xfer.netPhase == FLAGCX_P2P_FLUSH_POST_PENDING) {
       const auto &target = xfer.singleFlush.data
@@ -2664,11 +2662,11 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
           active.erase(it);
       }
       if (xfer.net && xfer.net->cacheEligible &&
-          terminalResult == flagcxSuccess && !conn->cachedNetTransfer &&
-          worker->accepting() && !conn->transfers.isDraining() &&
+          terminalResult == flagcxSuccess && worker->accepting() &&
+          !conn->transfers.isDraining() &&
           !conn->engine->transfers.isDraining()) {
         xfer.net->resetForReuse();
-        conn->cachedNetTransfer = std::move(xfer.net);
+        conn->cachedNetTransfer.offer(xfer.net);
       }
     }
     // Destroy uncached storage outside the worker lock before publishing done.
@@ -2682,7 +2680,7 @@ progressP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record,
     {
       // Late waiters check done under the same lock before sleeping.
       std::lock_guard<std::mutex> waitLock(record->waitMutex);
-      // Invalidate under the same lock as hint installation, before done.
+      // Retire the hint before publishing completion to any consumer.
       if (record->pendingWrite) {
         record->pendingWrite->retire(record->id);
         record->pendingWrite = nullptr;
@@ -4258,7 +4256,7 @@ void flagcxP2pEngineConnDestroy(FlagcxP2pConn *conn) {
   // the connection.
   conn->transfers.close();
   drainConnectionTransfers(conn);
-  conn->cachedNetTransfer.reset();
+  conn->cachedNetTransfer.clear();
 
   {
     std::lock_guard<std::mutex> controlLock(conn->notifMutex);
@@ -4703,14 +4701,14 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   void *localData = const_cast<void *>(data);
   if (conn->sameProcess && conn->isLocal)
     return startLocalTransfer(conn, &mr, &localData, &size, &desc, 1,
-                              transferId, {}, LocalTransferOp::Read);
+                              transferId, {}, TransferOp::Read);
 
   FlagcxP2pMemRegEntry localEntry;
   if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
 
-  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, false,
-                          transferId);
+  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1,
+                          TransferOp::Read, transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4744,7 +4742,7 @@ static int readVectorImpl(FlagcxP2pConn *conn,
     TRACE(FLAGCX_P2P, "P2P ReadVector using local path: numIovs=%d", numIovs);
     int rc = startLocalTransfer(conn, mrIds.data(), dstVec.data(),
                                 sizeVec.data(), descs.data(), numIovs,
-                                transferId, ipcBufs, LocalTransferOp::Read);
+                                transferId, ipcBufs, TransferOp::ReadVector);
     TRACE(FLAGCX_P2P, "P2P ReadVector local path returned: rc=%d", rc);
     return rc;
   }
@@ -4759,7 +4757,8 @@ static int readVectorImpl(FlagcxP2pConn *conn,
   }
 
   return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
-                          localEntries.data(), numIovs, false, transferId);
+                          localEntries.data(), numIovs, TransferOp::ReadVector,
+                          transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4798,14 +4797,14 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   void *localData = const_cast<void *>(data);
   if (conn->sameProcess && conn->isLocal)
     return startLocalTransfer(conn, &mr, &localData, &size, &desc, 1,
-                              transferId, {}, LocalTransferOp::Write);
+                              transferId, {}, TransferOp::Write);
 
   FlagcxP2pMemRegEntry localEntry;
   if (!findMemRegByMr(conn->engine, mr, &localEntry))
     return -1;
 
-  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1, true,
-                          transferId, &lastWrite);
+  return startNetTransfer(conn, &localData, &size, &desc, &localEntry, 1,
+                          TransferOp::Write, transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
@@ -4830,7 +4829,7 @@ static int submitWriteVector(FlagcxP2pConn *conn,
   if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
     return startLocalTransfer(conn, mrIds.data(), dstVec.data(), sizeVec.data(),
                               descs.data(), numIovs, transferId, ipcBufs,
-                              LocalTransferOp::WriteVector);
+                              TransferOp::WriteVector);
   }
 
   std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
@@ -4840,7 +4839,8 @@ static int submitWriteVector(FlagcxP2pConn *conn,
   }
 
   return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
-                          localEntries.data(), numIovs, true, transferId);
+                          localEntries.data(), numIovs, TransferOp::WriteVector,
+                          transferId);
 }
 
 int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
@@ -4928,11 +4928,8 @@ static bool readEngineTransfer(FlagcxP2pConn *conn, uint64_t transferId,
     *transferResult = flagcxInvalidArgument;
     return true;
   }
-  if (!record->done.load(std::memory_order_acquire)) {
-    if (recent && !lastWrite.slot)
-      lastWrite.observePending(*record);
+  if (!record->done.load(std::memory_order_acquire))
     return false;
-  }
   *transferResult = record->progressError.load(std::memory_order_relaxed);
   // done publishes the worker's last access. The map lock excludes new
   // borrowers, and a worker still dropping its reference just costs a miss.
@@ -5284,7 +5281,8 @@ int flagcxP2pRpcBatchWriteSync(void *connPtr, int count, const uint64_t *srcVa,
                           {}) != 0)
       return -1;
   } else if (startNetTransfer(conn, srcVec.data(), sizeVec.data(), descs.data(),
-                              localEntries.data(), count, true, &xferId) != 0) {
+                              localEntries.data(), count,
+                              TransferOp::WriteVector, &xferId) != 0) {
     return -1;
   }
   // Drain can succeed while this caller is waiting. Only the published

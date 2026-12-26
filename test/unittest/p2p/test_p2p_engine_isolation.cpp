@@ -48,6 +48,26 @@ TEST(P2pIsolation, WorkerAffinityUsesAllAllowedNicLocalCpus) {
 }
 #endif
 
+TEST(P2pIsolation, RetiredStorageHasExactlyOneOwner) {
+  flagcxP2pScheduling::RetiredSlot<int> slot;
+  std::unique_ptr<int> item(new int(17)), second(new int(42));
+  slot.offer(item);
+  EXPECT_FALSE(item);
+  slot.offer(second);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(*second, 42);
+
+  std::unique_ptr<int> left, right;
+  std::thread concurrent([&] { left = slot.take(); });
+  right = slot.take();
+  concurrent.join();
+  ASSERT_NE(bool(left), bool(right));
+  EXPECT_EQ(*(left ? left : right), 17);
+  EXPECT_FALSE(slot.take());
+  slot.offer(second);
+  EXPECT_FALSE(second);
+}
+
 TEST(P2pIsolation, LateWriteCompletionPreservesNewerPendingHint) {
   flagcxP2pScheduling::PendingWrite slot;
   EXPECT_FALSE(slot.matches(0));
