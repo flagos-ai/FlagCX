@@ -78,13 +78,13 @@ export NP=4
 
 flagcx_ci_configure_suite() {
   case "$1" in
-    device_api|device_api_unified_ir|perf-test-experimental)
+    device_api|device_api_unified_ir|device_api_traits|perf-test-experimental)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;
   esac
   case "$1" in
-    device_api|device_api_unified_ir)
+    device_api|device_api_unified_ir|device_api_traits)
       FLAGCX_CI_DEVICE_API_BACKEND=default
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
@@ -124,7 +124,7 @@ flagcx_ci_prepare() {
     "$DEVICE_HOME/bin/mcc" --version || return
   fi
   case "$suite" in
-    runner|device_api_host|device_api|device_api_unified_ir|rma|symmem|perf|torch-api|perf-test-experimental)
+    runner|device_api_host|device_api|device_api_unified_ir|device_api_traits|rma|symmem|perf|torch-api|perf-test-experimental)
       python3 "$FLAGCX_CI_ENV_DIR/../ci/check_musa_runtime.py" || return
       ;;
   esac

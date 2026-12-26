@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
+#include "atomic_ops.h"
+
 struct DuPlatform {};
 
 template <>
@@ -234,7 +236,9 @@ struct PlatformTraits<DuPlatform> {
 
   public:
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Load, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_load(ptr, __ATOMIC_SEQ_CST, scopeCode<Scope>());
 #else
@@ -243,8 +247,9 @@ struct PlatformTraits<DuPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC void store(T *ptr, const T &val,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC void
+    store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Store, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       __hip_atomic_store(ptr, val, __ATOMIC_SEQ_CST, scopeCode<Scope>());
 #else
@@ -253,8 +258,9 @@ struct PlatformTraits<DuPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchAdd(T *ptr, const T &val,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchAdd, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_fetch_add(ptr, val, __ATOMIC_SEQ_CST,
                                     scopeCode<Scope>());
@@ -266,12 +272,14 @@ struct PlatformTraits<DuPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     static FLAGCX_DEVICE_INLINE_FUNC T
     fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      return fetchAdd<T, Scope>(ptr, T{} - val, order);
+      flagcxAtomic::check<AtomicOp::FetchSub, Scope>(order);
+      return fetchAdd<T, Scope>(ptr, flagcxAtomic::additiveInverse(val), order);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchOr(T *ptr, const T &val,
-                                               flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchOr(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchOr, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_fetch_or(ptr, val, __ATOMIC_SEQ_CST,
                                    scopeCode<Scope>());
@@ -281,8 +289,9 @@ struct PlatformTraits<DuPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchAnd(T *ptr, const T &val,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchAnd, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_fetch_and(ptr, val, __ATOMIC_SEQ_CST,
                                     scopeCode<Scope>());
@@ -292,8 +301,9 @@ struct PlatformTraits<DuPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T exchange(T *ptr, const T &val,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Exchange, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_exchange(ptr, val, __ATOMIC_SEQ_CST,
                                    scopeCode<Scope>());
@@ -305,7 +315,8 @@ struct PlatformTraits<DuPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t) {
+                    flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::CompareExchange, Scope>(order);
 #if defined(__HIP_DEVICE_COMPILE__)
       return __hip_atomic_compare_exchange_strong(
           ptr, &expected, desired, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST,

@@ -2392,7 +2392,9 @@ void launchKernelDevPutRSigIntraWorldS(
 //   variant==1: Put_RSigInc_LCtrInc (signal+counter, sig expected=1)
 //   variant==2: Put_RSigAdd_LCtrInc (signal+counter, sig expected=3)
 //   WaitCounter(ctr=combo, 1) → assert ReadCounter==1
-//   If variant!=0: WaitSignal(sig=combo, expected) → assert ReadSignal==expected
+//   Two empty counter-only puts → assert ReadCounter==3 after flush
+//   If variant!=0: WaitSignal(sig=combo, expected) → assert
+//   ReadSignal==expected
 // Each CTA records its verdict. The host verifies the payload separately.
 // ---------------------------------------------------------------------------
 enum {
@@ -2504,14 +2506,37 @@ runPutCounter(flagcxDevTeamKind_t firstTeam,
       }
       flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
     }
+
+    // Reuse a nonzero counter for two empty requests. Each still owns one
+    // completion and neither may issue a second remote notification.
+    if (flagcxUnifiedIrTestCoopActive(coopKind)) {
+      for (int repeat = 0; repeat < 2; ++repeat)
+        flagcxDevPut_LCtrInc(devCommPtr, dstMemPtr, 0, srcMemPtr, 0, 0,
+                             teamKind, peer, contextId, coopKind,
+                             flagcxDeviceScopeSystem,
+                             flagcxDeviceMemoryOrderRelease, ctr);
+      flagcxDevWaitCounter(devCommPtr, ctr, 3, kCompletionBits, contextId,
+                           coopKind, flagcxDeviceMemoryOrderAcquire);
+    }
+    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
   }
 
   // Drain this CTA before the host validates and reuses the payload.
   flagcxDevFlush(devCommPtr, contextId, FLAGCX_COOP_BLOCK,
                  flagcxDeviceMemoryOrderRelaxed);
 
-  if (FLAGCX_THREAD_IDX_X == 0)
+  if (FLAGCX_THREAD_IDX_X == 0) {
+    for (int slot = 0; slot < slots; ++slot) {
+      if ((slot / 2) % variants != selectedVariant)
+        continue;
+      const auto ctr = static_cast<flagcxDevCounter_t>(
+          unifiedCompletionId(myBlockIdx, slot));
+      if (flagcxDevReadCounter(devCommPtr, ctr, kCompletionBits, contextId,
+                               flagcxDeviceMemoryOrderAcquire) != 3)
+        ok = false;
+    }
     result[myBlockIdx] = ok ? 1 : 0;
+  }
 }
 
 __global__ void
@@ -3430,7 +3455,9 @@ void launchKernelDevPutRSigInterWorldS(
 //   variant==1: Put_RSigInc_LCtrInc (signal+counter, sig expected=1)
 //   variant==2: Put_RSigAdd_LCtrInc (signal+counter, sig expected=3)
 //   WaitCounter(ctr=combo, 1) → assert ReadCounter==1
-//   If variant!=0: WaitSignal(sig=combo, expected) → assert ReadSignal==expected
+//   Two empty counter-only puts → assert ReadCounter==3 after flush
+//   If variant!=0: WaitSignal(sig=combo, expected) → assert
+//   ReadSignal==expected
 // Each CTA records its verdict. The host verifies the payload separately.
 // ---------------------------------------------------------------------------
 __global__ void

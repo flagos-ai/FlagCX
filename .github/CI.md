@@ -125,14 +125,18 @@ inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
 `DEVICE_API_BACKEND=default`. Existing device suites continue to use
 `COMPILE_KERNEL=1` with their platform backend settings.
 
-CUDA, PPU, and Ascend run `device_api_traits` as standalone hardware jobs
-with `DEVICE_API_BACKEND=default COMPILE_KERNEL=1`. The common runner builds
+CUDA, PPU, Ascend, Hygon, MThreads, MetaX and Iluvatar run `device_api_traits`
+as standalone hardware jobs with `DEVICE_API_BACKEND=default COMPILE_KERNEL=1`. The common runner builds
 `device_api_traits_build` in the platform kernel directory. CUDA runs
-`device_api_traits_gpu_ci` including PTX JIT and rejection tests. PPU and
-Ascend run `device_api_traits_run` without MPI. The PPU job runs the full
+`device_api_traits_gpu_ci` including PTX JIT and rejection tests. The other platforms
+run `device_api_traits_run` without MPI. The PPU job runs the full
 HGGC traits, tile, atomic and rejection checks. The stream compatibility
 check stays in `device_api`. Ascend runs a single-device AICore GM read/write
 probe with guard checks and has no cann-shmem dependency in this suite.
+The six SIMT jobs check atomic return values, contention, CAS failure and
+publication on a single device. Iluvatar runs 32-bit RMW only. The remaining
+five jobs run both 32-bit and 64-bit RMW. These probes do not establish
+peer or CPU/GPU atomic interoperability.
 
 Ascend's ordinary `device_api` suite first compiles the default-backend library
 with `USE_ASCEND=1 DEVICE_API_BACKEND=default COMPILE_KERNEL=1` in a fresh output directory.

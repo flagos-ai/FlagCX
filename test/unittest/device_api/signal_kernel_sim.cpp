@@ -497,7 +497,8 @@ void runIrTests(flagcxDevComm &dc, flagcxDevMem send, flagcxDevMem recv) {
                                                          : 3;
                       assert(signals[r][ctx][id] == expected);
                       if (test == 23)
-                        assert(counters[r][ctx][id] == 1);
+                        assert(counters[r][ctx][id] ==
+                               (klx ? 1 : expectedS23Count));
                     }
                   }
                   for (int i = 0; i < rowWords; ++i) {

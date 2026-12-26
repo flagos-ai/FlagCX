@@ -127,9 +127,22 @@ CXXFLAGS += -DCOMPILE_KERNEL
 endif
 
 # Host-only lifecycle/provenance tests.
-UNIT_SRC := test_dev_comm_cleanup.cpp
+# The full fixture instantiates traits unavailable on Enflame. Keep its
+# Default creation check independent of those traits and the ECCL device SDK.
+UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
+UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
+UNIT_SRC :=
+ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
+  UNIT_SRC += test_dev_comm_cleanup.cpp
+endif
+ifeq ($(DEVICE_API_BACKEND),default)
+  ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
+    UNIT_SRC += test_default_net_requirements.cpp
+    UNIT_CXXFLAGS += -DFLAGCX_TEST_DEFAULT_NO_NET
+  endif
+endif
+UNIT_TARGET := $(if $(UNIT_SRC),$(BINDIR)/test_dev_comm_cleanup)
 UNIT_OBJ := $(UNIT_SRC:%.cpp=$(OBJDIR)/%.o)
-UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 
 # Completion ownership is testable without MPI, a device SDK or libflagcx.
 SIGNAL_LAYOUT_TARGET := $(BINDIR)/test_signal_layout
@@ -158,6 +171,20 @@ flush-completion-test:
 
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
+
+.PHONY: atomic-contract-test
+atomic-contract-test: test_atomic_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) $< -o $(BINDIR)/test_atomic_contract
+	@$(BINDIR)/test_atomic_contract
+	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
+	for n in 1 2 3 4 5 6 7; do \
+	  if $(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+	      -DNEGATIVE_ATOMIC=$$n -fsyntax-only $< > "$$log" 2>&1; then \
+	    echo "unexpected success for negative atomic case $$n"; exit 1; \
+	  fi; \
+	  grep -Fq 'unsupported device atomic operation' "$$log" || { cat "$$log"; exit 1; }; \
+	done
 
 .PHONY: barrier-contract-test
 barrier-contract-test: test_barrier_contract.cpp
@@ -201,8 +228,6 @@ endif
 # This host-only test must not select device CommTraits: KLX's SHMEM traits are
 # compiled by xpu-clang, not g++. Pass only the allocator choice needed by the
 # provenance assertions.
-UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
-UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
 UNIT_INCLUDES := $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) \
                  -I$(PROJECT_ROOT)/flagcx/adaptor/device_api
 ifneq ($(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE)),)
@@ -252,8 +277,6 @@ ifeq ($(KERNEL_PLATFORM), enflame)
   IR_TARGETS      := $(ENFLAME_IR_TARGETS)
   API_TARGETS     := $(ENFLAME_API_TARGETS)
   ALL_DEVICE_TEST_TARGETS += $(ENFLAME_IR_TARGETS) $(ENFLAME_API_TARGETS)
-  # Skip host-only test: Enflame doesn't implement CommTraits/DefaultCompletionStorage
-  UNIT_TARGET :=
   # Enflame doesn't support remote read or atomic completion operations
   CXXFLAGS += -DFLAGCX_TEST_NO_REMOTE_READ \
               -DFLAGCX_TEST_NO_ATOMIC_COMPLETION
@@ -348,7 +371,7 @@ ifeq ($(KERNEL_PLATFORM),ppu)
 $(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
 endif
 
-unit: unit-build fifo-completion-test barrier-contract-test
+unit: unit-build fifo-completion-test barrier-contract-test atomic-contract-test
 
 unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
       $(SIGNAL_LAYOUT_ASCEND_TARGET)

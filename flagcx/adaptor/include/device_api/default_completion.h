@@ -12,6 +12,7 @@
 
 template <typename Word, bool = (sizeof(Word) == sizeof(uint32_t))>
 struct DefaultCompletionStorage {
+  Word *directCounterBuffer;
   template <typename Comm>
   FLAGCX_DEVICE_INLINE_FUNC Word *
   getDirectSignalBuffer(const Comm &comm) const {
@@ -19,9 +20,8 @@ struct DefaultCompletionStorage {
   }
 
   template <typename Comm>
-  FLAGCX_DEVICE_INLINE_FUNC Word *
-  getDirectCounterBuffer(const Comm &comm) const {
-    return reinterpret_cast<Word *>(comm.counterBuffer);
+  FLAGCX_DEVICE_INLINE_FUNC Word *getDirectCounterBuffer(const Comm &) const {
+    return directCounterBuffer;
   }
 
   template <typename Comm>
@@ -31,7 +31,9 @@ struct DefaultCompletionStorage {
   }
 
   template <typename DI>
-  FLAGCX_HOST_DEVICE_INLINE_FUNC void populateCompletion(const DI &) {}
+  FLAGCX_HOST_DEVICE_INLINE_FUNC void populateCompletion(const DI &di) {
+    directCounterBuffer = static_cast<Word *>(di.completionCounterBuffer);
+  }
 
   template <typename Atomic>
   FLAGCX_DEVICE_INLINE_FUNC static Word
@@ -61,11 +63,6 @@ struct DefaultCompletionStorage {
 
   FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
     return current < target;
-  }
-
-  FLAGCX_DEVICE_INLINE_FUNC static bool
-  useDirectSignal(bool hasPeerPointer, bool communicatorUsesDirect) {
-    return hasPeerPointer && communicatorUsesDirect;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {
@@ -144,11 +141,6 @@ struct DefaultCompletionStorage<Word, true> {
   // well-defined while the outstanding distance stays below 2^31.
   FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
     return static_cast<int32_t>(current - target) < 0;
-  }
-
-  FLAGCX_DEVICE_INLINE_FUNC static bool useDirectSignal(bool hasPeerPointer,
-                                                        bool) {
-    return hasPeerPointer;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {

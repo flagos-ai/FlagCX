@@ -1218,6 +1218,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1230,6 +1231,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1252,6 +1254,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1275,6 +1278,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1714,7 +1718,6 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_MUSA_DEVICES", mthreads_env)
         self.assertIn("musa::atomic_ref", mthreads_env)
         self.assertNotIn("FLAGCX_CI_DEVICE_API_SUPPORTED=0", mthreads_env)
-        self.assertIn("device_api|device_api_unified_ir|perf-test-experimental", mthreads_env)
         self.assertNotIn("StreamWaitEvent", mthreads_env)
         self.assertIn("mthreads-gmi", mthreads_env)
         self.assertNotIn("flagcx_ci_run_suite_override", mthreads_env)

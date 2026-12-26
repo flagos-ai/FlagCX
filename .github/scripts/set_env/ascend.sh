@@ -55,7 +55,7 @@ FLAGCX_CI_DEVICE_IR_INTER=0
 FLAGCX_CI_UNIFIED_IR_INTER=1
 FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=1
 
-# The two device suites require cann-shmem for cross-rank communication.
+# Use the same cann-shmem build for all Ascend device kernels.
 # Keep other suites on the default backend even when the SDK is available.
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
@@ -71,13 +71,12 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     # (device_api_unified_ir) and its own runner path (MC952 review P1).
     UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
     export UNIFIED_IR_NP
-    # The two cross-rank Device API suites require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
   else
-    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and device_api and device_api_unified_ir will fail" >&2
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; device_api, device_api_unified_ir, device_api_traits and device library builds require it" >&2
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
         >> "$GITHUB_STEP_SUMMARY"
@@ -85,23 +84,17 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   fi
 fi
 
+flagcx_ci_require_ascend_shmem() {
+  if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
+    echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
+    return 1
+  fi
+}
+
 flagcx_ci_configure_suite() {
   case "$1" in
-    device_api_traits)
-      # Single-device AICore tests use local GM and need no SHMEM runtime.
-      FLAGCX_CI_DEVICE_API_BACKEND=default
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
-      ;;
-    device_api|device_api_unified_ir)
-      # MC952 review P2: these suites exist to certify the cann-shmem backend.
-      # Without it the IPC-gated build grades only partial cases and the
-      # cross-rank certification silently disappears, so fail before the build
-      # instead of producing a green job with NO CASES GRADED.
-      if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
-        echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
-        return 1
-      fi
+    device_api|device_api_unified_ir|device_api_traits)
+      flagcx_ci_require_ascend_shmem "$1" || return 1
       FLAGCX_CI_DEVICE_API_BACKEND=shmem
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
@@ -115,15 +108,13 @@ flagcx_ci_configure_suite() {
 }
 
 flagcx_ci_configure_device_library_build() {
-  # The device suite also checks the default backend in an isolated build.
-  FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default COMPILE_KERNEL=1)
+  flagcx_ci_require_ascend_shmem device-library-build || return 1
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1)
   FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
 }
 
 flagcx_ci_before_build_project() {
-  # Run once in the device_api matrix entry; the normal library/test build
-  # below still uses DEVICE_API_BACKEND=shmem. Keep the former compile-only coverage without
-  # another CI job or allowing its objects to satisfy the SHMEM build.
+  # Verify a fresh SHMEM library build separately from the normal test build.
   if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
     env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \
       bash "$PROJECT_ROOT/.github/scripts/ci/run_device_library_build.sh" "$2"

@@ -103,9 +103,8 @@ struct flagcxDevCommInternal {
       *shadowBuffer; // GPU memory (local only, no MR), [signalCount] entries
   uint64_t *counterBuffer;       // CPU address used by the kernel proxy
   uint64_t *counterDeviceBuffer; // GPU alias when the host address differs
-  // Device-RMW completion plane.  It aliases the buffers above on platforms
-  // with 64-bit RMW and owns separate uint32_t buffers on 32-bit-RMW
-  // platforms.  Kept opaque here so this host descriptor has one layout.
+  // Device RMW counters always have separate storage from CPU proxy counters.
+  // Only 64-bit signals alias the network allocation.
   void *completionSignalBuffer;
   void *completionCounterBuffer;
   int signalCount;

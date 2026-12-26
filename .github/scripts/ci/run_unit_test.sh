@@ -212,7 +212,10 @@ declare -p FLAGCX_CI_TEST_MAKE_ARGS >/dev/null 2>&1 || {
 # Pin the platform choice on the make command line so it takes precedence
 # over inherited MAKEFLAGS without parsing or discarding unrelated options.
 flagcx_ci_backend() {
-  local arg backend=${FLAGCX_CI_DEVICE_API_BACKEND:-}
+  local arg backend=${FLAGCX_CI_DEVICE_API_BACKEND:-} traits_backend=default
+  if [[ "$SUITE" == device_api_traits && "$platform_from_script" == ascend ]]; then
+    traits_backend=shmem
+  fi
   case "$backend" in
     default)
       api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_TEST_WIN_MODE=asymmetric)
@@ -226,7 +229,7 @@ flagcx_ci_backend() {
       ;;
   esac
   if [[ ( "$SUITE" == *_shmem && "$backend" != shmem ) ||
-        ( "$SUITE" == device_api_traits && "$backend" != default ) ]]; then
+        ( "$SUITE" == device_api_traits && "$backend" != "$traits_backend" ) ]]; then
     echo "Inconsistent DEVICE_API_BACKEND for $SUITE: $backend" >&2
     return 1
   fi
@@ -366,6 +369,10 @@ if [[ "$SUITE" == device_api_traits ]]; then
       traits_dir="$PROJECT_ROOT/test/kernel/nvidia"
       traits_target=device_api_traits_gpu_ci
       ;;
+    hygon) traits_dir="$PROJECT_ROOT/test/kernel/du" ;;
+    metax) traits_dir="$PROJECT_ROOT/test/kernel/maca" ;;
+    iluvatar) traits_dir="$PROJECT_ROOT/test/kernel/iluvatar" ;;
+    mthreads) traits_dir="$PROJECT_ROOT/test/kernel/musa" ;;
     ascend|ppu) traits_dir="$PROJECT_ROOT/test/kernel/$platform_from_script" ;;
     *) echo "Unsupported traits platform: $platform_from_script" >&2; exit 2 ;;
   esac

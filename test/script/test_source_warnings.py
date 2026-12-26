@@ -716,6 +716,316 @@ int main() {
 """
         self.compile_run(program)
 
+    def test_default_host_backends_exclude_device_completions(self):
+        adaptor = ROOT / "flagcx/adaptor"
+        source = (adaptor / "flagcx_device.cc").read_text()
+        program = r"""
+#include <cassert>
+#include "device_utils.h"
+static_assert(FLAGCX_DEVICE_HAS_NET_TRANSPORT == EXPECT_TRANSPORT, "wrong backend");
+struct Comm { bool hasNonContiguousRanks, hasUnequalNodeSizes; };
+using flagcxComm_t = Comm *;
+struct flagcxDevCommRequirements {
+  int interBarrierCount, interSignalCount, interCounterCount;
+  bool interForceEnable;
+};
+enum flagcxResult_t { flagcxSuccess, flagcxNotSupported };
+enum { flagcxDevApiDefault, vendor };
+struct Backend { int kind; } backend, *devApiBackend = &backend;
+#define WARN(...)
+""" + function(source, "flagcxCheckDeviceRequirements") + r"""
+int main() {
+  Comm comm{};
+  flagcxDevCommRequirements reqs{};
+  backend.kind = EXPECT_TRANSPORT ? vendor : flagcxDevApiDefault;
+  assert(flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess);
+  assert(flagcxCheckDeviceRequirements(&comm) == flagcxSuccess);
+  for (int mask = 1; mask < 16; ++mask) {
+    reqs = {mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, bool(mask & 8)};
+    assert((flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess)
+           == EXPECT_TRANSPORT);
+  }
+}
+"""
+        for platform in ("ASCEND", "KUNLUNXIN", "ENFLAME"):
+            for enabled in (0, 1):
+                mode = ("FLAGCX_ENFLAME_DEVICE_API" if platform == "ENFLAME"
+                        else "FLAGCX_COMM_TRAITS_SHMEM")
+                with self.subTest(platform=platform, enabled=enabled):
+                    self.compile_run(program, {"tops/tops_runtime.h": ""}, flags=(
+                        "-I" + str(adaptor / "include"), f"-DUSE_{platform}_ADAPTOR",
+                        f"-DEXPECT_TRANSPORT={enabled}",
+                        "-D" + (mode if enabled else "FLAGCX_COMM_TRAITS_DEFAULT")))
+
+    def test_local_buffer_failures_converge_before_signal_setup(self):
+        backend = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
+        layout = (ROOT / "flagcx/core/include/kernel_proxy_completion.h").read_text()
+        program = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#define WARN(...) ((void)0)
+constexpr int FLAGCX_DEVICE_CTA_COUNT = 1;
+constexpr unsigned flagcxDeviceTriggerCompletionCapacity = 64;
+enum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxNotSupported,
+                      flagcxSystemError, flagcxRemoteError };
+enum { flagcxMemDevice, flagcxMemHost };
+struct Comm { int nranks; };
+using flagcxComm_t = Comm *;
+struct Device {
+  int counterCount, signalCount, nTeamRanks;
+  uint64_t *epochBuffer, *counterBuffer, *counterDeviceBuffer;
+  void *completionCounterBuffer;
+};
+using flagcxDevComm_t = Device *;
+struct flagcxDevCommRequirements { int interSignalCount, interBarrierCount, interCounterCount; };
+struct Adaptor {
+  int step, fault;
+  uint64_t buffers[3][4];
+  flagcxResult_t deviceMalloc(void **ptr, size_t bytes, int, void *) {
+    assert(bytes <= sizeof(buffers[0]));
+    if (++step == fault) return flagcxSystemError;
+    *ptr = buffers[step == 1 ? 0 : step == 3 ? 1 : 2];
+    return flagcxSuccess;
+  }
+  flagcxResult_t deviceMemset(void *ptr, int, size_t bytes, int, void *) {
+    assert(ptr && bytes <= sizeof(buffers[0]));
+    return ++step == fault ? flagcxSystemError : flagcxSuccess;
+  }
+  flagcxResult_t (*hostGetDevicePointer)(void **, void *);
+} adaptor, *deviceAdaptor = &adaptor;
+int votes;
+flagcxResult_t localResult, peerResult, bootstrapResult;
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *comm, flagcxResult_t local,
+                                              flagcxResult_t *common) {
+  assert(comm->nranks == 2);
+  ++votes;
+  localResult = local;
+  *common = local == flagcxSuccess ? peerResult : local;
+  return bootstrapResult;
+}
+""" + function(layout, "flagcxKernelCompletionBytes") + function(
+            layout, "flagcxKernelCompletionLayout") + function(backend, "setupLocalBuffers") + r"""
+int main() {
+  Comm comm{2};
+  flagcxDevCommRequirements reqs{1,0,2};
+  auto create = [&](int fault, bool mapped = false) {
+    Device dc{};
+    size_t bytes = 0;
+    votes = adaptor.step = 0;
+    adaptor.fault = fault;
+    return setupLocalBuffers(&comm, &dc, &reqs, 2, mapped, &bytes);
+  };
+  // Exercise each local allocation and clear, then a peer-only failure.
+  for (int fault = 1; fault <= 5; ++fault) {
+    peerResult = flagcxSuccess;
+    assert(create(fault) == flagcxSystemError);
+    assert(votes == 1 && localResult == flagcxSystemError && adaptor.step == fault);
+  }
+  peerResult = flagcxSystemError;
+  assert(create(0) == flagcxSystemError);
+  assert(votes == 1 && localResult == flagcxSuccess && adaptor.step == 5);
+  peerResult = flagcxSuccess;
+  assert(create(0, true) == flagcxNotSupported && votes == 1);
+  assert(create(0) == flagcxSuccess && votes == 1);
+  reqs.interCounterCount = 0;
+  peerResult = flagcxSystemError;
+  assert(create(0) == flagcxSystemError && votes == 1 && adaptor.step == 2);
+  bootstrapResult = flagcxRemoteError;
+  assert(create(1) == flagcxRemoteError && votes == 1);
+  comm.nranks = 1;
+  assert(create(0) == flagcxSuccess && votes == 0);
+}
+"""
+        for word in ("uint32_t", "uint64_t"):
+            with self.subTest(word=word):
+                self.compile_run(program, flags=(f"-DDefaultCompletionWord={word}",))
+
+    def test_cuda_ipc_clears_only_its_own_recoverable_errors(self):
+        source = (ROOT / "flagcx/adaptor/device/cuda_adaptor.cc").read_text()
+        ipc = "\n".join(function(source, name) for name in (
+            "cudaIpcResult", "cudaAdaptorIpcMemHandleGet", "cudaAdaptorIpcMemHandleOpen"))
+        self.compile_run(r"""
+#include <cassert>
+#include <cstddef>
+#include <initializer_list>
+enum flagcxResult_t {flagcxSuccess, flagcxInvalidArgument, flagcxUnhandledDeviceError};
+enum cudaError_t {cudaSuccess, cudaErrorInvalidValue, cudaErrorInvalidDevice,
+                  cudaErrorInvalidResourceHandle, cudaErrorTooManyPeers,
+                  cudaErrorPeerAccessUnsupported, cudaErrorNotSupported, cudaErrorUnknown};
+struct Handle { int base; };
+using flagcxIpcMemHandle_t = Handle *;
+constexpr int cudaIpcMemLazyEnablePeerAccess = 1;
+cudaError_t pending, result;
+cudaError_t cudaPeekAtLastError() { return pending; }
+cudaError_t cudaGetLastError() {
+  auto err = pending; pending = cudaSuccess; return err;
+}
+cudaError_t cudaIpcGetMemHandle(int *, void *) { return pending = result; }
+cudaError_t cudaIpcOpenMemHandle(void **, int, int) { return pending = result; }
+""" + ipc + r"""
+int main() {
+  Handle handle{};
+  void *ptr = nullptr;
+  for (auto err : {cudaErrorInvalidValue, cudaErrorInvalidDevice, cudaErrorInvalidResourceHandle,
+                   cudaErrorTooManyPeers, cudaErrorPeerAccessUnsupported, cudaErrorNotSupported}) {
+    result = err;
+    assert(cudaAdaptorIpcMemHandleGet(&handle, &handle) == flagcxUnhandledDeviceError);
+    assert(pending == cudaSuccess);
+    assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxUnhandledDeviceError);
+    assert(pending == cudaSuccess);
+  }
+  pending = result = cudaErrorInvalidValue;
+  assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidValue);
+  pending = cudaSuccess;
+  result = cudaErrorUnknown;
+  assert(cudaAdaptorIpcMemHandleGet(&handle, &handle) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorUnknown);
+  assert(cudaIpcResult(cudaSuccess, cudaErrorInvalidValue) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorUnknown);
+  pending = result = cudaSuccess;
+  assert(cudaAdaptorIpcMemHandleOpen(&handle, &ptr) == flagcxSuccess);
+}
+""")
+
+    def test_signal_atomic_agreement_uses_physical_devices(self):
+        api = ROOT / "flagcx/adaptor/device_api"
+        source = (api / "default_dev_api_backend.cc").read_text()
+        program = r"""
+#include <cassert>
+#include <cstddef>
+enum flagcxResult_t {flagcxSuccess, flagcxNotSupported, flagcxSystemError,
+                     flagcxUnhandledDeviceError};
+#define FLAGCXCHECK(expr) do { auto rc = (expr); if (rc != flagcxSuccess) return rc; } while (0)
+#define WARN(...) ((void)0)
+struct Comm { int rank, nranks, localRanks, commType, deviceOrdinal; bool deviceOrdinalValid; void *bootstrap; };
+using flagcxComm_t = Comm *;
+enum {flagcxCommunicatorHomo, mixed};
+int votes = 0;
+int failVote = 0;
+flagcxResult_t peer = flagcxSuccess;
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local, flagcxResult_t *common) {
+  *common = ++votes == failVote ? peer : local;
+  return flagcxSuccess;
+}
+#ifdef USE_NVIDIA_ADAPTOR
+#include <cstdlib>
+#include <new>
+bool failAllocation = false;
+void *operator new(std::size_t bytes) {
+  if (!failAllocation)
+    if (void *ptr = std::malloc(bytes ? bytes : 1)) return ptr;
+  throw std::bad_alloc();
+}
+void operator delete(void *ptr) noexcept { std::free(ptr); }
+enum cudaError_t {cudaSuccess, cudaErrorInvalidDevice, cudaErrorNotSupported, cudaErrorUnknown};
+enum {cudaDevP2PAttrNativeAtomicSupported, cudaDevAttrHostNativeAtomicSupported};
+int native = 1, host = 0, queries = 0, gathers = 0, clears = 0;
+cudaError_t pending = cudaSuccess, lookup = cudaSuccess, attribute = cudaSuccess;
+cudaError_t cudaPeekAtLastError() { return pending; }
+cudaError_t cudaGetLastError() {
+  auto err = pending; ++clears; pending = cudaSuccess; return err;
+}
+flagcxResult_t pciStatus = flagcxSuccess;
+flagcxResult_t pciId(char *pci, int, int dev) {
+  assert(dev == 5); pci[0] = 'a'; return pciStatus;
+}
+struct Adaptor {
+  decltype(&pciId) getDevicePciBusId = pciId;
+} adaptor, *deviceAdaptor = &adaptor;
+char peerAddress = 'b';
+cudaError_t cudaDeviceGetByPCIBusId(int *dev, const char *pci) {
+  assert(pci[0] == 'b'); *dev = 3; return pending = lookup;
+}
+cudaError_t cudaDeviceGetP2PAttribute(int *out, int kind, int src, int dst) {
+  assert(kind == cudaDevP2PAttrNativeAtomicSupported && src == 5 && dst == 3);
+  ++queries; *out = native; return pending = attribute;
+}
+cudaError_t cudaDeviceGetAttribute(int *out, int kind, int dev) {
+  assert(kind == cudaDevAttrHostNativeAtomicSupported && dev == 5);
+  *out = host; return pending = attribute;
+}
+flagcxResult_t bootstrapCollAllGather(void *, void *all, size_t stride) {
+  ++gathers;
+  auto *p = static_cast<char *>(all);
+  assert(p[stride] == (deviceAdaptor->getDevicePciBusId && pciStatus == flagcxSuccess ? 'a' : 0));
+  p[0] = peerAddress; return flagcxSuccess;
+}
+#include "device_api/nvidia_signal_atomic.h"
+#endif
+""" + function(source, "signalAtomicAgreement") + r"""
+int main() {
+  Comm comm{1, 2, 2, mixed, 5, true, nullptr};
+  int allowed;
+  auto agree = [&](bool candidate = true, bool mapped = false,
+                   int vote = 0, flagcxResult_t remote = flagcxSuccess) {
+    votes = 0;
+    failVote = vote;
+    peer = remote;
+    allowed = candidate;
+    return signalAtomicAgreement(&comm, mapped, &allowed);
+  };
+  assert(agree() == flagcxSuccess && !allowed && !votes);
+  comm.commType = flagcxCommunicatorHomo;
+  assert(agree() == flagcxSuccess && allowed && votes);
+#ifdef USE_NVIDIA_ADAPTOR
+  pending = cudaErrorUnknown;
+#endif
+  // Either rank can rule out the route. Neither should enter the probe.
+  assert(agree(false) == flagcxSuccess && !allowed && votes == 1);
+  assert(agree(true, false, 1, flagcxNotSupported) == flagcxSuccess && !allowed && votes == 1);
+  assert(agree(true, false, 1, flagcxSystemError) == flagcxSystemError && votes == 1);
+#ifdef USE_NVIDIA_ADAPTOR
+  assert(queries == 1 && gathers == 1 && !clears && pending == cudaErrorUnknown);
+  pending = cudaSuccess;
+  // Address storage must be ready on both ranks before all-gather.
+  failAllocation = true;
+  assert(agree() == flagcxSystemError);
+  failAllocation = false;
+  assert(agree(true, false, 2, flagcxSystemError) == flagcxSystemError);
+  assert(gathers == 1);
+  adaptor.getDevicePciBusId = nullptr;
+  assert(agree() == flagcxSuccess && !allowed);
+  adaptor.getDevicePciBusId = pciId;
+  peerAddress = 0;
+  assert(agree() == flagcxSuccess && !allowed);
+  peerAddress = 'b';
+  assert(queries == 1 && gathers == 3);
+  pciStatus = flagcxSystemError;
+  assert(agree() == flagcxSystemError);
+  pciStatus = flagcxSuccess;
+  assert(agree() == flagcxSuccess && allowed);
+  // An absent capability must not mask a remote probe failure.
+  native = 0;
+  assert(agree(true, false, 3, flagcxUnhandledDeviceError) == flagcxUnhandledDeviceError);
+  assert(agree() == flagcxSuccess && !allowed);
+  native = 1;
+  assert(agree(true, false, 4, flagcxNotSupported) == flagcxSuccess && !allowed);
+  assert(agree(true, true) == flagcxSuccess && !allowed);
+  host = 1;
+  assert(agree(true, true) == flagcxSuccess && allowed);
+  lookup = cudaErrorInvalidDevice;
+  assert(agree() == flagcxSuccess && !allowed);
+  assert(pending == cudaSuccess && clears == 1);
+  lookup = cudaSuccess;
+  attribute = cudaErrorNotSupported;
+  assert(agree(true, true) == flagcxSuccess && !allowed);
+  assert(pending == cudaSuccess && clears == 2);
+  attribute = cudaErrorInvalidDevice;
+  assert(agree() == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidDevice && clears == 2);
+  attribute = cudaSuccess;
+  assert(agree(true, true) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidDevice && clears == 2);
+#endif
+}
+"""
+        self.compile_run(program)
+        self.compile_run(program, {"cuda_runtime_api.h": ""},
+                         flags=("-DUSE_NVIDIA_ADAPTOR", "-I" + str(api.parent / "include")))
+
     def test_unified_net_forwarding_preserves_context_coop_and_flush_guards(self):
         source = (ROOT / "bindings/ir/flagcx_device_unified_ir_impl.h").read_text()
         backend = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
@@ -772,8 +1082,9 @@ struct Base {
 """ + copy_ready + r"""
   }
 };
-struct flagcxDevComm { Base _commBase; bool hasNet; };
-bool flagcxDevCommHasNetContexts(const flagcxDevComm &comm) { return comm.hasNet; }
+struct flagcxDevComm { Base _commBase; bool hasNet; int _contextCount, _counterCount, _signalCount; };
+void flagcxRejectDeviceOperation() {}
+bool flagcxDevCommHasNetContexts(const flagcxDevComm &comm) { return comm.hasNet && comm._contextCount > 0; }
 namespace DeviceAPI { namespace Intrin {
 void threadfenceSystem() { ++fences; }
 void threadfenceDevice() { ++fences; }
@@ -783,6 +1094,7 @@ struct flagcxDevNet {
   bool ready;
   flagcxDevNet(const flagcxDevComm &dc, int id)
       : context(id), ready(dc._commBase.isOneSidedTransportReady()) {}
+  bool usesGda() const { return TEST_GDA_BINDING; }
   bool isDataTransportReady() const { return ready; }
   void record(int coop, int slot, uint64_t least, int bits, int order) const {
     seenContext = context; seenCoop = coop; seenSlot = slot;
@@ -830,6 +1142,9 @@ int main() {
 #endif
   assert(publishReadiness(&hostComm, &host) == flagcxSuccess);
   flagcxDevComm comm = {}; comm.hasNet = true;
+  comm._contextCount = 2; comm._counterCount = 11; comm._signalCount = 10;
+  flagcxDevWaitCounter(&comm, 11, 0, 32, 1, 1, 2);
+  assert(!flagcxDevReadSignal(&comm, 10, 64, 1, 2) && !calls);
   Base::populateFromInternal(comm._commBase, host);
   assert(comm._commBase.isOneSidedTransportReady());
   const uint64_t least = UINT64_C(0x123456789abcdef0);
@@ -885,7 +1200,10 @@ int main() {
         for local, transport, gda in ((0, 1, 1), (1, 1, 1), (1, 0, 1),
                                       (0, 1, 0), (1, 1, 0)):
             with self.subTest(local_descriptor=local, net_transport=transport, gda=gda):
-                self.compile_run(harness + macros + bodies + main, flags=(
+                self.compile_run(harness + macros + "static bool " +
+                                 function(source, "flagcxValidCompletionContext") + "static bool " +
+                                 function(source, "flagcxValidCompletionSlot") + "static bool " +
+                                 function(source, "flagcxValidSignalRequest") + bodies + main, flags=(
                     f"-DFLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR={local}",
                     f"-DFLAGCX_DEVICE_HAS_NET_TRANSPORT={transport}",
                 ) + (f"-DTEST_GDA_BINDING={gda}",))

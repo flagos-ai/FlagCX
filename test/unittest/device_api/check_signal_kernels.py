@@ -169,7 +169,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                 'PutCounter', 'PutValueRSig', 'SignalShadowFlush']
     names = {f'kernelDev{variant}{team}WorldS'
              for team in ['Intra', 'Inter'] for variant in variants}
-    bodies = list(reference)
+    bodies = ["constexpr int expectedS23Count = 1;"] + list(reference)
     for name in names:
         bodies = [re.sub(r'\b' + name + r'\b', 'cuda_' + name, body)
                   for body in bodies]
@@ -442,7 +442,8 @@ def main():
         check_enflame_inter_launchers(root, args.cxx, temporary, sanitizer)
         for platform, ir_bodies in ir_models.items():
             print(f'Checking {platform} IR kernels', flush=True)
-            kernels = legacy + ir_bodies + reference
+            count = 3 if platform in loop_platforms else 1
+            kernels = [f"constexpr int expectedS23Count = {count};"] + legacy + ir_bodies + reference
             (temporary / 'signal_test_kernels.inc').write_text('\n\n'.join(kernels))
             subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
                             '-I' + str(temporary),

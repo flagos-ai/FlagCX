@@ -20,6 +20,35 @@
 #include "device_utils.h"
 #include "flagcx.h"
 
+// Check the selected backend in each device build without imposing these
+// combinations on future backends in the public API.
+#ifdef FLAGCX_DEVICE_COMPILE
+#include "device_api/comm_traits.h"
+namespace flagcxTestCompletion {
+using M = CompletionMechanism;
+using Actual = DeviceAPI::Net::Completion;
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+#if defined(USE_ASCEND_ADAPTOR) || defined(USE_KUNLUNXIN_ADAPTOR)
+static_assert(Actual::remoteSignal == M::SingleWriter &&
+                  Actual::localCounter == M::SingleWriter,
+              "ACLShmem and XSHMEM require exclusive slot ownership");
+#else
+static_assert(Actual::remoteSignal == M::Vendor &&
+                  Actual::localCounter == M::Atomic,
+              "NVSHMEM and DUSHMEM use vendor signals and atomic counters");
+#endif
+#elif defined(FLAGCX_DEVICE_API_VENDOR)
+static_assert(Actual::remoteSignal == M::Vendor &&
+                  Actual::localCounter == M::Vendor,
+              "GIN owns both completion actions");
+#else
+static_assert(Actual::remoteSignal == M::Atomic &&
+                  Actual::localCounter == M::Atomic,
+              "Default uses atomic signals and counters");
+#endif
+} // namespace flagcxTestCompletion
+#endif
+
 // S21-S22 use the full 12-slot product of cooperation kind, signal variant,
 // and team. S23 uses the corresponding 18-slot product with three completion
 // variants. Keep the expected sets in test-only code so a platform cannot

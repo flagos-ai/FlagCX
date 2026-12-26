@@ -44,12 +44,17 @@ class DeviceViewBounds(unittest.TestCase):
         check = definition((ROOT / "flagcx.cc").read_text(),
                            r"static\s+void\s+flagcxCheckRankLayout\s*\(")
         policy = definition((ROOT / "adaptor/flagcx_device.cc").read_text(),
-                            r"static\s+flagcxResult_t\s+flagcxCheckDeviceTopology\s*\(")
+                            r"static\s+flagcxResult_t\s+flagcxCheckDeviceRequirements\s*\(")
         self.run_cpp(r"""
 #include <cassert>
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
+#include "device_utils.h"
+struct flagcxDevCommRequirements {
+  int interBarrierCount, interSignalCount, interCounterCount;
+  bool interForceEnable;
+};
 struct Comm { int nranks, rank; bool hasNonContiguousRanks, hasUnequalNodeSizes; };
 using flagcxComm_t = Comm *;
 enum flagcxResult_t { flagcxSuccess, flagcxNotSupported };
@@ -64,10 +69,13 @@ int main() {
     for (comm.rank = 0; comm.rank < comm.nranks; ++comm.rank) {
       flagcxCheckRankLayout(&comm, hosts.data());
       backend.kind = flagcxDevApiDefault;
-      assert((flagcxCheckDeviceTopology(&comm, false) == flagcxSuccess) == contiguous);
-      assert((flagcxCheckDeviceTopology(&comm, true) == flagcxSuccess) == inter);
+      assert((flagcxCheckDeviceRequirements(&comm) == flagcxSuccess) == contiguous);
+      flagcxDevCommRequirements reqs{};
+      assert((flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess) == contiguous);
+      reqs.interBarrierCount = 1;
+      assert((flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess) == inter);
       backend.kind = vendor;
-      assert(flagcxCheckDeviceTopology(&comm, true) == flagcxSuccess);
+      assert(flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess);
     }
   };
   test({1,1,1,1}, true, true);
@@ -116,13 +124,13 @@ struct Net {
   Comm _dc;
   // Model the transport at its call boundary, including the XSHMEM
   // sent-ticket lookup that aliases the final receive slot for PE -1.
-  void remoteActionImpl(int pe, flagcxDevNet_SignalInc) const {
+  void publishSignal(int pe, flagcxDevNet_SignalInc) const {
     ++posts; ++slots[_dc.nRanks + pe];
   }
-  void remoteActionImpl(int pe, flagcxDevNet_SignalAdd ra) const {
+  void publishSignal(int pe, flagcxDevNet_SignalAdd ra) const {
     ++posts; slots[_dc.nRanks + pe] += ra.value;
   }
-  template<class A> void signalImpl(int pe, A a) const { remoteActionImpl(pe,a); }
+  template<class A> void signalImpl(int pe, A a) const { publishSignal(pe,a); }
 """ + resolver + signal + r"""
   template<class A> void signal(Team t, int p, A a, flagcxCoopAny coop) const {
     signal(t,p,a,coop,0,flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);

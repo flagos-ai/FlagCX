@@ -19,7 +19,7 @@ MUSA_RESOURCE_DIR ?= $(shell $(DEVICE_COMPILER) -print-resource-dir)
 MUSA_TRAP_HANDLER ?= $(MUSA_RESOURCE_DIR)/lib/linux/trap_handler.o
 
 MUSA_KERNEL_FLAGS := $(DEVICE_COMPILE_FLAG) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
-KERNEL_NAMES := device_api device_ir
+KERNEL_NAMES := device_api device_ir $(if $(filter device_api_traits_%,$(MAKECMDGOALS)),device_atomic_traits)
 KERNEL_OBJECTS := $(addprefix $(OBJDIR)/,$(addsuffix .o,$(KERNEL_NAMES)))
 DEVICE_OBJECTS := $(addprefix $(OBJDIR)/,$(addsuffix .device.o,$(KERNEL_NAMES)))
 DEVICE_IMAGES := $(addprefix $(OBJDIR)/,$(addsuffix .mubin,$(KERNEL_NAMES)))
@@ -83,3 +83,5 @@ clean:
 $(DEVICE_OBJECTS) $(KERNEL_OBJECTS): ../include/device_signal_test_layout.h
 
 include ../include/device_kernel_dependencies.mk
+
+include ../include/device_atomic_traits.mk

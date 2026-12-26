@@ -54,6 +54,8 @@
 #define FLAGCX_MUSA_SYSTEM_RELEASE_FENCE 1
 #endif
 
+#include "atomic_ops.h"
+
 struct MusaPlatform {};
 
 template <>
@@ -167,8 +169,8 @@ struct PlatformTraits<MusaPlatform> {
     }
   };
 
-  struct Atomic {
 #if defined(__MUSACC__)
+  struct AtomicNative : flagcxAtomic::RefDefaults {
     static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr musa::memory_order
     toNativeOrder(flagcxDeviceMemoryOrder_t order) {
       switch (order) {
@@ -208,15 +210,9 @@ struct PlatformTraits<MusaPlatform> {
     template <typename T, flagcxDeviceScope_t Scope>
     using Ref = musa::atomic_ref<T, toNativeScope(Scope)>;
 
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
-                                            flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.load(toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
+    template <flagcxDeviceScope_t Scope>
     static FLAGCX_DEVICE_INLINE_FUNC void
-    store(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+    beforeStore(flagcxDeviceMemoryOrder_t order) {
 #if FLAGCX_MUSA_SYSTEM_RELEASE_FENCE
       // Conservative publication for mapped GPU/CPU control memory, including
       // FIFO payload followed by a release-store of the valid header.
@@ -238,66 +234,11 @@ struct PlatformTraits<MusaPlatform> {
           Intrin::threadfenceSystem();
       }
 #endif
-      Ref<T, Scope>{*ptr}.store(value, toNativeOrder(order));
     }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.fetch_add(value, toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchSub(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.fetch_sub(value, toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchOr(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.fetch_or(value, toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAnd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.fetch_and(value, toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    exchange(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.exchange(value, toNativeOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC bool
-    compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t order) {
-      return Ref<T, Scope>{*ptr}.compare_exchange_strong(expected, desired,
-                                                         toNativeOrder(order));
-    }
-
-    // CAS-based max matches the existing FlagCX atomic contract, including
-    // release ordering when the maximum is already present.
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchMax(T *ptr, T value, flagcxDeviceMemoryOrder_t order) {
-      static_assert(std::is_integral<T>::value &&
-                        !std::is_same<T, bool>::value &&
-                        (sizeof(T) == 4 || sizeof(T) == 8),
-                    "fetchMax requires a 32/64-bit integer");
-      Ref<T, Scope> ref{*ptr};
-      T old = ref.load(musa::memory_order_relaxed);
-      for (;;) {
-        const T desired = old < value ? value : old;
-        if (ref.compare_exchange_weak(old, desired, toNativeOrder(order),
-                                      musa::memory_order_relaxed))
-          return old;
-      }
-    }
+  };
+  using Atomic = flagcxAtomic::RefOps<MusaPlatform, AtomicNative>;
 #else
+  struct Atomic {
     // Host compilation needs the same API surface for object layouts and
     // backend templates. Execution of a device atomic on the host is invalid.
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
@@ -337,8 +278,8 @@ struct PlatformTraits<MusaPlatform> {
     static inline T fetchMax(T *, T, flagcxDeviceMemoryOrder_t) {
       FLAGCX_DEVICE_TRAP();
     }
-#endif
   };
+#endif
 
   // Adapted from mcclCoopCta, mcclCoopTile, mcclCoopWarpSpan and
   // mcclCoopLanes. Public method names follow the FlagCX group contract.
