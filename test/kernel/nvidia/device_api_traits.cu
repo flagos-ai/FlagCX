@@ -7,6 +7,7 @@
 #include "device_api/flagcx_device_internal.h"
 #include "flagcx_device_wrapper_impl.h"
 
+#include "device_atomic_probe.h"
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -1347,6 +1348,8 @@ int main(int argc, char **argv) {
   std::printf("GPU %s sm_%d%d, kernel __CUDA_ARCH__=%d\n", prop.name,
               prop.major, prop.minor, compiledArch);
   if (argc == 2 && std::to_string(compiledArch) != argv[1])
+    return 1;
+  if (!atomicProbe::check())
     return 1;
   if (!checkAsyncGlobalToShared(compiledArch) || !checkByteCopyRanges() ||
       !checkMemorySpaceCopies())

@@ -349,6 +349,8 @@ struct CommTraits<NcclBackend> {
 
   // ---- Net: wraps ncclGin for one-sided operations ----
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::Vendor,
+                                     CompletionMechanism::Vendor, false>;
     Comm _dc;
     ncclGin _gin;
     int _contextId;

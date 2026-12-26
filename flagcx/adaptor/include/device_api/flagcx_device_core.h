@@ -915,10 +915,36 @@ struct flagcxDevNet : DeviceAPI::Net {
     return DeviceAPI::Net::isValid();
   }
 
+  // SHMEM backends expose their own symmetric user slots. Default validates
+  // the selected provider, and GIN owns the native descriptor and slot IDs.
+  template <class Action>
+  FLAGCX_DEVICE_INLINE_FUNC bool validAction(Action action) const {
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+    return validPutAction(this->_dc.signalCount, this->_dc.counterCount,
+                          flagcxBackendCompletionBits<DeviceAPI>::value,
+                          action);
+#else
+    (void)action;
+    return true;
+#endif
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC bool
+  validCompletionRead(int bits, flagcxDeviceMemoryOrder_t order) {
+    constexpr int width = flagcxBackendCompletionBits<DeviceAPI>::value;
+    return flagcxAtomic::validOrder(AtomicOp::Load, order) && bits > 0 &&
+           bits <= width && (width != 32 || bits == 32);
+  }
+
   FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
       flagcxDevSignal_t signalId,
       int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
+        !validCompletionRead(bits, order)) {
+      flagcxRejectDeviceOperation();
+      return 0;
+    }
     return DeviceAPI::Net::readSignal(signalId, bits, order);
   }
 
@@ -934,6 +960,9 @@ struct flagcxDevNet : DeviceAPI::Net {
       Coop coop, flagcxDevSignal_t signalId, uint64_t least,
       int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
+        !validCompletionRead(bits, order))
+      return flagcxRejectDeviceOperation();
     DeviceAPI::Net::waitSignal(coop._base, signalId, least, bits, order);
   }
 
@@ -942,6 +971,9 @@ struct flagcxDevNet : DeviceAPI::Net {
       Coop coop, flagcxDevSignal_t signalId,
       int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
+        !validCompletionRead(bits, order))
+      return flagcxRejectDeviceOperation();
     DeviceAPI::Net::waitSignalMeetShadow(coop._base, signalId, bits, order);
   }
 
@@ -950,6 +982,9 @@ struct flagcxDevNet : DeviceAPI::Net {
       Coop coop, flagcxDevSignal_t signalId, Uint leastDelta, Uint *before,
       Uint *delta, int bits = flagcxBackendCompletionBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_SignalInc{signalId}) ||
+        !validCompletionRead(bits, order))
+      return flagcxRejectDeviceOperation();
     DeviceAPI::Net::waitSignalFollowShadow(coop._base, signalId, leastDelta,
                                            before, delta, bits, order);
   }
@@ -959,6 +994,9 @@ struct flagcxDevNet : DeviceAPI::Net {
       Coop coop, flagcxDevCounter_t counterId, uint64_t least,
       int bits = flagcxBackendDefaultCounterBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_CounterInc{counterId}) ||
+        !validCompletionRead(bits, order))
+      return flagcxRejectDeviceOperation();
     DeviceAPI::Net::waitCounter(coop._base, counterId, least, bits, order);
   }
 
@@ -966,6 +1004,11 @@ struct flagcxDevNet : DeviceAPI::Net {
       flagcxDevCounter_t counterId,
       int bits = flagcxBackendDefaultCounterBits<DeviceAPI>::value,
       flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcquire) const {
+    if (!validAction(flagcxDevNet_CounterInc{counterId}) ||
+        !validCompletionRead(bits, order)) {
+      flagcxRejectDeviceOperation();
+      return 0;
+    }
     return DeviceAPI::Net::readCounter(counterId, bits, order);
   }
 
@@ -1034,7 +1077,7 @@ struct flagcxDevNet : DeviceAPI::Net {
       Desc desc = flagcxDevNet_None{},
       flagcxDeviceScope_t ar = flagcxDeviceScopeThread,
       flagcxDeviceScope_t es = flagcxDeviceScopeDevice) const {
-    if (!isDataTransportReady())
+    if (!isDataTransportReady() || !validAction(ra) || !validAction(la))
       return flagcxRejectDeviceOperation();
     if (!usesGda()) {
       const int index =
@@ -1061,6 +1104,8 @@ struct flagcxDevNet : DeviceAPI::Net {
          Coop coop = flagcxCoopBlock{}, Desc desc = flagcxDevNet_None{},
          flagcxDeviceScope_t ar = flagcxDeviceScopeThread,
          flagcxDeviceScope_t es = flagcxDeviceScopeDevice) const {
+    if (!validAction(ra))
+      return flagcxRejectDeviceOperation();
     DeviceAPI::Net::signal(team._teamBase, peer, ra, coop._base, desc, ar, es);
   }
 
@@ -1073,7 +1118,7 @@ struct flagcxDevNet : DeviceAPI::Net {
            Coop coop = flagcxCoopBlock{}, Desc desc = flagcxDevNet_None{},
            flagcxDeviceScope_t ar = flagcxDeviceScopeThread,
            flagcxDeviceScope_t es = flagcxDeviceScopeDevice) const {
-    if (!isValid() || !this->_dc.isOneSidedTransportReady())
+    if (!isValid() || !this->_dc.isOneSidedTransportReady() || !validAction(ra))
       return flagcxRejectDeviceOperation();
     if (!usesGda()) {
       const int index =

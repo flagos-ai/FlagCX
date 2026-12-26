@@ -239,6 +239,8 @@ struct CommTraits<DushmemBackend> {
 
   // ---- Net ----
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::Vendor,
+                                     CompletionMechanism::Atomic, true>;
     Comm _dc;
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
@@ -626,13 +628,18 @@ struct CommTraits<DushmemBackend> {
     // ---- counter helper ----
     FLAGCX_DEVICE_INLINE_FUNC void
     counterImpl(flagcxDevNet_CounterInc c) const {
-      Atomic::fetchAdd(getCounterPtr(c.counter), (uint64_t)1,
-                       flagcxDeviceMemoryOrderRelease);
+      applyPutActions(*this, 0, flagcxDevNet_None{}, c);
     }
     template <typename LA>
     FLAGCX_DEVICE_INLINE_FUNC void counterImpl(LA) const {}
 
   public:
+    FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t id,
+                                                   uint64_t delta) const {
+      Atomic::fetchAdd(getCounterPtr(id), delta,
+                       flagcxDeviceMemoryOrderRelease);
+    }
+
     // ---- reset counter ----
     FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counterId) const {

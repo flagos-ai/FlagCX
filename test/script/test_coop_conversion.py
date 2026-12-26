@@ -54,7 +54,7 @@ class CoopConversionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "probe"
             result = subprocess.run(
-                [CXX, "-std=c++11", "-I", str(API), "-x", "c++", "-", "-o", str(binary)],
+                [CXX, "-std=c++11", "-I", str(API), "-I", str(API.parent), "-x", "c++", "-", "-o", str(binary)],
                 input=PRELUDE + source, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(binary)], check=True, timeout=15)
@@ -145,8 +145,8 @@ int main() {
 #define FLAGCX_SIMT_WIDTH 16
 #define FLAGCX_DEVICE_THREAD_FENCE()
 #define FLAGCX_DEVICE_GLOBAL_PTR
-enum flagcxDeviceScope_t {flagcxDeviceScopeSystem};
-using flagcxDeviceMemoryOrder_t = int;
+#define FLAGCX_ADAPTOR_DEVICE_UTILS_H_
+#include "atomic_traits.h"
 #define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) (ptr)
 // Model the xpu3 device ABI without allocating a multi-GiB buffer.
 namespace xpu3 {
@@ -445,7 +445,7 @@ int main() {
         ir = API.parents[3] / "bindings/ir"
         route = declarations(ir / "flagcx_device_unified_ir_impl.h",
                              "enum class flagcxTransferRoute",
-                             "static FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidAction")
+                             "template <class Action>\nstatic FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidAction")
         view = declarations(ir / "kunlunxin/ir_views.h", "struct KlxMemView",
                             "static FLAGCX_DEVICE_INLINE_FUNC flagcxTeam klxTeamFromKind")
         self.compile_and_run(r"""

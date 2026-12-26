@@ -89,16 +89,18 @@ inline uint64_t aclshmemHostFftsConfig() {
 FLAGCX_DEVICE_INLINE_FUNC uint32_t
 aclshmemGmLoad32(const FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p) {
 #if defined(__CCE_IS_AICORE__)
-  asc_dcci_entire_all();
-#endif
+  return PlatformTraits<AscendPlatform>::CceAtomic::load(p);
+#else
   return *p;
+#endif
 }
 
 FLAGCX_DEVICE_INLINE_FUNC void
 aclshmemGmStore32(FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p, uint32_t v) {
-  *p = v;
 #if defined(__CCE_IS_AICORE__)
-  asc_dcci_entire_out();
+  PlatformTraits<AscendPlatform>::CceAtomic::store(p, v);
+#else
+  *p = v;
 #endif
 }
 
@@ -473,7 +475,7 @@ struct CommTraits<AclshmemBackend> {
       return true;
     }
     FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return counterBuffer != nullptr;
+      return false; // MTE owns the local single-writer completion.
     }
 
     template <typename DI>
@@ -532,6 +534,9 @@ struct CommTraits<AclshmemBackend> {
 
   // ---- Net ----
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::SingleWriter,
+                                     CompletionMechanism::SingleWriter, false>;
+    friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
@@ -660,7 +665,7 @@ struct CommTraits<AclshmemBackend> {
           }
           Intrin::spinBackoff(spins < 16 ? spins : 16);
         }
-        remoteActionImpl(pe, ra);
+        publishSignal(pe, ra);
       }
       coop.sync();
     }
@@ -675,7 +680,7 @@ struct CommTraits<AclshmemBackend> {
         return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
-        remoteActionImpl(pe, ra);
+        publishSignal(pe, ra);
       }
       coop.sync();
     }
@@ -815,8 +820,7 @@ struct CommTraits<AclshmemBackend> {
       aclshmemGmStore32(counterWord(counterId), 0u);
     }
 
-    // Selected by the IR's SFINAE probe in preference to Atomic::fetchAdd,
-    // which this soc declares absent.
+    // Only the designated writer may update this (context, counter) slot.
     FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t counterId,
                                                    uint64_t delta) const {
       FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = counterWord(counterId);
@@ -1004,32 +1008,27 @@ struct CommTraits<AclshmemBackend> {
                                            size_t bytes, int pe, RA ra,
                                            LA la) const {
       putData(dst, src, bytes, pe);
-      remoteActionImpl(pe, ra);
-      localActionImpl(la);
+      applyPutActions(*this, pe, ra, la);
     }
 
     // Remote actions available at a peer: MTE copies and the ticket word
     // they carry. A remote counter increment would need an RMW, which this
     // soc does not provide, so it stays a hard failure.
-    FLAGCX_DEVICE_INLINE_FUNC void remoteActionImpl(int,
-                                                    flagcxDevNet_None) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, flagcxDevNet_None) const {
+    }
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int pe, flagcxDevNet_SignalInc ra) const {
+    publishSignal(int pe, flagcxDevNet_SignalInc ra) const {
       sendSignalTicket(pe, ra.signal, 1u);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int pe, flagcxDevNet_SignalAdd ra) const {
+    publishSignal(int pe, flagcxDevNet_SignalAdd ra) const {
       sendSignalTicket(pe, ra.signal, aclshmemCompletionValue(ra.value));
     }
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int, flagcxDevNet_CounterInc) const {
+    publishSignal(int, flagcxDevNet_CounterInc) const {
       FLAGCX_DEVICE_TRAP();
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC void
-    localActionImpl(flagcxDevNet_CounterInc c) const {
-      completeCounter(c.counter, 1u);
-    }
     template <typename LA>
     FLAGCX_DEVICE_INLINE_FUNC void localActionImpl(LA) const {}
   }; // struct Net

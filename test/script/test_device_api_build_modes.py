@@ -316,7 +316,7 @@ FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=0 COMPILE_KERNEL=0)
             if platform == "enflame":  # Device SDK coverage belongs to a later PR.
                 continue
             suites = ["device_api", "device_api_unified_ir"]
-            if platform in ("cuda", "ppu", "ascend"):
+            if platform in ("cuda", "ppu", "ascend", "hygon", "metax", "iluvatar", "mthreads"):
                 suites.append("device_api_traits")
             if platform == "hygon":
                 suites += ["device_api_shmem", "device_api_unified_ir_shmem"]
@@ -348,6 +348,10 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
             ("cuda", "nvidia", "device_api_traits_gpu_ci"),
             ("ppu", "ppu", "device_api_traits_run"),
             ("ascend", "ascend", "device_api_traits_run"),
+            ("hygon", "du", "device_api_traits_run"),
+            ("metax", "maca", "device_api_traits_run"),
+            ("iluvatar", "iluvatar", "device_api_traits_run"),
+            ("mthreads", "musa", "device_api_traits_run"),
         ):
             script = self.platform(platform, "FLAGCX_CI_ASCEND_SHMEM_READY=0")
             for fail in ("", "device_api_traits_build", target):

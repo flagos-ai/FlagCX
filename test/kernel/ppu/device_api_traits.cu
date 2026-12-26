@@ -625,6 +625,8 @@ static int checkCoopRejection(const char *name, bool reduce) {
   return 0;
 }
 
+#include "device_atomic_probe.h"
+
 int main(int argc, char **argv) {
   if (argc == 3 && (std::strcmp(argv[1], "--reject-broadcast") == 0 ||
                     std::strcmp(argv[1], "--reject-reduce") == 0))
@@ -660,6 +662,8 @@ int main(int argc, char **argv) {
   uint32_t *results = nullptr, *word32 = nullptr;
   uint64_t *word64 = nullptr;
   SDK_CHECK(hggcSetDevice(0));
+  if (!atomicProbe::check())
+    return 1;
   // The three-argument API uses the device's current pool. The four-argument
   // overload forwards to hggcMallocFromPoolAsync and requires an explicit pool.
   hggcStream_t allocationStream = nullptr;

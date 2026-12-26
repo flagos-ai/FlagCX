@@ -141,16 +141,22 @@ struct PlatformTraits<KunlunxinPlatform> {
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     FLAGCX_DEVICE_INLINE_FUNC static T load(FLAGCX_DEVICE_GLOBAL_PTR T *ptr,
-                                            flagcxDeviceMemoryOrder_t) {
+                                            flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Load, order))
+        __builtin_trap();
       T value = *(volatile FLAGCX_DEVICE_GLOBAL_PTR T *)ptr;
       FLAGCX_DEVICE_THREAD_FENCE();
       return value;
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    FLAGCX_DEVICE_INLINE_FUNC static void store(FLAGCX_DEVICE_GLOBAL_PTR T *ptr,
-                                                const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static void
+    store(FLAGCX_DEVICE_GLOBAL_PTR T *ptr, const T &value,
+          flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Store, order))
+        __builtin_trap();
       FLAGCX_DEVICE_THREAD_FENCE();
       *(volatile FLAGCX_DEVICE_GLOBAL_PTR T *)ptr = value;
     }

@@ -296,7 +296,7 @@ void testEmptyProxyTransfers() {
     ++f.fifo[flagcxFifoIdxCompleted];
     return trigger;
   };
-  uint64_t counter = 0;
+  uint64_t counter = 41;
   flagcxDevCommInternal dc{};
   dc.contextCount = 1;
   dc.signalCount = dc.counterCount = 2;
@@ -312,10 +312,11 @@ void testEmptyProxyTransfers() {
            postedSignal.signalOffset == 8 && postedSignal.value == value);
     assert(consume(next(), &dc, 0) == flagcxSuccess && !postedSignal.posted);
   }
-  assert(counter == 2);
+  assert(counter == 43);
   auto get = next();
   assert(get.getPrim() == flagcxDevicePrimGet && get.getSize() == 8);
   net.proxyFlush(coop, flagcxDeviceMemoryOrderRelaxed);
+  assert(counter == 43);
 }
 
 void testTransfersAndUnchangedPrimitives() {
@@ -785,9 +786,42 @@ void testProxyBarriers() {
   }
 }
 
+// Exercise the same logical slot through the Direct and FIFO completion
+// paths. Only the CPU proxy owns proxy[], including on 64-bit platforms.
+static void testMixedCompletions() {
+  Fixture f(2);
+  f.comm.contextCount = 2;
+  API::CompletionWord direct[] = {77, 77, 77, 9};
+  uint64_t proxy[] = {51, 51, 51, 4};
+  f.comm.directCounterBuffer = direct;
+  f.comm.counterBuffer = proxy;
+  API::Net net(f.comm, 3); // wraps to context 1
+  flagcxDevCommInternal dc{};
+  dc.counterCount = dc.contextCount = 2;
+  dc.counterBuffer = proxy;
+  assert(net.getCounterPtr(1) == direct + 3);
+  assert(!net.getCounterPtr(2) && !net.getCounterPtr(UINT32_MAX));
+  for (int i = 0; i < 7; ++i) {
+    applyPutActions(net, 0, flagcxDevNet_None{}, flagcxDevNet_CounterInc{1});
+    assert(net.enqueueFifoSignal(1, 1, 0, 1) == flagcxSuccess);
+    assert(consume(f.take(), &dc, 1) == flagcxSuccess);
+    assert(net.proxyReadCounter(1, API::completionBits,
+                                flagcxDeviceMemoryOrderAcquire) ==
+           uint64_t(13 + 2 * (i + 1)));
+  }
+  API::CoopThread coop{};
+  net.proxyFlush(coop, flagcxDeviceMemoryOrderRelaxed);
+  assert(direct[3] == 16 && proxy[3] == 11);
+  net.proxyResetCounter(1);
+  assert(!direct[3] && !proxy[3]);
+  for (int i = 0; i < 3; ++i)
+    assert(direct[i] == 77 && proxy[i] == 51);
+}
+
 int main() {
   static_assert(sizeof(flagcxDeviceTrigger) == 24,
                 "FIFO entry must stay 24 bytes");
+  testMixedCompletions();
   testWireAndContextIsolation();
   testEmptyProxyTransfers();
   testTransfersAndUnchangedPrimitives();

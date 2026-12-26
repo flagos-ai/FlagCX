@@ -116,13 +116,13 @@ struct Net {
   Comm _dc;
   // Model the transport at its call boundary, including the XSHMEM
   // sent-ticket lookup that aliases the final receive slot for PE -1.
-  void remoteActionImpl(int pe, flagcxDevNet_SignalInc) const {
+  void publishSignal(int pe, flagcxDevNet_SignalInc) const {
     ++posts; ++slots[_dc.nRanks + pe];
   }
-  void remoteActionImpl(int pe, flagcxDevNet_SignalAdd ra) const {
+  void publishSignal(int pe, flagcxDevNet_SignalAdd ra) const {
     ++posts; slots[_dc.nRanks + pe] += ra.value;
   }
-  template<class A> void signalImpl(int pe, A a) const { remoteActionImpl(pe,a); }
+  template<class A> void signalImpl(int pe, A a) const { publishSignal(pe,a); }
 """ + resolver + signal + r"""
   template<class A> void signal(Team t, int p, A a, flagcxCoopAny coop) const {
     signal(t,p,a,coop,0,flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);

@@ -366,6 +366,10 @@ if [[ "$SUITE" == device_api_traits ]]; then
       traits_dir="$PROJECT_ROOT/test/kernel/nvidia"
       traits_target=device_api_traits_gpu_ci
       ;;
+    hygon) traits_dir="$PROJECT_ROOT/test/kernel/du" ;;
+    metax) traits_dir="$PROJECT_ROOT/test/kernel/maca" ;;
+    iluvatar) traits_dir="$PROJECT_ROOT/test/kernel/iluvatar" ;;
+    mthreads) traits_dir="$PROJECT_ROOT/test/kernel/musa" ;;
     ascend|ppu) traits_dir="$PROJECT_ROOT/test/kernel/$platform_from_script" ;;
     *) echo "Unsupported traits platform: $platform_from_script" >&2; exit 2 ;;
   esac

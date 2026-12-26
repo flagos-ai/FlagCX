@@ -523,6 +523,67 @@ static flagcxResult_t preconnectFullMesh(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
+#if defined(USE_NVIDIA_ADAPTOR)
+// CUDA ordinals are process local. Resolve the PCI address in the issuing
+// process, then check the directed edge from the issuer to the allocation.
+static bool cudaSignalAtomicEdge(int source, const char *busId) {
+  int target = -1, supported = 0;
+  if (!busId[0] || cudaDeviceGetByPCIBusId(&target, busId) != cudaSuccess ||
+      target == source)
+    return false;
+  return cudaDeviceGetP2PAttribute(&supported,
+                                   cudaDevP2PAttrNativeAtomicSupported, source,
+                                   target) == cudaSuccess &&
+         supported;
+}
+
+static flagcxResult_t
+cudaSignalAtomicAgreement(flagcxComm_t comm, bool hostMapped, bool *allowed) {
+  // Only homogeneous communicators participate in this CUDA collective.
+  // Cross-node device signals already use Net for the entire communicator.
+  if (comm->nranks <= 1 || (!hostMapped && comm->nranks != comm->localRanks))
+    return flagcxSuccess;
+  if (comm->commType != flagcxCommunicatorHomo) {
+    *allowed = false;
+    return flagcxSuccess;
+  }
+
+  const int device = comm->deviceOrdinal;
+  bool supported = comm->deviceOrdinalValid;
+  if (hostMapped) {
+    int native = 0;
+    supported =
+        supported &&
+        cudaDeviceGetAttribute(&native, cudaDevAttrHostNativeAtomicSupported,
+                               device) == cudaSuccess &&
+        native;
+  } else {
+    struct Address {
+      char pci[32];
+    };
+    std::vector<Address> addresses(comm->nranks);
+    auto &mine = addresses[comm->rank];
+    if (!supported || cudaDeviceGetPCIBusId(mine.pci, sizeof(mine.pci),
+                                            device) != cudaSuccess)
+      mine.pci[0] = 0;
+    FLAGCXCHECK(bootstrapCollAllGather(comm->bootstrap, addresses.data(),
+                                       sizeof(Address)));
+    for (int rank = 0; rank < comm->nranks && supported; ++rank)
+      if (rank != comm->rank)
+        supported = cudaSignalAtomicEdge(device, addresses[rank].pci);
+  }
+  // One missing direction disqualifies the shared 64-bit signal plane on
+  // every rank. Keep IPC lifetime independent of the signal routing decision.
+  flagcxResult_t common = flagcxSuccess;
+  FLAGCXCHECK(flagcxConvergeBootstrapStatus(
+      comm, supported ? flagcxSuccess : flagcxNotSupported, &common));
+  if (common != flagcxSuccess && common != flagcxNotSupported)
+    return common;
+  *allowed = common == flagcxSuccess;
+  return flagcxSuccess;
+}
+#endif
+
 // ==========================================================================
 // DevComm Create — full default backend implementation
 // ==========================================================================
@@ -753,26 +814,19 @@ defaultDevApiCommCreate(flagcxComm_t comm,
           return res;
       }
       INFO(FLAGCX_INIT, "defaultDevApiCommCreate: counterBuffer OK");
-      if (sizeof(DefaultCompletionWord) == sizeof(uint32_t)) {
-        size_t directCntSize = (size_t)devComm->counterCount * bufCtxCount *
-                               sizeof(DefaultCompletionWord);
-        res = deviceAdaptor->deviceMalloc(&devComm->completionCounterBuffer,
-                                          directCntSize, flagcxMemDevice, NULL);
-        if (res != flagcxSuccess) {
-          WARN("defaultDevApiCommCreate: 32-bit completion counter allocation "
-               "failed (%d)",
-               res);
-          return res;
-        }
-        res = deviceAdaptor->deviceMemset(devComm->completionCounterBuffer, 0,
-                                          directCntSize, flagcxMemDevice, NULL);
-        if (res != flagcxSuccess)
-          return res;
-      } else {
-        devComm->completionCounterBuffer = hostMappedSignals
-                                               ? devComm->counterDeviceBuffer
-                                               : devComm->counterBuffer;
-      }
+      // The CPU proxy can complete a Net request while a GPU completes a
+      // Direct request to the same logical slot. Keep the physical writers
+      // disjoint even on platforms with 64-bit device RMW.
+      const size_t directCntSize = size_t(devComm->counterCount) * bufCtxCount *
+                                   sizeof(DefaultCompletionWord);
+      res = deviceAdaptor->deviceMalloc(&devComm->completionCounterBuffer,
+                                        directCntSize, flagcxMemDevice, NULL);
+      if (res != flagcxSuccess)
+        return res;
+      res = deviceAdaptor->deviceMemset(devComm->completionCounterBuffer, 0,
+                                        directCntSize, flagcxMemDevice, NULL);
+      if (res != flagcxSuccess)
+        return res;
     }
 
     // Select the DevComm's one Net backend before preparing Proxy-only MRs.
@@ -939,6 +993,18 @@ defaultDevApiCommCreate(flagcxComm_t comm,
             ? (!forceOneSidedNet && devComm->signalDevPeerPtrsRaw != nullptr)
             : (devComm->nInterPeers == 0 && devComm->signalIpcSlot >= 0);
   }
+
+#if defined(USE_NVIDIA_ADAPTOR)
+  if (devComm->signalBuffer && !forceOneSidedNet) {
+    bool allowed = true;
+    FLAGCXCHECK(cudaSignalAtomicAgreement(comm, hostMappedSignals, &allowed));
+    if (!allowed) {
+      INFO(FLAGCX_INIT, "defaultDevApiCommCreate: no native atomic agreement, "
+                        "using Net signals");
+      devComm->useP2pSignals = 0;
+    }
+  }
+#endif
 
   if (devComm->signalBuffer && !devComm->netUseGda &&
       (devComm->nInterPeers > 0 || !devComm->useP2pSignals ||
@@ -1182,15 +1248,11 @@ static flagcxResult_t defaultDevApiCommDestroy(flagcxComm_t comm,
       return result;
     devComm->counterBuffer = nullptr;
   }
-  if (sizeof(DefaultCompletionWord) == sizeof(uint32_t)) {
-    if (devComm->completionCounterBuffer) {
-      flagcxResult_t result = flagcxCommReleaseBuffer(
-          comm, devComm->completionCounterBuffer, flagcxInternalBufferDevice);
-      if (result != flagcxSuccess)
-        return result;
-      devComm->completionCounterBuffer = nullptr;
-    }
-  } else {
+  if (devComm->completionCounterBuffer) {
+    flagcxResult_t result = flagcxCommReleaseBuffer(
+        comm, devComm->completionCounterBuffer, flagcxInternalBufferDevice);
+    if (result != flagcxSuccess)
+      return result;
     devComm->completionCounterBuffer = nullptr;
   }
   devComm->putValueStagingBuffer = nullptr;

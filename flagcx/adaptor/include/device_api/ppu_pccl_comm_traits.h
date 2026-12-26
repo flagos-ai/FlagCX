@@ -351,6 +351,8 @@ struct CommTraits<PpuPcclBackend> {
 
   // ---- Net: wraps pcclGin for one-sided operations ----
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::Vendor,
+                                     CompletionMechanism::Vendor, false>;
     Comm _dc;
     pcclGin _gin;
     int _contextId;

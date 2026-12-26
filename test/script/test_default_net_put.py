@@ -399,7 +399,9 @@ int main() {
   uint64_t *signals[] = {nullptr, nullptr, &signal, nullptr};
   c.signalCount = dc._signalCount = c.counterCount = dc._counterCount = 1;
   c.signalPeerPtrs = signals; c.useP2pSignals = 1;
-  c.signalBuffer = &signal; c.counterBuffer = &counter;
+  uint64_t proxyCounter = 0;
+  c.signalBuffer = &signal; c.counterBuffer = &proxyCounter;
+  c.directCounterBuffer = &counter;
   c.contextCount = dc._contextCount = 1;
   flagcxDevNet net(dc, 0);
   flagcxDevMem mem{};
@@ -456,7 +458,17 @@ int main() {
   flagcxDevPut_RSigInc_LCtrInc(PUT,1,0);
   signals[2] = nullptr;
   flagcxDevPut_RSigInc(PUT,0);
+  // An IPC mapping alone is insufficient. A misaligned word or a failed
+  // atomic agreement must reject before copying when no Net route exists.
+  signals[2] = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&signal) + 1);
+  flagcxDevPut_RSigInc(PUT,0);
   signals[2] = &signal;
+  net._dc.useP2pSignals = 0;
+  flagcxDevPut_RSigInc(PUT,0);
+  net._dc.useP2pSignals = 1;
+  c.directCounterBuffer = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&counter) + 1);
+  flagcxDevPut_LCtrInc(PUT,0);
+  c.directCounterBuffer = &counter;
   assert(dst == 42 && copies == 2 && !counter && !signal);
   flagcxDevPut_RSigInc(PUT,0);
   flagcxDevPut_RSigAdd(PUT,0,3);

@@ -17,7 +17,11 @@ kernelDevBarrierS(const void FLAGCX_IR_GLOBAL_PTR *commPtr, int *results,
   const int contexts = comm->getContextCount();
   const uint32_t index = selected < 0 ? FLAGCX_BLOCK_IDX_X : selected;
   const flagcxDevContext_t context = contexts > 0 ? index % contexts : 0;
+  // Keep the checks in their respective branches. Hoisting them above the
+  // split leaves CoreX 5.0.1 unable to annotate the inlined IR control flow.
   if (split) {
+    if (team != FLAGCX_TEAM_INTRA)
+      return;
     flagcxDevBarrierArrive(commPtr, team, index, context, FLAGCX_COOP_BLOCK,
                            flagcxDeviceMemoryOrderRelease,
                            flagcxDeviceScopeSystem);
@@ -25,6 +29,8 @@ kernelDevBarrierS(const void FLAGCX_IR_GLOBAL_PTR *commPtr, int *results,
                          flagcxDeviceMemoryOrderAcquire,
                          flagcxDeviceScopeSystem);
   } else {
+    if (!flagcxValidTeamKind(team))
+      return;
     flagcxDevBarrierSync(commPtr, team, index, context, FLAGCX_COOP_BLOCK,
                          flagcxDeviceMemoryOrderAcqRel,
                          flagcxDeviceScopeSystem);
@@ -37,7 +43,9 @@ static flagcxResult_t launchBarrierS(const void FLAGCX_IR_GLOBAL_PTR *comm,
                                      int *results, flagcxDevTeamKind_t team,
                                      bool split, int selected,
                                      flagcxStream_t stream) {
-  if (!comm)
+  if (!comm || (split && team != FLAGCX_TEAM_INTRA) ||
+      (team != FLAGCX_TEAM_INTRA && team != FLAGCX_TEAM_INTER &&
+       team != FLAGCX_TEAM_WORLD))
     return flagcxInvalidArgument;
 #if defined(USE_ENFLAME_ADAPTOR)
   if (selected < 0)

@@ -716,6 +716,58 @@ int main() {
 """
         self.compile_run(program)
 
+    def test_signal_atomic_agreement_uses_physical_devices(self):
+        source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
+        self.compile_run(r"""
+#include <cassert>
+#include <cstdio>
+#include <vector>
+enum flagcxResult_t {flagcxSuccess, flagcxNotSupported, flagcxSystemError};
+#define FLAGCXCHECK(expr) do { auto rc = (expr); if (rc != flagcxSuccess) return rc; } while (0)
+struct Comm { int rank, nranks, localRanks, commType, deviceOrdinal; bool deviceOrdinalValid; void *bootstrap; };
+using flagcxComm_t = Comm *;
+enum {flagcxCommunicatorHomo, cudaSuccess=0, cudaDevP2PAttrNativeAtomicSupported,
+      cudaDevAttrHostNativeAtomicSupported};
+int native = 1, reverse = 1, host = 0, queries = 0;
+int cudaDeviceGetPCIBusId(char *pci, int, int dev) {
+  assert(dev == 5); pci[0] = 'a'; return cudaSuccess;
+}
+int cudaDeviceGetByPCIBusId(int *dev, const char *pci) {
+  assert(pci[0] == 'b'); *dev = 3; return cudaSuccess;
+}
+int cudaDeviceGetP2PAttribute(int *out, int kind, int src, int dst) {
+  assert(kind == cudaDevP2PAttrNativeAtomicSupported && src == 5 && dst == 3);
+  ++queries; *out = native; return cudaSuccess;
+}
+int cudaDeviceGetAttribute(int *out, int kind, int dev) {
+  assert(kind == cudaDevAttrHostNativeAtomicSupported && dev == 5);
+  *out = host; return cudaSuccess;
+}
+flagcxResult_t bootstrapCollAllGather(void *, void *all, size_t stride) {
+  auto *p = static_cast<char *>(all); assert(p[stride] == 'a');
+  p[0] = 'b'; return flagcxSuccess;
+}
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local, flagcxResult_t *common) {
+  *common = reverse ? local : flagcxNotSupported; return flagcxSuccess;
+}
+""" + function(source, "cudaSignalAtomicEdge") + "\n" +
+                         function(source, "cudaSignalAtomicAgreement") + r"""
+int main() {
+  Comm comm{1, 2, 2, flagcxCommunicatorHomo, 5, true, nullptr};
+  bool allowed;
+  for (native = 0; native <= 1; ++native)
+    for (reverse = 0; reverse <= 1; ++reverse) {
+      assert(cudaSignalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess);
+      assert(allowed == bool(native && reverse));
+    }
+  assert(queries == 4);
+  assert(cudaSignalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
+  host = 1;
+  assert(cudaSignalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && allowed);
+  assert(queries == 4);
+}
+""")
+
     def test_unified_net_forwarding_preserves_context_coop_and_flush_guards(self):
         source = (ROOT / "bindings/ir/flagcx_device_unified_ir_impl.h").read_text()
         backend = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
@@ -772,7 +824,8 @@ struct Base {
 """ + copy_ready + r"""
   }
 };
-struct flagcxDevComm { Base _commBase; bool hasNet; };
+struct flagcxDevComm { Base _commBase; bool hasNet; int _contextCount, _counterCount, _signalCount; };
+void flagcxRejectDeviceOperation() {}
 bool flagcxDevCommHasNetContexts(const flagcxDevComm &comm) { return comm.hasNet; }
 namespace DeviceAPI { namespace Intrin {
 void threadfenceSystem() { ++fences; }
@@ -830,6 +883,9 @@ int main() {
 #endif
   assert(publishReadiness(&hostComm, &host) == flagcxSuccess);
   flagcxDevComm comm = {}; comm.hasNet = true;
+  comm._contextCount = 2; comm._counterCount = 11; comm._signalCount = 10;
+  flagcxDevWaitCounter(&comm, 11, 0, 32, 1, 1, 2);
+  assert(!flagcxDevReadSignal(&comm, 10, 64, 1, 2) && !calls);
   Base::populateFromInternal(comm._commBase, host);
   assert(comm._commBase.isOneSidedTransportReady());
   const uint64_t least = UINT64_C(0x123456789abcdef0);
@@ -885,7 +941,8 @@ int main() {
         for local, transport, gda in ((0, 1, 1), (1, 1, 1), (1, 0, 1),
                                       (0, 1, 0), (1, 1, 0)):
             with self.subTest(local_descriptor=local, net_transport=transport, gda=gda):
-                self.compile_run(harness + macros + bodies + main, flags=(
+                self.compile_run(harness + macros + "static bool " +
+                                 function(source, "flagcxValidCompletionSlot") + bodies + main, flags=(
                     f"-DFLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR={local}",
                     f"-DFLAGCX_DEVICE_HAS_NET_TRANSPORT={transport}",
                 ) + (f"-DTEST_GDA_BINDING={gda}",))

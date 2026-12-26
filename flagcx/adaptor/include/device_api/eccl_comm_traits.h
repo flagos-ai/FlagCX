@@ -444,6 +444,8 @@ struct CommTraits<EcclBackend> {
   // (ginSignalCount / ginCounterCount / ginContextCount / ... in
   // ecclDevCommRequirements_t), otherwise the handles loaded here are null.
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::Vendor,
+                                     CompletionMechanism::Vendor, false>;
     Comm _dc;
     ecclGin _gin;
     int _contextId;

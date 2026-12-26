@@ -159,6 +159,20 @@ flush-completion-test:
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
 
+.PHONY: atomic-contract-test
+atomic-contract-test: test_atomic_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) $< -o $(BINDIR)/test_atomic_contract
+	@$(BINDIR)/test_atomic_contract
+	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
+	for n in 1 2 3 4 5 6 7; do \
+	  if $(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+	      -DNEGATIVE_ATOMIC=$$n -fsyntax-only $< > "$$log" 2>&1; then \
+	    echo "unexpected success for negative atomic case $$n"; exit 1; \
+	  fi; \
+	  grep -Fq 'unsupported device atomic operation' "$$log" || { cat "$$log"; exit 1; }; \
+	done
+
 .PHONY: barrier-contract-test
 barrier-contract-test: test_barrier_contract.cpp
 	@mkdir -p $(BINDIR)
@@ -348,7 +362,7 @@ ifeq ($(KERNEL_PLATFORM),ppu)
 $(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
 endif
 
-unit: unit-build fifo-completion-test barrier-contract-test
+unit: unit-build fifo-completion-test barrier-contract-test atomic-contract-test
 
 unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
       $(SIGNAL_LAYOUT_ASCEND_TARGET)

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <mcr/mc_runtime.h>
 
+#include "atomic_ops.h"
+
 struct MetaxPlatform {};
 
 template <>
@@ -236,23 +238,27 @@ struct PlatformTraits<MetaxPlatform> {
 
   public:
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr, flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Load, Scope>(order);
       T value = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
       fence<Scope>();
       return value;
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC void store(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC void
+    store(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Store, Scope>(order);
       fence<Scope>();
       __atomic_store_n(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchAdd(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchAdd, Scope>(order);
       fence<Scope>();
       T previous = __atomic_fetch_add(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -260,8 +266,9 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchOr(T *ptr, const T &value,
-                                               flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchOr(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchOr, Scope>(order);
       fence<Scope>();
       T previous = __atomic_fetch_or(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -269,8 +276,9 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T fetchAnd(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    fetchAnd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::FetchAnd, Scope>(order);
       fence<Scope>();
       T previous = __atomic_fetch_and(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -278,8 +286,9 @@ struct PlatformTraits<MetaxPlatform> {
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T exchange(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    static FLAGCX_DEVICE_INLINE_FUNC T
+    exchange(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Exchange, Scope>(order);
       fence<Scope>();
       T previous = __atomic_exchange_n(ptr, value, __ATOMIC_SEQ_CST);
       fence<Scope>();
@@ -289,13 +298,16 @@ struct PlatformTraits<MetaxPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     static FLAGCX_DEVICE_INLINE_FUNC T
     fetchSub(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      return fetchAdd<T, Scope>(ptr, T{} - value, order);
+      flagcxAtomic::check<AtomicOp::FetchSub, Scope>(order);
+      return fetchAdd<T, Scope>(ptr, flagcxAtomic::additiveInverse(value),
+                                order);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     static FLAGCX_DEVICE_INLINE_FUNC bool
     compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t) {
+                    flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::CompareExchange, Scope>(order);
       fence<Scope>();
       bool success = __atomic_compare_exchange_n(
           ptr, &expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);

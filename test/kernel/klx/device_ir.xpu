@@ -40,6 +40,15 @@
 #include "device_ir.h"
 #include "device_signal_test_layout.h"
 
+static_assert(!flagcxAtomic::Capabilities<KunlunxinPlatform>::supports(
+                  AtomicOp::FetchAdd, 8, flagcxDeviceScopeSystem),
+              "no C2C RMW");
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+static_assert(DeviceAPI::Net::Completion::counter ==
+                  CompletionMechanism::SingleWriter,
+              "XSHMEM counters require exclusive slot ownership");
+#endif
+
 // The suites check result[0..3], one slot per CTA, so the grid width is part of
 // the contract. It must also stay constant for every launch on one DevComm:
 // the xshmem grid barrier keeps a per-cluster generation counter in the

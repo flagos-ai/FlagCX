@@ -167,6 +167,73 @@ struct flagcxDevNet_CounterInc {
   flagcxDevCounter_t counter;
 };
 
+// Counts here are user slots, excluding any transport-private storage.
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool validPutAction(int, int, int,
+                                                          flagcxDevNet_None) {
+  return true;
+}
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+validPutAction(int, int counters, int, flagcxDevNet_CounterInc action) {
+  return counters > 0 && action.counter < unsigned(counters);
+}
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+validPutAction(int signals, int, int, flagcxDevNet_SignalInc action) {
+  return signals > 0 && action.signal < unsigned(signals);
+}
+static FLAGCX_HOST_DEVICE_INLINE_FUNC bool
+validPutAction(int signals, int counters, int bits,
+               flagcxDevNet_SignalAdd action) {
+  return validPutAction(signals, counters, bits,
+                        flagcxDevNet_SignalInc{action.signal}) &&
+         (bits > 32 || action.value <= UINT32_MAX);
+}
+
+// A mechanism describes one action, independently of the agent (e.g. CPU
+// proxy) that executes it. SingleWriter requires exclusive ownership of the
+// physical slot across all concurrent groups, including groups on one rank.
+enum class CompletionMechanism { Atomic, SingleWriter, Vendor };
+
+template <CompletionMechanism Signal, CompletionMechanism Counter,
+          bool DirectCounter>
+struct PutCompletion {
+  static constexpr CompletionMechanism signal = Signal;
+  static constexpr CompletionMechanism counter = Counter;
+  static constexpr bool directCounter = DirectCounter;
+};
+
+// Called once at the backend's publication point, after the required
+// collective/quiet. Fused actions are passed as None, which never references
+// the corresponding primitive. Never retry the transfer from here.
+struct flagcxPutActions {
+  template <class B>
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC void publish(const B &, int,
+                                                     flagcxDevNet_None) {}
+  template <class B, class RA>
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC void publish(const B &b, int peer,
+                                                     RA ra) {
+    b.publishSignal(peer, ra);
+  }
+  template <class B>
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC void complete(const B &,
+                                                      flagcxDevNet_None) {}
+  template <class B>
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC void
+  complete(const B &b, flagcxDevNet_CounterInc la) {
+    b.completeCounter(la.counter, uint64_t{1});
+  }
+  template <class B, class LA>
+  static FLAGCX_HOST_DEVICE_INLINE_FUNC void complete(const B &b, LA la) {
+    b.localActionImpl(la);
+  }
+};
+
+template <class B, class RA, class LA>
+FLAGCX_HOST_DEVICE_INLINE_FUNC void applyPutActions(const B &backend, int peer,
+                                                    RA ra, LA la) {
+  flagcxPutActions::publish(backend, peer, ra);
+  flagcxPutActions::complete(backend, la);
+}
+
 // Shared memory descriptor for NIC descriptor optimization.
 // Uses void* on all paths; vendor Net casts to native type in toNccl().
 struct flagcxDescriptorSmem {

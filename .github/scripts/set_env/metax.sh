@@ -66,7 +66,7 @@ flagcx_ci_configure_suite() {
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
       FLAGCX_CI_TEST_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
       ;;
-    device_api|device_api_unified_ir)
+    device_api|device_api_unified_ir|device_api_traits)
       FLAGCX_CI_DEVICE_API_BACKEND=default
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
