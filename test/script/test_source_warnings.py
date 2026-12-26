@@ -757,6 +757,91 @@ int main() {
                         f"-DEXPECT_TRANSPORT={enabled}",
                         "-D" + (mode if enabled else "FLAGCX_COMM_TRAITS_DEFAULT")))
 
+    def test_local_buffer_failures_converge_before_signal_setup(self):
+        backend = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
+        layout = (ROOT / "flagcx/core/include/kernel_proxy_completion.h").read_text()
+        program = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#define WARN(...) ((void)0)
+constexpr int FLAGCX_DEVICE_CTA_COUNT = 1;
+constexpr unsigned flagcxDeviceTriggerCompletionCapacity = 64;
+enum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxNotSupported,
+                      flagcxSystemError, flagcxRemoteError };
+enum { flagcxMemDevice, flagcxMemHost };
+struct Comm { int nranks; };
+using flagcxComm_t = Comm *;
+struct Device {
+  int counterCount, signalCount, nTeamRanks;
+  uint64_t *epochBuffer, *counterBuffer, *counterDeviceBuffer;
+  void *completionCounterBuffer;
+};
+using flagcxDevComm_t = Device *;
+struct flagcxDevCommRequirements { int interSignalCount, interBarrierCount, interCounterCount; };
+struct Adaptor {
+  int step, fault;
+  uint64_t buffers[3][4];
+  flagcxResult_t deviceMalloc(void **ptr, size_t bytes, int, void *) {
+    assert(bytes <= sizeof(buffers[0]));
+    if (++step == fault) return flagcxSystemError;
+    *ptr = buffers[step == 1 ? 0 : step == 3 ? 1 : 2];
+    return flagcxSuccess;
+  }
+  flagcxResult_t deviceMemset(void *ptr, int, size_t bytes, int, void *) {
+    assert(ptr && bytes <= sizeof(buffers[0]));
+    return ++step == fault ? flagcxSystemError : flagcxSuccess;
+  }
+  flagcxResult_t (*hostGetDevicePointer)(void **, void *);
+} adaptor, *deviceAdaptor = &adaptor;
+int votes;
+flagcxResult_t localResult, peerResult, bootstrapResult;
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *comm, flagcxResult_t local,
+                                              flagcxResult_t *common) {
+  assert(comm->nranks == 2);
+  ++votes;
+  localResult = local;
+  *common = local == flagcxSuccess ? peerResult : local;
+  return bootstrapResult;
+}
+""" + function(layout, "flagcxKernelCompletionBytes") + function(
+            layout, "flagcxKernelCompletionLayout") + function(backend, "setupLocalBuffers") + r"""
+int main() {
+  Comm comm{2};
+  flagcxDevCommRequirements reqs{1,0,2};
+  auto create = [&](int fault, bool mapped = false) {
+    Device dc{};
+    size_t bytes = 0;
+    votes = adaptor.step = 0;
+    adaptor.fault = fault;
+    return setupLocalBuffers(&comm, &dc, &reqs, 2, mapped, &bytes);
+  };
+  // Fail either rank at each epoch / proxy / device allocation or clear.
+  for (int fault = 1; fault <= 5; ++fault) {
+    peerResult = flagcxSuccess;
+    assert(create(fault) == flagcxSystemError);
+    assert(votes == 1 && localResult == flagcxSystemError && adaptor.step == fault);
+    peerResult = flagcxSystemError;
+    assert(create(0) == flagcxSystemError);
+    assert(votes == 1 && localResult == flagcxSuccess && adaptor.step == 5);
+  }
+  peerResult = flagcxSuccess;
+  assert(create(0, true) == flagcxNotSupported && votes == 1);
+  assert(create(0) == flagcxSuccess && votes == 1);
+  reqs.interCounterCount = 0;
+  peerResult = flagcxSystemError;
+  assert(create(0) == flagcxSystemError && votes == 1 && adaptor.step == 2);
+  bootstrapResult = flagcxRemoteError;
+  assert(create(1) == flagcxRemoteError && votes == 1);
+  comm.nranks = 1;
+  assert(create(0) == flagcxSuccess && votes == 0);
+}
+"""
+        for word in ("uint32_t", "uint64_t"):
+            with self.subTest(word=word):
+                self.compile_run(program, flags=(f"-DDefaultCompletionWord={word}",))
+
     def test_signal_atomic_agreement_uses_physical_devices(self):
         api = ROOT / "flagcx/adaptor/device_api"
         source = (api / "default_dev_api_backend.cc").read_text()
