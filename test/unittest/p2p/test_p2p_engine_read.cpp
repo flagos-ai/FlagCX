@@ -2,7 +2,7 @@
 // These mirror the UCCL test flow: remote metadata exchange, connect/accept,
 // remote descriptor handoff, initiator-side read, and async completion polling.
 //
-// The data-plane coverage includes GPU and pinned-host registrations. GPU
+// The data-plane coverage includes GPU and host registrations. GPU
 // tests use pinned host staging buffers to initialize device data and verify
 // the final contents after the read completes.
 
@@ -18,6 +18,7 @@
 #include <strings.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -75,6 +76,14 @@ public:
 
   ScopedAllocation(const ScopedAllocation &) = delete;
   ScopedAllocation &operator=(const ScopedAllocation &) = delete;
+
+  void allocPageAlignedHost(size_t bytes) {
+    reset();
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(pageSize, 0);
+    ASSERT_EQ(posix_memalign(&ptr, static_cast<size_t>(pageSize), bytes), 0);
+    allocKind = AllocKind::PageAlignedHost;
+  }
 
   flagcxResult_t allocDevice(flagcxDeviceHandle_t devHandleArg, size_t sizeArg,
                              flagcxMemType_t memTypeArg,
@@ -139,7 +148,9 @@ public:
       devHandle->setDevice(deviceIdx);
     }
 
-    if (allocKind == AllocKind::FlagcxMemAlloc) {
+    if (allocKind == AllocKind::PageAlignedHost) {
+      std::free(ptr);
+    } else if (allocKind == AllocKind::FlagcxMemAlloc) {
       flagcxMemFree(ptr);
     } else if (allocKind == AllocKind::DeviceMalloc && devHandle != nullptr) {
       devHandle->deviceFree(ptr, memType, stream);
@@ -156,6 +167,7 @@ public:
 private:
   enum class AllocKind {
     None,
+    PageAlignedHost,
     DeviceMalloc,
     FlagcxMemAlloc,
   };
@@ -427,6 +439,16 @@ protected:
     ASSERT_NE(buffer->get(), nullptr);
   }
 
+  void allocHostMrBuffer(ScopedAllocation *buffer, size_t bytes, int deviceIdx,
+                         flagcxStream_t stream) {
+    // Ascend CI's mlx5 rejects aclrtMallocHost pages. Let the HCA register
+    // ordinary host pages while keeping CANN staging buffers pinned.
+    if (usesCannAdaptor())
+      buffer->allocPageAlignedHost(bytes);
+    else
+      allocHostBuffer(buffer, bytes, deviceIdx, stream);
+  }
+
   void copyHostToDevice(int deviceIdx, flagcxStream_t stream, void *devicePtr,
                         void *hostPtr, size_t bytes) {
     ASSERT_NE(devHandle, nullptr);
@@ -689,9 +711,6 @@ TEST_F(FlagcxP2pEngineReadTest, TwoIndependent2KiBReadsCover4KiBBuffer) {
 }
 
 TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata());
 
   // A live connection must still register new buffers and refresh its peer
@@ -702,8 +721,10 @@ TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
   constexpr size_t kBytes = 4096;
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
   for (size_t i = 0; i < kBytes; ++i) {
     remoteSource.as<uint8_t>()[i] =
         static_cast<uint8_t>((i * 17 + i / 113 + 3) & 0xff);
@@ -763,12 +784,10 @@ TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
 
 TEST_F(FlagcxP2pEngineReadTest,
        ReadsHostBufferRegisteredAfterNonemptyMetadataHandshake) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation advertisedRemote;
-  allocHostBuffer(&advertisedRemote, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&advertisedRemote, kBytes,
+                                            kClientGpuIdx, clientStream));
   FlagcxP2pMr advertisedMr = 0;
   ScopedMr advertisedMrGuard;
   ASSERT_EQ(
@@ -782,8 +801,10 @@ TEST_F(FlagcxP2pEngineReadTest,
 
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
   for (size_t i = 0; i < kBytes; ++i) {
     remoteSource.as<uint8_t>()[i] = static_cast<uint8_t>((i * 31 + 11) & 0xff);
     localDestination.as<uint8_t>()[i] = 0;
@@ -872,15 +893,14 @@ TEST_F(FlagcxP2pEngineReadTest, RejectsOutOfBoundsReadBeforeSubmission) {
 }
 
 TEST_F(FlagcxP2pEngineReadTest, WriteVectorPublishesIdAfterReadingInputs) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata(true));
 
   constexpr size_t kBytes = 4096;
   ScopedAllocation src, dst;
-  allocHostBuffer(&src, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&dst, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&src, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&dst, kBytes, kClientGpuIdx, clientStream));
   FlagcxP2pMr localMr = 0, remoteMr = 0;
   ScopedMr localGuard, remoteGuard;
   ASSERT_EQ(flagcxP2pEngineReg(serverEngine,
@@ -938,18 +958,18 @@ TEST_F(FlagcxP2pEngineReadTest, WriteVectorPublishesIdAfterReadingInputs) {
 #ifdef USE_SHARED_P2P_ENGINE
 TEST_F(FlagcxP2pEngineReadTest,
        SameProcessCopyValidatesBothRangesAndLocalMrIdentity) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata(true));
 
   constexpr size_t kBytes = 4096;
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
   ScopedAllocation unrelatedLocal;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&unrelatedLocal, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&unrelatedLocal, kBytes, kServerGpuIdx, serverStream));
 
   FlagcxP2pMr remoteMr = 0;
   FlagcxP2pMr localMr = 0;
@@ -1031,7 +1051,8 @@ TEST_F(FlagcxP2pEngineReadTest,
   FlagcxP2pEngine *thirdEngine = flagcxP2pEngineCreate();
   ASSERT_NE(thirdEngine, nullptr);
   ScopedAllocation thirdBuffer;
-  allocHostBuffer(&thirdBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&thirdBuffer, kBytes, kClientGpuIdx, clientStream));
   FlagcxP2pMr thirdMr = 0;
   ASSERT_EQ(flagcxP2pEngineReg(thirdEngine,
                                reinterpret_cast<uintptr_t>(thirdBuffer.get()),
@@ -1053,14 +1074,13 @@ TEST_F(FlagcxP2pEngineReadTest,
 
 TEST_F(FlagcxP2pEngineReadTest,
        DescriptorExchangePublishesOnlyConnectionEngineRegistrations) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation serverBuffer;
   ScopedAllocation clientBuffer;
-  allocHostBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream));
 
   FlagcxP2pMr serverMr = 0;
   FlagcxP2pMr clientMr = 0;
@@ -1100,14 +1120,13 @@ TEST_F(FlagcxP2pEngineReadTest,
 
 TEST_F(FlagcxP2pEngineReadTest,
        DestroyingOneEnginePreservesOtherRegistrationsAndDuplicateRefs) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation serverBuffer;
   ScopedAllocation clientBuffer;
-  allocHostBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream));
 
   FlagcxP2pMr serverMr = 0;
   FlagcxP2pMr clientMr = 0;
