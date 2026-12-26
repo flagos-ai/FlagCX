@@ -37,6 +37,8 @@ $(MPI_TARGET): $(MPI_OBJS)
 	@mkdir -p $(BINDIR)
 	@$(CXX) $^ -o $@ $(FLAGCX_LINK) $(MPI_LINK) -lpthread
 
+$(OBJDIR)/test_p2p_engine_read.o $(OBJDIR)/test_p2p_engine_rpc.o: p2p_engine_fixture.h
+
 $(OBJDIR)/test_%.o: test_%.cpp
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"

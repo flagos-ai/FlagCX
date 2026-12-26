@@ -10,19 +10,14 @@
 #include <future>
 #include <memory>
 #include <string>
-#include <strings.h>
 #include <thread>
 
 #include <gtest/gtest.h>
 
-#include "adaptor.h"
 #include "bootstrap.h"
 #include "flagcx.h"
-#include "flagcx_net_adaptor.h"
-#include "flagcx_p2p.h"
 #include "p2p_control.h"
-
-extern struct flagcxNetAdaptor flagcxNetIb;
+#include "p2p_engine_fixture.h"
 
 namespace {
 
@@ -68,51 +63,29 @@ bool parseMetadata(const char *raw, ParsedMetadata *out) {
 // Fixture: Sets up two engines (server + client)
 // ============================================================================
 
-class P2pEngineRpcTest : public ::testing::Test {
+class P2pEngineRpcTest : public P2pEngineFixture {
 protected:
-  void SetUp() override {
-    if (!hasEngineDevices())
-      GTEST_SKIP() << "No selected transport devices available for P2P RPC";
+  void setUpEngines(int count) override {
+    // Shared IBRC also supports host-only RPC. Legacy and BAREX need a GPU.
+#ifdef USE_SHARED_P2P_ENGINE
+    const bool supportsHostOnly = !p2pTestUsesBarex();
+#else
+    constexpr bool supportsHostOnly = false;
+#endif
+    if (count == 0 && !supportsHostOnly)
+      GTEST_SKIP() << "Selected P2P engine requires a visible accelerator";
 
-    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
-    ASSERT_NE(devHandle, nullptr);
-    int count = 0;
-    ASSERT_EQ(devHandle->getDeviceCount(&count), flagcxSuccess);
-    ASSERT_GE(count, 0);
-    if (count == 0)
-      GTEST_SKIP() << "No visible accelerator for P2P RPC";
-
-    // RPC needs only one device. CANN requires an explicit selection before
-    // the Engine can query the current device on this thread.
-    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    // CANN requires device selection before each Engine queries its device.
+    if (count > 0) {
+      ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    }
     serverEngine = flagcxP2pEngineCreate();
     ASSERT_NE(serverEngine, nullptr);
-    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    if (count > 0) {
+      ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    }
     clientEngine = flagcxP2pEngineCreate();
     ASSERT_NE(clientEngine, nullptr);
-  }
-
-  void TearDown() override {
-    if (serverConn) {
-      flagcxP2pEngineConnDestroy(serverConn);
-      serverConn = nullptr;
-    }
-    if (clientConn) {
-      flagcxP2pEngineConnDestroy(clientConn);
-      clientConn = nullptr;
-    }
-    if (serverEngine) {
-      flagcxP2pEngineDestroy(serverEngine);
-      serverEngine = nullptr;
-    }
-    if (clientEngine) {
-      flagcxP2pEngineDestroy(clientEngine);
-      clientEngine = nullptr;
-    }
-    if (devHandle) {
-      EXPECT_EQ(flagcxDeviceHandleFree(devHandle), flagcxSuccess);
-      devHandle = nullptr;
-    }
   }
 
   // Helper: connect client to server via bootstrap port
@@ -177,26 +150,8 @@ protected:
     return ::testing::AssertionSuccess();
   }
 
-  flagcxDeviceHandle_t devHandle = nullptr;
-  FlagcxP2pEngine *serverEngine = nullptr;
-  FlagcxP2pEngine *clientEngine = nullptr;
-  FlagcxP2pConn *serverConn = nullptr;
-  FlagcxP2pConn *clientConn = nullptr;
   std::string acceptedIp;
   int acceptedRemoteGpuIdx = -1;
-
-  static bool hasEngineDevices() {
-    struct flagcxNetAdaptor *adaptor = &flagcxNetIb;
-#ifdef USE_ACCL_BAREX
-    const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-    if (transport != nullptr && (strcasecmp(transport, "accl") == 0 ||
-                                 strcasecmp(transport, "barex") == 0))
-      adaptor = getNetAdaptor(RDMA);
-#endif
-    int nDevs = 0;
-    return adaptor != nullptr && adaptor->init() == flagcxSuccess &&
-           adaptor->devices(&nDevs) == flagcxSuccess && nDevs > 0;
-  }
 };
 
 class P2pEngineRpcTransportTest : public P2pEngineRpcTest {};
@@ -296,11 +251,8 @@ TEST_F(P2pEngineRpcTransportTest, OutboundAfterStopAccept) {
 #endif
 
 TEST_F(P2pEngineRpcTransportTest, RejectsOtherEnginePrefaceAndAcceptsNextPeer) {
-#if defined(USE_ACCL_BAREX) && !defined(USE_SHARED_P2P_ENGINE)
-  const char *selectedTransport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (selectedTransport != nullptr &&
-      (strcasecmp(selectedTransport, "accl") == 0 ||
-       strcasecmp(selectedTransport, "barex") == 0))
+#ifndef USE_SHARED_P2P_ENGINE
+  if (p2pTestUsesBarex())
     GTEST_SKIP() << "Legacy ACCL does not use the IBRC protocol preface";
 #endif
 
@@ -336,14 +288,8 @@ TEST_F(P2pEngineRpcTransportTest, RejectsOtherEnginePrefaceAndAcceptsNextPeer) {
 #else
     constexpr auto oppositeImplementation = flagcxP2pControl::kProtocolShared;
 #endif
-    auto transport = flagcxP2pControl::kProtocolIbrc;
-#ifdef USE_ACCL_BAREX
-    const char *selectedTransport = std::getenv("FLAGCX_P2P_TRANSPORT");
-    if (selectedTransport != nullptr &&
-        (strcasecmp(selectedTransport, "accl") == 0 ||
-         strcasecmp(selectedTransport, "barex") == 0))
-      transport = flagcxP2pControl::kProtocolBarex;
-#endif
+    const auto transport = p2pTestUsesBarex() ? flagcxP2pControl::kProtocolBarex
+                                              : flagcxP2pControl::kProtocolIbrc;
     const auto opposite =
         flagcxP2pControl::protocolHello(oppositeImplementation, transport);
     exchangeResult =

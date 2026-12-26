@@ -273,8 +273,12 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn(
             "SplitsPairedRangesAtEitherProviderBoundary", transport_test
         )
-        self.assertIn("adaptor = getNetAdaptor(RDMA)", read_test)
-        self.assertIn("adaptor = getNetAdaptor(RDMA)", rpc_test)
+        fixture = (
+            REPO_ROOT / "test/unittest/p2p/p2p_engine_fixture.h"
+        ).read_text()
+        self.assertIn("adaptor = getNetAdaptor(RDMA)", fixture)
+        self.assertIn("public P2pEngineFixture", read_test)
+        self.assertIn("public P2pEngineFixture", rpc_test)
         self.assertIn("flagcxNetIbP2p", legacy_engine)
         self.assertIn("return flagcxAcclEngineCreate()", legacy_engine)
         self.assertIn("flagcxP2pIsAccl", legacy_engine)

@@ -15,7 +15,6 @@
 #include <memory>
 #include <sched.h>
 #include <string>
-#include <strings.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -23,25 +22,17 @@
 
 #include <gtest/gtest.h>
 
-#include "adaptor.h"
 #include "flagcx.h"
-#include "flagcx_net_adaptor.h"
-#include "flagcx_p2p.h"
+#include "p2p_engine_fixture.h"
 #ifdef USE_ACCL_BAREX
 #include "barex_runtime.h"
 #endif
 
-extern struct flagcxNetAdaptor flagcxNetIb;
-
 namespace {
 
 bool gpuReadVisibilityUnavailable() {
-#ifdef USE_ACCL_BAREX
-  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (transport != nullptr && (strcasecmp(transport, "accl") == 0 ||
-                               strcasecmp(transport, "barex") == 0))
+  if (p2pTestUsesBarex())
     return true;
-#endif
   const uint32_t requirements = flagcxResolveGdrFlushRequirements(
       deviceAdaptor == nullptr ? FLAGCX_GDR_FLUSH_NONE
                                : deviceAdaptor->gdrFlushRequirements);
@@ -282,97 +273,36 @@ bool pollTransferDone(FlagcxP2pConn *conn, uint64_t transferId,
   return result == flagcxSuccess && done;
 }
 
-class FlagcxP2pEngineReadTest : public ::testing::Test {
+class FlagcxP2pEngineReadTest : public P2pEngineFixture {
 protected:
   static constexpr int kClientGpuIdx = 0;
   static constexpr int kServerGpuIdx = 1;
 
-  void SetUp() override {
-    if (!hasEngineDevices()) {
-      GTEST_SKIP() << "No selected transport devices available, skipping P2P "
-                      "read tests";
-    }
-
-    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
-    ASSERT_NE(devHandle, nullptr);
-
-    int numDevices = 0;
-    flagcxResult_t countRes = devHandle->getDeviceCount(&numDevices);
-    if (countRes != flagcxSuccess) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
-      GTEST_SKIP() << "GPU device enumeration failed, skipping P2P read tests";
-    }
-    if (numDevices <= kServerGpuIdx) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
+  void setUpEngines(int count) override {
+    if (count <= kServerGpuIdx)
       GTEST_SKIP() << "At least 2 GPU devices are required";
-    }
 
     ASSERT_EQ(devHandle->setDevice(kServerGpuIdx), flagcxSuccess);
     ASSERT_EQ(devHandle->streamCreate(&serverStream), flagcxSuccess);
+    ASSERT_NE(serverStream, nullptr);
     serverEngine = flagcxP2pEngineCreate();
+    ASSERT_NE(serverEngine, nullptr);
+
     ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
     ASSERT_EQ(devHandle->streamCreate(&clientStream), flagcxSuccess);
+    ASSERT_NE(clientStream, nullptr);
     clientEngine = flagcxP2pEngineCreate();
-    if (serverEngine == nullptr || clientEngine == nullptr ||
-        serverStream == nullptr || clientStream == nullptr) {
-      if (serverEngine != nullptr) {
-        flagcxP2pEngineDestroy(serverEngine);
-        serverEngine = nullptr;
-      }
-      if (clientEngine != nullptr) {
-        flagcxP2pEngineDestroy(clientEngine);
-        clientEngine = nullptr;
-      }
-      if (serverStream != nullptr) {
-        devHandle->setDevice(kServerGpuIdx);
-        devHandle->streamDestroy(serverStream);
-        serverStream = nullptr;
-      }
-      if (clientStream != nullptr) {
-        devHandle->setDevice(kClientGpuIdx);
-        devHandle->streamDestroy(clientStream);
-        clientStream = nullptr;
-      }
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
-      GTEST_SKIP()
-          << "Unable to create FlagCX P2P engines; selected transport has no "
-             "usable device";
-    }
+    ASSERT_NE(clientEngine, nullptr);
   }
 
-  void TearDown() override {
-    if (serverConn != nullptr) {
-      flagcxP2pEngineConnDestroy(serverConn);
-      serverConn = nullptr;
+  void destroyStreams() override {
+    if (serverStream) {
+      EXPECT_EQ(devHandle->setDevice(kServerGpuIdx), flagcxSuccess);
+      EXPECT_EQ(devHandle->streamDestroy(serverStream), flagcxSuccess);
     }
-    if (clientConn != nullptr) {
-      flagcxP2pEngineConnDestroy(clientConn);
-      clientConn = nullptr;
-    }
-    if (serverEngine != nullptr) {
-      flagcxP2pEngineDestroy(serverEngine);
-      serverEngine = nullptr;
-    }
-    if (clientEngine != nullptr) {
-      flagcxP2pEngineDestroy(clientEngine);
-      clientEngine = nullptr;
-    }
-    if (serverStream != nullptr && devHandle != nullptr) {
-      devHandle->setDevice(kServerGpuIdx);
-      devHandle->streamDestroy(serverStream);
-      serverStream = nullptr;
-    }
-    if (clientStream != nullptr && devHandle != nullptr) {
-      devHandle->setDevice(kClientGpuIdx);
-      devHandle->streamDestroy(clientStream);
-      clientStream = nullptr;
-    }
-    if (devHandle != nullptr) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
+    if (clientStream) {
+      EXPECT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
+      EXPECT_EQ(devHandle->streamDestroy(clientStream), flagcxSuccess);
     }
   }
 
@@ -469,28 +399,8 @@ protected:
     ASSERT_EQ(devHandle->streamSynchronize(stream), flagcxSuccess);
   }
 
-  flagcxDeviceHandle_t devHandle = nullptr;
-  flagcxComm_t comm = nullptr;
   flagcxStream_t clientStream = nullptr;
   flagcxStream_t serverStream = nullptr;
-  FlagcxP2pEngine *serverEngine = nullptr;
-  FlagcxP2pEngine *clientEngine = nullptr;
-  FlagcxP2pConn *serverConn = nullptr;
-  FlagcxP2pConn *clientConn = nullptr;
-
-private:
-  static bool hasEngineDevices() {
-    struct flagcxNetAdaptor *adaptor = &flagcxNetIb;
-#ifdef USE_ACCL_BAREX
-    const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-    if (transport != nullptr && (strcasecmp(transport, "accl") == 0 ||
-                                 strcasecmp(transport, "barex") == 0))
-      adaptor = getNetAdaptor(RDMA);
-#endif
-    int nDevs = 0;
-    return adaptor != nullptr && adaptor->init() == flagcxSuccess &&
-           adaptor->devices(&nDevs) == flagcxSuccess && nDevs > 0;
-  }
 };
 
 TEST_F(FlagcxP2pEngineReadTest,
@@ -1392,9 +1302,7 @@ TEST_F(FlagcxP2pEngineReadTest,
 #if defined(USE_ACCL_BAREX) && defined(USE_SHARED_P2P_ENGINE)
 TEST_F(FlagcxP2pEngineReadTest,
        SharedBarexRejectsWrongGpuBeforeAndAfterRegistration) {
-  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (!transport ||
-      (strcasecmp(transport, "accl") && strcasecmp(transport, "barex")))
+  if (!p2pTestUsesBarex())
     GTEST_SKIP() << "Requires FLAGCX_P2P_TRANSPORT=barex";
 
   constexpr size_t bytes = 4096;
@@ -1419,9 +1327,7 @@ TEST_F(FlagcxP2pEngineReadTest, SharedBarexRefreshesPostHandshakeSegmentTable) {
 #if !defined(USE_ACCL_BAREX) || !defined(USE_SHARED_P2P_ENGINE)
   GTEST_SKIP() << "Requires the shared BAREX Engine build";
 #else
-  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (transport == nullptr || (strcasecmp(transport, "accl") != 0 &&
-                               strcasecmp(transport, "barex") != 0))
+  if (!p2pTestUsesBarex())
     GTEST_SKIP() << "Requires FLAGCX_P2P_TRANSPORT=barex";
   if (gpuReadVisibilityUnavailable())
     GTEST_SKIP()
