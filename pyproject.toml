@@ -7,3 +7,10 @@ name = "flagcx"
 dynamic = ["version", "entry-points"]
 description = "FlagCX: A unified collective communication library"
 requires-python = ">=3.8"
+
+[project.optional-dependencies]
+musa-communication = [
+    "apache-tvm-ffi==0.1.9.post1+musa.1",
+    "ninja>=1.11",
+    "torch_musa>=2.9",
+]
