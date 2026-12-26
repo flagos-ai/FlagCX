@@ -474,9 +474,6 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
       return true;
     }
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return false; // MTE owns the local single-writer completion.
-    }
 
     template <typename DI>
     static FLAGCX_HOST_DEVICE_INLINE_FUNC void
@@ -535,7 +532,7 @@ struct CommTraits<AclshmemBackend> {
   // ---- Net ----
   struct Net {
     using Completion = PutCompletion<CompletionMechanism::SingleWriter,
-                                     CompletionMechanism::SingleWriter, false>;
+                                     CompletionMechanism::SingleWriter>;
     friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;

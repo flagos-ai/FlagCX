@@ -34,7 +34,9 @@
 #include <new>
 #include <sched.h>
 #include <unistd.h>
-#include <vector>
+#if defined(USE_NVIDIA_ADAPTOR)
+#include "device_api/nvidia_signal_atomic.h"
+#endif
 
 using DefaultCompletionWord = typename DeviceAPI::CompletionWord;
 
@@ -523,66 +525,37 @@ static flagcxResult_t preconnectFullMesh(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
-#if defined(USE_NVIDIA_ADAPTOR)
-// CUDA ordinals are process local. Resolve the PCI address in the issuing
-// process, then check the directed edge from the issuer to the allocation.
-static bool cudaSignalAtomicEdge(int source, const char *busId) {
-  int target = -1, supported = 0;
-  if (!busId[0] || cudaDeviceGetByPCIBusId(&target, busId) != cudaSuccess ||
-      target == source)
-    return false;
-  return cudaDeviceGetP2PAttribute(&supported,
-                                   cudaDevP2PAttrNativeAtomicSupported, source,
-                                   target) == cudaSuccess &&
-         supported;
-}
-
-static flagcxResult_t
-cudaSignalAtomicAgreement(flagcxComm_t comm, bool hostMapped, bool *allowed) {
-  // Only homogeneous communicators participate in this CUDA collective.
-  // Cross-node device signals already use Net for the entire communicator.
+// All Default ranks must agree on the shared signal plane. Mixed vendors
+// cannot exchange device ordinals or enter platform-specific collectives.
+static flagcxResult_t signalAtomicAgreement(flagcxComm_t comm, bool hostMapped,
+                                            int *useP2pSignals) {
+  if (comm->commType != flagcxCommunicatorHomo) {
+    *useP2pSignals = 0;
+    return flagcxSuccess;
+  }
   if (comm->nranks <= 1 || (!hostMapped && comm->nranks != comm->localRanks))
     return flagcxSuccess;
-  if (comm->commType != flagcxCommunicatorHomo) {
-    *allowed = false;
-    return flagcxSuccess;
-  }
 
-  const int device = comm->deviceOrdinal;
-  bool supported = comm->deviceOrdinalValid;
-  if (hostMapped) {
-    int native = 0;
-    supported =
-        supported &&
-        cudaDeviceGetAttribute(&native, cudaDevAttrHostNativeAtomicSupported,
-                               device) == cudaSuccess &&
-        native;
-  } else {
-    struct Address {
-      char pci[32];
-    };
-    std::vector<Address> addresses(comm->nranks);
-    auto &mine = addresses[comm->rank];
-    if (!supported || cudaDeviceGetPCIBusId(mine.pci, sizeof(mine.pci),
-                                            device) != cudaSuccess)
-      mine.pci[0] = 0;
-    FLAGCXCHECK(bootstrapCollAllGather(comm->bootstrap, addresses.data(),
-                                       sizeof(Address)));
-    for (int rank = 0; rank < comm->nranks && supported; ++rank)
-      if (rank != comm->rank)
-        supported = cudaSignalAtomicEdge(device, addresses[rank].pci);
-  }
-  // One missing direction disqualifies the shared 64-bit signal plane on
-  // every rank. Keep IPC lifetime independent of the signal routing decision.
   flagcxResult_t common = flagcxSuccess;
+#if defined(USE_NVIDIA_ADAPTOR)
+  bool supported = false;
+  flagcxResult_t status =
+      nvidiaSignalAtomicSupport(comm, hostMapped, &supported);
+  // Convergence returns the first failure in rank order. A missing capability
+  // must never hide an actual device error from another rank.
+  FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, status, &common));
+  if (common != flagcxSuccess)
+    return common;
+  if (!supported)
+    *useP2pSignals = 0;
+#endif
   FLAGCXCHECK(flagcxConvergeBootstrapStatus(
-      comm, supported ? flagcxSuccess : flagcxNotSupported, &common));
+      comm, *useP2pSignals ? flagcxSuccess : flagcxNotSupported, &common));
   if (common != flagcxSuccess && common != flagcxNotSupported)
     return common;
-  *allowed = common == flagcxSuccess;
+  *useP2pSignals = common == flagcxSuccess;
   return flagcxSuccess;
 }
-#endif
 
 // ==========================================================================
 // DevComm Create — full default backend implementation
@@ -994,17 +967,10 @@ defaultDevApiCommCreate(flagcxComm_t comm,
             : (devComm->nInterPeers == 0 && devComm->signalIpcSlot >= 0);
   }
 
-#if defined(USE_NVIDIA_ADAPTOR)
   if (devComm->signalBuffer && !forceOneSidedNet) {
-    bool allowed = true;
-    FLAGCXCHECK(cudaSignalAtomicAgreement(comm, hostMappedSignals, &allowed));
-    if (!allowed) {
-      INFO(FLAGCX_INIT, "defaultDevApiCommCreate: no native atomic agreement, "
-                        "using Net signals");
-      devComm->useP2pSignals = 0;
-    }
+    FLAGCXCHECK(signalAtomicAgreement(comm, hostMappedSignals,
+                                      &devComm->useP2pSignals));
   }
-#endif
 
   if (devComm->signalBuffer && !devComm->netUseGda &&
       (devComm->nInterPeers > 0 || !devComm->useP2pSignals ||

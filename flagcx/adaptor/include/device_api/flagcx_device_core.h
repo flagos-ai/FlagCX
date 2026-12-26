@@ -929,6 +929,27 @@ struct flagcxDevNet : DeviceAPI::Net {
 #endif
   }
 
+  // A cached Net and the current communicator must both describe valid
+  // storage before a direct write. A local counter alone needs no FIFO.
+  FLAGCX_DEVICE_INLINE_FUNC bool validAction(const flagcxDevComm &,
+                                             flagcxDevNet_None) const {
+    return true;
+  }
+  FLAGCX_DEVICE_INLINE_FUNC bool validAction(const flagcxDevComm &comm,
+                                             flagcxDevNet_CounterInc la) const {
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+    return comm._commBase.counterBuffer && isValid() && validAction(la) &&
+           getContextId() >= 0 && getContextId() < comm._contextCount;
+#elif defined(FLAGCX_DEVICE_API_VENDOR)
+    (void)comm;
+    (void)la;
+    return isValid();
+#else
+    return comm._commBase.validCounterStorage() &&
+           this->getCounterPtr(la.counter) != nullptr;
+#endif
+  }
+
   static FLAGCX_DEVICE_INLINE_FUNC bool
   validCompletionRead(int bits, flagcxDeviceMemoryOrder_t order) {
     constexpr int width = flagcxBackendCompletionBits<DeviceAPI>::value;

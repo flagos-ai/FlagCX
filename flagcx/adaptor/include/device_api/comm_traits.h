@@ -108,7 +108,7 @@ static FLAGCX_HOST_DEVICE_INLINE_FUNC void *flagcxOffsetPointer(void *base,
 // Primary template — each backend provides a specialization.  Unified IR uses
 // only this backend-neutral contract:
 //   Comm: getRank(), getIntraRank(), getIntraSize(),
-//         isOneSidedTransportReady(), supportsDirectCounterAccess().
+//         isOneSidedTransportReady().
 //   Net:  signal/wait/read/reset completion semantics plus the transport
 //         operations, an optional resource sharing constructor argument and
 //         getResourceSharingMode(). Internal completion word width belongs
@@ -193,12 +193,10 @@ validPutAction(int signals, int counters, int bits,
 // physical slot across all concurrent groups, including groups on one rank.
 enum class CompletionMechanism { Atomic, SingleWriter, Vendor };
 
-template <CompletionMechanism Signal, CompletionMechanism Counter,
-          bool DirectCounter>
+template <CompletionMechanism RemoteSignal, CompletionMechanism LocalCounter>
 struct PutCompletion {
-  static constexpr CompletionMechanism signal = Signal;
-  static constexpr CompletionMechanism counter = Counter;
-  static constexpr bool directCounter = DirectCounter;
+  static constexpr CompletionMechanism remoteSignal = RemoteSignal;
+  static constexpr CompletionMechanism localCounter = LocalCounter;
 };
 
 // Called once at the backend's publication point, after the required

@@ -479,12 +479,16 @@ flagcxValidAction(const flagcxDevComm &comm, Action action) {
 }
 
 #if FLAGCX_DEVICE_HAS_NET_TRANSPORT
-// Vendor GIN and single-writer Net protocols own their counters. Never
-// instantiate pointer atomics (or a dummy counter pointer) for those paths.
-template <class Net>
+// GIN submits CounterInc with the payload. Single-writer backends must
+// finish their MTE/cluster protocol before applying the local action.
+template <class Net, class LA>
 struct flagcxDirectActions {
   const Net &net;
   flagcxTeam team;
+  static constexpr bool backendPut =
+      !std::is_same<LA, flagcxDevNet_None>::value &&
+      (Net::Completion::localCounter == CompletionMechanism::Vendor ||
+       Net::Completion::localCounter == CompletionMechanism::SingleWriter);
 
   template <class RA>
   FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int peer, RA ra) const {
@@ -492,17 +496,16 @@ struct flagcxDirectActions {
   }
   FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t id,
                                                  uint64_t delta) const {
-    complete(id, delta,
-             std::integral_constant<bool, Net::Completion::directCounter>{});
+    complete(id, delta, std::integral_constant<bool, backendPut>{});
   }
 
 private:
   FLAGCX_DEVICE_INLINE_FUNC void complete(flagcxDevCounter_t id, uint64_t delta,
-                                          std::true_type) const {
+                                          std::false_type) const {
     net.completeCounter(id, delta);
   }
   FLAGCX_DEVICE_INLINE_FUNC void complete(flagcxDevCounter_t, uint64_t,
-                                          std::false_type) const {
+                                          std::true_type) const {
     flagcxRejectDeviceOperation();
   }
 };
@@ -591,18 +594,18 @@ flagcxUnifiedWrite(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(descriptor, commOpaque, contextId);
   const auto &net = FLAGCX_IR_NET_REF(descriptor);
-  if (route == flagcxTransferRoute::Direct &&
-      (!signal || net.canSignal(transfer.intraPeer)) &&
-      (!counter || (flagcxDevNet::Completion::directCounter &&
-                    comm._commBase.supportsDirectCounterAccess()))) {
+  using Actions = flagcxDirectActions<flagcxDevNet, LA>;
+  if (!net.validAction(comm, la))
+    return flagcxRejectDeviceOperation();
+  if (!Actions::backendPut && route == flagcxTransferRoute::Direct &&
+      (!signal || net.canSignal(transfer.intraPeer))) {
     flagcxDirectWrite<Value>(transfer, bytes, value, coopKind, scope, order,
                              true);
     auto coop = flagcxMakeCoopFromKind(coopKind);
     if (!Value)
       coop.sync();
     if (coop.threadRank() == 0) {
-      applyPutActions(flagcxDirectActions<flagcxDevNet>{net, transfer.team},
-                      peer, ra, la);
+      applyPutActions(Actions{net, transfer.team}, peer, ra, la);
     }
     coop.sync();
     return;

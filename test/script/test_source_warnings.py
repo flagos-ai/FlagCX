@@ -717,56 +717,121 @@ int main() {
         self.compile_run(program)
 
     def test_signal_atomic_agreement_uses_physical_devices(self):
-        source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
-        self.compile_run(r"""
+        api = ROOT / "flagcx/adaptor/device_api"
+        source = (api / "default_dev_api_backend.cc").read_text()
+        program = r"""
 #include <cassert>
-#include <cstdio>
-#include <vector>
-enum flagcxResult_t {flagcxSuccess, flagcxNotSupported, flagcxSystemError};
+#include <cstddef>
+enum flagcxResult_t {flagcxSuccess, flagcxNotSupported, flagcxSystemError,
+                     flagcxUnhandledDeviceError};
 #define FLAGCXCHECK(expr) do { auto rc = (expr); if (rc != flagcxSuccess) return rc; } while (0)
+#define WARN(...) ((void)0)
 struct Comm { int rank, nranks, localRanks, commType, deviceOrdinal; bool deviceOrdinalValid; void *bootstrap; };
 using flagcxComm_t = Comm *;
-enum {flagcxCommunicatorHomo, cudaSuccess=0, cudaDevP2PAttrNativeAtomicSupported,
-      cudaDevAttrHostNativeAtomicSupported};
-int native = 1, reverse = 1, host = 0, queries = 0;
-int cudaDeviceGetPCIBusId(char *pci, int, int dev) {
-  assert(dev == 5); pci[0] = 'a'; return cudaSuccess;
+enum {flagcxCommunicatorHomo, mixed};
+int votes = 0;
+bool peerSupported = true;
+flagcxResult_t peer = flagcxSuccess;
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local, flagcxResult_t *common) {
+  ++votes;
+  *common = peer == flagcxSuccess ? local : peer;
+#ifdef USE_NVIDIA_ADAPTOR
+  // CUDA converges runtime errors before voting on the route.
+  if (votes % 2 != 0) return flagcxSuccess;
+#endif
+  if (!peerSupported) *common = flagcxNotSupported;
+  return flagcxSuccess;
 }
-int cudaDeviceGetByPCIBusId(int *dev, const char *pci) {
-  assert(pci[0] == 'b'); *dev = 3; return cudaSuccess;
+#ifdef USE_NVIDIA_ADAPTOR
+enum cudaError_t {cudaSuccess, cudaErrorInvalidDevice, cudaErrorNotSupported, cudaErrorUnknown};
+enum {cudaDevP2PAttrNativeAtomicSupported, cudaDevAttrHostNativeAtomicSupported};
+int native = 1, host = 0, queries = 0, gathers = 0, clears = 0;
+cudaError_t pending = cudaSuccess, lookup = cudaSuccess, attribute = cudaSuccess;
+cudaError_t cudaPeekAtLastError() { return pending; }
+cudaError_t cudaGetLastError() {
+  auto err = pending; ++clears; pending = cudaSuccess; return err;
 }
-int cudaDeviceGetP2PAttribute(int *out, int kind, int src, int dst) {
+struct Adaptor {
+  flagcxResult_t status = flagcxSuccess;
+  flagcxResult_t getDevicePciBusId(char *pci, int, int dev) {
+    assert(dev == 5); pci[0] = 'a'; return status;
+  }
+} adaptor, *deviceAdaptor = &adaptor;
+cudaError_t cudaDeviceGetByPCIBusId(int *dev, const char *pci) {
+  assert(pci[0] == 'b'); *dev = 3; return pending = lookup;
+}
+cudaError_t cudaDeviceGetP2PAttribute(int *out, int kind, int src, int dst) {
   assert(kind == cudaDevP2PAttrNativeAtomicSupported && src == 5 && dst == 3);
-  ++queries; *out = native; return cudaSuccess;
+  ++queries; *out = native; return pending = attribute;
 }
-int cudaDeviceGetAttribute(int *out, int kind, int dev) {
+cudaError_t cudaDeviceGetAttribute(int *out, int kind, int dev) {
   assert(kind == cudaDevAttrHostNativeAtomicSupported && dev == 5);
-  *out = host; return cudaSuccess;
+  *out = host; return pending = attribute;
 }
 flagcxResult_t bootstrapCollAllGather(void *, void *all, size_t stride) {
-  auto *p = static_cast<char *>(all); assert(p[stride] == 'a');
+  ++gathers;
+  auto *p = static_cast<char *>(all);
+  assert(p[stride] == (adaptor.status == flagcxSuccess ? 'a' : 0));
   p[0] = 'b'; return flagcxSuccess;
 }
-flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local, flagcxResult_t *common) {
-  *common = reverse ? local : flagcxNotSupported; return flagcxSuccess;
-}
-""" + function(source, "cudaSignalAtomicEdge") + "\n" +
-                         function(source, "cudaSignalAtomicAgreement") + r"""
+#include "device_api/nvidia_signal_atomic.h"
+#endif
+""" + function(source, "signalAtomicAgreement") + r"""
 int main() {
-  Comm comm{1, 2, 2, flagcxCommunicatorHomo, 5, true, nullptr};
-  bool allowed;
-  for (native = 0; native <= 1; ++native)
-    for (reverse = 0; reverse <= 1; ++reverse) {
-      assert(cudaSignalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess);
-      assert(allowed == bool(native && reverse));
-    }
-  assert(queries == 4);
-  assert(cudaSignalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
+  Comm comm{1, 2, 2, mixed, 5, true, nullptr};
+  int allowed = 1;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
+  assert(!votes);
+  comm.commType = flagcxCommunicatorHomo;
+  allowed = 1;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && allowed);
+  assert(votes > 0);
+  peerSupported = false;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
+  peerSupported = true;
+  allowed = 1;
+#ifdef USE_NVIDIA_ADAPTOR
+  // A local fallback must not mask a runtime error on the other rank.
+  native = 0;
+#endif
+  peer = flagcxSystemError;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSystemError);
+  peer = flagcxSuccess;
+#ifdef USE_NVIDIA_ADAPTOR
+  assert(queries == 3 && gathers == 3);
+  allowed = 0;
+  native = 1;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
+  allowed = 1;
+  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
   host = 1;
-  assert(cudaSignalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && allowed);
-  assert(queries == 4);
+  allowed = 1;
+  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && allowed);
+  assert(queries == 4 && gathers == 4);
+  lookup = cudaErrorInvalidDevice;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSuccess && !allowed);
+  assert(pending == cudaSuccess && clears == 1);
+  lookup = cudaSuccess;
+  attribute = cudaErrorNotSupported;
+  allowed = 1;
+  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxSuccess && !allowed);
+  assert(pending == cudaSuccess && clears == 2);
+  attribute = cudaErrorInvalidDevice;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidDevice && clears == 2);
+  attribute = cudaSuccess;
+  assert(signalAtomicAgreement(&comm, true, &allowed) == flagcxUnhandledDeviceError);
+  assert(pending == cudaErrorInvalidDevice && clears == 2);
+  pending = cudaSuccess;
+  adaptor.status = flagcxSystemError;
+  assert(signalAtomicAgreement(&comm, false, &allowed) == flagcxSystemError);
+  assert(gathers == 7);
+#endif
 }
-""")
+"""
+        self.compile_run(program)
+        self.compile_run(program, {"cuda_runtime_api.h": ""},
+                         flags=("-DUSE_NVIDIA_ADAPTOR", "-I" + str(api.parent / "include")))
 
     def test_unified_net_forwarding_preserves_context_coop_and_flush_guards(self):
         source = (ROOT / "bindings/ir/flagcx_device_unified_ir_impl.h").read_text()

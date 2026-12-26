@@ -791,6 +791,20 @@ void testProxyBarriers() {
 static void testMixedCompletions() {
   Fixture f(2);
   f.comm.contextCount = 2;
+  // The routing decision must gate both word widths even while IPC remains
+  // mapped for cleanup. A local counter is independent of this choice.
+  f.comm.intraSize = 1;
+  API::CompletionWord signal = 0;
+  API::CompletionWord *peers[] = {&signal};
+#ifdef FLAGCX_FIFO_TEST_WORD32
+  f.comm.directSignalPeerPtrs = peers;
+#else
+  f.comm.signalPeerPtrs = peers;
+#endif
+  f.comm.useP2pSignals = 1;
+  assert(f.comm.p2pSignalSupport(0));
+  f.comm.useP2pSignals = 0;
+  assert(!f.comm.p2pSignalSupport(0));
   API::CompletionWord direct[] = {77, 77, 77, 9};
   uint64_t proxy[] = {51, 51, 51, 4};
   f.comm.directCounterBuffer = direct;

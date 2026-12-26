@@ -352,12 +352,6 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
       return true;
     }
-    // A "direct" counter update is a read-modify-write on a global-memory word,
-    // which P800 cannot do atomically. Counter increments must go through the
-    // Net local-action path, where the word has exactly one writer.
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return false;
-    }
 
     template <typename DI>
     static FLAGCX_HOST_DEVICE_INLINE_FUNC void
@@ -416,7 +410,7 @@ struct CommTraits<XshmemBackend> {
   // ---- Net ----
   struct Net {
     using Completion = PutCompletion<CompletionMechanism::SingleWriter,
-                                     CompletionMechanism::SingleWriter, false>;
+                                     CompletionMechanism::SingleWriter>;
     friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;

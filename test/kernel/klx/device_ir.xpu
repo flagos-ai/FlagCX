@@ -44,7 +44,7 @@ static_assert(!flagcxAtomic::Capabilities<KunlunxinPlatform>::supports(
                   AtomicOp::FetchAdd, 8, flagcxDeviceScopeSystem),
               "no C2C RMW");
 #if defined(FLAGCX_COMM_TRAITS_SHMEM)
-static_assert(DeviceAPI::Net::Completion::counter ==
+static_assert(DeviceAPI::Net::Completion::localCounter ==
                   CompletionMechanism::SingleWriter,
               "XSHMEM counters require exclusive slot ownership");
 #endif

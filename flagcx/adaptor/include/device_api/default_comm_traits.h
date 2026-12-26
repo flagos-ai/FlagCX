@@ -521,14 +521,13 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
     // P2P signal support getter
     FLAGCX_DEVICE_INLINE_FUNC bool p2pSignalSupport(int peer) const {
-      if (peer < 0 || peer >= intraSize || signalCount <= 0)
+      if (!usesDirectP2pSignals() || peer < 0 || peer >= intraSize ||
+          signalCount <= 0)
         return false;
       const auto *base = getCompletionSignalPeerPtr(peer);
-      return CompletionStorage::useDirectSignal(
-          flagcxAtomic::validSlot(
-              base, size_t(signalCount) * sizeof(CompletionWord),
-              AtomicOp::FetchAdd, flagcxDeviceMemoryAccessIntentReadWrite),
-          usesDirectP2pSignals());
+      return flagcxAtomic::validSlot(
+          base, size_t(signalCount) * sizeof(CompletionWord),
+          AtomicOp::FetchAdd, flagcxDeviceMemoryAccessIntentReadWrite);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t *getSignalPeerPtr(int peer) const {
@@ -558,7 +557,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
       return netOneSidedReady != 0;
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
+    FLAGCX_DEVICE_INLINE_FUNC bool validCounterStorage() const {
       return counterCount > 0 && contextCount > 0 && counterBuffer &&
              flagcxAtomic::validSlot(
                  getCompletionCounterBuffer(),
@@ -817,8 +816,10 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
   // Net: a DevComm selects Proxy FIFO or a platform GDA provider.
   // ============================================================
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::Atomic,
-                                     CompletionMechanism::Atomic, true>;
+#if FLAGCX_DEVICE_HAS_NET_TRANSPORT
+    using Completion =
+        PutCompletion<CompletionMechanism::Atomic, CompletionMechanism::Atomic>;
+#endif
     Comm _dc;
     void *fifoBuffer;
     uint64_t *signalBuffer;
@@ -973,9 +974,8 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     FLAGCX_DEVICE_INLINE_FUNC CompletionWord *
     getCounterPtr(flagcxDevCounter_t counterId) const {
       CompletionWord *base = _dc.getCompletionCounterBuffer();
-      if (!_dc.supportsDirectCounterAccess() ||
-          counterId >= unsigned(counterCount) || _contextId < 0 ||
-          _contextId >= _dc.contextCount)
+      if (!_dc.validCounterStorage() || counterId >= unsigned(counterCount) ||
+          _contextId < 0 || _contextId >= _dc.contextCount)
         return nullptr;
       return base + size_t(_contextId) * counterCount + counterId;
     }
@@ -1008,7 +1008,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     FLAGCX_DEVICE_INLINE_FUNC bool isValid() const {
       const bool proxyReady =
           (signalCount == 0 || _dc.getCompletionSignalBuffer() != nullptr) &&
-          (counterCount == 0 || _dc.supportsDirectCounterAccess()) &&
+          (counterCount == 0 || _dc.validCounterStorage()) &&
           fifoBuffer != nullptr;
       return DefaultNetDispatch<PlatformTag>::isValid(context(), *this,
                                                       proxyReady);

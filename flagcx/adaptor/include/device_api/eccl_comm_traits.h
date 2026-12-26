@@ -202,10 +202,6 @@ struct CommTraits<EcclBackend> {
       return true;
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return false;
-    }
-
     // No-op: the vendor Comm is populated through the devComm pointer cast in
     // flagcx_device_core.h, mirroring the NCCL backend.
     template <typename DI>
@@ -444,8 +440,8 @@ struct CommTraits<EcclBackend> {
   // (ginSignalCount / ginCounterCount / ginContextCount / ... in
   // ecclDevCommRequirements_t), otherwise the handles loaded here are null.
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::Vendor,
-                                     CompletionMechanism::Vendor, false>;
+    using Completion =
+        PutCompletion<CompletionMechanism::Vendor, CompletionMechanism::Vendor>;
     Comm _dc;
     ecclGin _gin;
     int _contextId;

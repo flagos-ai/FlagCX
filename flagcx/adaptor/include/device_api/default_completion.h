@@ -65,11 +65,6 @@ struct DefaultCompletionStorage {
     return current < target;
   }
 
-  FLAGCX_DEVICE_INLINE_FUNC static bool
-  useDirectSignal(bool hasPeerPointer, bool communicatorUsesDirect) {
-    return hasPeerPointer && communicatorUsesDirect;
-  }
-
   FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {
     return (int64_t)(lhs - rhs) < 0;
   }
@@ -146,11 +141,6 @@ struct DefaultCompletionStorage<Word, true> {
   // well-defined while the outstanding distance stays below 2^31.
   FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
     return static_cast<int32_t>(current - target) < 0;
-  }
-
-  FLAGCX_DEVICE_INLINE_FUNC static bool useDirectSignal(bool hasPeerPointer,
-                                                        bool) {
-    return hasPeerPointer;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {

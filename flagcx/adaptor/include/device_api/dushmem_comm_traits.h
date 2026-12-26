@@ -184,10 +184,6 @@ struct CommTraits<DushmemBackend> {
       return true;
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return counterBuffer != nullptr;
-    }
-
     template <typename DI>
     static FLAGCX_HOST_DEVICE_INLINE_FUNC void
     populateFromInternal(Comm &dc, const DI &di) {
@@ -239,8 +235,8 @@ struct CommTraits<DushmemBackend> {
 
   // ---- Net ----
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::Vendor,
-                                     CompletionMechanism::Atomic, true>;
+    using Completion =
+        PutCompletion<CompletionMechanism::Vendor, CompletionMechanism::Atomic>;
     Comm _dc;
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
@@ -270,7 +266,10 @@ struct CommTraits<DushmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC bool isValid() const {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
         return false;
-      if (_dc.counterCount > 0 && _dc.counterBuffer == nullptr)
+      if (_dc.counterCount > 0 &&
+          !flagcxAtomic::validSlot(_dc.counterBuffer, sizeof(uint64_t),
+                                   AtomicOp::FetchAdd,
+                                   flagcxDeviceMemoryAccessIntentReadWrite))
         return false;
       return true;
     }

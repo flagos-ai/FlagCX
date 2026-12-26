@@ -190,10 +190,6 @@ struct CommTraits<PpuPcclBackend> {
       return _impl.ginConnectionCount > 0;
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return false;
-    }
-
     // No-op: vendor Comm is populated via devComm pointer cast
     template <typename DI>
     static FLAGCX_HOST_DEVICE_INLINE_FUNC void
@@ -351,8 +347,8 @@ struct CommTraits<PpuPcclBackend> {
 
   // ---- Net: wraps pcclGin for one-sided operations ----
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::Vendor,
-                                     CompletionMechanism::Vendor, false>;
+    using Completion =
+        PutCompletion<CompletionMechanism::Vendor, CompletionMechanism::Vendor>;
     Comm _dc;
     pcclGin _gin;
     int _contextId;

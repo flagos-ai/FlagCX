@@ -136,8 +136,7 @@ struct PlatformTraits<KunlunxinPlatform> {
   // single-writer signal/counter schemes already rely on, so they are provided.
   // Every read-modify-write traps instead of emulating atomicity: a
   // load-modify-store pair would look like it worked and silently lose
-  // increments. Callers must probe the capability (Comm::usesDirectP2pSignals,
-  // Comm::supportsDirectCounterAccess) and take a single-writer path instead.
+  // increments. XSHMEM uses exclusively owned signal and counter slots.
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     FLAGCX_DEVICE_INLINE_FUNC static T load(FLAGCX_DEVICE_GLOBAL_PTR T *ptr,

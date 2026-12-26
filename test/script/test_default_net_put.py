@@ -230,7 +230,33 @@ template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultP
 #define FLAGCX_DEPRECATED(msg)
 #include "flagcx_device_wrapper_impl.h"
 
+// Instantiate the real Direct path against backends with no independent
+// counter primitive. Signal-only writes may still use the peer mapping.
+using M = CompletionMechanism;
+template<M Signal, M Counter>
+struct Backend {
+  using Completion = PutCompletion<Signal, Counter>;
+};
+template<class B>
+void checkBackendPut() {
+  using Count = flagcxDirectActions<B, flagcxDevNet_CounterInc>;
+  static_assert(Count::backendPut, "Put must own the local counter");
+  static_assert(!flagcxDirectActions<B, flagcxDevNet_None>::backendPut,
+                "a remote signal alone does not require a backend Put");
+  B b;
+  Count actions{b, flagcxTeam{}};
+  // Instantiate the discarded path without requiring B::completeCounter.
+  if (!Count::backendPut)
+    applyPutActions(actions, 0, flagcxDevNet_None{}, flagcxDevNet_CounterInc{0});
+}
+
 int main() {
+  checkBackendPut<Backend<M::Vendor, M::Vendor>>();
+  checkBackendPut<Backend<M::SingleWriter, M::SingleWriter>>();
+  static_assert(!flagcxDirectActions<Backend<M::Vendor, M::Atomic>,
+      flagcxDevNet_CounterInc>::backendPut, "SHMEM with local atomics");
+  static_assert(!flagcxDirectActions<flagcxDevNet,
+      flagcxDevNet_CounterInc>::backendPut, "Default local counter");
   flagcxDevComm dc;
   auto &c = dc._commBase;
   c.rank = 5; c.nRanks = 8; c.intraSize = 4; c.intraRank = 1;
@@ -469,6 +495,9 @@ int main() {
   c.directCounterBuffer = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&counter) + 1);
   flagcxDevPut_LCtrInc(PUT,0);
   c.directCounterBuffer = &counter;
+  net._dc.directCounterBuffer = nullptr;
+  flagcxDevPut_RSigInc_LCtrInc(PUT,0,0);
+  net._dc.directCounterBuffer = &counter;
   assert(dst == 42 && copies == 2 && !counter && !signal);
   flagcxDevPut_RSigInc(PUT,0);
   flagcxDevPut_RSigAdd(PUT,0,3);

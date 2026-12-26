@@ -122,23 +122,14 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #define FLAGCX_DEVICE_HAS_PLACEMENT_NEW 1
 #endif
 
-// Whether a one-sided op can reach a non-P2P peer through the device net
-// transport (FIFO/proxy atomics). Declared absence on Ascend 2201: that
-// path bottoms out in fetchAdd/exchange calls to
-// flagcxAscendDeviceOpUnsupported - declared, defined nowhere. And since
-// bisheng links the device image inside -c, an INSTANTIATED reference
-// fails the build even when the branch cannot run at runtime: probe r144
-// N2 lost the link on exactly such a reference, and r145's ld.lld context
-// named the referrer as the inlined kernel itself (n2k_mix_aic/.aiv).
-// Where this flag is 0 the shared IR net branches compile to
-// FLAGCX_DEVICE_TRAP (the no-symbol spelling; the T0/T1 record further
-// down in this file is why __builtin_trap cannot be used on that pass)
-// instead of emitting the trap-symbol reference; other passes keep the
-// net arm verbatim.
-// The cann-shmem backend replaces those fetchAdd/exchange calls with MTE
-// puts and local polling (aclshmem_comm_traits.h), so the net arm is real
-// there and must compile in.
-#if defined(__CCE_IS_AICORE__) && !defined(FLAGCX_COMM_TRAITS_SHMEM)
+// These platforms keep the Default host backend for windows and cleanup.
+// Their device completion protocols require SHMEM or GIN. Exclude the FIFO
+// implementation in both compiler passes: even an unreachable RMW reference
+// can fail the Ascend device link.
+#if ((defined(USE_ASCEND_ADAPTOR) || defined(__CCE_IS_AICORE__) ||             \
+      defined(USE_KUNLUNXIN_ADAPTOR)) &&                                       \
+     !defined(FLAGCX_COMM_TRAITS_SHMEM)) ||                                    \
+    (defined(USE_ENFLAME_ADAPTOR) && !defined(FLAGCX_ENFLAME_DEVICE_API))
 #define FLAGCX_DEVICE_HAS_NET_TRANSPORT 0
 #else
 #define FLAGCX_DEVICE_HAS_NET_TRANSPORT 1
