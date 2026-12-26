@@ -309,6 +309,14 @@ flagcxResult_t flagcxOneSideRegister(flagcxComm_t comm, void *buff,
 /* Check if the FlagCX communicator type is homogeneous or heterogeneous */
 flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo);
 
+/* Copy the selected native communicator's interoperability identifier.
+ * All group ranks must refer to the same native group in the same rank order.
+ * The caller owns the buffer; the group must outlive operations using the name.
+ * Unsupported routes or adaptors return flagcxNotSupported.
+ */
+flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
+                                 size_t capacity);
+
 /* Return the version of the FlagCX library in the supplied integer.
  * It contains the underlying adaptor library version and FlagCX core version
  */

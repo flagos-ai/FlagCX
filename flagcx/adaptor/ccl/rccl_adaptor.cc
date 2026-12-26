@@ -362,6 +362,8 @@ struct flagcxCCLAdaptor rcclAdaptor = {
     rcclAdaptorGroupStart, rcclAdaptorGroupEnd,
     // Device API
     rcclAdaptorDevCommReqsInit, rcclAdaptorDevCommCreate,
-    rcclAdaptorDevCommDestroy};
+    rcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_AMD_ADAPTOR

@@ -386,6 +386,8 @@ struct flagcxCCLAdaptor xcclAdaptor = {
     xcclAdaptorGroupStart, xcclAdaptorGroupEnd,
     // Device API
     xcclAdaptorDevCommReqsInit, xcclAdaptorDevCommCreate,
-    xcclAdaptorDevCommDestroy};
+    xcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_KUNLUNXIN_ADAPTOR
