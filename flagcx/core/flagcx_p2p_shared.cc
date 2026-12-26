@@ -4728,54 +4728,61 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   return -1;
 }
 
-static int readVectorImpl(FlagcxP2pConn *conn,
-                          const std::vector<FlagcxP2pMr> &mrIds,
-                          const std::vector<void *> &dstVec,
-                          const std::vector<size_t> &sizeVec,
-                          const std::vector<FlagcxP2pRdmaDesc> &descs,
-                          int numIovs, uint64_t *transferId,
-                          const std::vector<char *> &ipcBufs) try {
-  if (conn == NULL || numIovs <= 0) {
-    WARN("P2P ReadVector invalid arguments: conn=%p numIovs=%d "
-         "transferId=%p",
-         conn, numIovs, (void *)transferId);
+// The caller holds the connection and engine activity slots. Synchronous
+// callers retain the same guard through beginWait() and completion.
+static int submitVector(FlagcxP2pConn *conn, TransferOp op,
+                        const std::vector<FlagcxP2pMr> &mrIds,
+                        const std::vector<void *> &buffers,
+                        const std::vector<size_t> &sizes,
+                        const std::vector<FlagcxP2pRdmaDesc> &descs,
+                        int numIovs, uint64_t *transferId,
+                        const std::vector<char *> &ipcBufs) try {
+  if (numIovs <= 0)
     return -1;
-  }
-  flagcxP2pTransferGuard operation(conn);
-  if (!operation)
+  const auto count = static_cast<size_t>(numIovs);
+  if (mrIds.size() < count || buffers.size() < count || sizes.size() < count ||
+      descs.size() < count) {
+    WARN("P2P vector length mismatch: numIovs=%d", numIovs);
     return -1;
-
-  if (mrIds.size() < static_cast<size_t>(numIovs) ||
-      dstVec.size() < static_cast<size_t>(numIovs) ||
-      sizeVec.size() < static_cast<size_t>(numIovs) ||
-      descs.size() < static_cast<size_t>(numIovs)) {
-    WARN("P2P ReadVector vector length mismatch: numIovs=%d", numIovs);
-    return -1;
-  }
-  if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
-    TRACE(FLAGCX_P2P, "P2P ReadVector using local path: numIovs=%d", numIovs);
-    int rc = startLocalTransfer(conn, mrIds.data(), dstVec.data(),
-                                sizeVec.data(), descs.data(), numIovs,
-                                transferId, ipcBufs, TransferOp::ReadVector);
-    TRACE(FLAGCX_P2P, "P2P ReadVector local path returned: rc=%d", rc);
-    return rc;
   }
 
-  std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
+  if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty()))
+    return startLocalTransfer(conn, mrIds.data(), buffers.data(), sizes.data(),
+                              descs.data(), numIovs, transferId, ipcBufs, op);
+
+  std::vector<FlagcxP2pMemRegEntry> localEntries(count);
   for (int i = 0; i < numIovs; i++) {
     if (!findMemRegByMr(conn->engine, mrIds[i], &localEntries[i])) {
-      WARN("P2P ReadVector MR lookup failed: iov=%d mr=%llu", i,
+      WARN("P2P vector MR lookup failed: iov=%d mr=%llu", i,
            (unsigned long long)mrIds[i]);
       return -1;
     }
   }
-
-  return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
-                          localEntries.data(), numIovs, TransferOp::ReadVector,
-                          transferId);
+  return startNetTransfer(conn, buffers.data(), sizes.data(), descs.data(),
+                          localEntries.data(), numIovs, op, transferId);
 } catch (const std::exception &error) {
   WARN("P2P %s failed: %s", __func__, error.what());
   return -1;
+}
+
+static int submitAsyncVector(FlagcxP2pConn *conn, TransferOp op,
+                             const std::vector<FlagcxP2pMr> &mrIds,
+                             const std::vector<void *> &buffers,
+                             const std::vector<size_t> &sizes,
+                             const std::vector<FlagcxP2pRdmaDesc> &descs,
+                             int numIovs, uint64_t *transferId,
+                             const std::vector<char *> &ipcBufs) {
+  if (!transferId)
+    return -1;
+  flagcxP2pTransferGuard operation(conn);
+  uint64_t id = 0;
+  const int rc = operation ? submitVector(conn, op, mrIds, buffers, sizes,
+                                          descs, numIovs, &id, ipcBufs)
+                           : -1;
+  // The output may alias an input. Publish after the last vector access,
+  // while Drain still sees this submission in both activity counts.
+  *transferId = rc == 0 ? id : 0;
+  return rc;
 }
 
 int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
@@ -4785,15 +4792,8 @@ int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
                               const std::vector<FlagcxP2pRdmaDesc> &descs,
                               int numIovs, uint64_t *transferId,
                               const std::vector<char *> &ipcBufs) {
-  if (!transferId)
-    return -1;
-  // The output can alias an input element. Publish only after the last
-  // borrowed vector access, including those inside the transport helpers.
-  uint64_t id = 0;
-  const int rc = readVectorImpl(conn, mrIds, dstVec, sizeVec, descs, numIovs,
-                                &id, ipcBufs);
-  *transferId = id;
-  return rc;
+  return submitAsyncVector(conn, TransferOp::ReadVector, mrIds, dstVec, sizeVec,
+                           descs, numIovs, transferId, ipcBufs);
 }
 
 int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
@@ -4824,60 +4824,15 @@ int flagcxP2pEngineWrite(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
   return -1;
 }
 
-// Caller holds both transfer activity slots across publication.
-static int submitWriteVector(FlagcxP2pConn *conn,
-                             const std::vector<FlagcxP2pMr> &mrIds,
-                             const std::vector<void *> &dstVec,
-                             const std::vector<size_t> &sizeVec,
-                             const std::vector<FlagcxP2pRdmaDesc> &descs,
-                             int numIovs, uint64_t *transferId,
-                             const std::vector<char *> &ipcBufs) {
-  if (numIovs <= 0)
-    return -1;
-  if (mrIds.size() < static_cast<size_t>(numIovs) ||
-      dstVec.size() < static_cast<size_t>(numIovs) ||
-      sizeVec.size() < static_cast<size_t>(numIovs) ||
-      descs.size() < static_cast<size_t>(numIovs))
-    return -1;
-
-  if (conn->isLocal && (conn->sameProcess || !ipcBufs.empty())) {
-    return startLocalTransfer(conn, mrIds.data(), dstVec.data(), sizeVec.data(),
-                              descs.data(), numIovs, transferId, ipcBufs,
-                              TransferOp::WriteVector);
-  }
-
-  std::vector<FlagcxP2pMemRegEntry> localEntries(numIovs);
-  for (int i = 0; i < numIovs; i++) {
-    if (!findMemRegByMr(conn->engine, mrIds[i], &localEntries[i]))
-      return -1;
-  }
-
-  return startNetTransfer(conn, dstVec.data(), sizeVec.data(), descs.data(),
-                          localEntries.data(), numIovs, TransferOp::WriteVector,
-                          transferId);
-}
-
 int flagcxP2pEngineWriteVector(FlagcxP2pConn *conn,
                                const std::vector<FlagcxP2pMr> &mrIds,
                                const std::vector<void *> &dstVec,
                                const std::vector<size_t> &sizeVec,
                                const std::vector<FlagcxP2pRdmaDesc> &descs,
                                int numIovs, uint64_t *transferId,
-                               const std::vector<char *> &ipcBufs) try {
-  if (!transferId)
-    return -1;
-  // Publish after the last vector access. The output can alias an element.
-  uint64_t id = 0;
-  flagcxP2pTransferGuard operation(conn);
-  const int rc = operation ? submitWriteVector(conn, mrIds, dstVec, sizeVec,
-                                               descs, numIovs, &id, ipcBufs)
-                           : -1;
-  *transferId = rc == 0 ? id : 0;
-  return rc;
-} catch (const std::exception &error) {
-  *transferId = 0;
-  WARN("P2P %s failed: %s", __func__, error.what());
-  return -1;
+                               const std::vector<char *> &ipcBufs) {
+  return submitAsyncVector(conn, TransferOp::WriteVector, mrIds, dstVec,
+                           sizeVec, descs, numIovs, transferId, ipcBufs);
 }
 
 int flagcxP2pEngineSend(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
@@ -5172,8 +5127,8 @@ int flagcxP2pEngineWriteVectorSync(
     return 0;
 
   uint64_t transferId = 0;
-  const int rc = submitWriteVector(conn, mrIds, srcVec, sizeVec, descs, numIovs,
-                                   &transferId, {});
+  const int rc = submitVector(conn, TransferOp::WriteVector, mrIds, srcVec,
+                              sizeVec, descs, numIovs, &transferId, {});
   if (rc != 0 || transferId == 0)
     return rc;
 
@@ -5291,8 +5246,8 @@ int flagcxP2pRpcBatchWriteSync(void *connPtr, int count, const uint64_t *srcVa,
     std::vector<FlagcxP2pMr> mrVec(count);
     for (int i = 0; i < count; ++i)
       mrVec[i] = localEntries[i].mrId;
-    if (submitWriteVector(conn, mrVec, srcVec, sizeVec, descs, count, &xferId,
-                          {}) != 0)
+    if (submitVector(conn, TransferOp::WriteVector, mrVec, srcVec, sizeVec,
+                     descs, count, &xferId, {}) != 0)
       return -1;
   } else if (startNetTransfer(conn, srcVec.data(), sizeVec.data(), descs.data(),
                               localEntries.data(), count,

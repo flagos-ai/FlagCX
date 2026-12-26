@@ -948,9 +948,23 @@ TEST_F(FlagcxP2pEngineReadTest, WriteVectorPublishesIdAfterReadingInputs) {
   ids[1] = localMr;
   ASSERT_NO_FATAL_FAILURE(check(&descs[1].idx));
   descs[1].idx = full.idx;
+
+  // Read back the same three bytes with the output aliasing a local MR ID.
+  memset(data, 0, 3);
+  ASSERT_EQ(flagcxP2pEngineReadVector(serverConn, ids, inputs, sizes, descs, 3,
+                                      &ids[1]),
+            0);
+  ASSERT_TRUE(pollTransferDone(serverConn, ids[1], std::chrono::seconds(10)));
+  EXPECT_EQ(memcmp(dst.get(), data, 3), 0);
+  ids[1] = localMr;
   sizes[1] = 2;
   EXPECT_EQ(flagcxP2pEngineWriteVector(serverConn, ids, inputs, sizes, descs, 3,
                                        &ids[1]),
+            -1);
+  EXPECT_EQ(ids[1], 0u);
+  ids[1] = localMr;
+  EXPECT_EQ(flagcxP2pEngineReadVector(serverConn, ids, inputs, sizes, descs, 3,
+                                      &ids[1]),
             -1);
   EXPECT_EQ(ids[1], 0u);
 }
