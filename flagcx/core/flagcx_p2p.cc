@@ -598,12 +598,6 @@ private:
   void notifWorkerLoop();
 
   void pinToNicCpus(const char *role, int id);
-  static uint64_t nowNs() {
-    using clk = std::chrono::steady_clock;
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               clk::now().time_since_epoch())
-        .count();
-  }
 
   int ibDevN_;
   std::vector<struct ibv_cq *> worker_cqs_;
@@ -625,6 +619,7 @@ private:
   std::vector<std::unordered_map<void *, PendingSliceQueue>>
       owner_slice_queues_;
   std::unique_ptr<std::mutex[]> owner_slice_locks_;
+  std::unique_ptr<std::condition_variable[]> owner_slice_cvs_;
   std::vector<std::unordered_map<void *, PendingSliceQueue>>
       collective_slice_queue_;
   std::vector<std::unordered_set<FlagcxSlice *>> inflightSlices_;
@@ -633,9 +628,6 @@ private:
 
   std::atomic<uint64_t> submitted_{0};
   std::atomic<uint64_t> processed_{0};
-  std::atomic<int> suspended_flag_{0};
-  std::condition_variable cv_;
-  std::mutex cv_mu_;
 
   std::atomic<bool> running_{true};
   std::vector<std::thread> transferThreads_;
@@ -717,6 +709,7 @@ FlagcxWorkerPool::FlagcxWorkerPool(int ibDevN, struct ibv_context *ctx)
 
   owner_slice_queues_.resize(numWorkers_);
   owner_slice_locks_.reset(new std::mutex[numWorkers_]);
+  owner_slice_cvs_.reset(new std::condition_variable[numWorkers_]);
 
   workerQpIdx_.resize(numWorkers_);
   workerQpCursor_.assign(numWorkers_, 0);
@@ -738,7 +731,12 @@ FlagcxWorkerPool::FlagcxWorkerPool(int ibDevN, struct ibv_context *ctx)
 
 FlagcxWorkerPool::~FlagcxWorkerPool() {
   running_.store(false, std::memory_order_release);
-  cv_.notify_all();
+  // Synchronize with each predicate check before joining. A pool that
+  // failed CQ creation has no threads and no allocated queue locks.
+  for (size_t t = 0; t < transferThreads_.size(); ++t) {
+    std::lock_guard<std::mutex> lock(owner_slice_locks_[t]);
+    owner_slice_cvs_[t].notify_one();
+  }
   for (auto &t : transferThreads_) {
     if (t.joinable())
       t.join();
@@ -915,17 +913,12 @@ flagcxResult_t FlagcxWorkerPool::submitPostSend(void *sendComm,
     submitted_.fetch_add(count, std::memory_order_release);
   }
 
-  if (suspended_flag_.load(std::memory_order_acquire) > 0) {
-    std::lock_guard<std::mutex> lk(cv_mu_);
-    cv_.notify_all();
-  }
+  owner_slice_cvs_[owner].notify_one();
   return flagcxSuccess;
 }
 
 void FlagcxWorkerPool::transferWorkerLoop(int tid) {
   pinToNicCpus("transferWorker", tid);
-  const static uint64_t kWaitPeriodInNano = 100ull * 1000 * 1000; // 100ms
-  uint64_t last_wait_ts = nowNs();
 
   while (running_.load(std::memory_order_relaxed)) {
     if (workerFailed_[tid].load(std::memory_order_acquire)) {
@@ -933,22 +926,18 @@ void FlagcxWorkerPool::transferWorkerLoop(int tid) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
-    auto processed_slice_count = processed_.load(std::memory_order_relaxed);
-    auto submitted_slice_count = submitted_.load(std::memory_order_relaxed);
 
-    if (processed_slice_count == submitted_slice_count) {
-      uint64_t curr_wait_ts = nowNs();
-      if (curr_wait_ts - last_wait_ts > kWaitPeriodInNano) {
-        std::unique_lock<std::mutex> lock(cv_mu_);
-        suspended_flag_.fetch_add(1);
-        if (processed_.load(std::memory_order_relaxed) ==
-            submitted_.load(std::memory_order_relaxed)) {
-          cv_.wait_for(lock, std::chrono::seconds(1));
-        }
-        suspended_flag_.fetch_sub(1);
-        last_wait_ts = curr_wait_ts;
-      }
-      continue;
+    // Only this worker drains its local queue and CQ. Never park with
+    // queued posts or completions outstanding. Check new submissions
+    // under the same mutex used to enqueue them.
+    if (collective_slice_queue_[tid].empty() && inflightSlices_[tid].empty()) {
+      std::unique_lock<std::mutex> lock(owner_slice_locks_[tid]);
+      owner_slice_cvs_[tid].wait(lock, [this, tid] {
+        return !running_.load(std::memory_order_acquire) ||
+               !owner_slice_queues_[tid].empty();
+      });
+      if (!running_.load(std::memory_order_acquire))
+        break;
     }
 
     performPostSend(tid);
