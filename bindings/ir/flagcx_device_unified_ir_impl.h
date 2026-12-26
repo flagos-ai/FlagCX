@@ -98,19 +98,36 @@ flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
 }
 
 // Validate before descriptor lookup, including backends with a local Net.
-// User signal IDs exclude the private barrier range.
+static FLAGCX_DEVICE_INLINE_FUNC bool
+flagcxValidCompletionContext(const void FLAGCX_IR_GLOBAL_PTR *opaque) {
+  const auto *comm = (const flagcxDevComm *)opaque;
+#if FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR
+  return comm && comm->_contextCount > 0;
+#else
+  return comm && flagcxDevCommHasNetContexts(*comm);
+#endif
+}
+
 static FLAGCX_DEVICE_INLINE_FUNC bool
 flagcxValidCompletionSlot(const void FLAGCX_IR_GLOBAL_PTR *opaque, unsigned id,
                           bool counter) {
+  if (!flagcxValidCompletionContext(opaque))
+    return false;
   const auto *comm = (const flagcxDevComm *)opaque;
-  if (!comm || comm->_contextCount <= 0)
-    return false;
-#if !FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR
-  if (!flagcxDevCommHasNetContexts(*comm))
-    return false;
-#endif
   const int count = counter ? comm->_counterCount : comm->_signalCount;
   return count > 0 && id < unsigned(count);
+}
+
+// Only Signal, WaitSignal and ReadSignal have provider-side argument reporting.
+// GDA checks userSignalCount (excluding barrier slots) and records the error.
+static FLAGCX_DEVICE_INLINE_FUNC bool
+flagcxValidSignalRequest(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+                         const flagcxDevNet &net, unsigned id) {
+  const auto *comm = (const flagcxDevComm *)opaque;
+  if (net.usesGda())
+    return comm->_commBase.isOneSidedTransportReady() &&
+           net.isDataTransportReady();
+  return comm->_signalCount > 0 && id < unsigned(comm->_signalCount);
 }
 
 /* ================================================================
@@ -122,10 +139,12 @@ flagcxDevSignalInc(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
                    flagcxDevTeamKind_t teamKind, int peer,
                    flagcxDevSignal_t signal, flagcxDevContext_t contextId,
                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope) {
-  if (!flagcxValidCompletionSlot(commOpaque, signal, false) ||
+  if (!flagcxValidCompletionContext(commOpaque) ||
       !flagcxAtomic::validScope(scope))
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
+  if (!flagcxValidSignalRequest(commOpaque, FLAGCX_IR_NET_REF(net), signal))
+    return flagcxRejectDeviceOperation();
   flagcxDevNetSignalSigIncS(FLAGCX_IR_NET_ARG(net), commOpaque, teamKind, peer,
                             coopKind, signal);
 }
@@ -136,12 +155,14 @@ flagcxDevSignalAdd(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
                    flagcxDevSignal_t signal, uint64_t value,
                    flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
                    flagcxDevMemoryScope_t scope) {
-  if (!flagcxValidCompletionSlot(commOpaque, signal, false) ||
+  if (!flagcxValidCompletionContext(commOpaque) ||
       !flagcxAtomic::validScope(scope) ||
       (flagcxBackendCompletionBits<DeviceAPI>::value == 32 &&
        value > UINT32_MAX))
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
+  if (!flagcxValidSignalRequest(commOpaque, FLAGCX_IR_NET_REF(net), signal))
+    return flagcxRejectDeviceOperation();
   flagcxDevNetSignalSigAddS(FLAGCX_IR_NET_ARG(net), commOpaque, teamKind, peer,
                             coopKind, signal, value);
 }
@@ -155,9 +176,11 @@ flagcxDevWaitSignal(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
                     flagcxDevSignal_t signal, uint64_t least, int bits,
                     flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
                     flagcxDevMemoryOrder_t order) {
-  if (!flagcxValidCompletionSlot(commOpaque, signal, false))
+  if (!flagcxValidCompletionContext(commOpaque))
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
+  if (!flagcxValidSignalRequest(commOpaque, FLAGCX_IR_NET_REF(net), signal))
+    return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
   FLAGCX_IR_NET_REF(net).waitSignal(coop, signal, least, bits, order);
 }
@@ -181,11 +204,15 @@ flagcxDevWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxDevReadSignal(
     const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxDevSignal_t signal,
     int bits, flagcxDevContext_t contextId, flagcxDevMemoryOrder_t order) {
-  if (!flagcxValidCompletionSlot(commOpaque, signal, false)) {
+  if (!flagcxValidCompletionContext(commOpaque)) {
     flagcxRejectDeviceOperation();
     return 0;
   }
   FLAGCX_IR_NET_DECL(net, commOpaque, contextId);
+  if (!flagcxValidSignalRequest(commOpaque, FLAGCX_IR_NET_REF(net), signal)) {
+    flagcxRejectDeviceOperation();
+    return 0;
+  }
   return FLAGCX_IR_NET_REF(net).readSignal(signal, bits, order);
 }
 
@@ -382,15 +409,6 @@ struct flagcxTransfer {
   bool byteCopy;
 };
 
-static FLAGCX_DEVICE_INLINE_FUNC bool
-flagcxTransferContextAvailable(const flagcxDevComm &comm) {
-#if FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR
-  return comm._contextCount > 0;
-#else
-  return flagcxDevCommHasNetContexts(comm);
-#endif
-}
-
 static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
     flagcxTransfer &transfer, const flagcxDevComm &comm,
     flagcxDevTeamKind_t kind, int peer, const flagcxDevMem &remote,
@@ -569,7 +587,7 @@ flagcxUnifiedWrite(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
         transfer, comm, teamKind, peer, *destination, dstOffset, src, srcOffset,
         bytes, flagcxDeviceMemoryAccessIntentWriteOnly, scope, order);
 #if defined(FLAGCX_USE_XPU_NETIO) && defined(__CUDACC__)
-  if (flagcxTransferContextAvailable(comm)) {
+  if (flagcxValidCompletionContext(commOpaque)) {
     FLAGCX_IR_NET_DECL(candidate, commOpaque, contextId);
     const bool direct = route == flagcxTransferRoute::Direct;
     const bool valid =
@@ -590,7 +608,7 @@ flagcxUnifiedWrite(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
                                     order, false);
 
 #if FLAGCX_DEVICE_HAS_NET_TRANSPORT
-  if (!flagcxTransferContextAvailable(comm))
+  if (!flagcxValidCompletionContext(commOpaque))
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(descriptor, commOpaque, contextId);
   const auto &net = FLAGCX_IR_NET_REF(descriptor);
@@ -737,7 +755,7 @@ flagcxDevGet(const void FLAGCX_IR_GLOBAL_PTR *commOpaque,
   }
 #if FLAGCX_DEVICE_HAS_NET_TRANSPORT
   if (route != flagcxTransferRoute::Net ||
-      !flagcxTransferContextAvailable(comm) || !src.hasWindow() ||
+      !flagcxValidCompletionContext(commOpaque) || !src.hasWindow() ||
       !dst.hasWindow())
     return flagcxRejectDeviceOperation();
   FLAGCX_IR_NET_DECL(net, commOpaque, contextId);

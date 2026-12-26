@@ -480,6 +480,23 @@ int main() {
   flagcxDevPut_RSigInc(PUT,0);
   flagcxDevPutValue_RSigInc(&dc,&mem,0,33,PARAMS,0);
   dc._netContexts = &net;
+  // A reserved barrier slot exists physically, but user Signal operations
+  // must reject it before touching the proxy or the direct signal array.
+  uint64_t slots[] = {0, 77};
+  signals[2] = slots;
+  net._dc.signalCount = 2;
+  net._dc.signalBuffer = slots;
+  for (auto id : {1u, UINT32_MAX}) {
+    flagcxDevSignalInc(&dc,FLAGCX_TEAM_INTRA,2,id,0,FLAGCX_COOP_THREAD,
+                       flagcxDeviceScopeSystem);
+    flagcxDevSignalAdd(&dc,FLAGCX_TEAM_INTRA,2,id,5,0,FLAGCX_COOP_THREAD,
+                       flagcxDeviceScopeSystem);
+    flagcxDevWaitSignal(&dc,id,1,64,0,FLAGCX_COOP_THREAD,flagcxDeviceMemoryOrderAcquire);
+    assert(!flagcxDevReadSignal(&dc,id,64,0,flagcxDeviceMemoryOrderAcquire));
+  }
+  assert(!slots[0] && slots[1] == 77);
+  signals[2] = &signal;
+  net = flagcxDevNet(dc, 0);
   flagcxDevPut_RSigAdd_LCtrInc(PUT,0,3,1);
   flagcxDevPut_RSigInc_LCtrInc(PUT,1,0);
   signals[2] = nullptr;

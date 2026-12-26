@@ -1017,7 +1017,7 @@ struct Base {
 };
 struct flagcxDevComm { Base _commBase; bool hasNet; int _contextCount, _counterCount, _signalCount; };
 void flagcxRejectDeviceOperation() {}
-bool flagcxDevCommHasNetContexts(const flagcxDevComm &comm) { return comm.hasNet; }
+bool flagcxDevCommHasNetContexts(const flagcxDevComm &comm) { return comm.hasNet && comm._contextCount > 0; }
 namespace DeviceAPI { namespace Intrin {
 void threadfenceSystem() { ++fences; }
 void threadfenceDevice() { ++fences; }
@@ -1027,6 +1027,7 @@ struct flagcxDevNet {
   bool ready;
   flagcxDevNet(const flagcxDevComm &dc, int id)
       : context(id), ready(dc._commBase.isOneSidedTransportReady()) {}
+  bool usesGda() const { return TEST_GDA_BINDING; }
   bool isDataTransportReady() const { return ready; }
   void record(int coop, int slot, uint64_t least, int bits, int order) const {
     seenContext = context; seenCoop = coop; seenSlot = slot;
@@ -1133,7 +1134,9 @@ int main() {
                                       (0, 1, 0), (1, 1, 0)):
             with self.subTest(local_descriptor=local, net_transport=transport, gda=gda):
                 self.compile_run(harness + macros + "static bool " +
-                                 function(source, "flagcxValidCompletionSlot") + bodies + main, flags=(
+                                 function(source, "flagcxValidCompletionContext") + "static bool " +
+                                 function(source, "flagcxValidCompletionSlot") + "static bool " +
+                                 function(source, "flagcxValidSignalRequest") + bodies + main, flags=(
                     f"-DFLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR={local}",
                     f"-DFLAGCX_DEVICE_HAS_NET_TRANSPORT={transport}",
                 ) + (f"-DTEST_GDA_BINDING={gda}",))

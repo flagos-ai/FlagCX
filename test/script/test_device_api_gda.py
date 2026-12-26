@@ -97,6 +97,152 @@ touch "$2"
         self.assertNotIn("mpirun --allow-run-as-root", output)
         self.assertNotIn("/device_api.o", output)
 
+    @unittest.skipUnless(CXX, "C++ compiler required")
+    def test_unified_signal_errors_reach_gda_provider(self):
+        # Compile the real IR + Default dispatch and GDA signal operations
+        # with host atomics. Replace only SDK state, clock and queue posting.
+        api = ROOT / "flagcx/adaptor/include/device_api"
+        source = (api / "devnet/nvidia_xpu_netio_gda.h").read_text()
+
+        def method(signature, template=False):
+            start = source.index(signature)
+            start = source.rindex("  template <" if template else
+                                  "  FLAGCX_DEVICE_INLINE_FUNC", 0, start)
+            return source[start:source.index("\n  }", start) + 4]
+
+        methods = "\n".join([
+            method("view(DefaultNetContext ctx)"),
+            method("fail(const flagcxXpuNetioDeviceContext"),
+            method("ready(const flagcxXpuNetioDeviceContext"),
+            method("signal(DefaultNetContext ctx, const Net &net", True),
+            method("waitSignal(DefaultNetContext ctx, const Net &", True),
+            method("readSignal(DefaultNetContext ctx, const Net &"),
+            *(method(f"dispatch(Net::{op}Op *", True)
+              for op in ("Signal", "WaitSignal", "ReadSignal")),
+        ])
+        harness = r"""
+#include "flagcx.h"
+#include "device_api/platform_traits.h"
+#include "flagcx_kernel_core.h"
+#include <cassert>
+#include <cstdlib>
+#include <initializer_list>
+struct MusaPlatform {};
+template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {};
+#define USE_MUSA_ADAPTOR
+#define __device__
+#define __global__
+#include "device_api/comm_traits.h"
+#include "device_api/devnet/default_net_gda_policy.h"
+template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
+template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {};
+enum xpu_netio_status_t { XPU_NETIO_INVALID_ARGUMENT = 1, XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT };
+struct flagcxXpuNetioDeviceContext {
+  unsigned userSignalCount, signalCount;
+  uint64_t *signalBuffer, timeoutNs;
+  uint32_t *errorFlag, *abortFlag;
+  void *contexts;
+};
+static int posts;
+template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
+  using Api = CommTraits<DefaultBackend<MusaPlatform>>;
+  using Net = Api::Net;
+  using Team = Api::Team;
+  using Atomic = PlatformTraits<MusaPlatform>::Atomic;
+  struct Clock {
+    static uint64_t now() { return 0; }
+    static uint64_t elapsedNs(uint64_t, uint64_t) { return UINT64_MAX; }
+  };
+  static constexpr bool isGda = true;
+  template<class N> static bool isValid(DefaultNetContext ctx, const N &, bool) {
+    return ctx.handle && view(ctx).errorFlag;
+  }
+  template<class... A> static bool validDestination(A...) { return false; }
+  template<class... A> static void postSignal(A...) { ++posts; }
+  // The wrappers also instantiate barrier-only overloads.
+  template<class Coop, class... A>
+  static void signal(DefaultNetContext, const Barrier<DefaultBackend<MusaPlatform>,
+                     flagcxTeamTagInter, Coop> &, A&&...) { std::abort(); }
+  template<class Coop, class... A>
+  static void waitSignal(DefaultNetContext, const Barrier<DefaultBackend<MusaPlatform>,
+                         flagcxTeamTagInter, Coop> &, A&&...) { std::abort(); }
+  template<class Op, class... A>
+  static auto call(DefaultNetContext ctx, A&&... args)
+      -> decltype(DefaultNetProxyApi<Op>::call(ctx,static_cast<A&&>(args)...)) {
+    return dispatch(static_cast<Op *>(nullptr),ctx,static_cast<A&&>(args)...);
+  }
+  template<class Op, class... A>
+  static auto dispatch(Op *, DefaultNetContext ctx, A&&... args)
+      -> decltype(DefaultNetProxyApi<Op>::call(ctx,static_cast<A&&>(args)...)) {
+    std::abort();
+  }
+""" + methods + r"""
+};
+#define FLAGCX_USE_XPU_NETIO
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#define FLAGCX_DEPRECATED(msg)
+#include "flagcx_device_wrapper_impl.h"
+int main() {
+  uint32_t error = 0;
+  uint64_t signals[] = {7, 77};
+  flagcxXpuNetioDeviceContext state{1,2,signals,1,&error,nullptr,signals};
+  flagcxDevComm dc;
+  auto &c = dc._commBase;
+  c.nRanks = c.intraSize = 2;
+  c.contextCount = dc._contextCount = 1;
+  c.signalCount = 2;
+  dc._signalCount = 1; // Slot 1 belongs to the barrier.
+  c.netUseGda = true;
+  c.netOneSidedReady = 1;
+  c.gdaDeviceContext = &state;
+  flagcxDevNet net(dc, 0);
+  dc._netContexts = &net;
+  constexpr auto acquire = flagcxDeviceMemoryOrderAcquire;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    for (auto id : {0u,1u,UINT32_MAX}) {
+      unsigned expected = id ? XPU_NETIO_INVALID_ARGUMENT : 0;
+      posts = error = 0;
+      flagcxDevSignalInc(&dc,FLAGCX_TEAM_WORLD,1,id,0,kind,flagcxDeviceScopeSystem);
+      assert(error == expected && posts == !id);
+      posts = error = 0;
+      flagcxDevSignalAdd(&dc,FLAGCX_TEAM_WORLD,1,id,5,0,kind,flagcxDeviceScopeSystem);
+      assert(error == expected && posts == !id);
+      error = 0;
+      flagcxDevWaitSignal(&dc,id,7,64,0,kind,acquire);
+      assert(error == expected);
+      error = 0;
+      assert(flagcxDevReadSignal(&dc,id,64,0,acquire) == (id ? 0 : 7));
+      assert(error == expected && signals[1] == 77);
+    }
+  }
+  error = 0;
+  assert(!flagcxDevReadCounter(&dc,0,64,0,acquire));
+  assert(!flagcxDevReadSignal(nullptr,1,64,0,acquire));
+  dc._netContexts = nullptr;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  dc._netContexts = &net;
+  c.netOneSidedReady = 0;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  c.netOneSidedReady = 1;
+  net._dc.gdaDeviceContext = nullptr;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  assert(error == 0);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "signal"
+            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir")
+            result = subprocess.run(
+                [CXX, "-std=c++11", "-x", "c++", "-", "-DFLAGCX_DEVICE_COMPILE=1",
+                 "-D__clang_llvm_bitcode_lib__", "-DFLAGCX_COMM_TRAITS_DEFAULT",
+                 *[f"-I{p}" for p in paths], "-o", str(exe)],
+                input=harness, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(exe)], check=True, timeout=10)
+
     def test_ordinary_launchers_select_proxy(self):
         for target in ("run-mpi-inter", "run-mpi-unified-inter"):
             with self.subTest(target=target):
