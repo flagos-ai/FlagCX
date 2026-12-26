@@ -337,6 +337,8 @@ struct FlagcxP2pConn {
   FlagcxP2pEngine *peerEngine;
   flagcxP2pActivity transfers;
   void *sendComm = nullptr;
+  int ibPorts = 0;
+  int ibQps = 0;
   void *recvComm = nullptr;
   FlagcxP2pConn *nextClose = nullptr;
   flagcxNetAdaptor *closeAdaptor = nullptr;
@@ -696,6 +698,11 @@ static bool bindP2pWorker(FlagcxP2pConn *conn) try {
   static std::map<Key, std::weak_ptr<FlagcxP2pWorkerGroup>> groups;
   auto *engine = conn->engine;
   const int netDev = conn->netDev;
+  // Both values are fixed after the handshake and shared by all submissions.
+  if (!engine->isBarex &&
+      flagcxIbEngineGetCommGeometry(conn->sendComm, &conn->ibPorts,
+                                    &conn->ibQps) != flagcxSuccess)
+    return false;
   const Key key(engine->isBarex, netDev);
   // Drop both references after unlocking. A last reference joins the pool.
   std::shared_ptr<FlagcxP2pWorkerGroup> previous, group;
@@ -1136,10 +1143,7 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
 
   const int connIbDevN =
       conn->engine->isBarex ? -1 : resolveIbDevN(conn->netDev);
-  int ibPorts = 0;
-  if (!conn->engine->isBarex &&
-      (connIbDevN < 0 ||
-       flagcxIbEngineGetCommNdevs(conn->sendComm, &ibPorts) != flagcxSuccess))
+  if (!conn->engine->isBarex && connIbDevN < 0)
     return -1;
 
   const uint32_t flushRequirements =
@@ -1201,7 +1205,8 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     // Independent QPs can use any negotiated port. Legacy IBRC only uses QP 0.
     const bool legacy = isLegacySingleKeyDesc(descs[i]);
     const bool cached = descs[i].rid == kCachedRkeysRid;
-    const uint32_t requiredKeys = legacy ? 1 : static_cast<uint32_t>(ibPorts);
+    const uint32_t requiredKeys =
+        legacy ? 1 : static_cast<uint32_t>(conn->ibPorts);
     if (!cached && descriptorInfo.nKeys < requiredKeys)
       return -1;
     if (!legacy && !resolveRemoteDesc(conn, descs[i], descriptorInfo,
@@ -1259,6 +1264,12 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     }
   }
   const size_t sliceCount = useSingleSpec ? 1 : batchSpecs.size();
+  // Keep the configured slice limits on every device. Only spread slices
+  // that already exist and cover disjoint ranges of one GPU READ.
+  const bool stripeRead = sliceCount > 1 && operation == TransferOp::Read &&
+                          conn->ibQps > 1 && !conn->engine->isBarex &&
+                          localEntries[0].ptrType == FLAGCX_PTR_CUDA &&
+                          !isLegacySingleKeyDesc(descs[0]);
   const auto *specs = useSingleSpec ? &singleSpec : batchSpecs.data();
   if (!sliceCount) {
     *transferId = 0;
@@ -1330,7 +1341,10 @@ static int startNetTransfer(FlagcxP2pConn *conn, void *const *dataVec,
     // a legacy descriptor. Other IOVs can still use independent QPs.
     const bool legacyIb =
         !conn->engine->isBarex && isLegacySingleKeyDesc(descs[spec.iov]);
-    op.orderingKey = legacyIb ? 0 : flagcxP2pEngineOrderingKey(xferId, i);
+    if (stripeRead)
+      op.orderingKey = flagcxP2pReadStripeKey(xferId, i, conn->ibQps);
+    else
+      op.orderingKey = legacyIb ? 0 : flagcxP2pEngineOrderingKey(xferId, i);
     op.submitFlags = FLAGCX_NET_SUBMIT_DATA;
     if (!legacyIb)
       op.submitFlags |= FLAGCX_NET_SUBMIT_INDEPENDENT;

@@ -269,6 +269,30 @@ TEST(P2pEngineTransportTest, SplitsPairedRangesAtEitherProviderBoundary) {
   EXPECT_EQ(slices[3].size, 0x800u);
 }
 
+TEST(P2pEngineTransportTest, LargeScalarReadRotatesAcrossNegotiatedQps) {
+  flagcxP2pMrRecord record;
+  record.id = 1;
+  record.base = 0x1000;
+  constexpr size_t sliceBytes = 8u << 20;
+  record.size = 64u << 20;
+  record.segments.push_back(makeSegment(record.base, record.size));
+  std::vector<flagcxP2pMrPairSlice> slices;
+  ASSERT_EQ(flagcxP2pMrSplitPair(&record, record.base, &record, record.base,
+                                 record.size, sliceBytes, 4096, &slices),
+            flagcxSuccess);
+  ASSERT_EQ(slices.size(), record.size / sliceBytes);
+  for (unsigned qps : {1u, 2u, 3u, 4u, 8u}) {
+    for (uint64_t id = 1; id <= 100; ++id) {
+      const auto first = flagcxP2pEngineOrderingKey(id, 0) % qps;
+      for (size_t i = 0; i < slices.size(); ++i) {
+        EXPECT_EQ(slices[i].offset, i * sliceBytes);
+        EXPECT_EQ(slices[i].size, sliceBytes);
+        EXPECT_EQ(flagcxP2pReadStripeKey(id, i, qps), (first + i) % qps);
+      }
+    }
+  }
+}
+
 TEST(P2pEngineTransportTest, PairSplitAppliesSliceLimitAfterMrBoundaries) {
   flagcxP2pMrRecord local = makeThreeSegmentRecord();
   flagcxP2pMrRecord remote = makeThreeSegmentRecord();

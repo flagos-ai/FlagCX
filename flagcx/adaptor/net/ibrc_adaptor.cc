@@ -2530,14 +2530,17 @@ flagcxIbEngineGetCommAddress(void *comm, union flagcxSocketAddress *address) {
   return flagcxSocketGetAddr(&base->sock, address);
 }
 
-flagcxResult_t flagcxIbEngineGetCommNdevs(void *comm, int *ndevs) {
-  if (comm == NULL || ndevs == NULL)
+flagcxResult_t flagcxIbEngineGetCommGeometry(void *comm, int *ndevs,
+                                             int *nqps) {
+  if (comm == NULL || ndevs == NULL || nqps == NULL)
     return flagcxInvalidArgument;
   struct flagcxIbNetCommBase *base =
       static_cast<struct flagcxIbNetCommBase *>(comm);
-  if (base->ndevs <= 0 || base->ndevs > FLAGCX_IB_MAX_DEVS_PER_NIC)
+  if (base->ndevs <= 0 || base->ndevs > FLAGCX_IB_MAX_DEVS_PER_NIC ||
+      base->nqps <= 0 || base->nqps > FLAGCX_IB_MAX_QPS)
     return flagcxInternalError;
   *ndevs = base->ndevs;
+  *nqps = base->nqps;
   return flagcxSuccess;
 }
 

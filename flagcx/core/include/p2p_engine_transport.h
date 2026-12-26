@@ -98,4 +98,13 @@ flagcxP2pMrSegmentRegion(const struct flagcxP2pMrSegment *segment,
 // slices. Main-IB uses those low bits for deterministic lane selection.
 uint64_t flagcxP2pEngineOrderingKey(uint64_t transferId, uint64_t sliceIndex);
 
+// Consecutive, disjoint scalar READ slices can use every negotiated QP
+// before reusing one. Keep the original hash for the starting QP.
+static inline uint64_t flagcxP2pReadStripeKey(uint64_t transferId, size_t index,
+                                              unsigned nqps) {
+  if (nqps <= 1)
+    return 0;
+  return (flagcxP2pEngineOrderingKey(transferId, 0) % nqps + index) % nqps;
+}
+
 #endif // FLAGCX_P2P_ENGINE_TRANSPORT_H_

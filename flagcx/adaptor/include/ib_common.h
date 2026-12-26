@@ -738,7 +738,7 @@ flagcxResult_t flagcxIbEngineResetListenAccept(void *listenComm);
 flagcxResult_t flagcxIbEngineResetConnect(void *opaqueHandle);
 flagcxResult_t flagcxIbEngineGetCommAddress(void *comm,
                                             union flagcxSocketAddress *address);
-flagcxResult_t flagcxIbEngineGetCommNdevs(void *comm, int *ndevs);
+flagcxResult_t flagcxIbEngineGetCommGeometry(void *comm, int *ndevs, int *nqps);
 struct flagcxIbEngineConnectionConfig {
   int qpsPerConn;
   int gidIndex;
