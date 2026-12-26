@@ -1538,8 +1538,7 @@ static int chooseEngineNetDev(FlagcxP2pEngine *engine) {
     return true;
   };
 
-  // Each handshake owns its own listener. Probe availability without
-  // retaining a socket or provider state for every candidate device.
+  // Each handshake owns its own listener. Release the probe handle here.
   auto usable = [&](int d) {
     if (!usesConfiguredPort(d))
       return false;
@@ -1555,26 +1554,30 @@ static int chooseEngineNetDev(FlagcxP2pEngine *engine) {
   if (engine->topoMgr && !engine->hostOnly) {
     bool eligible[MAX_IB_VDEVS]{};
     for (int d = 0; d < engine->nDevs; ++d)
-      eligible[d] = usable(d);
+      eligible[d] = engine->isBarex || usable(d);
 
+    // Probing BAREX starts persistent I/O contexts. Try the closest device
+    // first and exclude it from subsequent topology searches on failure.
     int netDev = -1;
-    if (flagcxP2pTopoGetNetDevFiltered(engine->topoMgr, engine->localGpuIdx,
-                                       eligible, engine->nDevs,
-                                       &netDev) != flagcxSuccess) {
-      if (portWasConfigured) {
-        WARN("P2P Engine: no usable path from GPU %d to IB port %d",
-             engine->localGpuIdx, configuredPort);
-      } else {
-        WARN("P2P Engine: no usable network path from GPU %d",
-             engine->localGpuIdx);
+    while (flagcxP2pTopoGetNetDevFiltered(engine->topoMgr, engine->localGpuIdx,
+                                          eligible, engine->nDevs,
+                                          &netDev) == flagcxSuccess) {
+      if (netDev < 0 || netDev >= engine->nDevs || !eligible[netDev]) {
+        WARN("P2P Engine: selected network device %d is unavailable", netDev);
+        return -1;
       }
-      return -1;
+      if (!engine->isBarex || usable(netDev))
+        return netDev;
+      eligible[netDev] = false;
     }
-    if (netDev < 0 || netDev >= engine->nDevs || !eligible[netDev]) {
-      WARN("P2P Engine: selected network device %d is unavailable", netDev);
-      return -1;
+    if (portWasConfigured) {
+      WARN("P2P Engine: no usable path from GPU %d to IB port %d",
+           engine->localGpuIdx, configuredPort);
+    } else {
+      WARN("P2P Engine: no usable network path from GPU %d",
+           engine->localGpuIdx);
     }
-    return netDev;
+    return -1;
   }
 
   for (int d = 0; d < engine->nDevs; d++) {

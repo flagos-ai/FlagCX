@@ -1605,6 +1605,98 @@ int main() {
 }
 """)
 
+    def test_barex_endpoint_first_use_is_serialized_and_retryable(self):
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        endpoint = adaptor[adaptor.index("// The SDK factories take an output reference"):
+                           adaptor.index("static flagcxResult_t barexInit()")]
+        self.compile_and_run(r"""
+#include "flagcx.h"
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#define WARN(...)
+#define INFO(...)
+namespace accl { namespace barex { enum { BAREX_SUCCESS, TIMER_3S }; } }
+using ContextConfig = int;
+struct XConfigUtil { static int DefaultContextConfig() { return 0; } };
+struct XDevice {};
+struct XThreadpool {};
+struct BarexRuntime;
+struct BarexNetCallback { BarexNetCallback(BarexRuntime *) {} };
+static std::atomic<int> live{0}, starts{0};
+static int failures = 0;
+struct Resource {
+  int phase = 0;
+  Resource() { ++live; }
+  void Shutdown() { assert(phase++ == 0); }
+  void WaitStop() { assert(phase++ == 1); }
+  ~Resource() { assert(phase == 2); --live; }
+};
+struct XContext : Resource {
+  static int NewInstance(XContext *&out, int, BarexNetCallback *cb, XDevice *,
+                         void *, XThreadpool *) {
+    delete cb;
+    out = new XContext;
+    return 0;
+  }
+  int Start() { ++starts; return 0; }
+};
+struct XConnector : Resource {
+  static int NewInstance(XConnector *&out, int, int, std::vector<XContext *>) {
+    out = new XConnector;
+    return 0;
+  }
+};
+struct XListener : Resource {
+  static int NewInstance(XListener *&out, int, int, int, std::vector<XContext *>) {
+    out = new XListener;
+    return 0;
+  }
+  int Listen() { return failures > 0 ? failures-- : 0; }
+};
+struct BarexRuntime {
+  std::mutex endpointMu[4];
+  std::vector<XDevice *> devs = std::vector<XDevice *>(4);
+  void *mempool = nullptr;
+  XThreadpool *tpServer = nullptr, *tpClient = nullptr;
+  XContext *serverCtxs[4]{}, *clientCtxs[4]{};
+  XConnector *connectors[4]{};
+  XListener *listeners[4]{};
+  int barexPorts[4]{};
+};
+""" + endpoint + r"""
+int main() {
+  BarexRuntime runtime;
+  assert(barexEnsureEndpoint(&runtime, 4) == flagcxInvalidArgument);
+  failures = 32;
+  assert(barexEnsureEndpoint(&runtime, 3) == flagcxInternalError);
+  assert(!live && !runtime.listeners[3] && !runtime.serverCtxs[3]);
+  failures = 1;
+  std::vector<std::thread> callers;
+  for (int i = 0; i < 16; ++i)
+    callers.emplace_back([&] {
+      assert(barexEnsureEndpoint(&runtime, 3) == flagcxSuccess);
+      assert(runtime.listeners[3] && runtime.connectors[3]);
+      assert(runtime.barexPorts[3] == 19000 + getpid() % 4096 + 3 * 96 + 3);
+    });
+  for (auto &thread : callers) thread.join();
+  assert(starts == 4 && live == 4);
+  assert(!runtime.listeners[0] && !runtime.listeners[1] && !runtime.listeners[2]);
+  {
+    BarexStaged<XContext> server, client;
+    BarexStaged<XConnector> connector;
+    BarexStaged<XListener> listener;
+    server.ptr = runtime.serverCtxs[3];
+    client.ptr = runtime.clientCtxs[3];
+    connector.ptr = runtime.connectors[3];
+    listener.ptr = runtime.listeners[3];
+  }
+  assert(!live);
+}
+""")
+
     def test_barex_mr_cleanup_isolates_throwing_segments(self):
         adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
         shared = (ROOT / "flagcx/core/flagcx_p2p_shared.cc").read_text()

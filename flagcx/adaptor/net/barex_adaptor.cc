@@ -511,6 +511,8 @@ struct BarexRuntime {
   XSimpleMempool *mempool = nullptr;
   XThreadpool *tpServer = nullptr;
   XThreadpool *tpClient = nullptr;
+  // A device is published once, under its own lock. No resize after start.
+  std::mutex endpointMu[kMaxNics];
   std::vector<XContext *> serverCtxs;
   std::vector<XContext *> clientCtxs;
   std::vector<XConnector *> connectors; /* one per client ctx: honors dev */
@@ -1099,7 +1101,7 @@ static bool barexPinRuntime() {
          self.st_ino == image.st_ino;
 }
 
-/* Full bring-up; called lazily from the first listen()/connect(). */
+// Registration needs the full device list and mempool, but no I/O contexts.
 static flagcxResult_t barexRuntimeStart(BarexRuntime **out) {
   std::lock_guard<std::mutex> lk(gBarexRuntimeMu);
   if (gBarexRuntime != nullptr && gBarexRuntime->started) {
@@ -1117,8 +1119,8 @@ static flagcxResult_t barexRuntimeStart(BarexRuntime **out) {
     return flagcxInternalError;
   }
   runtime->devs = mgr->AllDevices();
-  if (runtime->devs.empty()) {
-    WARN("NET/BAREX : no ACCL devices");
+  if (runtime->devs.empty() || runtime->devs.size() > kMaxNics) {
+    WARN("NET/BAREX : invalid device count %zu", runtime->devs.size());
     return flagcxInternalError;
   }
 
@@ -1140,79 +1142,40 @@ static flagcxResult_t barexRuntimeStart(BarexRuntime **out) {
     }
   }
 
-  BarexResult r = XSimpleMempool::NewInstance(
-      runtime->mempool, "flagcx-net-barex", runtime->devs);
-  if (r != accl::barex::BAREX_SUCCESS) {
-    WARN("NET/BAREX : mempool: %s", bxstr(r));
+  if (!runtime->mempool) {
+    XSimpleMempool *pool = nullptr;
+    BarexResult r =
+        XSimpleMempool::NewInstance(pool, "flagcx-net-barex", runtime->devs);
+    if (r != accl::barex::BAREX_SUCCESS || !pool) {
+      WARN("NET/BAREX : mempool: %s", bxstr(r));
+      return flagcxInternalError;
+    }
+    runtime->mempool = pool;
+  }
+  const int workers = barexWorkerCount(flagcxP2pGlobalConfig());
+  auto ensurePool = [workers](XThreadpool *&pool, const char *name) {
+    if (pool)
+      return true;
+    XThreadpool *created = nullptr;
+    if (XThreadpool::NewInstance(created, workers, name) !=
+            accl::barex::BAREX_SUCCESS ||
+        !created)
+      return false;
+    pool = created;
+    return true;
+  };
+  if (!ensurePool(runtime->tpServer, "flagcx-barex-server") ||
+      !ensurePool(runtime->tpClient, "flagcx-barex-client")) {
+    WARN("NET/BAREX : cannot create callback thread pools");
     return flagcxInternalError;
   }
-  const auto &workerConfig = flagcxP2pGlobalConfig();
-  const int workerCount = barexWorkerCount(workerConfig);
-  XThreadpool::NewInstance(runtime->tpServer, workerCount,
-                           "flagcx-barex-server");
-  XThreadpool::NewInstance(runtime->tpClient, workerCount,
-                           "flagcx-barex-client");
 
-  ContextConfig cfg = XConfigUtil::DefaultContextConfig();
-  for (XDevice *dev : runtime->devs) {
-    XContext *sctx = nullptr, *cctx = nullptr;
-    if (XContext::NewInstance(sctx, cfg, new BarexNetCallback(runtime), dev,
-                              runtime->mempool, runtime->tpServer) !=
-            accl::barex::BAREX_SUCCESS ||
-        XContext::NewInstance(cctx, cfg, new BarexNetCallback(runtime), dev,
-                              runtime->mempool, runtime->tpClient) !=
-            accl::barex::BAREX_SUCCESS) {
-      WARN("NET/BAREX : XContext create failed on %s", dev->GetName().c_str());
-      return flagcxInternalError;
-    }
-    sctx->Start();
-    cctx->Start();
-    runtime->serverCtxs.push_back(sctx);
-    runtime->clientCtxs.push_back(cctx);
-  }
-
-  /* Bind one listener and one connector to each device.  listen(dev) and
-     connect(dev) must not silently create a channel on another HCA after the
-     topology layer has selected the NIC closest to the GPU. */
-  const int base = 19000 + (int)(getpid() % 4096);
-  runtime->listeners.resize(runtime->devs.size(), nullptr);
-  runtime->barexPorts.resize(runtime->devs.size(), 0);
-  for (size_t d = 0; d < runtime->devs.size(); d++) {
-    std::vector<XContext *> oneServer = {runtime->serverCtxs[d]};
-    for (int attempt = 0; attempt < 32 && runtime->listeners[d] == nullptr;
-         attempt++) {
-      const int port = base + (int)d * 96 + attempt * 3;
-      XListener *lis = nullptr;
-      if (XListener::NewInstance(lis, 2, port, accl::barex::TIMER_3S,
-                                 oneServer) == accl::barex::BAREX_SUCCESS &&
-          lis->Listen() == accl::barex::BAREX_SUCCESS) {
-        runtime->listeners[d] = lis;
-        runtime->barexPorts[d] = port;
-        break;
-      }
-      if (lis != nullptr) {
-        lis->Shutdown();
-        lis->WaitStop();
-        delete lis;
-      }
-    }
-    if (runtime->listeners[d] == nullptr) {
-      WARN("NET/BAREX : no free data port for dev %zu", d);
-      return flagcxInternalError;
-    }
-  }
-
-  /* one connector per client context so connect() can honor `dev` */
-  for (XContext *ctx : runtime->clientCtxs) {
-    XConnector *con = nullptr;
-    std::vector<XContext *> one = {ctx};
-    if (XConnector::NewInstance(con, 2, accl::barex::TIMER_3S, one) !=
-        accl::barex::BAREX_SUCCESS) {
-      WARN("NET/BAREX : XConnector create failed");
-      return flagcxInternalError;
-    }
-    runtime->connectors.push_back(con);
-  }
+  const size_t count = runtime->devs.size();
+  runtime->serverCtxs.resize(count);
+  runtime->clientCtxs.resize(count);
+  runtime->listeners.resize(count);
+  runtime->connectors.resize(count);
+  runtime->barexPorts.resize(count);
 
   /* OOB IP for handles: same interface bootstrap uses */
   bootstrapNetInit();
@@ -1225,10 +1188,83 @@ static flagcxResult_t barexRuntimeStart(BarexRuntime **out) {
 
   runtime->started = true;
   INFO(FLAGCX_INIT | FLAGCX_NET,
-       "NET/BAREX : runtime up with %zu device-bound endpoints",
+       "NET/BAREX : runtime up with %zu available devices",
        runtime->devs.size());
   *out = runtime;
   return flagcxSuccess;
+}
+
+// The SDK factories take an output reference. Clean up partially started
+// objects in reverse order, including failed port attempts.
+template <typename T>
+struct BarexStaged {
+  BarexStaged() = default;
+  BarexStaged(const BarexStaged &) = delete;
+  BarexStaged &operator=(const BarexStaged &) = delete;
+  T *ptr = nullptr;
+  ~BarexStaged() {
+    if (ptr) {
+      ptr->Shutdown();
+      ptr->WaitStop();
+      delete ptr;
+    }
+  }
+  T *release() {
+    T *result = ptr;
+    ptr = nullptr;
+    return result;
+  }
+};
+
+static flagcxResult_t barexEnsureEndpoint(BarexRuntime *runtime, int dev) {
+  if (dev < 0 || dev >= static_cast<int>(runtime->devs.size()))
+    return flagcxInvalidArgument;
+  std::lock_guard<std::mutex> lock(runtime->endpointMu[dev]);
+  if (runtime->listeners[dev])
+    return flagcxSuccess;
+
+  // Never hold the callback map lock while starting or stopping SDK objects.
+  XDevice *device = runtime->devs[dev];
+  ContextConfig cfg = XConfigUtil::DefaultContextConfig();
+  auto start = [&](XContext *&ctx, XThreadpool *pool) {
+    return XContext::NewInstance(ctx, cfg, new BarexNetCallback(runtime),
+                                 device, runtime->mempool,
+                                 pool) == accl::barex::BAREX_SUCCESS &&
+           ctx && ctx->Start() == accl::barex::BAREX_SUCCESS;
+  };
+  BarexStaged<XContext> server, client;
+  if (!start(server.ptr, runtime->tpServer) ||
+      !start(client.ptr, runtime->tpClient)) {
+    WARN("NET/BAREX : cannot start contexts on dev %d", dev);
+    return flagcxInternalError;
+  }
+
+  BarexStaged<XConnector> connector;
+  if (XConnector::NewInstance(connector.ptr, 2, accl::barex::TIMER_3S,
+                              {client.ptr}) != accl::barex::BAREX_SUCCESS ||
+      !connector.ptr) {
+    WARN("NET/BAREX : cannot create connector on dev %d", dev);
+    return flagcxInternalError;
+  }
+  const int base = 19000 + (getpid() % 4096) + dev * 96;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const int port = base + attempt * 3;
+    BarexStaged<XListener> listener;
+    if (XListener::NewInstance(listener.ptr, 2, port, accl::barex::TIMER_3S,
+                               {server.ptr}) != accl::barex::BAREX_SUCCESS ||
+        !listener.ptr || listener.ptr->Listen() != accl::barex::BAREX_SUCCESS)
+      continue;
+    runtime->serverCtxs[dev] = server.release();
+    runtime->clientCtxs[dev] = client.release();
+    runtime->connectors[dev] = connector.release();
+    runtime->barexPorts[dev] = port;
+    runtime->listeners[dev] = listener.release();
+    INFO(FLAGCX_INIT | FLAGCX_NET, "NET/BAREX : endpoint ready dev=%d port=%d",
+         dev, port);
+    return flagcxSuccess;
+  }
+  WARN("NET/BAREX : no free data port for dev %d", dev);
+  return flagcxInternalError;
 }
 
 static flagcxResult_t barexInit() {
@@ -1520,9 +1556,7 @@ static flagcxResult_t barexListen(int dev, void *opaqueHandle,
   *listenComm = nullptr;
   BarexRuntime *e = nullptr;
   FLAGCXCHECK(barexRuntimeStart(&e));
-  if (dev < 0 || dev >= (int)e->listeners.size() ||
-      e->listeners[dev] == nullptr || e->barexPorts[dev] <= 0)
-    return flagcxInvalidArgument;
+  FLAGCXCHECK(barexEnsureEndpoint(e, dev));
 
   BarexNetHandle pendingHandle{};
   auto *handle = &pendingHandle;
@@ -1570,8 +1604,7 @@ static flagcxResult_t barexConnectImpl(int dev, void *opaqueHandle,
   *sendComm = nullptr;
   BarexRuntime *e = nullptr;
   FLAGCXCHECK(barexRuntimeStart(&e));
-  if (dev < 0 || dev >= (int)e->connectors.size())
-    return flagcxInvalidArgument;
+  FLAGCXCHECK(barexEnsureEndpoint(e, dev));
   auto *handle = static_cast<BarexNetHandle *>(opaqueHandle);
   uint32_t remoteChannelCount = 0;
   uint32_t remoteDev = 0;
