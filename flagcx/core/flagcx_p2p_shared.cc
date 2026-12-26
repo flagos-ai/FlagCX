@@ -344,7 +344,6 @@ struct FlagcxP2pConn {
   flagcxNetAdaptor *closeAdaptor = nullptr;
   int netDev;
   int remoteGpuIdx;
-  int remoteNotifPort;
   bool isLocal;
   bool sameProcess;
   struct flagcxSocket notifSock;
@@ -3393,7 +3392,13 @@ FlagcxP2pEngine *flagcxP2pEngineCreate() try {
   return nullptr;
 }
 
-static void drainEngineTransfers(FlagcxP2pEngine *engine);
+static void retireTransfers(FlagcxP2pEngine *engine, FlagcxP2pConn *conn);
+
+static bool matchesTransferOwner(const FlagcxP2pConn *owner,
+                                 const FlagcxP2pEngine *engine,
+                                 const FlagcxP2pConn *conn) {
+  return conn ? owner == conn : owner && owner->engine == engine;
+}
 
 // Closing admission comes before inspecting the map. An earlier call either
 // still counts as a submitter, or has published its ID (or rolled back).
@@ -3409,8 +3414,7 @@ static flagcxResult_t tryDrainSharedTransfers(FlagcxP2pEngine *engine,
   std::lock_guard<std::mutex> lock(gXferMutex);
   for (const auto &entry : gXferMap) {
     const auto &record = *entry.second;
-    const auto *owner = record.xfer.conn;
-    if (conn ? owner != conn : owner->engine != engine)
+    if (!matchesTransferOwner(record.xfer.conn, engine, conn))
       continue;
     if (record.done.load(std::memory_order_acquire))
       continue;
@@ -3501,7 +3505,7 @@ void flagcxP2pEngineDestroy(FlagcxP2pEngine *engine) try {
   // Direct connections are not necessarily present in either connection
   // cache. Retire only this Engine's requests; process-global bookkeeping may
   // still contain live transfers owned by another Engine instance.
-  drainEngineTransfers(engine);
+  retireTransfers(engine, nullptr);
   engine->ipcRetirement.stop();
   retryDeferredCloses();
 
@@ -3812,7 +3816,6 @@ FlagcxP2pConn *flagcxP2pEngineConnect(FlagcxP2pEngine *engine,
   conn->netDev = netDev;
   conn->remoteGpuIdx =
       remoteMeta.gpuIdx >= 0 ? remoteMeta.gpuIdx : remoteGpuIdx;
-  conn->remoteNotifPort = remoteMeta.notifPort;
   conn->isLocal =
       isLocal || ((remoteMeta.flags & FLAGCX_P2P_CTRL_FLAG_LOCAL) != 0);
   conn->sameProcess =
@@ -3999,7 +4002,6 @@ flagcxP2pEngineAcceptImpl(FlagcxP2pEngine *engine, char *ipAddrBuf,
 
   conn->netDev = dev;
   conn->remoteGpuIdx = remoteMeta.gpuIdx;
-  conn->remoteNotifPort = remoteMeta.notifPort;
   conn->isLocal = (remoteMeta.flags & FLAGCX_P2P_CTRL_FLAG_LOCAL) != 0;
   conn->sameProcess =
       (remoteMeta.flags & FLAGCX_P2P_CTRL_FLAG_SAME_PROCESS) != 0;
@@ -4198,13 +4200,15 @@ waitForP2pRecord(const std::shared_ptr<FlagcxP2pXferRecord> &record) {
   }
 }
 
-static void drainConnectionTransfers(FlagcxP2pConn *conn) {
+// Destruction consumes completed records. The public Drain APIs leave them
+// available for Test and synchronous waiters.
+static void retireTransfers(FlagcxP2pEngine *engine, FlagcxP2pConn *conn) {
   for (;;) {
     std::shared_ptr<FlagcxP2pXferRecord> record;
     {
       std::lock_guard<std::mutex> lock(gXferMutex);
       for (const auto &entry : gXferMap) {
-        if (entry.second->xfer.conn == conn) {
+        if (matchesTransferOwner(entry.second->xfer.conn, engine, conn)) {
           record = entry.second;
           record->reusable = false;
           break;
@@ -4223,40 +4227,9 @@ static void drainConnectionTransfers(FlagcxP2pConn *conn) {
         gXferMap.erase(it);
     }
     if (transferResult != flagcxSuccess) {
-      WARN("P2P connection teardown drained failed transfer %llu result=%d",
-           (unsigned long long)record->id, (int)transferResult);
-    }
-  }
-}
-
-static void drainEngineTransfers(FlagcxP2pEngine *engine) {
-  for (;;) {
-    std::shared_ptr<FlagcxP2pXferRecord> record;
-    {
-      std::lock_guard<std::mutex> lock(gXferMutex);
-      for (const auto &entry : gXferMap) {
-        if (entry.second->xfer.conn != NULL &&
-            entry.second->xfer.conn->engine == engine) {
-          record = entry.second;
-          record->reusable = false;
-          break;
-        }
-      }
-    }
-    if (!record)
-      return;
-    waitForP2pRecord(record);
-    const flagcxResult_t transferResult =
-        record->progressError.load(std::memory_order_acquire);
-    {
-      std::lock_guard<std::mutex> lock(gXferMutex);
-      const auto it = gXferMap.find(record->id);
-      if (it != gXferMap.end() && it->second == record)
-        gXferMap.erase(it);
-    }
-    if (transferResult != flagcxSuccess) {
-      WARN("P2P engine teardown drained failed transfer %llu result=%d",
-           (unsigned long long)record->id, (int)transferResult);
+      WARN("P2P %s teardown drained failed transfer %llu result=%d",
+           conn ? "connection" : "engine", (unsigned long long)record->id,
+           (int)transferResult);
     }
   }
 }
@@ -4269,7 +4242,7 @@ void flagcxP2pEngineConnDestroy(FlagcxP2pConn *conn) {
   // terminal completion. Retire them before closing QPs/channels or deleting
   // the connection.
   conn->transfers.close();
-  drainConnectionTransfers(conn);
+  retireTransfers(conn->engine, conn);
   conn->cachedNetTransfer.clear();
 
   {
