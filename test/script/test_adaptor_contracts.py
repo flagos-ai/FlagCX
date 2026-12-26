@@ -2856,6 +2856,115 @@ int main() {
 }
 """)
 
+    def test_barex_relay_rpc_cancels_only_failed_sends(self):
+        proxy = (ROOT / "flagcx/core/proxy.cc").read_text()
+        header = (ROOT / "flagcx/core/include/proxy.h").read_text()
+        adaptor = (ROOT / "flagcx/adaptor/net/barex_adaptor.cc").read_text()
+        rpc = header[header.index("struct flagcxProxyAsyncOp {"):
+                     header.index("struct flagcxProxyRpcReadState {")]
+        self.compile_and_run(self.barex_request_source() + r"""
+#define USE_ACCL_BAREX 1
+namespace barexnet {
+using ::BarexRequest;
+using ::BAREX_COMM_CLOSING;
+using ::barexProgressP2pDrain;
+}
+""" + production_function(adaptor, "flagcxBarexCancelRequest") + r"""
+struct flagcxProxyArgs {
+  bool copyUncertain, nativeUncertain;
+  void *pendingCopyEvents[1];
+  struct { void *requests[1]; } subs[1];
+};
+""" + rpc + r"""
+enum { TRANSPORT_NET, flagcxProxyMsgSendRecv, flagcxProxyMsgConnect,
+       flagcxProxyMsgRegister };
+struct Device { flagcxResult_t eventQuery(void *) { abort(); } } *deviceAdaptor;
+struct Net {
+  decltype(&barexTest) test;
+  flagcxResult_t (*resetConnect)(void *), (*resetListenAccept)(void *);
+} flagcxNetBarex{barexTest};
+struct sendNetResources { Net *netAdaptor; void *netSendComm; };
+struct recvNetResources { Net *netAdaptor; void *netRecvComm, *netListenComm; };
+struct flagcxProxyConnection {
+  bool send;
+  int transport;
+  void *transportResources;
+  flagcxProxyAsyncOp *activeRelayOp;
+};
+struct flagcxProxyLocalPeer { int sock; };
+static int releases, replies;
+static void proxyReleaseRetiredRelaySlot(flagcxProxyAsyncOp *) { ++releases; }
+static void asyncProxyOpDequeue(flagcxProxyLocalPeer *, flagcxProxyAsyncOp *) {}
+static void flagcxProxyRecordConnectionError(flagcxProxyConnection *, flagcxResult_t) {}
+static flagcxResult_t flagcxSocketSend(int *, void *, size_t) {
+  ++replies;
+  return flagcxSuccess;
+}
+""" + production_function(proxy, "proxyRetireAccepted") + "\n" + production_function(
+            proxy, "proxyServiceCompleteOp") + r"""
+int main() {
+  for (auto reason : {flagcxSuccess, flagcxInternalError, flagcxRemoteError}) {
+    BarexRuntime runtime(nullptr);
+    Connector connector;
+    runtime.connectors.push_back(&connector);
+    XChannel lane{};
+    auto *comm = new BarexComm;
+    comm->isSend = true;
+    comm->runtime = &runtime;
+    comm->channels.push_back(&lane);
+    auto *req = comm->allocRequest();
+    assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) {
+      lane.late = cb;
+      return flagcxSuccess;
+    }) == flagcxSuccess);
+    int attempts = 0;
+    connector.close = [&](XChannel *) {
+      assert(!releases);
+      return ++attempts == 1 ? accl::barex::BAREX_ERR_CHANNEL_STAT
+                             : accl::barex::BAREX_SUCCESS;
+    };
+    replies = releases = 0;
+    flagcxProxyAsyncOp op{};
+    sendNetResources resources{&flagcxNetBarex, comm};
+    flagcxProxyConnection conn{true, TRANSPORT_NET, &resources, &op};
+    op.connection = &conn;
+    op.type = flagcxProxyMsgSendRecv;
+    op.args.subs[0].requests[0] = req;
+    op.beginCleanup(flagcxInProgress);
+    flagcxProxyLocalPeer peer{};
+    int count = 1;
+    auto *owner = &op;
+    auto progress = [&](flagcxResult_t result) {
+      comm->nextCloseProbe = std::chrono::steady_clock::now();
+      return proxyServiceCompleteOp(&peer, &owner, &count, result);
+    };
+    assert(progress(flagcxSuccess) == flagcxInProgress);
+    assert(!attempts && !releases && !replies && !op.cleanupOnly());
+    if (reason == flagcxSuccess) {
+      lane.late(flagcxSuccess);
+      assert(progress(flagcxSuccess) == flagcxSuccess);
+      assert(!attempts && comm->state == BAREX_COMM_ACTIVE);
+      comm->channels.clear(); // The fixture only models forced deletion.
+    } else {
+      if (reason == flagcxRemoteError) {
+        op.beginCleanup(reason); // disconnected before the first reply
+        assert(progress(flagcxSuccess) == flagcxInProgress);
+      } else {
+        assert(progress(reason) == flagcxSuccess);
+        op.beginCleanup(flagcxRemoteError); // disconnect after the error reply
+      }
+      assert(op.cleanupReason == reason && comm->firstError == reason);
+      assert(attempts == 1 && !releases && owner && conn.activeRelayOp == owner);
+      assert(progress(flagcxSuccess) == flagcxSuccess);
+      assert(attempts == 2 && !comm->activeCallbacks);
+    }
+    assert(!owner && !count && !conn.activeRelayOp && releases == 1);
+    assert(replies == int(reason != flagcxRemoteError));
+    assert(barexCloseComm(comm) == flagcxSuccess);
+  }
+}
+""")
+
     def test_barex_rma_proxy_waits_for_abandoned_put_and_get(self):
         hetero = (ROOT / "flagcx/core/flagcx_hetero.cc").read_text()
         poll = production_function(hetero, "flagcxRmaProxyPollNonPersistCompletion")

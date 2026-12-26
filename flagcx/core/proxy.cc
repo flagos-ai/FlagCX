@@ -189,6 +189,8 @@ proxyRetireAccepted(flagcxProxyConnection *connection, flagcxProxyArgs *args,
   // Visit each slot once and report errors before declaring retirement.
   flagcxResult_t firstError = flagcxSuccess;
   bool pending = false;
+  const bool cancelling =
+      cancelReason != flagcxSuccess && cancelReason != flagcxInProgress;
   for (auto &sub : args->subs) {
     for (auto &request : sub.requests) {
       if (request == NULL || request == (void *)0x1)
@@ -204,8 +206,7 @@ proxyRetireAccepted(flagcxProxyConnection *connection, flagcxProxyArgs *args,
 #ifdef USE_ACCL_BAREX
       // Both send and CTS callbacks can depend on channel teardown. The
       // transport closes connections only after this worker has retired.
-      if (net == &flagcxNetBarex && cancelReason != flagcxSuccess &&
-          cancelReason != flagcxInProgress)
+      if (net == &flagcxNetBarex && cancelling)
         flagcxBarexCancelRequest(request, cancelReason);
 #endif
       int done = 0, sizes = 0;
@@ -219,8 +220,12 @@ proxyRetireAccepted(flagcxProxyConnection *connection, flagcxProxyArgs *args,
         pending = true;
     }
   }
-  if (firstError != flagcxSuccess)
+  if (firstError != flagcxSuccess) {
+    // Cancellation can complete with an error. A failed RPC can release its
+    // slot once all requests are done, without losing the original error.
+    *retired = cancelling && !pending;
     return firstError;
+  }
   if (pending)
     return flagcxInProgress;
   *retired = 1;
@@ -296,8 +301,10 @@ static flagcxResult_t proxyServiceCompleteOp(struct flagcxProxyLocalPeer *peer,
                                              flagcxResult_t result) {
   struct flagcxProxyAsyncOp *op = *owner;
   int retired = 0;
+  const flagcxResult_t cancelReason =
+      op->cleanupOnly() ? op->cleanupReason : result;
   flagcxResult_t retirement =
-      proxyRetireAccepted(op->connection, &op->args, &retired);
+      proxyRetireAccepted(op->connection, &op->args, &retired, cancelReason);
   // Unpublished connects belong to the send handle or the receive
   // listener. Keep the operation linked until rollback succeeds.
   auto *connection = op->connection;
@@ -328,7 +335,7 @@ static flagcxResult_t proxyServiceCompleteOp(struct flagcxProxyLocalPeer *peer,
   }
   // A response is attempted once, but physical retirement must continue after
   // a terminal error. Consuming the operation is independent of send success.
-  if (op->cleanupOnly) {
+  if (op->cleanupOnly()) {
     if (!retired)
       return retirement == flagcxSuccess ? flagcxInProgress : retirement;
     proxyReleaseRetiredRelaySlot(op);
@@ -339,9 +346,10 @@ static flagcxResult_t proxyServiceCompleteOp(struct flagcxProxyLocalPeer *peer,
     *owner = NULL;
     return flagcxSuccess;
   }
-  op->cleanupOnly = true;
   if (retired)
     proxyReleaseRetiredRelaySlot(op);
+  else
+    op->beginCleanup(result);
   if (op->type == flagcxProxyMsgSendRecv && op->respBuff != NULL &&
       op->respSize == 1) {
     // A completed NET send no longer reads this slot. A failed send must not
@@ -836,10 +844,11 @@ static bool proxyTryRetireOp(flagcxProxyState *state, flagcxProxyOp *op) {
   flagcxResult_t cleanup = proxyRetireAccepted(
       op->connection, &op->args, &retired,
       __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE));
-  if (gpuDone && retired)
+  if (gpuDone && retired && cleanup == flagcxSuccess) {
     cleanup = flagcxNetCancelRelaySendOp(op);
-  if (gpuDone && retired && cleanup == flagcxSuccess)
-    cleanup = flagcxReleaseSemaphore(&semaphore);
+    if (cleanup == flagcxSuccess)
+      cleanup = flagcxReleaseSemaphore(&semaphore);
+  }
   if (notification != flagcxSuccess && notification != flagcxInProgress)
     cleanup = notification;
   if (!gpuDone || !retired || cleanup != flagcxSuccess) {
@@ -1653,7 +1662,7 @@ proxyProgressAsync(struct flagcxProxyLocalPeer *peer,
   int done = 0;
   flagcxResult_t res = flagcxSuccess;
   flagcxProxyAsyncOp *op = *owner;
-  if (op->cleanupOnly) {
+  if (op->cleanupOnly()) {
     return proxyServiceCompleteOp(peer, owner, asyncOpCount, flagcxSuccess);
   }
   if (op->type != flagcxProxyMsgInit && op->connection != NULL &&
@@ -1989,7 +1998,7 @@ proxyServiceInitOp(int type, struct flagcxProxyLocalPeer *peer,
   if (ret != flagcxSuccess && ret != flagcxInProgress) {
     // Completion may already have consumed the operation before a response
     // send failed. Propagate the socket error without touching that owner.
-    if (asyncOp == NULL || asyncOp->cleanupOnly)
+    if (asyncOp == NULL || asyncOp->cleanupOnly())
       return ret;
     // A rejected registration does not invalidate the established connection.
     if (!proxyCleanupOpType(type) && type != flagcxProxyMsgRegister)
@@ -2393,7 +2402,8 @@ static flagcxResult_t flagcxProxyCleanupLocal(struct flagcxHeteroComm *comm,
       auto *peer = state->servicePeers + i;
       while (peer->asyncOps != NULL) {
         auto *op = peer->asyncOps;
-        op->cleanupOnly = true;
+        // The service is exiting and can no longer answer this RPC.
+        op->beginCleanup(flagcxRemoteError);
         int count = 1;
         flagcxResult_t retirement =
             proxyServiceCompleteOp(peer, &op, &count, flagcxSuccess);
@@ -2623,7 +2633,7 @@ void *flagcxProxyService(void *args) {
         if (peers[i].asyncOps != NULL)
           flagcxProxyRecordAsyncError(comm->proxyState, flagcxRemoteError);
         for (auto *op = peers[i].asyncOps; op != NULL; op = op->next) {
-          op->cleanupOnly = true;
+          op->beginCleanup(flagcxRemoteError);
           if (!proxyCleanupOpType(op->type) &&
               op->type != flagcxProxyMsgRegister)
             flagcxProxyRecordConnectionError(op->connection, flagcxRemoteError);
