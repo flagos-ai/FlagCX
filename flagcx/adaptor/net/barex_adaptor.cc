@@ -1954,14 +1954,19 @@ static flagcxResult_t barexProgressSendClose(BarexComm *comm) {
       continue;
     auto &close = comm->sendClose[i];
     if (close == BarexLaneClose::Open) {
-      bool pending = false;
+      bool needsClose = false;
       for (auto &req : comm->requests) {
-        if (req.lane == channel && req.state.load() == BAREX_REQ_PENDING) {
-          pending = true;
+        if (req.lane != channel)
+          continue;
+        // A dropped callback can leave DMA outstanding even when no other
+        // request on this lane is waiting for a callback.
+        const int state = req.state.load();
+        if (state == BAREX_REQ_PENDING || state == BAREX_REQ_ABANDONED) {
+          needsClose = true;
           break;
         }
       }
-      if (!pending)
+      if (!needsClose)
         continue;
       // Detach every slot on this lane, including abandoned batch members,
       // before a synchronous SDK callback can drop the last reference.
@@ -2023,9 +2028,19 @@ static void barexProgressP2pDrain(BarexComm *comm, bool madeProgress) {
     // pass.
     XChannel *probed[FLAGCX_BAREX_RUNTIME_MAX_CHANNELS];
     size_t nProbed = 0;
+    bool abandoned = false;
     for (auto &req : comm->requests) {
       auto *lane = req.lane;
-      if (!lane || req.state.load() != BAREX_REQ_PENDING)
+      if (!lane)
+        continue;
+      const int state = req.state.load();
+      // No callback can arrive for this slot. Still give pending siblings
+      // their normal idle check before starting channel shutdown.
+      if (state == BAREX_REQ_ABANDONED) {
+        abandoned = true;
+        continue;
+      }
+      if (state != BAREX_REQ_PENDING)
         continue;
       size_t i = 0;
       while (i < nProbed && probed[i] != lane)
@@ -2042,7 +2057,7 @@ static void barexProgressP2pDrain(BarexComm *comm, bool madeProgress) {
       }
       probed[nProbed++] = lane;
     }
-    if (!nProbed)
+    if (!nProbed && !abandoned)
       return;
     comm->beginClose();
   }

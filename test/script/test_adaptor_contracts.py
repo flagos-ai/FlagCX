@@ -2605,6 +2605,59 @@ int main() {
 }
 """)
 
+    def test_barex_close_and_drain_last_abandoned_send(self):
+        self.compile_and_run(self.barex_request_source() + r"""
+int main() {
+  for (bool drain : {false, true}) {
+    for (bool throws : {false, true}) {
+      BarexRuntime runtime(nullptr);
+      Connector connector;
+      runtime.connectors.push_back(&connector);
+      XChannel lane{};
+      auto *comm = new BarexComm;
+      comm->isSend = true;
+      comm->runtime = &runtime;
+      comm->channels.push_back(&lane);
+      runtime.channelComm[&lane] = comm;
+      auto *req = comm->allocRequest();
+      assert(barexSubmitSingle(req, &lane, [&](DoneCallback cb) {
+        lane.late = cb;
+        return flagcxSuccess;
+      }) == flagcxSuccess);
+      busy = !throws;
+      throwIdle = throws;
+      lane.late = nullptr;
+      assert(req->state == BAREX_REQ_ABANDONED && !comm->activeCallbacks);
+      int attempts = 0;
+      connector.close = [&](XChannel *ch) {
+        assert(ch == &lane && runtime.channelComm.empty() && !req->lane);
+        return ++attempts == 1 ? accl::barex::BAREX_ERR_CHANNEL_STAT
+                               : accl::barex::BAREX_SUCCESS;
+      };
+      auto retry = [&] {
+        comm->nextCloseProbe = std::chrono::steady_clock::now();
+        barexProgressP2pDrain(comm, false);
+      };
+      if (drain) {
+        barexProgressP2pDrain(comm, true);
+        assert(!attempts);
+        retry();
+      } else {
+        assert(barexCloseComm(comm) == flagcxInProgress);
+      }
+      int done = 1;
+      assert(attempts == 1 && req->state == BAREX_REQ_ABANDONED);
+      assert(barexTest(req, &done, nullptr) == flagcxSuccess && !done);
+      if (drain) {
+        retry();
+        assert(barexTest(req, &done, nullptr) == flagcxSystemError && done);
+      }
+      assert(barexCloseComm(comm) == flagcxSuccess && attempts == 2);
+    }
+  }
+}
+""")
+
     def test_barex_close_uncertain_deletion_keeps_request_until_callback(self):
         self.compile_and_run(self.barex_request_source() + r"""
 int main() {
@@ -2643,7 +2696,7 @@ int main() {
 
     def test_barex_destroy_retains_batch_until_all_slots_retire(self):
         self.compile_and_run(self.barex_request_source() + r"""
-int main() {
+static void exercise(bool dropped, bool unknown = false) {
   BarexRuntime runtime(nullptr);
   Connector connector;
   runtime.connectors.push_back(&connector);
@@ -2662,15 +2715,30 @@ int main() {
     for (auto *slot : slots) barexCompleteData(slot, rc, completion, batch);
   }) == flagcxSuccess);
   batch.reset();
+  busy = true;
+  if (dropped) lane.late = nullptr;
   int attempts = 0;
-  connector.close = [&](XChannel *) {
+  connector.close = [&](XChannel *) -> int {
     assert(!pin.expired());
+    if (unknown) { ++attempts; return -1; }
     return ++attempts == 1 ? accl::barex::BAREX_ERR_CHANNEL_STAT
                            : accl::barex::BAREX_SUCCESS;
   };
+  if (unknown) {
+    assert(barexCloseComm(comm) == flagcxInProgress);
+    busy = false; // Never probe a lane once deletion is ambiguous.
+    assert(barexCloseComm(comm) == flagcxInProgress);
+    for (auto *slot : slots) {
+      int done = 1;
+      assert(!slot->lane && barexTest(slot, &done, nullptr) == flagcxSuccess && !done);
+    }
+    assert(attempts == 1 && !pin.expired());
+    delete comm; // End the mock lifetime without a real DMA operation.
+    return;
+  }
   comm->beginClose();
   assert(barexProgressSendClose(comm) == flagcxInProgress);
-  assert(!pin.expired() && comm->activeCallbacks == 1);
+  assert(!pin.expired() && comm->activeCallbacks == size_t(!dropped));
   assert(barexProgressSendClose(comm) == flagcxSuccess);
   assert(!comm->activeCallbacks && !pin.expired());
   int done = 0;
@@ -2679,7 +2747,12 @@ int main() {
     assert(barexTest(slot, &done, nullptr) == flagcxSystemError && done);
   }
   assert(pin.expired() && barexCloseComm(comm) == flagcxSuccess);
-  lane.late(flagcxSuccess);
+  if (!dropped) lane.late(flagcxSuccess);
+}
+int main() {
+  exercise(false);
+  exercise(true);
+  exercise(true, true);
 }
 """)
 
