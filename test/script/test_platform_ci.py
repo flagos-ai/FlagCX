@@ -29,6 +29,28 @@ def load_platform_ignore_config(platform):
 
 
 class PlatformCiRegressionTest(unittest.TestCase):
+    def test_hygon_docker_dependency_checks_fail_on_missing_or_invalid_libraries(self):
+        for dockerfile in (".github/docker/Dockerfile.hygon-ci", "docker/dockerfile.hygon"):
+            source = (REPO_ROOT / dockerfile).read_text().replace("\\\n", "")
+            for library, output in (("/usr/lib/x86_64-linux-gnu/libshca.so", "libshca.ldd"),
+                                    ("/opt/dtk-26.04/lib/dushmem/libdushmem_host.so", "libdushmem_host.ldd")):
+                start = source.index(f"ldd {library} >")
+                end = source.index("fi;", start) + len("fi;")
+                for status, diagnostic, expected in ((0, "libmissing.so => not found", 1),
+                                                      (1, "invalid ELF file", 1),
+                                                      (0, "libc.so => /lib/libc.so", 0)):
+                    with self.subTest(file=dockerfile, library=library, status=status,
+                                      diagnostic=diagnostic), tempfile.TemporaryDirectory() as temp:
+                        check = source[start:end].replace(f"/tmp/{output}", f"{temp}/{output}")
+                        result = subprocess.run(
+                            ["sh", "-ec", '''ldd() { echo "$DIAGNOSTIC"; return "$LDD_STATUS"; }
+''' + check + "\necho reached-end"],
+                            env=dict(os.environ, DIAGNOSTIC=diagnostic, LDD_STATUS=str(status)),
+                            text=True, capture_output=True,
+                        )
+                        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                        self.assertEqual("reached-end" in result.stdout, expected == 0)
+
     def test_platform_ignore_lists_live_in_yaml_configs(self):
         for platform in (
             "ascend", "hygon", "iluvatar", "kunlunxin", "metax", "ppu",
@@ -1474,11 +1496,17 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         f"ruby .github/scripts/ci/load_platform_config.rb {platform}",
                         workflow,
                     )
-                    self.assertIn(
-                        f"FLAGCX_CI_IMAGE: "
-                        f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
-                        workflow,
-                    )
+                    if platform == "hygon":
+                        self.assertIn(
+                            "image: ${{ needs.load-hardware-container-configs.outputs.hygon_ci_image }}",
+                            workflow,
+                        )
+                    else:
+                        self.assertIn(
+                            f"FLAGCX_CI_IMAGE: "
+                            f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                            workflow,
+                        )
                     self.assertIn(f"{platform} {workload}", workflow)
                     self.assertIn(
                         f"runs-on: "
@@ -1510,7 +1538,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             "  perf-test-experimental-hygon:\n", 1
         )[1].split("\n  perf-test-cuda:", 1)[0]
         self.assertIn("hygon perf-test-experimental", hygon_experimental_job)
-        self.assertIn("timeout-minutes: 65", hygon_experimental_job)
+        self.assertIn("timeout-minutes: 100", hygon_experimental_job)
         ppu_experimental_job = perf_workflow.split(
             "  perf-test-experimental-ppu:\n", 1
         )[1].split("\n  perf-test-ascend:", 1)[0]

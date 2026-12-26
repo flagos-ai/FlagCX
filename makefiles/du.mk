@@ -76,10 +76,21 @@ ifeq ($(DEVICE_API_BACKEND),shmem)
 endif
 
 ifeq ($(DEVICE_API_BACKEND),shmem)
-  # Keep archive host shadows/callbacks local to libflagcx.so, avoiding ELF
-  # interposition with consumers. The archive remains a HIP device-link input;
-  # each consumer initializes and registers its own device state.
+  ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
+  # DTK 26.04 gates the warp-sync intrinsics used by DUSHMEM headers.
+  ADAPTOR_FLAG += -DHIP_ENABLE_WARP_SYNC_BUILTINS
+  # The bundled DUSHMEM 3.2.5 archive carries Code Object v4 bitcode.
+  ifneq ($(wildcard $(SHMEM_HOME)/lib/libdushmem_host.so.3.2.5),)
+    DU_SHMEM_CODE_OBJECT_FLAG := -mcode-object-version=4
+    DEVICE_COMPILE_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
+    DEVICE_LINK_FLAG += $(DU_SHMEM_CODE_OBJECT_FLAG)
+  endif
+  # Hide only DUSHMEM's callbacks and mutable device-state objects. Binding all
+  # symbols locally breaks ELF COPY relocations for FlagCX globals used by
+  # host tests. The map is applied to the final shared-library host link.
   DEVICE_LINK_FLAG += -Wl,--exclude-libs,libdushmem_device.a
+  DU_SHMEM_SYMBOL_MAP_FILE := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))du_dushmem.map)
+  DU_SHMEM_SYMBOL_MAP := -Wl,--version-script=$(DU_SHMEM_SYMBOL_MAP_FILE)
   DEVICE_LINK  += -L$(SHMEM_HOME)/lib -ldushmem_host \
                   $(SHMEM_HOME)/lib/libdushmem_device.a
   # Compile ONLY the dushmem host adaptor — do NOT use a shmem/*.cc wildcard,

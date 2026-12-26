@@ -228,7 +228,7 @@ sys.exit(29)
                           "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
-                         "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
+                         "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin' && inputs.platform != 'hygon'")
         self.assertEqual(unit_jobs["unit_test_enflame"]["if"], "inputs.platform == 'enflame'")
         self.assertEqual(unit_jobs["kunlunxin_unit_test"]["if"], "inputs.platform == 'kunlunxin'")
         for filename, prefix, workloads, completion in (

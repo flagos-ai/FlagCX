@@ -7,6 +7,10 @@ FLAGCX_CI_ENV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export HIP_PATH="${HIP_PATH:-/opt/dtk}"
+FLAGCX_CI_HYGON_CUDA_HOME="${DTKROOT:-$HIP_PATH}/cuda/cuda-12/targets/x86_64-linux"
+if [[ -d "$FLAGCX_CI_HYGON_CUDA_HOME/include" ]]; then
+  export CUDA_HOME="$FLAGCX_CI_HYGON_CUDA_HOME"
+fi
 
 if [[ -f /opt/dtk/env.sh ]]; then
   # shellcheck source=/dev/null

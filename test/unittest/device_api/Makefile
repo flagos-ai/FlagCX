@@ -6,6 +6,7 @@ HOST_CXX := $(CXX)
 ifeq ($(USE_DU), 1)
 CXX := $(DEVICE_COMPILER)
 CXXFLAGS += -fgpu-rdc
+CXXFLAGS += $(DU_SHMEM_CODE_OBJECT_FLAG)
 endif
 
 # MPI launcher configuration. Open MPI remains the default used by CI.
@@ -201,7 +202,7 @@ endif
 # This host-only test must not select device CommTraits: KLX's SHMEM traits are
 # compiled by xpu-clang, not g++. Pass only the allocator choice needed by the
 # provenance assertions.
-UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
+UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc $(DU_SHMEM_CODE_OBJECT_FLAG),$(CXXFLAGS))
 UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
 UNIT_INCLUDES := $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) \
                  -I$(PROJECT_ROOT)/flagcx/adaptor/device_api
@@ -433,7 +434,7 @@ $(TOOLS_OBJ): $(TOOLS_SRC) $(DEVICE_TEST_CONFIG_STAMP)
 	@$(CXX) $< -o $@ -c $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES)
 
 ifneq ($(SHMEM_SYNC_OBJ),)
-$(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC)
+$(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC) $(DEVICE_TEST_CONFIG_STAMP)
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $(notdir $<)"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(SHMEM_INCLUDE) $(DEVICE_INCLUDE)

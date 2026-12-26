@@ -313,7 +313,10 @@ def get_device_config(adaptor_flag, torch_backend=None):
         if not cuda_home:
             cuda_home = "/usr/local/cuda"
         include_dirs += [os.path.join(cuda_home, "include")]
-        library_dirs += [os.path.join(cuda_home, "lib64")]
+        library_dirs += [
+            os.path.join(cuda_home, "lib64"),
+            os.path.join(cuda_home, "lib"),
+        ]
 
         # Hygon's PyTorch distribution uses the HIP library names while
         # exposing the CUDA-compatible runtime headers and libraries.
