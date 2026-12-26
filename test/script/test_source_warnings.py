@@ -716,6 +716,47 @@ int main() {
 """
         self.compile_run(program)
 
+    def test_default_host_backends_exclude_device_completions(self):
+        adaptor = ROOT / "flagcx/adaptor"
+        source = (adaptor / "flagcx_device.cc").read_text()
+        program = r"""
+#include <cassert>
+#include "device_utils.h"
+static_assert(FLAGCX_DEVICE_HAS_NET_TRANSPORT == EXPECT_TRANSPORT, "wrong backend");
+struct Comm { bool hasNonContiguousRanks, hasUnequalNodeSizes; };
+using flagcxComm_t = Comm *;
+struct flagcxDevCommRequirements {
+  int interBarrierCount, interSignalCount, interCounterCount;
+  bool interForceEnable;
+};
+enum flagcxResult_t { flagcxSuccess, flagcxNotSupported };
+enum { flagcxDevApiDefault, vendor };
+struct Backend { int kind; } backend, *devApiBackend = &backend;
+#define WARN(...)
+""" + function(source, "flagcxCheckDeviceRequirements") + r"""
+int main() {
+  Comm comm{};
+  flagcxDevCommRequirements reqs{};
+  backend.kind = EXPECT_TRANSPORT ? vendor : flagcxDevApiDefault;
+  assert(flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess);
+  assert(flagcxCheckDeviceRequirements(&comm) == flagcxSuccess);
+  for (int mask = 1; mask < 16; ++mask) {
+    reqs = {mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, bool(mask & 8)};
+    assert((flagcxCheckDeviceRequirements(&comm, &reqs) == flagcxSuccess)
+           == EXPECT_TRANSPORT);
+  }
+}
+"""
+        for platform in ("ASCEND", "KUNLUNXIN", "ENFLAME"):
+            for enabled in (0, 1):
+                mode = ("FLAGCX_ENFLAME_DEVICE_API" if platform == "ENFLAME"
+                        else "FLAGCX_COMM_TRAITS_SHMEM")
+                with self.subTest(platform=platform, enabled=enabled):
+                    self.compile_run(program, {"tops/tops_runtime.h": ""}, flags=(
+                        "-I" + str(adaptor / "include"), f"-DUSE_{platform}_ADAPTOR",
+                        f"-DEXPECT_TRANSPORT={enabled}",
+                        "-D" + (mode if enabled else "FLAGCX_COMM_TRAITS_DEFAULT")))
+
     def test_signal_atomic_agreement_uses_physical_devices(self):
         api = ROOT / "flagcx/adaptor/device_api"
         source = (api / "default_dev_api_backend.cc").read_text()

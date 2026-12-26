@@ -127,9 +127,19 @@ CXXFLAGS += -DCOMPILE_KERNEL
 endif
 
 # Host-only lifecycle/provenance tests.
-UNIT_SRC := test_dev_comm_cleanup.cpp
+# The full fixture instantiates traits unavailable on Enflame. Keep its
+# Default creation check independent of those traits and the ECCL device SDK.
+UNIT_SRC :=
+ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
+  UNIT_SRC += test_dev_comm_cleanup.cpp
+endif
+ifeq ($(DEVICE_API_BACKEND),default)
+  ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
+    UNIT_SRC += test_default_net_requirements.cpp
+  endif
+endif
+UNIT_TARGET := $(if $(UNIT_SRC),$(BINDIR)/test_dev_comm_cleanup)
 UNIT_OBJ := $(UNIT_SRC:%.cpp=$(OBJDIR)/%.o)
-UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 
 # Completion ownership is testable without MPI, a device SDK or libflagcx.
 SIGNAL_LAYOUT_TARGET := $(BINDIR)/test_signal_layout
@@ -217,6 +227,9 @@ endif
 # provenance assertions.
 UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
 UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
+ifneq ($(filter test_default_net_requirements.cpp,$(UNIT_SRC)),)
+UNIT_CXXFLAGS += -DFLAGCX_TEST_DEFAULT_NO_NET
+endif
 UNIT_INCLUDES := $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) \
                  -I$(PROJECT_ROOT)/flagcx/adaptor/device_api
 ifneq ($(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE)),)
@@ -266,8 +279,6 @@ ifeq ($(KERNEL_PLATFORM), enflame)
   IR_TARGETS      := $(ENFLAME_IR_TARGETS)
   API_TARGETS     := $(ENFLAME_API_TARGETS)
   ALL_DEVICE_TEST_TARGETS += $(ENFLAME_IR_TARGETS) $(ENFLAME_API_TARGETS)
-  # Skip host-only test: Enflame doesn't implement CommTraits/DefaultCompletionStorage
-  UNIT_TARGET :=
   # Enflame doesn't support remote read or atomic completion operations
   CXXFLAGS += -DFLAGCX_TEST_NO_REMOTE_READ \
               -DFLAGCX_TEST_NO_ATOMIC_COMPLETION

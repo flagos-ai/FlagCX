@@ -292,6 +292,24 @@ class DeviceApiBuildModesTest(unittest.TestCase):
                     if platform == "ppu" and "run-unit" in record["args"]:
                         self.assertEqual(record["diagnostics"], "2")
 
+    def test_default_host_suite_selects_completion_tests(self):
+        # Exercise the real Makefile. In particular, Enflame has no full
+        # cleanup fixture but must still build and run the Net preflight test.
+        for platform in ("NVIDIA", "PPU", "DU", "MUSA", "METAX", "ILUVATAR",
+                         "ASCEND", "KUNLUNXIN", "ENFLAME"):
+            with self.subTest(platform=platform):
+                commands = subprocess.run(
+                    ["make", "-nB", "run-unit", f"USE_{platform}=1",
+                     "DEVICE_API_BACKEND=default", "COMPILE_KERNEL=0"],
+                    cwd=ROOT / "test/unittest/device_api", check=True,
+                    capture_output=True, text=True).stdout
+                no_net = platform in ("ASCEND", "KUNLUNXIN", "ENFLAME")
+                self.assertEqual("test_default_net_requirements.cpp -o" in commands, no_net)
+                self.assertEqual("-DFLAGCX_TEST_DEFAULT_NO_NET" in commands, no_net)
+                self.assertEqual("test_dev_comm_cleanup.cpp -o" in commands,
+                                 platform != "ENFLAME")
+                self.assertRegex(commands, r"GTEST_DEATH_TEST_STYLE=threadsafe .*/test_dev_comm_cleanup")
+
     def test_host_conflicts_fail_before_any_build(self):
         for stage in ("PROJECT", "TEST"):
             with self.subTest(stage=stage):
