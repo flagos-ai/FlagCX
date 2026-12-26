@@ -71,19 +71,25 @@ bool parseMetadata(const char *raw, ParsedMetadata *out) {
 class P2pEngineRpcTest : public ::testing::Test {
 protected:
   void SetUp() override {
+    if (!hasEngineDevices())
+      GTEST_SKIP() << "No selected transport devices available for P2P RPC";
+
+    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
+    ASSERT_NE(devHandle, nullptr);
+    int count = 0;
+    ASSERT_EQ(devHandle->getDeviceCount(&count), flagcxSuccess);
+    ASSERT_GE(count, 0);
+    if (count == 0)
+      GTEST_SKIP() << "No visible accelerator for P2P RPC";
+
+    // RPC needs only one device. CANN requires an explicit selection before
+    // the Engine can query the current device on this thread.
+    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
     serverEngine = flagcxP2pEngineCreate();
+    ASSERT_NE(serverEngine, nullptr);
+    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
     clientEngine = flagcxP2pEngineCreate();
-    if (serverEngine == nullptr || clientEngine == nullptr) {
-      if (serverEngine) {
-        flagcxP2pEngineDestroy(serverEngine);
-        serverEngine = nullptr;
-      }
-      if (clientEngine) {
-        flagcxP2pEngineDestroy(clientEngine);
-        clientEngine = nullptr;
-      }
-      GTEST_SKIP() << "Unable to create P2P engines (no transport hardware)";
-    }
+    ASSERT_NE(clientEngine, nullptr);
   }
 
   void TearDown() override {
@@ -102,6 +108,10 @@ protected:
     if (clientEngine) {
       flagcxP2pEngineDestroy(clientEngine);
       clientEngine = nullptr;
+    }
+    if (devHandle) {
+      EXPECT_EQ(flagcxDeviceHandleFree(devHandle), flagcxSuccess);
+      devHandle = nullptr;
     }
   }
 
@@ -167,6 +177,7 @@ protected:
     return ::testing::AssertionSuccess();
   }
 
+  flagcxDeviceHandle_t devHandle = nullptr;
   FlagcxP2pEngine *serverEngine = nullptr;
   FlagcxP2pEngine *clientEngine = nullptr;
   FlagcxP2pConn *serverConn = nullptr;
@@ -188,16 +199,7 @@ protected:
   }
 };
 
-class P2pEngineRpcTransportTest : public P2pEngineRpcTest {
-protected:
-  void SetUp() override {
-    P2pEngineRpcTest::SetUp();
-    if (!hasEngineDevices()) {
-      GTEST_SKIP() << "No selected transport devices available, skipping P2P "
-                      "RPC connection test";
-    }
-  }
-};
+class P2pEngineRpcTransportTest : public P2pEngineRpcTest {};
 
 // ============================================================================
 // 1. Engine Lifecycle
