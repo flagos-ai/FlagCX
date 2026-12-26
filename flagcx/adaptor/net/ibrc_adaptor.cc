@@ -3644,17 +3644,19 @@ flagcxResult_t flagcxIbIputBatch(void *sendComm, int count,
   struct ibv_send_wr wrs[MAX_REQUESTS];
   struct ibv_sge sges[MAX_REQUESTS];
   struct flagcxIbRequest *reqs[MAX_REQUESTS];
-  memset(wrs, 0, count * sizeof(struct ibv_send_wr));
-  memset(sges, 0, count * sizeof(struct ibv_sge));
-  memset(reqs, 0, count * sizeof(struct flagcxIbRequest *));
 
-  flagcxResult_t res = flagcxSuccess;
   struct flagcxNetPostResult post = {};
   for (int i = 0; i < count; i++) {
-    res = flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &reqs[i]);
-    if (res != flagcxSuccess)
-      goto fail_before_post;
+    const auto res =
+        flagcxIbInitOneSidedRequest(comm, FLAGCX_NET_IB_REQ_IPUT, &reqs[i]);
+    if (res != flagcxSuccess) {
+      // Only the initialized prefix owns requests. Nothing has been posted.
+      for (int j = 0; j < i; ++j)
+        flagcxIbFreeRequest(reqs[j]);
+      return res;
+    }
 
+    wrs[i] = {};
     wrs[i].opcode = IBV_WR_RDMA_WRITE;
     wrs[i].send_flags = IBV_SEND_SIGNALED;
     wrs[i].wr_id = reqs[i] - comm->base.reqs;
@@ -3691,13 +3693,6 @@ flagcxResult_t flagcxIbIputBatch(void *sendComm, int count,
   }
   *posted = count;
   return flagcxSuccess;
-
-fail_before_post:
-  for (int i = 0; i < count; i++) {
-    if (reqs[i] != NULL)
-      flagcxIbFreeRequest(reqs[i]);
-  }
-  return res;
 }
 
 flagcxResult_t flagcxIbTestBatch(void **requests, int nRequests, int *doneFlags,
