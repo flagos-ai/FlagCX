@@ -824,7 +824,10 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)
         runner = (REPO_ROOT / ".github/scripts/ci/run_torch_coverage.sh").read_text()
-        self.assertIn("-m coverage run -m unittest discover", runner)
+        self.assertIn("-m pytest -q", runner)
+        self.assertIn("--cov=src/flagcx --cov=plugin/torch --cov-append", runner)
+        self.assertIn("coverage combine --data-file=", runner)
+        self.assertIn("coverage json --data-file=", runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())

@@ -1,9 +1,20 @@
+import importlib.util
 import os
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 
-from flagcx import _backend_loader as backend_loader
+BACKEND_LOADER_PATH = (
+    Path(__file__).resolve().parents[3] / "src" / "flagcx" / "_backend_loader.py"
+)
+BACKEND_LOADER_SPEC = importlib.util.spec_from_file_location(
+    "flagcx_backend_loader_test", BACKEND_LOADER_PATH
+)
+backend_loader = importlib.util.module_from_spec(BACKEND_LOADER_SPEC)
+sys.modules[BACKEND_LOADER_SPEC.name] = backend_loader
+BACKEND_LOADER_SPEC.loader.exec_module(backend_loader)
 
 
 class BackendLoaderTest(unittest.TestCase):

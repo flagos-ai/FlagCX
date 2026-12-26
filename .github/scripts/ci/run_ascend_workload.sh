@@ -72,6 +72,10 @@ case "$workload" in
     unset FLAGCX_SKIP_HETERO
     # Per-operation heterogeneous exclusions come from the platform YAML.
     bash "$project_root/test/script/torch_api_test.sh"
+    if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7
+      bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"
+    fi
     ;;
   *)
     echo "Unknown Ascend workload: $workload" >&2
