@@ -12,6 +12,8 @@
 #include "debug.h"
 #include "param.h"
 #include "utils.h"
+#include <cerrno>
+#include <chrono>
 #include <sys/types.h>
 #include <unistd.h>
 #include <vector>
@@ -37,9 +39,9 @@ static int bootstrapNetInitDone = 0;
 pthread_mutex_t bootstrapNetLock = PTHREAD_MUTEX_INITIALIZER;
 
 flagcxResult_t bootstrapNetInit() {
-  if (bootstrapNetInitDone == 0) {
+  if (__atomic_load_n(&bootstrapNetInitDone, __ATOMIC_ACQUIRE) == 0) {
     pthread_mutex_lock(&bootstrapNetLock);
-    if (bootstrapNetInitDone == 0) {
+    if (__atomic_load_n(&bootstrapNetInitDone, __ATOMIC_ACQUIRE) == 0) {
       const char *env = flagcxGetEnv("FLAGCX_COMM_ID");
       if (env) {
         union flagcxSocketAddress remoteAddr;
@@ -69,7 +71,7 @@ flagcxResult_t bootstrapNetInit() {
       sprintf(line, " %s:", bootstrapNetIfName);
       flagcxSocketToString(&bootstrapNetIfAddr, line + strlen(line));
       INFO(FLAGCX_NET, "Bootstrap : Using%s", line);
-      bootstrapNetInitDone = 1;
+      __atomic_store_n(&bootstrapNetInitDone, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&bootstrapNetLock);
   }
@@ -542,6 +544,56 @@ exit:
 // Unified Send / Recv / Exchange / Close (dispatch on mode)
 // ============================================================================
 
+static int64_t bootstrapNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+int bootstrapP2pRemainingMs(const bootstrapState *state) {
+  if (!state || state->mode != FLAGCX_BOOTSTRAP_P2P || !state->p2p)
+    return 0;
+  const int64_t deadline = state->p2p->deadlineMs;
+  if (!deadline)
+    return INT_MAX;
+  const int64_t remaining = deadline - bootstrapNowMs();
+  return remaining > 0 ? static_cast<int>(remaining) : 0;
+}
+
+// Bound waits between nonblocking progress calls, including an incomplete
+// socket preface. Cancellation must wake an otherwise idle accept loop.
+static flagcxResult_t bootstrapWaitFd(bootstrapState *state, int fd,
+                                      short events) {
+  auto *p2p = state->p2p;
+  const int ms = bootstrapP2pRemainingMs(state);
+  if (!ms ||
+      (p2p->abortFlag && __atomic_load_n(p2p->abortFlag, __ATOMIC_RELAXED)))
+    return flagcxRemoteError;
+  pollfd pfd{fd, events, 0};
+  const int rc = poll(&pfd, 1, ms < 10 ? ms : 10);
+  if ((rc < 0 && errno != EINTR) || (pfd.revents & POLLNVAL))
+    return flagcxSystemError;
+  return flagcxSuccess;
+}
+
+static flagcxResult_t bootstrapP2pTransfer(bootstrapState *state, int op,
+                                           void *data, int size) {
+  auto *sock = &state->p2p->sock;
+  if (!state->p2p->deadlineMs)
+    return op == FLAGCX_SOCKET_RECV ? flagcxSocketRecv(sock, data, size)
+                                    : flagcxSocketSend(sock, data, size);
+  int offset = 0;
+  while (offset < size) {
+    if (!bootstrapP2pRemainingMs(state))
+      return flagcxRemoteError;
+    FLAGCXCHECK(flagcxSocketProgress(op, sock, data, size, &offset));
+    if (offset < size)
+      FLAGCXCHECK(bootstrapWaitFd(state, sock->fd,
+                                  op == FLAGCX_SOCKET_RECV ? POLLIN : POLLOUT));
+  }
+  return flagcxSuccess;
+}
+
 flagcxResult_t bootstrapSend(struct bootstrapState *state, int peer, int tag,
                              void *data, int size) {
   if (state == NULL)
@@ -552,9 +604,11 @@ flagcxResult_t bootstrapSend(struct bootstrapState *state, int peer, int tag,
     struct bootstrapP2pState *p2p = state->p2p;
     if (p2p == NULL || p2p->isListener)
       return flagcxInvalidArgument;
-    FLAGCXCHECK(flagcxSocketSend(&p2p->sock, &tag, sizeof(int)));
-    FLAGCXCHECK(flagcxSocketSend(&p2p->sock, &size, sizeof(int)));
-    FLAGCXCHECK(flagcxSocketSend(&p2p->sock, data, size));
+    FLAGCXCHECK(
+        bootstrapP2pTransfer(state, FLAGCX_SOCKET_SEND, &tag, sizeof(int)));
+    FLAGCXCHECK(
+        bootstrapP2pTransfer(state, FLAGCX_SOCKET_SEND, &size, sizeof(int)));
+    FLAGCXCHECK(bootstrapP2pTransfer(state, FLAGCX_SOCKET_SEND, data, size));
     return flagcxSuccess;
   }
 
@@ -562,30 +616,40 @@ flagcxResult_t bootstrapSend(struct bootstrapState *state, int peer, int tag,
   return bootstrapCollSendInternal(state, peer, tag, data, size);
 }
 
+static flagcxResult_t bootstrapP2pRecvFrame(bootstrapState *state, int tag,
+                                            void *data, int size, bool exact) {
+  if (!state || state->mode != FLAGCX_BOOTSTRAP_P2P || !state->p2p ||
+      state->p2p->isListener || size < 0 || (size && !data))
+    return flagcxInvalidArgument;
+
+  int recvTag, recvSize;
+  FLAGCXCHECK(bootstrapP2pTransfer(state, FLAGCX_SOCKET_RECV, &recvTag,
+                                   sizeof(recvTag)));
+  FLAGCXCHECK(bootstrapP2pTransfer(state, FLAGCX_SOCKET_RECV, &recvSize,
+                                   sizeof(recvSize)));
+  if (recvTag != tag) {
+    WARN("P2P recv: tag mismatch expected %d got %d", tag, recvTag);
+    return flagcxInternalError;
+  }
+  if (recvSize < 0 || recvSize > size || (exact && recvSize != size)) {
+    WARN("P2P recv: frame length %d, expected %s%d", recvSize,
+         exact ? "" : "at most ", size);
+    return flagcxInternalError;
+  }
+  return bootstrapP2pTransfer(state, FLAGCX_SOCKET_RECV, data, recvSize);
+}
+
+flagcxResult_t bootstrapP2pRecvExact(bootstrapState *state, int tag, void *data,
+                                     int size) {
+  return bootstrapP2pRecvFrame(state, tag, data, size, true);
+}
+
 flagcxResult_t bootstrapRecv(struct bootstrapState *state, int peer, int tag,
                              void *data, int size) {
   if (state == NULL)
     return flagcxInvalidArgument;
-
-  if (state->mode == FLAGCX_BOOTSTRAP_P2P) {
-    // P2P mode: peer param ignored, recv directly from connected socket
-    struct bootstrapP2pState *p2p = state->p2p;
-    if (p2p == NULL || p2p->isListener)
-      return flagcxInvalidArgument;
-    int recvTag, recvSize;
-    FLAGCXCHECK(flagcxSocketRecv(&p2p->sock, &recvTag, sizeof(int)));
-    FLAGCXCHECK(flagcxSocketRecv(&p2p->sock, &recvSize, sizeof(int)));
-    if (recvTag != tag) {
-      WARN("P2P recv: tag mismatch expected %d got %d", tag, recvTag);
-      return flagcxInternalError;
-    }
-    if (recvSize > size) {
-      WARN("P2P recv: message truncated %d > buffer %d", recvSize, size);
-      return flagcxInternalError;
-    }
-    FLAGCXCHECK(flagcxSocketRecv(&p2p->sock, data, recvSize));
-    return flagcxSuccess;
-  }
+  if (state->mode == FLAGCX_BOOTSTRAP_P2P)
+    return bootstrapP2pRecvFrame(state, tag, data, size, false);
 
   // Coll mode: accept from listen socket
   return bootstrapCollRecvInternal(state, peer, tag, data, size);
@@ -1280,111 +1344,145 @@ flagcxResult_t AlltoAllvBootstrap(struct bootstrapState *state,
 // P2P Mode: RPC-style Listen / Connect / Accept
 // ============================================================================
 
+// Allocate the wrapper first so every partial state can use bootstrapClose.
+static flagcxResult_t bootstrapP2pAlloc(uint64_t magic,
+                                        volatile uint32_t *abortFlag,
+                                        bootstrapState **out) {
+  bootstrapState *state = nullptr;
+  FLAGCXCHECK(flagcxCalloc(&state, 1));
+  state->mode = FLAGCX_BOOTSTRAP_P2P;
+  flagcxResult_t rc = flagcxCalloc(&state->p2p, 1);
+  if (rc != flagcxSuccess) {
+    free(state);
+    return rc;
+  }
+  auto *p2p = state->p2p;
+  p2p->sock.fd = p2p->sock.acceptFd = -1;
+  p2p->magic = magic;
+  p2p->abortFlag = abortFlag;
+  *out = state;
+  return flagcxSuccess;
+}
+
 flagcxResult_t bootstrapP2pListen(uint64_t magic, volatile uint32_t *abortFlag,
                                   void *listenHandle,
                                   struct bootstrapState **stateOut) {
-  // Ensure network interface is discovered
+  if (!stateOut)
+    return flagcxInvalidArgument;
+  *stateOut = nullptr;
+  if (!listenHandle)
+    return flagcxInvalidArgument;
   FLAGCXCHECK(bootstrapNetInit());
-
-  // Allocate P2P state
-  struct bootstrapP2pState *p2p;
-  FLAGCXCHECK(flagcxCalloc(&p2p, 1));
+  bootstrapState *state = nullptr;
+  FLAGCXCHECK(bootstrapP2pAlloc(magic, abortFlag, &state));
+  auto *p2p = state->p2p;
   p2p->isListener = true;
-  p2p->magic = magic;
-  p2p->abortFlag = abortFlag;
-
-  // Bind listen socket on discovered NIC
-  FLAGCXCHECK(flagcxSocketInit(&p2p->sock, &bootstrapNetIfAddr, magic,
-                               flagcxSocketTypeBootstrap, abortFlag));
-  FLAGCXCHECK(flagcxSocketListen(&p2p->sock));
-  FLAGCXCHECK(flagcxSocketGetAddr(&p2p->sock, &p2p->localAddr));
-
-  // Fill handle for peer to use in bootstrapP2pConnect
-  struct flagcxBootstrapHandle *handle =
-      (struct flagcxBootstrapHandle *)listenHandle;
+  auto rc = flagcxSocketInit(&p2p->sock, &bootstrapNetIfAddr, magic,
+                             flagcxSocketTypeBootstrap, abortFlag);
+  if (rc == flagcxSuccess)
+    rc = flagcxSocketListen(&p2p->sock);
+  if (rc == flagcxSuccess)
+    rc = flagcxSocketGetAddr(&p2p->sock, &p2p->localAddr);
+  if (rc != flagcxSuccess) {
+    bootstrapClose(state);
+    return rc;
+  }
+  auto *handle = static_cast<flagcxBootstrapHandle *>(listenHandle);
   handle->magic = magic;
-  memcpy(&handle->addr, &p2p->localAddr, sizeof(union flagcxSocketAddress));
-
-  // Wrap in state
-  struct bootstrapState *wrapper;
-  FLAGCXCHECK(flagcxCalloc(&wrapper, 1));
-  wrapper->mode = FLAGCX_BOOTSTRAP_P2P;
-  wrapper->p2p = p2p;
-
-  *stateOut = wrapper;
+  handle->addr = p2p->localAddr;
+  *stateOut = state;
   return flagcxSuccess;
 }
 
 flagcxResult_t bootstrapP2pConnect(void *peerHandle, uint64_t magic,
                                    volatile uint32_t *abortFlag,
                                    struct bootstrapState **stateOut) {
-  // Ensure network interface is discovered
+  return bootstrapP2pConnectTimed(peerHandle, magic, abortFlag, stateOut, 0);
+}
+
+flagcxResult_t bootstrapP2pConnectTimed(void *peerHandle, uint64_t magic,
+                                        volatile uint32_t *abortFlag,
+                                        struct bootstrapState **stateOut,
+                                        int timeoutMs) {
+  if (!stateOut)
+    return flagcxInvalidArgument;
+  *stateOut = nullptr;
+  if (!peerHandle)
+    return flagcxInvalidArgument;
   FLAGCXCHECK(bootstrapNetInit());
-
-  struct flagcxBootstrapHandle *handle =
-      (struct flagcxBootstrapHandle *)peerHandle;
-
-  // Allocate P2P state
-  struct bootstrapP2pState *p2p;
-  FLAGCXCHECK(flagcxCalloc(&p2p, 1));
-  p2p->isListener = false;
+  auto *handle = static_cast<flagcxBootstrapHandle *>(peerHandle);
+  bootstrapState *state = nullptr;
+  FLAGCXCHECK(bootstrapP2pAlloc(magic, abortFlag, &state));
+  auto *p2p = state->p2p;
   p2p->isConnector = true;
-  p2p->magic = magic;
-  p2p->abortFlag = abortFlag;
-
-  // Connect to peer's listen socket
-  FLAGCXCHECK(flagcxSocketInit(&p2p->sock, &handle->addr, magic,
-                               flagcxSocketTypeBootstrap, abortFlag));
-  FLAGCXCHECK(flagcxSocketConnect(&p2p->sock));
-
-  // Wrap in state
-  struct bootstrapState *wrapper;
-  FLAGCXCHECK(flagcxCalloc(&wrapper, 1));
-  wrapper->mode = FLAGCX_BOOTSTRAP_P2P;
-  wrapper->p2p = p2p;
-
-  *stateOut = wrapper;
+  if (timeoutMs > 0)
+    p2p->deadlineMs = bootstrapNowMs() + timeoutMs;
+  auto rc =
+      flagcxSocketInit(&p2p->sock, &handle->addr, magic,
+                       flagcxSocketTypeBootstrap, abortFlag, timeoutMs > 0);
+  if (rc == flagcxSuccess)
+    rc = flagcxSocketConnect(&p2p->sock);
+  int ready = 0;
+  while (rc == flagcxSuccess && p2p->deadlineMs && !ready) {
+    rc = bootstrapP2pRemainingMs(state) ? flagcxSocketReady(&p2p->sock, &ready)
+                                        : flagcxRemoteError;
+  }
+  if (rc != flagcxSuccess) {
+    bootstrapClose(state);
+    return rc;
+  }
+  *stateOut = state;
   return flagcxSuccess;
 }
 
 flagcxResult_t bootstrapP2pAccept(struct bootstrapState *listenState,
                                   struct bootstrapState **connStateOut) {
-  if (listenState == NULL || listenState->mode != FLAGCX_BOOTSTRAP_P2P) {
-    WARN("bootstrapP2pAccept: not a P2P listen state");
+  return bootstrapP2pAcceptTimed(listenState, connStateOut, 0);
+}
+
+flagcxResult_t bootstrapP2pAcceptTimed(struct bootstrapState *listenState,
+                                       struct bootstrapState **connStateOut,
+                                       int timeoutMs) {
+  if (!connStateOut)
     return flagcxInvalidArgument;
-  }
-  struct bootstrapP2pState *listenP2p = listenState->p2p;
-  if (listenP2p == NULL || !listenP2p->isListener) {
-    WARN("bootstrapP2pAccept: state is not in listen mode");
+  *connStateOut = nullptr;
+  if (!listenState || listenState->mode != FLAGCX_BOOTSTRAP_P2P ||
+      !listenState->p2p || !listenState->p2p->isListener)
     return flagcxInvalidArgument;
+  auto *listener = listenState->p2p;
+  bootstrapState *state = nullptr;
+  FLAGCXCHECK(bootstrapP2pAlloc(listener->magic, listener->abortFlag, &state));
+  auto *sock = &state->p2p->sock;
+  auto rc = flagcxSocketInit(sock, nullptr, listener->magic,
+                             flagcxSocketTypeBootstrap, listener->abortFlag);
+  if (rc == flagcxSuccess && timeoutMs > 0) {
+    // Accept copies the async flag from its listener. Use a private view so
+    // concurrent callers never mutate the shared listener.
+    auto view = listener->sock;
+    view.asyncFlag = 1;
+    while (rc == flagcxSuccess) {
+      rc = flagcxSocketAccept(sock, &view);
+      if (rc != flagcxSuccess)
+        break;
+      if (sock->state == flagcxSocketStateAccepting) {
+        state->p2p->deadlineMs = 0; // Idle or a rejected preface.
+        rc = bootstrapWaitFd(state, view.fd, POLLIN);
+        continue;
+      }
+      if (!state->p2p->deadlineMs)
+        state->p2p->deadlineMs = bootstrapNowMs() + timeoutMs;
+      if (sock->state == flagcxSocketStateReady)
+        break;
+      rc = bootstrapWaitFd(state, sock->fd, POLLIN);
+    }
+  } else if (rc == flagcxSuccess) {
+    rc = flagcxSocketAccept(sock, &listener->sock);
   }
-
-  // Allocate new connected P2P state
-  struct bootstrapP2pState *connP2p;
-  FLAGCXCHECK(flagcxCalloc(&connP2p, 1));
-  connP2p->isListener = false;
-  connP2p->isConnector = false;
-  connP2p->magic = listenP2p->magic;
-  connP2p->abortFlag = listenP2p->abortFlag;
-
-  // Accept incoming connection
-  FLAGCXCHECK(flagcxSocketInit(&connP2p->sock, NULL, listenP2p->magic,
-                               flagcxSocketTypeBootstrap,
-                               listenP2p->abortFlag));
-  flagcxResult_t res = flagcxSocketAccept(&connP2p->sock, &listenP2p->sock);
-  if (res != flagcxSuccess) {
-    flagcxSocketClose(&connP2p->sock);
-    free(connP2p);
-    return res;
+  if (rc != flagcxSuccess) {
+    bootstrapClose(state);
+    return rc;
   }
-
-  // Wrap in state
-  struct bootstrapState *wrapper;
-  FLAGCXCHECK(flagcxCalloc(&wrapper, 1));
-  wrapper->mode = FLAGCX_BOOTSTRAP_P2P;
-  wrapper->p2p = connP2p;
-
-  *connStateOut = wrapper;
+  *connStateOut = state;
   return flagcxSuccess;
 }
 

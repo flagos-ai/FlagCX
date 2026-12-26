@@ -446,6 +446,23 @@ flagcxResult_t flagcxTopoGetXmlFromCpu(struct flagcxXmlNode *cpuNode,
   return flagcxSuccess;
 }
 
+static flagcxResult_t
+flagcxTopoGetOrCreateUnknownCpu(struct flagcxXml *xml,
+                                struct flagcxXmlNode **cpu) {
+  FLAGCXCHECK(xmlFindTagKv(xml, "cpu", cpu, "numaid", "-1"));
+  if (*cpu)
+    return flagcxSuccess;
+
+  struct flagcxXmlNode *system = NULL;
+  FLAGCXCHECK(xmlFindTag(xml, "system", &system));
+  if (!system)
+    return flagcxInternalError;
+  FLAGCXCHECK(xmlAddNode(xml, system, "cpu", cpu));
+  FLAGCXCHECK(xmlSetAttrLong(*cpu, "host_hash", getHostHash()));
+  FLAGCXCHECK(xmlSetAttr(*cpu, "numaid", "-1"));
+  return flagcxTopoGetXmlFromCpu(*cpu, xml);
+}
+
 flagcxResult_t flagcxTopoGetXmlFromSys(struct flagcxXmlNode *pciNode,
                                        struct flagcxXml *xml) {
   const char *busId;
@@ -532,16 +549,7 @@ flagcxResult_t flagcxTopoGetXmlFromSys(struct flagcxXmlNode *pciNode,
           break;
       }
     } else {
-      // No information on /sys, attach GPU to unknown CPU
-      FLAGCXCHECK(xmlFindTagKv(xml, "cpu", &parent, "numaid", "-1"));
-      if (parent == NULL) {
-        struct flagcxXmlNode *topNode;
-        FLAGCXCHECK(xmlFindTag(xml, "system", &topNode));
-        FLAGCXCHECK(xmlAddNode(xml, topNode, "cpu", &parent));
-        FLAGCXCHECK(xmlSetAttrLong(parent, "host_hash", getHostHash()));
-        FLAGCXCHECK(xmlSetAttr(parent, "numaid", "-1"));
-        FLAGCXCHECK(flagcxTopoGetXmlFromCpu(parent, xml));
-      }
+      FLAGCXCHECK(flagcxTopoGetOrCreateUnknownCpu(xml, &parent));
     }
     pciNode->parent = parent;
     // Keep PCI sub devices ordered by PCI Bus ID (Issue #820)
@@ -609,8 +617,13 @@ flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
   FLAGCXCHECK(xmlFindTagKv(xml, "net", netNode, "name", netName));
   if (*netNode != NULL)
     return flagcxSuccess;
+  return flagcxTopoAppendNet(xml, pciPath, netName, netNode);
+}
 
-  const char *pciSysPath = pciPath;
+flagcxResult_t flagcxTopoAppendNet(struct flagcxXml *xml, const char *pciPath,
+                                   const char *netName,
+                                   struct flagcxXmlNode **netNode) {
+  const char *pciSysPath = pciPath && *pciPath ? pciPath : NULL;
   if (pciSysPath) {
     char subSystem[PATH_MAX];
     INFO(FLAGCX_INIT, "gettting subsystem for pciPath [%s]", pciSysPath);
@@ -638,8 +651,10 @@ flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
     FLAGCXCHECK(flagcxTopoGetPciNode(xml, busId, &parent));
     FLAGCXCHECK(flagcxTopoGetXmlFromSys(parent, xml));
   } else {
-    // Virtual NIC, no PCI device, attach to first CPU
+    // A virtual NIC can be the first device on a host without GPUs.
     FLAGCXCHECK(xmlFindTag(xml, "cpu", &parent));
+    if (!parent)
+      FLAGCXCHECK(flagcxTopoGetOrCreateUnknownCpu(xml, &parent));
   }
 
   struct flagcxXmlNode *nicNode = NULL;
@@ -648,8 +663,6 @@ flagcxResult_t flagcxTopoFillNet(struct flagcxXml *xml, const char *pciPath,
     FLAGCXCHECK(xmlAddNode(xml, parent, "nic", &nicNode));
   }
 
-  // We know that this net does not exist yet (we searched for it at the
-  // beginning of this function), so we can add it.
   FLAGCXCHECK(xmlAddNode(xml, nicNode, "net", netNode));
   FLAGCXCHECK(xmlSetAttr(*netNode, "name", netName));
   return flagcxSuccess;

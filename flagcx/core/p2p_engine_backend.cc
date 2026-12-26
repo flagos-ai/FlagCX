@@ -53,25 +53,33 @@ flagcxResult_t post(void *opaque, const struct flagcxP2pTransferOp *ops,
       break;
     }
     void *request = NULL;
-    if (context->write) {
-      result =
-          context->adaptor->iput(context->sendComm, op.srcOffset, op.dstOffset,
-                                 op.size, 0, 0, static_cast<void **>(op.srcMr),
-                                 static_cast<void **>(op.dstMr), &request);
-    } else {
-      result =
-          context->adaptor->iget(context->sendComm, op.srcOffset, op.dstOffset,
-                                 op.size, 0, 0, static_cast<void **>(op.srcMr),
-                                 static_cast<void **>(op.dstMr), &request);
+    try {
+      if (context->write) {
+        result = context->adaptor->iput(
+            context->sendComm, op.srcOffset, op.dstOffset, op.size, 0, 0,
+            static_cast<void **>(op.srcMr), static_cast<void **>(op.dstMr),
+            &request);
+      } else {
+        result = context->adaptor->iget(
+            context->sendComm, op.srcOffset, op.dstOffset, op.size, 0, 0,
+            static_cast<void **>(op.srcMr), static_cast<void **>(op.dstMr),
+            &request);
+      }
+    } catch (...) {
+      // Keep the accepted prefix visible to the transfer even if a later
+      // provider call throws. A published native request still needs polling.
+      if (request)
+        requests[accepted++] = request;
+      result = flagcxInternalError;
+      break;
     }
     if (result != flagcxSuccess)
       break;
     requests[accepted] = request;
   }
 
-  return flagcxTransportPostResultInit(
-      postResult, static_cast<int>(count), static_cast<int>(accepted),
-      accepted == count ? flagcxSuccess : result);
+  return flagcxTransportPostResultInit(postResult, static_cast<int>(count),
+                                       static_cast<int>(accepted), result);
 }
 
 flagcxResult_t test(void *opaque, void *request, int *done) {
@@ -81,11 +89,31 @@ flagcxResult_t test(void *opaque, void *request, int *done) {
       context->progressMutex == NULL || done == NULL)
     return flagcxInvalidArgument;
   std::lock_guard<std::mutex> lock(*context->progressMutex);
-  const flagcxResult_t result = context->adaptor->test(request, done, NULL);
+  return flagcxP2pNetTestLocked(context, request, done);
+}
+
+} // namespace
+
+flagcxResult_t flagcxP2pNetTestLocked(void *opaque, void *request, int *done) {
+  auto *context = static_cast<flagcxP2pNetBackendContext *>(opaque);
+  flagcxResult_t result = context->fenceError;
+  if (result == flagcxSuccess) {
+    *done = 0;
+    try {
+      result = context->testRequest(request, done, NULL);
+    } catch (...) {
+      // Until done is published the provider still owns a pollable request.
+      // A throw after done must never cause a second test of a recycled slot.
+      if (!*done)
+        throw;
+      result = flagcxInternalError;
+    }
+  }
   if (result != flagcxSuccess && result != flagcxInProgress &&
       context->quiesce != NULL) {
     // A communicator error can make IBRC report done before sibling QPs have
     // stopped accessing their MRs. Retire only after provider quiescence.
+    context->fenceError = result;
     if (context->quiesce(context->sendComm) != flagcxSuccess) {
       *done = 0;
       return result;
@@ -94,8 +122,6 @@ flagcxResult_t test(void *opaque, void *request, int *done) {
   }
   return result;
 }
-
-} // namespace
 
 flagcxResult_t
 flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,
@@ -112,7 +138,9 @@ flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,
   context->sendComm = sendComm;
   context->progressMutex = progressMutex;
   context->write = write;
+  context->testRequest = adaptor->test;
   context->quiesce = quiesce;
+  context->fenceError = flagcxSuccess;
   backend->context = context;
   backend->post = post;
   backend->test = test;

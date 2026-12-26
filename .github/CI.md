@@ -6,6 +6,22 @@ and PR labels; push and scheduled runs select all enabled platforms. Unit,
 performance, and Torch API jobs run for the selected platforms alongside
 common checks. See `configs/platforms.yml` for the active registry.
 
+The P2P suite runs the shared v5 engine in the default build. Platforms with
+`FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1` also build the v3 library and tests in
+separate `build-p2p-legacy` directories with `USE_SHARED_P2P_ENGINE=0`.
+The `p2p-legacy-unit` exclusion applies only to the v3 unit tests.
+The regular P2P suite runs `perf_p2p_engine` with two
+MPI ranks for shared WRITE, shared READ and legacy WRITE (4 KiB to 64 MiB).
+CUDA uses `make p2p-host-compare` for both timed libraries with the same
+host `-O2` flags. The unit builds stay unchanged. Set
+`FLAGCX_CI_P2P_HOST_COMPARE=0` to reproduce timings with the unit libraries.
+Compare runs with matching build flags. Check the compiler line and the
+benchmark's loaded library path in the logs.
+KunlunXin skips `p2p-engine-perf` until P800 device memory registration
+is validated. Both engine unit tests remain enabled.
+Look for `p2p <engine>-engine perf <op>` in the suite log. Coverage builds
+omit timing runs. Enflame reports a skip when no RDMA HCA is active.
+
 Platform-specific test exclusions are defined under `ignore_test` in each
 platform's `configs/*.yml` file. The same configuration drives test filtering
 and the plan Summary, where exclusions remain visible as skipped coverage.

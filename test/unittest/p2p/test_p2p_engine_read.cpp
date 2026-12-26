@@ -2,7 +2,7 @@
 // These mirror the UCCL test flow: remote metadata exchange, connect/accept,
 // remote descriptor handoff, initiator-side read, and async completion polling.
 //
-// The data-plane coverage includes GPU and pinned-host registrations. GPU
+// The data-plane coverage includes GPU and host registrations. GPU
 // tests use pinned host staging buffers to initialize device data and verify
 // the final contents after the read completes.
 
@@ -15,31 +15,24 @@
 #include <memory>
 #include <sched.h>
 #include <string>
-#include <strings.h>
 #include <thread>
+#include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
 
-#include "adaptor.h"
 #include "flagcx.h"
-#include "flagcx_net_adaptor.h"
-#include "flagcx_p2p.h"
+#include "p2p_engine_fixture.h"
 #ifdef USE_ACCL_BAREX
 #include "barex_runtime.h"
 #endif
 
-extern struct flagcxNetAdaptor flagcxNetIb;
-
 namespace {
 
 bool gpuReadVisibilityUnavailable() {
-#ifdef USE_ACCL_BAREX
-  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (transport != nullptr && (strcasecmp(transport, "accl") == 0 ||
-                               strcasecmp(transport, "barex") == 0))
+  if (p2pTestUsesBarex())
     return true;
-#endif
   const uint32_t requirements = flagcxResolveGdrFlushRequirements(
       deviceAdaptor == nullptr ? FLAGCX_GDR_FLUSH_NONE
                                : deviceAdaptor->gdrFlushRequirements);
@@ -74,6 +67,14 @@ public:
 
   ScopedAllocation(const ScopedAllocation &) = delete;
   ScopedAllocation &operator=(const ScopedAllocation &) = delete;
+
+  void allocPageAlignedHost(size_t bytes) {
+    reset();
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(pageSize, 0);
+    ASSERT_EQ(posix_memalign(&ptr, static_cast<size_t>(pageSize), bytes), 0);
+    allocKind = AllocKind::PageAlignedHost;
+  }
 
   flagcxResult_t allocDevice(flagcxDeviceHandle_t devHandleArg, size_t sizeArg,
                              flagcxMemType_t memTypeArg,
@@ -138,7 +139,9 @@ public:
       devHandle->setDevice(deviceIdx);
     }
 
-    if (allocKind == AllocKind::FlagcxMemAlloc) {
+    if (allocKind == AllocKind::PageAlignedHost) {
+      std::free(ptr);
+    } else if (allocKind == AllocKind::FlagcxMemAlloc) {
       flagcxMemFree(ptr);
     } else if (allocKind == AllocKind::DeviceMalloc && devHandle != nullptr) {
       devHandle->deviceFree(ptr, memType, stream);
@@ -155,6 +158,7 @@ public:
 private:
   enum class AllocKind {
     None,
+    PageAlignedHost,
     DeviceMalloc,
     FlagcxMemAlloc,
   };
@@ -269,97 +273,36 @@ bool pollTransferDone(FlagcxP2pConn *conn, uint64_t transferId,
   return result == flagcxSuccess && done;
 }
 
-class FlagcxP2pEngineReadTest : public ::testing::Test {
+class FlagcxP2pEngineReadTest : public P2pEngineFixture {
 protected:
   static constexpr int kClientGpuIdx = 0;
   static constexpr int kServerGpuIdx = 1;
 
-  void SetUp() override {
-    if (!hasEngineDevices()) {
-      GTEST_SKIP() << "No selected transport devices available, skipping P2P "
-                      "read tests";
-    }
-
-    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
-    ASSERT_NE(devHandle, nullptr);
-
-    int numDevices = 0;
-    flagcxResult_t countRes = devHandle->getDeviceCount(&numDevices);
-    if (countRes != flagcxSuccess) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
-      GTEST_SKIP() << "GPU device enumeration failed, skipping P2P read tests";
-    }
-    if (numDevices <= kServerGpuIdx) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
+  void setUpEngines(int count) override {
+    if (count <= kServerGpuIdx)
       GTEST_SKIP() << "At least 2 GPU devices are required";
-    }
 
     ASSERT_EQ(devHandle->setDevice(kServerGpuIdx), flagcxSuccess);
     ASSERT_EQ(devHandle->streamCreate(&serverStream), flagcxSuccess);
+    ASSERT_NE(serverStream, nullptr);
     serverEngine = flagcxP2pEngineCreate();
+    ASSERT_NE(serverEngine, nullptr);
+
     ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
     ASSERT_EQ(devHandle->streamCreate(&clientStream), flagcxSuccess);
+    ASSERT_NE(clientStream, nullptr);
     clientEngine = flagcxP2pEngineCreate();
-    if (serverEngine == nullptr || clientEngine == nullptr ||
-        serverStream == nullptr || clientStream == nullptr) {
-      if (serverEngine != nullptr) {
-        flagcxP2pEngineDestroy(serverEngine);
-        serverEngine = nullptr;
-      }
-      if (clientEngine != nullptr) {
-        flagcxP2pEngineDestroy(clientEngine);
-        clientEngine = nullptr;
-      }
-      if (serverStream != nullptr) {
-        devHandle->setDevice(kServerGpuIdx);
-        devHandle->streamDestroy(serverStream);
-        serverStream = nullptr;
-      }
-      if (clientStream != nullptr) {
-        devHandle->setDevice(kClientGpuIdx);
-        devHandle->streamDestroy(clientStream);
-        clientStream = nullptr;
-      }
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
-      GTEST_SKIP()
-          << "Unable to create FlagCX P2P engines; selected transport has no "
-             "usable device";
-    }
+    ASSERT_NE(clientEngine, nullptr);
   }
 
-  void TearDown() override {
-    if (serverConn != nullptr) {
-      flagcxP2pEngineConnDestroy(serverConn);
-      serverConn = nullptr;
+  void destroyStreams() override {
+    if (serverStream) {
+      EXPECT_EQ(devHandle->setDevice(kServerGpuIdx), flagcxSuccess);
+      EXPECT_EQ(devHandle->streamDestroy(serverStream), flagcxSuccess);
     }
-    if (clientConn != nullptr) {
-      flagcxP2pEngineConnDestroy(clientConn);
-      clientConn = nullptr;
-    }
-    if (serverEngine != nullptr) {
-      flagcxP2pEngineDestroy(serverEngine);
-      serverEngine = nullptr;
-    }
-    if (clientEngine != nullptr) {
-      flagcxP2pEngineDestroy(clientEngine);
-      clientEngine = nullptr;
-    }
-    if (serverStream != nullptr && devHandle != nullptr) {
-      devHandle->setDevice(kServerGpuIdx);
-      devHandle->streamDestroy(serverStream);
-      serverStream = nullptr;
-    }
-    if (clientStream != nullptr && devHandle != nullptr) {
-      devHandle->setDevice(kClientGpuIdx);
-      devHandle->streamDestroy(clientStream);
-      clientStream = nullptr;
-    }
-    if (devHandle != nullptr) {
-      flagcxDeviceHandleFree(devHandle);
-      devHandle = nullptr;
+    if (clientStream) {
+      EXPECT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
+      EXPECT_EQ(devHandle->streamDestroy(clientStream), flagcxSuccess);
     }
   }
 
@@ -426,6 +369,16 @@ protected:
     ASSERT_NE(buffer->get(), nullptr);
   }
 
+  void allocHostMrBuffer(ScopedAllocation *buffer, size_t bytes, int deviceIdx,
+                         flagcxStream_t stream) {
+    // Ascend CI's mlx5 rejects aclrtMallocHost pages. Let the HCA register
+    // ordinary host pages while keeping CANN staging buffers pinned.
+    if (usesCannAdaptor())
+      buffer->allocPageAlignedHost(bytes);
+    else
+      allocHostBuffer(buffer, bytes, deviceIdx, stream);
+  }
+
   void copyHostToDevice(int deviceIdx, flagcxStream_t stream, void *devicePtr,
                         void *hostPtr, size_t bytes) {
     ASSERT_NE(devHandle, nullptr);
@@ -446,28 +399,8 @@ protected:
     ASSERT_EQ(devHandle->streamSynchronize(stream), flagcxSuccess);
   }
 
-  flagcxDeviceHandle_t devHandle = nullptr;
-  flagcxComm_t comm = nullptr;
   flagcxStream_t clientStream = nullptr;
   flagcxStream_t serverStream = nullptr;
-  FlagcxP2pEngine *serverEngine = nullptr;
-  FlagcxP2pEngine *clientEngine = nullptr;
-  FlagcxP2pConn *serverConn = nullptr;
-  FlagcxP2pConn *clientConn = nullptr;
-
-private:
-  static bool hasEngineDevices() {
-    struct flagcxNetAdaptor *adaptor = &flagcxNetIb;
-#ifdef USE_ACCL_BAREX
-    const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-    if (transport != nullptr && (strcasecmp(transport, "accl") == 0 ||
-                                 strcasecmp(transport, "barex") == 0))
-      adaptor = getNetAdaptor(RDMA);
-#endif
-    int nDevs = 0;
-    return adaptor != nullptr && adaptor->init() == flagcxSuccess &&
-           adaptor->devices(&nDevs) == flagcxSuccess && nDevs > 0;
-  }
 };
 
 TEST_F(FlagcxP2pEngineReadTest,
@@ -478,6 +411,7 @@ TEST_F(FlagcxP2pEngineReadTest,
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata());
 
   const size_t testSizes[] = {1024, 2048, 2052, 2304, 4096, 8192};
+  uint64_t previousId = 0;
   for (size_t bytes : testSizes) {
     SCOPED_TRACE(::testing::Message() << "READ bytes=" << bytes);
 
@@ -539,6 +473,15 @@ TEST_F(FlagcxP2pEngineReadTest,
     ASSERT_EQ(flagcxP2pEngineRead(serverConn, localMr, localDestination.get(),
                                   bytes, remoteDesc, &transferId),
               0);
+    ASSERT_NE(transferId, 0u);
+    if (previousId) {
+      // A new READ may reuse storage, but never the consumed result or ID.
+      int done = 0;
+      EXPECT_NE(previousId, transferId);
+      EXPECT_EQ(flagcxP2pEngineTest(serverConn, previousId, &done),
+                flagcxInvalidArgument);
+    }
+    previousId = transferId;
     ASSERT_TRUE(
         pollTransferDone(serverConn, transferId, std::chrono::seconds(10)))
         << "Timed out waiting for flagcxP2pEngineRead completion";
@@ -678,16 +621,20 @@ TEST_F(FlagcxP2pEngineReadTest, TwoIndependent2KiBReadsCover4KiBBuffer) {
 }
 
 TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata());
+
+  // A live connection must still register new buffers and refresh its peer
+  // table.
+  flagcxP2pEngineStopAccept(clientEngine);
+  flagcxP2pEngineStopAccept(serverEngine);
 
   constexpr size_t kBytes = 4096;
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
   for (size_t i = 0; i < kBytes; ++i) {
     remoteSource.as<uint8_t>()[i] =
         static_cast<uint8_t>((i * 17 + i / 113 + 3) & 0xff);
@@ -723,16 +670,34 @@ TEST_F(FlagcxP2pEngineReadTest, ReadsWholeRegisteredHostBuffer) {
   ASSERT_TRUE(
       pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
   EXPECT_EQ(memcmp(localDestination.get(), remoteSource.get(), kBytes), 0);
+
+  // Reuse the connection in the opposite direction. Polling a stale ID or
+  // a different connection must not consume the new WRITE's completion.
+  for (int round = 0; round < 3; ++round) {
+    const uint64_t previous = transferId;
+    memset(localDestination.get(), 0x50 + round, kBytes);
+    ASSERT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(),
+                                   kBytes, remoteDesc, &transferId),
+              0);
+    ASSERT_NE(transferId, 0u);
+    ASSERT_NE(transferId, previous);
+    int done = 0;
+    EXPECT_EQ(flagcxP2pEngineTest(serverConn, previous, &done),
+              flagcxInvalidArgument);
+    EXPECT_EQ(flagcxP2pEngineTest(clientConn, transferId, &done),
+              flagcxInvalidArgument);
+    ASSERT_TRUE(
+        pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
+    EXPECT_EQ(memcmp(localDestination.get(), remoteSource.get(), kBytes), 0);
+  }
 }
 
 TEST_F(FlagcxP2pEngineReadTest,
        ReadsHostBufferRegisteredAfterNonemptyMetadataHandshake) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation advertisedRemote;
-  allocHostBuffer(&advertisedRemote, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&advertisedRemote, kBytes,
+                                            kClientGpuIdx, clientStream));
   FlagcxP2pMr advertisedMr = 0;
   ScopedMr advertisedMrGuard;
   ASSERT_EQ(
@@ -746,8 +711,10 @@ TEST_F(FlagcxP2pEngineReadTest,
 
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
   for (size_t i = 0; i < kBytes; ++i) {
     remoteSource.as<uint8_t>()[i] = static_cast<uint8_t>((i * 31 + 11) & 0xff);
     localDestination.as<uint8_t>()[i] = 0;
@@ -835,21 +802,98 @@ TEST_F(FlagcxP2pEngineReadTest, RejectsOutOfBoundsReadBeforeSubmission) {
   EXPECT_EQ(transferId, 0u);
 }
 
+TEST_F(FlagcxP2pEngineReadTest, WriteVectorPublishesIdAfterReadingInputs) {
+  ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata(true));
+
+  constexpr size_t kBytes = 4096;
+  ScopedAllocation src, dst;
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&src, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&dst, kBytes, kClientGpuIdx, clientStream));
+  FlagcxP2pMr localMr = 0, remoteMr = 0;
+  ScopedMr localGuard, remoteGuard;
+  ASSERT_EQ(flagcxP2pEngineReg(serverEngine,
+                               reinterpret_cast<uintptr_t>(src.get()), kBytes,
+                               localMr),
+            0);
+  localGuard.set(serverEngine, localMr);
+  ASSERT_EQ(flagcxP2pEngineReg(clientEngine,
+                               reinterpret_cast<uintptr_t>(dst.get()), kBytes,
+                               remoteMr),
+            0);
+  remoteGuard.set(clientEngine, remoteMr);
+  char buf[FLAGCX_P2P_DESC_SIZE]{};
+  ASSERT_EQ(flagcxP2pEnginePrepareDesc(clientEngine, remoteMr, dst.get(),
+                                       kBytes, buf),
+            0);
+  FlagcxP2pRdmaDesc full;
+  flagcxP2pDeserializeRdmaDesc(buf, &full);
+  auto *data = src.as<uint8_t>();
+  std::vector<void *> inputs{data, data + 1, data + 2};
+  std::vector<FlagcxP2pRdmaDesc> descs(3, full);
+  for (int i = 0; i < 3; ++i) {
+    data[i] = 41 + i;
+    ASSERT_EQ(flagcxP2pEngineUpdateDesc(descs[i], full.addr + i, 1), 0);
+  }
+
+  // Overwriting the middle length early silently skips only that byte.
+  std::vector<FlagcxP2pMr> ids(3, localMr);
+  std::vector<size_t> sizes(3, 1);
+  auto check = [&](uint64_t *output) {
+    memset(dst.get(), 0, kBytes);
+    ASSERT_EQ(flagcxP2pEngineWriteVector(serverConn, ids, inputs, sizes, descs,
+                                         3, output),
+              0);
+    ASSERT_TRUE(
+        pollTransferDone(serverConn, *output, std::chrono::seconds(10)));
+    EXPECT_EQ(memcmp(dst.get(), data, 3), 0);
+    EXPECT_EQ(dst.as<uint8_t>()[3], 0);
+  };
+  if (std::is_same<size_t, uint64_t>::value) {
+    ASSERT_NO_FATAL_FAILURE(check(reinterpret_cast<uint64_t *>(&sizes[1])));
+    sizes[1] = 1;
+  }
+  ASSERT_NO_FATAL_FAILURE(check(&ids[1]));
+  ids[1] = localMr;
+  ASSERT_NO_FATAL_FAILURE(check(&descs[1].idx));
+  descs[1].idx = full.idx;
+
+  // Read back the same three bytes with the output aliasing a local MR ID.
+  memset(data, 0, 3);
+  ASSERT_EQ(flagcxP2pEngineReadVector(serverConn, ids, inputs, sizes, descs, 3,
+                                      &ids[1]),
+            0);
+  ASSERT_TRUE(pollTransferDone(serverConn, ids[1], std::chrono::seconds(10)));
+  EXPECT_EQ(memcmp(dst.get(), data, 3), 0);
+  ids[1] = localMr;
+  sizes[1] = 2;
+  EXPECT_EQ(flagcxP2pEngineWriteVector(serverConn, ids, inputs, sizes, descs, 3,
+                                       &ids[1]),
+            -1);
+  EXPECT_EQ(ids[1], 0u);
+  ids[1] = localMr;
+  EXPECT_EQ(flagcxP2pEngineReadVector(serverConn, ids, inputs, sizes, descs, 3,
+                                      &ids[1]),
+            -1);
+  EXPECT_EQ(ids[1], 0u);
+}
+
 #ifdef USE_SHARED_P2P_ENGINE
 TEST_F(FlagcxP2pEngineReadTest,
        SameProcessCopyValidatesBothRangesAndLocalMrIdentity) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   ASSERT_NO_FATAL_FAILURE(connectViaClientMetadata(true));
 
   constexpr size_t kBytes = 4096;
   ScopedAllocation remoteSource;
   ScopedAllocation localDestination;
   ScopedAllocation unrelatedLocal;
-  allocHostBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream);
-  allocHostBuffer(&localDestination, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&unrelatedLocal, kBytes, kServerGpuIdx, serverStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&remoteSource, kBytes, kClientGpuIdx, clientStream));
+  ASSERT_NO_FATAL_FAILURE(allocHostMrBuffer(&localDestination, kBytes,
+                                            kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&unrelatedLocal, kBytes, kServerGpuIdx, serverStream));
 
   FlagcxP2pMr remoteMr = 0;
   FlagcxP2pMr localMr = 0;
@@ -895,11 +939,44 @@ TEST_F(FlagcxP2pEngineReadTest,
             -1);
   EXPECT_EQ(transferId, 0u);
 
+  // The prefix fits, but the full descriptor extends beyond its registration.
+  auto oversized = remoteDesc;
+  ++oversized.size;
+  remoteSource.as<uint8_t>()[0] = 31;
+  localDestination.as<uint8_t>()[0] = 47;
+  EXPECT_EQ(flagcxP2pEngineRead(serverConn, localMr, localDestination.get(), 1,
+                                oversized, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(localDestination.as<uint8_t>()[0], 47);
+  EXPECT_EQ(flagcxP2pEngineWriteVector(
+                serverConn, {localMr, localMr},
+                {localDestination.get(), localDestination.get()}, {1, 1},
+                {remoteDesc, oversized}, 2, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 31);
+
+  auto missingId = remoteDesc;
+  missingId.idx = 0;
+  EXPECT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(), 1,
+                                 missingId, &transferId),
+            -1);
+  EXPECT_EQ(transferId, 0u);
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 31);
+  ASSERT_EQ(flagcxP2pEngineWrite(serverConn, localMr, localDestination.get(), 1,
+                                 remoteDesc, &transferId),
+            0);
+  ASSERT_TRUE(
+      pollTransferDone(serverConn, transferId, std::chrono::seconds(10)));
+  EXPECT_EQ(remoteSource.as<uint8_t>()[0], 47);
+
   ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
   FlagcxP2pEngine *thirdEngine = flagcxP2pEngineCreate();
   ASSERT_NE(thirdEngine, nullptr);
   ScopedAllocation thirdBuffer;
-  allocHostBuffer(&thirdBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&thirdBuffer, kBytes, kClientGpuIdx, clientStream));
   FlagcxP2pMr thirdMr = 0;
   ASSERT_EQ(flagcxP2pEngineReg(thirdEngine,
                                reinterpret_cast<uintptr_t>(thirdBuffer.get()),
@@ -921,14 +998,13 @@ TEST_F(FlagcxP2pEngineReadTest,
 
 TEST_F(FlagcxP2pEngineReadTest,
        DescriptorExchangePublishesOnlyConnectionEngineRegistrations) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation serverBuffer;
   ScopedAllocation clientBuffer;
-  allocHostBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream));
 
   FlagcxP2pMr serverMr = 0;
   FlagcxP2pMr clientMr = 0;
@@ -968,14 +1044,13 @@ TEST_F(FlagcxP2pEngineReadTest,
 
 TEST_F(FlagcxP2pEngineReadTest,
        DestroyingOneEnginePreservesOtherRegistrationsAndDuplicateRefs) {
-  if (usesCannAdaptor())
-    GTEST_SKIP()
-        << "Current Ascend CI mlx5 rejects aclrtMallocHost MR (EINVAL)";
   constexpr size_t kBytes = 4096;
   ScopedAllocation serverBuffer;
   ScopedAllocation clientBuffer;
-  allocHostBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream);
-  allocHostBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream);
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&serverBuffer, kBytes, kServerGpuIdx, serverStream));
+  ASSERT_NO_FATAL_FAILURE(
+      allocHostMrBuffer(&clientBuffer, kBytes, kClientGpuIdx, clientStream));
 
   FlagcxP2pMr serverMr = 0;
   FlagcxP2pMr clientMr = 0;
@@ -1224,13 +1299,35 @@ TEST_F(FlagcxP2pEngineReadTest,
   }
 }
 
+#if defined(USE_ACCL_BAREX) && defined(USE_SHARED_P2P_ENGINE)
+TEST_F(FlagcxP2pEngineReadTest,
+       SharedBarexRejectsWrongGpuBeforeAndAfterRegistration) {
+  if (!p2pTestUsesBarex())
+    GTEST_SKIP() << "Requires FLAGCX_P2P_TRANSPORT=barex";
+
+  constexpr size_t bytes = 4096;
+  ScopedAllocation buffer;
+  ASSERT_EQ(devHandle->setDevice(kClientGpuIdx), flagcxSuccess);
+  buffer.configure(devHandle, kClientGpuIdx, nullptr, flagcxMemDevice);
+  ASSERT_EQ(buffer.allocDevice(devHandle, bytes, flagcxMemDevice, nullptr),
+            flagcxSuccess);
+  const auto addr = reinterpret_cast<uintptr_t>(buffer.get());
+  FlagcxP2pMr rejected = 0, accepted = 0;
+  ScopedMr guard;
+  ASSERT_EQ(flagcxP2pEngineReg(serverEngine, addr, bytes, rejected), -1);
+  EXPECT_EQ(rejected, 0u);
+  ASSERT_EQ(flagcxP2pEngineReg(clientEngine, addr, bytes, accepted), 0);
+  guard.set(clientEngine, accepted);
+  EXPECT_EQ(flagcxP2pEngineReg(serverEngine, addr, bytes, rejected), -1);
+  EXPECT_EQ(rejected, 0u);
+}
+#endif
+
 TEST_F(FlagcxP2pEngineReadTest, SharedBarexRefreshesPostHandshakeSegmentTable) {
 #if !defined(USE_ACCL_BAREX) || !defined(USE_SHARED_P2P_ENGINE)
   GTEST_SKIP() << "Requires the shared BAREX Engine build";
 #else
-  const char *transport = std::getenv("FLAGCX_P2P_TRANSPORT");
-  if (transport == nullptr || (strcasecmp(transport, "accl") != 0 &&
-                               strcasecmp(transport, "barex") != 0))
+  if (!p2pTestUsesBarex())
     GTEST_SKIP() << "Requires FLAGCX_P2P_TRANSPORT=barex";
   if (gpuReadVisibilityUnavailable())
     GTEST_SKIP()

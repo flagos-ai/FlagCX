@@ -509,6 +509,8 @@ static flagcxResult_t socketTryAccept(struct flagcxSocket *sock) {
   sock->fd = accept(sock->acceptFd, &sock->addr.sa, &socklen);
   if (sock->fd != -1) {
     sock->state = flagcxSocketStateAccepted;
+  } else if (errno == EINTR) {
+    return flagcxSuccess;
   } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
     if (socketAbortRequested(sock) && (errno == EBADF || errno == EINVAL))
       return flagcxInProgress;
@@ -584,8 +586,16 @@ static flagcxResult_t socketFinalizeAccept(struct flagcxSocket *sock) {
 }
 
 static flagcxResult_t socketStartConnect(struct flagcxSocket *sock) {
-  /* blocking/non-blocking connect() is determined by asyncFlag. */
   int ret = connect(sock->fd, &sock->addr.sa, sock->salen);
+  // After poll reports ECONNREFUSED, Linux can surface the previous attempt's
+  // ECONNABORTED on the next nonblocking connect. Timed bootstrap and
+  // notification handshakes must keep their refusal and cancellation budgets.
+  if (ret < 0 && errno == ECONNABORTED && sock->refusedRetries > 0 &&
+      ((sock->type == flagcxSocketTypeProxy &&
+        (sock->abortFlag || sock->asyncFlag)) ||
+       (sock->type == flagcxSocketTypeBootstrap && sock->asyncFlag)) &&
+      !socketAbortRequested(sock))
+    ret = connect(sock->fd, &sock->addr.sa, sock->salen);
 
   if (ret == 0) {
     sock->state = flagcxSocketStateConnected;
@@ -819,7 +829,16 @@ flagcxResult_t flagcxSocketAccept(struct flagcxSocket *sock,
   }
 
   if (sock->acceptFd == -1) {
-    memcpy(sock, listenSock, sizeof(struct flagcxSocket));
+    // Only accept() can give this socket an owned descriptor. Cancellation
+    // before that point must leave the listener open.
+    sock->fd = -1;
+    sock->addr = listenSock->addr;
+    sock->salen = listenSock->salen;
+    sock->magic = listenSock->magic;
+    sock->type = listenSock->type;
+    sock->asyncFlag = listenSock->asyncFlag;
+    sock->abortFlag = listenSock->abortFlag;
+    sock->acceptPrefaceBytes = 0;
     sock->acceptFd = listenSock->fd;
     sock->state = flagcxSocketStateAccepting;
   }

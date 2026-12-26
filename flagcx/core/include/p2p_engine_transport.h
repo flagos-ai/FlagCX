@@ -53,6 +53,14 @@ flagcxResult_t flagcxP2pDescSetKeys(struct FlagcxP2pRdmaDesc *desc,
 flagcxResult_t flagcxP2pDescGetKey(const struct FlagcxP2pRdmaDesc *desc,
                                    uint32_t keyIndex, uint32_t *rkey);
 
+// Check the whole advertised segment even when only a prefix is requested.
+static inline bool flagcxP2pMrSegmentValid(const flagcxP2pMrSegment &segment) {
+  return segment.base != 0 && segment.size != 0 &&
+         segment.base <= UINTPTR_MAX - segment.size &&
+         segment.keys.nKeys != 0 &&
+         segment.keys.nKeys <= FLAGCX_NET_MAX_MR_KEYS;
+}
+
 flagcxResult_t
 flagcxP2pMrRecordValidate(const struct flagcxP2pMrRecord *record);
 
@@ -63,6 +71,14 @@ flagcxResult_t
 flagcxP2pMrSplitRange(const struct flagcxP2pMrRecord *record, uintptr_t address,
                       size_t size,
                       std::vector<struct flagcxP2pMrSlice> *slices);
+
+// Keep a short tail in the current slice without adding the two limits.
+static inline size_t flagcxP2pSliceBytes(size_t bytes, size_t sliceSize,
+                                         size_t fragmentSize) {
+  if (sliceSize && bytes > sliceSize && bytes - sliceSize > fragmentSize)
+    return sliceSize;
+  return bytes;
+}
 
 // Split one logical transfer at both providers' MR boundaries and at the
 // configured Engine slice limit. The output offset is relative to both input
@@ -81,5 +97,14 @@ flagcxP2pMrSegmentRegion(const struct flagcxP2pMrSegment *segment,
 // Produce a stable ordering key whose low bits vary across both transfers and
 // slices. Main-IB uses those low bits for deterministic lane selection.
 uint64_t flagcxP2pEngineOrderingKey(uint64_t transferId, uint64_t sliceIndex);
+
+// Consecutive, disjoint scalar READ slices can use every negotiated QP
+// before reusing one. Keep the original hash for the starting QP.
+static inline uint64_t flagcxP2pReadStripeKey(uint64_t transferId, size_t index,
+                                              unsigned nqps) {
+  if (nqps <= 1)
+    return 0;
+  return (flagcxP2pEngineOrderingKey(transferId, 0) % nqps + index) % nqps;
+}
 
 #endif // FLAGCX_P2P_ENGINE_TRANSPORT_H_

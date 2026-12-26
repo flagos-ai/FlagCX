@@ -83,7 +83,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             probe = (
                 '#!/bin/bash\n'
                 'label=${FLAGCX_CI_MPI_LABEL:-${FLAGCX_CI_TEST_LABEL:-build}}\n'
-                'printf "%s|%s\\n" "$label" "$*" >> "$CALL_LOG"\n'
+                'if [[ $label == *"-engine perf "* ]]; then\n'
+                '  printf "%s|%s|%s\\n" "$label" "${LD_LIBRARY_PATH%%:*}" "$*" >> "$CALL_LOG"\n'
+                'else\n'
+                '  printf "%s|%s\\n" "$label" "$*" >> "$CALL_LOG"\n'
+                'fi\n'
                 'if [[ "$label" == "$FAIL_LABEL" ]]; then exit 7; fi\n'
             )
             for executable in (binaries / "make", binaries / "cmake",
@@ -102,7 +106,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                 'MPI_HOME="$GITHUB_WORKSPACE/mpi"\n'
                 'FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_KUNLUNXIN=1)\n'
                 'FLAGCX_CI_TEST_MAKE_ARGS=(USE_KUNLUNXIN=1)\n'
-                'FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1\n'
+                'FLAGCX_CI_TEST_BOTH_P2P_ENGINES=${FLAGCX_CI_TEST_BOTH_P2P_ENGINES:-1}\n'
+                'if [[ -n "${TEST_P2P_OVERRIDE:-}" ]]; then\n'
+                '  FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHARED_P2P_ENGINE="$TEST_P2P_OVERRIDE")\n'
+                '  FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHARED_P2P_ENGINE="$TEST_P2P_OVERRIDE")\n'
+                'fi\n'
                 'FLAGCX_CI_RUNNER_NP=4\n'
                 'FLAGCX_CI_NODE_NP=4\n'
                 'FLAGCX_CI_INTRA_NP=4\n'
@@ -142,6 +150,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                     XSHMEM_SYMMETRIC_SIZE='8589934592',
                 )
             env.pop('DEVICE_API_BACKEND', None)
+            env.pop("USE_SHARED_P2P_ENGINE", None)
+            env.pop("FLAGCX_CI_TEST_BOTH_P2P_ENGINES", None)
             if extra_env and 'DEVICE_API_BACKEND' in extra_env:
                 with platform.open('a') as script:
                     script.write('flagcx_ci_configure_suite() {\n'
@@ -303,9 +313,67 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                 )
                 self.assertTrue(result.stdout.strip())
 
+    def test_p2p_mode_reaches_all_make_invocations(self):
+        for both in (0, 1):
+            for inherited in (None, "0", "1"):
+                with self.subTest(both=both, inherited=inherited):
+                    env = {"FLAGCX_CI_TEST_BOTH_P2P_ENGINES": str(both),
+                           "FLAGCX_CI_IGNORE_TEST": "{}"}
+                    if inherited is not None:
+                        env["USE_SHARED_P2P_ENGINE"] = inherited
+                    if both and inherited == "0":
+                        env["TEST_P2P_OVERRIDE"] = "0"
+                    result, calls = self.run_mock_suite("p2p", "", extra_env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    commands = [s for s in calls.splitlines() if "USE_KUNLUNXIN=1" in s]
+                    modes = ["1", "0"] if both else [inherited or "1"]
+                    self.assertEqual(len(commands), 5 * len(modes), calls)
+                    perf = [s.split("|") for s in calls.splitlines() if "-engine perf " in s]
+                    expected = []
+                    for i, mode in enumerate(modes):
+                        group = commands[4*i:4*i+4] + [commands[4*len(modes)+i]]
+                        for command in group:
+                            options = [arg for arg in command.split()
+                                       if arg.startswith("USE_SHARED_P2P_ENGINE=")]
+                            self.assertEqual(options, [f"USE_SHARED_P2P_ENGINE={mode}"], command)
+                            self.assertEqual("build-p2p-legacy" in command, i == 1)
+                        label = "shared" if mode == "1" else "legacy"
+                        self.assertIn(f"p2p {label}-engine unit tests|", group[2])
+                        self.assertIn(f"p2p {label}-engine WRITE MPI tests|", group[3])
+                        build = "build-p2p-legacy" if i else "build"
+                        self.assertTrue(group[4].endswith(f"/host_api/{build}/bin/perf_p2p_engine"))
+                        for op in (["write", "read"] if mode == "1" else ["write"]):
+                            expected.append((f"p2p {label}-engine perf {op}", build, op))
+                    self.assertEqual(len(perf), len(expected))
+                    for (actual, lib, command), (label, build, op) in zip(perf, expected):
+                        self.assertEqual(actual, label)
+                        self.assertTrue(lib.endswith(f"/{build}/lib"))
+                        self.assertIn(f"-x FLAGCX_P2P_PERF_OP={op} ", command)
+                        self.assertIn(f"/host_api/{build}/bin/perf_p2p_engine ", command)
+
+    def test_cuda_p2p_compare_keeps_unit_libraries_separate(self):
+        for optimized in ("1", "0"):
+            result, calls = self.run_mock_suite(
+                "p2p", "", unified_ir_platform="cuda",
+                extra_env={"FLAGCX_CI_P2P_HOST_COMPARE": optimized})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.count("p2p-host-compare"), int(optimized))
+            perf = [s.split("|") for s in calls.splitlines() if "-engine perf " in s]
+            self.assertEqual(len(perf), 3)
+            for label, lib, command in perf:
+                engine = "shared" if "shared" in label else "legacy"
+                build = "build" if engine == "shared" else "build-p2p-legacy"
+                if optimized == "1":
+                    build = f"build/p2p-compare/{engine}"
+                self.assertTrue(lib.endswith(f"/{build}/lib"), lib)
+                self.assertIn(f"/host_api/{build}/bin/perf_p2p_engine ", command)
+            for line in calls.splitlines():
+                if "-engine unit tests" in line or "WRITE MPI tests" in line:
+                    self.assertNotIn("p2p-compare", line)
+
     def test_mpi_phase_skips_do_not_launch_mpi_commands(self):
         for suite, forbidden_labels in (
-            ("p2p", ("p2p Engine WRITE MPI tests", "p2p shared-engine WRITE MPI tests")),
+            ("p2p", ("p2p legacy-engine WRITE MPI tests", "p2p shared-engine WRITE MPI tests")),
             ("rma", ("rma IPC MPI tests", "rma network MPI tests")),
             ("symmem", ("symmem IPC + NET", "symmem local IPC + NET fallback")),
             ("runner", ("runner default", "runner heterogeneous", "runner forced NET")),
@@ -315,7 +383,11 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for label in forbidden_labels:
                     self.assertNotIn(f"{label}|", calls)
-                self.assertIn(f"{suite} unit tests|", calls)
+                if suite == "p2p":
+                    for engine in ("shared", "legacy"):
+                        self.assertIn(f"p2p {engine}-engine unit tests|", calls)
+                else:
+                    self.assertIn(f"{suite} unit tests|", calls)
 
     def test_socket_interface_default_is_scoped_to_p2p(self):
         env_script = REPO_ROOT / ".github/scripts/set_env/kunlunxin.sh"

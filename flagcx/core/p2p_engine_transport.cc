@@ -71,10 +71,7 @@ flagcxP2pMrRecordValidate(const struct flagcxP2pMrRecord *record) {
 
   uintptr_t next = record->base;
   for (const flagcxP2pMrSegment &segment : record->segments) {
-    if (segment.base != next || segment.size == 0 || segment.keys.nKeys == 0 ||
-        segment.keys.nKeys > FLAGCX_NET_MAX_MR_KEYS)
-      return flagcxInvalidArgument;
-    if (segment.base > std::numeric_limits<uintptr_t>::max() - segment.size)
+    if (segment.base != next || !flagcxP2pMrSegmentValid(segment))
       return flagcxInvalidArgument;
     next = segment.base + segment.size;
   }
@@ -164,8 +161,7 @@ flagcxResult_t flagcxP2pMrSplitPair(
                                      localCursor),
                  static_cast<size_t>(remoteSegment.base + remoteSegment.size -
                                      remoteCursor)));
-    if (sliceSize > 0 && bytes > sliceSize && bytes - sliceSize > fragmentSize)
-      bytes = sliceSize;
+    bytes = flagcxP2pSliceBytes(bytes, sliceSize, fragmentSize);
     if (bytes == 0)
       return flagcxInternalError;
     slices->push_back({localIndex, remoteIndex, offset, bytes});

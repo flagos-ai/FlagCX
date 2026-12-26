@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -220,10 +221,17 @@ int main(int argc, char *argv[]) {
   fatalIf(nGpu <= 0, "No GPU devices found", worldRank);
   devHandle->setDevice(worldRank % nGpu);
 
-  // Allocate GPU buffer using flagcxMemAlloc (GDR-capable)
   void *gpuBuf = nullptr;
+#ifdef USE_KUNLUNXIN_ADAPTOR
+  // XRE rejects SYNC_MEMOPS in the GDR allocator. Register a synchronous
+  // device allocation directly with the engine instead.
+  fatalIf(devHandle->deviceMalloc(&gpuBuf, maxBytes, flagcxMemDevice,
+                                  nullptr) != flagcxSuccess,
+          "deviceMalloc failed", worldRank);
+#else
   fatalIf(flagcxMemAlloc(&gpuBuf, maxBytes) != flagcxSuccess,
           "flagcxMemAlloc failed", worldRank);
+#endif
 
   // Create P2P engine
   FlagcxP2pEngine *engine = flagcxP2pEngineCreate();
@@ -292,6 +300,10 @@ int main(int argc, char *argv[]) {
 
   MPI_Barrier(MPI_COMM_WORLD);
 
+  Dl_info library{};
+  void *versionSymbol = dlsym(RTLD_DEFAULT, "flagcxGetVersion");
+  if (versionSymbol && dladdr(versionSymbol, &library))
+    printf("P2P rank %d loaded %s\n", worldRank, library.dli_fname);
   if (worldRank == 0) {
     printf("P2P Engine Perf Benchmark\n");
     printf("  Local session:  %s\n", localSession);
@@ -315,7 +327,11 @@ int main(int argc, char *argv[]) {
   MPI_Barrier(MPI_COMM_WORLD);
   flagcxP2pEngineMrDestroy(engine, mr);
   flagcxP2pEngineDestroy(engine);
+#ifdef USE_KUNLUNXIN_ADAPTOR
+  devHandle->deviceFree(gpuBuf, flagcxMemDevice, nullptr);
+#else
   flagcxMemFree(gpuBuf);
+#endif
   flagcxDeviceHandleFree(devHandle);
   MPI_Finalize();
 

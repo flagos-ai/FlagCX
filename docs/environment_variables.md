@@ -224,7 +224,7 @@ and [MetaX UniRunner](metax_unirunner.md) for platform build details.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `FLAGCX_IB_RETRANS_ENABLE` | 0 | When set to 1, enables software retransmission |
+| `FLAGCX_IB_RETRANS_ENABLE` | 0 | IBRC uses native RC reliability and logs a warning if software retransmission is requested. IBUC always uses its required software acknowledgement and retry channels. |
 | `FLAGCX_IB_RETRANS_TIMEOUT` | 5000 | Minimum RTO timeout in microseconds |
 | `FLAGCX_IB_RETRANS_MAX_RETRY` | 10 | Maximum number of retransmission retries |
 | `FLAGCX_IB_RETRANS_ACK_INTERVAL` | 16 | ACK interval for retransmission |

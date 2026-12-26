@@ -92,11 +92,22 @@ flagcxP2pTransferInit(struct flagcxP2pTransfer *transfer,
                       uint32_t maxInFlight, uint32_t maxPostBatch,
                       uint64_t groupId, uint64_t generation);
 
+// Fail only queued work. Accepted requests still require provider completion.
+void flagcxP2pTransferStopPosting(struct flagcxP2pTransfer *transfer);
+
 // Poll accepted requests and submit another prefix when credits are available.
 // Transport backpressure is retained as queued work, not reported as failure.
 flagcxResult_t
 flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
                           struct flagcxP2pTransferStatus *status);
+
+// Repoll the sole accepted request under uninterrupted worker ownership.
+// The supplied test uses the same backend context with its progress lock
+// already held. Reuse the preceding snapshot until completion or error.
+flagcxResult_t
+flagcxP2pTransferRepollSingle(struct flagcxP2pTransfer *transfer,
+                              struct flagcxP2pTransferStatus *status,
+                              flagcxP2pTransferTestFn test);
 
 // Drive transfers that share provider progress resources. Polling one logical
 // transfer can thereby release communicator-wide native request slots needed
@@ -107,6 +118,11 @@ flagcxP2pTransferProgressMany(struct flagcxP2pTransfer *const *transfers,
 
 flagcxResult_t flagcxP2pTransferQuery(struct flagcxP2pTransfer *transfer,
                                       struct flagcxP2pTransferStatus *status);
+
+// The exclusive progress owner has just observed status.done. No further
+// progress or transfer reuse may intervene between that query and this call.
+flagcxResult_t
+flagcxP2pTransferResetCompleted(struct flagcxP2pTransfer *transfer);
 
 // Reset is legal only after every accepted backend request has completed.
 flagcxResult_t flagcxP2pTransferReset(struct flagcxP2pTransfer *transfer);

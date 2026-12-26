@@ -725,7 +725,6 @@ flagcxResult_t flagcxIbEngineRegMr(int netDev, void *data, size_t size,
 // private retry list, so callers must not free or resubmit the same pointer.
 flagcxResult_t flagcxIbEngineDeregMr(void *mhandle);
 flagcxResult_t flagcxIbEngineDrainDeferredMrs(void);
-flagcxResult_t flagcxIbEngineAbortListen(void *listenComm);
 // Stop every data QP before an Engine reports a communicator-wide failure as
 // terminal. The send communicator remains owned by its normal close path.
 flagcxResult_t flagcxIbEngineQuiesceSend(void *sendComm);
@@ -739,7 +738,7 @@ flagcxResult_t flagcxIbEngineResetListenAccept(void *listenComm);
 flagcxResult_t flagcxIbEngineResetConnect(void *opaqueHandle);
 flagcxResult_t flagcxIbEngineGetCommAddress(void *comm,
                                             union flagcxSocketAddress *address);
-flagcxResult_t flagcxIbEngineGetCommNdevs(void *comm, int *ndevs);
+flagcxResult_t flagcxIbEngineGetCommGeometry(void *comm, int *ndevs, int *nqps);
 struct flagcxIbEngineConnectionConfig {
   int qpsPerConn;
   int gidIndex;
@@ -754,6 +753,19 @@ struct flagcxIbEngineConnectionConfig {
 flagcxResult_t flagcxIbEngineSetConnectionConfig(
     const struct flagcxIbEngineConnectionConfig *config);
 void flagcxIbEngineClearConnectionConfig(void);
+// Shared P2P uses the zero-filled tail of the fixed v5 listen frame. The
+// ordinary net adaptor still accepts a buffer of just sizeof(flagcxIbHandle).
+struct flagcxIbEngineGeometry {
+  uint32_t version;
+  uint32_t ports;
+  uint32_t qpsPerPort;
+  uint32_t split;
+};
+constexpr size_t flagcxIbEngineGeometryOffset =
+    FLAGCX_NET_HANDLE_MAXSIZE - sizeof(flagcxIbEngineGeometry);
+flagcxResult_t flagcxIbEngineOffer(int dev, void *frame);
+flagcxResult_t flagcxIbEngineNegotiate(int dev, const void *frame);
+
 typedef flagcxResult_t (*flagcxIbDeregMrCallback)(flagcxIbNetCommDevBase *base,
                                                   ibv_mr *mhandle);
 flagcxResult_t flagcxIbDeregMrWithCallback(void *comm, void *mhandle,

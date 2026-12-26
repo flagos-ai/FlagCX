@@ -56,6 +56,45 @@ The hardware CI matrix currently includes CUDA, Hygon, Iluvatar, MetaX, PPU,
 Ascend, and Enflame. Pull requests select platform-specific jobs from changed
 paths; see the [CI guide](./.github/CI.md) for labels and manual test commands.
 
+### P2P engine selection
+
+The default build selects the shared P2P engine with control protocol v5.
+Use the same shared engine version and transport on both endpoints. Upgrade
+both peers together and reconnect. The handshake requires support for MR IDs
+in embedded descriptors. IBRC also requires both peers to advertise their
+port and QP configuration. To use legacy v3, build both the library and its
+tests with `USE_SHARED_P2P_ENGINE=0` on both endpoints. Set it to `1` to
+return to the shared engine.
+
+The shared engine uses IBRC by default. Peers negotiate the smaller QP count
+per port and use the first port on both sides when merged port counts differ.
+Keep the same data splitting mode on both peers. When PCI topology is
+available, the selected NIC must be usable for both registration and
+connection setup.
+
+On Linux, shared IBRC workers automatically use the intersection of their
+inherited CPU affinity and the CPUs local to every port in the merged NIC.
+All workers in a pool can use the full intersection. If topology is unavailable,
+the intersection is empty or the affinity call fails, workers keep their
+inherited CPU set. The caller's affinity stays unchanged. Set
+`FLAGCX_DEBUG=INFO` to check placement.
+
+Build with `USE_ACCL_BAREX=1` for
+BAREX support and select it at runtime with `FLAGCX_P2P_TRANSPORT=barex`
+or `FLAGCX_P2P_TRANSPORT=accl`. This variable cannot switch engine versions.
+
+Use `flagcxP2pEngineConnDrain` for one connection or `flagcxP2pEngineDrain`
+for an entire shared engine. Each call permanently stops new local submissions
+in that scope. Retry on `flagcxInProgress`. Success confirms that locally
+initiated transfers have retired. Check each result with `flagcxP2pEngineTest`.
+
+Draining the target still allows peers to read or write its registered memory.
+Before deregistering or freeing buffers, coordinate with every initiator to
+stop new accesses and confirm completion of outstanding accesses. On a progress
+error keep buffers alive and use blocking destruction after all callers have
+exited. Destroy directly owned connections before their engine. Legacy builds
+return `flagcxNotSupported` for both drain calls.
+
 ## Backend Support
 
 The following table summarizes the currently supported communication backends and their corresponding capabilities.

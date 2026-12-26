@@ -365,7 +365,6 @@ static flagcxResult_t flagcxIbucProcessWc(struct flagcxIbRequest *r,
 }
 
 flagcxResult_t flagcxIbucInit() {
-  flagcxResult_t ret;
   if (flagcxParamIbDisable()) {
     return flagcxInternalError;
   }
@@ -376,222 +375,9 @@ flagcxResult_t flagcxIbucInit() {
     WARN("NET/IBUC : retransmission control-channel support is unavailable");
     return flagcxNotSupported;
   }
-  static int shownIbucHcaEnv = 0;
-  if (flagcxWrapIbvSymbols() != flagcxSuccess) {
-    return flagcxInternalError;
-  }
-
-  if (flagcxNIbDevs == -1) {
-    pthread_mutex_lock(&flagcxIbLock);
-    flagcxWrapIbvForkInit();
-    if (flagcxNIbDevs == -1) {
-      flagcxNIbDevs = 0;
-      flagcxNMergedIbDevs = 0;
-      if (flagcxFindInterfaces(flagcxIbIfName, &flagcxIbIfAddr,
-                               MAX_IF_NAME_SIZE, 1) != 1) {
-        WARN("NET/IBUC : No IP interface found.");
-        ret = flagcxInternalError;
-        goto fail;
-      }
-
-      // Detect IB cards
-      int nIbucDevs;
-      struct ibv_device **devices;
-
-      // Check if user defined which IBUC device:port to use
-      char *userIbucEnv = getenv("FLAGCX_IB_HCA");
-      if (userIbucEnv != NULL && shownIbucHcaEnv++ == 0)
-        INFO(FLAGCX_NET | FLAGCX_ENV, "FLAGCX_IB_HCA set to %s", userIbucEnv);
-      struct netIf userIfs[MAX_IB_DEVS];
-      bool searchNot = userIbucEnv && userIbucEnv[0] == '^';
-      if (searchNot)
-        userIbucEnv++;
-      bool searchExact = userIbucEnv && userIbucEnv[0] == '=';
-      if (searchExact)
-        userIbucEnv++;
-      int nUserIfs = parseStringList(userIbucEnv, userIfs, MAX_IB_DEVS);
-
-      if (flagcxSuccess != flagcxWrapIbvGetDeviceList(&devices, &nIbucDevs)) {
-        ret = flagcxInternalError;
-        goto fail;
-      }
-
-      for (int d = 0; d < nIbucDevs && flagcxNIbDevs < MAX_IB_DEVS; d++) {
-        struct ibv_context *context;
-        if (flagcxSuccess != flagcxWrapIbvOpenDevice(&context, devices[d]) ||
-            context == NULL) {
-          WARN("NET/IBUC : Unable to open device %s", devices[d]->name);
-          continue;
-        }
-        int nPorts = 0;
-        struct ibv_device_attr devAttr;
-        memset(&devAttr, 0, sizeof(devAttr));
-        if (flagcxSuccess != flagcxWrapIbvQueryDevice(context, &devAttr)) {
-          WARN("NET/IBUC : Unable to query device %s", devices[d]->name);
-          if (flagcxSuccess != flagcxWrapIbvCloseDevice(context)) {
-            ret = flagcxInternalError;
-            goto fail;
-          }
-          continue;
-        }
-        for (int port_num = 1; port_num <= devAttr.phys_port_cnt; port_num++) {
-          struct ibv_port_attr portAttr;
-          if (flagcxSuccess !=
-              flagcxWrapIbvQueryPort(context, port_num, &portAttr)) {
-            WARN("NET/IBUC : Unable to query port_num %d", port_num);
-            continue;
-          }
-          if (portAttr.state != IBV_PORT_ACTIVE)
-            continue;
-          if (portAttr.link_layer != IBV_LINK_LAYER_INFINIBAND &&
-              portAttr.link_layer != IBV_LINK_LAYER_ETHERNET)
-            continue;
-
-          // check against user specified HCAs/ports
-          if (!(matchIfList(devices[d]->name, port_num, userIfs, nUserIfs,
-                            searchExact) ^
-                searchNot)) {
-            continue;
-          }
-          pthread_mutex_init(&flagcxIbDevs[flagcxNIbDevs].lock, NULL);
-          flagcxIbDevs[flagcxNIbDevs].device = d;
-          flagcxIbDevs[flagcxNIbDevs].guid = devAttr.sys_image_guid;
-          flagcxIbDevs[flagcxNIbDevs].portAttr = portAttr;
-          flagcxIbDevs[flagcxNIbDevs].lid = portAttr.lid;
-          flagcxIbDevs[flagcxNIbDevs].portNum = port_num;
-          flagcxIbDevs[flagcxNIbDevs].link = portAttr.link_layer;
-          flagcxIbDevs[flagcxNIbDevs].speed =
-              flagcxIbSpeed(portAttr.active_speed) *
-              flagcxIbWidth(portAttr.active_width);
-          flagcxIbDevs[flagcxNIbDevs].context = context;
-          flagcxIbDevs[flagcxNIbDevs].pdRefs = 0;
-          flagcxIbDevs[flagcxNIbDevs].pd = NULL;
-          strncpy(flagcxIbDevs[flagcxNIbDevs].devName, devices[d]->name,
-                  MAXNAMESIZE);
-          FLAGCXCHECK(
-              flagcxIbGetPciPath(flagcxIbDevs[flagcxNIbDevs].devName,
-                                 &flagcxIbDevs[flagcxNIbDevs].pciPath,
-                                 &flagcxIbDevs[flagcxNIbDevs].realPort));
-          flagcxIbDevs[flagcxNIbDevs].maxQp = devAttr.max_qp;
-          flagcxIbDevs[flagcxNIbDevs].maxQpRdAtomic = devAttr.max_qp_rd_atom;
-          flagcxIbDevs[flagcxNIbDevs].maxQpInitRdAtomic =
-              devAttr.max_qp_init_rd_atom;
-          flagcxIbDevs[flagcxNIbDevs].mrCache.capacity = 0;
-          flagcxIbDevs[flagcxNIbDevs].mrCache.population = 0;
-          flagcxIbDevs[flagcxNIbDevs].mrCache.slots = NULL;
-
-          // Enable ADAPTIVE_ROUTING by default on IBUC networks
-          // But allow it to be overloaded by an env parameter
-          flagcxIbDevs[flagcxNIbDevs].ar =
-              (portAttr.link_layer == IBV_LINK_LAYER_INFINIBAND) ? 1 : 0;
-          if (flagcxParamIbAdaptiveRouting() != -2)
-            flagcxIbDevs[flagcxNIbDevs].ar = flagcxParamIbAdaptiveRouting();
-
-          TRACE(
-              FLAGCX_NET,
-              "NET/IBUC: [%d] %s:%s:%d/%s speed=%d context=%p pciPath=%s ar=%d",
-              d, devices[d]->name, devices[d]->dev_name,
-              flagcxIbDevs[flagcxNIbDevs].portNum,
-              portAttr.link_layer == IBV_LINK_LAYER_INFINIBAND ? "IB" : "RoCE",
-              flagcxIbDevs[flagcxNIbDevs].speed, context,
-              flagcxIbDevs[flagcxNIbDevs].pciPath,
-              flagcxIbDevs[flagcxNIbDevs].ar);
-
-          pthread_create(&flagcxIbAsyncThread, NULL, flagcxIbAsyncThreadMain,
-                         flagcxIbDevs + flagcxNIbDevs);
-          flagcxSetThreadName(flagcxIbAsyncThread, "FLAGCX IbucAsync %2d",
-                              flagcxNIbDevs);
-          pthread_detach(flagcxIbAsyncThread); // will not be pthread_join()'d
-
-          int mergedDev = flagcxNMergedIbDevs;
-          if (flagcxParamIbMergeNics()) {
-            mergedDev = flagcxIbFindMatchingDev(flagcxNIbDevs);
-          }
-
-          // No matching dev found, create new mergedDev entry (it's okay if
-          // there's only one dev inside)
-          if (mergedDev == flagcxNMergedIbDevs) {
-            // Set ndevs to 1, assign first ibDevN to the current IBUC device
-            flagcxIbMergedDevs[mergedDev].ndevs = 1;
-            flagcxIbMergedDevs[mergedDev].devs[0] = flagcxNIbDevs;
-            flagcxNMergedIbDevs++;
-            strncpy(flagcxIbMergedDevs[mergedDev].devName,
-                    flagcxIbDevs[flagcxNIbDevs].devName, MAXNAMESIZE);
-            // Matching dev found, edit name
-          } else {
-            // Set next device in this array to the current IBUC device
-            int ndevs = flagcxIbMergedDevs[mergedDev].ndevs;
-            flagcxIbMergedDevs[mergedDev].devs[ndevs] = flagcxNIbDevs;
-            flagcxIbMergedDevs[mergedDev].ndevs++;
-            snprintf(flagcxIbMergedDevs[mergedDev].devName +
-                         strlen(flagcxIbMergedDevs[mergedDev].devName),
-                     MAXNAMESIZE + 1, "+%s",
-                     flagcxIbDevs[flagcxNIbDevs].devName);
-          }
-
-          // Aggregate speed
-          flagcxIbMergedDevs[mergedDev].speed +=
-              flagcxIbDevs[flagcxNIbDevs].speed;
-          flagcxNIbDevs++;
-          nPorts++;
-        }
-        if (nPorts == 0 && flagcxSuccess != flagcxWrapIbvCloseDevice(context)) {
-          ret = flagcxInternalError;
-          goto fail;
-        }
-      }
-      if (nIbucDevs &&
-          (flagcxSuccess != flagcxWrapIbvFreeDeviceList(devices))) {
-        ret = flagcxInternalError;
-        goto fail;
-      };
-    }
-    if (flagcxNIbDevs == 0) {
-      INFO(FLAGCX_INIT | FLAGCX_NET, "NET/IBUC : No device found.");
-    } else {
-      char line[2048];
-      line[0] = '\0';
-      // Determine whether RELAXED_ORDERING is enabled and possible
-      flagcxIbRelaxedOrderingEnabled = flagcxIbRelaxedOrderingCapable();
-      for (int d = 0; d < flagcxNMergedIbDevs; d++) {
-        struct flagcxIbMergedDev *mergedDev = flagcxIbMergedDevs + d;
-        if (mergedDev->ndevs > 1) {
-          // Print out merged dev info
-          snprintf(line + strlen(line), 2047 - strlen(line), " [%d]={", d);
-          for (int i = 0; i < mergedDev->ndevs; i++) {
-            int ibucDev = mergedDev->devs[i];
-            snprintf(line + strlen(line), 2047 - strlen(line),
-                     "[%d] %s:%d/%s%s", ibucDev, flagcxIbDevs[ibucDev].devName,
-                     flagcxIbDevs[ibucDev].portNum,
-                     flagcxIbDevs[ibucDev].link == IBV_LINK_LAYER_INFINIBAND
-                         ? "IB"
-                         : "RoCE",
-                     // Insert comma to delineate
-                     i == (mergedDev->ndevs - 1) ? "" : ", ");
-          }
-          snprintf(line + strlen(line), 2047 - strlen(line), "}");
-        } else {
-          int ibucDev = mergedDev->devs[0];
-          snprintf(line + strlen(line), 2047 - strlen(line), " [%d]%s:%d/%s",
-                   ibucDev, flagcxIbDevs[ibucDev].devName,
-                   flagcxIbDevs[ibucDev].portNum,
-                   flagcxIbDevs[ibucDev].link == IBV_LINK_LAYER_INFINIBAND
-                       ? "IB"
-                       : "RoCE");
-        }
-      }
-      line[2047] = '\0';
-      char addrline[SOCKET_NAME_MAXLEN + 1];
-      INFO(FLAGCX_NET, "NET/IBUC : Using%s %s; OOB %s:%s", line,
-           flagcxIbRelaxedOrderingEnabled ? "[RO]" : "", flagcxIbIfName,
-           flagcxSocketToString(&flagcxIbIfAddr, addrline));
-    }
-    pthread_mutex_unlock(&flagcxIbLock);
-  }
-  return flagcxSuccess;
-fail:
-  pthread_mutex_unlock(&flagcxIbLock);
-  return ret;
+  // IBRC and IBUC use the same device tables and registration policy.
+  // Only the shared initializer may publish them, including discovery errors.
+  return flagcxIbInit();
 }
 
 flagcxResult_t flagcxIbucMalloc(void **ptr, size_t size);
@@ -2947,6 +2733,9 @@ flagcxResult_t flagcxIbucCloseListen(void *listenComm) {
 }
 
 flagcxResult_t flagcxIbucGetDevFromName(char *name, int *dev) {
+  FLAGCXCHECK(flagcxIbucInit());
+  if (!name || !dev)
+    return flagcxInvalidArgument;
   for (int i = 0; i < flagcxNMergedIbDevs; i++) {
     if (strcmp(flagcxIbMergedDevs[i].devName, name) == 0) {
       *dev = i;
@@ -2957,6 +2746,9 @@ flagcxResult_t flagcxIbucGetDevFromName(char *name, int *dev) {
 }
 
 flagcxResult_t flagcxIbucGetProperties(int dev, void *props) {
+  FLAGCXCHECK(flagcxIbucInit());
+  if (!props || dev < 0 || dev >= flagcxNMergedIbDevs)
+    return flagcxInvalidArgument;
   struct flagcxIbMergedDev *mergedDev = flagcxIbMergedDevs + dev;
   flagcxNetProperties_t *properties = (flagcxNetProperties_t *)props;
 

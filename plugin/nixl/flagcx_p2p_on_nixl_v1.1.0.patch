@@ -93,10 +93,10 @@ index 0000000..b19f7b9
 +- Progress thread support
 diff --git a/src/plugins/flagcx/flagcx_backend.cpp b/src/plugins/flagcx/flagcx_backend.cpp
 new file mode 100644
-index 0000000..22d6a4b
+index 0000000..5675492
 --- /dev/null
 +++ b/src/plugins/flagcx/flagcx_backend.cpp
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,671 @@
 +/*
 + * Copyright (c) 2026 BAAI. All rights reserved.
 + *
@@ -114,6 +114,7 @@ index 0000000..22d6a4b
 + */
 +#include "flagcx_backend.h"
 +#include "serdes/serdes.h"
++#include <climits>
 +#include <iostream>
 +#include <cstdlib>
 +#include <cstring>
@@ -132,42 +133,37 @@ index 0000000..22d6a4b
 +                      std::unique_ptr<char[]> &ip_addr,
 +                      int &port,
 +                      int &gpu_index) {
-+    size_t colon_pos = conn_str.find(':');
-+    if (colon_pos == std::string::npos) {
-+        NIXL_ERROR << "Invalid connection string format: missing colon separator";
-+        return false;
-+    }
-+    size_t question_pos = conn_str.find('?', colon_pos);
-+    if (question_pos == std::string::npos) {
-+        NIXL_ERROR << "Invalid connection string format: missing question mark separator";
-+        return false;
-+    }
++    const bool bracketed = !conn_str.empty() && conn_str.front() == '[';
++    const size_t begin = bracketed ? 1 : 0;
++    const size_t end = conn_str.find(bracketed ? ']' : ':', begin);
++    if (end == std::string::npos || end == begin) return false;
++    const size_t colon = end + (bracketed ? 1 : 0);
++    if (colon >= conn_str.size() || conn_str[colon] != ':') return false;
++    const size_t first = conn_str.find('?', colon + 1);
++    if (first == std::string::npos) return false;
++    const size_t second = conn_str.find('?', first + 1);
 +
-+    std::string ip_str = conn_str.substr(0, colon_pos);
-+    ip_addr = std::make_unique<char[]>(ip_str.length() + 1);
-+    strcpy(ip_addr.get(), ip_str.c_str());
-+
-+    std::string port_str = conn_str.substr(colon_pos + 1, question_pos - colon_pos - 1);
-+    try {
-+        port = std::stoi(port_str);
-+    }
-+    catch (const std::exception &e) {
-+        NIXL_ERROR << "Invalid port number: " << port_str;
-+        return false;
-+    }
-+
-+    // gpu_index is the second ?-separated field; ignore any trailing fields (notif_port)
-+    std::string rest = conn_str.substr(question_pos + 1);
-+    size_t next_question = rest.find('?');
-+    std::string gpu_str = (next_question != std::string::npos) ? rest.substr(0, next_question) : rest;
-+    try {
-+        gpu_index = std::stoi(gpu_str);
-+    }
-+    catch (const std::exception &e) {
-+        NIXL_ERROR << "Invalid GPU index: " << gpu_str;
++    auto number = [](const std::string &field, int limit, int &value) {
++        if (field.empty()) return false;
++        value = 0;
++        for (char c : field) {
++            if (c < '0' || c > '9' || value > (limit - (c - '0')) / 10) return false;
++            value = value * 10 + (c - '0');
++        }
++        return true;
++    };
++    int notif_port;
++    if (!number(conn_str.substr(colon + 1, first - colon - 1), 65535, port) || !port ||
++        !number(conn_str.substr(first + 1, second - first - 1), INT_MAX, gpu_index) ||
++        (second != std::string::npos &&
++         !number(conn_str.substr(second + 1), 65535, notif_port))) {
 +        return false;
 +    }
 +
++    // EngineConnect takes an unbracketed host and formats the port itself.
++    const auto host = conn_str.substr(begin, end - begin);
++    ip_addr = std::make_unique<char[]>(host.size() + 1);
++    memcpy(ip_addr.get(), host.c_str(), host.size() + 1);
 +    return true;
 +}
 +
@@ -541,7 +537,9 @@ index 0000000..22d6a4b
 +                           const std::string &remote_agent,
 +                           nixlBackendReqH *&handle,
 +                           const nixl_opt_b_args_t *opt_args) const {
-+    nixlFlagcxReqH *flagcx_handle;
++    auto *flagcx_handle = dynamic_cast<nixlFlagcxReqH *>(handle);
++    if (!flagcx_handle || flagcx_handle->status == NIXL_IN_PROG)
++        return NIXL_ERR_INVALID_PARAM;
 +    nixlFlagcxBackendMD *lmd;
 +
 +    NIXL_DEBUG << "FlagCX PostXfer: " << operation << " remote_agent: " << remote_agent;
@@ -601,7 +599,20 @@ index 0000000..22d6a4b
 +
 +    int result = 0;
 +    uint64_t transfer_id = 0;
-+    flagcx_handle = static_cast<nixlFlagcxReqH *>(handle);
++    if (flagcx_handle->conn != conn || flagcx_handle->rdma_descs.size() != lcnt)
++        return NIXL_ERR_INVALID_PARAM;
++
++    const bool notify = opt_args && opt_args->hasNotif;
++    std::string payload;
++    if (notify) {
++        nixlSerDes ser_des;
++        ser_des.addStr("msg", opt_args->notifMsg);
++        payload = ser_des.exportStr();
++        if (payload.size() > sizeof(FlagcxP2pNotifyMsg::msg)) {
++            NIXL_ERROR << "Serialized notification too large: " << payload.size();
++            return NIXL_ERR_INVALID_PARAM;
++        }
++    }
 +
 +    switch (operation) {
 +    case NIXL_READ: {
@@ -624,17 +635,13 @@ index 0000000..22d6a4b
 +        return NIXL_ERR_BACKEND;
 +    }
 +
-+    if (!handle) {
-+        handle = new nixlFlagcxReqH(conn);
-+    }
 +    flagcx_handle->transfer_id = transfer_id;
++    flagcx_handle->notify = notify;
++    flagcx_handle->payload.swap(payload);
++    flagcx_handle->status = NIXL_IN_PROG;
 +
 +    NIXL_DEBUG << "Successfully posted vector " << (operation == NIXL_READ ? "READ" : "WRITE")
 +               << " operation with " << lcnt << " iovecs, transfer_id: " << transfer_id;
-+
-+    if (opt_args && opt_args->hasNotif) {
-+        flagcx_handle->notif_msg = opt_args->notifMsg;
-+    }
 +
 +    return NIXL_IN_PROG;
 +}
@@ -658,31 +665,32 @@ index 0000000..22d6a4b
 +        return NIXL_ERR_BACKEND;
 +    }
 +
-+    bool is_done = flagcxP2pEngineXferStatus(conn, flagcx_handle->transfer_id);
-+    if (is_done) {
-+        nixlSerDes ser_des;
-+        ser_des.addStr("msg", flagcx_handle->notif_msg);
-+        std::string serialized = ser_des.exportStr();
-+
-+        if (serialized.size() > sizeof(FlagcxP2pNotifyMsg::msg)) {
-+            NIXL_ERROR << "Notification message too large: " << serialized.size()
-+                       << " bytes, max: " << sizeof(FlagcxP2pNotifyMsg::msg) << " bytes";
-+        } else {
-+            FlagcxP2pNotifyMsg notify_msg = {};
-+            strncpy(notify_msg.name, local_agent_name_.c_str(), sizeof(notify_msg.name) - 1);
-+            memcpy(notify_msg.msg, serialized.c_str(), serialized.size());
-+
-+            int result = flagcxP2pEngineSendNotif(conn, &notify_msg);
-+            if (result < 0) {
-+                NIXL_ERROR << "Failed to send notify message";
-+                return NIXL_ERR_BACKEND;
-+            }
-+            NIXL_DEBUG << "Transfer complete, sent notification: " << flagcx_handle->notif_msg;
++    // EngineTest consumes the transfer result. Repeated polls must not
++    // consume it again, resend a notification or hide a notification error.
++    if (flagcx_handle->status != NIXL_IN_PROG) return flagcx_handle->status;
++    int is_done = 0;
++    if (flagcxP2pEngineSupportsTransferResult()) {
++        const int status = flagcxP2pEngineTest(conn, flagcx_handle->transfer_id, &is_done);
++        if (status != flagcxSuccess) {
++            flagcx_handle->status = NIXL_ERR_BACKEND;
++            NIXL_ERROR << "FlagCX transfer failed with result: " << status;
++            return NIXL_ERR_BACKEND;
 +        }
-+        return NIXL_SUCCESS;
++    } else {
++        is_done = flagcxP2pEngineXferStatus(conn, flagcx_handle->transfer_id);
 +    }
-+
-+    return NIXL_IN_PROG;
++    if (!is_done) return NIXL_IN_PROG;
++    flagcx_handle->status = NIXL_SUCCESS;
++    if (flagcx_handle->notify) {
++        FlagcxP2pNotifyMsg msg = {};
++        strncpy(msg.name, local_agent_name_.c_str(), sizeof(msg.name) - 1);
++        memcpy(msg.msg, flagcx_handle->payload.data(), flagcx_handle->payload.size());
++        if (flagcxP2pEngineSendNotif(conn, &msg) < 0) {
++            NIXL_ERROR << "Failed to send notify message";
++            flagcx_handle->status = NIXL_ERR_BACKEND;
++        }
++    }
++    return flagcx_handle->status;
 +}
 +
 +nixl_status_t
@@ -762,10 +770,10 @@ index 0000000..22d6a4b
 +}
 diff --git a/src/plugins/flagcx/flagcx_backend.h b/src/plugins/flagcx/flagcx_backend.h
 new file mode 100644
-index 0000000..cd50af4
+index 0000000..921c7b6
 --- /dev/null
 +++ b/src/plugins/flagcx/flagcx_backend.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,167 @@
 +/*
 + * Copyright (c) 2026 BAAI. All rights reserved.
 + *
@@ -925,8 +933,10 @@ index 0000000..cd50af4
 +    virtual ~nixlFlagcxReqH() {}
 +
 +    FlagcxP2pConn *conn;
-+    uint64_t transfer_id;
-+    nixl_blob_t notif_msg;
++    uint64_t transfer_id = 0;
++    nixl_status_t status = NIXL_ERR_INVALID_PARAM;
++    bool notify = false;
++    std::string payload;
 +    std::vector<FlagcxP2pRdmaDesc> rdma_descs;
 +};
 +

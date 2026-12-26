@@ -61,7 +61,7 @@ enum flagcxSocketType {
 
 struct flagcxSocket {
   int fd;
-  int acceptFd;
+  int acceptFd; // Borrowed listener. Only fd is owned by this socket.
   int timedOutRetries;
   int refusedRetries;
   union flagcxSocketAddress addr;

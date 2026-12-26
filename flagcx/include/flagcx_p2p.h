@@ -13,6 +13,7 @@
 #ifndef FLAGCX_P2P_H_
 #define FLAGCX_P2P_H_
 
+#include "flagcx.h"
 #include <atomic>
 #include <cstring>
 #include <stddef.h>
@@ -53,6 +54,13 @@ typedef uint64_t FlagcxP2pMr;
 /*    - rkey  : remote memory-region key                              */
 /*  The remaining fields (nmsgs, rid, idx) are reserved for internal  */
 /*  bookkeeping by the transport implementation.                      */
+/*  Exchange the full descriptor to preserve registration identity.   */
+/*  Peer registration tables are cached. Stop all initiators before  */
+/*  deregistration and discard their old descriptors before reuse.   */
+/*  Shared Embedded and Cached descriptors require a nonzero MR ID.  */
+/*  With nmsgs, rid and idx all zero, shared IBRC uses the first      */
+/*  port's rkey and QP 0. This legacy encoding cannot distinguish     */
+/*  registrations that reuse the same address and key.                */
 /* ------------------------------------------------------------------ */
 
 struct FlagcxP2pRdmaDesc {
@@ -166,6 +174,20 @@ struct FlagcxP2pMd {
 FlagcxP2pEngine *flagcxP2pEngineCreate();
 
 /**
+ * Permanently stop local submissions on this shared engine or connection.
+ * Retry on flagcxInProgress. Success confirms retirement of transfers initiated
+ * locally in this scope. Use Test to check individual transfer results.
+ * Peers can still access registered memory. Before deregistering or freeing it,
+ * stop new accesses and confirm completion at every initiator.
+ * On a progress error keep handles and buffers alive. Stop issuing calls and
+ * join callers before Destroy. Only legacy Drain returns flagcxNotSupported.
+ * Shared Drain maps this progress error to flagcxUnhandledDeviceError and
+ * preserves the original transfer result for Test.
+ */
+extern "C" flagcxResult_t flagcxP2pEngineDrain(FlagcxP2pEngine *engine);
+extern "C" flagcxResult_t flagcxP2pEngineConnDrain(FlagcxP2pConn *conn);
+
+/**
  * Destroy the engine instance and free all resources.
  * @param engine        The engine instance to destroy.
  */
@@ -174,6 +196,7 @@ void flagcxP2pEngineDestroy(FlagcxP2pEngine *engine);
 /**
  * Stop accepting new data/RPC connections. Existing connections and their
  * notification/control traffic remain usable until engine destruction.
+ * The shared engine also supports new outbound connections after this call.
  * @param engine        The engine instance.
  */
 void flagcxP2pEngineStopAccept(FlagcxP2pEngine *engine);
@@ -362,6 +385,8 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
 
 /**
  * One-sided vectored read (non-blocking).
+ * The engine borrows the vectors only during this call. Keep the registered
+ * buffers valid until the transfer completes.
  * Dispatches to RDMA, same-process IPC, or cross-process IPC based on
  * connection type and whether ipcBufs is provided.
  *
@@ -376,12 +401,12 @@ int flagcxP2pEngineRead(FlagcxP2pConn *conn, FlagcxP2pMr mr, const void *data,
  * @return              0 on success, non-zero on failure.
  */
 int flagcxP2pEngineReadVector(FlagcxP2pConn *conn,
-                              std::vector<FlagcxP2pMr> mrIds,
-                              std::vector<void *> dstVec,
-                              std::vector<size_t> sizeVec,
-                              std::vector<FlagcxP2pRdmaDesc> descs, int numIovs,
-                              uint64_t *transferId,
-                              std::vector<char *> ipcBufs = {});
+                              const std::vector<FlagcxP2pMr> &mrIds,
+                              const std::vector<void *> &dstVec,
+                              const std::vector<size_t> &sizeVec,
+                              const std::vector<FlagcxP2pRdmaDesc> &descs,
+                              int numIovs, uint64_t *transferId,
+                              const std::vector<char *> &ipcBufs = {});
 
 /* ================================================================== */
 /*  One-sided WRITE (RDMA PUT)                                        */
@@ -500,6 +525,11 @@ int flagcxP2pEngineRecv(FlagcxP2pConn *conn, FlagcxP2pMr mr, void *data,
  */
 bool flagcxP2pEngineXferStatus(FlagcxP2pConn *conn, uint64_t transferId);
 
+// Query the linked engine, including from plugins built independently.
+// A shared transfer can itself fail with flagcxNotSupported, so its result
+// cannot be used to detect a legacy implementation of EngineTest.
+bool flagcxP2pEngineSupportsTransferResult();
+
 /**
  * Check completion and result of an asynchronous transfer.
  * A zero transfer ID denotes a transfer that completed during submission.
@@ -587,6 +617,9 @@ int flagcxP2pEngineUpdateIpcInfo(char *ipcBuf, uintptr_t addr,
 /*  Global runtime configuration                                      */
 /* ================================================================== */
 
+/* Shared keeps the public layout but ignores the Legacy-only settings
+   shardCount, sharedCqDepth, batchPollSize, maxSge, maxInline, notifMaxPeers
+   and enableDestDeviceAffinity. These fields retain their defaults. */
 struct FlagcxP2pGlobalConfig {
   /* Worker pool / QP topology */
   int qpsPerConn = 4;     /* FLAGCX_P2P_QPS_PER_CONN          */

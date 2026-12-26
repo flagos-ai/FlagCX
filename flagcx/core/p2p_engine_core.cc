@@ -59,14 +59,15 @@ flagcxResult_t failQueued(struct flagcxP2pTransfer *transfer,
   return flagcxSuccess;
 }
 
-flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer) {
+flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer,
+                            flagcxP2pTransferTestFn test) {
   for (uint32_t i = 0; i < transfer->items.size(); ++i) {
     struct flagcxP2pTransferItem &item = transfer->items[i];
     if (item.state != FLAGCX_P2P_TRANSFER_INFLIGHT)
       continue;
     int done = 0;
     flagcxResult_t testResult =
-        transfer->backend.test(transfer->backend.context, item.request, &done);
+        test(transfer->backend.context, item.request, &done);
     if (!done) {
       // A polling failure does not cancel an accepted native request. Keep
       // its credit and buffers until the backend confirms completion.
@@ -102,41 +103,18 @@ flagcxResult_t pollInflight(struct flagcxP2pTransfer *transfer) {
   return flagcxSuccess;
 }
 
-flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
-  if (transfer->terminalResult != flagcxSuccess)
-    return flagcxSuccess;
-
-  uint32_t available = 0;
-  flagcxResult_t availableResult =
-      flagcxTransportCreditAvailable(&transfer->credit, &available);
-  if (availableResult != flagcxSuccess || available == 0)
-    return availableResult;
-
-  std::vector<uint32_t> indices;
-  const uint32_t limit = std::min(available, transfer->maxPostBatch);
-  indices.reserve(limit);
-  for (uint32_t i = 0; i < transfer->items.size() && indices.size() < limit;
-       ++i) {
-    if (transfer->items[i].state == FLAGCX_P2P_TRANSFER_QUEUED)
-      indices.push_back(i);
-  }
-  if (indices.empty())
-    return flagcxSuccess;
-
-  const uint32_t requested = static_cast<uint32_t>(indices.size());
+flagcxResult_t postBatch(struct flagcxP2pTransfer *transfer,
+                         const uint32_t *indices,
+                         const flagcxP2pTransferOp *ops, void **requests,
+                         uint32_t requested) {
   flagcxResult_t creditResult =
       flagcxTransportCreditAcquire(&transfer->credit, requested);
   if (creditResult != flagcxSuccess)
     return creditResult == flagcxInProgress ? flagcxSuccess : creditResult;
 
-  std::vector<struct flagcxP2pTransferOp> ops(requested);
-  std::vector<void *> requests(requested, NULL);
-  for (uint32_t i = 0; i < requested; ++i)
-    ops[i] = transfer->items[indices[i]].op;
-
   flagcxTransportPostResult post = {};
   flagcxResult_t callResult = transfer->backend.post(
-      transfer->backend.context, ops.data(), requested, requests.data(), &post);
+      transfer->backend.context, ops, requested, requests, &post);
   if (callResult != flagcxSuccess) {
     flagcxTransportCreditRelease(&transfer->credit, requested);
     if (callResult == flagcxInProgress)
@@ -174,6 +152,62 @@ flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
   if (post.result != flagcxSuccess && post.result != flagcxInProgress)
     return failQueued(transfer, post.result);
   return flagcxSuccess;
+}
+
+flagcxResult_t postQueued(struct flagcxP2pTransfer *transfer) {
+  if (transfer->terminalResult != flagcxSuccess)
+    return flagcxSuccess;
+
+  uint32_t available = 0;
+  flagcxResult_t availableResult =
+      flagcxTransportCreditAvailable(&transfer->credit, &available);
+  if (availableResult != flagcxSuccess || available == 0)
+    return availableResult;
+
+  // Zero-length items complete without submission. Each outstanding request
+  // holds one credit, so completed + in-flight accounts for all nonqueued work.
+  const uint32_t inFlight = transfer->credit.capacity - available;
+  if (transfer->completed + inFlight == transfer->items.size())
+    return flagcxSuccess;
+
+  // The only item must be queued. Borrow its op and use a stack slot for
+  // the native request, including retries after provider backpressure.
+  if (transfer->items.size() == 1) {
+    const uint32_t index = 0;
+    void *request = nullptr;
+    return postBatch(transfer, &index, &transfer->items[0].op, &request, 1);
+  }
+
+  std::vector<uint32_t> indices;
+  const uint32_t limit = std::min(available, transfer->maxPostBatch);
+  std::vector<struct flagcxP2pTransferOp> ops;
+  std::vector<void *> requests;
+  try {
+    indices.reserve(std::min<size_t>(limit, transfer->items.size()));
+  } catch (const std::bad_alloc &) {
+    return failQueued(transfer, flagcxSystemError);
+  }
+  for (uint32_t i = 0; i < transfer->items.size() && indices.size() < limit;
+       ++i) {
+    if (transfer->items[i].state == FLAGCX_P2P_TRANSFER_QUEUED)
+      indices.push_back(i);
+  }
+  if (indices.empty())
+    return flagcxSuccess;
+
+  const uint32_t requested = static_cast<uint32_t>(indices.size());
+  // Allocate before taking credits. A failed batch must not stop the worker
+  // or strand credits needed by earlier, accepted requests.
+  try {
+    ops.resize(requested);
+    requests.resize(requested, NULL);
+  } catch (const std::bad_alloc &) {
+    return failQueued(transfer, flagcxSystemError);
+  }
+  for (uint32_t i = 0; i < requested; ++i)
+    ops[i] = transfer->items[indices[i]].op;
+  return postBatch(transfer, indices.data(), ops.data(), requests.data(),
+                   requested);
 }
 
 } // namespace
@@ -250,18 +284,44 @@ flagcxP2pTransferInit(struct flagcxP2pTransfer *transfer,
   return flagcxSuccess;
 }
 
+void flagcxP2pTransferStopPosting(struct flagcxP2pTransfer *transfer) {
+  (void)failQueued(transfer, flagcxInternalError);
+}
+
 flagcxResult_t
 flagcxP2pTransferProgress(struct flagcxP2pTransfer *transfer,
                           struct flagcxP2pTransferStatus *status) {
   if (transfer == NULL || status == NULL || !transfer->initialized)
     return flagcxInvalidArgument;
-  flagcxResult_t result = pollInflight(transfer);
+  flagcxResult_t result = pollInflight(transfer, transfer->backend.test);
   if (result == flagcxSuccess)
     result = postQueued(transfer);
   if (result != flagcxSuccess)
     recordTerminal(transfer, result);
 
   flagcxResult_t queryResult = flagcxP2pTransferQuery(transfer, status);
+  return result != flagcxSuccess ? result : queryResult;
+}
+
+flagcxResult_t
+flagcxP2pTransferRepollSingle(struct flagcxP2pTransfer *transfer,
+                              struct flagcxP2pTransferStatus *status,
+                              flagcxP2pTransferTestFn test) {
+  if (transfer == NULL || status == NULL || !transfer->initialized ||
+      test == NULL || transfer->items.size() != 1 ||
+      transfer->items.front().state != FLAGCX_P2P_TRANSFER_INFLIGHT ||
+      status->requested != 1 || status->inFlight != 1)
+    return flagcxInvalidArgument;
+
+  // There is nothing queued. An empty poll changes neither credits nor
+  // completion bookkeeping, so it needs no new scoreboard or group query.
+  const auto result = pollInflight(transfer, test);
+  if (result == flagcxSuccess && transfer->terminalResult == flagcxSuccess &&
+      transfer->items.front().state == FLAGCX_P2P_TRANSFER_INFLIGHT)
+    return flagcxSuccess;
+
+  recordTerminal(transfer, result);
+  const auto queryResult = flagcxP2pTransferQuery(transfer, status);
   return result != flagcxSuccess ? result : queryResult;
 }
 
@@ -343,7 +403,15 @@ flagcxResult_t flagcxP2pTransferReset(struct flagcxP2pTransfer *transfer) {
     return result;
   if (!status.done)
     return flagcxInProgress;
-  result = flagcxTransportRequestRelease(&transfer->request);
+  return flagcxP2pTransferResetCompleted(transfer);
+}
+
+flagcxResult_t
+flagcxP2pTransferResetCompleted(struct flagcxP2pTransfer *transfer) {
+  if (transfer == NULL || !transfer->initialized)
+    return flagcxInvalidArgument;
+  // RequestRelease independently rejects a request that is still in flight.
+  flagcxResult_t result = flagcxTransportRequestRelease(&transfer->request);
   if (result != flagcxSuccess)
     return result;
   transfer->items.clear();
