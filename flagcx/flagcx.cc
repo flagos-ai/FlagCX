@@ -406,6 +406,13 @@ flagcxResult_t flagcxMemAlloc(void **ptr, size_t size,
                flagcxDeviceAdaptorNativeAllocIsVmm(deviceAdaptor,
                                                    flagcxParamVmmEnable());
   flagcxMemAllocationInfo info{*ptr, size, allocator, backend, isVmm};
+  // Native non-VMM allocations are made on the calling device. Other
+  // allocators may span devices or use their own context.
+  int device = -1;
+  if (backend == flagcxMemAllocBackendNative && !isVmm && deviceAdaptor &&
+      deviceAdaptor->getDevice &&
+      deviceAdaptor->getDevice(&device) == flagcxSuccess && device >= 0)
+    info.devicePlusOne = device + 1;
   res = globalMemAllocRegistry.insert(info);
   if (res != flagcxSuccess) {
     flagcxResult_t freeRes = flagcxMemFreeByBackend(*ptr, backend);

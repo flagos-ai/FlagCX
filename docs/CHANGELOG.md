@@ -1,3 +1,15 @@
+## Unreleased
+
+- **P2P vectored reads** — `flagcxP2pEngineReadVector` now borrows its vector arguments by const reference. Existing binaries keep the original by-value entry point. Rebuild consumers with the matching library to avoid copies, and update explicitly typed function pointers to use the new signature.
+
+- **P2P deployment** — Builds now use the shared engine (control protocol v5) by default. Upgrade both peers together. Shared peers must support embedded MR IDs and, for IBRC, exchange port and QP geometry during connection setup. For v3 peers, rebuild the library and tests with `USE_SHARED_P2P_ENGINE=0` on both sides and reconnect. Changing `FLAGCX_P2P_TRANSPORT` selects a transport within the compiled engine. It cannot switch protocol versions.
+
+- **P2P transfer validation** — Both engines now write the `WriteVector` transfer ID after reading all input vectors, so an overlapping output cannot silently skip a write. Same-process Shared transfers validate the full Embedded or Cached descriptor before copying a shorter requested range.
+
+- **Shared P2P configuration** — The shared engine ignores the Legacy settings `FLAGCX_P2P_SHARD_COUNT`, `FLAGCX_P2P_CQ_DEPTH`, `FLAGCX_P2P_BATCH_POLL_SIZE`, `FLAGCX_P2P_MAX_SGE`, `FLAGCX_P2P_MAX_INLINE`, `FLAGCX_P2P_NOTIF_MAX_PEERS` and `FLAGCX_P2P_DEST_DEV_AFFINITY`. They no longer appear in the shared configuration log.
+
+- **Shared P2P lifecycle** — Independent engines retain their own registrations and in-flight buffers during teardown. Shared engine and connection drain cover locally initiated transfers only. Before freeing registered memory, stop and complete accesses at every initiator. Legacy builds return `flagcxNotSupported` for these two new calls.
+
 ## Release History
 
 - **Unreleased — Device API build options**

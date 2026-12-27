@@ -318,7 +318,15 @@ struct flagcxExpectedProxyResponse {
 struct flagcxProxyAsyncOp {
   int type;
   bool done;
-  bool cleanupOnly;
+  // After an error reply or disconnect, only retirement remains. Retries
+  // must keep the original cancellation reason even if the socket is gone.
+  flagcxResult_t cleanupReason = flagcxSuccess;
+  bool cleanupOnly() const { return cleanupReason != flagcxSuccess; }
+  void beginCleanup(flagcxResult_t reason) {
+    if (!cleanupOnly() && reason != flagcxInProgress)
+      cleanupReason = reason;
+  }
+
   flagcxProxyArgs args;
   struct flagcxProxyConnection *connection;
   int reqSize, respSize;

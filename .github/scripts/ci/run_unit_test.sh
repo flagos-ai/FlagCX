@@ -249,7 +249,7 @@ if ! declare -p FLAGCX_CI_IBUC_ENV >/dev/null 2>&1; then
   FLAGCX_CI_IBUC_ENV=()
 fi
 : "${FLAGCX_CI_ENABLE_IBUC:=0}"
-: "${FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE:=0}"
+: "${FLAGCX_CI_TEST_BOTH_P2P_ENGINES:=${FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE:-0}}"
 
 export PATH="$MPI_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$PROJECT_ROOT/build/lib:${LD_LIBRARY_PATH:-}"
@@ -304,6 +304,71 @@ flagcx_ci_report_skipped_suite() {
     printf -- '- **Suite skipped (no coverage):** `%s` — %s\n' \
       "$suite" "$reason" >> "$GITHUB_STEP_SUMMARY"
   fi
+}
+
+# Resolve once for the library, test binaries and both run targets. Make's
+# ?= default alone lets an exported legacy mode silently replace the first run.
+flagcx_ci_prepare_p2p_args() {
+  local arg mode=${USE_SHARED_P2P_ENGINE-1}
+  FLAGCX_CI_P2P_PROJECT_ARGS=()
+  FLAGCX_CI_P2P_TEST_ARGS=()
+  for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; do
+    if [[ "$arg" == USE_SHARED_P2P_ENGINE=* ]]; then
+      mode=${arg#*=}
+    else
+      FLAGCX_CI_P2P_PROJECT_ARGS+=("$arg")
+    fi
+  done
+  for arg in "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+    if [[ "$arg" == USE_SHARED_P2P_ENGINE=* ]]; then
+      mode=${arg#*=}
+    else
+      FLAGCX_CI_P2P_TEST_ARGS+=("$arg")
+    fi
+  done
+  if ((FLAGCX_CI_TEST_BOTH_P2P_ENGINES != 0)); then
+    mode=1
+  fi
+  FLAGCX_CI_P2P_LABEL=shared
+  if [[ "$mode" == 0 ]]; then
+    FLAGCX_CI_P2P_LABEL=legacy
+  fi
+  FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
+  FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_P2P_TEST_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
+}
+
+# Each benchmark binary must link and run with its matching engine library.
+flagcx_ci_run_p2p_perf() {
+  local engine=$1 build=$2
+  local perf_dir="$PROJECT_ROOT/test/perf/host_api"
+  local binary="$perf_dir/$build/bin/perf_p2p_engine"
+  local lib="$PROJECT_ROOT/$build/lib"
+  local mode=0 op status=0
+  local -a operations=(write)
+  local -a mpi_env=(-x LD_LIBRARY_PATH -x FLAGCX_USE_HETERO_COMM=1
+                    -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0)
+  if [[ "$engine" == shared ]]; then
+    mode=1
+    operations+=(read)
+  fi
+  if [[ -n "${FLAGCX_P2P_TRANSPORT:-}" ]]; then
+    mpi_env+=(-x FLAGCX_P2P_TRANSPORT="$FLAGCX_P2P_TRANSPORT")
+  fi
+  if [[ -n "${FLAGCX_CI_KUNLUNXIN_DEVICES:-}" ]]; then
+    mpi_env+=(-x XPU_VISIBLE_DEVICES="$FLAGCX_CI_KUNLUNXIN_DEVICES")
+  fi
+
+  flagcx_ci_run build-tests make -C "$perf_dir" "${FLAGCX_CI_P2P_TEST_ARGS[@]}" \
+    USE_SHARED_P2P_ENGINE="$mode" BUILDDIR="$perf_dir/$build" FLAGCX_LIB="$lib" \
+    "$binary" || return $?
+  for op in "${operations[@]}"; do
+    LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH" FLAGCX_CI_REQUIRE_GTEST_PASS=0 \
+      FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_PERF_TIMEOUT" \
+      FLAGCX_CI_MPI_LABEL="p2p ${engine}-engine perf $op" \
+      "$MPI_RUNNER" -np 2 --allow-run-as-root "${mpi_env[@]}" \
+        -x FLAGCX_P2P_PERF_OP="$op" "$binary" -b 4K -e 64M -f 2 -n 10 || status=$?
+  done
+  return "$status"
 }
 
 # A platform can exclude a phase with a documented backend/SDK limitation.
@@ -908,9 +973,9 @@ run_suite() {
     p2p)
       local unit_status=0
       local mpi_status=0
-      local shared_status=0
-      local shared_mpi_status=0
-      local shared_built=0
+      local legacy_status=0
+      local legacy_mpi_status=0
+      local legacy_built=0
       local p2p_mpi_env=""
       if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == enflame &&
             "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
@@ -920,67 +985,90 @@ run_suite() {
       if [[ "${FLAGCX_P2P_TRANSPORT:-ib}" == "accl" ]]; then
         p2p_mpi_env="-x FLAGCX_P2P_TRANSPORT=accl"
       fi
-      if flagcx_ci_phase_supported p2p-legacy-unit; then
+      if [[ "$FLAGCX_CI_P2P_LABEL" != legacy ]] ||
+         flagcx_ci_phase_supported p2p-legacy-unit; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
           FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 \
-          FLAGCX_CI_TEST_LABEL="p2p unit tests" \
+          FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests" \
           "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || \
           unit_status=$?
       fi
       if flagcx_ci_phase_supported p2p-write-mpi; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-          FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests" \
+          FLAGCX_CI_MPI_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine WRITE MPI tests" \
           make -C "$suite_dir" run-mpi "${args[@]}" \
           MPIRUN="$MPI_RUNNER" \
           MPI_ENV="$p2p_mpi_env" || mpi_status=$?
       fi
-      # Keep the production/default artifact on the legacy Engine. Platforms
-      # build the shared implementation in isolated output trees and run the
-      # same unit and WRITE MPI tests against it.
-      if ((FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE != 0)); then
-        local shared_project_build="$PROJECT_ROOT/build-p2p-shared"
-        local shared_test_build="$suite_dir/build-p2p-shared"
-        local -a shared_project_args=(
-          "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
-          USE_SHARED_P2P_ENGINE=1
-          BUILDDIR="$shared_project_build"
+      # Keep the v3 compatibility build isolated from the default v5 library.
+      if ((FLAGCX_CI_TEST_BOTH_P2P_ENGINES != 0)); then
+        local legacy_project_build="$PROJECT_ROOT/build-p2p-legacy"
+        local legacy_test_build="$suite_dir/build-p2p-legacy"
+        local -a legacy_project_args=(
+          "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}"
+          USE_SHARED_P2P_ENGINE=0
+          BUILDDIR="$legacy_project_build"
         )
-        local -a shared_test_args=(
-          "${args[@]}"
-          USE_SHARED_P2P_ENGINE=1
-          BUILDDIR="$shared_test_build"
-          FLAGCX_LIB="$shared_project_build/lib"
+        local -a legacy_test_args=(
+          "${FLAGCX_CI_P2P_TEST_ARGS[@]}"
+          USE_SHARED_P2P_ENGINE=0
+          BUILDDIR="$legacy_test_build"
+          FLAGCX_LIB="$legacy_project_build/lib"
         )
 
         flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
-          "${shared_project_args[@]}" || shared_status=$?
-        if ((shared_status == 0)); then
+          "${legacy_project_args[@]}" || legacy_status=$?
+        if ((legacy_status == 0)); then
           flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
-            "${shared_test_args[@]}" || shared_status=$?
+            "${legacy_test_args[@]}" || legacy_status=$?
         fi
-        if ((shared_status == 0)); then
-          shared_built=1
-          LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH" \
-            FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-            FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 \
-            FLAGCX_VMM_ENABLE=0 \
-            FLAGCX_CI_TEST_LABEL="p2p shared-engine unit tests" \
-            "$TEST_RUNNER" make -C "$suite_dir" run-unit \
-              "${shared_test_args[@]}" || shared_status=$?
+        if ((legacy_status == 0)); then
+          legacy_built=1
+          if flagcx_ci_phase_supported p2p-legacy-unit; then
+            LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
+              FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
+              FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 \
+              FLAGCX_VMM_ENABLE=0 \
+              FLAGCX_CI_TEST_LABEL="p2p legacy-engine unit tests" \
+              "$TEST_RUNNER" make -C "$suite_dir" run-unit \
+                "${legacy_test_args[@]}" || legacy_status=$?
+          fi
         fi
-        if ((shared_built != 0)) && flagcx_ci_phase_supported p2p-write-mpi; then
-          LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH" \
+        if ((legacy_built != 0)) && flagcx_ci_phase_supported p2p-write-mpi; then
+          LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
             FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-            FLAGCX_CI_MPI_LABEL="p2p shared-engine WRITE MPI tests" \
+            FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests" \
             make -C "$suite_dir" run-mpi \
-              "${shared_test_args[@]}" MPIRUN="$MPI_RUNNER" \
-              MPI_ENV="$p2p_mpi_env" || shared_mpi_status=$?
+              "${legacy_test_args[@]}" MPIRUN="$MPI_RUNNER" \
+              MPI_ENV="$p2p_mpi_env" || legacy_mpi_status=$?
         fi
       fi
 
-      if ((unit_status != 0 || mpi_status != 0 || shared_status != 0 ||
-           shared_mpi_status != 0)); then
-        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status shared=$shared_status shared_MPI_WRITE=$shared_mpi_status" >&2
+      local perf_status=0 legacy_perf_status=0
+      if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+        if [[ "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
+          flagcx_ci_report_skipped_suite "perf_p2p_engine" "No active RDMA HCA"
+        elif flagcx_ci_phase_supported p2p-engine-perf; then
+          local primary_build=build legacy_build=build-p2p-legacy
+          if [[ "${FLAGCX_CI_P2P_HOST_COMPARE:-0}" == 1 && "$legacy_built" == 1 ]]; then
+            # Leave both unit builds intact. Never mix an optimized library
+            # with a unit build or silently time stale binaries after failure.
+            flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
+              "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" BUILDDIR="$PROJECT_ROOT/build" \
+              p2p-host-compare || return $?
+            primary_build=build/p2p-compare/shared
+            legacy_build=build/p2p-compare/legacy
+          fi
+          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" "$primary_build" || perf_status=$?
+          if ((legacy_built)); then
+            flagcx_ci_run_p2p_perf legacy "$legacy_build" || legacy_perf_status=$?
+          fi
+        fi
+      fi
+
+      if ((unit_status != 0 || mpi_status != 0 || legacy_status != 0 ||
+           legacy_mpi_status != 0 || perf_status != 0 || legacy_perf_status != 0)); then
+        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status perf=$perf_status legacy_perf=$legacy_perf_status" >&2
         return 1
       fi
       ;;
@@ -1706,6 +1794,9 @@ esac
 
 if declare -F flagcx_ci_before_build_project >/dev/null; then
   flagcx_ci_before_build_project "$SUITE" "$SET_ENV_SCRIPT"
+fi
+if [[ "$SUITE" == p2p ]]; then
+  flagcx_ci_prepare_p2p_args
 fi
 build_project
 build_suite

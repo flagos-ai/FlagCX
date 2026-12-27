@@ -31,6 +31,10 @@ struct flagcxMemAllocationInfo {
   // the allocation until every window (including cleanup-required tokens) has
   // dropped its lease.
   size_t windowRefs;
+  // Zero denotes an untracked allocation or an unknown device respectively.
+  // This is host-side provenance, never part of the P2P wire descriptor.
+  uint64_t allocationId;
+  int devicePlusOne;
 };
 
 #endif // FLAGCX_MEM_ALLOC_PROVENANCE_H_

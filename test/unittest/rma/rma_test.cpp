@@ -31,6 +31,7 @@ size_t RmaTest::size = 0;
 size_t RmaTest::signalSize = 0;
 bool RmaTest::requireIpc = false;
 bool RmaTest::windowAvailable = false;
+bool RmaTest::windowRegistrationAttempted = false;
 flagcxResult_t RmaTest::windowRegistrationResult = flagcxInternalError;
 bool RmaTest::networkRmaAvailable = false;
 bool RmaTest::ipcRmaAvailable = false;
@@ -56,6 +57,7 @@ void RmaTest::SetUpTestSuite() {
   requireIpc = ibDisabled && !p2pDisabled;
   const bool requireNet = !ibDisabled && p2pDisabled;
   windowAvailable = false;
+  windowRegistrationAttempted = false;
   windowRegistrationResult = flagcxInternalError;
   networkRmaAvailable = false;
   ipcRmaAvailable = false;
@@ -71,6 +73,8 @@ void RmaTest::SetUpTestSuite() {
   MPI_Allreduce(&localMode, &minMode, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   MPI_Allreduce(&localMode, &maxMode, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
   if (localMode == 0 || minMode != maxMode) {
+    std::fprintf(stderr, "RMA setup rank=%d IB_DISABLE=%d P2P_DISABLE=%d\n",
+                 rank, ibDisabled, p2pDisabled);
     dataRmaSkipReason =
         "All ranks must select the same single RMA transport mode";
     return;
@@ -78,18 +82,34 @@ void RmaTest::SetUpTestSuite() {
   if (rank == 0)
     std::printf("RMA transport under test: %s\n", requireIpc ? "IPC" : "NET");
 
-  flagcxResult_t res = flagcxDeviceHandleInit(&devHandle);
   int numDevices = 0;
+  int device = -1;
+  // Log the local cause once before the collective propagates it to all ranks.
+  auto setupReady = [&](bool ready, const char *stage, flagcxResult_t result) {
+    if (!ready)
+      std::fprintf(stderr,
+                   "RMA setup rank=%d stage=%s device=%d deviceCount=%d "
+                   "result=%d (%s) localReady=0\n",
+                   rank, stage, device, numDevices, static_cast<int>(result),
+                   flagcxGetErrorString(result));
+    return allRanksReady(ready);
+  };
+
+  const char *stage = "flagcxDeviceHandleInit";
+  flagcxResult_t res = flagcxDeviceHandleInit(&devHandle);
   bool localDeviceReady = res == flagcxSuccess && devHandle != nullptr;
   if (localDeviceReady) {
+    stage = "getDeviceCount";
     res = devHandle->getDeviceCount(&numDevices);
     localDeviceReady = res == flagcxSuccess && numDevices > 0;
   }
   if (localDeviceReady) {
-    res = devHandle->setDevice(rank % numDevices);
+    stage = "setDevice";
+    device = rank % numDevices;
+    res = devHandle->setDevice(device);
     localDeviceReady = res == flagcxSuccess;
   }
-  if (!allRanksReady(localDeviceReady)) {
+  if (!setupReady(localDeviceReady, stage, res)) {
     dataRmaSkipReason =
         "Device adaptor initialization failed on at least one rank";
     return;
@@ -101,7 +121,7 @@ void RmaTest::SetUpTestSuite() {
     res = flagcxGetUniqueId(&uniqueId);
     localUniqueIdReady = res == flagcxSuccess;
   }
-  if (!allRanksReady(localUniqueIdReady)) {
+  if (!setupReady(localUniqueIdReady, "flagcxGetUniqueId", res)) {
     dataRmaSkipReason = "Unique ID creation failed";
     return;
   }
@@ -110,7 +130,7 @@ void RmaTest::SetUpTestSuite() {
 
   res = flagcxCommInitRank(&comm, nranks, &uniqueId, rank);
   bool localCommReady = res == flagcxSuccess && comm != nullptr;
-  if (!allRanksReady(localCommReady)) {
+  if (!setupReady(localCommReady, "flagcxCommInitRank", res)) {
     if (!localCommReady)
       comm = nullptr;
     dataRmaSkipReason =
@@ -121,35 +141,43 @@ void RmaTest::SetUpTestSuite() {
   bool localProxyReady =
       comm->heteroComm != nullptr && comm->heteroComm->rmaProxy != nullptr;
   if (!allRanksReady(localProxyReady)) {
+    if (!localProxyReady)
+      std::fprintf(stderr, "RMA setup rank=%d device=%d missing=%s\n", rank,
+                   device, comm->heteroComm ? "rmaProxy" : "heteroComm");
     dataRmaSkipReason =
         "Hetero communicator or RMA proxy unavailable on at least one rank";
     return;
   }
 
+  stage = "streamCreate";
   res = devHandle->streamCreate(&stream);
   bool localDataReady = res == flagcxSuccess && stream != nullptr;
   if (localDataReady) {
+    stage = "flagcxMemAlloc";
     res = flagcxMemAlloc(&dataBuff, size);
     localDataReady = res == flagcxSuccess && dataBuff != nullptr;
   }
   if (localDataReady) {
+    stage = "deviceMemset";
     res = devHandle->deviceMemset(dataBuff, 0, size, flagcxMemDevice, nullptr);
     localDataReady = res == flagcxSuccess;
   }
-  if (!allRanksReady(localDataReady)) {
+  if (!setupReady(localDataReady, stage, res)) {
     dataRmaSkipReason =
         "RMA stream or data buffer setup failed on at least one rank";
     return;
   }
 
   // Register the data buffer only after every rank has allocated it.
+  windowRegistrationAttempted = true;
   res = flagcxCommWindowRegister(comm, dataBuff, size, &dataWin,
                                  flagcxTestWindowFlags());
   windowRegistrationResult = res;
   bool localWindowReady = res == flagcxSuccess && dataWin != nullptr &&
                           dataWin->isSymmetricDefault &&
                           dataWin->defaultBase != nullptr;
-  windowAvailable = allRanksReady(localWindowReady);
+  windowAvailable =
+      setupReady(localWindowReady, "flagcxCommWindowRegister", res);
   if (!windowAvailable) {
     dataRmaSkipReason =
         "Symmetric window registration failed on at least one rank";
@@ -435,6 +463,7 @@ void RmaTest::SetUp() {
                 std::strcmp(setupExpectation, "success_or_unsupported") == 0)
         << "FLAGCX_CI_GDR_VISIBILITY_EXPECT_SETUP must be success, "
            "unsupported, or success_or_unsupported";
+    ASSERT_TRUE(windowRegistrationAttempted) << dataRmaSkipReason;
     if (requireUnsupported) {
       ASSERT_EQ(windowRegistrationResult, flagcxNotSupported)
           << "strict VMM route must fail closed with NotSupported";
@@ -446,7 +475,8 @@ void RmaTest::SetUp() {
     ASSERT_EQ(windowRegistrationResult, flagcxSuccess)
         << "strict VMM route failed with a non-capability error";
   }
-  ASSERT_TRUE(windowAvailable) << "RMA data window is unavailable";
+  ASSERT_TRUE(windowAvailable)
+      << "RMA data window is unavailable: " << dataRmaSkipReason;
   ASSERT_TRUE(dataRmaAvailable) << dataRmaSkipReason;
   ASSERT_NE(dataWin, nullptr);
 }

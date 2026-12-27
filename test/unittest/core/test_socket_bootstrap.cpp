@@ -1,7 +1,9 @@
 #include "socket.h"
 #include <chrono>
+#include <fcntl.h>
 #include <future>
 #include <gtest/gtest.h>
+#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -21,14 +23,15 @@ protected:
   }
 
   void TearDown() override {
-    // Before the first successful accept the state may still refer to the
-    // listener; only its owner closes it.
-    if (accepted.fd >= 0 && accepted.fd != listener.fd)
+    if (accepted.fd >= 0) {
       EXPECT_EQ(flagcxSocketClose(&accepted), flagcxSuccess);
-    if (peer.fd >= 0)
+    }
+    if (peer.fd >= 0) {
       EXPECT_EQ(flagcxSocketClose(&peer), flagcxSuccess);
-    if (listener.fd >= 0)
+    }
+    if (listener.fd >= 0) {
       EXPECT_EQ(flagcxSocketClose(&listener), flagcxSuccess);
+    }
   }
 
   void listen(int async = 0) {
@@ -70,6 +73,39 @@ protected:
   }
 };
 
+TEST_F(SocketBootstrap, NotificationConnectRetriesUntilReadyOrCancelled) {
+  // Reserve the port without listening, so connect gets ECONNREFUSED.
+  address.sin.sin_family = AF_INET;
+  address.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(flagcxSocketInit(&listener, &address, FLAGCX_SOCKET_MAGIC,
+                             flagcxSocketTypeProxy, &abortFlag),
+            flagcxSuccess);
+  ASSERT_EQ(bind(listener.fd, &address.sa, sizeof(address.sin)), 0);
+  socklen_t len = sizeof(address.sin);
+  ASSERT_EQ(getsockname(listener.fd, &address.sa, &len), 0);
+  auto dial = [this] {
+    return std::async(std::launch::async,
+                      [this] { return flagcxSocketConnect(&peer); });
+  };
+  ASSERT_EQ(flagcxSocketInit(&peer, &address, FLAGCX_SOCKET_MAGIC,
+                             flagcxSocketTypeProxy, &abortFlag),
+            flagcxSuccess);
+  auto cancelled = dial();
+  EXPECT_EQ(cancelled.wait_for(30ms), std::future_status::timeout);
+  abortAccept();
+  EXPECT_NE(finish(cancelled), flagcxSuccess);
+  ASSERT_EQ(flagcxSocketClose(&peer), flagcxSuccess);
+
+  __atomic_store_n(&abortFlag, 0, __ATOMIC_RELAXED);
+  ASSERT_EQ(flagcxSocketInit(&peer, &address, FLAGCX_SOCKET_MAGIC,
+                             flagcxSocketTypeProxy, &abortFlag),
+            flagcxSuccess);
+  auto connected = dial();
+  EXPECT_EQ(connected.wait_for(30ms), std::future_status::timeout);
+  EXPECT_EQ(::listen(listener.fd, 1), 0);
+  EXPECT_EQ(finish(connected), flagcxSuccess);
+}
+
 TEST_F(SocketBootstrap, IdleAcceptObservesCancellationWithoutClose) {
   ASSERT_NO_FATAL_FAILURE(listen());
   auto result = startAccept();
@@ -77,6 +113,27 @@ TEST_F(SocketBootstrap, IdleAcceptObservesCancellationWithoutClose) {
   abortAccept();
   EXPECT_EQ(finish(result), flagcxInternalError);
   EXPECT_EQ(listener.state, flagcxSocketStateReady);
+  EXPECT_EQ(accepted.fd, -1);
+  ASSERT_EQ(flagcxSocketClose(&accepted), flagcxSuccess);
+  EXPECT_NE(fcntl(listener.fd, F_GETFD), -1);
+}
+
+TEST_F(SocketBootstrap, CancelBeforeAcceptDoesNotCloseReusedDescriptor) {
+  ASSERT_NO_FATAL_FAILURE(listen());
+  abortAccept();
+  ASSERT_NE(flagcxSocketAccept(&accepted, &listener), flagcxSuccess);
+  ASSERT_EQ(accepted.fd, -1);
+  // Replace the owned listener atomically, so no other test thread can
+  // allocate this fd between closing it and installing the sentinel.
+  int oldFd = listener.fd;
+  int sentinel = open("/dev/null", O_RDONLY);
+  ASSERT_GE(sentinel, 0);
+  ASSERT_EQ(dup2(sentinel, oldFd), oldFd);
+  listener.fd = -1;
+  close(sentinel);
+  EXPECT_EQ(flagcxSocketClose(&accepted), flagcxSuccess);
+  EXPECT_NE(fcntl(oldFd, F_GETFD), -1);
+  close(oldFd);
 }
 
 TEST_F(SocketBootstrap, ConnectionWakesWaitingAccept) {
@@ -97,6 +154,26 @@ TEST_F(SocketBootstrap, AcceptsAlreadyQueuedConnection) {
   auto result = startAccept();
   EXPECT_EQ(finish(result), flagcxSuccess);
   EXPECT_EQ(accepted.state, flagcxSocketStateReady);
+}
+
+TEST_F(SocketBootstrap, PartialPrefaceCancellationClosesOnlyAcceptedFd) {
+  ASSERT_NO_FATAL_FAILURE(listen(1));
+  ASSERT_EQ(flagcxSocketInit(&peer, &address, FLAGCX_SOCKET_MAGIC,
+                             flagcxSocketTypeBootstrap, nullptr),
+            flagcxSuccess);
+  ASSERT_EQ(connect(peer.fd, &address.sa, sizeof(address.sin)), 0);
+  uint64_t magic = FLAGCX_SOCKET_MAGIC;
+  ASSERT_EQ(send(peer.fd, &magic, 1, 0), 1);
+  auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!accepted.acceptPrefaceBytes &&
+         std::chrono::steady_clock::now() < deadline)
+    ASSERT_EQ(flagcxSocketAccept(&accepted, &listener), flagcxSuccess);
+  ASSERT_EQ(accepted.acceptPrefaceBytes, 1);
+  ASSERT_NE(accepted.fd, listener.fd);
+  abortAccept();
+  ASSERT_NE(flagcxSocketAccept(&accepted, &listener), flagcxSuccess);
+  ASSERT_EQ(flagcxSocketClose(&accepted), flagcxSuccess);
+  EXPECT_NE(fcntl(listener.fd, F_GETFD), -1);
 }
 
 TEST_F(SocketBootstrap, AsyncAcceptReturnsWithoutAPeer) {

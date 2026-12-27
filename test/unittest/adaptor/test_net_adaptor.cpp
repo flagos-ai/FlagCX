@@ -756,6 +756,21 @@ TEST(IbDefensiveContractTest, RejectsNullAndUnreadyCommunicators) {
   EXPECT_EQ(request, nullptr);
 }
 
+TEST(IbDefensiveContractTest, FullReceivePoolKeepsTwoSidedErrorContract) {
+  auto comm = std::make_unique<flagcxIbRecvComm>();
+  comm->base.ready = 1;
+  for (auto &slot : comm->base.reqs)
+    slot.type = FLAGCX_NET_IB_REQ_RECV;
+  char byte = 0;
+  void *data = &byte, *handle = nullptr, *request = &byte;
+  size_t bytes = sizeof(byte);
+  int tag = 0;
+  EXPECT_EQ(flagcxNetIb.irecv(comm.get(), 1, &data, &bytes, &tag, &handle,
+                              nullptr, &request),
+            flagcxInternalError);
+  EXPECT_EQ(request, nullptr);
+}
+
 TEST_F(IbMrCleanupTest, FailedDeregisterRetainsOnlyUnconsumedNicHandles) {
   auto *wrapper = static_cast<flagcxIbMrHandle *>(
       calloc(1, sizeof(struct flagcxIbMrHandle)));
@@ -1123,6 +1138,100 @@ TEST(IbRequestCompletionTest,
             flagcxSuccess);
   EXPECT_EQ(request->events[0], 0);
   EXPECT_EQ(request->result, flagcxRemoteError);
+}
+
+// Drive the actual IBRC entry points without an HCA. Only the final verbs
+// post is mocked, so the request pool and communicator error are real.
+TEST(IbOneSidedBatchContractTest, RequestPoolPressureAndPermanentErrors) {
+  auto comm = std::make_unique<flagcxIbSendComm>();
+  ibv_context context = {};
+  ibv_qp qp = {};
+  context.ops.post_send = fakeBatchPostSend;
+  qp.context = &context;
+  comm->base.isSend = true;
+  comm->base.ready = comm->base.ndevs = comm->base.nqps = 1;
+  comm->base.qps[0].qp = &qp;
+  batchPostCalls = 0;
+  batchPostResult = 0;
+  batchRejectedIndex = 1;
+
+  uint64_t data = 0;
+  TestWindow window;
+  window.baseVas[0] = reinterpret_cast<uintptr_t>(&data);
+  window.regionSizes[0] = sizeof(data);
+  window.mrInfos[0].nKeys = 1;
+  window.info.baseVas = window.baseVas;
+  window.info.regionSizes = window.regionSizes;
+  window.info.mrInfos = window.mrInfos;
+  window.info.nRanks = 1;
+  auto **handle = window.opaque();
+  auto &net = flagcxNetIb;
+  const uint64_t offsets[] = {0, 1};
+  const size_t sizes[] = {1, 1};
+  auto checkBatch = [&](flagcxResult_t expected) {
+    int posted = -1;
+    void *requests[] = {&data, &data};
+    EXPECT_EQ(net.iputBatch(comm.get(), 2, offsets, offsets, sizes, 0, 0,
+                            handle, handle, requests, &posted),
+              expected);
+    EXPECT_EQ(posted, 0);
+    EXPECT_EQ(requests[0], nullptr);
+    EXPECT_EQ(requests[1], nullptr);
+  };
+  auto checkRejected = [&](flagcxResult_t expected) {
+    void *request = &data;
+    EXPECT_EQ(net.iput(comm.get(), 0, 0, 1, 0, 0, handle, handle, &request),
+              expected);
+    EXPECT_EQ(request, nullptr);
+    request = &data;
+    EXPECT_EQ(net.iget(comm.get(), 0, 0, 1, 0, 0, handle, handle, &request),
+              expected);
+    EXPECT_EQ(request, nullptr);
+    request = &data;
+    EXPECT_EQ(net.igetBatch(comm.get(), 2, offsets, offsets, sizes, 0, 0,
+                            handle, handle, &request),
+              expected);
+    EXPECT_EQ(request, nullptr);
+    request = &data;
+    EXPECT_EQ(net.iputSignal(comm.get(), 0, 0, 1, 0, 0, handle, handle, 0,
+                             handle, 1, &request),
+              expected);
+    EXPECT_EQ(request, nullptr);
+    checkBatch(expected);
+  };
+
+  for (auto &slot : comm->base.reqs)
+    slot.type = FLAGCX_NET_IB_REQ_IPUT;
+  checkRejected(flagcxInProgress);
+  EXPECT_EQ(batchPostCalls, 0);
+
+  // A two-entry batch with only one free slot must roll back its reservation.
+  auto *slot = &comm->base.reqs[0];
+  ASSERT_EQ(flagcxIbFreeRequest(slot), flagcxSuccess);
+  checkBatch(flagcxInProgress);
+  EXPECT_EQ(slot->type, FLAGCX_NET_IB_REQ_UNUSED);
+  EXPECT_EQ(batchPostCalls, 0);
+  void *request = nullptr;
+  ASSERT_EQ(net.iget(comm.get(), 0, 0, 1, 0, 0, handle, handle, &request),
+            flagcxSuccess);
+  ASSERT_EQ(request, slot);
+  ASSERT_EQ(batchPostCalls, 1);
+  ASSERT_EQ(
+      flagcxIbCommonRecordDataCompletion(&comm->base, 0, 0, flagcxSuccess),
+      flagcxSuccess);
+  int done = 0;
+  ASSERT_EQ(net.test(request, &done, nullptr), flagcxSuccess);
+  ASSERT_EQ(done, 1);
+  ASSERT_EQ(slot->type, FLAGCX_NET_IB_REQ_UNUSED);
+
+  // A latched failure takes precedence even with capacity available.
+  for (auto error : {flagcxInternalError, flagcxRemoteError}) {
+    comm->base.asyncResult = flagcxSuccess;
+    flagcxIbCommonRecordCommError(&comm->base, error);
+    checkRejected(error);
+    EXPECT_EQ(slot->type, FLAGCX_NET_IB_REQ_UNUSED);
+    EXPECT_EQ(batchPostCalls, 1);
+  }
 }
 
 TEST(IbOneSidedBatchContractTest,
@@ -2112,6 +2221,22 @@ TEST_F(NetAdaptorLoopback, RequestPoolBackpressureAndRecovery) {
               flagcxSuccess);
     ASSERT_NE(request, nullptr);
   }
+  const bool isIbrc = net_->name && strcmp(net_->name, "IB") == 0;
+  if (isIbrc) {
+    ASSERT_NE(net_->iget, nullptr);
+    void *blocked = source.data();
+    EXPECT_EQ(net_->iput(sendComm_, 0, 0, 1, kLocalRank, kRemoteRank,
+                         sourceWindow.opaque(), remoteWindow.opaque(),
+                         &blocked),
+              flagcxInProgress);
+    EXPECT_EQ(blocked, nullptr);
+    blocked = source.data();
+    EXPECT_EQ(net_->iget(sendComm_, 0, 0, 1, kRemoteRank, kLocalRank,
+                         remoteWindow.opaque(), sourceWindow.opaque(),
+                         &blocked),
+              flagcxInProgress);
+    EXPECT_EQ(blocked, nullptr);
+  }
   const uint64_t offsets[1] = {0};
   const size_t sizes[1] = {1};
   void *batchRequests[1] = {reinterpret_cast<void *>(1)};
@@ -2152,6 +2277,17 @@ TEST_F(NetAdaptorLoopback, RequestPoolBackpressureAndRecovery) {
             flagcxSuccess);
   ASSERT_EQ(waitRequest(net_, request), flagcxSuccess);
   EXPECT_EQ(remote[0], source[0]);
+  if (isIbrc) {
+    source[0] = 0;
+    request = nullptr;
+    ASSERT_EQ(net_->iget(sendComm_, 0, 0, 1, kRemoteRank, kLocalRank,
+                         remoteWindow.opaque(), sourceWindow.opaque(),
+                         &request),
+              flagcxSuccess);
+    ASSERT_NE(request, nullptr);
+    ASSERT_EQ(waitRequest(net_, request), flagcxSuccess);
+    EXPECT_EQ(source[0], 0x6d);
+  }
   EXPECT_DEREGISTER_MR(sendComm_, sourceMr);
   EXPECT_DEREGISTER_MR(recvComm_, remoteMr);
 }

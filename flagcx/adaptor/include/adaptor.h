@@ -59,6 +59,7 @@ extern struct flagcxDeviceAdaptor topsAdaptor;
 extern struct flagcxDeviceAdaptor ptpuAdaptor;
 extern struct flagcxDeviceAdaptor ppuAdaptor;
 extern struct flagcxDeviceAdaptor *deviceAdaptor;
+extern struct flagcxDeviceAdaptor *const flagcxBuiltinDeviceAdaptor;
 
 extern struct flagcxNetAdaptor *netAdaptor;
 
