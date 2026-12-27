@@ -31,23 +31,36 @@ class MusaCiTest(unittest.TestCase):
             artifacts = [build / "obj" / ("device_atomic_traits." + suffix)
                          for suffix in ("o", "device.o", "mubin", "d", "device.d")]
             artifacts.append(build / "bin/test_device_api_traits")
-            for artifact in artifacts:
-                artifact.parent.mkdir(exist_ok=True)
-                artifact.touch()
-            cmd = ["make", "USE_MUSA=1", f"BUILDDIR={build}", "DEVICE_COMPILER=true",
-                   "MUSA_TRAP_HANDLER=Makefile", "MUSA_ARCH=mp_32"]
+            tool = build / "compiler"
+            tool.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+touch "$2"
+case "$2" in *.o) touch "${2%.o}.d" ;; esac
+""")
+            tool.chmod(0o755)
+            cmd = ["make", "USE_MUSA=1", f"BUILDDIR={build}", f"DEVICE_COMPILER={tool}",
+                   f"MUSA_DEVICE_LD={tool}", f"CXX={tool}", "MUSA_TEST_CXX_ISYSTEM=",
+                   "MUSA_RESOURCE_DIR=/tmp", "MUSA_TRAP_HANDLER=Makefile"]
 
             def make(*args):
                 return subprocess.run(cmd + list(args), cwd=ROOT / "test/kernel/musa",
                                       env={"PATH": os.environ["PATH"]}, check=True,
                                       capture_output=True, text=True, timeout=15).stdout
 
+            self.assertNotIn("device_atomic_traits", make("-n", "all"))
+            for arch in ("mp_31", "mp_32", "mp_31"):
+                args = ("device_api_traits_build", "MUSA_ARCH=" + arch)
+                rebuild = make(*args)
+                self.assertIn("--offload-arch=" + arch, rebuild)
+                self.assertIn("-plugin-opt=mcpu=" + arch, rebuild)
+                self.assertIn("--cuda-host-only", rebuild)
+                self.assertIn("-o " + str(artifacts[-1]), rebuild)
+                self.assertNotIn(str(tool), make(*args))
+            self.assertTrue(all(path.exists() for path in artifacts))
             make("clean")
             self.assertFalse([path for path in artifacts if path.exists()])
-            self.assertNotIn("device_atomic_traits", make("-n", "all"))
-            rebuild = make("-n", "device_api_traits_build")
-            self.assertIn("--offload-arch=mp_32", rebuild)
-            self.assertIn("device_atomic_traits.mu", rebuild)
+            self.assertFalse(list(build.rglob("*.config")))
 
     def test_native_mccl_logging_is_exported_and_can_be_overridden(self):
         environment = ROOT / ".github/scripts/set_env/mthreads.sh"
