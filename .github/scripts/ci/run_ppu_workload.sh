@@ -31,10 +31,11 @@ build_flagcx() {
 
 case "$workload" in
   torch-api)
-    command -v python3
-    flagcx_ci_run preflight python3 -c 'import torch; print("torch", torch.__version__, "devices", torch.cuda.device_count()); assert torch.cuda.device_count() >= 4'
+    export PYTHON_BIN=${PYTHON_BIN:-python3}
+    command -v "$PYTHON_BIN"
+    flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu
     build_flagcx
-    flagcx_ci_run torch-build python3 -m pip install 'setuptools_scm>=8'
+    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (
       # The build script is the repo root's; plugin/torch holds only the native
       # backend sources now, and the Python package lives in src/.
@@ -42,10 +43,9 @@ case "$workload" in
       export TORCH_DEVICE_BACKEND_AUTOLOAD=0
       export FLAGCX_ADAPTOR=ppu
       export USE_PPU=1
-      flagcx_ci_run torch-build python3 setup.py build_ext --inplace
+      flagcx_ci_run torch-build "$PYTHON_BIN" setup.py build_ext --inplace
     )
 
-    export PYTHON_BIN=python3
     # The package moved out of plugin/torch, so the tests import it from src/ the
     # same way the other backends' jobs do.
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -55,6 +55,9 @@ case "$workload" in
     export FLAGCX_MEM_ENABLE=1
     export FLAGCX_VMM_ENABLE=0
     export FLAGCX_P2P_TRANSPORT=accl
+    if [[ -z "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      flagcx_ci_run preflight "$PYTHON_BIN" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor ppu --extension --devices-already-checked
+    fi
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
       flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7

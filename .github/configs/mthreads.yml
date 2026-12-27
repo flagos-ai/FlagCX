@@ -70,3 +70,16 @@ ignore_test:
     name: vmm-net-data
     reason: MUSA advertises neither DMA-BUF nor VA registration for VMM allocations; ordinary NET and
       the VMM rejection contract are tested
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: mthreads-musa5.2.0
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0@sha256:4f3096e8c85e690ba02d953c81bb01ec0c0a7f26b5aeb541ff3762d3a32f3fbb
+    wheels:
+      - '2.9.1+musa5.2.0'
+    providers: 'torch_musa==2.9.1'
+  - runtime: mthreads-musa5.3.0
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.3.0:2.3.0@sha256:946def02f5e8647b075c37c653c62abf804a1ef5177507e7bceb54a4af674a25
+    wheels:
+      - '2.13.0.post1+musa20261110'
+    providers: 'torch_musa==2.13.0.post1+musa20261110'

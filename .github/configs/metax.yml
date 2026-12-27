@@ -75,3 +75,14 @@ ignore_test:
     modes:
     - homogeneous
     reason: MetaX AllReduce and ReduceScatter fail FP32 SUM data verification at 128 MiB; pending diagnosis
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: metax-maca3.8.1.3
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0@sha256:2c768266721660de3457d6cf7994f06e84e918b47cf72bfb4d0e85d53da87ee0
+    wheels:
+      - '2.10.0+metax3.8.1.0'
+  - runtime: metax-maca3.10.1.11
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.10.1.11:2.3.0@sha256:13a16ab4f943a3af906f8e287d5089d0bc9706b71907b145b6de04951fcb9dca
+    wheels:
+      - '2.13.0+metax3.10.1.3'

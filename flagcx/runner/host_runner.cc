@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstring>
 #include <exception>
+#include <new>
 
 // Host stages have no asynchronous completion handle. InProgress cannot
 // authorize a dependent copy or be polled through a device communicator.
@@ -127,18 +128,28 @@ struct hostGroupState {
   flagcxResult_t close();
 };
 
-static hostGroupState hostGroup;
+// An owner may still close its group from a Torch TLS destructor. The
+// outer close retires this state, never thread teardown. A lost owner keeps
+// its reservations pinned without lending them to another thread.
+static thread_local hostGroupState *hostGroup = nullptr;
 
 static bool hostSubmissionBlocked(flagcxComm_t comm) {
-  return hostGroup.closing || comm->hostCopyStream || comm->hostCopyEvent ||
-         comm->hostCopyUncertain;
+  if ((hostGroup && hostGroup->closing) || comm->hostCopyStream ||
+      comm->hostCopyEvent || comm->hostCopyUncertain)
+    return true;
+  if (!comm->hostPendingCopies)
+    return false;
+  // This also protects staging after transport close but before H2D drain.
+  return !hostGroup || std::find(hostGroup->participants.begin(),
+                                 hostGroup->participants.end(),
+                                 comm) == hostGroup->participants.end();
 }
 
 // The caller still owns the stream here. Grouped copies can retry the drain
 // in GroupEnd. For an ungrouped failure, retain only an event on that stream.
 static flagcxResult_t hostFinishCopy(flagcxComm_t comm, flagcxResult_t status) {
   auto drained = hostDrain(comm);
-  if (drained != flagcxSuccess && !hostGroup.depth) {
+  if (drained != flagcxSuccess && !hostGroup) {
     auto stream = comm->hostCopyStream;
     comm->hostCopyStream = nullptr;
     comm->hostCopyUncertain = true;
@@ -165,10 +176,10 @@ struct hostCopyReservation {
 
   flagcxResult_t reserve(flagcxComm_t comm, flagcxStream_t stream,
                          size_t bytes) {
-    if (!hostGroup.depth || !stream || !bytes)
+    if (!hostGroup || !stream || !bytes)
       return flagcxSuccess;
     try {
-      hostGroup.pin(comm);
+      hostGroup->pin(comm);
     } catch (const std::bad_alloc &) {
       return flagcxSystemError;
     }
@@ -178,7 +189,7 @@ struct hostCopyReservation {
 
   ~hostCopyReservation() {
     if (owner && !owner->hostCopyStream)
-      hostGroup.cancel(owner);
+      hostGroup->cancel(owner);
   }
 
 private:
@@ -198,28 +209,28 @@ static flagcxResult_t hostCopy(flagcxComm_t comm, flagcxStream_t stream,
 // returned error and stack unwinding must discard just this receive.
 struct hostReceiveReservation {
   explicit hostReceiveReservation(const hostReceive &item) {
-    if (!hostGroup.depth)
+    if (!hostGroup)
       return;
-    hostGroup.receives.push_back(item);
+    hostGroup->receives.push_back(item);
     try {
-      hostGroup.pin(item.comm);
+      hostGroup->pin(item.comm);
     } catch (...) {
-      hostGroup.receives.pop_back();
+      hostGroup->receives.pop_back();
       throw;
     }
   }
   hostReceiveReservation(const hostReceiveReservation &) = delete;
   hostReceiveReservation &operator=(const hostReceiveReservation &) = delete;
   void commit(void *staging) noexcept {
-    if (hostGroup.depth) {
-      hostGroup.receives.back().staging = staging;
+    if (hostGroup) {
+      hostGroup->receives.back().staging = staging;
       committed = true;
     }
   }
   ~hostReceiveReservation() {
-    if (hostGroup.depth && !committed) {
-      hostGroup.cancel(hostGroup.receives.back().comm);
-      hostGroup.receives.pop_back();
+    if (hostGroup && !committed) {
+      hostGroup->cancel(hostGroup->receives.back().comm);
+      hostGroup->receives.pop_back();
     }
   }
 
@@ -817,7 +828,7 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
 
   // step 3: memcpy h2d
   timers[TIMER_COLL_MEM_H2D] = clockNano();
-  if (hostGroup.depth == 0) {
+  if (!hostGroup) {
     HOST_CHECK(hostCopy(comm, stream, recvbuff, buffOut, size,
                         flagcxMemcpyHostToDevice));
   }
@@ -836,12 +847,20 @@ flagcxResult_t hostRunnerRecv(void *recvbuff, size_t count,
 }
 
 flagcxResult_t hostRunnerGroupStart() {
-  if (hostGroup.closing || hostGroup.depth == INT_MAX)
+  if (hostGroup && (hostGroup->closing || hostGroup->depth == INT_MAX))
     return flagcxInvalidUsage;
+  if (!hostGroup) {
+    hostGroup = new (std::nothrow) hostGroupState;
+    if (!hostGroup)
+      return flagcxSystemError;
+  }
   auto status = cclAdaptors[flagcxCCLAdaptorHost]->groupStart();
   if (status == flagcxSuccess) {
-    ++hostGroup.depth;
-    INFO(FLAGCX_COLL, "HostRunner GroupStart: depth %d", hostGroup.depth);
+    ++hostGroup->depth;
+    INFO(FLAGCX_COLL, "HostRunner GroupStart: depth %d", hostGroup->depth);
+  } else if (!hostGroup->depth) {
+    delete hostGroup;
+    hostGroup = nullptr;
   }
   return status;
 }
@@ -913,7 +932,17 @@ flagcxResult_t hostGroupState::close() {
   return flagcxSuccess;
 }
 
-flagcxResult_t hostRunnerGroupEnd() { return hostGroup.close(); }
+flagcxResult_t hostRunnerGroupEnd() {
+  if (!hostGroup)
+    return flagcxInvalidUsage;
+  auto status = hostGroup->close();
+  // A detached transport also consumes the boundary even on error.
+  if (!hostGroup->depth && !hostGroup->closing) {
+    delete hostGroup;
+    hostGroup = nullptr;
+  }
+  return status;
+}
 
 #undef HOST_CHECK
 

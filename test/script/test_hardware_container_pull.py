@@ -48,7 +48,7 @@ if sys.argv[1] == 'pull':
     errors = json.loads(os.environ['PULL_ERRORS'])
     if attempt < len(errors):
         print(errors[attempt], file=sys.stderr)
-        sys.exit(17)
+        sys.exit(int(os.environ.get('PULL_ERROR_STATUS', 17)))
 elif sys.argv[1:3] == ['container', 'run']:
     (root / 'workload-started').touch()
     if os.environ.get('WORKLOAD_SIGNAL'):
@@ -177,6 +177,30 @@ class HardwareContainerPullTest(unittest.TestCase):
         self.assertFalse(any(call[0] == "sleep" for call in calls))
         self.assertNotIn("retrying in", result.stderr)
         self.assertIn("workload budget exhausted", summary)
+
+    def test_release_pull_timeout_retries_even_with_only_progress_in_log(self):
+        env = {"FLAGCX_EXPECT_TORCH": "2.13.0", "PULL_ERROR_STATUS": "124"}
+        result, calls, logs, _ = self.run_container(
+            ["layer: Download complete"], workload="torch-api", environment_overrides=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(sum(call[:2] == ["docker", "pull"] for call in calls), 2)
+        result, _, logs, _ = self.run_container(
+            ["unauthorized"], workload="torch-api", environment_overrides=env)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(len(logs), 1)
+
+    def test_other_workloads_keep_existing_pull_policy(self):
+        result, calls, _, _ = self.run_container(
+            ["layer: Download complete"], environment_overrides={"PULL_ERROR_STATUS": "124"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(call[:2] == ["docker", "pull"] for call in calls), 2)
+
+    def test_expired_deadline_prevents_pull(self):
+        result, calls, _, _ = self.run_container(
+            workload="torch-api", workload_deadline=1)
+        self.assertEqual(result.returncode, 124)
+        self.assertFalse(any(call[:2] == ["docker", "pull"] for call in calls))
 
     def test_persistent_registry_outage_fails_without_starting_a_container(self):
         result, calls, logs, summary = self.run_container([REGISTRY_TIMEOUT] * 3)

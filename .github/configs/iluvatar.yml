@@ -57,3 +57,14 @@ unit_test_suites:
 
 # Platform exclusions; every entry must document its reason.
 ignore_test: {}
+
+# Vendor Torch API environments. Image digests pin the SDK used to build the plugin.
+torch_runtimes:
+  - runtime: iluvatar-corex4.5.0
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0@sha256:67bce53041d1b15bb083e9fa839733053e7dfbb8f37372516569f4a9c189a79a
+    wheels:
+      - '2.10.0+corex.4.5.0.20260804'
+  - runtime: iluvatar-corex5.0.1
+    image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0@sha256:752ae765466a71c66396f3826850678b53395d80d0348701cbe43b38f6d59de0
+    wheels:
+      - '2.13.0+corex.5.0.1'

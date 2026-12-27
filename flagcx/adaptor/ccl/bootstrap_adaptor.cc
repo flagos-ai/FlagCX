@@ -4,7 +4,7 @@
 #ifdef USE_BOOTSTRAP_ADAPTOR
 #include "host_staging.h"
 
-static hostStagingGroup stagingGroup;
+static thread_local hostStagingGroup stagingGroup;
 
 static flagcxResult_t bootstrapCleanupOwner(flagcxInnerComm_t comm) {
   if (!comm)
