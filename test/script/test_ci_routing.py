@@ -830,7 +830,9 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 if platform == "kunlunxin":
                     self.assertIn(
                         ".ci-logs/coverage-kunlunxin-gpu-torch.json",
-                        steps["Collect Python coverage report"]["run"],
+                        steps["Run torch-api-test (kunlunxin) in job container"]["env"][
+                            "FLAGCX_CI_COVERAGE_REPORT"
+                        ],
                     )
 
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
