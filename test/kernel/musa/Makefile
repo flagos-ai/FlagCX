@@ -19,7 +19,7 @@ MUSA_RESOURCE_DIR ?= $(shell $(DEVICE_COMPILER) -print-resource-dir)
 MUSA_TRAP_HANDLER ?= $(MUSA_RESOURCE_DIR)/lib/linux/trap_handler.o
 
 MUSA_KERNEL_FLAGS := $(DEVICE_COMPILE_FLAG) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
-KERNEL_NAMES := device_api device_ir $(if $(filter device_api_traits_%,$(MAKECMDGOALS)),device_atomic_traits)
+KERNEL_NAMES := device_api device_ir device_atomic_traits
 KERNEL_OBJECTS := $(addprefix $(OBJDIR)/,$(addsuffix .o,$(KERNEL_NAMES)))
 DEVICE_OBJECTS := $(addprefix $(OBJDIR)/,$(addsuffix .device.o,$(KERNEL_NAMES)))
 DEVICE_IMAGES := $(addprefix $(OBJDIR)/,$(addsuffix .mubin,$(KERNEL_NAMES)))
@@ -33,7 +33,7 @@ MUSA_KERNEL_FLAGS += $(MUSA_DEVICE_CXX_INCLUDES)
 .PHONY: all clean device_api.o device_ir.o dlink.o dlink_api.o dlink_ir.o \
 	gdr_visibility.o
 
-all: $(KERNEL_OBJECTS)
+all: device_api.o device_ir.o
 
 device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
@@ -76,7 +76,7 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.mu \
 clean:
 	$(RM) $(KERNEL_OBJECTS) $(DEVICE_OBJECTS) $(DEVICE_IMAGES) \
 		$(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d) \
-		$(OBJDIR)/gdr_visibility.o
+		$(OBJDIR)/gdr_visibility.o $(ATOMIC_PROBE)
 
 -include $(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d)
 

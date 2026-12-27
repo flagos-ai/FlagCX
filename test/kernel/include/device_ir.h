@@ -22,7 +22,7 @@
 
 // Check the selected backend in each device build without imposing these
 // combinations on future backends in the public API.
-#ifdef FLAGCX_DEVICE_COMPILE
+#if defined(FLAGCX_DEVICE_COMPILE) && FLAGCX_DEVICE_HAS_NET_TRANSPORT
 #include "device_api/comm_traits.h"
 namespace flagcxTestCompletion {
 using M = CompletionMechanism;

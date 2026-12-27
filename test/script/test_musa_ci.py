@@ -24,6 +24,31 @@ def copy_timeout_scripts(directory):
 
 
 class MusaCiTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_clean_removes_standalone_atomic_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            artifacts = [build / "obj" / ("device_atomic_traits." + suffix)
+                         for suffix in ("o", "device.o", "mubin", "d", "device.d")]
+            artifacts.append(build / "bin/test_device_api_traits")
+            for artifact in artifacts:
+                artifact.parent.mkdir(exist_ok=True)
+                artifact.touch()
+            cmd = ["make", "USE_MUSA=1", f"BUILDDIR={build}", "DEVICE_COMPILER=true",
+                   "MUSA_TRAP_HANDLER=Makefile", "MUSA_ARCH=mp_32"]
+
+            def make(*args):
+                return subprocess.run(cmd + list(args), cwd=ROOT / "test/kernel/musa",
+                                      env={"PATH": os.environ["PATH"]}, check=True,
+                                      capture_output=True, text=True, timeout=15).stdout
+
+            make("clean")
+            self.assertFalse([path for path in artifacts if path.exists()])
+            self.assertNotIn("device_atomic_traits", make("-n", "all"))
+            rebuild = make("-n", "device_api_traits_build")
+            self.assertIn("--offload-arch=mp_32", rebuild)
+            self.assertIn("device_atomic_traits.mu", rebuild)
+
     def test_native_mccl_logging_is_exported_and_can_be_overridden(self):
         environment = ROOT / ".github/scripts/set_env/mthreads.sh"
         for overrides, expected in (({}, ["INFO", "INIT,NET,ENV"]),

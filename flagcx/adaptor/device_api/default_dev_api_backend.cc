@@ -962,12 +962,16 @@ defaultDevApiCommCreate(flagcxComm_t comm,
             : (devComm->nInterPeers == 0 && devComm->signalIpcSlot >= 0);
   }
 
-  if (devComm->signalBuffer && !forceOneSidedNet) {
+  // A singleton INTER team reserves barrier slots but never sends signals.
+  const bool remoteBarrier =
+      reqs->interBarrierCount > 0 && devComm->nInterPeers > 0;
+  const bool needsSignalTransport = reqs->interSignalCount > 0 || remoteBarrier;
+  if (needsSignalTransport && !forceOneSidedNet) {
     FLAGCXCHECK(signalAtomicAgreement(comm, hostMappedSignals,
                                       &devComm->useP2pSignals));
   }
 
-  if (devComm->signalBuffer && !devComm->netUseGda &&
+  if (needsSignalTransport && !devComm->netUseGda &&
       (devComm->nInterPeers > 0 || !devComm->useP2pSignals ||
        forceOneSidedNet) &&
       !devComm->netSignalReady) {
@@ -1016,8 +1020,7 @@ defaultDevApiCommCreate(flagcxComm_t comm,
     WARN("defaultDevApiCommCreate: Net one-sided full mesh/FIFO is not ready");
     return flagcxNotSupported;
   }
-  if (reqs->interBarrierCount > 0 && !devComm->netUseGda &&
-      devComm->nInterPeers > 0 && !devComm->netOneSidedReady) {
+  if (remoteBarrier && !devComm->netUseGda && !devComm->netOneSidedReady) {
     WARN("defaultDevApiCommCreate: Inter barrier Proxy FIFO is not ready");
     return flagcxNotSupported;
   }

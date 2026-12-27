@@ -105,15 +105,16 @@ static int runDeviceApiTest(int argc, char *argv[],
   auto &stream = resources.stream;
   resources.check(devHandle->streamCreate(&stream));
 
-  // Create DevComm with signal/counter/barrier slots
-  // Per CTA: 12 signal variants; S23 uses 18 signal/counter slots.
+  // The IPC smoke build skips all cross-rank cases, including S16 and S20-S25.
   flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+#ifndef FLAGCX_TEST_NO_CROSS_RANK_COMM
   reqs.barrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interContextCount = signalOptions.contexts;
   reqs.interSignalCount = kFlagcxTestUnifiedCompletionCount;
   reqs.interCounterCount = kFlagcxTestUnifiedCompletionCount;
+#endif
 
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));

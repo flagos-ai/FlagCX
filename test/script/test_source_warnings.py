@@ -893,9 +893,14 @@ int main() {
     def test_signal_atomic_agreement_uses_physical_devices(self):
         api = ROOT / "flagcx/adaptor/device_api"
         source = (api / "default_dev_api_backend.cc").read_text()
+        create = function(source, "defaultDevApiCommCreate")
+        start = create.rindex("  if (sizeof(DefaultCompletionWord)", 0,
+                              create.index("signalAtomicAgreement("))
+        routing = create[start:create.index("  if (oneSidedRequested && forceOneSidedNet", start)]
         program = r"""
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 enum flagcxResult_t {flagcxSuccess, flagcxNotSupported, flagcxSystemError,
                      flagcxUnhandledDeviceError};
 #define FLAGCXCHECK(expr) do { auto rc = (expr); if (rc != flagcxSuccess) return rc; } while (0)
@@ -1019,6 +1024,38 @@ int main() {
   attribute = cudaSuccess;
   assert(agree(true, true) == flagcxUnhandledDeviceError);
   assert(pending == cudaErrorInvalidDevice && clears == 2);
+
+  // Two local ranks, IPC mapped, no native peer atomic support.
+  pending = cudaSuccess;
+  native = 0;
+  using DefaultCompletionWord = uint64_t;
+  struct Requests { int interBarrierCount, interSignalCount; } request{1, 0};
+  struct Device {
+    int signalIpcSlot, nInterPeers, useP2pSignals, netUseGda, netSignalReady;
+    void *signalDevPeerPtrsRaw;
+    void *signalBuffer;
+  } device{0, 0, 0, 0, 0, nullptr, &request};
+  auto route = [&](Comm *comm, int signals, bool forceOneSidedNet = false) {
+    const bool hostMappedSignals = false;
+    auto *devComm = &device;
+    auto *reqs = &request;
+    reqs->interSignalCount = signals;
+""" + routing + r"""
+    return flagcxSuccess;
+  };
+  votes = queries = gathers = 0;
+  assert(route(&comm, 0) == flagcxSuccess);
+  assert(!votes && !queries && !gathers);
+  assert(route(&comm, 1, true) == flagcxNotSupported && !queries);
+  assert(route(&comm, 1) == flagcxNotSupported && queries == 1);
+  device.netSignalReady = 1;
+  assert(route(&comm, 1) == flagcxSuccess && !device.useP2pSignals);
+  comm.nranks = 4;
+  device.nInterPeers = 1;
+  device.netSignalReady = 0;
+  assert(route(&comm, 0) == flagcxNotSupported);
+  device.netSignalReady = 1;
+  assert(route(&comm, 0) == flagcxSuccess);
 #endif
 }
 """

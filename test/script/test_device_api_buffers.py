@@ -133,6 +133,51 @@ int main() {
             with self.subTest(flags=flags):
                 self.compile_and_run(source, *flags)
 
+    def compile_ascend(self, source, *flags):
+        self.compile_and_run(source, "-DUSE_ASCEND_ADAPTOR", *flags,
+                             "-I" + str(ROOT / "test/kernel/include"),
+                             "-I" + str(ROOT / "flagcx/adaptor/include"),
+                             "-I" + str(ROOT / "flagcx/include"))
+
+    def test_ascend_ipc_kernel_declarations_without_net(self):
+        self.compile_ascend(r'''
+#include "device_utils.h"
+#define FLAGCX_DEVICE_COMPILE 1
+#include "device_ir.h"
+static_assert(!FLAGCX_DEVICE_HAS_NET_TRANSPORT, "expected IPC only");
+int main() {}
+''', "-DFLAGCX_COMM_TRAITS_DEFAULT")
+
+    def test_ascend_unified_intra_requirements(self):
+        host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
+        setup = host[host.index("  flagcxDevCommRequirements reqs ="):
+                     host.index("  auto &devComm = resources.devComm;")]
+        source = r'''
+#include <cassert>
+#include "device_ir.h"
+#include "flagcx_device_api.h"
+#include "flagcx_kernel_core.h"
+int main() {
+  struct { int contexts; } signalOptions{3};
+  (void)signalOptions;
+''' + setup + r'''
+#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
+  assert(!reqs.barrierCount && !reqs.intraBarrierCount && !reqs.interBarrierCount);
+  assert(!reqs.interSignalCount && !reqs.interCounterCount && !reqs.interForceEnable);
+#else
+  assert(reqs.barrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.intraBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.interBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.interContextCount == signalOptions.contexts);
+  assert(reqs.interSignalCount == kFlagcxTestUnifiedCompletionCount);
+  assert(reqs.interCounterCount == kFlagcxTestUnifiedCompletionCount);
+#endif
+}
+'''
+        for mode in ("FLAGCX_TEST_NO_CROSS_RANK_COMM", "FLAGCX_TEST_ALLOCATOR_SHMEM"):
+            with self.subTest(mode=mode):
+                self.compile_ascend(source, "-D" + mode)
+
     def test_ascend_shmem_s16_dispatches_world(self):
         host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
         cases = host[host.index("// S16:"):host.index("// S17:")]
