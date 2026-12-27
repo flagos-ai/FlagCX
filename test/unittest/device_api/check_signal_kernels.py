@@ -178,14 +178,8 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                '#define FLAGCX_IR_DRAIN_BARRIER(blockId, contextId) '
                '((void)(blockId), (void)(contextId))',
                'static unsigned get_block_idx() { return (unsigned)simCta; }',
-               '#define FLAGCX_SIMT_WIDTH 1',
-               'constexpr int CT=FLAGCX_COOP_THREAD, CW=FLAGCX_COOP_WARP, '
-               'CB=FLAGCX_COOP_BLOCK, TI=FLAGCX_TEAM_INTRA, '
-               'TN=FLAGCX_TEAM_INTER, TW=FLAGCX_TEAM_WORLD, '
-               'OAR=flagcxDeviceMemoryOrderAcqRel, '
-               'OACQ=flagcxDeviceMemoryOrderAcquire, '
-               'OREL=flagcxDeviceMemoryOrderRelease, '
-               'ORD=flagcxDeviceMemoryOrderRelaxed, SCO=0;']
+               *re.findall(r'^#define (?:OREL|OACQ|OAR|ORD|SCO|TI|TN|TW|CT|CW|CB) .+',
+                           source, re.M)]
     for name in ['FlagcxAscendIrSignalArgs', 'FlagcxAscendIrPutSignalArgs',
                  'FlagcxAscendIrPutValueRSigArgs', 'FlagcxAscendIrPutValueArgs']:
         bodies.append(re.search(r'struct ' + name + r'\s*\{[^}]+\};', source)[0])
@@ -314,6 +308,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
                     '-DUSE_ASCEND_ADAPTOR', '-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE',
                     '-I' + str(temporary),
                     '-I' + str(root / 'test/kernel/include'),
+                    '-I' + str(root / 'flagcx/adaptor/include'),
                     '-I' + str(Path(__file__).parent), str(model),
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=60)
@@ -361,7 +356,7 @@ def main():
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
     # Compare S21-S24 kernels within each implementation (loop or macro).
     # All other kernels and launcher signatures still share one reference.
-    loop_platforms = ('nvidia', 'ppu')
+    loop_platforms = ('nvidia', 'ppu', 'du', 'maca')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
                     for team in ['Intra', 'Inter'] for variant in put_variants}
     # The loop kernels delegate the protocol to these helpers. Compare the
@@ -376,6 +371,9 @@ def main():
                                  ('ppu', 'cu'), ('iluvatar', 'cu'),
                                  ('musa', 'mu'), ('maca', 'cu')]:
         source = (root / f'test/kernel/{platform}/device_ir.{extension}').read_text()
+        if platform in ('du', 'maca'):
+            source = source.replace('#include "device_ir_put.cuh"',
+                                    (root / 'test/kernel/include/device_ir_put.cuh').read_text())
         # A flush by an early CTA cannot cover a late CTA's future requests.
         for team in ['Intra', 'Inter']:
             for variant in ['Put', 'PutValue', 'Get']:
@@ -399,7 +397,7 @@ def main():
             if ir_reference.setdefault(key, normalized) != normalized:
                 raise ValueError(f'{platform}: protocol differs for {name}')
             bodies.append(body)
-        if uses_loops or platform == 'du':
+        if uses_loops or platform == 'musa':
             ir_models[platform] = [
                 re.sub(r'<<<.*?>>>', '', body, flags=re.S) for body in bodies]
     reference = []
@@ -448,6 +446,7 @@ def main():
             subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
                             '-I' + str(temporary),
                             '-I' + str(root / 'test/kernel/include'),
+                            '-I' + str(root / 'flagcx/adaptor/include'),
                             str(Path(__file__).with_name('signal_kernel_sim.cpp')),
                             '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=60)

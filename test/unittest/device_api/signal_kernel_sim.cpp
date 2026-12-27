@@ -2,6 +2,10 @@
 // Host protocol simulation of the actual test kernels extracted by
 // check_signal_kernels.py. This does not emulate GPU memory ordering or NICs.
 #include "device_signal_test_layout.h"
+
+// Load the layout before device_utils.h defines FLAGCX_DEVICE_INLINE_FUNC.
+// The simulator supplies its own host-side flagcxTestSignalDelay below.
+#include "device_api/atomic_traits.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -16,22 +20,18 @@ constexpr int ranks = 8, ctas = 4, words = 8;
 constexpr int slots = 1024, rowWords = 72 * words;
 thread_local int simRank, simCta;
 const char *stage = "legacy";
+#undef FLAGCX_BLOCK_IDX_X
+#undef FLAGCX_GRID_DIM_X
 #define FLAGCX_BLOCK_IDX_X simCta
-#define FLAGCX_THREAD_IDX_X 0
-#define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X ctas
-#define FLAGCX_IR_GLOBAL_PTR
 struct flagcxCoopThread {};
 struct flagcxCoopBlock {
   void sync() {}
 };
 struct flagcxTeamTagWorld {};
 struct flagcxTeamTagIntra {};
-using flagcxDevSignal_t = unsigned;
-using flagcxDevCounter_t = unsigned;
 using flagcxDataType_t = int;
 constexpr int flagcxFloat = 0;
-constexpr int flagcxDeviceMemoryOrderRelaxed = 0;
 struct flagcxDevNet_None {};
 struct flagcxDevNet_SignalInc {
   unsigned signal;

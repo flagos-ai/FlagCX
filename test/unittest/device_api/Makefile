@@ -135,11 +135,9 @@ UNIT_SRC :=
 ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
   UNIT_SRC += test_dev_comm_cleanup.cpp
 endif
-ifeq ($(DEVICE_API_BACKEND),default)
-  ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
-    UNIT_SRC += test_default_net_requirements.cpp
-    UNIT_CXXFLAGS += -DFLAGCX_TEST_DEFAULT_NO_NET
-  endif
+ifneq ($(TEST_DEFAULT_NO_NET_DEFINE),)
+  UNIT_SRC += test_default_net_requirements.cpp
+  UNIT_CXXFLAGS += $(TEST_DEFAULT_NO_NET_DEFINE)
 endif
 UNIT_TARGET := $(if $(UNIT_SRC),$(BINDIR)/test_dev_comm_cleanup)
 UNIT_OBJ := $(UNIT_SRC:%.cpp=$(OBJDIR)/%.o)
@@ -360,6 +358,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
 endif
 
 MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
+MPI_UNIFIED_TARGETS := $(filter $(BINDIR)/test_device_ir_unified_%,$(IR_TARGETS))
 
 .PHONY: all unit unit-build mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
         run-mpi-unified-intra run-mpi-unified-inter run
@@ -379,6 +378,10 @@ unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_L
 require-compile-kernel:
 	$(REQUIRE_COMPILE_KERNEL)
 
+# Split CI suites can avoid repeated device links while mpi builds both.
+.PHONY: mpi-api mpi-unified-ir
+mpi-api: require-compile-kernel $(filter-out $(MPI_UNIFIED_TARGETS),$(MPI_TARGETS))
+mpi-unified-ir: require-compile-kernel $(MPI_UNIFIED_TARGETS)
 mpi: require-compile-kernel $(MPI_TARGETS)
 
 $(ALL_DEVICE_TEST_TARGETS) $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) \

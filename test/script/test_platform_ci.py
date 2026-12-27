@@ -548,12 +548,18 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             self.assertIn("/du/build/obj/device_api.o", link_line)
             self.assertNotIn(".cpp", link_line)
 
-        for suite in ("device_api", "device_api_unified_ir"):
+        for suite, goal, expected in (
+            ("device_api", "mpi-api", {"test_device_api_intra", "test_device_api_inter",
+                                       "test_device_ir_intra", "test_device_ir_inter"}),
+            ("device_api_unified_ir", "mpi-unified-ir",
+             {"test_device_ir_unified_intra", "test_device_ir_unified_inter"}),
+        ):
             configured = subprocess.run(
                 [
                     "bash", "-c",
                     'source "$1"; flagcx_ci_configure_suite "$2"; '
-                    'flagcx_ci_build_suite_override "$2" ""; '
+                    'flagcx_ci_run() { echo "$@"; }; '
+                    'flagcx_ci_build_suite_override "$2" "$3" USE_DU=1; '
                     'build_handled=$FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED; '
                     'flagcx_ci_run_suite_override "$2" ""; '
                     'printf "%s %s %s %s %s %s %s" "$FLAGCX_CI_NODE_NP" '
@@ -561,7 +567,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                     '"$FLAGCX_IB_HCA" '
                     '"${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}" '
                     '"$build_handled" "$FLAGCX_CI_RUN_SUITE_OVERRIDE_HANDLED"',
-                    "bash", str(HYGON_ENV), suite,
+                    "bash", str(HYGON_ENV), suite, str(suite_dir),
                 ],
                 check=True,
                 capture_output=True,
@@ -569,7 +575,18 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             )
             self.assertIn("2 4 0,1,6,7 shca_0,shca_3", configured.stdout)
             self.assertIn("COMPILE_KERNEL=1", configured.stdout)
-            self.assertTrue(configured.stdout.endswith(" 0 0"))
+            self.assertTrue(configured.stdout.endswith(" 1 0"))
+            self.assertIn(f"build-tests make -C {suite_dir} ", configured.stdout)
+            self.assertIn(f" {goal} USE_DU=1", configured.stdout)
+            build = subprocess.run(
+                ["make", "-nB", "-C", str(suite_dir), goal,
+                 "USE_DU=1", "USE_SHCA=1", "COMPILE_KERNEL=1",
+                 "DEVICE_HOME=/opt/dtk", "CCL_HOME=/opt/dtk"],
+                check=True, capture_output=True, text=True)
+            links = [line.split(" -o ")[1].split()[0] for line in build.stdout.splitlines()
+                     if line.startswith("/opt/dtk/bin/hipcc ") and " -o " in line
+                     and "/bin/test_device_" in line]
+            self.assertCountEqual([Path(path).name for path in links], expected)
 
     def test_ppu_device_api_build_and_suite_configuration(self):
         suite_dir = REPO_ROOT / "test/unittest/device_api"

@@ -7,6 +7,23 @@
 #include <cstdlib>
 #include <mpi.h>
 
+#if defined(USE_METAX_ADAPTOR)
+#include <mcr/mc_runtime.h>
+
+inline void flagcxCheckMacaPutLaunch(int rank, const char *name, size_t bytes,
+                                     int variant) {
+  const mcError_t status = mcGetLastError();
+  if (status == mcSuccess)
+    return;
+  std::fprintf(stderr,
+               "[rank %d] %s launch failed: bytes=%zu variant=%d mcError=%d\n",
+               rank, name, bytes, variant, int(status));
+  // Other ranks may already be waiting in the kernel for this rank's signal.
+  MPI_Abort(MPI_COMM_WORLD, int(status));
+  std::_Exit(EXIT_FAILURE);
+}
+#endif
+
 static constexpr int flagcxTestLegacyCtas() {
 #if defined(USE_ASCEND_ADAPTOR)
   return 1;

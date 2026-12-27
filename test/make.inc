@@ -158,6 +158,14 @@ DEVICE_INCLUDE := $(addprefix -I,$(DEVICE_INCLUDE))
 CCL_INCLUDE    := -I$(CCL_INCLUDE)
 DEVICE_LINK    := -L$(DEVICE_LIB) -L$(DEVICE_HOME)/lib64/stubs $(DEVICE_LINK)
 
+# Keep host tests backend-aware even when they do not include a device SDK.
+TEST_DEFAULT_NO_NET_DEFINE :=
+ifeq ($(DEVICE_API_BACKEND),default)
+  ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
+    TEST_DEFAULT_NO_NET_DEFINE := -DFLAGCX_TEST_DEFAULT_NO_NET
+  endif
+endif
+
 # Command-line definitions supplement the validated platform flags. Accept
 # redundant selections once, but reject conflicting -D and -U (also split).
 override test_selection_flags := -DUSE_%_ADAPTOR -DFLAGCX_COMM_TRAITS_% \

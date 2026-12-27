@@ -168,6 +168,17 @@ flagcx_ci_build_suite_override() {
   shift 2 || true
   local -a args=("$@")
 
+  # Each HIP executable links the relocatable device code separately.
+  if [[ "$suite" == device_api || "$suite" == device_api_unified_ir ]]; then
+    local target=mpi-api
+    if [[ "$suite" == device_api_unified_ir ]]; then
+      target=mpi-unified-ir
+    fi
+    FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "$target" "${args[@]}"
+    return
+  fi
+
   if [[ "$suite" == "symmem" ]]; then
     FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1
     cmake -S "$PROJECT_ROOT/third-party/googletest" \

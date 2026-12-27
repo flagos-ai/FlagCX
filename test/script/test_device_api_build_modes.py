@@ -310,6 +310,24 @@ class DeviceApiBuildModesTest(unittest.TestCase):
                                  platform != "ENFLAME")
                 self.assertRegex(commands, r"GTEST_DEATH_TEST_STYLE=threadsafe .*/test_dev_comm_cleanup")
 
+    def test_symmem_signal_preflight_matches_backend(self):
+        for platform, backend, no_net in (
+                ("ASCEND", "default", True), ("ASCEND", "shmem", False),
+                ("KUNLUNXIN", "default", True), ("KUNLUNXIN", "shmem", False),
+                ("ENFLAME", "default", True), ("ENFLAME", "ccl", False),
+                ("NVIDIA", "default", False), ("DU", "default", False),
+                ("PPU", "default", False), ("MUSA", "default", False),
+                ("METAX", "default", False), ("ILUVATAR", "default", False)):
+            with self.subTest(platform=platform, backend=backend):
+                commands = subprocess.run(
+                    ["make", "-nB", "all", f"USE_{platform}=1",
+                     f"DEVICE_API_BACKEND={backend}"],
+                    cwd=ROOT / "test/unittest/symmem", check=True,
+                    capture_output=True, text=True).stdout
+                compile_cmd = next(line for line in commands.splitlines()
+                                   if "coll_sym_register.cpp -o" in line)
+                self.assertEqual("-DFLAGCX_TEST_DEFAULT_NO_NET" in compile_cmd, no_net)
+
     def test_host_conflicts_fail_before_any_build(self):
         for stage in ("PROJECT", "TEST"):
             with self.subTest(stage=stage):
@@ -435,9 +453,9 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
         self.executable(self.tools / "make", 'exec "$REAL_MAKE" "$@"\n')
         for directory in (self.root, suite_dir):
             (directory / "Makefile").write_text(
-                'all mpi kernel:\n'
+                'all mpi mpi-api mpi-unified-ir kernel:\n'
                 '\t@echo "$@ $(origin DEVICE_API_BACKEND) $(DEVICE_API_BACKEND) $(CI_KEEP)" >> "$(BUILD_MODE_LOG)"\n'
-                'mpi: kernel-build\n'
+                'mpi mpi-api mpi-unified-ir: kernel-build\n'
                 'kernel-build:\n'
                 '\t@$(MAKE) kernel\n')
         for runner in ("run_mpi_with_timeout.sh", "run_device_api_checked.py"):
@@ -466,7 +484,10 @@ flagcx_ci_configure_suite() {
                         MPI_LOG=str(mpi_log),
                         MAKEFLAGS=f"-s -- DEVICE_API_BACKEND={inherited} CI_KEEP=yes")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    targets = ["all", "kernel", "mpi"]
+                    goal = "mpi"
+                    if backend == "default":
+                        goal = "mpi-api" if suite == "device_api" else "mpi-unified-ir"
+                    targets = ["all", "kernel", goal]
                     self.assertCountEqual(self.log.read_text().splitlines(),
                                           [f"{target} command line {backend} yes"
                                            for target in targets])
