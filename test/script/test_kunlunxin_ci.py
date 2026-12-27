@@ -12,6 +12,11 @@ import unittest
 import yaml
 from unittest.mock import patch
 
+if __package__:
+    from .test_iluvatar_runner_ci import timeout_wrapper_unsupported
+else:
+    from test_iluvatar_runner_ci import timeout_wrapper_unsupported
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HANDLER = REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
 
@@ -574,6 +579,10 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             return result, log.read_text() if log.exists() else "", str(root)
 
     def test_host_perf_does_not_require_xtdk(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+
         result, calls, _ = self.run_workload("perf", sdk=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [line for line in calls.splitlines() if line.startswith("make ")]
