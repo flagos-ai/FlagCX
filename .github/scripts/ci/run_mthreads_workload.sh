@@ -73,7 +73,7 @@ case "$workload" in
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
     bash "$project_root/test/script/torch_api_test.sh"
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
-      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7 pytest-cov==7.1.0
       flagcx_ci_run torch-coverage bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"
     fi
     ;;

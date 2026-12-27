@@ -798,7 +798,9 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
-        for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar"):
+        for platform in (
+            "cuda", "hygon", "metax", "ppu", "iluvatar", "ascend", "kunlunxin"
+        ):
             with self.subTest(platform=platform):
                 job = workflow["jobs"][f"torch-api-test-{platform}"]
                 steps = {step.get("name"): step for step in job["steps"]}
@@ -820,6 +822,12 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
                 runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
                 self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)
+
+                if platform == "kunlunxin":
+                    self.assertIn(
+                        ".ci-logs/coverage-kunlunxin-gpu-torch.json",
+                        steps["Collect Python coverage report"]["run"],
+                    )
 
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)

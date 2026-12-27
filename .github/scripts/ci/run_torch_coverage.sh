@@ -12,11 +12,6 @@ export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
 # These tests measure Python API code and do not need the platform extension.
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 
-# The hardware images do not all ship pytest-cov. Install the same pinned
-# collector in each image, next to the coverage.py version installed by the
-# platform workload.
-"$python_bin" -m pip install --quiet pytest-cov==7.1.0
-
 status=0
 COVERAGE_FILE="${coverage_file}.torch" \
   FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \

@@ -179,7 +179,11 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
             )
 
     def test_hygon_uses_hip_libraries_when_torch_hip_exists(self):
-        with mock.patch("_build_config.os.path.exists", return_value=True):
+        torch_hip_library = "/opt/torch/lib/python/torch/lib/libtorch_hip.so"
+        with mock.patch(
+            "_build_config.os.path.exists",
+            side_effect=lambda path: path == torch_hip_library,
+        ):
             includes, libraries, libs = build_config.get_device_config(
                 build_config.ADAPTOR_MAP["du"]
             )
@@ -190,13 +194,30 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
         self.assertEqual(libs, ["cuda", "cudart", "c10_hip", "torch_hip"])
 
     def test_detection_checks_each_platform_command(self):
-        for command, expected in build_config._PLATFORM_COMMANDS:
+        expected_platforms = [
+            ("ixsmi", "iluvatar"), ("cnmon", "cambricon"),
+            ("mx-smi", "metax"), ("hy-smi", "du"),
+            ("xpu-smi", "klx"), ("mthreads-gmi", "musa"),
+            ("npu-smi", "ascend"), ("tsm_smi", "tsm"),
+            ("efsmi", "enflame"), ("rocm-smi", "amd"),
+            ("ppu-smi", "ppu"), ("nvidia-smi", "nvidia"),
+            ("pt-smi", "sunrise"),
+        ]
+        for command, expected in expected_platforms:
             with self.subTest(command=command):
                 def which(candidate, selected=command):
                     return "/usr/bin/tool" if candidate == selected else None
 
                 with mock.patch.object(build_config.shutil, "which", side_effect=which):
                     self.assertEqual(build_config._detect_platform(), expected)
+
+        available = {"hy-smi", "nvidia-smi"}
+        with mock.patch.object(
+            build_config.shutil,
+            "which",
+            side_effect=lambda command: "/usr/bin/tool" if command in available else None,
+        ):
+            self.assertEqual(build_config._detect_platform(), "du")
 
     def test_detect_adaptor_accepts_cli_and_deprecated_environment_names(self):
         original_argv = list(sys.argv)

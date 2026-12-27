@@ -65,7 +65,7 @@ case "$workload" in
     export PIP_BREAK_SYSTEM_PACKAGES=1
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
-      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install coverage==7.10.7
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install coverage==7.10.7 pytest-cov==7.1.0
     fi
     (
       cd "$project_root"

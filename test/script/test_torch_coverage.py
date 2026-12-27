@@ -12,7 +12,10 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-@unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage.py is required")
+@unittest.skipUnless(
+    importlib.util.find_spec("coverage") and importlib.util.find_spec("pytest_cov"),
+    "coverage.py and pytest-cov are required",
+)
 class TorchCoverageReportTest(unittest.TestCase):
     def run_fixture(self, root, *, fail=False, report_path=None, platform="cuda"):
         for relative in (
