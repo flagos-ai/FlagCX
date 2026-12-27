@@ -370,15 +370,26 @@ def test_alltoall():
     dist.all_to_all(list_y, list_x, group=FLAGCX_GROUP1)
     print(f"rank {MY_RANK} after all_to_all with FLAGCX_GROUP1: list_x = {list_x}, list_y = {list_y}")
 
-    # Perform all_to_all_single with FLAGCX_GROUP2
+    # Perform all_to_all_single with FLAGCX_GROUP1
     ## Without output_splits, input_splits
     for i in range(WORLD_SIZE):
         x[i] = MY_RANK
         y[i] = 0
     print(f"rank {MY_RANK} before all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+    trace = os.environ.get("FLAGCX_TORCH_TRACE_ALLTOALL") == "1"
+    if trace:
+        print(f"rank {MY_RANK} alltoall submit begin", flush=True)
     handle = dist.all_to_all_single(y, x, group=FLAGCX_GROUP1, async_op=True)
+    if trace:
+        print(f"rank {MY_RANK} alltoall submit end", flush=True)
     handle.wait()
-    print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
+    if trace:
+        # Tensor formatting can block. Keep the wait marker free of device reads.
+        print(f"rank {MY_RANK} alltoall wait end", flush=True)
+        print(f"rank {MY_RANK} alltoall input = {x}", flush=True)
+        print(f"rank {MY_RANK} alltoall result = {y}", flush=True)
+    else:
+        print(f"rank {MY_RANK} after all_to_all_single with FLAGCX_GROUP1 (no splits): x = {x}, y = {y}")
 
     ## With output_splits, input_splits
     input_splits = []

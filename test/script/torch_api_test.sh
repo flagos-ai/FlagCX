@@ -76,12 +76,19 @@ MODE_ENV=(
     -u FLAGCX_P2P_TRANSPORT
     -u FLAGCX_P2P_DISABLE
     -u FLAGCX_TORCH_SKIP_OPS
+    -u FLAGCX_TORCH_TRACE_ALLTOALL
 )
 
 HETERO_ENV=(
     "FLAGCX_CLUSTER_SPLIT_LIST=$HETERO_CLUSTER_SPLIT_LIST"
     "FLAGCX_MEM_ENABLE=$HETERO_MEM_ENABLE"
 )
+# Temporary diagnostics for the Iluvatar heterogeneous all_to_all_single hang.
+# FlagCX reads the debug mask at initialization, before the first collective.
+if [[ "${FLAGCX_ADAPTOR:-}" == iluvatar && "${FLAGCX_TORCH_BACKEND:-vendor}" == vendor ]]; then
+    HETERO_ENV+=(FLAGCX_TORCH_TRACE_ALLTOALL=1 FLAGCX_DEBUG=TRACE
+                 FLAGCX_DEBUG_SUBSYS=INIT,NET,COLL,P2P,PROXY)
+fi
 [[ -z "$HETERO_USE_HETERO_COMM" ]] || \
     HETERO_ENV+=("FLAGCX_USE_HETERO_COMM=$HETERO_USE_HETERO_COMM")
 [[ -z "$HETERO_VMM_ENABLE" ]] || \
