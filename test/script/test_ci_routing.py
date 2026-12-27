@@ -819,7 +819,10 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertIn("Collect Python coverage report", steps)
                 self.assertIn(report, steps["Collect Python coverage report"]["run"])
                 self.assertEqual(steps["Archive Python coverage report"]["with"]["path"], report)
-                workload = steps[f"Run torch-api-test ({platform}) in configured container"]
+                workload_suffix = (
+                    "in job container" if platform == "kunlunxin" else "in configured container"
+                )
+                workload = steps[f"Run torch-api-test ({platform}) {workload_suffix}"]
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
                 runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
                 self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)
