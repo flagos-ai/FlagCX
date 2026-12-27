@@ -654,14 +654,8 @@ defaultDevApiCommCreate(flagcxComm_t comm,
       reqs->interForceEnable || reqs->interBarrierCount > 0 ||
       ((hasRemoteNodes || forceOneSidedNet) && needsCompletionResources);
   bool attemptGda = false;
-  FLAGCXCHECK(
-      flagcxDevNetConfigure(comm, needsNet, forceOneSidedNet, &attemptGda));
-  if (reqs->interBarrierCount < 0 || reqs->interSignalCount < 0 ||
-      reqs->interCounterCount < 0 ||
-      uint64_t(reqs->interSignalCount) >
-          flagcxDeviceTriggerCompletionCapacity ||
-      uint64_t(reqs->interCounterCount) > flagcxDeviceTriggerCompletionCapacity)
-    return flagcxInvalidArgument;
+  FLAGCXCHECK(flagcxDevNetConfigure(comm, *reqs, devComm->contextCount,
+                                    needsNet, forceOneSidedNet, &attemptGda));
   devComm->interBarrierCount = reqs->interBarrierCount;
   const bool hostMappedSignals =
       flagcxParamSignalHostEnable() != 0 &&
@@ -966,18 +960,18 @@ defaultDevApiCommCreate(flagcxComm_t comm,
   const bool remoteBarrier =
       reqs->interBarrierCount > 0 && devComm->nInterPeers > 0;
   const bool needsSignalTransport = reqs->interSignalCount > 0 || remoteBarrier;
-  if (needsSignalTransport && !forceOneSidedNet) {
-    FLAGCXCHECK(signalAtomicAgreement(comm, hostMappedSignals,
-                                      &devComm->useP2pSignals));
-  }
-
-  if (needsSignalTransport && !devComm->netUseGda &&
-      (devComm->nInterPeers > 0 || !devComm->useP2pSignals ||
-       forceOneSidedNet) &&
-      !devComm->netSignalReady) {
-    WARN("defaultDevApiCommCreate: neither signal IPC nor Net fallback is "
-         "available");
-    return flagcxNotSupported;
+  if (needsSignalTransport && !devComm->netUseGda) {
+    if (!forceOneSidedNet) {
+      FLAGCXCHECK(signalAtomicAgreement(comm, hostMappedSignals,
+                                        &devComm->useP2pSignals));
+    }
+    if ((devComm->nInterPeers > 0 || !devComm->useP2pSignals ||
+         forceOneSidedNet) &&
+        !devComm->netSignalReady) {
+      WARN("defaultDevApiCommCreate: neither signal IPC nor Net fallback is "
+           "available");
+      return flagcxNotSupported;
+    }
   }
   if (oneSidedRequested && forceOneSidedNet && !devComm->netUseGda &&
       !devComm->netPutValueReady) {

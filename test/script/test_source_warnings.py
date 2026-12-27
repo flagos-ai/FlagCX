@@ -288,6 +288,7 @@ int main() {
         self.compile_run(r"""
 #include <cassert>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -298,6 +299,11 @@ enum flagcxResult_t {
 };
 struct Comm { int nranks, rank; void *bootstrap; };
 typedef Comm *flagcxComm_t;
+struct flagcxDevCommRequirements {
+  int intraBarrierCount, interBarrierCount, interSignalCount, interCounterCount;
+};
+constexpr unsigned flagcxDeviceTriggerCompletionCapacity = 1u << 24;
+int flagcxParamSignalHostEnable() { return 0; }
 struct Adaptor { const char *name; bool isGda; };
 static Adaptor devNetAdaptor = {"Mock GDA", false};
 static int mismatch, gathers;
@@ -322,6 +328,12 @@ flagcxResult_t bootstrapCollAllGather(void *, void *data, size_t bytes) {
     case 4: all[1].forceOneSidedNet ^= 1; break;
     case 5: all[1].valid = 0; break;
     case 6: all[1].binding[0] ^= 1; break;
+    case 7: all[1].interSignalCount = 1; break;
+    case 8: all[1].interBarrierCount = 2; break;
+    case 9: all[1].signalContexts++; break;
+    case 10: all[1].signalHostEnable ^= 1; break;
+    case 11: all[1].ipcBarriers ^= 1; break;
+    case 12: all[1].oneSided ^= 1; break;
   }
   return flagcxSuccess;
 }
@@ -343,31 +355,42 @@ int main() {
   unsetenv("FLAGCX_DEVNET_ENABLE");
   Comm comm = {1, 0, nullptr};
   bool enabled = false;
+  flagcxDevCommRequirements reqs{0, 1, 0, 0};
+  auto configure = [&](bool wantsNet, bool force) {
+    return flagcxDevNetConfigure(&comm, reqs, 2, wantsNet, force, &enabled);
+  };
   for (int binding = 0; binding != 2; ++binding) {
     devNetAdaptor.isGda = binding != 0;
     unsetenv("FLAGCX_GDA_ENABLE");
-    assert(flagcxDevNetConfigure(&comm, true, true, &enabled) == flagcxSuccess);
+    assert(configure(true, true) == flagcxSuccess);
     assert(enabled == (binding != 0) && gathers == 0);
     setenv("FLAGCX_GDA_ENABLE", "0", 1);
-    assert(flagcxDevNetConfigure(&comm, false, false, &enabled) == flagcxSuccess);
+    assert(configure(false, false) == flagcxSuccess);
     assert(!enabled);
-    assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxSuccess);
+    assert(configure(true, false) == flagcxSuccess);
     assert(!enabled);
     for (const char *text : {"-1", "2", "garbage", "1x", "999999999999999999999999"}) {
       setenv("FLAGCX_GDA_ENABLE", text, 1);
-      assert(flagcxDevNetConfigure(&comm, true, false, &enabled) == flagcxInvalidArgument);
+      assert(configure(true, false) == flagcxInvalidArgument);
     }
   }
   setenv("FLAGCX_GDA_ENABLE", "1", 1);
   comm.nranks = 2;
-  for (mismatch = 0; mismatch != 7; ++mismatch) {
+  for (mismatch = 0; mismatch != 13; ++mismatch) {
     flagcxResult_t expected = mismatch == 0 || mismatch == 2 || mismatch == 6
                                  ? flagcxSuccess : mismatch == 5
                                  ? flagcxInvalidArgument : flagcxInvalidUsage;
-    assert(flagcxDevNetConfigure(&comm, true, true, &enabled) == expected);
+    assert(configure(true, false) == expected);
     if (expected == flagcxSuccess) assert(enabled == (mismatch == 0));
   }
-  assert(gathers == 7);
+  assert(gathers == 13);
+  mismatch = 7;
+  reqs.interSignalCount = 2;
+  assert(configure(true, false) == flagcxInvalidUsage);
+  reqs.interSignalCount = -1;
+  assert(configure(true, false) == flagcxInvalidArgument);
+  reqs.interSignalCount = 1;
+  assert(configure(true, false) == flagcxSuccess);
 }
 """)
 
@@ -1046,6 +1069,12 @@ int main() {
   votes = queries = gathers = 0;
   assert(route(&comm, 0) == flagcxSuccess);
   assert(!votes && !queries && !gathers);
+  device.netUseGda = 1;
+  pciStatus = flagcxSystemError;
+  assert(route(&comm, 1) == flagcxSuccess && !votes && !queries && !gathers);
+  device.netUseGda = 0;
+  assert(route(&comm, 1) == flagcxSystemError);
+  pciStatus = flagcxSuccess;
   assert(route(&comm, 1, true) == flagcxNotSupported && !queries);
   assert(route(&comm, 1) == flagcxNotSupported && queries == 1);
   device.netSignalReady = 1;
