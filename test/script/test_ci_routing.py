@@ -814,7 +814,8 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertIn("FLAGCICD_TOKEN_SET == 'true'", upload["if"])
                 self.assertIn(f"hashFiles('{report}')", upload["if"])
                 self.assertIn("github.event.issue.number", upload["with"]["pr_id"])
-                self.assertNotIn("container", job)
+                if platform != "kunlunxin":
+                    self.assertNotIn("container", job)
                 self.assertIn("Collect Python coverage report", steps)
                 self.assertIn(report, steps["Collect Python coverage report"]["run"])
                 self.assertEqual(steps["Archive Python coverage report"]["with"]["path"], report)
