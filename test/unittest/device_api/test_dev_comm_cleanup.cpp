@@ -650,6 +650,47 @@ TEST_F(DefaultDevCommCleanupTest, PartialCreateFailureReleasesOwnedBuffers) {
   EXPECT_EQ(heteroComm.devCommHandle, nullptr);
 }
 
+#ifndef FLAGCX_TEST_DEFAULT_NO_NET
+TEST_F(DefaultDevCommCleanupTest, CounterFailureRollsBackAndAllowsRetry) {
+  testDeviceAdaptor.deviceMalloc = injectDeviceMallocFailure;
+  testDeviceAdaptor.deviceMemset = injectDeviceMemsetFailure;
+  testDeviceAdaptor.hostGetDevicePointer = [](void **device, void *host) {
+    *device = host;
+    return flagcxSuccess;
+  };
+  flagcxComm comm = {};
+  comm.nranks = comm.localRanks = 1; // No bootstrap or proxy.
+  comm.commType = flagcxCommunicatorHybrid;
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  reqs.interCounterCount = 2;
+  // Allocation order: epoch, proxy counter, device counter. Only the
+  // epoch and device counter are cleared through deviceMemset.
+  for (int fault = 0; fault < 3; ++fault) {
+    SCOPED_TRACE(fault);
+    deviceMallocCallCount = deviceMemsetCallCount = 0;
+    failDeviceMallocCall = fault < 2 ? 2 + fault : -1;
+    failDeviceMemsetCall = fault == 2 ? 2 : -1;
+    auto dc = reinterpret_cast<flagcxDevComm_t>(0x1);
+    ASSERT_EQ(flagcxDevCommCreate(&comm, &reqs, &dc), flagcxSystemError);
+    EXPECT_EQ(deviceMallocCallCount, fault == 0 ? 2 : 3);
+    EXPECT_EQ(deviceMemsetCallCount, fault == 2 ? 2 : 1);
+    EXPECT_EQ(dc, nullptr);
+    EXPECT_EQ(comm.devCommCount, 0);
+    EXPECT_EQ(comm.activeDevComms, nullptr);
+    EXPECT_EQ(comm.pendingDevCommCleanup, nullptr);
+    EXPECT_EQ(deviceFreedPtrs, allocatedPtrs);
+  }
+  failDeviceMallocCall = failDeviceMemsetCall = -1;
+  flagcxDevComm_t dc = nullptr;
+  ASSERT_EQ(flagcxDevCommCreate(&comm, &reqs, &dc), flagcxSuccess);
+  ASSERT_NE(dc, nullptr);
+  EXPECT_NE(dc->completionCounterBuffer, nullptr);
+  EXPECT_NE(dc->completionCounterBuffer, dc->counterBuffer);
+  EXPECT_EQ(flagcxDevCommDestroy(&comm, dc), flagcxSuccess);
+  EXPECT_EQ(deviceFreedPtrs, allocatedPtrs);
+}
+#endif
+
 TEST_F(DefaultDevCommCleanupTest, UnpublishesHandleBeforeBackendDestroy) {
   auto *devComm = static_cast<flagcxDevComm_t>(
       calloc(1, sizeof(struct flagcxDevCommInternal)));

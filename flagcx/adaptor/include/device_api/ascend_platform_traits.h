@@ -609,8 +609,11 @@ struct PlatformTraits<AscendPlatform> {
   // ==============================================================
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr, flagcxDeviceMemoryOrder_t) {
-      (void)Scope;
+    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
+                                            flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Load, order))
+        return T{};
 #if defined(__CCE_IS_AICORE__)
       return CceAtomic::load(ptr);
 #else
@@ -618,9 +621,11 @@ struct PlatformTraits<AscendPlatform> {
 #endif
     }
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC void store(T *ptr, const T &val,
-                                                flagcxDeviceMemoryOrder_t) {
-      (void)Scope;
+    static FLAGCX_DEVICE_INLINE_FUNC void
+    store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Store, order))
+        return;
 #if defined(__CCE_IS_AICORE__)
       CceAtomic::store(ptr, val);
 #else

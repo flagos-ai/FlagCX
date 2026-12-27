@@ -59,7 +59,7 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 		$(ADAPTOR_DEFINE)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
 
-$(BINDIR)/test_device_api_traits: device_api_traits.cu $(PPU_TRAITS_HEADERS)
+$(BINDIR)/test_device_api_traits: device_api_traits.cu ../include/device_atomic_probe.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(BINDIR)
 	@printf '\n' > $@.config
 	@$(DEVICE_COMPILER) -x hg -std=c++17 $(DEVICE_COMPILER_GENCODE) -o $@ $< \

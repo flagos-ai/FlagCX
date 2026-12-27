@@ -2,9 +2,6 @@
 // bodies. It deliberately has no grid barrier and no implicit reset
 // synchronization.
 constexpr int kCompletionBits = 64;
-using flagcxDevContext_t = int;
-using flagcxDevCoopKind_t = int;
-using flagcxDevTeamKind_t = int;
 using flagcxStream_t = void *;
 // XPU descriptor copies and CTA identifiers, without emulating its SDK.
 int core_id() { return 0; }
@@ -18,15 +15,6 @@ struct IrPrimaryTeam {
 #define FLAGCX_IR_PROLOGUE(ptr)                                                \
   flagcxDevComm comm = *(ptr);                                                 \
   const int contextId = simCta % comm.getContextCount()
-constexpr int FLAGCX_COOP_THREAD = 0, FLAGCX_COOP_WARP = 1,
-              FLAGCX_COOP_BLOCK = 2;
-constexpr int FLAGCX_TEAM_WORLD = 0, FLAGCX_TEAM_INTRA = 1,
-              FLAGCX_TEAM_INTER = 2;
-constexpr int flagcxDeviceMemoryOrderAcquire = 1,
-              flagcxDeviceMemoryOrderRelease = 2;
-constexpr int flagcxDeviceMemoryOrderAcqRel = 3,
-              flagcxDeviceMemoryOrderSeqCst = 4;
-constexpr int flagcxDeviceScopeSystem = 0;
 constexpr int FLAGCX_UNIFIED_IR_SIGNAL_INC = 0,
               FLAGCX_UNIFIED_IR_SIGNAL_ADD = 1;
 constexpr int FLAGCX_UNIFIED_IR_PUT_LCTR_INC = 0;
@@ -62,18 +50,24 @@ void flagcxDevResetSignal(const void *, int ctx, unsigned sig) {
 void flagcxDevResetCounter(const void *, int ctx, unsigned ctr) {
   contextNet(ctx).resetCounter(ctr);
 }
-uint64_t flagcxDevReadSignal(const void *, unsigned sig, int, int ctx, int) {
+uint64_t flagcxDevReadSignal(const void *, unsigned sig, int, int ctx,
+                             int order) {
+  assert(flagcxAtomic::validOrder(AtomicOp::Load, order));
   return contextNet(ctx).readSignal(sig);
 }
-uint64_t flagcxDevReadCounter(const void *, unsigned ctr, int, int ctx, int) {
+uint64_t flagcxDevReadCounter(const void *, unsigned ctr, int, int ctx,
+                              int order) {
+  assert(flagcxAtomic::validOrder(AtomicOp::Load, order));
   return contextNet(ctx).readCounter(ctr);
 }
 void flagcxDevWaitSignal(const void *, unsigned sig, uint64_t target, int,
-                         int ctx, int, int) {
+                         int ctx, int, int order) {
+  assert(flagcxAtomic::validOrder(AtomicOp::Load, order));
   contextNet(ctx).waitSignal(flagcxCoopBlock{}, sig, target);
 }
 void flagcxDevWaitCounter(const void *, unsigned ctr, uint64_t target, int,
-                          int ctx, int, int) {
+                          int ctx, int, int order) {
+  assert(flagcxAtomic::validOrder(AtomicOp::Load, order));
   contextNet(ctx).waitCounter(flagcxCoopBlock{}, ctr, target);
 }
 void flagcxDevSignalInc(const void *, int team, int peer, unsigned sig, int ctx,

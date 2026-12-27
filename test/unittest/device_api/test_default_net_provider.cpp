@@ -217,7 +217,9 @@ int main() {
   proxyComm.signalCount = 1;
   proxyComm.counterCount = 1;
   proxyComm.signalBuffer = &signal;
+  uint64_t directCounter = 0;
   proxyComm.counterBuffer = &counter;
+  proxyComm.directCounterBuffer = &directCounter;
   proxyComm.fifoBuffers[0] = &fifo;
   assert(DeviceAPI::Net(proxyComm, 0).isValid());
   DeviceAPI::Team world{2, 0, 1};

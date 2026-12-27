@@ -46,8 +46,8 @@ device_ir.o: $(OBJDIR)/device_ir.o
 
 # The probe has its own host entry point. Keep it out of the MPI test objects.
 ifneq ($(filter device_api_traits% %/test_device_api_traits,$(MAKECMDGOALS)),)
-ifneq ($(DEVICE_API_BACKEND),default)
-$(error Ascend traits tests require DEVICE_API_BACKEND=default)
+ifneq ($(DEVICE_API_BACKEND),shmem)
+$(error Ascend traits tests require DEVICE_API_BACKEND=shmem)
 endif
 endif
 

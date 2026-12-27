@@ -191,9 +191,13 @@ def generate_event_contracts(output):
         macro = "HGGCCHECK" if header == "ppu" else "DEVCHECK"
         if header == "ppu":
             text += "static flagcxResult_t hggcResultToFlagcx(int r) { return r == 0 ? flagcxSuccess : r == 70 ? flagcxInProgress : flagcxUnhandledDeviceError; }\n"
+        if header == "iluvatar":
+            text += "#define WARN(...) ((void)0)\n"
         text += error_macro(header, macro) + "\n"
         for operation in ("Create", "Destroy"):
             text += production_function(source, adaptor + "AdaptorEvent" + operation) + "\n"
+        if header == "iluvatar":
+            text += "#undef WARN\n"
         text += f"#undef {macro}\n}} // namespace {namespace}\n"
         expected = "flagcxInProgress" if header == "ppu" else "flagcxUnhandledDeviceError"
         cases.append(f'''  {{"{adaptor}", {7 if default else 0}, {11 if default else 0}, {expected},
@@ -370,23 +374,13 @@ class DeviceSelectionTest(unittest.TestCase):
     def compile_selection(self, platform, adaptor, header, mocks, checks):
         # Compile the production function and error macro, with SDK calls mocked.
         production = (ROOT / f"flagcx/adaptor/device/{platform}_adaptor.cc").read_text()
-        start = production.index(f"flagcxResult_t {adaptor}AdaptorSetDevice(int dev)")
-        opening = production.index("{", start)
-        depth = 1
-        end = opening + 1
-        while depth:
-            depth += (production[end] == "{") - (production[end] == "}")
-            end += 1
-        lines = (INCLUDE / f"{header}_adaptor.h").read_text().splitlines()
-        first = next(i for i, line in enumerate(lines)
-                     if line.startswith("#define DEVCHECK(func)"))
-        last = first
-        while lines[last].endswith("\\"):
-            last += 1
         source = '#include <cassert>\n#include "flagcx.h"\n'
         source += '#define WARN(...) ((void)0)\n'
-        source += mocks + "\n" + "\n".join(lines[first:last + 1]) + "\n"
-        source += production[start:end] + "\nint main() {\n" + checks + "\n}\n"
+        source += mocks + "\n" + error_macro(header, "DEVCHECK") + "\n"
+        source += production_function(production, adaptor + "AdaptorSetDevice")
+        self.compile_and_run(source + "\nint main() {\n" + checks + "\n}\n")
+
+    def compile_and_run(self, source):
         with tempfile.TemporaryDirectory() as folder:
             cpp = Path(folder) / "selection.cc"
             binary = Path(folder) / "selection"
@@ -397,6 +391,96 @@ class DeviceSelectionTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             result = subprocess.run([str(binary)], text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_iluvatar_runtime_diagnostics_and_stream_rollback(self):
+        production = (ROOT / "flagcx/adaptor/device/ixcuda_adaptor.cc").read_text()
+        source = r"""
+#include "flagcx.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+struct flagcxStream { int base; };
+namespace ix {
+enum cudaError_t { cudaSuccess = 0, createFailed = 99, incompatible = 803 };
+constexpr unsigned cudaStreamNonBlocking = 1;
+static cudaError_t status = cudaSuccess;
+static int enumerations, creates, destroys, allocations, frees, warnings, lookups;
+static bool failAlloc;
+static char message[512];
+#define WARN(...) do { ++warnings; std::snprintf(message, sizeof(message), __VA_ARGS__); } while (0)
+static const char *cudaGetErrorString(cudaError_t err) {
+  ++lookups;
+  assert(err == status && err != cudaSuccess);
+  return err == incompatible ? "incompatible driver" : "stream creation failed";
+}
+static cudaError_t cudaGetDeviceCount(int *count) {
+  ++enumerations;
+  if (status == cudaSuccess) *count = 2;
+  return status;
+}
+static flagcxResult_t flagcxCalloc(flagcxStream_t *out, size_t count) {
+  assert(count == 1);
+  if (failAlloc) return flagcxSystemError;
+  ++allocations;
+  *out = new flagcxStream{};
+  return flagcxSuccess;
+}
+static void free(flagcxStream_t stream) {
+  ++frees;
+  delete stream;
+}
+static cudaError_t cudaStreamCreateWithFlags(int *stream, unsigned flags) {
+  ++creates;
+  assert(flags == cudaStreamNonBlocking);
+  *stream = status == cudaSuccess ? 42 : -1;
+  return status;
+}
+static cudaError_t cudaStreamDestroy(int stream) {
+  ++destroys;
+  assert(stream == 42);
+  return cudaSuccess;
+}
+"""
+        source += error_macro("iluvatar", "DEVCHECK") + "\n"
+        for operation in ("GetDeviceCount", "StreamCreate", "StreamDestroy"):
+            source += production_function(production, "ixcudaAdaptor" + operation) + "\n"
+        self.compile_and_run(source + r"""
+} // namespace ix
+int main() {
+  using namespace ix;
+  int count = 0;
+  assert(ixcudaAdaptorGetDeviceCount(&count) == flagcxSuccess);
+  assert(count == 2 && enumerations == 1 && warnings == 0 && lookups == 0);
+  status = incompatible;
+  assert(ixcudaAdaptorGetDeviceCount(&count) == flagcxUnhandledDeviceError);
+  assert(enumerations == 2 && warnings == 1 && lookups == 1);
+  assert(std::strstr(message, "cudaGetDeviceCount") && std::strstr(message, "error=803"));
+  assert(std::strstr(message, "incompatible driver"));
+
+  flagcxStream sentinel{};
+  flagcxStream_t stream = &sentinel;
+  assert(ixcudaAdaptorStreamCreate(nullptr) == flagcxInvalidArgument);
+  failAlloc = true;
+  assert(ixcudaAdaptorStreamCreate(&stream) == flagcxSystemError);
+  assert(!stream && allocations == 0 && creates == 0 && warnings == 1);
+  failAlloc = false;
+  status = createFailed;
+  stream = &sentinel;
+  assert(ixcudaAdaptorStreamCreate(&stream) == flagcxUnhandledDeviceError);
+  assert(!stream && allocations == 1 && frees == 1 && creates == 1 && destroys == 0);
+  assert(warnings == 2 && lookups == 2);
+  assert(std::strstr(message, "cudaStreamCreateWithFlags") && std::strstr(message, "error=99"));
+  assert(std::strstr(message, "stream creation failed"));
+
+  status = cudaSuccess;
+  assert(ixcudaAdaptorStreamCreate(&stream) == flagcxSuccess);
+  assert(stream && stream->base == 42 && creates == 2 && frees == 1);
+  assert(ixcudaAdaptorStreamDestroy(stream) == flagcxSuccess);
+  assert(destroys == 1 && allocations == 2 && frees == 2);
+  assert(warnings == 2 && lookups == 2);
+}
+""")
 
     def test_native_device_selection(self):
         # PPU's existing contract below tests its native error conversion too.

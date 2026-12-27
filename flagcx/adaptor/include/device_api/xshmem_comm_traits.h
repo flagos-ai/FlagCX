@@ -352,12 +352,6 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC bool isOneSidedTransportReady() const {
       return true;
     }
-    // A "direct" counter update is a read-modify-write on a global-memory word,
-    // which P800 cannot do atomically. Counter increments must go through the
-    // Net local-action path, where the word has exactly one writer.
-    FLAGCX_DEVICE_INLINE_FUNC bool supportsDirectCounterAccess() const {
-      return false;
-    }
 
     template <typename DI>
     static FLAGCX_HOST_DEVICE_INLINE_FUNC void
@@ -415,6 +409,9 @@ struct CommTraits<XshmemBackend> {
 
   // ---- Net ----
   struct Net {
+    using Completion = PutCompletion<CompletionMechanism::SingleWriter,
+                                     CompletionMechanism::SingleWriter>;
+    friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;
     flagcxDevNetResourceSharingMode_t _sharingMode;
@@ -494,8 +491,7 @@ struct CommTraits<XshmemBackend> {
       // A full block must drain stores from every participating core.
       flagcxXshmemDevice::quietForCoop(coop, pe);
       if (coop.threadRank() == 0) {
-        this->remoteActionImpl(pe, ra);
-        this->localActionImpl(la);
+        applyPutActions(*this, pe, ra, la);
       }
       coop.sync();
     }
@@ -601,7 +597,7 @@ struct CommTraits<XshmemBackend> {
       coop.sync();
       flagcxXshmemDevice::quietForCoop(coop, pe);
       if (coop.threadRank() == 0) {
-        this->remoteActionImpl(pe, ra);
+        this->publishSignal(pe, ra);
       }
       coop.sync();
     }
@@ -619,7 +615,7 @@ struct CommTraits<XshmemBackend> {
         return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
-        this->remoteActionImpl(pe, ra);
+        this->publishSignal(pe, ra);
       }
       coop.sync();
     }
@@ -984,8 +980,7 @@ struct CommTraits<XshmemBackend> {
       // whole block is here, so the cluster-scoped drain is the right one.
       flagcxXshmemDevice::quietCluster(pe);
       if (FLAGCX_THREAD_IDX_X == 0) {
-        this->remoteActionImpl(pe, ra);
-        this->localActionImpl(la);
+        applyPutActions(*this, pe, ra, la);
       }
     }
 
@@ -993,19 +988,19 @@ struct CommTraits<XshmemBackend> {
     // P800 has no C2C atomic, so an increment is published as a SET of this
     // PE's private slot inside the peer (see xshmem_state_layout.h).
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int pe, flagcxDevNet_SignalInc action) const {
+    publishSignal(int pe, flagcxDevNet_SignalInc action) const {
       this->sendSignalTicket(pe, action.signal, (uint64_t)1);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int pe, flagcxDevNet_SignalAdd action) const {
+    publishSignal(int pe, flagcxDevNet_SignalAdd action) const {
       this->sendSignalTicket(pe, action.signal, action.value);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
-    remoteActionImpl(int pe, flagcxDevNet_CounterInc action) const {
+    publishSignal(int pe, flagcxDevNet_CounterInc action) const {
       this->sendCounterTicket(pe, action.counter, (uint64_t)1);
     }
     template <typename Action>
-    FLAGCX_DEVICE_INLINE_FUNC void remoteActionImpl(int, Action) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, Action) const {}
 
     // Local actions are published only after the put has completed locally.
     // They land in a slot no remote PE writes, so this PE is the sole writer.
@@ -1017,9 +1012,9 @@ struct CommTraits<XshmemBackend> {
     localActionImpl(flagcxDevNet_SignalAdd action) const {
       this->bumpLocal(this->getSignalLocalPtr(action.signal), action.value);
     }
-    FLAGCX_DEVICE_INLINE_FUNC void
-    localActionImpl(flagcxDevNet_CounterInc action) const {
-      this->bumpLocal(this->getCounterLocalPtr(action.counter), (uint64_t)1);
+    FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t id,
+                                                   uint64_t delta) const {
+      this->bumpLocal(this->getCounterLocalPtr(id), delta);
     }
     template <typename Action>
     FLAGCX_DEVICE_INLINE_FUNC void localActionImpl(Action) const {}

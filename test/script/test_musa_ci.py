@@ -24,6 +24,44 @@ def copy_timeout_scripts(directory):
 
 
 class MusaCiTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("make"), "GNU make is required")
+    def test_clean_removes_standalone_atomic_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            artifacts = [build / "obj" / ("device_atomic_traits." + suffix)
+                         for suffix in ("o", "device.o", "mubin", "d", "device.d")]
+            artifacts.append(build / "bin/test_device_api_traits")
+            tool = build / "compiler"
+            tool.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+touch "$2"
+case "$2" in *.o) touch "${2%.o}.d" ;; esac
+""")
+            tool.chmod(0o755)
+            cmd = ["make", "USE_MUSA=1", f"BUILDDIR={build}", f"DEVICE_COMPILER={tool}",
+                   f"MUSA_DEVICE_LD={tool}", f"CXX={tool}", "MUSA_TEST_CXX_ISYSTEM=",
+                   "MUSA_RESOURCE_DIR=/tmp", "MUSA_TRAP_HANDLER=Makefile"]
+
+            def make(*args):
+                return subprocess.run(cmd + list(args), cwd=ROOT / "test/kernel/musa",
+                                      env={"PATH": os.environ["PATH"]}, check=True,
+                                      capture_output=True, text=True, timeout=15).stdout
+
+            self.assertNotIn("device_atomic_traits", make("-n", "all"))
+            for arch in ("mp_31", "mp_32", "mp_31"):
+                args = ("device_api_traits_build", "MUSA_ARCH=" + arch)
+                rebuild = make(*args)
+                self.assertIn("--offload-arch=" + arch, rebuild)
+                self.assertIn("-plugin-opt=mcpu=" + arch, rebuild)
+                self.assertIn("--cuda-host-only", rebuild)
+                self.assertIn("-o " + str(artifacts[-1]), rebuild)
+                self.assertNotIn(str(tool), make(*args))
+            self.assertTrue(all(path.exists() for path in artifacts))
+            make("clean")
+            self.assertFalse([path for path in artifacts if path.exists()])
+            self.assertFalse(list(build.rglob("*.config")))
+
     def test_native_mccl_logging_is_exported_and_can_be_overridden(self):
         environment = ROOT / ".github/scripts/set_env/mthreads.sh"
         for overrides, expected in (({}, ["INFO", "INIT,NET,ENV"]),
@@ -227,7 +265,8 @@ sys.exit(29)
         self.assertIn("--runtime=mthreads", config["docker_args"])
         self.assertEqual(json.loads(config["unit_test_suites"]),
                          ["adaptor", "core", "device_api", "device_api_host",
-                          "device_api_unified_ir", "p2p", "rma", "runner", "service", "symmem"])
+                          "device_api_unified_ir", "device_api_traits", "p2p",
+                          "rma", "runner", "service", "symmem"])
         unit_jobs = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())["jobs"]
         self.assertEqual(unit_jobs["unit_test"]["if"],
                          "inputs.platform != 'enflame' && inputs.platform != 'kunlunxin'")
@@ -365,14 +404,17 @@ with open(os.environ["MUSA_DOCKER_CAPTURE"], "a") as out:
             self.assertEqual(result.returncode == 0, expected, result.stderr)
 
     def test_environment_enables_native_kernel_only_for_kernel_suites(self):
-        for suite in ("perf", "runner", "device_api", "device_api_host", "device_api_unified_ir", "perf-test-experimental"):
+        kernel_suites = ("device_api", "device_api_unified_ir", "device_api_traits",
+                         "perf-test-experimental")
+        for suite in ("perf", "runner", "device_api_host", *kernel_suites):
             result = subprocess.run(
                 ["bash", "-c", 'set -eu; source "$1"; flagcx_ci_configure_suite "$2"; printf "%s\\n" "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"',
                  "bash", str(ROOT / ".github/scripts/set_env/mthreads.sh"), suite],
                 capture_output=True, text=True, check=True,
             )
             self.assertIn("USE_MUSA=1", result.stdout)
-            self.assertEqual(result.stdout.count("COMPILE_KERNEL=1"), 2 if suite in ("device_api", "device_api_unified_ir", "perf-test-experimental") else 0)
+            self.assertEqual(result.stdout.count("COMPILE_KERNEL=1"),
+                             2 if suite in kernel_suites else 0, suite)
 
     def test_native_device_suites_use_gpu_mr_with_net_enabled(self):
         for suite in ("device_api", "device_api_unified_ir"):

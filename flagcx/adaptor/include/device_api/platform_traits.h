@@ -21,6 +21,7 @@
 #ifndef FLAGCX_PLATFORM_TRAITS_H_
 #define FLAGCX_PLATFORM_TRAITS_H_
 
+#include "atomic_traits.h"
 #include "device_utils.h"
 #include "flagcx_device_enums.h"
 #if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)

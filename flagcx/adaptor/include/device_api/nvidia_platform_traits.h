@@ -105,6 +105,8 @@ struct AsyncCopy<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal> {
 };
 } // namespace flagcxNvidiaMemory
 
+#include "atomic_ops.h"
+
 struct NvidiaPlatform {};
 
 template <>
@@ -492,94 +494,9 @@ struct PlatformTraits<NvidiaPlatform> {
   // ==============================================================
   // Atomic — cuda::atomic_ref scoped operations
   // ==============================================================
-  struct Atomic {
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
-                                            flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.load(toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC void
-    store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      ref_t{*ptr}.store(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_add(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_sub(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchOr(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_or(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_and(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchMax(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
-      static_assert(std::is_integral<T>::value &&
-                        !std::is_same<T, bool>::value &&
-                        (sizeof(T) == 4 || sizeof(T) == 8),
-                    "fetchMax requires a 32/64-bit integer");
-      if (order < flagcxDeviceMemoryOrderRelaxed ||
-          order > flagcxDeviceMemoryOrderSeqCst) {
-#if defined(__CUDA_ARCH__)
-        __trap();
-#else
-        assert(false && "invalid fetchMax order");
-#endif
-      }
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      ref_t ref{*ptr};
-      T old = ref.load(cuda::memory_order_relaxed);
-      for (;;) {
-        const T desired = old < val ? val : old;
-        if (ref.compare_exchange_weak(old, desired, toOrder(order),
-                                      cuda::memory_order_relaxed))
-          return old;
-      }
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.exchange(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC bool
-    compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.compare_exchange_strong(expected, desired,
-                                                 toOrder(order));
-    }
-
-  private:
+  struct AtomicNative : flagcxAtomic::RefDefaults {
     static FLAGCX_DEVICE_INLINE_FUNC cuda::memory_order
-    toOrder(flagcxDeviceMemoryOrder_t o) {
+    toNativeOrder(flagcxDeviceMemoryOrder_t o) {
       switch (o) {
         case flagcxDeviceMemoryOrderRelaxed:
           return cuda::memory_order_relaxed;
@@ -601,23 +518,21 @@ struct PlatformTraits<NvidiaPlatform> {
       }
     }
 
-  public:
-    // Public conversion helpers for vendor code that passes native enums
-    // to NCCL/CUDA functions.
-    static FLAGCX_DEVICE_INLINE_FUNC cuda::memory_order
-    toNativeOrder(flagcxDeviceMemoryOrder_t o) {
-      return toOrder(o);
-    }
-
     static FLAGCX_DEVICE_INLINE_FUNC cuda::thread_scope
     toNativeScope(flagcxDeviceScope_t s) {
-      FLAGCX_MAYBE_UNUSED static FLAGCX_CONSTANT_MEMORY cuda::thread_scope
-          map[] = {cuda::thread_scope_system, cuda::thread_scope_device,
-                   cuda::thread_scope_block, cuda::thread_scope_thread};
-      return map[s];
+      switch (s) {
+        case flagcxDeviceScopeSystem:
+          return cuda::thread_scope_system;
+        case flagcxDeviceScopeDevice:
+          return cuda::thread_scope_device;
+        case flagcxDeviceScopeBlock:
+          return cuda::thread_scope_block;
+        case flagcxDeviceScopeThread:
+          return cuda::thread_scope_thread;
+        default:
+          FLAGCX_DEVICE_TRAP();
+      }
     }
-
-  private:
     // Scope dispatch helper
     template <typename T, flagcxDeviceScope_t Scope>
     struct ScopeHelper;
@@ -641,7 +556,10 @@ struct PlatformTraits<NvidiaPlatform> {
     struct ScopeHelper<T, flagcxDeviceScopeThread> {
       using atomic_ref_t = cuda::atomic_ref<T, cuda::thread_scope_thread>;
     };
+    template <typename T, flagcxDeviceScope_t Scope>
+    using Ref = typename ScopeHelper<T, Scope>::atomic_ref_t;
   };
+  using Atomic = flagcxAtomic::RefOps<NvidiaPlatform, AtomicNative>;
 
   // ==============================================================
   // Coop — SIMT cooperative groups

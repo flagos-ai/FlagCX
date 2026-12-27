@@ -563,6 +563,32 @@ int main() {
             native=True,
         )
 
+    def test_invalid_orders_never_enter_native_ref(self):
+        self.compile_source(r"""
+#include <initializer_list>
+int main() {
+  using A = P::Atomic;
+  uint64_t word = 17;
+  int rejected = 0;
+  hggc::last_scope = hggc::thread_scope_thread;
+  for (auto order : {flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcqRel,
+                     flagcxDeviceMemoryOrderWeak}) {
+    try { A::load(&word, order); } catch (InvalidCoop &) { ++rejected; }
+  }
+  for (auto order : {flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
+                     flagcxDeviceMemoryOrderWeak}) {
+    try { A::store(&word, uint64_t{0}, order); } catch (InvalidCoop &) { ++rejected; }
+  }
+  try { A::fetchAdd(&word, uint64_t{1}, flagcxDeviceMemoryOrderWeak); }
+  catch (InvalidCoop &) { ++rejected; }
+  assert(rejected == 7 && word == 17 && hggc::last_scope == hggc::thread_scope_thread);
+  hggc::weak_failures = 1;
+  hggc::concurrent_value = 42;
+  assert(A::fetchMax(&word, uint64_t{22}, flagcxDeviceMemoryOrderRelease) == 42);
+  assert(word == 42 && hggc::weak_failures == 0);
+}
+""", native=True)
+
     def test_sdk_probe_and_default_backend_compile_with_native_api_shims(self):
         # Compile all device test bodies and the actual PPU default backend;
         # launch syntax/runtime execution still require the real PPU SDK.
@@ -687,6 +713,7 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "flagcx/adaptor/include/device_api/flagcx_device_internal.h",
             "test/kernel/include/device_barrier_probe.h",
             "test/kernel/include/device_coop_test.h",
+            "test/kernel/include/device_atomic_probe.h",
             "test/kernel/include/device_launch_status.h",
             "test/kernel/include/device_ir_barrier.cuh",
             "test/fixtures/device_api_test_session.hpp",

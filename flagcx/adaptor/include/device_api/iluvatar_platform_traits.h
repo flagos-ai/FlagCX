@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "atomic_ops.h"
+
 struct IluvatarPlatform {};
 
 // Volatile view of a device pointer, kept backend-private on purpose: this fix
@@ -236,6 +238,7 @@ struct PlatformTraits<IluvatarPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
     FLAGCX_DEVICE_INLINE_FUNC static T load(T *ptr,
                                             flagcxDeviceMemoryOrder_t order) {
+      flagcxAtomic::check<AtomicOp::Load, Scope>(order);
       const T value = *FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr);
       // The read has to come first: a fence ahead of it would be a release on a
       // load, which orders nothing. The acquire edge only exists after the read
@@ -249,74 +252,80 @@ struct PlatformTraits<IluvatarPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
     FLAGCX_DEVICE_INLINE_FUNC static void
     store(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
-      // Release publication is the fence plus the volatile store. The condition
-      // stays "anything but Relaxed" instead of "Release-or-stronger": a store
-      // asked for Acquire then gets a fence it does not strictly need, and
-      // serving a stronger edge is allowed where serving a weaker one would not
-      // be. Narrowing it would weaken a path that works today for no gain.
+      flagcxAtomic::check<AtomicOp::Store, Scope>(order);
+      // Release and SeqCst publish before the volatile store.
       if (order != flagcxDeviceMemoryOrderRelaxed) {
         scopedFence<Scope>();
       }
       *FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr) = value;
     }
 
-    // The six RMW members below still ignore both Scope and order: they lower
-    // to __atomic_*_fetch_*(..., __ATOMIC_SEQ_CST), which is device scope on
-    // this target. SeqCst is never weaker than what the caller asked for, so
-    // this is not a correctness gap in the ordering dimension -- but it cannot
-    // express system scope either, and that stays tracked separately.
+    // SeqCst device-scope RMW also covers block and thread participants.
+    // System scope cannot be expressed on ivcore11.
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_FUNC static T fetchAdd(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T
+    fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::FetchAdd, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_fetch_add(ptr, value, __ATOMIC_SEQ_CST);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_FUNC static T fetchSub(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T
+    fetchSub(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::FetchSub, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_fetch_sub(ptr, value, __ATOMIC_SEQ_CST);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_FUNC static T fetchOr(T *ptr, const T &value,
-                                               flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T
+    fetchOr(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::FetchOr, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_fetch_or(ptr, value, __ATOMIC_SEQ_CST);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_FUNC static T fetchAnd(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T
+    fetchAnd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::FetchAnd, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_fetch_and(ptr, value, __ATOMIC_SEQ_CST);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
-    FLAGCX_DEVICE_INLINE_FUNC static T exchange(T *ptr, const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static T
+    exchange(T *ptr, const T &value, flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::Exchange, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_exchange_n(ptr, value, __ATOMIC_SEQ_CST);
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
     FLAGCX_DEVICE_INLINE_FUNC static bool
     compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t) {
+                    flagcxDeviceMemoryOrder_t order) {
+      static_assert(Scope != flagcxDeviceScopeSystem,
+                    "CoreX RMW requires device or narrower scope");
+      flagcxAtomic::check<AtomicOp::CompareExchange, Scope>(order);
       static_assert(sizeof(T) == sizeof(uint32_t),
                     "CoreX RMW operations require a 32-bit operand");
-      (void)Scope;
       return __atomic_compare_exchange_n(ptr, &expected, desired, false,
                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }

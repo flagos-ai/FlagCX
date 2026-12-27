@@ -148,15 +148,22 @@ flagcxResult_t flagcxDevCommRetryPendingCleanup(flagcxComm_t comm) {
   return result;
 }
 
-static flagcxResult_t flagcxCheckDeviceTopology(flagcxComm_t comm,
-                                                bool interBarrier) {
+static flagcxResult_t
+flagcxCheckDeviceRequirements(flagcxComm_t comm,
+                              const flagcxDevCommRequirements *reqs = nullptr) {
   if (devApiBackend->kind != flagcxDevApiDefault)
     return flagcxSuccess;
+#if !FLAGCX_DEVICE_HAS_NET_TRANSPORT
+  // Host-only Default builds still serve window and lifecycle operations.
+  if (reqs && (reqs->interForceEnable || reqs->interSignalCount > 0 ||
+               reqs->interCounterCount > 0 || reqs->interBarrierCount > 0))
+    return flagcxNotSupported;
+#endif
   if (comm->hasNonContiguousRanks) {
     WARN("Default Device API requires contiguous WORLD ranks on each node");
     return flagcxNotSupported;
   }
-  if (interBarrier && comm->hasUnequalNodeSizes) {
+  if (reqs && reqs->interBarrierCount > 0 && comm->hasUnequalNodeSizes) {
     WARN("Default INTER barriers require equal rank counts on all nodes");
     return flagcxNotSupported;
   }
@@ -172,8 +179,7 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *devComm = nullptr;
   FLAGCXCHECK(flagcxCommCheckSubmission(comm));
-  flagcxResult_t preflight =
-      flagcxCheckDeviceTopology(comm, reqs->interBarrierCount > 0);
+  flagcxResult_t preflight = flagcxCheckDeviceRequirements(comm, reqs);
   if (devApiBackend->kind == flagcxDevApiDefault &&
       comm->commType == flagcxCommunicatorHomo && !useHeteroComm())
     return flagcxNotSupported;
@@ -515,7 +521,7 @@ static flagcxResult_t flagcxDevMemCreateImpl(flagcxComm_t comm, void *buff,
       localPrepare = flagcxInvalidUsage;
   }
   if (localPrepare == flagcxSuccess)
-    localPrepare = flagcxCheckDeviceTopology(comm, false);
+    localPrepare = flagcxCheckDeviceRequirements(comm);
   flagcxDevMem_t handle = nullptr;
   if (localPrepare == flagcxSuccess) {
     handle = (flagcxDevMem_t)malloc(sizeof(struct flagcxDevMemInternal));
@@ -1271,7 +1277,7 @@ flagcxIpcBuildResult flagcxCommWindowRegisterIpcInternal(flagcxComm_t comm,
   if (uniRunnerIpc && local == flagcxSuccess) {
     local = flagcxCommCheckSubmission(comm);
     if (local == flagcxSuccess)
-      local = flagcxCheckDeviceTopology(comm, false);
+      local = flagcxCheckDeviceRequirements(comm);
   }
   flagcxResult_t agreement =
       flagcxConvergeBootstrapStatus(comm, local, &common);

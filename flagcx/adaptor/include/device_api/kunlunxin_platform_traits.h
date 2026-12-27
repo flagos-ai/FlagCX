@@ -136,21 +136,26 @@ struct PlatformTraits<KunlunxinPlatform> {
   // single-writer signal/counter schemes already rely on, so they are provided.
   // Every read-modify-write traps instead of emulating atomicity: a
   // load-modify-store pair would look like it worked and silently lose
-  // increments. Callers must probe the capability (Comm::usesDirectP2pSignals,
-  // Comm::supportsDirectCounterAccess) and take a single-writer path instead.
+  // increments. XSHMEM uses exclusively owned signal and counter slots.
   struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     FLAGCX_DEVICE_INLINE_FUNC static T load(FLAGCX_DEVICE_GLOBAL_PTR T *ptr,
-                                            flagcxDeviceMemoryOrder_t) {
+                                            flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Load, order))
+        __builtin_trap();
       T value = *(volatile FLAGCX_DEVICE_GLOBAL_PTR T *)ptr;
       FLAGCX_DEVICE_THREAD_FENCE();
       return value;
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    FLAGCX_DEVICE_INLINE_FUNC static void store(FLAGCX_DEVICE_GLOBAL_PTR T *ptr,
-                                                const T &value,
-                                                flagcxDeviceMemoryOrder_t) {
+    FLAGCX_DEVICE_INLINE_FUNC static void
+    store(FLAGCX_DEVICE_GLOBAL_PTR T *ptr, const T &value,
+          flagcxDeviceMemoryOrder_t order) {
+      static_assert(flagcxAtomic::validScope(Scope), "invalid atomic scope");
+      if (!flagcxAtomic::validOrder(AtomicOp::Store, order))
+        __builtin_trap();
       FLAGCX_DEVICE_THREAD_FENCE();
       *(volatile FLAGCX_DEVICE_GLOBAL_PTR T *)ptr = value;
     }

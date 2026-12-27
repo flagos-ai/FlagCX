@@ -25,6 +25,8 @@
 #endif
 #include <type_traits>
 
+#include "atomic_ops.h"
+
 struct PpuPlatform {};
 
 template <>
@@ -360,125 +362,10 @@ struct PlatformTraits<PpuPlatform> {
   // ==============================================================
   // Atomic — HGGC scoped operations
   // ==============================================================
-  struct Atomic {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T load(T *ptr,
-                                            flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.load(toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC void
-    store(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      ref_t{*ptr}.store(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAdd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_add(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchSub(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.fetch_sub(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchOr(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      return fetchBitwise<T, Scope, true>(ptr, val, order);
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchAnd(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      return fetchBitwise<T, Scope, false>(ptr, val, order);
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchMax(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
-      static_assert(std::is_integral<T>::value &&
-                        !std::is_same<T, bool>::value &&
-                        (sizeof(T) == 4 || sizeof(T) == 8),
-                    "fetchMax requires a 32/64-bit integer");
-      if (order < flagcxDeviceMemoryOrderRelaxed ||
-          order > flagcxDeviceMemoryOrderSeqCst) {
-        FLAGCX_DEVICE_TRAP();
-      }
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      ref_t ref{*ptr};
-      T old = ref.load(hggc::memory_order_relaxed);
-      for (;;) {
-        const T desired = old < val ? val : old;
-        if (ref.compare_exchange_weak(old, desired, toOrder(order),
-                                      hggc::memory_order_relaxed))
-          return old;
-      }
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    exchange(T *ptr, const T &val, flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.exchange(val, toOrder(order));
-    }
-
-    template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
-    static FLAGCX_DEVICE_INLINE_FUNC bool
-    compareExchange(T *ptr, T &expected, const T &desired,
-                    flagcxDeviceMemoryOrder_t order) {
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      return ref_t{*ptr}.compare_exchange_strong(expected, desired,
-                                                 toOrder(order));
-    }
-
-  private:
-    template <typename T, flagcxDeviceScope_t Scope, bool IsOr>
-    static FLAGCX_DEVICE_INLINE_FUNC T
-    fetchBitwise(T *ptr, T val, flagcxDeviceMemoryOrder_t order) {
-      static_assert(std::is_integral<T>::value &&
-                        (sizeof(T) == 4 || sizeof(T) == 8),
-                    "bitwise atomics require a 32/64-bit integer");
-      using ref_t = typename ScopeHelper<T, Scope>::atomic_ref_t;
-      ref_t ref{*ptr};
-      const auto nativeOrder = toOrder(order);
-      return bitwiseImpl<IsOr>(
-          ref, val, nativeOrder,
-          std::integral_constant<bool, Scope == flagcxDeviceScopeSystem>{});
-    }
-
-    template <bool IsOr, typename Ref, typename T>
-    static FLAGCX_DEVICE_INLINE_FUNC T bitwiseImpl(
-        Ref &ref, T val, hggc::memory_order nativeOrder, std::true_type) {
-      // Native bitwise RMWs are not available on every PPU system-memory
-      // path. Use scoped CAS, including for mapped host memory. A successful
-      // CAS preserves RMW ordering even when the value is unchanged.
-      T old = ref.load(hggc::memory_order_relaxed);
-      for (;;) {
-        const T desired = IsOr ? T(old | val) : T(old & val);
-        if (ref.compare_exchange_weak(old, desired, nativeOrder,
-                                      hggc::memory_order_relaxed))
-          return old;
-      }
-    }
-
-    template <bool IsOr, typename Ref, typename T>
-    static FLAGCX_DEVICE_INLINE_FUNC T bitwiseImpl(
-        Ref &ref, T val, hggc::memory_order nativeOrder, std::false_type) {
-      return IsOr ? ref.fetch_or(val, nativeOrder)
-                  : ref.fetch_and(val, nativeOrder);
-    }
-
+  struct AtomicNative : flagcxAtomic::RefDefaults {
     static FLAGCX_DEVICE_INLINE_FUNC hggc::memory_order
-    toOrder(flagcxDeviceMemoryOrder_t o) {
+    toNativeOrder(flagcxDeviceMemoryOrder_t o) {
       switch (o) {
         case flagcxDeviceMemoryOrderRelaxed:
           return hggc::memory_order_relaxed;
@@ -496,13 +383,6 @@ struct PlatformTraits<PpuPlatform> {
       }
     }
 
-  public:
-    // Conversion helpers for callers that pass native HGGC enums.
-    static FLAGCX_DEVICE_INLINE_FUNC hggc::memory_order
-    toNativeOrder(flagcxDeviceMemoryOrder_t o) {
-      return toOrder(o);
-    }
-
     static FLAGCX_DEVICE_INLINE_FUNC hggc::thread_scope
     toNativeScope(flagcxDeviceScope_t s) {
       switch (s) {
@@ -518,8 +398,8 @@ struct PlatformTraits<PpuPlatform> {
           FLAGCX_DEVICE_TRAP();
       }
     }
-
-  private:
+    // HGGC has no native bitwise RMW on some system memory paths.
+    static constexpr bool systemBitwiseCAS = true;
     // Scope dispatch helper
     template <typename T, flagcxDeviceScope_t Scope>
     struct ScopeHelper;
@@ -543,7 +423,12 @@ struct PlatformTraits<PpuPlatform> {
     struct ScopeHelper<T, flagcxDeviceScopeThread> {
       using atomic_ref_t = hggc::atomic_ref<T, hggc::thread_scope_thread>;
     };
+    template <typename T, flagcxDeviceScope_t Scope>
+    using Ref = typename ScopeHelper<T, Scope>::atomic_ref_t;
+  };
+  using Atomic = flagcxAtomic::RefOps<PpuPlatform, AtomicNative>;
 #else
+  struct Atomic {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem>
     static T load(T *, flagcxDeviceMemoryOrder_t) {
       FLAGCX_DEVICE_TRAP();
@@ -581,8 +466,8 @@ struct PlatformTraits<PpuPlatform> {
                                 flagcxDeviceMemoryOrder_t) {
       FLAGCX_DEVICE_TRAP();
     }
-#endif
   };
+#endif
 
   // ==============================================================
   // Coop — SIMT cooperative groups

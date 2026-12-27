@@ -4141,6 +4141,21 @@ TEST_F(SymWindowRollback, PartialDevCommSignalBuildRetainsFailedRegistration) {
   };
   flagcxDevCommRequirements reqs = {};
   reqs.interSignalCount = 1;
+#ifdef FLAGCX_TEST_DEFAULT_NO_NET
+  // Preflight must reject the request on every rank before IPC or GDR setup.
+  auto view = reinterpret_cast<flagcxDevComm_t>(0x1);
+  EXPECT_EQ(flagcxDevCommCreate(&testComm, &reqs, &view), flagcxNotSupported);
+  EXPECT_EQ(view, nullptr);
+  EXPECT_EQ(testComm.devCommCount, 0);
+  EXPECT_EQ(testComm.activeDevComms, nullptr);
+  EXPECT_EQ(testComm.pendingDevCommCleanup, nullptr);
+  EXPECT_EQ(testComm.internalBuffers, nullptr);
+  EXPECT_EQ(hetero.rmaSignalBase, nullptr);
+  EXPECT_EQ(rollbackPeerArray, nullptr);
+  EXPECT_EQ(rollbackIpcCreates, 0);
+  EXPECT_EQ(rollbackIpcOpens, 0);
+  EXPECT_EQ(rollbackBufferFrees, 0);
+#else
   flagcxDevComm_t view = nullptr;
   rollbackFailCopy = rollbackFailArrayFree = rank == 1;
   EXPECT_EQ(flagcxDevCommCreate(&testComm, &reqs, &view), flagcxRemoteError);
@@ -4172,6 +4187,7 @@ TEST_F(SymWindowRollback, PartialDevCommSignalBuildRetainsFailedRegistration) {
   MPI_Barrier(MPI_COMM_WORLD);
   testComm.internalImportsConfirmed = true;
   ASSERT_EQ(flagcxCommFreeInternalBuffers(&testComm), flagcxSuccess);
+#endif
 }
 
 TEST_F(SymWindowRollback, PublishedSignalPartialCloseRejectsRegistrationRetry) {

@@ -98,7 +98,7 @@ flagcx_ci_configure_suite() {
       export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
       export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
       ;;
-    device_api|device_api_unified_ir|perf-test-experimental)
+    device_api|device_api_unified_ir|device_api_traits|perf-test-experimental)
       export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
       export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
@@ -167,6 +167,17 @@ flagcx_ci_build_suite_override() {
   local suite_dir=${2:-}
   shift 2 || true
   local -a args=("$@")
+
+  # Each HIP executable links the relocatable device code separately.
+  if [[ "$suite" == device_api || "$suite" == device_api_unified_ir ]]; then
+    local target=mpi-api
+    if [[ "$suite" == device_api_unified_ir ]]; then
+      target=mpi-unified-ir
+    fi
+    FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "$target" "${args[@]}"
+    return
+  fi
 
   if [[ "$suite" == "symmem" ]]; then
     FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1

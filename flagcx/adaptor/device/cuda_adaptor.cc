@@ -584,13 +584,30 @@ flagcxResult_t cudaAdaptorIpcMemHandleCreate(flagcxIpcMemHandle_t *handle,
   return flagcxSuccess;
 }
 
+// IPC export and import may be optional. Report the failure to the caller,
+// but do not leave a recoverable IPC error pending across a Net fallback.
+// Never consume a pre-existing error or an unrelated asynchronous failure.
+static flagcxResult_t cudaIpcResult(cudaError_t prior, cudaError_t error) {
+  if (error == cudaSuccess)
+    return flagcxSuccess;
+  if (prior == cudaSuccess &&
+      (error == cudaErrorInvalidValue || error == cudaErrorInvalidDevice ||
+       error == cudaErrorInvalidResourceHandle ||
+       error == cudaErrorTooManyPeers ||
+       error == cudaErrorPeerAccessUnsupported ||
+       error == cudaErrorNotSupported) &&
+      cudaPeekAtLastError() == error)
+    cudaGetLastError();
+  return flagcxUnhandledDeviceError;
+}
+
 flagcxResult_t cudaAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
                                           void *devPtr) {
   if (handle == NULL || devPtr == NULL) {
     return flagcxInvalidArgument;
   }
-  DEVCHECK(cudaIpcGetMemHandle(&handle->base, devPtr));
-  return flagcxSuccess;
+  const auto prior = cudaPeekAtLastError();
+  return cudaIpcResult(prior, cudaIpcGetMemHandle(&handle->base, devPtr));
 }
 
 flagcxResult_t cudaAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
@@ -598,9 +615,10 @@ flagcxResult_t cudaAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
   if (handle == NULL || devPtr == NULL || *devPtr != NULL) {
     return flagcxInvalidArgument;
   }
-  DEVCHECK(cudaIpcOpenMemHandle(devPtr, handle->base,
-                                cudaIpcMemLazyEnablePeerAccess));
-  return flagcxSuccess;
+  const auto prior = cudaPeekAtLastError();
+  return cudaIpcResult(prior,
+                       cudaIpcOpenMemHandle(devPtr, handle->base,
+                                            cudaIpcMemLazyEnablePeerAccess));
 }
 
 flagcxResult_t cudaAdaptorIpcMemHandleClose(void *devPtr) {

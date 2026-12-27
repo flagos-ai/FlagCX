@@ -229,8 +229,35 @@ template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultP
 #define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
 #define FLAGCX_DEPRECATED(msg)
 #include "flagcx_device_wrapper_impl.h"
+#include "device_ir.h"
+
+// Instantiate the real Direct path against backends with no independent
+// counter primitive. Signal-only writes may still use the peer mapping.
+using M = CompletionMechanism;
+template<M Signal, M Counter>
+struct Backend {
+  using Completion = PutCompletion<Signal, Counter>;
+};
+template<class B>
+void checkBackendPut() {
+  using Count = flagcxDirectActions<B, flagcxDevNet_CounterInc>;
+  static_assert(Count::backendPut, "Put must own the local counter");
+  static_assert(!flagcxDirectActions<B, flagcxDevNet_None>::backendPut,
+                "a remote signal alone does not require a backend Put");
+  B b;
+  Count actions{b, flagcxTeam{}};
+  // Instantiate the discarded path without requiring B::completeCounter.
+  if (!Count::backendPut)
+    applyPutActions(actions, 0, flagcxDevNet_None{}, flagcxDevNet_CounterInc{0});
+}
 
 int main() {
+  checkBackendPut<Backend<M::Vendor, M::Vendor>>();
+  checkBackendPut<Backend<M::SingleWriter, M::SingleWriter>>();
+  static_assert(!flagcxDirectActions<Backend<M::Vendor, M::Atomic>,
+      flagcxDevNet_CounterInc>::backendPut, "SHMEM with local atomics");
+  static_assert(!flagcxDirectActions<flagcxDevNet,
+      flagcxDevNet_CounterInc>::backendPut, "Default local counter");
   flagcxDevComm dc;
   auto &c = dc._commBase;
   c.rank = 5; c.nRanks = 8; c.intraSize = 4; c.intraRank = 1;
@@ -399,7 +426,9 @@ int main() {
   uint64_t *signals[] = {nullptr, nullptr, &signal, nullptr};
   c.signalCount = dc._signalCount = c.counterCount = dc._counterCount = 1;
   c.signalPeerPtrs = signals; c.useP2pSignals = 1;
-  c.signalBuffer = &signal; c.counterBuffer = &counter;
+  uint64_t proxyCounter = 0;
+  c.signalBuffer = &signal; c.counterBuffer = &proxyCounter;
+  c.directCounterBuffer = &counter;
   c.contextCount = dc._contextCount = 1;
   flagcxDevNet net(dc, 0);
   flagcxDevMem mem{};
@@ -452,11 +481,41 @@ int main() {
   flagcxDevPut_RSigInc(PUT,0);
   flagcxDevPutValue_RSigInc(&dc,&mem,0,33,PARAMS,0);
   dc._netContexts = &net;
+  // A reserved barrier slot exists physically, but user Signal operations
+  // must reject it before touching the proxy or the direct signal array.
+  uint64_t slots[] = {0, 77};
+  signals[2] = slots;
+  net._dc.signalCount = 2;
+  net._dc.signalBuffer = slots;
+  for (auto id : {1u, UINT32_MAX}) {
+    flagcxDevSignalInc(&dc,FLAGCX_TEAM_INTRA,2,id,0,FLAGCX_COOP_THREAD,
+                       flagcxDeviceScopeSystem);
+    flagcxDevSignalAdd(&dc,FLAGCX_TEAM_INTRA,2,id,5,0,FLAGCX_COOP_THREAD,
+                       flagcxDeviceScopeSystem);
+    flagcxDevWaitSignal(&dc,id,1,64,0,FLAGCX_COOP_THREAD,flagcxDeviceMemoryOrderAcquire);
+    assert(!flagcxDevReadSignal(&dc,id,64,0,flagcxDeviceMemoryOrderAcquire));
+  }
+  assert(!slots[0] && slots[1] == 77);
+  signals[2] = &signal;
+  net = flagcxDevNet(dc, 0);
   flagcxDevPut_RSigAdd_LCtrInc(PUT,0,3,1);
   flagcxDevPut_RSigInc_LCtrInc(PUT,1,0);
   signals[2] = nullptr;
   flagcxDevPut_RSigInc(PUT,0);
+  // An IPC mapping alone is insufficient. A misaligned word or a failed
+  // atomic agreement must reject before copying when no Net route exists.
+  signals[2] = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&signal) + 1);
+  flagcxDevPut_RSigInc(PUT,0);
   signals[2] = &signal;
+  net._dc.useP2pSignals = 0;
+  flagcxDevPut_RSigInc(PUT,0);
+  net._dc.useP2pSignals = 1;
+  c.directCounterBuffer = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&counter) + 1);
+  flagcxDevPut_LCtrInc(PUT,0);
+  c.directCounterBuffer = &counter;
+  net._dc.directCounterBuffer = nullptr;
+  flagcxDevPut_RSigInc_LCtrInc(PUT,0,0);
+  net._dc.directCounterBuffer = &counter;
   assert(dst == 42 && copies == 2 && !counter && !signal);
   flagcxDevPut_RSigInc(PUT,0);
   flagcxDevPut_RSigAdd(PUT,0,3);
@@ -886,6 +945,8 @@ int main() {
   assert(completions[4] == 14 && completions[5] == 15);
   ctx.signal(flagcxTeamWorld(dc),6,flagcxDevNet_SignalInc{0});
   assert(completions[3] == 1 && !completions[0]);
+  assert(ctx.readSignal(0, 64) == 1);
+  assert(ctx.readSignal(0, 0) == 0 && ctx.readSignal(0, 65) == 0);
   assert(ctx.getSignalShadowPtr(0) == shadows+3);
   ctx.signal(flagcxTeamWorld(dc),1,flagcxDevNet_SignalInc{0});
   assert(queue[flagcxFifoIdxProduced] == 1);
@@ -906,7 +967,8 @@ int main() {
         api = ROOT / "flagcx/adaptor/include/device_api"
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "window"
-            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir")
+            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir",
+                     ROOT / "test/kernel/include")
             result = subprocess.run(
                 [CXX, "-std=c++11", "-x", "c++", "-", "-O2",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
