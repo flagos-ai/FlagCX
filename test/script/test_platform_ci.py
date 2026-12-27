@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,8 +43,14 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 shell = (REPO_ROOT / f".github/scripts/set_env/{platform}.sh").read_text()
                 self.assertNotIn("FLAGCX_CI_IGNORE_TEST=", shell)
                 ignore_config = load_platform_ignore_config(platform)
-                if platform in ("cuda", "iluvatar"):
+                if platform == "cuda":
                     self.assertEqual(ignore_config, {})
+                elif platform == "iluvatar":
+                    self.assertEqual(
+                        [(entry["suite"], entry["name"])
+                         for entry in ignore_config["phases"]],
+                        [("runner", "runner-mpi")],
+                    )
                 else:
                     self.assertTrue(ignore_config)
         for filename in (
@@ -215,6 +222,81 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         capture_output=True, text=True, check=True,
                     )
                     self.assertEqual(bool(result.stdout.strip()), should_skip)
+
+    def test_iluvatar_runner_rdma_discovery_and_phase_skip(self):
+        platform = (
+            REPO_ROOT / ".github/scripts/set_env/iluvatar.sh"
+        ).read_text()
+        self.assertIn('if [[ "$suite" == runner ]]; then', platform)
+
+        prepare_script = r'''
+set -euo pipefail
+source "$1"
+mpirun() { :; }
+clang() { :; }
+ixsmi() { :; }
+timeout() { :; }
+flagcx_ci_validate_rdma() { return "$TEST_PREFLIGHT_STATUS"; }
+flagcx_ci_prepare runner
+printf 'FLAGCX_CI_HAS_RDMA=%s\n' "$FLAGCX_CI_HAS_RDMA"
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "iluvatar-prepare.sh"
+            script.write_text(prepare_script)
+            for preflight_status, expected in (("0", "1"), ("1", "0")):
+                with self.subTest(preflight_status=preflight_status):
+                    result = subprocess.run(
+                        [os.environ.get("BASH", "bash"), str(script),
+                         str(REPO_ROOT / ".github/scripts/set_env/iluvatar.sh")],
+                        env={**os.environ,
+                             "TEST_PREFLIGHT_STATUS": preflight_status},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(
+                        f"FLAGCX_CI_HAS_RDMA={expected}", result.stdout
+                    )
+
+        config = load_platform_ignore_config("iluvatar")
+        phase = config["phases"][0]
+        self.assertEqual((phase["suite"], phase["name"]),
+                         ("runner", "runner-mpi"))
+        helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
+        for rdma, should_skip in (("0", True), ("1", False)):
+            with self.subTest(rdma=rdma):
+                result = subprocess.run(
+                    [sys.executable, str(helper), "phase", "runner", "runner-mpi"],
+                    env={**os.environ, "FLAGCX_CI_HAS_RDMA": rdma,
+                         "FLAGCX_CI_IGNORE_TEST": json.dumps(config)},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(bool(result.stdout.strip()), should_skip)
+
+        source = (REPO_ROOT / ".github/scripts/ci/run_unit_test.sh").read_text()
+        require_rdma = source[
+            source.index("flagcx_ci_require_rdma() {"):
+            source.index("\nif declare -F flagcx_ci_prepare", 0)
+        ]
+        preflight_script = require_rdma + r'''
+SET_ENV_SCRIPT=iluvatar.sh
+PROJECT_ROOT=$PROJECT_ROOT_FOR_TEST
+FLAGCX_CI_HAS_RDMA=0
+validator_called=0
+flagcx_ci_validate_rdma() { validator_called=1; return 17; }
+flagcx_ci_require_rdma runner
+printf 'validator_called=%s\n' "$validator_called"
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "runner-preflight.sh"
+            script.write_text(preflight_script)
+            result = subprocess.run(
+                [os.environ.get("BASH", "bash"), str(script)],
+                env={**os.environ,
+                     "PROJECT_ROOT_FOR_TEST": str(REPO_ROOT)},
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("validator_called=0", result.stdout)
 
     def test_ignore_helper_resolves_platform_from_adaptor(self):
         helper = REPO_ROOT / ".github/scripts/ci/ignore_test.py"
