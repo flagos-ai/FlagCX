@@ -1881,127 +1881,84 @@ void launchKernelDevGetIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
 
 #include "device_ir_barrier.cuh"
 
-// ---------------------------------------------------------------------------
-// S20: flagcxDevSignalInc + flagcxDevSignalAdd + flagcxDevWaitSignal +
-//      flagcxDevReadSignal + flagcxDevResetSignal — INTRA + WORLD (signal-only)
-// 12 combos: 3 coop kinds × 2 signal variants × 2 teams.
-// slot = (coopIdx * 2 + signalVariant) * 2 + teamIdx.
-// Per combo:
-//   Reset(slot) → assert ReadSignal==0
-//   SignalInc or SignalAdd(peer=next) → WaitSignal → assert ReadSignal
-// result[0] = 1 iff all assertions pass.
-// ---------------------------------------------------------------------------
-__global__ void kernelDevSignalStandaloneIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
+#include "device_ir_put.cuh"
+
+// S20 uses the same slot order as S21, but runs both signal variants in
+// one launch. Keep all lanes in the loop for the block synchronizations.
+static FLAGCX_DEVICE_INLINE_FUNC void
+runSignalStandalone(flagcxDevTeamKind_t firstTeam,
+                    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result,
+                    unsigned skew) {
   const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int worldRank = flagcxDevCommGetRank(devCommPtr);
-  int nRanks = flagcxDevCommGetSize(devCommPtr);
-  int intraRank = flagcxDevCommGetIntraRank(devCommPtr);
-  int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
+  const int myBlockIdx = FLAGCX_BLOCK_IDX_X;
+  const int nContexts = comm->getContextCount();
+  const flagcxDevContext_t contextId =
+      nContexts > 0 ? myBlockIdx % nContexts : 0;
 
-  int myBlockIdx = FLAGCX_BLOCK_IDX_X;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
-
-  uint64_t expectedInc = 1;  // leg A: 4 blocks, 4 contexts, 1 block per context
-  uint64_t expectedAdd = 5;  // leg B: 1 block per context does +5
-
-  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
+  flagcxTestSignalDelay(flagcxDevCommGetRank(devCommPtr), myBlockIdx, skew);
   bool ok = true;
+  constexpr int variants = FLAGCX_UNIFIED_IR_SIGNAL_ADD + 1;
+  constexpr int slots = kFlagcxTestPayloadGroups * variants;
+#pragma unroll 1
+  for (int slot = 0; slot < slots; ++slot) {
+    const auto coopKind = unifiedPutCoop(slot, variants);
+    const auto teamKind = slot % 2 ? FLAGCX_TEAM_WORLD : firstTeam;
+    const int peer = unifiedPutPeer(devCommPtr, teamKind);
+    const auto sig =
+        static_cast<flagcxDevSignal_t>(unifiedCompletionId(myBlockIdx, slot));
+    const bool inc = (slot / 2) % variants == FLAGCX_UNIFIED_IR_SIGNAL_INC;
+    const uint64_t expected = inc ? 1 : 5;
 
-#define S20_INTRA_COMBO(slot, teamKind, peer, coopKind, signalVariant,         \
-                        waitOrder)                                             \
-  do {                                                                         \
-    uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
-                            ? expectedInc                                      \
-                            : expectedAdd;                                     \
-    if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(                                                    \
-          devCommPtr, contextId,                                               \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v = flagcxDevReadSignal(                                        \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
-      if (v != 0)                                                              \
-        ok = false;                                                            \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
-                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
-                         flagcxDeviceScopeSystem);                             \
-    if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
-        flagcxDevSignalInc(                                                    \
-            devCommPtr, teamKind, peer,                                        \
-            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
-            contextId, coopKind, flagcxDeviceScopeSystem);                     \
-      else                                                                     \
-        flagcxDevSignalAdd(                                                    \
-            devCommPtr, teamKind, peer,                                        \
-            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
-            expected, contextId, coopKind, flagcxDeviceScopeSystem);           \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(                                                     \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          expected, kCompletionBits, contextId, coopKind, waitOrder);          \
-    if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v = flagcxDevReadSignal(                                        \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
-      if (v != expected)                                                       \
-        ok = false;                                                            \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-  } while (0)
-
-  S20_INTRA_COMBO(0, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderRelaxed);
-  S20_INTRA_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderAcquire);
-  S20_INTRA_COMBO(2, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderRelaxed);
-  S20_INTRA_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderAcquire);
-  S20_INTRA_COMBO(4, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderSeqCst);
-  S20_INTRA_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderRelaxed);
-  S20_INTRA_COMBO(6, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderSeqCst);
-  S20_INTRA_COMBO(7, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderRelaxed);
-  S20_INTRA_COMBO(8, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderSeqCst);
-  S20_INTRA_COMBO(9, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_INC,
-                  flagcxDeviceMemoryOrderAcquire);
-  S20_INTRA_COMBO(10, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderSeqCst);
-  S20_INTRA_COMBO(11, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_ADD,
-                  flagcxDeviceMemoryOrderAcquire);
-
-#undef S20_INTRA_COMBO
-
+    if (FLAGCX_THREAD_IDX_X == 0)
+      flagcxDevResetSignal(devCommPtr, contextId, sig);
+    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      if (flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,
+                              flagcxDeviceMemoryOrderAcquire) != 0)
+        ok = false;
+    }
+    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+    flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,
+                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,
+                         flagcxDeviceScopeSystem);
+    if (flagcxUnifiedIrTestCoopActive(coopKind)) {
+      if (inc)
+        flagcxDevSignalInc(devCommPtr, teamKind, peer, sig, contextId, coopKind,
+                           flagcxDeviceScopeSystem);
+      else
+        flagcxDevSignalAdd(devCommPtr, teamKind, peer, sig, expected, contextId,
+                           coopKind, flagcxDeviceScopeSystem);
+    }
+    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+    if (flagcxUnifiedIrTestCoopActive(coopKind)) {
+      // INTER + WORLD always waits with Acquire. The INTRA launch also
+      // exercises Relaxed and SeqCst, independently of Inc vs Add.
+      auto waitOrder = flagcxDeviceMemoryOrderAcquire;
+      if (firstTeam == FLAGCX_TEAM_INTRA) {
+        if (teamKind == FLAGCX_TEAM_INTRA)
+          waitOrder = coopKind == FLAGCX_COOP_THREAD
+                          ? flagcxDeviceMemoryOrderRelaxed
+                          : flagcxDeviceMemoryOrderSeqCst;
+        else if (coopKind == FLAGCX_COOP_WARP)
+          waitOrder = flagcxDeviceMemoryOrderRelaxed;
+      }
+      flagcxDevWaitSignal(devCommPtr, sig, expected, kCompletionBits, contextId,
+                          coopKind, waitOrder);
+    }
+    if (FLAGCX_THREAD_IDX_X == 0) {
+      if (flagcxDevReadSignal(devCommPtr, sig, kCompletionBits, contextId,
+                              flagcxDeviceMemoryOrderAcquire) != expected)
+        ok = false;
+    }
+    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+  }
   if (FLAGCX_THREAD_IDX_X == 0)
     result[myBlockIdx] = ok ? 1 : 0;
+}
+
+__global__ void kernelDevSignalStandaloneIntraWorldS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
+  runSignalStandalone(FLAGCX_TEAM_INTRA, devCommPtr, result, skew);
 }
 
 void launchKernelDevSignalStandaloneIntraWorldS(
@@ -2128,8 +2085,6 @@ void launchKernelDevTeamResolutionIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *d
   kernelDevTeamResolutionIntraWorldS<<<4, 128, 0, stream->base>>>(
       devCommPtr, dstMemPtr, srcMemPtr, devResult);
 }
-
-#include "device_ir_put.cuh"
 
 // ---------------------------------------------------------------------------
 // S25: flagcxDevIncreaseSignalShadow + flagcxDevWaitSignalMeetShadow +
@@ -2577,118 +2532,10 @@ void launchKernelDevGetInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, 
       devCommPtr, remoteMemPtr, localMemPtr, devResult, bytes);
 }
 
-
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// S20: flagcxDevSignalInc + flagcxDevSignalAdd + flagcxDevWaitSignal +
-//      flagcxDevReadSignal + flagcxDevResetSignal — INTER + WORLD (signal-only)
-// 12 combos: 3 coop kinds × 2 signal variants × 2 teams.
-// slot = (coopIdx * 2 + signalVariant) * 2 + teamIdx.
-// Per combo:
-//   Reset(slot) → assert ReadSignal==0
-//   SignalInc or SignalAdd(peer=next) → WaitSignal → assert ReadSignal
-// result[0] = 1 iff all assertions pass.
-// ---------------------------------------------------------------------------
+// S20: standalone INTER + WORLD signals.
 __global__ void kernelDevSignalStandaloneInterWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *result, unsigned skew) {
-  const flagcxDevComm *comm = (const flagcxDevComm *)devCommPtr;
-  int worldRank = flagcxDevCommGetRank(devCommPtr);
-  int nRanks = flagcxDevCommGetSize(devCommPtr);
-  int intraSize = flagcxDevCommGetIntraSize(devCommPtr);
-  int nNodes = nRanks / intraSize;
-  int nodeIdx = worldRank / intraSize;
-
-  int myBlockIdx = FLAGCX_BLOCK_IDX_X;
-  int nContexts = comm->getContextCount();
-  flagcxDevContext_t contextId = nContexts > 0 ? myBlockIdx % nContexts : 0;
-
-  uint64_t expectedInc = 1;  // leg A: 1 block per context does +1
-  uint64_t expectedAdd = 5;  // leg B: 1 block per context does +5
-
-  flagcxTestSignalDelay(worldRank, myBlockIdx, skew);
-  bool ok = true;
-
-#define S20_INTER_COMBO(slot, teamKind, peer, coopKind, signalVariant)         \
-  do {                                                                         \
-    uint64_t expected = (signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC        \
-                            ? expectedInc                                      \
-                            : expectedAdd;                                     \
-    if (FLAGCX_THREAD_IDX_X == 0)                                              \
-      flagcxDevResetSignal(                                                    \
-          devCommPtr, contextId,                                               \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)));         \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v = flagcxDevReadSignal(                                        \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
-      if (v != 0)                                                              \
-        ok = false;                                                            \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    flagcxDevBarrierSync(devCommPtr, teamKind, myBlockIdx, contextId,          \
-                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcqRel,     \
-                         flagcxDeviceScopeSystem);                             \
-    if (flagcxUnifiedIrTestCoopActive(coopKind)) {                             \
-      if ((signalVariant) == FLAGCX_UNIFIED_IR_SIGNAL_INC)                     \
-        flagcxDevSignalInc(                                                    \
-            devCommPtr, teamKind, peer,                                        \
-            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
-            contextId, coopKind, flagcxDeviceScopeSystem);                     \
-      else                                                                     \
-        flagcxDevSignalAdd(                                                    \
-            devCommPtr, teamKind, peer,                                        \
-            (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),        \
-            expected, contextId, coopKind, flagcxDeviceScopeSystem);           \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-    if (flagcxUnifiedIrTestCoopActive(coopKind))                               \
-      flagcxDevWaitSignal(                                                     \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          expected, kCompletionBits, contextId, coopKind,                      \
-          flagcxDeviceMemoryOrderAcquire);                                     \
-    if (FLAGCX_THREAD_IDX_X == 0) {                                            \
-      uint64_t v = flagcxDevReadSignal(                                        \
-          devCommPtr,                                                          \
-          (flagcxDevSignal_t)unifiedCompletionId(myBlockIdx, (slot)),          \
-          kCompletionBits, contextId, flagcxDeviceMemoryOrderAcquire);         \
-      if (v != expected)                                                       \
-        ok = false;                                                            \
-    }                                                                          \
-    flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
-  } while (0)
-
-  S20_INTER_COMBO(0, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(2, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-  S20_INTER_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-  S20_INTER_COMBO(4, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(6, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-  S20_INTER_COMBO(7, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-  S20_INTER_COMBO(8, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(9, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_INC);
-  S20_INTER_COMBO(10, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-  S20_INTER_COMBO(11, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK, FLAGCX_UNIFIED_IR_SIGNAL_ADD);
-
-#undef S20_INTER_COMBO
-
-  if (FLAGCX_THREAD_IDX_X == 0)
-    result[myBlockIdx] = ok ? 1 : 0;
+  runSignalStandalone(FLAGCX_TEAM_INTER, devCommPtr, result, skew);
 }
 
 void launchKernelDevSignalStandaloneInterWorldS(

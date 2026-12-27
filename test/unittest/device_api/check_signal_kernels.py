@@ -355,15 +355,19 @@ def main():
                 for team in ['Intra', 'Inter']
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
     # Compare S21-S24 kernels within each implementation (loop or macro).
-    # All other kernels and launcher signatures still share one reference.
+    # Only HIP loops over S20. Compare its per-lane protocol with the
+    # expanded NVIDIA kernels in addition to the concurrent rank model.
+    signal_kernels = [f'kernelDevSignalStandalone{team}WorldS'
+                      for team in ['Intra', 'Inter']]
+    signal_sources = []
     loop_platforms = ('nvidia', 'ppu', 'du', 'maca')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
                     for team in ['Intra', 'Inter'] for variant in put_variants}
     # The loop kernels delegate the protocol to these helpers. Compare the
     # same definitions we compile, in dependency order.
-    loop_helpers = [('flagcxDevCoopKind_t', 'unifiedPutCoop'),
+    slot_helpers = [('flagcxDevCoopKind_t', 'unifiedPutCoop'),
                     ('int', 'unifiedPutPeer')]
-    loop_helpers += [('void', 'run' + variant) for variant in put_variants]
+    loop_helpers = slot_helpers + [('void', 'run' + variant) for variant in put_variants]
     ir_functions = [('void', name) for name in irnames]
     ir_reference = {}
     ir_models = {}
@@ -388,18 +392,33 @@ def main():
             text = text.replace('constintsignalMode=(int)(signalVariant);', '')
             return text.replace('signalMode', '(signalVariant)')
         uses_loops = platform in loop_platforms
-        functions = loop_helpers + ir_functions if uses_loops else ir_functions
-        bodies = []
-        for result, name in functions:
+        helpers = loop_helpers if uses_loops else []
+        if platform == 'du':
+            helpers = helpers + [('void', 'runSignalStandalone')]
+        bodies = {}
+        for result, name in helpers + ir_functions:
             body = result + ' ' + definition(source, name)
+            bodies[name] = body
+            if platform == 'du' and name in signal_kernels:
+                continue  # Compared against NVIDIA by signal_standalone_sim.
             key = (name, uses_loops and name in loop_kernels)
             normalized = normalize(body)
             if ir_reference.setdefault(key, normalized) != normalized:
                 raise ValueError(f'{platform}: protocol differs for {name}')
-            bodies.append(body)
+        if platform in ('nvidia', 'du'):
+            signal_sources.append(f'namespace {platform} {{')
+            signal_sources.append('bool ' + definition(source, 'flagcxUnifiedIrTestCoopActive'))
+            if platform == 'du':
+                standalone = bodies['runSignalStandalone']
+                if not re.search(r'#pragma\s+unroll\s+1\s+for\s*\(', standalone):
+                    raise ValueError('du: S20 must limit loop unrolling')
+                signal_sources.extend(bodies[name] for _, name in slot_helpers)
+                signal_sources.append(standalone)
+            signal_sources.extend(bodies[name] for name in signal_kernels)
+            signal_sources.append('}')
         if uses_loops or platform == 'musa':
             ir_models[platform] = [
-                re.sub(r'<<<.*?>>>', '', body, flags=re.S) for body in bodies]
+                re.sub(r'<<<.*?>>>', '', body, flags=re.S) for body in bodies.values()]
     reference = []
     source = (root / 'test/kernel/klx/device_ir.xpu').read_text()
     for result, name in [('bool', 'irCoopActive'),
@@ -438,18 +457,24 @@ def main():
         sanitizer = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
         check_iluvatar_bridges(root, args.cxx, temporary, sanitizer)
         check_enflame_inter_launchers(root, args.cxx, temporary, sanitizer)
+
+        def run_model(filename):
+            subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
+                            '-I' + str(temporary),
+                            '-I' + str(root / 'test/kernel/include'),
+                            '-I' + str(root / 'flagcx/adaptor/include'),
+                            str(Path(__file__).with_name(filename)),
+                            '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=60)
+
+        (temporary / 'standalone_kernels.inc').write_text('\n\n'.join(signal_sources))
+        run_model('signal_standalone_sim.cpp')
         for platform, ir_bodies in ir_models.items():
             print(f'Checking {platform} IR kernels', flush=True)
             count = 3 if platform in loop_platforms else 1
             kernels = [f"constexpr int expectedS23Count = {count};"] + legacy + ir_bodies + reference
             (temporary / 'signal_test_kernels.inc').write_text('\n\n'.join(kernels))
-            subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
-                            '-I' + str(temporary),
-                            '-I' + str(root / 'test/kernel/include'),
-                            '-I' + str(root / 'flagcx/adaptor/include'),
-                            str(Path(__file__).with_name('signal_kernel_sim.cpp')),
-                            '-o', str(binary)], check=True)
-            subprocess.run([str(binary)], check=True, timeout=60)
+            run_model('signal_kernel_sim.cpp')
         check_ascend(root, temporary, legacy + ir_models['nvidia'] + reference,
                      args, sanitizer)
 
