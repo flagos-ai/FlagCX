@@ -604,8 +604,8 @@ FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridSync(Coop &coop, nvshmem_team_t team,
   using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
   const int blocks = FLAGCX_GRID_DIM_X;
   const int block = FLAGCX_BLOCK_IDX_X;
-  if (!state || team == NVSHMEM_TEAM_INVALID ||
-      blocks > FLAGCX_DEVICE_CTA_COUNT || coop.size() != FLAGCX_BLOCK_DIM_X)
+  if (!state || blocks > FLAGCX_DEVICE_CTA_COUNT ||
+      coop.size() != FLAGCX_BLOCK_DIM_X)
     FLAGCX_DEVICE_TRAP();
   auto *release = state + FLAGCX_DEVICE_CTA_COUNT;
   coop.sync();
@@ -631,7 +631,10 @@ FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridSync(Coop &coop, nvshmem_team_t team,
       }
     }
     coop.sync();
-    nvshmemx_barrier_block(team);
+    // nvshmemGridState admits an absent team only for single-node INTER.
+    // All CTAs still rendezvous and receive a release for this generation.
+    if (team != NVSHMEM_TEAM_INVALID)
+      nvshmemx_barrier_block(team);
     coop.sync();
     for (int i = coop.threadRank(); i < blocks; i += coop.size()) {
       const uint64_t generation =
@@ -643,11 +646,16 @@ FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridSync(Coop &coop, nvshmem_team_t team,
 #endif
 }
 
-FLAGCX_DEVICE_INLINE_FUNC uint64_t *nvshmemGridState(uint64_t *state, int kind,
-                                                     uint32_t index) {
-  if (!state || index >= FLAGCX_DEVICE_CTA_COUNT)
+FLAGCX_DEVICE_INLINE_FUNC uint64_t *
+nvshmemGridState(const CommTraits<NvshmemBackend>::Comm &dc,
+                 nvshmem_team_t team, int kind, uint32_t index) {
+  // Only a singleton INTER team is intentionally omitted by the host.
+  const bool singleton =
+      kind == 1 && dc.intraSize > 0 && dc.nRanks == dc.intraSize;
+  if (!dc.gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
+      (team == NVSHMEM_TEAM_INVALID && !singleton))
     FLAGCX_DEVICE_TRAP();
-  return state + 2 * kind * FLAGCX_DEVICE_CTA_COUNT;
+  return dc.gridSyncState + 2 * kind * FLAGCX_DEVICE_CTA_COUNT;
 }
 
 // ---- Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> ----
@@ -673,7 +681,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> {
           const Multimem & = {})
       : _coop(coop), _team(dc.intraTeam), _teamSize(dc.intraSize),
         _teamRank(dc.intraRank),
-        _gridSyncState(nvshmemGridState(dc.gridSyncState, 0, index)) {}
+        _gridSyncState(nvshmemGridState(dc, _team, 0, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel) {
@@ -716,7 +724,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
       : _coop(coop), _team(dc.interTeam),
         _teamSize((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1),
         _teamRank((dc.intraSize > 0) ? dc.rank / dc.intraSize : 0),
-        _gridSyncState(nvshmemGridState(dc.gridSyncState, 1, index)) {}
+        _gridSyncState(nvshmemGridState(dc, _team, 1, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
@@ -748,21 +756,21 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int nInterPeers)
       : _coop(coop), _team(dc.worldTeam),
-        _gridSyncState(nvshmemGridState(dc.gridSyncState, 2, index)) {}
+        _gridSyncState(nvshmemGridState(dc, _team, 2, index)) {}
 
   // Intra-only barrier
   FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _team(dc.intraTeam),
-        _gridSyncState(nvshmemGridState(dc.gridSyncState, 0, index)) {}
+        _gridSyncState(nvshmemGridState(dc, _team, 0, index)) {}
 
   // Inter-only barrier
   FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &dc,
           uint32_t index, bool, int nInterPeers)
       : _coop(coop), _team(dc.interTeam),
-        _gridSyncState(nvshmemGridState(dc.gridSyncState, 1, index)) {}
+        _gridSyncState(nvshmemGridState(dc, _team, 1, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

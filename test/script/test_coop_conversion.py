@@ -233,7 +233,15 @@ void *get_xshmemi_local_buf() { return nullptr; }
 int xshmem_my_pe() { return 0; }
 int xshmem_n_pes() { return 2; }
 void GM2LM(char *src, void *dst, size_t n) { ++lookups; memcpy(dst, src, n); }
-void mfence() { fenced = true; }
+uint64_t *lateTicket, *watchedShadow;
+int acquired;
+void mfence() {
+  fenced = true;
+  if (watchedShadow) {
+    assert(*watchedShadow == 0);
+    if (++acquired == 1) ++*lateTicket;
+  }
+}
 template<int Scope> void xshmemi_quiet(int) {
   if (pending) assert(fenced && *localCounter == beforeQuiet);
   pending = false;
@@ -484,6 +492,21 @@ int main() {
     signals[1] = replay;
     assert(read() == 0);
   }
+  // The first acquire belongs to wait. A ticket arriving just afterwards
+  // can only be included if the new snapshot is acquired before publication.
+  ++signals[0];
+  lateTicket = signals + 1;
+  watchedShadow = &shadow;
+  uint64_t oldShadow, arrived;
+  net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(1), &oldShadow,
+                             &arrived, 64, acquire);
+  watchedShadow = nullptr;
+  assert(acquired == 2 && !oldShadow && arrived == 2 && shadow == 2);
+  fenced = false;
+  net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(0), &oldShadow,
+                             &arrived, 64, flagcxDeviceMemoryOrderRelaxed);
+  assert(!fenced && oldShadow == 2 && !arrived);
+  net.resetSignal(0);
   flagcxDevComm descriptor;
   descriptor._commBase = dc;
   descriptor._contextCount = 1;

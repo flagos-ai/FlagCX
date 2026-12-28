@@ -146,7 +146,7 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // Barrier channels: each count is the channel count of its kind
   // (barrierCount = World, intraBarrierCount = Intra, interBarrierCount =
   // Inter).  The device-side (kind, index) planes are sized from the largest
-  // request at creation and the device constructor traps beyond that capacity,
+  // request at creation and the device rejects indices beyond that capacity,
   // so the reservation is honored rather than silently over-allocated; the
   // unified IR's four indices are the floor (MC952 review P1).
   if (reqs->barrierCount < 0 || reqs->intraBarrierCount < 0 ||
@@ -183,9 +183,17 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // assumed anywhere below.
   status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     if (sc->signalCount > 0) {
-      size_t signalWords = (size_t)contextCount * (size_t)sc->signalCount *
-                           (size_t)FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
-      size_t signalBytes = signalWords * sizeof(uint32_t);
+      // The ticket block is larger than its local shadow. Check the larger
+      // allocation before forming either product.
+      static_assert(FLAGCX_ACLSHMEM_SIGNAL_SLOTS >= FLAGCX_ACLSHMEM_LINE_WORDS,
+                    "shadow must fit within the allocation bound");
+      if ((size_t)contextCount > SIZE_MAX / sizeof(uint32_t) /
+                                     FLAGCX_ACLSHMEM_SIGNAL_SLOTS /
+                                     sc->signalCount)
+        return flagcxInvalidArgument;
+      const size_t slots = (size_t)contextCount * sc->signalCount;
+      const size_t signalBytes =
+          slots * FLAGCX_ACLSHMEM_SIGNAL_SLOTS * sizeof(uint32_t);
       sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
       if (sc->signalBuffer == nullptr)
         return flagcxSystemError;
@@ -193,9 +201,8 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
           ACL_SUCCESS)
         return flagcxSystemError;
 
-      size_t shadowBytes = (size_t)contextCount *
-                           (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->signalCount) *
-                           sizeof(uint32_t);
+      const size_t shadowBytes =
+          slots * FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
       void *shadow = nullptr;
       if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
           ACL_SUCCESS)

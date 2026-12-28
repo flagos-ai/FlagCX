@@ -778,9 +778,15 @@ struct CommTraits<XshmemBackend> {
       *shadow = flagcxCompletion::advance(*shadow, delta);
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
-        flagcxDevSignal_t signalId, int, flagcxDeviceMemoryOrder_t) const {
-      return signalTicket(signalId).value();
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
+    readSignal(flagcxDevSignal_t signalId, int,
+               flagcxDeviceMemoryOrder_t order) const {
+      // FollowShadow can observe more tickets than the preceding wait.
+      // Acquire the payloads covered by this sample before publishing it.
+      const uint64_t observed = signalTicket(signalId).value();
+      if (order != flagcxDeviceMemoryOrderRelaxed)
+        flagcxXshmemDevice::threadFence();
+      return observed;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void

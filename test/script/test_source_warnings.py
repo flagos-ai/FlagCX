@@ -1723,7 +1723,7 @@ int main() {
 
     def test_nvshmem_grid_release_can_precede_the_wait(self):
         src = (ROOT / "flagcx/adaptor/include/device_api/nvshmem_comm_traits.h").read_text()
-        body = function(src, "nvshmemGridSync")
+        body = src[src.index("FLAGCX_DEVICE_INLINE_FUNC void\nflagcxNvshmemRequireRelaxedFence"):src.rindex("#endif")]
         self.compile_run(r"""
 #include <cassert>
 #include <cstdint>
@@ -1736,11 +1736,30 @@ int main() {
 #define FLAGCX_DEVICE_TRAP() throw 1
 using nvshmem_team_t = int;
 enum { NVSHMEM_TEAM_INVALID = -1, flagcxDeviceMemoryOrderRelaxed,
-       flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcquire };
+       flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcquire,
+       flagcxDeviceMemoryOrderAcqRel };
+using flagcxDeviceMemoryOrder_t = int;
+enum class flagcxDevNetFenceLevel { Relaxed, Put };
+struct NvshmemBackend {};
+struct flagcxTeamTagInter {};
+struct flagcxTeamTagIntra {};
+struct flagcxTeamTagWorld {};
+template<class> struct CommTraits {
+  struct Team {};
+  struct Net {};
+  struct Multimem {};
+  struct Comm {
+    int rank, nRanks, intraRank, intraSize;
+    int intraTeam, interTeam, worldTeam;
+    uint64_t *gridSyncState;
+  };
+};
+template<class, class, class> struct Barrier;
 int block, reads, native;
 uint64_t words[4] = {};
 struct NvidiaPlatform {};
 template<class> struct PlatformTraits {
+  struct Intrin {};
   struct Atomic {
     static uint64_t load(uint64_t *p, int) {
       assert(++reads < 32);
@@ -1755,7 +1774,6 @@ template<class> struct PlatformTraits {
 };
 struct Group { void sync() {} int threadRank() {return 0;} int size() {return 1;} };
 void nvshmemx_barrier_block(int) { ++native; }
-template<class Coop>
 """ + body + r"""
 int main() {
   Group group;
@@ -1768,11 +1786,32 @@ int main() {
   words[1] = 2;
   nvshmemGridSync(group, 1, words);
   assert(native == 1 && words[2] == 8 && words[3] == 2);
-  try { nvshmemGridSync(group, NVSHMEM_TEAM_INVALID, words); assert(false); }
-  catch (int) {}
-  assert(native == 1 && words[0] == 8);
+  // Both public INTER forms still rendezvous locally when the host omits
+  // the singleton native team. Simulate CTA 1 arriving before CTA 0.
+  using Inter = Barrier<NvshmemBackend, flagcxTeamTagInter, Group>;
+  using World = Barrier<NvshmemBackend, flagcxTeamTagWorld, Group>;
+  uint64_t planes[12] = {};
+  CommTraits<NvshmemBackend>::Comm dc{0,2,0,2,1,NVSHMEM_TEAM_INVALID,1,planes};
+  auto syncInter = [&] { Inter(group, {}, dc, {}, 0).sync(); };
+  auto syncPartial = [&] { World(group, flagcxTeamTagInter{}, {}, dc, 0, false, 0).sync(); };
+  auto *inter = planes + 4;
+  reads = 0;
+  inter[1] = 1;
+  syncInter();
+  assert(native == 1 && inter[2] == 1 && inter[3] == 1);
+  inter[1] = 2;
+  syncPartial();
+  assert(native == 1 && inter[2] == 2 && inter[3] == 2);
+  dc.nRanks = 4;
+  try { syncInter(); assert(false); } catch (int) {}
+  try { syncPartial(); assert(false); } catch (int) {}
+  assert(native == 1 && inter[0] == 2 && inter[2] == 2);
+  dc.interTeam = 2;
+  inter[1] = 3;
+  syncInter();
+  assert(native == 2 && inter[2] == 3 && inter[3] == 3);
 }
-""")
+""", flags=("-Wno-unused-parameter",))
 
     def test_shmem_collective_allocation_and_cleanup_retry(self):
         root = ROOT / "flagcx/adaptor"
@@ -1795,7 +1834,8 @@ int main() {
 #define FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER {}
 #define FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE offsetof(flagcxDevCommRequirements, intraScratchBytes)
 enum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage,
-                      flagcxSystemError, flagcxInternalError, flagcxUnhandledDeviceError };
+                      flagcxSystemError, flagcxInternalError, flagcxUnhandledDeviceError,
+                      flagcxNotSupported };
 struct flagcxDevCommRequirements {
   int barrierCount, intraBarrierCount, interBarrierCount, interContextCount,
       interSignalCount, interCounterCount;
@@ -1812,6 +1852,7 @@ static int phase, peerFailure, calls, failure, symmetric, local, finalized;
 static bool failFree;
 static flagcxDevCommRequirements remote;
 static int remoteContexts;
+static const char *remoteBackend;
 flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t result, flagcxResult_t *out) {
   *out = ++phase == peerFailure ? flagcxSystemError : result;
   return flagcxSuccess;
@@ -1819,6 +1860,10 @@ flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t result, flag
 template<typename Layout>
 flagcxResult_t bootstrapCollAllGather(void *, Layout *layouts, size_t) {
   layouts[1] = layouts[0];
+  if (remoteBackend) {
+    memset(layouts[1].backend, 0, sizeof(layouts[1].backend));
+    strcpy(layouts[1].backend, remoteBackend);
+  }
   layouts[1].scratch = remote.intraScratchBytes;
   layouts[1].counters = remote.interCounterCount;
   layouts[1].contexts = remoteContexts;
@@ -1881,6 +1926,20 @@ int main() {
   assert(layout() == flagcxInvalidUsage);
   config.name = "dushmem";
   assert(layout() == flagcxSuccess); // local counter
+  // Same dimensions in either direction. Reject before either implementation
+  // can enter a backend-specific bootstrap or a symmetric allocation.
+  const auto saved = r;
+  remote = r = {};
+  remoteContexts = 0;
+  for (auto name : {"dushmem", "xshmem"}) {
+    config.name = name;
+    remoteBackend = !strcmp(name, "xshmem") ? "dushmem" : "xshmem";
+    assert(layout() == flagcxNotSupported && !calls);
+    remoteBackend = name;
+    assert(layout() == flagcxSuccess);
+  }
+  remoteBackend = nullptr;
+  r = saved;
   // Sweep every allocation, copy, clear and the device-state lookup.
   int stages = 0, agreements = 0;
   auto run = [&](int fail, int peer) {

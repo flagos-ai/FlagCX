@@ -86,15 +86,15 @@ void checkHostNetLayout(const flagcxDevComm &comm) {
 int main() {
   flagcxDevComm comm;
   // Drive the actual 32-bit device algorithm through its host GM accessors.
-  alignas(8) uint32_t slots[2 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = {};
-  alignas(8) uint32_t shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] = {};
+  alignas(64) uint32_t slots[4 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = {};
+  alignas(64) uint32_t shadows[4 * FLAGCX_ACLSHMEM_LINE_WORDS] = {};
   Comm dc{};
   dc.signalBuffer = reinterpret_cast<uint64_t *>(slots);
   dc.shadowBuffer = reinterpret_cast<uint64_t *>(shadows);
   dc.nRanks = 2;
-  dc.signalCount = 1;
+  dc.signalCount = 2;
   DeviceAPI::Net n(dc, 1);
-  auto *tickets = slots + FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
+  auto *tickets = slots + 2 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
   const auto acquire = flagcxDeviceMemoryOrderAcquire;
   tickets[0] = UINT32_MAX - 2;
   tickets[1] = 1;
@@ -107,11 +107,25 @@ int main() {
     uint64_t before, delta;
     n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(2),
                              &before, &delta, 32, acquire);
-    assert(before == 0 && delta == 8 && shadows[FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
+    assert(before == 0 && delta == 8 && shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
     n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(0),
                              &before, &delta, 32, acquire);
     assert(before == 8 && delta == 0 && !shadows[0] && !slots[0]);
   }
+  // Adjacent signal IDs must not share a cache line, even within one context.
+  tickets[FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = 5;
+  uint64_t before, delta;
+  n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 1, uint64_t(1),
+                           &before, &delta, 32, acquire);
+  assert(before == 0 && delta == 5);
+  assert(shadows[3 * FLAGCX_ACLSHMEM_LINE_WORDS] == 5);
+  assert(shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
+  assert(!shadows[FLAGCX_ACLSHMEM_LINE_WORDS]);
+  n.resetSignal(0);
+  assert(!shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS]);
+  n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 1, uint64_t(0),
+                           &before, &delta, 32, acquire);
+  assert(before == 5 && !delta);
   uint64_t storage[3 * FLAGCX_ACLSHMEM_BARRIER_SLOTS] = {};
   dc.gridSyncState = storage;
   dc.barrierCapacity = 1;
@@ -125,6 +139,18 @@ int main() {
   World partial({}, flagcxTeamTagInter{}, n, dc, 0, false, 0);
   assert(inter._base == 0 && partial._base == inter._base);
   assert(inter._state == partial._state && partial._teamRank == 1);
+  using Intra = DeviceAPI::Barrier<flagcxTeamTagIntra, DeviceAPI::CoopThread>;
+  dc.rank = 3;
+  DeviceAPI::Team beyond{2,0,1}; // first PE 3 is valid, last PE 4 is invalid
+  Intra badIntra({}, dc, beyond, 0);
+  Inter badInter({}, n, dc, beyond, 0);
+  World badIndex({}, flagcxTeamTagWorld{}, n, dc, 1, false, 0);
+  assert(!badIntra._state && !badInter._state && !badIndex._state);
+  badIntra.arrive();
+  badIntra.wait();
+  badInter.sync();
+  badIndex.sync();
+  for (auto word : storage) assert(!word);
   checkHostNetLayout<nvshmemHostNet>(comm);
   checkHostNetLayout<aclshmemHostNet>(comm);
   checkHostNetLayout<xshmemHostNet>(comm);

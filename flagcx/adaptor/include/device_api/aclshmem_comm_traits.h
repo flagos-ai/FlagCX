@@ -427,12 +427,12 @@ struct CommTraits<AclshmemBackend> {
 
     // Barrier plane for one channel; see the Barriers section comment.  The
     // planes are allocated to the capacity granted at communicator creation,
-    // so an index beyond it traps instead of aliasing another channel.
+    // so an out-of-range index returns no plane.
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint32_t *
     barrierState(int kind, uint32_t index) const {
       if (!gridSyncState || kind < 0 || kind >= FLAGCX_ACLSHMEM_BARRIER_KINDS ||
           barrierCapacity <= 0 || index >= (uint32_t)barrierCapacity)
-        FLAGCX_DEVICE_TRAP();
+        return nullptr;
       return (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)gridSyncState +
              ((size_t)kind * (size_t)barrierCapacity + (size_t)index) *
                  FLAGCX_ACLSHMEM_BARRIER_SLOTS;
@@ -875,17 +875,15 @@ struct CommTraits<AclshmemBackend> {
     }
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     shadowWord(flagcxDevSignal_t signalId) const {
-      // Line-padded per-context stride: blocks on different AI cores must
-      // not write one 64B line (bip3/bip4).
-      size_t idx = (size_t)_contextId *
-                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.signalCount) +
-                   (size_t)signalId;
+      // Separate writers even if their logical contexts wrap to the same row.
+      const auto idx = flagcxCompletion::offset(
+          _contextId, _dc.signalCount, signalId, FLAGCX_ACLSHMEM_LINE_WORDS);
       return (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.shadowBuffer +
              idx;
     }
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
-      // Same line-padded stride as shadowWord.
+      // Counter rows retain their per-context padding.
       size_t idx = (size_t)_contextId *
                        (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.counterCount) +
                    (size_t)counterId;
@@ -1097,7 +1095,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     _base = flagcxResolvePeer(team, 0, dc.rank, dc.nRanks);
     if (_base < 0 ||
         flagcxResolvePeer(team, team.nRanks - 1, dc.rank, dc.nRanks) < 0)
-      FLAGCX_DEVICE_TRAP();
+      _state = nullptr;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
@@ -1168,7 +1166,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagInter, Coop> {
         _teamSize(team.nRanks), _teamRank(team.rank), _stride(team.stride) {
     if (_base < 0 ||
         flagcxResolvePeer(team, team.nRanks - 1, dc.rank, dc.nRanks) < 0)
-      FLAGCX_DEVICE_TRAP();
+      _state = nullptr;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
@@ -1239,7 +1237,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagWorld, Coop> {
         _teamRank(dc.intraSize > 0 ? dc.rank / dc.intraSize : 0),
         _stride(dc.intraSize) {
     if (_teamSize <= 0 || dc.nRanks % dc.intraSize != 0)
-      FLAGCX_DEVICE_TRAP();
+      _state = nullptr;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void

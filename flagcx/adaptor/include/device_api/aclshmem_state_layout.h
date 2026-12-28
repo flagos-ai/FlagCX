@@ -22,6 +22,9 @@
  *            proven XSHMEM ticket scheme instead and writes tickets with MTE
  *            puts, so neither 64-bit signals nor ADD-atomicity is assumed.
  *
+ *   shadow: one cache line per (context, signal). Independent cores may
+ *           advance different shadows in the same effective context.
+ *
  *   barrier: per (kind, index), 1 local generation + one arrival slot per
  *            source PE (the same single-writer ticket idea).  The index is
  *            the channel dimension, so concurrent indices never share a
@@ -54,7 +57,7 @@
 // plane width per kind is granted at communicator creation from the largest
 // requested barrier count, with FLAGCX_ACLSHMEM_BARRIER_INDICES as the floor
 // (it covers the unified IR's per-block indices, S16 runs b = 0..3); an index
-// beyond the granted capacity traps in the Barrier constructor, never aliased.
+// beyond the granted capacity has no state and cannot alias another channel.
 #define FLAGCX_ACLSHMEM_BARRIER_SLOTS (1 + FLAGCX_ACLSHMEM_MAX_PES)
 #define FLAGCX_ACLSHMEM_BARRIER_KINDS 3
 #define FLAGCX_ACLSHMEM_BARRIER_INDICES 4

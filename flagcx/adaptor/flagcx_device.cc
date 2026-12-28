@@ -173,14 +173,15 @@ flagcxCheckDeviceRequirements(flagcxComm_t comm,
   return flagcxSuccess;
 }
 
-// Compare only dimensions that change a symmetric allocation or its
-// collective order. Counter storage is local except on XSHMEM.
+// Identical allocation sizes do not imply identical collective order across
+// SHMEM implementations. Counter storage is local except on XSHMEM.
 static flagcxResult_t
 flagcxCheckShmemLayout(flagcxComm_t comm, const flagcxDevCommRequirements *reqs,
                        size_t reqsSize, int contexts) {
   struct Layout {
     uint64_t scratch;
     int contexts, signals, counters, channels, localRanks;
+    char backend[16];
   };
   const bool xpu = !strcmp(devApiBackend->name, "xshmem");
   const bool acl = !strcmp(devApiBackend->name, "aclshmem");
@@ -204,22 +205,30 @@ flagcxCheckShmemLayout(flagcxComm_t comm, const flagcxDevCommRequirements *reqs,
   if (!comm->bootstrap || comm->rank < 0 || comm->rank >= comm->nranks)
     return flagcxInvalidArgument;
   auto *all = static_cast<Layout *>(calloc(comm->nranks, sizeof(Layout)));
+  flagcxResult_t ready = all ? flagcxSuccess : flagcxSystemError;
+  const size_t length = strlen(devApiBackend->name);
+  if (length >= sizeof(local.backend))
+    ready = flagcxNotSupported;
+  else
+    memcpy(local.backend, devApiBackend->name, length + 1);
   flagcxResult_t common = flagcxSuccess;
-  flagcxResult_t status = flagcxConvergeBootstrapStatus(
-      comm, all ? flagcxSuccess : flagcxSystemError, &common);
+  flagcxResult_t status = flagcxConvergeBootstrapStatus(comm, ready, &common);
   if (status == flagcxSuccess && common == flagcxSuccess) {
     all[comm->rank] = local;
     status = bootstrapCollAllGather(comm->bootstrap, all, sizeof(Layout));
     if (status == flagcxSuccess) {
       for (int i = 0; i < comm->nranks; ++i) {
         const auto &peer = all[i];
+        if (memcmp(peer.backend, local.backend, sizeof(local.backend)) != 0) {
+          common = flagcxNotSupported;
+          break;
+        }
         if (peer.contexts != local.contexts || peer.signals != local.signals ||
             peer.counters != local.counters ||
             peer.channels != local.channels || peer.scratch != local.scratch ||
-            peer.localRanks != local.localRanks) {
+            peer.localRanks != local.localRanks)
+          // Keep scanning so a backend mismatch wins on every rank.
           common = flagcxInvalidUsage;
-          break;
-        }
       }
     }
   }

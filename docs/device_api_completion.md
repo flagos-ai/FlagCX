@@ -11,7 +11,8 @@ They do not select a new allocation or uniformly mask the stored value.
 - Iluvatar Default combines its 32-bit device contribution and the low
   32 bits of the 64-bit proxy contribution modulo 2^32. Both defaults are 32.
 - ACLSHMEM uses 32-bit tickets and a separate local 32-bit Counter. Its
-  default and required width for both operations is 32.
+  default and required width for both operations is 32. Each shadow uses
+  one 64-byte cache line per effective context and Signal ID.
 - XSHMEM uses 64-bit per-source tickets and a local contribution. NVSHMEM
   and DUSHMEM use 64-bit completion slots. These backends compare full
   numeric values even with the default Counter argument of 56.
@@ -64,7 +65,8 @@ A permuted INTRA map can assign a different node-local rank to that PE.
   selected group must enter. An unrelated cluster need not enter the channel.
 - NVSHMEM supports a resident, whole-grid sync with all blocks participating.
   A block index does not provide an independent PE barrier. Standalone split
-  calls are unsupported.
+  calls are unsupported. A single-node INTER team still synchronizes all
+  local blocks, with no native PE barrier.
 - Unified IR uses a relaxed **network** fence. Memory order and scope do not
   imply that all outstanding Put or Get operations have completed. Use a
   provider with the requested fence support or explicitly complete transfers
