@@ -80,6 +80,23 @@ next generation. A local Counter or flush alone does not establish remote
 consumption. Ticket reset snapshots the received sum and preserves sender
 history. There is no implicit cross-rank reset or wire generation tag.
 
+### Closing a multi-rank SHMEM communicator
+
+All ranks must participate in communicator teardown, including ranks with
+no local windows. Stop kernels and finish transfers before closing. During
+automatic cleanup, ranks agree on local window cleanup before entering a
+collective DevComm destroy. They also agree after each DevComm so a local
+cache release can be retried before the next collective. Retry the close on
+all ranks after a recoverable error. Ranks that already finished the current
+step retain their progress.
+
+During Torch shutdown, each SHMEM drain round requires a shared decision
+before destroying a DevComm or retrying creation rollback. A rank with a
+partially sent or received vote can request cancellation at its deadline.
+If cancellation wins, retry with a new round. If the round was committed,
+all ranks must finish the authorized collective even past their deadlines.
+The decision applies only to that communicator, phase and round.
+
 ### Sharing an ACLSHMEM Counter context
 
 Each effective context has a compact array of 32-bit Counters. A single AI

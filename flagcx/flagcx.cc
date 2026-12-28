@@ -4571,7 +4571,7 @@ flagcxResult_t flagcxCommInitRank(flagcxComm_t *comm, int nranks,
   return result;
 }
 
-static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
+static flagcxResult_t flagcxCommPrepareLocalOwners(flagcxComm_t comm) {
   {
     flagcxResult_t cleanupStatus =
         (flagcxProxyTransportReady(comm->heteroComm));
@@ -4593,6 +4593,68 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
     if (cleanupStatus == flagcxInProgress)
       return cleanupStatus;
   }
+  return flagcxSuccess;
+}
+
+static flagcxResult_t flagcxCommCloseLocalDevMems(flagcxComm_t comm) {
+  // Public Windows must have no remaining device views or borrowed IPC
+  // references before their local mappings are released. UniRunner-owned
+  // views are destroyed later by its own state cleanup.
+  // Staged views must outlive the custom-op DevComm.
+  const auto *state = comm->devCommState;
+  for (flagcxDevMem_t mem = comm->activeDevMems; mem != nullptr;) {
+    flagcxDevMem_t next = mem->activeNext;
+    if (!mem->runnerOwned && !(state && (mem == state->sendStagedMem ||
+                                         mem == state->recvStagedMem))) {
+      auto result = flagcxDevMemDestroy(comm, mem);
+      if (result != flagcxSuccess)
+        return result;
+    }
+    mem = next;
+  }
+  return flagcxSuccess;
+}
+
+// Never enter a second collective destroy before voting on this owner's
+// local cleanup. A peer that already succeeded will skip the retry.
+static flagcxResult_t flagcxCommCloseShmemOwners(flagcxComm_t comm) {
+  bool drain = comm->closeProgress.shmem == flagcxShmemClose::Drain;
+  if (!drain) {
+    auto result = flagcxCommCloseLocalDevMems(comm);
+    if (result != flagcxSuccess)
+      return result;
+  } else if (comm->pendingDevCommCleanup) {
+    return flagcxDevCommRetryPendingCleanup(comm);
+  }
+
+  // An earlier explicit destroy may have released the backend collectively
+  // but retained a local cache on just one rank. Drain such handles locally.
+  while (auto *owner = comm->activeDevComms) {
+    if (!drain && !owner->backendDestroyed)
+      break;
+    const bool staged =
+        comm->devCommState && comm->devCommState->devComm == owner;
+    auto result = flagcxDevCommDestroy(comm, owner);
+    if (result != flagcxSuccess)
+      return result;
+    if (staged)
+      comm->devCommState->devComm = nullptr;
+    drain = false;
+  }
+  return flagcxSuccess;
+}
+
+static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
+  const auto shmem = comm->closeProgress.shmem;
+  if (shmem == flagcxShmemClose::Inactive ||
+      shmem == flagcxShmemClose::Prepare) {
+    auto result = flagcxCommPrepareLocalOwners(comm);
+    if (result != flagcxSuccess)
+      return result;
+  }
+  if (shmem == flagcxShmemClose::Prepare || shmem == flagcxShmemClose::Drain)
+    return flagcxCommCloseShmemOwners(comm);
+
   // A failed create rollback can exist for any Device API backend. Retry it
   // while the outer communicator and its vendor communicator are still live.
   {
@@ -4629,18 +4691,10 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
   }
   TRACE(FLAGCX_INIT, "flagcxCommFinalize custom-op cleanup end comm=%p", comm);
 
-  // Public Windows must have no remaining device views or borrowed IPC
-  // references before their local mappings are released. UniRunner-owned
-  // views are destroyed later by its own state cleanup.
-  for (flagcxDevMem_t mem = comm->activeDevMems; mem != nullptr;) {
-    flagcxDevMem_t next = mem->activeNext;
-    if (!mem->runnerOwned) {
-      flagcxResult_t cleanupStatus = (flagcxDevMemDestroy(comm, mem));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    mem = next;
+  {
+    auto result = flagcxCommCloseLocalDevMems(comm);
+    if (result != flagcxSuccess)
+      return result;
   }
   while (comm->activeDevComms != nullptr) {
     flagcxResult_t cleanupStatus =
@@ -5020,19 +5074,30 @@ static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
   return p->result;
 }
 
-enum { flagcxRelayCleanupPhase = 1, flagcxNativeFinalizePhase = 7 };
+enum {
+  flagcxRelayCleanupPhase = 1,
+  flagcxLocalOwnersPhase = 2,
+  flagcxNativeFinalizePhase = 7
+};
+
+// A blocking collective under the Torch Core lock needs a common decision
+// even when one rank has already completed its local part on a prior retry.
+// Use the agreed phase, never the local list of remaining owners.
+static bool flagcxCommNeedsCloseDecision(flagcxComm_t comm) {
+  const auto &progress = comm->closeProgress;
+  return progress.managed && comm->nranks > 1 &&
+         (comm->finalizePhase == flagcxNativeFinalizePhase ||
+          (comm->finalizePhase == flagcxLocalOwnersPhase &&
+           progress.shmem == flagcxShmemClose::Drain));
+}
 
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
-  // A blocking SDK Finalize can wait for a late peer while holding the Torch
-  // Core lock, even on homogeneous communicators without IPC buffers. Use
-  // the existing pre/post votes only at this phase for those communicators.
-  // The post vote keeps peers in the same round on an async Finalize retry.
-  const bool managedFinalize = comm->closeProgress.managed &&
-                               comm->finalizePhase == flagcxNativeFinalizePhase;
+  const bool needsDecision = flagcxCommNeedsCloseDecision(comm);
+  const bool shmem = comm->closeProgress.shmem != flagcxShmemClose::Inactive;
   if (comm->nranks <= 1 ||
       (!comm->internalBuffersNeedPeerClose &&
-       !comm->nativeCloseNeedsAgreement && !managedFinalize))
+       !comm->nativeCloseNeedsAgreement && !needsDecision && !shmem))
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
@@ -5047,7 +5112,7 @@ static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
       progress.relayCleanupAgreed = true;
     // A peer may have sent its vote and then exhausted its local deadline.
     // Complete the ring first, then let Torch arbitrate outside the Core lock.
-    if (managedFinalize && !progress.postPending && status == flagcxSuccess) {
+    if (needsDecision && !progress.postPending && status == flagcxSuccess) {
       progress.awaitingDecision = true;
       return flagcxInProgress;
     }
@@ -5179,7 +5244,7 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
       comm->closeProgress.relayCleanupAgreed = false;
       return status;
     }
-    case 2:
+    case flagcxLocalOwnersPhase:
       return flagcxCommCloseLocalOwners(comm);
     case 3:
       return comm->heteroComm
@@ -5224,7 +5289,8 @@ static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
         if (status != flagcxSuccess)
           return status;
         // Retirement is collective even if local cleanup already succeeded.
-        if (comm->finalizePhase == 2) {
+        if (comm->finalizePhase == flagcxLocalOwnersPhase &&
+            progress.shmem == flagcxShmemClose::Inactive) {
           status = flagcxCommPrepareGdaDestroy(comm);
           if (status != flagcxSuccess)
             return status;
@@ -5245,7 +5311,19 @@ static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
     progress.postPending = progress.active;
     if (status != flagcxSuccess)
       return status;
-    ++comm->finalizePhase;
+    // Only inspect the remaining owners after unanimous success. On a
+    // failed vote finalizeLocalDone keeps successful ranks at this owner.
+    if (comm->finalizePhase == flagcxLocalOwnersPhase &&
+        (progress.shmem == flagcxShmemClose::Prepare ||
+         progress.shmem == flagcxShmemClose::Drain)) {
+      progress.shmem = comm->pendingDevCommCleanup || comm->activeDevComms
+                           ? flagcxShmemClose::Drain
+                           : flagcxShmemClose::Finish;
+    } else {
+      if (comm->finalizePhase == flagcxLocalOwnersPhase)
+        progress.shmem = flagcxShmemClose::Inactive;
+      ++comm->finalizePhase;
+    }
     comm->finalizeLocalDone = false;
     // Yield only after the complete vote. A rank that has voted to enter
     // a collective phase must finish it even if its local budget expired.
@@ -5411,7 +5489,7 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
         step->round + 1 == round &&
         (step->gate == flagcxCloseCommit || step->gate == flagcxCloseCancel)) {
       // A cancelled vote consumed its whole round. Start a fresh pre-vote.
-      // A committed vote resumes at the native owner, without voting twice.
+      // A committed vote resumes at the owner without voting twice.
       ring.awaitingDecision = false;
       ring.ownerPending = step->gate == flagcxCloseCommit;
     }
@@ -5431,8 +5509,7 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
                        ring.hop != hop || ring.sent != sent ||
                        ring.received != received ||
                        ring.postPending != postPending;
-      if (comm->finalizePhase == flagcxNativeFinalizePhase &&
-          !ring.postPending) {
+      if (flagcxCommNeedsCloseDecision(comm) && !ring.postPending) {
         step->phase = comm->finalizePhase;
         // Completing the last ring hop increments round before we yield.
         step->round = ring.awaitingDecision ? ring.round - 1 : ring.round;
@@ -5440,7 +5517,8 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
           step->gate = flagcxCloseReady;
         else if (ring.active)
           step->gate = flagcxCloseVoting;
-        else if (ring.ownerPending) {
+        else if (ring.ownerPending &&
+                 comm->finalizePhase == flagcxNativeFinalizePhase) {
           // A peer can already be inside the next device collective. A
           // trailing Host owner only drains local staging, so polling the
           // last device owner can still yield to the caller's deadline.

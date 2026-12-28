@@ -354,6 +354,10 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
         effective.interContextCount = handle->contextCount;
         reqs = &effective;
       }
+      // Layout agreement succeeded on every rank. Keep participation sticky
+      // through failed creation and retry, independent of local window counts.
+      if (shmem && comm->nranks > 1)
+        comm->closeProgress.shmem = flagcxShmemClose::Prepare;
       ret = devApiBackend->devCommCreate(comm, reqs, reqsSize, handle);
     }
     if (ret != flagcxSuccess) {

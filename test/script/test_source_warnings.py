@@ -528,7 +528,12 @@ int main() {
             "flagcxDevCommDestroy")
         admission = destroy[destroy.index("  devComm->cleanupStarted = true;"):
                             destroy.index("  const bool internalOwner")]
-        program = r"""
+        header = (ROOT / "flagcx/core/include/global_comm.h").read_text()
+        stages = next(line for line in header.splitlines()
+                      if line.startswith("enum class flagcxShmemClose "))
+        phases = source.index("enum {", source.index("static flagcxResult_t flagcxCommProgressClose("))
+        decisions = source[phases:source.index("static flagcxResult_t flagcxCommAgreeIpcClose(")]
+        program = stages + r"""
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -543,6 +548,8 @@ struct DevComm {
   void *gdaHostOwner;
   int gdaDraining, gdaQuiesced;
   DevComm *previousActive, *retiredNext;
+  bool backendDestroyed;
+  int id;
 };
 typedef DevComm *flagcxDevComm_t;
 struct Hetero {
@@ -550,16 +557,27 @@ struct Hetero {
   DevComm *devCommHandle;
 };
 struct Comm {
-  int rank, deviceOrdinal, finalizePhase;
+  int rank, nranks, deviceOrdinal, finalizePhase;
+  bool internalBuffersNeedPeerClose, nativeCloseNeedsAgreement;
+  void *bootstrap;
   bool deviceOrdinalValid, finalizeLocalDone, finalized, closing;
   bool ipcClosingImports, internalImportsConfirmed, initRollbackNeedsAgreement;
   Hetero *heteroComm;
-  void *activeDevMems, *internalBuffers;
+  struct Mem { Mem *activeNext; bool runnerOwned; } *activeDevMems;
+  struct State { DevComm *devComm; Mem *sendStagedMem, *recvStagedMem; } *devCommState;
+  void *internalBuffers;
+  int localFrees, cacheFrees, failRank;
+  std::vector<int> collective;
   DevComm *devNetCommHandle, *pendingDevCommCleanup, *activeDevComms;
   DevComm *retiredDevComms;
-  struct { bool managed, active, postPending, ownerPending; } closeProgress;
+  struct {
+    bool managed, active, postPending, ownerPending, awaitingDecision, relayCleanupAgreed;
+    flagcxShmemClose shmem;
+    flagcxResult_t frozen;
+  } closeProgress;
 };
 typedef Comm *flagcxComm_t;
+using flagcxDevMem_t = Comm::Mem *;
 // Match the production macro: InProgress needs an explicit return check.
 #define FLAGCXCHECK(call) do { flagcxResult_t r = (call); \
   if (r != flagcxSuccess && r != flagcxInProgress) return r; } while (0)
@@ -612,9 +630,45 @@ flagcxResult_t prepare(DevComm *dev) {
 }
 struct Adaptor { flagcxResult_t (*prepareCommDestroy)(DevComm *); };
 static Adaptor devNetAdaptor = {prepare};
-""" + function(lifecycle, "flagcxCommPrepareGdaDestroy") + r"""
+flagcxResult_t flagcxDevMemDestroy(Comm *c, Comm::Mem *mem) {
+  assert(mem == c->activeDevMems && !mem->runnerOwned);
+  if (c->rank == c->failRank && !failed[c->rank]) {
+    failed[c->rank] = true;
+    return flagcxRemoteError;
+  }
+  c->activeDevMems = mem->activeNext;
+  ++c->localFrees;
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxDevCommRetryPendingCleanup(Comm *c) {
+  assert(c->pendingDevCommCleanup);
+  c->collective.push_back(3);
+  c->pendingDevCommCleanup = nullptr;
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxDevCommDestroy(Comm *c, DevComm *owner) {
+  assert(owner == c->activeDevComms && owner);
+  if (!owner->backendDestroyed) {
+    c->collective.push_back(owner->id);
+    owner->backendDestroyed = true;
+    if (owner->id == 2 && c->rank == c->failRank)
+      return flagcxInProgress; // One cache release must be retried.
+  }
+  c->activeDevComms = owner->previousActive;
+  ++c->cacheFrees;
+  return flagcxSuccess;
+}
+""" + function(source, "flagcxCommCloseLocalDevMems") + "\n" + function(
+            source, "flagcxCommCloseShmemOwners") + "\n" + function(
+            lifecycle, "flagcxCommPrepareGdaDestroy") + r"""
 flagcxResult_t flagcxCommFinalizePhase(Comm *comm, int phase) {
   if (phase != 2) return flagcxSuccess;
+  if (comm->closeProgress.shmem == flagcxShmemClose::Finish) {
+    assert(!comm->devCommState->devComm && !comm->activeDevComms);
+    return flagcxSuccess;
+  }
+  if (comm->closeProgress.shmem != flagcxShmemClose::Inactive)
+    return flagcxCommCloseShmemOwners(comm);
   int rank = comm->rank;
   if ((scenario == 0 || scenario == 7) && rank == 0 && !failed[rank]) {
     failed[rank] = true;
@@ -642,9 +696,23 @@ flagcxResult_t flagcxCommFinalizePhase(Comm *comm, int phase) {
 struct DeviceAdaptor { flagcxResult_t (*setDevice)(int); };
 static DeviceAdaptor *deviceAdaptor;
 bool flagcxGroupIsOpen() { return false; }
-flagcxResult_t flagcxCommAgreeIpcClose(Comm *, flagcxResult_t local) {
-  return rendezvous->converge(local);
+""" + decisions + r"""
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t local,
+                                            flagcxResult_t *common) {
+  *common = rendezvous->converge(local);
+  return flagcxSuccess;
 }
+flagcxResult_t flagcxCommProgressClose(Comm *c, flagcxResult_t local) {
+  auto &p = c->closeProgress;
+  if (!p.active) {
+    p.active = true;
+    p.frozen = local;
+    return flagcxInProgress;
+  }
+  p.active = false;
+  return rendezvous->converge(p.frozen);
+}
+""" + function(source, "flagcxCommAgreeIpcClose") + r"""
 flagcxResult_t flagcxHeteroCommRollbackInit(Hetero **) { return flagcxSuccess; }
 flagcxResult_t flagcxCommCatalogNativeOwners(Comm *) { return flagcxSuccess; }
 """ + function(source, "flagcxCommRunClosePhases") + "\n" + function(
@@ -655,6 +723,15 @@ flagcxResult_t drainBeforeDestroy(Comm *comm, DevComm *devComm) {
   return flagcxSuccess;
 }
 int main() {
+  // Native Finalize still needs a decision only for managed peer closes.
+  Comm native{};
+  native.finalizePhase = flagcxNativeFinalizePhase;
+  native.nranks = 2;
+  assert(!flagcxCommNeedsCloseDecision(&native));
+  native.closeProgress.managed = true;
+  assert(flagcxCommNeedsCloseDecision(&native));
+  native.nranks = 1;
+  assert(!flagcxCommNeedsCloseDecision(&native));
   for (int rollback = 0; rollback != 2; ++rollback)
   for (scenario = 0; scenario != 8; ++scenario) {
     Rendezvous exchange; rendezvous = &exchange;
@@ -666,6 +743,9 @@ int main() {
       gda[rank].gdaHostOwner = &gda[rank];
       proxy[rank].previousActive = &gda[rank];
       comm[rank].rank = rank;
+      comm[rank].nranks = 2;
+      comm[rank].bootstrap = &exchange;
+      comm[rank].internalBuffersNeedPeerClose = true;
       comm[rank].finalizePhase = 2;
       comm[rank].initRollbackNeedsAgreement = true;
       comm[rank].activeDevComms = &proxy[rank];
@@ -713,6 +793,64 @@ int main() {
       assert(nicRetired[rank] == (scenario == 5 ? 0 : 1));
       assert(released[rank] == (scenario == 5 ? 0 : 1));
     }
+  }
+  // Run the same phase driver with partial managed votes and blocking votes.
+  for (int bad : {0, 1}) for (bool managed : {false, true}) {
+    Rendezvous exchange; rendezvous = &exchange;
+    Comm comm[2]{};
+    std::thread ranks[2];
+    for (int rank = 0; rank != 2; ++rank) {
+      failed[rank] = false;
+      ranks[rank] = std::thread([&, rank] {
+        auto &c = comm[rank];
+        c.rank = rank;
+        c.nranks = 2;
+        c.bootstrap = &exchange;
+        c.failRank = bad;
+        c.finalizePhase = 2;
+        c.closeProgress.managed = managed;
+        c.closeProgress.shmem = flagcxShmemClose::Prepare;
+        DevComm first{}, second{}, pending{}, shell{};
+        first.id = 1;
+        second.id = 2;
+        second.previousActive = &first;
+        shell.backendDestroyed = true;
+        shell.previousActive = &second;
+        c.activeDevComms = rank == bad ? &second : &shell;
+        c.pendingDevCommCleanup = &pending;
+        Comm::Mem runner{nullptr,true}, staged{&runner,false}, window{&staged,false};
+        Comm::State state{&first,&staged,nullptr};
+        c.devCommState = &state;
+        c.activeDevMems = rank == bad ? &window : &staged;
+        auto run = [&] {
+          for (int step=0; step<80; ++step) {
+            auto r = flagcxCommRunClosePhases(&c, 3);
+            if (r != flagcxInProgress) return r;
+            // This model always commits. The socket-pair test exercises
+            // the actual DestroyStep decision handshake and cancellation.
+            if (c.closeProgress.awaitingDecision) {
+              assert(managed && !c.closeProgress.postPending);
+              assert(c.closeProgress.shmem == flagcxShmemClose::Drain);
+              c.closeProgress.awaitingDecision = false;
+              c.closeProgress.ownerPending = true;
+            }
+            if (c.closeProgress.shmem == flagcxShmemClose::Drain &&
+                c.activeDevComms == &second && second.backendDestroyed)
+              assert(c.collective == std::vector<int>({3,2}));
+          }
+          assert(false);
+          return flagcxInvalidUsage;
+        };
+        assert(run() == flagcxRemoteError);
+        assert(c.collective.empty() && c.pendingDevCommCleanup);
+        assert(run() == flagcxSuccess);
+        assert(c.collective == std::vector<int>({3,2,1}));
+        assert(c.localFrees == (rank == bad) && c.activeDevMems == &staged);
+        assert(c.cacheFrees == (rank == bad ? 2 : 3) && !state.devComm);
+        assert(c.finalizePhase == 3 && c.closeProgress.shmem == flagcxShmemClose::Inactive);
+      });
+    }
+    for (auto &rank : ranks) rank.join();
   }
   // Standalone destruction must retire before it can transfer IPC owners.
   scenario = 4;

@@ -17,6 +17,7 @@
 #include "flagcx_kernel_internal.h"
 #include "flagcx_net_adaptor.h"
 #include "global_comm.h"
+#include "group_runner.h"
 #include "mem_alloc_registry.h"
 #include "onesided.h"
 #include "proxy.h"
@@ -29,7 +30,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -1268,6 +1271,7 @@ TEST(DevCommRequirementsTest, ShmemUsesGrantedCapacityAndRejectsOverflow) {
   ASSERT_NE(owner, nullptr);
   EXPECT_EQ(owner->contextCount, FLAGCX_DEVICE_CTA_COUNT);
   EXPECT_EQ(capturedContexts, owner->contextCount);
+  EXPECT_EQ(comm.closeProgress.shmem, flagcxShmemClose::Inactive);
   EXPECT_EQ(reqs.interContextCount, FLAGCX_DEVICE_CTA_COUNT + 1);
   ASSERT_EQ(flagcxDevCommDestroy(&comm, owner), flagcxSuccess);
   capturedContexts = -1;
@@ -1345,6 +1349,113 @@ TEST(DevCommCreateTest, PreservesCreateErrorWhenRollbackFails) {
   EXPECT_EQ(flagcxDevCommRetryPendingCleanup(&comm), flagcxSuccess);
   EXPECT_EQ(rollbackCallCount, 2);
   EXPECT_EQ(comm.pendingDevCommCleanup, nullptr);
+}
+
+TEST(DevCommCleanupTest, ManagedShmemDrainRequiresDecisionPerOwner) {
+  flagcxDevApiBackend backend = {};
+  backend.name = "dushmem";
+  backend.kind = flagcxDevApiShmem;
+  backend.devCommDestroy = recordDevCommRollback;
+  DevApiBackendGuard guard(&backend);
+  flagcxComm comm[2] = {};
+  bootstrapCollState coll[2] = {};
+  bootstrapState bootstrap[2] = {};
+  flagcxCloseStepInfo step[2] = {};
+  struct Pair {
+    int fd[2] = {-1, -1};
+    ~Pair() {
+      for (int socket : fd)
+        if (socket >= 0)
+          close(socket);
+    }
+  } pair;
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair.fd), 0);
+
+  for (int rank = 0; rank < 2; ++rank) {
+    auto &c = comm[rank];
+    // Build a live owner and a pending rollback locally, then attach the
+    // two endpoints for the real nonblocking close protocol.
+    c.commType = flagcxCommunicatorHomo;
+    c.nranks = c.localRanks = 1;
+    flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    flagcxDevComm_t owner = nullptr;
+    backend.devCommCreate = captureDevCommCreate;
+    ASSERT_EQ(flagcxDevCommCreate(&c, &reqs, &owner), flagcxSuccess);
+    backend.devCommCreate = failDevCommCreate;
+    rollbackResult = flagcxInternalError;
+    ASSERT_EQ(flagcxDevCommCreate(&c, &reqs, &owner), flagcxSystemError);
+    ASSERT_NE(c.pendingDevCommCleanup, nullptr);
+    c.rank = rank;
+    c.nranks = c.localRanks = 2;
+    coll[rank].ringSendSocket.fd = coll[rank].ringRecvSocket.fd = pair.fd[rank];
+    bootstrap[rank].mode = FLAGCX_BOOTSTRAP_COLL;
+    bootstrap[rank].coll = &coll[rank];
+    c.bootstrap = &bootstrap[rank];
+    c.finalizePhase = 2;
+    c.closeProgress.shmem = flagcxShmemClose::Drain;
+  }
+  rollbackResult = flagcxSuccess;
+  rollbackCallCount = 0;
+  auto poll = [&](int rank, flagcxCloseGate_t gate) {
+    ASSERT_EQ(flagcxCommDestroyStep(&comm[rank], &step[rank]),
+              flagcxInProgress);
+    ASSERT_EQ(step[rank].gate, gate);
+  };
+
+  // Rank 0 sent its frame but reached its deadline before receiving rank 1's.
+  poll(0, flagcxCloseVoting);
+  poll(1, flagcxCloseReady);
+  ASSERT_EQ(step[0].phase, 2);
+  ASSERT_EQ(step[1].phase, 2);
+  ASSERT_EQ(step[0].round, step[1].round);
+  const auto cancelled = step[0].round;
+  ASSERT_EQ(rollbackCallCount, 0);
+  // Cancellation wins. Rank 1 starts a new vote before rank 0 resumes.
+  step[1].gate = flagcxCloseCancel;
+  poll(1, flagcxCloseVoting);
+  poll(0, flagcxCloseReady);
+  ASSERT_EQ(step[0].round, cancelled);
+  step[0].gate = flagcxCloseCancel;
+  poll(0, flagcxCloseReady);
+  poll(1, flagcxCloseReady);
+  ASSERT_EQ(step[0].round, step[1].round);
+  ASSERT_GT(step[0].round, cancelled);
+  const auto retry = step[0].round;
+  // A stale commit must not authorize the retry.
+  step[0].round = cancelled;
+  step[0].gate = flagcxCloseCommit;
+  poll(0, flagcxCloseReady);
+  ASSERT_EQ(step[0].round, retry);
+  ASSERT_EQ(rollbackCallCount, 0);
+  step[0].gate = step[1].gate = flagcxCloseCommit;
+  poll(0, flagcxCloseIdle);
+  poll(1, flagcxCloseIdle);
+  poll(0, flagcxCloseIdle);
+  ASSERT_EQ(rollbackCallCount, 2);
+  for (auto &c : comm) {
+    ASSERT_EQ(c.pendingDevCommCleanup, nullptr);
+    ASSERT_NE(c.activeDevComms, nullptr);
+  }
+
+  // Commit wins the next race. The late rank must finish the partial vote
+  // and consume that same decision, even after its deadline.
+  poll(0, flagcxCloseVoting);
+  poll(1, flagcxCloseReady);
+  ASSERT_EQ(step[0].round, step[1].round);
+  ASSERT_GT(step[1].round, retry);
+  step[1].gate = flagcxCloseCommit;
+  poll(1, flagcxCloseIdle);
+  ASSERT_EQ(rollbackCallCount, 3);
+  step[0].gate = flagcxCloseCommit;
+  poll(0, flagcxCloseReady);
+  step[0].gate = flagcxCloseCommit;
+  poll(0, flagcxCloseIdle);
+  poll(1, flagcxCloseIdle);
+  ASSERT_EQ(rollbackCallCount, 4);
+  for (auto &c : comm) {
+    EXPECT_EQ(c.activeDevComms, nullptr);
+    EXPECT_EQ(c.closeProgress.shmem, flagcxShmemClose::Finish);
+  }
 }
 
 int devMemCreateCalls = 0;
