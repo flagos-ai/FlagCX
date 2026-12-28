@@ -232,7 +232,10 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
                          (size_t)FLAGCX_ACLSHMEM_BARRIER_SLOTS;
       size_t gridBytes = gridWords * sizeof(uint32_t);
       sc->gridSyncState = (uint64_t *)aclshmem_malloc(gridBytes);
-      if (sc->gridSyncState == nullptr)
+      // Whole-line channel strides require a line-aligned base as well.
+      if (!sc->gridSyncState ||
+          reinterpret_cast<uintptr_t>(sc->gridSyncState) %
+              (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
         return flagcxSystemError;
       if (aclrtMemset(sc->gridSyncState, gridBytes, 0, gridBytes) !=
           ACL_SUCCESS)

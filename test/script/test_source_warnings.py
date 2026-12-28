@@ -2287,7 +2287,16 @@ bool live;
 constexpr size_t signalBytes = 3 * 2 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS * sizeof(uint32_t);
 alignas(64) unsigned char signals[signalBytes + 8];
 bool signalLive;
+constexpr size_t gridBytes = FLAGCX_ACLSHMEM_BARRIER_KINDS *
+    FLAGCX_ACLSHMEM_BARRIER_INDICES * FLAGCX_ACLSHMEM_BARRIER_SLOTS * sizeof(uint32_t);
+alignas(64) unsigned char grid[gridBytes + 8];
+bool gridLive;
 void *aclshmem_malloc(size_t n) {
+  if (n == gridBytes) {
+    assert(!gridLive);
+    gridLive = true;
+    return grid + (failure == 7 ? 8 : 0);
+  }
   if (n != signalBytes) return malloc(n);
   if (failure == 4) return nullptr;
   assert(!signalLive);
@@ -2295,7 +2304,10 @@ void *aclshmem_malloc(size_t n) {
   return signals + (failure == 5 ? 8 : 0);
 }
 void aclshmem_free(void *p) {
-  if (p == signals || p == signals+8) {
+  if (p == grid || p == grid+8) {
+    assert(gridLive);
+    gridLive = false;
+  } else if (p == signals || p == signals+8) {
     assert(signalLive);
     signalLive=false;
   } else free(p);
@@ -2364,6 +2376,14 @@ int main() {
     assert(sc && !sc->shadowBuffer && !sc->gridSyncState);
     assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess && !signalLive && !live);
   }
+  // An unaligned barrier allocation must remain owned for collective rollback.
+  failure=7;
+  memset(grid,7,sizeof(grid));
+  assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSystemError);
+  assert(sc && sc->gridSyncState == reinterpret_cast<uint64_t *>(grid+8));
+  assert(gridLive && grid[8] == 7 && !sc->scratchBuffer);
+  assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess);
+  assert(!gridLive && !signalLive && !live);
 }
 """, flags=("-I" + str(ROOT / "flagcx/adaptor/shmem"),
             "-I" + str(ROOT / "flagcx/adaptor/include"),
