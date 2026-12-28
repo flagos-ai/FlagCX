@@ -25,6 +25,7 @@ import json
 import os
 import statistics
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # <FlagCX>/contrib
@@ -232,6 +233,46 @@ def _no_timeouts(comm, when):
         raise RuntimeError(f"{errs.item()} wait timeouts {when}")
 
 
+def _check_delayed_rank(op, weight, eps):
+    comm = op.comm
+    tokens = min(comm.world_size, op.max_tokens)
+    b, e = comm.row_range(tokens)
+    x = torch.ones(tokens, op.hidden_size, dtype=op.dtype, device=comm.device)
+    residual = torch.ones(e - b, op.hidden_size, dtype=op.dtype, device=comm.device)
+    out = torch.full_like(x, 2.0)
+    kernel = comm.platform.kernel
+
+    class DelayedLaunch:
+        def __init__(self, fn):
+            self.fn = kernel(fn)
+            self.warmup = self.fn.warmup
+
+        def __getitem__(self, grid):
+            # Delay after JIT warmup so peers enter their wait loops and time out.
+            if comm.rank == 0:
+                time.sleep(0.5)
+            return self.fn[grid]
+
+    old_spin = comm.max_spin
+    comm.max_spin = 64
+    comm.platform.kernel = DelayedLaunch
+    timed_out = False
+    try:
+        op(x, residual, weight, eps, out=out, check_errors=True)
+    except TimeoutError:
+        timed_out = True
+    finally:
+        comm.platform.kernel = kernel
+        comm.max_spin = old_spin
+    # Non-delayed ranks abort during RS before touching in-place state or out;
+    # the delayed rank aborts during AG without writing stale peer rows.
+    clean = out[e:].eq(2).all() if comm.rank == 0 else (residual.eq(1).all() & out.eq(2).all())
+    ok = torch.tensor(int(timed_out), device=comm.device, dtype=torch.int32) * clean
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=comm.group)
+    if not ok.item():
+        raise AssertionError("delayed rank did not abort cleanly on every rank")
+
+
 def main():
     dist.init_process_group(backend=os.environ.get("DIST_OP_DIST_BACKEND", "nccl"))
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -366,8 +407,12 @@ def main():
         with open(out_json, "w") as f:
             json.dump({"meta": meta, "results": results}, f, indent=1)
 
-    comm.close()
-    dist.destroy_process_group()
+    try:
+        _check_delayed_rank(rs, weight, eps)
+        log("delayed rank: group-wide timeout without publishing stale rows: pass")
+    finally:
+        comm.close()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

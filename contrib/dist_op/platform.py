@@ -137,8 +137,12 @@ class _EnvScopedKernel:
         self.fn, self.key, self.value = fn, key, value
 
     def __getitem__(self, grid):
-        launch = self.fn[grid]
+        return self._scoped(self.fn[grid])
 
+    def warmup(self, *args, **kwargs):
+        return self._scoped(self.fn.warmup)(*args, **kwargs)
+
+    def _scoped(self, launch):
         def run(*args, **kwargs):
             old = os.environ.get(self.key)
             os.environ[self.key] = self.value

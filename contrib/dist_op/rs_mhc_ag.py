@@ -341,7 +341,7 @@ _KERNEL_DO_NOT_SPECIALIZE = [
 
 
 @triton.jit
-def _group_ready(flags, tile, SPLITS: tl.constexpr):
+def _group_ready(flags, tile, err_ptr, SPLITS: tl.constexpr):
     # Single arrival counter per tile (monotonic, wraps cleanly for power-of-2 SPLITS).
     # Release all threads' writes before counting arrival; spin on one counter instead of
     # polling SPLITS separate slots (which triggers SPLITS full L1 wbinv on 810E).
@@ -350,9 +350,14 @@ def _group_ready(flags, tile, SPLITS: tl.constexpr):
     old = tl.atomic_add(f, 1, sem="acq_rel", scope="gpu")
     goal = (old & (-SPLITS)) + SPLITS
     seen = old + 1
-    while (seen - goal) < 0:
+    # A sibling may have exited after a failed peer wait; only check err_ptr while spinning.
+    active = tl.full((), True, tl.int1)
+    while active & ((seen - goal) < 0):
         seen = tl.atomic_cas(f, -1, -1, sem="acquire", scope="gpu")
+        if (seen - goal) < 0:
+            active = tl.atomic_cas(err_ptr, 0, 0, sem="acquire", scope="gpu") == 0
     tl.debug_barrier()
+    return (seen - goal) >= 0
 
 
 @triton.jit(do_not_specialize=_KERNEL_DO_NOT_SPECIALIZE)
@@ -437,26 +442,32 @@ def rs_mhc_ag_ring_kernel(
     _signal(succ_flag, fbase + 1)
 
     # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
+    ok = tl.full((), True, tl.int1)
     for s in range(1, WORLD - 1):
-        _wait(my_flag, fbase + s, err_ptr, max_spin)
-        k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for t in range(pid, tl.cdiv(n, BM), G):
-            for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
-                g = (b + lr).to(tl.int64) * rb
-                row = lr.to(tl.int64) * rb
-                for j in tl.static_range(NT):
-                    seg = j * step + lane
-                    o = row + seg
-                    src = mine + (s - 1) * sb + o
-                    xp = x_addr + g + seg
-                    lo, hi = _add_pair(_ld(src, BULK, RECV=True), _ld(xp, BULK))
-                    _st(nxt + s * sb + o, lo, hi, BULK, REMOTE=True)
-        _signal(succ_flag, fbase + s + 1)
+        if ok:
+            ok = _wait(my_flag, fbase + s, err_ptr, max_spin)
+            if ok:
+                k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
+                b = tl.minimum(k * chunk, num_tokens)
+                n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                for t in range(pid, tl.cdiv(n, BM), G):
+                    for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
+                        g = (b + lr).to(tl.int64) * rb
+                        row = lr.to(tl.int64) * rb
+                        for j in tl.static_range(NT):
+                            seg = j * step + lane
+                            o = row + seg
+                            src = mine + (s - 1) * sb + o
+                            xp = x_addr + g + seg
+                            lo, hi = _add_pair(_ld(src, BULK, RECV=True), _ld(xp, BULK))
+                            _st(nxt + s * sb + o, lo, hi, BULK, REMOTE=True)
+                _signal(succ_flag, fbase + s + 1)
+    if not ok:
+        return
 
     # owner: the last hop brings the sum of the other W - 1 ranks of my rows
-    _wait(my_flag, fbase + WORLD - 1, err_ptr, max_spin)
+    if not _wait(my_flag, fbase + WORLD - 1, err_ptr, max_spin):
+        return
     mb = tl.minimum(rank * chunk, num_tokens)
     mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
     last = mine + (WORLD - 2) * sb
@@ -467,6 +478,7 @@ def rs_mhc_ag_ring_kernel(
     orig = tl.where(col < 16, col + 8, tl.where(col < 24, col - 16, 0))  # mix column of col
     GM: tl.constexpr = BM * SPLITS
     split = pid % SPLITS
+    group_ok = tl.full((), True, tl.int1)
     for tile in range(pid // SPLITS, tl.cdiv(mn, GM), G // SPLITS):
         r0 = tile * GM + split * BM
         r1 = tl.minimum(r0 + BM, mn)
@@ -488,8 +500,9 @@ def rs_mhc_ag_ring_kernel(
                 xp = x_addr + (mb + lr).to(tl.int64) * rb
                 _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V, NT, BULK)
             if SPLITS > 1:
-                _group_ready(post_ready, tile, SPLITS)
+                post_ok = _group_ready(post_ready, tile, err_ptr, SPLITS)
             else:
+                post_ok = tl.full((), True, tl.int1)
                 tl.debug_barrier()
 
             # G: pre-norm GEMM of the tile, rows r0 + rr
@@ -502,7 +515,7 @@ def rs_mhc_ag_ring_kernel(
                 ks = split * (4 * H // SPLITS) + k0 + tl.arange(0, BK)
                 a = tl.load(
                     res_ptr + grows[:, None].to(tl.int64) * (4 * H) + ks[None, :],
-                    mask=grows[:, None] < mn, other=0.0, cache_modifier=".cg",
+                    mask=(grows[:, None] < mn) & post_ok, other=0.0, cache_modifier=".cg",
                 ).to(tl.float32)
                 w = tl.load(fn_ptr + col[None, :] * (4 * H) + ks[:, None])
                 part_mix += tl.dot(a, w, input_precision=DOT_PRECISION)
@@ -512,11 +525,15 @@ def rs_mhc_ag_ring_kernel(
                 dst = storage + split * GM * 32 + tl.arange(0, GM) * 32
                 packed = tl.where(col[None, :] == 24, part_sq[:, None], part_mix)
                 tl.store(dst[:, None] + col[None, :], packed)
-                _group_ready(mix_ready, tile, SPLITS)
+                mix_ok = _group_ready(mix_ready, tile, err_ptr, SPLITS)
+                tile_ok = post_ok & mix_ok
+                group_ok = group_ok & tile_ok
+                rmask = rmask & tile_ok
+                r1 = tl.where(tile_ok, r1, r0)
                 acc = tl.full((BM, 32), 0, tl.float32)
                 for j in range(SPLITS):
                     src = storage + j * GM * 32 + (split * BM + rr) * 32
-                    acc += tl.load(src[:, None] + col[None, :], cache_modifier=".cg")
+                    acc += tl.load(src[:, None] + col[None, :], mask=rmask[:, None], other=0.0, cache_modifier=".cg")
                 sq = tl.sum(tl.where(col[None, :] == 24, acc, 0.0), 1)
             else:
                 acc = part_mix
@@ -556,31 +573,36 @@ def rs_mhc_ag_ring_kernel(
                 rp = res_addr + row * 4
                 out_row = out_addr + (mb + lr).to(tl.int64) * rb
                 _y_row(rp, w_addr, out_row, ag + row, rb, lane, p0, p1, p2, p3, H, V, NT, norm_eps, BULK)
+    if not group_ok:
+        return
     _signal(succ_flag, fbase + WORLD)
 
     # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
+    ag_ok = tl.full((), True, tl.int1)
     for t in range(1, WORLD):
-        _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
-        k = tl.load(ring + (p + WORLD - t) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for tt in range(pid, tl.cdiv(n, BM), G):
-            for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
-                g = (b + lr).to(tl.int64) * rb
-                row = lr.to(tl.int64) * rb
-                for j in tl.static_range(NT):
-                    seg = j * step + lane
-                    o = row + seg
-                    dst = out_addr + g + seg
-                    src = mine + (WORLD - 2 + t) * sb + o
-                    if t < WORLD - 1:
-                        lo, hi = _ld(src, BULK, RECV=True)
-                        _st(dst, lo, hi, BULK)
-                        _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, BULK, REMOTE=True)
-                    else:
-                        _cp(dst, src, BULK, RECV=True)
-        if t < WORLD - 1:
-            _signal(succ_flag, fbase + WORLD + t)
+        if ag_ok:
+            ag_ok = _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
+            if ag_ok:
+                k = tl.load(ring + (p + WORLD - t) % WORLD)
+                b = tl.minimum(k * chunk, num_tokens)
+                n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                for tt in range(pid, tl.cdiv(n, BM), G):
+                    for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
+                        g = (b + lr).to(tl.int64) * rb
+                        row = lr.to(tl.int64) * rb
+                        for j in tl.static_range(NT):
+                            seg = j * step + lane
+                            o = row + seg
+                            dst = out_addr + g + seg
+                            src = mine + (WORLD - 2 + t) * sb + o
+                            if t < WORLD - 1:
+                                lo, hi = _ld(src, BULK, RECV=True)
+                                _st(dst, lo, hi, BULK)
+                                _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, BULK, REMOTE=True)
+                            else:
+                                _cp(dst, src, BULK, RECV=True)
+                if t < WORLD - 1:
+                    _signal(succ_flag, fbase + WORLD + t)
 
 
 @triton.jit
@@ -592,24 +614,27 @@ def _hcu_ag(out_addr, mine, nxt, my_flag, succ_flag, ring, p, err_ptr, num_token
     _signal(succ_flag, fbase + WORLD)
 
     # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
+    ag_ok = tl.full((), True, tl.int1)
     for t in range(1, WORLD):
-        _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
-        k = tl.load(ring + (p + WORLD - t) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for tt in range(pid, tl.cdiv(n, BM), G):
-            for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
-                g = (b + lr).to(tl.int64) * rb
-                row = lr.to(tl.int64) * rb
-                for j in tl.static_range(NT):
-                    seg = j * step + lane
-                    o = row + seg
-                    lo, hi = _ld(mine + (WORLD - 2 + t) * sb + o, False, RECV=True)
-                    _st(out_addr + g + seg, lo, hi, False)
-                    if t < WORLD - 1:
-                        _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, False, REMOTE=True)
-        if t < WORLD - 1:
-            _signal(succ_flag, fbase + WORLD + t)
+        if ag_ok:
+            ag_ok = _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
+            if ag_ok:
+                k = tl.load(ring + (p + WORLD - t) % WORLD)
+                b = tl.minimum(k * chunk, num_tokens)
+                n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                for tt in range(pid, tl.cdiv(n, BM), G):
+                    for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
+                        g = (b + lr).to(tl.int64) * rb
+                        row = lr.to(tl.int64) * rb
+                        for j in tl.static_range(NT):
+                            seg = j * step + lane
+                            o = row + seg
+                            lo, hi = _ld(mine + (WORLD - 2 + t) * sb + o, False, RECV=True)
+                            _st(out_addr + g + seg, lo, hi, False)
+                            if t < WORLD - 1:
+                                _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, False, REMOTE=True)
+                if t < WORLD - 1:
+                    _signal(succ_flag, fbase + WORLD + t)
 
 
 @triton.jit(do_not_specialize=[
@@ -654,24 +679,30 @@ def rs_mhc_post_ring_kernel(
     _signal(succ_flag, fbase + 1)
 
     # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
+    ok = tl.full((), True, tl.int1)
     for s in range(1, WORLD - 1):
-        _wait(my_flag, fbase + s, err_ptr, max_spin)
-        k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for t in range(pid, tl.cdiv(n, BM), G):
-            for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
-                g = (b + lr).to(tl.int64) * rb
-                row = lr.to(tl.int64) * rb
-                for j in tl.static_range(NT):
-                    seg = j * step + lane
-                    o = row + seg
-                    lo, hi = _add_pair(_ld(mine + (s - 1) * sb + o, False, RECV=True), _ld(x_addr + g + seg, False))
-                    _st(nxt + s * sb + o, lo, hi, False, REMOTE=True)
-        _signal(succ_flag, fbase + s + 1)
+        if ok:
+            ok = _wait(my_flag, fbase + s, err_ptr, max_spin)
+            if ok:
+                k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
+                b = tl.minimum(k * chunk, num_tokens)
+                n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                for t in range(pid, tl.cdiv(n, BM), G):
+                    for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
+                        g = (b + lr).to(tl.int64) * rb
+                        row = lr.to(tl.int64) * rb
+                        for j in tl.static_range(NT):
+                            seg = j * step + lane
+                            o = row + seg
+                            lo, hi = _add_pair(_ld(mine + (s - 1) * sb + o, False, RECV=True), _ld(x_addr + g + seg, False))
+                            _st(nxt + s * sb + o, lo, hi, False, REMOTE=True)
+                _signal(succ_flag, fbase + s + 1)
+    if not ok:
+        return
 
     # owner: last hop brings the partial sum of the other W - 1 ranks for my rows
-    _wait(my_flag, fbase + WORLD - 1, err_ptr, max_spin)
+    if not _wait(my_flag, fbase + WORLD - 1, err_ptr, max_spin):
+        return
     mb = tl.minimum(rank * chunk, num_tokens)
     mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
     last = mine + (WORLD - 2) * sb
@@ -708,6 +739,8 @@ def mhc_pre_norm_ag_ring_kernel(
 ):
     pid = tl.program_id(0)
     G = tl.num_programs(0)
+    if tl.atomic_cas(err_ptr, 0, 0, sem="acquire", scope="gpu") != 0:
+        return
     lane = (tl.arange(0, V) * 16).to(tl.int64)
     rb: tl.constexpr = H * 2
     sb = slot_bytes.to(tl.int64)
@@ -981,6 +1014,7 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         num_warps: Optional[int] = None,
         splits: Optional[int] = None,
         platform="auto",
+        check_errors: bool = False,
     ):
         H, W = hidden_size, dist.get_world_size(group)
         nv = H // 8
@@ -1058,6 +1092,7 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
             mode="ring",
             device=device,
             parities=2 if ppu else 1,
+            check_errors=check_errors,
         )
         # Warp bulk supplies one 512B base per warp: every mapping of the workspace is checked.
         align = self.platform.ipc_align(self)
@@ -1091,9 +1126,21 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         """(channels, programs) of a call; the same on every rank."""
         return self.platform.launch_shape(self, num_tokens)
 
+    def invalidate_fn_cache(self) -> None:
+        """Clear the padded ``fn`` cache.
+
+        Weights created under ``torch.inference_mode()`` do not track ``_version`` and are
+        cached by tensor identity to avoid repacking on every inference call. Call this method
+        after mutating an inference-mode ``fn`` tensor in place.
+        """
+        if hasattr(self, "_fn_cache"):
+            self._fn_cache.clear()
+
     def _fn(self, fn: torch.Tensor) -> torch.Tensor:
         # Keep the source alive so allocator reuse across token sizes cannot hit a stale pad.
-        key = (fn, fn._version)
+        # Inference tensors have no _version; cache by (tensor, data_ptr) under the explicit
+        # invalidate_fn_cache() contract so inference hot paths avoid repacking every call.
+        key = (fn, fn.data_ptr()) if torch.is_inference(fn) else (fn, fn._version)
         if key not in self._fn_cache:
             self._fn_cache = {key: pad_fn(fn)}
         return self._fn_cache[key]
@@ -1115,7 +1162,9 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         self._projection = gemm, mix, sq
         return self._projection
 
-    def _launch_three_stage(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat):
+    def _launch_three_stage(
+        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, check_errors=None
+    ):
         T, H = x.shape
         if (fn.shape != (MIX, HC * H) or fn.dtype != torch.float32 or not fn.is_contiguous()
                 or scale.numel() != 3 or base.numel() != MIX or w.numel() != H):
@@ -1131,6 +1180,35 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
             rows = e - b
             gemm, mix, sq = self._prepare_three_stage(max(1, rows))
             grid, ipc, tile, fbase = self._hcu_launch_args(T)
+            # Coordinate cold compilation of AITER TileLang + both Triton stages once per
+            # rank-uniform shape/config key before launching rs_post so no rank compiles between
+            # stages while peers spin.
+            dump_on = dump.numel() > 1
+            chunk = triton.cdiv(T, self.world_size)
+            rem = T - (T // chunk) * chunk
+            row_buckets = (triton.cdiv(chunk, 32), triton.cdiv(max(1, rem), 32))
+            rs_key = ("mhc_hcu_rs_post", self.world_size, H, self.block_m, self.num_warps)
+            ag_key = ("mhc_hcu_norm_ag", self.world_size, H, self.block_m, self.num_warps,
+                      row_buckets, repeat, dump_on)
+            need_barrier = (rs_key not in self._warmed) or (ag_key not in self._warmed)
+            if rs_key not in self._warmed:
+                c = self.rs_post.warmup(
+                    x.data_ptr(), res.data_ptr(), post, comb, *ipc, fbase, self.max_spin,
+                    grid=(grid,), extern_libs=self.extern_libs(), **tile,
+                )
+                _ = c.run
+            if ag_key not in self._warmed:
+                c = self.norm_ag.warmup(
+                    res.data_ptr(), w.data_ptr(), out.data_ptr(), post, comb, mix, sq, scale, base, dump,
+                    self.pre_buf, *ipc, *eps, fbase, self.max_spin,
+                    grid=(grid,), SPLITS=mix.shape[0], REPEAT=repeat, DUMP=dump_on,
+                    extern_libs=self.extern_libs(), **tile,
+                )
+                _ = c.run
+            if need_barrier:
+                dist.barrier(group=self.group)
+                self._warmed.add(rs_key)
+                self._warmed.add(ag_key)
             self.last_rs_kernel = self.rs_post[(grid,)](
                 x.data_ptr(), res.data_ptr(), post, comb, *ipc, fbase, self.max_spin,
                 extern_libs=self.extern_libs(), **tile,
@@ -1140,9 +1218,11 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
             self.last_kernel = self.norm_ag[(grid,)](
                 res.data_ptr(), w.data_ptr(), out.data_ptr(), post, comb, mix, sq, scale, base, dump,
                 self.pre_buf, *ipc, *eps, fbase, self.max_spin,
-                SPLITS=mix.shape[0], REPEAT=repeat, DUMP=dump.numel() > 1,
+                SPLITS=mix.shape[0], REPEAT=repeat, DUMP=dump_on,
                 extern_libs=self.extern_libs(), **tile,
             )
+            if self.check_errors_on_call if check_errors is None else check_errors:
+                self.check_errors()
         return out
 
     def _hcu_launch_args(self, T):
@@ -1157,7 +1237,9 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
                     NT=self.nt, BM=self.block_m, num_warps=self.num_warps)
         return grid, ipc, tile, fbase
 
-    def _launch_ppu(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only):
+    def _launch_ppu(
+        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only, check_errors=None
+    ):
         T, H = x.shape
         W = self.world_size
         splits, block_m, num_warps, _ = self.tile_config(T)
@@ -1174,21 +1256,28 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         post_ready, mix_ready = self._ready_by_splits[splits]
         extra = self.platform.launch_kwargs(self, splits, num_warps)
         libs = {PPU_BULK_LIB: self.bulk_lib} if self.bulk_lib else None
+        dump_on = dump.numel() > 1
+        key = ("mhc_ppu", W, H, splits, block_m, num_warps, self.block_k, self.gemm_stages,
+               repeat, d_only, dump_on, bool(self.bulk_lib))
         with self.platform.api.device(x.device):
             capturing = getattr(self.platform.api, "is_current_stream_capturing", None)
             if capturing is not None and capturing():
                 raise RuntimeError("IPC ring signals require eager execution")
             epoch = self.call_args(2 * W - 2)
             parity, fbase = epoch["host_parity"], epoch["host_base"]
-            self.last_kernel = self.kernel[(grid,)](
+            self.last_kernel = self.launch(
+                key,
+                self.kernel,
+                (grid,),
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
                 res, post, comb, fn, scale, base, dump, self.pre_buf,
                 self.partial, post_ready, mix_ready,
                 self.dev_mem_dptr, self.order, self.pos, self.err,
                 T, (T + W - 1) // W, slot_bytes, parity * (2 * W - 2) * slot_bytes, self.flag_off,
                 self.rank, nchan, *eps, fbase, self.max_spin,
+                check_errors=check_errors,
                 WORLD=W, H=H, V=V, NT=nt, BM=block_m, BK=self.block_k, REPEAT=repeat,
-                D_ONLY=d_only, DUMP=dump.numel() > 1,
+                D_ONLY=d_only, DUMP=dump_on,
                 SPLITS=splits, GEMM_STAGES=self.gemm_stages,
                 num_warps=num_warps,
                 launch_cooperative_grid=splits > 1,
@@ -1210,7 +1299,9 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
             raise ValueError(f"bad out {tuple(out.shape)}")
         return out
 
-    def ring_d(self, x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def ring_d(
+        self, x: torch.Tensor, out: Optional[torch.Tensor] = None, check_errors: Optional[bool] = None
+    ) -> torch.Tensor:
         """d = bf16 sum of x over the ranks, through the same ring (RS + AG of d)."""
         out = self._check(x, out)
         if x.shape[0] == 0:
@@ -1222,13 +1313,16 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
                 if self.platform.api.is_current_stream_capturing():
                     raise RuntimeError("IPC ring signals require eager execution")
                 grid, ipc, tile, fbase = self._hcu_launch_args(x.shape[0])
-                self.last_kernel = self.rs_post[(grid,)](
-                    x.data_ptr(), out.data_ptr(), None, None, *ipc, fbase, self.max_spin, D_ONLY=True,
+                key = ("mhc_hcu_ring_d", self.world_size, self.hidden_size, self.block_m, self.num_warps)
+                self.last_kernel = self.launch(
+                    key, self.rs_post, (grid,),
+                    x.data_ptr(), out.data_ptr(), None, None, *ipc, fbase, self.max_spin,
+                    check_errors=check_errors, D_ONLY=True,
                     extern_libs=self.extern_libs(), **tile,
                 )
             return out
         z = torch.zeros(1, device=x.device, dtype=torch.float32)
-        return self._launch_ppu(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1, True)
+        return self._launch_ppu(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1, True, check_errors=check_errors)
 
     def __call__(
         self,
@@ -1248,6 +1342,7 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         norm_eps: float,
         out: Optional[torch.Tensor] = None,
         dump: Optional[torch.Tensor] = None,
+        check_errors: Optional[bool] = None,
     ) -> torch.Tensor:
         """x: [T, H] partial sums. residual [Tl, 4, H] bf16, post [Tl, 4] / comb [Tl, 4, 4]
         fp32 are this rank's rows and get the new values in place. Returns BF16 y [T, H].
@@ -1280,9 +1375,9 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
         if isinstance(self.platform, MhcHcuPlatform):
             return self._launch_three_stage(
                 x, out, residual, post, comb, fn, hc_scale.float(), hc_base.float(), norm_weight.bfloat16(),
-                dump, eps, sinkhorn_repeat,
+                dump, eps, sinkhorn_repeat, check_errors=check_errors,
             )
         return self._launch_ppu(
             x, out, residual, post, comb, self._fn(fn), hc_scale.float(), hc_base.float(),
-            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False,
+            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False, check_errors=check_errors,
         )

@@ -195,6 +195,7 @@ class FusedComm:
         mode: Optional[str] = None,
         device: Optional[torch.device] = None,
         parities: int = 2,
+        check_errors: bool = False,
     ):
         # before anything else: both flags are set by the launcher, which starts this process
         _require_flagcx_env()
@@ -220,6 +221,8 @@ class FusedComm:
             if device is None else torch.device(device)
         )
         self.cuda_graph = bool(cuda_graph)
+        self.check_errors_on_call = bool(check_errors)
+        self._warmed = set()
         self._seq = 0
         self._signals = 0
         self.closed = False
@@ -370,6 +373,38 @@ class FusedComm:
     def errors(self) -> int:
         """Wait timeouts so far (syncs the device)."""
         return int(self.err.item())
+
+    def check_errors(self) -> None:
+        """Raise TimeoutError if any wait on this rank has timed out (syncs the device)."""
+        n = self.errors()
+        if n:
+            raise TimeoutError(f"rank {self.rank}: {n} wait timeout(s) in fused op")
+
+    def ensure_warmed(self, key, kernel, grid, *args, prepare=None, **kwargs) -> None:
+        """Coordinate cold JIT compilation across the group once per specialization key.
+
+        Hot calls hit ``key in self._warmed`` with no host sync or collective.
+        """
+        if key in self._warmed:
+            return
+        capturing = getattr(self.platform.api, "is_current_stream_capturing", None)
+        if capturing is not None and capturing():
+            raise RuntimeError("warm up the fused op eagerly before stream capture")
+        if prepare is not None:
+            prepare()
+        compiled = kernel.warmup(*args, grid=grid, **kwargs)
+        _ = compiled.run
+        dist.barrier(group=self.group)
+        self._warmed.add(key)
+
+    def launch(self, key, kernel, grid, *args, prepare=None, check_errors: Optional[bool] = None, **kwargs):
+        """Warm up once per specialization key, launch asynchronously, and optionally check timeouts."""
+        if key not in self._warmed:
+            self.ensure_warmed(key, kernel, grid, *args, prepare=prepare, **kwargs)
+        result = kernel[grid](*args, **kwargs)
+        if self.check_errors_on_call if check_errors is None else check_errors:
+            self.check_errors()
+        return result
 
     def launch_args(self) -> dict:
         """Constexpr callbacks of every kernel: the collective, the peer access and the flag ops."""

@@ -119,21 +119,21 @@ def _direct_ag_finish(out_ptr, mine, flag_ptr, dev_mem, flag_off, rank, ready, n
         peer = (rank + d) % WORLD
         SIGNAL(PEER_PTR(dev_mem, peer, tl.int32, flag_off + flags + d - 1), ready)
     for d in range(1, WORLD):
-        WAIT(flag_ptr + flags + (d - 1), ready, err_ptr, max_spin)
-        owner = (rank + WORLD - d) % WORLD
-        begin = tl.minimum(owner * chunk, num_tokens)
-        rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
-        for lr in range(pid, rows, tl.num_programs(0)):
-            if QUANT:
-                H4: tl.constexpr = WIDTH // 4
-                wc = tl.arange(0, BLOCK_W)
-                r32 = lr.to(tl.int64) * (H4 + 1)
-                v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (d - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
-                _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
-                                 (begin + lr).to(tl.int64), v, wc, H4)
-            else:
-                v = RECV_LOAD(mine + (d - 1) * se + lr.to(tl.int64) * WIDTH + cols, mask=mask)
-                tl.store(out_ptr + (begin + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+        if WAIT(flag_ptr + flags + (d - 1), ready, err_ptr, max_spin):
+            owner = (rank + WORLD - d) % WORLD
+            begin = tl.minimum(owner * chunk, num_tokens)
+            rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
+            for lr in range(pid, rows, tl.num_programs(0)):
+                if QUANT:
+                    H4: tl.constexpr = WIDTH // 4
+                    wc = tl.arange(0, BLOCK_W)
+                    r32 = lr.to(tl.int64) * (H4 + 1)
+                    v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (d - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
+                    _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
+                                     (begin + lr).to(tl.int64), v, wc, H4)
+                else:
+                    v = RECV_LOAD(mine + (d - 1) * se + lr.to(tl.int64) * WIDTH + cols, mask=mask)
+                    tl.store(out_ptr + (begin + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
 
 
 @triton.jit
@@ -145,29 +145,32 @@ def _ring_ag_finish(out_ptr, mine, nxt, my_flag, succ_flag, ring, p, base, num_t
     G = tl.num_programs(0)
     SIGNAL(succ_flag, base + 1)
 
+    ok = tl.full((), True, tl.int1)
     for t in range(1, WORLD):
-        WAIT(my_flag, base + t, err_ptr, max_spin)
-        k = tl.load(ring + (p + WORLD - t) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for lr in range(pid, n, G):
-            if QUANT:
-                H4: tl.constexpr = WIDTH // 4
-                wc = tl.arange(0, BLOCK_W)
-                r32 = lr.to(tl.int64) * (H4 + 1)
-                v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (t - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
-                _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
-                                 (b + lr).to(tl.int64), v, wc, H4)
+        if ok:
+            ok = WAIT(my_flag, base + t, err_ptr, max_spin)
+            if ok:
+                k = tl.load(ring + (p + WORLD - t) % WORLD)
+                b = tl.minimum(k * chunk, num_tokens)
+                n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                for lr in range(pid, n, G):
+                    if QUANT:
+                        H4: tl.constexpr = WIDTH // 4
+                        wc = tl.arange(0, BLOCK_W)
+                        r32 = lr.to(tl.int64) * (H4 + 1)
+                        v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (t - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
+                        _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
+                                         (b + lr).to(tl.int64), v, wc, H4)
+                        if t < WORLD - 1:
+                            REMOTE_STORE(nxt.to(tl.pointer_type(tl.int32)) + t * (se // 2) + r32 + wc, v, mask=wc <= H4)
+                    else:
+                        row = lr.to(tl.int64) * WIDTH
+                        v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=mask)
+                        tl.store(out_ptr + (b + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+                        if t < WORLD - 1:
+                            REMOTE_STORE(nxt + t * se + row + cols, v, mask=mask)
                 if t < WORLD - 1:
-                    REMOTE_STORE(nxt.to(tl.pointer_type(tl.int32)) + t * (se // 2) + r32 + wc, v, mask=wc <= H4)
-            else:
-                row = lr.to(tl.int64) * WIDTH
-                v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=mask)
-                tl.store(out_ptr + (b + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
-                if t < WORLD - 1:
-                    REMOTE_STORE(nxt + t * se + row + cols, v, mask=mask)
-        if t < WORLD - 1:
-            SIGNAL(succ_flag, base + t + 1)
+                    SIGNAL(succ_flag, base + t + 1)
 
 
 @triton.jit(do_not_specialize=[
@@ -246,8 +249,11 @@ def rs_norm_ag_kernel(
                 REMOTE_STORE(dst + row + cols, v, mask=m)
             SIGNAL(PEER_PTR(dev_mem, owner, tl.int32, remote_flag_off + d - 1), base + 1)
 
+        all_ready = tl.full((), True, tl.int1)
         for slot in range(WORLD - 1):
-            WAIT(flags + slot, base + 1, err_ptr, max_spin)
+            all_ready = all_ready & WAIT(flags + slot, base + 1, err_ptr, max_spin)
+        if not all_ready:
+            return
     else:
         c = pid % nchan
         p = tl.load(pos_ptr + c)
@@ -267,21 +273,27 @@ def rs_norm_ag_kernel(
         SIGNAL(succ_flag, base + 1)
 
         # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
+        ok = tl.full((), True, tl.int1)
         for s in range(1, WORLD - 1):
-            WAIT(my_flag, base + s, err_ptr, max_spin)
-            k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
-            b = tl.minimum(k * chunk, num_tokens)
-            n = tl.minimum((k + 1) * chunk, num_tokens) - b
-            for lr in range(pid, n, G):
-                row = lr.to(tl.int64) * H
-                # written by a peer: bypass L1
-                acc = RECV_LOAD(mine + (s - 1) * se + row + cols, mask=m).to(tl.float32)
-                acc += tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m).to(tl.float32)
-                REMOTE_STORE(nxt + s * se + row + cols, acc.to(dt), mask=m)
-            SIGNAL(succ_flag, base + s + 1)
+            if ok:
+                ok = WAIT(my_flag, base + s, err_ptr, max_spin)
+                if ok:
+                    k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
+                    b = tl.minimum(k * chunk, num_tokens)
+                    n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                    for lr in range(pid, n, G):
+                        row = lr.to(tl.int64) * H
+                        # written by a peer: bypass L1
+                        acc = RECV_LOAD(mine + (s - 1) * se + row + cols, mask=m).to(tl.float32)
+                        acc += tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m).to(tl.float32)
+                        REMOTE_STORE(nxt + s * se + row + cols, acc.to(dt), mask=m)
+                    SIGNAL(succ_flag, base + s + 1)
+        if not ok:
+            return
 
         # owner: the last hop brings the sum of the other W - 1 ranks of my rows
-        WAIT(my_flag, base + WORLD - 1, err_ptr, max_spin)
+        if not WAIT(my_flag, base + WORLD - 1, err_ptr, max_spin):
+            return
 
     mb = tl.minimum(rank * chunk, num_tokens)
     mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
@@ -608,32 +620,35 @@ def qkv_norm_fp8_ag_kernel(
             peer = (rank + d) % WORLD
             SIGNAL(PEER_PTR(dev_mem, peer, tl.int32, flag_off + flags + d - 1), base + 1)
         for d in range(1, WORLD):
-            WAIT(flag_ptr + flags + (d - 1), base + 1, err_ptr, max_spin)
-            owner = (rank + WORLD - d) % WORLD
-            begin = tl.minimum(owner * chunk, num_tokens)
-            rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
-            for lr in range(pid, rows, G):
-                r_w = lr.to(tl.int64) * ROW_W
-                v = RECV_LOAD(mine_w + (d - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
-                _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (begin + lr).to(tl.int64), v, wc,
-                                     Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
+            if WAIT(flag_ptr + flags + (d - 1), base + 1, err_ptr, max_spin):
+                owner = (rank + WORLD - d) % WORLD
+                begin = tl.minimum(owner * chunk, num_tokens)
+                rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
+                for lr in range(pid, rows, G):
+                    r_w = lr.to(tl.int64) * ROW_W
+                    v = RECV_LOAD(mine_w + (d - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
+                    _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (begin + lr).to(tl.int64), v, wc,
+                                         Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
         _epoch_end(call_state_ptr, seq, base, 1, DEVICE_EPOCH)
     else:
         SIGNAL(succ_flag, base + 1)
+        ok = tl.full((), True, tl.int1)
         for t in range(1, WORLD):
-            WAIT(my_flag, base + t, err_ptr, max_spin)
-            k = tl.load(ring + (p + WORLD - t) % WORLD)
-            b = tl.minimum(k * chunk, num_tokens)
-            n = tl.minimum((k + 1) * chunk, num_tokens) - b
-            for lr in range(pid, n, G):
-                r_w = lr.to(tl.int64) * ROW_W
-                v = RECV_LOAD(mine_w + (t - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
-                _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (b + lr).to(tl.int64), v, wc,
-                                     Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
-                if t < WORLD - 1:
-                    REMOTE_STORE(nxt_w + t * se_w + r_w + wc, v, mask=wc <= OFF_S)
-            if t < WORLD - 1:
-                SIGNAL(succ_flag, base + t + 1)
+            if ok:
+                ok = WAIT(my_flag, base + t, err_ptr, max_spin)
+                if ok:
+                    k = tl.load(ring + (p + WORLD - t) % WORLD)
+                    b = tl.minimum(k * chunk, num_tokens)
+                    n = tl.minimum((k + 1) * chunk, num_tokens) - b
+                    for lr in range(pid, n, G):
+                        r_w = lr.to(tl.int64) * ROW_W
+                        v = RECV_LOAD(mine_w + (t - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
+                        _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (b + lr).to(tl.int64), v, wc,
+                                             Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
+                        if t < WORLD - 1:
+                            REMOTE_STORE(nxt_w + t * se_w + r_w + wc, v, mask=wc <= OFF_S)
+                    if t < WORLD - 1:
+                        SIGNAL(succ_flag, base + t + 1)
         _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
 
 
@@ -678,6 +693,7 @@ class fused_rs_add_rms_norm_ag:
         quant: bool = False,
         q: Optional[torch.Tensor] = None,
         scale: Optional[torch.Tensor] = None,
+        check_errors: Optional[bool] = None,
     ):
         """x: [T, H] partial sums, residual: this rank's rows (updated in place).
         gather=True: returns the normed full [T, H], written into x unless `out` is given.
@@ -728,10 +744,17 @@ class fused_rs_add_rms_norm_ag:
 
         nchan, grid = comm.launch_shape(T)
         steps = 1 if comm.mode == "twoshot" else W - 1
+        chunk = triton.cdiv(T, W)
         epoch = comm.call_args(2 * steps if gather else steps)
         BLOCK_H = triton.next_power_of_2(H)
         fp8_max = torch.finfo(torch.float8_e4m3fn).max if quant else 1.0
-        comm.platform.kernel(rs_norm_ag_kernel)[(grid, )](
+        num_warps = comm.platform.num_warps(BLOCK_H)
+        active = triton.cdiv(T, chunk) if (quant and not gather) else W
+        key = ("rs_norm_ag", self.dtype, H, gather, quant, active, comm.mode, comm.cuda_graph, num_warps)
+        comm.launch(
+            key,
+            comm.platform.kernel(rs_norm_ag_kernel),
+            (grid, ),
             x,
             residual if residual.numel() else x,
             weight,
@@ -744,8 +767,9 @@ class fused_rs_add_rms_norm_ag:
             comm.order,
             comm.pos,
             comm.err,
+            check_errors=check_errors,
             num_tokens=T,
-            chunk=triton.cdiv(T, W),
+            chunk=chunk,
             slot_elems=self.slot_elems,
             parity_elems=self.parity_elems,
             flag_off=comm.flag_off,
@@ -761,7 +785,7 @@ class fused_rs_add_rms_norm_ag:
             FP8_MAX=fp8_max,
             SCALE_MIN=1.0 / (fp8_max * 512.0),
             BLOCK_W=triton.next_power_of_2(H // 4 + 1),
-            num_warps=comm.platform.num_warps(BLOCK_H),
+            num_warps=num_warps,
             **epoch,
             **comm.launch_args(),
             extern_libs=comm.extern_libs(),
@@ -805,6 +829,7 @@ class fused_qkv_norm_ag:
         kv_weight: torch.Tensor,
         kv_eps: float,
         out: Optional[torch.Tensor] = None,
+        check_errors: Optional[bool] = None,
     ) -> torch.Tensor:
         """x: [e - b, D] rows of this rank, num_tokens: T of the whole batch (same on every
         rank). Returns [T, D] with q and kv normed, in `out` if given."""
@@ -830,7 +855,12 @@ class fused_qkv_norm_ag:
         epoch = comm.call_args(1 if comm.mode == "twoshot" else W - 1)
         nchan, grid = comm.launch_shape(T)
         BLOCK = triton.next_power_of_2(D)
-        comm.platform.kernel(qkv_norm_ag_kernel)[(grid, )](
+        num_warps = comm.platform.num_warps(BLOCK)
+        key = ("qkv_norm_ag", self.dtype, self.q_dim, self.kv_dim, D, comm.mode, comm.cuda_graph, num_warps)
+        comm.launch(
+            key,
+            comm.platform.kernel(qkv_norm_ag_kernel),
+            (grid, ),
             x if x.numel() else out,
             q_weight,
             kv_weight,
@@ -841,6 +871,7 @@ class fused_qkv_norm_ag:
             comm.order,
             comm.pos,
             comm.err,
+            check_errors=check_errors,
             num_tokens=T,
             chunk=triton.cdiv(T, W),
             slot_elems=self.slot_elems,
@@ -856,7 +887,7 @@ class fused_qkv_norm_ag:
             Q=self.q_dim,
             KV=self.kv_dim,
             BLOCK=BLOCK,
-            num_warps=comm.platform.num_warps(BLOCK),
+            num_warps=num_warps,
             **epoch,
             **comm.launch_args(),
             extern_libs=comm.extern_libs(),
@@ -919,6 +950,7 @@ class fused_qkv_norm_fp8_ag:
         kv_out: Optional[torch.Tensor] = None,
         kpe_out: Optional[torch.Tensor] = None,
         kw_out: Optional[torch.Tensor] = None,
+        check_errors: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         comm = self.comm
         T, W = num_tokens, comm.world_size
@@ -967,8 +999,14 @@ class fused_qkv_norm_fp8_ag:
         BLOCK_W = triton.next_power_of_2(self._row_words)
         fp8_max = torch.finfo(torch.float8_e4m3fn).max
         scale_min = 1.0 / (fp8_max * 512.0)
+        num_warps = comm.platform.num_warps(max(BLOCK_Q, BLOCK_W))
+        key = ("qkv_norm_fp8_ag", self.dtype, self.q_dim, self.kv_dim, self.kpe_dim, self.kw_dim,
+               comm.mode, comm.cuda_graph, num_warps)
 
-        comm.platform.kernel(qkv_norm_fp8_ag_kernel)[(grid, )](
+        comm.launch(
+            key,
+            comm.platform.kernel(qkv_norm_fp8_ag_kernel),
+            (grid, ),
             qkv if qkv.numel() else kv_out,
             kw if (has_kw and kw.numel()) else kv_out,
             q_weight,
@@ -984,6 +1022,7 @@ class fused_qkv_norm_fp8_ag:
             comm.order,
             comm.pos,
             comm.err,
+            check_errors=check_errors,
             num_tokens=T,
             chunk=triton.cdiv(T, W),
             slot_words=self.slot_words,
@@ -1008,7 +1047,7 @@ class fused_qkv_norm_fp8_ag:
             BLOCK_W=BLOCK_W,
             FP8_MAX=fp8_max,
             SCALE_MIN=scale_min,
-            num_warps=comm.platform.num_warps(max(BLOCK_Q, BLOCK_W)),
+            num_warps=num_warps,
             **epoch,
             **comm.launch_args(),
             extern_libs=comm.extern_libs(),

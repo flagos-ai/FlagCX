@@ -112,15 +112,22 @@ def _signal(flag, value):
 @triton.jit
 def _wait(flag, target, err_ptr, max_spin):
     # cas(-1, -1) is an acquire read that is not hoisted out of the loop; the
-    # difference keeps the compare right across int32 wrap
+    # difference keeps the compare right across int32 wrap. Fast path avoids
+    # touching err_ptr when the flag is already ready.
     i = 0
     v = tl.atomic_cas(flag, -1, -1, sem="acquire", scope="sys")
-    while ((v - target) < 0) & (i < max_spin):
-        v = tl.atomic_cas(flag, -1, -1, sem="acquire", scope="sys")
-        i += 1
-    if i >= max_spin:
-        tl.atomic_add(err_ptr, 1)
+    active = tl.full((), True, tl.int1)
+    while active & ((v - target) < 0) & (i < max_spin):
+        if (i & 63) == 0:
+            active = tl.atomic_cas(err_ptr, 0, 0, sem="acquire", scope="gpu") == 0
+        if active:
+            v = tl.atomic_cas(flag, -1, -1, sem="acquire", scope="sys")
+            i += 1
+    ready = active & ((v - target) >= 0)
+    if active & ~ready:
+        tl.atomic_add(err_ptr, 1, sem="release", scope="gpu")
     tl.debug_barrier()
+    return ready
 
 
 @triton.jit
