@@ -1923,7 +1923,10 @@ void invalid({output} *p) {{
 
     def test_dushmem_strided_barrier_channel(self):
         src = (ROOT / "flagcx/adaptor/include/device_api/dushmem_comm_traits.h").read_text()
-        body = src[src.index("// Base of one barrier kind"):src.rindex("#endif")]
+        common = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
+        first = common.rindex("template <", 0, common.index("bool flagcxValidTeamPeer("))
+        end = common.index("static FLAGCX_HOST_DEVICE_INLINE_FUNC bool\nflagcxValidRange", first)
+        body = common[first:end] + src[src.index("// Base of one barrier kind"):src.rindex("#endif")]
         self.compile_run(r"""
 #include <cassert>
 #include <cstdint>
@@ -1977,6 +1980,52 @@ int main() {
   try { Inter({}, {}, dc, {2,1,2}, 2); assert(false); }
   catch (int) {}
   assert(!mask && inter._epoch[1] == 2);
+  using Intra = Barrier<DushmemBackend,flagcxTeamTagIntra,Group>;
+  using Team = CommTraits<DushmemBackend>::Team;
+  // Two nodes, four local PEs. Node 1 starts at world PE 4.
+  for (int stride = -2; stride <= 2; ++stride) {
+    if (!stride) continue;
+    const bool full = stride == 1 || stride == -1;
+    int count = full ? 4 : 2;
+    int start = stride < 0 ? 3 : (full ? 0 : 1);
+    for (int rank=0; rank<count; ++rank) {
+      uint64_t words[3*9*2] = {};
+      int local = start + rank*stride;
+      CommTraits<DushmemBackend>::Comm node{words,8,4+local,4,local};
+      Intra b({},node,{count,rank,stride},0);
+      assert(b._base == 4+start && b._stride == stride && b._nPes == count);
+      mask = 0;
+      b.arrive();
+      assert(mask == (full ? 0xf0 : 0xa0));
+      for (int pe=0; pe<8; ++pe)
+        if (mask & (1<<pe)) b._counter[2*pe] = 1;
+      b.wait();
+      assert(b._epoch[0] == 1 && !b._epoch[1]);
+    }
+  }
+  for (int pe=0; pe<8; ++pe) {
+    uint64_t words[3*9*2] = {};
+    CommTraits<DushmemBackend>::Comm node{words,8,pe,2,pe%2};
+    Inter reverse({}, {}, node, {4,3-pe/2,-2}, 1);
+    assert(reverse._base == 6+pe%2 && reverse._stride == -2);
+    for (int i=pe%2; i<8; i+=2) reverse._counter[2*i+1] = 1;
+    mask = 0;
+    reverse.sync();
+    assert(mask == (pe%2 ? 0xaa : 0x55));
+    assert(reverse._epoch[1] == 1 && !reverse._epoch[0]);
+  }
+  mask = 0;
+  // The original dc has local rank 1. Reject either endpoint outside the node.
+  Team invalidIntra[] = {{2,0,0},{2,0,1},{2,1,-1},{2,0,-2},
+                         {2,0,INT32_MIN},{INT32_MIN,0,1}};
+  for (Team team : invalidIntra) {
+    try { Intra({},dc,team,0); assert(false); } catch (int) {}
+  }
+  Team invalidInter[] = {{2,0,-1},{2,1,-2},{2,1,0},{1,0,-2}};
+  for (Team team : invalidInter) {
+    try { Inter({}, {},dc,team,0); assert(false); } catch (int) {}
+  }
+  assert(!mask);
 }
 """, flags=("-Wno-unused-parameter",))
 

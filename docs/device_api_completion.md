@@ -123,12 +123,15 @@ but cannot infer which cores will update a line. Keep Signal IDs independent.
 Callers must agree on team membership, channel, phase and participating
 groups. A channel has one owning group per participating rank. Context
 selection alone does not create another channel. Use split arrival and wait
-only for supported INTRA teams. INTER and WORLD require sync. A full
+only for supported INTRA teams. INTER and WORLD require sync. A forward
 INTER team starts at the world rank modulo the intra-node size. For an
 explicit subteam, the first member is the caller's rank minus its team rank
 times the signed stride. XSHMEM computes INTRA positions in node-local
 coordinates before mapping them to world PEs.
 
+- DUSHMEM supports signed strides within a node. An INTER team must cover
+  its entire column, in forward or reverse order. For eight PEs with two
+  PEs per node, both [0, 2, 4, 6] and [6, 4, 2, 0] are valid.
 - XSHMEM uses separate planes for team kind and index. All members of the
   selected group must enter. An unrelated cluster need not enter the channel.
 - NVSHMEM supports a resident, whole-grid sync with all blocks participating.

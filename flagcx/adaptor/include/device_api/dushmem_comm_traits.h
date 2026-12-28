@@ -748,21 +748,18 @@ struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
       : _coop(coop),
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 0)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
-        _channel(index), _myPE(dc.rank), _base(dc.rank - dc.intraRank),
-        _stride(1), _nPes(dc.intraSize) {
-    // The supplied team may be a subset of the node (e.g. flagcxTeam(1, 0, 1)
-    // while another PE does unrelated work). Derive the participating world
-    // PEs from the team instead of always waiting for the whole node.
-    if (team.nRanks <= 0 || team.stride <= 0 || team.rank < 0 ||
-        team.rank >= team.nRanks || team.rank > dc.intraRank / team.stride ||
-        team.nRanks - team.rank - 1 >
-            (dc.intraSize - dc.intraRank - 1) / team.stride)
+        _channel(index), _myPE(dc.rank),
+        _base(flagcxResolvePeer(team, 0, dc.intraRank, dc.intraSize)),
+        _stride(team.stride), _nPes(team.nRanks) {
+    // Both ends must be on this node, including for a reversed subteam.
+    // A valid first peer also guarantees nRanks > 0 before subtracting.
+    if (_base < 0 ||
+        flagcxResolvePeer(team, team.nRanks - 1, dc.intraRank, dc.intraSize) <
+            0 ||
+        dc.rank < dc.intraRank ||
+        dc.rank - dc.intraRank > dc.nRanks - dc.intraSize)
       FLAGCX_DEVICE_TRAP();
-    {
-      _base = dc.rank - team.rank * team.stride;
-      _stride = team.stride;
-      _nPes = team.nRanks;
-    }
+    _base += dc.rank - dc.intraRank;
     // DevComm allocates CTA_COUNT channels; a larger index would alias
     // channel 0. Trap instead of reusing another channel's counters.
     if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
@@ -813,12 +810,13 @@ struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 1)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
         _channel(index), _myPE(dc.rank),
-        _base(dc.intraSize > 0 ? dc.rank % dc.intraSize : -1),
-        _stride(dc.intraSize),
-        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 0) {
-    if (_nPes <= 0 || dc.nRanks % dc.intraSize != 0 || dc.rank < 0 ||
-        dc.rank >= dc.nRanks || team.nRanks != _nPes ||
-        team.stride != _stride || team.rank != dc.rank / _stride)
+        _base(flagcxResolvePeer(team, 0, dc.rank, dc.nRanks)),
+        _stride(team.stride), _nPes(team.nRanks) {
+    // The complete INTER column can be traversed in either direction.
+    if (_base < 0 || dc.intraSize <= 0 || dc.nRanks % dc.intraSize != 0 ||
+        _nPes != dc.nRanks / dc.intraSize ||
+        (_stride != dc.intraSize && _stride != -dc.intraSize) ||
+        flagcxResolvePeer(team, _nPes - 1, dc.rank, dc.nRanks) < 0)
       FLAGCX_DEVICE_TRAP();
     // DevComm allocates CTA_COUNT channels; a larger index would alias
     // channel 0. Trap instead of reusing another channel's counters.
