@@ -1030,47 +1030,52 @@ template <typename Coop>
 struct XshmemBarrierBase {
   Coop coop;
   XshmemGMWord *state;
-  int worldBase, teamSize, teamStride, teamRank;
+  int memberBase, teamSize, teamStride, teamRank;
   FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap;
 
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase()
-      : coop(), state(nullptr), worldBase(0), teamSize(0), teamStride(1),
+      : coop(), state(nullptr), memberBase(0), teamSize(0), teamStride(1),
         teamRank(0), teamPeMap(nullptr) {}
-  FLAGCX_DEVICE_INLINE_FUNC
-  XshmemBarrierBase(Coop c, FLAGCX_DEVICE_GLOBAL_PTR uint64_t *storage,
-                    int kind, uint32_t index, int nRanks, int base, int size,
-                    int stride, int rank,
-                    FLAGCX_DEVICE_GLOBAL_PTR const int *peMap = nullptr)
-      : coop(c), state(nullptr), worldBase(base), teamSize(size),
-        teamStride(stride), teamRank(rank), teamPeMap(peMap) {
-    if (!storage || index >= FLAGCX_DEVICE_CTA_COUNT || nRanks <= 0 ||
-        nRanks > FLAGCX_XSHMEM_MAX_PES || size <= 0 || size > nRanks ||
-        rank < 0 || rank >= size || kind < 0 || kind >= 3 ||
-        (kind == 0 && !peMap))
+  using Team = CommTraits<XshmemBackend>::Team;
+  // INTRA team arithmetic is node-local. Translate through the PE map
+  // only after validating the selected subteam in that coordinate space.
+  template <class CommPtr>
+  FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
+                                              uint32_t index, Team team)
+      : coop(c), state(nullptr), memberBase(0), teamSize(team.nRanks),
+        teamStride(team.stride), teamRank(team.rank), teamPeMap(nullptr) {
+    if (!dc || !dc->gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
+        dc->nRanks <= 0 || dc->nRanks > FLAGCX_XSHMEM_MAX_PES || dc->rank < 0 ||
+        dc->rank >= dc->nRanks || kind < 0 || kind >= 3)
       return;
-    if (peMap) {
-      for (int i = 0; i < size; ++i)
-        if (peMap[i] < 0 || peMap[i] >= nRanks)
+    const int limit = kind == 0 ? dc->intraSize : dc->nRanks;
+    const int self = kind == 0 ? dc->intraRank : dc->rank;
+    if (limit <= 0 || limit > dc->nRanks || teamSize <= 0 || teamSize > limit)
+      return;
+    if (kind == 1 && (dc->intraSize <= 0 || dc->nRanks % dc->intraSize ||
+                      (teamSize > 1 && teamStride % dc->intraSize)))
+      return;
+    memberBase = flagcxResolvePeer(team, 0, self, limit);
+    if (memberBase < 0 ||
+        flagcxResolvePeer(team, teamSize - 1, self, limit) < 0)
+      return;
+    if (kind == 0) {
+      teamPeMap = dc->intraPeMap;
+      if (!teamPeMap || pe(teamRank) != dc->rank)
+        return;
+      for (int m = 0; m < teamSize; ++m) {
+        const int target = pe(m);
+        if (target < 0 || target >= dc->nRanks)
           return;
-    } else if (base < 0 || base >= nRanks || stride <= 0 ||
-               size - 1 > (nRanks - 1 - base) / stride) {
-      return;
+      }
     }
-    state = storage + kind * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE +
+    state = dc->gridSyncState + kind * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE +
             index * FLAGCX_XSHMEM_BARRIER_SLOTS;
   }
 
-  // INTER follows the strided world team, even for a permuted INTRA map.
-  template <class Comm>
-  static FLAGCX_DEVICE_INLINE_FUNC int interBase(const Comm &dc) {
-    if (dc.intraSize <= 0 || dc.nRanks % dc.intraSize != 0 || dc.rank < 0 ||
-        dc.rank >= dc.nRanks)
-      return -1;
-    return dc.rank % dc.intraSize;
-  }
-
   FLAGCX_DEVICE_INLINE_FUNC int pe(int member) const {
-    return teamPeMap ? teamPeMap[member] : worldBase + member * teamStride;
+    const int pos = memberBase + member * teamStride;
+    return teamPeMap ? teamPeMap[pos] : pos;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void arrive(flagcxDeviceMemoryOrder_t) {
@@ -1131,12 +1136,7 @@ struct Barrier<XshmemBackend, flagcxTeamTagIntra, Coop>
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, const Comm &dc, Team team,
                                     uint32_t index, bool = false,
                                     const Multimem & = {})
-      : Base(coop, dc.gridSyncState, 0, index, dc.nRanks, 0,
-             team.nRanks == dc.intraSize && team.rank == dc.intraRank &&
-                     team.stride == 1
-                 ? team.nRanks
-                 : 0,
-             1, team.rank, dc.intraPeMap) {}
+      : Base(coop, &dc, 0, index, team) {}
 };
 
 template <typename Coop>
@@ -1150,13 +1150,7 @@ struct Barrier<XshmemBackend, flagcxTeamTagInter, Coop>
   FLAGCX_DEVICE_INLINE_FUNC Barrier() : Base() {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, const Net &, const Comm &dc,
                                     Team team, uint32_t index, int = 0)
-      : Base(coop, dc.gridSyncState, 1, index, dc.nRanks, Base::interBase(dc),
-             dc.intraSize > 0 && team.stride == dc.intraSize &&
-                     team.nRanks == dc.nRanks / dc.intraSize &&
-                     team.rank == dc.rank / dc.intraSize
-                 ? team.nRanks
-                 : 0,
-             team.stride, team.rank) {}
+      : Base(coop, &dc, 1, index, team) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
@@ -1176,17 +1170,15 @@ struct Barrier<XshmemBackend, flagcxTeamTagWorld, Coop>
   FLAGCX_DEVICE_INLINE_FUNC Barrier() : Base() {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagWorld, const Net &,
                                     const Comm &dc, uint32_t index, bool, int)
-      : Base(coop, dc.gridSyncState, 2, index, dc.nRanks, 0, dc.nRanks, 1,
-             dc.rank) {}
+      : Base(coop, &dc, 2, index, {dc.nRanks, dc.rank, 1}) {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagIntra, const Net &,
                                     const Comm &dc, uint32_t index, bool, int)
-      : Base(coop, dc.gridSyncState, 0, index, dc.nRanks, 0, dc.intraSize, 1,
-             dc.intraRank, dc.intraPeMap) {}
+      : Base(coop, &dc, 0, index, {dc.intraSize, dc.intraRank, 1}) {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagInter, const Net &,
                                     const Comm &dc, uint32_t index, bool, int)
-      : Base(coop, dc.gridSyncState, 1, index, dc.nRanks, Base::interBase(dc),
-             dc.intraSize > 0 ? dc.nRanks / dc.intraSize : 0, dc.intraSize,
-             dc.intraSize > 0 ? dc.rank / dc.intraSize : 0) {}
+      : Base(coop, &dc, 1, index,
+             {dc.intraSize > 0 ? dc.nRanks / dc.intraSize : 0,
+              dc.intraSize > 0 ? dc.rank / dc.intraSize : 0, dc.intraSize}) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

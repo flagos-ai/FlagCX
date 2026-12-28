@@ -37,15 +37,10 @@ struct KlxCommView {
     if (!p)
       return {};
     return {coop,
-            p->_commBase.gridSyncState,
+            &p->_commBase,
             0,
             index,
-            p->_commBase.nRanks,
-            0,
-            p->_commBase.intraSize,
-            1,
-            p->_commBase.intraRank,
-            p->_commBase.intraPeMap};
+            {p->_commBase.intraSize, p->_commBase.intraRank, 1}};
   }
 };
 

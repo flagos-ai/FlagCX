@@ -154,6 +154,14 @@ int main() {
   consumer.resetSignal(0);
   assert(!slots[shadow] && slots[baseline] == 4 && slots[shadow-1] == 71);
   assert(!dc.shadowBuffer);
+  // Missing or out-of-range staging must not fall through to an MTE put.
+  n.putValue(DeviceAPI::Team{2,0,1}, 1, DeviceAPI::Window{}, 0, 7u,
+             flagcxDevNet_None{}, DeviceAPI::CoopThread{}, 0,
+             flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+  alignas(64) uint64_t staging[8] = {};
+  dc.scratchBuffer = staging;
+  dc.stagingCapacity = 1;
+  assert(dc.putValueStaging(0) && !dc.putValueStaging(1));
   // Invalid follow requests leave both outputs and the shadow untouched.
   before = 43;
   delta = 47;
@@ -200,6 +208,9 @@ int main() {
   c1.resetCounter(0);
   assert(!counters[0] && counters[1] == 3 && !counters[line] &&
          counters[line+1] == 5);
+  c1.completeCounter(1, UINT64_MAX);
+  assert(c1.readCounter(1, 32, acquire) == 5);
+  c1.waitCounter(DeviceAPI::CoopThread{}, 1, 5 + (1u << 31), 32, acquire);
   // Four CTA writers share a context. Only Counters have gaps between IDs.
   constexpr int count = kFlagcxTestUnifiedCompletionCount;
   alignas(64) static uint32_t recv[count * FLAGCX_ACLSHMEM_SIGNAL_SLOTS];
@@ -231,10 +242,14 @@ int main() {
       assert(counters[ctr] == uint32_t(id + 1));
       assert(recv[id * words + shadow] == uint32_t(id + 2));
     }
-  uint64_t storage[3 * FLAGCX_ACLSHMEM_BARRIER_SLOTS] = {};
+  constexpr int stride = FLAGCX_ACLSHMEM_BARRIER_SLOTS;
+  static_assert(stride % line == 0 && stride > FLAGCX_ACLSHMEM_MAX_PES,
+                "each channel owns whole lines including its final ticket");
+  alignas(64) uint64_t storage[3 * stride] = {};
   dc.gridSyncState = storage;
   dc.barrierCapacity = 1;
   assert(DeviceAPI::Net(dc, 0).isValid());
+  assert(!DeviceAPI::Net(dc, 0, static_cast<flagcxDevNetResourceSharingMode_t>(3)).isValid());
   dc.nRanks = 4;
   dc.intraSize = 2;
   dc.rank = 2;
@@ -256,7 +271,36 @@ int main() {
   badIntra.wait();
   badInter.sync();
   badIndex.sync();
+  // A strong network fence must be rejected before publishing any generation.
+  inter.sync(flagcxDeviceMemoryOrderAcqRel, flagcxDevNetFenceLevel::Put);
+  partial.sync(flagcxDeviceMemoryOrderAcqRel, flagcxDevNetFenceLevel::Get);
   for (auto word : storage) assert(!word);
+  dc.nRanks = 2;
+  for (int pe : {0, 1}) {
+    dc.rank = dc.intraRank = pe;
+    DeviceAPI::Team reversed{2,1-pe,-1};
+    Intra split({}, dc, reversed, 0);
+    Inter sync({}, n, dc, reversed, 0);
+    assert(split._base == 1 && sync._base == 1);
+    const uint32_t epoch = split._state[0] + 1;
+    split.arrive();
+    assert(split._state[0] == epoch && split._state[1 + reversed.rank] == epoch);
+    // The host peer accessor mirrors peer tickets in the same storage.
+    split._state[1 + pe] = epoch;
+    split.wait();
+    sync._state[1 + pe] = epoch;
+    sync.sync();
+    assert(sync._state[0] == epoch && sync._state[1 + reversed.rank] == epoch);
+    Intra zero({}, dc, DeviceAPI::Team{2,pe,0}, 0);
+    assert(!zero._state);
+  }
+  dc.barrierCapacity = 2;
+  auto *first = dc.barrierState(0, 0);
+  auto *last = dc.barrierState(0, 1);
+  assert(last - first == stride && !dc.barrierState(0, 2));
+  assert(reinterpret_cast<uintptr_t>(first + FLAGCX_ACLSHMEM_MAX_PES)/64 !=
+         reinterpret_cast<uintptr_t>(last)/64);
+  assert(dc.barrierState(2, 1) - first == 5 * stride);
   checkHostNetLayout<nvshmemHostNet>(comm);
   checkHostNetLayout<aclshmemHostNet>(comm);
   checkHostNetLayout<xshmemHostNet>(comm);
@@ -285,7 +329,7 @@ int main() {
                 capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            subprocess.run([str(root / "test")], check=True)
+            subprocess.run([str(root / "test")], check=True, timeout=10)
 
     def test_nccl_rejects_old_sdk_and_forced_default(self):
         with tempfile.TemporaryDirectory() as directory:

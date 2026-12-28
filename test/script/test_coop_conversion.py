@@ -188,6 +188,9 @@ int main() {
         # The SDK init intrinsic is kernel-only. Compile the two real adapter
         # paths side by side, sharing the same host memory and mock SDK.
         adapters = views[views.index("using KlxCommPtr"):views.index("// One bind per kernel")]
+        wrapper = (API.parents[3] / "bindings/ir/flagcx_device_wrapper_impl.h").read_text()
+        adapters += wrapper[wrapper.index("FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void\nflagcxIntraBarrierArriveS"):
+                            wrapper.index("#elif FLAGCX_CHECK_DEVICE_CC")]
         self.run_xshmem(r"""
 #include <cassert>
 #include <cstdint>
@@ -614,6 +617,65 @@ int main() {
   World(P::CoopThread{}, flagcxTeamTagInter{}, net, dc, 0, false, 0).sync();
   assert(notified == 5 && planes[inter] == 2 && planes[0] == 2);
   dc.rank = dc.intraRank = 0;
+
+  // The XPU bitcode view must use the same PE map and channel as the C++ path.
+  descriptor._commBase = dc;
+  notified = 0;
+  const unsigned idx = 3;
+  const auto off = idx * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  reject([&] { ir::flagcxIntraBarrierArriveS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                             false, flagcxDeviceMemoryOrderAcquire); });
+  reject([&] { ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                           false, flagcxDeviceMemoryOrderSeqCst); });
+  assert(!notified && !planes[off]);
+  ir::flagcxDevBarrierArrive(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
+                             flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem);
+  assert(notified == 5 && planes[off] == 1 && planes[0] == 2);
+  planes[off+2] = 1;
+  reject([&] { ir::flagcxIntraBarrierWaitS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                           false, flagcxDeviceMemoryOrderRelease); });
+  ir::flagcxDevBarrierWait(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
+                           flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
+
+  // Non-contiguous world PEs. Both inner factors and the strided outer
+  // factor must address only their own members, in team-relative order.
+  auto sub = dc;
+  int permuted[] = {4, 0, 6, 2};
+  sub.intraSize = 4;
+  sub.nRanks = 8;
+  sub.intraPeMap = permuted;
+  for (int group : {0,1}) {
+    sub.intraRank = group * 2 + 1;
+    sub.rank = permuted[sub.intraRank];
+    DeviceAPI::Team pair{2,1,1};
+    const int channel = group + 1;
+    uint64_t *row = planes + channel * FLAGCX_XSHMEM_BARRIER_SLOTS;
+    notified = 0;
+    Bar bar({}, sub, pair, channel);
+    assert(bar.state && bar.pe(0) == permuted[group*2] && bar.pe(1) == sub.rank);
+    bar.arrive(flagcxDeviceMemoryOrderRelease);
+    assert(notified == (group ? 68u : 17u) && row[0] == 1);
+    row[1] = row[2] = 1;
+    Bar({}, sub, pair, channel).wait(flagcxDeviceMemoryOrderAcquire);
+  }
+  Bar outer({}, sub, DeviceAPI::Team{2,1,2}, 3);
+  assert(outer.state && outer.pe(0) == 0 && outer.pe(1) == 2);
+  Bar reversed({}, sub, DeviceAPI::Team{2,0,-1}, 3);
+  assert(reversed.state && reversed.pe(0) == 2 && reversed.pe(1) == 6);
+  notified = 0;
+  for (auto bad : {DeviceAPI::Team{2,0,1}, DeviceAPI::Team{2,1,0},
+                   DeviceAPI::Team{3,2,INT32_MAX}})
+    reject([&] { Bar({}, sub, bad, 3).arrive(flagcxDeviceMemoryOrderRelease); });
+  assert(!notified && planes[off] == 1);
+  sub.intraSize = 2;
+  sub.rank = 6;
+  const auto channel = inter + FLAGCX_XSHMEM_BARRIER_SLOTS;
+  planes[channel+1] = planes[channel+2] = 1;
+  Inter({}, net, sub, DeviceAPI::Team{2,1,2}, 1).sync();
+  assert(notified == 80 && planes[channel] == 1);
+  notified = 0;
+  reject([&] { Inter({}, net, sub, DeviceAPI::Team{2,1,1}, 1).sync(); });
+  assert(!notified && planes[channel] == 1);
   auto strong = [&](flagcxDevNetFenceLevel f) {
     reject([&] { World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc,
                        0, false, 0).sync(flagcxDeviceMemoryOrderAcqRel, f); });

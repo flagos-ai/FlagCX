@@ -11,8 +11,8 @@ They do not select a new allocation or uniformly mask the stored value.
 - Iluvatar Default combines its 32-bit device contribution and the low
   32 bits of the 64-bit proxy contribution modulo 2^32. Both defaults are 32.
 - ACLSHMEM uses 32-bit tickets and a separate local 32-bit Counter. Its
-  default and required width for both operations is 32. Counter rows
-  start on line boundaries.
+  default and required width for both operations is 32. Counter rows and
+  barrier channels start on line boundaries.
 - XSHMEM uses 64-bit per-source tickets and a local contribution. NVSHMEM
   and DUSHMEM use 64-bit completion slots. These backends compare full
   numeric values even with the default Counter argument of 56.
@@ -102,9 +102,11 @@ but cannot infer which cores will update a line. Keep Signal IDs independent.
 Callers must agree on team membership, channel, phase and participating
 groups. A channel has one owning group per participating rank. Context
 selection alone does not create another channel. Use split arrival and wait
-only for supported INTRA teams. INTER and WORLD require sync. For a strided
-INTER team, PE zero of the team is the world rank modulo the team stride.
-A permuted INTRA map can assign a different node-local rank to that PE.
+only for supported INTRA teams. INTER and WORLD require sync. A full
+INTER team starts at the world rank modulo the intra-node size. For an
+explicit subteam, the first member is the caller's rank minus its team rank
+times the signed stride. XSHMEM computes INTRA positions in node-local
+coordinates before mapping them to world PEs.
 
 - XSHMEM uses separate planes for team kind and index. All members of the
   selected group must enter. An unrelated cluster need not enter the channel.

@@ -58,7 +58,9 @@
 // requested barrier count, with FLAGCX_ACLSHMEM_BARRIER_INDICES as the floor
 // (it covers the unified IR's per-block indices, S16 runs b = 0..3); an index
 // beyond the granted capacity has no state and cannot alias another channel.
-#define FLAGCX_ACLSHMEM_BARRIER_SLOTS (1 + FLAGCX_ACLSHMEM_MAX_PES)
+// Keep the last PE ticket separate from the next channel's epoch.
+#define FLAGCX_ACLSHMEM_BARRIER_SLOTS                                          \
+  FLAGCX_ACLSHMEM_PAD_LINE(1 + FLAGCX_ACLSHMEM_MAX_PES)
 #define FLAGCX_ACLSHMEM_BARRIER_KINDS 3
 #define FLAGCX_ACLSHMEM_BARRIER_INDICES 4
 

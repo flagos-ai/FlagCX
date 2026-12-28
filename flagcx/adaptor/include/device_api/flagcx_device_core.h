@@ -585,26 +585,21 @@ struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
 
   FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
-        unsigned(order) > flagcxDeviceMemoryOrderAcqRel ||
-        order == flagcxDeviceMemoryOrderAcquire)
+    if (!flagcxValidBarrierArriveOrder(order))
       return flagcxRejectDeviceOperation();
     _impl.arrive(order);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
-        unsigned(order) > flagcxDeviceMemoryOrderAcqRel ||
-        order == flagcxDeviceMemoryOrderRelease)
+    if (!flagcxValidBarrierWaitOrder(order))
       return flagcxRejectDeviceOperation();
     _impl.wait(order);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
-        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+    if (!flagcxValidBarrierSyncOrder(order))
       return flagcxRejectDeviceOperation();
     _impl.sync(order);
   }
@@ -1236,8 +1231,7 @@ struct flagcxDevBarrier<flagcxTeamTagInter, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
-        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+    if (!flagcxValidBarrierSyncOrder(order))
       return flagcxRejectDeviceOperation();
     _impl.sync(order, fence);
   }
@@ -1271,8 +1265,7 @@ struct flagcxDevBarrier<flagcxTeamTagWorld, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
-        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+    if (!flagcxValidBarrierSyncOrder(order))
       return flagcxRejectDeviceOperation();
     _impl.sync(order, fence);
   }

@@ -239,8 +239,7 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
     goto fail;
 
   status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
-    // Barrier tickets are written into each peer's copy of this state, so it
-    // must live in the symmetric heap.
+    // Peers poll the owner's barrier tickets through the symmetric heap.
     {
       size_t gridWords = (size_t)FLAGCX_ACLSHMEM_BARRIER_KINDS *
                          (size_t)sc->barrierCapacity *

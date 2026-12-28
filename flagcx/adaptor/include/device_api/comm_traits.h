@@ -41,6 +41,24 @@ flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
          mode == flagcxDevNetResourceSharingThread;
 }
 
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierSyncOrder(flagcxMemoryOrder_t order) {
+  return unsigned(order) >= FLAGCX_MEMORY_ORDER_RELAXED &&
+         unsigned(order) <= FLAGCX_MEMORY_ORDER_ACQ_REL;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierArriveOrder(flagcxMemoryOrder_t order) {
+  return flagcxValidBarrierSyncOrder(order) &&
+         order != FLAGCX_MEMORY_ORDER_ACQUIRE;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierWaitOrder(flagcxMemoryOrder_t order) {
+  return flagcxValidBarrierSyncOrder(order) &&
+         order != FLAGCX_MEMORY_ORDER_RELEASE;
+}
+
 // CCE and MUSA define their trap as unreachable. Invalid input is
 // reachable, so callers must explicitly return on these targets.
 static FLAGCX_HOST_DEVICE_INLINE_FUNC void flagcxRejectDeviceOperation() {

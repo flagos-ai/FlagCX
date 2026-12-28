@@ -1395,6 +1395,11 @@ int main() {
   flagcxDevBarrierSync(&comm, 2, 0, 0, 2, 4, 0);
   ready = true;
   assert(rejected == 8 && seen.count == 0);
+  for (int order = -1; order <= 6; ++order) {
+    assert(flagcxValidBarrierArriveOrder(order) == (order == 1 || order == 3 || order == 4));
+    assert(flagcxValidBarrierWaitOrder(order) == (order == 1 || order == 2 || order == 4));
+    assert(flagcxValidBarrierSyncOrder(order) == (order >= 1 && order <= 4));
+  }
   for (int team = 0; team < 3; ++team)
     for (int op = team == FLAGCX_TEAM_INTRA ? 0 : 2; op < 3; ++op)
     for (int coop = 0; coop < 3; ++coop) for (int scope = 0; scope < 4; ++scope) {
@@ -1411,6 +1416,10 @@ int main() {
     }
 }
 """
+        traits = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
+        self_source += "using flagcxMemoryOrder_t = int;\n"
+        for op in ("Sync", "Arrive", "Wait"):
+            self_source += "constexpr bool " + function(traits, f"flagcxValidBarrier{op}Order") + "\n"
         # A long IR signature can wrap immediately after its return type.
         source = source.replace("FLAGCX_DEVICE_INLINE_FUNC void\n",
                                 "FLAGCX_DEVICE_INLINE_FUNC void ")

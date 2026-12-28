@@ -49,6 +49,8 @@ flagcxIntraBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                           flagcxCoopKind_t coopKind, uint32_t index,
                           bool multimem, flagcxDeviceMemoryOrder_t order) {
   (void)multimem;
+  if (!flagcxValidBarrierArriveOrder(order))
+    return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   KlxCommView{static_cast<KlxCommPtr>(opaque)}
       .barrier(coop, index)
@@ -60,6 +62,8 @@ flagcxIntraBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order) {
   (void)multimem;
+  if (!flagcxValidBarrierWaitOrder(order))
+    return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).wait(order);
 }
@@ -69,6 +73,8 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order) {
   (void)multimem;
+  if (!flagcxValidBarrierSyncOrder(order))
+    return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
   KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).sync(order);
 }
@@ -84,9 +90,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierArrive(
   // weaken it or imply a separate network completion fence.
   if (!opaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
-      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
-      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
-      order == FLAGCX_MEMORY_ORDER_ACQUIRE)
+      !flagcxValidBarrierArriveOrder(order))
     return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
@@ -105,9 +109,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierWait(
   // weaken it or imply a separate network completion fence.
   if (!opaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
-      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
-      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
-      order == FLAGCX_MEMORY_ORDER_RELEASE)
+      !flagcxValidBarrierWaitOrder(order))
     return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();

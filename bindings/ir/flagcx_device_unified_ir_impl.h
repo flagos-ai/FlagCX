@@ -329,9 +329,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierArrive(
   // weaken it or imply a separate network completion fence.
   if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
-      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
-      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
-      order == FLAGCX_MEMORY_ORDER_ACQUIRE)
+      !flagcxValidBarrierArriveOrder(order))
     return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
@@ -352,9 +350,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierWait(
   // weaken it or imply a separate network completion fence.
   if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
-      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
-      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
-      order == FLAGCX_MEMORY_ORDER_RELEASE)
+      !flagcxValidBarrierWaitOrder(order))
     return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
@@ -374,8 +370,7 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierSync(
   // weaken it or imply a separate network completion fence.
   if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
-      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
-      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL)
+      !flagcxValidBarrierSyncOrder(order))
     return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA &&
       !flagcxValidCompletionContext(commOpaque))
