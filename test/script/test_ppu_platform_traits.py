@@ -36,7 +36,13 @@ inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) {
 }
 inline unsigned __ppu_read_laneid() { return threadIdx.x % 32; }
 inline unsigned __ppu_read_lanemask_lt() { return (1u << __ppu_read_laneid()) - 1; }
-inline unsigned __activemask() { return 0xffffffffu; }
+static unsigned activeLanes = 0xffffffffu;
+static bool uniform = true;
+inline unsigned __activemask() { return activeLanes; }
+inline bool __all_sync(unsigned mask, bool value) {
+  if (mask != activeLanes) __builtin_trap();
+  return uniform && value;
+}
 inline unsigned __popc(unsigned x) { return __builtin_popcount(x); }
 static unsigned warpSyncCalls, blockSyncCalls, namedSyncCalls, lastWarpMask;
 static int lastBarrierId, lastBarrierCount;
@@ -679,8 +685,12 @@ int main() { checkRetry<uint32_t>(); checkRetry<uint64_t>(); }
 
     def test_warp_bulk_intrin_coop_ops_and_ir_wrappers(self):
         self.compile_source(r"""
+#undef FLAGCX_IR_EXTERN_C
 #define FLAGCX_IR_EXTERN_C extern "C"
+#define __clang_llvm_bitcode_lib__
+#include <initializer_list>
 #include "ppu/bulk_ir.h"
+#include "flagcx_device_wrapper_impl.h"
 static void resetBulkCounts() {
   bulkLoadCgCalls = bulkLoadCvCalls = bulkStoreCalls = remoteBulkStoreCalls = 0;
 }
@@ -778,33 +788,142 @@ int main() {
   const int64_t srcAddr = reinterpret_cast<int64_t>(src);
   for (auto &b : dst) b = 0;
   resetBulkCounts();
-  runWarp([&] { flagcxPpuWarpCopy(dstAddr, srcAddr); });
+  runWarp([&] { flagcxCoopWarpCopy(dstAddr, srcAddr); });
   assert(bulkLoadCgCalls == 32 && bulkStoreCalls == 32 &&
          bulkLoadCvCalls == 0 && remoteBulkStoreCalls == 0);
   for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
 
   for (auto &b : dst) b = 0;
   resetBulkCounts();
-  runWarp([&] { flagcxPpuWarpCopyRecv(dstAddr, srcAddr); });
+  runWarp([&] { flagcxCoopWarpCopyRecv(dstAddr, srcAddr); });
   assert(bulkLoadCvCalls == 32 && bulkStoreCalls == 32 &&
          bulkLoadCgCalls == 0 && remoteBulkStoreCalls == 0);
   for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
 
   for (auto &b : dst) b = 0;
   resetBulkCounts();
-  runWarp([&] { flagcxPpuWarpCopyRemote(dstAddr, srcAddr); });
+  runWarp([&] { flagcxCoopWarpCopyRemote(dstAddr, srcAddr); });
   assert(bulkLoadCgCalls == 32 && remoteBulkStoreCalls == 32 &&
          bulkLoadCvCalls == 0 && bulkStoreCalls == 0);
   for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
 
   for (auto &b : dst) b = 0;
   resetBulkCounts();
-  runWarp([&] { flagcxPpuWarpCopyRecvRemote(dstAddr, srcAddr); });
+  runWarp([&] { flagcxCoopWarpCopyRecvRemote(dstAddr, srcAddr); });
   assert(bulkLoadCvCalls == 32 && remoteBulkStoreCalls == 32 &&
          bulkLoadCgCalls == 0 && bulkStoreCalls == 0);
   for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    flagcxCoopWarpAlignedStoreRemote(dstAddr, flagcxCoopWarpAlignedLoadLo(srcAddr),
+                                     flagcxCoopWarpAlignedLoadHi(srcAddr));
+    flagcxCoopWarpAlignedStore(dstAddr + 512, flagcxCoopWarpAlignedLoadRecvLo(srcAddr),
+                               flagcxCoopWarpAlignedLoadRecvHi(srcAddr));
+  });
+  assert(bulkLoadCgCalls == 64 && bulkLoadCvCalls == 64 &&
+         bulkStoreCalls == 32 && remoteBulkStoreCalls == 32);
+  for (unsigned i = 0; i < 1024; ++i) assert(dst[i] == src[i % 512]);
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    flagcxCoopWarpAlignedCopyRemote(dstAddr, srcAddr);
+    flagcxCoopWarpAlignedCopyRecv(dstAddr + 512, srcAddr + 512);
+  });
+  assert(bulkLoadCgCalls == 32 && bulkLoadCvCalls == 32 &&
+         bulkStoreCalls == 32 && remoteBulkStoreCalls == 32);
+  for (unsigned i = 0; i < 1024; ++i) assert(dst[i] == src[i]);
+  // A load followed by computation and two stores is not a memcpy.
+  for (unsigned offset : {0u, 1u, 16u}) {
+    for (auto &b : dst) b = 0;
+    resetBulkCounts();
+    runWarp([&] {
+      const int64_t lo = flagcxCoopWarpLoadRecvLo(srcAddr + offset);
+      const int64_t hi = flagcxCoopWarpLoadRecvHi(srcAddr + offset);
+      const int64_t mask = static_cast<int64_t>(threadIdx.x + 1);
+      flagcxCoopWarpStore(dstAddr + offset, lo ^ mask, hi ^ (mask << 32));
+      flagcxCoopWarpStoreRemote(dstAddr + offset + 512, lo, hi);
+    });
+    assert(bulkLoadCvCalls == (offset ? 0 : 64));
+    assert(bulkStoreCalls == (offset ? 0 : 32));
+    assert(remoteBulkStoreCalls == (offset ? 0 : 32));
+    for (unsigned i = 0; i < 512; ++i) {
+      const unsigned word = i / 4, j = word / 32;
+      const unsigned mask = i % 4 == 0 && (j == 0 || j == 3) ? word % 32 + 1 : 0;
+      assert(dst[offset+i] == (src[offset+i] ^ mask));
+      assert(dst[offset+512+i] == src[offset+i]);
+    }
+  }
+  for (int mode = 0; mode < 2; ++mode) {
+    uniform = mode != 0;
+    activeLanes = mode ? 0xffffu : 0xffffffffu;
+    resetBulkCounts();
+    for (auto &b : dst) b = 0;
+    runWarp([&] {
+      if (!(activeLanes & (1u << threadIdx.x))) return;
+      auto lo = flagcxCoopWarpLoadLo(srcAddr);
+      auto hi = flagcxCoopWarpLoadHi(srcAddr);
+      flagcxCoopWarpStoreRemote(dstAddr, lo, hi);
+      flagcxCoopWarpCopy(dstAddr + 512, srcAddr);
+    });
+    assert(!bulkLoadCgCalls && !remoteBulkStoreCalls && !bulkStoreCalls);
+    for (unsigned i = 0; i < 512; ++i) {
+      const bool present = activeLanes & (1u << ((i / 4) % 32));
+      assert(dst[i] == (present ? src[i] : 0));
+      assert(dst[i+512] == src[i]);
+    }
+  }
+  activeLanes = 0xffffffffu;
+  resetBulkCounts();
+  runWarp([&] {
+    const auto v = P::CoopOps::load<Bulk16, Vector4, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, reinterpret_cast<const Bulk16 *>(src) + threadIdx.x);
+    P::CoopOps::store<Bulk16, Vector4, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, reinterpret_cast<Bulk16 *>(dst) + threadIdx.x, v);
+  });
+  assert(!bulkLoadCgCalls && !bulkStoreCalls);
+  for (unsigned i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  flagcxDevComm comm;
+  comm._commBase.rank = comm._commBase.intraRank = 0;
+  comm._commBase.nRanks = comm._commBase.intraSize = 2;
+  flagcxDevMem mem{};
+  void *peers[] = {src, dst};
+  DeviceAPI::SymPeerLayout layout[] = {{0,1024}, {0,1024}};
+  auto &window = mem._winBase;
+  window.mode = DeviceAPI::ASYMMETRIC;
+  window.intraSize = 2;
+  window.intraRank = 0;
+  window.ipcBasePtrs = peers;
+  window.symPeerLayouts = layout;
+  window.viewSize = 1024;
+  for (int peer : {0, 1}) {
+    auto target = peer ? dst + 512 : src + 512;
+    for (unsigned i = 0; i < 512; ++i) target[i] = 0;
+    resetBulkCounts();
+    runWarp([&] {
+      flagcxDevPut(&comm, &mem, 512, &mem, 0, 512, FLAGCX_TEAM_INTRA, peer, 0,
+                   FLAGCX_COOP_WARP, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelaxed);
+    });
+    assert(bulkLoadCgCalls == 32 && bulkStoreCalls == (peer ? 0 : 32));
+    assert(remoteBulkStoreCalls == (peer ? 32 : 0));
+    for (unsigned i = 0; i < 512; ++i) assert(target[i] == src[i]);
+  }
+  resetBulkCounts();
+  runWarp([&] {
+    flagcxDevGet(&comm, &mem, 512, &mem, 512, 512, FLAGCX_TEAM_INTRA, 1, 0,
+                 FLAGCX_COOP_WARP, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelaxed);
+  });
+  assert(bulkLoadCgCalls == 32 && bulkStoreCalls == 32 && !remoteBulkStoreCalls);
+  resetBulkCounts();
+  for (unsigned tid = 0; tid < 128; ++tid) {
+    threadIdx.x = tid;
+    flagcxCoopMemcpy(FLAGCX_COOP_BLOCK, dst, src, 512);
+  }
+  assert(!bulkLoadCgCalls && !bulkStoreCalls && !remoteBulkStoreCalls);
 }
-""", native=True, extra_flags=("-D__HGGC_ARCH__=100", f"-I{ROOT / 'bindings/ir'}"))
+""", native=True, extra_flags=("-D__HGGC_ARCH__=100", f"-I{ROOT / 'bindings/ir'}",
+                             f"-I{ROOT / 'flagcx/adaptor/include/device_api'}"))
 
     def test_unsupported_contracts_fail_to_compile(self):
         cases = [

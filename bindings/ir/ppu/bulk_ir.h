@@ -1,81 +1,120 @@
 // Copyright (c) 2026 BAAI. All rights reserved.
 #pragma once
 
-#include "device_api/platform_traits.h"
+#include "device_api/comm_traits.h"
 
-// The elementwise ABI has a single scalar result. Both halves use the same
-// warp base; this is bit packing, never a numerical conversion of the payload.
-namespace flagcxPpuDetail {
-using BulkOps = PlatformTraits<PpuPlatform>::Intrin;
-using WarpOps = PlatformTraits<PpuPlatform>::CoopOps;
-using WarpCoop = PlatformTraits<PpuPlatform>::CoopWarp;
+// Elementwise externs return one scalar. Each pair is a bitwise half of
+// the lane's four striped words, not a numerical conversion.
+namespace flagcxWarpDetail {
+using Ops = DeviceAPI::CoopOps;
+using Warp = DeviceAPI::CoopWarp;
 
-template <bool Receive, int Word>
+using Aligned = Ops::AlignedWarp512;
+
+template <bool Receive, int Word, class Layout = WarpStriped4x32>
 static FLAGCX_DEVICE_INLINE_FUNC int64_t loadPair(int64_t base) {
-  Bulk16 v = BulkOps::bulkLoad<Receive>(reinterpret_cast<const void *>(base));
+  const auto v = Ops::load<Receive>(
+      Warp{}, reinterpret_cast<const void *>(base), Layout{});
   return static_cast<int64_t>(uint64_t(v.words[Word]) |
                               (uint64_t(v.words[Word + 1]) << 32));
 }
 
-static FLAGCX_DEVICE_INLINE_FUNC Bulk16 packPair(uint64_t lo, uint64_t hi) {
-  return Bulk16{
+template <bool Remote, class Layout = WarpStriped4x32>
+static FLAGCX_DEVICE_INLINE_FUNC int32_t store(int64_t base, uint64_t lo,
+                                               uint64_t hi) {
+  const Bulk16 value{
       {uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32)}};
+  Ops::store<Remote>(Warp{}, reinterpret_cast<void *>(base), value, Layout{});
+  return 0;
 }
-
-struct alignas(BulkOps::bulkGranularity) WarpBulkBlock {
-  uint32_t words[BulkOps::bulkGranularity / sizeof(uint32_t)];
-};
 
 template <bool Receive, bool Remote>
-static FLAGCX_DEVICE_INLINE_FUNC int32_t warpCopy512(int64_t dst, int64_t src) {
-  WarpOps::copy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal, Receive,
-                Remote>(WarpCoop{}, reinterpret_cast<WarpBulkBlock *>(dst),
-                        reinterpret_cast<const WarpBulkBlock *>(src), 1);
+static FLAGCX_DEVICE_INLINE_FUNC int32_t copy(int64_t dst, int64_t src) {
+  Ops::copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal, Receive,
+                 Remote>(Warp{}, reinterpret_cast<void *>(dst),
+                         reinterpret_cast<const void *>(src),
+                         sizeof(Bulk16) * Warp{}.size());
   return 0;
 }
-} // namespace flagcxPpuDetail
+} // namespace flagcxWarpDetail
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
-flagcxPpuBulkLoadLo(int64_t base) {
-  return flagcxPpuDetail::loadPair<false, 0>(base);
+flagcxCoopWarpAlignedLoadLo(int64_t base) {
+  return flagcxWarpDetail::loadPair<false, 0, flagcxWarpDetail::Aligned>(base);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
-flagcxPpuBulkLoadHi(int64_t base) {
-  return flagcxPpuDetail::loadPair<false, 2>(base);
+flagcxCoopWarpAlignedLoadHi(int64_t base) {
+  return flagcxWarpDetail::loadPair<false, 2, flagcxWarpDetail::Aligned>(base);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
-flagcxPpuBulkLoadRecvLo(int64_t base) {
-  return flagcxPpuDetail::loadPair<true, 0>(base);
+flagcxCoopWarpAlignedLoadRecvLo(int64_t base) {
+  return flagcxWarpDetail::loadPair<true, 0, flagcxWarpDetail::Aligned>(base);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
-flagcxPpuBulkLoadRecvHi(int64_t base) {
-  return flagcxPpuDetail::loadPair<true, 2>(base);
+flagcxCoopWarpAlignedLoadRecvHi(int64_t base) {
+  return flagcxWarpDetail::loadPair<true, 2, flagcxWarpDetail::Aligned>(base);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuBulkStore(int64_t base, int64_t lo, int64_t hi) {
-  flagcxPpuDetail::BulkOps::bulkStore(reinterpret_cast<void *>(base),
-                                      flagcxPpuDetail::packPair(lo, hi));
+flagcxCoopWarpAlignedStore(int64_t base, int64_t lo, int64_t hi) {
+  return flagcxWarpDetail::store<false, flagcxWarpDetail::Aligned>(base, lo,
+                                                                   hi);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
+flagcxCoopWarpAlignedStoreRemote(int64_t base, int64_t lo, int64_t hi) {
+  return flagcxWarpDetail::store<true, flagcxWarpDetail::Aligned>(base, lo, hi);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
+flagcxCoopWarpAlignedCopyRecv(int64_t dst, int64_t src) {
+  DeviceAPI::CoopOps::copy<true, false>(
+      DeviceAPI::CoopWarp{}, reinterpret_cast<void *>(dst),
+      reinterpret_cast<const void *>(src), flagcxWarpDetail::Aligned{});
   return 0;
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuRemoteBulkStore(int64_t base, int64_t lo, int64_t hi) {
-  flagcxPpuDetail::BulkOps::remoteBulkStore(reinterpret_cast<void *>(base),
-                                            flagcxPpuDetail::packPair(lo, hi));
+flagcxCoopWarpAlignedCopyRemote(int64_t dst, int64_t src) {
+  DeviceAPI::CoopOps::copy<false, true>(
+      DeviceAPI::CoopWarp{}, reinterpret_cast<void *>(dst),
+      reinterpret_cast<const void *>(src), flagcxWarpDetail::Aligned{});
   return 0;
 }
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuWarpCopy(int64_t dst, int64_t src) {
-  return flagcxPpuDetail::warpCopy512<false, false>(dst, src);
+
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
+flagcxCoopWarpLoadLo(int64_t base) {
+  return flagcxWarpDetail::loadPair<false, 0>(base);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
+flagcxCoopWarpLoadHi(int64_t base) {
+  return flagcxWarpDetail::loadPair<false, 2>(base);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
+flagcxCoopWarpLoadRecvLo(int64_t base) {
+  return flagcxWarpDetail::loadPair<true, 0>(base);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int64_t
+flagcxCoopWarpLoadRecvHi(int64_t base) {
+  return flagcxWarpDetail::loadPair<true, 2>(base);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuWarpCopyRecv(int64_t dst, int64_t src) {
-  return flagcxPpuDetail::warpCopy512<true, false>(dst, src);
+flagcxCoopWarpStore(int64_t base, int64_t lo, int64_t hi) {
+  return flagcxWarpDetail::store<false>(base, lo, hi);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuWarpCopyRemote(int64_t dst, int64_t src) {
-  return flagcxPpuDetail::warpCopy512<false, true>(dst, src);
+flagcxCoopWarpStoreRemote(int64_t base, int64_t lo, int64_t hi) {
+  return flagcxWarpDetail::store<true>(base, lo, hi);
 }
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
-flagcxPpuWarpCopyRecvRemote(int64_t dst, int64_t src) {
-  return flagcxPpuDetail::warpCopy512<true, true>(dst, src);
+flagcxCoopWarpCopy(int64_t dst, int64_t src) {
+  return flagcxWarpDetail::copy<false, false>(dst, src);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
+flagcxCoopWarpCopyRecv(int64_t dst, int64_t src) {
+  return flagcxWarpDetail::copy<true, false>(dst, src);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
+flagcxCoopWarpCopyRemote(int64_t dst, int64_t src) {
+  return flagcxWarpDetail::copy<false, true>(dst, src);
+}
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC int32_t
+flagcxCoopWarpCopyRecvRemote(int64_t dst, int64_t src) {
+  return flagcxWarpDetail::copy<true, true>(dst, src);
 }

@@ -140,8 +140,8 @@ def _remote_store(ptr, value, mask):
     tl.store(ptr, value, mask=mask)
 
 
-# ---- PPU 810E warp bulk I/O: FlagCX libflagcx_ppu_bulk.bc ----
-# A full warp supplies one common 512B-aligned base and one uint4 payload per lane,
+# ---- Cooperative striped I/O: FlagCX libflagcx_ppu_bulk.bc ----
+# A full warp supplies one common base and one uint4 payload per lane,
 # passed as the two int64 lo and hi. Word j of lane l is word 32*j + l in memory.
 
 def _ext(name, args, ret, _semantic):
@@ -152,52 +152,49 @@ def _ext(name, args, ret, _semantic):
 
 @core.extern
 def _rbulk_st(p, lo, hi, _semantic=None):
-    # 512B to a peer's address
-    return _ext("flagcxPpuRemoteBulkStore", [p, lo, hi], core.int32, _semantic)
+    return _ext("flagcxCoopWarpAlignedStoreRemote", [p, lo, hi], core.int32, _semantic)
 
 
 @core.extern
 def _bulk_st(p, lo, hi, _semantic=None):
-    return _ext("flagcxPpuBulkStore", [p, lo, hi], core.int32, _semantic)
+    return _ext("flagcxCoopWarpAlignedStore", [p, lo, hi], core.int32, _semantic)
 
 
 @core.extern
 def _ld_lo(p, _semantic=None):
-    return _ext("flagcxPpuBulkLoadLo", [p], core.int64, _semantic)
+    return _ext("flagcxCoopWarpAlignedLoadLo", [p], core.int64, _semantic)
 
 
 @core.extern
 def _ld_hi(p, _semantic=None):
-    return _ext("flagcxPpuBulkLoadHi", [p], core.int64, _semantic)
+    return _ext("flagcxCoopWarpAlignedLoadHi", [p], core.int64, _semantic)
 
 
 @core.extern
 def _ldv_lo(p, _semantic=None):
-    # written by peers: bypass L1
-    return _ext("flagcxPpuBulkLoadRecvLo", [p], core.int64, _semantic)
+    return _ext("flagcxCoopWarpAlignedLoadRecvLo", [p], core.int64, _semantic)
 
 
 @core.extern
 def _ldv_hi(p, _semantic=None):
-    return _ext("flagcxPpuBulkLoadRecvHi", [p], core.int64, _semantic)
+    return _ext("flagcxCoopWarpAlignedLoadRecvHi", [p], core.int64, _semantic)
 
 
 @core.extern
 def _warp_copy(dst, src, _semantic=None):
-    # 512B warp copy via PlatformTraits<PpuPlatform>::CoopOps::copyBytes(CoopWarp)
-    return _ext("flagcxPpuWarpCopy", [dst, src], core.int32, _semantic)
+    return _ext("flagcxCoopWarpCopy", [dst, src], core.int32, _semantic)
 
 
 @core.extern
 def _warp_copy_recv(dst, src, _semantic=None):
-    return _ext("flagcxPpuWarpCopyRecv", [dst, src], core.int32, _semantic)
+    return _ext("flagcxCoopWarpAlignedCopyRecv", [dst, src], core.int32, _semantic)
 
 
 @core.extern
 def _warp_copy_remote(dst, src, _semantic=None):
-    return _ext("flagcxPpuWarpCopyRemote", [dst, src], core.int32, _semantic)
+    return _ext("flagcxCoopWarpAlignedCopyRemote", [dst, src], core.int32, _semantic)
 
 
 @core.extern
 def _warp_copy_recv_remote(dst, src, _semantic=None):
-    return _ext("flagcxPpuWarpCopyRecvRemote", [dst, src], core.int32, _semantic)
+    return _ext("flagcxCoopWarpCopyRecvRemote", [dst, src], core.int32, _semantic)

@@ -52,8 +52,7 @@ flagcxStoreVolatile64Internal(Ptr ptr, uint64_t value) {
 #endif
 }
 
-#if !defined(USE_NVIDIA_ADAPTOR)
-// Other platforms use their Intrin entry or the byte-copy baseline.
+// Platforms without cooperative copies use their Intrin or the byte baseline.
 template <typename Intrin, typename DstPtr, typename SrcPtr>
 static FLAGCX_DEVICE_INLINE_FUNC auto
 flagcxCoopCopyBytesInternal(DstPtr dst, SrcPtr src, size_t bytes, int rank,
@@ -73,28 +72,64 @@ flagcxCoopCopyBytesInternal(DstPtr dstIn, SrcPtr srcIn, size_t bytes, int rank,
   for (size_t i = (size_t)rank; i < bytes; i += (size_t)size)
     dst[i] = src[i];
 }
-#endif
+
+template <typename API, typename Coop, typename DstPtr, typename SrcPtr>
+static FLAGCX_DEVICE_INLINE_FUNC auto
+flagcxCopyGlobal(Coop coop, DstPtr dst, SrcPtr src, size_t bytes, int)
+    -> decltype(API::CoopOps::template copyBytes<flagcxDeviceMemoryGlobal,
+                                                 flagcxDeviceMemoryGlobal>(
+        coop, dst, src, bytes)) {
+  API::CoopOps::template copyBytes<flagcxDeviceMemoryGlobal,
+                                   flagcxDeviceMemoryGlobal>(coop, dst, src,
+                                                             bytes);
+}
+
+template <typename API, typename Coop, typename DstPtr, typename SrcPtr>
+static FLAGCX_DEVICE_INLINE_FUNC void
+flagcxCopyGlobal(Coop coop, DstPtr dst, SrcPtr src, size_t bytes, long) {
+  flagcxCoopCopyBytesInternal<typename API::Intrin>(
+      dst, src, bytes, coop.threadRank(), coop.size(), 0);
+}
+
+template <typename Ops, typename DstPtr, typename SrcPtr>
+static FLAGCX_DEVICE_INLINE_FUNC auto
+flagcxCopyWarp(flagcxCoopWarp coop, DstPtr dst, SrcPtr src, size_t bytes,
+               bool peerDst, int)
+    -> decltype(Ops::template copyBytes<flagcxDeviceMemoryGlobal,
+                                        flagcxDeviceMemoryGlobal, false, true>(
+        coop, dst, src, bytes)) {
+  if (peerDst)
+    return Ops::template copyBytes<flagcxDeviceMemoryGlobal,
+                                   flagcxDeviceMemoryGlobal, false, true>(
+        coop, dst, src, bytes);
+  flagcxCopyGlobal<DeviceAPI>(coop, dst, src, bytes, 0);
+}
+
+template <typename Ops, typename DstPtr, typename SrcPtr>
+static FLAGCX_DEVICE_INLINE_FUNC void flagcxCopyWarp(flagcxCoopWarp coop,
+                                                     DstPtr dst, SrcPtr src,
+                                                     size_t bytes, bool, long) {
+  flagcxCopyGlobal<DeviceAPI>(coop, dst, src, bytes, 0);
+}
 
 template <typename DstPtr, typename SrcPtr>
 static FLAGCX_DEVICE_INLINE_FUNC void
 flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
-                 size_t bytes, bool byteCopy = false) {
-  flagcxCoopAny coop = flagcxMakeCoopFromKind(coopKind);
+                 size_t bytes, bool byteCopy = false, bool peerDst = false) {
 #if defined(__xpu__)
-  if (byteCopy)
+  if (byteCopy) {
+    auto coop = flagcxMakeCoopFromKind(coopKind);
     return DeviceAPI::Intrin::coopCopyUnaligned(dst, src, bytes,
                                                 coop.threadRank(), coop.size());
+  }
 #else
   (void)byteCopy;
 #endif
-#if defined(USE_NVIDIA_ADAPTOR)
-  DeviceAPI::CoopOps::copyBytes<flagcxDeviceMemoryGlobal,
-                                flagcxDeviceMemoryGlobal>(coop, dst, src,
-                                                          bytes);
-#else
-  flagcxCoopCopyBytesInternal<DeviceAPI::Intrin>(
-      dst, src, bytes, coop.threadRank(), coop.size(), 0);
-#endif
+  if (coopKind == FLAGCX_COOP_WARP)
+    return flagcxCopyWarp<DeviceAPI::CoopOps>(flagcxCoopWarp{}, dst, src, bytes,
+                                              peerDst, 0);
+  flagcxCopyGlobal<DeviceAPI>(flagcxMakeCoopFromKind(coopKind), dst, src, bytes,
+                              0);
 }
 
 // Validate before descriptor lookup, including backends with a local Net.
@@ -425,6 +460,7 @@ struct flagcxTransfer {
       flagcxDeviceMemoryAccessIntentWriteOnly)) remote;
   decltype(flagcxGetLocalPointer(flagcxDevMem{}, 0)) local;
   bool byteCopy;
+  bool peerDst;
 };
 
 static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
@@ -445,6 +481,8 @@ static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
     return Route::Reject;
   transfer.intraPeer = flagcxTeamRankToIntra(comm, transfer.team, peer);
   const bool intra = transfer.intraPeer >= 0;
+  transfer.peerDst = intent == flagcxDeviceMemoryAccessIntentWriteOnly &&
+                     intra && transfer.intraPeer != comm.getIntraRank();
   if ((kind == FLAGCX_TEAM_INTRA && !intra) ||
       (kind == FLAGCX_TEAM_INTER && intra) ||
       (local &&
@@ -571,7 +609,7 @@ flagcxDirectWrite(const flagcxTransfer &transfer, size_t bytes, uint64_t value,
       flagcxScopedFence(scope);
     if (bytes)
       flagcxCoopMemcpy(kind, transfer.remote, transfer.local, bytes,
-                       transfer.byteCopy);
+                       transfer.byteCopy, transfer.peerDst);
     if (notify)
       flagcxScopedFence(flagcxDeviceScopeSystem);
   }

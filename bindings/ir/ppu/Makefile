@@ -65,7 +65,8 @@ COMMON_CLANG_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x hggc --hggc-device-only \
 	--ppu-arch=$(PPU_BITCODE_ARCH) -fgpu-rdc \
 	-D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG)
-CLANG_FLAGS := -c -emit-llvm -O1 $(COMMON_CLANG_FLAGS) \
+# Plain clang lacks HGGC's device-library pass for the bulk intrinsics.
+CLANG_FLAGS := -c -emit-llvm -O1 -DFLAGCX_PPU_CLANG_IR $(COMMON_CLANG_FLAGS) \
 	$(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES)
 OPT_PASSES := --passes=internalize,inline,globaldce \
 	-internalize-public-api-file=$(SYMBOLS_FILE)
@@ -172,9 +173,11 @@ ppu_bulk: bulk.cu bulk_ir.h bulk_symbols.txt
 	  -D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG) $(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES) \
 	  -keep -keep-dir "$$tmp" -o "$$tmp/bulk.o"; \
 	$(LLVM_DIS) "$$tmp"/*-opt-ppu001.bc -o "$$tmp/bulk.ll"; \
-	sed -E 's/ "target-(cpu|features)"="[^"]*"//g' "$$tmp/bulk.ll" > "$$tmp/inline.ll"; \
-	while read -r sym; do grep -Eq "^define .*@$$sym\\(" "$$tmp/inline.ll" || exit 1; done < bulk_symbols.txt; \
-	grep -Fq '@llvm.ppu.remote.store.bulk.ncp.b32x4' "$$tmp/inline.ll"; \
-	$(LLVM_AS) "$$tmp/inline.ll" -o "$$tmp/bulk.bc"; \
+	sed -E -e '/@llvm\.used|@llvm\.compiler\.used/d' -e 's/ "target-(cpu|features)"="[^"]*"//g' "$$tmp/bulk.ll" > "$$tmp/inline.ll"; \
+	$(LLVM_AS) "$$tmp/inline.ll" -o "$$tmp/inline.bc"; \
+	$(OPT) --passes=internalize,globaldce -internalize-public-api-file=bulk_symbols.txt "$$tmp/inline.bc" -o "$$tmp/bulk.bc"; \
+	$(LLVM_DIS) "$$tmp/bulk.bc" -o "$$tmp/check.ll"; \
+	while read -r sym; do grep -Eq "^define .*@$$sym\\(" "$$tmp/check.ll" || exit 1; done < bulk_symbols.txt; \
+	grep -Fq '@llvm.ppu.remote.store.bulk.ncp.b32x4' "$$tmp/check.ll"; \
 	$(OPT) --passes=verify "$$tmp/bulk.bc" -disable-output; \
 	mv "$$tmp/bulk.bc" $(LIBDIR)/libflagcx_ppu_bulk.bc

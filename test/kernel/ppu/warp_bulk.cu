@@ -19,11 +19,11 @@ using Warp = PlatformTraits<PpuPlatform>::CoopWarp;
 __global__ void sendWarp(const uint32_t *src, uint32_t *local, uint32_t *peer) {
 #if defined(__HGGC_ARCH__)
   const auto lane = Intrin::lane();
-  Bulk16 data = Intrin::bulkLoad(src);
+  Bulk16 data = CoopOps::load(Warp{}, src, WarpStriped4x32{});
   for (int j = 0; j < 4; ++j)
     data.words[j] ^= 0xa5000000u + 32 * j + lane;
-  Intrin::bulkStore(local, data);
-  Intrin::remoteBulkStore(peer, data);
+  CoopOps::store(Warp{}, local, data, WarpStriped4x32{});
+  CoopOps::store<true>(Warp{}, peer, data, WarpStriped4x32{});
   Intrin::threadfenceSystem();
 #endif
 }
@@ -41,7 +41,7 @@ __global__ void copyWarp(const uint32_t *src, uint32_t *local, uint32_t *peer,
 
 __global__ void readWarp(const uint32_t *src, uint32_t *dst) {
 #if defined(__HGGC_ARCH__)
-  Bulk16 data = Intrin::bulkLoad<true>(src);
+  Bulk16 data = CoopOps::load<true>(Warp{}, src, WarpStriped4x32{});
   for (int j = 0; j < 4; ++j)
     dst[32 * j + Intrin::lane()] = data.words[j];
 #endif
