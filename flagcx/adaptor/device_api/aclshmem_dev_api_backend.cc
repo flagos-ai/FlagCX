@@ -208,66 +208,6 @@ fail:
   return res;
 }
 
-static flagcxResult_t aclshmemDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
-  if (!devComm)
-    return flagcxSuccess;
-  pthread_mutex_lock(&devComm->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return result;
-}
-
-static flagcxResult_t aclshmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
-                                                    void **devPtr) {
-  if (!devMem || !devPtr)
-    return flagcxInvalidArgument;
-
-  *devPtr = nullptr;
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-  if (devMem->cachedDevicePtrReady) {
-    *devPtr = devMem->cachedDevicePtr;
-    pthread_mutex_unlock(&devMem->cachedPtrMutex);
-    return flagcxSuccess;
-  }
-  flagcxResult_t cleanup = flagcxFreeMemCacheLocked(devMem);
-  if (cleanup != flagcxSuccess) {
-    pthread_mutex_unlock(&devMem->cachedPtrMutex);
-    return cleanup;
-  }
-
-  flagcxDevMem hostCopy(*devMem);
-  void *dPtr = nullptr;
-  flagcxResult_t res = flagcxSuccess;
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&dPtr, sizeof(flagcxDevMem),
-                                              flagcxMemDevice, NULL),
-                  res, fail);
-  FLAGCXCHECKGOTO(
-      deviceAdaptor->deviceMemcpy(dPtr, &hostCopy, sizeof(flagcxDevMem),
-                                  flagcxMemcpyHostToDevice, NULL, NULL),
-      res, fail);
-
-  devMem->cachedDevicePtr = dPtr;
-  devMem->cachedDevicePtrReady = true;
-  *devPtr = dPtr;
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return flagcxSuccess;
-
-fail:
-  devMem->cachedDevicePtr = dPtr;
-  flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return res;
-}
-
-static flagcxResult_t aclshmemDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
-  if (!devMem)
-    return flagcxSuccess;
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return result;
-}
-
 // No relay, proxy or per-comm registration: the symmetric heap is the
 // transport, so there is nothing to quiesce or tear down per comm.
 static flagcxResult_t aclshmemDevApiCommNoop(flagcxComm_t comm) {
@@ -282,9 +222,9 @@ static struct flagcxDevApiBackend aclshmemBackend = {
     .devMemCreate = aclshmemDevApiMemCreate,
     .devMemDestroy = aclshmemDevApiMemDestroy,
     .devCommGetDevicePtr = aclshmemDevApiCommGetDevicePtr,
-    .devCommFreeDevicePtr = aclshmemDevApiCommFreeDevicePtr,
-    .devMemGetDevicePtr = aclshmemDevApiMemGetDevicePtr,
-    .devMemFreeDevicePtr = aclshmemDevApiMemFreeDevicePtr,
+    .devCommFreeDevicePtr = flagcxFreeCommCache,
+    .devMemGetDevicePtr = flagcxGetMemCache,
+    .devMemFreeDevicePtr = flagcxFreeMemCache,
     .commQuiesce = aclshmemDevApiCommNoop,
     .commCleanup = aclshmemDevApiCommNoop,
     .kind = flagcxDevApiShmem,

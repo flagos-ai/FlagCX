@@ -7,21 +7,9 @@
 
 #include "adaptor.h"
 #include "dev_api_backend.h"
-#include "device_api/dev_api_cache.h"
 #include "device_api/flagcx_device.h"
+#include "device_api/gin_dev_api_cache.h"
 #include "vendor_dev_mem.h"
-
-#include <cstddef>
-
-// Host-visible helpers from device_api_host_helpers.cu
-#ifdef COMPILE_KERNEL_HOST
-extern "C" size_t flagcxDevNetSizeOf();
-extern "C" void flagcxDevNetLaunchConstruct(void *devNets, void *devComm,
-                                            int count, void *stream);
-#else
-static size_t flagcxDevNetSizeOf() { return 0; }
-static void flagcxDevNetLaunchConstruct(void *, void *, int, void *) {}
-#endif
 
 static flagcxResult_t
 ncclDevApiCommCreate(flagcxComm_t comm,
@@ -81,151 +69,6 @@ static flagcxResult_t ncclDevApiCommDestroy(flagcxComm_t comm,
   return flagcxSuccess;
 }
 
-static flagcxResult_t ncclDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
-                                                 void **devPtr) {
-  if (!devComm || !devPtr)
-    return flagcxInvalidArgument;
-
-  *devPtr = nullptr;
-  pthread_mutex_lock(&devComm->cachedPtrMutex);
-
-  if (devComm->cachedDevicePtrReady) {
-    *devPtr = devComm->cachedDevicePtr;
-    pthread_mutex_unlock(&devComm->cachedPtrMutex);
-    return flagcxSuccess;
-  }
-  flagcxResult_t cleanup = flagcxFreeCommCacheLocked(devComm);
-  if (cleanup != flagcxSuccess) {
-    pthread_mutex_unlock(&devComm->cachedPtrMutex);
-    return cleanup;
-  }
-
-  // Construct value struct on host stack
-  flagcxDevComm hostCopy(*devComm);
-  hostCopy._netContexts = nullptr;
-
-  // Step 1: Allocate grid sync state (2 x unsigned int, zero-initialized)
-  void *dPtr = nullptr;
-  void *netDevPtr = nullptr;
-  void *gridSyncPtr = nullptr;
-  flagcxResult_t res = flagcxSuccess;
-  {
-    size_t gsSize = 2 * sizeof(unsigned int);
-    FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&gridSyncPtr, gsSize,
-                                                flagcxMemDevice, NULL),
-                    res, fail);
-    FLAGCXCHECKGOTO(deviceAdaptor->deviceMemset(gridSyncPtr, 0, gsSize,
-                                                flagcxMemDevice, NULL),
-                    res, fail);
-  }
-  hostCopy._gridBarrierState = (unsigned int *)gridSyncPtr;
-
-  // Step 2: Copy flagcxDevComm to device
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&dPtr, sizeof(flagcxDevComm),
-                                              flagcxMemDevice, NULL),
-                  res, fail);
-  FLAGCXCHECKGOTO(
-      deviceAdaptor->deviceMemcpy(dPtr, &hostCopy, sizeof(flagcxDevComm),
-                                  flagcxMemcpyHostToDevice, NULL, NULL),
-      res, fail);
-
-  // Step 3: Allocate + construct net array on device
-  if (hostCopy._contextCount > 0 && flagcxDevNetSizeOf() > 0) {
-    size_t netArraySize = hostCopy._contextCount * flagcxDevNetSizeOf();
-    FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&netDevPtr, netArraySize,
-                                                flagcxMemDevice, NULL),
-                    res, fail);
-    flagcxDevNetLaunchConstruct(netDevPtr, dPtr, hostCopy._contextCount,
-                                nullptr);
-    void *netCtxField = (char *)dPtr + offsetof(flagcxDevComm, _netContexts);
-    FLAGCXCHECKGOTO(
-        deviceAdaptor->deviceMemcpy(netCtxField, &netDevPtr, sizeof(void *),
-                                    flagcxMemcpyHostToDevice, NULL, NULL),
-        res, fail);
-    FLAGCXCHECKGOTO(deviceAdaptor->deviceSynchronize(), res, fail);
-  }
-
-  devComm->cachedDevicePtr = dPtr;
-  devComm->cachedNetContextsPtr = netDevPtr;
-  devComm->cachedGridBarrierPtr = gridSyncPtr;
-  devComm->cachedDevicePtrReady = true;
-  *devPtr = dPtr;
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return flagcxSuccess;
-
-fail:
-  devComm->cachedDevicePtr = dPtr;
-  devComm->cachedNetContextsPtr = netDevPtr;
-  devComm->cachedGridBarrierPtr = gridSyncPtr;
-  flagcxFreeCommCacheLocked(devComm);
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return res;
-}
-
-static flagcxResult_t ncclDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
-  if (!devComm)
-    return flagcxSuccess;
-
-  pthread_mutex_lock(&devComm->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return result;
-}
-
-static flagcxResult_t ncclDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
-                                                void **devPtr) {
-  if (!devMem || !devPtr)
-    return flagcxInvalidArgument;
-
-  *devPtr = nullptr;
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-
-  if (devMem->cachedDevicePtrReady) {
-    *devPtr = devMem->cachedDevicePtr;
-    pthread_mutex_unlock(&devMem->cachedPtrMutex);
-    return flagcxSuccess;
-  }
-  flagcxResult_t cleanup = flagcxFreeMemCacheLocked(devMem);
-  if (cleanup != flagcxSuccess) {
-    pthread_mutex_unlock(&devMem->cachedPtrMutex);
-    return cleanup;
-  }
-
-  flagcxDevMem hostCopy(*devMem);
-
-  void *dPtr = nullptr;
-  flagcxResult_t res = flagcxSuccess;
-  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&dPtr, sizeof(flagcxDevMem),
-                                              flagcxMemDevice, NULL),
-                  res, fail);
-  FLAGCXCHECKGOTO(
-      deviceAdaptor->deviceMemcpy(dPtr, &hostCopy, sizeof(flagcxDevMem),
-                                  flagcxMemcpyHostToDevice, NULL, NULL),
-      res, fail);
-
-  devMem->cachedDevicePtr = dPtr;
-  devMem->cachedDevicePtrReady = true;
-  *devPtr = dPtr;
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return flagcxSuccess;
-
-fail:
-  devMem->cachedDevicePtr = dPtr;
-  flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return res;
-}
-
-static flagcxResult_t ncclDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
-  if (!devMem)
-    return flagcxSuccess;
-
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return result;
-}
-
 static flagcxResult_t ncclCommCleanup(flagcxComm_t comm) {
   (void)comm;
   return flagcxSuccess;
@@ -237,10 +80,10 @@ static struct flagcxDevApiBackend ncclBackend = {
     .devCommDestroy = ncclDevApiCommDestroy,
     .devMemCreate = flagcxVendorDevMemCreate,
     .devMemDestroy = flagcxVendorDevMemDestroy,
-    .devCommGetDevicePtr = ncclDevApiCommGetDevicePtr,
-    .devCommFreeDevicePtr = ncclDevApiCommFreeDevicePtr,
-    .devMemGetDevicePtr = ncclDevApiMemGetDevicePtr,
-    .devMemFreeDevicePtr = ncclDevApiMemFreeDevicePtr,
+    .devCommGetDevicePtr = flagcxGetGinCommCache,
+    .devCommFreeDevicePtr = flagcxFreeCommCache,
+    .devMemGetDevicePtr = flagcxGetMemCache,
+    .devMemFreeDevicePtr = flagcxFreeMemCache,
     .commQuiesce = ncclCommCleanup,
     .commCleanup = ncclCommCleanup,
     .kind = flagcxDevApiVendor,

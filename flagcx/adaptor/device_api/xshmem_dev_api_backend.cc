@@ -266,15 +266,6 @@ fail:
   return result;
 }
 
-static flagcxResult_t xshmemDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
-  if (devComm == nullptr)
-    return flagcxSuccess;
-  pthread_mutex_lock(&devComm->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return result;
-}
-
 static flagcxResult_t xshmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
                                                   void **devPtr) {
   if (devMem == nullptr || devPtr == nullptr || devMem->window == nullptr)
@@ -322,15 +313,6 @@ static flagcxResult_t xshmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
   return flagcxSuccess;
 }
 
-static flagcxResult_t xshmemDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
-  if (devMem == nullptr)
-    return flagcxSuccess;
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return result;
-}
-
 static flagcxResult_t xshmemDevApiCommCleanup(flagcxComm_t comm) {
   (void)comm;
   return flagcxSuccess;
@@ -343,9 +325,9 @@ static struct flagcxDevApiBackend xshmemBackend = {
     .devMemCreate = xshmemDevApiMemCreate,
     .devMemDestroy = xshmemDevApiMemDestroy,
     .devCommGetDevicePtr = xshmemDevApiCommGetDevicePtr,
-    .devCommFreeDevicePtr = xshmemDevApiCommFreeDevicePtr,
+    .devCommFreeDevicePtr = flagcxFreeCommCache,
     .devMemGetDevicePtr = xshmemDevApiMemGetDevicePtr,
-    .devMemFreeDevicePtr = xshmemDevApiMemFreeDevicePtr,
+    .devMemFreeDevicePtr = flagcxFreeMemCache,
     .commQuiesce = xshmemDevApiCommCleanup,
     .commCleanup = xshmemDevApiCommCleanup,
     .kind = flagcxDevApiShmem,

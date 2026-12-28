@@ -4,6 +4,7 @@
 #ifndef FLAGCX_DEV_API_CACHE_H_
 #define FLAGCX_DEV_API_CACHE_H_
 #include "adaptor.h"
+#include "device_api/flagcx_device.h"
 #include "device_api/flagcx_device_internal.h"
 
 // Caller holds cachedPtrMutex; clear owners only after a successful free.
@@ -33,6 +34,70 @@ static inline flagcxResult_t flagcxFreeMemCacheLocked(flagcxDevMem_t devMem) {
   if (result == flagcxSuccess)
     devMem->cachedDevicePtr = nullptr;
   return result;
+}
+
+static inline flagcxResult_t flagcxFreeCommCache(flagcxDevComm_t devComm) {
+  if (!devComm)
+    return flagcxSuccess;
+
+  pthread_mutex_lock(&devComm->cachedPtrMutex);
+  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
+  pthread_mutex_unlock(&devComm->cachedPtrMutex);
+  return result;
+}
+
+static inline flagcxResult_t flagcxFreeMemCache(flagcxDevMem_t devMem) {
+  if (!devMem)
+    return flagcxSuccess;
+
+  pthread_mutex_lock(&devMem->cachedPtrMutex);
+  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
+  pthread_mutex_unlock(&devMem->cachedPtrMutex);
+  return result;
+}
+
+static inline flagcxResult_t flagcxGetMemCache(flagcxDevMem_t devMem,
+                                               void **devPtr) {
+  if (!devMem || !devPtr)
+    return flagcxInvalidArgument;
+
+  *devPtr = nullptr;
+  pthread_mutex_lock(&devMem->cachedPtrMutex);
+
+  if (devMem->cachedDevicePtrReady) {
+    *devPtr = devMem->cachedDevicePtr;
+    pthread_mutex_unlock(&devMem->cachedPtrMutex);
+    return flagcxSuccess;
+  }
+  flagcxResult_t cleanup = flagcxFreeMemCacheLocked(devMem);
+  if (cleanup != flagcxSuccess) {
+    pthread_mutex_unlock(&devMem->cachedPtrMutex);
+    return cleanup;
+  }
+
+  flagcxDevMem hostCopy(*devMem);
+
+  void *dPtr = nullptr;
+  flagcxResult_t res = flagcxSuccess;
+  FLAGCXCHECKGOTO(deviceAdaptor->deviceMalloc(&dPtr, sizeof(flagcxDevMem),
+                                              flagcxMemDevice, NULL),
+                  res, fail);
+  FLAGCXCHECKGOTO(
+      deviceAdaptor->deviceMemcpy(dPtr, &hostCopy, sizeof(flagcxDevMem),
+                                  flagcxMemcpyHostToDevice, NULL, NULL),
+      res, fail);
+
+  devMem->cachedDevicePtr = dPtr;
+  devMem->cachedDevicePtrReady = true;
+  *devPtr = dPtr;
+  pthread_mutex_unlock(&devMem->cachedPtrMutex);
+  return flagcxSuccess;
+
+fail:
+  devMem->cachedDevicePtr = dPtr;
+  flagcxFreeMemCacheLocked(devMem);
+  pthread_mutex_unlock(&devMem->cachedPtrMutex);
+  return res;
 }
 
 #endif

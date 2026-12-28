@@ -172,16 +172,6 @@ fail:
   return res;
 }
 
-static flagcxResult_t pcclDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
-  if (!devComm)
-    return flagcxSuccess;
-
-  pthread_mutex_lock(&devComm->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
-  pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return result;
-}
-
 static flagcxResult_t pcclDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
                                                 void **devPtr) {
   if (!devMem || !devPtr)
@@ -226,16 +216,6 @@ fail:
   return res;
 }
 
-static flagcxResult_t pcclDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
-  if (!devMem)
-    return flagcxSuccess;
-
-  pthread_mutex_lock(&devMem->cachedPtrMutex);
-  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
-  pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return result;
-}
-
 static flagcxResult_t pcclCommCleanup(flagcxComm_t comm) {
   (void)comm;
   return flagcxSuccess;
@@ -248,9 +228,9 @@ static struct flagcxDevApiBackend ppuPcclBackend = {
     .devMemCreate = flagcxVendorDevMemCreate,
     .devMemDestroy = flagcxVendorDevMemDestroy,
     .devCommGetDevicePtr = pcclDevApiCommGetDevicePtr,
-    .devCommFreeDevicePtr = pcclDevApiCommFreeDevicePtr,
+    .devCommFreeDevicePtr = flagcxFreeCommCache,
     .devMemGetDevicePtr = pcclDevApiMemGetDevicePtr,
-    .devMemFreeDevicePtr = pcclDevApiMemFreeDevicePtr,
+    .devMemFreeDevicePtr = flagcxFreeMemCache,
     .commQuiesce = pcclCommCleanup,
     .commCleanup = pcclCommCleanup,
     .kind = flagcxDevApiVendor,
