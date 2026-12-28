@@ -19,6 +19,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) $(PERF_INCLUDE) $(MPI_INCLUDE) \
 ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
 
 ifeq ($(USE_KUNLUNXIN), 1)
+$(BINDIR)/perf_p2p_engine: CXXFLAGS += $(HOST_ADAPTOR_DEFINE)
 ALL_LINK += -L$(CCL_LIB) -Wl,-rpath,$(CCL_LIB) $(CCL_LINK) \
             -Wl,-rpath,$(DEVICE_LIB)
 endif
@@ -39,6 +40,10 @@ $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS)
 	@mkdir -p $(BINDIR)
 	@echo "Compiling $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $< $(COMMON_SRCS) $(ALL_INCLUDES) $(ALL_LINK)
+
+include ../../p2p_mode.mk
+$(BINDIR)/perf_p2p_engine: $(P2P_MODE_FILE)
+$(BINDIR)/perf_p2p_engine: ALL_LINK += -ldl
 
 clean:
 	@rm -rf $(BUILDDIR)

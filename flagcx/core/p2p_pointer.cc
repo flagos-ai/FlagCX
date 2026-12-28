@@ -12,20 +12,10 @@
 
 extern struct flagcxDeviceAdaptor *deviceAdaptor;
 
-flagcxResult_t flagcxP2pDetectPointerType(void *ptr, size_t size, int *ptrType,
-                                          char *ipcHandleBuf,
-                                          uint32_t *ipcHandleSize,
-                                          uintptr_t *ipcAllocationBase) {
-  if (ptr == NULL || size == 0 || ptrType == NULL)
-    return flagcxInvalidArgument;
-
-  if (ipcHandleBuf)
-    memset(ipcHandleBuf, 0, FLAGCX_P2P_IPC_HANDLE_BYTES);
-  if (ipcHandleSize)
-    *ipcHandleSize = 0;
-  if (ipcAllocationBase)
-    *ipcAllocationBase = 0;
-
+flagcxResult_t flagcxP2pProbePointer(void *ptr, size_t size, int *ptrType,
+                                     flagcxP2pPointerProbe &probe,
+                                     bool requireRange) {
+  probe = {};
   // Pointer classification and IPC export answer different questions. In
   // particular, DU can export an IPC handle for mapped host memory. Latest
   // adaptors must classify through their runtime; IPC is only optional sharing
@@ -39,8 +29,9 @@ flagcxResult_t flagcxP2pDetectPointerType(void *ptr, size_t size, int *ptrType,
       deviceAdaptor != NULL &&
       (deviceAdaptor->internalFlags &
        FLAGCX_DEVICE_ADAPTOR_INTERNAL_IPC_POINTER_INFERENCE) != 0;
-  bool typeKnown = false;
-  if (deviceAdaptor != NULL && deviceAdaptor->getPointerType != NULL) {
+  bool typeKnown = *ptrType != 0;
+  if (!typeKnown && deviceAdaptor != NULL &&
+      deviceAdaptor->getPointerType != NULL) {
     const flagcxResult_t typeResult =
         deviceAdaptor->getPointerType(ptr, ptrType);
     if (typeResult == flagcxSuccess) {
@@ -67,16 +58,17 @@ flagcxResult_t flagcxP2pDetectPointerType(void *ptr, size_t size, int *ptrType,
   if (typeKnown && *ptrType == FLAGCX_PTR_HOST)
     return flagcxSuccess;
 
-  if (deviceAdaptor == NULL || deviceAdaptor->ipcMemHandleCreate == NULL ||
-      deviceAdaptor->ipcMemHandleGet == NULL ||
-      deviceAdaptor->ipcMemHandleFree == NULL) {
-    if (typeKnown)
-      return flagcxSuccess;
-    return flagcxNotSupported;
-  }
+  probe.inferFromIpc = !typeKnown;
+  if (!typeKnown)
+    *ptrType = FLAGCX_PTR_HOST;
+  const bool canExport = deviceAdaptor && deviceAdaptor->ipcMemHandleCreate &&
+                         deviceAdaptor->ipcMemHandleGet &&
+                         deviceAdaptor->ipcMemHandleFree;
+  if (!canExport && (!typeKnown || !requireRange))
+    return typeKnown ? flagcxSuccess : flagcxNotSupported;
 
   void *exportBase = ptr;
-  if (deviceAdaptor->getAddressRange != NULL) {
+  if (deviceAdaptor && deviceAdaptor->getAddressRange != NULL) {
     void *allocationBase = NULL;
     size_t allocationSize = 0;
     const flagcxResult_t rangeResult =
@@ -88,46 +80,74 @@ flagcxResult_t flagcxP2pDetectPointerType(void *ptr, size_t size, int *ptrType,
           address - base > allocationSize ||
           size > allocationSize - (address - base)) {
         WARN("P2P Reg: IPC registration exceeds allocation range");
-        if (!typeKnown)
-          *ptrType = FLAGCX_PTR_HOST;
+        probe.invalidRange = true;
         return flagcxSuccess;
       }
+      probe.allocationBase = base;
+      probe.allocationSize = allocationSize;
       exportBase = allocationBase;
     } else if (rangeResult != flagcxNotSupported) {
       WARN("P2P Reg: IPC allocation range query failed: %d", rangeResult);
-      if (!typeKnown)
-        *ptrType = FLAGCX_PTR_HOST;
       return flagcxSuccess;
     }
   }
 
-  flagcxIpcMemHandle_t handle = NULL;
-  size_t handleSize = 0;
-  if (deviceAdaptor->ipcMemHandleCreate(&handle, &handleSize) !=
-      flagcxSuccess) {
-    *ptrType = typeKnown ? *ptrType : FLAGCX_PTR_HOST;
-    return flagcxSuccess;
-  }
+  if (canExport)
+    probe.exportBase = exportBase;
+  return flagcxSuccess;
+}
 
-  const flagcxResult_t getRes =
-      deviceAdaptor->ipcMemHandleGet(handle, exportBase);
-  if (getRes == flagcxSuccess) {
-    if (!typeKnown)
-      *ptrType = FLAGCX_PTR_CUDA;
-    if (handleSize <= FLAGCX_P2P_IPC_HANDLE_BYTES) {
+bool flagcxP2pExportPointer(void *exportBase, char *ipcHandleBuf,
+                            uint32_t *ipcHandleSize,
+                            uintptr_t *ipcAllocationBase) {
+  flagcxIpcMemHandle_t handle = nullptr;
+  size_t handleSize = 0;
+  if (deviceAdaptor->ipcMemHandleCreate(&handle, &handleSize) != flagcxSuccess)
+    return false;
+  flagcxResult_t result;
+  try {
+    result = deviceAdaptor->ipcMemHandleGet(handle, exportBase);
+    if (result == flagcxSuccess && handleSize <= FLAGCX_P2P_IPC_HANDLE_BYTES) {
       if (ipcHandleBuf)
         memcpy(ipcHandleBuf, handle, handleSize);
       if (ipcHandleSize)
         *ipcHandleSize = (uint32_t)handleSize;
       if (ipcAllocationBase)
         *ipcAllocationBase = reinterpret_cast<uintptr_t>(exportBase);
-    }
-  } else {
-    if (deviceAdaptor->getLastError)
+    } else if (result != flagcxSuccess && deviceAdaptor->getLastError) {
       deviceAdaptor->getLastError();
-    if (!typeKnown)
-      *ptrType = FLAGCX_PTR_HOST;
+    }
+  } catch (...) {
+    deviceAdaptor->ipcMemHandleFree(handle);
+    throw;
   }
   deviceAdaptor->ipcMemHandleFree(handle);
+  return result == flagcxSuccess;
+}
+
+flagcxResult_t flagcxP2pDetectPointerType(void *ptr, size_t size, int *ptrType,
+                                          char *ipcHandleBuf,
+                                          uint32_t *ipcHandleSize,
+                                          uintptr_t *ipcAllocationBase) {
+  if (ptr == NULL || size == 0 || ptrType == NULL)
+    return flagcxInvalidArgument;
+
+  if (ipcHandleBuf)
+    memset(ipcHandleBuf, 0, FLAGCX_P2P_IPC_HANDLE_BYTES);
+  if (ipcHandleSize)
+    *ipcHandleSize = 0;
+  if (ipcAllocationBase)
+    *ipcAllocationBase = 0;
+
+  int type = 0;
+  flagcxP2pPointerProbe probe;
+  const auto result = flagcxP2pProbePointer(ptr, size, &type, probe, false);
+  if (result != flagcxSuccess)
+    return result;
+  if (probe.exportBase &&
+      flagcxP2pExportPointer(probe.exportBase, ipcHandleBuf, ipcHandleSize,
+                             ipcAllocationBase))
+    type = FLAGCX_PTR_CUDA;
+  *ptrType = type;
   return flagcxSuccess;
 }

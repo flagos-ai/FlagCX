@@ -28,25 +28,35 @@
 
 // Select a Coop from the existing operation argument list without copying
 // windows, actions, or descriptors into a tuple on device.
-template <unsigned Index, typename First, typename... Rest>
-FLAGCX_DEVICE_INLINE_DECORATOR decltype(auto)
-flagcxMusaProxyArgument(First &&first, Rest &&...rest) {
-  if constexpr (Index == 0)
+template <unsigned Index>
+struct flagcxMusaProxyArgument {
+  template <typename First, typename... Rest>
+  FLAGCX_DEVICE_INLINE_FUNC static auto get(First &&, Rest &&...rest)
+      -> decltype(flagcxMusaProxyArgument<Index - 1>::get(
+          static_cast<Rest &&>(rest)...)) {
+    return flagcxMusaProxyArgument<Index - 1>::get(
+        static_cast<Rest &&>(rest)...);
+  }
+};
+
+template <>
+struct flagcxMusaProxyArgument<0> {
+  template <typename First, typename... Rest>
+  FLAGCX_DEVICE_INLINE_FUNC static First &&get(First &&first, Rest &&...) {
     return static_cast<First &&>(first);
-  else
-    return flagcxMusaProxyArgument<Index - 1>(static_cast<Rest &&>(rest)...);
-}
+  }
+};
 
 template <typename Net, typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR bool flagcxMusaCompleteProxy(const Net &net,
-                                                            Coop coop);
+FLAGCX_DEVICE_INLINE_FUNC bool flagcxMusaCompleteProxy(const Net &net,
+                                                       Coop coop);
 
 template <typename Operation, typename Net, typename Coop, typename... Args>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 flagcxMusaProxyCollective(DefaultNetContext context, const Net &net, Coop coop,
                           Args &&...args) {
   // Direct local signals must follow earlier queued writes in this context.
-  if constexpr (std::is_same<Operation, typename Net::SignalOp>::value) {
+  if (std::is_same<Operation, typename Net::SignalOp>::value) {
     if (!flagcxMusaCompleteProxy(net, coop))
       return;
   }
@@ -63,8 +73,8 @@ flagcxMusaProxyCollective(DefaultNetContext context, const Net &net, Coop coop,
 template <typename Net, typename Operation, typename = void>
 struct flagcxMusaProxyOperation {
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
     return Operation::proxy(context, net, static_cast<Args &&>(args)...);
@@ -73,42 +83,54 @@ struct flagcxMusaProxyOperation {
 
 template <typename Net, typename Operation>
 struct flagcxMusaProxyOperation<Net, Operation,
-                                std::void_t<typename Net::PutOp>> {
+                                flagcxCommVoidT<typename Net::PutOp>> {
   template <typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
-    if constexpr (std::is_same<Operation, typename Net::PutOp>::value) {
-      auto coop = flagcxMusaProxyArgument<9>(args...);
-      return flagcxMusaProxyCollective<Operation>(
-          context, net, coop, static_cast<Args &&>(args)...);
-    } else if constexpr (std::is_same<Operation, typename Net::GetOp>::value) {
-      auto coop = flagcxMusaProxyArgument<7>(args...);
-      return flagcxMusaProxyCollective<Operation>(
-          context, net, coop, static_cast<Args &&>(args)...);
-    } else if constexpr (std::is_same<Operation,
-                                      typename Net::PutValueOp>::value) {
-      auto coop = flagcxMusaProxyArgument<6>(args...);
-      return flagcxMusaProxyCollective<Operation>(
-          context, net, coop, static_cast<Args &&>(args)...);
-    } else if constexpr (std::is_same<Operation,
-                                      typename Net::SignalOp>::value) {
-      auto coop = flagcxMusaProxyArgument<3>(args...);
-      return flagcxMusaProxyCollective<Operation>(
-          context, net, coop, static_cast<Args &&>(args)...);
-    } else if constexpr (std::is_same<Operation,
-                                      typename Net::ResetSignalOp>::value ||
-                         std::is_same<Operation,
-                                      typename Net::ResetCounterOp>::value) {
-      if (!flagcxMusaCompleteProxy(
-              net, typename PlatformTraits<MusaPlatform>::CoopThread{}))
-        return;
-      Operation::proxy(context, net, static_cast<Args &&>(args)...);
-      PlatformTraits<MusaPlatform>::Intrin::threadfenceSystem();
-    } else {
-      return Operation::proxy(context, net, static_cast<Args &&>(args)...);
-    }
+    // A non-negative tag is the Coop index. Resets and the remaining
+    // operations have different signatures and cannot instantiate get().
+    using Tag = std::integral_constant<
+        int, std::is_same<Operation, typename Net::PutOp>::value        ? 9
+             : std::is_same<Operation, typename Net::GetOp>::value      ? 7
+             : std::is_same<Operation, typename Net::PutValueOp>::value ? 6
+             : std::is_same<Operation, typename Net::SignalOp>::value   ? 3
+             : (std::is_same<Operation, typename Net::ResetSignalOp>::value ||
+                std::is_same<Operation, typename Net::ResetCounterOp>::value)
+                 ? -1
+                 : -2>;
+    return dispatch(Tag{}, context, net, static_cast<Args &&>(args)...);
+  }
+
+private:
+  template <int Index, typename... Args>
+  FLAGCX_DEVICE_INLINE_FUNC static void
+  dispatch(std::integral_constant<int, Index>, DefaultNetContext context,
+           const Net &net, Args &&...args) {
+    auto coop = flagcxMusaProxyArgument<Index>::get(args...);
+    flagcxMusaProxyCollective<Operation>(context, net, coop,
+                                         static_cast<Args &&>(args)...);
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_FUNC static void
+  dispatch(std::integral_constant<int, -1>, DefaultNetContext context,
+           const Net &net, Args &&...args) {
+    if (!flagcxMusaCompleteProxy(
+            net, typename PlatformTraits<MusaPlatform>::CoopThread{}))
+      return;
+    Operation::proxy(context, net, static_cast<Args &&>(args)...);
+    PlatformTraits<MusaPlatform>::Intrin::threadfenceSystem();
+  }
+
+  template <typename... Args>
+  FLAGCX_DEVICE_INLINE_FUNC static auto
+  dispatch(std::integral_constant<int, -2>, DefaultNetContext context,
+           const Net &net, Args &&...args)
+      -> decltype(Operation::proxy(context, net,
+                                   static_cast<Args &&>(args)...)) {
+    return Operation::proxy(context, net, static_cast<Args &&>(args)...);
   }
 };
 
@@ -118,8 +140,8 @@ struct flagcxMusaProxyOperation<Net, Operation,
 template <>
 struct DefaultNetDispatch<MusaPlatform> : DefaultNetDispatchBase<MusaPlatform> {
   template <typename Operation, typename Net, typename... Args>
-  FLAGCX_DEVICE_INLINE_DECORATOR static auto
-  call(DefaultNetContext context, const Net &net, Args &&...args)
+  FLAGCX_DEVICE_INLINE_FUNC static auto call(DefaultNetContext context,
+                                             const Net &net, Args &&...args)
       -> decltype(Operation::proxy(context, net,
                                    static_cast<Args &&>(args)...)) {
     if (context.useGda)
@@ -133,8 +155,8 @@ struct DefaultNetDispatch<MusaPlatform> : DefaultNetDispatchBase<MusaPlatform> {
 };
 
 template <typename Net, typename Coop>
-FLAGCX_DEVICE_INLINE_DECORATOR bool flagcxMusaCompleteProxy(const Net &net,
-                                                            Coop coop) {
+FLAGCX_DEVICE_INLINE_FUNC bool flagcxMusaCompleteProxy(const Net &net,
+                                                       Coop coop) {
   using Provider = CommTraits<DefaultBackend<MusaPlatform>>::ProxyProvider;
   using Atomic = PlatformTraits<MusaPlatform>::Atomic;
   coop.sync();

@@ -29,6 +29,7 @@ public:
 
 private:
   mutable std::mutex mutex_;
+  uint64_t nextAllocationId_ = 1;
   std::map<uintptr_t, flagcxMemAllocationInfo> allocations_;
 };
 

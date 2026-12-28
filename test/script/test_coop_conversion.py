@@ -1,0 +1,772 @@
+"""Check the device Coop boundaries with host C++ shims, without a vendor SDK."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+API = Path(__file__).resolve().parents[2] / "flagcx/adaptor/include/device_api"
+CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
+
+PRELUDE = r"""
+#include <cassert>
+#include <cstdint>
+#include <stddef.h>
+#include <type_traits>
+#define FLAGCX_DEVICE_INLINE_FUNC
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC
+#define FLAGCX_DEVICE_API_DEPRECATED(x)
+#define FLAGCX_THREAD_IDX_X (::core)
+#define FLAGCX_BLOCK_DIM_X cores
+#define FLAGCX_DEVICE_SYNC_THREADS() (++syncs)
+#define __builtin_trap() throw Rejected{}
+int core = 0, cores = 16, syncs = 0;
+using flagcxLaneMask_t = uint64_t;
+template<class> struct PlatformTraits;
+struct Rejected {};
+template<class F> void reject(F call) {
+  try { call(); } catch (Rejected &) { return; }
+  assert(false && "unsupported group was accepted");
+}
+"""
+
+
+def declarations(path, first, following):
+    """Keep SDK-dependent shims scoped to declarations, independent of comments."""
+    source = path.read_text()
+
+    def locate(signature, start=0):
+        pattern = r"\s+".join(map(re.escape, signature.split()))
+        match = re.compile(pattern).search(source, start)
+        if not match:
+            raise AssertionError(f"{path}: missing {signature}")
+        return match.start()
+
+    start = locate(first)
+    return source[start:locate(following, start)]
+
+
+@unittest.skipUnless(CXX, "C++ compiler required")
+class CoopConversionTest(unittest.TestCase):
+    def compile_and_run(self, source):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "probe"
+            result = subprocess.run(
+                [CXX, "-std=c++11", "-I", str(API), "-I", str(API.parent), "-x", "c++", "-", "-o", str(binary)],
+                input=PRELUDE + source, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(binary)], check=True, timeout=15)
+
+    def test_xshmem_empty_get_entry_points(self):
+        # Instantiate the public interfaces using the SDK-free host shims.
+        # This exercises the generic IR implementations, not the reduced
+        # symbol set exported by the XPU bitcode compiler.
+        source = r"""
+#include <cassert>
+#include "device_utils.h"
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#undef FLAGCX_DEVICE_TRAP
+struct Rejected {};
+#define FLAGCX_DEVICE_TRAP() throw Rejected{}
+#define __builtin_trap() throw Rejected{}
+#define __clang_llvm_bitcode_lib__
+#include "device_api/flagcx_device_core.h"
+#undef __clang_llvm_bitcode_lib__
+#include "flagcx_device_wrapper_impl.h"
+int main() {
+  flagcxDevComm dc{};
+  auto &c = dc._commBase;
+  int map[] = {0,1};
+  c.intraRank = c.rank = 0;
+  c.intraSize = c.nRanks = 2;
+  c.devStateHandle = &dc;
+  c.intraPeMap = map;
+  dc._contextCount = 1;
+  flagcxDevNet net(dc, 0);
+  dc._netContexts = &net;
+  flagcxDevMem mem{};
+  unsigned char data[12] = {};
+  auto &w = mem._winBase;
+  w.allocSize = sizeof(data);
+  w.rawPtr = w.symBase = data;
+  w.intraPeMap = map;
+  w.intraSize = 2;
+  for (int api=0; api<3; ++api) {
+    auto get = [&](int peer, size_t s, size_t d, size_t n) {
+      if (api==0)
+        net.get(flagcxTeamIntra(dc),peer,mem,s,mem,d,n,flagcxCoopThread{});
+      else if (api==1)
+        flagcxDevNetGetS(&net,&dc,FLAGCX_TEAM_INTRA,peer,&mem,s,&mem,d,n,FLAGCX_COOP_THREAD);
+      else
+        flagcxDevGet(&dc,&mem,s,&mem,d,n,FLAGCX_TEAM_INTRA,peer,0,FLAGCX_COOP_THREAD,
+                     flagcxDeviceScopeDevice,flagcxDeviceMemoryOrderRelaxed);
+    };
+    for (int end=0; end<4; ++end)
+      get(0,end&1 ? 12:0,end&2 ? 12:0,0);
+    for (int bad=0; bad<4; ++bad) {
+      try {
+        get(bad == 0, bad==1 ? 13:12, bad==2 ? 13:12, bad==3);
+        assert(false);
+      } catch (const Rejected &) {}
+    }
+  }
+}
+"""
+        self.run_xshmem(source)
+
+    def run_xshmem(self, source):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "xshmem"
+            sdk.mkdir()
+            (sdk / "xshmem.h").write_text(
+                "typedef int xshmem_team_t; enum { XSHMEM_TEAM_INVALID, XSHMEM_TEAM_WORLD };")
+            (sdk / "xshmemx.h").touch()
+            kernel = Path(tmp) / "xpu/kernel"
+            kernel.mkdir(parents=True)
+            (kernel / "xtdk.h").touch()
+            (kernel / "xtdk_io.h").touch()
+            exe = Path(tmp) / "probe"
+            root = API.parents[3]
+            includes = [tmp, API, API.parent, root / "flagcx/include", root / "bindings/ir"]
+            subprocess.run(
+                [CXX, "-std=c++14", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 "-D__global_ptr__=", "-D__device__=", "-D__global__=",
+                 "-DFLAGCX_DEVICE_COMPILE", "-DUSE_KUNLUNXIN_ADAPTOR",
+                 "-DFLAGCX_COMM_TRAITS_SHMEM", *[f"-I{i}" for i in includes],
+                 "-x", "c++", "-", "-o", str(exe)], input=source, text=True, check=True)
+            subprocess.run([str(exe)], check=True, timeout=15)
+
+    def test_xpu_byte_copy_terminates_at_32_bit_limit(self):
+        self.compile_and_run(r"""
+#include <cstddef>
+#define FLAGCX_SIMT_WIDTH 16
+#define FLAGCX_DEVICE_THREAD_FENCE()
+#define FLAGCX_DEVICE_GLOBAL_PTR
+#define FLAGCX_ADAPTOR_DEVICE_UTILS_H_
+#include "atomic_traits.h"
+#define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) (ptr)
+// Model the xpu3 device ABI without allocating a multi-GiB buffer.
+namespace xpu3 {
+using size_t = uint32_t;
+template<class> struct PlatformTraits;
+#include "kunlunxin_platform_traits.h"
+}
+struct Source { char operator[](uint64_t) const { return 1; } };
+struct Sink {
+  uint64_t *next;
+  int stride;
+  char value;
+  char &operator[](uint64_t i) {
+    assert(i == *next);
+    *next += stride;
+    return value;
+  }
+};
+int main() {
+  auto check = [](uint32_t bytes, int rank, int stride) {
+    uint64_t next = rank;
+    xpu3::PlatformTraits<xpu3::KunlunxinPlatform>::Intrin::coopCopyUnaligned(
+        Sink{&next, stride, 0}, Source{}, bytes, rank, stride);
+    assert(next >= bytes && (next == uint64_t(rank) || next - stride < bytes));
+  };
+  for (int rank = 0; rank < 16; ++rank) {
+    check(0, rank, 16);
+    check(16, rank, 16);
+    check(17, rank, 16);
+    // Reach the final 32-bit increment in four iterations.
+    check(0xfffffffcu, rank, 1 << 30);
+    check(UINT32_MAX, rank, 1 << 30);
+  }
+}
+""")
+
+    def test_xpu_cluster_membership_before_put_and_quiet(self):
+        self.run_xshmem(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <sys/mman.h>
+#include "device_utils.h"
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#undef FLAGCX_DEVICE_TRAP
+#undef FLAGCX_THREAD_IDX_X
+#undef FLAGCX_BLOCK_DIM_X
+#undef FLAGCX_DEVICE_SYNC_THREADS
+#define FLAGCX_DEVICE_TRAP() throw Rejected{}
+#define __builtin_trap() throw Rejected{}
+#define FLAGCX_THREAD_IDX_X (::core)
+#define FLAGCX_BLOCK_DIM_X cores
+#define FLAGCX_DEVICE_SYNC_THREADS() (++syncs)
+int core = 0, cores = 16, syncs = 0;
+struct Rejected {};
+template<class F> void reject(F call) {
+  try { call(); } catch (Rejected &) { return; }
+  assert(false && "invalid operation was accepted");
+}
+#include "device_api/platform_traits.h"
+
+// Mock the SDK below the production Window, Net, and completion paths.
+#define __xpu__
+#define __shared_ptr__
+#define assert_device assert
+enum { XSHMEMI_LOCAL_BUF_LEN, XSHMEMI_THREADGROUP_CLUSTER,
+       XSHMEMI_THREADGROUP_CORE, XSHMEM_SIGNAL_SET, XSHMEM_SIGNAL_ADD, XSHMEM_CMP_GE };
+int clusterQuiet, coreQuiet, collective, lookups, translations;
+bool pending, fenced;
+uint64_t remote, *localCounter, beforeQuiet;
+struct xshmemi_device_host_state_t {
+  int my_pe;
+  char *heap_base;
+  char **peer_heap_base_remote_p2p;
+} state;
+auto get_xshmemi_device_state() { ++translations; return &state; }
+void *get_xshmemi_local_buf() { return nullptr; }
+int xshmem_my_pe() { return 0; }
+int xshmem_n_pes() { return 2; }
+void GM2LM(char *src, void *dst, size_t n) { ++lookups; memcpy(dst, src, n); }
+void mfence() { fenced = true; }
+template<int Scope> void xshmemi_quiet(int) {
+  if (pending) assert(fenced && *localCounter == beforeQuiet);
+  pending = false;
+  ++(Scope == XSHMEMI_THREADGROUP_CLUSTER ? clusterQuiet : coreQuiet);
+}
+void xshmemx_signal_op(uint64_t *, uint64_t ticket, int op, int pe) {
+  assert(!pending && pe == 1 && op == XSHMEM_SIGNAL_SET);
+  remote = ticket;
+}
+void xshmemx_float_put_nbi_cluster(float *, float *, size_t, int) { ++collective; }
+void xshmem_signal_wait_until(uint64_t *, int, uint64_t) { assert(false); }
+void xshmem_fence() { assert(false); }
+void xshmem_barrier_all() { assert(false); }
+#define __clang_llvm_bitcode_lib__
+#include "device_api/flagcx_device_core.h"
+#undef __clang_llvm_bitcode_lib__
+#include "flagcx_device_wrapper_impl.h"
+using P = PlatformTraits<KunlunxinPlatform>;
+using flagcxXshmemDevice::quietForCoop;
+using Window = DeviceAPI::Window;
+int main() {
+  // Exercise the real Unified IR dispatch for unaligned 4-byte multiples too.
+  alignas(8) unsigned char source[72], dest[72];
+  for (size_t i = 0; i < sizeof(source); ++i) source[i] = i + 1;
+  for (size_t n = 0; n <= 65; ++n) {
+    memset(dest, 0, sizeof(dest));
+    for (core = 0; core < cores; ++core)
+      flagcxCoopMemcpy(FLAGCX_COOP_BLOCK, dest+1, source+3, n, true);
+    assert(!memcmp(dest+1, source+3, n) && !dest[0] && !dest[n+1]);
+  }
+  for (core = 0; core < cores; ++core) {
+    quietForCoop(P::CoopThread{}, 0);
+    quietForCoop(P::CoopAny(P::CoopWarp{}), 0);
+    quietForCoop(P::CoopBlock{}, 0);
+    quietForCoop(P::CoopTileSpan(0, 1, 0), 0);
+    quietForCoop(P::CoopLanes{}, 0);
+    reject([] { quietForCoop(P::CoopTile<8>{}, 0); });
+    reject([] { quietForCoop(P::CoopAny(P::CoopTile<32>{}), 0); });
+    reject([] { P::CoopTile<32>{}.sync(); });
+    reject([] { P::CoopAny(P::CoopTile<32>{}).sync(); });
+    reject([] { P::CoopTileSpan(1, 1, 0).sync(); });
+    reject([] { P::CoopLanes(0).sync(); });
+  }
+  core = 3;
+  P::CoopLanes lanes(0x29);
+  assert(lanes.laneMask() == lanes.getLmask() && lanes.threadRank() == 1);
+  reject([&] { quietForCoop(lanes, 0); });
+  reject([] { P::CoopLanes(1).sync(); });
+  assert(syncs == 0 && coreQuiet == 16 && clusterQuiet == 64);
+  core = 0;
+  DeviceAPI::Team team{2,0,1};
+  DeviceAPI::Comm dc{};
+  int map[] = {0,1};
+  uint64_t signals[FLAGCX_XSHMEM_SIGNAL_SLOTS(2)] = {};
+  uint64_t counters[FLAGCX_XSHMEM_SIGNAL_SLOTS(2)] = {}, shadow = 0;
+  dc.devStateHandle = &dc;
+  dc.intraSize = dc.nRanks = 2;
+  dc.intraPeMap = map;
+  dc.signalBuffer = signals;
+  dc.counterBuffer = counters;
+  dc.signalCount = dc.counterCount = 1;
+  dc.shadowBuffer = &shadow;
+  auto &local = counters[2 * dc.nRanks];
+  localCounter = &local;
+  DeviceAPI::Net net(dc, 0);
+  flagcxDevNet_SignalInc signal{0};
+  flagcxDevNet_CounterInc count{0};
+  flagcxDevNet_None none;
+  // Reserve virtual space for the SDK's signed 32-bit offset boundary.
+  // Only the final page is touched. Both simulated peers share its mapping.
+  const size_t limit = size_t{1} << 31;
+  char *heap = static_cast<char *>(mmap(nullptr, limit + 128, PROT_NONE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  assert(heap != MAP_FAILED);
+  assert(mprotect(heap + limit, 128, PROT_READ | PROT_WRITE) == 0);
+  char *peers[] = {heap,heap};
+  state.peer_heap_base_remote_p2p = peers;
+  auto setOffset = [&](size_t offset) {
+    state.heap_base = peers[1] = heap + limit - offset;
+  };
+  setOffset(0);
+  auto window = [&](void *ptr) { return Window{ptr, 12, ptr, map, 0, 2}; };
+  auto dst = reinterpret_cast<uint32_t *>(heap + limit);
+  auto src = dst + 4;
+  src[0] = 9; src[1] = 7; src[2] = 8;
+  Window from = window(src), to = window(dst);
+  auto store = [&](P::CoopAny group, size_t bytes) {
+    net.put(team, 1, to, 4, from, 4, bytes, signal, count, group, 0,
+            flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+  };
+  // An invalid group must be rejected before the first peer store, even
+  // on the unaligned fallback where the first sync follows that store.
+  reject([&] { store(P::CoopTile<8>{}, 3); });
+  reject([&] { store(P::CoopLanes(0x29), 4); });
+  reject([&] { store(P::CoopTile<32>{}, 4); });
+  assert(!dst[1] && !remote && !local && !collective && !syncs);
+  store(P::CoopThread{}, 4);
+  assert(dst[1] == 7 && coreQuiet == 17 && remote == 1 && local == 1);
+  dst[1] = 0;
+  store(P::CoopBlock{}, 4);
+  assert(collective == 1 && !dst[1]);
+  setOffset(limit - 8);
+  // Aligned eight-byte write starting four bytes below the 2 GiB limit.
+  net.put(team, 1, to, 4, from, 4, 8, signal, count, P::CoopBlock{}, 0,
+          flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+  assert(collective == 1 && dst[1] == 7);
+  dst[1] = 0;
+  setOffset(limit);
+  store(P::CoopBlock{}, 4);
+  assert(collective == 1 && dst[1] == 7 && !dst[0] && !dst[2]);
+  assert(clusterQuiet == 67 && remote == 4 && local == 4);
+  setOffset(0);
+  auto a = heap + limit + 32, b = a + 24;
+  Window shifted = window(a+1), input = window(b+1);
+  assert(!shifted.isAligned(0,8) && shifted.isAligned(7,8));
+  auto value = [&](size_t off) {
+    net.putValue(team,1,shifted,off,uint64_t{42},signal,P::CoopThread{},0,
+                 flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  };
+  reject([&] { value(0); });
+  assert(!a[1] && remote == 4);
+  value(7);
+  assert(a[8] == 42 && remote == 5);
+  b[1] = 31; b[4] = 42;
+  auto copy = [&](size_t d, size_t s) {
+    net.put(team,1,shifted,d,input,s,4,signal,count,P::CoopBlock{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  };
+  copy(0,0); assert(a[1] == 31);
+  copy(3,0); assert(a[4] == 31);
+  copy(0,3); assert(a[1] == 42 && collective == 1);
+  copy(3,3); assert(collective == 2);
+  const int before = lookups, initialTranslations = translations;
+  auto empty = [&](P::CoopAny group, int peer, size_t d, size_t s, int actions) {
+    auto put = [&](auto ra, auto la) {
+      net.put(team,peer,to,d,from,s,0,ra,la,group,0,
+              flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+    };
+    if (actions == 0) put(none,none);
+    if (actions == 1) put(signal,none);
+    if (actions == 2) put(none,count);
+    if (actions == 3) put(signal,count);
+  };
+  for (int block = 0; block < 2; ++block) {
+    for (int actions = 0; actions < 4; ++actions) {
+      for (int end = 1; end <= 3; ++end) {
+        auto r = remote, l = local;
+        int c = coreQuiet, b = clusterQuiet;
+        beforeQuiet = l;
+        pending = true; fenced = false;
+        for (core = 0; core < (block ? cores : 1); ++core) {
+          auto group = block ? P::CoopAny(P::CoopBlock{}) : P::CoopAny(P::CoopThread{});
+          empty(group,1,(end & 1) ? 12 : 0,(end & 2) ? 12 : 0,actions);
+        }
+        core = 0;
+        assert(!pending && fenced && remote == r + (actions & 1));
+        assert(local == l + (actions >> 1));
+        assert(coreQuiet == c + !block && clusterQuiet == b + (block ? cores : 0));
+      }
+    }
+  }
+  auto r = remote, l = local;
+  int q = coreQuiet + clusterQuiet;
+  Window invalid{};
+  reject([&] {
+    net.put(team,1,to,0,invalid,0,0,signal,count,P::CoopThread{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  });
+  reject([&] { empty(P::CoopThread{},1,13,0,3); });
+  reject([&] { empty(P::CoopThread{},1,0,13,3); });
+  reject([&] { empty(P::CoopThread{},-1,0,0,3); });
+  reject([&] { empty(P::CoopThread{},2,0,0,3); });
+  reject([&] { empty(P::CoopTile<8>{},1,0,0,3); });
+  assert(lookups == before && collective == 2 && remote == r && local == l);
+  assert(initialTranslations == translations && q == coreQuiet + clusterQuiet);
+  reject([&] {
+    net.put(team,1,to,12,from,0,1,signal,count,P::CoopThread{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+  });
+  assert(remote == r && local == l && collective == 2);
+  assert(!dst[0] && dst[1] == 7 && !dst[2]);
+  const int initialLookups = lookups;
+  for (int end = 0; end < 4; ++end) {
+    int initialSyncs = syncs;
+    fenced = false;
+    net.get(team,0,from,(end & 1) ? 12 : 0,to,(end & 2) ? 12 : 0,0,P::CoopBlock{});
+    assert(fenced && syncs == initialSyncs + 2);
+  }
+  net.get(team,0,from,12,to,12,0,P::CoopAny(P::CoopThread{}));
+  reject([&] { net.get(team,1,from,0,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(team,-1,from,12,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(team,0,from,13,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(team,0,from,0,to,13,0,P::CoopThread{}); });
+  reject([&] { net.get(team,0,invalid,0,to,0,0,P::CoopThread{}); });
+  reject([&] { net.get(team,0,from,0,to,0,0,P::CoopTile<8>{}); });
+  assert(initialLookups == lookups && !dst[0] && dst[1] == 7 && !dst[2]);
+  reject([&] { net.get(team,0,from,12,to,0,1,P::CoopThread{}); });
+  net.get(team,0,from,0,to,0,4,P::CoopThread{});
+  assert(dst[0] == src[0]);
+  assert(munmap(heap, limit + 128) == 0);
+}
+""")
+
+    @unittest.skipUnless("clang" in str(CXX), "Clang address spaces required")
+    def test_directional_windows_and_xpu_ir_offset(self):
+        helpers = declarations(API / "comm_traits.h",
+                               "static FLAGCX_HOST_DEVICE_INLINE_FUNC bool flagcxValidAccessIntent",
+                               "template <typename Impl> struct CommTraits")
+
+        def window(backend):
+            return declarations(API / f"{backend}_comm_traits.h",
+                                "struct Window {", "struct Comm {")
+
+        ir = API.parents[3] / "bindings/ir"
+        route = declarations(ir / "flagcx_device_unified_ir_impl.h",
+                             "enum class flagcxTransferRoute",
+                             "template <class Action>\nstatic FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidAction")
+        view = declarations(ir / "kunlunxin/ir_views.h", "struct KlxMemView",
+                            "static FLAGCX_DEVICE_INLINE_FUNC flagcxTeam klxTeamFromKind")
+        self.compile_and_run(r"""
+#include "flagcx_device_enums.h"
+#define FLAGCX_DEVICE_GLOBAL_PTR __attribute__((address_space(1)))
+#define FLAGCX_IR_GLOBAL_RETURN_PTR FLAGCX_DEVICE_GLOBAL_PTR
+#define FLAGCX_IR_GLOBAL_PTR FLAGCX_DEVICE_GLOBAL_PTR
+#define FLAGCX_IR_OFFSET_TYPE int64_t
+#define FLAGCX_IR_EXTERN_C
+using Global = FLAGCX_DEVICE_GLOBAL_PTR void *;
+struct Team { int nRanks, rank, stride; };
+struct Multimem {};
+int lastPe = -1;
+namespace flagcxXshmemDevice {
+int myPe() { return 5; }
+uint64_t symmetricOffset(Global ptr) { return (uintptr_t)ptr - 0x100000000ull; }
+Global peerWritePtr(Global p, int pe) { lastPe = pe; return p; }
+}
+Global aclshmemPeerWord(Global p, int pe) { lastPe = pe; return p; }
+""" + helpers + r"""
+namespace Xpu {
+""" + window("xshmem") + r"""
+}
+#define __CCE_IS_AICORE__
+namespace Ascend {
+""" + window("aclshmem") + r"""
+}
+struct Mem { Xpu::Window _winBase; };
+using KlxMemPtr = const Mem FLAGCX_DEVICE_GLOBAL_PTR *;
+""" + view + r"""
+#define __xpu__
+#define FLAGCX_COMM_TRAITS_SHMEM
+using flagcxDevMem = Mem;
+using flagcxTeam = Team;
+struct flagcxDevComm {
+  int getIntraRank() const { return 1; }
+  int getIntraSize() const { return 3; }
+};
+bool flagcxDevCommHasNetContexts(flagcxDevComm) { return false; }
+bool flagcxValidTeamKind(flagcxDevTeamKind_t kind) { return kind == FLAGCX_TEAM_INTRA; }
+Team flagcxMakeTeamFromKind(flagcxDevComm,flagcxDevTeamKind_t) { return {3,1,1}; }
+int flagcxTeamRankToWorld(flagcxDevComm,Team,int p) { return p; }
+int flagcxTeamRankToIntra(flagcxDevComm,Team,int p) { return p; }
+Global flagcxGetPeerPointerWithAccess(Mem m,size_t d,Team t,int p,
+                                      flagcxDeviceMemoryAccessIntent_t intent) {
+  return m._winBase.getPeerPointer(d,t,p,intent);
+}
+Global flagcxGetLocalPointer(Mem m,size_t d) { return m._winBase.getLocalPointer(d); }
+""" + route + r"""
+int main() {
+  FLAGCX_DEVICE_GLOBAL_PTR char *base = (FLAGCX_DEVICE_GLOBAL_PTR char *)0x100000000ull;
+  const auto ro = flagcxDeviceMemoryAccessIntentReadOnly;
+  const auto wo = flagcxDeviceMemoryAccessIntentWriteOnly;
+  const auto rw = flagcxDeviceMemoryAccessIntentReadWrite;
+  Team team{3,1,1};
+  int table[] = {7,5,2};
+  Xpu::Window x{base, 8, base, (FLAGCX_DEVICE_GLOBAL_PTR int *)table, 1, 3};
+  static_assert(std::is_same<decltype(x.getLocalPointer(0)),Global>::value, "lost AS1");
+  assert(!x.getPeerPointer(0,team,0,ro));
+  assert(x.getPeerPointer(1,team,1,ro) == base+1);
+  assert(x.getPeerPointer(7,team,2,wo) == base+7 && lastPe == 2);
+  assert(!x.getIntraPointer(0,0,rw));
+  assert(!x.getIntraPointer(8,1,wo));
+  assert(!x.getPeerPointer(1,team,3,wo));
+  assert(!x.getPeerPointer(1,team,-1,wo));
+  x.symBase = base + 1;
+  assert(!x.isAligned(0,8) && x.isAligned(7,8) && x.isAligned(3,4));
+  Mem shifted{x};
+  shifted._winBase.rawPtr = base+1;
+  shifted._winBase.allocSize = 32;
+  flagcxTransfer transfer{};
+  auto resolve = [&](size_t d, const Mem *local, size_t s, size_t n) {
+    return flagcxResolveTransfer(transfer,{},FLAGCX_TEAM_INTRA,2,shifted,d,
+                                 local,s,n,wo,flagcxDeviceScopeDevice,
+                                 flagcxDeviceMemoryOrderRelaxed);
+  };
+  using Route = flagcxTransferRoute;
+  assert(resolve(0,nullptr,0,8) == Route::Reject);
+  assert(resolve(7,nullptr,0,8) == Route::Direct && transfer.remote == base+8);
+  assert(resolve(0,&shifted,3,4) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,0,4) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,3,3) == Route::Direct && transfer.byteCopy);
+  assert(resolve(3,&shifted,3,4) == Route::Direct && !transfer.byteCopy);
+  x.symBase = base;
+  Mem mem{x};
+  const int64_t offset = (int64_t{1} << 32) + 12;
+  mem._winBase.allocSize = offset + 1;
+  KlxMemView v{(KlxMemPtr)&mem};
+  assert(v.intraPointer(offset,0) == base + offset && lastPe == 7);
+  assert(!v.intraPointer(-1,0) && !v.intraPointer(offset+1,0));
+  assert(!v.intraPointer(0,-1) && !v.intraPointer(0,3));
+  mem._winBase.intraPeMap = nullptr;
+  assert(!v.intraPointer(0,0));
+  char plain[8]{};
+  Ascend::Window a{base,8,base,plain,5,1,3};
+  static_assert(std::is_same<decltype(a.getLocalPointer(0)),void*>::value, "plain local");
+  assert(a.getLocalPointer(3) == plain+3);
+  assert(a.getPeerGmPointer(7,team,2,ro) == base+7 && lastPe == 6);
+  assert(a.getIntraGmPointer(0,0,ro) == base && lastPe == 4);
+  assert(!a.getPeerGmPointer(8,team,2,ro));
+  assert(!a.getPeerGmPointer(0,team,2,wo));
+  assert(!a.getIntraGmPointer(0,2,rw));
+  assert(!a.getPeerPointer(0,team,2,ro));
+}
+""")
+
+    def test_enflame_singleton_and_fixed_cta(self):
+        tile = declarations(API / "enflame_platform_traits.h",
+                            "template <int N> struct CoopTile", "struct CoopTileSpan")
+        convert = declarations(API / "eccl_comm_traits.h",
+                               "FLAGCX_DEVICE_INLINE_FUNC static ecclCoopCta &toEccl",
+                               "FLAGCX_DEVICE_INLINE_FUNC static ecclGin_None")
+        self.compile_and_run(tile + r"""
+struct ecclCoopCta {
+  int size() const { return cores; }
+  int thread_rank() const { return core; }
+};
+struct ecclCoopThread {};
+struct ecclCoopAny {};
+struct API {
+  struct CoopBlock {
+    ecclCoopCta _impl;
+    int threadRank() const { return _impl.thread_rank(); }
+    int size() const { return _impl.size(); }
+  };
+  struct CoopThread { ecclCoopThread _impl; };
+  struct CoopAny { ecclCoopAny _impl; };
+""" + convert + r"""
+};
+int main() {
+  API::CoopThread t;
+  API::CoopBlock b;
+  API::CoopAny a;
+  assert(&API::toEccl(t) == &t._impl && &API::toEccl(b) == &b._impl);
+  assert(&API::toEccl(a) == &a._impl);
+  for (core = 0; core < cores; ++core) {
+    API::checkBarrierCoop(b);
+    CoopThread single;
+    assert(single.size() == 1 && single.threadRank() == 0 && single.laneMask() == 1);
+    single.sync();
+    reject([&] { API::checkBarrierCoop(single); });
+    reject([] { CoopWarp{}.sync(); });
+    reject([] { CoopTile<32>{}.threadRank(); });
+  }
+  assert(!syncs);
+}
+""")
+
+    def test_nccl_stateless_aliases_and_stateful_groups(self):
+        traits = API / "nccl_comm_traits.h"
+        groups = declarations(traits, "using CoopBlock =", "#endif")
+        convert = declarations(traits, "FLAGCX_DEVICE_INLINE_FUNC static ncclCoopWarpSpan &",
+                               "FLAGCX_DEVICE_INLINE_FUNC static ncclGin_None")
+        erased = declarations(API / "platform_traits.h",
+                              "template <typename Coop> FLAGCX_DEVICE_INLINE_FUNC auto platformLaneMask",
+                              "template <typename Coop> struct PlatformTileWidth")
+        follow = declarations(traits, "template <typename Uint>",
+                              "FLAGCX_DEVICE_INLINE_FUNC uint64_t * getSignalShadowPtr")
+        barriers = declarations(traits, "template <typename Coop> struct Barrier<NcclBackend,",
+                                "#endif")
+        self.compile_and_run(r"""
+#define USE_NVIDIA_ADAPTOR
+#define FLAGCX_DEVICE_TRAP() throw Rejected{}
+""" + erased + r"""
+#include <utility>
+#include <new>
+#define FLAGCX_DEVICE_TRAP() throw Rejected{}
+struct NvidiaPlatform {};
+template<> struct PlatformTraits<NvidiaPlatform> {
+  struct CoopBlock {
+    int threadRank() const { return core; }
+    int size() const { return cores; }
+    void sync() { ++syncs; }
+  };
+  template<int N> struct CoopTile {
+    int threadRank() const { return core % N; }
+    int size() const { return N; }
+    void sync() { ++syncs; }
+  };
+  struct Atomic { static int toNativeOrder(int x) { return x; } };
+  using CoopThread = CoopTile<1>;
+  using CoopWarp = CoopTile<32>;
+  using CoopAny = PlatformCoop;
+};
+struct ncclCoopCta {
+  int thread_rank() const { return core; }
+  int size() const { return cores; }
+  void sync() { ++syncs; }
+};
+template<int N> struct ncclCoopTile {
+  int thread_rank() const { return core % N; }
+  int size() const { return N; }
+  void sync() { ++syncs; }
+};
+int barrierId = -1;
+unsigned lastMask = 0;
+struct ncclCoopWarpSpan {
+  unsigned first:8, count:8, id:8;
+  ncclCoopWarpSpan(int f, int n, int i):first(f), count(n), id(i) {}
+  int thread_rank() const { return core - 32 * first; }
+  int size() const { return count * 32; }
+  void sync() { ++syncs; barrierId = id; }
+};
+struct ncclCoopLanes {
+  uint32_t lmask;
+  int thread_rank() const { return __builtin_popcount(lmask & ((1u << (core%32)) - 1)); }
+  int size() const { return __builtin_popcount(lmask); }
+  void sync() { ++syncs; lastMask = lmask; }
+};
+// Deliberately no ncclCoopAny declaration, as in NCCL 2.32.7.
+struct NcclBackend {};
+template<class> struct CommTraits;
+template<> struct CommTraits<NcclBackend> {
+  struct Intrin {
+    static constexpr int simtWidth = 32;
+    static int lane() { return core % 32; }
+    static uint64_t fullMask() { return 0xffffffffu; }
+    static void validateMask(uint64_t mask) { if (mask >> 32) throw Rejected{}; }
+  };
+  struct Comm { struct { int lsaBarrier; } _impl; };
+  struct Multimem { int _impl; };
+  using Team = int;
+""" + groups + convert + r"""
+  using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
+  using flagcxDevSignal_t = int;
+  using flagcxDeviceMemoryOrder_t = int;
+  struct Net {
+    struct {
+      struct { int railGinBarrier; } comm;
+      void waitSignalFollowShadow(ncclCoopTile<32>, int, int, int *, int *, int, int) const {
+        ++syncs;
+      }
+    } _gin;
+""" + follow + r"""
+  };
+};
+using API = CommTraits<NcclBackend>;
+template<class G> auto canFollow(int) -> decltype(
+    API::Net{}.waitSignalFollowShadow(std::declval<G>(), 0, 1, (int*)0, (int*)0, 32, 0),
+    std::true_type{});
+template<class> std::false_type canFollow(...);
+static_assert(!decltype(canFollow<API::CoopAny>(0))::value, "erased broadcast is unsupported");
+int ncclTeamLsa(API::Comm) { return 0; }
+struct ncclTeamTagWorld {};
+struct ncclTeamTagRail {};
+struct flagcxTeamTagIntra {};
+struct flagcxTeamTagInter {};
+struct flagcxTeamTagWorld {};
+using flagcxDeviceMemoryOrder_t = int;
+constexpr int flagcxDeviceMemoryOrderAcqRel = 0;
+enum class flagcxDevNetFenceLevel { Relaxed };
+int flagcxToNcclGinFenceLevel(flagcxDevNetFenceLevel) { return 0; }
+template<class, class, class> struct Barrier;
+int wantRank, wantSize, created, destroyed, arrived, waited, synced;
+template<class G> struct Session {
+  G stored;
+  void *alignment;
+  void check(G g) {
+    assert(g.size() == wantSize && g.thread_rank() == wantRank);
+    g.sync();
+  }
+  template<class... Args> Session(G g, Args...):stored(g) { ++created; check(stored); }
+  ~Session() { ++destroyed; check(stored); }
+  void arrive(G g, int) { check(g); ++arrived; }
+  void wait(G g, int) { check(g); ++waited; }
+  void sync(G g, int, int=0) { check(g); ++synced; }
+};
+template<class G> using ncclLsaBarrierSession = Session<G>;
+template<class G> using ncclGinBarrierSession = Session<G>;
+template<class G> using ncclBarrierSession = Session<G>;
+""" + barriers + r"""
+template<class G> struct Public { G _base; };
+template<class G> void exercise(G g, int rank, int size) {
+  using Intra = Barrier<NcclBackend,flagcxTeamTagIntra,G>;
+  using Inter = Barrier<NcclBackend,flagcxTeamTagInter,G>;
+  using World = Barrier<NcclBackend,flagcxTeamTagWorld,G>;
+  static_assert(!std::is_copy_constructible<Intra>::value &&
+                !std::is_copy_constructible<Inter>::value &&
+                !std::is_copy_constructible<World>::value, "sessions must retain their owner");
+  API::Net net{};
+  API::Comm comm{};
+  wantRank=rank; wantSize=size;
+  created=destroyed=arrived=waited=synced=syncs=0;
+  { Inter noPeers(g,net,comm,0,0,0); noPeers.sync(); }
+  { Intra b(g,comm,0,0); b.arrive(); b.wait(); b.sync(); }
+  { Inter b(g,net,comm,0,0,2); b.sync(); }
+  { World b(g,flagcxTeamTagWorld{},net,comm,0,false,2); b.sync(); }
+  { World b(g,flagcxTeamTagInter{},net,comm,0,false,2); b.sync(); }
+  { World b(g,flagcxTeamTagIntra{},net,comm,0,false,0); b.sync(); }
+  assert(created==5 && destroyed==5 && arrived==1 && waited==1 && synced==5 && syncs==17);
+}
+template<class G> void both(G group, int rank, int size) {
+  exercise(group,rank,size);
+  exercise(Public<G>{group},rank,size);
+  API::CoopAny any(group);
+  exercise(any,rank,size);
+  exercise(Public<API::CoopAny>{any},rank,size);
+}
+int main() {
+  cores = 128;
+  int before = 0, delta = 0;
+  API::Net{}.waitSignalFollowShadow(API::CoopWarp{}, 0, 1, &before, &delta, 32, 0);
+  assert(syncs == 1);
+  static_assert(std::is_same<API::CoopWarp, PlatformTraits<NvidiaPlatform>::CoopWarp>::value, "");
+  core = 47;
+  both(API::CoopThread{},0,1);
+  both(API::CoopTile<8>{},7,8);
+  both(API::CoopWarp{},15,32);
+  both(API::CoopBlock{},47,128);
+  both(API::CoopTileSpan(1,2,3),15,64);
+  assert(barrierId==3);
+  both(API::CoopTileSpan(1,1,14),15,32);
+  reject([] { API::CoopTileSpan(1,1,15); });
+  reject([] { API::CoopTileSpan(1,1,256); });
+  cores = 48;
+  reject([] { API::CoopLanes(0xffffffffu); });
+  both(API::CoopLanes(0x8001u),1,2);
+  cores = 128;
+  core = 5;
+  both(API::CoopLanes(0x80000029u),2,4);
+  assert(lastMask==0x80000029u);
+  reject([] { API::CoopLanes(1ull << 32); });
+}
+""")

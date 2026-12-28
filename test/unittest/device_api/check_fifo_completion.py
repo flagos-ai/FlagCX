@@ -26,6 +26,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="flagcx-fifo-") as temporary:
         out = Path(temporary)
         (out / "trigger_accessors.inc").write_text(accessors)
+        (out / "fifo_dequeue.inc").write_text(
+            source[source.index("FLAGCX_HOST_FUNC flagcxResult_t dequeue("):])
         proxy = (root / "flagcx/core/proxy.cc").read_text()
         progress = proxy[proxy.index("static flagcxResult_t flagcxKernelWorkerProgressOnce") :]
         guard_start = progress.index("  if (res == flagcxSuccess) {\n    res = flagcxKernelProxyValidateFormat")
@@ -33,7 +35,11 @@ def main():
         signals_start = progress.index("      case flagcxDevicePrimSignal:")
         signals_end = progress.index("      case flagcxDevicePrimWaitSignal:", signals_start)
         put_start = progress.index("      case flagcxDevicePrimPutSignal:")
-        put_end = progress.index("      case flagcxDevicePrimPutValue:", put_start)
+        put_end = progress.index("      case flagcxDevicePrimGet:", put_start)
+        staging = proxy.index("        volatile uint64_t *staging =",
+                              proxy.index("case FLAGCX_RMA_PUT_VALUE:"))
+        (out / "put_value_post.inc").write_text(
+            proxy[staging:proxy.index("        break;", staging)])
         # Execute the real worker branches with only the network submission
         # mocked. This catches missing/double context expansion at the call site.
         (out / "completion_consumer.inc").write_text(
@@ -44,7 +50,7 @@ def main():
             + "      default: res = flagcxInvalidArgument; break;\n    }\n"
         )
         command = shlex.split(args.cxx) + [
-            "-std=c++11", "-DFLAGCX_DEVICE_COMPILE=1", "-Wall", "-Wextra", "-Wno-unused-parameter",
+            "-std=c++11", "-pthread", "-DFLAGCX_DEVICE_COMPILE=1", "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-Wno-unused-function", "-g", "-I" + str(out),
         ]
         # Use the real device view with host DefaultPlatform atomics. Skip only
@@ -61,7 +67,7 @@ def main():
             build += [str(root / "test/unittest/device_api/test_fifo_completion.cpp"),
                       "-o", str(binary)]
             subprocess.run(build, check=True)
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=90)
 
 
 if __name__ == "__main__":

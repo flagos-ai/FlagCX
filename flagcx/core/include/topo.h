@@ -275,6 +275,8 @@ flagcxResult_t flagcxTopoGetNode(struct flagcxTopoServer *topoServer,
 flagcxResult_t flagcxTopoCreateNode(struct flagcxTopoServer *topoServer,
                                     struct flagcxTopoNode **node, int type,
                                     uint64_t id);
+flagcxResult_t
+flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer);
 flagcxResult_t flagcxTopoRemoveNode(struct flagcxTopoServer *topoServer,
                                     int type, int id);
 flagcxResult_t flagcxTopoConnectNodes(struct flagcxTopoNode *node,
@@ -293,6 +295,10 @@ flagcxResult_t flagcxTopoPrintPaths(struct flagcxTopoServer *topoServer);
 
 flagcxResult_t flagcxTopoGetLocalNet(struct flagcxTopoServer *topoServer,
                                      int rank, int *netDev);
+// The optional eligibility mask is indexed by plugin device, not node index.
+flagcxResult_t
+flagcxTopoGetLocalNetFiltered(struct flagcxTopoServer *topoServer, int rank,
+                              const bool *eligible, int nDevs, int *netDev);
 flagcxResult_t flagcxTopoNetDevFromGuid(struct flagcxTopoServer *server,
                                         uint64_t guid, int *netDev);
 

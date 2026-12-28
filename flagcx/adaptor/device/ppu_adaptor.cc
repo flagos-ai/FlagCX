@@ -395,8 +395,12 @@ flagcxResult_t ppuAdaptorIpcMemHandleGet(flagcxIpcMemHandle_t handle,
   if (handle == NULL || devPtr == NULL) {
     return flagcxInvalidArgument;
   }
-  HGGCCHECK(hggcIpcGetMemHandle(&handle->base, devPtr));
-  return flagcxSuccess;
+  const hggcError_t err = hggcIpcGetMemHandle(&handle->base, devPtr);
+  if (err == hggcErrorInvalidValue) {
+    // VMM may reject legacy IPC; do not leak this probe error into a launch.
+    hggcGetLastError();
+  }
+  return hggcResultToFlagcx(err);
 }
 
 flagcxResult_t ppuAdaptorIpcMemHandleOpen(flagcxIpcMemHandle_t handle,
@@ -888,7 +892,10 @@ flagcxResult_t ppuAdaptorSymMulticastImport(int, void **mcHandle) {
   return flagcxNotSupported;
 }
 
-flagcxResult_t ppuAdaptorGetPointerType(const void *ptr, int *ptrType) {
+flagcxResult_t flagcxPpuAllocationInfo(const void *ptr, int *ptrType,
+                                       int *device) {
+  if (device)
+    *device = -1;
   if (ptr == NULL || ptrType == NULL)
     return flagcxInvalidArgument;
 
@@ -905,16 +912,24 @@ flagcxResult_t ppuAdaptorGetPointerType(const void *ptr, int *ptrType) {
     return flagcxUnhandledDeviceError;
   }
 #if FLAGCX_HGGC_HAS_POINTER_TYPE
+  if (device && attrs.type == hggcMemoryTypeDevice)
+    *device = attrs.device;
   *ptrType = (attrs.type == hggcMemoryTypeDevice ||
               attrs.type == hggcMemoryTypeManaged)
                  ? FLAGCX_PTR_CUDA
                  : FLAGCX_PTR_HOST;
 #else
+  if (device && attrs.memoryType == hggcMemoryTypeDevice && !attrs.isManaged)
+    *device = attrs.device;
   *ptrType = (attrs.memoryType == hggcMemoryTypeDevice || attrs.isManaged)
                  ? FLAGCX_PTR_CUDA
                  : FLAGCX_PTR_HOST;
 #endif
   return flagcxSuccess;
+}
+
+flagcxResult_t ppuAdaptorGetPointerType(const void *ptr, int *ptrType) {
+  return flagcxPpuAllocationInfo(ptr, ptrType, nullptr);
 }
 
 flagcxResult_t ppuAdaptorGetAddressRange(const void *ptr, void **base,

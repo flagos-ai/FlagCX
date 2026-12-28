@@ -1387,11 +1387,7 @@ static bool flagcxRmaProxyProgress(struct flagcxRmaProxyState *proxy,
                                    bool stopping, bool *anyOutstanding) {
   bool did = false;
   *anyOutstanding = false;
-  // Read the cached fullSendComms once per pass (published exactly once
-  // from the registration path; NULL until then). See
-  // flagcxHeteroRmaProxyPublishSendComms() for why this is safe.
-  void *const *fullSendComms =
-      __atomic_load_n(&proxy->fullSendComms, __ATOMIC_ACQUIRE);
+  void *const *fullSendComms = NULL;
   for (int p = 0; p < proxy->nRanks; p++) {
     if (flagcxRmaProxyPollNonPersistCompletion(proxy, p))
       did = true;
@@ -1411,7 +1407,6 @@ static bool flagcxRmaProxyProgress(struct flagcxRmaProxyState *proxy,
       continue;
     }
 
-    void *sendComm = (fullSendComms != NULL) ? fullSendComms[p] : NULL;
     const uint32_t ci = __atomic_load_n(&proxy->cis[p], __ATOMIC_RELAXED);
     const uint32_t pi = __atomic_load_n(&proxy->pis[p], __ATOMIC_ACQUIRE);
     // Classify the queue head using one snapshot. An IPC GET can arrive
@@ -1422,6 +1417,13 @@ static bool flagcxRmaProxyProgress(struct flagcxRmaProxyState *proxy,
         hasHead && proxy->circularBuffers[(size_t)p * proxy->queueSize +
                                           (ci & proxy->queueMask)]
                            ->type == FLAGCX_RMA_IPC_GET;
+
+    // Registration can publish the mesh and enqueue a PUT during this pass.
+    // Load after acquiring pi. Only a non-null mesh is stable across peers.
+    if (hasHead && fullSendComms == NULL)
+      fullSendComms = __atomic_load_n(&proxy->fullSendComms, __ATOMIC_ACQUIRE);
+    void *sendComm =
+        (hasHead && fullSendComms != NULL) ? fullSendComms[p] : NULL;
     if (hasHead && (sendComm != NULL || ipcHead)) {
       if (flagcxRmaProxyPollNonPersistDesc(proxy, p, sendComm))
         did = true;

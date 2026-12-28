@@ -217,7 +217,7 @@ flagcxResult_t launchKernelNetWaitSignalFlush(flagcxDevComm_t devComm,
 flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm, int *results,
                                         int nIters, flagcxStream_t stream);
 
-// K13: World Barrier — sync + arrive/wait split
+// K13: World Barrier — sync
 flagcxResult_t launchKernelWorldBarrier(flagcxDevComm_t devComm, int *results,
                                         flagcxStream_t stream);
 

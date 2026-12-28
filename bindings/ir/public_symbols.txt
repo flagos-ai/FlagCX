@@ -129,11 +129,9 @@ flagcxGetPeerPointerWithAccessS
 flagcxGetTeamInter
 flagcxGetTeamIntra
 flagcxGetTeamWorld
-flagcxInterBarrierArriveS
 flagcxInterBarrierSessionInit
 flagcxInterBarrierSessionSync
 flagcxInterBarrierSyncS
-flagcxInterBarrierWaitS
 flagcxIntraBarrierArriveS
 flagcxIntraBarrierSessionArrive
 flagcxIntraBarrierSessionInit
@@ -145,8 +143,6 @@ flagcxTeamRankToIntraC
 flagcxTeamRankToIntraS
 flagcxTeamRankToWorldC
 flagcxTeamRankToWorldS
-flagcxWorldBarrierArriveS
 flagcxWorldBarrierSessionInit
 flagcxWorldBarrierSessionSync
 flagcxWorldBarrierSyncS
-flagcxWorldBarrierWaitS

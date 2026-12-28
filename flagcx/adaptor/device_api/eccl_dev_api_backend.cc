@@ -10,12 +10,13 @@
  *     layout-compatible with CommTraits<EcclBackend>::Comm, so the by-value
  *     copy performed here is exactly what the device pass reinterprets.
  *   - Window: flagcxInnerWindow holds the registration's ecclWindow_t, and
- *     CommTraits<EcclBackend>::Window::populateFromHost() pulls it back out.
+ *     flagcxVendorDevMemCreate stores the handle and the view displacement.
  ************************************************************************/
 
 #include "adaptor.h"
 #include "dev_api_backend.h"
 #include "device_api/flagcx_device.h"
+#include "vendor_dev_mem.h"
 
 #include <cstddef>
 
@@ -48,6 +49,10 @@ ecclDevApiCommCreate(flagcxComm_t comm,
   }
 
   devComm->devComm = innerDevComm;
+  // The native GIN allocation uses these limits. Keep them in the existing
+  // wrapper fields so IR can validate both actions before copying data.
+  devComm->signalCount = reqs->interSignalCount;
+  devComm->counterCount = reqs->interCounterCount;
 
   // Inter-node peer info, derived from the uniform node layout
   // (nNodes = nRanks / localRanks). Kernels use it to decide whether a peer is
@@ -78,45 +83,6 @@ static flagcxResult_t ecclDevApiCommDestroy(flagcxComm_t comm,
         return result;
       devComm->devComm = nullptr;
     }
-  }
-  return flagcxSuccess;
-}
-
-static flagcxResult_t ecclDevApiMemCreate(flagcxComm_t comm, void *buff,
-                                          size_t size, flagcxWindow_t win,
-                                          flagcxDevMem_t devMem) {
-  (void)buff;
-  (void)size;
-
-  if (comm != nullptr) {
-    devMem->intraRank = comm->localRank;
-  }
-
-  if (win != nullptr && win->vendorBase) {
-    devMem->hasWindow = true;
-    devMem->isSymmetric = (win->winFlags & FLAGCX_WIN_COLL_SYMMETRIC) != 0;
-    devMem->winHandle = (void *)win;
-  }
-
-  auto *kWin = new (std::nothrow) typename DeviceAPI::Window{};
-  if (kWin == nullptr) {
-    return flagcxSystemError;
-  }
-  kWin->populateFromHost(win, devMem->rawPtr, devMem->intraRank,
-                         devMem->mrIndex, devMem->mrBase, devMem->ipcIndex,
-                         nullptr);
-  devMem->window = kWin;
-  devMem->hasWindow = kWin->hasAccess();
-
-  return flagcxSuccess;
-}
-
-static flagcxResult_t ecclDevApiMemDestroy(flagcxComm_t comm,
-                                           flagcxDevMem_t devMem) {
-  (void)comm;
-  if (devMem != nullptr && devMem->window != nullptr) {
-    delete static_cast<typename DeviceAPI::Window *>(devMem->window);
-    devMem->window = nullptr;
   }
   return flagcxSuccess;
 }
@@ -279,8 +245,8 @@ static struct flagcxDevApiBackend ecclBackend = {
     .name = "eccl",
     .devCommCreate = ecclDevApiCommCreate,
     .devCommDestroy = ecclDevApiCommDestroy,
-    .devMemCreate = ecclDevApiMemCreate,
-    .devMemDestroy = ecclDevApiMemDestroy,
+    .devMemCreate = flagcxVendorDevMemCreate,
+    .devMemDestroy = flagcxVendorDevMemDestroy,
     .devCommGetDevicePtr = ecclDevApiCommGetDevicePtr,
     .devCommFreeDevicePtr = ecclDevApiCommFreeDevicePtr,
     .devMemGetDevicePtr = ecclDevApiMemGetDevicePtr,

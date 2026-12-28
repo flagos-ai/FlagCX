@@ -57,14 +57,10 @@ PPU_SDK_INCLUDES := \
 	-I$(HGGC_INCLUDE)/cccl \
 	-I$(CCL_HOME)/include
 
-PPU_VENDOR_DEVICE_API ?= 0
-ifeq ($(PPU_VENDOR_DEVICE_API),1)
-ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_CCL
-else ifeq ($(PPU_VENDOR_DEVICE_API),0)
-ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
-else
-$(error PPU_VENDOR_DEVICE_API must be 0 or 1)
-endif
+ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR
+override DEVICE_API_PLATFORM := PPU
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 COMMON_CLANG_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x hggc --hggc-device-only \
 	--ppu-arch=$(PPU_BITCODE_ARCH) -fgpu-rdc \
@@ -81,7 +77,7 @@ ifneq ($(EMIT_LLVM_IR),0)
 
 PPU_IR_CONFIG_FILE := $(OBJDIR)/.ppu-ir-config
 PPU_IR_CONFIG_SIGNATURE = \
-	PPU_VENDOR_DEVICE_API=$(PPU_VENDOR_DEVICE_API) \
+	DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) \
 	PPU_BITCODE_ARCH=$(PPU_BITCODE_ARCH) \
 	PPU_CLANG=$(PPU_CLANG) \
 	CLANG_FLAGS=$(CLANG_FLAGS) \
@@ -107,44 +103,35 @@ endif
 
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL) $(PPU_IR_CONFIG_FILE)
 	@mkdir -p $(OBJDIR)
-	$(PPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(PPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Match the other platforms: release compiler retention lists before
 # internalizing, while preserving every entry in the common public API list.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(LLVM_DIS) $< -o $@
+	$(IR_RUN) $(LLVM_DIS) $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
-	$(LLVM_AS) $< -o $@
-
-check_public_symbols: $(LLVM_IR_FILE)
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol[(]" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "(alippu[^\"]*|ppu)"$$' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = "(alippu[^\"]*|ppu)"$$' $(FINAL_LL) || { \
 		echo "PPU Device IR does not target ALIPPU/PPU"; exit 1; \
 	}
-	@grep -Fq '"target-cpu"="$(PPU_BITCODE_ARCH)"' $(LLVM_IR_FILE) || { \
+	@grep -Fq '"target-cpu"="$(PPU_BITCODE_ARCH)"' $(FINAL_LL) || { \
 		echo "PPU Device IR architecture mismatch: $(PPU_BITCODE_ARCH)"; exit 1; \
 	}
 
@@ -166,4 +153,9 @@ clean:
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 
 .PHONY: all build llvm_ir check_public_symbols check_ir clean
+IR_PLATFORM := ppu
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(PPU_CLANG)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk

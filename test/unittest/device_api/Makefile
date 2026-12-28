@@ -28,13 +28,13 @@ DEVICE_API_OBJ := $(KERNEL_OBJ_DIR)/device_api.o
 DEVICE_IR_OBJ  := $(KERNEL_OBJ_DIR)/device_ir.o
 
 # Device-link objects (only needed for NVSHMEM). KLX selects xccl xshmem with the
-# same USE_SHMEM switch, but its device code is linked into device_api.o; on
+# same DEVICE_API_BACKEND switch, but its device code is linked into device_api.o; on
 # Ascend bisheng embeds the device image inside -c (makefiles/ascend.mk:179),
 # so there is no device-link product either.
-ifneq ($(filter 1klx 1ascend,$(USE_SHMEM)$(KERNEL_PLATFORM)),)
+ifneq ($(filter shmemklx shmemascend,$(DEVICE_API_BACKEND)$(KERNEL_PLATFORM)),)
 DLINK_API_OBJ :=
 DLINK_IR_OBJ  :=
-else ifeq ($(USE_SHMEM), 1)
+else ifeq ($(DEVICE_API_BACKEND),shmem)
 DLINK_API_OBJ := $(KERNEL_OBJ_DIR)/dlink_api.o
 DLINK_IR_OBJ  := $(KERNEL_OBJ_DIR)/dlink_ir.o
 else
@@ -49,10 +49,10 @@ TOOLS_OBJ := $(OBJDIR)/tools.o
 # A SHMEM consumer executable owns a device-state symbol in its final device
 # image. Register that state after libflagcx has initialized the host runtime.
 SHMEM_SYNC_OBJ :=
-ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1nvidia)
+ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM), shmemnvidia)
 SHMEM_SYNC_SRC := $(PROJECT_ROOT)/test/unittest/shmem_adaptor/nvshmem_state_sync.cc
 SHMEM_SYNC_OBJ := $(OBJDIR)/nvshmem_state_sync.o
-else ifeq ($(USE_SHMEM)$(KERNEL_PLATFORM), 1du)
+else ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM), shmemdu)
 SHMEM_SYNC_SRC := $(PROJECT_ROOT)/test/unittest/shmem_adaptor/dushmem_state_sync.cc
 SHMEM_SYNC_OBJ := $(OBJDIR)/dushmem_state_sync.o
 endif
@@ -71,7 +71,7 @@ ALL_INCLUDES := $(FLAGCX_INCLUDES) $(FIXTURE_INCLUDE) $(SHMEM_INCLUDE) \
 
 ALL_LINK := $(FLAGCX_LINK) $(MPI_LINK) $(DEVICE_LINK)
 DEVICE_TEST_CONFIG_STAMP := $(OBJDIR)/.device_test_config
-DEVICE_TEST_CONFIG = $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(ALL_LINK) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE)
+DEVICE_TEST_CONFIG = $(DEVICE_API_BACKEND) $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES) $(ALL_LINK) $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE)
 
 # TEST_LINK_DEPS (Makefiles + the SHMEM archive) are rebuild prerequisites
 # only. Keep them out of the linker input list: Makefiles are text, not ELF,
@@ -98,7 +98,7 @@ endif
 # DUSHMEM device code is embedded in the executable at the final HIP link.
 # Re-link when the archive or the Makefiles selecting link flags change.
 TEST_LINK_DEPS := $(MAKEFILE_LIST)
-ifeq ($(USE_DU)$(USE_SHMEM), 11)
+ifeq ($(USE_DU)$(DEVICE_API_BACKEND), 1shmem)
 TEST_LINK_DEPS += $(SHMEM_HOME)/lib/libdushmem_device.a
 endif
 
@@ -127,9 +127,20 @@ CXXFLAGS += -DCOMPILE_KERNEL
 endif
 
 # Host-only lifecycle/provenance tests.
-UNIT_SRC := test_dev_comm_cleanup.cpp
+# The full fixture instantiates traits unavailable on Enflame. Keep its
+# Default creation check independent of those traits and the ECCL device SDK.
+UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
+UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
+UNIT_SRC :=
+ifneq ($(DEVICE_API_PLATFORM),ENFLAME)
+  UNIT_SRC += test_dev_comm_cleanup.cpp
+endif
+ifneq ($(TEST_DEFAULT_NO_NET_DEFINE),)
+  UNIT_SRC += test_default_net_requirements.cpp
+  UNIT_CXXFLAGS += $(TEST_DEFAULT_NO_NET_DEFINE)
+endif
+UNIT_TARGET := $(if $(UNIT_SRC),$(BINDIR)/test_dev_comm_cleanup)
 UNIT_OBJ := $(UNIT_SRC:%.cpp=$(OBJDIR)/%.o)
-UNIT_TARGET := $(BINDIR)/test_dev_comm_cleanup
 
 # Completion ownership is testable without MPI, a device SDK or libflagcx.
 SIGNAL_LAYOUT_TARGET := $(BINDIR)/test_signal_layout
@@ -138,12 +149,14 @@ $(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNE
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -I$(KERNEL_DIR)/include -o $@ $<
 
-$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h
+$(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
+		-DFLAGCX_TEST_ALLOCATOR_SHMEM -I$(PROJECT_ROOT)/flagcx/adaptor/include \
 		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<
 
-.PHONY: signal-layout-test signal-kernel-test fifo-completion-test
+.PHONY: signal-layout-test signal-kernel-test fifo-completion-test flush-completion-test
 signal-layout-test: $(SIGNAL_LAYOUT_TARGET) $(SIGNAL_LAYOUT_ASCEND_TARGET)
 	@$(SIGNAL_LAYOUT_TARGET)
 	@$(SIGNAL_LAYOUT_ASCEND_TARGET)
@@ -151,15 +164,41 @@ signal-layout-test: $(SIGNAL_LAYOUT_TARGET) $(SIGNAL_LAYOUT_ASCEND_TARGET)
 signal-kernel-test:
 	@python3 check_signal_kernels.py --cxx "$(HOST_CXX)"
 
+flush-completion-test:
+	@python3 check_flush_completion.py --cxx "$(HOST_CXX)"
+
 fifo-completion-test:
 	@python3 check_fifo_completion.py --cxx "$(HOST_CXX)"
+
+.PHONY: atomic-contract-test
+atomic-contract-test: test_atomic_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) $< -o $(BINDIR)/test_atomic_contract
+	@$(BINDIR)/test_atomic_contract
+	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
+	for n in 1 2 3 4 5 6 7; do \
+	  if $(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+	      -DNEGATIVE_ATOMIC=$$n -fsyntax-only $< > "$$log" 2>&1; then \
+	    echo "unexpected success for negative atomic case $$n"; exit 1; \
+	  fi; \
+	  grep -Fq 'unsupported device atomic operation' "$$log" || { cat "$$log"; exit 1; }; \
+	done
+
+.PHONY: barrier-contract-test
+barrier-contract-test: test_barrier_contract.cpp
+	@mkdir -p $(BINDIR)
+	@$(HOST_CXX) -std=c++14 -pthread -DFLAGCX_DEVICE_COMPILE=1 $(FLAGCX_INCLUDES) \
+		-I$(KERNEL_DIR)/include $< -o $(BINDIR)/test_barrier_contract
+	@$(BINDIR)/test_barrier_contract
 
 # Provider dispatch is host-testable without a GPU or a FlagCX library link.
 PROVIDER_TEST_TARGET := $(BINDIR)/test_default_net_provider
 .PHONY: provider_test
-$(PROVIDER_TEST_TARGET): test_default_net_provider.cpp
+$(PROVIDER_TEST_TARGET): test_default_net_provider.cpp Makefile
 	@mkdir -p $(BINDIR)
-	@$(HOST_CXX) -std=c++11 -o $@ $< $(FLAGCX_INCLUDES)
+	@$(HOST_CXX) -std=c++11 -DFLAGCX_DEVICE_COMPILE=1 -o $@ $< $(FLAGCX_INCLUDES) \
+	    -MMD -MP -MF $@.d -MT $@
+-include $(PROVIDER_TEST_TARGET).d
 
 provider_test: $(PROVIDER_TEST_TARGET)
 	@$(PROVIDER_TEST_TARGET)
@@ -187,8 +226,6 @@ endif
 # This host-only test must not select device CommTraits: KLX's SHMEM traits are
 # compiled by xpu-clang, not g++. Pass only the allocator choice needed by the
 # provenance assertions.
-UNIT_CXXFLAGS := $(filter-out -DCOMPILE_KERNEL -fgpu-rdc,$(CXXFLAGS))
-UNIT_CXXFLAGS += $(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE))
 UNIT_INCLUDES := $(FLAGCX_INCLUDES) $(GTEST_INCLUDE) \
                  -I$(PROJECT_ROOT)/flagcx/adaptor/device_api
 ifneq ($(filter -DFLAGCX_USE_XPU_NETIO,$(HOST_ADAPTOR_DEFINE)),)
@@ -238,8 +275,6 @@ ifeq ($(KERNEL_PLATFORM), enflame)
   IR_TARGETS      := $(ENFLAME_IR_TARGETS)
   API_TARGETS     := $(ENFLAME_API_TARGETS)
   ALL_DEVICE_TEST_TARGETS += $(ENFLAME_IR_TARGETS) $(ENFLAME_API_TARGETS)
-  # Skip host-only test: Enflame doesn't implement CommTraits/DefaultCompletionStorage
-  UNIT_TARGET :=
   # Enflame doesn't support remote read or atomic completion operations
   CXXFLAGS += -DFLAGCX_TEST_NO_REMOTE_READ \
               -DFLAGCX_TEST_NO_ATOMIC_COMPLETION
@@ -249,15 +284,15 @@ endif
 # in test/kernel/ascend/device_api.asc and the switches that compile out the
 # cases the selected backend cannot satisfy: the legacy peer pointers on both
 # passes (their Window overloads stay null; the access-aware read-only cases
-# are compiled in only under USE_SHMEM), the intra barrier only on the IPC
+# are compiled in only under DEVICE_API_BACKEND=shmem), the intra barrier only on the IPC
 # build (cann-shmem has the transport for it).  K2 runs on both passes as the
 # platform's one-lane contract (device_api.asc).
 # test_device_ir_unified_intra is the Device IR suite: its
 # launchers live in test/kernel/ascend/device_ir.asc (S16-S25; the net half
-# only under USE_SHMEM=1), which is
+# only under DEVICE_API_BACKEND=shmem), which is
 # build-gated by the in--c device link - an undefined trap reference fails
 # the object, not the test.  The two leg-across suites (test_device_api_inter
-# and test_device_ir_unified_inter) build only under USE_SHMEM=1, where the
+# and test_device_ir_unified_inter) build only under DEVICE_API_BACKEND=shmem, where the
 # net transport exists; the IPC build declares their launchers absent.
 # NO_REMOTE_READ compiles the S19 call sites out in the IPC build (read-back
 # of peer GM is not a measured path there; the reference file itself states
@@ -279,7 +314,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
   # The leg-across suites build only on the cann-shmem backend: they need the
   # net transport (aclshmem MTE puts + signal tickets) that the IPC build
   # declares absent.  Must be added before SKIPPED_TARGETS is computed.
-  ifeq ($(USE_SHMEM),1)
+  ifeq ($(DEVICE_API_BACKEND),shmem)
     ASCEND_API_TARGETS += $(BINDIR)/test_device_api_inter
     ASCEND_IR_TARGETS  += $(BINDIR)/test_device_ir_unified_inter
   endif
@@ -300,7 +335,7 @@ ifeq ($(KERNEL_PLATFORM), ascend)
   # P1).  PUTVALUE_LINE_STRIDE keeps the S18 oracle aligned with the
   # 910C kernel's 128-byte line-isolated slots (the stride the shmem
   # kernel writes; every other platform keeps the packed 8-byte default).
-  ifeq ($(USE_SHMEM),1)
+  ifeq ($(DEVICE_API_BACKEND),shmem)
     # cann-shmem supplies the cross-rank transport (MTE puts, MTE gets and
     # local polling) that the peer-VA path cannot: S16-S25 are runnable,
     # and so are K8/K9/K10 (device_api.asc: the INTRA barrier plus peer
@@ -323,18 +358,30 @@ ifeq ($(KERNEL_PLATFORM), ascend)
 endif
 
 MPI_TARGETS := $(IR_TARGETS) $(API_TARGETS)
+MPI_UNIFIED_TARGETS := $(filter $(BINDIR)/test_device_ir_unified_%,$(IR_TARGETS))
 
-.PHONY: all unit mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
+.PHONY: all unit unit-build mpi clean require-compile-kernel run-unit run-mpi run-mpi-intra run-mpi-inter \
         run-mpi-unified-intra run-mpi-unified-inter run
 
 all: require-compile-kernel unit mpi
 
-unit: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
-      $(SIGNAL_LAYOUT_ASCEND_TARGET) fifo-completion-test
+$(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_unified_inter.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
+ifeq ($(KERNEL_PLATFORM),ppu)
+$(OBJDIR)/test_device_ir_unified_intra.o: flush_completion.hpp $(KERNEL_DIR)/include/flush_completion.h
+endif
+
+unit: unit-build fifo-completion-test barrier-contract-test atomic-contract-test
+
+unit-build: $(UNIT_TARGET) $(PROVIDER_UNIT_TARGET) $(GDA_HOST_TARGET) $(SIGNAL_LAYOUT_TARGET) \
+      $(SIGNAL_LAYOUT_ASCEND_TARGET)
 
 require-compile-kernel:
 	$(REQUIRE_COMPILE_KERNEL)
 
+# Split CI suites can avoid repeated device links while mpi builds both.
+.PHONY: mpi-api mpi-unified-ir
+mpi-api: require-compile-kernel $(filter-out $(MPI_UNIFIED_TARGETS),$(MPI_TARGETS))
+mpi-unified-ir: require-compile-kernel $(MPI_UNIFIED_TARGETS)
 mpi: require-compile-kernel $(MPI_TARGETS)
 
 $(ALL_DEVICE_TEST_TARGETS) $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) \
@@ -392,6 +439,10 @@ endif
 
 $(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
 $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
+# Give Make a recipe so it re-stats the submake's outputs before deciding
+# whether to relink consumers, including when only the IR device link ran.
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ):
+	@test -f $@
 endif
 
 ifeq ($(USE_DU), 1)
@@ -433,17 +484,34 @@ $(UNIT_CONFIG_STAMP): unit_config_force
 $(UNIT_OBJ): $(OBJDIR)/%.o: %.cpp $(UNIT_CONFIG_STAMP)
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
-	@$(HOST_CXX) $< -o $@ -c $(UNIT_CXXFLAGS) $(UNIT_INCLUDES)
+	@$(HOST_CXX) $< -o $@ -c $(UNIT_CXXFLAGS) $(UNIT_INCLUDES) -MMD -MP
+-include $(UNIT_OBJ:.o=.d)
 
 $(UNIT_TARGET): $(UNIT_OBJ)
 	@mkdir -p $(BINDIR)
 	@echo "Linking   $@"
 	@$(HOST_CXX) $(filter-out $(TEST_LINK_DEPS),$^) -o $@ $(FLAGCX_LINK) $(DEVICE_LINK) $(UNIT_RPATH) $(GTEST_LINK)
 
+$(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_api_inter.o: \
+    $(PROJECT_ROOT)/flagcx/core/include/global_comm.h \
+    $(PROJECT_ROOT)/flagcx/core/include/dev_comm_state.h
+$(OBJDIR)/test_device_api_inter.o: \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/flagcx_device_internal.h
+
+$(OBJDIR)/test_device_api_inter.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_inter.o $(OBJDIR)/test_device_api_inter_enflame.o \
+    $(OBJDIR)/test_device_ir_inter_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_inter_topology.h
+
+$(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_ir_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o \
+    $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(OBJDIR)/test_device_ir_unified_inter_enflame.o: \
+    device_api_barrier.h $(KERNEL_DIR)/include/device_ir.h
+
 # HIPCC treats object files as HIP source when a .cpp input is present in the
 # same link invocation. Compile each test entry point first so links receive
 # object files only. This also keeps the host sources out of device linking.
-$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h ../../fixtures/device_api_test_session.hpp $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
@@ -504,7 +572,8 @@ $(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp dev
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
 
-$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp device_api_report.h | require-compile-kernel
+$(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp \
+    device_api_report.h $(KERNEL_DIR)/include/device_ir.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
@@ -717,9 +786,12 @@ GDA_TEST_ARGS ?= -b 16K -e 1M -f 2 -R 2
 ifeq ($(USE_XPUNETIO)$(KERNEL_PLATFORM),1nvidia)
 GDA_DEVICE_OBJ := $(KERNEL_OBJ_DIR)/device_api_gda.o
 GDA_TARGET := $(BINDIR)/test_device_api_gda
-$(GDA_DEVICE_OBJ): $(KERNEL_DIR)/nvidia/device_api_gda.cu \
-    $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+.PHONY: kernel-gda-check
+kernel-gda-check: $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@$(MAKE) -C $(KERNEL_DIR)/nvidia device_api_gda.o
+
+$(GDA_DEVICE_OBJ): kernel-gda-check
+	@test -f $@
 
 $(OBJDIR)/test_device_api_gda.o: test_device_api_gda.cpp \
     $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
@@ -759,6 +831,11 @@ $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.
 
 $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
     device_api_test_buffer.h
+
+ifeq ($(DEVICE_API_BACKEND)$(KERNEL_PLATFORM),shmemascend)
+$(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.o: \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
+endif
 
 ifeq ($(KERNEL_PLATFORM),ppu)
 $(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)

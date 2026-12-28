@@ -51,7 +51,10 @@ MACA_SDK_INCLUDES := \
 	-I$(DEVICE_HOME)/include/mcr \
 	-I$(CCL_HOME)/include/mccl
 
-ADAPTOR_FLAG ?= -DUSE_METAX_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG ?= -DUSE_METAX_ADAPTOR
+override DEVICE_API_PLATFORM := METAX
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 COMMON_CLANG_FLAGS := \
 	-std=$(BITCODE_CXX_STD) -x maca -maca-device-only \
 	--maca-path=$(DEVICE_HOME) -offload-arch=$(BITCODE_LIB_ARCH) \
@@ -69,47 +72,38 @@ ifneq ($(EMIT_LLVM_IR),0)
 
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
-	$(MXCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(MXCC) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Match the other platforms: release compiler retention lists before
 # internalizing, while preserving every entry in the common public API list.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	$(LLVM_DIS) $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(LLVM_AS) $< -o $@
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(LLVM_DIS) $< -o $@
+	$(IR_RUN) $(LLVM_DIS) $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
-	$(LLVM_AS) $< -o $@
-
-check_public_symbols: $(LLVM_IR_FILE)
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol[(]" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
+	$(IR_RUN) $(LLVM_AS) $< -o $@
 
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = ".+"' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = ".+"' $(FINAL_LL) || { \
 		echo "MACA Device IR has no native target triple"; exit 1; \
 	}
-	@if grep -Eq '^target triple = "(x86|aarch64|arm|nvptx|amdgcn|spir)' $(LLVM_IR_FILE); then \
+	@if grep -Eq '^target triple = "(x86|aarch64|arm|nvptx|amdgcn|spir)' $(FINAL_LL); then \
 		echo "MACA Device IR targets a host or foreign GPU"; exit 1; \
 	fi
-	@if grep -Eq '^[[:space:]]*declare .*@__atomic_' $(LLVM_IR_FILE); then \
+	@if grep -Eq '^[[:space:]]*declare .*@__atomic_' $(FINAL_LL); then \
 		echo "MACA Device IR contains unsupported atomic library calls"; exit 1; \
 	fi
 
@@ -131,4 +125,9 @@ clean:
 		$(addprefix $(INCLUDEDIR)/,$(IR_PLATFORM_HEADERS))
 
 .PHONY: all build llvm_ir check_public_symbols check_ir clean
+IR_PLATFORM := metax
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(MXCC)
+IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk

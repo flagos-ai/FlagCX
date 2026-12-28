@@ -2,6 +2,7 @@
 #include "group.h"
 #include "launch_kernel.h"
 #include "proxy.h"
+#include "runner.h"
 #include "transport.h"
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -364,6 +366,104 @@ TEST_F(GroupNotification, DistinctStreamWaitFailureStillRejectsTheGroup) {
   EXPECT_EQ(flagcxGroupEndInternal(), flagcxRemoteError);
   EXPECT_EQ(readinessWaits.size(), 1u);
   EXPECT_TRUE(callbacks.empty());
+}
+
+TEST_F(GroupNotification, CancelledUniGroupIsNotAPendingSubmission) {
+  auto stream = reinterpret_cast<flagcxStream_t>(&streamTokens[0]);
+  pair(0, stream, stream);
+  flagcxGroupCommHead = &comms[0];
+  // Fail the merged readiness record immediately before proxy publication.
+  fake.eventRecord = [](flagcxEvent_t, flagcxStream_t) {
+    active->trace.push_back('R');
+    return active->trace.size() == 2 ? flagcxInProgress : flagcxSuccess;
+  };
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHybrid;
+  comm.heteroComm = &comms[0];
+  const char *previous = getenv("FLAGCX_USE_HETERO_COMM");
+  const bool hadMode = previous != nullptr;
+  const std::string savedMode = hadMode ? previous : "";
+  ASSERT_EQ(setenv("FLAGCX_USE_HETERO_COMM", "1", 1), 0);
+  auto result = flagcxGroupEnd(&comm);
+  flagcxResult_t health = flagcxInProgress;
+  auto query = flagcxCommGetAsyncError(&comm, &health);
+  EXPECT_EQ(hadMode ? setenv("FLAGCX_USE_HETERO_COMM", savedMode.c_str(), 1)
+                    : unsetenv("FLAGCX_USE_HETERO_COMM"),
+            0);
+
+  EXPECT_EQ(query, flagcxSuccess);
+  EXPECT_EQ(health, flagcxSuccess);
+  EXPECT_EQ(result, flagcxUnhandledDeviceError);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(flagcxGetGroupDepth(), 0);
+  EXPECT_TRUE(flagcxIntruQueueEmpty(&queue(0)));
+  EXPECT_TRUE(callbacks.empty());
+  EXPECT_NE(comms[0].rejectedGroupOps, nullptr);
+  EXPECT_EQ(flagcxGroupDrainRejected(&comms[0]), flagcxSuccess);
+  EXPECT_EQ(comms[0].rejectedGroupOps, nullptr);
+}
+
+TEST_F(GroupNotification, PendingReadinessWaitCancelsBeforePublication) {
+  pair(0, reinterpret_cast<flagcxStream_t>(&streamTokens[0]),
+       reinterpret_cast<flagcxStream_t>(&streamTokens[1]));
+  flagcxGroupCommHead = &comms[0];
+  fake.streamWaitEvent = [](flagcxStream_t, flagcxEvent_t) {
+    return flagcxInProgress;
+  };
+  EXPECT_EQ(flagcxGroupEndInternal(), flagcxUnhandledDeviceError);
+  EXPECT_TRUE(flagcxIntruQueueEmpty(&queue(0)));
+  EXPECT_TRUE(callbacks.empty());
+  EXPECT_EQ(flagcxGetGroupDepth(), 0);
+}
+
+TEST_F(GroupNotification, CancelledPendingCallbackFailsPublishedProxyOps) {
+  auto stream = reinterpret_cast<flagcxStream_t>(&streamTokens[0]);
+  for (int i = 0; i < 2; ++i)
+    pair(i, stream, stream);
+  comms[0].groupNext = &comms[1];
+  flagcxGroupCommHead = &comms[0];
+  fake.launchHostFunc = [](flagcxStream_t s, void (*fn)(void *), void *arg) {
+    // Both operations have been published. Preserve the second proxy's
+    // earlier failure even though the group now cancels its shared callback.
+    flagcxProxyRecordAsyncError(&active->states[1], flagcxRemoteError);
+    active->callbacks.push_back({s, fn, arg, false});
+    return flagcxInProgress;
+  };
+  EXPECT_EQ(flagcxGroupEndInternal(), flagcxUnhandledDeviceError);
+  EXPECT_EQ(states[0].asyncResult, flagcxUnhandledDeviceError);
+  EXPECT_EQ(states[1].asyncResult, flagcxRemoteError);
+  ASSERT_FALSE(flagcxIntruQueueEmpty(&queue(0)));
+  ASSERT_FALSE(flagcxIntruQueueEmpty(&queue(1)));
+  auto semaphore = flagcxIntruQueueHead(&queue(0))->args.semaphore;
+  EXPECT_EQ(semaphore, flagcxIntruQueueHead(&queue(1))->args.semaphore);
+  EXPECT_TRUE(semaphore->isCancelled());
+  ASSERT_EQ(callbacks.size(), 1u);
+  EXPECT_EQ(semaphore->drainNotifications(), flagcxInProgress);
+  runCallback(0);
+  EXPECT_EQ(semaphore->drainNotifications(), flagcxSuccess);
+}
+
+TEST_F(GroupNotification, HybridEndPreservesOnlyLivePendingSubmissions) {
+  flagcxCCLAdaptor sdk{};
+  sdk.groupStart = [] { return flagcxSuccess; };
+  sdk.groupEnd = [] { return flagcxInProgress; };
+  auto *runner = flagcxRunners[flagcxHybridRunner];
+  auto *savedSdk = cclAdaptors[flagcxCCLAdaptorDevice];
+  cclAdaptors[flagcxCCLAdaptorDevice] = &sdk;
+  // The fixture starts with one open heterogeneous group and no tasks.
+  EXPECT_EQ(runner->groupEnd(), flagcxInProgress);
+  EXPECT_EQ(runner->groupStart(), flagcxSuccess);
+  auto stream = reinterpret_cast<flagcxStream_t>(&streamTokens[0]);
+  pair(0, stream, stream);
+  flagcxGroupCommHead = &comms[0];
+  fake.eventRecord = [](flagcxEvent_t, flagcxStream_t) {
+    return flagcxInProgress;
+  };
+  auto result = runner->groupEnd();
+  cclAdaptors[flagcxCCLAdaptorDevice] = savedSdk;
+  EXPECT_EQ(result, flagcxUnhandledDeviceError);
+  EXPECT_EQ(flagcxGetGroupDepth(), 0);
+  EXPECT_TRUE(flagcxIntruQueueEmpty(&queue(0)));
 }
 
 TEST_F(GroupNotification, OneCallbackCanStartAllCommsBeforeOtherCallbacksRun) {

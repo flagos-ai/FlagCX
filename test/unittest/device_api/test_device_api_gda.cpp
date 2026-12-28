@@ -10,6 +10,7 @@
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
 #include "flagcx.h"
+#include "flagcx_device_api.h"
 #include "flagcx_kernel.h"
 #include "global_comm.h"
 #include "net_gda_test.h"
@@ -240,6 +241,14 @@ static int runDeviceApiTest(int argc, char *argv[],
             proc);
   printSkip("Get/Shadow/TwoSided", "public GDA operations unsupported", proc);
 
+  // Use the communicator's published context array for the IR comparison.
+  void *irComm = nullptr;
+  if (supportsSignal) {
+    resources.check(flagcxDevCommGetDevicePtr(devComm, &irComm));
+    if (!irComm)
+      MPI_Abort(splitComm, 1);
+  }
+
   // --- K1: DevNetGetFromComm ---
   bool allPass = true;
   resources.check(devHandle->deviceMemset(dResultBuf, 0, 4 * sizeof(uint64_t),
@@ -295,21 +304,33 @@ static int runDeviceApiTest(int argc, char *argv[],
         (countPerPeer * sizeof(float)) % requiredAlignment == 0 &&
         countPerPeer * sizeof(float) <= commonMaxChunk;
     if (payloadSupported) {
-      // --- K3: Put + SigInc ---
-      initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
-                   hostBuff);
-      resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
-                                              flagcxMemDevice, stream));
-      resources.check(launchKernelGdaPutSignalInc(
-          sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream));
-      resources.check(synchronizeGdaTest(devHandle, stream, devComm));
-      resources.check(devHandle->deviceMemcpy(
-          hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
-      resources.check(synchronizeGdaTest(devHandle, stream, devComm));
-      bool k3Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
-                                 totalProcs, proc);
-      printResult("K3 PutSigInc", k3Ok, proc);
-      allPass &= k3Ok;
+      for (int useIr = 0; useIr < 2; ++useIr) {
+        resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(uint64_t),
+                                                flagcxMemDevice, stream));
+        initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle,
+                     stream, hostBuff);
+        resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
+                                                flagcxMemDevice, stream));
+        resources.check(launchKernelGdaPutSignalInc(
+            sendMem, recvMem, countPerPeer, DATATYPE, devComm, stream,
+            useIr ? irComm : nullptr, (uint64_t *)dResultBuf));
+        resources.check(synchronizeGdaTest(devHandle, stream, devComm));
+        resources.check(devHandle->deviceMemcpy(
+            hostBuff, recvBuff, floatSize, flagcxMemcpyDeviceToHost, stream));
+        resources.check(synchronizeGdaTest(devHandle, stream, devComm));
+        resources.check(
+            devHandle->deviceMemcpy(hResultBuf, dResultBuf, sizeof(uint64_t),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(synchronizeGdaTest(devHandle, stream, devComm));
+        bool k3Ok = hResultBuf[0] == 1 &&
+                    verifyAlltoAll((const float *)hostBuff, countPerPeer,
+                                   totalProcs, proc);
+        printResult(useIr ? "K3 Unified PutSigInc" : "K3 PutSigInc", k3Ok,
+                    proc);
+        allPass &= k3Ok;
+        if (!useIr)
+          MPI_Barrier(splitComm);
+      }
     } else {
       printSkip("K3 PutSigInc", "public SignalInc unavailable", proc);
     }
@@ -337,7 +358,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(splitComm);
 
     if (payloadSupported) {
-      // --- K6: Put(None) + Flush + Signal (FlushDecouple) ---
+      // --- K6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
       initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                    hostBuff);
       resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -350,11 +371,11 @@ static int runDeviceApiTest(int argc, char *argv[],
       resources.check(synchronizeGdaTest(devHandle, stream, devComm));
       bool k6Ok = verifyAlltoAll((const float *)hostBuff, countPerPeer,
                                  totalProcs, proc);
-      printResult("K6 FlushDecouple", k6Ok, proc);
+      printResult("K6 PutFlushSignalComposite", k6Ok, proc);
       allPass &= k6Ok;
     } else {
-      printSkip("K6 FlushDecouple", "public standalone signal unavailable",
-                proc);
+      printSkip("K6 PutFlushSignalComposite",
+                "public standalone signal unavailable", proc);
     }
     MPI_Barrier(splitComm);
 
@@ -391,12 +412,13 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(splitComm);
 
     if (supportsSignal) {
-      // --- K11: WaitSignal + Flush (standalone) ---
+      // --- K11: WaitSignal + Flush (smoke) ---
       resources.check(launchKernelGdaWaitSignalFlush(devComm, stream));
       resources.check(synchronizeGdaTest(devHandle, stream, devComm));
-      printResult("K11 WaitSignal+Flush", true, proc); // hang-free = PASS
+      printResult("K11 WaitSignalFlushSmoke", true, proc); // hang-free = PASS
     } else {
-      printSkip("K11 WaitSignal+Flush", "public signal wait unavailable", proc);
+      printSkip("K11 WaitSignalFlushSmoke", "public signal wait unavailable",
+                proc);
     }
     MPI_Barrier(splitComm);
 

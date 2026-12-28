@@ -10,10 +10,11 @@
 
 include ../../make.inc
 
-# FORCE_DEFAULT_PATH is deliberately NOT propagated here. makefiles/enflame.mk
-# warns that the request is unsupported and keeps the ECCL backend
-# (-DFLAGCX_COMM_TRAITS_CCL in ADAPTOR_FLAG), so adding
-# -DFLAGCX_FORCE_DEFAULT_PATH would contradict the traits actually compiled.
+ifneq ($(MAKECMDGOALS),clean)
+ifneq ($(DEVICE_API_BACKEND),ccl)
+$(error Enflame device kernels require DEVICE_API_BACKEND=ccl)
+endif
+endif
 
 PLATFORM_INCLUDES := -I$(PLATFORM_IR_DIR)
 
@@ -58,9 +59,9 @@ $(OBJDIR)/device_ir.o: device_ir.tops
 #                   is an alias for --tops-device-lib and consumes the next
 #                   argument, which is why enflame.mk sets DEVICE_NEEDS_DLINK
 #                   to 0. KLX refuses the same targets for the same reason.
-#   * nvshmem_*   — USE_SHMEM is unsupported; enflame.mk falls back to ECCL.
+#   * nvshmem_*   — the ECCL backend does not provide NVSHMEM.
 dlink.o dlink_api.o dlink_ir.o dlink_shmem_test.o nvshmem_adaptor_kernel.o:
-	@echo "Enflame: '$@' is not available (device code is self-contained in device_api.o / device_ir.o; USE_SHMEM is unsupported)." >&2
+	@echo "Enflame: '$@' is not available (device code is self-contained in device_api.o / device_ir.o; shmem is unsupported)." >&2
 	@false
 
 # Consume the -MMD output. DEVICE_COMPILE_FLAG already asks topscc for -MMD -MP,
@@ -74,3 +75,5 @@ dlink.o dlink_api.o dlink_ir.o dlink_shmem_test.o nvshmem_adaptor_kernel.o:
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+$(OBJDIR)/device_ir.o: ../include/device_ir_barrier.cuh

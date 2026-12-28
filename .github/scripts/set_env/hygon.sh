@@ -54,7 +54,7 @@ FLAGCX_CI_COMMON_MAKE_ARGS=(
 
 FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_COMMON_MAKE_ARGS[@]}")
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_COMMON_MAKE_ARGS[@]}")
-FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
 
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
@@ -98,24 +98,25 @@ flagcx_ci_configure_suite() {
       export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
       export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
       ;;
-    device_api|device_api_unified_ir|perf-test-experimental)
+    device_api|device_api_unified_ir|device_api_traits|perf-test-experimental)
       export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
       export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      if [[ "$suite" != perf-test-experimental ]]; then
+        FLAGCX_CI_DEVICE_API_BACKEND=default
+      fi
       FLAGCX_CI_INTRA_NP=4
       # Each logical node sees two GPUs next to its SHCA rail.
       FLAGCX_CI_NODE_NP=2
       ;;
     device_api_shmem|device_api_unified_ir_shmem)
-      # Same device_api tests, built with the DUSHMEM one-sided backend.
-      # device_api_unified_ir_shmem runs the S16-S25 Unified IR cases (incl.
-      # the INTER+WORLD putValue paths) against DUSHMEM, closing the backend
-      # coverage gap left by device_api_shmem (which only runs K1-K14/S1-S14).
+      # Manual runs only. Keep the same topology as the default suites.
       export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
       export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 USE_SHMEM=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 USE_SHMEM=1)
+      FLAGCX_CI_DEVICE_API_BACKEND=shmem
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_INTRA_NP=4
       FLAGCX_CI_NODE_NP=2
       ;;
@@ -135,6 +136,7 @@ flagcx_ci_prepare() {
         "$suite" == "rma" || "$suite" == "runner" ||
         "$suite" == "symmem" || "$suite" == "device_api" ||
         "$suite" == "device_api_shmem" ||
+        "$suite" == "device_api_unified_ir_shmem" ||
         "$suite" == "device_api_unified_ir" ||
         "$suite" == "perf-test-experimental" ]]; then
     echo "Network interfaces visible inside the CI container:"
@@ -165,6 +167,17 @@ flagcx_ci_build_suite_override() {
   local suite_dir=${2:-}
   shift 2 || true
   local -a args=("$@")
+
+  # Each HIP executable links the relocatable device code separately.
+  if [[ "$suite" == device_api || "$suite" == device_api_unified_ir ]]; then
+    local target=mpi-api
+    if [[ "$suite" == device_api_unified_ir ]]; then
+      target=mpi-unified-ir
+    fi
+    FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" "$target" "${args[@]}"
+    return
+  fi
 
   if [[ "$suite" == "symmem" ]]; then
     FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED=1

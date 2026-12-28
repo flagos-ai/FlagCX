@@ -190,6 +190,7 @@ flagcxResult_t flagcxTopoRemoveNode(struct flagcxTopoServer *topoServer,
           memmove(node->links + l, node->links + l + 1,
                   (node->nlinks - l - 1) * sizeof(struct flagcxTopoLink));
           node->nlinks--;
+          node->links[node->nlinks] = {};
         }
         if (l < node->nlinks && node->links[l].remNode->type == type &&
             node->links[l].remNode >= delNode) {
@@ -253,6 +254,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
         memmove(pciSwitch->links + l, pciSwitch->links + l + 1,
                 (pciSwitch->nlinks - l - 1) * (sizeof(struct flagcxTopoLink)));
         pciSwitch->nlinks--;
+        pciSwitch->links[pciSwitch->nlinks] = {};
         // Don't increase l for the next iteration as we just shifted all links
         // by one.
         l--;
@@ -288,6 +290,8 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
             }
           }
         }
+        // XML construction adds the parent before its children, so
+        // compacting the array at the child leaves pciSwitch in place.
         FLAGCXCHECKGOTO(flagcxTopoRemoveNode(topoServer, PCI, index), ret,
                         fail);
       }
@@ -295,7 +299,7 @@ flagcxTopoFlattenBcmSwitches(struct flagcxTopoServer *topoServer) {
       pciSwitch->pci.device |= 0xffff;
       free(subSwIds);
       // Restart, as topoServer->nodes[PCI].nodes has changed.
-      s = 0;
+      s = -1; // The loop increment restarts at index zero.
       continue;
     fail:
       free(subSwIds);
@@ -432,7 +436,9 @@ static flagcxResult_t flagcxTopoRankToIndex(struct flagcxTopoServer *topoServer,
 static flagcxResult_t flagcxTopoGetLocal(struct flagcxTopoServer *topoServer,
                                          int type, int index, int resultType,
                                          int locals[FLAGCX_TOPO_MAX_NODES],
-                                         int *localCount, int *pathType) {
+                                         int *localCount, int *pathType,
+                                         const bool *eligible = nullptr,
+                                         int nDevs = 0) {
   int minType = PATH_DIS;
   float maxBw = 0;
   int count = 0;
@@ -443,6 +449,12 @@ static flagcxResult_t flagcxTopoGetLocal(struct flagcxTopoServer *topoServer,
     return flagcxSuccess;
   }
   for (int i = 0; i < topoServer->nodes[resultType].count; i++) {
+    if (eligible && resultType == NET) {
+      const int dev = topoServer->nodes[NET].nodes[i].net.dev;
+      if (dev < 0 || dev >= nDevs || !eligible[dev] || paths[i].bw <= 0 ||
+          paths[i].type == PATH_DIS)
+        continue;
+    }
     if (paths[i].bw > maxBw ||
         (paths[i].bw == maxBw && paths[i].type < minType)) {
       maxBw = paths[i].bw;
@@ -468,13 +480,19 @@ static flagcxResult_t flagcxTopoGetLocal(struct flagcxTopoServer *topoServer,
 
 flagcxResult_t flagcxTopoGetLocalNet(struct flagcxTopoServer *topoServer,
                                      int rank, int *netDev) {
+  return flagcxTopoGetLocalNetFiltered(topoServer, rank, nullptr, 0, netDev);
+}
+
+flagcxResult_t
+flagcxTopoGetLocalNetFiltered(struct flagcxTopoServer *topoServer, int rank,
+                              const bool *eligible, int nDevs, int *netDev) {
   int apu;
   FLAGCXCHECK(flagcxTopoRankToIndex(topoServer, rank, &apu));
 
   int localNets[FLAGCX_TOPO_MAX_NODES];
   int localNetCount;
   FLAGCXCHECK(flagcxTopoGetLocal(topoServer, APU, apu, NET, localNets,
-                                 &localNetCount, NULL));
+                                 &localNetCount, NULL, eligible, nDevs));
   if (localNetCount == 0) {
     WARN("Could not find any local path from apu %d to net", apu);
     return flagcxInternalError;

@@ -38,8 +38,12 @@ export FLAGCX_CI_PLATFORM="${FLAGCX_CI_PLATFORM:-$platform_from_script}"
 # The platform script owns accelerator-specific compiler flags and device
 # topology. It is sourced (rather than executed) so it can provide arrays and
 # hook functions without unsafe string evaluation.
+unset FLAGCX_CI_DEVICE_API_BACKEND
 # shellcheck source=/dev/null
 source "$SET_ENV_SCRIPT"
+if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == cuda ]]; then
+  FLAGCX_CI_BUILD_TEST_TIMEOUT=${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:-$FLAGCX_CI_BUILD_TEST_TIMEOUT}
+fi
 
 # Keep one complete transcript per suite. Individual timeout wrappers also
 # write attempt logs; this aggregate captures direct MPI/runner invocations
@@ -92,6 +96,34 @@ fi
 if declare -F flagcx_ci_configure_suite >/dev/null; then
   flagcx_ci_configure_suite "$SUITE"
 fi
+
+if [[ "$SUITE" == device_api_host ]]; then
+  # The linked library and every test make invocation must agree on host mode.
+  # Reject platform conflicts instead of relying on make's last argument wins.
+  flagcx_ci_host_build_args() {
+    local argument
+    FLAGCX_CI_HOST_BUILD_ARGS=()
+    for argument in "$@"; do
+      case "$argument" in
+        COMPILE_KERNEL=0) ;;
+        COMPILE_KERNEL=*)
+          echo "device_api_host requires COMPILE_KERNEL=0; conflicting argument: $argument" >&2
+          return 1
+          ;;
+        *) FLAGCX_CI_HOST_BUILD_ARGS+=("$argument") ;;
+      esac
+    done
+    FLAGCX_CI_HOST_BUILD_ARGS+=(COMPILE_KERNEL=0)
+  }
+  flagcx_ci_host_build_args "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
+  FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  flagcx_ci_host_build_args "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+  FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_HOST_BUILD_ARGS[@]}")
+  unset FLAGCX_CI_HOST_BUILD_ARGS
+  unset -f flagcx_ci_host_build_args
+  export COMPILE_KERNEL=0
+fi
+
 ignore_filter=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
   gtest "$SUITE")
 if [[ -n "$ignore_filter" ]]; then
@@ -177,11 +209,50 @@ declare -p FLAGCX_CI_TEST_MAKE_ARGS >/dev/null 2>&1 || {
   echo "The platform set_env script must define FLAGCX_CI_TEST_MAKE_ARGS" >&2
   exit 1
 }
+# Pin the platform choice on the make command line so it takes precedence
+# over inherited MAKEFLAGS without parsing or discarding unrelated options.
+flagcx_ci_backend() {
+  local arg backend=${FLAGCX_CI_DEVICE_API_BACKEND:-} traits_backend=default
+  if [[ "$SUITE" == device_api_traits && "$platform_from_script" == ascend ]]; then
+    traits_backend=shmem
+  fi
+  case "$backend" in
+    default)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=1 -x FLAGCX_VMM_ENABLE=0 -x FLAGCX_TEST_WIN_MODE=asymmetric)
+      ;;
+    ccl|shmem)
+      api_mpi_env=(-x FLAGCX_USE_HETERO_COMM=0 -x FLAGCX_VMM_ENABLE=1 -x FLAGCX_TEST_WIN_MODE=symmetric)
+      ;;
+    *)
+      echo "Missing or invalid FLAGCX_CI_DEVICE_API_BACKEND for $SUITE: $backend" >&2
+      return 1
+      ;;
+  esac
+  if [[ ( "$SUITE" == *_shmem && "$backend" != shmem ) ||
+        ( "$SUITE" == device_api_traits && "$backend" != "$traits_backend" ) ]]; then
+    echo "Inconsistent DEVICE_API_BACKEND for $SUITE: $backend" >&2
+    return 1
+  fi
+  for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}" "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+    if [[ "$arg" =~ ^[[:space:]]*(DEVICE_API_BACKEND|FORCE_DEFAULT_PATH|USE_SHMEM|PPU_VENDOR_DEVICE_API|ENFLAME_DEVICE_API)[[:space:]:+?!]*= ]]; then
+      echo "Unexpected backend assignment in Make arguments for $SUITE: $arg" >&2
+      return 1
+    fi
+  done
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  FLAGCX_CI_TEST_MAKE_ARGS+=("DEVICE_API_BACKEND=$backend")
+  echo "Device API suite $SUITE uses DEVICE_API_BACKEND=$backend"
+}
+case "$SUITE" in
+  device_api|device_api_unified_ir|device_api_shmem|device_api_unified_ir_shmem|device_api_traits)
+    flagcx_ci_backend
+    ;;
+esac
 if ! declare -p FLAGCX_CI_IBUC_ENV >/dev/null 2>&1; then
   FLAGCX_CI_IBUC_ENV=()
 fi
 : "${FLAGCX_CI_ENABLE_IBUC:=0}"
-: "${FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE:=0}"
+: "${FLAGCX_CI_TEST_BOTH_P2P_ENGINES:=${FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE:-0}}"
 
 export PATH="$MPI_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$PROJECT_ROOT/build/lib:${LD_LIBRARY_PATH:-}"
@@ -238,6 +309,71 @@ flagcx_ci_report_skipped_suite() {
   fi
 }
 
+# Resolve once for the library, test binaries and both run targets. Make's
+# ?= default alone lets an exported legacy mode silently replace the first run.
+flagcx_ci_prepare_p2p_args() {
+  local arg mode=${USE_SHARED_P2P_ENGINE-1}
+  FLAGCX_CI_P2P_PROJECT_ARGS=()
+  FLAGCX_CI_P2P_TEST_ARGS=()
+  for arg in "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"; do
+    if [[ "$arg" == USE_SHARED_P2P_ENGINE=* ]]; then
+      mode=${arg#*=}
+    else
+      FLAGCX_CI_P2P_PROJECT_ARGS+=("$arg")
+    fi
+  done
+  for arg in "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"; do
+    if [[ "$arg" == USE_SHARED_P2P_ENGINE=* ]]; then
+      mode=${arg#*=}
+    else
+      FLAGCX_CI_P2P_TEST_ARGS+=("$arg")
+    fi
+  done
+  if ((FLAGCX_CI_TEST_BOTH_P2P_ENGINES != 0)); then
+    mode=1
+  fi
+  FLAGCX_CI_P2P_LABEL=shared
+  if [[ "$mode" == 0 ]]; then
+    FLAGCX_CI_P2P_LABEL=legacy
+  fi
+  FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
+  FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_P2P_TEST_ARGS[@]}" USE_SHARED_P2P_ENGINE="$mode")
+}
+
+# Each benchmark binary must link and run with its matching engine library.
+flagcx_ci_run_p2p_perf() {
+  local engine=$1 build=$2
+  local perf_dir="$PROJECT_ROOT/test/perf/host_api"
+  local binary="$perf_dir/$build/bin/perf_p2p_engine"
+  local lib="$PROJECT_ROOT/$build/lib"
+  local mode=0 op status=0
+  local -a operations=(write)
+  local -a mpi_env=(-x LD_LIBRARY_PATH -x FLAGCX_USE_HETERO_COMM=1
+                    -x FLAGCX_MEM_ENABLE=1 -x FLAGCX_VMM_ENABLE=0)
+  if [[ "$engine" == shared ]]; then
+    mode=1
+    operations+=(read)
+  fi
+  if [[ -n "${FLAGCX_P2P_TRANSPORT:-}" ]]; then
+    mpi_env+=(-x FLAGCX_P2P_TRANSPORT="$FLAGCX_P2P_TRANSPORT")
+  fi
+  if [[ -n "${FLAGCX_CI_KUNLUNXIN_DEVICES:-}" ]]; then
+    mpi_env+=(-x XPU_VISIBLE_DEVICES="$FLAGCX_CI_KUNLUNXIN_DEVICES")
+  fi
+
+  flagcx_ci_run build-tests make -C "$perf_dir" "${FLAGCX_CI_P2P_TEST_ARGS[@]}" \
+    USE_SHARED_P2P_ENGINE="$mode" BUILDDIR="$perf_dir/$build" FLAGCX_LIB="$lib" \
+    "$binary" || return $?
+  for op in "${operations[@]}"; do
+    LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH" FLAGCX_CI_REQUIRE_GTEST_PASS=0 \
+      FLAGCX_CI_MPI_TIMEOUT="$FLAGCX_CI_PERF_TIMEOUT" \
+      FLAGCX_CI_MPI_LABEL="p2p ${engine}-engine perf $op" \
+      "$MPI_RUNNER" -np 2 --allow-run-as-root "${mpi_env[@]}" \
+        -x FLAGCX_P2P_PERF_OP="$op" "$binary" -b 4K -e 64M -f 2 -n 10 || status=$?
+  done
+  return "$status"
+}
+
 # A platform can exclude a phase with a documented backend/SDK limitation.
 # Other platforms run every phase by default. Unit coverage remains separate.
 flagcx_ci_phase_supported() {
@@ -291,10 +427,28 @@ build_project() {
   flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" "${args[@]}"
 }
 
+if [[ "$SUITE" == device_api_traits ]]; then
+  traits_target=device_api_traits_run
+  case "$platform_from_script" in
+    cuda)
+      traits_dir="$PROJECT_ROOT/test/kernel/nvidia"
+      traits_target=device_api_traits_gpu_ci
+      ;;
+    hygon) traits_dir="$PROJECT_ROOT/test/kernel/du" ;;
+    metax) traits_dir="$PROJECT_ROOT/test/kernel/maca" ;;
+    iluvatar) traits_dir="$PROJECT_ROOT/test/kernel/iluvatar" ;;
+    mthreads) traits_dir="$PROJECT_ROOT/test/kernel/musa" ;;
+    ascend|ppu) traits_dir="$PROJECT_ROOT/test/kernel/$platform_from_script" ;;
+    *) echo "Unsupported traits platform: $platform_from_script" >&2; exit 2 ;;
+  esac
+fi
+
 build_suite() {
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
-  if [[ "$SUITE" == device_traits ]]; then
-    return 0
+  if [[ "$SUITE" == device_api_traits ]]; then
+    flagcx_ci_run build-tests make -C "$traits_dir" \
+      device_api_traits_build "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
+    return
   fi
   if [[ "$SUITE" == device_api_host ||
         "$SUITE" == device_api_shmem ||
@@ -313,7 +467,7 @@ build_suite() {
   fi
 
   if [[ "$SUITE" == device_api_host ]]; then
-    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit "${args[@]}"
+    flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" unit-build "${args[@]}"
   elif [[ "$SUITE" == device_api ||
         "$SUITE" == device_api_shmem ||
         "$SUITE" == device_api_unified_ir ||
@@ -352,30 +506,10 @@ run_device_api() {
     run_device_api_unified_ir
     return
   fi
-  # The default backend pairs a hetero comm with asymmetric windows and no
-  # VMM. A build with the shmem backend registers symmetric windows over the
-  # homo comm, matching the device_api Makefile's COMM_TRAITS env; VMM_ENABLE
-  # permits that window mode. DUSHMEM is such a symmetric-heap, one-sided
-  # SHMEM backend: it requires homo comm + symmetric windows + VMM, otherwise
-  # flagcxValidateWindowRegistration returns flagcxNotSupported (flagcx.cc).
-  # The plain `device_api` suite exercises the Default/CCL backend with
-  # asymmetric windows, so keep its historical settings there.
-  # Two ways select the SHMEM path:
-  #   - the dedicated DUSHMEM suite added by the DU platform (by SUITE name);
-  #   - the generic flag used by other SHMEM backends (Ascend/KunlunXin).
-  local api_hetero=1 api_vmm=0 api_win_mode=asymmetric
-  if [[ "$SUITE" == device_api_shmem ||
-        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
-    api_hetero=0
-    api_vmm=1
-    api_win_mode=symmetric
-  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM="$api_hetero"
+    "${api_mpi_env[@]}"
     -x FLAGCX_MEM_ENABLE=1
-    -x FLAGCX_VMM_ENABLE="$api_vmm"
-    -x FLAGCX_TEST_WIN_MODE="$api_win_mode"
     -x FLAGCX_P2P_DISABLE="${FLAGCX_CI_DEVICE_API_P2P_DISABLE:-1}"
     -x FLAGCX_KERNEL_PROXY_PARALLELISM=4
     -x FLAGCX_IB_QPS_PER_CONNECTION=2
@@ -439,29 +573,34 @@ run_device_api() {
 }
 
 run_device_api_unified_ir() {
-  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$MPI_RUNNER}
+  local MPI_RUNNER=${FLAGCX_CI_DEVICE_API_MPI_RUNNER:-$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py}
+  local -x FLAGCX_CI_DEVICE_API_CHECK=${FLAGCX_CI_DEVICE_API_CHECK:-s16}
+  local -x FLAGCX_CI_S16_SKIP=
+  local suffix=
+  case "$(basename "$SET_ENV_SCRIPT" .sh)" in
+    cuda)
+      if [[ "$FLAGCX_CI_DEVICE_API_BACKEND" == shmem ]]; then
+        FLAGCX_CI_S16_SKIP=nvshmem_local_arrival
+      fi ;;
+    ascend)
+      if [[ $FLAGCX_CI_DEVICE_API_BACKEND != shmem ]]; then
+        FLAGCX_CI_S16_SKIP=no_peer
+      fi ;;
+    enflame) suffix=_enflame ;;
+  esac
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
   local s16_skip_reason
   s16_skip_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
     case "$SUITE" S16)
+  unset FLAGCX_CI_UNIFIED_IR_SKIP_S16 FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON
   if [[ -n "$s16_skip_reason" ]]; then
+    FLAGCX_CI_S16_SKIP=ci_ignore
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16=1
     export FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON="$s16_skip_reason"
   fi
-  local unified_ir_use_hetero=1
-  local unified_ir_vmm_enable=0
-  if [[ "${FLAGCX_CI_DEVICE_API_SHMEM_INTRANODE_ONLY:-0}" == 1 ||
-        "${FLAGCX_CI_DEVICE_API_SHMEM_BACKEND:-0}" == 1 ]]; then
-    # Shmem backends use the homo comm and symmetric windows. VMM_ENABLE
-    # permits that window mode; the buffers still come from the SHMEM
-    # allocator. XSHMEM is intra-node only; Ascend keeps the full matrix.
-    unified_ir_use_hetero=0
-    unified_ir_vmm_enable=1
-  fi
   local -a common_env=(
     -x FLAGCX_GDA_ENABLE=0
-    -x FLAGCX_USE_HETERO_COMM="$unified_ir_use_hetero"
-    -x FLAGCX_VMM_ENABLE="$unified_ir_vmm_enable"
+    "${api_mpi_env[@]}"
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
@@ -491,6 +630,14 @@ run_device_api_unified_ir() {
     "${inter_env[@]}"
     -x FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1
   )
+  # Ascend runs four blocks. Exercise both independent contexts and
+  # shared contexts on the existing short, forced-Net sweeps.
+  if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" == 1 ]]; then
+    intra_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    inter_env+=(-x FLAGCX_TEST_CONTEXTS=4)
+    intra_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=1 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+    inter_fallback_env+=(-x FLAGCX_TEST_CONTEXTS=2 -x FLAGCX_TEST_SIGNAL_SKEW=256 -x FLAGCX_TEST_SIGNAL_REPEATS=2)
+  fi
   local -a intra_flags=(-b 1K -e 16M -f 2 -R 1)
   local -a inter_flags=(-b 1K -e 16M -f 2 -R 1)
   # Two sizes cover both initial and reused signal/shadow/counter state while
@@ -528,13 +675,13 @@ run_device_api_unified_ir() {
     echo "Skipping unified IR inter and forced NET fallback: KunlunXin XSHMEM supports intra-node communication only"
     FLAGCX_CI_MPI_LABEL="unified IR intra" \
       "$MPI_RUNNER" -np "$FLAGCX_CI_INTRA_NP" --allow-run-as-root "${intra_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
     return
   fi
 
   FLAGCX_CI_MPI_LABEL="unified IR intra" \
     "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root "${intra_env[@]}" \
-    build/bin/test_device_ir_unified_intra "${intra_flags[@]}"
+    build/bin/test_device_ir_unified_intra"$suffix" "${intra_flags[@]}"
 
   if flagcx_ci_device_api_intra_only; then
     echo "Skipping PPU unified IR inter and forced-Net runs: BAREX remote signal atomic is unavailable"
@@ -550,9 +697,9 @@ run_device_api_unified_ir() {
     FLAGCX_CI_MPI_LABEL="unified IR inter" \
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${inter_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${inter_flags[@]}"
   fi
 
   # Force one-sided data/signal operations through Net. Barriers retain their
@@ -564,7 +711,7 @@ run_device_api_unified_ir() {
     FLAGCX_CI_MPI_LABEL="unified IR intra forced fallback" \
       "$MPI_RUNNER" -np "${UNIFIED_IR_NP:-$FLAGCX_CI_INTRA_NP}" --allow-run-as-root \
       "${intra_fallback_env[@]}" \
-      build/bin/test_device_ir_unified_intra "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_intra"$suffix" "${fallback_flags[@]}"
   fi
 
   if [[ "${FLAGCX_CI_UNIFIED_IR_INTER:-1}" == 1 ]]; then
@@ -572,23 +719,19 @@ run_device_api_unified_ir() {
       "$MPI_RUNNER" --allow-run-as-root \
       -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}" \
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}" \
       : -np "$FLAGCX_CI_NODE_NP" "${inter_fallback_env[@]}" \
       "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-      build/bin/test_device_ir_unified_inter "${fallback_flags[@]}"
+      build/bin/test_device_ir_unified_inter"$suffix" "${fallback_flags[@]}"
   fi
 }
 
 run_device_api_unified_ir_shmem() {
+  local MPI_RUNNER=$PROJECT_ROOT/.github/scripts/ci/run_device_api_checked.py
+  local -x FLAGCX_CI_DEVICE_API_CHECK=s16 FLAGCX_CI_S16_SKIP=
   local suite_dir="$PROJECT_ROOT/test/unittest/device_api"
-  # Same DUSHMEM requirement as run_device_api(): homo + symmetric + VMM.
-  # Note the Unified IR tests derive the window mode from
-  # flagcxTestWindowFlags(), which returns SYMMETRIC for the SHMEM allocator,
-  # so an explicit hetero/VMM=0 setting here would still yield result=9.
   local -a common_env=(
-    -x FLAGCX_USE_HETERO_COMM=0
-    -x FLAGCX_VMM_ENABLE=1
-    -x FLAGCX_TEST_WIN_MODE=symmetric
+    "${api_mpi_env[@]}"
     -x LD_LIBRARY_PATH
   )
   if declare -p FLAGCX_CI_UNIFIED_IR_MPI_ARGS >/dev/null 2>&1; then
@@ -837,9 +980,9 @@ run_suite() {
     p2p)
       local unit_status=0
       local mpi_status=0
-      local shared_status=0
-      local shared_mpi_status=0
-      local shared_built=0
+      local legacy_status=0
+      local legacy_mpi_status=0
+      local legacy_built=0
       local p2p_mpi_env=""
       if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == enflame &&
             "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
@@ -849,67 +992,90 @@ run_suite() {
       if [[ "${FLAGCX_P2P_TRANSPORT:-ib}" == "accl" ]]; then
         p2p_mpi_env="-x FLAGCX_P2P_TRANSPORT=accl"
       fi
-      if flagcx_ci_phase_supported p2p-legacy-unit; then
+      if [[ "$FLAGCX_CI_P2P_LABEL" != legacy ]] ||
+         flagcx_ci_phase_supported p2p-legacy-unit; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
           FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 \
-          FLAGCX_CI_TEST_LABEL="p2p unit tests" \
+          FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests" \
           "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || \
           unit_status=$?
       fi
       if flagcx_ci_phase_supported p2p-write-mpi; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-          FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests" \
+          FLAGCX_CI_MPI_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine WRITE MPI tests" \
           make -C "$suite_dir" run-mpi "${args[@]}" \
           MPIRUN="$MPI_RUNNER" \
           MPI_ENV="$p2p_mpi_env" || mpi_status=$?
       fi
-      # Keep the production/default artifact on the legacy Engine. Platforms
-      # build the shared implementation in isolated output trees and run the
-      # same unit and WRITE MPI tests against it.
-      if ((FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE != 0)); then
-        local shared_project_build="$PROJECT_ROOT/build-p2p-shared"
-        local shared_test_build="$suite_dir/build-p2p-shared"
-        local -a shared_project_args=(
-          "${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"
-          USE_SHARED_P2P_ENGINE=1
-          BUILDDIR="$shared_project_build"
+      # Keep the v3 compatibility build isolated from the default v5 library.
+      if ((FLAGCX_CI_TEST_BOTH_P2P_ENGINES != 0)); then
+        local legacy_project_build="$PROJECT_ROOT/build-p2p-legacy"
+        local legacy_test_build="$suite_dir/build-p2p-legacy"
+        local -a legacy_project_args=(
+          "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}"
+          USE_SHARED_P2P_ENGINE=0
+          BUILDDIR="$legacy_project_build"
         )
-        local -a shared_test_args=(
-          "${args[@]}"
-          USE_SHARED_P2P_ENGINE=1
-          BUILDDIR="$shared_test_build"
-          FLAGCX_LIB="$shared_project_build/lib"
+        local -a legacy_test_args=(
+          "${FLAGCX_CI_P2P_TEST_ARGS[@]}"
+          USE_SHARED_P2P_ENGINE=0
+          BUILDDIR="$legacy_test_build"
+          FLAGCX_LIB="$legacy_project_build/lib"
         )
 
         flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
-          "${shared_project_args[@]}" || shared_status=$?
-        if ((shared_status == 0)); then
+          "${legacy_project_args[@]}" || legacy_status=$?
+        if ((legacy_status == 0)); then
           flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
-            "${shared_test_args[@]}" || shared_status=$?
+            "${legacy_test_args[@]}" || legacy_status=$?
         fi
-        if ((shared_status == 0)); then
-          shared_built=1
-          LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH" \
-            FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-            FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 \
-            FLAGCX_VMM_ENABLE=0 \
-            FLAGCX_CI_TEST_LABEL="p2p shared-engine unit tests" \
-            "$TEST_RUNNER" make -C "$suite_dir" run-unit \
-              "${shared_test_args[@]}" || shared_status=$?
+        if ((legacy_status == 0)); then
+          legacy_built=1
+          if flagcx_ci_phase_supported p2p-legacy-unit; then
+            LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
+              FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
+              FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 \
+              FLAGCX_VMM_ENABLE=0 \
+              FLAGCX_CI_TEST_LABEL="p2p legacy-engine unit tests" \
+              "$TEST_RUNNER" make -C "$suite_dir" run-unit \
+                "${legacy_test_args[@]}" || legacy_status=$?
+          fi
         fi
-        if ((shared_built != 0)) && flagcx_ci_phase_supported p2p-write-mpi; then
-          LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH" \
+        if ((legacy_built != 0)) && flagcx_ci_phase_supported p2p-write-mpi; then
+          LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH" \
             FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
-            FLAGCX_CI_MPI_LABEL="p2p shared-engine WRITE MPI tests" \
+            FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests" \
             make -C "$suite_dir" run-mpi \
-              "${shared_test_args[@]}" MPIRUN="$MPI_RUNNER" \
-              MPI_ENV="$p2p_mpi_env" || shared_mpi_status=$?
+              "${legacy_test_args[@]}" MPIRUN="$MPI_RUNNER" \
+              MPI_ENV="$p2p_mpi_env" || legacy_mpi_status=$?
         fi
       fi
 
-      if ((unit_status != 0 || mpi_status != 0 || shared_status != 0 ||
-           shared_mpi_status != 0)); then
-        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status shared=$shared_status shared_MPI_WRITE=$shared_mpi_status" >&2
+      local perf_status=0 legacy_perf_status=0
+      if [[ "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+        if [[ "${FLAGCX_CI_HAS_RDMA:-1}" != 1 ]]; then
+          flagcx_ci_report_skipped_suite "perf_p2p_engine" "No active RDMA HCA"
+        elif flagcx_ci_phase_supported p2p-engine-perf; then
+          local primary_build=build legacy_build=build-p2p-legacy
+          if [[ "${FLAGCX_CI_P2P_HOST_COMPARE:-0}" == 1 && "$legacy_built" == 1 ]]; then
+            # Leave both unit builds intact. Never mix an optimized library
+            # with a unit build or silently time stale binaries after failure.
+            flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
+              "${FLAGCX_CI_P2P_PROJECT_ARGS[@]}" BUILDDIR="$PROJECT_ROOT/build" \
+              p2p-host-compare || return $?
+            primary_build=build/p2p-compare/shared
+            legacy_build=build/p2p-compare/legacy
+          fi
+          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" "$primary_build" || perf_status=$?
+          if ((legacy_built)); then
+            flagcx_ci_run_p2p_perf legacy "$legacy_build" || legacy_perf_status=$?
+          fi
+        fi
+      fi
+
+      if ((unit_status != 0 || mpi_status != 0 || legacy_status != 0 ||
+           legacy_mpi_status != 0 || perf_status != 0 || legacy_perf_status != 0)); then
+        echo "P2P failures: unit=$unit_status MPI_WRITE=$mpi_status legacy=$legacy_status legacy_MPI_WRITE=$legacy_mpi_status perf=$perf_status legacy_perf=$legacy_perf_status" >&2
         return 1
       fi
       ;;
@@ -1578,11 +1744,10 @@ run_suite() {
     device_api_unified_ir_shmem)
       run_device_api_unified_ir_shmem
       ;;
-    device_traits)
-      local -a args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
-      FLAGCX_CI_TEST_LABEL="NVIDIA device traits" \
-        "$TEST_RUNNER" make -C "$PROJECT_ROOT/test/kernel/nvidia" \
-          device_traits "${args[@]}"
+    device_api_traits)
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_BUILD_TEST_TIMEOUT" \
+      FLAGCX_CI_TEST_LABEL="$platform_from_script device API traits" \
+        "$TEST_RUNNER" make -C "$traits_dir" "$traits_target" "${args[@]}"
       ;;
     *)
       echo "Unsupported unit test suite: $SUITE" >&2
@@ -1626,7 +1791,7 @@ case "$SUITE" in
   adaptor|core|device_api|device_api_shmem|device_api_host|device_api_unified_ir|device_api_unified_ir_shmem|p2p|rma|runner|service|symmem)
     build_googletest
     ;;
-  device_traits)
+  device_api_traits)
     ;;
   *)
     echo "Unsupported unit test suite: $SUITE" >&2
@@ -1634,6 +1799,12 @@ case "$SUITE" in
     ;;
 esac
 
+if declare -F flagcx_ci_before_build_project >/dev/null; then
+  flagcx_ci_before_build_project "$SUITE" "$SET_ENV_SCRIPT"
+fi
+if [[ "$SUITE" == p2p ]]; then
+  flagcx_ci_prepare_p2p_args
+fi
 build_project
 build_suite
 flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"

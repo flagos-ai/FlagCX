@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: $0 <platform> <unittest|torch-api|perf|perf-test-experimental> [unit-test-suite]" >&2
+  echo "Usage: $0 <platform> <unittest|device-library-build|torch-api|perf|perf-test-experimental> [unit-test-suite]" >&2
   exit 2
 fi
 
@@ -18,7 +18,7 @@ case "$workload" in
       exit 2
     fi
     ;;
-  torch-api|perf|perf-test-experimental)
+  device-library-build|torch-api|perf|perf-test-experimental)
     if [[ -n "$suite" ]]; then
       echo "The $workload workload does not accept a unit-test suite." >&2
       exit 2
@@ -62,6 +62,30 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
     docker_args+=(--env "$proxy_var")
   fi
 done
+
+if [[ "$platform" == ascend && "$workload" == torch-api ]]; then
+  for port_var in HCCL_HOST_SOCKET_PORT_RANGE HCCL_IF_BASE_PORT; do
+    if [[ -n "${!port_var:-}" ]]; then
+      docker_args+=(--env "$port_var")
+    fi
+  done
+fi
+
+if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+  if [[ "$platform" == ascend ]]; then
+    docker_args+=(--mount type=bind,src=/etc/resolv.conf,dst=/etc/resolv.conf,readonly)
+  elif [[ "$platform" == hygon ]]; then
+    if [[ -n "${FLAGCX_CI_SHCA_DEB:-}" ]]; then
+      [[ -f "$FLAGCX_CI_SHCA_DEB" ]] || { echo "Missing Hygon SDK package: $FLAGCX_CI_SHCA_DEB" >&2; exit 1; }
+      docker_args+=(--mount "type=bind,src=$FLAGCX_CI_SHCA_DEB,dst=/tmp/shca-tools.deb,readonly")
+    fi
+    # Match the userspace ABI to the runner's installed driver tools, when packaged.
+    shca_version=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' shca-tools 2>/dev/null) || shca_version=
+    if [[ "$shca_version" == ii* ]]; then
+      docker_args+=(--env "FLAGCX_CI_SHCA_VERSION=${shca_version##* }")
+    fi
+  fi
+fi
 
 # These controls affect the shared UniRunner sweep inside the managed container.
 if [[ "$workload" == perf-test-experimental ]]; then
@@ -150,7 +174,16 @@ pull_image() {
   local attempt pull_log pull_timeout status
   for attempt in 1 2 3; do
     pull_log="$log_dir/image-pull-attempt-$attempt.log"
-    pull_timeout=$(flagcx_ci_limit_timeout 5m) || return $?
+    # A cold pull of the CUDA runtime can exceed five minutes on CI runners.
+    # Keep the per-attempt limit bounded by the remaining workload budget.
+    if pull_timeout=$(flagcx_ci_limit_timeout "${FLAGCX_CI_IMAGE_PULL_TIMEOUT:-15m}"); then
+      :
+    else
+      status=$?
+      printf -- '- **Image pull:** could not start attempt %s/3 (exit=%s, budget exhausted or invalid timeout)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return "$status"
+    fi
     if timeout --signal=TERM --kill-after=10s "$pull_timeout" docker pull "$image" >"$pull_log" 2>&1; then
       cat "$pull_log"
       printf -- '- **Image pull:** succeeded on attempt %s/3\n' "$attempt" >> "$summary_file"
@@ -163,14 +196,28 @@ pull_image() {
     # unknown errors still fail immediately. Never substitute a cached image.
     if [[ "$attempt" == 3 ]] || grep -Eiq \
         'unauthorized|authentication required|no basic auth credentials|pull access denied|manifest unknown|invalid reference format' \
-        "$pull_log" || ! grep -Eiq \
+        "$pull_log" || { [[ "$status" != 124 ]] && ! grep -Eiq \
         'timeout|timed out|connection reset|connection refused|temporary failure|no such host|network is unreachable|unexpected (HTTP )?status.*50[0-9]|service unavailable|bad gateway|internal server error' \
-        "$pull_log"; then
+        "$pull_log"; }; then
       printf -- '- **Image pull:** failed on attempt %s/3 (exit=%s)\n' "$attempt" "$status" >> "$summary_file"
       return "$status"
     fi
-    echo "::warning::Image pull attempt $attempt/3 failed; retrying in $((attempt * 5)) seconds. Log: $pull_log" >&2
-    sleep "$((attempt * 5))"
+    local retry_delay=$((attempt * 5))
+    if ! pull_timeout=$(flagcx_ci_limit_timeout "${FLAGCX_CI_IMAGE_PULL_TIMEOUT:-15m}"); then
+      printf -- '- **Image pull:** workload budget exhausted after attempt %s/3 (exit=%s)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return 124
+    fi
+    local retry_budget
+    retry_budget=$(flagcx_ci_seconds "$pull_timeout") || return $?
+    if ! awk -v remaining="$retry_budget" -v delay="$retry_delay" \
+        'BEGIN { exit !(remaining > delay) }'; then
+      printf -- '- **Image pull:** workload budget too short to retry after attempt %s/3 (exit=%s)\n' \
+        "$attempt" "$status" >> "$summary_file"
+      return 124
+    fi
+    echo "::warning::Image pull attempt $attempt/3 failed; retrying in $retry_delay seconds. Log: $pull_log" >&2
+    sleep "$retry_delay"
   done
 }
 
@@ -210,11 +257,16 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env FLAGCX_CI_WORKLOAD_DEADLINE="$FLAGCX_CI_WORKLOAD_DEADLINE" \
   --env FLAGCX_CI_TEST_MAX_ATTEMPTS=1 \
   --env FLAGCX_CI_TORCH_COVERAGE="${FLAGCX_CI_TORCH_COVERAGE:-0}" \
+  --env FLAGCX_CI_TORCH_LIFECYCLE="${FLAGCX_CI_TORCH_LIFECYCLE:-0}" \
+  --env FLAGCX_TORCH_BACKEND="${FLAGCX_TORCH_BACKEND:-vendor}" \
   --env FLAGCX_CI_COVERAGE_REPORT="/ci-logs/coverage-${platform}-gpu-torch.json" \
   --env FLAGCX_CI_COVERAGE="${FLAGCX_CI_COVERAGE:-0}" \
   --env FLAGCX_CI_CPP_COVERAGE_REPORT="${FLAGCX_CI_CPP_COVERAGE_REPORT:-/ci-logs/cpp-coverage}" \
   --env GITHUB_STEP_SUMMARY="/ci-logs/$(basename "$summary_file")" \
   --env FLAGCX_CI_PLATFORM="$platform" \
+  --env FLAGCX_TORCH_RUNTIME \
+  --env FLAGCX_EXPECT_TORCH \
+  --env FLAGCX_EXPECT_PROVIDERS \
   --env FLAGCX_CI_IGNORE_TEST \
   --env FLAGCX_CI_WORKLOAD="$workload" \
   --env FLAGCX_CI_SUITE="$suite" \
@@ -224,6 +276,9 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
     set -euo pipefail
     mkdir -p "$HOME" /workspace
     cp -a /workspace-src/. /workspace/
+    if [[ "$FLAGCX_CI_WORKLOAD" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      source .github/scripts/ci/prepare_torch_runtime.sh
+    fi
     git config --global --add safe.directory /workspace
     git config --global --add safe.directory /workspace/third-party/googletest
     git config --global --add safe.directory /workspace/third-party/json

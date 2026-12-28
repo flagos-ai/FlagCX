@@ -55,7 +55,7 @@ export MUSA_VISIBLE_DEVICES=$FLAGCX_CI_MUSA_DEVICES
 export FLAGCX_CI_GPU_MR_POLICY=gpu-mr-required
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_MUSA=1 DEVICE_HOME="$DEVICE_HOME" CCL_HOME="$CCL_HOME" MPI_HOME="$MPI_HOME")
 FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}")
-FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
 FLAGCX_CI_ENABLE_IBUC=0
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
@@ -78,15 +78,17 @@ export NP=4
 
 flagcx_ci_configure_suite() {
   case "$1" in
-    device_api|device_api_unified_ir|perf-test-experimental)
+    device_api|device_api_unified_ir|device_api_traits|perf-test-experimental)
       FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
       FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
       ;;
   esac
   case "$1" in
-    device_api|device_api_unified_ir)
+    device_api|device_api_unified_ir|device_api_traits)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
       # Try the installed SDK, including native musa::atomic_ref, rather than
       # inferring support from its version or silently skipping these suites.
+      export FLAGCX_CI_DEVICE_API_CHECK=full
       export FLAGCX_CI_DEVICE_API_MPI_RUNNER="$FLAGCX_CI_ENV_DIR/../ci/run_device_api_checked.py"
       # Capture stacks while the kernel is still live. MUSA may terminate a
       # stalled launch before the shared eight-minute MPI watchdog fires.
@@ -122,7 +124,7 @@ flagcx_ci_prepare() {
     "$DEVICE_HOME/bin/mcc" --version || return
   fi
   case "$suite" in
-    runner|device_api_host|device_api|device_api_unified_ir|rma|symmem|perf|torch-api|perf-test-experimental)
+    runner|device_api_host|device_api|device_api_unified_ir|device_api_traits|rma|symmem|perf|torch-api|perf-test-experimental)
       python3 "$FLAGCX_CI_ENV_DIR/../ci/check_musa_runtime.py" || return
       ;;
   esac

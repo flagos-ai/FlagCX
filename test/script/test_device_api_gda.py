@@ -12,6 +12,59 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 
 
 class GdaTestIsolation(unittest.TestCase):
+    def test_cuda_traits_use_selected_net_provider(self):
+        for gda in ("0", "1"):
+            for standard in ("c++11", "c++17"):
+                with self.subTest(gda=gda, standard=standard):
+                    result = subprocess.run(
+                        ["make", "-nB", "device_api_public_header", "device_api_traits_build",
+                         "device_api.o", "USE_NVIDIA=1", "DEVICE_API_BACKEND=default",
+                         f"USE_XPUNETIO={gda}", f"TRAITS_CXX_STD={standard}",
+                         "GDA_PROVIDER_HOME=/fixture/xpu-netio", "DEVICE_COMPILER=nvcc"],
+                        cwd=ROOT / "test/kernel/nvidia", text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = result.stdout.replace("\\\n", " ").splitlines()
+                    for source in ("device_api_public_header.cu", "device_api_traits.cu",
+                                   "device_api.cu"):
+                        matches = [c.split() for c in commands if c.startswith("nvcc ")
+                                   and source in c.split()]
+                        self.assertEqual(len(matches), 1, result.stdout)
+                        args = matches[0]
+                        self.assertEqual(args.count("-DUSE_NVIDIA_ADAPTOR"), 1)
+                        self.assertEqual(args.count("-DFLAGCX_COMM_TRAITS_DEFAULT"), 1)
+                        self.assertEqual(args.count("-DFLAGCX_USE_XPU_NETIO"), int(gda))
+                        if source != "device_api.cu":
+                            self.assertEqual([a for a in args if a.startswith("-std=")],
+                                             ["-std=" + standard])
+                            self.assertEqual("-DFLAGCX_CHECK_CXX11" in args, standard == "c++11")
+
+    def test_traits_rebuild_when_net_provider_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "bin/test_device_api_traits"
+            log = root / "builds"
+            compiler = root / "nvcc"
+            compiler.write_text("""#!/bin/sh
+set -eu
+args="$*"
+while [ "$1" != -o ]; do shift; done
+echo "$args" >> "$BUILD_LOG"
+touch "$2"
+""")
+            compiler.chmod(0o755)
+            for gda, count in ((0, 1), (0, 1), (1, 2), (1, 2), (0, 3)):
+                with self.subTest(gda=gda, builds=count):
+                    result = subprocess.run(
+                        ["make", str(binary), "USE_NVIDIA=1", "DEVICE_API_BACKEND=default",
+                         f"BUILDDIR={root}", f"DEVICE_COMPILER={compiler}",
+                         f"USE_XPUNETIO={gda}", "DEVICE_COMPILER_GENCODE=-arch=sm_80"],
+                        cwd=ROOT / "test/kernel/nvidia", text=True, capture_output=True,
+                        env={**os.environ, "BUILD_LOG": str(log)})
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    builds = log.read_text().splitlines()
+                    self.assertEqual(len(builds), count)
+                    self.assertEqual("-DFLAGCX_USE_XPU_NETIO" in builds[-1].split(), bool(gda))
+
     def make_preview(self, target):
         result = subprocess.run(
             ["make", "-n", "-B", "-C", str(ROOT / "test/unittest/device_api"),
@@ -44,6 +97,159 @@ class GdaTestIsolation(unittest.TestCase):
         self.assertNotIn("mpirun --allow-run-as-root", output)
         self.assertNotIn("/device_api.o", output)
 
+    @unittest.skipUnless(CXX, "C++ compiler required")
+    def test_unified_signal_errors_reach_gda_provider(self):
+        # Compile the real IR + Default dispatch and GDA signal operations
+        # with host atomics. Replace only SDK state, clock and queue posting.
+        api = ROOT / "flagcx/adaptor/include/device_api"
+        source = (api / "devnet/nvidia_xpu_netio_gda.h").read_text()
+
+        def method(signature, template=False):
+            start = source.index(signature)
+            start = source.rindex("  template <" if template else
+                                  "  FLAGCX_DEVICE_INLINE_FUNC", 0, start)
+            return source[start:source.index("\n  }", start) + 4]
+
+        methods = "\n".join([
+            method("view(DefaultNetContext ctx)"),
+            method("fail(const flagcxXpuNetioDeviceContext"),
+            method("ready(const flagcxXpuNetioDeviceContext"),
+            method("signal(DefaultNetContext ctx, const Net &net", True),
+            method("waitSignal(DefaultNetContext ctx, const Net &", True),
+            method("readSignal(DefaultNetContext ctx, const Net &"),
+            *(method(f"dispatch(Net::{op}Op *", True)
+              for op in ("Signal", "WaitSignal", "ReadSignal")),
+        ])
+        harness = r"""
+#include "flagcx.h"
+#include "device_api/platform_traits.h"
+#include "flagcx_kernel_core.h"
+#include <cassert>
+#include <cstdlib>
+#include <initializer_list>
+struct MusaPlatform {};
+template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {};
+#define USE_MUSA_ADAPTOR
+#define __device__
+#define __global__
+#include "device_api/comm_traits.h"
+#include "device_api/devnet/default_net_gda_policy.h"
+template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
+template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {};
+enum xpu_netio_status_t { XPU_NETIO_INVALID_ARGUMENT = 1, XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT };
+struct flagcxXpuNetioDeviceContext {
+  unsigned userSignalCount, signalCount;
+  uint64_t *signalBuffer, timeoutNs;
+  uint32_t *errorFlag, *abortFlag;
+  void *contexts;
+};
+static int posts;
+template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
+  using Api = CommTraits<DefaultBackend<MusaPlatform>>;
+  using Net = Api::Net;
+  using Team = Api::Team;
+  using Atomic = PlatformTraits<MusaPlatform>::Atomic;
+  struct Clock {
+    static uint64_t now() { return 0; }
+    static uint64_t elapsedNs(uint64_t, uint64_t) { return UINT64_MAX; }
+  };
+  static constexpr bool isGda = true;
+  template<class N> static bool isValid(DefaultNetContext ctx, const N &, bool) {
+    return ctx.handle && view(ctx).errorFlag;
+  }
+  template<class... A> static bool validDestination(A...) { return false; }
+  template<class... A> static void postSignal(A...) { ++posts; }
+  // The wrappers also instantiate barrier-only overloads.
+  template<class Coop, class... A>
+  static void signal(DefaultNetContext, const Barrier<DefaultBackend<MusaPlatform>,
+                     flagcxTeamTagInter, Coop> &, A&&...) { std::abort(); }
+  template<class Coop, class... A>
+  static void waitSignal(DefaultNetContext, const Barrier<DefaultBackend<MusaPlatform>,
+                         flagcxTeamTagInter, Coop> &, A&&...) { std::abort(); }
+  template<class Op, class... A>
+  static auto call(DefaultNetContext ctx, A&&... args)
+      -> decltype(DefaultNetProxyApi<Op>::call(ctx,static_cast<A&&>(args)...)) {
+    return dispatch(static_cast<Op *>(nullptr),ctx,static_cast<A&&>(args)...);
+  }
+  template<class Op, class... A>
+  static auto dispatch(Op *, DefaultNetContext ctx, A&&... args)
+      -> decltype(DefaultNetProxyApi<Op>::call(ctx,static_cast<A&&>(args)...)) {
+    std::abort();
+  }
+""" + methods + r"""
+};
+#define FLAGCX_USE_XPU_NETIO
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#define FLAGCX_DEPRECATED(msg)
+#include "flagcx_device_wrapper_impl.h"
+int main() {
+  uint32_t error = 0;
+  uint64_t signals[] = {7, 77};
+  flagcxXpuNetioDeviceContext state{1,2,signals,1,&error,nullptr,signals};
+  flagcxDevComm dc;
+  auto &c = dc._commBase;
+  c.nRanks = c.intraSize = 2;
+  c.contextCount = dc._contextCount = 1;
+  c.signalCount = 2;
+  dc._signalCount = 1; // Slot 1 belongs to the barrier.
+  c.netUseGda = true;
+  c.netOneSidedReady = 1;
+  c.gdaDeviceContext = &state;
+  flagcxDevNet net(dc, 0);
+  dc._netContexts = &net;
+  constexpr auto acquire = flagcxDeviceMemoryOrderAcquire;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    for (auto id : {0u,1u,UINT32_MAX}) {
+      unsigned expected = id ? XPU_NETIO_INVALID_ARGUMENT : 0;
+      posts = error = 0;
+      flagcxDevSignalInc(&dc,FLAGCX_TEAM_WORLD,1,id,0,kind,flagcxDeviceScopeSystem);
+      assert(error == expected && posts == !id);
+      posts = error = 0;
+      flagcxDevSignalAdd(&dc,FLAGCX_TEAM_WORLD,1,id,5,0,kind,flagcxDeviceScopeSystem);
+      assert(error == expected && posts == !id);
+      for (int bits : {-1,0,32,64,65}) {
+        unsigned readError = (id || bits != 64) ? XPU_NETIO_INVALID_ARGUMENT : 0;
+        error = 0;
+        flagcxDevWaitSignal(&dc,id,7,bits,0,kind,acquire);
+        assert(error == readError);
+        error = 0;
+        assert(flagcxDevReadSignal(&dc,id,bits,0,acquire) == (readError ? 0 : 7));
+        assert(error == readError && signals[1] == 77);
+      }
+    }
+  }
+  // Release is invalid for a load, even with provider-owned width checks.
+  error = 0;
+  assert(!flagcxDevReadSignal(&dc,0,64,0,flagcxDeviceMemoryOrderRelease));
+  flagcxDevWaitSignal(&dc,0,7,0,0,FLAGCX_COOP_THREAD,flagcxDeviceMemoryOrderRelease);
+  assert(error == 0);
+  assert(!flagcxDevReadCounter(&dc,0,64,0,acquire));
+  assert(!flagcxDevReadSignal(nullptr,1,64,0,acquire));
+  dc._netContexts = nullptr;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  dc._netContexts = &net;
+  c.netOneSidedReady = 0;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  c.netOneSidedReady = 1;
+  net._dc.gdaDeviceContext = nullptr;
+  assert(!flagcxDevReadSignal(&dc,1,64,0,acquire));
+  assert(error == 0);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "signal"
+            paths = (ROOT / "flagcx/include", api.parent, api, ROOT / "bindings/ir")
+            result = subprocess.run(
+                [CXX, "-std=c++11", "-x", "c++", "-", "-DFLAGCX_DEVICE_COMPILE=1",
+                 "-D__clang_llvm_bitcode_lib__", "-DFLAGCX_COMM_TRAITS_DEFAULT",
+                 *[f"-I{p}" for p in paths], "-o", str(exe)],
+                input=harness, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(exe)], check=True, timeout=10)
+
     def test_ordinary_launchers_select_proxy(self):
         for target in ("run-mpi-inter", "run-mpi-unified-inter"):
             with self.subTest(target=target):
@@ -54,10 +260,35 @@ class GdaTestIsolation(unittest.TestCase):
                 self.assertNotIn("FLAGCX_GDA_ENABLE=1", launch)
                 self.assertNotIn("device_api_gda", output)
 
+    def test_gda_benchmark_requires_nvidia_and_xpu_netio(self):
+        for platform in (
+            ("USE_NVIDIA=1", "USE_XPUNETIO=1"),
+            ("USE_NVIDIA=1", "USE_XPUNETIO=0"),
+            ("USE_DU=1", "USE_XPUNETIO=0"),
+        ):
+            with self.subTest(platform=platform):
+                result = subprocess.run(
+                    ["make", "-n", "-B", "-C",
+                     str(ROOT / "test/perf/device_api"), "all", *platform,
+                     "COMPILE_KERNEL=1", "GDA_PROVIDER_HOME=/fixture/xpu-netio"],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if platform == ("USE_NVIDIA=1", "USE_XPUNETIO=1"):
+                    self.assertIn("test_internode_gda_proxy.cpp", result.stdout)
+                    self.assertIn("gda_proxy_benchmark.cu", result.stdout)
+                    self.assertIn("/bin/perf_internode_gda_proxy ", result.stdout)
+                else:
+                    self.assertNotIn("test_internode_gda_proxy.cpp", result.stdout)
+                    self.assertNotIn("gda_proxy_benchmark.cu", result.stdout)
+                    self.assertNotIn("/bin/perf_internode_gda_proxy ", result.stdout)
+
     @unittest.skipUnless(CXX, "C++ compiler required")
     def test_actual_launcher_abi_and_single_cta_profile(self):
         source = (ROOT / "test/kernel/nvidia/device_api_gda.cu").read_text()
-        launchers = source[source.index("flagcxResult_t launchKernelGdaPutSignalInc("):]
+        entry = re.search(r"flagcxResult_t\s+launchKernelGdaPutSignalInc\(", source)
+        self.assertIsNotNone(entry)
+        launchers = source[entry.start():]
         calls = []
 
         def lower_launch(match):
@@ -146,6 +377,11 @@ int main() {
   cudaStatus = 99;
   exercise(comm, mem, stream, flagcxUnhandledDeviceError);
   assert(launches == 20);
+  cudaStatus = 0;
+  uint64_t verdict = 0;
+  assert(launchKernelGdaPutSignalInc(&mem, &mem, 4, flagcxFloat, &comm,
+                                     stream, &comm, &verdict) == flagcxSuccess);
+  assert(launches == 21);
 }
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -168,7 +404,7 @@ int main() {
     def test_actual_alltoall_checks_cached_payload_before_flush(self):
         source = (ROOT / "test/kernel/nvidia/device_api_gda.cu").read_text()
         start = source.index("flagcxInterGdaAlltoAllKernel(")
-        start = source.rfind("FLAGCX_GLOBAL_DECORATOR", 0, start)
+        start = source.rfind("FLAGCX_GLOBAL_FUNC", 0, start)
         opening = source.index("{", start)
         depth, end = 1, opening + 1
         while depth:
@@ -189,7 +425,7 @@ int main() {
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#define FLAGCX_GLOBAL_DECORATOR
+#define FLAGCX_GLOBAL_FUNC
 #define FLAGCX_DEVICE_TRAP() std::abort()
 enum { flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
        flagcxDeviceMemoryOrderRelaxed, flagcxDeviceMemoryOrderWeak,
@@ -218,8 +454,7 @@ struct flagcxDevMem {
   void *getRawPtr() const { return data; }
 };
 struct flagcxDevComm {
-  struct { int barrierSignalBase = 3; } _commBase;
-  int interBarrierCount = 1;
+  struct { int barrierSignalBase = 3; int interBarrierCount = 1; } _commBase;
   int getRank() const { return 0; }
   int getSize() const { return ranks; }
   int getContextCount() const { return 1; }

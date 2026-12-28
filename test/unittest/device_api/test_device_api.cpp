@@ -9,7 +9,7 @@
  *   K3: PutValue              (8-byte atomic RDMA WRITE)
  *   K4: Get                   (RDMA READ alltoall)
  *   K5: Signal                (signal standalone)
- *   K6: FlushDecouple         (put + flush decoupled)
+ *   K6: PutFlushSignalComposite         (put + flush decoupled)
  *   K7: CounterPipeline       (put + CounterInc, two rounds)
  *   K8: Reset                 (resetSignal + resetCounter)
  *   K9: FollowShadow          (waitSignalFollowShadow)
@@ -227,7 +227,7 @@ int main(int argc, char *argv[]) {
            localRegister == 2 ? "window" : "ipc");
     printf("# Kernels: K1=putSignalInc  K2=putSignalAddDecoupled"
            "  K3=PutValue  K4=Get\n");
-    printf("#          K5=Signal  K6=FlushDecouple"
+    printf("#          K5=Signal  K6=PutFlushSignalComposite"
            "  K7=CounterPipeline  K8=Reset\n");
     printf("#\n");
   }
@@ -322,7 +322,7 @@ int main(int argc, char *argv[]) {
     printResult("K5 Signal", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K6: FlushDecouple ---
+    // --- K6: PutFlushSignalComposite ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
     FLAGCXCHECK(
@@ -330,7 +330,7 @@ int main(int argc, char *argv[]) {
     FLAGCXCHECK(flagcxInterTestFlushDecouple(sendMem, recvMem, countPerPeer,
                                              DATATYPE, devComm, stream));
     FLAGCXCHECK(devHandle->streamSynchronize(stream));
-    printResult("K6 FlushDecouple", true, proc); // hang-free = PASS
+    printResult("K6 PutFlushSignalComposite", true, proc); // hang-free = PASS
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- K7: CounterPipeline ---

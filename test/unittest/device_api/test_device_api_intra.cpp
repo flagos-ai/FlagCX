@@ -35,24 +35,23 @@
 
 #include "check.h"
 #include "device_api.h"
-#include "device_api_report.h"
+#include "device_api_barrier.h"
 #include "device_api_test_session.hpp"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#if defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL)
+#include "global_comm.h"
+#endif
 #include "tools.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 
 #define DATATYPE flagcxFloat
-
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-extern "C" void flagcxDushmemSyncDeviceState();
-extern "C" void flagcxDushmemFinalizeDeviceState();
-#endif
 
 static void printResult(const char *name, bool ok, int rank) {
   printf("[rank %d] %-35s %s\n", rank, name, ok ? "PASS" : "FAIL");
@@ -101,6 +100,19 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
 
+#if defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL)
+  // Initialization can succeed after disabling custom AllReduce. Require the
+  // staged views themselves when exercising the NCCL custom path.
+  const char *custom = std::getenv("FLAGCX_CUSTOM_OP_ENABLE");
+  const auto *state = comm->devCommState;
+  const bool requireCustom = custom && std::strcmp(custom, "1") == 0;
+  const bool customReady = state && state->initialized &&
+                           state->customAllReduce && state->sendStagedMem &&
+                           state->recvStagedMem;
+  resources.check(requireCustom && !customReady ? flagcxInternalError
+                                                : flagcxSuccess);
+#endif
+
   auto &stream = resources.stream;
   resources.check(devHandle->streamCreate(&stream));
 
@@ -112,9 +124,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = 0;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemSyncDeviceState();
-#endif
+  resources.initDeviceState();
 
   // Buffer sized to maxBytes, symmetric window registered
   size_t bufSize = maxBytes;
@@ -166,6 +176,10 @@ static int runDeviceApiTest(int argc, char *argv[],
   // =========================================================================
   const DeviceApiReporter reporter("test_device_api_intra", proc);
 
+#ifndef FLAGCX_TEST_NO_INTRA_BARRIER
+  const bool canSplit = flagcxTestAgree(flagcxTestApiIntraSplit(), splitComm);
+#endif
+
   for (size_t size = minBytes; size <= maxBytes; size *= (size_t)stepFactor) {
     size_t count = size / sizeof(float);
     if (count == 0)
@@ -196,6 +210,15 @@ static int runDeviceApiTest(int argc, char *argv[],
                 (hostResults[4] == totalProcs);   // size
     printResult("K1 CommQueries", k1Ok, proc);
     allPass &= k1Ok;
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+    // This suite registers an IPC window only. K1 verifies the entire team
+    // is local. An empty net.flush() cannot establish NET completion.
+    const char *netStatus = k1Ok ? "SKIP" : "FAIL";
+    printf("[rank %d] K16 NetFlushCompletion: %s (intra=%d world=%d, "
+           "no inter peer)\n",
+           proc, netStatus, hostResults[2], hostResults[4]);
+    reporter.report("K16", size, netStatus);
+#endif
 
     // -----------------------------------------------------------------------
     // K2: Coop Groups
@@ -204,19 +227,25 @@ static int runDeviceApiTest(int argc, char *argv[],
     // fills the five slots with 1 on success.  Ascend checks the one-lane
     // Block/Warp/Thread/Tile<1> rank/size/mask/sync contract; Tile<8>,
     // CoopLanes and CoopTileSpan stay rejected by its platform traits.
+#if defined(USE_NVIDIA_ADAPTOR) || defined(USE_PPU_ADAPTOR)
+    constexpr int coopResults = 4 * 5; // independent slots for four blocks
+#else
+    constexpr int coopResults = 5;
+#endif
     MPI_Barrier(MPI_COMM_WORLD);
-    resources.check(devHandle->deviceMemset(devResults, 0, 16 * sizeof(int),
-                                            flagcxMemDevice, stream));
+    resources.check(devHandle->deviceMemset(
+        devResults, 0, coopResults * sizeof(int), flagcxMemDevice, stream));
 
     resources.check(launchKernelCoopGroups(devResults, stream));
     resources.check(devHandle->streamSynchronize(stream));
     resources.check(devHandle->deviceMemcpy(hostResults, devResults,
-                                            16 * sizeof(int),
+                                            coopResults * sizeof(int),
                                             flagcxMemcpyDeviceToHost, stream));
 
-    bool k2Ok = (hostResults[0] == 1) && (hostResults[1] == 1) &&
-                (hostResults[2] == 1) && (hostResults[3] == 1) &&
-                (hostResults[4] == 1);
+    resources.check(devHandle->streamSynchronize(stream));
+    bool k2Ok = true;
+    for (int i = 0; i < coopResults; ++i)
+      k2Ok &= hostResults[i] == 1;
     printResult("K2 CoopGroups", k2Ok, proc);
     allPass &= k2Ok;
 
@@ -398,10 +427,11 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->deviceMemcpy(hostBuf, devOutput,
                                             count * sizeof(float),
                                             flagcxMemcpyDeviceToHost, stream));
+    resources.check(devHandle->streamSynchronize(stream));
     bool k8Ok = true;
     float k8Expected = (float)(peer + 1);
     for (size_t i = 0; i < count; i++) {
-      if (fabsf(hostBuf[i] - k8Expected) > 1e-3f) {
+      if (!(fabsf(hostBuf[i] - k8Expected) <= 1e-3f)) {
         k8Ok = false;
         break;
       }
@@ -412,37 +442,45 @@ static int runDeviceApiTest(int argc, char *argv[],
     // -----------------------------------------------------------------------
     // K9: Intra Barrier Arrive/Wait
     // -----------------------------------------------------------------------
-    MPI_Barrier(MPI_COMM_WORLD);
+    if (!canSplit) {
+      printf("[rank %d] K9 SKIP (NVSHMEM arrive only joins the local CTA)\n",
+             proc);
+    } else {
+      MPI_Barrier(MPI_COMM_WORLD);
 
-    // Write rank+100 to local buffer
-    for (size_t i = 0; i < count; i++)
-      hostBuf[i] = (float)(proc + 100);
-    resources.check(devHandle->deviceMemcpy(regBuff, hostBuf,
-                                            count * sizeof(float),
-                                            flagcxMemcpyHostToDevice, stream));
-    resources.check(devHandle->streamSynchronize(stream));
-    MPI_Barrier(MPI_COMM_WORLD);
+      // Write rank+100 to local buffer
+      for (size_t i = 0; i < count; i++)
+        hostBuf[i] = (float)(proc + 100);
+      resources.check(
+          devHandle->deviceMemcpy(regBuff, hostBuf, count * sizeof(float),
+                                  flagcxMemcpyHostToDevice, stream));
+      resources.check(devHandle->streamSynchronize(stream));
+      MPI_Barrier(MPI_COMM_WORLD);
 
-    resources.check(devHandle->deviceMemset(devOutput, 0, count * sizeof(float),
-                                            flagcxMemDevice, stream));
+      resources.check(devHandle->deviceMemset(
+          devOutput, 0, count * sizeof(float), flagcxMemDevice, stream));
 
-    resources.check(launchKernelIntraBarrierArriveWait(
-        devMem, devComm, devOutput, count, stream));
-    resources.check(devHandle->streamSynchronize(stream));
+      printf("[rank %d] K9 INTRA split bytes=%zu\n", proc, size);
+      fflush(stdout);
+      resources.check(launchKernelIntraBarrierArriveWait(
+          devMem, devComm, devOutput, count, stream));
+      resources.check(devHandle->streamSynchronize(stream));
 
-    resources.check(devHandle->deviceMemcpy(hostBuf, devOutput,
-                                            count * sizeof(float),
-                                            flagcxMemcpyDeviceToHost, stream));
-    bool k9Ok = true;
-    float k9Expected = (float)(peer + 100);
-    for (size_t i = 0; i < count; i++) {
-      if (fabsf(hostBuf[i] - k9Expected) > 1e-3f) {
-        k9Ok = false;
-        break;
+      resources.check(
+          devHandle->deviceMemcpy(hostBuf, devOutput, count * sizeof(float),
+                                  flagcxMemcpyDeviceToHost, stream));
+      resources.check(devHandle->streamSynchronize(stream));
+      bool k9Ok = true;
+      float k9Expected = (float)(peer + 100);
+      for (size_t i = 0; i < count; i++) {
+        if (!(fabsf(hostBuf[i] - k9Expected) <= 1e-3f)) {
+          k9Ok = false;
+          break;
+        }
       }
+      printResult("K9 IntraBarrierArriveWait", k9Ok, proc);
+      allPass &= k9Ok;
     }
-    printResult("K9 IntraBarrierArriveWait", k9Ok, proc);
-    allPass &= k9Ok;
 
     // -----------------------------------------------------------------------
     // K10: IntraAllReduce (composite)
@@ -518,9 +556,6 @@ static int runDeviceApiTest(int argc, char *argv[],
   resources.check(resources.destroyDevComm(interOnlyComm));
 #endif
   resources.check(resources.finish());
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemFinalizeDeviceState();
-#endif
   return globalPass ? 0 : 1;
 }
 

@@ -38,7 +38,7 @@ export LD_LIBRARY_PATH="/opt/mxdriver/lib:/opt/maca/lib:/usr/local/lib:${LD_LIBR
 
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_METAX=1)
 FLAGCX_CI_TEST_MAKE_ARGS=(USE_METAX=1)
-FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
 FLAGCX_CI_RUNNER_NP=4
@@ -62,16 +62,25 @@ flagcx_ci_configure_suite() {
   local suite=$1
 
   case "$suite" in
-    device_api|device_api_host|device_api_unified_ir|perf-test-experimental)
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1)
+    device_api_host)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(DEVICE_API_BACKEND=default)
+      ;;
+    device_api|device_api_unified_ir|device_api_traits)
+      FLAGCX_CI_DEVICE_API_BACKEND=default
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1)
+      ;;
+    perf-test-experimental)
+      FLAGCX_CI_PROJECT_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
+      FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=1 DEVICE_API_BACKEND=default)
       ;;
     symmem)
       # Restore the GPU set used by the previously passing IPC + NET tests.
       export MACA_VISIBLE_DEVICES=0,1,2,3
       ;;
     rma)
-      export RMA_PLATFORM_ENV="-x FLAGCX_USE_TUNER=1 -x TUNNING_WITH_SINGLE_COMM=1 -x FLAGCX_USE_HOST_COMM=1"
+      export RMA_PLATFORM_ENV="-x FLAGCX_USE_TUNER=1 -x TUNNING_WITH_SINGLE_COMM=1"
       FLAGCX_CI_TEST_MAKE_ARGS+=(
         "RMA_PLATFORM_ENV=$RMA_PLATFORM_ENV"
       )

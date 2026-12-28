@@ -42,10 +42,10 @@ LLVM_IR_FILE := $(OBJDIR)/libflagcx_device.ll
 FINAL_BC := $(LIBDIR)/libflagcx_device.bc
 
 # Export only the headers used by the selected Device API backend.
-# The standalone default must select the ECCL backend (-DFLAGCX_ENFLAME_DEVICE_API)
-# so that comm_traits.h picks EcclBackend, matching the root Makefile's
-# device_bitcode override (ENFLAME_DEVICE_API=1).
-ADAPTOR_FLAG ?= -DUSE_ENFLAME_ADAPTOR -DFLAGCX_COMM_TRAITS_CCL -DFLAGCX_ENFLAME_DEVICE_API
+ADAPTOR_FLAG ?= -DUSE_ENFLAME_ADAPTOR
+override DEVICE_API_PLATFORM := ENFLAME
+override DEVICE_API_IR := 1
+include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := enflame_platform_traits.h enflame_comm_traits.h \
 	eccl_comm_traits.h
 include ../device_ir_headers.mk
@@ -102,47 +102,36 @@ all: llvm_ir
 $(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL)
 	@mkdir -p $(OBJDIR)
 	@echo "[FlagCX][Enflame] Generating unoptimized Device IR"
-	$(TOPSCC) $(TOPSCC_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	$(IR_RUN) $(TOPSCC) $(TOPSCC_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
 
 # Strip @llvm.used/@llvm.compiler.used so internalize can remove internal
 # symbols. topscc has no llvm-dis, so `opt -S` produces the text form.
 $(STRIPPED_LL): $(UNOPTIMIZED_BC)
 	@echo "[FlagCX][Enflame] Stripping @llvm.used metadata"
 	$(OPT) -S $< -o $@.tmp
-	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@
+	sed -e '/@llvm\.used/d' -e '/@llvm\.compiler\.used/d' $@.tmp > $@.new
+	mv -f $@.new $@
 	@rm -f $@.tmp
 
 $(STRIPPED_BC): $(STRIPPED_LL)
-	$(OPT) $< -o $@
+	$(IR_RUN) $(OPT) $< -o $@
 
 $(OPTIMIZED_BC): $(STRIPPED_BC) $(SYMBOLS_FILE)
 	@echo "[FlagCX][Enflame] Optimizing LLVM bitcode"
-	$(OPT) $(OPT_PASSES) $< -o $@
+	$(IR_RUN) $(OPT) $(OPT_PASSES) $< -o $@
 
 # No nvvm-reflect-ftz (NVPTX-only) cleanup is needed on GCU.
 $(LLVM_IR_FILE): $(OPTIMIZED_BC)
-	$(OPT) -S $< -o $@
+	$(IR_RUN) $(OPT) -S $< -o $@
 
 $(FINAL_BC): $(LLVM_IR_FILE)
 	@mkdir -p $(LIBDIR)
 	@echo "[FlagCX][Enflame] Generating final bitcode"
-	$(OPT) $< -o $@
-
-check_public_symbols: $(LLVM_IR_FILE)
-	@echo "[FlagCX][Enflame] Checking public Device IR symbols"
-	@missing=0; \
-	while IFS= read -r symbol; do \
-		case "$$symbol" in ''|'#'*) continue ;; esac; \
-		if ! grep -Eq "^[[:space:]]*define .*@$$symbol\\(" $(LLVM_IR_FILE); then \
-			echo "Missing public Device IR symbol: $$symbol"; \
-			missing=1; \
-		fi; \
-	done < $(SYMBOLS_FILE); \
-	test $$missing -eq 0
+	$(IR_RUN) $(OPT) $< -o $@
 
 check_ir: $(FINAL_BC)
 	$(OPT) --passes=verify $(FINAL_BC) -disable-output
-	@grep -Eq '^target triple = "gcu-enflame-tops' $(LLVM_IR_FILE) || { \
+	@grep -Eq '^target triple = "gcu-enflame-tops' $(FINAL_LL) || { \
 		echo "Enflame Device IR does not target GCU"; exit 1; \
 	}
 
@@ -157,6 +146,12 @@ llvm_ir: $(FINAL_BC) headers check_public_symbols check_ir
 	@echo "  Final BC:        $(FINAL_BC)"
 	@echo "  Public Headers:  $(INCLUDEDIR)"
 
+IR_PLATFORM := enflame
+IR_DISASSEMBLE := $(OPT) -S
+IR_ARCH := $(BITCODE_LIB_ARCH)
+IR_COMPILER := $(TOPSCC)
+IR_COMPILE_FLAGS := $(TOPSCC_FLAGS)
+IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk
 
 else

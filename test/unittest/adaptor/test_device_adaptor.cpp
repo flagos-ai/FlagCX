@@ -135,27 +135,26 @@ TEST(DeviceAdaptorCompatibilityTest, LatestUsesExplicitVmmCapabilities) {
 class DeviceAdaptorTest : public ::testing::Test {
 protected:
   void SetUp() override {
-    // Initialize flagcx handle
-    flagcxDeviceHandleInit(&devHandle);
+    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
+    ASSERT_NE(devHandle, nullptr);
 
-    // Get device count and set device 0
     int numDevices = 0;
-    devHandle->getDeviceCount(&numDevices);
+    ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
     ASSERT_GT(numDevices, 0) << "No devices found!";
-
     std::cout << "Found " << numDevices << " device(s)" << std::endl;
 
-    devHandle->setDevice(0);
-
-    // Create stream
-    devHandle->streamCreate(&stream);
+    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    ASSERT_EQ(devHandle->streamCreate(&stream), flagcxSuccess);
+    ASSERT_NE(stream, nullptr);
   }
 
   void TearDown() override {
-    if (stream) {
-      devHandle->streamDestroy(stream);
+    if (devHandle == nullptr)
+      return;
+    if (stream != nullptr) {
+      EXPECT_EQ(devHandle->streamDestroy(stream), flagcxSuccess);
     }
-    flagcxDeviceHandleFree(devHandle);
+    EXPECT_EQ(flagcxDeviceHandleFree(devHandle), flagcxSuccess);
   }
 
   flagcxDeviceHandle_t devHandle = nullptr;
@@ -169,21 +168,18 @@ protected:
 // Test: Get device count and properties
 TEST_F(DeviceAdaptorTest, GetDeviceInfo) {
   int numDevices = 0;
-  auto result = devHandle->getDeviceCount(&numDevices);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
   EXPECT_GT(numDevices, 0);
   std::cout << "Device count: " << numDevices << std::endl;
 
   int currentDevice = -1;
-  result = devHandle->getDevice(&currentDevice);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
   EXPECT_EQ(currentDevice, 0);
   std::cout << "Current device: " << currentDevice << std::endl;
 
   // Get vendor name
   char vendor[128] = {0};
-  result = devHandle->getVendor(vendor);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getVendor(vendor), flagcxSuccess);
   std::cout << "Vendor: " << vendor << std::endl;
 }
 
@@ -658,26 +654,18 @@ TEST_F(DeviceAdaptorTest, DeviceSynchronize) {
 // Test: Set device
 TEST_F(DeviceAdaptorTest, SetDevice) {
   int numDevices = 0;
-  devHandle->getDeviceCount(&numDevices);
+  ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
 
-  // Set to device 0 (always exists)
-  auto result = devHandle->setDevice(0);
-  EXPECT_EQ(result, flagcxSuccess);
-
+  ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
   int currentDevice = -1;
-  devHandle->getDevice(&currentDevice);
+  ASSERT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
   EXPECT_EQ(currentDevice, 0);
 
-  // If multiple devices, test switching
   if (numDevices > 1) {
-    result = devHandle->setDevice(1);
-    EXPECT_EQ(result, flagcxSuccess);
-
-    devHandle->getDevice(&currentDevice);
+    ASSERT_EQ(devHandle->setDevice(1), flagcxSuccess);
+    EXPECT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
     EXPECT_EQ(currentDevice, 1);
-
-    // Switch back to device 0
-    devHandle->setDevice(0);
+    EXPECT_EQ(devHandle->setDevice(0), flagcxSuccess);
   }
 }
 
@@ -1223,97 +1211,68 @@ TEST(CommNameTest, RejectsClosingCommunicator) {
   EXPECT_EQ(name[0], '\0');
 }
 
-TEST(CommNameTest, ValidatesRankSizeBufferAndV1NullFallback) {
-  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+TEST(CommNameTest, ValidatesNativeRankSizeAndResult) {
+  flagcxCCLAdaptor mock{};
+  auto &device = cclAdaptors[flagcxCCLAdaptorDevice];
   struct Restore {
-    flagcxCCLAdaptor *target;
-    flagcxCCLAdaptor saved;
-    ~Restore() { *target = saved; }
-  } restore{adaptor, *adaptor};
-
-  static int mockRank, mockSize;
-  static const char *mockName;
-  static bool omitNul;
-  mockRank = 1;
-  mockSize = 4;
-  mockName = "comm_1234";
-  omitNul = false;
-
-  adaptor->commUserRank = [](const flagcxInnerComm_t, int *rank) {
-    *rank = mockRank;
-    return flagcxSuccess;
-  };
-  adaptor->commCount = [](const flagcxInnerComm_t, int *count) {
-    *count = mockSize;
-    return flagcxSuccess;
-  };
-  adaptor->commGetName = [](flagcxInnerComm_t, char *buf, size_t cap) {
-    if (omitNul) {
-      std::memset(buf, 'A', cap);
-      return flagcxSuccess;
-    }
-    const size_t needed = std::strlen(mockName) + 1;
-    if (cap < needed)
-      return flagcxInvalidArgument;
-    std::memcpy(buf, mockName, needed);
-    return flagcxSuccess;
-  };
+    flagcxCCLAdaptor *saved;
+    ~Restore() { cclAdaptors[flagcxCCLAdaptorDevice] = saved; }
+  } restore{device};
+  device = &mock;
 
   flagcxComm comm{};
   comm.commType = flagcxCommunicatorHomo;
   comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
   comm.rank = 1;
   comm.nranks = 4;
+  char name[sizeof("group")];
+  auto check = [&](flagcxResult_t expected) {
+    std::strcpy(name, "stale");
+    EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), expected);
+    EXPECT_STREQ(name, expected == flagcxSuccess ? "group" : "");
+  };
 
-  // Success with exact fit
-  char exact[10] = {};
-  EXPECT_EQ(flagcxCommGetName(&comm, exact, sizeof(exact)), flagcxSuccess);
-  EXPECT_STREQ(exact, "comm_1234");
-
-  // Buffer 1 byte too short
-  char tight[9] = "stale";
-  EXPECT_EQ(flagcxCommGetName(&comm, tight, sizeof(tight)),
+  check(flagcxNotSupported); // Upgraded v1 plugin without a callback.
+  mock.commGetName = [](flagcxInnerComm_t, char *buf, size_t capacity) {
+    if (capacity < sizeof("group"))
+      return flagcxInvalidArgument;
+    std::memcpy(buf, "group", sizeof("group"));
+    return flagcxSuccess;
+  };
+  mock.commUserRank = [](flagcxInnerComm_t, int *) { return flagcxInProgress; };
+  mock.commCount = [](flagcxInnerComm_t, int *) { return flagcxRemoteError; };
+  check(flagcxInProgress);
+  mock.commUserRank = [](flagcxInnerComm_t, int *rank) {
+    *rank = 1;
+    return flagcxSuccess;
+  };
+  check(flagcxRemoteError);
+  mock.commCount = [](flagcxInnerComm_t, int *size) {
+    *size = 4;
+    return flagcxSuccess;
+  };
+  check(flagcxSuccess);
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name) - 1),
             flagcxInvalidArgument);
-  EXPECT_EQ(tight[0], '\0');
+  EXPECT_EQ(name[0], '\0');
+  comm.rank = 2;
+  check(flagcxNotSupported);
+  comm.rank = 1;
+  comm.nranks = 2;
+  check(flagcxNotSupported);
+  comm.nranks = 4;
 
-  // Empty name rejected
-  mockName = "";
-  char buf[32] = "stale";
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
-  EXPECT_EQ(buf[0], '\0');
-
-  // Missing NUL rejected
-  mockName = "comm_1234";
-  omitNul = true;
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxInternalError);
-  EXPECT_EQ(buf[0], '\0');
-  omitNul = false;
-
-  // Rank mismatch rejected
-  mockRank = 2;
-  std::strcpy(buf, "stale");
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
-  EXPECT_EQ(buf[0], '\0');
-  mockRank = 1;
-
-  // Size mismatch rejected
-  mockSize = 2;
-  std::strcpy(buf, "stale");
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
-  EXPECT_EQ(buf[0], '\0');
-  mockSize = 4;
-
-  // Explicit unsupported callback
-  adaptor->commGetName = flagcxCCLAdaptorUnsupportedCommGetName;
-  std::strcpy(buf, "stale");
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
-  EXPECT_EQ(buf[0], '\0');
-
-  // Upgraded V1 plugin (NULL callback) safely returns NotSupported
-  adaptor->commGetName = nullptr;
-  std::strcpy(buf, "stale");
-  EXPECT_EQ(flagcxCommGetName(&comm, buf, sizeof(buf)), flagcxNotSupported);
-  EXPECT_EQ(buf[0], '\0');
+  mock.commGetName = flagcxCCLAdaptorUnsupportedCommGetName;
+  check(flagcxNotSupported);
+  mock.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  check(flagcxInternalError); // Empty name.
+  mock.commGetName = [](flagcxInnerComm_t, char *buf, size_t capacity) {
+    std::memset(buf, 'X', capacity);
+    return flagcxSuccess;
+  };
+  check(flagcxInternalError); // Missing NUL.
 }
 
 int main(int argc, char **argv) {

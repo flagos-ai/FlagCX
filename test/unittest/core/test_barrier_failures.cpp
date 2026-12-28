@@ -233,6 +233,12 @@ TEST_F(BarrierFailureTest, FailedNativeEndUnwindsTheMatchedBoundary) {
   runner.groupEnd = [] { return flagcxRemoteError; };
   ASSERT_EQ(flagcxGroupStart(comm), flagcxSuccess);
   EXPECT_EQ(flagcxGroupEnd(comm), flagcxRemoteError);
+  EXPECT_FALSE(flagcxGroupIsOpen());
+  EXPECT_EQ(flagcxGroupEnd(comm), flagcxInvalidUsage);
+  runner.groupEnd = [] { return flagcxInProgress; };
+  ASSERT_EQ(flagcxGroupStart(comm), flagcxSuccess);
+  EXPECT_EQ(flagcxGroupEnd(comm), flagcxInProgress);
+  EXPECT_FALSE(flagcxGroupIsOpen());
   EXPECT_EQ(flagcxGroupEnd(comm), flagcxInvalidUsage);
   EXPECT_EQ(flagcxBarrier(comm, nullptr), flagcxSuccess);
 }

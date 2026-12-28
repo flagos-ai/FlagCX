@@ -3,6 +3,7 @@
 # Modified by 2025 DU. All Rights Reserved.
 BUILDDIR ?= $(abspath ./build)
 .DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
 
 # USE_ILUVATAR_COREX is the pre-0.13 spelling of USE_ILUVATAR. It is honored
 # only when it comes from the command line or the environment, so the defaults
@@ -32,9 +33,8 @@ USE_UCX ?= 0
 USE_IBUC ?= 0
 USE_SHCA ?= 0
 USE_ACCL_BAREX ?= 0
-# Keep the proven P2P IBRC/ACCL engines as the default until the shared Engine
-# has passed end-to-end disaggregated-prefill performance validation.
-USE_SHARED_P2P_ENGINE ?= 0
+# Both peers must use the same control protocol. Set 0 for legacy v3 peers.
+USE_SHARED_P2P_ENGINE ?= 1
 USE_ENFLAME ?= 0
 USE_SUNRISE ?= 0
 USE_PPU ?= 0
@@ -47,18 +47,12 @@ ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
     endif
   endif
   override COMPILE_KERNEL := 1
-  # Device bitcode requires the ECCL Device API backend. Force it before the
-  # platform mk is evaluated so enflame.mk selects eccl_dev_api_backend.cc,
-  # the platform kernel sources, and -DFLAGCX_ENFLAME_DEVICE_API.
-  ifeq ($(USE_ENFLAME),1)
-    override ENFLAME_DEVICE_API := 1
-  endif
 else
   COMPILE_KERNEL ?= 0
 endif
 
 # Device API backend selection
-USE_SHMEM ?= 0
+include makefiles/device_api_backend_compat.mk
 SHMEM_HOME ?= /usr/local/nvshmem
 
 # set to empty if not provided
@@ -221,6 +215,9 @@ else
   USE_NVIDIA := 1
 endif
 
+override DEVICE_API_IR :=
+include makefiles/device_api_backend.mk
+
 ifeq ($(USE_GLOO), 1)
 	HOST_CCL_LIB = $(HOST_CCL_HOME)/lib
 	HOST_CCL_INCLUDE = $(HOST_CCL_HOME)/include
@@ -328,17 +325,19 @@ INCLUDEDIR := \
 	$(JSON_INCLUDE_DIR)
 
 # Append NVSHMEM include path (must come after INCLUDEDIR := assignment)
-ifeq ($(USE_SHMEM), 1)
+ifeq ($(DEVICE_API_BACKEND),shmem)
 INCLUDEDIR += $(SHMEM_HOME)/include
 ifeq ($(USE_ASCEND), 1)
 # cann-shmem's headers include each other from two source roots (see
 # test/make.inc); the installed tree keeps them under device/ and src/.
 INCLUDEDIR += $(SHMEM_HOME)/include/device $(SHMEM_HOME)/src/device \
 	$(SHMEM_HOME)/src
+ifneq ($(FLAGCX_SHMEM_STRICT),1)
 # The 1.6.0 pip wheel omits src/host_device, which the shipped udma .hpp
 # includes through ../host_device/; the compat tree supplies that one header.
 # After the vendor roots, so a source install's own copy still wins.
 INCLUDEDIR += $(abspath flagcx/adaptor/shmem/shmem_compat/src/device)
+endif
 endif
 endif
 
@@ -369,6 +368,7 @@ endif
 ifeq ($(USE_SHARED_P2P_ENGINE), 1)
 NET_ADAPTOR_FLAG += -DUSE_SHARED_P2P_ENGINE=1
 LIBSRCFILES := $(filter-out \
+	flagcx/core/flagcx_p2p_drain_stub.cc \
 	flagcx/core/flagcx_p2p.cc \
 	flagcx/core/flagcx_p2p_accl.cc \
 	flagcx/adaptor/net/ibrc_p2p_adaptor.cc,$(LIBSRCFILES))
@@ -396,8 +396,22 @@ build_config_force:
 # Object filenames are shared by ordinary and bitcode-enabled builds. Compare
 # the current configuration before make checks object timestamps; a changed
 # configuration adds a phony prerequisite to force those objects to rebuild.
+build_state_quote = '$(subst ','"'"',$(1))'
+ifneq ($(filter-out clean print_var,$(or $(MAKECMDGOALS),all)),)
+NATIVE_TOOLCHAIN_SIGNATURE := $(shell sh tools/device_ir_build_state.sh signature \
+  --tool $(call build_state_quote,host=$(HOST_COMPILER)) \
+  --tool $(call build_state_quote,device=$(DEVICE_COMPILER)) \
+  --sdk $(call build_state_quote,device=$(DEVICE_HOME)) \
+  --sdk $(call build_state_quote,ccl=$(CCL_HOME)) \
+  --sdk $(call build_state_quote,shmem=$(SHMEM_HOME)) \
+  --field $(call build_state_quote,sdk_revision=$(DEVICE_IR_SDK_REVISION)))
+ifeq ($(strip $(NATIVE_TOOLCHAIN_SIGNATURE)),)
+$(error Failed to fingerprint the native toolchain)
+endif
+endif
 BUILD_CONFIG_SIGNATURE = \
-  USE_SHMEM=$(USE_SHMEM) \
+  TOOLCHAIN_SIGNATURE=$(NATIVE_TOOLCHAIN_SIGNATURE) \
+  DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) \
   SHMEM_HOME=$(SHMEM_HOME) \
   PLATFORM_EXTRA_SRCS=$(PLATFORM_EXTRA_SRCS) \
   COMPILE_KERNEL=$(COMPILE_KERNEL) \
@@ -462,6 +476,22 @@ endif
 TARGET = libflagcx.so
 all: $(LIBDIR)/$(TARGET) $(BUILD_PUBLIC_HEADERS)
 
+# Opt-in host comparison, e.g. make -j8 USE_NVIDIA=1 p2p-host-compare.
+# Build both engines with the same host optimization in separate directories.
+.PHONY: p2p-host-compare
+p2p-host-compare:
+ifeq ($(FLAGCX_COVERAGE),1)
+	$(error p2p-host-compare requires FLAGCX_COVERAGE=0)
+endif
+	@$(HOST_COMPILER) --version | head -n 1
+	@echo $(call build_state_quote,P2P host comparison: $(HOST_COMPILER) $(HOST_CXX_STANDARD) $(strip $(HOST_CXXFLAGS) -O2))
+	$(MAKE) all USE_SHARED_P2P_ENGINE=0 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/legacy" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
+	$(MAKE) all USE_SHARED_P2P_ENGINE=1 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/shared" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
+
 ifeq ($(USE_ILUVATAR), 1)
 ILUVATAR_VMM_DIAGNOSTICS_DIR ?= $(BUILDDIR)/iluvatar-vmm-sdk
 .PHONY: iluvatar-vmm-diagnostics
@@ -500,6 +530,9 @@ else ifeq ($(USE_ASCEND),1)
 else ifeq ($(USE_ENFLAME),1)
   DEVICE_BITCODE_DIR := enflame
   DEVICE_BITCODE_ARCH_ARG := BITCODE_LIB_ARCH=$(DEVICE_BITCODE_ARCH)
+else ifeq ($(USE_KUNLUNXIN),1)
+  DEVICE_BITCODE_DIR := kunlunxin
+  DEVICE_BITCODE_ARCH_ARG := XPU_ARCH=$(DEVICE_BITCODE_ARCH)
 endif
 
 ifneq ($(filter device_bitcode,$(MAKECMDGOALS)),)
@@ -513,11 +546,11 @@ endif
 
 .PHONY: device_bitcode
 device_bitcode: all
-	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
+	$(MAKE) -C bindings/ir/$(DEVICE_BITCODE_DIR) BUILDDIR=$(abspath $(BUILDDIR)) $(DEVICE_BITCODE_ARCH_ARG) DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) ADAPTOR_FLAG='$(ADAPTOR_FLAG)' DEVICE_HOME=$(DEVICE_HOME) CCL_HOME=$(CCL_HOME) SHMEM_HOME=$(SHMEM_HOME) GDA_PROVIDER_HOME=$(GDA_PROVIDER_HOME) $(if $(XTDK_HOME),XTDK_HOME='$(XTDK_HOME)') IR_NATIVE_CONFIG=$(abspath $(BUILD_CONFIG_FILE)) EMIT_LLVM_IR=1 $(DEVICE_BITCODE_EXTRA_ARG) llvm_ir
 
 print_var:
 	@echo "USE_KUNLUNXIN : $(USE_KUNLUNXIN)"
-	@echo "USE_SHMEM: $(USE_SHMEM)"
+	@echo "DEVICE_API_BACKEND: $(DEVICE_API_BACKEND)"
 	@echo "SHMEM_HOME: $(SHMEM_HOME)"
 	@echo "PLATFORM_EXTRA_SRCS: $(PLATFORM_EXTRA_SRCS)"
 	@echo "DEVICE_HOME: $(DEVICE_HOME)"

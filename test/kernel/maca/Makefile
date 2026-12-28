@@ -41,3 +41,7 @@ clean:
 -include $(OBJDIR)/*.d
 
 $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: ../include/device_signal_test_layout.h
+
+include ../include/device_kernel_dependencies.mk
+
+include ../include/device_atomic_traits.mk

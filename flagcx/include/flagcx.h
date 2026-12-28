@@ -7,7 +7,7 @@
 /* FlagCX API version — compile-time checks for consumers.
  * Bump MAJOR for breaking changes, MINOR for new APIs, PATCH for fixes. */
 #define FLAGCX_VERSION_MAJOR 0
-#define FLAGCX_VERSION_MINOR 14
+#define FLAGCX_VERSION_MINOR 15
 #define FLAGCX_VERSION_PATCH 0
 #define FLAGCX_VERSION_CODE                                                    \
   (FLAGCX_VERSION_MAJOR * 10000 + FLAGCX_VERSION_MINOR * 100 +                 \
@@ -309,11 +309,11 @@ flagcxResult_t flagcxOneSideRegister(flagcxComm_t comm, void *buff,
 /* Check if the FlagCX communicator type is homogeneous or heterogeneous */
 flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo);
 
-/* Copy the selected native communicator's interoperability identifier.
- * All group ranks must refer to the same native group in the same rank order.
- * The caller owns the buffer; the group must outlive operations using the name.
- * Unsupported routes or adaptors return flagcxNotSupported.
- */
+/* Copy the native communicator name for use by external operations.
+ * Capacity includes the terminating NUL. A short buffer returns
+ * flagcxInvalidArgument. Unsupported routes or adaptors return
+ * flagcxNotSupported. Keep the communicator alive until all operations
+ * using its name have completed. */
 flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
                                  size_t capacity);
 
@@ -755,6 +755,18 @@ flagcxResult_t flagcxGroupStart(flagcxComm_t comm);
  * Submit the operations batched since flagcxGroupStart. This does not
  * guarantee device completion; dependent stream operations must be submitted
  * after flagcxGroupEnd.
+ *
+ * For HostRunner, keep the communicators, buffers and stream wrappers alive
+ * through the outermost close. A failed transport wait or copy drain can
+ * leave that group open. Retry a pending close on the opening thread with
+ * the original communicator, without resubmitting operations or starting a
+ * new group. A successful drain does not undo an earlier operation error.
+ *
+ * For a native outermost HostRunner close, flagcxRemoteError means the
+ * failed transport was isolated and the group closed. Do not retry GroupEnd
+ * or reuse the failed transport. If the group remains open, a transport
+ * failure instead returns flagcxUnhandledCCLError. Retry only the close
+ * with a bounded wait. Never release resources while access is uncertain.
  */
 flagcxResult_t flagcxGroupEnd(flagcxComm_t comm);
 

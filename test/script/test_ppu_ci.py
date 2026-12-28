@@ -12,6 +12,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class PpuCiRegressionTest(unittest.TestCase):
+    def test_device_api_override_only_runs_stream_compat(self):
+        for status in (0, 7):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ['bash', '-u', '-c', """
+source "$1"
+PROJECT_ROOT=/project
+TEST_RUNNER=record
+record() { echo "$*"; return "$PROBE_STATUS"; }
+flagcx_ci_run_suite_override device_api /suite USE_PPU=1
+""", "bash", str(REPO_ROOT / ".github/scripts/set_env/ppu.sh")],
+                    env={**os.environ, "BASH_ENV": "", "PROBE_STATUS": str(status)},
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["make -C /project/test/kernel/ppu stream_compat USE_PPU=1"])
+
     def test_sdk_and_pccl_paths_support_both_layouts_and_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -67,7 +84,7 @@ class PpuCiRegressionTest(unittest.TestCase):
                             ['make', '-n', '-B', '-C', str(REPO_ROOT / 'test/kernel/ppu'),
                              'all', 'gdr_visibility.o', str(root / 'build/bin/test_device_api_traits'),
                              'USE_PPU=1', f'CCL_HOME={root}', f'BUILDDIR={root / "build"}',
-                             f'PPU_VENDOR_DEVICE_API={vendor}', *extra],
+                             ('DEVICE_API_BACKEND=ccl' if vendor else 'DEVICE_API_BACKEND=default'), *extra],
                             check=True, capture_output=True, text=True,
                         )
                         commands = [line for line in result.stdout.replace('\\\n', ' ').splitlines()
@@ -95,50 +112,70 @@ sys.exit(17 if label == os.getenv('FAIL_LABEL') else 0)
             recorder.chmod(0o755)
             harness = '''set -euo pipefail
 source "$1"
+if [[ "$4" == single ]]; then
+  FLAGCX_CI_TEST_BOTH_P2P_ENGINES=0
+fi
 PROJECT_ROOT=$2
 SUITE=p2p
 suite_dir=/fake/p2p
-args=(TEST_ONLY=1)
+FLAGCX_CI_TEST_MAKE_ARGS=(TEST_ONLY=1)
 TEST_RUNNER=$3
-MPI_RUNNER=/fake/mpi
+MPI_RUNNER=$3
+FLAGCX_CI_PERF_TIMEOUT=15m
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
 nproc() { echo 2; }
 flagcx_ci_run() { shift; "$@"; }
 make() { "$TEST_RUNNER" "$@"; }
 ''' + helpers + '''
+flagcx_ci_prepare_p2p_args
+args=("${FLAGCX_CI_TEST_MAKE_ARGS[@]}")
 run_suite() {
   case "$SUITE" in
 ''' + case + '''  esac
 }
 run_suite
 '''
-            legacy = 'p2p unit tests'
-            phases = ['p2p Engine WRITE MPI tests', 'p2p shared-engine unit tests',
-                      'p2p shared-engine WRITE MPI tests']
-            for platform in ('ppu', 'cuda', 'hygon'):
-                for failure in ('', legacy, phases[1], phases[2]):
-                    with self.subTest(platform=platform, failure=failure):
+            legacy = 'p2p legacy-engine unit tests'
+            legacy_mpi = 'p2p legacy-engine WRITE MPI tests'
+            shared = 'p2p shared-engine unit tests'
+            shared_mpi = 'p2p shared-engine WRITE MPI tests'
+            # Keep platform defaults for dual-engine jobs. The exclusion
+            # must also apply when legacy is the only engine built.
+            cases = [
+                ('ppu', 'dual', '0', [shared, shared_mpi, legacy_mpi]),
+                ('cuda', 'dual', '0', [shared, shared_mpi, legacy, legacy_mpi]),
+                ('hygon', 'dual', '0', [shared, shared_mpi, legacy, legacy_mpi]),
+                ('ppu', 'single', '1', [shared, shared_mpi]),
+                ('ppu', 'single', '0', [legacy_mpi]),
+                ('cuda', 'single', '0', [legacy, legacy_mpi]),
+            ]
+            for platform, mode, engine, phases in cases:
+                skip = legacy_mpi in phases and legacy not in phases
+                if shared in phases:
+                    phases += ['p2p shared-engine perf write', 'p2p shared-engine perf read']
+                if legacy_mpi in phases:
+                    phases += ['p2p legacy-engine perf write']
+                for failure in ('', legacy, legacy_mpi, shared, shared_mpi):
+                    with self.subTest(platform=platform, mode=mode, engine=engine,
+                                      failure=failure):
                         capture = root / 'calls'
                         capture.write_text('')
                         result = subprocess.run(
                             ['bash', '-c', harness, 'bash',
                              str(REPO_ROOT / f'.github/scripts/set_env/{platform}.sh'),
-                             str(REPO_ROOT), str(recorder)],
+                             str(REPO_ROOT), str(recorder), mode],
                             env={**os.environ, 'CAPTURE': str(capture),
                                  'FAIL_LABEL': failure, 'MPI_HOME': '/fake/mpi',
+                                 'USE_SHARED_P2P_ENGINE': engine,
                                  'FLAGCX_CI_IGNORE_TEST': json.dumps(yaml.safe_load(
                                      (REPO_ROOT / f'.github/configs/{platform}.yml').read_text()
                                  )['ignore_test'])},
                             capture_output=True, text=True, timeout=15,
                         )
                         labels = [json.loads(line) for line in capture.read_text().splitlines()]
-                        expected_failure = bool(failure) and not (platform == 'ppu' and failure == legacy)
-                        self.assertEqual(result.returncode, int(expected_failure), result.stderr)
-                        self.assertEqual(legacy in labels, platform != 'ppu')
-                        for label in phases:
-                            self.assertIn(label, labels)
-                        self.assertEqual('SKIPPED p2p/p2p-legacy-unit' in result.stdout,
-                                         platform == 'ppu')
+                        self.assertEqual(result.returncode, int(failure in phases), result.stderr)
+                        self.assertCountEqual([label for label in labels if label != 'build'], phases)
+                        self.assertEqual('SKIPPED p2p/p2p-legacy-unit' in result.stdout, skip)
 
     def test_runner_uses_builtin_kernels_for_all_operations_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -253,8 +290,12 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn(
             "SplitsPairedRangesAtEitherProviderBoundary", transport_test
         )
-        self.assertIn("adaptor = getNetAdaptor(RDMA)", read_test)
-        self.assertIn("adaptor = getNetAdaptor(RDMA)", rpc_test)
+        fixture = (
+            REPO_ROOT / "test/unittest/p2p/p2p_engine_fixture.h"
+        ).read_text()
+        self.assertIn("adaptor = getNetAdaptor(RDMA)", fixture)
+        self.assertIn("public P2pEngineFixture", read_test)
+        self.assertIn("public P2pEngineFixture", rpc_test)
         self.assertIn("flagcxNetIbP2p", legacy_engine)
         self.assertIn("return flagcxAcclEngineCreate()", legacy_engine)
         self.assertIn("flagcxP2pIsAccl", legacy_engine)
@@ -289,14 +330,14 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertNotIn("region.info.rkeys[key] == 0", shared_engine)
         self.assertIn("if (!replyMrQuery(engine, peer.fd, query))",
                       legacy_barex_engine)
-        self.assertIn("USE_SHARED_P2P_ENGINE ?= 0", makefile)
+        self.assertIn("USE_SHARED_P2P_ENGINE ?= 1", makefile)
         self.assertIn("ifeq ($(USE_SHARED_P2P_ENGINE), 1)", makefile)
         self.assertIn("flagcx/core/flagcx_p2p_shared.cc", makefile)
         self.assertIn("flagcx/adaptor/net/ibrc_p2p_adaptor.cc", makefile)
         self.assertNotIn("flagcxP2pIsAccl", shared_engine)
-        self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", ppu_env)
-        self.assertIn("USE_SHARED_P2P_ENGINE=1", unit_runner)
-        self.assertIn('build-p2p-shared', unit_runner)
+        self.assertIn("FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", ppu_env)
+        self.assertIn("USE_SHARED_P2P_ENGINE=0", unit_runner)
+        self.assertIn('build-p2p-legacy', unit_runner)
         self.assertIn("USE_ACCL_BAREX     ?= 0", test_make)
         self.assertIn("CXXFLAGS += -DUSE_ACCL_BAREX", test_make)
         self.assertIn("CXXFLAGS += -DUSE_SHARED_P2P_ENGINE", test_make)
@@ -507,7 +548,8 @@ if label == os.environ["FAIL_LABEL"]:
         self.assertIn("ppu perf-test-experimental", perf_workflow)
         self.assertIn("PPU_EXPERIMENTAL_RESULT:", perf_workflow)
         self.assertIn("torch-api-test-ppu:", torch_workflow)
-        self.assertIn("name: torch-api-test (ppu)", torch_workflow)
+        self.assertEqual(yaml.safe_load(torch_workflow)["jobs"]["torch-api-test-ppu"]["name"],
+                         "torch-api-test (ppu)")
         self.assertIn("run_hardware_container.sh\"", torch_workflow)
         self.assertIn("ppu torch-api", torch_workflow)
 

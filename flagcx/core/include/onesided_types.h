@@ -47,6 +47,8 @@ struct flagcxOneSideHandleInfo {
   uint8_t ownsLocalMr;
   uint8_t ownsConnections;
   struct flagcxOneSideHandleInfo *cleanupNext;
+  // Owned by the data MR. Uniform registrations need no device table.
+  size_t *devRegionLimits; // [nRanks], indexed by WORLD rank
 };
 
 #endif // FLAGCX_ONESIDED_TYPES_H_

@@ -13,10 +13,14 @@ UNIT_OBJS   := $(UNIT_SRCS:%.cpp=$(OBJDIR)/%.o)
 UNIT_TARGET := $(BINDIR)/adaptor_unit_tests
 
 FIXTURE_INCLUDE += -I$(OBJDIR)
+HOST_STAGING_HEADERS := $(PROJECT_ROOT)/flagcx/adaptor/include/host_staging.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/host_staging_buffer.h
 ADAPTOR_CONTRACTS := $(OBJDIR)/adaptor-contracts/.stamp
 $(ADAPTOR_CONTRACTS): $(PROJECT_ROOT)/test/script/test_adaptor_contracts.py \
     $(wildcard $(PROJECT_ROOT)/flagcx/adaptor/device/*_adaptor.cc) \
     $(wildcard $(PROJECT_ROOT)/flagcx/adaptor/ccl/*_adaptor.cc) \
+    $(HOST_STAGING_HEADERS) \
+    $(PROJECT_ROOT)/flagcx/service/bootstrap.cc \
     $(wildcard $(PROJECT_ROOT)/flagcx/adaptor/include/*_adaptor.h)
 	@PYTHONDONTWRITEBYTECODE=1 python3 $(PROJECT_ROOT)/test/script/test_adaptor_contracts.py --generate-contracts $(dir $@)
 	@touch $@
@@ -126,7 +130,8 @@ compile-platform-traits:
 HOST_MPI_TARGET := $(BINDIR)/adaptor_host_mpi_cleanup_tests
 HOST_MPI_OBJ := $(OBJDIR)/host_mpi_adaptor.o
 HOST_MPI_FLAGS := $(filter-out -DUSE_%_ADAPTOR -DCOMPILE_KERNEL%,$(CXXFLAGS)) -DUSE_MPI_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
-$(HOST_MPI_OBJ): $(PROJECT_ROOT)/flagcx/adaptor/ccl/mpi_adaptor.cc $(PROJECT_ROOT)/flagcx/adaptor/include/mpi_adaptor.h
+$(HOST_MPI_OBJ): $(PROJECT_ROOT)/flagcx/adaptor/ccl/mpi_adaptor.cc $(PROJECT_ROOT)/flagcx/adaptor/include/mpi_adaptor.h \
+    $(HOST_STAGING_HEADERS)
 	@mkdir -p $(dir $@)
 	@$(CXX) $(HOST_MPI_FLAGS) $(FLAGCX_INCLUDES) $(MPI_INCLUDE) -c $< -o $@
 

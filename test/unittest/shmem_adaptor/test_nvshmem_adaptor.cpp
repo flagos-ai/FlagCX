@@ -2,7 +2,7 @@
  * Copyright (c) 2026 BAAI. All rights reserved.
  *
  * Unit tests for NVSHMEM CommTraits and host-side adaptor.
- * Build: make USE_NVIDIA=1 USE_SHMEM=1 SHMEM_HOME=/path/to/nvshmem
+ * Build: make USE_NVIDIA=1 DEVICE_API_BACKEND=shmem SHMEM_HOME=/path/to/nvshmem
  * Run:   nvshmrun -np 2 build/bin/test_nvshmem_adaptor
  *
  * Kernels are compiled separately in

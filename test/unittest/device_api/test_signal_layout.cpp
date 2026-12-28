@@ -13,10 +13,15 @@ int main() {
                                       kFlagcxTestPayloadGroups,
                                       kFlagcxTestUnifiedCtas);
   };
-  // Completion storage stays unchanged; payload storage has six shared groups.
-  static_assert(kFlagcxTestUnifiedCtas == 4 &&
-                    kFlagcxTestUnifiedCompletionCount == 72,
-                "keep independent completion slots");
+  static_assert(kFlagcxTestUnifiedCtas == 4 && kFlagcxTestUnifiedSlots == 18,
+                "four blocks with 18 logical completion slots each");
+#ifdef FLAGCX_ACLSHMEM_LINE_WORDS
+  static_assert(kFlagcxTestUnifiedCompletionCount == 128,
+                "align Ascend counter and shadow partitions");
+#else
+  static_assert(kFlagcxTestUnifiedCompletionCount == 72,
+                "preserve the compact completion layout");
+#endif
   const size_t oneGiB = size_t(1) << 30;
   assert(2 * kFlagcxTestPayloadGroups * unifiedPayloadBytes(oneGiB) ==
          12 * oneGiB);
@@ -102,7 +107,20 @@ int main() {
         for (int combo = 0; combo < 18; ++combo)
           assert(owners.emplace(b % contexts, unifiedCompletionId(b, combo))
                      .second);
-      std::vector<int> signal(contexts * kFlagcxTestUnifiedCompletionCount, 0);
+      std::vector<int> signal(contexts * kFlagcxTestUnifiedCompletionCount, -1);
+#ifdef FLAGCX_ACLSHMEM_LINE_WORDS
+      std::vector<int> lineOwner(signal.size() / FLAGCX_ACLSHMEM_LINE_WORDS,
+                                 -1);
+      for (int b : order) {
+        const int base = (b % contexts) * kFlagcxTestUnifiedCompletionCount;
+        for (int slot = 0; slot < kFlagcxTestUnifiedSlots; ++slot) {
+          const int id = base + unifiedCompletionId(b, slot);
+          int &owner = lineOwner.at(id / FLAGCX_ACLSHMEM_LINE_WORDS);
+          assert(owner == -1 || owner == b);
+          owner = b;
+        }
+      }
+#endif
       for (int round = 0; round < 100; ++round)
         for (int b : order)
           for (int combo = 0; combo < 18; ++combo) {
@@ -116,6 +134,10 @@ int main() {
         for (int combo = 0; combo < 18; ++combo)
           assert(signal[(b % contexts) * kFlagcxTestUnifiedCompletionCount +
                         unifiedCompletionId(b, combo)] == 3);
+      for (int ctx = 0; ctx < contexts; ++ctx)
+        for (int id = 0; id < kFlagcxTestUnifiedCompletionCount; ++id)
+          if (!owners.count({ctx, id}))
+            assert(signal[ctx * kFlagcxTestUnifiedCompletionCount + id] == -1);
     } while (std::next_permutation(order.begin(), order.end()));
   }
   std::printf("signal ownership/payload capacity: PASS "

@@ -1,4 +1,29 @@
+## Unreleased
+
+- **P2P vectored reads** — `flagcxP2pEngineReadVector` now borrows its vector arguments by const reference. Existing binaries keep the original by-value entry point. Rebuild consumers with the matching library to avoid copies, and update explicitly typed function pointers to use the new signature.
+
+- **P2P deployment** — Builds now use the shared engine (control protocol v5) by default. Upgrade both peers together. Shared peers must support embedded MR IDs and, for IBRC, exchange port and QP geometry during connection setup. For v3 peers, rebuild the library and tests with `USE_SHARED_P2P_ENGINE=0` on both sides and reconnect. Changing `FLAGCX_P2P_TRANSPORT` selects a transport within the compiled engine. It cannot switch protocol versions.
+
+- **P2P transfer validation** — Both engines now write the `WriteVector` transfer ID after reading all input vectors, so an overlapping output cannot silently skip a write. Same-process Shared transfers validate the full Embedded or Cached descriptor before copying a shorter requested range.
+
+- **Shared P2P configuration** — The shared engine ignores the Legacy settings `FLAGCX_P2P_SHARD_COUNT`, `FLAGCX_P2P_CQ_DEPTH`, `FLAGCX_P2P_BATCH_POLL_SIZE`, `FLAGCX_P2P_MAX_SGE`, `FLAGCX_P2P_MAX_INLINE`, `FLAGCX_P2P_NOTIF_MAX_PEERS` and `FLAGCX_P2P_DEST_DEV_AFFINITY`. They no longer appear in the shared configuration log.
+
+- **Shared P2P lifecycle** — Independent engines retain their own registrations and in-flight buffers during teardown. Shared engine and connection drain cover locally initiated transfers only. Before freeing registered memory, stop and complete accesses at every initiator. Legacy builds return `flagcxNotSupported` for these two new calls.
+
 ## Release History
+
+- **Unreleased — Device API build options**
+
+  - `USE_SHMEM`, `PPU_VENDOR_DEVICE_API` and `ENFLAME_DEVICE_API` remain available with deprecation warnings. Migrate to [`DEVICE_API_BACKEND`](getting_started.md) before these options are removed.
+
+- **Unreleased — Device IR ABI v2 (breaking change)**
+
+  - Check `FLAGCX_DEVICE_IR_ABI_VERSION` in `flagcx_device_enums.h` when targeting multiple versions. The earlier six-argument draft also reported v2. Callers using that draft must switch to the seven-argument entry points and rebuild with matching bitcode.
+  - Only INTRA supports split barriers. In Scalar IR, replace `flagcxInterBarrierArriveS` / `flagcxInterBarrierWaitS` with `flagcxInterBarrierSyncS` and `flagcxWorldBarrierArriveS` / `flagcxWorldBarrierWaitS` with `flagcxWorldBarrierSyncS`.
+  - Unified IR uses seven arguments for all three barrier operations. Pass `FLAGCX_TEAM_INTRA` as the second argument to `flagcxDevBarrierArrive` and `flagcxDevBarrierWait`. Use `flagcxDevBarrierSync` for INTER and WORLD.
+  - NCCL, ECCL and PCCL Window views now preserve the buffer address, displacement and byte length. Default Window views also carry their requested byte length. Rebuild the host library, device bitcode, kernels and callers together for all four backends.
+  - Combine adjacent Release and Acquire calls into an AcqRel sync with the same Net fence. If peers depend on work between the calls, use an explicit notification protocol first. See the [barrier migration guide](../test/unittest/device_api/README.md#barrier-contract-and-migration).
+
 - **[2026/06]** Released [v0.13](https://github.com/flagos-ai/FlagCX/releases/tag/v0.13.0):
 
   - Extends the Device API with symmetric memory, multicast, IR bindings, and an intra-node P2P transport based on the window API.

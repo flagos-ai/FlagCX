@@ -7,6 +7,23 @@
 #include <cstdlib>
 #include <mpi.h>
 
+#if defined(USE_METAX_ADAPTOR)
+#include <mcr/mc_runtime.h>
+
+inline void flagcxCheckMacaPutLaunch(int rank, const char *name, size_t bytes,
+                                     int variant) {
+  const mcError_t status = mcGetLastError();
+  if (status == mcSuccess)
+    return;
+  std::fprintf(stderr,
+               "[rank %d] %s launch failed: bytes=%zu variant=%d mcError=%d\n",
+               rank, name, bytes, variant, int(status));
+  // Other ranks may already be waiting in the kernel for this rank's signal.
+  MPI_Abort(MPI_COMM_WORLD, int(status));
+  std::_Exit(EXIT_FAILURE);
+}
+#endif
+
 static constexpr int flagcxTestLegacyCtas() {
 #if defined(USE_ASCEND_ADAPTOR)
   return 1;
@@ -58,10 +75,16 @@ static FlagcxSignalTestOptions flagcxSignalTestOptions(MPI_Comm group) {
   return {(int)values[0], (int)values[1], (unsigned)values[2]};
 }
 
-static void flagcxSignalTestCheckContexts(int actual, MPI_Comm group) {
+static void flagcxSignalTestCheckContexts(int actual, MPI_Comm group,
+                                          int requested = 0) {
   int low = 0, high = 0;
   MPI_Allreduce(&actual, &low, 1, MPI_INT, MPI_MIN, group);
   MPI_Allreduce(&actual, &high, 1, MPI_INT, MPI_MAX, group);
+  if (requested && low != requested) {
+    std::fprintf(stderr, "Expected %d contexts, received %d to %d\n", requested,
+                 low, high);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
   if (low <= 0 || low != high) {
     std::fprintf(stderr,
                  "Signal tests need positive, matching context counts; "

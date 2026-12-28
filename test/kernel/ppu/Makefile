@@ -19,9 +19,9 @@ all: $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
 
 # 每个成功产物保存自己的配置，避免失败后将旧对象误记为新配置。
 PPU_KERNEL_OBJECTS := $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o $(OBJDIR)/gdr_visibility.o
-PPU_KERNEL_CONFIG = $(PPU_VENDOR_DEVICE_API) $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) \
+PPU_KERNEL_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) \
     $(ALL_INCLUDES) $(ADAPTOR_DEFINE)
-PPU_TRAITS_CONFIG = $(PPU_VENDOR_DEVICE_API) $(DEVICE_COMPILER) -x hg -std=c++17 \
+PPU_TRAITS_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) -x hg -std=c++17 \
     $(DEVICE_COMPILER_GENCODE) $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) \
     -L$(DEVICE_LIB) $(DEVICE_LINK)
 ppu_config_quote = '$(subst ','"'"',$(1))'
@@ -36,7 +36,7 @@ device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 gdr_visibility.o: $(OBJDIR)/gdr_visibility.o
 
-$(OBJDIR)/device_api.o: device_api.cu $(PPU_TRAITS_HEADERS)
+$(OBJDIR)/device_api.o: device_api.cu ../include/device_coop_test.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(OBJDIR)
 	@printf '\n' > $@.config
 	@$(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) -o $@ $< $(ALL_INCLUDES) \
@@ -59,14 +59,36 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 		$(ADAPTOR_DEFINE)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
 
-$(BINDIR)/test_device_api_traits: device_api_traits.cu $(PPU_TRAITS_HEADERS)
+$(BINDIR)/test_device_api_traits: device_api_traits.cu ../include/device_atomic_probe.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(BINDIR)
 	@printf '\n' > $@.config
 	@$(DEVICE_COMPILER) -x hg -std=c++17 $(DEVICE_COMPILER_GENCODE) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) -L$(DEVICE_LIB) $(DEVICE_LINK)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_TRAITS_CONFIG)) > $@.config
 
+ifneq ($(filter device_api_traits_build device_api_traits_run,$(MAKECMDGOALS)),)
+ifneq ($(DEVICE_API_BACKEND),default)
+$(error PPU traits tests require DEVICE_API_BACKEND=default)
+endif
+endif
+
+.PHONY: device_api_traits_build device_api_traits_run
+device_api_traits_build: $(BINDIR)/test_device_api_traits
+device_api_traits_run: device_traits
+
 device_traits: $(BINDIR)/test_device_api_traits
+	@echo "Running PPU SDK traits with $<"
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	printf '%s\n' '#include "device_api/flagcx_device.h"' \
+	  'static_assert(sizeof(flagcxCoopTile<TEST_WIDTH>) > 0, "tile");' > "$$dir/tile.cu"; \
+	for width in 8 0 3 64; do \
+	  if $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) -DTEST_WIDTH=$$width \
+	      "$$dir/tile.cu" -o "$$dir/tile.o" > "$$dir/log" 2>&1; then \
+	    [ "$$width" = 8 ] || { echo "Unexpected success for Tile<$$width>"; exit 1; }; \
+	  elif [ "$$width" = 8 ] || ! grep -Fq 'N must be power of 2 and <= simtWidth' "$$dir/log"; then \
+	    cat "$$dir/log" >&2; exit 1; \
+	  fi; \
+	done
 	@status=0; \
 	for memory in device host; do \
 	  for bits in 32 64; do \
@@ -77,6 +99,18 @@ device_traits: $(BINDIR)/test_device_api_traits
 	done; \
 	$(BINDIR)/test_device_api_traits || status=1; \
 	exit $$status
+	@set -e; trap_code=$$(timeout -k 10s 60s $< --reject-broadcast trap); \
+	case "$$trap_code" in ''|0|*[!0-9]*) echo "Invalid HGGC trap status: $$trap_code"; exit 1;; esac; \
+	for op in broadcast reduce; do \
+	  groups="block span any external"; \
+	  if [ "$$op" = broadcast ]; then groups="mask low high $$groups"; fi; \
+	  for group in $$groups; do \
+	    code=$$(timeout -k 10s 60s $< --reject-$$op $$group); \
+	    if [ "$$code" != "$$trap_code" ]; then \
+	      echo "Expected HGGC trap $$trap_code, got $$code for $$op $$group"; exit 1; \
+	    fi; \
+	  done; \
+	done
 
 # Compatibility APIs are limited to the Torch boundary. No CUDA libraries are
 # linked into libflagcx or the native Device API kernels.
@@ -106,3 +140,6 @@ endif
 ifneq ($(PPU_TRAITS_CONFIG_CHANGED),)
 $(BINDIR)/test_device_api_traits: ppu_config_force
 endif
+
+$(OBJDIR)/device_api.o: $(PROJECT_ROOT)/flagcx/include/flagcx_kernel_core.h
+include ../include/device_kernel_dependencies.mk

@@ -20,6 +20,35 @@
 #include "device_utils.h"
 #include "flagcx.h"
 
+// Check the selected backend in each device build without imposing these
+// combinations on future backends in the public API.
+#if defined(FLAGCX_DEVICE_COMPILE) && FLAGCX_DEVICE_HAS_NET_TRANSPORT
+#include "device_api/comm_traits.h"
+namespace flagcxTestCompletion {
+using M = CompletionMechanism;
+using Actual = DeviceAPI::Net::Completion;
+#if defined(FLAGCX_COMM_TRAITS_SHMEM)
+#if defined(USE_ASCEND_ADAPTOR) || defined(USE_KUNLUNXIN_ADAPTOR)
+static_assert(Actual::remoteSignal == M::SingleWriter &&
+                  Actual::localCounter == M::SingleWriter,
+              "ACLShmem and XSHMEM require exclusive slot ownership");
+#else
+static_assert(Actual::remoteSignal == M::Vendor &&
+                  Actual::localCounter == M::Atomic,
+              "NVSHMEM and DUSHMEM use vendor signals and atomic counters");
+#endif
+#elif defined(FLAGCX_DEVICE_API_VENDOR)
+static_assert(Actual::remoteSignal == M::Vendor &&
+                  Actual::localCounter == M::Vendor,
+              "GIN owns both completion actions");
+#else
+static_assert(Actual::remoteSignal == M::Atomic &&
+                  Actual::localCounter == M::Atomic,
+              "Default uses atomic signals and counters");
+#endif
+} // namespace flagcxTestCompletion
+#endif
+
 // S21-S22 use the full 12-slot product of cooperation kind, signal variant,
 // and team. S23 uses the corresponding 18-slot product with three completion
 // variants. Keep the expected sets in test-only code so a platform cannot
@@ -226,9 +255,9 @@ void launchKernelInterBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                                int *devResults, int nIters,
                                flagcxStream_t stream);
 
-// S13: World Barrier — sync + arrive/wait split
+// S13: World Barrier — sync
 void launchKernelWorldBarrierS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
-                               flagcxStream_t stream);
+                               int *result, flagcxStream_t stream);
 
 // S14: AlltoAll (one-sided composite) — put + signal + wait + flush + world
 // barrier
@@ -273,14 +302,16 @@ void launchKernelDevPutSignalWaitIntraWorldS(
     const void FLAGCX_IR_GLOBAL_PTR *srcMemPtr, int *devResult, size_t bytes,
     flagcxStream_t stream, unsigned skew, int selectedVariant);
 
-// S16: DevBarrier — INTRA + WORLD
-void launchKernelDevBarrierIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
+// S16 launchers select all four indices (-1) or a single index (0..3).
+// DevBarrier — INTRA + WORLD
+flagcxResult_t
+launchKernelDevBarrierIntraWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  int *devResult, bool world, int selected,
+                                  flagcxStream_t stream);
 
-// S16: DevBarrierArriveWait — INTRA + WORLD
-void launchKernelDevBarrierArriveWaitIntraWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
+// S16: DevBarrierArriveWait — INTRA only
+flagcxResult_t launchKernelDevBarrierArriveWaitIntraS(
+    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult, int selected,
     flagcxStream_t stream);
 
 // S18: DevPutValue — INTRA + WORLD
@@ -328,14 +359,10 @@ void launchKernelDevPutSignalWaitInterWorldS(
     flagcxStream_t stream, unsigned skew, int selectedVariant);
 
 // S16: DevBarrier — INTER + WORLD
-void launchKernelDevBarrierInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
-
-// S16: DevBarrierArriveWait — INTER + WORLD
-void launchKernelDevBarrierArriveWaitInterWorldS(
-    const void FLAGCX_IR_GLOBAL_PTR *devCommPtr, int *devResult,
-    flagcxStream_t stream);
+flagcxResult_t
+launchKernelDevBarrierInterWorldS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
+                                  int *devResult, bool world, int selected,
+                                  flagcxStream_t stream);
 
 // S18: DevPutValue — INTER + WORLD
 void launchKernelDevPutValueInterWorldS(

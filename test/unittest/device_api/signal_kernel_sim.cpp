@@ -2,6 +2,10 @@
 // Host protocol simulation of the actual test kernels extracted by
 // check_signal_kernels.py. This does not emulate GPU memory ordering or NICs.
 #include "device_signal_test_layout.h"
+
+// Load the layout before device_utils.h defines FLAGCX_DEVICE_INLINE_FUNC.
+// The simulator supplies its own host-side flagcxTestSignalDelay below.
+#include "device_api/atomic_traits.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -16,22 +20,18 @@ constexpr int ranks = 8, ctas = 4, words = 8;
 constexpr int slots = 1024, rowWords = 72 * words;
 thread_local int simRank, simCta;
 const char *stage = "legacy";
+#undef FLAGCX_BLOCK_IDX_X
+#undef FLAGCX_GRID_DIM_X
 #define FLAGCX_BLOCK_IDX_X simCta
-#define FLAGCX_THREAD_IDX_X 0
-#define FLAGCX_BLOCK_DIM_X 1
 #define FLAGCX_GRID_DIM_X ctas
-#define FLAGCX_IR_GLOBAL_PTR
 struct flagcxCoopThread {};
 struct flagcxCoopBlock {
   void sync() {}
 };
 struct flagcxTeamTagWorld {};
 struct flagcxTeamTagIntra {};
-using flagcxDevSignal_t = unsigned;
-using flagcxDevCounter_t = unsigned;
 using flagcxDataType_t = int;
 constexpr int flagcxFloat = 0;
-constexpr int flagcxDeviceMemoryOrderRelaxed = 0;
 struct flagcxDevNet_None {};
 struct flagcxDevNet_SignalInc {
   unsigned signal;
@@ -337,17 +337,23 @@ void runIrTests(flagcxDevComm &dc, flagcxDevMem send, flagcxDevMem recv) {
   prepare();
   stage = "kernelNetWaitSignalFlushS";
   std::memset(results, 0, sizeof(results));
-  run([&] { kernelNetWaitSignalFlushS(comm, results[simRank], 1000); });
-  for (auto &r : results)
+  // Start the last CTA after CTA 0 completes on the same rank. All ranks
+  // can still enter CTA 0's world barrier without waiting for the last CTA.
+  Channel stagger[ranks];
+  run([&] {
+    if (simCta == ctas - 1)
+      stagger[simRank].sync(2);
+    kernelNetWaitSignalFlushS(comm, results[simRank], 0);
+    if (simCta == 0)
+      stagger[simRank].sync(2);
+  });
+  for (auto &r : results) {
     for (int b = 0; b < ctas; ++b)
       assert(r[kFlagcxTestWaitResultWords * b] == 0 &&
              r[kFlagcxTestWaitResultWords * b + 1] == 6 &&
              r[kFlagcxTestWaitResultWords * b + 2] == 1);
-  bool observed = false;
-  for (auto &r : results)
-    for (int b = 0; b < ctas; ++b)
-      observed |= r[kFlagcxTestWaitResultWords * b + 3] != 0;
-  assert(observed);
+    assert(r[kFlagcxTestWaitResultWords * (ctas - 1) + 3] != 0);
+  }
   prepare();
   stage = "kernelNetOneSidedAlltoAllS";
   run([&] { kernelNetOneSidedAlltoAllS(comm, src, dst, words, 100); });
@@ -491,7 +497,8 @@ void runIrTests(flagcxDevComm &dc, flagcxDevMem send, flagcxDevMem recv) {
                                                          : 3;
                       assert(signals[r][ctx][id] == expected);
                       if (test == 23)
-                        assert(counters[r][ctx][id] == 1);
+                        assert(counters[r][ctx][id] ==
+                               (klx ? 1 : expectedS23Count));
                     }
                   }
                   for (int i = 0; i < rowWords; ++i) {

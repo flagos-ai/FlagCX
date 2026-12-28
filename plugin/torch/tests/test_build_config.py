@@ -26,6 +26,29 @@ BACKEND_ENV_VARS = {
 
 
 class TorchBackendConfigTest(unittest.TestCase):
+    def test_torch_version_floor_and_compiler_standard(self):
+        with self.assertRaisesRegex(RuntimeError, "PyTorch >= 2.9"):
+            build_config.torch_cxx_standard("2.8.1+vendor")
+        self.assertEqual(build_config.torch_cxx_standard("2.9.0+cu130"), "-std=c++17")
+        self.assertEqual(build_config.torch_cxx_standard("2.13.0.post1+musa20261110"), "-std=c++20")
+
+    def test_torch_build_and_runtime_requirements(self):
+        try:
+            import tomllib
+        except ImportError:
+            from pip._vendor import tomli as tomllib
+        from packaging.requirements import Requirement
+
+        project = tomllib.loads((PLUGIN_DIR.parents[1] / "pyproject.toml").read_text())
+        for section, key in (("build-system", "requires"), ("project", "dependencies")):
+            with self.subTest(section=section):
+                requirements = [Requirement(item) for item in project[section][key]]
+                deps = {req.name: req.specifier for req in requirements}
+                self.assertIn("packaging", deps)
+                self.assertNotIn("2.8.1", deps["torch"])
+                self.assertIn("2.9.0+cu129", deps["torch"])
+                self.assertIn("2.13.0.post1+musa20261110", deps["torch"])
+
     def clean_environment(self, **values):
         environment = {
             key: value
@@ -51,7 +74,7 @@ class TorchBackendConfigTest(unittest.TestCase):
 
     def test_flagos_support_matrix(self):
         with self.clean_environment(FLAGCX_TORCH_BACKEND="flagos"):
-            for adaptor in ("ascend", "enflame", "tsm"):
+            for adaptor in build_config.VALID_ADAPTORS:
                 backend = build_config.resolve_torch_backend(adaptor)
                 self.assertEqual(backend.name, "flagos")
                 self.assertEqual(backend.python_package, "torch_fl")
@@ -61,8 +84,8 @@ class TorchBackendConfigTest(unittest.TestCase):
                     ("-DFLAGCX_TORCH_BACKEND_FLAGOS",),
                 )
 
-            with self.assertRaisesRegex(RuntimeError, "supports only"):
-                build_config.resolve_torch_backend("nvidia")
+            with self.assertRaisesRegex(RuntimeError, "Unknown"):
+                build_config.resolve_torch_backend("unknown-device")
 
     def test_invalid_backend_is_rejected(self):
         with self.clean_environment(FLAGCX_TORCH_BACKEND="torch_gcu"):
@@ -149,30 +172,10 @@ class TorchBackendConfigTest(unittest.TestCase):
                     build_config.ADAPTOR_MAP["tsm"], tsm_backend
                 )
 
-        self.assertEqual(
-            ascend,
-            (
-                ["/opt/ascend/include", str(include_dir)],
-                ["/opt/ascend/lib64", str(library_dir)],
-                ["ascendcl", "flagos"],
-            ),
-        )
-        self.assertEqual(
-            enflame,
-            (
-                ["/opt/tops/include", str(include_dir)],
-                ["/opt/tops/lib", str(library_dir)],
-                ["topsrt", "flagos"],
-            ),
-        )
-        self.assertEqual(
-            tsm,
-            (
-                ["/usr/local/kuiper/include", str(include_dir)],
-                ["/usr/local/kuiper/lib", str(library_dir)],
-                ["hpgr", "flagos"],
-            ),
-        )
+        expected = ([str(include_dir)], [str(library_dir)], ["flagos"])
+        self.assertEqual(ascend, expected)
+        self.assertEqual(enflame, expected)
+        self.assertEqual(tsm, expected)
         self.assertNotIn("torch_npu", sys.modules)
         self.assertNotIn("torch_gcu", sys.modules)
         self.assertNotIn("torch_txda", sys.modules)

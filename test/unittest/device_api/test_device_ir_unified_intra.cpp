@@ -5,7 +5,7 @@
  * Tests one-sided operations with intra-node communication.
  *
  * Tests S16–S25 (INTRA + WORLD teams across cooperative variants):
- *   S16: DevBarrier — INTRA + WORLD (merged)
+ *   S16: DevBarrier — INTRA + WORLD
  *   S17: DevTeamResolution — INTRA + WORLD
  *   S18: DevPut — INTRA + WORLD
  *   S19: DevGet — INTRA + WORLD
@@ -14,7 +14,7 @@
  *   S22: DevPut_RSig — INTRA + WORLD
  *   S23: DevPutCounter — INTRA + WORLD
  *   S24: DevPutValue_RSig — INTRA + WORLD
- *   S25: DevSignalShadowFlush — INTRA + WORLD
+ *   S25: SignalShadowWithFlush — INTRA + WORLD
  *
  * Requirements:
  *   - Single-node with 2+ GPUs (P2P path)
@@ -25,13 +25,17 @@
  ************************************************************************/
 
 #include "check.h"
-#include "device_api_report.h"
+#include "device_api_barrier.h"
 #include "device_api_test_buffer.h"
 #include "device_api_test_session.hpp"
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+#include "flush_completion.hpp"
+#endif
 #include "device_ir.h"
 #include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "global_comm.h"
 #include "tools.h"
 
 #include <algorithm>
@@ -42,10 +46,12 @@
 #include <cstring>
 #include <iostream>
 #include <unistd.h>
+#include <vector>
 
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-extern "C" void flagcxDushmemSyncDeviceState();
-extern "C" void flagcxDushmemFinalizeDeviceState();
+#ifdef USE_KUNLUNXIN_ADAPTOR
+flagcxResult_t launchXshmemFlushDelivery(const void *dc, const void *dst,
+                                         const void *src, int *result,
+                                         bool unified, flagcxStream_t stream);
 #endif
 
 constexpr int kUnifiedIrSignalComboCount = 12;
@@ -99,21 +105,20 @@ static int runDeviceApiTest(int argc, char *argv[],
   auto &stream = resources.stream;
   resources.check(devHandle->streamCreate(&stream));
 
-  // Create DevComm with signal/counter/barrier slots
-  // Per CTA: 12 signal variants; S23 uses 18 signal/counter slots.
+  // The IPC smoke build skips all cross-rank cases, including S16 and S20-S25.
   flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+#ifndef FLAGCX_TEST_NO_CROSS_RANK_COMM
   reqs.barrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interContextCount = signalOptions.contexts;
   reqs.interSignalCount = kFlagcxTestUnifiedCompletionCount;
   reqs.interCounterCount = kFlagcxTestUnifiedCompletionCount;
+#endif
 
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemSyncDeviceState();
-#endif
+  resources.initDeviceState();
 
   // Six payload groups (coop x team), partitioned across CTAs. Completion
   // slots stay independent; variants reuse payload only after host validation.
@@ -199,7 +204,12 @@ static int runDeviceApiTest(int argc, char *argv[],
                                           sizeof(int), flagcxMemcpyDeviceToHost,
                                           stream));
   resources.check(devHandle->streamSynchronize(stream));
+#if defined(USE_ASCEND_ADAPTOR) && defined(FLAGCX_TEST_ALLOCATOR_SHMEM)
+  flagcxSignalTestCheckContexts(actualContexts, splitComm,
+                                signalOptions.contexts);
+#else
   flagcxSignalTestCheckContexts(actualContexts, splitComm);
+#endif
 #endif
 
   // Host scratch mirrors the already combination-scaled device buffers.
@@ -245,6 +255,19 @@ static int runDeviceApiTest(int argc, char *argv[],
   int zeroResults[kFlagcxTestUnifiedCtas] = {};
 #endif
 
+  // S16: DevBarrier runs independently of the payload sweep.
+  MPI_Barrier(MPI_COMM_WORLD);
+#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
+  RPRINTF("S16 DevBarrier(INTRA+WORLD): SKIP (peer path not operable)\n");
+  DeviceApiReporter("test_device_ir_unified_intra", proc)
+      .report("S16", 0, "SKIP", 0, "no_peer");
+#else
+  allPass &= flagcxTestIntraBarriers(resources, devCommPtr, proc, totalProcs,
+                                     signalOptions.repeats, gradedCases,
+                                     launchKernelDevBarrierIntraWorldS,
+                                     launchKernelDevBarrierArriveWaitIntraS);
+#endif
+
   DeviceApiRepeatedReporter reporter("test_device_ir_unified_intra", proc,
                                      signalOptions.repeats);
 
@@ -258,76 +281,6 @@ static int runDeviceApiTest(int argc, char *argv[],
                bytes, count);
 
       MPI_Barrier(MPI_COMM_WORLD);
-
-      // S16: DevBarrier — 3 coop kinds × 2 teams × 2 forms = 12 cases
-#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
-      // No operable peer store/poll path on this backend: scalar stores into
-      // IPC-imported peer GM fault-freeze the AI core even with
-      // ENABLE_PEER_ACCESS (measured; see ascend.sh).  At world size 1 the
-      // barrier's arrive/wait peer loop iterates over zero peers, so a PASS
-      // here would certify nothing cross-rank - report SKIP instead.
-      RPRINTF("S16 DevBarrier(INTRA+WORLD): SKIP (peer path not operable)\n");
-      reporter.report("S16", size, "SKIP");
-      MPI_Barrier(MPI_COMM_WORLD);
-#else
-      const char *skipS16 = std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16");
-      if (skipS16 != nullptr && skipS16[0] != '\0' && skipS16[0] != '0') {
-        reporter.report("S16", size, "SKIP");
-        if (proc == 0) {
-          const char *reason =
-              std::getenv("FLAGCX_CI_UNIFIED_IR_SKIP_S16_REASON");
-          printf("S16 DevBarrier(INTRA+WORLD): SKIP (CI ignore_test: %s)\n",
-                 reason != nullptr ? reason : "temporarily blacklisted");
-          fflush(stdout);
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
-      } else {
-        int hostResults[4];
-        bool s16Pass = true;
-
-        // Sub-block A: BarrierSync
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierIntraWorldS(devCommPtr, devResults, stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        // Sub-block B: BarrierArrive + BarrierWait (split)
-        resources.check(devHandle->deviceMemset(
-            devResults, 0, FLAGCX_DEVICE_CTA_COUNT * sizeof(int),
-            flagcxMemDevice, stream));
-        launchKernelDevBarrierArriveWaitIntraWorldS(devCommPtr, devResults,
-                                                    stream);
-        resources.check(devHandle->streamSynchronize(stream));
-        resources.check(
-            devHandle->deviceMemcpy(hostResults, devResults, 4 * sizeof(int),
-                                    flagcxMemcpyDeviceToHost, stream));
-        resources.check(devHandle->streamSynchronize(stream));
-        for (int i = 0; i < 4; i++) {
-          if (hostResults[i] != 1) {
-            s16Pass = false;
-            break;
-          }
-        }
-
-        RPRINTF("S16 DevBarrier(INTRA+WORLD): %s\n", s16Pass ? "PASS" : "FAIL");
-        reporter.report("S16", size, s16Pass ? "PASS" : "FAIL");
-        gradedCases++;
-        allPass &= s16Pass;
-        MPI_Barrier(MPI_COMM_WORLD);
-      }
-#endif
 
       // S17: DevTeamResolution — INTRA + WORLD (6 combinations)
 #ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
@@ -351,8 +304,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             sendBuff, &myTag, sizeof(float), flagcxMemcpyHostToDevice, stream));
         resources.check(devHandle->deviceMemset(recvBuff, 0, s17Size,
                                                 flagcxMemDevice, stream));
-        resources.check(devHandle->deviceMemset(devResults, 0, sizeof(int),
-                                                flagcxMemDevice, stream));
+        resources.check(devHandle->deviceMemset(
+            devResults, 0, kFlagcxTestTeamResults * sizeof(int),
+            flagcxMemDevice, stream));
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 
@@ -361,9 +315,9 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 
-        int hostRes = 0;
+        int hostRes[kFlagcxTestTeamResults] = {};
         resources.check(
-            devHandle->deviceMemcpy(&hostRes, devResults, sizeof(int),
+            devHandle->deviceMemcpy(hostRes, devResults, sizeof(hostRes),
                                     flagcxMemcpyDeviceToHost, stream));
         resources.check(devHandle->streamSynchronize(stream));
 
@@ -372,7 +326,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             s17Recv, recvBuff, s17Size, flagcxMemcpyDeviceToHost, stream));
         resources.check(devHandle->streamSynchronize(stream));
 
-        bool s17Pass = (hostRes == 1);
+        bool s17Pass = true;
+        for (int result : hostRes)
+          s17Pass &= result == 1;
         int prevIntra = (intraRank + intraSize - 1) % intraSize;
         int prevWorld = (proc + totalProcs - 1) % totalProcs;
 
@@ -679,7 +635,7 @@ static int runDeviceApiTest(int argc, char *argv[],
       RPRINTF("S24 DevPutValue_RSig(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S24", size, "SKIP");
-      RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): SKIP (no RMW "
+      RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): SKIP (no RMW "
               "completion atomic on this device)\n");
       reporter.report("S25", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
@@ -755,6 +711,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             launchKernelDevPutCounterIntraWorldS(
                 devCommPtr, recvMemPtr, sendMemPtr, devResults, bytes, stream,
                 signalOptions.skew, variant);
+#if defined(USE_METAX_ADAPTOR)
+          flagcxCheckMacaPutLaunch(proc, names[scenario - 21], bytes, variant);
+#endif
           resources.check(devHandle->streamSynchronize(stream));
           MPI_Barrier(MPI_COMM_WORLD);
 
@@ -820,6 +779,9 @@ static int runDeviceApiTest(int argc, char *argv[],
         launchKernelDevPutValueRSigIntraWorldS(devCommPtr, recvMemPtr,
                                                devResults, bytes, stream,
                                                signalOptions.skew);
+#if defined(USE_METAX_ADAPTOR)
+        flagcxCheckMacaPutLaunch(proc, "DevPutValue_RSig", bytes, -1);
+#endif
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 
@@ -891,7 +853,7 @@ static int runDeviceApiTest(int argc, char *argv[],
         resources.check(devHandle->streamSynchronize(stream));
 
         bool s25Pass = flagcxUnifiedSignalResults(hostRes);
-        RPRINTF("S25 DevSignalShadowFlush(INTRA+WORLD): %s\n",
+        RPRINTF("S25 SignalShadowWithFlush(INTRA+WORLD): %s\n",
                 s25Pass ? "PASS" : "FAIL");
         reporter.report("S25", size, s25Pass ? "PASS" : "FAIL");
         gradedCases++;
@@ -900,6 +862,80 @@ static int runDeviceApiTest(int argc, char *argv[],
       }
 #endif
 
+#if defined(USE_PPU_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_DEFAULT)
+      // Stay on this suite's existing IPC route. A delivered payload is
+      // useful coverage, but cannot distinguish a fence from a no-op.
+      {
+        const char *status =
+            totalProcs < 2
+                ? "SKIP"
+                : checkFlushCompletion(
+                      resources, proc, totalProcs, intraSize, sizeof(uint32_t),
+                      unsigned(size) + unsigned(iteration), devResults,
+                      [&](int peer, bool) {
+                        launchPpuIpcFlushDelivery(devCommPtr, recvMemPtr,
+                                                  sendMemPtr, peer, devResults,
+                                                  stream);
+                      },
+                      true);
+        RPRINTF(
+            "S26 DevFlushCompletion: %s (IPC, no NET completion sequence)\n",
+            status);
+        reporter.report("S26", size, status);
+        allPass &= std::strcmp(status, "FAIL") != 0;
+      }
+#endif
+#ifdef USE_KUNLUNXIN_ADAPTOR
+      // Observe delivery separately from the host model's completion proof.
+      for (int unified = 0; unified < 2; ++unified) {
+        const char *name =
+            unified ? "S26 DevFlushCompletion" : "K16 NetFlushCompletion";
+        const int previous = (proc + totalProcs - 1) % totalProcs;
+        const int base = 1 + (iteration * 2 + unified) * totalProcs;
+        float value = float(base + proc), received = 0;
+        int posted = 0;
+        resources.check(devHandle->deviceMemcpy(
+            sendBuff, &value, sizeof(value), flagcxMemcpyHostToDevice, stream));
+        resources.check(devHandle->deviceMemset(recvBuff, 0, sizeof(received),
+                                                flagcxMemDevice, stream));
+        resources.check(devHandle->deviceMemset(devResults, 0, sizeof(posted),
+                                                flagcxMemDevice, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        MPI_Barrier(splitComm);
+        resources.check(launchXshmemFlushDelivery(
+            devCommPtr, recvMemPtr, sendMemPtr, devResults, unified, stream));
+        resources.check(
+            devHandle->deviceMemcpy(&posted, devResults, sizeof(posted),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        MPI_Barrier(splitComm);
+        resources.check(
+            devHandle->deviceMemcpy(&received, recvBuff, sizeof(received),
+                                    flagcxMemcpyDeviceToHost, stream));
+        resources.check(devHandle->streamSynchronize(stream));
+        // Only the receiver of an unrepresentable transfer may omit its
+        // data check. Still fail the group if any other transfer is lost.
+        std::vector<int> sent(totalProcs);
+        MPI_Allgather(&posted, 1, MPI_INT, sent.data(), 1, MPI_INT, splitComm);
+        int local = sent[previous] == -1 ? 0
+                    : sent[previous] == 1 && received == float(base + previous)
+                        ? 1
+                        : -1;
+        int delivery = -1;
+        MPI_Allreduce(&local, &delivery, 1, MPI_INT, MPI_MIN, splitComm);
+        const bool ok = delivery >= 0, skip = delivery == 0;
+        const char *independent = ok ? "SKIP" : "FAIL";
+        RPRINTF("%s XSHMEM NBI delivery=%s, independent=%s (%s)\n", name,
+                !ok    ? "FAIL"
+                : skip ? "SKIP"
+                       : "PASS",
+                independent,
+                skip ? "symmetric offset exceeds 31 bits"
+                     : "no peer read or completion sequence");
+        reporter.report(unified ? "S26" : "K16", size, independent);
+        allPass &= ok;
+      }
+#endif
       if (proc == 0)
         printf("\n");
     }
@@ -912,9 +948,6 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // One checked cleanup path serves successful and failed runs.
   resources.check(resources.finish());
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemFinalizeDeviceState();
-#endif
   if (proc == 0) {
     if (gradedCases == 0)
       // Every case in this build is capability-gated SKIP.  Reporting an

@@ -3,23 +3,24 @@
  *
  * API correctness test for FlagCX inter-node Device API (Net path).
  *
- * Aligned 1:1 with device_ir_inter S1–S15:
+ * Legacy cases align with device_ir_inter S1–S15.
  *   K1:  DevNetGetFromComm
  *   K2:  Signal/Counter Reset (resetSignal, resetCounter, readSignal, shadow)
  *   K3:  Put + SigInc (putSignalInc)
  *   K4:  Put + SigAdd (putSignalAddDecoupled)
  *   K4b: Multi-context Put + standalone release
  *   K5:  Put + SigInc + CtrInc (CounterPipeline)
- *   K6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   K6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   K7:  PutValue
  *   K8:  Get
  *   K9:  Signal (SigInc + SigAdd, standalone)
  *   K10: Shadow (Ascend — FollowShadow + MeetShadow)
- *   K11: WaitSignal + Flush (standalone)
+ *   K11: WaitSignal + Flush (composite)
  *   K12: Inter Barrier
  *   K13: World Barrier
  *   K14: AlltoAll (one-sided composite)
  *   K15: AlltoAll (two-sided, commented)
+ *   K16: NetFlushCompletion (Proxy or SHMEM)
  *
  * Requirements:
  *   - Multi-node, OR single-node with FLAGCX_P2P_DISABLE=1
@@ -32,7 +33,7 @@
  *   -R 2          flagcxMemAlloc + CommWindowRegister
  *
  * Signal/counter slot assignments:
- *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(FlushDecouple),
+ *   slot 0: K3(SignalInc), K5(CounterPipeline), K6(PutFlushSignalComposite),
  *K14(OneSided) slot 1: K7(PutValue), K9(Signal) slot 2: K4b(MultiContext),
  *K10(Shadow) counter 0: K5(CounterInc)
  *
@@ -41,26 +42,25 @@
 
 #include "check.h"
 #include "device_api.h"
+#include "device_api/flagcx_device_internal.h"
+#include "device_api_inter_topology.h"
 #include "device_api_report.h"
 #include "device_api_test_session.hpp"
 #include "device_api_window.h"
 #include "device_signal_test.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "flush_completion.hpp"
 #include "global_comm.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unistd.h>
 
 #define DATATYPE flagcxFloat
-
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-extern "C" void flagcxDushmemSyncDeviceState();
-extern "C" void flagcxDushmemFinalizeDeviceState();
-#endif
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -168,7 +168,21 @@ static int runDeviceApiTest(int argc, char *argv[],
   int nGpu;
   resources.check(devHandle->getDeviceCount(&nGpu));
   resources.check(nGpu > 0 ? flagcxSuccess : flagcxInvalidArgument);
-  resources.check(devHandle->setDevice(worldRank % nGpu));
+  int interleaved = 0;
+  if (worldRank == 0) {
+    const char *value = std::getenv("FLAGCX_TEST_INTERLEAVED_RANKS");
+    interleaved = value && std::strcmp(value, "1") == 0;
+  }
+  MPI_Bcast(&interleaved, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  int deviceRank = worldRank;
+  if (interleaved) {
+    MPI_Comm local;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, worldRank,
+                        MPI_INFO_NULL, &local);
+    MPI_Comm_rank(local, &deviceRank);
+    MPI_Comm_free(&local);
+  }
+  resources.check(devHandle->setDevice(deviceRank % nGpu));
 
   flagcxResult_t uniqueStatus = flagcxSuccess;
   if (proc == 0)
@@ -179,16 +193,33 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
 
-  int intraSize = comm->localRanks;
-  int nNodes = 0;
-  if (intraSize > 0 && totalProcs % intraSize == 0)
-    nNodes = totalProcs / intraSize;
-  if (nNodes < 2) {
-    if (proc == 0) {
-      printf("ERROR: inter test requires at least two logical nodes; "
-             "totalRanks=%d intraSize=%d\n",
-             totalProcs, intraSize);
-    }
+  // The positive INTER fixture requires contiguous nodes. Test rejection
+  // directly here, before that fixture can mask a production regression.
+  if (interleaved) {
+    resources.check(comm->hasNonContiguousRanks ? flagcxSuccess
+                                                : flagcxInvalidUsage);
+    resources.check(
+        flagcxMemAlloc(&resources.sendBuff, 64, resources.memAllocator));
+    auto checkRejected = [&](flagcxResult_t result) {
+      resources.check(result == flagcxNotSupported && !resources.devComm &&
+                              !resources.sendMem
+                          ? flagcxSuccess
+                          : flagcxInternalError);
+    };
+    checkRejected(flagcxDevMemCreate(comm, resources.sendBuff, 64, nullptr,
+                                     &resources.sendMem));
+    checkRejected(flagcxIpcWindowRegisterAndDevMemCreate(
+        comm, resources.sendBuff, 64, &resources.sendMem));
+    flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    checkRejected((flagcxDevCommCreate)(comm, &reqs, &resources.devComm));
+    checkRejected(flagcxDevCommCreateSized(comm, &reqs, sizeof(reqs),
+                                           &resources.devComm));
+    printResult("Interleaved rank rejection", true, proc);
+    return 0;
+  }
+
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank)) {
     return 1;
   }
 
@@ -228,9 +259,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interCounterCount = FLAGCX_DEVICE_CTA_COUNT;
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemSyncDeviceState();
-#endif
+  resources.initDeviceState();
 
 #ifdef FLAGCX_TEST_ALLOCATOR_SHMEM
   resources.memAllocator = flagcxMemSHMEM;
@@ -253,6 +282,12 @@ static int runDeviceApiTest(int argc, char *argv[],
       flagcxDevMemCreate(comm, sendBuff, maxBytes, sendWin, &sendMem));
   resources.check(
       flagcxDevMemCreate(comm, recvBuff, recvBuffSize, recvWin, &recvMem));
+#ifdef FLAGCX_TEST_SHMEM_FLUSH
+  void *commPtr = nullptr, *dstPtr = nullptr, *srcPtr = nullptr;
+  resources.check(flagcxDevCommGetDevicePtr(devComm, &commPtr));
+  resources.check(flagcxDevMemGetDevicePtr(recvMem, &dstPtr));
+  resources.check(flagcxDevMemGetDevicePtr(sendMem, &srcPtr));
+#endif
 
   flagcxResult_t reportStatus = flagcxSuccess;
   if (proc == 0 && color == 0) {
@@ -260,8 +295,9 @@ static int runDeviceApiTest(int argc, char *argv[],
     printf("# nRanks: %d, regMode: window\n", totalProcs);
     reportStatus = deviceApiReportWindowMode(comm, winFlags);
     printf("# K1=DevNetGetFromComm  K2=Reset  K3=PutSigInc  K4=PutSigAdd\n");
-    printf("# K5=CounterPipeline  K6=FlushDecouple  K7=PutValue  K8=Get\n");
-    printf("# K9=Signal  K10=Shadow(Ascend)  K11=WaitSignal+Flush\n");
+    printf("# K5=CounterPipeline  K6=PutFlushSignalComposite  K7=PutValue  "
+           "K8=Get\n");
+    printf("# K9=Signal  K10=Shadow(Ascend)  K11=WaitSignalComposite\n");
     printf("# K12=InterBarrier  K13=WorldBarrier  K14=OneSidedAlltoAll\n");
     printf("# K15=TwoSidedAlltoAll(commented)\n#\n");
   }
@@ -420,7 +456,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     allPass &= k5Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- K6: Put(None) + Flush + Signal (FlushDecouple) ---
+    // --- K6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
     initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
                  hostBuff);
     resources.check(devHandle->deviceMemset(recvBuff, 0, floatSize,
@@ -433,7 +469,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     bool k6Ok =
         verifyAlltoAll((const float *)hostBuff, countPerPeer, totalProcs, proc);
-    printResult("K6 FlushDecouple", k6Ok, proc);
+    printResult("K6 PutFlushSignalComposite", k6Ok, proc);
     allPass &= k6Ok;
 #if defined(USE_ASCEND_ADAPTOR)
     // The Ascend kernel checks a composite path: the scalar token is read
@@ -557,7 +593,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
-    // --- K11: WaitSignal + Flush (standalone) ---
+    // --- K11: WaitSignal + Flush (composite) ---
     bool k11Ok = true, sawOverlap = false;
     for (int iteration = 0; iteration < signalOptions.repeats; ++iteration) {
       resources.check(devHandle->deviceMemset(dResultBuf, 0, sizeof(hResultBuf),
@@ -574,7 +610,7 @@ static int runDeviceApiTest(int argc, char *argv[],
     }
     k11Ok &=
         flagcxSignalOverlapResult(sawOverlap, signalOptions.skew, splitComm);
-    printResult("K11 WaitSignal+Flush", k11Ok, proc);
+    printResult("K11 WaitSignalComposite", k11Ok, proc);
     allPass &= k11Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
@@ -633,6 +669,35 @@ static int runDeviceApiTest(int argc, char *argv[],
     allPass &= k14Ok;
     MPI_Barrier(MPI_COMM_WORLD);
 
+#ifdef FLAGCX_TEST_PROXY_FLUSH
+    {
+      int *slot = reinterpret_cast<int *>(dResultBuf);
+      const size_t bytes = countPerPeer * sizeof(float);
+      const char *status = checkFlushCompletion(
+          resources, proc, totalProcs, intraSize, bytes, unsigned(size), slot,
+          [&](int peer, bool bypass) {
+            launchNetFlushCompletion(devComm, recvMem, sendMem, bytes, peer,
+                                     bypass, slot, stream);
+          });
+      printf("[rank %d] K16 NetFlushCompletion (proxy, context 0, %zu bytes): "
+             "%s\n",
+             proc, bytes, status);
+      reporter.report("K16", size, status);
+      allPass &= std::strcmp(status, "FAIL") != 0;
+    }
+#elif defined(FLAGCX_TEST_SHMEM_FLUSH)
+    {
+      const char *status = checkShmemFlushCompletion(
+          resources, proc, totalProcs, intraSize, unsigned(size),
+          reinterpret_cast<int *>(dResultBuf), commPtr, dstPtr, srcPtr,
+          launchNetShmemFlush);
+      printf("[rank %d] K16 NetFlushCompletion (SHMEM, 4 bytes): %s\n", proc,
+             status);
+      reporter.report("K16", size, status);
+      allPass &= std::strcmp(status, "FAIL") != 0;
+    }
+#endif
+
     // --- K15: AlltoAll (two-sided, commented) ---
     // initSendBuff(sendBuff, countPerPeer, totalProcs, proc, devHandle, stream,
     //              hostBuff);
@@ -668,9 +733,6 @@ static int runDeviceApiTest(int argc, char *argv[],
 
   // One checked cleanup path serves successful and failed runs.
   resources.check(resources.finish());
-#if defined(FLAGCX_TEST_ALLOCATOR_SHMEM) && defined(USE_DU_ADAPTOR)
-  flagcxDushmemFinalizeDeviceState();
-#endif
   return globalPass ? 0 : 1;
 }
 

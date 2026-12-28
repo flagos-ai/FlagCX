@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -ne 4 ]]; then
-  echo "Usage: $0 <platform> <unittest|torch-api|perf|perf-test-experimental> <set-env-script> <suite>" >&2
+  echo "Usage: $0 <platform> <unittest|device-library-build|torch-api|perf|perf-test-experimental> <set-env-script> <suite>" >&2
   exit 2
 fi
 
@@ -23,6 +23,13 @@ export FLAGCX_CI_WORKLOAD_BOUNDED=1
 export FLAGCX_CI_TEST_MAX_ATTEMPTS=1
 
 case "$workload" in
+  device-library-build)
+    FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform $workload" \
+      exec bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
+      env -u FLAGCX_CI_TEST_LABEL -u FLAGCX_CI_REQUIRE_GTEST_PASS \
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TEST_TIMEOUT" \
+      bash "$project_root/.github/scripts/ci/run_device_library_build.sh" "$set_env"
+    ;;
   unittest)
     FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform $workload" \
       exec bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
@@ -30,6 +37,32 @@ case "$workload" in
       "$set_env" "$suite"
     ;;
   torch-api|perf|perf-test-experimental)
+    if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      # Kunlunxin uses an Actions job container, outside the Docker launcher.
+      if [[ "$platform" == kunlunxin ]]; then
+        source "$project_root/.github/scripts/ci/prepare_torch_runtime.sh"
+      fi
+      candidates=(/flagos/bin/python3)
+      if [[ -n "${VIRTUAL_ENV:-}" ]]; then candidates+=("$VIRTUAL_ENV/bin/python3"); fi
+      if command -v python3 >/dev/null; then candidates+=("$(command -v python3)"); fi
+      if [[ -n "${PYTHON_BIN:-}" ]]; then
+        candidate=$(command -v "$PYTHON_BIN") || { echo "Cannot execute configured Python $PYTHON_BIN" >&2; exit 1; }
+        candidates=("$candidate")
+      fi
+      unset PYTHON_BIN
+      for candidate in "${candidates[@]}"; do
+        [[ -x "$candidate" ]] || continue
+        if "$candidate" "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --verify-packages; then
+          export PYTHON_BIN="$candidate"
+          export PATH="${candidate%/*}:$PATH"
+          break
+        fi
+      done
+      if [[ -z "${PYTHON_BIN:-}" ]]; then
+        echo "No release Python matches torch==$FLAGCX_EXPECT_TORCH ${FLAGCX_EXPECT_PROVIDERS:-} on $platform (checked: ${candidates[*]})" >&2
+        exit 1
+      fi
+    fi
     handler="$project_root/.github/scripts/ci/run_${platform}_workload.sh"
     if [[ ! -f "$handler" ]]; then
       echo "No $platform handler is available for the $workload workload: $handler" >&2

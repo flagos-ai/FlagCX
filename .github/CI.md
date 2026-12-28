@@ -6,6 +6,22 @@ and PR labels; push and scheduled runs select all enabled platforms. Unit,
 performance, and Torch API jobs run for the selected platforms alongside
 common checks. See `configs/platforms.yml` for the active registry.
 
+The P2P suite runs the shared v5 engine in the default build. Platforms with
+`FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1` also build the v3 library and tests in
+separate `build-p2p-legacy` directories with `USE_SHARED_P2P_ENGINE=0`.
+The `p2p-legacy-unit` exclusion applies only to the v3 unit tests.
+The regular P2P suite runs `perf_p2p_engine` with two
+MPI ranks for shared WRITE, shared READ and legacy WRITE (4 KiB to 64 MiB).
+CUDA uses `make p2p-host-compare` for both timed libraries with the same
+host `-O2` flags. The unit builds stay unchanged. Set
+`FLAGCX_CI_P2P_HOST_COMPARE=0` to reproduce timings with the unit libraries.
+Compare runs with matching build flags. Check the compiler line and the
+benchmark's loaded library path in the logs.
+KunlunXin skips `p2p-engine-perf` until P800 device memory registration
+is validated. Both engine unit tests remain enabled.
+Look for `p2p <engine>-engine perf <op>` in the suite log. Coverage builds
+omit timing runs. Enflame reports a skip when no RDMA HCA is active.
+
 Platform-specific test exclusions are defined under `ignore_test` in each
 platform's `configs/*.yml` file. The same configuration drives test filtering
 and the plan Summary, where exclusions remain visible as skipped coverage.
@@ -87,13 +103,11 @@ unit, perf, and Torch API jobs. Its runner launches collectives in separate MPI
 processes so one asynchronous failure cannot skip subsequent collectives.
 Ascend's `device_api` and `device_api_unified_ir` suites enable cann-shmem
 when its host headers, device headers and runtime are detected. Both the
-library and tests then build with `USE_SHMEM=1 COMPILE_KERNEL=1`, and unified
+library and tests then build with `DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1`, and unified
 IR uses `FLAGCX_CI_INTRA_NP` ranks (normally four). `SHMEM_HOME` can select
-an installation inside the container. Without SHMEM, configuration continues
-with the original IPC capability gates and a warning in the log and CI
-summary. Unified IR then uses one rank and reports SKIP / NO CASES GRADED;
-this path does not validate SHMEM communication. `FLAGCX_CI_ASCEND_SHMEM=0`
-explicitly disables automatic SHMEM selection.
+an installation inside the container. Without SHMEM, these two device suites
+fail before building; other suites retain their default backend.
+`FLAGCX_CI_ASCEND_SHMEM=0` explicitly disables automatic SHMEM detection.
 Ordinary SymMem IPC and NET/MR invocations record independent statuses; VMM and
 RMA visibility coverage still require the backend contracts listed there.
 The first-device selector is restricted to local adaptor/P2P test fixtures;
@@ -117,6 +131,39 @@ unit/IPC-local tests, and runner default tests remain enabled. P2P, RMA and SymM
 phase exclusions emit workflow warnings and summary entries. With an active
 RDMA HCA these tests run normally. Other platforms retain their required RDMA
 preflight.
+
+## Device API Build Modes
+
+On all nine platforms, `device_api_host` explicitly passes `COMPILE_KERNEL=0`
+to both the library and test Makefiles, including test execution through make.
+The common runner rejects conflicting platform arguments and overrides an
+inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
+`DEVICE_API_BACKEND=default`. Existing device suites continue to use
+`COMPILE_KERNEL=1` with their platform backend settings.
+
+CUDA, PPU, Ascend, Hygon, MThreads, MetaX and Iluvatar run `device_api_traits`
+as standalone hardware jobs with `DEVICE_API_BACKEND=default COMPILE_KERNEL=1`. The common runner builds
+`device_api_traits_build` in the platform kernel directory. CUDA runs
+`device_api_traits_gpu_ci` including PTX JIT and rejection tests. The other platforms
+run `device_api_traits_run` without MPI. The PPU job runs the full
+HGGC traits, tile, atomic and rejection checks. The stream compatibility
+check stays in `device_api`. Ascend runs a single-device AICore GM read/write
+probe with guard checks and has no cann-shmem dependency in this suite.
+The six SIMT jobs check atomic return values, contention, CAS failure and
+publication on a single device. Iluvatar runs 32-bit RMW only. The remaining
+five jobs run both 32-bit and 64-bit RMW. These probes do not establish
+peer or CPU/GPU atomic interoperability.
+
+Ascend's ordinary `device_api` suite first compiles the default-backend library
+with `USE_ASCEND=1 DEVICE_API_BACKEND=default COMPILE_KERNEL=1` in a fresh output directory.
+The helper requires `device_api_host_helpers.asc`, its compiled object, and the
+linked library; a failure stops the suite. The normal library and device tests
+then build with `DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1` in their usual directories. This
+preserves both backend checks within the device-suite job, with no separate
+library-build job. Coverage runs omit the extra default build, as before.
+Enflame's device-source compilation gate remains deferred to a later PR that
+supplies the complete ECCL device SDK; its host suite still uses `0`, with its
+existing lifecycle-test exclusion.
 
 ## Retry Logs
 
@@ -150,9 +197,9 @@ Build its CI image with
 `docker build -f .github/docker/Dockerfile.mthreads-ci .`.
 
 Iluvatar CI uses the CoreX 5.0.1 runtime pinned in
-`doker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
+`docker/iluvatar-ci.Dockerfile`, with MPI, RDMA and debugging dependencies added
 by that Dockerfile. Build the configured CI image with
-`docker build --platform linux/amd64 -f doker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
+`docker build --platform linux/amd64 -f docker/iluvatar-ci.Dockerfile -t harbor.baai.ac.cn/flagos-dev/flagcx:iluvatar-corex5.0.1-ci-20261130 .`
 and publish it before using the updated platform configuration. The container
 uses its own SDK and driver userspace from `/usr/local/corex/lib`; no host CoreX
 libraries are mounted. The image's documented host-driver version is 5.0.1;
@@ -262,3 +309,51 @@ Ordinary MUSA perf, experimental UniRunner, and Torch are enabled and required
 to succeed. The experimental completion gate rejects missing, skipped, failed,
 or cancelled results.
 See [MUSA UniRunner kernels](../docs/musa_unirunner.md) for validation details.
+
+## Device API checks
+
+Each platform sets `FLAGCX_CI_DEVICE_API_BACKEND` once per device suite
+to `default`, `ccl` or `shmem`. The runner passes `DEVICE_API_BACKEND` to
+both library and test builds. It rejects missing or invalid choices and
+extra backend assignments in either Make argument list. Explicit Make
+arguments take precedence over the environment and inherited `MAKEFLAGS`. The same selection configures
+MPI for C++ and Unified IR. The default backend uses
+heterogeneous communication and asymmetric windows. CCL and SHMEM use
+homogeneous communication, symmetric windows and VMM. Hygon schedules the
+default backend. Its DUSHMEM entry points `device_api_shmem` and
+`device_api_unified_ir_shmem` remain available for manual runs.
+
+CUDA 12.8.1 compiles the public header and links the complete traits test
+with C++11. CUDA 13.2 uses C++17 for CCCL. The shared Python regression in
+`format-check` runs the
+[Flush model and controls](../test/unittest/device_api/README.md#flush-coverage).
+The MUSA checker requires exactly one K16 result in the C++ inter binary
+and one S26 result in the Unified IR inter binary per rank and message size.
+These two cases may report SKIP when the common Proxy test cannot establish
+independent completion after four attempts in a trial. All other required
+cases must pass. Missing, duplicate or failed records still fail the job.
+
+In manual Hygon DUSHMEM runs and Ascend SHMEM inter tests, K16 and S26 use a
+four-byte transfer and a separate bypass trial when a peer read is possible.
+PPU intra and Kunlunxin cluster delivery checks cannot independently prove
+NET completion. See the coverage table for the meaning of SKIP on each path.
+
+### Ascend image rollout
+
+The strict link probe clears `LD_LIBRARY_PATH` before running `ldd`. It
+checks that the loader selects the same `libshmem.so` used for linking and
+that both SHMEM runtime paths resolve inside `SHMEM_HOME`. The wheel layout
+with `libshmem.so` at the package root must load `libshmem_utils.so`.
+Installations under `lib/` may provide the helpers in the main library.
+
+Build `.github/docker/Dockerfile.ascend-ci` from the repository root.
+The final dependency layer verifies the wheel consumer header and the
+upstream source revision before restoring the missing file. Run the strict
+device compilation and executable link probes inside the resulting image.
+Set `FLAGCX_SHMEM_STRICT=1` for the probe and clean builds of the library,
+test kernels and standalone Ascend IR. This excludes the repository fallback
+from all four include paths while retaining the SDK headers and libraries.
+
+After publishing the image, set `ci_image` in `configs/ascend.yml` to its
+pullable digest and run both `device_api` and `device_api_unified_ir` on
+910C. Keep the fallback until those suites pass with the verified image.

@@ -9,14 +9,14 @@
  *   S3:  PutSignalInc (PutS_RSigInc + WaitSignalS + FlushS)
  *   S4:  PutSignalAdd (PutS_RSigAdd + WaitSignalS + FlushS)
  *   S5:  CounterPipeline (PutS_RSigInc_LCtrInc + WaitSignalS + WaitCounterS)
- *   S6:  Put(None) + Flush + Signal (FlushDecouple)
+ *   S6:  Put(None) + Flush + Signal (PutFlushSignalComposite)
  *   S7:  PutValue (PutValueS None+Signal, then PutValueS_RSigInc)
  *   S8:  Get (GetS + FlushS)
  *   S9:  Signal (SignalSigIncS + SignalSigAddS)
  *   S10: Shadow (commented — MeetShadowS)
- *   S11: WaitSignal + Flush (standalone)
+ *   S11: WaitSignal + Flush (smoke)
  *   S12: Inter Barrier (InterBarrierStress)
- *   S13: World Barrier (WorldBarrierSyncS + SplitS)
+ *   S13: World Barrier (WorldBarrierSyncS)
  *   S14: AlltoAll (one-sided composite)
  *   S15: AlltoAll (two-sided, commented)
  *
@@ -30,10 +30,12 @@
  ************************************************************************/
 
 #include "check.h"
+#include "device_api_inter_topology.h"
 #include "device_api_window.h"
 #include "device_ir.h"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#include "global_comm.h"
 
 #include <cassert>
 #include <cmath>
@@ -84,6 +86,19 @@ int main(int argc, char *argv[]) {
   MPI_Barrier(MPI_COMM_WORLD);
 
   FLAGCXCHECK(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
+
+  auto closeComm = [&](int status) -> int {
+    FLAGCXCHECK(flagcxCommFinalize(comm));
+    FLAGCXCHECK(flagcxCommFinalize(comm));
+    FLAGCXCHECK(flagcxCommDestroy(comm));
+    FLAGCXCHECK(flagcxDeviceHandleFree(devHandle));
+
+    MPI_Finalize();
+    return status;
+  };
+  const int intraSize = comm->localRanks;
+  if (!flagcxTestInterTopology(splitComm, intraSize, comm->localRank))
+    return closeComm(1);
 
   flagcxStream_t stream;
   FLAGCXCHECK(devHandle->streamCreate(&stream));
@@ -148,6 +163,21 @@ int main(int argc, char *argv[]) {
   // Host scratch
   float *hostBuf = new float[maxBytes / sizeof(float)];
 
+  auto cleanup = [&](int status) -> int {
+    printf("[rank %d] === Overall: %s ===\n", proc, status ? "FAIL" : "PASS");
+    FLAGCXCHECK(deviceApiCloseWindows(comm, splitComm, devHandle, stream,
+                                      {&sendMem, &recvMem},
+                                      {&sendWin, &recvWin}, memAllocator));
+    delete[] hostBuf;
+    FLAGCXCHECK(devHandle->deviceFree(devResults, flagcxMemDevice, NULL));
+    FLAGCXCHECK(flagcxDevCommFreeDevicePtr(devComm));
+    FLAGCXCHECK(flagcxMemFree(sendBuff, memAllocator));
+    FLAGCXCHECK(flagcxMemFree(recvBuff, memAllocator));
+    FLAGCXCHECK(flagcxDevCommDestroy(comm, devComm));
+    FLAGCXCHECK(devHandle->streamDestroy(stream));
+    return closeComm(status);
+  };
+
   if (proc == 0) {
     printf("=== Device IR Inter-Node Transport Tests ===\n");
     printf("Ranks: %d\n\n", totalProcs);
@@ -168,13 +198,11 @@ int main(int argc, char *argv[]) {
   FLAGCXCHECK(devHandle->deviceMemcpy(hostS1, devResults, 4 * sizeof(int),
                                       flagcxMemcpyDeviceToHost, stream));
 
-  bool s1Pass = (hostS1[0] == 1);
-  bool s1Skip = (hostS1[0] == 0);
-  int intraSize = hostS1[1] > 0 ? hostS1[1] : totalProcs;
-  int intraBase = proc - (proc % intraSize);
-  printf("[rank %d] S1  DevNetGetFromCommS: %s (intraSize=%d)\n", proc,
-         s1Skip ? "FAIL (no transport contexts)" : (s1Pass ? "PASS" : "FAIL"),
-         intraSize);
+  FLAGCXCHECK(devHandle->streamSynchronize(stream));
+  // S2 enters a WORLD barrier only on ranks with a Net context.
+  if (!flagcxTestInterReady(splitComm, intraSize, hostS1[0], hostS1[1]))
+    return cleanup(1);
+  const int intraBase = proc - (proc % intraSize);
 
   // =========================================================================
   // S2: Reset — run once before loop
@@ -189,6 +217,7 @@ int main(int argc, char *argv[]) {
   FLAGCXCHECK(devHandle->deviceMemcpy(hostS2, devResults, 4 * sizeof(int),
                                       flagcxMemcpyDeviceToHost, stream));
 
+  FLAGCXCHECK(devHandle->streamSynchronize(stream));
   bool s2Pass = (hostS2[0] == 1) && (hostS2[1] == 1) && (hostS2[2] == 1);
   bool s2Skip = (hostS2[0] == 0) && (hostS2[1] == 0) && (hostS2[2] == 0);
   printf("[rank %d] S2  ResetS: %s\n", proc,
@@ -200,7 +229,7 @@ int main(int argc, char *argv[]) {
   // S3b: explicit multi-context data + release — run once before size loop
   // =========================================================================
   bool s3bPass = true;
-  if (!s1Skip) {
+  {
     std::vector<float> multiSend(FLAGCX_DEVICE_CTA_COUNT);
     for (int context = 0; context < FLAGCX_DEVICE_CTA_COUNT; ++context)
       multiSend[context] = (float)(proc * 1000 + context);
@@ -299,7 +328,7 @@ int main(int argc, char *argv[]) {
     MPI_Barrier(MPI_COMM_WORLD);
 
     // --- S3: PutSignalInc (PutS_RSigInc + WaitSignalS + FlushS) ---
-    if (!s1Skip) {
+    {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
                                           flagcxMemDevice, stream));
@@ -316,7 +345,7 @@ int main(int argc, char *argv[]) {
     }
 
     // --- S4: PutSignalAdd (PutS_RSigAdd + WaitSignalS + FlushS) ---
-    if (!s1Skip) {
+    {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
                                           flagcxMemDevice, stream));
@@ -335,7 +364,7 @@ int main(int argc, char *argv[]) {
 
     // --- S5: CounterPipeline (PutS_RSigInc_LCtrInc + WaitSignalS +
     // WaitCounterS) ---
-    if (!s1Skip) {
+    {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
                                           flagcxMemDevice, stream));
@@ -365,8 +394,8 @@ int main(int argc, char *argv[]) {
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
-    // --- S6: Put(None) + Flush + Signal (FlushDecouple) ---
-    if (!s1Skip) {
+    // --- S6: Put(None) + Flush + Signal (PutFlushSignalComposite) ---
+    {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
                                           flagcxMemDevice, stream));
@@ -377,14 +406,15 @@ int main(int argc, char *argv[]) {
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
 
       bool s6Ok = verifyAlltoAll(countPerPeer);
-      printf("[rank %d] S6  FlushDecouple: %s\n", proc, s6Ok ? "PASS" : "FAIL");
+      printf("[rank %d] S6  PutFlushSignalComposite: %s\n", proc,
+             s6Ok ? "PASS" : "FAIL");
       fflush(stdout);
       allInterPass &= s6Ok;
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
     // --- S7: PutValue (PutValueS None+Signal, then PutValueS_RSigInc) ---
-    if (!s1Skip) {
+    {
       FLAGCXCHECK(devHandle->deviceMemset((char *)recvBuff + putValBase, 0,
                                           (size_t)totalProcs * sizeof(uint64_t),
                                           flagcxMemDevice, stream));
@@ -417,7 +447,7 @@ int main(int argc, char *argv[]) {
     }
 
     // --- S8: Get (GetS + FlushS) --- SKIPPED (get unsupported on vendor path)
-    if (!s1Skip) {
+    {
       // initSend(countPerPeer);
       // FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
       //                                     flagcxMemDevice, stream));
@@ -438,7 +468,7 @@ int main(int argc, char *argv[]) {
     }
 
     // --- S9: Signal (SignalSigIncS + SignalSigAddS) ---
-    if (!s1Skip) {
+    {
       MPI_Barrier(MPI_COMM_WORLD);
       launchKernelNetSignalS(devCommPtr, stream);
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
@@ -450,50 +480,56 @@ int main(int argc, char *argv[]) {
 
     // --- S10: Shadow (commented — MeetShadowS) ---
 
-    // --- S11: WaitSignal + Flush (standalone) ---
-    if (!s1Skip) {
+    // --- S11: WaitSignal + Flush (smoke) ---
+    {
       MPI_Barrier(MPI_COMM_WORLD);
       launchKernelNetWaitSignalFlushS(devCommPtr, stream, nullptr, 0);
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
-      printf("[rank %d] S11 WaitSignal+Flush: PASS\n", proc);
+      printf("[rank %d] S11 WaitSignalFlushSmoke: PASS\n", proc);
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
     // --- S12: Inter Barrier (InterBarrierStress) ---
-    if (!s1Skip) {
-      FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, 4 * sizeof(int),
+    {
+      int results[1] = {};
+      FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, sizeof(results),
                                           flagcxMemDevice, stream));
       MPI_Barrier(MPI_COMM_WORLD);
       launchKernelInterBarrierS(devCommPtr, devResults, 3, stream);
-      FLAGCXCHECK(devHandle->streamSynchronize(stream));
-
-      int hostRes[1] = {0};
-      FLAGCXCHECK(devHandle->deviceMemcpy(hostRes, devResults, sizeof(int),
+      FLAGCXCHECK(devHandle->deviceMemcpy(results, devResults, sizeof(results),
                                           flagcxMemcpyDeviceToHost, stream));
-      bool s12Ok = (hostRes[0] == 1);
-      printf("[rank %d] S12 InterBarrier: %s\n", proc,
-             hostRes[0] == 1 ? "PASS" : (hostRes[0] == -1 ? "SKIP" : "FAIL"));
-      if (hostRes[0] != -1) { // SKIP does not affect verdict
-        allInterPass &= s12Ok;
-      }
+      FLAGCXCHECK(devHandle->streamSynchronize(stream));
+      bool s12Ok = true;
+      for (int value : results)
+        s12Ok &= value == 1;
+      printf("[rank %d] S12 InterBarrier: %s\n", proc, s12Ok ? "PASS" : "FAIL");
+      allInterPass &= s12Ok;
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
-    // --- S13: World Barrier (sync + arrive/wait split) ---
-    if (!s1Skip) {
+    // --- S13: World Barrier (sync) ---
+    {
+      int results[1] = {};
+      FLAGCXCHECK(devHandle->deviceMemset(devResults, 0, sizeof(results),
+                                          flagcxMemDevice, stream));
       MPI_Barrier(MPI_COMM_WORLD);
-      launchKernelWorldBarrierS(devCommPtr, stream);
+      launchKernelWorldBarrierS(devCommPtr, devResults, stream);
+      FLAGCXCHECK(devHandle->deviceMemcpy(results, devResults, sizeof(results),
+                                          flagcxMemcpyDeviceToHost, stream));
       FLAGCXCHECK(devHandle->streamSynchronize(stream));
-
-      printf("[rank %d] S13 WorldBarrier: PASS\n", proc);
+      bool s13Ok = true;
+      for (int value : results)
+        s13Ok &= value == 1;
+      printf("[rank %d] S13 WorldBarrier: %s\n", proc, s13Ok ? "PASS" : "FAIL");
+      allInterPass &= s13Ok;
       fflush(stdout);
       MPI_Barrier(MPI_COMM_WORLD);
     }
 
     // --- S14: AlltoAll (one-sided composite) ---
-    if (!s1Skip) {
+    {
       initSend(countPerPeer);
       FLAGCXCHECK(devHandle->deviceMemset(recvBuff, 0, floatSize,
                                           flagcxMemDevice, stream));
@@ -524,28 +560,9 @@ int main(int argc, char *argv[]) {
   // =========================================================================
   MPI_Barrier(MPI_COMM_WORLD);
 
-  int allPass = s1Pass && s2Pass && allInterPass;
+  int allPass = s2Pass && allInterPass;
   int globalPass = 0;
   MPI_Allreduce(&allPass, &globalPass, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
-  printf("[rank %d] === Overall: %s ===\n", proc, globalPass ? "PASS" : "FAIL");
-
-  // Cleanup
-  FLAGCXCHECK(deviceApiCloseWindows(comm, splitComm, devHandle, stream,
-                                    {&sendMem, &recvMem}, {&sendWin, &recvWin},
-                                    memAllocator));
-  delete[] hostBuf;
-  FLAGCXCHECK(devHandle->deviceFree(devResults, flagcxMemDevice, NULL));
-  FLAGCXCHECK(flagcxDevCommFreeDevicePtr(devComm));
-  FLAGCXCHECK(flagcxMemFree(sendBuff, memAllocator));
-  FLAGCXCHECK(flagcxMemFree(recvBuff, memAllocator));
-  FLAGCXCHECK(flagcxDevCommDestroy(comm, devComm));
-  FLAGCXCHECK(devHandle->streamDestroy(stream));
-  FLAGCXCHECK(flagcxCommFinalize(comm));
-  FLAGCXCHECK(flagcxCommFinalize(comm));
-  FLAGCXCHECK(flagcxCommDestroy(comm));
-  FLAGCXCHECK(flagcxDeviceHandleFree(devHandle));
-
-  MPI_Finalize();
-  return globalPass ? 0 : 1;
+  return cleanup(globalPass ? 0 : 1);
 }

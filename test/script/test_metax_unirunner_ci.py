@@ -39,8 +39,7 @@ while i < len(args):
 command = args[i:]
 label = os.environ.get('FLAGCX_CI_MPI_LABEL', '')
 with open(os.environ['INVOCATIONS'], 'a') as output:
-    output.write(json.dumps({'env': values, 'command': command, 'label': label,
-                             'perf_op': os.environ.get('FLAGCX_P2P_PERF_OP')}) + '\n')
+    output.write(json.dumps({'env': values, 'command': command, 'label': label}) + '\n')
 if label == os.environ.get('FAIL_LABEL'):
     sys.exit(19)
 # No algorithm/launcher logs or XML: acceptance uses the MPI/GTest return code.
@@ -89,7 +88,7 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
         build_platform = {"cuda": "NVIDIA", "hygon": "DU", "ppu": "PPU",
                           "mthreads": "MUSA", "metax": "METAX"}[platform]
         command = (
-            f'FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_{build_platform}=1 COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1); '
+            f'FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_{build_platform}=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default); '
             'FLAGCX_CI_TEST_MAKE_ARGS=("${FLAGCX_CI_PROJECT_MAKE_ARGS[@]}"); '
             'FLAGCX_CI_NODE1_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=0,1 -x FLAGCX_HOSTID=node0); '
             'FLAGCX_CI_NODE2_MPI_ARGS=(-x CUDA_VISIBLE_DEVICES=2,3 -x FLAGCX_HOSTID=node1); '
@@ -116,7 +115,8 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                 with self.subTest(platform=platform, controls=controls):
                     completed, calls, project = self.run_matrix(platform, **controls)
                     self.assertEqual(completed.returncode, 0, completed.stderr)
-                    self.assertEqual(len(calls), 20 if platform == "cuda" else 9)
+                    if platform != "cuda":
+                        self.assertEqual(len(calls), 9)
                     common = calls[:9]
                     self.assertEqual([call["env"].get("FLAGCX_UNIRUNNER_ALGO") for call in common],
                                      ["9", "11", None, "8", "2", "2", "4", "7", "6"])
@@ -150,16 +150,14 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                                           ("MAX_BLOCKS", "64"), ("MAX_THREADS", "512")):
                         self.assertEqual(common[8]["env"]["FLAGCX_UNIRUNNER_" + key], expected)
                     builds = (project / "builds.log").read_text()
-                    self.assertIn("COMPILE_KERNEL=1 FORCE_DEFAULT_PATH=1", builds)
+                    self.assertIn("COMPILE_KERNEL=1 DEVICE_API_BACKEND=default", builds)
                     self.assertIn("unirunner-experimental", builds)
                     self.assertFalse(list(project.rglob("rank-*.xml")))
                     self.assertFalse(list(project.rglob("results.tsv")))
                     if platform == "cuda":
                         self.assertEqual([Path(c["command"][0]).name for c in calls[9:]], [
                             "perf_allreduce", "perf_sendrecv", "perf_sendrecv", "perf_alltoall", "perf_alltoall",
-                            "perf_put", "perf_get", "perf_allreduce_intranode", "perf_internode_onesided",
-                            "perf_p2p_engine", "perf_p2p_engine"])
-                        self.assertEqual([c["perf_op"] for c in calls[-2:]], ["write", "read"])
+                            "perf_put", "perf_get", "perf_allreduce_intranode", "perf_internode_onesided"])
                     elif platform == "ppu":
                         self.assertEqual(common[0]["env"]["FLAGCX_P2P_TRANSPORT"], "accl")
                         self.assertEqual(common[0]["env"]["FLAGCX_CI_EXPECT_NET_ADAPTOR"], "BAREX")

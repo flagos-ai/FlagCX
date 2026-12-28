@@ -4,7 +4,9 @@
 require "json"
 require "yaml"
 
-platform = ARGV.fetch(0) { abort "Usage: #{$PROGRAM_NAME} <platform>" }
+usage = "Usage: #{$PROGRAM_NAME} <platform> [--torch-matrix]"
+platform = ARGV.shift || abort(usage)
+abort usage unless ARGV.empty? || ARGV == ["--torch-matrix"]
 config_path = ".github/configs/#{platform}.yml"
 abort "Platform config not found: #{config_path}" unless File.file?(config_path)
 
@@ -80,11 +82,23 @@ outputs = {
   "runs_on" => JSON.generate(runner_labels),
   "docker_args" => docker_args.join("\n"),
   "container_options" => container_options.join(" "),
+  "mounted_container_options" => (container_options + job_container_volumes.map { |v| "--volume=#{v}" }).join(" "),
   "container_volumes" => JSON.generate(job_container_volumes),
   "set_env" => set_env,
   "unit_test_suites" => JSON.generate(suites),
   "ignore_test" => JSON.generate(ignore_test)
 }
+# Hardware workflows use ci_image. Only validate the release catalog on request.
+if ARGV.include?("--torch-matrix")
+  rows = config.fetch("torch_runtimes").flat_map do |runtime|
+    runtime.fetch("wheels").map do |version|
+      { "torch" => version, "image" => runtime.fetch("image"),
+        "runtime" => runtime.fetch("runtime"), "providers" => runtime.fetch("providers", "") }
+    end
+  end
+  abort "#{config_path}: empty or duplicate Torch matrix rows" if rows.empty? || rows.uniq { |row| [row["runtime"], row["torch"]] }.size != rows.size
+  outputs["torch_matrix"] = JSON.generate("include" => rows)
+end
 if ENV["GITHUB_OUTPUT"] && !ENV["GITHUB_OUTPUT"].empty?
   File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |output|
     outputs.each do |key, value|

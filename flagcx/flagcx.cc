@@ -35,13 +35,45 @@
 #include <strings.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 flagcxRegPool globalRegPool;
 
 // Public groups can route directly to a native SDK without a hetero group.
-// Only nesting is tracked here; no work records or completion events are owned.
 static __thread int flagcxNativeGroupDepth = 0;
+
+// Keep the Host API boundary through copy-back retries, even if the transport
+// has already closed. A surrounding device group owns a separate boundary.
+struct flagcxHostGroupBoundary {
+  flagcxComm_t owner;
+  int depth;
+};
+static __thread struct flagcxHostGroupBoundary hostBoundary;
+
+static __thread struct flagcxGroupWait *groupWait = NULL;
+
+struct flagcxGroupWait *flagcxGroupWaitGet() {
+  return groupWait;
+}
+
+struct flagcxGroupWait *flagcxGroupWaitBegin(struct flagcxGroupWait *wait,
+                                             uint64_t budgetNs) {
+  struct flagcxGroupWait *previous = groupWait;
+  uint64_t now = clockNano();
+  wait->deadlineNs = budgetNs > UINT64_MAX - now ? UINT64_MAX : now + budgetNs;
+  wait->timedOut = false;
+  wait->detachOwner = NULL;
+  wait->groupDetached = false;
+  wait->isolationOnly = false;
+  wait->outerOwnerMatched = false;
+  groupWait = wait;
+  return previous;
+}
+
+void flagcxGroupWaitEnd(struct flagcxGroupWait *previous) {
+  groupWait = previous;
+}
 
 bool flagcxGroupIsOpen() {
   return flagcxNativeGroupDepth != 0 || flagcxGetGroupDepth() != 0;
@@ -374,6 +406,13 @@ flagcxResult_t flagcxMemAlloc(void **ptr, size_t size,
                flagcxDeviceAdaptorNativeAllocIsVmm(deviceAdaptor,
                                                    flagcxParamVmmEnable());
   flagcxMemAllocationInfo info{*ptr, size, allocator, backend, isVmm};
+  // Native non-VMM allocations are made on the calling device. Other
+  // allocators may span devices or use their own context.
+  int device = -1;
+  if (backend == flagcxMemAllocBackendNative && !isVmm && deviceAdaptor &&
+      deviceAdaptor->getDevice &&
+      deviceAdaptor->getDevice(&device) == flagcxSuccess && device >= 0)
+    info.devicePlusOne = device + 1;
   res = globalMemAllocRegistry.insert(info);
   if (res != flagcxSuccess) {
     flagcxResult_t freeRes = flagcxMemFreeByBackend(*ptr, backend);
@@ -935,15 +974,72 @@ fail:
   return res;
 }
 
-static void flagcxOneSideFreeMrInfo(struct flagcxOneSideHandleInfo *info) {
-  if (info == NULL)
-    return;
+// The FIFO encodes offsets from the MR base, which can differ from the
+// beginning of a DevMem view. Mirror the transport's two range checks.
+flagcxResult_t flagcxOneSidePrepareProxyLimits(flagcxOneSideHandleInfo *info) {
+  if (!info || info->nRanks <= 0 || !info->regionSizes || !info->baseVas ||
+      info->devRegionLimits || size_t(info->nRanks) > SIZE_MAX / sizeof(size_t))
+    return flagcxInvalidArgument;
+  const auto limit = [info](int rank) -> size_t {
+    return std::min<size_t>(info->regionSizes[rank],
+                            UINTPTR_MAX - info->baseVas[rank]);
+  };
+  const size_t first = limit(0);
+  int i = 1;
+  while (i < info->nRanks && limit(i) == first)
+    ++i;
+  if (i == info->nRanks)
+    return flagcxSuccess;
+
+  const size_t bytes = sizeof(size_t) * size_t(info->nRanks);
+  auto *limits = static_cast<size_t *>(malloc(bytes));
+  if (!limits)
+    return flagcxSystemError;
+  for (int rank = 0; rank < info->nRanks; ++rank)
+    limits[rank] = limit(rank);
+
+  // The registration rollback owns the allocation even if the copy fails.
+  void *device = nullptr;
+  flagcxResult_t result =
+      deviceAdaptor->deviceMalloc(&device, bytes, flagcxMemDevice, nullptr);
+  info->devRegionLimits = static_cast<size_t *>(device);
+  if (result == flagcxSuccess)
+    result = device ? deviceAdaptor->deviceMemcpy(device, limits, bytes,
+                                                  flagcxMemcpyHostToDevice,
+                                                  nullptr, nullptr)
+                    : flagcxInternalError;
+  free(limits);
+  return result;
+}
+
+static flagcxResult_t
+flagcxOneSideReleaseLocalMr(struct flagcxHeteroComm *heteroComm,
+                            struct flagcxOneSideHandleInfo *info) {
+  if (info->localMrHandle != NULL) {
+    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
+        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
+      return flagcxInternalError;
+    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
+        info->localRecvComm, info->localMrHandle);
+    if (result != flagcxSuccess)
+      return result;
+    info->localMrHandle = NULL;
+    info->ownsLocalMr = 0;
+  }
+  if (info->devRegionLimits) {
+    flagcxResult_t result = deviceAdaptor->deviceFree(info->devRegionLimits,
+                                                      flagcxMemDevice, nullptr);
+    if (result != flagcxSuccess)
+      return result;
+    info->devRegionLimits = nullptr;
+  }
   free(info->mrInfos);
   free(info->regionSizes);
   free(info->baseVas);
   info->mrInfos = NULL;
   info->regionSizes = NULL;
   info->baseVas = NULL;
+  return flagcxSuccess;
 }
 
 static flagcxResult_t
@@ -1010,18 +1106,9 @@ flagcxOneSideCleanupHandle(struct flagcxHeteroComm *heteroComm,
   FLAGCXCHECK(pending);
   if (pending == flagcxInProgress)
     return pending;
-  if (info->localMrHandle != NULL) {
-    if (heteroComm == NULL || heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL || info->localRecvComm == NULL)
-      return flagcxInternalError;
-    flagcxResult_t result = heteroComm->netAdaptor->deregMr(
-        info->localRecvComm, info->localMrHandle);
-    if (result != flagcxSuccess)
-      return result;
-    info->localMrHandle = NULL;
-    info->ownsLocalMr = 0;
-  }
-  flagcxOneSideFreeMrInfo(info);
+  flagcxResult_t release = flagcxOneSideReleaseLocalMr(heteroComm, info);
+  if (release != flagcxSuccess)
+    return release;
   if (closeConnections) {
     flagcxResult_t result = flagcxOneSideCloseConnections(heteroComm, info);
     if (result != flagcxSuccess)
@@ -1627,7 +1714,8 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     struct flagcxOneSideHandleInfo *h = heteroComm->oneSideHandles[i];
     if (h != NULL && h->baseVas != NULL && h->regionSizes != NULL &&
         h->baseVas[heteroComm->rank] == (uintptr_t)buff) {
-      if (h->regionSizes[heteroComm->rank] != size)
+      // A failed metadata release can leave a deregistered MR pending retry.
+      if (!h->localMrHandle || h->regionSizes[heteroComm->rank] != size)
         lookupResult = flagcxInvalidUsage;
       else if (isVmm && h->registrationRoute == FLAGCX_VMM_MR_ROUTE_NONE)
         // Never attach a VMM window to an MR that was registered through the
@@ -1744,17 +1832,18 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   bool isFirstHandle = (publishSlot == 0);
 
+  bool registrationStarted = false;
   res = flagcxCalloc(&info, 1);
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_info;
+    goto rollback;
 
   // First handle for this heteroComm: build a new full-mesh IB connection set
   if (isFirstHandle) {
     res = flagcxOneSideBuildFullMesh(heteroComm, info);
     if (res != flagcxSuccess)
-      goto fail_info;
+      goto rollback;
   }
 
   // Use self recvComm for MR registration (PD match)
@@ -1767,6 +1856,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     regComm = selfRecvComm;
   }
 
+  registrationStarted = true;
   res = flagcxOneSideRegisterMr(heteroComm, regComm, buff, size,
                                 FLAGCX_PTR_CUDA, isVmm, FLAGCX_NET_MR_FLAG_NONE,
                                 &mrHandle, &selectedRoute, mrRangeSegmentCount);
@@ -1803,7 +1893,7 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
   res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                     heteroComm->nRanks, res);
   if (res != flagcxSuccess)
-    goto fail_mr;
+    goto rollback;
 
   // Allgather MR info
   {
@@ -1812,10 +1902,18 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
     flagcxResult_t exchangeResult =
         flagcxOneSideExchangeMrInfo(heteroComm->bootstrap, heteroComm->rank,
                                     nranks, buff, size, &localMrInfo, info);
+#ifndef FLAGCX_DEVICE_API_VENDOR
+    // Only the data MR path with kernel Proxy QPs needs device limits.
+    // Converge allocation/copy errors before any rank publishes its slot.
+    const auto *owner = isFirstHandle ? info : heteroComm->oneSideHandles[0];
+    if (exchangeResult == flagcxSuccess && owner->nContexts > 1 &&
+        flagcxProxyAddressFits(publishSlot, 0))
+      exchangeResult = flagcxOneSidePrepareProxyLimits(info);
+#endif
     res = flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
                                       nranks, exchangeResult);
     if (res != flagcxSuccess)
-      goto fail_mr;
+      goto rollback;
 
     int slot = publishSlot;
     if (replaceHandleArray) {
@@ -1850,41 +1948,26 @@ flagcxResult_t flagcxOneSideRegisterInternal(flagcxHeteroComm_t heteroComm,
 
   return flagcxSuccess;
 
-fail_mr : {
-  flagcxResult_t localCleanupResult = flagcxSuccess;
-  if (info != NULL) {
-    localCleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (localCleanupResult != flagcxSuccess) {
-      WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
-           (int)localCleanupResult);
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      info = NULL;
-    }
+rollback:
+  flagcxResult_t cleanup =
+      flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
+  if (cleanup == flagcxSuccess) {
+    free(info);
+  } else {
+    WARN("flagcxOneSideRegister: rollback retained for retry, res=%d",
+         (int)cleanup);
+    flagcxOneSideRetainCleanup(heteroComm, info);
   }
-  flagcxResult_t commonCleanupResult =
-      flagcxOneSideConvergeStatus(heteroComm->bootstrap, heteroComm->rank,
-                                  heteroComm->nRanks, localCleanupResult);
-  if (commonCleanupResult != flagcxSuccess) {
-    // Every symmetric-window caller keeps a cleanup token, including ranks
-    // whose local MR rollback already completed, so its later collective
-    // deregistration cannot leave the failing rank alone in convergence.
-    if (rollbackPending != NULL)
+  if (registrationStarted) {
+    // Once registration starts, even ranks that released their MR must keep
+    // a cleanup token if a peer needs to retry collective deregistration.
+    cleanup = flagcxOneSideConvergeStatus(
+        heteroComm->bootstrap, heteroComm->rank, heteroComm->nRanks, cleanup);
+    if (cleanup != flagcxSuccess && rollbackPending != NULL)
       *rollbackPending = true;
-    res = commonCleanupResult;
   }
-}
-fail_info:
-  if (info != NULL) {
-    flagcxResult_t cleanupResult =
-        flagcxOneSideCleanupHandle(heteroComm, info, isFirstHandle);
-    if (cleanupResult != flagcxSuccess) {
-      flagcxOneSideRetainCleanup(heteroComm, info);
-      res = cleanupResult;
-    } else {
-      free(info);
-    }
-  }
+  if (cleanup != flagcxSuccess)
+    res = cleanup;
   if (replaceHandleArray)
     free(publishHandles);
   return res;
@@ -1924,31 +2007,22 @@ flagcxOneSideDeregisterInternal(struct flagcxHeteroComm *heteroComm,
     info->windowRefs = 0;
     return flagcxSuccess;
   }
-  flagcxResult_t localResult = flagcxSuccess;
-  if (info != NULL && info->localMrHandle != NULL) {
-    if (heteroComm->netAdaptor == NULL ||
-        heteroComm->netAdaptor->deregMr == NULL ||
-        info->localRecvComm == NULL) {
-      localResult = flagcxInternalError;
-    } else {
-      localResult = heteroComm->netAdaptor->deregMr(info->localRecvComm,
-                                                    info->localMrHandle);
-      if (localResult == flagcxSuccess) {
-        info->localMrHandle = NULL;
-        info->ownsLocalMr = 0;
-      }
-    }
+  // A raw DevMem can match the MR by address without retaining the Window.
+  // Protect the borrowed slot even when uniform limits need no device table.
+  if (heteroComm->ownerComm) {
+    for (auto *view = heteroComm->ownerComm->activeDevMems; view;
+         view = view->activeNext)
+      if (view->mrIndex == index)
+        return flagcxInvalidUsage;
   }
-
   // Deregistration is deliberately rank-local. Communicator teardown can be
   // called serially by ranks in one process, and a collective here would
   // deadlock that valid lifecycle. A failed rank keeps the exact MR object and
   // its window so that rank can retry; successful ranks may release theirs.
+  flagcxResult_t localResult = flagcxOneSideReleaseLocalMr(heteroComm, info);
   if (localResult != flagcxSuccess)
     return localResult;
-
   info->windowRefs = 0;
-  flagcxOneSideFreeMrInfo(info);
   if (info->ownsConnections) {
     // Slot zero remains as a connection-only owner. Later registrations and
     // signal/staging MRs still need its recvComm/PD and full-mesh QPs.
@@ -3289,12 +3363,16 @@ flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
     return flagcxNotSupported;
   if (!comm->homoComm || !adaptor->commUserRank || !adaptor->commCount)
     return flagcxInternalError;
-  int rank, size;
-  FLAGCXCHECK(adaptor->commUserRank(comm->homoComm, &rank));
-  FLAGCXCHECK(adaptor->commCount(comm->homoComm, &size));
+  int rank = -1, size = 0;
+  auto result = adaptor->commUserRank(comm->homoComm, &rank);
+  if (result != flagcxSuccess)
+    return result;
+  result = adaptor->commCount(comm->homoComm, &size);
+  if (result != flagcxSuccess)
+    return result;
   if (rank != comm->rank || size != comm->nranks)
     return flagcxNotSupported;
-  auto result = adaptor->commGetName(comm->homoComm, name, capacity);
+  result = adaptor->commGetName(comm->homoComm, name, capacity);
   if (result == flagcxSuccess && (!name[0] || !memchr(name, '\0', capacity)))
     result = flagcxInternalError;
   if (result != flagcxSuccess)
@@ -3548,6 +3626,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     if (res != flagcxSuccess && res != flagcxNotSupported)
       goto fail;
     if (res == flagcxSuccess) {
+      state->sendStagedWin->userBase = state->sendStagedBuff;
+      state->sendStagedWin->userSize = state->stagedBuffSize;
       state->sendStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       FLAGCXCHECKGOTO(flagcxCalloc(&state->recvStagedWin, 1), res, fail);
       res = cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister(
@@ -3556,6 +3636,8 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
       if (res != flagcxSuccess && res != flagcxNotSupported)
         goto fail;
       if (res == flagcxSuccess) {
+        state->recvStagedWin->userBase = state->recvStagedBuff;
+        state->recvStagedWin->userSize = state->stagedBuffSize;
         state->recvStagedWin->winFlags = FLAGCX_WIN_SYMMETRIC;
       } else {
         free(state->recvStagedWin);
@@ -3986,6 +4068,55 @@ static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
   return result;
 }
 
+static flagcxResult_t flagcxCommInitHost(flagcxComm_t comm) {
+  flagcxResult_t properties = flagcxSuccess;
+  if (!flagcxParamTopoDetectionDisable()) {
+    properties = comm->heteroComm->netAdaptor->getProperties(
+        comm->heteroComm->netDev, bootstrapGetNetProperties());
+  }
+  auto agree = [comm](flagcxResult_t local) {
+    flagcxResult_t common = local;
+    auto status = flagcxConvergeBootstrapStatus(comm, local, &common);
+    return status == flagcxSuccess ? common : status;
+  };
+#ifdef USE_GLOO_ADAPTOR
+  // All peers must be ready before any of them enters the mesh exchanges.
+  auto ready = agree(properties);
+  if (ready != flagcxSuccess)
+    return ready;
+#elif defined(USE_BOOTSTRAP_ADAPTOR)
+  // Bootstrap only creates a local wrapper. Join the same exit agreement.
+  if (properties != flagcxSuccess)
+    return agree(properties);
+#endif
+  // MPI startup must include even ranks with a local topology error.
+  flagcxInnerUniqueId hostCommId = {};
+  auto local = cclAdaptors[flagcxCCLAdaptorHost]->commInitRank(
+      &comm->hostComm, comm->nranks, &hostCommId, comm->rank, comm->bootstrap);
+  return agree(properties == flagcxSuccess ? local : properties);
+}
+
+// Every rank sees the same ordered host hashes. Check all runs, including
+// those on remote nodes, before discarding the bootstrap snapshot.
+static void flagcxCheckRankLayout(flagcxComm_t comm, const uint64_t *hosts) {
+  comm->hasNonContiguousRanks = false;
+  comm->hasUnequalNodeSizes = false;
+  std::unordered_set<uint64_t> seen;
+  int firstSize = 0;
+  for (int begin = 0; begin < comm->nranks;) {
+    int end = begin + 1;
+    while (end < comm->nranks && hosts[end] == hosts[begin])
+      ++end;
+    if (!seen.insert(hosts[begin]).second)
+      comm->hasNonContiguousRanks = true;
+    if (begin == 0)
+      firstSize = end;
+    else if (end - begin != firstSize)
+      comm->hasUnequalNodeSizes = true;
+    begin = end;
+  }
+}
+
 static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
                                                  flagcxUniqueId_t commId,
                                                  int rank) {
@@ -4030,6 +4161,10 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
   (*comm)->localRanks = 1;
   (*comm)->localRankToRank = NULL;
   (*comm)->hostComm = NULL;
+  (*comm)->hostCopyStream = nullptr;
+  (*comm)->hostCopyEvent = nullptr;
+  (*comm)->hostCopyUncertain = false;
+  (*comm)->hostPendingCopies = 0;
   (*comm)->homoComm = NULL;
   (*comm)->heteroComm = NULL;
   (*comm)->clusterIds = NULL;
@@ -4100,6 +4235,7 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
         lr++;
       }
     }
+    flagcxCheckRankLayout(*comm, hostHashes);
     free(hostHashes);
     INFO(FLAGCX_INIT, "Intra-node topology: localRank=%d localRanks=%d",
          (*comm)->localRank, (*comm)->localRanks);
@@ -4316,15 +4452,17 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
     (*comm)->heteroComm->ipcTable = (*comm)->ipcTable;
     (*comm)->heteroComm->ipcTableSize = (*comm)->ipcTableCapacity;
 
-    // Init host cclAdaptor
-    if (useHostComm() || (*comm)->hasSingleRankHomoComm) {
-      if (!flagcxParamTopoDetectionDisable()) {
-        FLAGCXCHECK((*comm)->heteroComm->netAdaptor->getProperties(
-            (*comm)->heteroComm->netDev, bootstrapGetNetProperties()));
+    // UniRunner takes precedence over both explicit Host selection and the
+    // single-rank fallback. Its subgroups need not match MPI_COMM_WORLD.
+    if (!useHeteroComm() && (useHostComm() || (*comm)->hasSingleRankHomoComm)) {
+      auto hostResult = flagcxCommInitHost(*comm);
+      if (hostResult != flagcxSuccess) {
+        // Native owners, including a locally successful host communicator,
+        // remain attached for the existing initialization rollback path.
+        free(clusterInterRankData);
+        free(vendorData);
+        return hostResult;
       }
-      flagcxInnerUniqueId hostCommId = {};
-      FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorHost]->commInitRank(
-          &(*comm)->hostComm, nranks, &hostCommId, rank, state));
     }
   }
 
@@ -4714,11 +4852,14 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
     if (!owner->host && comm->nativeDestroyFinalize) {
       do {
         result = adaptor->commDestroy(owner->handle);
-        if (result == flagcxInProgress &&
-            comm->nativeFinalizeIndex + 1 < comm->nativeOwnerCount)
-          sched_yield();
-        else
+        if (result != flagcxInProgress ||
+            comm->nativeFinalizeIndex + 1 == comm->nativeOwnerCount)
           break;
+        if (comm->closeProgress.managed) {
+          comm->closeProgress.ownerPending = true;
+          return flagcxInProgress;
+        }
+        sched_yield();
       } while (true);
       FLAGCXCHECKGOTO(result, result, fail);
       if (result == flagcxInProgress)
@@ -4732,6 +4873,10 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
       return flagcxNotSupported;
     if (!owner->accepted) {
       FLAGCXCHECKGOTO(adaptor->commFinalize(owner->handle), result, fail);
+      // The last owner (host) retries local staging cleanup in commFinalize.
+      // No asynchronous SDK operation was accepted for us to poll.
+      if (owner->host && result == flagcxInProgress)
+        return result;
       owner->accepted = true;
       owner->pending = result == flagcxInProgress;
     }
@@ -4746,11 +4891,14 @@ static flagcxResult_t flagcxCommFinalizeNativeOwners(flagcxComm_t comm) {
         result = adaptor->commGetAsyncError(owner->handle, &async);
         if (result == flagcxSuccess)
           result = async;
-        if (result == flagcxInProgress &&
-            comm->nativeFinalizeIndex + 1 < comm->nativeOwnerCount)
-          sched_yield();
-        else
+        if (result != flagcxInProgress ||
+            comm->nativeFinalizeIndex + 1 == comm->nativeOwnerCount)
           break;
+        if (comm->closeProgress.managed) {
+          comm->closeProgress.ownerPending = true;
+          return flagcxInProgress;
+        }
+        sched_yield();
       } while (true);
       FLAGCXCHECKGOTO(result, result, fail);
       if (result == flagcxInProgress)
@@ -4843,14 +4991,99 @@ static flagcxResult_t flagcxCommDestroyNativeOwners(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
+// Once closing, the existing collective ring is exclusive to lifecycle
+// operations. Forward one contribution per hop, retaining partial I/O on
+// both sockets. The lowest failing rank wins, as in bootstrapConvergeStatus.
+static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
+                                              flagcxResult_t local) {
+  struct flagcxCloseProgress *p = &comm->closeProgress;
+  if (p->failure != flagcxSuccess)
+    return p->failure;
+  if (comm->bootstrap->mode != FLAGCX_BOOTSTRAP_COLL || !comm->bootstrap->coll)
+    return flagcxInvalidUsage;
+  struct bootstrapCollState *ring = comm->bootstrap->coll;
+  const int marker = -0x434c4f53;
+  const int stage =
+      4 * comm->finalizePhase + 2 * comm->initRollbackPending + p->postPending;
+  if (!p->active) {
+    p->outgoing = {marker, stage, comm->rank, (int)local, p->round};
+    p->failedRank = local == flagcxSuccess ? comm->nranks : comm->rank;
+    p->result = local;
+    p->active = true;
+  }
+
+  const int size = sizeof(struct flagcxCloseFrame);
+  if (p->sent < size)
+    p->failure = flagcxSocketProgress(FLAGCX_SOCKET_SEND, &ring->ringSendSocket,
+                                      &p->outgoing, size, &p->sent);
+  if (p->failure == flagcxSuccess && p->received < size)
+    p->failure = flagcxSocketProgress(FLAGCX_SOCKET_RECV, &ring->ringRecvSocket,
+                                      &p->incoming, size, &p->received);
+  if (p->failure != flagcxSuccess)
+    return p->failure;
+  if (p->sent < size || p->received < size)
+    return flagcxInProgress;
+
+  const struct flagcxCloseFrame *vote = &p->incoming;
+  int expected = comm->rank - p->hop - 1;
+  if (expected < 0)
+    expected += comm->nranks;
+  if (vote->marker != marker || vote->stage != stage ||
+      vote->round != p->round || vote->rank != expected || vote->status < 0 ||
+      vote->status >= flagcxNumResults) {
+    WARN("Invalid close agreement at phase %d on rank %d", comm->finalizePhase,
+         comm->rank);
+    p->failure = flagcxRemoteError;
+    return p->failure;
+  }
+  if (vote->status != flagcxSuccess && vote->rank < p->failedRank) {
+    p->failedRank = vote->rank;
+    p->result = (flagcxResult_t)vote->status;
+  }
+  p->sent = p->received = 0;
+  if (++p->hop < comm->nranks - 1) {
+    p->outgoing = *vote;
+    return flagcxInProgress;
+  }
+  p->active = false;
+  p->hop = 0;
+  ++p->round;
+  return p->result;
+}
+
+enum { flagcxRelayCleanupPhase = 1, flagcxNativeFinalizePhase = 7 };
+
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
-  if ((!comm->internalBuffersNeedPeerClose &&
-       !comm->nativeCloseNeedsAgreement) ||
-      comm->nranks <= 1)
+  // A blocking SDK Finalize can wait for a late peer while holding the Torch
+  // Core lock, even on homogeneous communicators without IPC buffers. Use
+  // the existing pre/post votes only at this phase for those communicators.
+  // The post vote keeps peers in the same round on an async Finalize retry.
+  const bool managedFinalize = comm->closeProgress.managed &&
+                               comm->finalizePhase == flagcxNativeFinalizePhase;
+  if (comm->nranks <= 1 ||
+      (!comm->internalBuffersNeedPeerClose &&
+       !comm->nativeCloseNeedsAgreement && !managedFinalize))
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
+  if (comm->closeProgress.managed) {
+    auto &progress = comm->closeProgress;
+    if (progress.awaitingDecision)
+      return flagcxInProgress;
+    auto status = flagcxCommProgressClose(comm, local);
+    if (comm->finalizePhase == flagcxRelayCleanupPhase &&
+        !progress.postPending && !comm->finalizeLocalDone &&
+        status == flagcxSuccess)
+      progress.relayCleanupAgreed = true;
+    // A peer may have sent its vote and then exhausted its local deadline.
+    // Complete the ring first, then let Torch arbitrate outside the Core lock.
+    if (managedFinalize && !progress.postPending && status == flagcxSuccess) {
+      progress.awaitingDecision = true;
+      return flagcxInProgress;
+    }
+    return status;
+  }
   flagcxResult_t common = local;
   {
     flagcxResult_t cleanupStatus =
@@ -4910,6 +5143,23 @@ exit:
 static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
   switch (phase) {
     case 0: {
+      if (comm->hostPendingCopies)
+        return flagcxInProgress;
+      // The caller may already have released its stream wrapper. Only a
+      // recorded event on that stream can confirm the failed copy drained.
+      if (comm->hostCopyEvent) {
+        if (!comm->hostCopyUncertain) {
+          auto status = deviceAdaptor->eventQuery(comm->hostCopyEvent);
+          if (status != flagcxSuccess)
+            return status;
+        }
+        auto status = deviceAdaptor->eventDestroy(comm->hostCopyEvent);
+        if (status != flagcxSuccess)
+          return status;
+        comm->hostCopyEvent = nullptr;
+      }
+      if (comm->hostCopyUncertain || comm->hostCopyStream)
+        return flagcxUnhandledDeviceError;
       flagcxResult_t cleanupStatus =
           (flagcxGroupDrainRejected(comm->heteroComm));
       FLAGCXCHECK(cleanupStatus);
@@ -4954,8 +5204,12 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
           return cleanupStatus;
       }
       return flagcxFusedDrainPendingBuffers(comm);
-    case 1:
-      return comm->heteroComm ? flagcxCommCleanup(comm) : flagcxSuccess;
+    case flagcxRelayCleanupPhase: {
+      flagcxResult_t status =
+          comm->heteroComm ? flagcxCommCleanup(comm) : flagcxSuccess;
+      comm->closeProgress.relayCleanupAgreed = false;
+      return status;
+    }
     case 2:
       return flagcxCommCloseLocalOwners(comm);
     case 3:
@@ -4982,11 +5236,54 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
       return flagcxCommCleanupIpcTable(comm);
     case 6:
       return flagcxCommPrepareNativeOwners(comm);
-    case 7:
+    case flagcxNativeFinalizePhase:
       return flagcxCommFinalizeNativeOwners(comm);
     default:
       return flagcxInternalError;
   }
+}
+
+static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
+  auto &progress = comm->closeProgress;
+  while (comm->finalizePhase < end) {
+    flagcxResult_t local = flagcxSuccess;
+    if (!progress.postPending) {
+      if (!progress.ownerPending) {
+        if (!progress.active && comm->deviceOrdinalValid)
+          local = deviceAdaptor->setDevice(comm->deviceOrdinal);
+        flagcxResult_t status = flagcxCommAgreeIpcClose(comm, local);
+        if (status != flagcxSuccess)
+          return status;
+        // Retirement is collective even if local cleanup already succeeded.
+        if (comm->finalizePhase == 2) {
+          status = flagcxCommPrepareGdaDestroy(comm);
+          if (status != flagcxSuccess)
+            return status;
+        }
+      }
+      progress.ownerPending = false;
+      if (!comm->finalizeLocalDone) {
+        local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
+        if (progress.ownerPending)
+          return flagcxInProgress;
+        comm->finalizeLocalDone = local == flagcxSuccess;
+      }
+      progress.postPending = true;
+    }
+    // A partial exchange must resume the frozen post-action vote. A completed
+    // round (even a common InProgress) retries from the pre-action agreement.
+    flagcxResult_t status = flagcxCommAgreeIpcClose(comm, local);
+    progress.postPending = progress.active;
+    if (status != flagcxSuccess)
+      return status;
+    ++comm->finalizePhase;
+    comm->finalizeLocalDone = false;
+    // Yield only after the complete vote. A rank that has voted to enter
+    // a collective phase must finish it even if its local budget expired.
+    if (progress.managed && comm->finalizePhase < end)
+      return flagcxInProgress;
+  }
+  return flagcxSuccess;
 }
 
 static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
@@ -4998,40 +5295,9 @@ static flagcxResult_t flagcxCommFinalizeInternal(flagcxComm_t comm) {
   comm->ipcClosingImports = true;
   // All user streams/kernels must already be complete. Only internal
   // producers and owned mappings are drained here; no tail events are added.
-  while (comm->finalizePhase < 8) {
-    flagcxResult_t local = flagcxSuccess;
-    if (comm->deviceOrdinalValid)
-      local = deviceAdaptor->setDevice(comm->deviceOrdinal);
-    // Some retained backend cleanup paths contain existing collectives.
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    // QP retirement contains cross-rank agreements. All ranks must join it
-    // before local owner cleanup, even on retries where a peer already
-    // completed this phase and will skip its rank-local work below.
-    if (comm->finalizePhase == 2) {
-      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    if (!comm->finalizeLocalDone) {
-      local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
-      if (local == flagcxSuccess)
-        comm->finalizeLocalDone = true;
-    }
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    ++comm->finalizePhase;
-    comm->finalizeLocalDone = false;
-  }
+  flagcxResult_t status = flagcxCommRunClosePhases(comm, 8);
+  if (status != flagcxSuccess)
+    return status;
   comm->internalImportsConfirmed = true;
   if (comm->heteroComm)
     comm->heteroComm->importsClosedConfirmed = true;
@@ -5133,38 +5399,9 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
     return flagcxSuccess;
   }
   comm->ipcClosingImports = true;
-  while (comm->finalizePhase < 6) {
-    flagcxResult_t local = flagcxSuccess;
-    if (comm->deviceOrdinalValid)
-      local = deviceAdaptor->setDevice(comm->deviceOrdinal);
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    // Match normal Finalize: retirement must precede rank-local cleanup and
-    // must not be skipped by a rank whose local phase already succeeded.
-    if (comm->finalizePhase == 2) {
-      flagcxResult_t cleanupStatus = flagcxCommPrepareGdaDestroy(comm);
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    if (!comm->finalizeLocalDone) {
-      local = flagcxCommFinalizePhase(comm, comm->finalizePhase);
-      if (local == flagcxSuccess)
-        comm->finalizeLocalDone = true;
-    }
-    {
-      flagcxResult_t cleanupStatus = (flagcxCommAgreeIpcClose(comm, local));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    ++comm->finalizePhase;
-    comm->finalizeLocalDone = false;
-  }
+  flagcxResult_t status = flagcxCommRunClosePhases(comm, 6);
+  if (status != flagcxSuccess)
+    return status;
   comm->internalImportsConfirmed = true;
   if (comm->heteroComm != NULL)
     comm->heteroComm->importsClosedConfirmed = true;
@@ -5172,7 +5409,8 @@ static flagcxResult_t flagcxCommRollbackInit(flagcxComm_t comm) {
   return flagcxSuccess;
 }
 
-flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
+static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
+                                            struct flagcxCloseStepInfo *step) {
   if (comm == NULL)
     return flagcxInvalidArgument;
   if (comm->pluginRollbackOnly) {
@@ -5186,20 +5424,78 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
     return flagcxSuccess;
   }
   if (!comm->initRollbackPending) {
-    flagcxResult_t cleanupStatus = (flagcxCommFinalize(comm));
-    FLAGCXCHECK(cleanupStatus);
-    if (cleanupStatus == flagcxInProgress)
-      return cleanupStatus;
+    FLAGCXCHECK(flagcxEnsureCommReady(comm));
   }
   int expected = 0;
   if (!__atomic_compare_exchange_n(&comm->lifecycleRunning, &expected, 1, false,
                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     return flagcxInProgress;
-  flagcxResult_t result =
-      comm->initRollbackPending ? flagcxCommRollbackInit(comm) : flagcxSuccess;
+  // Keep the selected protocol across retries, including async status polls.
+  const int phase = comm->finalizePhase;
+  auto &ring = comm->closeProgress;
+  const auto round = ring.round;
+  const int hop = ring.hop, sent = ring.sent, received = ring.received;
+  const bool postPending = ring.postPending;
+  if (step) {
+    ring.managed = true;
+    if (ring.awaitingDecision && step->phase == phase &&
+        step->round + 1 == round &&
+        (step->gate == flagcxCloseCommit || step->gate == flagcxCloseCancel)) {
+      // A cancelled vote consumed its whole round. Start a fresh pre-vote.
+      // A committed vote resumes at the native owner, without voting twice.
+      ring.awaitingDecision = false;
+      ring.ownerPending = step->gate == flagcxCloseCommit;
+    }
+    *step = {};
+  }
+  flagcxResult_t result = comm->initRollbackPending
+                              ? flagcxCommRollbackInit(comm)
+                              : flagcxCommFinalizeInternal(comm);
   if (result == flagcxSuccess)
     result = flagcxCommDestroyResources(comm);
   if (result != flagcxSuccess) {
+    // Snapshot under lifecycleRunning, before another closer can resume.
+    const struct flagcxCloseProgress *progress = &comm->closeProgress;
+    // A full hop resets both offsets. A completed vote also resets the hop.
+    if (step && result == flagcxInProgress) {
+      step->advanced = comm->finalizePhase != phase || ring.round != round ||
+                       ring.hop != hop || ring.sent != sent ||
+                       ring.received != received ||
+                       ring.postPending != postPending;
+      if (comm->finalizePhase == flagcxNativeFinalizePhase &&
+          !ring.postPending) {
+        step->phase = comm->finalizePhase;
+        // Completing the last ring hop increments round before we yield.
+        step->round = ring.awaitingDecision ? ring.round - 1 : ring.round;
+        if (ring.awaitingDecision)
+          step->gate = flagcxCloseReady;
+        else if (ring.active)
+          step->gate = flagcxCloseVoting;
+        else if (ring.ownerPending) {
+          // A peer can already be inside the next device collective. A
+          // trailing Host owner only drains local staging, so polling the
+          // last device owner can still yield to the caller's deadline.
+          for (unsigned int i = comm->nativeFinalizeIndex + 1;
+               i < comm->nativeOwnerCount; ++i) {
+            const auto &owner = comm->nativeOwners[i];
+            if (owner.handle && !owner.host && !owner.aborted) {
+              step->gate = flagcxCloseFinishing;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (step && progress->failure != flagcxSuccess) {
+      *step = {progress->failure,     comm->rank,      comm->finalizePhase,
+               progress->postPending, progress->round, false,
+               flagcxCloseIdle};
+      WARN("Close agreement failed on comm %p rank %d phase %d (%s), "
+           "round %llu, error %d",
+           (void *)comm, step->rank, step->phase,
+           step->afterLocal ? "after" : "before",
+           (unsigned long long)step->round, (int)step->error);
+    }
     comm->lastResult = result;
     __atomic_store_n(&comm->lifecycleRunning, 0, __ATOMIC_RELEASE);
     return result;
@@ -5225,6 +5521,17 @@ flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
   std::vector<flagcxVendorType>().swap(comm->clusterVendorMap);
   free(comm);
   return flagcxSuccess;
+}
+
+flagcxResult_t flagcxCommDestroy(flagcxComm_t comm) {
+  return flagcxCommDestroyImpl(comm, NULL);
+}
+
+flagcxResult_t flagcxCommDestroyStep(flagcxComm_t comm,
+                                     struct flagcxCloseStepInfo *step) {
+  if (!step)
+    return flagcxInvalidArgument;
+  return flagcxCommDestroyImpl(comm, step);
 }
 
 flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
@@ -5410,46 +5717,56 @@ flagcxCommQueryActiveAsyncError(flagcxComm_t comm, flagcxResult_t *asyncError) {
     }
   }
 
-  if (comm->heteroComm != nullptr && (!useHomoComm(comm) || useHeteroComm())) {
-    flagcxResult_t result = flagcxSuccess;
-
-    // Hybrid collectives also execute intra-cluster work on the device CCL.
-    // A healthy heterogeneous proxy must not hide an asynchronous CCL error.
-    flagcxInnerComm_t cclComms[] = {
-        comm->homoComm,
-        comm->homoInterComm != comm->homoComm ? comm->homoInterComm : nullptr};
-    for (flagcxInnerComm_t cclComm : cclComms) {
-      if (result != flagcxSuccess || cclComm == nullptr)
-        continue;
-      flagcxResult_t cclAsync = flagcxSuccess;
-      FLAGCXCHECK(cclAdaptors[flagcxCCLAdaptorDevice]->commGetAsyncError(
-          cclComm, &cclAsync));
-      result = cclAsync;
-    }
-    if (result == flagcxSuccess && comm->heteroComm->proxyState != nullptr) {
-      result = __atomic_load_n(&comm->heteroComm->proxyState->asyncResult,
-                               __ATOMIC_ACQUIRE);
-      if (result == flagcxSuccess) {
-        result = __atomic_load_n(
-            &comm->heteroComm->proxyState->kernelState.terminalResult,
-            __ATOMIC_ACQUIRE);
-      }
-    }
-    if (result == flagcxSuccess && comm->heteroComm->rmaProxy != nullptr &&
-        __atomic_load_n(&comm->heteroComm->rmaProxy->rmaError,
-                        __ATOMIC_ACQUIRE) != 0) {
-      result = flagcxInternalError;
-    }
-    *asyncError = result;
-    return flagcxSuccess;
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  auto query = adaptor ? adaptor->commGetAsyncError : nullptr;
+  if (!comm->heteroComm || (useHomoComm(comm) && !useHeteroComm())) {
+    if (!useHomoComm(comm) || !query)
+      return flagcxNotSupported;
+    return query(comm->homoComm, asyncError);
   }
 
-  if (useHomoComm(comm)) {
-    return cclAdaptors[flagcxCCLAdaptorDevice]->commGetAsyncError(
-        comm->homoComm, asyncError);
+  bool unsupported = false;
+  flagcxResult_t result = flagcxSuccess;
+  // Pending work on one transport must not hide another transport's error.
+  auto observe = [&](flagcxResult_t status) {
+    if (result == flagcxSuccess ||
+        (result == flagcxInProgress && status != flagcxSuccess))
+      result = status;
+  };
+  flagcxInnerComm_t handles[] = {
+      comm->homoComm,
+      comm->homoInterComm != comm->homoComm ? comm->homoInterComm : nullptr};
+  for (auto handle : handles) {
+    if (!handle)
+      continue;
+    flagcxResult_t status = flagcxSuccess;
+    const auto rc = query ? query(handle, &status) : flagcxNotSupported;
+    // Still check the remaining handles and the proxy for errors.
+    if (rc == flagcxNotSupported) {
+      unsupported = true;
+      continue;
+    }
+    if (rc != flagcxSuccess && rc != flagcxInProgress)
+      return rc;
+    // A pending query need not have written its output.
+    observe(rc == flagcxInProgress ? rc : status);
+    if (result != flagcxSuccess && result != flagcxInProgress)
+      break;
   }
-
-  return flagcxNotSupported;
+  if (auto *proxy = comm->heteroComm->proxyState) {
+    observe(__atomic_load_n(&proxy->asyncResult, __ATOMIC_ACQUIRE));
+    observe(
+        __atomic_load_n(&proxy->kernelState.terminalResult, __ATOMIC_ACQUIRE));
+  }
+  if (auto *rma = comm->heteroComm->rmaProxy)
+    observe(__atomic_load_n(&rma->rmaError, __ATOMIC_ACQUIRE) != 0
+                ? flagcxInternalError
+                : flagcxSuccess);
+  // A healthy proxy alone cannot confirm a pending device submission.
+  if (unsupported && result == flagcxSuccess)
+    return flagcxNotSupported;
+  *asyncError = result;
+  return flagcxSuccess;
 }
 
 flagcxResult_t flagcxCommGetAsyncError(flagcxComm_t comm,
@@ -6055,16 +6372,6 @@ flagcxResult_t flagcxWaitCounter(flagcxComm_t comm, uint64_t target) {
   return flagcxHeteroWaitCounter(comm->heteroComm, target);
 }
 
-static int flagcxGroupRunnerIndex(flagcxComm_t comm) {
-  if (useHeteroComm())
-    return flagcxUniRunner;
-  if (comm == NULL || useHomoComm(comm))
-    return flagcxHomoRunner;
-  if (useHostComm())
-    return flagcxHostRunner;
-  return flagcxHybridRunner;
-}
-
 flagcxResult_t flagcxGroupStart(flagcxComm_t comm) {
   flagcxResult_t result = flagcxSuccess;
   int runnerIndex = flagcxGroupRunnerIndex(comm);
@@ -6080,8 +6387,11 @@ flagcxResult_t flagcxGroupStart(flagcxComm_t comm) {
     INFO(FLAGCX_COLL,
          "flagcxGroupStart: comm is NULL, delegating to homo runner directly");
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupStart(), result, exit);
-  if (result == flagcxSuccess && native)
+  if (result == flagcxSuccess && native) {
     ++flagcxNativeGroupDepth;
+    if (runnerIndex == flagcxHostRunner && ++hostBoundary.depth == 1)
+      hostBoundary.owner = comm;
+  }
 exit:
   return result;
 }
@@ -6091,8 +6401,11 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   int runnerIndex = flagcxGroupRunnerIndex(comm);
   bool native =
       runnerIndex == flagcxHomoRunner || runnerIndex == flagcxHostRunner;
-  if (native) {
-    if (flagcxNativeGroupDepth == 0)
+  if (runnerIndex == flagcxHostRunner) {
+    if (!hostBoundary.depth)
+      return flagcxInvalidUsage;
+  } else if (runnerIndex == flagcxHomoRunner) {
+    if (flagcxNativeGroupDepth == hostBoundary.depth)
       return flagcxInvalidUsage;
   } else if (flagcxGetGroupDepth() == 0) {
     return flagcxInvalidUsage;
@@ -6100,11 +6413,43 @@ flagcxResult_t flagcxGroupEnd(flagcxComm_t comm) {
   if (comm == NULL && runnerIndex == flagcxHomoRunner)
     INFO(FLAGCX_COLL,
          "flagcxGroupEnd: comm is NULL, delegating to homo runner directly");
+  struct flagcxGroupWait localWait;
+  struct flagcxGroupWait *wait =
+      runnerIndex == flagcxHostRunner ? flagcxGroupWaitGet() : NULL;
+  bool outerHost = runnerIndex == flagcxHostRunner && hostBoundary.depth == 1;
+  if (outerHost && !wait) {
+    wait = &localWait;
+    flagcxGroupWaitBegin(wait, UINT64_MAX);
+    wait->isolationOnly = true;
+  }
+  if (wait) {
+    wait->groupDetached = false;
+    wait->outerOwnerMatched = outerHost && comm == hostBoundary.owner;
+    wait->detachOwner = wait->outerOwnerMatched ? comm->hostComm : NULL;
+  }
   FLAGCXCHECKGOTO(flagcxRunners[runnerIndex]->groupEnd(), result, exit);
 exit:
-  // Keep the guard active until SDK GroupEnd returns, then consume its matched
-  // boundary on every result, as the native SDK does.
-  if (native)
+  // A failed HostRunner close normally remains retryable. Only a fully
+  // isolated group consumes the boundary while returning an error.
+  if (native && (runnerIndex != flagcxHostRunner || result == flagcxSuccess ||
+                 (wait && wait->groupDetached))) {
     --flagcxNativeGroupDepth;
+    if (runnerIndex == flagcxHostRunner && --hostBoundary.depth == 0)
+      hostBoundary.owner = NULL;
+  }
+  if (wait)
+    wait->outerOwnerMatched = false;
+  if (wait == &localWait) {
+    flagcxGroupWaitEnd(NULL);
+    // Only native outer Host closes lose the disposition with localWait.
+    // Keep retryable failures visible to callers using FLAGCXCHECK.
+    if (localWait.groupDetached)
+      return flagcxRemoteError;
+    if (result == flagcxRemoteError) {
+      WARN("Host GroupEnd returned flagcxRemoteError with the group still "
+           "open. Retry GroupEnd on the original owner");
+      return flagcxUnhandledCCLError;
+    }
+  }
   return result;
 }

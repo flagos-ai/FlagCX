@@ -33,6 +33,28 @@ class FlagcxUniqueIdTest(unittest.TestCase):
                     FLAGCXLibrary.unique_id_from_bytes(None, bytes(size))
 
 
+class FlagcxP2pDrainTest(unittest.TestCase):
+    def test_drain_distinguishes_progress_errors_from_unsupported_backends(self):
+        lib = FLAGCXLibrary.__new__(FLAGCXLibrary)
+        for name in ("flagcxP2pEngineDrain", "flagcxP2pEngineConnDrain"):
+            with self.subTest(name=name):
+                drain = getattr(lib, name)
+                handle = ctypes.c_void_p(1)
+                lib._funcs = {
+                    name: mock.Mock(side_effect=[7, 1, 0, 9]),
+                    "flagcxGetErrorString": lambda code: b"device failure",
+                }
+                self.assertIs(drain(handle), False)
+                with self.assertRaisesRegex(RuntimeError, "device failure"):
+                    drain(handle)
+                self.assertIs(drain(handle), True)
+                with self.assertRaises(NotImplementedError):
+                    drain(handle)
+                del lib._funcs[name]
+                with self.assertRaises(NotImplementedError):
+                    drain(handle)
+
+
 class FlagcxDefaultLibraryTest(unittest.TestCase):
     """The resolver must keep searching when FLAGCX_PATH is set but unusable."""
 

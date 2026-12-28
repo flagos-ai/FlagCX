@@ -24,7 +24,7 @@ CCL_HOME    ?= /usr/local/corex
 CCL_LIB     := $(CCL_HOME)/lib
 CCL_INCLUDE := $(CCL_HOME)/include
 CCL_LINK    := -lnccl
-ADAPTOR_FLAG := -DUSE_ILUVATAR_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT
+ADAPTOR_FLAG := -DUSE_ILUVATAR_ADAPTOR
 
 # CoreX's CUDA version number alone does not establish which driver API
 # declarations its SDK ships. Compile-check the complete VMM surface without

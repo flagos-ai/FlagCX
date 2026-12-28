@@ -219,12 +219,11 @@ PLATFORM_KERNEL_SRCS := \
     $(wildcard $(PLATFORM_KERNEL_DIR)/*.$(DEVICE_FILE_EXTENSION))
 PLATFORM_EXTRA_SRCS  := flagcx/adaptor/device_api/default_dev_api_backend.cc
 
-# USE_SHMEM=1 swaps the transport to cann-shmem: the aclshmem adaptor owns the
+# DEVICE_API_BACKEND=shmem swaps the transport to cann-shmem: the aclshmem adaptor owns the
 # symmetric heap, the aclshmem device traits own every cross-rank byte, and
 # the DevComm lifecycle moves to the shmem backend. Only one backend .cc may
 # define devApiBackend, hence the replacement rather than an addition.
-ifeq ($(USE_SHMEM),1)
-ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_SHMEM
+ifeq ($(DEVICE_API_BACKEND),shmem)
 # pip wheels keep libshmem.so at the package root, source/.run trees under lib/.
 # --disable-new-dtags emits DT_RPATH, which also resolves libshmem.so's own deps
 # (libshmem_utils.so): DT_RUNPATH only covers direct dependencies, and MPI ranks

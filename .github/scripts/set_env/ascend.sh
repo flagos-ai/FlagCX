@@ -20,7 +20,7 @@ export LD_LIBRARY_PATH="$DEVICE_HOME/lib64:/usr/local/Ascend/driver/lib64:/usr/l
 FLAGCX_CI_PROJECT_MAKE_ARGS=(USE_ASCEND=1)
 FLAGCX_CI_TEST_MAKE_ARGS=(USE_ASCEND=1)
 FLAGCX_CI_ENABLE_IBUC=1
-FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
 FLAGCX_CI_ENABLE_PXN=${FLAGCX_CI_ENABLE_PXN:-0}
 # NPU memory registration is part of the Ascend IBRC contract. Require the
 # four one-sided GPU cases to transfer and verify data.
@@ -55,19 +55,11 @@ FLAGCX_CI_DEVICE_IR_INTER=0
 FLAGCX_CI_UNIFIED_IR_INTER=1
 FLAGCX_CI_UNIFIED_IR_FALLBACK_INTRA=1
 
-# The IPC peer-VA backend cannot run cross-rank S16-S25 on 910C. Keep
-# the original capability-gated Device API smoke usable without cann-shmem.
-# Enable the SHMEM communication cases when the runtime is available.
+# Use the same cann-shmem build for all Ascend device kernels.
+# Keep other suites on the default backend even when the SDK is available.
 UNIFIED_IR_NP=1
 export UNIFIED_IR_NP
 
-# Probe the headers, device headers and runtime once per job.  The device_api
-# suites select USE_SHMEM=1 from this result in flagcx_ci_configure_suite;
-# every other suite keeps the default backend.  USE_SHMEM=1 replaces
-# default_dev_api_backend.cc, and those suites grade default-backend contracts
-# (CANN-tracked interior IPC, asymmetric VMM=0 windows, default DevComm
-# rollback, the symmem VMM cases).  Missing SHMEM retains the IPC-gated build;
-# the warning makes the unavailable communication coverage visible.
 if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   if ASCEND_SHMEM_HOME=$("$FLAGCX_CI_ENV_DIR/../ci/check_shmem.sh"); then
     export SHMEM_HOME=$ASCEND_SHMEM_HOME
@@ -79,18 +71,12 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
     # (device_api_unified_ir) and its own runner path (MC952 review P1).
     UNIFIED_IR_NP=$FLAGCX_CI_INTRA_NP
     export UNIFIED_IR_NP
-    # The device_api* suites hard-require this (flagcx_ci_configure_suite).
     FLAGCX_CI_ASCEND_SHMEM_READY=1
-    # The device_api suites are built with FLAGCX_COMM_TRAITS_SHMEM, so their
-    # runner must apply the device_api Makefile's COMM_TRAITS contract (homo
-    # comm, symmetric windows, VMM enabled); flagcxCommWindowRegister otherwise
-    # rejects the shmem backend with NotSupported.
-    export FLAGCX_CI_DEVICE_API_SHMEM_BACKEND=1
     # Informational only: keep stdout clean, consumers capture it as the
     # FLAGCX_CI_IGNORE_TEST JSON (test/script/test_platform_ci.py).
     echo "cann-shmem backend enabled: SHMEM_HOME=$SHMEM_HOME" >&2
   else
-    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; only the IPC-gated build is available, and the device_api suites will fail" >&2
+    echo "::warning title=Ascend shmem backend not exercised::cann-shmem runtime not found in the CI image; device_api, device_api_unified_ir, device_api_traits and device library builds require it" >&2
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf -- '- **Ascend shmem backend not exercised:** cann-shmem runtime not found in the CI image\n' \
         >> "$GITHUB_STEP_SUMMARY"
@@ -98,23 +84,18 @@ if [[ "${FLAGCX_CI_ASCEND_SHMEM:-1}" == 1 ]]; then
   fi
 fi
 
+flagcx_ci_require_ascend_shmem() {
+  if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
+    echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
+    return 1
+  fi
+}
+
 flagcx_ci_configure_suite() {
   case "$1" in
-    device_api|device_api_unified_ir)
-      # MC952 review P2: these suites exist to certify the cann-shmem backend.
-      # Without it the IPC-gated build grades only partial cases and the
-      # cross-rank certification silently disappears, so fail before the build
-      # instead of producing a green job with NO CASES GRADED.
-      if [[ "${FLAGCX_CI_ASCEND_SHMEM_READY:-0}" != 1 ]]; then
-        echo "::error title=Ascend shmem required::$1 requires cann-shmem; check_shmem.sh found none or FLAGCX_CI_ASCEND_SHMEM=0" >&2
-        return 1
-      fi
-      # The shmem backend replaces the default device_api backend
-      # (makefiles/ascend.mk), so the library and this suite's tests both build
-      # with USE_SHMEM=1. No other suite may: the default-backend contracts
-      # they grade do not exist behind the shmem backend.
-      FLAGCX_CI_PROJECT_MAKE_ARGS+=(USE_SHMEM=1)
-      FLAGCX_CI_TEST_MAKE_ARGS+=(USE_SHMEM=1)
+    device_api|device_api_unified_ir|device_api_traits)
+      flagcx_ci_require_ascend_shmem "$1" || return 1
+      FLAGCX_CI_DEVICE_API_BACKEND=shmem
       # The intra device kernels live in test/kernel/ascend and the library's
       # device-API helpers (flagcxDevNetLaunchConstruct et al.) are only
       # emitted with COMPILE_KERNEL=1; same contract as cuda/hygon.
@@ -124,6 +105,20 @@ flagcx_ci_configure_suite() {
     core|adaptor|device_api_host|p2p|rma|runner|service|symmem|perf|torch-api) ;;
     *) echo "Ascend CI does not enable suite: $1" >&2; return 1 ;;
   esac
+}
+
+flagcx_ci_configure_device_library_build() {
+  flagcx_ci_require_ascend_shmem device-library-build || return 1
+  FLAGCX_CI_PROJECT_MAKE_ARGS+=(DEVICE_API_BACKEND=shmem COMPILE_KERNEL=1)
+  FLAGCX_CI_DEVICE_LIBRARY_SOURCES=(flagcx/adaptor/kernel/ascend/device_api_host_helpers.asc)
+}
+
+flagcx_ci_before_build_project() {
+  # Verify a fresh SHMEM library build separately from the normal test build.
+  if [[ "$1" == device_api && "${FLAGCX_CI_COVERAGE:-0}" != 1 ]]; then
+    env -u FLAGCX_CI_REQUIRE_GTEST_PASS -u FLAGCX_CI_TEST_LABEL \
+      bash "$PROJECT_ROOT/.github/scripts/ci/run_device_library_build.sh" "$2"
+  fi
 }
 
 flagcx_ci_prepare() {

@@ -26,23 +26,33 @@ repo_root=$(cd "$script_dir/../../.." && pwd)
 # one header; its root goes LAST so a source install's own copy still wins.
 shmem_compat_root=$repo_root/flagcx/adaptor/shmem/shmem_compat/src/device
 
-candidates=("${SHMEM_HOME:-}" /usr/local/Ascend/shmem/latest /data/shmem/install/shmem
-            /flagos/lib/python3.12/site-packages/shmem)
-
-python_sites=$(python3 -c 'import site; print("\n".join(site.getsitepackages()))' 2>/dev/null) || python_sites=
-while IFS= read -r site_dir; do
-  if [[ -n "$site_dir" ]]; then
-    candidates+=("$site_dir/shmem")
+strict=${FLAGCX_SHMEM_STRICT:-0}
+if [[ "$strict" == 1 ]]; then
+  # New images must prove that the selected wheel works on its own.
+  shmem_compat_root=
+  if [[ -z "${SHMEM_HOME:-}" ]]; then
+    SHMEM_HOME=$(/flagos/bin/python3 -c 'from importlib.metadata import distribution; print(distribution("cann-shmem").locate_file("shmem"))')
   fi
-done <<<"$python_sites"
+  candidates=("$SHMEM_HOME")
+else
+  candidates=("${SHMEM_HOME:-}" /usr/local/Ascend/shmem/latest /data/shmem/install/shmem
+              /flagos/lib/python3.12/site-packages/shmem)
 
-# The venv and plain-interpreter layouts both live under the flagos runtime
-# root; cover images whose python3 is not the interpreter carrying the wheel.
-for site_dir in /opt/flagos-runtime/*/lib/python3.*/site-packages; do
-  if [[ -d "$site_dir" ]]; then
-    candidates+=("$site_dir/shmem")
-  fi
-done
+  python_sites=$(python3 -c 'import site; print("\n".join(site.getsitepackages()))' 2>/dev/null) || python_sites=
+  while IFS= read -r site_dir; do
+    if [[ -n "$site_dir" ]]; then
+      candidates+=("$site_dir/shmem")
+    fi
+  done <<<"$python_sites"
+
+  # The venv and plain-interpreter layouts both live under the flagos runtime
+  # root; cover images whose python3 is not the interpreter carrying the wheel.
+  for site_dir in /opt/flagos-runtime/*/lib/python3.*/site-packages; do
+    if [[ -d "$site_dir" ]]; then
+      candidates+=("$site_dir/shmem")
+    fi
+  done
+fi
 
 # Device-compilation probe on the vendor tree the build will use. bisheng is
 # resolved the way makefiles/ascend.mk resolves it, so this runs wherever the
@@ -62,6 +72,7 @@ shmem_device_probe() {
   fi
   if [[ -z "$bisheng" ]]; then
     echo "no bisheng found; skipping the shmem device compile probe" >&2
+    if [[ "$strict" == 1 ]]; then return 1; fi
     return 0
   fi
 
@@ -94,6 +105,49 @@ EOF
   return "$probe_rc"
 }
 
+# Check what the loader actually selected, including transitive dependencies.
+# ldd prints either "soname => /path (address)" or "/path (address)".
+check_shmem_dependencies() {
+  local dir=$1 lib=$2 root line name path resolved kind main_seen=0 utils_seen=0
+  root=$(readlink -e -- "$dir") || return 1
+  while read -r line; do
+    line=${line% \(*}
+    name=${line%% => *}
+    path=${line#* => }
+    case "${name##*/}" in
+      libshmem.so|libshmem.so.*) kind=main ;;
+      libshmem_utils.so|libshmem_utils.so.*) kind=utils ;;
+      *) continue ;;
+    esac
+    if [[ "$path" != /* || ! -f "$path" ]] || ! resolved=$(readlink -e -- "$path"); then
+      echo "unresolved SHMEM dependency: $line" >&2
+      return 1
+    fi
+    if [[ "$resolved" != "$root"/* ]]; then
+      echo "SHMEM dependency outside $dir: $path" >&2
+      return 1
+    fi
+    if [[ "$kind" == utils ]]; then
+      utils_seen=1
+    elif [[ "$resolved" -ef "$lib" ]]; then
+      main_seen=1
+    else
+      echo "loaded $path instead of selected $lib" >&2
+      return 1
+    fi
+  done
+  if [[ "$main_seen" != 1 ]]; then
+    echo "missing loaded libshmem.so under $dir" >&2
+    return 1
+  fi
+  # The 1.6.0 wheel ships its runtime at the package root. A source
+  # installation under lib/ can build the helpers into the main library.
+  if [[ "$lib" == "$dir/libshmem.so" && "$utils_seen" != 1 ]]; then
+    echo "missing loaded libshmem_utils.so for wheel under $dir" >&2
+    return 1
+  fi
+}
+
 # Executable-link probe on the same tree.  The ordinary unit suites link only
 # FLAGCX_LINK (-L build/lib -lflagcx); libflagcx's DT_NEEDED libshmem.so is
 # found through libflagcx's own DT_RPATH, but ld must also resolve libshmem.so's
@@ -114,10 +168,12 @@ shmem_link_probe() {
                name = $3; sub(/@.*/, "", name); print name; exit }') || true
   if [[ -z "$sym" ]]; then
     echo "no host aclshmem symbol in $lib; skipping the executable-link probe" >&2
+    if [[ "$strict" == 1 ]]; then return 1; fi
     return 0
   fi
   if ! command -v g++ >/dev/null || ! command -v ldd >/dev/null; then
     echo "g++/ldd missing; skipping the executable-link probe" >&2
+    if [[ "$strict" == 1 ]]; then return 1; fi
     return 0
   fi
   probe_dir=$(mktemp -d) || return 1
@@ -134,6 +190,9 @@ shmem_link_probe() {
     if [[ -n "$ldd_out" ]] && grep -q 'not found' <<<"$ldd_out"; then
       rc=1
     fi
+    if [[ "$strict" == 1 && $rc -eq 0 ]]; then
+      check_shmem_dependencies "$dir" "$lib" <<<"$ldd_out" || rc=1
+    fi
     if [[ $rc -ne 0 ]]; then
       grep 'not found' <<<"$ldd_out" >&2 || true
     fi
@@ -148,6 +207,11 @@ for dir in "${candidates[@]}"; do
   # The device headers (gm2gm/...) are what the test kernels compile
   # against; a host-only tree cannot build the shmem leg.
   [[ -d "$dir/include/device" ]] || continue
+  if [[ "$strict" == 1 && -f "$dir/src/device/gm2gm/engine/shmem_device_udma.hpp" &&
+        ! -r "$dir/src/host_device/shmemi_host_device_constant.h" ]]; then
+    echo "missing shmemi_host_device_constant.h under $dir" >&2
+    continue
+  fi
   if [[ -e "$dir/lib/libshmem.so" || -e "$dir/libshmem.so" ]]; then
     if ! shmem_device_probe "$dir"; then
       echo "cann-shmem candidate $dir cannot compile a device translation unit" >&2

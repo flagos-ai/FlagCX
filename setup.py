@@ -23,7 +23,7 @@ from _build_config import (
     ADAPTOR_MAP,
     ADAPTOR_TO_MAKE_FLAG,
     detect_adaptor,
-    detect_torch_flag,
+    torch_cxx_standard,
     get_device_config,
     get_device_rpath_dirs,
     get_ext_classes,
@@ -49,7 +49,6 @@ print(f"[flagcx] Using {adaptor} adaptor")
 
 adaptor_flag = ADAPTOR_MAP[adaptor]
 adaptor_make_flag = ADAPTOR_TO_MAKE_FLAG[adaptor]
-torch_flag = detect_torch_flag()
 torch_backend = resolve_torch_backend(adaptor)
 torch_backend_flags = list(torch_backend.compile_flags)
 print(f"[flagcx] Using {torch_backend.name} torch backend")
@@ -59,6 +58,7 @@ print(f"[flagcx] Using {torch_backend.name} torch backend")
 # ---------------------------------------------------------------------------
 
 sources = [
+    os.path.join("plugin", "torch", "flagcx", "src", "runtime_flagcx.cpp"),
     os.path.join("plugin", "torch", "flagcx", "src", "backend_flagcx.cpp"),
     os.path.join("plugin", "torch", "flagcx", "src", "utils_flagcx.cpp"),
 ]
@@ -71,6 +71,7 @@ JSON_INCLUDE_DIR = os.environ.get("JSON_INCLUDE_DIR") or VENDORED_JSON_INCLUDE_D
 include_dirs = [
     os.path.join(PLUGIN_DIR, "flagcx", "include"),
     os.path.join(ROOT_DIR, "flagcx", "include"),
+    os.path.join(ROOT_DIR, "flagcx", "runner", "include"),
     JSON_INCLUDE_DIR,
 ]
 
@@ -90,7 +91,7 @@ libs += dev_libs
 # Build extension classes
 # ---------------------------------------------------------------------------
 
-CppExtension, BuildExtension = get_ext_classes(adaptor_flag)
+CppExtension, BuildExtension = get_ext_classes(adaptor_flag, torch_backend)
 
 # ---------------------------------------------------------------------------
 # Custom build_ext: run make first, then build torch extension
@@ -117,10 +118,15 @@ if BuildExtension is not None:
 
             # -- Step 1: Build libflagcx.so, optionally with device bitcode --
             bitcode_arch = os.environ.get("FLAGCX_BITCODE_ARCH", "")
-            if bitcode_arch and adaptor not in ("nvidia", "iluvatar", "du", "musa", "ppu", "metax", "enflame"):
+            bitcode_platforms = {
+                name: name for name in
+                ("nvidia", "iluvatar", "du", "musa", "ppu", "metax", "enflame", "ascend")
+            }
+            bitcode_platforms["klx"] = "kunlunxin"
+            if bitcode_arch and adaptor not in bitcode_platforms:
                 raise RuntimeError(
                     "FLAGCX_BITCODE_ARCH is set but this build is for the "
-                    f"{adaptor} adaptor, which has no bindings/ir Makefile"
+                    f"{adaptor} adaptor, which has no wheel bitcode build route"
                 )
             requested_kernel_mode = os.environ.get("COMPILE_KERNEL", "")
             if bitcode_arch and requested_kernel_mode not in ("", "1"):
@@ -132,7 +138,11 @@ if BuildExtension is not None:
             build_dir = os.path.join(ROOT_DIR, "build")
             lib_dir = os.path.join(build_dir, "lib")
 
+            p2p_engine = os.environ.get("USE_SHARED_P2P_ENGINE", "1")
+            if p2p_engine not in ("0", "1"):
+                raise RuntimeError("USE_SHARED_P2P_ENGINE must be 0 or 1")
             make_args = [
+                f"USE_SHARED_P2P_ENGINE={p2p_engine}",
                 f"BUILDDIR={build_dir}",
                 f"{adaptor_make_flag}=1",
                 f"JSON_INCLUDE_DIR={JSON_INCLUDE_DIR}",
@@ -141,8 +151,9 @@ if BuildExtension is not None:
             # Forward additional env vars to make
             env_to_make = [
                 "DEVICE_HOME", "CCL_HOME", "HOST_CCL_HOME", "MPI_HOME", "UCX_HOME",
+                "XTDK_HOME", "SHMEM_HOME", "GDA_PROVIDER_HOME", "USE_XPUNETIO",
+                "DEVICE_API_BACKEND", "FORCE_DEFAULT_PATH",
                 "USE_GLOO", "USE_BOOTSTRAP", "USE_MPI", "USE_UCX", "USE_IBUC",
-                "USE_SHMEM", "SHMEM_HOME",
             ]
             for var in env_to_make:
                 val = os.environ.get(var, "")
@@ -168,6 +179,15 @@ if BuildExtension is not None:
                         "device_bitcode exited 0 but produced no "
                         f"{bitcode_bc}"
                     )
+                import sys
+                subprocess.check_call([
+                    sys.executable, os.path.join(ROOT_DIR, "tools", "device_ir_build_state.py"),
+                    "verify", f"--build-dir={build_dir}",
+                    f"--platform={bitcode_platforms[adaptor]}", f"--arch={bitcode_arch}",
+                ])
+                import json
+                with open(os.path.join(lib_dir, ".flagcx_device_build.json"), encoding="utf-8") as file:
+                    bitcode_manifest = json.load(file)
 
             # -- Step 2: Update library_dirs and rpath for the extension --
             for ext in self.extensions:
@@ -205,68 +225,68 @@ if BuildExtension is not None:
             payload = [src_so]
             headers = []
             if bitcode_bc:
-                payload.append(bitcode_bc)
-                header_dir = os.path.join(build_dir, "include")
-                manifest = os.path.join(header_dir, ".flagcx_device_headers")
-                if not os.path.isfile(manifest):
-                    raise RuntimeError(
-                        f"device bitcode header manifest is missing: {manifest}"
-                    )
-                with open(manifest, encoding="utf-8") as file:
-                    header_names = [line.strip() for line in file if line.strip()]
-                if not header_names:
-                    raise RuntimeError(
-                        f"device bitcode header manifest is empty: {manifest}"
-                    )
-                headers = [os.path.join(header_dir, name) for name in header_names]
-                if not headers:
-                    raise RuntimeError(f"device bitcode headers are missing from {header_dir}")
-                missing_headers = [path for path in headers if not os.path.isfile(path)]
-                if missing_headers:
-                    raise RuntimeError(
-                        "device bitcode headers are missing: "
-                        + ", ".join(missing_headers)
-                    )
+                # The verifier certifies the complete platform-specific file
+                # set, including both named Ascend modules and its vec alias.
+                for name in sorted(bitcode_manifest["files"]):
+                    path = os.path.join(build_dir, name)
+                    if name.startswith("lib/"):
+                        payload.append(path)
+                    else:
+                        headers.append(path)
+                payload.append(os.path.join(lib_dir, ".flagcx_device_build.json"))
 
             for base in (self.build_lib, os.path.join(ROOT_DIR, "src")):
                 dst_lib = os.path.join(base, "flagcx", "lib")
                 os.makedirs(dst_lib, exist_ok=True)
-                if not bitcode_bc:
-                    stale_bc = os.path.join(dst_lib, "libflagcx_device.bc")
-                    if os.path.isfile(stale_bc):
+                selected_names = {os.path.basename(path) for path in payload}
+                for name in ("libflagcx_device.bc", "libflagcx_device.vec.bc",
+                             "libflagcx_device.cube.bc", "libflagcx_device-vec.bc",
+                             "libflagcx_device-cube.bc", ".flagcx_device_build.json"):
+                    stale_bc = os.path.join(dst_lib, name)
+                    if name not in selected_names and os.path.lexists(stale_bc):
                         os.remove(stale_bc)
                 # Editable installs keep _C.so in-tree and reach the library
                 # through its $ORIGIN/lib rpath, so the source tree is not a
                 # convenience here — it is where the loader looks.
                 for path in payload:
                     print(f"[flagcx] Copying {path} -> {dst_lib}")
+                    destination = os.path.join(dst_lib, os.path.basename(path))
+                    if os.path.islink(destination):
+                        os.remove(destination)
+                    # Wheel installers need not preserve symlinks. Flatten
+                    # Ascend's default alias into an ordinary vec-content file.
                     shutil.copy2(path, dst_lib)
-                if not headers:
-                    # These package include directories are generated by BC
-                    # builds; do not carry their headers into a plain wheel.
-                    dst_inc = os.path.join(base, "flagcx", "include")
-                    if os.path.isdir(dst_inc):
-                        for name in os.listdir(dst_inc):
-                            existing = os.path.join(dst_inc, name)
-                            if name.endswith(".h") and os.path.isfile(existing):
+                dst_inc = os.path.join(base, "flagcx", "include")
+                header_dir = os.path.join(build_dir, "include")
+                selected_headers = {os.path.relpath(path, header_dir) for path in headers}
+                if os.path.islink(dst_inc):
+                    os.remove(dst_inc)
+                # These directories contain generated consumer headers. Clean
+                # nested exports too when switching backend/platform or
+                # building a plain wheel; never follow old directory links.
+                if os.path.isdir(dst_inc):
+                    for directory, subdirs, files in os.walk(dst_inc, topdown=False):
+                        for name in files:
+                            existing = os.path.join(directory, name)
+                            if (os.path.islink(existing) or
+                                    (name.endswith((".h", ".cuh")) and
+                                     os.path.relpath(existing, dst_inc) not in selected_headers)):
                                 os.remove(existing)
+                        for name in subdirs:
+                            existing = os.path.join(directory, name)
+                            if os.path.islink(existing):
+                                os.remove(existing)
+                            elif not os.listdir(existing):
+                                os.rmdir(existing)
                 if headers:
-                    dst_inc = os.path.join(base, "flagcx", "include")
                     os.makedirs(dst_inc, exist_ok=True)
-                    selected_names = {os.path.basename(path) for path in headers}
-                    # Both destinations are generated package payloads. Clear
-                    # headers left by an earlier build for another backend.
-                    for name in os.listdir(dst_inc):
-                        existing = os.path.join(dst_inc, name)
-                        if (
-                            name.endswith(".h")
-                            and name not in selected_names
-                            and os.path.isfile(existing)
-                        ):
-                            os.remove(existing)
                     for path in headers:
-                        print(f"[flagcx] Copying {path} -> {dst_inc}")
-                        shutil.copy2(path, dst_inc)
+                        destination = os.path.join(dst_inc, os.path.relpath(path, header_dir))
+                        print(f"[flagcx] Copying {path} -> {destination}")
+                        os.makedirs(os.path.dirname(destination), exist_ok=True)
+                        if os.path.islink(destination):
+                            os.remove(destination)
+                        shutil.copy2(path, destination)
 else:
     BuildExtWithMake = None
 
@@ -276,12 +296,13 @@ else:
 
 ext_modules = []
 if CppExtension is not None:
+    import torch
     module = CppExtension(
         name="flagcx._C",
         sources=sources,
         include_dirs=include_dirs,
         extra_compile_args={
-            "cxx": [adaptor_flag, torch_flag, "-fvisibility=hidden"]
+            "cxx": [adaptor_flag, torch_cxx_standard(torch.__version__), "-fvisibility=hidden"]
             + torch_backend_flags
         },
         extra_link_args=[],
@@ -310,7 +331,8 @@ setup(
     description="FlagCX: A unified collective communication library",
     package_dir={"": "src"},
     packages=["flagcx"],
-    package_data={"flagcx": ["lib/*.so", "lib/*.bc", "include/*.h"]},
+    package_data={"flagcx": ["lib/*.so", "lib/*.bc", "lib/.flagcx_device_build.json",
+                             "include/*.h", "include/**/*.h", "include/*.cuh", "include/**/*.cuh"]},
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     entry_points={"torch.backends": ["flagcx = flagcx:init"]},

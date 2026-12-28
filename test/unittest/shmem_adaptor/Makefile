@@ -1,9 +1,14 @@
 # test/unittest/shmem_adaptor/Makefile
 # NVSHMEM adaptor integration tests.
-# Build: make USE_NVIDIA=1 USE_SHMEM=1 SHMEM_HOME=/path/to/nvshmem
+# Build: make USE_NVIDIA=1 DEVICE_API_BACKEND=shmem SHMEM_HOME=/path/to/nvshmem
 # Run:   nvshmrun -np 2 build/bin/test_nvshmem_adaptor
 
 include ../../make.inc
+ifneq ($(MAKECMDGOALS),clean)
+ifneq ($(USE_NVIDIA)/$(DEVICE_API_BACKEND),1/shmem)
+$(error NVSHMEM tests require USE_NVIDIA=1 DEVICE_API_BACKEND=shmem)
+endif
+endif
 
 # Kernel objects (from test/kernel/nvidia/)
 KERNEL_OBJ := $(KERNEL_OBJ_DIR)/nvshmem_adaptor_kernel.o
@@ -29,7 +34,7 @@ all: $(TARGET)
 # Build kernel object via dispatcher
 $(KERNEL_OBJ) $(DLINK_OBJ):
 	@$(MAKE) -C $(KERNEL_DIR) nvshmem_adaptor_kernel.o dlink_shmem_test.o \
-		USE_SHMEM=$(USE_SHMEM) SHMEM_HOME=$(SHMEM_HOME)
+		DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) SHMEM_HOME=$(SHMEM_HOME)
 
 $(SYNC_OBJ): nvshmem_state_sync.cc
 	@mkdir -p $(OBJDIR)

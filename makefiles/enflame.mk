@@ -17,7 +17,18 @@ DEVICE_LINK  := -ltopsrt
 DEVICE_PLATFORM := ENFLAME
 DEVICE_COMPILER := /usr/bin/topscc
 
-TOPSCC_ARCH ?= gcu400 gcu410
+# Match the native helpers to the requested bitcode architecture. Ordinary
+# builds keep their multi-architecture default; explicit native lists must
+# contain the single architecture selected for bitcode.
+TOPSCC_ARCH ?= $(if $(strip $(DEVICE_BITCODE_ARCH)),$(DEVICE_BITCODE_ARCH),gcu400 gcu410)
+ifneq ($(strip $(DEVICE_BITCODE_ARCH)),)
+  ifneq ($(words $(DEVICE_BITCODE_ARCH)),1)
+    $(error DEVICE_BITCODE_ARCH must select a single Enflame architecture)
+  endif
+  ifeq ($(filter $(DEVICE_BITCODE_ARCH),$(TOPSCC_ARCH)),)
+    $(error TOPSCC_ARCH ($(TOPSCC_ARCH)) must include DEVICE_BITCODE_ARCH ($(DEVICE_BITCODE_ARCH)))
+  endif
+endif
 TOPSCC_ARCH_FLAG := $(addprefix -arch ,$(TOPSCC_ARCH))
 
 DEVICE_COMPILE_FLAG := -c -std=c++17 -O3 -fPIC -MMD -MP $(TOPSCC_ARCH_FLAG)
@@ -44,16 +55,7 @@ ADAPTOR_FLAG := -DUSE_ENFLAME_ADAPTOR
 # --- Optional device API backend selection ---
 # The public ECCL runtime package does not ship the ECCL device headers.
 # Enable this backend only in environments that provide the complete SDK.
-ENFLAME_DEVICE_API ?= 0
-ifeq ($(USE_SHMEM), 1)
-  $(warning USE_SHMEM=1 is not supported on Enflame)
-endif
-ifeq ($(FORCE_DEFAULT_PATH), 1)
-  $(warning FORCE_DEFAULT_PATH=1 is not supported on Enflame)
-endif
-
-ifeq ($(ENFLAME_DEVICE_API), 1)
-  ADAPTOR_FLAG += -DFLAGCX_COMM_TRAITS_CCL -DFLAGCX_ENFLAME_DEVICE_API
+ifeq ($(DEVICE_API_BACKEND),ccl)
   PLATFORM_EXTRA_SRCS := flagcx/adaptor/device_api/eccl_dev_api_backend.cc
   PLATFORM_KERNEL_DIR := flagcx/adaptor/kernel/enflame
   PLATFORM_KERNEL_SRCS := $(wildcard $(PLATFORM_KERNEL_DIR)/*.$(DEVICE_FILE_EXTENSION))
