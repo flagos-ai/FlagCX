@@ -135,7 +135,8 @@ class MetaXUniRunnerCiTest(unittest.TestCase):
                     for call, binary, begin, end, warmup, iterations in zip(
                             common[4:], ["perf_allreduce", "perf_ipc_rebind", "perf_allreduce", "perf_allgather", "perf_allreduce"],
                             ["64K", "4K", "40", "64K", "64K"], ["4M", "4K", "40", "4M", upper],
-                            ["2", "0", "1", "2", "20"], ["5", "1", "1", "5", "200"]):
+                            ["2", "0", "1", "2", "2" if platform == "metax" else "20"],
+                            ["5", "1", "1", "5", "5" if platform == "metax" else "200"]):
                         command = call["command"]
                         self.assertEqual(Path(command[0]).name, binary)
                         for key, expected in (("-v", "1"), ("-d", "float32"), ("-b", begin),
