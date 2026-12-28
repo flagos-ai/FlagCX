@@ -1662,6 +1662,71 @@ int main() {
 """
         self.compile_run(harness)
 
+    def test_shmem_signal_consumption(self):
+        api = ROOT / "flagcx/adaptor/include/device_api"
+        for backend in ("nvshmem", "dushmem"):
+            src = (api / (backend + "_comm_traits.h")).read_text()
+            methods = src[src.index("// ---- Wait: waitSignal ----"):
+                          src.index("// ---- Counter: waitCounter ----")]
+            with self.subTest(backend=backend):
+                self.compile_run(r"""
+#include <cassert>
+#include <cstdint>
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#include "completion_sequence.h"
+using flagcxDevSignal_t = unsigned;
+enum flagcxDeviceMemoryOrder_t { acquire, flagcxDeviceMemoryOrderRelease };
+void flagcxRejectDeviceOperation() { throw 1; }
+struct Atomic {
+  static uint64_t load(uint64_t *p, flagcxDeviceMemoryOrder_t o) {
+    assert(o == acquire);
+    return *p;
+  }
+  static void store(uint64_t *p, uint64_t value, flagcxDeviceMemoryOrder_t o) {
+    assert(o == flagcxDeviceMemoryOrderRelease);
+    *p = value;
+  }
+};
+uint64_t signals[4], shadows[4], waited;
+int syncs;
+struct Group {
+  void sync() const { ++syncs; }
+  int threadRank() const { return 0; }
+};
+enum { """ + backend.upper() + r"""_CMP_GE = 3 };
+void """ + backend + r"""_uint64_wait_until(uint64_t *p, int cmp, uint64_t target) {
+  assert(p == signals+3 && cmp == 3 && *p >= target && syncs > 0);
+  waited = target;
+}
+struct Net {
+  struct { uint64_t *signalBuffer, *shadowBuffer; int signalCount; } _dc;
+  int _contextId;
+  int """ + function(src[src.index("    signalIndex(flagcxDevSignal_t"):], "signalIndex") + r"""
+  uint64_t *""" + function(src, "getSignalPtr") + methods + r"""
+};
+int main() {
+  Net n{{signals, shadows, 2}, 1};
+  Group group;
+  signals[1] = shadows[1] = 15;
+  n.increaseSignalShadow(1, 5);
+  assert(!signals[3] && shadows[3] == 5);
+  signals[3] = 10;
+  n.waitSignalMeetShadow(group, 1, 64, acquire);
+  assert(syncs == 2 && waited == 5 && shadows[3] == 5);
+  uint64_t before, delta;
+  n.waitSignalFollowShadow(group, 1, uint64_t(2), &before, &delta, 64, acquire);
+  assert(waited == 7 && before == 5 && delta == 5 && shadows[3] == 10);
+  assert(!n.getSignalShadowPtr(2));
+  n._dc.shadowBuffer = nullptr;
+  try { n.resetSignal(1); assert(false); } catch (int) {}
+  assert(signals[3] == 10);
+  n._dc.shadowBuffer = shadows;
+  n.resetSignal(1);
+  assert(!shadows[3] && !signals[3] && shadows[1] == 15 && signals[1] == 15);
+}
+""", headers={"flagcx_kernel_core.h": ""}, flags=("-I" + str(api),))
+
     def test_dushmem_strided_barrier_channel(self):
         src = (ROOT / "flagcx/adaptor/include/device_api/dushmem_comm_traits.h").read_text()
         body = src[src.index("// Base of one barrier kind"):src.rindex("#endif")]
@@ -1838,8 +1903,22 @@ alignas(64) unsigned char storage[3*128*4 + 8];
 size_t bytes;
 int failure;
 bool live;
-void *aclshmem_malloc(size_t n) {return malloc(n);}
-void aclshmem_free(void *p) {free(p);}
+constexpr size_t signalBytes = 3 * 2 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS * sizeof(uint32_t);
+alignas(64) unsigned char signals[signalBytes + 8];
+bool signalLive;
+void *aclshmem_malloc(size_t n) {
+  if (n != signalBytes) return malloc(n);
+  if (failure == 4) return nullptr;
+  assert(!signalLive);
+  signalLive=true;
+  return signals + (failure == 5 ? 8 : 0);
+}
+void aclshmem_free(void *p) {
+  if (p == signals || p == signals+8) {
+    assert(signalLive);
+    signalLive=false;
+  } else free(p);
+}
 int aclrtMalloc(void **p,size_t n,int) {
   bytes=n;
   if (failure == 1 || n > sizeof(storage)) return 1;
@@ -1850,6 +1929,7 @@ int aclrtMalloc(void **p,size_t n,int) {
 }
 int aclrtMemset(void *p,size_t n,int value,size_t count) {
   if (p == storage && failure == 3) return 1;
+  if (p == signals && failure == 6) return 1;
   assert(n == count);
   memset(p,value,n);
   return 0;
@@ -1884,6 +1964,23 @@ int main() {
   assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSystemError);
   assert(bytes == (uint64_t{1}<<31)*3*4 && !sc->counterBuffer);
   assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess);
+  r.interSignalCount=2;
+  failure=0;
+  for (int n=0; n<=1; ++n) {
+    r.interCounterCount=n;
+    bytes=0;
+    memset(signals,7,sizeof(signals));
+    assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSuccess);
+    assert(signalLive && !sc->shadowBuffer && live == (n != 0));
+    assert(bytes == size_t(n)*3*64);
+    for (size_t i=0;i<sizeof(signals);++i) assert(signals[i] == (i<signalBytes ? 0 : 7));
+    assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess && !signalLive && !live);
+  }
+  for (failure=1; failure<=6; ++failure) {
+    assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSystemError);
+    assert(sc && !sc->shadowBuffer && !sc->gridSyncState);
+    assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess && !signalLive && !live);
+  }
 }
 """, flags=("-I" + str(ROOT / "flagcx/adaptor/shmem"),
             "-I" + str(ROOT / "flagcx/adaptor/include"),

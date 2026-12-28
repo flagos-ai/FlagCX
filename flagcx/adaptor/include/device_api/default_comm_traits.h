@@ -1659,11 +1659,13 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      if (!validUserSignal(signalId))
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
         return flagcxRejectDeviceOperation();
-      int idx = _contextId * signalCount + (int)signalId;
-      uint64_t shadow = ((volatile uint64_t *)shadowBuffer)[idx];
-      waitSignal(coop, signalId, shadow, bits, order);
+      // The provider owns the collective wait. Make the leader's preceding
+      // Increase visible before taking the group's target snapshot.
+      coop.sync();
+      waitSignal(coop, signalId, shadow.loadShadow(), bits, order);
     }
 
     template <typename Coop, typename Uint>
@@ -1671,11 +1673,11 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      if (!validUserSignal(signalId) || !shadowBuffer ||
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr ||
           (sizeof(CompletionWord) == 4 &&
            uint64_t(leastDelta) > flagcxCompletion::maxOutstanding32))
         return flagcxRejectDeviceOperation();
-      volatile uint64_t *shadow = getSignalShadowPtr(signalId);
       flagcxCompletion::follow<CompletionWord>(*this, coop, signalId, shadow,
                                                leastDelta, before, delta, bits,
                                                order);
@@ -1684,19 +1686,24 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     // ---- Shadow manipulation ----
     FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
-      if (!validUserSignal(signalId))
+      if (!validUserSignal(signalId) || !shadowBuffer)
         return nullptr;
-      return &shadowBuffer[_contextId * signalCount + (int)signalId];
+      return shadowBuffer +
+             flagcxCompletion::offset(_contextId, signalCount, signalId);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC flagcxCompletion::SignalShadow<CompletionWord>
+    signalShadow(flagcxDevSignal_t id) const {
+      return {getSignalShadowPtr(id)};
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      if (!validUserSignal(signalId))
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
         return flagcxRejectDeviceOperation();
-      int idx = _contextId * signalCount + (int)signalId;
-      CompletionWord next =
-          CompletionStorage::advance(shadowBuffer[idx], delta);
-      shadowBuffer[idx] = static_cast<uint64_t>(next);
+      shadow.storeShadow(
+          CompletionStorage::advance(shadow.loadShadow(), delta));
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t
@@ -1726,7 +1733,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
     FLAGCX_DEVICE_INLINE_FUNC void
     proxyResetSignal(flagcxDevSignal_t signalId) const {
-      if (!validUserSignal(signalId))
+      if (!getSignalShadowPtr(signalId))
         return flagcxRejectDeviceOperation();
       int idx = _contextId * signalCount + (int)signalId;
       Atomic::store(&_dc.getCompletionSignalBuffer()[idx], CompletionWord{0},

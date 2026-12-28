@@ -52,15 +52,47 @@ FLAGCX_DEVICE_INLINE_FUNC Word snapshot(Reader read, int sources) {
     sum = advance(sum, read(src));
   return sum;
 }
+
+// Receiver-local progress for one effective context and Signal ID. Keep the
+// address space of the backend and the sequence width of the logical value.
+template <class Word, class Ptr = volatile uint64_t *>
+struct SignalShadow {
+  Ptr ptr;
+  FLAGCX_DEVICE_INLINE_FUNC Word loadShadow() const { return Word(*ptr); }
+  FLAGCX_DEVICE_INLINE_FUNC void storeShadow(Word value) const { *ptr = value; }
+  FLAGCX_DEVICE_INLINE_FUNC void increase(Word delta) const {
+    storeShadow(advance(loadShadow(), delta));
+  }
+};
+
+// Leader-only waits must load the target after the group's entry sync.
+template <class Coop, class Shadow, class Wait>
+FLAGCX_DEVICE_INLINE_FUNC void meet(Coop coop, Shadow shadow, Wait wait) {
+  coop.sync();
+  if (coop.threadRank() == 0)
+    wait(shadow.loadShadow());
+  coop.sync();
+}
+
+template <class Word, class Uint>
+FLAGCX_DEVICE_INLINE_FUNC void reportFollow(Word old, Word now, Uint *before,
+                                            Uint *delta) {
+  if (before)
+    *before = static_cast<Uint>(old);
+  if (delta)
+    *delta = static_cast<Uint>(distance(now, old));
+}
+
 // One cooperative group owns the shadow for the duration of the call.
 // Snapshot before the wait's entry sync. Publish once and use the existing
 // shadow as a broadcast slot, including for per-thread output pointers.
-template <class Word, class Net, class Coop, class Ptr, class Uint, class Order>
-FLAGCX_DEVICE_INLINE_FUNC void follow(const Net &net, Coop coop, unsigned id,
-                                      Ptr shadow, Uint leastDelta, Uint *before,
-                                      Uint *delta, int bits, Order order) {
+template <class Word, class Net, class Coop, class Shadow, class Uint,
+          class Order>
+FLAGCX_DEVICE_INLINE_FUNC void
+follow(const Net &net, Coop coop, unsigned id, Shadow shadow, Uint leastDelta,
+       Uint *before, Uint *delta, int bits, Order order) {
   coop.sync();
-  const Word old = static_cast<Word>(*shadow);
+  const Word old = shadow.loadShadow();
   const Word target = advance(old, Word(leastDelta));
   coop.sync();
   net.waitSignal(coop, id, target, bits, order);
@@ -70,14 +102,10 @@ FLAGCX_DEVICE_INLINE_FUNC void follow(const Net &net, Coop coop, unsigned id,
     // it never observed.
     if (sizeof(Word) == 4 ? distance(observed, target) <= maxOutstanding32
                           : observed >= target)
-      *shadow = observed;
+      shadow.storeShadow(observed);
   }
   coop.sync();
-  const Word now = static_cast<Word>(*shadow);
-  if (before)
-    *before = static_cast<Uint>(old);
-  if (delta)
-    *delta = static_cast<Uint>(distance(now, old));
+  reportFollow(old, shadow.loadShadow(), before, delta);
   coop.sync();
 }
 } // namespace flagcxCompletion

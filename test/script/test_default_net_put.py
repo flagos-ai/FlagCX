@@ -897,6 +897,11 @@ int main() {
       assert(entries[flagcxFifoIdxProduced] == before + 2);
     }
   }
+  // A narrow sequence wraps within a full-width local Shadow allocation.
+  uint64_t narrow = UINT32_MAX;
+  flagcxCompletion::SignalShadow<uint32_t> progress{&narrow};
+  progress.increase(2);
+  assert(narrow == 1 && progress.loadShadow() == 1);
   // Each context has one user slot followed by two private barrier slots.
   uint64_t queue[flagcxFifoIdxData + 3*16] = {};
   queue[flagcxFifoIdxCapacity] = 16;
@@ -948,6 +953,17 @@ int main() {
   assert(ctx.readSignal(0, 64) == 1);
   assert(ctx.readSignal(0, 0) == 0 && ctx.readSignal(0, 65) == 0);
   assert(ctx.getSignalShadowPtr(0) == shadows+3);
+  ctx.increaseSignalShadow(0, 3);
+  assert(shadows[3] == 3 && completions[3] == 1);
+  completions[3] = 5;
+  ctx.waitSignalMeetShadow(flagcxCoopThread{}, 0);
+  assert(shadows[3] == 3 && ctx.readSignal(0) == 5);
+  uint64_t oldShadow = 0, consumed = 0;
+  ctx.waitSignalFollowShadow(flagcxCoopThread{}, 0, uint64_t{1}, &oldShadow, &consumed);
+  assert(oldShadow == 3 && consumed == 2 && shadows[3] == 5);
+  ctx.resetSignal(0);
+  assert(!completions[3] && !shadows[3] && !shadows[0] && !shadows[4]);
+  completions[3] = 1;
   ctx.signal(flagcxTeamWorld(dc),1,flagcxDevNet_SignalInc{0});
   assert(queue[flagcxFifoIdxProduced] == 1);
   c.barrierSignalBase = 0; c.signalCount = 2;

@@ -11,8 +11,8 @@ They do not select a new allocation or uniformly mask the stored value.
 - Iluvatar Default combines its 32-bit device contribution and the low
   32 bits of the 64-bit proxy contribution modulo 2^32. Both defaults are 32.
 - ACLSHMEM uses 32-bit tickets and a separate local 32-bit Counter. Its
-  default and required width for both operations is 32. Each shadow occupies
-  a 64-byte line. Counter rows start on line boundaries.
+  default and required width for both operations is 32. Counter rows
+  start on line boundaries.
 - XSHMEM uses 64-bit per-source tickets and a local contribution. NVSHMEM
   and DUSHMEM use 64-bit completion slots. These backends compare full
   numeric values even with the default Counter argument of 56.
@@ -30,19 +30,47 @@ target, so the producer needs credits or a bounded phase. For numeric 64-bit
 waits, retire the sequence before it rolls over. Do not cross a rollover in a
 live wait.
 
+## Signal value and local consumption
+
+Each receiving rank tracks a Signal value and a local Shadow for the same
+communicator, effective context and Signal ID. The value records arrivals
+from all senders. One consumer group owns the Shadow, which can be ahead
+of the value when the group sets a target before the data arrives.
+
+- SignalInc and SignalAdd affect only the value, subject to the backend's
+  publication protocol. ReadSignal and WaitSignal leave both states intact.
+- IncreaseSignalShadow advances the target. WaitSignalMeetShadow waits for
+  that target and leaves it unchanged.
+- WaitSignalFollowShadow waits for the previous Shadow plus `leastDelta`
+  and advances the Shadow to the observed value, including excess arrivals.
+  With a Shadow of 5 and `leastDelta = 2`, observing 10 returns `before = 5`
+  and `delta = 5`. The new Shadow is 10. Use thread-private output pointers
+  or null on FlagCX-managed paths. Do not count these arrivals again.
+- ResetSignal resets the logical value and the Shadow together under
+  exclusive ownership. ResetCounter has no effect on either.
+
+Default, NVSHMEM and DUSHMEM keep local Shadow arrays. KunlunXin uses
+one local 64-bit word per effective context and Signal ID. Its C++ and IR
+views share the same state. The symmetric XSHMEM tickets retain each
+sender's history independently of this local word. GIN backends delegate
+supported operations to the vendor, including the SDK's participation
+and output requirements.
+
+On Ascend, words 512 and 513 of each 528-word Signal block hold the local
+Shadow and reset baseline. The consumer owns their entire 64-byte line.
+The receive and send ticket ranges end before that line. Different Signal
+IDs can have different consumers without padding the IDs. The reserved
+descriptor pointer stays null. Rebuild the host library and device code
+together when moving from a separate Shadow allocation.
+
 ## Ownership and reuse
 
 Use the effective context after wrapping by the granted context count.
 Two logical contexts that wrap to the same value share their Signal, Counter
-and shadow slots. For each SET ticket, serialize writers for the same
+and Shadow slots. For each SET ticket, serialize writers for the same
 context, slot, source and destination. A replay must publish the same absolute
 ticket. A delayed older SET can overwrite a newer value. The sender must
 finish its previous publication before issuing the next one.
-
-One cooperative group owns a shadow update. With a shadow of 5 and
-`leastDelta = 2`, observing 10 returns `before = 5`, `delta = 5` and leaves the
-shadow at 10. Use thread-private output pointers or null. MeetShadow only
-waits. Do not advance the shadow again after FollowShadow.
 
 Before resetting a reusable slot, stop submissions, drain the old transfers,
 observe completion with the required acquire semantics and finish consuming

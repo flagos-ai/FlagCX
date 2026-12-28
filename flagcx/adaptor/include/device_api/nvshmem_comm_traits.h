@@ -377,13 +377,13 @@ struct CommTraits<NvshmemBackend> {
                          flagcxDeviceMemoryOrder_t order) const {
       (void)bits;
       (void)order;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        uint64_t target = *getSignalShadowPtr(signalId);
-        uint64_t *addr = getSignalPtr(signalId);
-        nvshmem_uint64_wait_until(addr, NVSHMEM_CMP_GE, target);
-      }
-      coop.sync();
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
+        return flagcxRejectDeviceOperation();
+      flagcxCompletion::meet(coop, shadow, [&](uint64_t target) {
+        nvshmem_uint64_wait_until(getSignalPtr(signalId), NVSHMEM_CMP_GE,
+                                  target);
+      });
     }
 
     // ---- Wait: waitSignalFollowShadow ----
@@ -392,7 +392,9 @@ struct CommTraits<NvshmemBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      volatile uint64_t *shadow = getSignalShadowPtr(signalId);
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
+        return flagcxRejectDeviceOperation();
       flagcxCompletion::follow<uint64_t>(*this, coop, signalId, shadow,
                                          leastDelta, before, delta, bits,
                                          order);
@@ -401,12 +403,23 @@ struct CommTraits<NvshmemBackend> {
     // ---- Shadow access ----
     FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
+      if (!_dc.shadowBuffer || _dc.signalCount <= 0 ||
+          signalId >= unsigned(_dc.signalCount))
+        return nullptr;
       return &_dc.shadowBuffer[signalIndex(signalId)];
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC flagcxCompletion::SignalShadow<uint64_t>
+    signalShadow(flagcxDevSignal_t id) const {
+      return {getSignalShadowPtr(id)};
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      *getSignalShadowPtr(signalId) += delta;
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
+        return flagcxRejectDeviceOperation();
+      shadow.increase(delta);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t
@@ -418,6 +431,8 @@ struct CommTraits<NvshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
+      if (!getSignalShadowPtr(signalId))
+        return flagcxRejectDeviceOperation();
       Atomic::store(getSignalPtr(signalId), (uint64_t)0,
                     flagcxDeviceMemoryOrderRelease);
       Atomic::store(getSignalShadowPtr(signalId), (uint64_t)0,

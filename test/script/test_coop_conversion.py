@@ -461,7 +461,7 @@ int main() {
 
   // A receiver reset snapshots arrivals, leaving the sender's ticket intact.
   auto ticket = XshmemTicket::at(&dc, 0, 0);
-  assert(ticket.base == signals && ticket.shadow == &shadow);
+  assert(ticket.base == signals && net.getSignalShadowPtr(0) == &shadow);
   assert(!XshmemTicket::at(&dc, 0, 1).base);
   const auto acquire = flagcxDeviceMemoryOrderAcquire;
   auto read = [&] { return net.readSignal(0, 64, acquire); };
@@ -520,7 +520,20 @@ int main() {
   assert(remote == sentBefore + 7);
   signals[1] += 4;
   ir::flagcxDevWaitSignal(&descriptor, 0, 4, 64, 0, FLAGCX_COOP_THREAD, acquire);
-  assert(read() == 4 && ir::klxTicket(&descriptor, 3, 0).value() == 4);
+  assert(read() == 4 && ir::klxSignalState(&descriptor, 3, 0).ticket.value() == 4);
+  net.increaseSignalShadow(0, 4);
+  net.waitSignalMeetShadow(P::CoopThread{}, 0, 64, acquire);
+  fenced = false;
+  ir::flagcxDevWaitSignalMeetShadow(&descriptor, 3, 0, 64, FLAGCX_COOP_THREAD, acquire);
+  assert(fenced && shadow == 4);
+  net.resetCounter(0);
+  assert(shadow == 4 && read() == 4);
+  descriptor._commBase.shadowBuffer = nullptr;
+  DeviceAPI::Net missing(descriptor._commBase, 0);
+  reject([&] { missing.resetSignal(0); });
+  reject([&] { ir::flagcxDevWaitSignalMeetShadow(&descriptor, 0, 0, 64,
+                                                 FLAGCX_COOP_THREAD, acquire); });
+  assert(shadow == 4 && read() == 4);
   reject([&] { ir::flagcxDevSignalInc(&descriptor, FLAGCX_TEAM_INTRA, 1, 1, 0,
                                        FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem); });
   reject([&] { ir::flagcxDevWaitSignal(&descriptor, 0, 4, 64, 0, FLAGCX_COOP_THREAD,
@@ -539,12 +552,15 @@ int main() {
       descriptor._contextCount = contexts;
       for (int ctx = 0; ctx < contexts; ++ctx) {
         for (unsigned slot : {0u,2u}) {
-          auto view = ir::klxTicket(&descriptor, ctx+contexts, slot);
-          auto native = XshmemTicket::at(&c, ctx, slot);
+          auto view = ir::klxSignalState(&descriptor, ctx+contexts, slot);
+          DeviceAPI::Net native(c, ctx);
           const int idx = ctx*3 + slot;
-          assert(view.base == samples+1+idx*words && view.base == native.base);
-          assert(view.shadow == mirrors+idx && view.shadow == native.shadow);
-          assert(view.baseline() == view.base + words-1);
+          assert(view.ticket.base == samples+1+idx*words);
+          assert(view.shadow == mirrors+idx && view.shadow == native.getSignalShadowPtr(slot));
+          assert(view.ticket.baseline() == view.ticket.base + words-1);
+          *view.shadow = 0;
+          native.increaseSignalShadow(slot, 3);
+          assert(view.progress().loadShadow() == 3);
         }
       }
     }

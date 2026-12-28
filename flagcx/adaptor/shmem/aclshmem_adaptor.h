@@ -14,11 +14,11 @@ struct flagcxShmemCommInternal {
   int rank, nRanks;
   int intraRank, intraSize;
 
-  uint64_t *signalBuffer; // symmetric heap; per-source ticket slots
+  uint64_t *signalBuffer; // symmetric heap with local consumer state
   int signalCount;
   uint64_t *counterBuffer; // local device memory
   int counterCount;
-  uint64_t *shadowBuffer; // one cache line per (context, signal)
+  uint64_t *shadowBuffer; // reserved, always null
 
   uint64_t *gridSyncState; // symmetric heap; 3 barrier kinds x slots
   uint64_t *scratchBuffer; // symmetric heap; putValue staging, 64B per block

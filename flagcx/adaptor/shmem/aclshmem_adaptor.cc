@@ -4,7 +4,7 @@
  * ACLSHMEM Adaptor — implementation of flagcxShmemAdaptor_t for cann-shmem
  * on Ascend (910B/910C).  Manages the aclshmem lifecycle, the symmetric
  * heap used by flagcxMemAlloc(..., flagcxMemSHMEM), and device comm state
- * (symmetric signals and barrier tickets, local counters and shadows).
+ * (symmetric signals and barrier tickets, local counters).
  ************************************************************************/
 
 #include "aclshmem_adaptor.h"
@@ -184,10 +184,17 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // assumed anywhere below.
   status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     if (sc->signalCount > 0) {
-      // The ticket block is larger than its local shadow. Check the larger
-      // allocation before forming either product.
-      static_assert(FLAGCX_ACLSHMEM_SIGNAL_SLOTS >= FLAGCX_ACLSHMEM_LINE_WORDS,
-                    "shadow must fit within the allocation bound");
+      // One local owner writes the final line. Neither incoming tickets
+      // nor the next Signal may overlap it.
+      static_assert(
+          FLAGCX_ACLSHMEM_SIGNAL_SHADOW >= 2 * FLAGCX_ACLSHMEM_MAX_PES &&
+              FLAGCX_ACLSHMEM_SIGNAL_SHADOW % FLAGCX_ACLSHMEM_LINE_WORDS == 0 &&
+              FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE ==
+                  FLAGCX_ACLSHMEM_SIGNAL_SHADOW + 1 &&
+              FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE <
+                  FLAGCX_ACLSHMEM_SIGNAL_SLOTS &&
+              FLAGCX_ACLSHMEM_SIGNAL_SLOTS % FLAGCX_ACLSHMEM_LINE_WORDS == 0,
+          "Signal consumer state must own an aligned cache line");
       if ((size_t)contextCount > SIZE_MAX / sizeof(uint32_t) /
                                      FLAGCX_ACLSHMEM_SIGNAL_SLOTS /
                                      sc->signalCount)
@@ -196,20 +203,12 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
       const size_t signalBytes =
           slots * FLAGCX_ACLSHMEM_SIGNAL_SLOTS * sizeof(uint32_t);
       sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
-      if (sc->signalBuffer == nullptr)
+      if (!sc->signalBuffer ||
+          reinterpret_cast<uintptr_t>(sc->signalBuffer) %
+              (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
         return flagcxSystemError;
       if (aclrtMemset(sc->signalBuffer, signalBytes, 0, signalBytes) !=
           ACL_SUCCESS)
-        return flagcxSystemError;
-
-      const size_t shadowBytes =
-          slots * FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
-      void *shadow = nullptr;
-      if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
-          ACL_SUCCESS)
-        return flagcxSystemError;
-      sc->shadowBuffer = (uint64_t *)shadow;
-      if (aclrtMemset(shadow, shadowBytes, 0, shadowBytes) != ACL_SUCCESS)
         return flagcxSystemError;
     }
 
@@ -320,11 +319,6 @@ static flagcxResult_t aclshmemAdaptorDevCommDestroy(flagcxShmemComm_t comm) {
   if (comm->signalBuffer) {
     aclshmem_free(comm->signalBuffer);
     comm->signalBuffer = nullptr;
-  }
-  if (comm->shadowBuffer) {
-    if (aclrtFree(comm->shadowBuffer) != ACL_SUCCESS)
-      return flagcxUnhandledDeviceError;
-    comm->shadowBuffer = nullptr;
   }
   if (comm->counterBuffer) {
     if (aclrtFree(comm->counterBuffer) != ACL_SUCCESS)

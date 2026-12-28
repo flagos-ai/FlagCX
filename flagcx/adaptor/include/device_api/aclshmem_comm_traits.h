@@ -418,7 +418,7 @@ struct CommTraits<AclshmemBackend> {
     int signalCount;
     FLAGCX_DEVICE_GLOBAL_PTR uint64_t *counterBuffer; // local device memory
     int counterCount;
-    FLAGCX_DEVICE_GLOBAL_PTR uint64_t *shadowBuffer; // local device memory
+    FLAGCX_DEVICE_GLOBAL_PTR uint64_t *shadowBuffer; // reserved, always null
 
     FLAGCX_DEVICE_GLOBAL_PTR uint64_t *gridSyncState; // symmetric heap, 3 kinds
     FLAGCX_DEVICE_GLOBAL_PTR uint64_t
@@ -496,12 +496,11 @@ struct CommTraits<AclshmemBackend> {
       // value struct (di.devComm branch) instead.
       dc.signalBuffer = nullptr;
       dc.counterBuffer = nullptr;
-      dc.shadowBuffer = nullptr;
 #else
       dc.signalBuffer = di.signalBuffer;
       dc.counterBuffer = di.counterBuffer;
-      dc.shadowBuffer = di.shadowBuffer;
 #endif
+      dc.shadowBuffer = nullptr;
       dc.gridSyncState = nullptr;
       dc.scratchBuffer = nullptr;
       dc.barrierCapacity = FLAGCX_ACLSHMEM_BARRIER_INDICES;
@@ -570,8 +569,6 @@ struct CommTraits<AclshmemBackend> {
       if (_dc.signalCount > 0 && _dc.signalBuffer == nullptr)
         return false;
       if (_dc.counterCount > 0 && _dc.counterBuffer == nullptr)
-        return false;
-      if (_dc.signalCount > 0 && _dc.shadowBuffer == nullptr)
         return false;
       return _dc.gridSyncState != nullptr;
     }
@@ -725,16 +722,23 @@ struct CommTraits<AclshmemBackend> {
       coop.sync();
     }
 
+    FLAGCX_DEVICE_INLINE_FUNC bool validSignal(flagcxDevSignal_t id) const {
+      return _dc.signalBuffer && _dc.signalCount > 0 &&
+             id < unsigned(_dc.signalCount);
+    }
+
     // ---- Wait: waitSignal ----
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevSignal_t signalId, uint64_t least, int bits,
                flagcxDeviceMemoryOrder_t) const {
-      aclshmemRequireCompletionBits(bits);
-      uint32_t target = aclshmemCompletionValue(least);
+      if (!validSignal(signalId) || bits != 32 || least > UINT32_MAX)
+        return flagcxRejectDeviceOperation();
+      const uint32_t target = uint32_t(least);
       coop.sync();
-      if (coop.threadRank() == 0)
-        spinSignal(signalId, target);
+      uint32_t observed;
+      if (coop.threadRank() == 0 && !spinSignal(signalId, target, observed))
+        return flagcxRejectDeviceOperation();
       coop.sync();
     }
 
@@ -742,10 +746,13 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t) const {
-      aclshmemRequireCompletionBits(bits);
+      if (!validSignal(signalId) || bits != 32)
+        return flagcxRejectDeviceOperation();
       coop.sync();
-      if (coop.threadRank() == 0)
-        spinSignal(signalId, aclshmemGmLoad32(shadowWord(signalId)));
+      uint32_t observed;
+      if (coop.threadRank() == 0 &&
+          !spinSignal(signalId, loadShadow(signalId), observed))
+        return flagcxRejectDeviceOperation();
       coop.sync();
     }
 
@@ -755,44 +762,46 @@ struct CommTraits<AclshmemBackend> {
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
       (void)order;
-      aclshmemRequireCompletionBits(bits);
-      if (uint64_t(leastDelta) > flagcxCompletion::maxOutstanding32)
+      if (!validSignal(signalId) || bits != 32 ||
+          uint64_t(leastDelta) > flagcxCompletion::maxOutstanding32)
         return flagcxRejectDeviceOperation();
       // Ascend has one logical lane per core. Preserve the cache-aware
       // loads and use the observation that satisfied the wait.
       coop.sync();
-      auto *word = shadowWord(signalId);
-      const uint32_t old = aclshmemGmLoad32(word);
+      const uint32_t old = loadShadow(signalId);
       const uint32_t target =
           flagcxCompletion::advance(old, uint32_t(leastDelta));
-      const uint32_t observed = spinSignal(signalId, target);
-      aclshmemGmStore32(word, observed);
-      if (before)
-        *before = Uint(old);
-      if (delta)
-        *delta = Uint(flagcxCompletion::distance(observed, old));
+      uint32_t observed;
+      if (!spinSignal(signalId, target, observed))
+        return flagcxRejectDeviceOperation();
+      storeShadow(signalId, observed);
+      flagcxCompletion::reportFollow(old, observed, before, delta);
       coop.sync();
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = shadowWord(signalId);
-      if (delta > flagcxCompletion::maxOutstanding32)
+      if (!validSignal(signalId) || delta > flagcxCompletion::maxOutstanding32)
         return flagcxRejectDeviceOperation();
-      aclshmemGmStore32(
-          p, flagcxCompletion::advance(aclshmemGmLoad32(p), uint32_t(delta)));
+      storeShadow(signalId, flagcxCompletion::advance(loadShadow(signalId),
+                                                      uint32_t(delta)));
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
         flagcxDevSignal_t signalId, int bits, flagcxDeviceMemoryOrder_t) const {
-      aclshmemRequireCompletionBits(bits);
+      if (!validSignal(signalId) || bits != 32) {
+        flagcxRejectDeviceOperation();
+        return 0;
+      }
       return (uint64_t)signalValue(signalId);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
+      if (!validSignal(signalId))
+        return flagcxRejectDeviceOperation();
       aclshmemGmStore32(baselineWord(signalId), sumSignalRemote(signalId));
-      aclshmemGmStore32(shadowWord(signalId), 0u);
+      storeShadow(signalId, 0u);
     }
 
     // ---- Counters: one local 32-bit word per slot ----
@@ -874,13 +883,12 @@ struct CommTraits<AclshmemBackend> {
     baselineWord(flagcxDevSignal_t signalId) const {
       return signalWords(signalId) + FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE;
     }
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
-    shadowWord(flagcxDevSignal_t signalId) const {
-      // Separate writers even if their logical contexts wrap to the same row.
-      const auto idx = flagcxCompletion::offset(
-          _contextId, _dc.signalCount, signalId, FLAGCX_ACLSHMEM_LINE_WORDS);
-      return (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.shadowBuffer +
-             idx;
+    FLAGCX_DEVICE_INLINE_FUNC uint32_t loadShadow(flagcxDevSignal_t id) const {
+      return aclshmemGmLoad32(signalWords(id) + FLAGCX_ACLSHMEM_SIGNAL_SHADOW);
+    }
+    FLAGCX_DEVICE_INLINE_FUNC void storeShadow(flagcxDevSignal_t id,
+                                               uint32_t value) const {
+      aclshmemGmStore32(signalWords(id) + FLAGCX_ACLSHMEM_SIGNAL_SHADOW, value);
     }
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
@@ -909,17 +917,16 @@ struct CommTraits<AclshmemBackend> {
           sumSignalRemote(signalId), aclshmemGmLoad32(baselineWord(signalId)));
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC uint32_t spinSignal(flagcxDevSignal_t signalId,
-                                                  uint32_t target) const {
+    FLAGCX_DEVICE_INLINE_FUNC bool spinSignal(flagcxDevSignal_t signalId,
+                                              uint32_t target,
+                                              uint32_t &observed) const {
       int iter = 0;
-      uint32_t current = signalValue(signalId);
-      while (aclshmemCompletionBefore(current, target)) {
+      for (;;) {
+        observed = signalValue(signalId);
+        if (!aclshmemCompletionBefore(observed, target))
+          return !flagcxCompletion::ambiguous32(observed, target);
         Intrin::spinBackoff(iter++);
-        current = signalValue(signalId);
       }
-      if (flagcxCompletion::ambiguous32(current, target))
-        FLAGCX_DEVICE_TRAP();
-      return current;
     }
 
     // Publish `delta` more to `pe`: send this PE's running ticket for that

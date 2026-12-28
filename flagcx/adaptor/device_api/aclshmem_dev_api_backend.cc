@@ -60,7 +60,7 @@ aclshmemDevApiCommCreate(flagcxComm_t comm,
     return ret;
 
   devComm->signalBuffer = shmemComm->signalBuffer;
-  devComm->shadowBuffer = shmemComm->shadowBuffer;
+  devComm->shadowBuffer = nullptr; // Included in each Signal block.
   devComm->counterBuffer = shmemComm->counterBuffer;
   devComm->signalCount = shmemComm->signalCount;
   devComm->counterCount = shmemComm->counterCount;

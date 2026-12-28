@@ -88,10 +88,12 @@ int main() {
   flagcxDevComm comm;
   // Drive the actual 32-bit device algorithm through its host GM accessors.
   alignas(64) uint32_t slots[4 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = {};
-  alignas(64) uint32_t shadows[4 * FLAGCX_ACLSHMEM_LINE_WORDS] = {};
+  constexpr unsigned words = FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
+  constexpr unsigned shadow = FLAGCX_ACLSHMEM_SIGNAL_SHADOW;
+  constexpr unsigned baseline = FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE;
+  static_assert(shadow == 512 && baseline == 513 && words == 528, "Signal layout");
   Comm dc{};
   dc.signalBuffer = reinterpret_cast<uint64_t *>(slots);
-  dc.shadowBuffer = reinterpret_cast<uint64_t *>(shadows);
   dc.nRanks = 2;
   dc.signalCount = 2;
   DeviceAPI::Net n(dc, 1);
@@ -108,10 +110,10 @@ int main() {
     uint64_t before, delta;
     n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(2),
                              &before, &delta, 32, acquire);
-    assert(before == 0 && delta == 8 && shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
+    assert(before == 0 && delta == 8 && tickets[shadow] == 8);
     n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(0),
                              &before, &delta, 32, acquire);
-    assert(before == 8 && delta == 0 && !shadows[0] && !slots[0]);
+    assert(before == 8 && delta == 0 && !slots[shadow] && !slots[0]);
   }
   // Adjacent signal IDs must not share a cache line, even within one context.
   tickets[FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = 5;
@@ -119,14 +121,50 @@ int main() {
   n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 1, uint64_t(1),
                            &before, &delta, 32, acquire);
   assert(before == 0 && delta == 5);
-  assert(shadows[3 * FLAGCX_ACLSHMEM_LINE_WORDS] == 5);
-  assert(shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
-  assert(!shadows[FLAGCX_ACLSHMEM_LINE_WORDS]);
+  assert(tickets[words + shadow] == 5);
+  assert(tickets[shadow] == 8);
+  assert(!slots[words + shadow]);
   n.resetSignal(0);
-  assert(!shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS]);
+  assert(!tickets[shadow]);
   n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 1, uint64_t(0),
                            &before, &delta, 32, acquire);
   assert(before == 5 && !delta);
+  // Consumer state stays local even with the maximum number of senders.
+  Comm full = dc;
+  full.nRanks = FLAGCX_ACLSHMEM_MAX_PES;
+  DeviceAPI::Net consumer(full, 0);
+  slots[full.nRanks - 1] = UINT32_MAX;
+  slots[shadow - 1] = 71;
+  slots[baseline + 1] = 73;
+  consumer.resetSignal(0);
+  assert(slots[baseline] == UINT32_MAX && !slots[shadow]);
+  consumer.increaseSignalShadow(0, 3);
+  assert(!consumer.readSignal(0, 32, acquire));
+  slots[0] += 5;
+  consumer.waitSignalMeetShadow(DeviceAPI::CoopThread{}, 0, 32, acquire);
+  assert(slots[shadow] == 3 && slots[baseline] == UINT32_MAX);
+  consumer.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(1),
+                                 &before, &delta, 32, acquire);
+  assert(before == 3 && delta == 2 && slots[shadow] == 5);
+  slots[shadow] = UINT32_MAX;
+  consumer.increaseSignalShadow(0, 2);
+  assert(slots[shadow] == 1);
+  consumer.increaseSignalShadow(0, 1ull << 31);
+  assert(slots[shadow] == 1 && slots[shadow-1] == 71 && slots[baseline+1] == 73);
+  consumer.resetSignal(0);
+  assert(!slots[shadow] && slots[baseline] == 4 && slots[shadow-1] == 71);
+  assert(!dc.shadowBuffer);
+  // Invalid follow requests leave both outputs and the shadow untouched.
+  before = 43;
+  delta = 47;
+  tickets[0] += uint32_t(1) << 31;
+  n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 2, uint64_t(0),
+                           &before, &delta, 32, acquire);
+  for (int bits : {32, 64})
+    n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(0),
+                             &before, &delta, bits, acquire);
+  assert(before == 43 && delta == 47 && !tickets[shadow]);
+  n.waitSignal(DeviceAPI::CoopThread{}, 0, UINT64_MAX, 32, acquire);
   constexpr int line = FLAGCX_ACLSHMEM_LINE_WORDS;
   static_assert(FLAGCX_ACLSHMEM_COUNTER_STRIDE(INT32_MAX) == (1ull << 31),
                 "round up before narrowing");
@@ -164,12 +202,10 @@ int main() {
          counters[line+1] == 5);
   // Four CTA writers share a context. Only Counters have gaps between IDs.
   constexpr int count = kFlagcxTestUnifiedCompletionCount;
-  alignas(64) static uint32_t seen[count * line];
   alignas(64) static uint32_t recv[count * FLAGCX_ACLSHMEM_SIGNAL_SLOTS];
   Comm shared = dc;
   shared.signalCount = count;
   shared.counterCount = kFlagcxTestUnifiedCounterCount;
-  shared.shadowBuffer = reinterpret_cast<uint64_t *>(seen);
   shared.signalBuffer = reinterpret_cast<uint64_t *>(recv);
   memset(counters, 0xff, sizeof(counters));
   DeviceAPI::Net writer(shared, 0), reader(shared, 0);
@@ -193,11 +229,12 @@ int main() {
       }
       const int id = unifiedCompletionId(block, slot);
       assert(counters[ctr] == uint32_t(id + 1));
-      assert(seen[id * line] == uint32_t(id + 2));
+      assert(recv[id * words + shadow] == uint32_t(id + 2));
     }
   uint64_t storage[3 * FLAGCX_ACLSHMEM_BARRIER_SLOTS] = {};
   dc.gridSyncState = storage;
   dc.barrierCapacity = 1;
+  assert(DeviceAPI::Net(dc, 0).isValid());
   dc.nRanks = 4;
   dc.intraSize = 2;
   dc.rank = 2;

@@ -99,21 +99,28 @@ klxTeamFromKind(KlxCommPtr p, flagcxDevTeamKind_t kind) {
 
 // Adapt the AS1 descriptor without copying it to LM. Both entry points
 // use the backend's slot layout, peer resolution and publication protocol.
-static FLAGCX_DEVICE_INLINE_FUNC XshmemTicket
-klxTicket(const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevContext_t context,
-          unsigned id, bool counter = false) {
-  auto p = static_cast<KlxCommPtr>(opaque);
+static FLAGCX_DEVICE_INLINE_FUNC int klxContext(KlxCommPtr p,
+                                                flagcxDevContext_t context) {
   if (!p || p->_contextCount <= 0 || !p->_commBase.devStateHandle)
+    return -1;
+  return context % unsigned(p->_contextCount);
+}
+
+static FLAGCX_DEVICE_INLINE_FUNC XshmemSignal
+klxSignalState(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+               flagcxDevContext_t context, unsigned id) {
+  auto p = static_cast<KlxCommPtr>(opaque);
+  const int index = klxContext(p, context);
+  if (index < 0)
     return {};
-  return XshmemTicket::at(&p->_commBase, context % unsigned(p->_contextCount),
-                          id, counter);
+  return XshmemSignal::at(&p->_commBase, index, id);
 }
 
 static FLAGCX_DEVICE_INLINE_FUNC void
 klxSignal(const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevTeamKind_t kind,
           int peer, unsigned id, uint64_t delta, flagcxDevContext_t context,
           flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope) {
-  auto slot = klxTicket(opaque, context, id);
+  auto slot = klxSignalState(opaque, context, id).ticket;
   if (!slot.base || unsigned(kind) > FLAGCX_TEAM_WORLD ||
       !flagcxAtomic::validScope(scope))
     return flagcxRejectDeviceOperation();
@@ -151,16 +158,16 @@ flagcxDevWaitSignal(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                     flagcxDevSignal_t signal, uint64_t least, int bits,
                     flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
                     flagcxDevMemoryOrder_t order) {
-  klxTicket(opaque, contextId, signal)
-      .wait(klxMakeCoopFromKind(coopKind), least, bits, order);
+  klxSignalState(opaque, contextId, signal)
+      .ticket.wait(klxMakeCoopFromKind(coopKind), least, bits, order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevWaitSignalMeetShadow(
     const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevContext_t contextId,
     flagcxDevSignal_t slot, int bits, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order) {
-  klxTicket(opaque, contextId, slot)
-      .wait(klxMakeCoopFromKind(coopKind), 0, bits, order, true);
+  klxSignalState(opaque, contextId, slot)
+      .meet(klxMakeCoopFromKind(coopKind), bits, order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
@@ -168,7 +175,11 @@ flagcxDevWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                      flagcxDevCounter_t counter, uint64_t least, int bits,
                      flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
                      flagcxDevMemoryOrder_t order) {
-  klxTicket(opaque, contextId, counter, true)
+  auto p = static_cast<KlxCommPtr>(opaque);
+  const int index = klxContext(p, contextId);
+  if (index < 0)
+    return flagcxRejectDeviceOperation();
+  XshmemTicket::at(&p->_commBase, index, counter, true)
       .wait(klxMakeCoopFromKind(coopKind), least, bits, order);
 }
 
