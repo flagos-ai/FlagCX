@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       full_sequence:
-        description: Run the full Hybrid example instead of isolated SendRecv and AlltoAll jobs
+        description: Run the full Hybrid example instead of the SendRecv comparisons
         type: boolean
         default: false
 
@@ -39,18 +39,13 @@ jobs:
         run: ruby .github/scripts/ci/load_platform_config.rb iluvatar
 
   iluvatar-proxy:
-    name: Iluvatar Hybrid proxy / ${{ matrix.operation }}
+    name: Iluvatar Hybrid proxy / ${{ inputs.full_sequence && 'all' || 'sendrecv' }}
     needs: config
     runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
     timeout-minutes: 65
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        operation: ${{ fromJSON(inputs.full_sequence && '["all"]' || '["sendrecv","alltoall"]') }}
     env:
       FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
-      FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-proxy-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.operation }}
+      OPERATION: ${{ inputs.full_sequence && 'all' || 'sendrecv' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,23 +54,43 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - name: Trace Hybrid P2P operations and retirement
-        id: trace
         env:
           FLAGCX_CI_IMAGE: ${{ needs.config.outputs.ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.config.outputs.set_env }}
-          FLAGCX_CI_DOCKER_ARGS: |
-            ${{ needs.config.outputs.docker_args }}
-            --env=FLAGCX_CI_ILUVATAR_PROXY_CASE=${{ matrix.operation }}
-        run: bash .github/scripts/ci/run_hardware_container.sh iluvatar torch-api
-      - name: Summarize completed and pending operations
-        if: always() && steps.trace.outcome != 'skipped'
+          FLAGCX_CI_DOCKER_ARGS: ${{ needs.config.outputs.docker_args }}
         shell: bash
         run: |
-          python3 .github/scripts/ci/summarize_iluvatar_proxy.py "$FLAGCX_CI_LOG_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Use a fresh container per case so a hung torchrun cannot
+          # leave workers or device contexts in the next experiment.
+          cases=(A B C D baseline)
+          if [[ "$OPERATION" == all ]]; then
+            cases=(all)
+          else
+            export FLAGCX_CI_WORKLOAD_TIMEOUT=10m
+            FLAGCX_CI_DOCKER_ARGS+=$'\n--env=FLAGCX_CI_TORCH_MODE_TIMEOUT=3m'
+          fi
+          FLAGCX_CI_DOCKER_ARGS+=$'\n'"--env=FLAGCX_CI_ILUVATAR_PROXY_CASE=$OPERATION"
+          result=0
+          for variant in "${cases[@]}"; do
+            echo "## Iluvatar Hybrid $OPERATION / $variant" | tee -a "$GITHUB_STEP_SUMMARY"
+            dir="$FLAGCX_CI_LOG_DIR/$variant"
+            mkdir -p "$dir"
+            rc=0
+            FLAGCX_CI_CONTAINER_NAME="flagcx-iluvatar-proxy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$variant" \
+            FLAGCX_CI_LOG_DIR="$dir" \
+            FLAGCX_CI_DOCKER_ARGS="$FLAGCX_CI_DOCKER_ARGS"$'\n'"--env=FLAGCX_CI_SENDRECV_VARIANT=$variant" \
+              bash .github/scripts/ci/run_hardware_container.sh iluvatar torch-api || rc=$?
+            if ((rc == 130 || rc == 143)); then exit "$rc"; fi
+            trace_rc=0
+            python3 .github/scripts/ci/summarize_iluvatar_proxy.py "$dir" | tee -a "$GITHUB_STEP_SUMMARY" || trace_rc=$?
+            echo "Container exit=$rc, trace exit=$trace_rc" | tee -a "$GITHUB_STEP_SUMMARY" "$dir/result.log"
+            if ((rc || trace_rc)); then result=1; fi
+          done
+          exit "$result"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: iluvatar-proxy-${{ matrix.operation }}-${{ github.run_attempt }}
+          name: iluvatar-proxy-${{ env.OPERATION }}-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
           include-hidden-files: true
           if-no-files-found: error

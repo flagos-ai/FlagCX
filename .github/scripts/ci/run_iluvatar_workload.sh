@@ -42,7 +42,12 @@ if [[ "$workload" == torch-api ]]; then
     esac
     # Instrument only the disposable build copy made by run_hardware_container.sh.
     [[ "$project_root" == /workspace && -d /workspace-src ]] || exit 2
-    git -C "$project_root" apply .github/scripts/ci/iluvatar_proxy_trace.patch
+    # Keep the original Python example intact for the baseline and manual runs.
+    patch_args=()
+    if [[ "$proxy_case" != sendrecv || "${FLAGCX_CI_SENDRECV_VARIANT:-baseline}" == baseline ]]; then
+      patch_args+=(--exclude=plugin/torch/example/example.py)
+    fi
+    git -C "$project_root" apply "${patch_args[@]}" .github/scripts/ci/iluvatar_proxy_trace.patch
   fi
 fi
 

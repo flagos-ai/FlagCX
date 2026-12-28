@@ -225,23 +225,36 @@ Iluvatar at L1–L3. It omits Iluvatar from the regular unit, performance and
 Torch API jobs. Other platforms, L0, main pushes and nightly runs keep their
 usual coverage. Remove the key to restore regular Iluvatar jobs for the PR.
 
-The diagnostic workflow runs `sendrecv` and `alltoall` in separate containers,
-one at a time. A failure leaves the other job eligible to run. Both must
-succeed for `ci-complete` to pass. Each uses four ranks split 2+2 and the
-regular Iluvatar Torch image. A separate manual dispatch with `full_sequence`
-runs the original `-o all` order in a single process group.
+The automatic job runs four SendRecv comparisons and the original baseline
+on one runner. Each uses four ranks split 2+2, a 16-byte FP32 tensor and a
+fresh container. Standalone calls follow the example's even/odd order.
+
+| Case | Sequence |
+| --- | --- |
+| A | Standalone Send/Recv only |
+| B | Two consecutive batches with Future and Work waits |
+| C | Original batch, explicit device synchronization, standalone Send/Recv |
+| D | Batch with Work waits only, then standalone Send/Recv. No intermediate tensor formatting or CPU read. |
+| baseline | Unmodified Python SendRecv example, batch then standalone Send/Recv |
+
+The workflow continues after a case failure. All five cases must succeed.
+AlltoAll is paused for automatic diagnostics. Manual dispatch with
+`full_sequence` still runs the original `-o all` sequence.
 
 For local reproduction, use a standalone
 checkout with submodules on the Iluvatar runner. Run this Bash snippet from
-the repository root with `op=sendrecv`, `op=alltoall` or `op=all`.
+the repository root. Set `variant` to a case above for `op=sendrecv`.
+The standalone launcher also accepts `op=alltoall` or `op=all`.
 
 ```bash
 op=sendrecv
+variant=A
 cfg=$(ruby .github/scripts/ci/load_platform_config.rb iluvatar)
 export FLAGCX_CI_IMAGE=$(jq -r .ci_image <<<"$cfg")
 export FLAGCX_CI_SET_ENV=$(jq -r .set_env <<<"$cfg")
 export FLAGCX_CI_DOCKER_ARGS="$(jq -r .docker_args <<<"$cfg")
---env=FLAGCX_CI_ILUVATAR_PROXY_CASE=$op"
+--env=FLAGCX_CI_ILUVATAR_PROXY_CASE=$op
+--env=FLAGCX_CI_SENDRECV_VARIANT=$variant"
 export FLAGCX_CI_LOG_DIR=$(mktemp -d)
 echo "$FLAGCX_CI_LOG_DIR"
 rc=0
@@ -250,11 +263,12 @@ python3 .github/scripts/ci/summarize_iluvatar_proxy.py "$FLAGCX_CI_LOG_DIR" && t
 ```
 
 The build applies `iluvatar_proxy_trace.patch` only in the disposable container.
-It logs the existing completion decisions without changing queue order or
-adding device synchronization. The workload has the usual 20-minute mode
-timeout. Stack collection starts after 90 seconds if the test is still running.
+The Python changes apply to A–D only. The automatic job allows 10 minutes per
+container including build and 3 minutes per torchrun. Stack sampling starts
+after 90 seconds. Manual full runs retain the usual 20-minute mode timeout.
 
 Open the job summary and the `iluvatar-proxy-<operation>-<attempt>` artifact.
+Each case has its own directory with `result.log`, worker output and traces.
 Each `proxy-<pid>.log` contains P2P progress and `IPROXY` records. Follow one
 operation from `queued` to `retired` within a process. Addresses can be reused.
 

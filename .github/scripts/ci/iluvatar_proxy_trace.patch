@@ -129,3 +129,71 @@
      *ready = true;
      return flagcxSuccess;
    }
+--- a/plugin/torch/example/example.py
++++ b/plugin/torch/example/example.py
+@@ -169,27 +169,52 @@
+         x[i] = MY_RANK
+
+     # Perform send and recv with FLAGCX_GROUP2
+-    print(f"rank {MY_RANK} before batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
+-    op_send = dist.P2POp(dist.isend, x, NEXT_RANK, group=FLAGCX_GROUP2)
+-    op_recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
+-    op_list = [op_send, op_recv]
+-    reqs = dist.batch_isend_irecv(op_list)
+-    # In the four-rank homogeneous ring each batch uses two pair communicators.
+-    # Read through the aggregate Future before Work.wait can order the read.
+-    for req in reqs:
+-        req.get_future().wait()
+-    torch.testing.assert_close(y.cpu(), torch.full(y.shape, PREV_RANK, dtype=y.dtype))
+-    for req in reqs:
+-        req.wait()
+-    print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
++    print(f"rank {MY_RANK} before SendRecv with FLAGCX_GROUP2: x = {x}, y = {y}")
++    variant = os.environ["FLAGCX_CI_SENDRECV_VARIANT"]
++    if variant not in ("A", "B", "C", "D"):
++        raise ValueError(f"Unknown SendRecv variant {variant}")
++    if WORLD_SIZE != 4 or x.numel() * x.element_size() != 16:
++        raise RuntimeError("Expected four ranks and a 16-byte payload")
++
++    def check_result():
++        torch.testing.assert_close(y.cpu(), torch.full(y.shape, PREV_RANK, dtype=y.dtype))
++
++    def batch():
++        send = dist.P2POp(dist.isend, x, NEXT_RANK, group=FLAGCX_GROUP2)
++        recv = dist.P2POp(dist.irecv, y, PREV_RANK, group=FLAGCX_GROUP2)
++        reqs = dist.batch_isend_irecv([send, recv])
++        if variant != "D":
++            for req in reqs:
++                req.get_future().wait()
++            check_result()
++        for req in reqs:
++            req.wait()
++
++    if variant != "A":
++        batch()
++        # Formatting an accelerator tensor can synchronize the current stream.
++        if variant != "D":
++            print(f"rank {MY_RANK} after batch_isend_irecv with FLAGCX_GROUP2: x = {x}, y = {y}")
++        if variant == "C":
++            device_module.synchronize()
++            print(f"rank {MY_RANK} device synchronized")
++    if variant == "B":
++        print(f"rank {MY_RANK} before second batch")
++        batch()
++        print(f"rank {MY_RANK} after second batch")
++        return
++    print(f"rank {MY_RANK} before standalone send/recv")
+     if MY_RANK % 2 == 0:
+         dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
+         dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+     elif MY_RANK % 2 == 1:
+         dist.recv(y, PREV_RANK, group=FLAGCX_GROUP2)
+         dist.send(x, NEXT_RANK, group=FLAGCX_GROUP2)
++    print(f"rank {MY_RANK} before barrier")
+     handle = dist.barrier(group=FLAGCX_GROUP2, async_op=True)
+     handle.wait()
++    print(f"rank {MY_RANK} after barrier, before tensor read")
++    check_result()
+     print(f"rank {MY_RANK} after send/recv with FLAGCX_GROUP2: x = {x}, y = {y}")
+
+ def test_pair_teardown():

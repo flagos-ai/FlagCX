@@ -163,7 +163,7 @@ iluvatar_proxy = active && level != "L0" && selection.include?("iluvatar") &&
                  settings.dig("iluvatar", "proxy_diagnostics_source") == source
 if iluvatar_proxy
   selected.reject! { |entry| entry["platform"] == "iluvatar" }
-  routing_reason << "Iluvatar runs only Hybrid proxy diagnostics (SendRecv, AlltoAll) on #{source}"
+  routing_reason << "Iluvatar runs only Hybrid SendRecv diagnostics (A–D and baseline) on #{source}"
 end
 ignore_entries = selected.flat_map do |entry|
   entry.fetch("ignore_test").flat_map do |section, value|
