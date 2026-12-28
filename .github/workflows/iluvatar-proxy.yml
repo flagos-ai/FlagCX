@@ -77,4 +77,5 @@ jobs:
         with:
           name: iluvatar-proxy-${{ matrix.operation }}-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
+          include-hidden-files: true
           if-no-files-found: error
