@@ -974,7 +974,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             'export FLAGCX_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"',
             configure,
         )
-        self.assertIn('runner|symmem)', configure)
+        self.assertIn('runner|symmem|perf)', configure)
         self.assertIn(
             'export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"',
             configure,
