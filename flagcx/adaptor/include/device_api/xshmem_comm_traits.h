@@ -156,6 +156,22 @@ FLAGCX_DEVICE_INLINE_FUNC void quietForCoop(Coop coop, int pe) {
 // construction (see xshmem_state_layout.h), so a plain volatile access is both
 // correct and the only thing the hardware offers.
 typedef volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t XshmemGMWord;
+using XshmemCompletion = PutCompletion<CompletionMechanism::SingleWriter,
+                                       CompletionMechanism::SingleWriter>;
+using XshmemTickets = flagcxCompletion::TicketOps<
+    flagcxCompletion::VolatileTicketAccess<uint64_t, XshmemGMWord *>>;
+
+struct XshmemTransport {
+  using Tickets = XshmemTickets;
+  using Ptr = XshmemGMWord *;
+  static FLAGCX_DEVICE_INLINE_FUNC void set(Ptr inbox, Ptr, uint64_t ticket,
+                                            int pe) {
+    auto *slot = const_cast<FLAGCX_DEVICE_GLOBAL_PTR uint64_t *>(inbox);
+    flagcxXshmemDevice::signalOp(slot, ticket, XSHMEM_SIGNAL_SET, pe);
+    // Drain this SET before the same owner can replace it with a newer ticket.
+    flagcxXshmemDevice::quietCore(pe);
+  }
+};
 
 // An ephemeral view of one physical slot. Access the descriptor through
 // its original pointer type (local C++ Comm or XTDK address space 1).
@@ -188,9 +204,6 @@ struct XshmemTicket {
     return flagcxResolvePeer(team, peer, dc->rank, dc->nRanks);
   }
 
-  FLAGCX_DEVICE_INLINE_FUNC uint64_t operator()(int src) const {
-    return *(XshmemGMWord *)(base + src);
-  }
   FLAGCX_DEVICE_INLINE_FUNC XshmemGMWord *local() const {
     return (XshmemGMWord *)(base + 2 * ranks);
   }
@@ -202,29 +215,20 @@ struct XshmemTicket {
       flagcxRejectDeviceOperation();
       return 0;
     }
-    return flagcxCompletion::distance(
-               flagcxCompletion::snapshot<uint64_t>(*this, ranks),
-               *baseline()) +
-           *local();
+    return XshmemTickets::value(base, ranks, baseline()) + *local();
   }
   FLAGCX_DEVICE_INLINE_FUNC void resetValue() const {
     if (!base)
       return flagcxRejectDeviceOperation();
-    // Quiescent owner only. Never clear a sender's monotonically growing
-    // ticket on a receiver reset, even when src and dst are the same PE.
-    *baseline() = flagcxCompletion::snapshot<uint64_t>(*this, ranks);
+    XshmemTickets::reset(base, ranks, baseline());
     *local() = 0;
   }
   FLAGCX_DEVICE_INLINE_FUNC void publish(int pe, uint64_t delta) const {
     if (!base || pe < 0 || pe >= ranks)
       return flagcxRejectDeviceOperation();
-    auto *sent = (XshmemGMWord *)(base + ranks + pe);
-    const uint64_t next = flagcxCompletion::advance(*sent, delta);
-    *sent = next;
-    flagcxXshmemDevice::signalOp(base + rank, next, XSHMEM_SIGNAL_SET, pe);
-    // SET is idempotent only for the same ticket. Drain this core's
-    // publication before the owner can replace it with a newer value.
-    flagcxXshmemDevice::quietCore(pe);
+    using Signal = flagcxCompletion::NotificationOps<XshmemCompletion::Signal,
+                                                     XshmemTransport>;
+    Signal::publish(base + ranks + pe, base + rank, delta, pe);
   }
   FLAGCX_DEVICE_INLINE_FUNC uint64_t spin(uint64_t least) const {
     int iter = 0;
@@ -541,13 +545,13 @@ struct CommTraits<XshmemBackend> {
   struct DescriptorSmem {};
 
   // ---- Barrier alias ----
+  using BarrierNotification = flagcxCompletion::PushSingleWriter;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<XshmemBackend, Tag, Coop>;
 
   // ---- Net ----
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::SingleWriter,
-                                     CompletionMechanism::SingleWriter>;
+    using Completion = XshmemCompletion;
     friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;
@@ -1030,12 +1034,12 @@ template <typename Coop>
 struct XshmemBarrierBase {
   Coop coop;
   XshmemGMWord *state;
-  int memberBase, teamSize, teamStride, teamRank;
+  int memberBase, teamSize, teamStride, myPE;
   FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap;
 
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase()
       : coop(), state(nullptr), memberBase(0), teamSize(0), teamStride(1),
-        teamRank(0), teamPeMap(nullptr) {}
+        myPE(0), teamPeMap(nullptr) {}
   using Team = CommTraits<XshmemBackend>::Team;
   // INTRA team arithmetic is node-local. Translate through the PE map
   // only after validating the selected subteam in that coordinate space.
@@ -1043,7 +1047,7 @@ struct XshmemBarrierBase {
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
                                               uint32_t index, Team team)
       : coop(c), state(nullptr), memberBase(0), teamSize(team.nRanks),
-        teamStride(team.stride), teamRank(team.rank), teamPeMap(nullptr) {
+        teamStride(team.stride), myPE(0), teamPeMap(nullptr) {
     if (!dc || !dc->gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
         dc->nRanks <= 0 || dc->nRanks > FLAGCX_XSHMEM_MAX_PES || dc->rank < 0 ||
         dc->rank >= dc->nRanks || kind < 0 || kind >= 3)
@@ -1061,7 +1065,7 @@ struct XshmemBarrierBase {
       return;
     if (kind == 0) {
       teamPeMap = dc->intraPeMap;
-      if (!teamPeMap || pe(teamRank) != dc->rank)
+      if (!teamPeMap || pe(team.rank) != dc->rank)
         return;
       for (int m = 0; m < teamSize; ++m) {
         const int target = pe(m);
@@ -1069,6 +1073,7 @@ struct XshmemBarrierBase {
           return;
       }
     }
+    myPE = dc->rank;
     state = dc->gridSyncState + kind * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE +
             index * FLAGCX_XSHMEM_BARRIER_SLOTS;
   }
@@ -1086,25 +1091,27 @@ struct XshmemBarrierBase {
     flagcxXshmemDevice::threadFence();
     coop.sync();
     if (coop.threadRank() == 0) {
-      const uint64_t next = state[0] + 1;
-      state[0] = next;
-      auto *slot =
-          const_cast<FLAGCX_DEVICE_GLOBAL_PTR uint64_t *>(state + 1 + teamRank);
-      for (int member = 0; member < teamSize; ++member)
-        flagcxXshmemDevice::signalOp(slot, next, XSHMEM_SIGNAL_SET, pe(member));
+      using Arrival = flagcxCompletion::NotificationOps<
+          CommTraits<XshmemBackend>::BarrierNotification, XshmemTransport>;
+      auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+      for (int member = 0; member < teamSize; ++member) {
+        const int dst = pe(member);
+        Arrival::publish(state + dst, slot, 1, dst);
+      }
       flagcxXshmemDevice::threadFence();
     }
     coop.sync();
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void wait(flagcxDeviceMemoryOrder_t) {
-    if (!state || !state[0])
+    if (!state || !state[myPE])
       return flagcxRejectDeviceOperation();
-    const uint64_t expected = state[0];
     for (int member = coop.threadRank(); member < teamSize;
-         member += coop.size())
-      while (state[1 + member] < expected) {
-      }
+         member += coop.size()) {
+      const int src = pe(member);
+      XshmemTickets::consume(state + FLAGCX_XSHMEM_BARRIER_ARRIVED + src,
+                             state + FLAGCX_XSHMEM_BARRIER_CONSUMED + src);
+    }
     coop.sync();
     flagcxXshmemDevice::threadFence();
     coop.sync();

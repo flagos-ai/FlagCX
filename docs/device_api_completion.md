@@ -1,5 +1,35 @@
 # Device API completion and barriers
 
+## Notification delivery
+
+Choose a protocol per operation. `DeviceAPI::Net::Completion::Signal` describes
+remote Signal delivery and `DeviceAPI::BarrierNotification` describes PE
+barrier arrivals. A local Counter has only a `localCounter` mechanism.
+
+- `Push` updates the receiver's inbox. `Pull` publishes a local word that
+  the receiver reads through a peer mapping.
+- `Atomic` uses an atomic primitive for the update. `SingleWriter` requires
+  one owner for each physical publication slot. Both still require the
+  caller to respect the channel and lifecycle rules below.
+- `VendorNotification` delegates delivery to the SDK. It has no FlagCX
+  direction and cannot enter the managed ticket dispatch.
+
+Default pushes atomic Signals and barrier arrivals. DUSHMEM uses vendor
+Signals and pushes barrier arrivals with atomic add. NVSHMEM delegates
+both to its SDK. Both SHMEM backends increment local Counters atomically.
+NCCL, PCCL and ECCL keep their native Signal, Counter and barrier operations.
+
+XSHMEM pushes single-writer tickets for Signals and barriers. ACLSHMEM
+pushes Signal tickets and pulls barrier tickets. Reading a peer to confirm
+an MTE Signal write is part of the sender's retry protocol. The receiver
+still observes a pushed Signal in its own memory. Both backends use
+single-writer local Counters.
+
+`NotificationOps` selects the SHMEM publication code at compile time.
+`TicketOps` handles sequence arithmetic independently of delivery. Backends
+retain their cache operations, fences, quiet calls and retry rules.
+There is no Pull + Atomic implementation.
+
 ## Which value does a wait compare?
 
 The Signal and Counter `bits` arguments describe the request to a backend.
@@ -76,6 +106,13 @@ context, slot, source and destination. A replay must publish the same absolute
 ticket. A delayed older SET can overwrite a newer value. The sender must
 finish its previous publication before issuing the next one.
 
+ACLSHMEM and XSHMEM advance one absolute Signal ticket per destination.
+A receiver sums the tickets from all sources and subtracts its reset
+baseline in the backend's sequence width. XSHMEM then adds its local
+contribution. ACLSHMEM retries the same MTE value until the peer copy is
+visible. XSHMEM drains each SET before reusing the slot. Vendor-managed
+Signals retain their native protocol.
+
 Before resetting a reusable slot, stop submissions, drain the old transfers,
 observe completion with the required acquire semantics and finish consuming
 the payload. Return ownership with an acknowledgement, credit or a phase
@@ -83,6 +120,38 @@ barrier after consumption. The owner may then reset locally and release the
 next generation. A local Counter or flush alone does not establish remote
 consumption. Ticket reset snapshots the received sum and preserves sender
 history. There is no implicit cross-rank reset or wire generation tag.
+
+### Sharing an ACLSHMEM Signal context
+
+On each sending PE, give each 64-byte line of sent tickets to one AI core
+at a time. A writeback can overwrite another core's word in the same line.
+Ownership covers the local increment, all MTE retries and confirmation at
+the peer. Before handing a line to another core, drain pending writes,
+synchronize the cores and invalidate stale copies on the new owner.
+
+The simplest allocation gives concurrent cores distinct Signal IDs in
+each effective context. Different logical contexts can wrap to the same
+physical context. Each Signal block starts on a cache line, so consecutive
+IDs are sufficient without padding.
+
+If cores share one Signal ID, partition the physical destinations by
+`destinationPE / FLAGCX_ACLSHMEM_LINE_WORDS`. The current layout packs
+16 destinations per line. For example, destinations 1 and 2 must have
+the same writer during a phase. Destinations 15 and 16 can have different
+writers. This restriction applies to local sent tickets. A receiver can
+still aggregate contributions from multiple source PEs to one Signal.
+
+### SHMEM initialization failures
+
+NVSHMEM, DUSHMEM and ACLSHMEM check the PE mapping after all ranks have
+acquired a runtime reference. A mapping error releases that reference
+through common rollback. Existing communicators keep their references.
+
+If only some ranks acquire the runtime on first use, the successful ranks
+cannot safely call collective finalize alone. FlagCX blocks further use of
+that incomplete runtime until the worker group restarts. The same rule
+applies if the first initialization vote fails or DUSHMEM cannot complete
+its device initialization. XSHMEM releases only a local reference.
 
 ### Closing a multi-rank SHMEM communicator
 
@@ -102,6 +171,10 @@ all ranks must finish the authorized collective even past their deadlines.
 The decision applies only to that communicator, phase and round.
 
 ### Sharing an ACLSHMEM Counter context
+
+ACLSHMEM supports CounterInc as a local completion only. A remote
+CounterInc is rejected before Put, PutValue or Signal can modify data,
+staging memory or local completion state.
 
 Each effective context has a compact array of 32-bit Counters. A single AI
 core must own all increments and resets in each 64-byte cache line during
@@ -129,11 +202,26 @@ explicit subteam, the first member is the caller's rank minus its team rank
 times the signed stride. XSHMEM computes INTRA positions in node-local
 coordinates before mapping them to world PEs.
 
-- DUSHMEM supports signed strides within a node. An INTER team must cover
-  its entire column, in forward or reverse order. For eight PEs with two
-  PEs per node, both [0, 2, 4, 6] and [6, 4, 2, 0] are valid.
-- XSHMEM uses separate planes for team kind and index. All members of the
-  selected group must enter. An unrelated cluster need not enter the channel.
+ACLSHMEM, XSHMEM and DUSHMEM track barrier progress by physical peer,
+team kind and channel. After a matched arrival and wait, a different
+supported subteam can reuse the same channel. Each wait consumes one
+arrival from each participating peer. Other peers retain their progress,
+and early arrivals remain available for later rounds. Rebuild the host
+library and device code together when upgrading the barrier layouts.
+
+- ACLSHMEM stores two cache-line-aligned arrays per channel. Each PE
+  increments a local 32-bit ticket for each destination. A waiting PE
+  reads the ticket addressed to it from each peer and advances its own
+  consumption count for that source. Neither array uses team-relative
+  ranks. The same half-range bound applies to each pair of PEs.
+- XSHMEM publishes a SET for each destination and keeps separate arrival
+  and consumption slots per source. All members of the selected group
+  must enter. An unrelated cluster need not enter the channel.
+- DUSHMEM increments remote arrival counters with atomic add. Each barrier
+  kind uses two `uint64_t` arrays indexed by source PE and channel. INTRA
+  supports signed strides within a node. An INTER team must cover its
+  entire column in either direction. For eight PEs with two PEs per node,
+  both [0, 2, 4, 6] and [6, 4, 2, 0] are valid.
 - NVSHMEM supports a resident, whole-grid sync with all blocks participating.
   A block index does not provide an independent PE barrier. Standalone split
   calls are unsupported. A single-node INTER team still synchronizes all

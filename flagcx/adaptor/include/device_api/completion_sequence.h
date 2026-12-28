@@ -5,6 +5,7 @@
 #define FLAGCX_COMPLETION_SEQUENCE_H_
 
 #include "flagcx_kernel_core.h"
+#include "notification.h"
 #include <cstdint>
 #include <type_traits>
 
@@ -38,29 +39,124 @@ FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr Word distance(Word now,
   return static_cast<Word>(now - previous);
 }
 
+template <class Word>
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool reached(Word observed,
+                                                      Word target) {
+  return sizeof(Word) == 4 ? distance(observed, target) <= maxOutstanding32
+                           : observed >= target;
+}
+
 // Form the product in the GM address domain even on xpu3 (32-bit size_t).
 FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr uint64_t
 offset(int context, uint64_t stride, unsigned slot, unsigned words = 1) {
   return (uint64_t(context) * stride + slot) * words;
 }
 
-// Only received tickets participate in the baseline. Readers retain their
-// backend's address space and cache policy.
-template <class Word, class Reader>
-FLAGCX_DEVICE_INLINE_FUNC Word snapshot(Reader read, int sources) {
-  Word sum = 0;
-  for (int src = 0; src < sources; ++src)
-    sum = advance(sum, read(src));
-  return sum;
-}
+// The access policy preserves the backend address space and cache operations.
+template <class T, class P = volatile T *>
+struct VolatileTicketAccess {
+  using Word = T;
+  using Ptr = P;
+  static FLAGCX_DEVICE_INLINE_FUNC Word load(Ptr p) { return Word(*p); }
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Ptr p, Word value) { *p = value; }
+  static FLAGCX_DEVICE_INLINE_FUNC void backoff(int &) {}
+};
+
+template <class Access>
+struct TicketOps {
+  using Word = typename Access::Word;
+  using Ptr = typename Access::Ptr;
+
+  // Only the owner advances a local slot. Transport retries reuse this value.
+  static FLAGCX_DEVICE_INLINE_FUNC Word issue(Ptr sent, Word delta) {
+    const Word next = advance(Access::load(sent), delta);
+    Access::store(sent, next);
+    return next;
+  }
+
+  // Consume exactly one arrival from one physical source, even when a
+  // subsequent round is already visible. Only 32-bit sequences wrap.
+  static FLAGCX_DEVICE_INLINE_FUNC void consume(Ptr arrival, Ptr consumed) {
+    const Word target = advance(Access::load(consumed), Word(1));
+    int iter = 0;
+    while (!reached(Access::load(arrival), target))
+      Access::backoff(iter);
+    Access::store(consumed, target);
+  }
+
+  // A receiver resets only its baseline. Sender-owned slots keep their
+  // absolute tickets across resets, including self-directed publications.
+  static FLAGCX_DEVICE_INLINE_FUNC Word snapshot(Ptr received, int sources) {
+    Word sum = 0;
+    for (int src = 0; src < sources; ++src)
+      sum = advance(sum, Access::load(received + src));
+    return sum;
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC Word value(Ptr received, int sources,
+                                              Ptr baseline) {
+    return distance(snapshot(received, sources), Access::load(baseline));
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC void reset(Ptr received, int sources,
+                                              Ptr baseline) {
+    Access::store(baseline, snapshot(received, sources));
+  }
+};
+
+// A symmetric slot denotes the same offset on every PE. Push targets the
+// peer's inbox. Pull publishes locally and translates the address once on
+// the waiting PE. Leave unsupported protocols (including Vendor) undefined.
+template <class Protocol, class Transport>
+struct NotificationOps;
+
+template <class Transport>
+struct NotificationOps<PushAtomic, Transport> {
+  using Word = typename Transport::Word;
+  using Ptr = typename Transport::Ptr;
+  static FLAGCX_DEVICE_INLINE_FUNC void publish(Ptr inbox, Word delta, int pe) {
+    Transport::add(inbox, delta, pe);
+  }
+};
+
+template <class Transport>
+struct NotificationOps<PushSingleWriter, Transport> {
+  using Tickets = typename Transport::Tickets;
+  using Word = typename Tickets::Word;
+  using Ptr = typename Transport::Ptr;
+  static FLAGCX_DEVICE_INLINE_FUNC void publish(Ptr sent, Ptr inbox, Word delta,
+                                                int pe) {
+    const Word ticket = Tickets::issue(sent, delta);
+    // A transport may replay this ticket but must never reissue the delta.
+    Transport::set(inbox, sent, ticket, pe);
+  }
+};
+
+template <class Transport>
+struct NotificationOps<PullSingleWriter, Transport> {
+  using Tickets = typename Transport::Tickets;
+  using Ptr = typename Transport::Ptr;
+  static FLAGCX_DEVICE_INLINE_FUNC void publish(Ptr sent) {
+    Tickets::issue(sent, 1);
+  }
+  static FLAGCX_DEVICE_INLINE_FUNC void consume(Ptr published, Ptr consumed,
+                                                int pe) {
+    Tickets::consume(Transport::peer(published, pe), consumed);
+  }
+};
 
 // Receiver-local progress for one effective context and Signal ID. Keep the
 // address space of the backend and the sequence width of the logical value.
-template <class Word, class Ptr = volatile uint64_t *>
+template <class Word, class Ptr = volatile uint64_t *,
+          class Access = VolatileTicketAccess<Word, Ptr>>
 struct SignalShadow {
   Ptr ptr;
-  FLAGCX_DEVICE_INLINE_FUNC Word loadShadow() const { return Word(*ptr); }
-  FLAGCX_DEVICE_INLINE_FUNC void storeShadow(Word value) const { *ptr = value; }
+  FLAGCX_DEVICE_INLINE_FUNC Word loadShadow() const {
+    return Access::load(ptr);
+  }
+  FLAGCX_DEVICE_INLINE_FUNC void storeShadow(Word value) const {
+    Access::store(ptr, value);
+  }
   FLAGCX_DEVICE_INLINE_FUNC void increase(Word delta) const {
     storeShadow(advance(loadShadow(), delta));
   }
@@ -107,8 +203,7 @@ follow(const Net &net, Coop coop, unsigned id, Shadow shadow, Uint leastDelta,
     const Word observed = static_cast<Word>(net.readSignal(id, bits, order));
     // A provider can terminate the wait on error. Do not publish a target
     // it never observed.
-    if (sizeof(Word) == 4 ? distance(observed, target) <= maxOutstanding32
-                          : observed >= target)
+    if (reached(observed, target))
       shadow.storeShadow(observed);
   }
   coop.sync();

@@ -296,6 +296,7 @@ struct CommTraits<NcclBackend> {
 #if FLAGCX_CHECK_DEVICE_CC
   // ---- Barrier alias: delegates to standalone Barrier<Backend, Tag>
   // ----
+  using BarrierNotification = flagcxCompletion::VendorNotification;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<NcclBackend, Tag, Coop>;
 

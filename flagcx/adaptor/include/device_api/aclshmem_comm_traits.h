@@ -33,6 +33,7 @@
 #include "platform_traits.h"
 
 #include <shmem.h>
+#include <type_traits>
 
 #if defined(__CCE_IS_AICORE__)
 #include "gm2gm/engine/shmem_device_mte.hpp"
@@ -106,6 +107,23 @@ aclshmemGmStore32(FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p, uint32_t v) {
 #endif
 }
 
+struct AclshmemTicketAccess {
+  using Word = uint32_t;
+  using Ptr = FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *;
+  static FLAGCX_DEVICE_INLINE_FUNC Word load(Ptr p) {
+    return aclshmemGmLoad32(p);
+  }
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Ptr p, Word value) {
+    aclshmemGmStore32(p, value);
+  }
+  static FLAGCX_DEVICE_INLINE_FUNC void backoff(int &iter) {
+    PlatformTraits<AscendPlatform>::Intrin::spinBackoff(iter);
+    if (iter < 1000)
+      ++iter;
+  }
+};
+using AclshmemTickets = flagcxCompletion::TicketOps<AclshmemTicketAccess>;
+
 // Byte-wide sibling of the 32-bit channel: the putValue read-back must load
 // exactly the bytes the call transferred, because a wider word can end past
 // the destination's allocation and needs an alignment the caller's offset
@@ -121,23 +139,14 @@ aclshmemGmLoad8(const FLAGCX_DEVICE_GLOBAL_PTR volatile uint8_t *p) {
 // ---- The 32-bit completion contract ----
 // The 32-bit completion domain is checked before narrowing values or
 // modifying state. On CCE a trap only marks unreachable code.
-// Circular comparison: wrap is well defined while the outstanding distance
-// stays below 2^31, the documented range of a 32-bit sequence number.  The
-// barrier generation waits below use this comparison too; a plain `<` there
-// treats a peer still at UINT32_MAX as ahead of generation 0 and releases
-// early (MC952 review P2).  The wrap cases are pinned at compile time so a
-// later edit cannot quietly reintroduce the numeric ordering.
-FLAGCX_DEVICE_INLINE_FUNC constexpr bool
-aclshmemCompletionBefore(uint32_t current, uint32_t target) {
-  return flagcxCompletion::before32(current, target);
-}
-
-static_assert(aclshmemCompletionBefore(0xffffffffu, 0u),
+// Barrier waits use the same half-range bound as Signals and Counters.
+// A peer still at UINT32_MAX has not published generation zero yet.
+static_assert(!flagcxCompletion::reached(0xffffffffu, 0u),
               "a peer one generation behind the 32-bit wrap must keep waiting");
-static_assert(!aclshmemCompletionBefore(0u, 0xffffffffu),
+static_assert(flagcxCompletion::reached(0u, 0xffffffffu),
               "a peer one generation ahead of the 32-bit wrap must release");
-static_assert(!aclshmemCompletionBefore(7u, 7u),
-              "a peer at the awaited generation must release");
+static_assert(!flagcxCompletion::reached(0x80000000u, 0u),
+              "an ambiguous half turn must not release a barrier");
 
 // ---- cann-shmem device entry points, host-pass shims ----
 // The declarations are device-pass only in the vendor header, and no host
@@ -240,6 +249,33 @@ aclshmemPeerWord(FLAGCX_DEVICE_GLOBAL_PTR T *local, int pe) {
   return local;
 #endif
 }
+
+struct AclshmemTransport {
+  using Tickets = AclshmemTickets;
+  using Ptr = FLAGCX_DEVICE_GLOBAL_PTR uint32_t *;
+
+  static FLAGCX_DEVICE_INLINE_FUNC Tickets::Ptr peer(Ptr published, int pe) {
+    return aclshmemPeerWord(published, pe);
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC void set(Ptr dst, Ptr src, uint32_t ticket,
+                                            int pe) {
+    using Intrin = PlatformTraits<AscendPlatform>::Intrin;
+    aclshmemPutMemNbi(dst, src, sizeof(ticket), pe);
+    // A posted 4B MTE write can be dropped. Confirm this exact ticket at
+    // the peer before reusing the slot. Retries read the same GM word.
+    auto *remote = peer(dst, pe);
+    for (int spins = 0;; ++spins) {
+      if (aclshmemGmLoad32(remote) == ticket)
+        return;
+      if ((spins & 31) == 31) {
+        aclshmemPutMemNbi(dst, src, sizeof(ticket), pe);
+        aclshmemQuiet();
+      }
+      Intrin::spinBackoff(spins < 16 ? spins : 16);
+    }
+  }
+};
 
 // Bit-preserving scalar encoding for putValue: the transport moves bytes, so
 // the value's object representation is what has to travel, not a numeric
@@ -506,6 +542,7 @@ struct CommTraits<AclshmemBackend> {
 
   struct DescriptorSmem {};
 
+  using BarrierNotification = flagcxCompletion::PullSingleWriter;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<AclshmemBackend, Tag, Coop>;
 
@@ -558,12 +595,16 @@ struct CommTraits<AclshmemBackend> {
       return flagcxResolvePeer(team, peer, dc.rank, dc.nRanks);
     }
 
+    // A local CounterInc is supported, but MTE cannot increment a peer
+    // counter. Reject that action before any transfer or local completion.
     // ---- One-sided: put ----
     template <typename RA, typename LA, typename Coop, typename Desc>
     FLAGCX_DEVICE_INLINE_FUNC void
     put(Team team, int peer, Window dst, size_t dstOff, Window src,
         size_t srcOff, size_t bytes, RA ra, LA la, Coop coop, Desc desc,
         flagcxDeviceScope_t, flagcxDeviceScope_t) const {
+      if (std::is_same<RA, flagcxDevNet_CounterInc>::value)
+        return flagcxRejectDeviceOperation();
       (void)desc;
       coop.sync();
       if (coop.threadRank() == 0) {
@@ -580,6 +621,8 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     putValue(Team team, int peer, Window dst, size_t dstOff, T value, RA ra,
              Coop coop, Desc, flagcxDeviceScope_t, flagcxDeviceScope_t) const {
+      if (std::is_same<RA, flagcxDevNet_CounterInc>::value)
+        return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
         // The destination owns sizeof(T) bytes, so exactly those bytes
@@ -653,6 +696,8 @@ struct CommTraits<AclshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void signal(Team team, int peer, RA ra, Coop coop,
                                           Desc, flagcxDeviceScope_t,
                                           flagcxDeviceScope_t) const {
+      if (std::is_same<RA, flagcxDevNet_CounterInc>::value)
+        return flagcxRejectDeviceOperation();
       const int pe = resolvePE(_dc, team, peer);
       if (pe < 0 || pe >= _dc.nRanks)
         return flagcxRejectDeviceOperation();
@@ -731,7 +776,7 @@ struct CommTraits<AclshmemBackend> {
       coop.sync();
       uint32_t observed;
       if (coop.threadRank() == 0 &&
-          !spinSignal(signalId, loadShadow(signalId), observed))
+          !spinSignal(signalId, progress(signalId).loadShadow(), observed))
         return flagcxRejectDeviceOperation();
       coop.sync();
     }
@@ -748,13 +793,13 @@ struct CommTraits<AclshmemBackend> {
       // Ascend has one logical lane per core. Preserve the cache-aware
       // loads and use the observation that satisfied the wait.
       coop.sync();
-      const uint32_t old = loadShadow(signalId);
+      const uint32_t old = progress(signalId).loadShadow();
       const uint32_t target =
           flagcxCompletion::advance(old, uint32_t(leastDelta));
       uint32_t observed;
       if (!spinSignal(signalId, target, observed))
         return flagcxRejectDeviceOperation();
-      storeShadow(signalId, observed);
+      progress(signalId).storeShadow(observed);
       flagcxCompletion::reportFollow(old, observed, before, delta);
       coop.sync();
     }
@@ -763,8 +808,7 @@ struct CommTraits<AclshmemBackend> {
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
       if (!validSignal(signalId) || delta > flagcxCompletion::maxOutstanding32)
         return flagcxRejectDeviceOperation();
-      storeShadow(signalId, flagcxCompletion::advance(loadShadow(signalId),
-                                                      uint32_t(delta)));
+      progress(signalId).increase(uint32_t(delta));
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
@@ -780,8 +824,9 @@ struct CommTraits<AclshmemBackend> {
     resetSignal(flagcxDevSignal_t signalId) const {
       if (!validSignal(signalId))
         return flagcxRejectDeviceOperation();
-      aclshmemGmStore32(baselineWord(signalId), sumSignalRemote(signalId));
-      storeShadow(signalId, 0u);
+      AclshmemTickets::reset(signalWords(signalId), _dc.nRanks,
+                             baselineWord(signalId));
+      progress(signalId).storeShadow(0u);
     }
 
     // ---- Counters: one local 32-bit word per slot ----
@@ -800,7 +845,7 @@ struct CommTraits<AclshmemBackend> {
           const uint32_t current = aclshmemGmLoad32(p);
           if (flagcxCompletion::ambiguous32(current, target))
             return flagcxRejectDeviceOperation();
-          if (!aclshmemCompletionBefore(current, target))
+          if (!flagcxCompletion::before32(current, target))
             break;
           Intrin::spinBackoff(iter++);
         }
@@ -868,12 +913,11 @@ struct CommTraits<AclshmemBackend> {
     baselineWord(flagcxDevSignal_t signalId) const {
       return signalWords(signalId) + FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE;
     }
-    FLAGCX_DEVICE_INLINE_FUNC uint32_t loadShadow(flagcxDevSignal_t id) const {
-      return aclshmemGmLoad32(signalWords(id) + FLAGCX_ACLSHMEM_SIGNAL_SHADOW);
-    }
-    FLAGCX_DEVICE_INLINE_FUNC void storeShadow(flagcxDevSignal_t id,
-                                               uint32_t value) const {
-      aclshmemGmStore32(signalWords(id) + FLAGCX_ACLSHMEM_SIGNAL_SHADOW, value);
+    using Progress =
+        flagcxCompletion::SignalShadow<uint32_t, AclshmemTicketAccess::Ptr,
+                                       AclshmemTicketAccess>;
+    FLAGCX_DEVICE_INLINE_FUNC Progress progress(flagcxDevSignal_t id) const {
+      return {signalWords(id) + FLAGCX_ACLSHMEM_SIGNAL_SHADOW};
     }
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
@@ -884,22 +928,10 @@ struct CommTraits<AclshmemBackend> {
              idx;
     }
 
-    struct Received {
-      FLAGCX_DEVICE_GLOBAL_PTR uint32_t *base;
-      FLAGCX_DEVICE_INLINE_FUNC uint32_t operator()(int src) const {
-        return aclshmemGmLoad32(base + src);
-      }
-    };
-    FLAGCX_DEVICE_INLINE_FUNC uint32_t
-    sumSignalRemote(flagcxDevSignal_t signalId) const {
-      return flagcxCompletion::snapshot<uint32_t>(
-          Received{signalWords(signalId)}, _dc.nRanks);
-    }
-
     FLAGCX_DEVICE_INLINE_FUNC uint32_t
     signalValue(flagcxDevSignal_t signalId) const {
-      return flagcxCompletion::distance(
-          sumSignalRemote(signalId), aclshmemGmLoad32(baselineWord(signalId)));
+      return AclshmemTickets::value(signalWords(signalId), _dc.nRanks,
+                                    baselineWord(signalId));
     }
 
     FLAGCX_DEVICE_INLINE_FUNC bool spinSignal(flagcxDevSignal_t signalId,
@@ -908,51 +940,23 @@ struct CommTraits<AclshmemBackend> {
       int iter = 0;
       for (;;) {
         observed = signalValue(signalId);
-        if (!aclshmemCompletionBefore(observed, target))
+        if (!flagcxCompletion::before32(observed, target))
           return !flagcxCompletion::ambiguous32(observed, target);
         Intrin::spinBackoff(iter++);
       }
     }
 
     // Publish `delta` more to `pe`: send this PE's running ticket for that
-    // destination to the peer's slot for this source.
+    // destination to the peer's slot for this source. One AI core owns all
+    // sent tickets in the same line (pe / FLAGCX_ACLSHMEM_LINE_WORDS) for
+    // this context and Signal ID through the final MTE confirmation.
     FLAGCX_DEVICE_INLINE_FUNC void
     sendSignalTicket(int pe, flagcxDevSignal_t signalId, uint32_t delta) const {
       FLAGCX_DEVICE_GLOBAL_PTR uint32_t *base = signalWords(signalId);
-      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *sent =
-          base + FLAGCX_ACLSHMEM_MAX_PES + pe;
-      uint32_t ticket =
-          flagcxCompletion::advance(aclshmemGmLoad32(sent), delta);
-      aclshmemGmStore32(sent, ticket);
-      // dst is this PE's slot at the same offset; cann-shmem translates it
-      // to the peer's copy.
-      FLAGCX_DEVICE_GLOBAL_PTR void *dst =
-          (FLAGCX_DEVICE_GLOBAL_PTR void *)(base + _dc.rank);
-      aclshmemPutMemNbi(dst, (FLAGCX_DEVICE_GLOBAL_PTR void *)sent, 4u, pe);
-      // A posted 4B put can be dropped outright (measured as the np=2 S16
-      // barrier-ticket hang). The ticket is the absolute count, so a
-      // re-issue carries the same meaning; poll the peer mapping - the
-      // lossless direction - and re-put until this exact ticket is there.
-      // The poll also serialises consecutive signals on one slot, which
-      // keeps the 5-in-a-row S25 increments from landing out of order.
-      //
-      // Observing the ticket at the peer is the delivery proof for this
-      // signal, and an unconfirmed ticket must never be reported as
-      // delivered: there is no runtime trap on this pass (device_utils.h
-      // trap note), so a transport that keeps dropping makes the kernel
-      // not return instead of letting the caller signal success it did not
-      // observe (MC952 review P1).
-      FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *remote =
-          aclshmemPeerWord((FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)dst, pe);
-      for (int spins = 0;; ++spins) {
-        if (aclshmemGmLoad32(remote) == ticket)
-          return;
-        if ((spins & 31) == 31) {
-          aclshmemPutMemNbi(dst, (FLAGCX_DEVICE_GLOBAL_PTR void *)sent, 4u, pe);
-          aclshmemQuiet();
-        }
-        Intrin::spinBackoff(spins < 16 ? spins : 16);
-      }
+      using Signal = flagcxCompletion::NotificationOps<Completion::Signal,
+                                                       AclshmemTransport>;
+      Signal::publish(base + FLAGCX_ACLSHMEM_MAX_PES + pe, base + _dc.rank,
+                      delta, pe);
     }
 
     // Data must be in the peer's GM before any ticket: flush this core's
@@ -1016,8 +1020,7 @@ struct CommTraits<AclshmemBackend> {
     }
 
     // Remote actions available at a peer: MTE copies and the ticket word
-    // they carry. A remote counter increment would need an RMW, which this
-    // soc does not provide, so it stays a hard failure.
+    // they carry. CounterInc is rejected at each public entry point.
     FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, flagcxDevNet_None) const {
     }
     FLAGCX_DEVICE_INLINE_FUNC void
@@ -1043,57 +1046,45 @@ struct CommTraits<AclshmemBackend> {
 // ============================================================
 // Barriers
 //
-// One state block per (kind, index) in the symmetric heap:
-//   [0]                 this PE's local generation
-//   [1 + teamRank]      generation this PE published for itself
-// A member's slot is written only by that member, so a wait is a plain
-// scan of the team members' slots, read from the owner's own memory.  The
-// index is a channel dimension: concurrent Coop groups use distinct
-// indices (flagcx_device_core.h, flagcxDevBarrier), so each index owns its
-// own generation plane and two indices never alias.  The channel width is
-// the largest count requested at communicator creation (floor:
-// FLAGCX_ACLSHMEM_BARRIER_INDICES); anything beyond the granted capacity is
-// rejected rather than folded onto another channel (MC952 review P1).
+// Each PE writes its own published[dst] and consumed[src] rows. Peers
+// pull tickets because a posted MTE write can be lost after its sender
+// leaves the barrier. A physical pair shares a sequence across subteams,
+// even when the members change order or skip rounds on this channel.
 // ============================================================
-// Tickets are pulled, never pushed.  A posted MTE put can be dropped; at
-// np=2 a 4B barrier ticket was lost after its sender had already passed the
-// barrier, so no retransmission by the sender could repair the wait (S16
-// hung with one rank past and one rank spinning).  The vendor's own team
-// barrier has the same shape this file now uses: each PE stores its
-// generation in its own slot with a local store and peers poll that slot
-// through aclshmem_ptr(), a read being the one direction that cannot lose.
-
 template <class Session>
 FLAGCX_DEVICE_INLINE_FUNC bool aclshmemBarrierValid(const Session &bar) {
-  // Explicit teams can run in reverse. Their constructors check both endpoints.
-  return bar._state && bar._teamSize > 0 &&
-         bar._teamSize <= FLAGCX_ACLSHMEM_MAX_PES && bar._teamRank >= 0 &&
-         bar._teamRank < bar._teamSize && bar._stride != 0 && bar._base >= 0;
+  if (!bar._state || bar._teamSize <= 0 ||
+      bar._teamSize > FLAGCX_ACLSHMEM_MAX_PES || bar._teamRank < 0 ||
+      bar._teamRank >= bar._teamSize || !bar._stride || bar._base < 0 ||
+      bar._base >= FLAGCX_ACLSHMEM_MAX_PES)
+    return false;
+  const int64_t last = bar._base + int64_t(bar._teamSize - 1) * bar._stride;
+  return last >= 0 && last < FLAGCX_ACLSHMEM_MAX_PES;
 }
 
-FLAGCX_DEVICE_INLINE_FUNC uint32_t
-aclshmemBarrierPublish(FLAGCX_DEVICE_GLOBAL_PTR uint32_t *state, int rank) {
-  aclshmemQuiet();
-  const uint32_t gen = aclshmemGmLoad32(state) + 1u;
-  aclshmemGmStore32(state, gen);
-  aclshmemGmStore32(state + 1 + rank, gen);
-  return gen;
-}
+using AclshmemBarrierArrival = flagcxCompletion::NotificationOps<
+    CommTraits<AclshmemBackend>::BarrierNotification, AclshmemTransport>;
 
 template <class Session>
-FLAGCX_DEVICE_INLINE_FUNC void aclshmemBarrierWait(const Session &bar,
-                                                   uint32_t gen) {
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemBarrierPublish(const Session &bar) {
+  aclshmemQuiet();
   for (int m = 0; m < bar._teamSize; ++m) {
     if (m == bar._teamRank)
       continue;
-    auto *slot =
-        aclshmemPeerWord(bar._state + 1 + m, bar._base + m * bar._stride);
-    int iter = 0;
-    while (aclshmemCompletionBefore(aclshmemGmLoad32(slot), gen)) {
-      PlatformTraits<AscendPlatform>::Intrin::spinBackoff(iter);
-      if (iter < 1000)
-        ++iter;
-    }
+    const int dst = bar._base + m * bar._stride;
+    AclshmemBarrierArrival::publish(bar._state + dst);
+  }
+}
+
+template <class Session>
+FLAGCX_DEVICE_INLINE_FUNC void aclshmemBarrierWait(const Session &bar) {
+  const int self = bar._base + bar._teamRank * bar._stride;
+  auto *consumed = bar._state + FLAGCX_ACLSHMEM_BARRIER_CONSUMED;
+  for (int m = 0; m < bar._teamSize; ++m) {
+    if (m == bar._teamRank)
+      continue;
+    const int src = bar._base + m * bar._stride;
+    AclshmemBarrierArrival::consume(bar._state + self, consumed + src, src);
   }
 }
 
@@ -1102,8 +1093,10 @@ FLAGCX_DEVICE_INLINE_FUNC void
 aclshmemBarrierSync(const Session &bar, flagcxDevNetFenceLevel fence) {
   if (fence != flagcxDevNetFenceLevel::Relaxed || !aclshmemBarrierValid(bar))
     return flagcxRejectDeviceOperation();
-  if (bar._teamSize > 1)
-    aclshmemBarrierWait(bar, aclshmemBarrierPublish(bar._state, bar._teamRank));
+  if (bar._teamSize > 1) {
+    aclshmemBarrierPublish(bar);
+    aclshmemBarrierWait(bar);
+  }
 }
 
 template <typename Coop>
@@ -1139,7 +1132,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     if (!aclshmemBarrierValid(*this))
       return flagcxRejectDeviceOperation();
     if (_teamSize > 1)
-      aclshmemBarrierPublish(_state, _teamRank);
+      aclshmemBarrierPublish(*this);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
@@ -1147,7 +1140,7 @@ struct Barrier<AclshmemBackend, flagcxTeamTagIntra, Coop> {
     if (!aclshmemBarrierValid(*this))
       return flagcxRejectDeviceOperation();
     if (_teamSize > 1)
-      aclshmemBarrierWait(*this, aclshmemGmLoad32(_state));
+      aclshmemBarrierWait(*this);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void

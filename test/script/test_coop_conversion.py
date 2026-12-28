@@ -570,20 +570,22 @@ int main() {
   }
   static uint64_t planes[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
   barrierState = dc.gridSyncState = planes;
+  constexpr auto arrivedOffset = FLAGCX_XSHMEM_BARRIER_ARRIVED;
+  auto *arrivals = planes + arrivedOffset;
   barrierWords = sizeof(planes) / sizeof(planes[0]);
   using Bar = DeviceAPI::Barrier<flagcxTeamTagIntra, P::CoopThread>;
   const unsigned last = FLAGCX_DEVICE_CTA_COUNT - 1;
   const unsigned base = last * FLAGCX_XSHMEM_BARRIER_SLOTS;
   for (unsigned generation = 1; generation <= 4; ++generation) {
     Bar(P::CoopThread{}, dc, team, last).arrive(flagcxDeviceMemoryOrderRelease);
-    assert(planes[base] == generation && planes[base+1] == generation);
-    assert(planes[0] == 0 && planes[base+2] == generation - 1);
-    planes[base+2] = generation;
+    assert(planes[base] == generation && arrivals[base] == generation);
+    assert(planes[0] == 0 && arrivals[base+1] == generation - 1);
+    arrivals[base+1] = generation;
     Bar(P::CoopThread{}, dc, team, last).wait(flagcxDeviceMemoryOrderAcquire);
   }
   Bar(P::CoopThread{}, dc, team, 0).arrive(flagcxDeviceMemoryOrderRelease);
   assert(planes[0] == 1 && planes[base] == 4);
-  planes[2] = 1;
+  arrivals[1] = 1;
   Bar(P::CoopThread{}, dc, team, 0).wait(flagcxDeviceMemoryOrderAcquire);
   for (unsigned index : {last+1, UINT32_MAX})
     reject([&] { Bar(P::CoopThread{}, dc, team, index).sync(flagcxDeviceMemoryOrderAcqRel); });
@@ -594,11 +596,11 @@ int main() {
   notified = 0;
   Bar(P::CoopThread{}, dc, team, 0).arrive(flagcxDeviceMemoryOrderRelease);
   assert(notified == 5 && planes[0] == 2);
-  planes[2] = 2;
+  arrivals[2] = 1;
   Bar(P::CoopThread{}, dc, team, 0).wait(flagcxDeviceMemoryOrderAcquire);
   using World = DeviceAPI::Barrier<flagcxTeamTagWorld, P::CoopThread>;
   const auto world = 2 * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE;
-  planes[world+2] = planes[world+3] = planes[world+4] = 1;
+  arrivals[world+1] = arrivals[world+2] = arrivals[world+3] = 1;
   notified = 0;
   World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc, 0, false, 0).sync();
   assert(notified == 15 && planes[world] == 1 && planes[0] == 2);
@@ -608,11 +610,11 @@ int main() {
   using Inter = DeviceAPI::Barrier<flagcxTeamTagInter, P::CoopThread>;
   const auto inter = FLAGCX_XSHMEM_BARRIER_STATE_STRIDE;
   DeviceAPI::Team strided{2,1,2};
-  planes[inter+1] = planes[inter+2] = 1;
+  arrivals[inter] = arrivals[inter+2] = 1;
   notified = 0;
   Inter(P::CoopThread{}, net, dc, strided, 0).sync();
   assert(notified == 5 && planes[inter] == 1 && planes[world] == 1);
-  planes[inter+1] = planes[inter+2] = 2;
+  arrivals[inter] = arrivals[inter+2] = 2;
   notified = 0;
   World(P::CoopThread{}, flagcxTeamTagInter{}, net, dc, 0, false, 0).sync();
   assert(notified == 5 && planes[inter] == 2 && planes[0] == 2);
@@ -631,7 +633,7 @@ int main() {
   ir::flagcxDevBarrierArrive(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
                              flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem);
   assert(notified == 5 && planes[off] == 1 && planes[0] == 2);
-  planes[off+2] = 1;
+  arrivals[off+2] = 1;
   reject([&] { ir::flagcxIntraBarrierWaitS(&descriptor, FLAGCX_COOP_THREAD, idx,
                                            false, flagcxDeviceMemoryOrderRelease); });
   ir::flagcxDevBarrierWait(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
@@ -654,8 +656,8 @@ int main() {
     Bar bar({}, sub, pair, channel);
     assert(bar.state && bar.pe(0) == permuted[group*2] && bar.pe(1) == sub.rank);
     bar.arrive(flagcxDeviceMemoryOrderRelease);
-    assert(notified == (group ? 68u : 17u) && row[0] == 1);
-    row[1] = row[2] = 1;
+    assert(notified == (group ? 68u : 17u) && row[sub.rank] == 1);
+    row[arrivedOffset+bar.pe(0)] = row[arrivedOffset+sub.rank] = 1;
     Bar({}, sub, pair, channel).wait(flagcxDeviceMemoryOrderAcquire);
   }
   Bar outer({}, sub, DeviceAPI::Team{2,1,2}, 3);
@@ -670,12 +672,12 @@ int main() {
   sub.intraSize = 2;
   sub.rank = 6;
   const auto channel = inter + FLAGCX_XSHMEM_BARRIER_SLOTS;
-  planes[channel+1] = planes[channel+2] = 1;
+  arrivals[channel+4] = arrivals[channel+6] = 1;
   Inter({}, net, sub, DeviceAPI::Team{2,1,2}, 1).sync();
-  assert(notified == 80 && planes[channel] == 1);
+  assert(notified == 80 && planes[channel+6] == 1);
   notified = 0;
   reject([&] { Inter({}, net, sub, DeviceAPI::Team{2,1,1}, 1).sync(); });
-  assert(!notified && planes[channel] == 1);
+  assert(!notified && planes[channel+6] == 1);
   auto strong = [&](flagcxDevNetFenceLevel f) {
     reject([&] { World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc,
                        0, false, 0).sync(flagcxDeviceMemoryOrderAcqRel, f); });

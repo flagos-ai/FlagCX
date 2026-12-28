@@ -215,6 +215,7 @@ struct CommTraits<NvshmemBackend> {
   struct DescriptorSmem {};
 
   // ---- Barrier alias ----
+  using BarrierNotification = flagcxCompletion::VendorNotification;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<NvshmemBackend, Tag, Coop>;
 

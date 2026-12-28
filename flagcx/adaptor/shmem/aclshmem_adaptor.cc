@@ -28,8 +28,7 @@
 // ============================================================
 // Lifecycle: reference-counted init/finalize
 // ============================================================
-static int shmemInitRefCount = 0;
-static bool shmemInitialized = false;
+static flagcxShmemRuntime shmemRuntime{};
 
 static void aclshmemDefaultIpPort(char *out, size_t capacity) {
   const char *env = getenv("FLAGCX_ASCEND_SHMEM_IP_PORT");
@@ -59,15 +58,11 @@ static uint64_t aclshmemLocalHeapBytes() {
 }
 
 static flagcxResult_t aclshmemAdaptorInit(int rank, int nranks, void *handle) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
   (void)handle;
-  if (shmemInitialized) {
-    if (aclshmem_my_pe() != rank || aclshmem_n_pes() != nranks) {
-      WARN("aclshmem is already initialized for a different rank layout "
-           "(my_pe=%d n_pes=%d, requested %d/%d)",
-           aclshmem_my_pe(), aclshmem_n_pes(), rank, nranks);
-      return flagcxInternalError;
-    }
-    shmemInitRefCount++;
+  if (shmemRuntime.refs > 0) {
+    shmemRuntime.refs++;
     return flagcxSuccess;
   }
 
@@ -94,21 +89,13 @@ static flagcxResult_t aclshmemAdaptorInit(int rank, int nranks, void *handle) {
          ret, attr.ip_port, (unsigned long long)attr.local_mem_size);
     return flagcxSystemError;
   }
-  if (aclshmem_my_pe() != rank || aclshmem_n_pes() != nranks) {
-    WARN("aclshmem PE layout mismatch: my_pe=%d n_pes=%d expected %d/%d",
-         aclshmem_my_pe(), aclshmem_n_pes(), rank, nranks);
-    aclshmem_finalize();
-    return flagcxInternalError;
-  }
-  shmemInitialized = true;
-  shmemInitRefCount++;
+  shmemRuntime.refs++;
   return flagcxSuccess;
 }
 
 static flagcxResult_t aclshmemAdaptorFinalize() {
-  if (shmemInitRefCount > 0 && --shmemInitRefCount == 0) {
+  if (shmemRuntime.refs > 0 && --shmemRuntime.refs == 0) {
     aclshmem_finalize();
-    shmemInitialized = false;
   }
   return flagcxSuccess;
 }
@@ -117,7 +104,7 @@ static flagcxResult_t aclshmemAdaptorFinalize() {
 // Symmetric memory management
 // ============================================================
 static flagcxResult_t aclshmemAdaptorMalloc(void **ptr, size_t size) {
-  if (!shmemInitialized)
+  if (shmemRuntime.refs == 0 || shmemRuntime.failed)
     return flagcxInternalError;
   *ptr = aclshmem_malloc(size);
   if (*ptr == nullptr)
@@ -154,13 +141,12 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
       reqs->interBarrierCount < 0)
     return flagcxInvalidArgument;
 
-  auto *sc = new (std::nothrow) flagcxShmemCommInternal();
-  auto status = flagcxShmemStatus(comm, sc ? flagcxSuccess : flagcxSystemError);
-  if (status != flagcxSuccess) {
-    delete sc;
+  flagcxShmemComm_t sc = nullptr;
+  auto status = flagcxShmemAllocHostState(comm, comm->rank, comm->nranks,
+                                          aclshmem_my_pe(), aclshmem_n_pes(),
+                                          flagcxInternalError, sc);
+  if (status != flagcxSuccess)
     return status;
-  }
-  memset(sc, 0, sizeof(*sc));
   sc->rank = comm->rank;
   sc->nRanks = comm->nranks;
   sc->intraRank = comm->localRank;
@@ -339,6 +325,7 @@ static flagcxShmemAdaptor_t aclshmemAdaptorInstance = {
     .free = aclshmemAdaptorFree,
     .devCommCreate = aclshmemAdaptorDevCommCreate,
     .devCommDestroy = aclshmemAdaptorDevCommDestroy,
+    .runtime = &shmemRuntime,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &aclshmemAdaptorInstance;

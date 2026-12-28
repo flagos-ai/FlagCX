@@ -174,6 +174,43 @@ int main() {
   assert(before == 43 && delta == 47 && !tickets[shadow]);
   n.waitSignal(DeviceAPI::CoopThread{}, 0, UINT64_MAX, 32, acquire);
   constexpr int line = FLAGCX_ACLSHMEM_LINE_WORDS;
+  // The host MTE shim does not copy. Preload the expected peer confirmation
+  // and drive the production sender across a cache-line boundary.
+  {
+    constexpr int pes = FLAGCX_ACLSHMEM_MAX_PES;
+    alignas(64) uint32_t block[2 * words] = {};
+    Comm sender{};
+    sender.nRanks = pes;
+    sender.signalCount = 2;
+    sender.signalBuffer = reinterpret_cast<uint64_t *>(block);
+    DeviceAPI::Net net(sender, 0);
+    DeviceAPI::Team world{pes, 0, 1};
+    auto *sent = block + pes;
+    auto lineOf = [](uint32_t *p) { return reinterpret_cast<uintptr_t>(p) / 64; };
+    assert(reinterpret_cast<uintptr_t>(sent) % 64 == 0);
+    assert(lineOf(sent) == lineOf(sent + 15));
+    assert(lineOf(sent + 15) != lineOf(sent + 16));
+    assert(lineOf(sent + pes - 1) < lineOf(block + shadow));
+    assert(lineOf(block + shadow) == lineOf(block + baseline));
+    assert(lineOf(block + baseline) < lineOf(block + words));
+    block[shadow] = 7;
+    block[baseline] = 9;
+    block[words] = 11;
+    for (int pe = 0; pe < pes; ++pe) {
+      block[0] = 1;
+      net.signal(world, pe, flagcxDevNet_SignalInc{0}, DeviceAPI::CoopThread{},
+                 flagcxDevNet_None{}, flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+      assert(sent[pe] == 1);
+      block[0] = pe + 2;
+      net.signal(world, pe, flagcxDevNet_SignalAdd{0, uint64_t(pe + 1)},
+                 DeviceAPI::CoopThread{}, flagcxDevNet_None{},
+                 flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+      assert(sent[pe] == uint32_t(pe + 2));
+    }
+    for (int pe = 0; pe < pes; ++pe)
+      assert(sent[pe] == uint32_t(pe + 2));
+    assert(block[shadow] == 7 && block[baseline] == 9 && block[words] == 11);
+  }
   static_assert(FLAGCX_ACLSHMEM_COUNTER_STRIDE(INT32_MAX) == (1ull << 31),
                 "round up before narrowing");
   alignas(64) uint32_t counters[2 * 128] = {};
@@ -282,15 +319,18 @@ int main() {
     Intra split({}, dc, reversed, 0);
     Inter sync({}, n, dc, reversed, 0);
     assert(split._base == 1 && sync._base == 1);
-    const uint32_t epoch = split._state[0] + 1;
+    memset(storage, 0, sizeof(storage));
+    const int peer = 1 - pe;
+    const int consumed = FLAGCX_ACLSHMEM_BARRIER_CONSUMED + peer;
     split.arrive();
-    assert(split._state[0] == epoch && split._state[1 + reversed.rank] == epoch);
-    // The host peer accessor mirrors peer tickets in the same storage.
-    split._state[1 + pe] = epoch;
+    assert(split._state[peer] == 1 && !split._state[consumed]);
+    // The host peer accessor mirrors the other PE's publication to us.
+    split._state[pe] = 1;
     split.wait();
-    sync._state[1 + pe] = epoch;
+    assert(split._state[consumed] == 1);
+    sync._state[pe] = 1;
     sync.sync();
-    assert(sync._state[0] == epoch && sync._state[1 + reversed.rank] == epoch);
+    assert(sync._state[peer] == 1 && sync._state[consumed] == 1);
     Intra zero({}, dc, DeviceAPI::Team{2,pe,0}, 0);
     assert(!zero._state);
   }
@@ -298,7 +338,7 @@ int main() {
   auto *first = dc.barrierState(0, 0);
   auto *last = dc.barrierState(0, 1);
   assert(last - first == stride && !dc.barrierState(0, 2));
-  assert(reinterpret_cast<uintptr_t>(first + FLAGCX_ACLSHMEM_MAX_PES)/64 !=
+  assert(reinterpret_cast<uintptr_t>(first + stride - 1)/64 !=
          reinterpret_cast<uintptr_t>(last)/64);
   assert(dc.barrierState(2, 1) - first == 5 * stride);
   checkHostNetLayout<nvshmemHostNet>(comm);
@@ -334,7 +374,7 @@ int main() {
     def test_nccl_rejects_old_sdk_and_forced_default(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("comm_traits.h", "flagcx_device_enums.h",
+            for name in ("comm_traits.h", "flagcx_device_enums.h", "notification.h",
                          "nvidia_comm_traits.h", "nccl_comm_traits.h"):
                 shutil.copyfile(TRAITS / name, root / name)
             (root / "devnet").mkdir()
@@ -376,7 +416,7 @@ template <typename P> struct CommTraits<DefaultBackend<P>> {
     def test_backend_selection_preserves_enflame_host_and_device_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("comm_traits.h", "flagcx_device_enums.h",
+            for name in ("comm_traits.h", "flagcx_device_enums.h", "notification.h",
                          "musa_comm_traits.h", "ascend_comm_traits.h",
                          "enflame_comm_traits.h"):
                 shutil.copyfile(TRAITS / name, root / name)

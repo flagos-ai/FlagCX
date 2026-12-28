@@ -19,15 +19,13 @@
  *            proven XSHMEM ticket scheme instead and writes tickets with MTE
  *            puts, so neither 64-bit signals nor ADD-atomicity is assumed.
  *
- *   Shadow and reset baseline share the final line, owned by the same
- *   local consumer. Remote publications never write this line.
+ *   Each source uses MTE to update its slot on the receiver. On the sender,
+ *   one AI core owns each line of sent tickets through delivery and retries.
+ *   Shadow and reset baseline share the final line, owned by the local
+ *   consumer. Remote publications never write this line.
+ *
  *   local counter: one word per ID in a line-aligned context row.
  *   All words in a line belong to one writer, including during reset.
- *
- *   barrier: per (kind, index), 1 local generation + one arrival slot per
- *            source PE (the same single-writer ticket idea).  The index is
- *            the channel dimension, so concurrent indices never share a
- *            generation plane.
  ************************************************************************/
 
 #ifndef FLAGCX_ACLSHMEM_STATE_LAYOUT_H_
@@ -50,17 +48,15 @@
 #define FLAGCX_ACLSHMEM_SIGNAL_SHADOW (2 * FLAGCX_ACLSHMEM_MAX_PES)
 #define FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE (2 * FLAGCX_ACLSHMEM_MAX_PES + 1)
 
-// Per barrier (kind, index): [0] local generation, [1, MAX_PES] arrival
-// slots.  The index names an independent channel - concurrent Coop groups
-// use different indices (flagcx_device_core.h, flagcxDevBarrier) - so every
-// index owns its own block instead of sharing one generation plane.  The
-// plane width per kind is granted at communicator creation from the largest
-// requested barrier count, with FLAGCX_ACLSHMEM_BARRIER_INDICES as the floor
-// (it covers the unified IR's per-block indices, S16 runs b = 0..3); an index
-// beyond the granted capacity has no state and cannot alias another channel.
-// Keep the last PE ticket separate from the next channel's epoch.
-#define FLAGCX_ACLSHMEM_BARRIER_SLOTS                                          \
-  FLAGCX_ACLSHMEM_PAD_LINE(1 + FLAGCX_ACLSHMEM_MAX_PES)
+static_assert(FLAGCX_ACLSHMEM_MAX_PES % FLAGCX_ACLSHMEM_LINE_WORDS == 0,
+              "ACLSHMEM sent tickets must start on a cache line");
+
+// Each barrier (kind, index) owns two local arrays on separate cache lines.
+// Peers pull published[destination PE]. Only the local owner writes
+// published[] and consumed[source PE], including across team changes.
+#define FLAGCX_ACLSHMEM_BARRIER_CONSUMED                                       \
+  FLAGCX_ACLSHMEM_PAD_LINE(FLAGCX_ACLSHMEM_MAX_PES)
+#define FLAGCX_ACLSHMEM_BARRIER_SLOTS (2 * FLAGCX_ACLSHMEM_BARRIER_CONSUMED)
 #define FLAGCX_ACLSHMEM_BARRIER_KINDS 3
 #define FLAGCX_ACLSHMEM_BARRIER_INDICES 4
 

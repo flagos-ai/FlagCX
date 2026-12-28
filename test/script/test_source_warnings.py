@@ -1934,6 +1934,7 @@ void invalid({output} *p) {{
 #define __HIPCC__ 1
 #define FLAGCX_DEVICE_INLINE_FUNC inline
 #define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#include "completion_sequence.h"
 #define FLAGCX_DEVICE_CTA_COUNT 2
 #define FLAGCX_DEVICE_TRAP() throw 1
 enum flagcxDeviceMemoryOrder_t { flagcxDeviceMemoryOrderAcqRel };
@@ -1948,6 +1949,7 @@ struct Group {
   int size() { return 1; }
 };
 template<class> struct CommTraits {
+  using BarrierNotification = flagcxCompletion::PushAtomic;
   struct Comm { uint64_t *gridSyncState; int nRanks, rank, intraSize, intraRank; };
   struct Team { int nRanks, rank, stride; };
   struct Net {};
@@ -1956,18 +1958,21 @@ template<class> struct CommTraits {
 template<class, class, class> struct Barrier;
 enum { DUSHMEM_SIGNAL_ADD = 1 };
 int mask;
-void dushmemx_signal_op(uint64_t *, int, int, int pe) { mask |= 1 << pe; }
+void dushmemx_signal_op(uint64_t *, uint64_t delta, int op, int pe) {
+  assert(delta == 1 && op == DUSHMEM_SIGNAL_ADD);
+  mask |= 1 << pe;
+}
 void dushmem_quiet() {}
 """ + body + r"""
 int main() {
-  uint64_t storage[3 * 5 * 2] = {};
+  uint64_t storage[3 * 2 * 4 * 2] = {};
   CommTraits<DushmemBackend>::Comm dc{storage,4,2,2,1};
   using Inter = Barrier<DushmemBackend,flagcxTeamTagInter,Group>;
   using World = Barrier<DushmemBackend,flagcxTeamTagWorld,Group>;
   Inter inter({}, {}, dc, {2,1,2}, 1);
   World partial({}, flagcxTeamTagInter{}, {}, dc, 1, false, 0);
   assert(inter._base == 0 && partial._base == 0);
-  assert(inter._counter == storage+10 && partial._counter == inter._counter);
+  assert(inter._counter == storage + 2*4*2 && partial._counter == inter._counter);
   for (int pe=0; pe<4; ++pe) inter._counter[2*pe+1] = 3;
   inter.sync();
   assert(mask == 5 && inter._epoch[1] == 1 && !inter._epoch[0]);
@@ -1989,7 +1994,7 @@ int main() {
     int count = full ? 4 : 2;
     int start = stride < 0 ? 3 : (full ? 0 : 1);
     for (int rank=0; rank<count; ++rank) {
-      uint64_t words[3*9*2] = {};
+      uint64_t words[3*2*8*2] = {};
       int local = start + rank*stride;
       CommTraits<DushmemBackend>::Comm node{words,8,4+local,4,local};
       Intra b({},node,{count,rank,stride},0);
@@ -2000,11 +2005,11 @@ int main() {
       for (int pe=0; pe<8; ++pe)
         if (mask & (1<<pe)) b._counter[2*pe] = 1;
       b.wait();
-      assert(b._epoch[0] == 1 && !b._epoch[1]);
+      assert(b._epoch[2*node.rank] == 1 && !b._epoch[2*node.rank+1]);
     }
   }
   for (int pe=0; pe<8; ++pe) {
-    uint64_t words[3*9*2] = {};
+    uint64_t words[3*2*8*2] = {};
     CommTraits<DushmemBackend>::Comm node{words,8,pe,2,pe%2};
     Inter reverse({}, {}, node, {4,3-pe/2,-2}, 1);
     assert(reverse._base == 6+pe%2 && reverse._stride == -2);
@@ -2012,7 +2017,7 @@ int main() {
     mask = 0;
     reverse.sync();
     assert(mask == (pe%2 ? 0xaa : 0x55));
-    assert(reverse._epoch[1] == 1 && !reverse._epoch[0]);
+    assert(reverse._epoch[2*pe+1] == 1 && !reverse._epoch[2*pe]);
   }
   mask = 0;
   // The original dc has local rank 1. Reject either endpoint outside the node.
@@ -2027,7 +2032,8 @@ int main() {
   }
   assert(!mask);
 }
-""", flags=("-Wno-unused-parameter",))
+""", headers={"flagcx_kernel_core.h": ""},
+            flags=("-Wno-unused-parameter", "-I" + str(ROOT / "flagcx/adaptor/include/device_api")))
 
     def test_nvshmem_grid_release_can_precede_the_wait(self):
         src = (ROOT / "flagcx/adaptor/include/device_api/nvshmem_comm_traits.h").read_text()
@@ -2123,6 +2129,7 @@ int main() {
 
     def test_aclshmem_counter_capacity_and_failure_cleanup(self):
         src = (ROOT / "flagcx/adaptor/shmem/aclshmem_adaptor.cc").read_text()
+        init = (ROOT / "flagcx/adaptor/include/device_api/shmem_init.h").read_text()
         self.compile_run(r"""
 #include "aclshmem_adaptor.h"
 #include "flagcx_ascend_counter.h"
@@ -2134,7 +2141,9 @@ int main() {
 #include <climits>
 #include <new>
 #define WARN(...) ((void)0)
-enum flagcxResult_t {flagcxSuccess,flagcxInvalidArgument,flagcxSystemError,flagcxUnhandledDeviceError};
+int aclshmem_my_pe() { return 0; }
+int aclshmem_n_pes() { return 2; }
+enum flagcxResult_t {flagcxSuccess,flagcxInternalError,flagcxInvalidArgument,flagcxSystemError,flagcxUnhandledDeviceError};
 struct Comm { int rank,nranks,localRank,localRanks; };
 using flagcxComm_t = Comm *;
 using flagcxShmemComm_t = flagcxShmemCommInternal *;
@@ -2182,7 +2191,9 @@ int aclrtFree(void *p) {
   live=false;
   return 0;
 }
-""" + function(src, "aclshmemAdaptorDevCommCreate") + "\n" + function(src, "aclshmemAdaptorDevCommDestroy") + r"""
+template <typename State>
+""" + function(init, "flagcxShmemAllocHostState") + "\n" + function(
+            src, "aclshmemAdaptorDevCommCreate") + "\n" + function(src, "aclshmemAdaptorDevCommDestroy") + r"""
 int main() {
   Comm c{0,2,0,2};
   flagcxShmemComm_t sc = nullptr;
@@ -2318,8 +2329,9 @@ void *xshmem_get_xshmemi_device_state_h() { return ++calls == failure ? nullptr 
 struct Adaptor {
   decltype(&xshmemAdaptorDevCommCreate) devCommCreate;
   decltype(&xshmemAdaptorDevCommDestroy) devCommDestroy;
+  struct Runtime { int refs, failed; } *runtime;
   flagcxResult_t finalize() { ++finalized; return flagcxSuccess; }
-} adaptor{ xshmemAdaptorDevCommCreate, xshmemAdaptorDevCommDestroy }, *shmemAdaptor = &adaptor;
+} adaptor{ xshmemAdaptorDevCommCreate, xshmemAdaptorDevCommDestroy, nullptr }, *shmemAdaptor = &adaptor;
 """ + function(backend, "flagcxCreateShmemState") + "\n" + function(
             backend, "flagcxDestroyShmemState") + r"""
 int main() {

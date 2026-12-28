@@ -906,6 +906,9 @@ struct flagcxDevNet : DeviceAPI::Net {
   // Block/Thread are caller ownership promises and do not select an owner.
   // Logical IDs wrapping to the same physical context share all slots.
   // A SET ticket has one ordered writer per (context, slot, source, target).
+  // ACLSHMEM also requires a single AI core to own each 64-byte line of
+  // sent tickets, even for different targets. Use distinct Signal IDs for
+  // concurrent writers sharing an effective context.
   // Only one consumer group advances a shadow. Before resetting, stop and
   // drain old submissions and wait for consumption (ACK, returned credit or
   // a phase barrier after consumption). Local completion alone is insufficient.

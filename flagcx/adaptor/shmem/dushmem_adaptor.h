@@ -29,7 +29,7 @@ struct flagcxShmemCommInternal {
   uint64_t *shadowBuffer;
 
   // DUSHMEM symmetric heap buffer for per-channel CTA barriers:
-  // 3 barrier kinds x (counter[nRanks][CTA_COUNT] + epoch[CTA_COUNT]).
+  // 3 barrier kinds x (counter[nRanks][CTA_COUNT] + epoch[nRanks][CTA_COUNT]).
   uint64_t *gridSyncState;
 };
 

@@ -458,13 +458,21 @@ exec "{shutil.which(command)}" "$@"
     @unittest.skipUnless(shutil.which("clang++"), "Clang address spaces required")
     def test_kunlunxin_intra_barrier_consumer(self):
         # Compile the bitcode-only wrapper branch and link a separate consumer.
-        # Stub XTDK views, keeping the actual IR declarations and AS1 qualifiers.
+        # The fixture suppresses CommTraits to avoid XTDK dependencies. Keep
+        # the wrapper's real order checks, including their dependency on Sync.
+        traits = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
+        validators = []
+        for op in ("Sync", "Arrive", "Wait"):
+            name = traits.index(f"flagcxValidBarrier{op}Order(")
+            start = traits.rindex("static ", 0, name)
+            validators.append(traits[start:traits.index("\n}", name) + 2])
         provider = self.directory / "provider.cpp"
         provider.write_text('''
 #include <cstddef>
 #include "flagcx_device_unified_ir.h"
 #define FLAGCX_DEVICE_WRAPPER_H_
 #define FLAGCX_KUNLUNXIN_IR_VIEWS_H_
+''' + "\n".join(validators) + '''
 void flagcxRejectDeviceOperation() { __builtin_trap(); }
 using KlxCommPtr = const void FLAGCX_IR_GLOBAL_PTR *;
 using KlxMemPtr = KlxCommPtr;

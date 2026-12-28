@@ -149,9 +149,8 @@ struct CommTraits<DushmemBackend> {
     int counterCount;
     uint64_t *shadowBuffer;
 
-    // Per-channel barrier state on the DUSHMEM symmetric heap. Each barrier
-    // kind owns (nRanks + 1) * CTA_COUNT entries: counter[nRanks][CTA_COUNT]
-    // followed by epoch[CTA_COUNT].
+    // Each barrier kind stores two [nRanks][CTA_COUNT] arrays on the
+    // symmetric heap, first arrivals and then local consumption progress.
     uint64_t *gridSyncState;
 
     FLAGCX_DEVICE_INLINE_FUNC int getIntraRank() const { return intraRank; }
@@ -231,6 +230,7 @@ struct CommTraits<DushmemBackend> {
   struct DescriptorSmem {};
 
   // ---- Barrier alias ----
+  using BarrierNotification = flagcxCompletion::PushAtomic;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<DushmemBackend, Tag, Coop>;
 
@@ -666,7 +666,7 @@ struct CommTraits<DushmemBackend> {
 // increment a remote slot (dushmemx_signal_op). Layout, per barrier kind
 // (intra=0, inter=1, world=2):
 //   counter[nRanks][CTA_COUNT]   arrival counters, remote atomic-add
-//   epoch[CTA_COUNT]             local generation counter per channel
+//   epoch[nRanks][CTA_COUNT]     arrivals consumed locally from each PE
 // Wait is level-triggered on counter >= epoch+1: a peer that published before
 // this CTA samples the counter is never missed (no missed-edge race), and the
 // monotonically increasing counter needs no reset between rounds.
@@ -678,8 +678,16 @@ dushmemBarrierGroup(uint64_t *gridSyncState, int nRanks, int group) {
   if (!gridSyncState || nRanks <= 0)
     FLAGCX_DEVICE_TRAP();
   return gridSyncState +
-         (size_t)group * ((size_t)nRanks + 1) * FLAGCX_DEVICE_CTA_COUNT;
+         (size_t)group * 2 * (size_t)nRanks * FLAGCX_DEVICE_CTA_COUNT;
 }
+
+struct DushmemBarrierTransport {
+  using Word = uint64_t;
+  using Ptr = Word *;
+  static FLAGCX_DEVICE_INLINE_FUNC void add(Ptr inbox, Word delta, int pe) {
+    dushmemx_signal_op(inbox, delta, DUSHMEM_SIGNAL_ADD, pe);
+  }
+};
 
 // Arrive: publish this PE's arrival into every participating PE's
 // counter[myPE][channel] slot using a remote atomic add.
@@ -690,10 +698,13 @@ dushmemChannelArrive(Coop &coop, uint64_t *counter, uint32_t channel, int myPE,
 #ifdef __HIPCC__
   coop.sync();
   if (coop.threadRank() == 0) {
+    using Arrival = flagcxCompletion::NotificationOps<
+        CommTraits<DushmemBackend>::BarrierNotification,
+        DushmemBarrierTransport>;
     uint64_t *slot = &counter[(size_t)myPE * FLAGCX_DEVICE_CTA_COUNT + channel];
     for (int i = 0; i < nPes; ++i) {
       int pe = base + i * stride;
-      dushmemx_signal_op(slot, 1, DUSHMEM_SIGNAL_ADD, pe);
+      Arrival::publish(slot, 1, pe);
     }
     // Push the signal ops out so remote counter slots observe the arrival.
     dushmem_quiet();
@@ -702,25 +713,21 @@ dushmemChannelArrive(Coop &coop, uint64_t *counter, uint32_t channel, int myPE,
 #endif
 }
 
-// Wait: level-triggered spin until every participating PE has published an
-// arrival for this generation, then advance this channel's local epoch.
+// Team membership can change between rounds. Each lane consumes one arrival
+// from each of its assigned sources, leaving early arrivals for later rounds.
 template <typename Coop>
 FLAGCX_DEVICE_INLINE_FUNC void
 dushmemChannelWait(Coop &coop, uint64_t *counter, uint64_t *epoch,
                    uint32_t channel, int base, int stride, int nPes) {
 #ifdef __HIPCC__
+  using Tickets = flagcxCompletion::TicketOps<
+      flagcxCompletion::VolatileTicketAccess<uint64_t>>;
   coop.sync();
-  uint64_t gen = epoch[channel] + 1;
   for (int i = coop.threadRank(); i < nPes; i += coop.size()) {
-    int pe = base + i * stride;
-    volatile uint64_t *slot =
-        &counter[(size_t)pe * FLAGCX_DEVICE_CTA_COUNT + channel];
-    while (*slot < gen) {
-    }
+    const int pe = base + i * stride;
+    const size_t slot = (size_t)pe * FLAGCX_DEVICE_CTA_COUNT + channel;
+    Tickets::consume(counter + slot, epoch + slot);
   }
-  coop.sync();
-  if (coop.threadRank() == 0)
-    epoch[channel] = gen;
   coop.sync();
 #endif
 }

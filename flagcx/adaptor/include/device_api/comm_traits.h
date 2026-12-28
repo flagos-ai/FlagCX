@@ -30,6 +30,7 @@
 #endif
 
 #include "flagcx_device_enums.h"
+#include "notification.h"
 #include "platform_traits.h"
 #include <cstddef>
 #include <cstdint>
@@ -205,17 +206,6 @@ validPutAction(int signals, int counters, int bits,
                         flagcxDevNet_SignalInc{action.signal}) &&
          (bits > 32 || action.value <= UINT32_MAX);
 }
-
-// A mechanism describes one action, independently of the agent (e.g. CPU
-// proxy) that executes it. SingleWriter requires exclusive ownership of the
-// physical slot across all concurrent groups, including groups on one rank.
-enum class CompletionMechanism { Atomic, SingleWriter, Vendor };
-
-template <CompletionMechanism RemoteSignal, CompletionMechanism LocalCounter>
-struct PutCompletion {
-  static constexpr CompletionMechanism remoteSignal = RemoteSignal;
-  static constexpr CompletionMechanism localCounter = LocalCounter;
-};
 
 // Called once at the backend's publication point, after the required
 // collective/quiet. Fused actions are passed as None, which never references

@@ -150,10 +150,12 @@ $(SIGNAL_LAYOUT_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNE
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -I$(KERNEL_DIR)/include -o $@ $<
 
 $(SIGNAL_LAYOUT_ASCEND_TARGET): test_signal_layout.cpp device_api_test_buffer.h $(KERNEL_DIR)/include/device_signal_test_layout.h \
-    $(PROJECT_ROOT)/flagcx/include/flagcx_ascend_counter.h
+    $(PROJECT_ROOT)/flagcx/include/flagcx_ascend_counter.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
 	@mkdir -p $(BINDIR)
 	@$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -DUSE_ASCEND_ADAPTOR \
 		-DFLAGCX_TEST_ALLOCATOR_SHMEM -I$(PROJECT_ROOT)/flagcx/include \
+		-I$(PROJECT_ROOT)/flagcx/adaptor/include \
 		-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE -I$(KERNEL_DIR)/include -o $@ $<
 
 .PHONY: signal-layout-test signal-kernel-test fifo-completion-test flush-completion-test

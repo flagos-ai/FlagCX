@@ -30,18 +30,14 @@
 // ============================================================
 // Lifecycle: reference-counted init/finalize
 // ============================================================
-static int shmemInitRefCount = 0;
+static flagcxShmemRuntime shmemRuntime{};
 
 static flagcxResult_t dushmemAdaptorInit(int rank, int nranks, void *handle) {
-  if (shmemInitRefCount > 0) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
+  if (shmemRuntime.refs > 0) {
     // DUSHMEM has no re-init: additional devComms join the existing world.
-    if (dushmem_my_pe() != rank || dushmem_n_pes() != nranks) {
-      WARN("dushmem init: already initialized with a different world "
-           "(caller %d/%d, dushmem %d/%d)",
-           rank, nranks, dushmem_my_pe(), dushmem_n_pes());
-      return flagcxInvalidUsage;
-    }
-    shmemInitRefCount++;
+    shmemRuntime.refs++;
     return flagcxSuccess;
   }
   if (handle != nullptr) {
@@ -65,35 +61,13 @@ static flagcxResult_t dushmemAdaptorInit(int rank, int nranks, void *handle) {
   // initialized.
   if (dushmemx_init_status() == DUSHMEM_STATUS_NOT_INITIALIZED)
     return flagcxInternalError;
-  // DUSHMEM bootstraps in two stages: init returns with IS_BOOTSTRAPPED and
-  // the runtime deliberately defers common_init (get_cucontext reports
-  // GPU_NOT_SELECTED on the first pass), completing it lazily inside the
-  // next collective call. team_split does not trigger that lazy path and
-  // would fail with "called before DUSHMEM initialization has completed",
-  // so finish the second stage eagerly with the same barrier the DUSHMEM
-  // init-status unit test uses.
-  if (dushmemx_init_status() < DUSHMEM_STATUS_IS_INITIALIZED) {
-    dushmem_barrier_all();
-  }
-  if (dushmemx_init_status() < DUSHMEM_STATUS_IS_INITIALIZED) {
-    WARN("dushmem init: runtime stuck at status %d (expected >= %d)",
-         dushmemx_init_status(), DUSHMEM_STATUS_IS_INITIALIZED);
-    dushmem_finalize();
-    return flagcxInternalError;
-  }
-  if (dushmem_my_pe() != rank || dushmem_n_pes() != nranks) {
-    WARN("dushmem init: caller (rank %d/%d) does not match the initialized "
-         "dushmem world (pe %d/%d)",
-         rank, nranks, dushmem_my_pe(), dushmem_n_pes());
-    dushmem_finalize();
-    return flagcxInternalError;
-  }
-  shmemInitRefCount++;
+  shmemRuntime.refs++;
   return flagcxSuccess;
 }
 
 static flagcxResult_t dushmemAdaptorFinalize() {
-  if (shmemInitRefCount > 0 && --shmemInitRefCount == 0) {
+  if (shmemRuntime.refs > 0 && --shmemRuntime.refs == 0 &&
+      !shmemRuntime.failed) {
     dushmem_finalize();
   }
   return flagcxSuccess;
@@ -103,6 +77,8 @@ static flagcxResult_t dushmemAdaptorFinalize() {
 // Symmetric memory management
 // ============================================================
 static flagcxResult_t dushmemAdaptorMalloc(void **ptr, size_t size) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
   *ptr = dushmem_malloc(size);
   if (*ptr == nullptr)
     return flagcxSystemError;
@@ -142,13 +118,29 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   }
 
-  auto *sc = new (std::nothrow) flagcxShmemCommInternal();
-  auto status = flagcxShmemStatus(comm, sc ? flagcxSuccess : flagcxSystemError);
-  if (status != flagcxSuccess) {
-    delete sc;
-    return status;
+  // Every PE has now acquired the bootstrap reference. Some installations
+  // defer device initialization until a collective. All first-time PEs must
+  // enter it, even if one PE already reports IS_INITIALIZED.
+  if (shmemRuntime.refs == 1) {
+    dushmem_barrier_all();
+    const auto ready = flagcxShmemStatus(
+        comm, dushmemx_init_status() >= DUSHMEM_STATUS_IS_INITIALIZED
+                  ? flagcxSuccess
+                  : flagcxInternalError);
+    if (ready != flagcxSuccess) {
+      shmemRuntime.failed = true;
+      WARN(
+          "DUSHMEM device initialization incomplete, restart the worker group");
+      return ready;
+    }
   }
-  memset(sc, 0, sizeof(*sc));
+
+  flagcxShmemComm_t sc = nullptr;
+  auto status = flagcxShmemAllocHostState(
+      comm, comm->homoRank, comm->homoRanks, dushmem_my_pe(), dushmem_n_pes(),
+      shmemRuntime.refs > 1 ? flagcxInvalidUsage : flagcxInternalError, sc);
+  if (status != flagcxSuccess)
+    return status;
   sc->intraTeam = DUSHMEM_TEAM_INVALID;
   sc->interTeam = DUSHMEM_TEAM_INVALID;
 
@@ -213,16 +205,15 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     goto fail;
 
   status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
-    // Per-channel CTA barrier state for intra/inter/world barriers.
-    // This buffer must live on the DUSHMEM symmetric heap because the
-    // implementation publishes arrivals with remote dushmemx_signal_op().
-    // Layout per barrier kind:
-    //   counter[nRanks][CTA_COUNT] + epoch[CTA_COUNT]
-    // Keep the epoch row in the same allocation so group stride stays
-    // (nRanks + 1) * CTA_COUNT on both host and device sides.
-    size_t gridSyncEntries =
-        3 * ((size_t)sc->nRanks + 1) * (size_t)FLAGCX_DEVICE_CTA_COUNT;
-    size_t gridSyncSize = gridSyncEntries * sizeof(uint64_t);
+    // INTRA, INTER and WORLD each have an arrival and a consumed count
+    // per source PE and channel. Keep this stride in sync with
+    // dushmemBarrierGroup.
+    constexpr size_t bytesPerRank =
+        3 * 2 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t);
+    if (sc->nRanks <= 0 ||
+        static_cast<size_t>(sc->nRanks) > SIZE_MAX / bytesPerRank)
+      return flagcxInvalidArgument;
+    const size_t gridSyncSize = static_cast<size_t>(sc->nRanks) * bytesPerRank;
     sc->gridSyncState = (uint64_t *)dushmem_malloc(gridSyncSize);
     if (!sc->gridSyncState) {
       WARN("dushmem devCommCreate: cannot allocate %zu bytes of symmetric "
@@ -332,6 +323,7 @@ static flagcxShmemAdaptor_t dushmemAdaptorInstance = {
     .free = dushmemAdaptorFree,
     .devCommCreate = dushmemAdaptorDevCommCreate,
     .devCommDestroy = dushmemAdaptorDevCommDestroy,
+    .runtime = &shmemRuntime,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &dushmemAdaptorInstance;

@@ -31,9 +31,12 @@
 // the device pass can fold the per-barrier-kind stride into a constant.
 #define FLAGCX_XSHMEM_MAX_PES 256
 
-// Each (team kind, index) has a single issuing group per PE. Word zero
-// holds its local epoch, followed by one SET slot per team member.
-#define FLAGCX_XSHMEM_BARRIER_SLOTS (1 + FLAGCX_XSHMEM_MAX_PES)
+// One owning group per (kind, channel). Index by physical PE so changing
+// the order or membership of a subteam cannot reassign another PE's slot.
+// Each row holds sent[destination], arrived[source] and consumed[source].
+#define FLAGCX_XSHMEM_BARRIER_ARRIVED FLAGCX_XSHMEM_MAX_PES
+#define FLAGCX_XSHMEM_BARRIER_CONSUMED (2 * FLAGCX_XSHMEM_MAX_PES)
+#define FLAGCX_XSHMEM_BARRIER_SLOTS (3 * FLAGCX_XSHMEM_MAX_PES)
 #define FLAGCX_XSHMEM_BARRIER_STATE_STRIDE                                     \
   (FLAGCX_DEVICE_CTA_COUNT * FLAGCX_XSHMEM_BARRIER_SLOTS)
 #define FLAGCX_XSHMEM_BARRIER_STATE_WORDS                                      \

@@ -229,7 +229,7 @@ xshmemAdaptorDevCommCreate(flagcxComm_t comm,
 
   status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     // Symmetric state lets each team implement a scoped barrier with remote
-    // signal increments instead of over-synchronizing XSHMEM_TEAM_WORLD.
+    // per-peer SET tickets without synchronizing XSHMEM_TEAM_WORLD.
     size_t gridSyncSize = FLAGCX_XSHMEM_BARRIER_STATE_WORDS * sizeof(uint64_t);
     sc->gridSyncState = (uint64_t *)xshmem_malloc(gridSyncSize);
     if (sc->gridSyncState == nullptr) {
@@ -337,6 +337,7 @@ static flagcxShmemAdaptor_t xshmemAdaptorInstance = {
     .free = xshmemAdaptorFree,
     .devCommCreate = xshmemAdaptorDevCommCreate,
     .devCommDestroy = xshmemAdaptorDevCommDestroy,
+    .runtime = nullptr,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &xshmemAdaptorInstance;

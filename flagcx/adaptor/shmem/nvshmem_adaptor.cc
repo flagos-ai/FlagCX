@@ -26,30 +26,27 @@
 // ============================================================
 // Lifecycle: reference-counted init/finalize
 // ============================================================
-static int shmemInitRefCount = 0;
+static flagcxShmemRuntime shmemRuntime{};
 
 static flagcxResult_t nvshmemAdaptorInit(int rank, int nranks, void *handle) {
-  // NVSHMEM is initialized by its launcher and needs no external context.
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
+  // Acquire a runtime reference on every PE before checking the layout.
+  // Finalize is collective, so a local mismatch must not release it here.
+  (void)rank;
+  (void)nranks;
   (void)handle;
-  if (shmemInitRefCount > 0) {
-    if (nvshmem_my_pe() != rank || nvshmem_n_pes() != nranks)
-      return flagcxInvalidUsage;
-    ++shmemInitRefCount;
-    return flagcxSuccess;
+  if (shmemRuntime.refs == 0) {
+    nvshmem_init();
+    if (nvshmemx_init_status() == NVSHMEM_STATUS_NOT_INITIALIZED)
+      return flagcxInternalError;
   }
-  nvshmem_init();
-  if (nvshmemx_init_status() == NVSHMEM_STATUS_NOT_INITIALIZED)
-    return flagcxInternalError;
-  if (nvshmem_my_pe() != rank || nvshmem_n_pes() != nranks) {
-    nvshmem_finalize();
-    return flagcxInternalError;
-  }
-  shmemInitRefCount++;
+  ++shmemRuntime.refs;
   return flagcxSuccess;
 }
 
 static flagcxResult_t nvshmemAdaptorFinalize() {
-  if (shmemInitRefCount > 0 && --shmemInitRefCount == 0) {
+  if (shmemRuntime.refs > 0 && --shmemRuntime.refs == 0) {
     nvshmem_finalize();
   }
   return flagcxSuccess;
@@ -59,6 +56,8 @@ static flagcxResult_t nvshmemAdaptorFinalize() {
 // Symmetric memory management
 // ============================================================
 static flagcxResult_t nvshmemAdaptorMalloc(void **ptr, size_t size) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
   *ptr = nvshmem_malloc(size);
   if (*ptr == nullptr)
     return flagcxSystemError;
@@ -83,13 +82,12 @@ nvshmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *shmemComm = nullptr;
 
-  auto *sc = new (std::nothrow) flagcxShmemCommInternal();
-  auto status = flagcxShmemStatus(comm, sc ? flagcxSuccess : flagcxSystemError);
-  if (status != flagcxSuccess) {
-    delete sc;
+  flagcxShmemComm_t sc = nullptr;
+  auto status = flagcxShmemAllocHostState(
+      comm, comm->rank, comm->nranks, nvshmem_my_pe(), nvshmem_n_pes(),
+      shmemRuntime.refs > 1 ? flagcxInvalidUsage : flagcxInternalError, sc);
+  if (status != flagcxSuccess)
     return status;
-  }
-  memset(sc, 0, sizeof(*sc));
   sc->intraTeam = NVSHMEM_TEAM_INVALID;
   sc->interTeam = NVSHMEM_TEAM_INVALID;
 
@@ -255,6 +253,7 @@ static flagcxShmemAdaptor_t nvshmemAdaptorInstance = {
     .free = nvshmemAdaptorFree,
     .devCommCreate = nvshmemAdaptorDevCommCreate,
     .devCommDestroy = nvshmemAdaptorDevCommDestroy,
+    .runtime = &shmemRuntime,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &nvshmemAdaptorInstance;

@@ -1,5 +1,8 @@
 #include "device_api_test_buffer.h"
 #include "device_signal_test_layout.h"
+#ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
+#include "device_api/aclshmem_state_layout.h"
+#endif
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -20,7 +23,9 @@ int main() {
 #ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
   static_assert(kFlagcxTestUnifiedCounterCount == 128,
                 "four aligned Counter ranges");
-  constexpr int lineWords = FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT;
+  constexpr int lineWords = FLAGCX_ACLSHMEM_LINE_WORDS;
+  static_assert(lineWords == FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT,
+                "Signal and Counter must use the same cache line size");
   const auto claimLine = [](std::vector<int> &owners, int index, int writer) {
     int &owner = owners.at(index / lineWords);
     if (owner != -1 && owner != writer)
@@ -28,10 +33,13 @@ int main() {
     owner = writer;
     return true;
   };
-  std::vector<int> conflict(1, -1);
+  std::vector<int> conflict(2, -1);
   assert(claimLine(conflict, 0, 0));
   assert(!claimLine(conflict, 1, 1));
   assert(claimLine(conflict, 1, 0));
+  // Distinct destination PEs can share a sent-ticket line.
+  assert(!claimLine(conflict, lineWords - 1, 1));
+  assert(claimLine(conflict, lineWords, 1));
 #else
   static_assert(kFlagcxTestUnifiedCounterCount == 72, "compact Counter layout");
 #endif
@@ -119,6 +127,9 @@ int main() {
 #ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
       std::vector<int> lines(
           contexts * kFlagcxTestUnifiedCounterCount / lineWords, -1);
+      constexpr int words = FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
+      std::vector<int> sentLines(
+          contexts * kFlagcxTestUnifiedCompletionCount * words / lineWords, -1);
 #endif
       for (int b : order)
         for (int combo = 0; combo < kFlagcxTestUnifiedSlots; ++combo) {
@@ -126,6 +137,12 @@ int main() {
                      .second);
           const int counter = unifiedCounterId(b, combo);
 #ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
+          const int signal =
+              (b % contexts) * kFlagcxTestUnifiedCompletionCount +
+              unifiedCompletionId(b, combo);
+          const int sent = signal * words + FLAGCX_ACLSHMEM_MAX_PES;
+          for (int pe = 0; pe < FLAGCX_ACLSHMEM_MAX_PES; ++pe)
+            assert(claimLine(sentLines, sent + pe, b));
           assert(counter == b * 32 + combo);
           assert(claimLine(
               lines, (b % contexts) * kFlagcxTestUnifiedCounterCount + counter,

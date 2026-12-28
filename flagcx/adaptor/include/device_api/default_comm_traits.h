@@ -624,6 +624,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
   // ---- Barrier alias: delegates to standalone Barrier<Backend, Tag>
   // ----
+  using BarrierNotification = flagcxCompletion::PushAtomic;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<DefaultBackend<PlatformTag>, Tag, Coop>;
 
