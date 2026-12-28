@@ -4,3 +4,7 @@ flagcxPpuBulkLoadRecvHi
 flagcxPpuBulkLoadRecvLo
 flagcxPpuBulkStore
 flagcxPpuRemoteBulkStore
+flagcxPpuWarpCopy
+flagcxPpuWarpCopyRecv
+flagcxPpuWarpCopyRecvRemote
+flagcxPpuWarpCopyRemote

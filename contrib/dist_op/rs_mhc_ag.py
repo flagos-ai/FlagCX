@@ -54,6 +54,10 @@ from ._device_ops import (
     _rbulk_st,
     _signal,
     _wait,
+    _warp_copy,
+    _warp_copy_recv,
+    _warp_copy_recv_remote,
+    _warp_copy_remote,
     dev_mem_view,
     peer_addr,
     peer_ptr,
@@ -109,6 +113,24 @@ def _st(p, lo, hi, BULK: tl.constexpr, REMOTE: tl.constexpr = False):
             _bulk_st(p, lo, hi)
     else:
         tl.store(_pair_ptr(p), tl.join(lo, hi))
+
+
+@triton.jit
+def _cp(dst, src, BULK: tl.constexpr, RECV: tl.constexpr = False, REMOTE: tl.constexpr = False):
+    if BULK:
+        if RECV:
+            if REMOTE:
+                _warp_copy_recv_remote(dst, src)
+            else:
+                _warp_copy_recv(dst, src)
+        else:
+            if REMOTE:
+                _warp_copy_remote(dst, src)
+            else:
+                _warp_copy(dst, src)
+    else:
+        lo, hi = _ld(src, False, RECV=RECV)
+        _st(dst, lo, hi, False, REMOTE=REMOTE)
 
 
 @triton.jit
@@ -411,9 +433,7 @@ def rs_mhc_ag_ring_kernel(
             row = lr.to(tl.int64) * rb
             for j in tl.static_range(NT):
                 o = j * step + lane
-                xp = x_addr + g + o
-                lo, hi = _ld(xp, BULK)
-                _st(nxt + row + o, lo, hi, BULK, REMOTE=True)
+                _cp(nxt + row + o, x_addr + g + o, BULK, REMOTE=True)
     _signal(succ_flag, fbase + 1)
 
     # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
@@ -553,10 +573,12 @@ def rs_mhc_ag_ring_kernel(
                     o = row + seg
                     dst = out_addr + g + seg
                     src = mine + (WORLD - 2 + t) * sb + o
-                    lo, hi = _ld(src, BULK, RECV=True)
-                    _st(dst, lo, hi, BULK)
                     if t < WORLD - 1:
+                        lo, hi = _ld(src, BULK, RECV=True)
+                        _st(dst, lo, hi, BULK)
                         _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, BULK, REMOTE=True)
+                    else:
+                        _cp(dst, src, BULK, RECV=True)
         if t < WORLD - 1:
             _signal(succ_flag, fbase + WORLD + t)
 

@@ -173,3 +173,24 @@ def _ldv_lo(p, _semantic=None):
 @core.extern
 def _ldv_hi(p, _semantic=None):
     return _ext("flagcxPpuBulkLoadRecvHi", [p], core.int64, _semantic)
+
+
+@core.extern
+def _warp_copy(dst, src, _semantic=None):
+    # 512B warp copy via PlatformTraits<PpuPlatform>::CoopOps::copyBytes(CoopWarp)
+    return _ext("flagcxPpuWarpCopy", [dst, src], core.int32, _semantic)
+
+
+@core.extern
+def _warp_copy_recv(dst, src, _semantic=None):
+    return _ext("flagcxPpuWarpCopyRecv", [dst, src], core.int32, _semantic)
+
+
+@core.extern
+def _warp_copy_remote(dst, src, _semantic=None):
+    return _ext("flagcxPpuWarpCopyRemote", [dst, src], core.int32, _semantic)
+
+
+@core.extern
+def _warp_copy_recv_remote(dst, src, _semantic=None):
+    return _ext("flagcxPpuWarpCopyRecvRemote", [dst, src], core.int32, _semantic)
