@@ -203,50 +203,6 @@ if "{kind}" in failure.split("+") or ("{kind}" == "perf" and sys.argv[1] == fail
 
 
 class IluvatarWorkflowTest(unittest.TestCase):
-    def test_proxy_cases_are_isolated_and_keep_failures(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/iluvatar-proxy.yml").read_text())
-        job = workflow["jobs"]["iluvatar-proxy"]
-        self.assertNotIn("strategy", job)
-        step = next(step for step in job["steps"] if "FLAGCX_CI_DOCKER_ARGS" in step.get("env", {}))
-        cases = ["A", "B", "C", "D", "baseline"]
-        for operation, failure, expected, code in (
-            ("sendrecv", "", cases, 0),
-            ("sendrecv", "timeout", cases, 1),
-            ("sendrecv", "missing", cases, 1),
-            ("sendrecv", "cancel", cases[:2], 143),
-            ("all", "", ["all"], 0),
-        ):
-            with self.subTest(failure=failure, operation=operation), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                ci = root / ".github/scripts/ci"
-                ci.mkdir(parents=True)
-                shutil.copy(ROOT / ".github/scripts/ci/summarize_iluvatar_proxy.py", ci)
-                (ci / "run_hardware_container.sh").write_text(r"""
-set -eu
-variant=${FLAGCX_CI_LOG_DIR##*/}
-echo "$variant" >> calls
-[[ "$FLAGCX_CI_CONTAINER_NAME" == *-"$variant" ]]
-grep -Fxq -- "--env=FLAGCX_CI_ILUVATAR_PROXY_CASE=$OPERATION" <<< "$FLAGCX_CI_DOCKER_ARGS"
-grep -Fxq -- "--env=FLAGCX_CI_SENDRECV_VARIANT=$variant" <<< "$FLAGCX_CI_DOCKER_ARGS"
-case "$variant-$FAIL" in
-  B-cancel) exit 143 ;;
-  B-missing) exit 0 ;;
-esac
-for rank in 0 1 2 3; do
-  for stage in queued retire-enter release-return unlinked retired; do
-    echo "IPROXY rank=$rank op=1 conn=1 cleanup=0 stage=$stage"
-  done > "$FLAGCX_CI_LOG_DIR/proxy-$rank.log"
-done
-if [[ "$variant-$FAIL" == B-timeout ]]; then exit 125; fi
-""")
-                env = dict(os.environ, OPERATION=operation, FAIL=failure, FLAGCX_CI_DOCKER_ARGS="--ipc=host",
-                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=str(root / "summary"),
-                           FLAGCX_CI_LOG_DIR=str(root / "logs"))
-                result = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root,
-                                        env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-                self.assertEqual((root / "calls").read_text().splitlines(), expected)
-
     def test_jobs_use_configured_containers_and_required_results(self):
         for filename, kind, gate in (("test.yml", "perf-test", "perf_complete"),
                                      ("torch-api-test.yml", "torch-api-test", "torch_api_complete")):

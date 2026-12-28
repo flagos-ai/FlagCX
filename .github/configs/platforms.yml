@@ -9,8 +9,6 @@ platforms:
     enabled: true
   iluvatar:
     enabled: true
-    # Temporary PR isolation. Remove this key to restore the regular suites.
-    proxy_diagnostics_source: MC952-arch/FlagCX:extend-perf-test-runner-coverage
   metax:
     enabled: true
   kunlunxin:

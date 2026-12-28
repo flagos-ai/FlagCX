@@ -67,10 +67,6 @@ else
     esac
   done
 fi
-if [[ "${ILUVATAR_PROXY_REQUIRED:-false}" == true && "${ILUVATAR_PROXY_RESULT:-}" != success ]]; then
-  echo "Iluvatar proxy diagnostics ended with result: ${ILUVATAR_PROXY_RESULT:-missing}" >&2
-  exit 1
-fi
 if [[ "$format_result" != success ]]; then
   echo "Common checks ended with result: $format_result" >&2
   exit 1

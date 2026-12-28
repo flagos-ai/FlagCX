@@ -52,7 +52,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
                 outputs, _ = self.resolve(context)
                 self.assertEqual(outputs["platforms"], ["mthreads"])
 
-    def resolve(self, context, config_dir=CONFIG_DIR):
+    def resolve(self, context):
         with tempfile.TemporaryDirectory() as temp_dir:
             context_path = Path(temp_dir) / "context.json"
             output_path = Path(temp_dir) / "github-output"
@@ -60,7 +60,7 @@ class CiMatrixRoutingTest(unittest.TestCase):
             env = os.environ.copy()
             env["GITHUB_OUTPUT"] = str(output_path)
             result = subprocess.run(
-                ["ruby", str(MATRIX_SCRIPT), str(config_dir), str(context_path)],
+                ["ruby", str(MATRIX_SCRIPT), str(CONFIG_DIR), str(context_path)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -70,37 +70,6 @@ class CiMatrixRoutingTest(unittest.TestCase):
             outputs["matrix"] = json.loads(outputs["matrix"])
             outputs["platforms"] = json.loads(outputs["platforms"])
             return outputs, result.stdout
-
-    def test_iluvatar_proxy_replaces_only_the_target_pr_suites(self):
-        with tempfile.TemporaryDirectory() as directory:
-            configs = shutil.copytree(CONFIG_DIR, Path(directory) / "configs")
-            path = configs / "platforms.yml"
-            registry = yaml.safe_load(path.read_text())
-            registry["platforms"]["iluvatar"]["proxy_diagnostics_source"] = "test/FlagCX:proxy"
-            path.write_text(yaml.safe_dump(registry, sort_keys=False))
-            pr = dict(event_name="pull_request", repository="test/FlagCX", head_ref="proxy",
-                      files=[".github/workflows/unit-test.yml"])
-            others = [p for p in ALL_ENABLED_PLATFORMS if p != "iluvatar"]
-            for overrides, diagnostic, regular in (
-                ({}, True, others),
-                ({"labels": ["platform:iluvatar"]}, True, []),
-                ({"labels": ["platform:cuda"]}, False, ["cuda"]),
-                ({"level": "L0"}, False, ALL_ENABLED_PLATFORMS),
-                ({"level": "L3", "labels": ["platform:cuda"]}, True, others),
-                ({"repository": "other/FlagCX"}, False, ALL_ENABLED_PLATFORMS),
-                ({"head_ref": "other"}, False, ALL_ENABLED_PLATFORMS),
-                ({"event_name": "schedule"}, False, ALL_ENABLED_PLATFORMS),
-                (dict(event_name="issue_comment", comment="/test iluvatar",
-                      is_pull_request=True, permission="write"), True, []),
-                (dict(event_name="issue_comment", comment="/test iluvatar",
-                      is_pull_request=True, permission="read"), False, []),
-            ):
-                with self.subTest(overrides=overrides):
-                    out, _ = self.resolve(dict(pr, **overrides), configs)
-                    self.assertEqual(out["iluvatar_proxy"], str(diagnostic).lower())
-                    self.assertEqual(out["platforms"], regular)
-                    self.assertEqual(out["has_platforms"], str(bool(regular)).lower())
-                    self.assertEqual([m["platform"] for m in out["matrix"]["include"]], regular)
 
     def test_metax_full_coverage_includes_other_workloads(self):
         config = yaml.safe_load((CONFIG_DIR / "metax.yml").read_text())
@@ -1199,14 +1168,13 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         self.assertIn("name: FlagCX CI", workflow)
         self.assertIn("  ci_complete:\n    name: ci-complete", workflow)
         self.assertIn(
-            "needs: [prepare, unit_tests, performance_tests, torch_api_tests, iluvatar_proxy, format-check]",
+            "needs: [prepare, unit_tests, performance_tests, torch_api_tests, format-check]",
             workflow,
         )
         for reusable in (
             "unit_tests_common.yml",
             "test.yml",
             "torch-api-test.yml",
-            "iluvatar-proxy.yml",
             "format-check.yml",
         ):
             self.assertIn(reusable, workflow)
@@ -1386,22 +1354,12 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
 
 
 class CiCompletionGateTest(unittest.TestCase):
-    def check(self, *results, **extra):
+    def check(self, *results):
         return subprocess.run(
             ["bash", str(GATE_SCRIPT), *results],
-            env={**os.environ, **extra},
             capture_output=True,
             text=True,
         )
-
-    def test_selected_proxy_diagnostics_must_succeed(self):
-        for regular, result in (("true", "success"), ("false", "skipped")):
-            for proxy in ("success", "failure", "cancelled", "skipped", ""):
-                with self.subTest(regular=regular, proxy=proxy):
-                    gate = self.check("true", regular, "success", result, result, result,
-                                      "success", ILUVATAR_PROXY_REQUIRED="true",
-                                      ILUVATAR_PROXY_RESULT=proxy)
-                    self.assertEqual(gate.returncode, 0 if proxy == "success" else 1)
 
     def test_success_and_no_platform_matrix(self):
         self.assertEqual(
