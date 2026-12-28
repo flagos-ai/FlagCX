@@ -5626,9 +5626,12 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
     }
     ++comm->abortIndex;
   }
+  // Abort is local. SHMEM close still requires peer agreement even after the
+  // last local device communicator has been released.
   if (!comm->internalImportsConfirmed && comm->nranks > 1 &&
       (comm->internalBuffersNeedPeerClose || comm->nativeCloseNeedsAgreement ||
-       comm->hostComm != NULL))
+       comm->hostComm != NULL ||
+       comm->closeProgress.shmem != flagcxShmemClose::Inactive))
     result = flagcxInProgress;
 exit:
   if (result == flagcxNotSupported && !comm->abortStarted) {
