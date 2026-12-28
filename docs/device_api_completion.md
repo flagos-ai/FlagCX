@@ -46,6 +46,10 @@ of the value when the group sets a target before the data arrives.
   With a Shadow of 5 and `leastDelta = 2`, observing 10 returns `before = 5`
   and `delta = 5`. The new Shadow is 10. Use thread-private output pointers
   or null on FlagCX-managed paths. Do not count these arrivals again.
+  In C++, use the same unsigned integer type for the minimum increment
+  and both outputs. It must hold the entire sequence even when the wait
+  requests fewer bits. Use uint64_t on all managed paths. Iluvatar Default
+  and ACLSHMEM also accept uint32_t.
 - ResetSignal resets the logical value and the Shadow together under
   exclusive ownership. ResetCounter has no effect on either.
 

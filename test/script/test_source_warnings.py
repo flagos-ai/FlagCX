@@ -1864,15 +1864,62 @@ int main() {
   uint64_t before, delta;
   n.waitSignalFollowShadow(group, 1, uint64_t(2), &before, &delta, 64, acquire);
   assert(waited == 7 && before == 5 && delta == 5 && shadows[3] == 10);
+  const uint64_t large = (uint64_t(1) << 32) + 9;
+  signals[3] += large;
+  n.waitSignalFollowShadow(group, 1, uint64_t(1), &before, &delta, 64, acquire);
+  assert(before == 10 && delta == large && shadows[3] == signals[3]);
+  signals[3] += large;
+  uint64_t *unused = nullptr;
+  n.waitSignalFollowShadow(group, 1, large, &before, unused, 64, acquire);
+  assert(before == large + 10 && shadows[3] == signals[3]);
+  ++signals[3];
+  n.waitSignalFollowShadow(group, 1, uint64_t(1), unused, unused, 64, acquire);
+  assert(shadows[3] == signals[3]);
   assert(!n.getSignalShadowPtr(2));
   n._dc.shadowBuffer = nullptr;
   try { n.resetSignal(1); assert(false); } catch (int) {}
-  assert(signals[3] == 10);
+  assert(signals[3] == 2 * large + 11);
   n._dc.shadowBuffer = shadows;
   n.resetSignal(1);
   assert(!shadows[3] && !signals[3] && shadows[1] == 15 && signals[1] == 15);
 }
 """, headers={"flagcx_kernel_core.h": ""}, flags=("-I" + str(api),))
+
+    def test_follow_shadow_output_width(self):
+        api = ROOT / "flagcx/adaptor/include/device_api"
+        header = r"""
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#include "completion_sequence.h"
+"""
+        self.compile_run(header + r"""
+#include <cassert>
+int main() {
+  uint32_t before, delta;
+  uint64_t wideBefore, wideDelta;
+  flagcxCompletion::reportFollow<uint32_t>(UINT32_MAX, 2, &before, &delta);
+  flagcxCompletion::reportFollow<uint32_t>(UINT32_MAX, 2, &wideBefore, &wideDelta);
+  assert(before == UINT32_MAX && delta == 3);
+  assert(wideBefore == before && wideDelta == delta);
+}
+""", headers={"flagcx_kernel_core.h": ""}, flags=("-I" + str(api),))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "flagcx_kernel_core.h").touch()
+            for word, output in (("uint64_t", "uint32_t"), ("uint32_t", "uint16_t"),
+                                 ("uint64_t", "int64_t"), ("uint64_t", "double")):
+                with self.subTest(word=word, output=output):
+                    source = header + f"""
+void invalid({output} *p) {{
+  flagcxCompletion::reportFollow<{word}>(0, 1, p, p);
+}}
+"""
+                    result = subprocess.run(
+                        [CXX, "-std=c++11", "-I" + directory, "-I" + str(api),
+                         "-x", "c++", "-fsyntax-only", "-"],
+                        input=source, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("FollowShadow requires an unsigned integer", result.stderr)
 
     def test_dushmem_strided_barrier_channel(self):
         src = (ROOT / "flagcx/adaptor/include/device_api/dushmem_comm_traits.h").read_text()

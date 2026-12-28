@@ -6,6 +6,7 @@
 
 #include "flagcx_kernel_core.h"
 #include <cstdint>
+#include <type_traits>
 
 // The sequence domain belongs to a protocol, not to its API parameter.
 // A 64-bit Default counter still has a 56-bit default argument. Its wait
@@ -77,6 +78,12 @@ FLAGCX_DEVICE_INLINE_FUNC void meet(Coop coop, Shadow shadow, Wait wait) {
 template <class Word, class Uint>
 FLAGCX_DEVICE_INLINE_FUNC void reportFollow(Word old, Word now, Uint *before,
                                             Uint *delta) {
+  // The wait's bits argument does not narrow the consumed sequence.
+  static_assert(std::is_integral<Uint>::value &&
+                    std::is_unsigned<Uint>::value &&
+                    sizeof(Uint) >= sizeof(Word),
+                "FollowShadow requires an unsigned integer at least as wide as "
+                "the signal sequence");
   if (before)
     *before = static_cast<Uint>(old);
   if (delta)
