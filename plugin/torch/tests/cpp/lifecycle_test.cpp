@@ -568,6 +568,22 @@ int main(int argc, char **argv) {
     auto received = childOutput->value().toTensorVector().at(0);
     assert(received.data_ptr() == original && received.numel() == 2 &&
            lastRegisteredAllocation == allocation);
+
+    // Standalone P2P after the batch must also poll on consumption. The
+    // fixture completes the fence on the caller's second query.
+    for (bool send : {false, true}) {
+      ready = false;
+      auto work = send ? hetero->send(xs, 0, 0) : hetero->recv(xs, 0, 0);
+      assert(!work->isCompleted());
+      BarrierProbe standalone;
+      barrierProbe = &standalone;
+      if (send)
+        assert(work->wait());
+      else
+        assert(work->getFuture()->completed());
+      barrierProbe = nullptr;
+      assert(ready && standalone.callerQueries >= 2);
+    }
     hetero->shutdown();
     // A late consumer must wait on the original submission, even when
     // the next available pool stream carries another PG's pending receive.

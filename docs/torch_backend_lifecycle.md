@@ -42,7 +42,7 @@ backend removes any remaining registration for that Work, even if neither
 submission nor wait used the graph-input context. Shutdown also retires
 terminal registrations for unconsumed functional and graph-input results
 by Work identity. For a batched send,
-[wait on the returned placeholder](#waiting-for-batched-p2p).
+[wait on the returned placeholder](#waiting-for-p2p).
 
 When a group is abandoned before results are published, the owner removes
 the abandoned children by Work identity. Other Works on the same storage
@@ -67,7 +67,7 @@ contiguous buffers with no pending conjugate or negative view transformations.
 Producer events order the caller stream before communication. Completion fences
 cover group submission and all post-copies. The backend records device Future events on
 the submission stream at that boundary, including for empty aggregate results.
-For [heterogeneous batched P2P](#waiting-for-batched-p2p), the Work waits for
+For [heterogeneous P2P](#waiting-for-p2p), the Work waits for
 device completion before returning this Future to its caller.
 
 Work and the in-flight tracker share execution state. A result Future can
@@ -317,7 +317,7 @@ failed group close or failed event record leaves the affected resources
 retained when completion cannot be verified.
 
 Ordinary `Work.wait()` orders the consumer stream without waiting on the host.
-A positive wait timeout, a barrier, a heterogeneous P2P batch or
+A positive wait timeout, a barrier, a heterogeneous P2P operation or
 `FLAGCX_BLOCKING_WAIT=1` enables host polling in `Work.wait()`.
 The option is sampled when the Work is created. Setting it to 1 also enables
 host polling in `get_future()` for every Work. A barrier or an explicit
@@ -352,14 +352,17 @@ status if communicator destruction needs another attempt. If even registering
 a cleanup retry fails, the backend retains the remaining resources until
 process exit.
 
-## Waiting for batched P2P
+## Waiting for P2P
 
-For heterogeneous P2P batches using the world communicator, a default-stream
-host read can stall communication progress. Submission remains asynchronous.
-Submit all matching operations before calling `wait()` or `get_future()` on
-the aggregate or any child. Both calls wait for the execution result on the
-host. Standalone P2P and homogeneous pair batches only enable this policy
-when `FLAGCX_BLOCKING_WAIT=1`.
+For heterogeneous P2P using the world communicator, a default-stream host
+read can stall communication progress. Both `wait()` and `get_future()` wait
+on the host for device completion, even with `FLAGCX_BLOCKING_WAIT=0`.
+This applies to standalone sends and receives, batch aggregates and their
+children. Homogeneous pair communication retains the ordinary wait policy.
+
+Submit all matching operations before calling either method. For example,
+if both peers call `isend(...).get_future()` before posting their receives,
+each can block waiting for the other peer to post its receive.
 
 The aggregate Future contains an empty TensorList. Each child Future carries
 its submitted views. The backend prepares these Futures when the group closes.
