@@ -424,6 +424,8 @@ class FLAGCXLibrary:
     p2p_engine_functions = [
         Function("flagcxP2pRpcEngineCreate", flagcxP2pEngine_t, []),
         Function("flagcxP2pRpcEngineDestroy", None, [flagcxP2pEngine_t]),
+        Function("flagcxP2pEngineDrain", flagcxResult_t, [flagcxP2pEngine_t]),
+        Function("flagcxP2pEngineConnDrain", flagcxResult_t, [flagcxP2pConn_t]),
         Function("flagcxP2pRpcGetPort", ctypes.c_int, [flagcxP2pEngine_t]),
         Function("flagcxP2pRpcStartServer", ctypes.c_int, [flagcxP2pEngine_t]),
         Function("flagcxP2pRpcRegister", ctypes.c_int, [
@@ -837,6 +839,40 @@ class FLAGCXLibrary:
         if not engine:
             raise RuntimeError("flagcxP2pEngineCreate returned NULL")
         return ctypes.c_void_p(engine)
+
+    def _drain_p2p(self, name: str, handle: ctypes.c_void_p) -> bool:
+        if name not in self._funcs:
+            raise NotImplementedError(f"{name} unavailable in this FlagCX library")
+        result = self._funcs[name](handle)
+        if result == 7:  # flagcxInProgress
+            return False
+        if result == 9:  # flagcxNotSupported
+            raise NotImplementedError(f"{name} unsupported by this P2P backend")
+        self.FLAGCX_CHECK(result)
+        return True
+
+    def flagcxP2pEngineDrain(self, engine: flagcxP2pEngine_t) -> bool:
+        """Permanently stop new local submissions on this shared engine.
+
+        False means retry. True confirms retirement of locally initiated
+        transfers. flagcxP2pBatchWriteSync reports failures via RuntimeError.
+        A progress RuntimeError leaves submissions closed. Keep buffers live
+        on errors and until every peer has stopped and completed its accesses.
+        Missing or unsupported Drain raises NotImplementedError without
+        closing submissions.
+        """
+        return self._drain_p2p("flagcxP2pEngineDrain", engine)
+
+    def flagcxP2pEngineConnDrain(self, conn: flagcxP2pConn_t) -> bool:
+        """Permanently stop local submissions on this connection only.
+
+        Retry on False. True covers local transfers on this connection only.
+        A progress RuntimeError leaves submissions closed. Keep buffers live
+        on errors and until all other users, including remote initiators, have
+        stopped and completed their accesses. Missing or unsupported Drain
+        raises NotImplementedError without closing submissions.
+        """
+        return self._drain_p2p("flagcxP2pEngineConnDrain", conn)
 
     def flagcxP2pEngineDestroy(self, engine: flagcxP2pEngine_t) -> None:
         self._funcs["flagcxP2pRpcEngineDestroy"](engine)

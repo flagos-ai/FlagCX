@@ -1,11 +1,13 @@
 include ../../make.inc
 
 UNIT_SRCS   := $(filter-out test_p2p_engine_read.cpp test_p2p_gpu_read.cpp test_p2p_visibility_policy.cpp test_p2p_batch.cpp,$(wildcard test_*.cpp))
-# IB_P2P remains the default Engine's private net adaptor. Keep its original
+# IB_P2P remains the legacy Engine's private net adaptor. Keep its original
 # direct adaptor tests in the legacy build; the shared build does not link it.
 ifeq ($(USE_SHARED_P2P_ENGINE),1)
 UNIT_SRCS := $(filter-out test_p2p_adaptor.cpp,$(UNIT_SRCS))
 UNIT_SRCS += test_p2p_engine_read.cpp test_p2p_visibility_policy.cpp
+else
+UNIT_SRCS := $(filter-out test_p2p_engine_isolation.cpp,$(UNIT_SRCS))
 endif
 UNIT_OBJS   := $(UNIT_SRCS:%.cpp=$(OBJDIR)/%.o)
 MPI_SRCS    := coll_p2p_engine_write.cpp
@@ -35,6 +37,8 @@ $(MPI_TARGET): $(MPI_OBJS)
 	@mkdir -p $(BINDIR)
 	@$(CXX) $^ -o $@ $(FLAGCX_LINK) $(MPI_LINK) -lpthread
 
+$(OBJDIR)/test_p2p_engine_read.o $(OBJDIR)/test_p2p_engine_rpc.o: p2p_engine_fixture.h
+
 $(OBJDIR)/test_%.o: test_%.cpp
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
@@ -48,6 +52,10 @@ $(OBJDIR)/gtest/%.o: $(GTEST_SRC_DIR)/%.cc
 	@mkdir -p $(dir $@)
 	@echo "Compiling $<"
 	@$(CXX) $< -o $@ -c $(CXXFLAGS) $(GTEST_INCLUDE) -I$(GTEST_SRC_ROOT)
+
+include ../../p2p_mode.mk
+
+$(UNIT_OBJS) $(MPI_OBJS): $(P2P_MODE_FILE)
 
 clean:
 	@rm -rf $(BUILDDIR)

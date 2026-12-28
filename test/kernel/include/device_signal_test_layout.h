@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-#ifdef FLAGCX_HOST_DEVICE_INLINE
-#define FLAGCX_TEST_HD FLAGCX_HOST_DEVICE_INLINE
+#ifdef FLAGCX_HOST_DEVICE_INLINE_FUNC
+#define FLAGCX_TEST_HD FLAGCX_HOST_DEVICE_INLINE_FUNC
 #else
 #define FLAGCX_TEST_HD inline
 #endif
@@ -131,10 +131,10 @@ inline unsigned flagcxTestHostSignalSkew() {
 FLAGCX_TEST_HD unsigned signalSkewMultiplier(int rank, int cta) {
   return (unsigned(rank + cta) % 4u) == 0 ? unsigned(cta + 1) : 0;
 }
-#ifdef FLAGCX_DEVICE_INLINE_DECORATOR
+#ifdef FLAGCX_DEVICE_INLINE_FUNC
 // Bounded, test-only launch skew. It creates no inter-CTA dependency.
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxTestSignalDelay(int rank, int cta,
-                                                          unsigned skew) {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxTestSignalDelay(int rank, int cta,
+                                                     unsigned skew) {
   const unsigned loops = signalSkewMultiplier(rank, cta) * skew;
   for (volatile unsigned i = 0; i < loops; ++i) {
   }

@@ -166,6 +166,8 @@ struct flagcxDeviceAdaptor_v1 {
   flagcxResult_t (*ipcMemHandleCreate)(flagcxIpcMemHandle_t *handle,
                                        size_t *size);
   flagcxResult_t (*ipcMemHandleGet)(flagcxIpcMemHandle_t handle, void *devPtr);
+  // Plugins transfer ownership of each non-null output to the caller.
+  // Clear the output on internal rollback, including exceptional exits.
   flagcxResult_t (*ipcMemHandleOpen)(flagcxIpcMemHandle_t handle,
                                      void **devPtr);
   flagcxResult_t (*ipcMemHandleClose)(void *devPtr);
@@ -253,6 +255,8 @@ struct flagcxDeviceAdaptor_latest {
   flagcxResult_t (*ipcMemHandleCreate)(flagcxIpcMemHandle_t *handle,
                                        size_t *size);
   flagcxResult_t (*ipcMemHandleGet)(flagcxIpcMemHandle_t handle, void *devPtr);
+  // Plugins transfer ownership of each non-null output to the caller.
+  // Clear the output on internal rollback, including exceptional exits.
   flagcxResult_t (*ipcMemHandleOpen)(flagcxIpcMemHandle_t handle,
                                      void **devPtr);
   flagcxResult_t (*ipcMemHandleClose)(void *devPtr);

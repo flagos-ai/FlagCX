@@ -73,6 +73,8 @@ class DeviceApiCiTest(unittest.TestCase):
 #include <initializer_list>
 
 static uint64_t fifo[flagcxFifoIdxData + 3];
+static uint64_t other[flagcxFifoIdxData + 3 * 8];
+static uint64_t *pending = fifo;
 static int polls, completeAt;
 struct MusaPlatform {};
 template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {
@@ -81,6 +83,7 @@ template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform>
     static void threadfenceDevice() {}
     static void spinBackoff(int i) {
       assert(i < 3);
+      auto *fifo = pending;
       assert(fifo[flagcxFifoIdxData + 2] & flagcxDeviceTriggerValidMask);
       assert(!fifo[flagcxFifoIdxProducerState]);
       ++polls;
@@ -113,12 +116,24 @@ int main() {
   flagcxDevComm dc;
   dc._commBase.nRanks = 2;
   dc._commBase.intraSize = 1;
-  dc._commBase.contextCount = dc._contextCount = 1;
+  dc._commBase.contextCount = dc._contextCount = 2;
   dc._commBase.fifoBuffers[0] = fifo;
-  dc._commBase.netOneSidedReady = 1;
-  flagcxDevNet net(dc, 0);
-  dc._netContexts = &net;
+  dc._commBase.fifoBuffers[1] = other;
+  // Cache both Net objects before the first registration.
+  dc._commBase.netOneSidedReady = 0;
+  flagcxDevNet nets[] = {flagcxDevNet(dc, 0), flagcxDevNet(dc, 1)};
+  auto &net = nets[0];
+  dc._netContexts = nets;
   flagcxDevMem dst{}, src{};
+  uint64_t source = 13, target = 0;
+  src._winBase.mrIndex = 1;
+  dst._winBase.mrIndex = 2;
+  src._winBase.viewSize = sizeof(source);
+  dst._winBase.viewSize = sizeof(target);
+  src._winBase.rawPtr = &source;
+  src._winBase.mrBase = reinterpret_cast<uintptr_t>(&source);
+  dst._winBase.rawPtr = &target;
+  dst._winBase.mrBase = reinterpret_cast<uintptr_t>(&target);
   fifo[flagcxFifoIdxCapacity] = 1;
   // A reachable invalid Put must not flow through MUSA's unreachable
   // marker or bind a reference to a missing context before rejection.
@@ -129,13 +144,50 @@ int main() {
     assert(fifo[flagcxFifoIdxProduced] == 0);
   }
   dc._netContexts = nullptr;
+  flagcxDevFlush(nullptr, 0, FLAGCX_COOP_THREAD, flagcxDeviceMemoryOrderAcquire);
+  flagcxDevFlush(&dc, 0, FLAGCX_COOP_THREAD, flagcxDeviceMemoryOrderAcquire);
+  assert(!polls);
   for (auto kind : {FLAGCX_COOP_LANES, FLAGCX_COOP_THREAD}) {
     flagcxDevPut(&dc, &dst, 0, &src, 0, 4, FLAGCX_TEAM_WORLD, 1, 0, kind,
                  flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
     flagcxDevNetPutS(nullptr, &dc, FLAGCX_TEAM_WORLD, 1, &dst, 0, &src, 0, 4, kind);
     assert(fifo[flagcxFifoIdxProduced] == 0);
   }
-  dc._netContexts = &net;
+  dc._netContexts = nets;
+  other[flagcxFifoIdxCapacity] = 8;
+  auto &ctx = nets[1];
+  auto world = flagcxTeamWorld(dc);
+  auto ipcOnly = src;
+  void *local[] = {&source};
+  ipcOnly._winBase.ipcBasePtrs = local;
+  DeviceAPI::SymPeerLayout localBounds[] = {{0, sizeof(source)}};
+  ipcOnly._winBase.symPeerLayouts = localBounds;
+  ipcOnly._winBase.intraSize = 1;
+  ipcOnly._winBase.mrIndex = -1;
+  assert(ipcOnly.hasWindow());
+  ctx.put(world, 1, dst, 0, ipcOnly, 0, 8);
+  ctx.get(world, 1, src, 0, ipcOnly, 0, 8);
+  ctx.putValue(world, 1, dst, 0, uint64_t{1});
+  ctx.put(world, 1, dst, 0, src, 0, 8, flagcxDevNet_SignalInc{0});
+  assert(!other[flagcxFifoIdxProduced]);
+  ctx.put(world, 1, dst, 0, src, 0, 8);
+  ctx.get(world, 1, src, 0, dst, 0, 8);
+  flagcxDevNetPutS(&ctx, &dc, FLAGCX_TEAM_WORLD, 1, &dst, 0, &src, 0, 8, FLAGCX_COOP_THREAD);
+  flagcxDevNetGetS(&ctx, &dc, FLAGCX_TEAM_WORLD, 1, &src, 0, &dst, 0, 8, FLAGCX_COOP_THREAD);
+  flagcxDevPut(&dc, &dst, 0, &src, 0, 8, FLAGCX_TEAM_WORLD, 1, 1, FLAGCX_COOP_THREAD,
+               flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+  flagcxDevGet(&dc, &src, 0, &dst, 0, 8, FLAGCX_TEAM_WORLD, 1, 1, FLAGCX_COOP_THREAD,
+               flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+  assert(other[flagcxFifoIdxProduced] == 6 && !fifo[flagcxFifoIdxProduced]);
+  for (int i = 0; i < 6; ++i) {
+    auto *slot = other + flagcxFifoIdxData + 3*i;
+    assert(slot[1] == ((uint64_t{8} << flagcxDeviceTriggerOffSize) |
+                       (1u << flagcxDeviceTriggerOffSrcMrIdx) |
+                       (2u << flagcxDeviceTriggerOffDstMrIdx)));
+    assert(((slot[2] >> flagcxDeviceTriggerOffPrim) &
+            flagcxTriggerMask(flagcxDeviceTriggerBitsPrim)) ==
+           (i % 2 ? flagcxDevicePrimGet : flagcxDevicePrimPut));
+  }
   // The regular enqueue publishes the slot immediately.
   assert(DeviceAPI::ProxyProvider::fifoEnqueue(fifo, 1, 2, 3) == flagcxSuccess);
   assert(fifo[flagcxFifoIdxData + 2] == (3 | flagcxDeviceTriggerValidMask));
@@ -159,8 +211,13 @@ int main() {
       assert(result == (dropTarget || bypass ? FlushStillPending : FlushCompleted));
       assert(polls == 1 + delay);
       assert(fifo[flagcxFifoIdxCompleted] == fifo[flagcxFifoIdxProduced]);
+      assert(!other[flagcxFifoIdxCompleted]);
     }
   }
+  pending = other;
+  polls = 0;
+  flagcxDevFlush(&dc, 1, FLAGCX_COOP_THREAD, flagcxDeviceMemoryOrderAcquire);
+  assert(polls == 2 && other[flagcxFifoIdxCompleted] == 6);
 }
 """
         api = ROOT / "flagcx/adaptor/include/device_api"
@@ -196,8 +253,8 @@ int main() {
 #include <cstddef>
 #include <cstdint>
 using flagcxStream_t = void *;
-#define FLAGCX_DEVICE_INLINE_DECORATOR inline
-#define FLAGCX_ACLSHMEM_GM
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_DEVICE_GLOBAL_PTR
 enum { flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
        FLAGCX_COOP_THREAD, flagcxDeviceMemoryAccessIntentReadOnly };
 struct flagcxDevComm {

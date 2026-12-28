@@ -67,6 +67,11 @@ typedef struct flagcxDevCommRequirements {
 extern "C" {
 #endif
 
+// The Default Device API requires each node's WORLD ranks to form a
+// contiguous interval in local rank order. Interleaved nodes are allowed by
+// flagcxCommInitRank but DevComm and DevMem creation return flagcxNotSupported.
+// INTER teams also require equal rank counts per node. An INTER barrier
+// request on unequal nodes returns flagcxNotSupported at DevComm creation.
 // Requirements are evaluated when this DevComm is created. Each successful
 // create receives the next communicator-local ID; destroy active DevComms in
 // reverse creation order so IDs can be reused without collision.
@@ -96,6 +101,10 @@ flagcxResult_t flagcxDevCommDestroy(flagcxComm_t comm, flagcxDevComm_t devComm);
 
 // Local view construction; cross-rank Window resources must already have
 // been registered by flagcxCommWindowRegister or an internal preparation step.
+// Default Proxy data-only Put/Get can use a DevComm created before buffer
+// registration. Register both buffers before creating their DevMem views.
+// Proxy PutValue accepts only eight-byte payloads. Other widths are rejected
+// before enqueue, including any associated signal.
 // A GDA Window whose teardown has started cannot be bound again.
 flagcxResult_t flagcxDevMemCreate(flagcxComm_t comm, void *buff, size_t size,
                                   flagcxWindow_t win, flagcxDevMem_t *devMem);

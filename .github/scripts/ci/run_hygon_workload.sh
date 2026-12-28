@@ -25,7 +25,7 @@ export FLAGCX_DEBUG=${FLAGCX_DEBUG:-INFO}
 export FLAGCX_DEBUG_SUBSYS=${FLAGCX_DEBUG_SUBSYS:-INIT,NET,P2P,PROXY}
 export HIP_VISIBLE_DEVICES="$FLAGCX_CI_HYGON_FOUR_GPU_DEVICES"
 
-flagcx_ci_run preflight python3 -c 'import torch; print("torch", torch.__version__, "devices", torch.cuda.device_count()); assert torch.cuda.device_count() >= 4'
+flagcx_ci_run preflight "${PYTHON_BIN:-python3}" -c 'import torch; print("torch", torch.__version__, "devices", torch.cuda.device_count()); assert torch.cuda.device_count() >= 4'
 
 build_flagcx() {
   flagcx_ci_run build make -C "$project_root" --jobs="$(nproc)" \
@@ -34,9 +34,12 @@ build_flagcx() {
 
 case "$workload" in
   torch-api)
+    export PYTHON_BIN=${PYTHON_BIN:-python3}
     export FLAGCX_DEBUG=INFO
     export FLAGCX_DEBUG_SUBSYS=ALL
-    export PYTHON_BIN=python3
+    if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      source "$project_root/.github/scripts/ci/prepare_hygon_shca.sh"
+    fi
     build_flagcx
     flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (

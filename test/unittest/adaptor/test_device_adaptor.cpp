@@ -133,27 +133,26 @@ TEST(DeviceAdaptorCompatibilityTest, LatestUsesExplicitVmmCapabilities) {
 class DeviceAdaptorTest : public ::testing::Test {
 protected:
   void SetUp() override {
-    // Initialize flagcx handle
-    flagcxDeviceHandleInit(&devHandle);
+    ASSERT_EQ(flagcxDeviceHandleInit(&devHandle), flagcxSuccess);
+    ASSERT_NE(devHandle, nullptr);
 
-    // Get device count and set device 0
     int numDevices = 0;
-    devHandle->getDeviceCount(&numDevices);
+    ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
     ASSERT_GT(numDevices, 0) << "No devices found!";
-
     std::cout << "Found " << numDevices << " device(s)" << std::endl;
 
-    devHandle->setDevice(0);
-
-    // Create stream
-    devHandle->streamCreate(&stream);
+    ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
+    ASSERT_EQ(devHandle->streamCreate(&stream), flagcxSuccess);
+    ASSERT_NE(stream, nullptr);
   }
 
   void TearDown() override {
-    if (stream) {
-      devHandle->streamDestroy(stream);
+    if (devHandle == nullptr)
+      return;
+    if (stream != nullptr) {
+      EXPECT_EQ(devHandle->streamDestroy(stream), flagcxSuccess);
     }
-    flagcxDeviceHandleFree(devHandle);
+    EXPECT_EQ(flagcxDeviceHandleFree(devHandle), flagcxSuccess);
   }
 
   flagcxDeviceHandle_t devHandle = nullptr;
@@ -167,21 +166,18 @@ protected:
 // Test: Get device count and properties
 TEST_F(DeviceAdaptorTest, GetDeviceInfo) {
   int numDevices = 0;
-  auto result = devHandle->getDeviceCount(&numDevices);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
   EXPECT_GT(numDevices, 0);
   std::cout << "Device count: " << numDevices << std::endl;
 
   int currentDevice = -1;
-  result = devHandle->getDevice(&currentDevice);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
   EXPECT_EQ(currentDevice, 0);
   std::cout << "Current device: " << currentDevice << std::endl;
 
   // Get vendor name
   char vendor[128] = {0};
-  result = devHandle->getVendor(vendor);
-  EXPECT_EQ(result, flagcxSuccess);
+  ASSERT_EQ(devHandle->getVendor(vendor), flagcxSuccess);
   std::cout << "Vendor: " << vendor << std::endl;
 }
 
@@ -656,26 +652,18 @@ TEST_F(DeviceAdaptorTest, DeviceSynchronize) {
 // Test: Set device
 TEST_F(DeviceAdaptorTest, SetDevice) {
   int numDevices = 0;
-  devHandle->getDeviceCount(&numDevices);
+  ASSERT_EQ(devHandle->getDeviceCount(&numDevices), flagcxSuccess);
 
-  // Set to device 0 (always exists)
-  auto result = devHandle->setDevice(0);
-  EXPECT_EQ(result, flagcxSuccess);
-
+  ASSERT_EQ(devHandle->setDevice(0), flagcxSuccess);
   int currentDevice = -1;
-  devHandle->getDevice(&currentDevice);
+  ASSERT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
   EXPECT_EQ(currentDevice, 0);
 
-  // If multiple devices, test switching
   if (numDevices > 1) {
-    result = devHandle->setDevice(1);
-    EXPECT_EQ(result, flagcxSuccess);
-
-    devHandle->getDevice(&currentDevice);
+    ASSERT_EQ(devHandle->setDevice(1), flagcxSuccess);
+    EXPECT_EQ(devHandle->getDevice(&currentDevice), flagcxSuccess);
     EXPECT_EQ(currentDevice, 1);
-
-    // Switch back to device 0
-    devHandle->setDevice(0);
+    EXPECT_EQ(devHandle->setDevice(0), flagcxSuccess);
   }
 }
 

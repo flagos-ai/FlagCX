@@ -10,51 +10,49 @@ FLAGCX_PARAM(KernelFifoCapacity, "KERNEL_FIFO_CAPACITY", FLAGCX_FIFO_CAPACITY);
 // ==========================================================================
 
 // Common accessors (trd)
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getPrim() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getPrim() {
   return (trd >> flagcxDeviceTriggerOffPrim) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsPrim);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getPeerRank() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getPeerRank() {
   return (trd >> flagcxDeviceTriggerOffPeerRank) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsPeerRank);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSlotIdx() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSlotIdx() {
   return (trd >> flagcxDeviceTriggerOffSlotIdx) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsSlotIdx);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getFormatVersion() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getFormatVersion() {
   return (trd >> flagcxDeviceTriggerOffFormatVersion) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsFormatVersion);
 }
 
 // Backward compat alias
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getType() {
-  return getPrim();
-}
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getType() { return getPrim(); }
 
 // Two-sided accessors (Send/Recv)
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getAddr() { return fst; }
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getAddr() { return fst; }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getDatatype() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getDatatype() {
   return (trd >> flagcxDeviceTriggerOffDatatype) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsDatatype);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getCount() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getCount() {
   return (trd >> flagcxDeviceTriggerOffCount) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsCount);
 }
 
 // One-sided accessors (Put/PutSignal/PutValue)
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSrcMrIdx() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSrcMrIdx() {
   return (snd >> flagcxDeviceTriggerOffSrcMrIdx) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsSrcMrIdx);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getDstMrIdx() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getDstMrIdx() {
   if (getPrim() == flagcxDevicePrimPutValue)
     return (trd >> flagcxDeviceTriggerOffPutValueDstMrIdx) &
            flagcxTriggerMask(flagcxDeviceTriggerBitsDstMrIdx);
@@ -62,29 +60,29 @@ FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getDstMrIdx() {
          flagcxTriggerMask(flagcxDeviceTriggerBitsDstMrIdx);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSize() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSize() {
   return (snd >> flagcxDeviceTriggerOffSize) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsSize);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSrcOffset() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSrcOffset() {
   return (fst >> flagcxDeviceTriggerOffSrcOffset) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsSrcOffset);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getDstOffset() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getDstOffset() {
   return (fst >> flagcxDeviceTriggerOffDstOffset) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsDstOffset);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getValue() { return snd; }
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getValue() { return snd; }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSignalIdx() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSignalIdx() {
   return (trd >> flagcxDeviceTriggerOffSignalIdx) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsSignalIdx);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSignalValue() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getSignalValue() {
   // PutSignal owns snd[15:0]; both standalone signals own the whole word.
   uint64_t prim = getPrim();
   if (prim == flagcxDevicePrimPutSignal) {
@@ -94,20 +92,18 @@ FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getSignalValue() {
   return snd;
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getExpectedValue() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getExpectedValue() {
   // The old WaitSignal primitive is a no-op; GPU waits access memory directly.
   return (trd >> 6) & flagcxTriggerMask(flagcxDeviceTriggerBitsSignalValue);
 }
 
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getBufferType() {
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getBufferType() {
   return (trd >> flagcxDeviceTriggerOffBufferType) &
          flagcxTriggerMask(flagcxDeviceTriggerBitsBufferType);
 }
 
 // Term accessor
-FLAGCX_HOST_DECORATOR uint64_t flagcxDeviceTrigger::getTotalCoops() {
-  return fst;
-}
+FLAGCX_HOST_FUNC uint64_t flagcxDeviceTrigger::getTotalCoops() { return fst; }
 
 // ==========================================================================
 // FIFO init / destroy
@@ -148,8 +144,8 @@ flagcxResult_t flagcxFifo::flagcxFifoDestroy() {
 // Host-side dequeue — polls trd (word2) for valid bit
 // ==========================================================================
 
-FLAGCX_HOST_DECORATOR flagcxResult_t dequeue(void *fifoBuffer,
-                                             flagcxDeviceTrigger_t trigger) {
+FLAGCX_HOST_FUNC flagcxResult_t dequeue(void *fifoBuffer,
+                                        flagcxDeviceTrigger_t trigger) {
   uint64_t *buffer = (uint64_t *)fifoBuffer;
   uint64_t capacity = buffer[flagcxFifoIdxCapacity];
   // Use atomic loads for GPU-written fields: the GPU writes produced via

@@ -34,6 +34,7 @@ def load_torch_device_backend():
         try:
             importlib.import_module(package)
             return package
-        except Exception:
-            continue
+        except ModuleNotFoundError as error:
+            if error.name != package:
+                raise
     return None

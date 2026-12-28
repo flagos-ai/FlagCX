@@ -8,7 +8,7 @@
 // Verify one synchronization at a time. Use the last physical member of
 // the group as the producer, including lane 31 for the sparse masks below.
 template <typename Group>
-static FLAGCX_DEVICE_INLINE_DECORATOR bool
+static FLAGCX_DEVICE_INLINE_FUNC bool
 checkCoopSync(Group &group, volatile int *values, int peer, int phase) {
   const int tid = FLAGCX_THREAD_IDX_X;
   values[tid] = phase * 256 + tid;
@@ -20,7 +20,7 @@ checkCoopSync(Group &group, volatile int *values, int peer, int phase) {
 
 #if defined(FLAGCX_COMM_TRAITS_CCL)
 template <typename Group>
-static FLAGCX_DEVICE_INLINE_DECORATOR bool
+static FLAGCX_DEVICE_INLINE_FUNC bool
 checkNativeCoop(Group &group, int rank, int size, volatile int *values,
                 int peer, int phase) {
 #if defined(USE_PPU_ADAPTOR)
@@ -35,7 +35,7 @@ checkNativeCoop(Group &group, int rank, int size, volatile int *values,
 #endif
 
 template <typename Group>
-static FLAGCX_DEVICE_INLINE_DECORATOR bool
+static FLAGCX_DEVICE_INLINE_FUNC bool
 checkCoop(Group group, int rank, int size, volatile int *values, int peer) {
   flagcxCoopAny any(group);
   bool ok = group.threadRank() == rank && group.size() == size &&
@@ -50,10 +50,10 @@ checkCoop(Group group, int rank, int size, volatile int *values, int peer) {
   return ok;
 }
 
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(256)
     flagcxIntraTestCoopGroupsKernel(int *results) {
-  FLAGCX_SHARED_DECORATOR int values[256];
-  FLAGCX_SHARED_DECORATOR int passed[5];
+  FLAGCX_SCRATCHPAD_MEMORY int values[256];
+  FLAGCX_SCRATCHPAD_MEMORY int passed[5];
   const int tid = FLAGCX_THREAD_IDX_X;
   const int lane = tid % 32;
   if (tid < 5)

@@ -9,10 +9,6 @@ source "$FLAGCX_CI_ENV_DIR/../ci/rdma_static_preflight.sh"
 
 export FLAGCX_ADAPTOR=nvidia
 
-# CUDA 13 compiles several device API targets for every supported architecture.
-: "${FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT:=20m}"
-export FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT
-
 FLAGCX_CI_MPI_BASE_HOME=${MPI_HOME:-/usr/local/mpi}
 
 # The FlagScale training image ships a launcher wrapper that passes "$@" as a
@@ -47,7 +43,8 @@ FLAGCX_CI_UNIFIED_IR_MPI_ARGS=(
   -x NCCL_IB_GID_INDEX=3
 )
 FLAGCX_CI_ENABLE_IBUC=1
-FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1
+FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1
+: "${FLAGCX_CI_P2P_HOST_COMPARE:=1}"
 FLAGCX_CI_INTRA_NP=4
 FLAGCX_CI_NODE_NP=2
 FLAGCX_CI_RUNNER_NP=4

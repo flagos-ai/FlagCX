@@ -70,12 +70,25 @@ def config():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "kind", choices=("gtest", "phase", "case", "perf", "torch", "runner")
+        "kind",
+        choices=("gtest", "phase", "case", "perf", "torch", "torch-hetero-skip-ops", "runner"),
     )
     parser.add_argument("suite", nargs="?")
     parser.add_argument("mode", nargs="?")
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
+    if args.kind == "torch-hetero-skip-ops":
+        override = os.environ.get("FLAGCX_TORCH_HETERO_SKIP_OPS")
+        if override:
+            operations = override.split(",")
+        else:
+            data = config().get("torch", {})
+            operations = (
+                data.get("operations", []) if "heterogeneous" in data.get("modes", []) else []
+            )
+        print(",".join(op.strip().lower() for op in operations if op.strip()))
+        return
+
     section = {"phase": "phases", "case": "cases"}.get(args.kind, args.kind)
     data = config().get(section, {})
 

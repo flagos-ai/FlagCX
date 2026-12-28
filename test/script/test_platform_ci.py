@@ -339,7 +339,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('flagcx_ci_report_skipped_suite "$suite"', env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS", env_script)
         self.assertIn("FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS=1", env_script)
-        self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", env_script)
+        self.assertIn("FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", env_script)
         self.assertIn('[[ ! -f "$CCL_HOME/include/xshmem/xshmem.h" ]]', env_script)
         self.assertNotIn('"$suite" == kernel', env_script)
         self.assertIn('phase rma gdr-visibility', runner)
@@ -378,7 +378,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertNotIn("mpirun -np 8", perf_workflow)
         self.assertNotIn("-n 8", device_makefile)
         self.assertNotIn("-n 4 $(INTER_ENV)", device_makefile)
-        self.assertIn("--nproc_per_node 4", torch_script)
+        self.assertIn('local_torchrun "$PYTHON_BIN" 4', torch_script)
         # Inter-node ranks default to 2 per logical node; the Ascend shmem
         # delivery overrides INTER_NP to 4 for its 2x4 world, so the assert
         # follows the variable instead of the old hard-coded count.
@@ -548,12 +548,18 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             self.assertIn("/du/build/obj/device_api.o", link_line)
             self.assertNotIn(".cpp", link_line)
 
-        for suite in ("device_api", "device_api_unified_ir"):
+        for suite, goal, expected in (
+            ("device_api", "mpi-api", {"test_device_api_intra", "test_device_api_inter",
+                                       "test_device_ir_intra", "test_device_ir_inter"}),
+            ("device_api_unified_ir", "mpi-unified-ir",
+             {"test_device_ir_unified_intra", "test_device_ir_unified_inter"}),
+        ):
             configured = subprocess.run(
                 [
                     "bash", "-c",
                     'source "$1"; flagcx_ci_configure_suite "$2"; '
-                    'flagcx_ci_build_suite_override "$2" ""; '
+                    'flagcx_ci_run() { echo "$@"; }; '
+                    'flagcx_ci_build_suite_override "$2" "$3" USE_DU=1; '
                     'build_handled=$FLAGCX_CI_BUILD_SUITE_OVERRIDE_HANDLED; '
                     'flagcx_ci_run_suite_override "$2" ""; '
                     'printf "%s %s %s %s %s %s %s" "$FLAGCX_CI_NODE_NP" '
@@ -561,7 +567,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                     '"$FLAGCX_IB_HCA" '
                     '"${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}" '
                     '"$build_handled" "$FLAGCX_CI_RUN_SUITE_OVERRIDE_HANDLED"',
-                    "bash", str(HYGON_ENV), suite,
+                    "bash", str(HYGON_ENV), suite, str(suite_dir),
                 ],
                 check=True,
                 capture_output=True,
@@ -569,7 +575,18 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             )
             self.assertIn("2 4 0,1,6,7 shca_0,shca_3", configured.stdout)
             self.assertIn("COMPILE_KERNEL=1", configured.stdout)
-            self.assertTrue(configured.stdout.endswith(" 0 0"))
+            self.assertTrue(configured.stdout.endswith(" 1 0"))
+            self.assertIn(f"build-tests make -C {suite_dir} ", configured.stdout)
+            self.assertIn(f" {goal} USE_DU=1", configured.stdout)
+            build = subprocess.run(
+                ["make", "-nB", "-C", str(suite_dir), goal,
+                 "USE_DU=1", "USE_SHCA=1", "COMPILE_KERNEL=1",
+                 "DEVICE_HOME=/opt/dtk", "CCL_HOME=/opt/dtk"],
+                check=True, capture_output=True, text=True)
+            links = [line.split(" -o ")[1].split()[0] for line in build.stdout.splitlines()
+                     if line.startswith("/opt/dtk/bin/hipcc ") and " -o " in line
+                     and "/bin/test_device_" in line]
+            self.assertCountEqual([Path(path).name for path in links], expected)
 
     def test_ppu_device_api_build_and_suite_configuration(self):
         suite_dir = REPO_ROOT / "test/unittest/device_api"
@@ -1041,12 +1058,12 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         )
         self.assertIn('"$SUITE" == device_api_traits', unit_runner)
         self.assertIn('"$PROJECT_ROOT/test/kernel/nvidia"', unit_runner)
-        self.assertIn('          device_api_traits_gpu_ci "${args[@]}"', unit_runner)
+        self.assertIn("traits_target=device_api_traits_gpu_ci", unit_runner)
         self.assertIn("device_api_traits: device_api_traits_build", kernel_makefile)
         self.assertIn("device_api_traits_build: $(BINDIR)/test_device_api_traits", kernel_makefile)
         self.assertIn("@$(BINDIR)/test_device_api_traits", kernel_makefile)
 
-    def test_ascend_p2p_write_runs_in_default_and_shared_engines(self):
+    def test_ascend_p2p_write_runs_in_shared_and_legacy_engines(self):
         unit_runner = (
             REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
         ).read_text()
@@ -1057,10 +1074,11 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         p2p_case = p2p_case[: p2p_case.index("    rma)")]
 
         self.assertNotIn("p2p_write_unsupported", p2p_case)
-        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p unit tests"', p2p_case)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests"', p2p_case)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p shared-engine WRITE MPI tests"', p2p_case)
-        self.assertIn("FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", ascend_env)
+        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p legacy-engine unit tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests"', p2p_case)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine WRITE MPI tests"', p2p_case)
+        self.assertIn("FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", ascend_env)
         self.assertIn("FLAGCX_CI_ENABLE_IBUC=1", ascend_env)
         self.assertNotIn("FLAGCX_CI_GPU_MR_POLICY=", ascend_env)
 
@@ -1192,6 +1210,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1217,6 +1236,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1229,6 +1249,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1251,6 +1272,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1274,6 +1296,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1286,6 +1309,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                 "device_api",
                 "device_api_host",
                 "device_api_unified_ir",
+                "device_api_traits",
                 "p2p",
                 "rma",
                 "runner",
@@ -1421,7 +1445,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ascend_command,
         )
         self.assertIn("ascend torch-api", torch_workflow)
-        self.assertIn("import torch, torch_npu", ascend_handler)
+        self.assertIn('torch_runtime_preflight.py" --adaptor ascend', ascend_handler)
         self.assertIn('"$PYTHON_BIN" -m pip install --force-reinstall --no-build-isolation --no-deps .',
                       ascend_handler)
         self.assertIn('export FLAGCX_TORCH_USE_INSTALLED_PACKAGE=1', ascend_handler)
@@ -1473,8 +1497,7 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
                         workflow,
                     )
                     self.assertIn(
-                        f"FLAGCX_CI_IMAGE: "
-                        f"${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
+                        f"FLAGCX_CI_IMAGE: ${{{{ needs.load-hardware-container-configs.outputs.{platform}_ci_image }}}}",
                         workflow,
                     )
                     self.assertIn(f"{platform} {workload}", workflow)
@@ -1536,7 +1559,41 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
             ppu_handler,
         )
 
-    def test_experimental_p2p_perf_keeps_write_and_runs_shared_read(self):
+    def test_cuda_perf_pins_engine_independently_of_runner_environment(self):
+        script = REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci = root / ".github/scripts/ci"
+            ci.mkdir(parents=True)
+            (root / "test/script").mkdir(parents=True)
+            (root / "test/script/_gpu_check.sh").write_text("wait_for_gpu() { :; }\n")
+            (ci / "run_unirunner_perf_experimental.sh").touch()
+            (ci / "timeouts.sh").write_text("""
+FLAGCX_CI_PERF_TIMEOUT=1
+FLAGCX_CI_NODE1_MPI_ARGS=(--host node1)
+FLAGCX_CI_NODE2_MPI_ARGS=(--host node2)
+nproc() { echo 1; }
+flagcx_ci_run() {
+  if [[ $2 == make ]]; then
+    for arg in "$@"; do
+      if [[ $arg == USE_SHARED_P2P_ENGINE=* ]]; then echo "$arg"; fi
+    done
+  fi
+}
+""")
+            mpi = ci / "run_mpi_with_timeout.sh"
+            mpi.write_text('#!/usr/bin/env bash\n[[ "$*" != *perf_p2p_engine* ]]\n')
+            mpi.chmod(0o755)
+            for mode in (None, "0", "1"):
+                with self.subTest(inherited=mode):
+                    env = dict(os.environ, GITHUB_WORKSPACE=tmp, MPI_HOME=tmp)
+                    env.pop("USE_SHARED_P2P_ENGINE", None)
+                    if mode is not None:
+                        env["USE_SHARED_P2P_ENGINE"] = mode
+                    lines = subprocess.check_output(["bash", script], env=env, text=True)
+                    self.assertEqual(lines.splitlines(), ["USE_SHARED_P2P_ENGINE=1"] * 3)
+
+    def test_experimental_perf_leaves_p2p_engine_to_the_common_suite(self):
         perf_workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text()
         experimental_perf = (
             REPO_ROOT / ".github/scripts/ci/run_cuda_perf_experimental.sh"
@@ -1548,14 +1605,9 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn('"$perf_bin/perf_$operation"', experimental_perf)
         self.assertIn('"$device_api_bin/perf_allreduce_intranode"', experimental_perf)
         self.assertIn('"$device_api_bin/perf_internode_onesided"', experimental_perf)
-        self.assertIn("FLAGCX_P2P_PERF_OP=write", experimental_perf)
-        self.assertIn("USE_SHARED_P2P_ENGINE=1", experimental_perf)
-        self.assertIn('FLAGCX_LIB="$shared_project_build/lib"', experimental_perf)
-        self.assertIn("FLAGCX_P2P_PERF_OP=read", experimental_perf)
+        self.assertNotIn("perf_p2p_engine", experimental_perf)
         self.assertIn("run_mpi_with_timeout.sh", experimental_perf)
         self.assertNotIn("mpirun ", experimental_perf)
-        self.assertIn('"$shared_test_build/bin/perf_p2p_engine"', experimental_perf)
-        self.assertIn('LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH"', experimental_perf)
         self.assertNotIn("FLAGCX_GDR_READ_REQUIRES_FLUSH=0", experimental_perf)
 
     def test_rma_visibility_conformance_covers_supported_routes_and_policies(self):
@@ -1712,7 +1764,6 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("FLAGCX_CI_MUSA_DEVICES", mthreads_env)
         self.assertIn("musa::atomic_ref", mthreads_env)
         self.assertNotIn("FLAGCX_CI_DEVICE_API_SUPPORTED=0", mthreads_env)
-        self.assertIn("device_api|device_api_unified_ir|perf-test-experimental", mthreads_env)
         self.assertNotIn("StreamWaitEvent", mthreads_env)
         self.assertIn("mthreads-gmi", mthreads_env)
         self.assertNotIn("flagcx_ci_run_suite_override", mthreads_env)
@@ -2657,7 +2708,7 @@ run_suite
         self.assertIn('FLAGCX_CI_PXN_RANKS_PER_NODE="$FLAGCX_CI_NODE_NP"', ppu_forced_net)
         self.assertIn("FLAGCX_CI_EXPECT_PXN=1", ppu_forced_net)
 
-    def test_p2p_ci_runs_write_only_engine_coverage(self):
+    def test_p2p_ci_runs_both_engines(self):
         unit_runner = (
             REPO_ROOT / ".github/scripts/ci/run_unit_test.sh"
         ).read_text()
@@ -2668,13 +2719,13 @@ run_suite
             platform: (
                 REPO_ROOT / f".github/scripts/set_env/{platform}.sh"
             ).read_text()
-            for platform in ("cuda", "metax", "hygon", "ppu")
+            for platform in ENABLED_PLATFORMS
         }
         p2p_runner = unit_runner[unit_runner.index("    p2p)") :]
         p2p_runner = p2p_runner[: p2p_runner.index("    rma)")]
 
         self.assertNotIn("read_diagnostic_filter", p2p_runner)
-        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p Engine WRITE MPI tests"', p2p_runner)
+        self.assertIn('FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests"', p2p_runner)
         self.assertIn('make -C "$suite_dir" run-mpi', p2p_runner)
         self.assertIn("test_p2p_engine_read.cpp", p2p_makefile)
         self.assertIn("test_p2p_gpu_read.cpp", p2p_makefile)
@@ -2693,17 +2744,17 @@ run_suite
         for platform, platform_env in platform_envs.items():
             with self.subTest(platform=platform):
                 self.assertIn(
-                    "FLAGCX_CI_ENABLE_SHARED_P2P_ENGINE=1", platform_env
+                    "FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1", platform_env
                 )
-        self.assertIn("USE_SHARED_P2P_ENGINE=1", p2p_runner)
-        self.assertIn('build-p2p-shared', p2p_runner)
-        self.assertIn('FLAGCX_LIB="$shared_project_build/lib"', p2p_runner)
+        self.assertIn("USE_SHARED_P2P_ENGINE=0", p2p_runner)
+        self.assertIn('build-p2p-legacy', p2p_runner)
+        self.assertIn('FLAGCX_LIB="$legacy_project_build/lib"', p2p_runner)
         self.assertIn(
-            'LD_LIBRARY_PATH="$shared_project_build/lib:$LD_LIBRARY_PATH"',
+            'LD_LIBRARY_PATH="$legacy_project_build/lib:$LD_LIBRARY_PATH"',
             p2p_runner,
         )
-        self.assertIn('shared_status != 0', p2p_runner)
-        self.assertIn('shared_mpi_status != 0', p2p_runner)
+        self.assertIn('legacy_status != 0', p2p_runner)
+        self.assertIn('legacy_mpi_status != 0', p2p_runner)
 
         test_make = (REPO_ROOT / "test/make.inc").read_text()
         read_tests = (
@@ -2727,23 +2778,30 @@ run_suite
         self.assertIn('getenv("FLAGCX_IB_QPS_PER_CONNECTION")', engine)
         self.assertIn("flagcxIbConnectionQpsPerConn", ibrc)
         self.assertIn("flagcxIbConnectionMtuCap", ibrc)
-        self.assertIn("drainAndCleanupIpcXfer", engine)
-        self.assertIn("deviceAdaptor->streamSynchronize(xfer->stream)", engine)
+        ipc = (REPO_ROOT / "flagcx/core/include/p2p_ipc_cleanup.h").read_text()
+        self.assertIn("flagcxP2pIpcRollback<FlagcxP2pXfer> rollback(", engine)
+        self.assertLess(engine.index("submitIpcCopies("),
+                        engine.index("rollback.published()"))
+        self.assertLess(engine.index("flagcxP2pOpenIpcMapping("),
+                        engine.index("rollback.copyStarted()"))
+        self.assertLess(ipc.index("openedIpcPtrs.push_back(nullptr)"),
+                        ipc.index("deviceAdaptor->ipcMemHandleOpen("))
+        self.assertLess(engine.index("eventRecord("), engine.index("rollback.tailRecorded()"))
+        self.assertIn("deviceAdaptor->streamSynchronize(xfer->stream)", ipc)
         self.assertIn('"P2P_CONNECT_TIMEOUT"', engine)
-        self.assertIn("std::chrono::steady_clock::now() >= deadline", engine)
+        self.assertIn("bootstrapP2pConnectTimed(", engine)
+        self.assertIn("bootstrapP2pAcceptTimed(", engine)
+        self.assertIn("!bootstrapP2pRemainingMs(handshake)", engine)
+        bootstrap = (REPO_ROOT / "flagcx/service/bootstrap.cc").read_text()
+        self.assertIn("std::chrono::steady_clock::now()", bootstrap)
+        self.assertIn("deadline - bootstrapNowMs()", bootstrap)
         self.assertIn("stopWithAccept &&", engine)
-        self.assertEqual(engine.count("const flagcxResult_t setDeviceResult ="), 2)
-        self.assertIn("if (setDeviceResult != flagcxSuccess)", engine)
         self.assertIn("connect notification channel failed", engine)
         self.assertIn("accept notification channel failed", engine)
         self.assertIn("notification listener initialization failed", engine)
         self.assertIn("bootstrap listener initialization failed", engine)
         self.assertGreaterEqual(
             engine.count("connectNotifSocket(conn,"), 2
-        )
-        self.assertLess(
-            engine.index("Acquire every mapping before queueing"),
-            engine.index("bool usedAsync = false"),
         )
 
     def test_runner_converges_async_errors_and_stops_new_communicators(self):

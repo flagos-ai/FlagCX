@@ -115,6 +115,8 @@ struct flagcxNetAdaptor_latest {
   flagcxResult_t (*listen)(int dev, void *handle, void **listenComm);
   flagcxResult_t (*connect)(int dev, void *handle, void **sendComm);
   flagcxResult_t (*accept)(void *listenComm, void **recvComm);
+  // On flagcxInProgress the caller retains the comm, buffers and MRs
+  // and must retry close. A successful close consumes remaining requests.
   flagcxResult_t (*closeSend)(void *sendComm);
   flagcxResult_t (*closeRecv)(void *recvComm);
   flagcxResult_t (*closeListen)(void *listenComm);
@@ -130,6 +132,8 @@ struct flagcxNetAdaptor_latest {
   // Two-sided functions
   flagcxResult_t (*isend)(void *sendComm, void *data, size_t size, int tag,
                           void *mhandle, void *phandle, void **request);
+  // A partial post can return an error with a non-null request. Keep the
+  // buffers and MRs alive and poll test until done, even after the error.
   flagcxResult_t (*irecv)(void *recvComm, int n, void **data, size_t *sizes,
                           int *tags, void **mhandles, void **phandles,
                           void **request);

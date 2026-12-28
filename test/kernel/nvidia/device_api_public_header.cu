@@ -6,7 +6,7 @@
 static_assert(__cplusplus == 201103L, "expected strict C++11");
 #endif
 
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 checkPointerTypes(const flagcxDevMem &mem, const flagcxDevComm &comm,
                   const flagcxTeam &team,
                   const flagcxMulticastHandle_t &handle) {
@@ -14,6 +14,11 @@ checkPointerTypes(const flagcxDevMem &mem, const flagcxDevComm &comm,
                              decltype(mem._winBase.getPeerPointer(
                                  0, team._teamBase, 0))>::value,
                 "peer pointer type");
+  static_assert(
+      std::is_same<decltype(flagcxGetPeerPointerWithAccess(
+                       mem, 0, team, 0, flagcxDeviceMemoryAccessIntentWriteOnly)),
+                   decltype(flagcxGetPeerPointer(mem, 0, team, 0))>::value,
+      "peer access intent preserves pointer type");
   static_assert(
       std::is_same<decltype(flagcxGetIntraPointer(mem, 0, 0)),
                    decltype(mem._winBase.getIntraPointer(0, 0))>::value,

@@ -24,10 +24,13 @@ struct flagcxIpcMemHandle {
 };
 
 #define DEVCHECK(func)                                                         \
-  {                                                                            \
-    int ret = func;                                                            \
-    if (ret != cudaSuccess)                                                    \
+  do {                                                                         \
+    const auto flagcxDevErr = (func);                                          \
+    if (flagcxDevErr != cudaSuccess) {                                         \
+      WARN("%s failed: error=%d, %s", #func, static_cast<int>(flagcxDevErr),   \
+           cudaGetErrorString(flagcxDevErr));                                  \
       return flagcxUnhandledDeviceError;                                       \
-  }
+    }                                                                          \
+  } while (0)
 
 #endif // USE_ILUVATAR_ADAPTOR

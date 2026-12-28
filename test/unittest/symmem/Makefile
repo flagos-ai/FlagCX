@@ -8,6 +8,8 @@ SYMMEM_MPI_DEVICE_FLAGS := $(HOST_ADAPTOR_DEFINE) $(DEVICE_INCLUDE)
 SYMMEM_MPI_DEVICE_LINK := $(DEVICE_LINK)
 endif
 
+$(OBJDIR)/coll_sym_register.o: CXXFLAGS += $(TEST_DEFAULT_NO_NET_DEFINE)
+
 # [unit] tests: test_*.cpp — no MPI, no GPU required
 UNIT_SRCS   := $(wildcard test_*.cpp)
 UNIT_OBJS   := $(UNIT_SRCS:%.cpp=$(OBJDIR)/%.o)

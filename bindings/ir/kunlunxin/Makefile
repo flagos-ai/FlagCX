@@ -42,8 +42,8 @@ KLX_PUBLIC_SYMBOLS := \
 	flagcxIntraBarrierArriveS \
 	flagcxIntraBarrierWaitS \
 	flagcxIntraBarrierSyncS \
-	flagcxDevIntraBarrierArrive \
-	flagcxDevIntraBarrierWait \
+	flagcxDevBarrierArrive \
+	flagcxDevBarrierWait \
 	flagcxDevSignalInc \
 	flagcxDevSignalAdd \
 	flagcxDevWaitSignal \

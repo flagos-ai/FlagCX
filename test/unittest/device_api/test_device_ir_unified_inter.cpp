@@ -432,9 +432,9 @@ static int runDeviceApiTest(int argc, char *argv[],
       // =======================================================================
       // S19: DevGet — INTER + WORLD
       // =======================================================================
-#ifdef FLAGCX_TEST_NO_REMOTE_READ
-      RPRINTF(
-          "S19 DevGet(INTER+WORLD): SKIP (no remote read on this device)\n");
+#if defined(FLAGCX_TEST_NO_REMOTE_READ) ||                                     \
+    (defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL))
+      RPRINTF("S19 DevGet(INTER+WORLD): SKIP (no inter-node Get support)\n");
       reporter.report("S19", size, "SKIP");
       MPI_Barrier(MPI_COMM_WORLD);
 #else
@@ -562,6 +562,9 @@ static int runDeviceApiTest(int argc, char *argv[],
             launchKernelDevPutCounterInterWorldS(
                 devCommPtr, recvMemPtr, sendMemPtr, devResults, bytes, stream,
                 signalOptions.skew, variant);
+#if defined(USE_METAX_ADAPTOR)
+          flagcxCheckMacaPutLaunch(proc, names[scenario - 21], bytes, variant);
+#endif
           resources.check(devHandle->streamSynchronize(stream));
           MPI_Barrier(MPI_COMM_WORLD);
 
@@ -626,6 +629,9 @@ static int runDeviceApiTest(int argc, char *argv[],
         launchKernelDevPutValueRSigInterWorldS(devCommPtr, recvMemPtr,
                                                devResults, bytes, stream,
                                                signalOptions.skew);
+#if defined(USE_METAX_ADAPTOR)
+        flagcxCheckMacaPutLaunch(proc, "DevPutValue_RSig", bytes, -1);
+#endif
         resources.check(devHandle->streamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
 

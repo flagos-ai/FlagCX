@@ -58,7 +58,7 @@ struct Register<16> {
 };
 
 template <typename T, int Lanes, int Bytes>
-static FLAGCX_DEVICE_INLINE_DECORATOR T
+static FLAGCX_DEVICE_INLINE_FUNC T
 unpack(const typename Register<Bytes>::type *regs) {
   T result;
   unsigned char *out = reinterpret_cast<unsigned char *>(&result);
@@ -70,7 +70,7 @@ unpack(const typename Register<Bytes>::type *regs) {
 }
 
 template <typename T, int Lanes, int Bytes>
-static FLAGCX_DEVICE_INLINE_DECORATOR void
+static FLAGCX_DEVICE_INLINE_FUNC void
 pack(T value, typename Register<Bytes>::type *regs) {
   const unsigned char *in = reinterpret_cast<const unsigned char *>(&value);
   for (int lane = 0; lane < Lanes; ++lane) {
@@ -82,7 +82,7 @@ pack(T value, typename Register<Bytes>::type *regs) {
 }
 
 template <typename T>
-static FLAGCX_DEVICE_INLINE_DECORATOR T unpack128(const uint32_t *words) {
+static FLAGCX_DEVICE_INLINE_FUNC T unpack128(const uint32_t *words) {
   T result;
   unsigned char *out = reinterpret_cast<unsigned char *>(&result);
   for (int i = 0; i < 16; ++i)
@@ -91,7 +91,7 @@ static FLAGCX_DEVICE_INLINE_DECORATOR T unpack128(const uint32_t *words) {
 }
 
 template <typename T>
-static FLAGCX_DEVICE_INLINE_DECORATOR void pack128(T value, uint32_t *words) {
+static FLAGCX_DEVICE_INLINE_FUNC void pack128(T value, uint32_t *words) {
   const unsigned char *in = reinterpret_cast<const unsigned char *>(&value);
   for (int i = 0; i < 4; ++i) {
     words[i] = 0;
@@ -103,14 +103,14 @@ static FLAGCX_DEVICE_INLINE_DECORATOR void pack128(T value, uint32_t *words) {
 template <int Mode, int Lanes, int Bytes>
 struct PtxLoad {
   template <typename Address, typename Reg>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void run(Address, Reg *) {
+  static FLAGCX_DEVICE_INLINE_FUNC void run(Address, Reg *) {
     static_assert(Mode < 0, "PTX load format requires a newer target/toolkit");
   }
 };
 template <int Mode, int Lanes, int Bytes>
 struct PtxStore {
   template <typename Address, typename Reg>
-  static FLAGCX_DEVICE_INLINE_DECORATOR void run(Address, const Reg *) {
+  static FLAGCX_DEVICE_INLINE_FUNC void run(Address, const Reg *) {
     static_assert(Mode < 0, "PTX store format requires a newer target/toolkit");
   }
 };
@@ -121,21 +121,21 @@ struct PtxStore {
 #define FCX_LD_SC(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxLoad<M, 1, W> {                                                    \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, R *r) {                \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, R *r) {                     \
       asm volatile(P ".b" #B " %0, [%1];" : RC(r[0]) : AC(a) : "memory");      \
     }                                                                          \
   };
 #define FCX_ST_SC(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxStore<M, 1, W> {                                                   \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, const R *r) {          \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, const R *r) {               \
       asm volatile(P ".b" #B " [%0], %1;" : : AC(a), RC(r[0]) : "memory");     \
     }                                                                          \
   };
 #define FCX_LD_V2(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxLoad<M, 2, W> {                                                    \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, R *r) {                \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, R *r) {                     \
       asm volatile(P ".v2.b" #B " {%0,%1}, [%2];"                              \
                    : RC(r[0]), RC(r[1])                                        \
                    : AC(a)                                                     \
@@ -145,7 +145,7 @@ struct PtxStore {
 #define FCX_ST_V2(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxStore<M, 2, W> {                                                   \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, const R *r) {          \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, const R *r) {               \
       asm volatile(P ".v2.b" #B " [%0], {%1,%2};"                              \
                    :                                                           \
                    : AC(a), RC(r[0]), RC(r[1])                                 \
@@ -155,7 +155,7 @@ struct PtxStore {
 #define FCX_LD_V4(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxLoad<M, 4, W> {                                                    \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, R *r) {                \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, R *r) {                     \
       asm volatile(P ".v4.b" #B " {%0,%1,%2,%3}, [%4];"                        \
                    : RC(r[0]), RC(r[1]), RC(r[2]), RC(r[3])                    \
                    : AC(a)                                                     \
@@ -165,7 +165,7 @@ struct PtxStore {
 #define FCX_ST_V4(M, P, A, AC, W, B, R, RC)                                    \
   template <>                                                                  \
   struct PtxStore<M, 4, W> {                                                   \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, const R *r) {          \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, const R *r) {               \
       asm volatile(P ".v4.b" #B " [%0], {%1,%2,%3,%4};"                        \
                    :                                                           \
                    : AC(a), RC(r[0]), RC(r[1]), RC(r[2]), RC(r[3])             \
@@ -175,7 +175,7 @@ struct PtxStore {
 #define FCX_LD_V8_B32(M, P, A, AC)                                             \
   template <>                                                                  \
   struct PtxLoad<M, 8, 4> {                                                    \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, uint32_t *r) {         \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, uint32_t *r) {              \
       asm volatile(P ".v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"                \
                    : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]),           \
                      "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7])            \
@@ -186,7 +186,7 @@ struct PtxStore {
 #define FCX_ST_V8_B32(M, P, A, AC)                                             \
   template <>                                                                  \
   struct PtxStore<M, 8, 4> {                                                   \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, const uint32_t *r) {   \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, const uint32_t *r) {        \
       asm volatile(P ".v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"                \
                    :                                                           \
                    : AC(a), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]),        \
@@ -197,7 +197,7 @@ struct PtxStore {
 #define FCX_LD_B128(M, P, A, AC)                                               \
   template <>                                                                  \
   struct PtxLoad<M, 1, 16> {                                                   \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, uint32_t *r) {         \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, uint32_t *r) {              \
       asm volatile("{ .reg .b128 q; " P ".b128 q, [%4]; "                      \
                    "mov.b128 {%0,%1,%2,%3}, q; }"                              \
                    : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])            \
@@ -208,7 +208,7 @@ struct PtxStore {
 #define FCX_ST_B128(M, P, A, AC)                                               \
   template <>                                                                  \
   struct PtxStore<M, 1, 16> {                                                  \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void run(A a, const uint32_t *r) {   \
+    static FLAGCX_DEVICE_INLINE_FUNC void run(A a, const uint32_t *r) {        \
       asm volatile("{ .reg .b128 q; mov.b128 q, {%1,%2,%3,%4}; " P             \
                    ".b128 [%0], q; }"                                          \
                    :                                                           \
@@ -532,21 +532,21 @@ struct Address;
 template <>
 struct Address<flagcxDeviceMemoryGlobal> {
   typedef uint64_t type;
-  static FLAGCX_DEVICE_INLINE_DECORATOR type get(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type get(const void *p) {
 #if defined(__CUDA_ARCH__)
     if (!__isGlobal(p))
       __trap();
 #endif
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type convert(const void *p) {
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
   }
 };
 template <>
 struct Address<flagcxDeviceMemoryScratchpad> {
   typedef uint32_t type;
-  static FLAGCX_DEVICE_INLINE_DECORATOR type get(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type get(const void *p) {
 #if defined(__CUDA_ARCH__)
     if (!__isShared(p))
       __trap();
@@ -555,7 +555,7 @@ struct Address<flagcxDeviceMemoryScratchpad> {
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type convert(const void *p) {
 #if defined(__CUDA_ARCH__)
     return static_cast<type>(__cvta_generic_to_shared(p));
 #else
@@ -566,7 +566,7 @@ struct Address<flagcxDeviceMemoryScratchpad> {
 template <>
 struct Address<flagcxDeviceMemoryLocal> {
   typedef uint32_t type;
-  static FLAGCX_DEVICE_INLINE_DECORATOR type get(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type get(const void *p) {
 #if defined(__CUDA_ARCH__)
     if (!__isLocal(p))
       __trap();
@@ -575,7 +575,7 @@ struct Address<flagcxDeviceMemoryLocal> {
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR type convert(const void *p) {
+  static FLAGCX_DEVICE_INLINE_FUNC type convert(const void *p) {
 #if defined(__CUDA_ARCH__)
     return static_cast<type>(__cvta_generic_to_local(p));
 #else
@@ -587,7 +587,7 @@ struct Address<flagcxDeviceMemoryLocal> {
 // Each space has an existing PTX mode and native address representation.
 template <flagcxDeviceMemorySpace_t SrcSpace,
           flagcxDeviceMemorySpace_t DstSpace, int Bytes>
-static FLAGCX_DEVICE_INLINE_DECORATOR void
+static FLAGCX_DEVICE_INLINE_FUNC void
 copyUnit(typename Address<DstSpace>::type dst,
          typename Address<SrcSpace>::type src) {
   static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 ||
@@ -614,7 +614,7 @@ copyUnit(typename Address<DstSpace>::type dst,
 #endif
 }
 
-static FLAGCX_DEVICE_INLINE_DECORATOR flagcxDeviceMemorySpace_t
+static FLAGCX_DEVICE_INLINE_FUNC flagcxDeviceMemorySpace_t
 spaceOf(const void *ptr) {
 #if defined(__CUDA_ARCH__)
   if (__isShared(ptr))
@@ -636,11 +636,11 @@ struct AtomicSeq;
 #define FCX_ATOMIC_SEQ(SCOPE, CUDA_SCOPE)                                      \
   template <typename T>                                                        \
   struct AtomicSeq<T, SCOPE> {                                                 \
-    static FLAGCX_DEVICE_INLINE_DECORATOR T load(const T *p) {                 \
+    static FLAGCX_DEVICE_INLINE_FUNC T load(const T *p) {                      \
       return cuda::atomic_ref<T, CUDA_SCOPE>(*const_cast<T *>(p))              \
           .load(cuda::memory_order_seq_cst);                                   \
     }                                                                          \
-    static FLAGCX_DEVICE_INLINE_DECORATOR void store(T *p, T value) {          \
+    static FLAGCX_DEVICE_INLINE_FUNC void store(T *p, T value) {               \
       cuda::atomic_ref<T, CUDA_SCOPE>(*p).store(value,                         \
                                                 cuda::memory_order_seq_cst);   \
     }                                                                          \
@@ -737,7 +737,7 @@ struct Load {
                   (Space == flagcxDeviceMemoryScratchpad ? 3 : 0) + Scope
   };
 
-  static FLAGCX_DEVICE_INLINE_DECORATOR T run(const T *src) {
+  static FLAGCX_DEVICE_INLINE_FUNC T run(const T *src) {
 #if defined(__CUDA_ARCH__)
     if (reinterpret_cast<uintptr_t>(src) % sizeof(T) != 0)
       __trap();
@@ -752,21 +752,18 @@ struct Load {
   }
 
 private:
-  static FLAGCX_DEVICE_INLINE_DECORATOR T runImpl(const T *src,
-                                                  std::true_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC T runImpl(const T *src, std::true_type) {
     return AtomicSeq<T, Scope>::load(src);
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR T runImpl(const T *src,
-                                                  std::false_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC T runImpl(const T *src, std::false_type) {
     return runPtx(src, std::integral_constant<bool, bytes == 16>());
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR T runPtx(const T *src,
-                                                 std::false_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC T runPtx(const T *src, std::false_type) {
     typename Register<bytes>::type regs[lanes];
     PtxLoad<mode, lanes, bytes>::run(Address<Space>::get(src), regs);
     return unpack<T, lanes, bytes>(regs);
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR T runPtx(const T *src, std::true_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC T runPtx(const T *src, std::true_type) {
     uint32_t words[4];
     PtxLoad<mode, 1, 16>::run(Address<Space>::get(src), words);
     return unpack128<T>(words);
@@ -848,7 +845,7 @@ struct Store {
                   (Space == flagcxDeviceMemoryScratchpad ? 3 : 0) + Scope
   };
 
-  static FLAGCX_DEVICE_INLINE_DECORATOR void run(T *dst, T value) {
+  static FLAGCX_DEVICE_INLINE_FUNC void run(T *dst, T value) {
 #if defined(__CUDA_ARCH__)
     if (reinterpret_cast<uintptr_t>(dst) % sizeof(T) != 0)
       __trap();
@@ -863,22 +860,22 @@ struct Store {
   }
 
 private:
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runImpl(T *dst, T value,
-                                                     std::true_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runImpl(T *dst, T value,
+                                                std::true_type) {
     AtomicSeq<T, Scope>::store(dst, value);
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runImpl(T *dst, T value,
-                                                     std::false_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runImpl(T *dst, T value,
+                                                std::false_type) {
     runMmioRelease(dst, value, std::integral_constant < bool,
                    Kind == flagcxDeviceMemoryAccessKindMmio &&
                        Order == flagcxDeviceMemoryOrderRelease > ());
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runMmioRelease(T *dst, T value,
-                                                            std::false_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runMmioRelease(T *dst, T value,
+                                                       std::false_type) {
     runPtx(dst, value, std::integral_constant<bool, bytes == 16>());
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runMmioRelease(T *dst, T value,
-                                                            std::true_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runMmioRelease(T *dst, T value,
+                                                       std::true_type) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 &&                          \
     (__CUDACC_VER_MAJOR__ > 13 ||                                              \
      (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3))
@@ -893,14 +890,14 @@ private:
     PtxStore<15, lanes, bytes>::run(Address<Space>::get(dst), regs);
 #endif
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runPtx(T *dst, T value,
-                                                    std::false_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runPtx(T *dst, T value,
+                                               std::false_type) {
     typename Register<bytes>::type regs[lanes];
     pack<T, lanes, bytes>(value, regs);
     PtxStore<mode, lanes, bytes>::run(Address<Space>::get(dst), regs);
   }
-  static FLAGCX_DEVICE_INLINE_DECORATOR void runPtx(T *dst, T value,
-                                                    std::true_type) {
+  static FLAGCX_DEVICE_INLINE_FUNC void runPtx(T *dst, T value,
+                                               std::true_type) {
     uint32_t words[4];
     pack128(value, words);
     PtxStore<mode, 1, 16>::run(Address<Space>::get(dst), words);

@@ -11,6 +11,10 @@ if [[ "${FLAGCX_TORCH_USE_INSTALLED_PACKAGE:-0}" != "1" ]]; then
     export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+if [[ "${FLAGCX_ADAPTOR:-}" == "sunrise" ]]; then
+    python3 "$REPO_ROOT/test/script/test_adaptor_contracts.py" SdkCompileTest.test_sunrise_async_error
+fi
+
 torch_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch homogeneous)
 if [[ " $torch_ignored_operations " == *" gather "* ]]; then
     export FLAGCX_TORCH_SKIP_GATHER=1
@@ -44,15 +48,19 @@ if [[ -z "$PYTHON_BIN" ]]; then
     fi
 fi
 
+if [[ -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+    source "$REPO_ROOT/.github/scripts/ci/timeouts.sh"
+    flagcx_ci_run import "$PYTHON_BIN" "$REPO_ROOT/.github/scripts/ci/torch_runtime_preflight.py" --verify-matrix
+fi
+
 readonly HETERO_USE_HETERO_COMM=${FLAGCX_USE_HETERO_COMM-}
 readonly HETERO_CLUSTER_SPLIT_LIST=${FLAGCX_CLUSTER_SPLIT_LIST:-2}
 readonly HETERO_MEM_ENABLE=${FLAGCX_MEM_ENABLE:-1}
 readonly HETERO_VMM_ENABLE=${FLAGCX_VMM_ENABLE-}
 readonly HETERO_P2P_TRANSPORT=${FLAGCX_P2P_TRANSPORT-}
 readonly HETERO_P2P_DISABLE=${FLAGCX_P2P_DISABLE-}
-torch_hetero_ignored_operations=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" \
-    torch heterogeneous)
-readonly HETERO_SKIP_OPS=${FLAGCX_TORCH_HETERO_SKIP_OPS:-${torch_hetero_ignored_operations// /,}}
+HETERO_SKIP_OPS=$(python3 "$REPO_ROOT/.github/scripts/ci/ignore_test.py" torch-hetero-skip-ops)
+readonly HETERO_SKIP_OPS
 
 # Always remove mode-selecting variables before constructing either child
 # environment. This prevents a platform setup script (PPU in particular) from
@@ -85,25 +93,14 @@ HETERO_ENV=(
 [[ -z "$HETERO_SKIP_OPS" ]] || \
     HETERO_ENV+=("FLAGCX_TORCH_SKIP_OPS=$HETERO_SKIP_OPS")
 
-find_free_port() {
-    "$PYTHON_BIN" -c \
-        'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
-}
+source "$REPO_ROOT/.github/scripts/ci/local_torchrun.sh"
 
 run_torch_api_test() {
     local mode=$1
     shift
-    local port
-    port=$(find_free_port)
-    local -a command=(
-        "$PYTHON_BIN" -m torch.distributed.run
-        --nproc_per_node 4
-        --nnodes=1
-        --node_rank=0
-        --master_addr=localhost
-        "--master_port=$port"
-        "$REPO_ROOT/plugin/torch/example/example.py"
-    )
+    local -a torchrun
+    local_torchrun "$PYTHON_BIN" 4 || return
+    local -a command=("${torchrun[@]}" "$REPO_ROOT/plugin/torch/example/example.py")
 
     echo "[INFO] Launching PyTorch API tests in $mode mode"
     printf '[INFO] Command:'
@@ -111,18 +108,23 @@ run_torch_api_test() {
     printf '\n'
     FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_MODE_TIMEOUT:-20m}" \
       FLAGCX_CI_TEST_LABEL="PyTorch API tests ($mode)" \
-        "$TEST_RUNNER" "${MODE_ENV[@]}" "$@" "${command[@]}"
+        "$TEST_RUNNER" "${MODE_ENV[@]}" "$@" "${command[@]}" || return
     echo "[INFO] Completed PyTorch API tests in $mode mode"
     echo "--------------------------------------------------------"
 }
 
 run_torch_api_test homogeneous
+heterogeneous_status=0
 
 if [[ "${FLAGCX_SKIP_HETERO:-0}" == "1" ]]; then
     echo "[INFO] Skipping heterogeneous PyTorch API tests for this backend"
-    exit 0
+else
+    # Give the first torchrun time to release process-group state.
+    sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
+    run_torch_api_test heterogeneous "${HETERO_ENV[@]}" || heterogeneous_status=$?
 fi
 
-# Give the first torchrun a short grace period to release process-group state.
-sleep "${FLAGCX_TORCH_TEST_INTER_MODE_DELAY:-5}"
-run_torch_api_test heterogeneous "${HETERO_ENV[@]}"
+if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 ]]; then
+    PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/.github/scripts/ci/run_torch_lifecycle.sh" "$HETERO_SKIP_OPS"
+fi
+exit "$heterogeneous_status"

@@ -26,31 +26,32 @@ struct DefaultNetGdaPolicy {
   };
 
   template <typename Window>
-  FLAGCX_HOST_DEVICE_INLINE static void initWindow(Window &win) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static void initWindow(Window &win) {
     static_cast<WindowState &>(win).netDeviceHandle = nullptr;
   }
 
   template <typename Window>
-  FLAGCX_HOST_DEVICE_INLINE static bool hasWindowAccess(const Window &win) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static bool
+  hasWindowAccess(const Window &win) {
     return static_cast<const WindowState &>(win).netDeviceHandle != nullptr;
   }
 
   template <typename Window>
-  FLAGCX_HOST_DEVICE_INLINE static void publishWindow(Window &win,
-                                                      const void *handle) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static void publishWindow(Window &win,
+                                                           const void *handle) {
     static_cast<WindowState &>(win).netDeviceHandle = handle;
   }
 
   template <typename Comm, typename HostComm>
-  FLAGCX_HOST_DEVICE_INLINE static void initComm(Comm &comm,
-                                                 const HostComm &host) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static void initComm(Comm &comm,
+                                                      const HostComm &host) {
     CommState &state = static_cast<CommState &>(comm);
     state.netUseGda = host.netUseGda != 0;
     state.gdaDeviceContext = host.gdaDeviceContext;
   }
 
   template <typename Comm>
-  FLAGCX_HOST_DEVICE_INLINE static DefaultNetContext
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static DefaultNetContext
   makeContext(const Comm &comm, void *fifo, int contextId) {
     const CommState &state = static_cast<const CommState &>(comm);
     return DefaultNetContext{state.netUseGda ? state.gdaDeviceContext : fifo,
@@ -59,15 +60,15 @@ struct DefaultNetGdaPolicy {
   }
 
   template <typename Barrier>
-  FLAGCX_HOST_DEVICE_INLINE static void initBarrier(Barrier &barrier,
-                                                    DefaultNetContext ctx) {
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static void
+  initBarrier(Barrier &barrier, DefaultNetContext ctx) {
     BarrierState &state = static_cast<BarrierState &>(barrier);
     state.netUseGda = ctx.useGda;
     state.gdaDeviceContext = ctx.useGda ? ctx.handle : nullptr;
   }
 
   template <typename Barrier>
-  FLAGCX_HOST_DEVICE_INLINE static DefaultNetContext
+  FLAGCX_HOST_DEVICE_INLINE_FUNC static DefaultNetContext
   barrierContext(const Barrier &barrier, void *fifo, int contextId) {
     const BarrierState &state = static_cast<const BarrierState &>(barrier);
     return DefaultNetContext{state.netUseGda ? state.gdaDeviceContext : fifo,

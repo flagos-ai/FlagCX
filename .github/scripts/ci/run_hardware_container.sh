@@ -63,6 +63,30 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
   fi
 done
 
+if [[ "$platform" == ascend && "$workload" == torch-api ]]; then
+  for port_var in HCCL_HOST_SOCKET_PORT_RANGE HCCL_IF_BASE_PORT; do
+    if [[ -n "${!port_var:-}" ]]; then
+      docker_args+=(--env "$port_var")
+    fi
+  done
+fi
+
+if [[ "$workload" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+  if [[ "$platform" == ascend ]]; then
+    docker_args+=(--mount type=bind,src=/etc/resolv.conf,dst=/etc/resolv.conf,readonly)
+  elif [[ "$platform" == hygon ]]; then
+    if [[ -n "${FLAGCX_CI_SHCA_DEB:-}" ]]; then
+      [[ -f "$FLAGCX_CI_SHCA_DEB" ]] || { echo "Missing Hygon SDK package: $FLAGCX_CI_SHCA_DEB" >&2; exit 1; }
+      docker_args+=(--mount "type=bind,src=$FLAGCX_CI_SHCA_DEB,dst=/tmp/shca-tools.deb,readonly")
+    fi
+    # Match the userspace ABI to the runner's installed driver tools, when packaged.
+    shca_version=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' shca-tools 2>/dev/null) || shca_version=
+    if [[ "$shca_version" == ii* ]]; then
+      docker_args+=(--env "FLAGCX_CI_SHCA_VERSION=${shca_version##* }")
+    fi
+  fi
+fi
+
 # These controls affect the shared UniRunner sweep inside the managed container.
 if [[ "$workload" == perf-test-experimental ]]; then
   for sweep_var in FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES \
@@ -233,11 +257,16 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
   --env FLAGCX_CI_WORKLOAD_DEADLINE="$FLAGCX_CI_WORKLOAD_DEADLINE" \
   --env FLAGCX_CI_TEST_MAX_ATTEMPTS=1 \
   --env FLAGCX_CI_TORCH_COVERAGE="${FLAGCX_CI_TORCH_COVERAGE:-0}" \
+  --env FLAGCX_CI_TORCH_LIFECYCLE="${FLAGCX_CI_TORCH_LIFECYCLE:-0}" \
+  --env FLAGCX_TORCH_BACKEND="${FLAGCX_TORCH_BACKEND:-vendor}" \
   --env FLAGCX_CI_COVERAGE_REPORT="/ci-logs/coverage-${platform}-gpu-torch.json" \
   --env FLAGCX_CI_COVERAGE="${FLAGCX_CI_COVERAGE:-0}" \
   --env FLAGCX_CI_CPP_COVERAGE_REPORT="${FLAGCX_CI_CPP_COVERAGE_REPORT:-/ci-logs/cpp-coverage}" \
   --env GITHUB_STEP_SUMMARY="/ci-logs/$(basename "$summary_file")" \
   --env FLAGCX_CI_PLATFORM="$platform" \
+  --env FLAGCX_TORCH_RUNTIME \
+  --env FLAGCX_EXPECT_TORCH \
+  --env FLAGCX_EXPECT_PROVIDERS \
   --env FLAGCX_CI_IGNORE_TEST \
   --env FLAGCX_CI_WORKLOAD="$workload" \
   --env FLAGCX_CI_SUITE="$suite" \
@@ -247,6 +276,9 @@ FLAGCX_CI_TEST_TIMEOUT="$workload_timeout" FLAGCX_CI_TEST_LABEL="$platform conta
     set -euo pipefail
     mkdir -p "$HOME" /workspace
     cp -a /workspace-src/. /workspace/
+    if [[ "$FLAGCX_CI_WORKLOAD" == torch-api && -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+      source .github/scripts/ci/prepare_torch_runtime.sh
+    fi
     git config --global --add safe.directory /workspace
     git config --global --add safe.directory /workspace/third-party/googletest
     git config --global --add safe.directory /workspace/third-party/json

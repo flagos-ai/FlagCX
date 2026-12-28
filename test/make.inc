@@ -94,7 +94,12 @@ USE_DU             ?= 0
 USE_SHCA           ?= 0
 USE_IBUC           ?= 0
 USE_ACCL_BAREX     ?= 0
-USE_SHARED_P2P_ENGINE ?= 0
+USE_SHARED_P2P_ENGINE ?= 1
+ifneq ($(USE_SHARED_P2P_ENGINE),1)
+ifneq ($(USE_SHARED_P2P_ENGINE),0)
+$(error USE_SHARED_P2P_ENGINE must be 0 or 1)
+endif
+endif
 USE_AMD            ?= 0
 USE_ENFLAME        ?= 0
 USE_PPU            ?= 0
@@ -157,6 +162,14 @@ endif
 DEVICE_INCLUDE := $(addprefix -I,$(DEVICE_INCLUDE))
 CCL_INCLUDE    := -I$(CCL_INCLUDE)
 DEVICE_LINK    := -L$(DEVICE_LIB) -L$(DEVICE_HOME)/lib64/stubs $(DEVICE_LINK)
+
+# Keep host tests backend-aware even when they do not include a device SDK.
+TEST_DEFAULT_NO_NET_DEFINE :=
+ifeq ($(DEVICE_API_BACKEND),default)
+  ifneq ($(filter ASCEND KUNLUNXIN ENFLAME,$(DEVICE_API_PLATFORM)),)
+    TEST_DEFAULT_NO_NET_DEFINE := -DFLAGCX_TEST_DEFAULT_NO_NET
+  endif
+endif
 
 # Command-line definitions supplement the validated platform flags. Accept
 # redundant selections once, but reject conflicting -D and -U (also split).

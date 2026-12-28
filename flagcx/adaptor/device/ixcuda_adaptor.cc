@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdint>
 #include <dlfcn.h>
+#include <memory>
 #include <unistd.h>
 
 // Header availability is only a compile prerequisite. Resolve each driver
@@ -561,10 +562,16 @@ flagcxResult_t ixcudaAdaptorGdrMemFree(void *ptr, void *memHandle) {
 }
 
 flagcxResult_t ixcudaAdaptorStreamCreate(flagcxStream_t *stream) {
-  (*stream) = NULL;
-  flagcxCalloc(stream, 1);
-  DEVCHECK(cudaStreamCreateWithFlags((cudaStream_t *)(*stream),
-                                     cudaStreamNonBlocking));
+  if (stream == nullptr)
+    return flagcxInvalidArgument;
+  *stream = nullptr;
+  flagcxStream_t wrapper = nullptr;
+  const flagcxResult_t result = flagcxCalloc(&wrapper, 1);
+  if (result != flagcxSuccess)
+    return result;
+  std::unique_ptr<flagcxStream, decltype(&free)> pending(wrapper, &free);
+  DEVCHECK(cudaStreamCreateWithFlags(&pending->base, cudaStreamNonBlocking));
+  *stream = pending.release();
   return flagcxSuccess;
 }
 
@@ -762,12 +769,8 @@ ixcudaAdaptorLaunchKernel(void *func, unsigned int block_x,
   cudaStream_t cudaStream =
       (stream == NULL) ? (cudaStream_t)0 : ((flagcxStream_t)stream)->base;
 
-  // Deliberately not DEVCHECK: that macro collapses every vendor error into
-  // flagcxUnhandledDeviceError and would discard the real cause. The specific
-  // error is surfaced through the log instead.
-  // The sticky error state is intentionally left untouched so that
-  // getLastError() keeps reporting it later: kernel launch and error handling
-  // are separate capabilities and must stay orthogonal.
+  // Include launch dimensions in the diagnostic and leave the sticky
+  // error state available to getLastError().
   cudaError_t err = cudaLaunchKernel((const void *)func, grid, block, args,
                                      share_mem, cudaStream);
   if (err != cudaSuccess) {

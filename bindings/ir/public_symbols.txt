@@ -13,7 +13,9 @@ flagcxCoopThreadRankC
 flagcxCoopThreadRankExS
 flagcxCoopThreadRankS
 flagcxDataTypeSizeDevice
+flagcxDevBarrierArrive
 flagcxDevBarrierSync
+flagcxDevBarrierWait
 flagcxDevCommGetIntraRank
 flagcxDevCommGetIntraSize
 flagcxDevCommGetRank
@@ -21,8 +23,6 @@ flagcxDevCommGetSize
 flagcxDevFlush
 flagcxDevGet
 flagcxDevIncreaseSignalShadow
-flagcxDevIntraBarrierArrive
-flagcxDevIntraBarrierWait
 flagcxDevNetFlush
 flagcxDevNetFlushS
 flagcxDevNetGet

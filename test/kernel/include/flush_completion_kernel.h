@@ -2,7 +2,7 @@
 #include "flush_completion.h"
 #ifdef FLAGCX_TEST_PROXY_FLUSH
 using FlushWord = DeviceAPI::CompletionWord;
-static FLAGCX_DEVICE_INLINE_DECORATOR FlushWord
+static FLAGCX_DEVICE_INLINE_FUNC FlushWord
 flushSequence(const flagcxDevNet &net, int slot) {
   auto *fifo = static_cast<uint64_t *>(net.fifoBuffer);
   return DeviceAPI::Atomic::load(reinterpret_cast<FlushWord *>(fifo + slot),

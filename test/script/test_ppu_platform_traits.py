@@ -305,6 +305,7 @@ int main() {
       int rank = __builtin_popcountll(mask & ((uint64_t{1} << (tid % 32)) - 1));
       assert(copied.threadRank() == rank && assigned.threadRank() == group.threadRank());
       assert(copied.size() == __builtin_popcountll(mask));
+      assert(platformGroupMask(&copied,0) == mask);
       resetSync(); assigned.sync();
       assert(warpSyncCalls == 1 && lastWarpMask == mask);
       assert(blockSyncCalls == 0 && namedSyncCalls == 0);
@@ -321,6 +322,7 @@ int main() {
           threadIdx.x = tid;
           assert(copied.threadRank() == tid - first * 32 && copied.size() == tiles * 32);
           assert(assigned.threadRank() == group.threadRank() && assigned.size() == group.size());
+          assert(platformGroupMask(&assigned,0) == 0);
           resetSync(); assigned.sync();
           assert(namedSyncCalls == 1 && lastBarrierId == 1 + id && lastBarrierCount == tiles * 32);
           assert(blockSyncCalls == 0 && warpSyncCalls == 0);
@@ -561,12 +563,61 @@ int main() {
             native=True,
         )
 
+    def test_invalid_orders_never_enter_native_ref(self):
+        self.compile_source(r"""
+#include <initializer_list>
+int main() {
+  using A = P::Atomic;
+  uint64_t word = 17;
+  int rejected = 0;
+  hggc::last_scope = hggc::thread_scope_thread;
+  for (auto order : {flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcqRel,
+                     flagcxDeviceMemoryOrderWeak}) {
+    try { A::load(&word, order); } catch (InvalidCoop &) { ++rejected; }
+  }
+  for (auto order : {flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel,
+                     flagcxDeviceMemoryOrderWeak}) {
+    try { A::store(&word, uint64_t{0}, order); } catch (InvalidCoop &) { ++rejected; }
+  }
+  try { A::fetchAdd(&word, uint64_t{1}, flagcxDeviceMemoryOrderWeak); }
+  catch (InvalidCoop &) { ++rejected; }
+  assert(rejected == 7 && word == 17 && hggc::last_scope == hggc::thread_scope_thread);
+  hggc::weak_failures = 1;
+  hggc::concurrent_value = 42;
+  assert(A::fetchMax(&word, uint64_t{22}, flagcxDeviceMemoryOrderRelease) == 42);
+  assert(word == 42 && hggc::weak_failures == 0);
+}
+""", native=True)
+
     def test_sdk_probe_and_default_backend_compile_with_native_api_shims(self):
         # Compile all device test bodies and the actual PPU default backend;
         # launch syntax/runtime execution still require the real PPU SDK.
         source = (ROOT / "test/kernel/ppu/device_api_traits.cu").read_text()
         source = source.split("#define SDK_CHECK", 1)[0]
         self.compile_source(source + "\nint main() {}\n", native=True, run=False)
+
+    def test_two_sided_leader_reports_terminal_error(self):
+        # The shim executes only the leader. The threaded FIFO test checks
+        # result delivery to non-leaders and isolation between subgroups.
+        self.compile_source(r"""
+#define FLAGCX_DEVICE_COMPILE
+#include "device_api/comm_traits.h"
+int main() {
+  DeviceAPI::Comm c{};
+  uint64_t queue[flagcxFifoIdxData+3]={};
+  queue[flagcxFifoIdxTerminalStatus] = flagcxRemoteError;
+  queue[flagcxFifoIdxProducerState] = flagcxFifoProducerClosedMask<DeviceAPI::CompletionWord>();
+  c.contextCount=1;
+  c.fifoBuffers[0] = queue;
+  DeviceAPI::Net n(c,0);
+  threadIdx.x=32;
+  assert(n.term(P::CoopWarp{})==flagcxRemoteError);
+  assert(n.wait(P::CoopAny(P::CoopLanes(7)))==flagcxRemoteError);
+  assert(n.wait(P::CoopAny(P::CoopTileSpan(1,2,1)))==flagcxRemoteError);
+  threadIdx.x=0;
+  assert(n.wait(P::CoopBlock{})==flagcxRemoteError);
+}
+""", native=True)
 
     def test_system_bitwise_atomics_retry_after_competing_update(self):
         self.compile_source(r"""
@@ -601,16 +652,15 @@ int main() { checkRetry<uint32_t>(); checkRetry<uint64_t>(); }
     def test_traits_probe_is_built_by_ppu_ci(self):
         result = subprocess.run(
             ["make", "-n", "-B", "-C", str(ROOT / "test/kernel/ppu"),
-             "device_traits", "USE_PPU=1", "COMPILE_KERNEL=1"],
+             "device_api_traits_run", "USE_PPU=1", "COMPILE_KERNEL=1"],
             text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("device_api_traits.cu", result.stdout)
         self.assertIn("-DUSE_PPU_ADAPTOR", result.stdout)
         self.assertIn("/bin/test_device_api_traits", result.stdout)
-        script = (ROOT / ".github/scripts/set_env/ppu.sh").read_text()
-        self.assertIn('"$PROJECT_ROOT/test/kernel/ppu"', script)
-        self.assertIn('device_traits "${args[@]}"', script)
+        for case in ("--atomic", "TEST_WIDTH", "--reject-broadcast trap", "for op in broadcast reduce"):
+            self.assertIn(case, result.stdout)
 
 
 class PpuKernelBuildRegressionTest(unittest.TestCase):
@@ -658,8 +708,12 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
             "test/kernel/include/flush_completion.h",
             "test/kernel/include/flush_completion_kernel.h",
             "flagcx/include/flagcx_kernel_core.h",
+            "flagcx/core/include/global_comm.h",
+            "flagcx/core/include/dev_comm_state.h",
+            "flagcx/adaptor/include/device_api/flagcx_device_internal.h",
             "test/kernel/include/device_barrier_probe.h",
             "test/kernel/include/device_coop_test.h",
+            "test/kernel/include/device_atomic_probe.h",
             "test/kernel/include/device_launch_status.h",
             "test/kernel/include/device_ir_barrier.cuh",
             "test/fixtures/device_api_test_session.hpp",

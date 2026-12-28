@@ -63,6 +63,7 @@ case "$workload" in
     exit "$perf_status"
     ;;
   torch-api)
+    export PYTHON_BIN=${PYTHON_BIN:-python3}
     # Keep Torch, XRE and FlagCX on the same physical four-XPU group. The
     # platform setup owns the default group and allows the runner to override
     # it without hard-coding a potentially unhealthy device.
@@ -82,7 +83,7 @@ case "$workload" in
     export CPATH="$cuda_include${CPATH:+:$CPATH}"
     export LIBRARY_PATH="/usr/local/xcudart/lib:$DEVICE_HOME/so:$DEVICE_HOME/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
     export HOST_CXXFLAGS="${HOST_CXXFLAGS:+$HOST_CXXFLAGS }-include cstddef"
-    flagcx_ci_run preflight python3 - <<'PY'
+    flagcx_ci_run preflight "$PYTHON_BIN" - <<'PY'
 import torch
 
 print("torch", torch.__version__, "devices", torch.cuda.device_count())
@@ -90,11 +91,11 @@ assert torch.cuda.is_available(), "KunlunXin Torch runtime reports no available 
 assert torch.cuda.device_count() >= 4, "Torch API tests require four visible KunlunXin devices"
 PY
 
-    flagcx_ci_run torch-build python3 -m pip install 'setuptools_scm>=8'
+    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
     (
       cd "$project_root"
       export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-      flagcx_ci_run torch-build python3 setup.py build_ext --inplace
+      flagcx_ci_run torch-build "$PYTHON_BIN" setup.py build_ext --inplace
     )
 
     export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"

@@ -103,6 +103,47 @@ echo "$*" > "$out"
             self.assertEqual(build("default", sdk="sdk2", soc="Ascend910B"), objects)
             self.assertEqual(build("default", sdk="sdk2", soc="Ascend910B"), [])
 
+    def test_traits_build_is_standalone_and_tracks_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = self.script(root / "compiler", r"""
+echo "$*" >> "$BUILD_LOG"
+while [[ "$1" != -o ]]; do shift; done
+case "$2" in
+  *.o) touch "$2" ;;
+  *) printf '%s\n' '#!/bin/sh' 'exit "${PROBE_STATUS:-0}"' > "$2"
+     chmod +x "$2" ;;
+esac
+""")
+            log = root / "commands"
+
+            def make(goal, *, backend="shmem", soc="Ascend910_9382", status=0):
+                log.write_text("")
+                result = subprocess.run(
+                    ["make", goal, "USE_ASCEND=1", "COMPILE_KERNEL=1",
+                     f"DEVICE_COMPILER={compiler}", f"CXX={compiler}",
+                     f"BUILDDIR={root}", f"DEVICE_HOME={root / 'sdk'}",
+                     f"DEVICE_API_BACKEND={backend}", f"ASCEND_SOC={soc}"],
+                    cwd=ROOT / "test/kernel/ascend", capture_output=True, text=True,
+                    env={**os.environ, "MAKEFLAGS": "", "BASH_ENV": "",
+                         "BUILD_LOG": str(log), "PROBE_STATUS": str(status)}, timeout=20)
+                should_fail = backend != "shmem" or (goal == "device_api_traits_run" and status)
+                self.assertEqual(result.returncode, 2 if should_fail else 0, result.stdout + result.stderr)
+                if backend != "shmem":
+                    self.assertIn("require DEVICE_API_BACKEND=shmem", result.stderr)
+                return log.read_text().splitlines()
+
+            compile_cmd, link = make("device_api_traits_build", status=7)
+            self.assertIn("device_api_traits.asc", compile_cmd.split())
+            self.assertIn("-DFLAGCX_COMM_TRAITS_SHMEM", compile_cmd)
+            self.assertIn("-lascendcl", link.split())
+            self.assertIn("-lshmem", link.split())
+            self.assertEqual(make("device_api_traits_run"), [])
+            self.assertEqual(make("device_api_traits_run", status=7), [])
+            changed, _ = make("device_api_traits_run", soc="Ascend910B")
+            self.assertIn("--npu-soc=Ascend910B", changed)
+            self.assertEqual(make("device_api_traits_build", backend="default"), [])
+
     def ascend_environment(self, tmp, *, shmem):
         scripts = tmp / "scripts"
         (scripts / "set_env").mkdir(parents=True)
@@ -128,7 +169,7 @@ echo "$*" > "$out"
     def test_device_api_suites_enable_detected_shmem(self):
         with tempfile.TemporaryDirectory() as tmp:
             platform, env = self.ascend_environment(Path(tmp), shmem=True)
-            for suite in ("device_api", "device_api_unified_ir"):
+            for suite in ("device_api", "device_api_unified_ir", "device_api_traits"):
                 with self.subTest(suite=suite):
                     result = subprocess.run(
                         ["bash", "-eu", "-c", '''
@@ -266,12 +307,17 @@ flagcx_ci_configure_suite "$SUITE"
                 with tempfile.TemporaryDirectory() as tmp:
                     platform, env = self.ascend_environment(Path(tmp), shmem=detected)
                     env["FLAGCX_CI_ASCEND_SHMEM"] = enabled
-                    for suite in ("device_api", "device_api_unified_ir"):
+                    for suite in ("device_api", "device_api_unified_ir", "device_api_traits",
+                                  "device-library-build"):
                         result = subprocess.run(
                             ["bash", "-eu", "-c", '''
 source "$1"
 rc=0
-flagcx_ci_configure_suite "$2" || rc=$?
+if [[ "$2" == device-library-build ]]; then
+  flagcx_ci_configure_device_library_build || rc=$?
+else
+  flagcx_ci_configure_suite "$2" || rc=$?
+fi
 printf 'rc:%s\\n' "$rc"
 printf 'project:%s\\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}"
 printf 'tests:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
@@ -627,7 +673,7 @@ flagcx_ci_validate_rdma() { return 0; }
                                  "FLAGCX_CI_ASCEND_SHMEM_READY")}
             base.update(BASH_ENV="", DEVICE_HOME=str(tmp), CCL_HOME=str(tmp))
             missing = {**base, "PATH": f"{missing_bin}:{os.environ['PATH']}"}
-            for suite in ("device_api", "device_api_unified_ir"):
+            for suite in ("device_api", "device_api_unified_ir", "device_api_traits"):
                 with self.subTest(suite=suite, case="missing"):
                     result = self.run_configure_suite(env_script, suite, missing)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -641,7 +687,7 @@ flagcx_ci_validate_rdma() { return 0; }
                     self.assertIn("requires cann-shmem", result.stderr)
                     self.assertNotIn("DEVICE_API_BACKEND=shmem", result.stdout)
             found = {**base, "PATH": f"{found_bin}:{os.environ['PATH']}"}
-            for suite in ("device_api", "device_api_unified_ir"):
+            for suite in ("device_api", "device_api_unified_ir", "device_api_traits"):
                 with self.subTest(suite=suite, case="found"):
                     result = self.run_configure_suite(env_script, suite, found)
                     self.assertEqual(result.returncode, 0, result.stderr)

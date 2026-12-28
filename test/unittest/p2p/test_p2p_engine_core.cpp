@@ -442,3 +442,28 @@ TEST(P2pEngineCoreTest, InvalidProgressOutputHasNoSubmissionSideEffects) {
   EXPECT_EQ(status.inFlight, 0u);
   EXPECT_FALSE(status.done);
 }
+
+TEST(P2pEngineCoreTest, WorkerExitStopsPostingAndRetainsInflightCredits) {
+  MockBackend mock;
+  auto backend = makeBackend(&mock);
+  auto ops = makeOps(3);
+  flagcxP2pTransfer transfer;
+  ASSERT_EQ(flagcxP2pTransferInit(&transfer, &backend, ops.data(), ops.size(),
+                                  1, 1, 1, 0),
+            flagcxSuccess);
+  flagcxP2pTransferStatus status{};
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  ASSERT_EQ(status.submitted, 1u);
+  flagcxP2pTransferStopPosting(&transfer);
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  EXPECT_FALSE(status.done);
+  EXPECT_EQ(status.completed, 2u);
+  EXPECT_EQ(status.inFlight, 1u);
+  markDone(&mock, 0);
+  ASSERT_EQ(flagcxP2pTransferProgress(&transfer, &status), flagcxSuccess);
+  EXPECT_TRUE(status.done);
+  EXPECT_EQ(status.result, flagcxInternalError);
+  EXPECT_EQ(status.inFlight, 0u);
+  EXPECT_EQ(mock.postCalls, 1);
+  EXPECT_EQ(flagcxP2pTransferReset(&transfer), flagcxSuccess);
+}

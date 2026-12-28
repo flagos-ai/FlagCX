@@ -110,7 +110,7 @@ struct ProxyProvider {
 };
 using DefaultNetContext = int;
 using PlatformTag = int;
-#define FLAGCX_DEVICE_INLINE_DECORATOR
+#define FLAGCX_DEVICE_INLINE_FUNC
 #define FLAGCX_DEVICE_TRAP() std::abort()
 struct Gda {
   struct State {
@@ -167,6 +167,7 @@ struct DeviceAPI {
   };
 };
 struct flagcxDevNet : DeviceAPI::Net {
+  bool isDataTransportReady() const { return !notReady; }
   template <class Coop>
 #include "wrapper.inc"
 };

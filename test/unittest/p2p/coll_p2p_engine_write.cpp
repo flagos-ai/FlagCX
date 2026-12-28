@@ -367,6 +367,15 @@ int main(int argc, char **argv) {
   MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
+#ifdef USE_SHARED_P2P_ENGINE
+  // All write results were consumed above. Neither scope has pending work.
+  if (conn)
+    require(flagcxP2pEngineConnDrain(conn) == flagcxSuccess, rank,
+            "connection drain failed after completed writes");
+  require(flagcxP2pEngineDrain(engine) == flagcxSuccess, rank,
+          "engine drain failed after completed writes");
+
+#endif
   if (rank == 0)
     std::puts(runInteriorIpc
                   ? "P2P Engine WRITE correctness: single, vector and "

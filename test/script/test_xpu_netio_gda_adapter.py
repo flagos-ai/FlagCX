@@ -24,7 +24,7 @@ HARNESS = r"""
 #include <type_traits>
 #include <vector>
 
-#define FLAGCX_DEVICE_INLINE_DECORATOR
+#define FLAGCX_DEVICE_INLINE_FUNC
 #define __device__
 #define FLAGCX_DEVICE_TRAP() assert(false)
 enum { flagcxDeviceMemoryOrderAcquire, flagcxDeviceMemoryOrderAcqRel };
@@ -96,8 +96,16 @@ struct flagcxDevNet_SignalInc { int signal; };
 struct flagcxDevNet_SignalAdd { int signal; uint64_t value; };
 struct UnsupportedAction {};
 struct Team { int nRanks = 2, rank = 0, stride = 1; };
-struct Window { void *netDeviceHandle = nullptr; };
+// ACTUAL_RANGE
+struct Window {
+  void *netDeviceHandle = nullptr;
+  size_t limit = SIZE_MAX;
+  bool validRange(size_t off, size_t bytes, int) const {
+    return off <= limit && bytes <= limit - off;
+  }
+};
 struct Net {
+  struct { int intraRank = 0, intraSize = 1; } _dc;
   int rank = 0;
   int teamRankToWorld(Team team, int peer) const {
     return rank + (peer - team.rank) * team.stride;
@@ -334,7 +342,12 @@ using flagcxDevSignal_t = int;
 using flagcxDevCounter_t = int;
 struct flagcxDevNet_CounterInc { int counter; };
 using flagcxTeamKind_t = int;
-struct flagcxDevComm {};
+bool flagcxValidTeamKind(int kind) { return kind == 0; }
+struct flagcxDevComm {
+  struct { bool isOneSidedTransportReady() const { return true; } } _commBase;
+};
+namespace DeviceAPI { using Platform = TestApi; using Window = ::Window; }
+template<class> using DefaultNetProvider = Adapter;
 Team flagcxMakeTeamFromKind(const flagcxDevComm &, int) { return {}; }
 using flagcxTeam = Team;
 using flagcxDevMem = Window;
@@ -344,6 +357,8 @@ Any flagcxMakeCoopFromKind(flagcxCoopKind_t) { return {}; }
 struct flagcxDevNet {
   Fixture &f;
   DefaultNetContext context() const { return f.ctx; }
+  bool usesGda() const { return f.ctx.useGda; }
+  bool isValid() const { return f.ctx.handle != nullptr; }
   template<class RA, class LA, class Coop>
   void put(Team team, int peer, Window dst, size_t d, Window src, size_t s,
            size_t n, RA ra, LA la, Coop coop) const {
@@ -357,11 +372,13 @@ struct flagcxDevNet {
   }
 };
 #define FLAGCX_USE_XPU_NETIO
+#define __CUDACC__
 #define FLAGCX_IR_EXTERN_C
 #define FLAGCX_IR_GLOBAL_PTR
 #undef FLAGCX_DEVICE_TRAP
 struct InvalidKind {};
 #define FLAGCX_DEVICE_TRAP() throw InvalidKind{}
+void flagcxRejectDeviceOperation() { FLAGCX_DEVICE_TRAP(); }
 // ACTUAL_IR_PUT
 void irPut() {
   flagcxDevComm comm;
@@ -390,7 +407,8 @@ void irPut() {
         }
         continue;
       }
-      put();
+      f.run(kind == FLAGCX_COOP_THREAD ? 1 : kind == FLAGCX_COOP_WARP ? 32 : 64,
+            [&](unsigned) { put(); });
       if (kind != FLAGCX_COOP_THREAD) {
         assert(f.error == XPU_NETIO_UNSUPPORTED && !queues[1].posted);
       } else if (action >= 3) {
@@ -450,13 +468,14 @@ void invalid() {
   }
 }
 template<class Coop> void batchCases(unsigned n) {
-  for (int test = 0; test < 11; ++test) {
+  for (int test = 0; test < 13; ++test) {
     Fixture f;
     if (test == 9) { f.abort = 1; f.state.abortFlag = &f.abort; }
     if (test == 10) f.error = XPU_NETIO_PROVIDER_ERROR;
     f.run(n, [&](unsigned i) {
       Window src = f.win, dst = f.win;
       auto badWindow = f.window;
+      Region targets[] = {f.regions[0], f.regions[1]};
       int peer = 1, signal = 0;
       size_t offset = i * 16, bytes = 16;
       if (i + 1 == n) {
@@ -468,6 +487,12 @@ template<class Coop> void batchCases(unsigned n) {
         if (test == 6) offset = SIZE_MAX;
         if (test == 7) bytes = 129; // Rejected by the SDK, after the adapter vote.
         if (test == 8) peer = -1;
+        if (test == 11) src.limit = offset;
+        if (test == 12) {
+          targets[1].length = offset;
+          badWindow.remote = targets;
+          dst.netDeviceHandle = &badWindow;
+        }
       }
       Adapter::put(f.ctx, f.net, f.team, peer, dst, offset, src, offset,
                    bytes, flagcxDevNet_SignalInc{signal}, flagcxDevNet_None{},
@@ -483,6 +508,54 @@ template<class Coop> void batchCases(unsigned n) {
   }
 }
 void batch() { batchCases<CoopBlock>(17); batchCases<CoopWarp>(32); batchCases<CoopWarp>(16); }
+// Run the Unified IR vote and the actual inline posting code. Route and
+// descriptor selection are fixed to NET so only per-lane bounds vary.
+template<class Coop>
+void unifiedValues(unsigned n, flagcxCoopKind_t coopKind) {
+  for (int test = 0; test < 5; ++test) {
+    Fixture f;
+    f.win.limit = f.window.bytes = f.window.local.length = 32;
+    f.regions[1].length = 128;
+    flagcxDevComm comm{};
+    flagcxDevNet candidate{f};
+    f.run(n, [&](unsigned i) {
+      const size_t dstOffset = test == 1 && i == n-1 ? 121 :
+                               test == 2 && i == 0 ? 121 :
+                               test == 3 && i == n-1 ? SIZE_MAX : 120;
+      auto dst = f.win;
+      if (test == 4 && i == n-1) dst.netDeviceHandle = nullptr;
+      if (!flagcxValidateGdaIrWrite<true>(comm, candidate, coopKind, true,
+                                          false, &dst, 1, dstOffset))
+        return;
+      Adapter::putValue(f.ctx, f.net, f.team, 1, f.win, dstOffset, uint64_t{42},
+                        flagcxDevNet_SignalInc{0}, Coop{}, flagcxDevNet_None{}, 0, 0);
+    });
+    if (test == 0)
+      assert(!f.error && queues[1].inlines == 1 && queues[1].signals == 1);
+    else
+      assert(f.error == XPU_NETIO_INVALID_ARGUMENT && !queues[1].posted);
+  }
+}
+void unifiedPreflight() {
+  unifiedValues<CoopWarp>(32, FLAGCX_COOP_WARP);
+  unifiedValues<CoopBlock>(64, FLAGCX_COOP_BLOCK);
+  for (unsigned n : {1u, 17u, 32u, 64u}) {
+    for (int test = 0; test < 4; ++test) {
+      Fixture f;
+      f.run(n, [&](unsigned i) {
+        bool valid = test < 2 || i + 1 != n;
+        bool direct = test == 0 || test == 2;
+        if (Adapter::validateIrWrite(f.ctx, valid, direct, test == 2,
+                                     n == 17 || n == 32, n == 64))
+          ++queues[1].posted;
+      });
+      bool supported = n == 1 || test == 0 || test == 2;
+      assert(f.error == (!supported ? XPU_NETIO_UNSUPPORTED :
+                        test >= 2 ? XPU_NETIO_INVALID_ARGUMENT : XPU_NETIO_SUCCESS));
+      assert(queues[1].posted == (supported && test < 2 ? n : 0));
+    }
+  }
+}
 template<class Coop> void executionScope() {
   Fixture f;
   f.run(32, [&](unsigned i) {
@@ -515,6 +588,37 @@ void selfFlush() {
     assert(queues[rank].signals == 3 && waits == 0);
     f.run(32, [&](unsigned) { Adapter::flush(f.ctx, f.net, CoopBlock{}, 0); });
     assert(!f.error && queues[rank].completed == 5 && waits == 2);
+  }
+}
+void sameNode() {
+  for (int test = 0; test < 7; ++test) {
+    Fixture f;
+    f.net._dc.intraSize = 2;
+    f.win.limit = f.window.bytes = f.window.local.length = test == 2 ? 128 : 32;
+    f.regions[1].length = test == 2 ? 32 : 128;
+    f.run(17, [&](unsigned i) {
+      if (test == 0 || test == 2 || test == 3) {
+        size_t dst = test == 2 ? (i == 16 ? 24 : 0) : 64;
+        f.put(f.win, f.win, 1, dst, test == 3 && i == 16 ? 24 : 0);
+      } else if (test == 6) {
+        // Only four bytes remain. GDA supports this width, unlike Proxy.
+        Adapter::putValue(f.ctx, f.net, f.team, 1, f.win, 124, uint32_t{42},
+                          flagcxDevNet_SignalInc{0}, CoopBlock{},
+                          flagcxDevNet_None{}, 0, 0);
+      } else {
+        size_t off = test == 1 ? 64 : test == 4 ? 120 : 121;
+        Adapter::putValue(f.ctx, f.net, f.team, 1, f.win, off, uint64_t{42},
+                          flagcxDevNet_SignalInc{0}, CoopBlock{},
+                          flagcxDevNet_None{}, 0, 0);
+      }
+    });
+    if (test == 0) {
+      assert(!f.error && queues[1].writes == 17 && queues[1].signals == 17);
+    } else if (test == 1 || test == 4 || test == 6) {
+      assert(!f.error && queues[1].inlines == 1 && queues[1].signals == 1);
+    } else {
+      assert(f.error == XPU_NETIO_INVALID_ARGUMENT && !queues[1].posted);
+    }
   }
 }
 void errors() {
@@ -575,8 +679,10 @@ int main(int argc, char **argv) {
   else if (!std::strcmp(argv[1], "same-address")) sameAddress();
   else if (!std::strcmp(argv[1], "invalid")) invalid();
   else if (!std::strcmp(argv[1], "batch")) batch();
+  else if (!std::strcmp(argv[1], "unified")) unifiedPreflight();
   else if (!std::strcmp(argv[1], "scopes")) executionScopes();
   else if (!std::strcmp(argv[1], "self-flush")) selfFlush();
+  else if (!std::strcmp(argv[1], "same-node")) sameNode();
   else if (!std::strcmp(argv[1], "errors")) errors();
   else if (!std::strcmp(argv[1], "abort-wait")) stalledFlush(true);
   else if (!std::strcmp(argv[1], "timeout-wait")) stalledFlush(false);
@@ -596,19 +702,29 @@ class GdaAdapterRegression(unittest.TestCase):
                   "nvidia_xpu_netio_gda.h").read_text()
         methods = header[header.index("  // Sharing describes all callers"):
                          header.index("  template <typename Coop, typename Desc>\n"
-                                      "  FLAGCX_DEVICE_INLINE_DECORATOR static void\n"
+                                      "  FLAGCX_DEVICE_INLINE_FUNC static void\n"
                                       "  signal(")]
+        start = header.index("  // bindDevMem accepts")
+        methods += header[start:header.index("#if defined(__CUDACC__)", start)]
+        ir_check = header.index("  FLAGCX_DEVICE_INLINE_FUNC static bool\n  validIrValueDestination")
+        methods += header[ir_check:header.index("#endif", ir_check)]
         source = directory / "adapter.cpp"
         scalar = (ROOT / "bindings/ir/flagcx_device_scalar_ir_impl.h").read_text()
-        start = scalar.index("static FLAGCX_DEVICE_INLINE_DECORATOR void flagcxRejectPut")
+        start = scalar.index("// A non-Ex transfer has no mask")
         put = scalar[start:scalar.rindex("/* ===", start, scalar.index("Category 13:"))]
-        source.write_text(HARNESS.replace("// ACTUAL_ADAPTER_METHODS", methods)
+        common = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
+        start = common.index("flagcxValidRange(")
+        bounds = "bool " + common[start:common.index("\n}", start) + 2]
+        source.write_text(HARNESS.replace("// ACTUAL_RANGE", bounds)
+                          .replace("// ACTUAL_ADAPTER_METHODS", methods)
                           .replace("// ACTUAL_IR_PUT", put))
         cls.binary = directory / "adapter"
-        subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                        "-fsanitize=address,undefined", "-pthread", str(source),
-                        "-o", str(cls.binary)], check=True, capture_output=True,
-                       text=True)
+        result = subprocess.run(
+            [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-pthread", str(source),
+             "-o", str(cls.binary)], capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(result.stderr)
 
     def run_case(self, name):
         result = subprocess.run([str(self.binary), name], capture_output=True,
@@ -630,11 +746,17 @@ class GdaAdapterRegression(unittest.TestCase):
     def test_independent_batch_and_invalid_lane_participation(self):
         self.run_case("batch")
 
+    def test_unified_group_preflight(self):
+        self.run_case("unified")
+
     def test_thread_and_warp_put_scopes(self):
         self.run_case("scopes")
 
     def test_self_put_inline_and_signal_are_drained(self):
         self.run_case("self-flush")
+
+    def test_same_node_gda_uses_target_registration(self):
+        self.run_case("same-node")
 
     def test_post_and_completion_errors(self):
         self.run_case("errors")

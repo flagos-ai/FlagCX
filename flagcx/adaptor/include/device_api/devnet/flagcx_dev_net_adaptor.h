@@ -39,8 +39,10 @@ struct flagcxDevNetAdaptor {
 // Supplied by the single DevNet implementation selected at build time.
 extern const flagcxDevNetAdaptor devNetAdaptor;
 
-// Agree whether every rank can attempt the build-selected GDA candidate.
-flagcxResult_t flagcxDevNetConfigure(flagcxComm_t comm, bool wantsNet,
+// Agree on the shared signal layout and GDA eligibility before allocating.
+flagcxResult_t flagcxDevNetConfigure(flagcxComm_t comm,
+                                     const flagcxDevCommRequirements &reqs,
+                                     int contextCount, bool wantsNet,
                                      bool forceOneSidedNet, bool *attemptGda);
 
 // Select GDA only on collective success; a clean unavailable candidate uses

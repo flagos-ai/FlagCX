@@ -169,6 +169,9 @@ struct flagcxCCLAdaptor *cclAdaptors[NCCLADAPTORS] = {&mpiAdaptor,
 struct flagcxDeviceAdaptor *deviceAdaptor = &ppuAdaptor;
 #endif
 
+// The active adaptor may later be replaced by a plugin.
+struct flagcxDeviceAdaptor *const flagcxBuiltinDeviceAdaptor = deviceAdaptor;
+
 // External adaptor declarations
 extern struct flagcxNetAdaptor flagcxNetSocket;
 extern struct flagcxNetAdaptor flagcxNetIb;

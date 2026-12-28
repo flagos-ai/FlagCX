@@ -6,6 +6,22 @@ and PR labels; push and scheduled runs select all enabled platforms. Unit,
 performance, and Torch API jobs run for the selected platforms alongside
 common checks. See `configs/platforms.yml` for the active registry.
 
+The P2P suite runs the shared v5 engine in the default build. Platforms with
+`FLAGCX_CI_TEST_BOTH_P2P_ENGINES=1` also build the v3 library and tests in
+separate `build-p2p-legacy` directories with `USE_SHARED_P2P_ENGINE=0`.
+The `p2p-legacy-unit` exclusion applies only to the v3 unit tests.
+The regular P2P suite runs `perf_p2p_engine` with two
+MPI ranks for shared WRITE, shared READ and legacy WRITE (4 KiB to 64 MiB).
+CUDA uses `make p2p-host-compare` for both timed libraries with the same
+host `-O2` flags. The unit builds stay unchanged. Set
+`FLAGCX_CI_P2P_HOST_COMPARE=0` to reproduce timings with the unit libraries.
+Compare runs with matching build flags. Check the compiler line and the
+benchmark's loaded library path in the logs.
+KunlunXin skips `p2p-engine-perf` until P800 device memory registration
+is validated. Both engine unit tests remain enabled.
+Look for `p2p <engine>-engine perf <op>` in the suite log. Coverage builds
+omit timing runs. Enflame reports a skip when no RDMA HCA is active.
+
 Platform-specific test exclusions are defined under `ignore_test` in each
 platform's `configs/*.yml` file. The same configuration drives test filtering
 and the plan Summary, where exclusions remain visible as skipped coverage.
@@ -124,6 +140,19 @@ The common runner rejects conflicting platform arguments and overrides an
 inherited `COMPILE_KERNEL=1`. CUDA, Iluvatar, and MetaX retain
 `DEVICE_API_BACKEND=default`. Existing device suites continue to use
 `COMPILE_KERNEL=1` with their platform backend settings.
+
+CUDA, PPU, Ascend, Hygon, MThreads, MetaX and Iluvatar run `device_api_traits`
+as standalone hardware jobs with `DEVICE_API_BACKEND=default COMPILE_KERNEL=1`. The common runner builds
+`device_api_traits_build` in the platform kernel directory. CUDA runs
+`device_api_traits_gpu_ci` including PTX JIT and rejection tests. The other platforms
+run `device_api_traits_run` without MPI. The PPU job runs the full
+HGGC traits, tile, atomic and rejection checks. The stream compatibility
+check stays in `device_api`. Ascend runs a single-device AICore GM read/write
+probe with guard checks and has no cann-shmem dependency in this suite.
+The six SIMT jobs check atomic return values, contention, CAS failure and
+publication on a single device. Iluvatar runs 32-bit RMW only. The remaining
+five jobs run both 32-bit and 64-bit RMW. These probes do not establish
+peer or CPU/GPU atomic interoperability.
 
 Ascend's ordinary `device_api` suite first compiles the default-backend library
 with `USE_ASCEND=1 DEVICE_API_BACKEND=default COMPILE_KERNEL=1` in a fresh output directory.

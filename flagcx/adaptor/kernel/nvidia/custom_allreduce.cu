@@ -55,7 +55,7 @@ struct packed_t {
 
 // Pack elements into storage type
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::storage_t
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::storage_t
 pack(const T* data) {
   using P = packed_t<T, ByteSize>;
   if constexpr (ByteSize == 4) {
@@ -89,7 +89,7 @@ pack(const T* data) {
 
 // Unpack storage type into elements
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 unpack(typename packed_t<T, ByteSize>::storage_t v, T* data) {
   using P = packed_t<T, ByteSize>;
   if constexpr (ByteSize == 4) {
@@ -120,13 +120,13 @@ unpack(typename packed_t<T, ByteSize>::storage_t v, T* data) {
 
 // Convenience overloads for array_t
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::storage_t
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::storage_t
 pack(const typename packed_t<T, ByteSize>::array_type& arr) {
   return pack<T, ByteSize>(arr.data);
 }
 
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 unpack(typename packed_t<T, ByteSize>::storage_t v) {
   typename packed_t<T, ByteSize>::array_type ret;
   unpack<T, ByteSize>(v, ret.data);
@@ -141,7 +141,7 @@ constexpr int defaultByteSize() {
 
 // Elements per pack for given ByteSize
 template <typename T, int ByteSize = defaultByteSize<T>()>
-FLAGCX_DEVICE_INLINE_DECORATOR constexpr size_t elemsPerPack() {
+FLAGCX_DEVICE_INLINE_FUNC constexpr size_t elemsPerPack() {
   return packed_t<T, ByteSize>::num_elems;
 }
 
@@ -155,7 +155,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR constexpr size_t elemsPerPack() {
 
 // Sum reduction
 template <typename T, int ByteSize = (sizeof(T) <= 4 ? 4 : 8)>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 multimem_sum(T* addr) {
   using P = packed_t<T, ByteSize>;
   typename P::array_type ret;
@@ -195,7 +195,7 @@ multimem_sum(T* addr) {
 
 // Min reduction (only supported for 16-bit types)
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 multimem_min(T* addr) {
   static_assert(std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value,
                 "multimem min only supports half and bfloat16");
@@ -225,7 +225,7 @@ multimem_min(T* addr) {
 
 // Max reduction (only supported for 16-bit types)
 template <typename T, int ByteSize = 4>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 multimem_max(T* addr) {
   static_assert(std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value,
                 "multimem max only supports half and bfloat16");
@@ -255,7 +255,7 @@ multimem_max(T* addr) {
 
 // Generic multimem reduce dispatcher
 template <typename T, int ByteSize = (sizeof(T) <= 4 ? 4 : 8)>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 multimem_reduce(T* addr, flagcxRedOp_t op) {
   if constexpr (std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value) {
     switch (op) {
@@ -275,7 +275,7 @@ multimem_reduce(T* addr, flagcxRedOp_t op) {
 
 // Multimem store: broadcasts value to all GPUs
 template <typename T, int ByteSize = (sizeof(T) <= 4 ? 4 : 8)>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 multimem_st(T* addr, typename packed_t<T, ByteSize>::array_type val) {
 #if __CUDA_ARCH__ >= 900
   using P = packed_t<T, ByteSize>;
@@ -311,7 +311,7 @@ multimem_st(T* addr, typename packed_t<T, ByteSize>::array_type val) {
 
 // Store to local memory using alias-safe vectorized store
 template <typename T, int ByteSize = defaultByteSize<T>()>
-FLAGCX_DEVICE_INLINE_DECORATOR void
+FLAGCX_DEVICE_INLINE_FUNC void
 lsa_st(T* addr, typename packed_t<T, ByteSize>::array_type val) {
   constexpr int N = packed_t<T, ByteSize>::num_elems;
   if constexpr (N == 1) {
@@ -325,7 +325,7 @@ lsa_st(T* addr, typename packed_t<T, ByteSize>::array_type val) {
 
 // Element-wise reduce operation
 template <typename T>
-FLAGCX_DEVICE_INLINE_DECORATOR T reduceOp(T a, T b, flagcxRedOp_t op) {
+FLAGCX_DEVICE_INLINE_FUNC T reduceOp(T a, T b, flagcxRedOp_t op) {
   switch (op) {
     case flagcxSum: return a + b;
     case flagcxMin: return a < b ? a : b;
@@ -336,7 +336,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR T reduceOp(T a, T b, flagcxRedOp_t op) {
 
 // LSA reduce: load from each peer via intra pointers, reduce in registers
 template <typename T, int ByteSize = defaultByteSize<T>()>
-FLAGCX_DEVICE_INLINE_DECORATOR typename packed_t<T, ByteSize>::array_type
+FLAGCX_DEVICE_INLINE_FUNC typename packed_t<T, ByteSize>::array_type
 lsa_reduce(const flagcxDevMem &mem, size_t byteOffset, int nRanks, flagcxRedOp_t op) {
   using P = packed_t<T, ByteSize>;
   using arr_t = typename P::array_type;

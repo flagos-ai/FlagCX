@@ -17,6 +17,8 @@ IR_COMMON_HEADERS := \
 	flagcx_device_enums.h \
 	comm_traits.h \
 	platform_traits.h \
+	atomic_traits.h \
+	atomic_ops.h \
 	default_comm_traits.h \
 	default_completion.h \
 	fifo_producer_gate.h \

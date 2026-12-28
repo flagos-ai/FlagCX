@@ -16,8 +16,16 @@ struct flagcxP2pNetBackendContext {
   void *sendComm = NULL;
   std::mutex *progressMutex = NULL;
   int write = 0;
+  // A provider may expose pending errors only to the shared engine.
+  flagcxResult_t (*testRequest)(void *request, int *done, int *sizes) = NULL;
+  // Once an IB test consumes a request, retry only the communicator fence.
+  flagcxResult_t fenceError = flagcxSuccess;
   flagcxResult_t (*quiesce)(void *sendComm) = NULL;
 };
+
+// For a bounded repoll batch only. The caller holds the context's
+// progressMutex across every invocation.
+flagcxResult_t flagcxP2pNetTestLocked(void *opaque, void *request, int *done);
 
 flagcxResult_t
 flagcxP2pNetBackendInit(struct flagcxP2pNetBackendContext *context,

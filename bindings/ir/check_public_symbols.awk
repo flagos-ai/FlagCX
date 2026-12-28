@@ -3,12 +3,12 @@
 BEGIN {
     as1 = (platform == "iluvatar" || platform == "kunlunxin")
     comm = as1 ? "ptr addrspace(1)" : "ptr"
-    # The two extern "C" device declarations use the default convention.
+    # The three extern "C" device declarations use the default convention.
     # Derive any target exception from consumer IR, never the cached image.
     expected_cc = "ccc"
     # Function addresses are independent of the comm pointer's address space.
     expected_function_as = 0
-    # Clang's NVPTX consumer declares all five i32 arguments without extension.
+    # Clang's NVPTX consumer declares all six i32 arguments without extension.
     # Other SDKs must be checked against their own device compiler first.
     check_i32_extension = (platform == "nvidia")
 }
@@ -104,8 +104,8 @@ function barrier_error(line,    args, start, depth, i, ch, error, n, quoted) {
             if (error != "")
                 return "Parameter " n ": " error
             if (ch == ")") {
-                if (n != 6)
-                    return "Expected 6 parameters, got " n
+                if (n != 7)
+                    return "Expected 7 parameters, got " n
                 return function_address_space_error(substr(args, i + 1))
             }
             start = i + 1
@@ -127,7 +127,7 @@ FILENAME == ARGV[1] {
 # Retired names are absent from the required list, so check them first.
 # Only the name being defined counts, never a reference on the right.
 function check_retired(symbol, kind) {
-    if (symbol ~ /^flagcx((Inter|World)Barrier(Arrive|Wait)S|DevBarrier(Arrive|Wait))(\.(vector|cube))?$/) {
+    if (symbol ~ /^flagcx((Inter|World)Barrier(Arrive|Wait)S|DevIntraBarrier(Arrive|Wait))(\.(vector|cube))?$/) {
         print $0
         printf "[%s] %s: Retired barrier entry point: %s (%s)\n", platform, image, symbol, kind > "/dev/stderr"
         failed = 1
@@ -168,14 +168,15 @@ $1 == "define" {
         failed = 1
         next
     }
-    if (name != "flagcxDevIntraBarrierArrive" suffix &&
-        name != "flagcxDevIntraBarrierWait" suffix)
+    if (name != "flagcxDevBarrierArrive" suffix &&
+        name != "flagcxDevBarrierWait" suffix &&
+        name != "flagcxDevBarrierSync" suffix)
         next
     reason = barrier_error($0)
     if (reason != "") {
         printf "[%s] %s: Invalid Device IR ABI: %s\n", platform, image, name
         print reason
-        printf "Expected: void (%s, i32, i32, i32, i32, i32)\nActual: %s\n", comm, $0
+        printf "Expected: void (%s, i32, i32, i32, i32, i32, i32)\nActual: %s\n", comm, $0
         failed = 1
         next
     }

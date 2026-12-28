@@ -40,6 +40,10 @@
 #include "device_ir.h"
 #include "device_signal_test_layout.h"
 
+static_assert(!flagcxAtomic::Capabilities<KunlunxinPlatform>::supports(
+                  AtomicOp::FetchAdd, 8, flagcxDeviceScopeSystem),
+              "no C2C RMW");
+
 // The suites check result[0..3], one slot per CTA, so the grid width is part of
 // the contract. It must also stay constant for every launch on one DevComm:
 // the xshmem grid barrier keeps a per-cluster generation counter in the
@@ -181,12 +185,12 @@ __global__ void kernelDevBarrierArriveWaitUnifiedS(const flagcxDevComm *gComm,
   const uint32_t index = selected < 0 ? cluster_id() : selected;
   FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
 
-  flagcxDevIntraBarrierArrive(&comm, index, contextId, FLAGCX_COOP_BLOCK,
-                              flagcxDeviceMemoryOrderRelease,
-                              flagcxDeviceScopeSystem);
-  flagcxDevIntraBarrierWait(&comm, index, contextId, FLAGCX_COOP_BLOCK,
-                            flagcxDeviceMemoryOrderAcquire,
-                            flagcxDeviceScopeSystem);
+  flagcxDevBarrierArrive(&comm, FLAGCX_TEAM_INTRA, index, contextId,
+                         FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelease,
+                         flagcxDeviceScopeSystem);
+  flagcxDevBarrierWait(&comm, FLAGCX_TEAM_INTRA, index, contextId,
+                       FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire,
+                       flagcxDeviceScopeSystem);
 
   if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
     result[index] = 1;

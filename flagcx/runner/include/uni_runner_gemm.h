@@ -30,32 +30,32 @@ static_assert((kUniRunnerGemmTileK * kUniRunnerGemmTileN) %
 static_assert(kUniRunnerGemmCounterStrideBytes >= sizeof(uint32_t), "");
 static_assert(kUniRunnerGemmCounterStrideBytes % alignof(uint32_t) == 0, "");
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmCeilDivU64(uint64_t value,
-                                                           uint64_t divisor) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t
+uniRunnerGemmCeilDivU64(uint64_t value, uint64_t divisor) {
   return value / divisor + (value % divisor != 0 ? 1 : 0);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmNumTileRows(uint64_t m) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t uniRunnerGemmNumTileRows(uint64_t m) {
   return uniRunnerGemmCeilDivU64(m, kUniRunnerGemmTileM);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmNumTileCols(uint64_t n) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t uniRunnerGemmNumTileCols(uint64_t n) {
   return uniRunnerGemmCeilDivU64(n, kUniRunnerGemmTileN);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmTotalTiles(uint64_t m,
-                                                           uint64_t n) {
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t uniRunnerGemmTotalTiles(uint64_t m,
+                                                                uint64_t n) {
   return uniRunnerGemmNumTileRows(m) * uniRunnerGemmNumTileCols(n);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmWorkerTileCount(
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t uniRunnerGemmWorkerTileCount(
     uint64_t totalTiles, uint64_t workerCount, uint64_t workerId) {
   uint64_t baseTiles = totalTiles / workerCount;
   uint64_t remainder = totalTiles % workerCount;
   return baseTiles + (workerId < remainder ? 1 : 0);
 }
 
-FLAGCX_HOST_DEVICE_INLINE uint64_t uniRunnerGemmWorkerTileBegin(
+FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t uniRunnerGemmWorkerTileBegin(
     uint64_t totalTiles, uint64_t workerCount, uint64_t workerId) {
   uint64_t baseTiles = totalTiles / workerCount;
   uint64_t remainder = totalTiles % workerCount;

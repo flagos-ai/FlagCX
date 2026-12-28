@@ -11,3 +11,7 @@ $(OBJDIR)/device_api.o $(filter %/device_api.device.o,$(DEVICE_OBJECTS)): \
 
 $(OBJDIR)/device_ir.o $(filter %/device_ir.device.o,$(DEVICE_OBJECTS)): \
     ../include/device_ir_barrier.cuh ../include/device_launch_status.h
+
+ifneq ($(filter du maca,$(KERNEL_PLATFORM)),)
+$(OBJDIR)/device_ir.o: ../include/device_ir_put.cuh
+endif

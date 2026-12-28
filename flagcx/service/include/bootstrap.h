@@ -51,6 +51,7 @@ struct bootstrapP2pState {
   union flagcxSocketAddress localAddr;
   uint64_t magic;
   volatile uint32_t *abortFlag;
+  int64_t deadlineMs; // Monotonic, zero for untimed bootstrap users.
 };
 
 struct bootstrapState {
@@ -74,6 +75,10 @@ flagcxResult_t bootstrapSend(struct bootstrapState *state, int peer, int tag,
 // receives directly from the connected socket (peer param ignored).
 flagcxResult_t bootstrapRecv(struct bootstrapState *state, int peer, int tag,
                              void *data, int size);
+
+// Receive a fixed-size P2P frame. Close the connection on a framing error.
+flagcxResult_t bootstrapP2pRecvExact(struct bootstrapState *state, int tag,
+                                     void *data, int size);
 
 // Deadlock-free bidirectional exchange. In coll mode, lower rank sends first.
 // In P2P mode, uses the same ordering based on a "who initiated" convention.
@@ -148,6 +153,17 @@ flagcxResult_t bootstrapP2pConnect(void *peerHandle, uint64_t magic,
 // state.
 flagcxResult_t bootstrapP2pAccept(struct bootstrapState *listenState,
                                   struct bootstrapState **connState);
+
+// Timed handshakes share one budget through the final bootstrap frame.
+// Accept starts its timer only after a peer has connected.
+flagcxResult_t bootstrapP2pConnectTimed(void *peerHandle, uint64_t magic,
+                                        volatile uint32_t *abortFlag,
+                                        struct bootstrapState **state,
+                                        int timeoutMs);
+flagcxResult_t bootstrapP2pAcceptTimed(struct bootstrapState *listenState,
+                                       struct bootstrapState **connState,
+                                       int timeoutMs);
+int bootstrapP2pRemainingMs(const struct bootstrapState *state);
 
 // ============================================================================
 // Typed collective communication operators (coll mode only)

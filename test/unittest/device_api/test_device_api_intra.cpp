@@ -39,11 +39,15 @@
 #include "device_api_test_session.hpp"
 #include "flagcx.h"
 #include "flagcx_kernel.h"
+#if defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL)
+#include "global_comm.h"
+#endif
 #include "tools.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 
@@ -95,6 +99,19 @@ static int runDeviceApiTest(int argc, char *argv[],
   MPI_Barrier(MPI_COMM_WORLD);
 
   resources.checkInit(flagcxCommInitRank(&comm, totalProcs, &uniqueId, proc));
+
+#if defined(USE_NVIDIA_ADAPTOR) && defined(FLAGCX_COMM_TRAITS_CCL)
+  // Initialization can succeed after disabling custom AllReduce. Require the
+  // staged views themselves when exercising the NCCL custom path.
+  const char *custom = std::getenv("FLAGCX_CUSTOM_OP_ENABLE");
+  const auto *state = comm->devCommState;
+  const bool requireCustom = custom && std::strcmp(custom, "1") == 0;
+  const bool customReady = state && state->initialized &&
+                           state->customAllReduce && state->sendStagedMem &&
+                           state->recvStagedMem;
+  resources.check(requireCustom && !customReady ? flagcxInternalError
+                                                : flagcxSuccess);
+#endif
 
   auto &stream = resources.stream;
   resources.check(devHandle->streamCreate(&stream));

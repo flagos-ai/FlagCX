@@ -754,10 +754,11 @@ flagcxResult_t flagcxGroupStart(flagcxComm_t comm);
  * the original communicator, without resubmitting operations or starting a
  * new group. A successful drain does not undo an earlier operation error.
  *
- * An isolated transport failure can instead close the group and still
- * return flagcxRemoteError. The error alone does not distinguish these
- * cases. Do not blindly repeat GroupEnd or release resources while device
- * access is uncertain.
+ * For a native outermost HostRunner close, flagcxRemoteError means the
+ * failed transport was isolated and the group closed. Do not retry GroupEnd
+ * or reuse the failed transport. If the group remains open, a transport
+ * failure instead returns flagcxUnhandledCCLError. Retry only the close
+ * with a bounded wait. Never release resources while access is uncertain.
  */
 flagcxResult_t flagcxGroupEnd(flagcxComm_t comm);
 

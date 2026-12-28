@@ -95,6 +95,11 @@ flagcxResult_t flagcxBarexRuntimeSetConnectionConfig(
     const struct flagcxBarexRuntimeConnectionConfig *config);
 void flagcxBarexRuntimeClearConnectionConfig(void);
 flagcxResult_t flagcxBarexRuntimeResetConnect(void *opaqueHandle);
+// The shared engine can remember a failure while the request still owns DMA.
+flagcxResult_t flagcxBarexRuntimeP2pTest(void *request, int *done, int *sizes);
+// Called under the connection progress mutex during Drain or Destroy.
+// Test remains responsible for consuming requests and releasing transfer pins.
+void flagcxBarexRuntimeProgressSendClose(void *sendComm, bool madeProgress);
 // Transfer a failed deregistration handle from the generic Engine to BAREX.
 // Direct adaptor callers keep ownership until they explicitly call this.
 flagcxResult_t flagcxBarexRuntimeDeferMr(void *mhandle);

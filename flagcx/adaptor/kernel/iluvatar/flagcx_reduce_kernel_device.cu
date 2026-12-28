@@ -19,36 +19,36 @@
 #define DATATYPE_IDX 10
 #define REDOP_IDX 11
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getInput1() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getInput1() {
   return value[0];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getInput2() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getInput2() {
   return value[1];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getOutput() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getOutput() {
   return value[2];
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getCount() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getCount() {
   return value[3] >> flagcxReduceTriggerOffCount &
          flagcxTriggerMask(flagcxReduceTriggerBitsCount);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getNThreads() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getNThreads() {
   return value[3] >> flagcxReduceTriggerOffNThreads &
          flagcxTriggerMask(flagcxReduceTriggerBitsNThreads);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getDatatype() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getDatatype() {
   return value[3] >> flagcxReduceTriggerOffDatatype &
          flagcxTriggerMask(flagcxReduceTriggerBitsDatatype);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getRedop() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getRedop() {
   return value[3] >> flagcxReduceTriggerOffRedop &
          flagcxTriggerMask(flagcxReduceTriggerBitsRedop);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR uint64_t flagcxReduceTrigger::getState() {
+FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxReduceTrigger::getState() {
   return value[3] >> flagcxReduceTriggerOffState &
          flagcxTriggerMask(flagcxReduceTriggerBitsState);
 }
-FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::setComplete() {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxReduceTrigger::setComplete() {
   // CoreX ivcore11 has no 64-bit RMW.  State lives in bits 57:56 of value[3],
   // so update only the containing high uint32_t word.
   uint32_t *stateWord = reinterpret_cast<uint32_t *>(value + 3) + 1;
@@ -61,14 +61,14 @@ FLAGCX_DEVICE_INLINE_DECORATOR void flagcxReduceTrigger::setComplete() {
       flagcxDeviceMemoryOrderRelease);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR uint32_t *fifoControlWord(uint64_t *buffer,
+FLAGCX_DEVICE_INLINE_FUNC uint32_t *fifoControlWord(uint64_t *buffer,
                                                          int index) {
   // FIFO control slots remain physically uint64_t for ABI/layout stability;
   // CoreX owns and atomically updates their low 32-bit word.
   return reinterpret_cast<uint32_t *>(buffer + index);
 }
 
-FLAGCX_DEVICE_INLINE_DECORATOR bool dequeue(uint64_t *buffer, uint32_t *idx) {
+FLAGCX_DEVICE_INLINE_FUNC bool dequeue(uint64_t *buffer, uint32_t *idx) {
   while (true) {
     uint32_t oldConsumed = *fifoControlWord(buffer, flagcxFifoIdxConsumed);
     uint32_t curProduced = *fifoControlWord(buffer, flagcxFifoIdxProduced);
@@ -84,7 +84,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR bool dequeue(uint64_t *buffer, uint32_t *idx) {
   }
 }
 
-FLAGCX_DEVICE_DECORATOR void
+FLAGCX_DEVICE_FUNC void
 flagcxReduceKernel(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
                    uint64_t nthreads, uint64_t datatype, uint64_t redOp) {
   // Keep parity with the current CUDA default-path kernel. Vendor-specialized
@@ -97,8 +97,8 @@ flagcxReduceKernel(uint64_t fst, uint64_t snd, uint64_t out, uint64_t count,
     outPtr[i] = fstPtr[i] + sndPtr[i];
 }
 
-FLAGCX_GLOBAL_DECORATOR void flagcxCollectiveKernel(void *fifoBuffer) {
-  FLAGCX_SHARED_DECORATOR uint64_t shm[16];
+FLAGCX_GLOBAL_FUNC void flagcxCollectiveKernel(void *fifoBuffer) {
+  FLAGCX_SCRATCHPAD_MEMORY uint64_t shm[16];
   uint64_t *vBuf = static_cast<uint64_t *>(fifoBuffer);
   int emptyIter = 0;
   int cap = -1;

@@ -33,9 +33,8 @@ USE_UCX ?= 0
 USE_IBUC ?= 0
 USE_SHCA ?= 0
 USE_ACCL_BAREX ?= 0
-# Keep the proven P2P IBRC/ACCL engines as the default until the shared Engine
-# has passed end-to-end disaggregated-prefill performance validation.
-USE_SHARED_P2P_ENGINE ?= 0
+# Both peers must use the same control protocol. Set 0 for legacy v3 peers.
+USE_SHARED_P2P_ENGINE ?= 1
 USE_ENFLAME ?= 0
 USE_SUNRISE ?= 0
 USE_PPU ?= 0
@@ -369,6 +368,7 @@ endif
 ifeq ($(USE_SHARED_P2P_ENGINE), 1)
 NET_ADAPTOR_FLAG += -DUSE_SHARED_P2P_ENGINE=1
 LIBSRCFILES := $(filter-out \
+	flagcx/core/flagcx_p2p_drain_stub.cc \
 	flagcx/core/flagcx_p2p.cc \
 	flagcx/core/flagcx_p2p_accl.cc \
 	flagcx/adaptor/net/ibrc_p2p_adaptor.cc,$(LIBSRCFILES))
@@ -475,6 +475,22 @@ endif
 
 TARGET = libflagcx.so
 all: $(LIBDIR)/$(TARGET) $(BUILD_PUBLIC_HEADERS)
+
+# Opt-in host comparison, e.g. make -j8 USE_NVIDIA=1 p2p-host-compare.
+# Build both engines with the same host optimization in separate directories.
+.PHONY: p2p-host-compare
+p2p-host-compare:
+ifeq ($(FLAGCX_COVERAGE),1)
+	$(error p2p-host-compare requires FLAGCX_COVERAGE=0)
+endif
+	@$(HOST_COMPILER) --version | head -n 1
+	@echo $(call build_state_quote,P2P host comparison: $(HOST_COMPILER) $(HOST_CXX_STANDARD) $(strip $(HOST_CXXFLAGS) -O2))
+	$(MAKE) all USE_SHARED_P2P_ENGINE=0 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/legacy" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
+	$(MAKE) all USE_SHARED_P2P_ENGINE=1 \
+		BUILDDIR="$(BUILDDIR)/p2p-compare/shared" \
+		HOST_CXXFLAGS=$(call build_state_quote,$(strip $(HOST_CXXFLAGS) -O2))
 
 ifeq ($(USE_ILUVATAR), 1)
 ILUVATAR_VMM_DIAGNOSTICS_DIR ?= $(BUILDDIR)/iluvatar-vmm-sdk

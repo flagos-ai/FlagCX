@@ -59,14 +59,25 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 		$(ADAPTOR_DEFINE)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
 
-$(BINDIR)/test_device_api_traits: device_api_traits.cu $(PPU_TRAITS_HEADERS)
+$(BINDIR)/test_device_api_traits: device_api_traits.cu ../include/device_atomic_probe.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(BINDIR)
 	@printf '\n' > $@.config
 	@$(DEVICE_COMPILER) -x hg -std=c++17 $(DEVICE_COMPILER_GENCODE) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) -L$(DEVICE_LIB) $(DEVICE_LINK)
 	@printf '%s\n' $(call ppu_config_quote,$(PPU_TRAITS_CONFIG)) > $@.config
 
+ifneq ($(filter device_api_traits_build device_api_traits_run,$(MAKECMDGOALS)),)
+ifneq ($(DEVICE_API_BACKEND),default)
+$(error PPU traits tests require DEVICE_API_BACKEND=default)
+endif
+endif
+
+.PHONY: device_api_traits_build device_api_traits_run
+device_api_traits_build: $(BINDIR)/test_device_api_traits
+device_api_traits_run: device_traits
+
 device_traits: $(BINDIR)/test_device_api_traits
+	@echo "Running PPU SDK traits with $<"
 	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	printf '%s\n' '#include "device_api/flagcx_device.h"' \
 	  'static_assert(sizeof(flagcxCoopTile<TEST_WIDTH>) > 0, "tile");' > "$$dir/tile.cu"; \

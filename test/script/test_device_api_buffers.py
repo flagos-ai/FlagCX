@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -132,6 +133,51 @@ int main() {
             with self.subTest(flags=flags):
                 self.compile_and_run(source, *flags)
 
+    def compile_ascend(self, source, *flags):
+        self.compile_and_run(source, "-DUSE_ASCEND_ADAPTOR", *flags,
+                             "-I" + str(ROOT / "test/kernel/include"),
+                             "-I" + str(ROOT / "flagcx/adaptor/include"),
+                             "-I" + str(ROOT / "flagcx/include"))
+
+    def test_ascend_ipc_kernel_declarations_without_net(self):
+        self.compile_ascend(r'''
+#include "device_utils.h"
+#define FLAGCX_DEVICE_COMPILE 1
+#include "device_ir.h"
+static_assert(!FLAGCX_DEVICE_HAS_NET_TRANSPORT, "expected IPC only");
+int main() {}
+''', "-DFLAGCX_COMM_TRAITS_DEFAULT")
+
+    def test_ascend_unified_intra_requirements(self):
+        host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
+        setup = host[host.index("  flagcxDevCommRequirements reqs ="):
+                     host.index("  auto &devComm = resources.devComm;")]
+        source = r'''
+#include <cassert>
+#include "device_ir.h"
+#include "flagcx_device_api.h"
+#include "flagcx_kernel_core.h"
+int main() {
+  struct { int contexts; } signalOptions{3};
+  (void)signalOptions;
+''' + setup + r'''
+#ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
+  assert(!reqs.barrierCount && !reqs.intraBarrierCount && !reqs.interBarrierCount);
+  assert(!reqs.interSignalCount && !reqs.interCounterCount && !reqs.interForceEnable);
+#else
+  assert(reqs.barrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.intraBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.interBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
+  assert(reqs.interContextCount == signalOptions.contexts);
+  assert(reqs.interSignalCount == kFlagcxTestUnifiedCompletionCount);
+  assert(reqs.interCounterCount == kFlagcxTestUnifiedCompletionCount);
+#endif
+}
+'''
+        for mode in ("FLAGCX_TEST_NO_CROSS_RANK_COMM", "FLAGCX_TEST_ALLOCATOR_SHMEM"):
+            with self.subTest(mode=mode):
+                self.compile_ascend(source, "-D" + mode)
+
     def test_ascend_shmem_s16_dispatches_world(self):
         host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
         cases = host[host.index("// S16:"):host.index("// S17:")]
@@ -152,12 +198,10 @@ int main() {
         self.assertNotIn("TW", branch.split("#else")[1])
 
     def test_shared_s16_preserves_selected_context_and_slot(self):
-        # Execute the shared S16 kernel through the TOPS launcher shape.
-        self.compile_and_run(r'''
+        source = r'''
 #include <cassert>
 #include <cstdint>
-#define USE_ENFLAME_ADAPTOR
-#define FLAGCX_GLOBAL_DECORATOR
+#define FLAGCX_GLOBAL_FUNC
 #define FLAGCX_IR_GLOBAL_PTR
 #define FLAGCX_BLOCK_IDX_X block
 #define FLAGCX_THREAD_IDX_X 0
@@ -165,34 +209,48 @@ using flagcxStream_t = void *;
 using flagcxResult_t = int;
 using flagcxDevTeamKind_t = int;
 using flagcxDevContext_t = uint32_t;
-enum { flagcxSuccess, flagcxInvalidArgument, FLAGCX_TEAM_WORLD,
-       FLAGCX_TEAM_INTRA, FLAGCX_TEAM_INTER, FLAGCX_COOP_BLOCK,
+enum { flagcxSuccess, flagcxInvalidArgument, flagcxUnhandledDeviceError };
+enum { FLAGCX_TEAM_INTRA, FLAGCX_TEAM_INTER, FLAGCX_TEAM_WORLD, FLAGCX_COOP_BLOCK,
        flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcquire,
        flagcxDeviceMemoryOrderAcqRel, flagcxDeviceScopeSystem };
+bool flagcxValidTeamKind(int team) {
+  return team == FLAGCX_TEAM_INTRA || team == FLAGCX_TEAM_INTER || team == FLAGCX_TEAM_WORLD;
+}
 struct flagcxDevComm { int getContextCount() const { return 2; } };
-static int block, calls, expectedTeam;
-static void check(int team, unsigned index, unsigned context) {
-  assert(team == expectedTeam && context == index % 2);
+static int block, calls, expectedTeam, selected;
+static bool split;
+static void check(int team, unsigned index, unsigned context, int coop, int order, int scope) {
+  assert(team == expectedTeam && index == unsigned(selected < 0 ? block : selected));
+  assert(context == index % 2 && coop == FLAGCX_COOP_BLOCK && scope == flagcxDeviceScopeSystem);
+  assert(order == (split ? (calls % 2 ? flagcxDeviceMemoryOrderAcquire :
+                             flagcxDeviceMemoryOrderRelease) : flagcxDeviceMemoryOrderAcqRel));
   ++calls;
 }
 void flagcxDevBarrierSync(const void *, int team, unsigned i, unsigned c,
-                          int, int, int) { check(team, i, c); }
-void flagcxDevIntraBarrierArrive(const void *, unsigned i, unsigned c,
-                                 int, int, int) { check(FLAGCX_TEAM_INTRA, i, c); }
-void flagcxDevIntraBarrierWait(const void *, unsigned i, unsigned c,
-                               int, int, int) { check(FLAGCX_TEAM_INTRA, i, c); }
+                          int k, int o, int s) { assert(!split); check(team, i, c, k, o, s); }
+void flagcxDevBarrierArrive(const void *, int team, unsigned i, unsigned c,
+                            int k, int o, int s) { assert(split && calls % 2 == 0); check(team, i, c, k, o, s); }
+void flagcxDevBarrierWait(const void *, int team, unsigned i, unsigned c,
+                            int k, int o, int s) { assert(split && calls % 2 == 1); check(team, i, c, k, o, s); }
+#if defined(USE_ILUVATAR_ADAPTOR)
+enum { cudaSuccess = 0 };
+static int launchError;
+int cudaGetLastError() { return launchError; }
+#else
 template<int Grid, int Blocks, int Threads, class Kernel, class... Args>
 int launchKernelExC(Kernel kernel, void *, Args &...args) {
   for (block = 0; block < Grid; ++block) kernel(args...);
   return 0;
 }
+#endif
 #include "device_ir_barrier.cuh"
 int main() {
   flagcxDevComm comm;
-  for (int selected = -1; selected < 4; ++selected) {
+  for (selected = -1; selected < 4; ++selected) {
     for (int op = 0; op < 5; ++op) {
       int results[4] = {};
       calls = 0;
+      split = op == 4;
       expectedTeam = op == 1 || op == 3 ? FLAGCX_TEAM_WORLD :
                      op == 2 ? FLAGCX_TEAM_INTER : FLAGCX_TEAM_INTRA;
       if (op < 2)
@@ -206,8 +264,40 @@ int main() {
         assert(results[i] == int(selected == -1 || i == selected));
     }
   }
+  int results[4] = {};
+  calls = 0;
+  assert(launchBarrierS(nullptr, results, FLAGCX_TEAM_INTRA, false, 0, nullptr) == flagcxInvalidArgument);
+  assert(launchBarrierS(&comm, results, FLAGCX_TEAM_INTER, true, 0, nullptr) == flagcxInvalidArgument);
+  assert(launchBarrierS(&comm, results, FLAGCX_TEAM_WORLD, true, 0, nullptr) == flagcxInvalidArgument);
+  assert(launchBarrierS(&comm, results, -1, false, 0, nullptr) == flagcxInvalidArgument);
+  // Bypass the launcher to exercise each device guard independently.
+  block = 0;
+  kernelDevBarrierS(&comm, results, FLAGCX_TEAM_INTER, true, 0);
+  kernelDevBarrierS(&comm, results, FLAGCX_TEAM_WORLD, true, 0);
+  kernelDevBarrierS(&comm, results, -1, false, 0);
+  assert(calls == 0 && results[0] == 0);
+#if defined(USE_ILUVATAR_ADAPTOR)
+  launchError = 1;
+  selected = 0;
+  expectedTeam = FLAGCX_TEAM_INTRA;
+  split = true;
+  assert(launchKernelDevBarrierArriveWaitIntraS(&comm, results, 0, nullptr) == flagcxUnhandledDeviceError);
+  assert(calls == 2 && results[0] == 1);
+#endif
 }
-''', "-I", str(ROOT / "test/kernel/include"))
+'''
+        include = ROOT / "test/kernel/include"
+        self.compile_and_run(source, "-DUSE_ENFLAME_ADAPTOR", "-I", str(include))
+        # Emulate only the launch syntax. Exercise the same runtime team
+        # and split arguments as the CoreX device compiler.
+        header = (include / "device_ir_barrier.cuh").read_text()
+        header, count = re.subn(
+            r"(kernelDevBarrierS)\s*<<<blocks,\s*128,\s*0,\s*stream->base>>>",
+            r"(void)stream; for (block = 0; block < blocks; ++block) \1", header)
+        self.assertEqual(count, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "device_ir_barrier.cuh").write_text(header)
+            self.compile_and_run(source, "-DUSE_ILUVATAR_ADAPTOR", "-I", tmp, "-I", str(include))
 
     def build_barrier_mpi(self, directory, *flags):
         if not (shutil.which("mpic++") and shutil.which("mpirun")):

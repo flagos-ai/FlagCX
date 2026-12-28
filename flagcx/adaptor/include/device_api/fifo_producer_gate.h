@@ -15,18 +15,17 @@
 // producer increments the count first and the host waits for it, or the host
 // closes the gate first and the producer is rejected.
 template <typename Word>
-FLAGCX_HOST_DEVICE_INLINE constexpr Word flagcxFifoProducerClosedMask() {
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr Word flagcxFifoProducerClosedMask() {
   return Word{1} << (sizeof(Word) * 8 - 1);
 }
 
 template <typename Word>
-FLAGCX_HOST_DEVICE_INLINE constexpr Word flagcxFifoProducerActiveMask() {
+FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr Word flagcxFifoProducerActiveMask() {
   return static_cast<Word>(~flagcxFifoProducerClosedMask<Word>());
 }
 
 template <typename Atomic, typename Word>
-FLAGCX_DEVICE_INLINE_DECORATOR bool
-flagcxFifoProducerTryEnter(Word *producerState) {
+FLAGCX_DEVICE_INLINE_FUNC bool flagcxFifoProducerTryEnter(Word *producerState) {
   const Word closedMask = flagcxFifoProducerClosedMask<Word>();
   // Linearize producer entry with a single RMW. If close wins first, the
   // producer temporarily contributes to the active count, observes the close
@@ -43,8 +42,7 @@ flagcxFifoProducerTryEnter(Word *producerState) {
 }
 
 template <typename Atomic, typename Word>
-FLAGCX_DEVICE_INLINE_DECORATOR void
-flagcxFifoProducerLeave(Word *producerState) {
+FLAGCX_DEVICE_INLINE_FUNC void flagcxFifoProducerLeave(Word *producerState) {
   Atomic::fetchSub(producerState, Word{1}, flagcxDeviceMemoryOrderRelease);
 }
 

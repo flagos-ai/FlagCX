@@ -27,7 +27,7 @@ class GdaProxyTiming(unittest.TestCase):
         kernel = kernel.replace(cuda_constraint, '"r"(checksum)', 1)
         harness = r"""
 #include <cassert>
-#define FLAGCX_DEVICE_INLINE_DECORATOR
+#define FLAGCX_DEVICE_INLINE_FUNC
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

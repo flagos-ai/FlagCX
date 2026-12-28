@@ -26,6 +26,7 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["BUILD_MODE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "kernel": os.getenv("COMPILE_KERNEL"),
+                          "timeout": os.getenv("FLAGCX_CI_TEST_TIMEOUT"),
                           "gtest": os.getenv("FLAGCX_CI_REQUIRE_GTEST_PASS"),
                           "diagnostics": os.getenv("FLAGCX_CI_TEST_DIAGNOSTICS_AFTER")}) + "\n")
 if os.getenv("FAIL_MAKE_TARGET") in args:
@@ -50,6 +51,79 @@ elif "all" in args:
         library.parent.mkdir(parents=True, exist_ok=True)
         library.write_bytes(b"linked library")
 '''
+
+
+
+class DeviceQualifierTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("clang++"), "Clang preprocessor required")
+    def test_native_and_exported_pointer_qualifiers(self):
+        # Only the vendor includes are stubbed. Expand the actual public
+        # header separately for each compiler pass, including the CAST target.
+        devices = {
+            "NVIDIA": "__CUDACC__", "PPU": "__HGGCCC__", "DU": "__HIPCC__",
+            "ENFLAME": "__TOPSCC__", "MUSA": "__MUSACC__", "KUNLUNXIN": "__xpu__",
+            "METAX": "__MACACC__", "ILUVATAR": "FLAGCX_ILUVATAR_DEVICE_COMPILE",
+            "ASCEND": "__CCE_IS_AICORE__",
+        }
+        header = ROOT / "flagcx/adaptor/include/device_utils.h"
+        probe = r"""
+#include "device_utils.h"
+#define STRING_(...) #__VA_ARGS__
+#define STRING(...) STRING_(__VA_ARGS__)
+native STRING(FLAGCX_DEVICE_GLOBAL_PTR)
+param STRING(FLAGCX_IR_GLOBAL_PTR)
+result STRING(FLAGCX_IR_GLOBAL_RETURN_PTR)
+cast STRING(FLAGCX_IR_GLOBAL_PTR_CAST(void, p))
+offset STRING(FLAGCX_IR_OFFSET_TYPE)
+descriptor STRING(FLAGCX_DEVICE_REQUIRES_LOCAL_NET_DESCRIPTOR)
+"""
+        pairs = (("HOST_DECORATOR", "HOST_FUNC"), ("DEVICE_DECORATOR", "DEVICE_FUNC"),
+                 ("GLOBAL_DECORATOR", "GLOBAL_FUNC"),
+                 ("DEVICE_INLINE_DECORATOR", "DEVICE_INLINE_FUNC"),
+                 ("HOST_DEVICE_INLINE", "HOST_DEVICE_INLINE_FUNC"),
+                 ("DEVICE_CONSTANT_DECORATOR", "CONSTANT_MEMORY"),
+                 ("SHARED_DECORATOR", "SCRATCHPAD_MEMORY"))
+        for old, new in pairs:
+            probe += f"{old} STRING(FLAGCX_{old})\n{new} STRING(FLAGCX_{new})\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for line in header.read_text().splitlines():
+                if line.startswith("#include ") and "stdint.h" not in line:
+                    stub = Path(tmp) / line.split()[1][1:-1]
+                    stub.parent.mkdir(parents=True, exist_ok=True)
+                    stub.touch()
+            for device, marker in devices.items():
+                for mode in ("host", "native", "bitcode"):
+                    with self.subTest(device=device, mode=mode):
+                        flags = [f"-DUSE_{device}_ADAPTOR"]
+                        if mode != "host":
+                            flags.append(f"-D{marker}")
+                        if mode == "bitcode":
+                            flags.append("-D__clang_llvm_bitcode_lib__")
+                        output = subprocess.check_output(
+                            ["clang++", "-std=c++11", "-E", "-P", "-x", "c++",
+                             "-I", tmp, "-I", str(header.parent), *flags, "-"],
+                            input=probe, text=True)
+                        values = dict(line.split(' "', 1) for line in output.splitlines()
+                                      if ' "' in line and line.endswith('"'))
+                        values = {key: value[:-1] for key, value in values.items()}
+                        xpu = device == "KUNLUNXIN" and mode != "host"
+                        gm = device == "ASCEND" and mode != "host"
+                        as1 = ((device == "ILUVATAR" and mode != "host") or
+                               (xpu and mode == "bitcode"))
+                        param = "__attribute__((address_space(1)))" if as1 else ""
+                        result = param or ("__global_ptr__" if xpu else "")
+                        self.assertEqual(values["native"], "__gm__" if gm else
+                                         "__global_ptr__" if xpu else "")
+                        self.assertEqual(values["param"], param)
+                        self.assertEqual(values["result"], result)
+                        self.assertEqual(values["cast"].replace(" ", ""),
+                                         f"(({result}void*)(p))")
+                        self.assertEqual(values["descriptor"], str(int(xpu)))
+                        self.assertEqual(values["offset"],
+                                         "int64_t" if xpu and as1 else "size_t")
+                        for old, new in pairs:
+                            self.assertNotEqual(values[new], "FLAGCX_" + new)
+                            self.assertEqual(values[old], values[new])
 
 
 class PerfBackendBuildTest(unittest.TestCase):
@@ -218,6 +292,42 @@ class DeviceApiBuildModesTest(unittest.TestCase):
                     if platform == "ppu" and "run-unit" in record["args"]:
                         self.assertEqual(record["diagnostics"], "2")
 
+    def test_default_host_suite_selects_completion_tests(self):
+        # Exercise the real Makefile. In particular, Enflame has no full
+        # cleanup fixture but must still build and run the Net preflight test.
+        for platform in ("NVIDIA", "PPU", "DU", "MUSA", "METAX", "ILUVATAR",
+                         "ASCEND", "KUNLUNXIN", "ENFLAME"):
+            with self.subTest(platform=platform):
+                commands = subprocess.run(
+                    ["make", "-nB", "run-unit", f"USE_{platform}=1",
+                     "DEVICE_API_BACKEND=default", "COMPILE_KERNEL=0"],
+                    cwd=ROOT / "test/unittest/device_api", check=True,
+                    capture_output=True, text=True).stdout
+                no_net = platform in ("ASCEND", "KUNLUNXIN", "ENFLAME")
+                self.assertEqual("test_default_net_requirements.cpp -o" in commands, no_net)
+                self.assertEqual("-DFLAGCX_TEST_DEFAULT_NO_NET" in commands, no_net)
+                self.assertEqual("test_dev_comm_cleanup.cpp -o" in commands,
+                                 platform != "ENFLAME")
+                self.assertRegex(commands, r"GTEST_DEATH_TEST_STYLE=threadsafe .*/test_dev_comm_cleanup")
+
+    def test_symmem_signal_preflight_matches_backend(self):
+        for platform, backend, no_net in (
+                ("ASCEND", "default", True), ("ASCEND", "shmem", False),
+                ("KUNLUNXIN", "default", True), ("KUNLUNXIN", "shmem", False),
+                ("ENFLAME", "default", True), ("ENFLAME", "ccl", False),
+                ("NVIDIA", "default", False), ("DU", "default", False),
+                ("PPU", "default", False), ("MUSA", "default", False),
+                ("METAX", "default", False), ("ILUVATAR", "default", False)):
+            with self.subTest(platform=platform, backend=backend):
+                commands = subprocess.run(
+                    ["make", "-nB", "all", f"USE_{platform}=1",
+                     f"DEVICE_API_BACKEND={backend}"],
+                    cwd=ROOT / "test/unittest/symmem", check=True,
+                    capture_output=True, text=True).stdout
+                compile_cmd = next(line for line in commands.splitlines()
+                                   if "coll_sym_register.cpp -o" in line)
+                self.assertEqual("-DFLAGCX_TEST_DEFAULT_NO_NET" in compile_cmd, no_net)
+
     def test_host_conflicts_fail_before_any_build(self):
         for stage in ("PROJECT", "TEST"):
             with self.subTest(stage=stage):
@@ -242,7 +352,7 @@ FLAGCX_CI_TEST_MAKE_ARGS+=(COMPILE_KERNEL=0 COMPILE_KERNEL=0)
             if platform == "enflame":  # Device SDK coverage belongs to a later PR.
                 continue
             suites = ["device_api", "device_api_unified_ir"]
-            if platform == "cuda":
+            if platform in ("cuda", "ppu", "ascend", "hygon", "metax", "iluvatar", "mthreads"):
                 suites.append("device_api_traits")
             if platform == "hygon":
                 suites += ["device_api_shmem", "device_api_unified_ir_shmem"]
@@ -258,7 +368,8 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
 ''', "bash", str(self.platform(platform)), suite],
                         env=self.env, text=True, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    shmem = platform in ("ascend", "kunlunxin") or suite.endswith("_shmem")
+                    shmem = (suite.endswith("_shmem") or
+                             platform in ("ascend", "kunlunxin"))
                     backend = "shmem" if shmem else "default"
                     self.assertIn(f"backend:{backend}", result.stdout.splitlines())
                     for stage in ("project", "test"):
@@ -268,6 +379,73 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
                         self.assertNotIn("COMPILE_KERNEL=0", args)
                         self.assertFalse(any(a.startswith("DEVICE_API_BACKEND") for a in args))
 
+    def test_traits_suite_builds_and_runs_selected_platform(self):
+        for platform, directory, target in (
+            ("cuda", "nvidia", "device_api_traits_gpu_ci"),
+            ("ppu", "ppu", "device_api_traits_run"),
+            ("ascend", "ascend", "device_api_traits_run"),
+            ("hygon", "du", "device_api_traits_run"),
+            ("metax", "maca", "device_api_traits_run"),
+            ("iluvatar", "iluvatar", "device_api_traits_run"),
+            ("mthreads", "musa", "device_api_traits_run"),
+        ):
+            script = self.platform(platform)
+            backend = "shmem" if platform == "ascend" else "default"
+            for fail in ("", "device_api_traits_build", target):
+                with self.subTest(platform=platform, fail=fail):
+                    self.log.unlink(missing_ok=True)
+                    result = self.run_script("run_unit_test.sh", script, "device_api_traits",
+                                             FAIL_MAKE_TARGET=fail)
+                    self.assertEqual(result.returncode == 0, not fail, result.stdout + result.stderr)
+                    calls = [r["args"] for r in self.records()]
+                    expected = ["device_api_traits_build"]
+                    if fail != expected[0]:
+                        expected.append(target)
+                    self.assertEqual(len(calls), 1 + len(expected), calls)
+                    for args in calls:
+                        self.assertIn("COMPILE_KERNEL=1", args)
+                        self.assertIn(f"DEVICE_API_BACKEND={backend}", args)
+                    for args, goal in zip(calls[1:], expected):
+                        self.assertEqual(args[:3],
+                                         ["-C", str(self.root / "test/kernel" / directory), goal])
+
+    def test_cuda_device_api_mpi_build_timeout(self):
+        for suite in ("device_api", "device_api_unified_ir"):
+            with self.subTest(suite=suite):
+                self.log.unlink(missing_ok=True)
+                # Stop after recording the test build, before launching MPI.
+                result = self.run_script("run_unit_test.sh", self.platform("cuda"),
+                                         suite, FAIL_MAKE_TARGET="mpi")
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertEqual([r["timeout"] for r in self.records()], ["15m", "10m"])
+
+    def test_cuda_build_test_timeout_precedence_and_scope(self):
+        common = {"FLAGCX_CI_BUILD_TEST_TIMEOUT": "675s"}
+        cuda = {"FLAGCX_CI_CUDA_BUILD_TEST_TIMEOUT": "725s"}
+        for platform, overrides, expected in (
+            ("cuda", {}, "10m"),
+            ("cuda", common, "675s"),
+            ("cuda", {**common, **cuda}, "725s"),
+            ("ppu", cuda, "10m"),
+            ("ascend", {**common, **cuda}, "675s"),
+        ):
+            with self.subTest(platform=platform, overrides=overrides):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script("run_unit_test.sh", self.platform(platform),
+                                         "device_api_traits", **overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # Project build, traits build, traits execution.
+                self.assertEqual([r["timeout"] for r in self.records()],
+                                 ["15m", expected, expected])
+
+    def test_unknown_traits_platform_fails_before_build(self):
+        script = self.platform("cuda")
+        unknown = script.rename(script.with_name("unknown.sh"))
+        result = self.run_script("run_unit_test.sh", unknown, "device_api_traits")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Unsupported traits platform: unknown", result.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_device_backend_overrides_inherited_makeflags_and_matches_mpi(self):
         # Use real Make in both directories, including a recursive kernel build.
         suite_dir = self.root / "test/unittest/device_api"
@@ -275,9 +453,9 @@ printf 'test:%s\\n' "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
         self.executable(self.tools / "make", 'exec "$REAL_MAKE" "$@"\n')
         for directory in (self.root, suite_dir):
             (directory / "Makefile").write_text(
-                'all mpi kernel:\n'
+                'all mpi mpi-api mpi-unified-ir kernel:\n'
                 '\t@echo "$@ $(origin DEVICE_API_BACKEND) $(DEVICE_API_BACKEND) $(CI_KEEP)" >> "$(BUILD_MODE_LOG)"\n'
-                'mpi: kernel-build\n'
+                'mpi mpi-api mpi-unified-ir: kernel-build\n'
                 'kernel-build:\n'
                 '\t@$(MAKE) kernel\n')
         for runner in ("run_mpi_with_timeout.sh", "run_device_api_checked.py"):
@@ -306,7 +484,10 @@ flagcx_ci_configure_suite() {
                         MPI_LOG=str(mpi_log),
                         MAKEFLAGS=f"-s -- DEVICE_API_BACKEND={inherited} CI_KEEP=yes")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    targets = ["all", "kernel", "mpi"]
+                    goal = "mpi"
+                    if backend == "default":
+                        goal = "mpi-api" if suite == "device_api" else "mpi-unified-ir"
+                    targets = ["all", "kernel", goal]
                     self.assertCountEqual(self.log.read_text().splitlines(),
                                           [f"{target} command line {backend} yes"
                                            for target in targets])
@@ -362,7 +543,7 @@ flagcx_ci_skip_suite() { exit 94; }
         return self.run_script("run_hardware_workload.sh", "ascend", "device-library-build",
                                script, "", FLAGCX_CI_REQUIRE_GTEST_PASS="1", **environment)
 
-    def test_compile_only_workload_builds_fresh_default_backend_without_runtime_hooks(self):
+    def test_compile_only_workload_builds_fresh_shmem_backend_without_runtime_hooks(self):
         for _ in range(2):
             result = self.library_build()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -372,7 +553,7 @@ flagcx_ci_skip_suite() { exit 94; }
         build_dirs = set()
         for record in records:
             args = record["args"]
-            for expected in ("USE_ASCEND=1", "DEVICE_API_BACKEND=default", "COMPILE_KERNEL=1"):
+            for expected in ("USE_ASCEND=1", "DEVICE_API_BACKEND=shmem", "COMPILE_KERNEL=1"):
                 self.assertIn(expected, args)
             self.assertIsNone(record["gtest"])
             self.assertNotIn("mpi", args)
@@ -416,7 +597,7 @@ flagcx_ci_skip_suite() { exit 94; }
                 self.assertIn(expected, result.stderr)
                 self.assertNotIn("Unknown hardware workload", result.stderr)
 
-    def test_ascend_device_suite_builds_both_backends_before_running_tests(self):
+    def test_ascend_device_suite_builds_isolated_shmem_library_before_running_tests(self):
         (self.root / "test/unittest/device_api").mkdir(parents=True)
         mpi_log = self.root / "mpi.log"
         self.executable(self.scripts / "run_mpi_with_timeout.sh", 'echo "$@" >> "$MPI_LOG"\n')
@@ -429,7 +610,7 @@ flagcx_ci_skip_suite() { exit 94; }
         records = self.records()
         self.assertEqual(len(records), 4, records)
         for record in records[:2]:
-            self.assertIn("DEVICE_API_BACKEND=default", record["args"])
+            self.assertIn("DEVICE_API_BACKEND=shmem", record["args"])
             self.assertIn("COMPILE_KERNEL=1", record["args"])
             self.assertIsNone(record["gtest"])
             self.assertTrue(any(arg.startswith("BUILDDIR=") for arg in record["args"]))
@@ -455,12 +636,12 @@ flagcx_ci_skip_suite() { exit 94; }
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(self.log.exists())
 
-    def test_ascend_default_compile_failure_stops_device_suite(self):
+    def test_ascend_shmem_compile_failure_stops_device_suite(self):
         script = self.platform("ascend")
         result = self.run_script("run_unit_test.sh", script, "device_api", FAIL_MAKE_TARGET="all")
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertEqual(len(self.records()), 2)
-        self.assertTrue(all("DEVICE_API_BACKEND=default" in row["args"] for row in self.records()))
+        self.assertTrue(all("DEVICE_API_BACKEND=shmem" in row["args"] for row in self.records()))
 
     def test_workflow_uses_device_suites_and_defers_enflame(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())

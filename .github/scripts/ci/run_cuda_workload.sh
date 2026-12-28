@@ -56,7 +56,7 @@ case "$workload" in
       conda activate flagscale-train
       export PYTHON_BIN=/root/miniconda3/envs/flagscale-train/bin/python
     fi
-    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install 'setuptools_scm>=8'
+    flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install setuptools wheel packaging pyyaml 'setuptools_scm>=8'
     (
       cd "$project_root"
       export TORCH_DEVICE_BACKEND_AUTOLOAD=0

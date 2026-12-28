@@ -295,6 +295,10 @@ flagcxResult_t flagcxTopoPrintPaths(struct flagcxTopoServer *topoServer);
 
 flagcxResult_t flagcxTopoGetLocalNet(struct flagcxTopoServer *topoServer,
                                      int rank, int *netDev);
+// The optional eligibility mask is indexed by plugin device, not node index.
+flagcxResult_t
+flagcxTopoGetLocalNetFiltered(struct flagcxTopoServer *topoServer, int rank,
+                              const bool *eligible, int nDevs, int *netDev);
 flagcxResult_t flagcxTopoNetDevFromGuid(struct flagcxTopoServer *server,
                                         uint64_t guid, int *netDev);
 

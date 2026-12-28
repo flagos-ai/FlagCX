@@ -30,7 +30,7 @@
 #include <mcr/mc_runtime.h>
 
 // Datatype size helper (moved from flagcx/kernels/flagcx_kernel_device.cu)
-FLAGCX_DEVICE_DECORATOR size_t
+FLAGCX_DEVICE_FUNC size_t
 getFlagcxDataTypeSizeDevice(flagcxDataType_t dtype) {
   switch (dtype) {
     case flagcxChar:
@@ -168,7 +168,7 @@ flagcxResult_t launchKernelIntraAllReduce(flagcxDevMem_t devMem, size_t count,
 // elementSize
 // ==========================================================================
 
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterOneSidedAlltoAllKernel(flagcxDevMem sendMem,
                                       flagcxDevMem recvMem, size_t count,
                                       flagcxDataType_t datatype,
@@ -222,7 +222,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // Buffer layout: same as one-sided.
 // ==========================================================================
 
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTwoSidedAlltoAllKernel(flagcxDevMem sendMem,
                                       flagcxDevMem recvMem, size_t count,
                                       flagcxDataType_t datatype,
@@ -305,7 +305,7 @@ flagcxResult_t launchKernelNetTwoSidedAlltoAll(
 // NOTE: assumes chunkSize is a multiple of 4 bytes (i.e., element type is
 // >= 4-byte aligned -- float, int32, etc.). Sub-4-byte types (half, int8)
 // with odd counts will lose tail bytes.
-FLAGCX_DEVICE_INLINE_DECORATOR void ipcAlltoAll(const flagcxDevMem &sendMem,
+FLAGCX_DEVICE_INLINE_FUNC void ipcAlltoAll(const flagcxDevMem &sendMem,
                                                 const flagcxDevMem &recvMem,
                                                 flagcxTeam intra, int intraSize,
                                                 int intraBase, int myWorldRank,
@@ -331,7 +331,7 @@ FLAGCX_DEVICE_INLINE_DECORATOR void ipcAlltoAll(const flagcxDevMem &sendMem,
 }
 
 // put + SignalInc
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestPutSignalIncKernel(flagcxDevMem sendMem,
                                       flagcxDevMem recvMem, size_t count,
                                       flagcxDataType_t datatype,
@@ -393,7 +393,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // One-sided path: two NIC ops (WRITE then ATOMIC+2 on slot 0).
 // Default path: PrimPut + PrimSignal(value=2) (two FIFO entries, slot 0).
 // Contrast with K1 where both paths fuse into a single chained WR.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestPutSignalAddDecoupledKernel(
         flagcxDevMem sendMem, flagcxDevMem recvMem, size_t count,
         flagcxDataType_t datatype, flagcxDevComm devComm, unsigned skew) {
@@ -448,7 +448,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // a standalone release on its own signal domain. The duplicate writes carry
 // identical bytes; their purpose is to exercise independent ordering keys and
 // QPs while each context verifies data-before-release through its own signal.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestMultiContextPutReleaseKernel(flagcxDevMem sendMem,
                                                 flagcxDevMem recvMem,
                                                 size_t count,
@@ -493,7 +493,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // put + CounterInc two-round pipeline
 // Round 1: put with CounterInc; waitCounter; stamp sentinel; Round 2: put
 // again.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestCounterPipelineKernel(flagcxDevMem sendMem,
                                          flagcxDevMem recvMem, size_t count,
                                          flagcxDataType_t datatype,
@@ -625,7 +625,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // putValue
 // Each rank writes value=myRank*1000+peer to peer's
 // recvBuff[putValBase+myRank*8].
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestPutValueKernel(flagcxDevMem recvMem, flagcxDevComm devComm,
                                   size_t putValBase, unsigned skew) {
   int nRanks = devComm.getSize();
@@ -686,7 +686,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
 // signal standalone
 // Each rank signals all other peers on slot 1; waits for nRanks-1 incoming.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestSignalKernel(flagcxDevComm devComm, unsigned skew) {
   int nRanks = devComm.getSize();
   int myRank = devComm.getRank();
@@ -727,7 +727,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
 // put + flush decoupled
 // put(None,None) → flush (src drain) → signal → waitSignal → flush (dst).
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestFlushDecoupleKernel(flagcxDevMem sendMem,
                                        flagcxDevMem recvMem, size_t count,
                                        flagcxDataType_t datatype,
@@ -792,7 +792,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
 // waitSignalFollowShadow
 // All ranks signal all peers on slot 2; FollowShadow advances shadow by nRanks.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestFollowShadowKernel(flagcxDevComm devComm) {
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
@@ -820,7 +820,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 // increaseSignalShadow + waitSignalMeetShadow
 // Block 0 thread 0 advances shadow; all blocks signal peers then
 // waitMeetShadow.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestMeetShadowKernel(flagcxDevComm devComm) {
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
@@ -849,7 +849,7 @@ FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
 
 // resetSignal + resetCounter + 32-bit readSignal
 // Resets all used signal/shadow/counter slots; records post-reset values.
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestResetKernel(flagcxDevComm devComm, uint64_t *resultBuf) {
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
@@ -1051,7 +1051,7 @@ flagcxResult_t launchKernelNetReset(flagcxDevComm_t devComm,
 // the post-barrier ensures completion visibility.
 // ==========================================================================
 
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestGetKernel(flagcxDevMem sendMem, flagcxDevMem recvMem,
                              size_t count, flagcxDataType_t datatype,
                              flagcxDevComm devComm) {
@@ -1117,7 +1117,7 @@ flagcxResult_t launchKernelNetGet(flagcxDevMem_t sendMem,
 // ==========================================================================
 
 // K1: Local Pointer
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestLocalPointerKernel(flagcxDevMem devMem, void *rawPtr,
                                       int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
@@ -1148,7 +1148,7 @@ flagcxResult_t launchKernelLocalPointer(flagcxDevMem_t devMem, void *rawPtr,
 }
 
 // K2: Intra Pointer
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestIntraPointerKernel(flagcxDevMem devMem,
                                       flagcxDevComm devComm, float *output,
                                       size_t count) {
@@ -1195,7 +1195,7 @@ flagcxResult_t launchKernelIntraPointer(flagcxDevMem_t devMem,
 }
 
 // K3: Peer Pointer (team-based)
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestPeerPointerKernel(flagcxDevMem devMem, flagcxDevComm devComm,
                                      float *output, size_t count) {
   int myRank = devComm.getIntraRank();
@@ -1229,7 +1229,7 @@ flagcxResult_t launchKernelPeerPointer(flagcxDevMem_t devMem,
 }
 
 // K5: Intra Barrier Sync
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestBarrierSyncKernel(flagcxDevMem devMem, flagcxDevComm devComm,
                                      float *output, size_t count) {
   int myRank = devComm.getIntraRank();
@@ -1275,7 +1275,7 @@ flagcxResult_t launchKernelIntraBarrierSync(flagcxDevMem_t devMem,
 }
 
 // K6: Intra Barrier Arrive/Wait
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestBarrierArriveWaitKernel(flagcxDevMem devMem,
                                            flagcxDevComm devComm, float *output,
                                            size_t count) {
@@ -1324,7 +1324,7 @@ flagcxResult_t launchKernelIntraBarrierArriveWait(flagcxDevMem_t devMem,
 }
 
 // K7: SymPtr
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestSymPtrKernel(flagcxDevMem devMem, flagcxDevComm devComm,
                                 int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
@@ -1369,7 +1369,7 @@ flagcxResult_t launchKernelIntraSymPtr(flagcxDevMem_t devMem,
 }
 
 // K9: DevMem & Comm Queries
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestCommQueriesKernel(flagcxDevMem devMem, flagcxDevComm devComm,
                                      int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
@@ -1403,9 +1403,9 @@ flagcxResult_t launchKernelCommQueries(flagcxDevMem_t devMem,
 }
 
 // K10: Coop Groups
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(256)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(256)
     flagcxIntraTestCoopGroupsKernel(int *results) {
-  FLAGCX_SHARED_DECORATOR int warpValues[256];
+  FLAGCX_SCRATCHPAD_MEMORY int warpValues[256];
 
   // Block
   {
@@ -1478,7 +1478,7 @@ flagcxResult_t launchKernelCoopGroups(int *results, flagcxStream_t stream) {
 }
 
 // K11: Team
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxIntraTestTeamKernel(flagcxDevComm devComm, int *results) {
   if (FLAGCX_THREAD_IDX_X == 0 && FLAGCX_BLOCK_IDX_X == 0) {
     int myRank = devComm.getIntraRank();
@@ -1521,7 +1521,7 @@ flagcxResult_t launchKernelTeam(flagcxDevComm_t devComm, int *results,
 // K11: WaitSignal + Flush (standalone)
 // Signal all inter peers, wait for signals from all inter peers, flush.
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestWaitSignalFlushKernel(flagcxDevComm devComm,
                                          uint64_t *results, unsigned skew) {
   int nRanks = devComm.getSize();
@@ -1610,7 +1610,7 @@ flagcxResult_t launchKernelNetWaitSignalFlush(flagcxDevComm_t devComm,
 // ---------------------------------------------------------------------------
 // K12: Inter Barrier — stress test (N iterations of inter barrier sync)
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestInterBarrierKernel(flagcxDevComm devComm, int *results,
                                       int nIters) {
   if (devComm._nInterPeers > 0) {
@@ -1647,7 +1647,7 @@ flagcxResult_t launchKernelInterBarrier(flagcxDevComm_t devComm, int *results,
 // ---------------------------------------------------------------------------
 // K13: World Barrier — sync
 // ---------------------------------------------------------------------------
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     flagcxInterTestWorldBarrierKernel(flagcxDevComm devComm, int *results) {
   if (devComm._nInterPeers > 0) {
     flagcxDevNet net(devComm, 0);
@@ -1692,7 +1692,7 @@ flagcxResult_t launchKernelWorldBarrier(flagcxDevComm_t devComm, int *results,
 // results[1] = intraSize
 // ==========================================================================
 
-FLAGCX_GLOBAL_DECORATOR void __launch_bounds__(1)
+FLAGCX_GLOBAL_FUNC void __launch_bounds__(1)
     flagcxDevNetGetFromCommKernel(flagcxDevComm devComm, int *results) {
   flagcxDevNet net(devComm, 0);
   results[0] = (devComm.getContextCount() > 0) ? 1 : 0;

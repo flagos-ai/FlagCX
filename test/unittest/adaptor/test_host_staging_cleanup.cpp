@@ -373,8 +373,14 @@ TEST_F(NativeGlooGroup, NativeWaitExceptionCanRetryWithoutDetaching) {
   ASSERT_EQ(flagcxGroupStart(&a), flagcxSuccess);
   ASSERT_EQ(flagcxRecv(&value, 1, flagcxInt, 1, &a, nullptr), flagcxSuccess);
   auto &native = *first->base->recvBuffers.front()->unboundBuffer;
-  native.throwAt = 1;
-  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  native.interrupted = true;
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxUnhandledCCLError);
+  EXPECT_TRUE(flagcxGroupIsOpen());
+  EXPECT_FALSE(first->detached);
+  EXPECT_EQ(value, -1);
+  native.interrupted = false;
+  native.throwAt = 2;
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxUnhandledCCLError);
   EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
   EXPECT_TRUE(flagcxGroupIsOpen());
   EXPECT_FALSE(first->detached);
@@ -382,7 +388,7 @@ TEST_F(NativeGlooGroup, NativeWaitExceptionCanRetryWithoutDetaching) {
   EXPECT_EQ(native.lastTimeout, GlooStagingContract::flagcxGlooDefaultTimeout);
   ASSERT_EQ(flagcxGroupEnd(&a), flagcxSuccess);
   EXPECT_EQ(native.receives, 1);
-  EXPECT_EQ(native.waits, 2);
+  EXPECT_EQ(native.waits, 3);
   EXPECT_EQ(value, 42);
   EXPECT_FALSE(flagcxGroupIsOpen());
   EXPECT_EQ(flagcxGroupWaitGet(), nullptr);
@@ -396,7 +402,7 @@ TEST_F(NativeGlooGroup, NativeWaitExceptionCanRetryWithoutDetaching) {
   auto &broken = *second->base->recvBuffers.front()->unboundBuffer;
   broken.disconnected = true;
   ASSERT_EQ(flagcxGroupEnd(&b), flagcxSuccess);
-  EXPECT_EQ(flagcxGroupEnd(&b), flagcxRemoteError);
+  EXPECT_EQ(flagcxGroupEnd(&b), flagcxUnhandledCCLError);
   EXPECT_TRUE(flagcxGroupIsOpen());
   EXPECT_FALSE(second->detached);
   EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
@@ -486,7 +492,7 @@ TEST_F(NativeGlooGroup, AllParticipantsSendBeforeReceiveWaits) {
   auto &receiver = *first->base->recvBuffers.front()->unboundBuffer;
   auto &sender = *second->base->sendBuffers.front()->unboundBuffer;
   sender.throwAt = 1;
-  EXPECT_EQ(flagcxGroupEnd(&a), flagcxRemoteError);
+  EXPECT_EQ(flagcxGroupEnd(&a), flagcxUnhandledCCLError);
   EXPECT_EQ(receiver.waits, 0);
   EXPECT_EQ(output, -1);
   ASSERT_EQ(flagcxGroupEnd(&a), flagcxSuccess);
