@@ -520,6 +520,135 @@ int main() {
 }
 """)
 
+    def test_custom_op_agrees_before_collective_dev_comm_creation(self):
+        source = (ROOT / "flagcx/flagcx.cc").read_text()
+        init = function(source, "flagcxCommInitRankInternal")
+        # Include the actual dispatch and final status vote, not just the helpers.
+        dispatch = init[init.rindex("  flagcxDevCommRequirements reqs ="):]
+        self.compile_run(r"""
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <thread>
+#define FLAGCX_DEVICE_API_VENDOR 1
+#define FLAGCX_DEVICE_CTA_COUNT 8
+#define FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER {}
+#define INFO(...) ((void)0)
+enum flagcxResult_t { flagcxSuccess, flagcxSystemError, flagcxNotSupported };
+struct flagcxDevCommRequirements { int intraBarrierCount; bool intraMulticast; };
+struct flagcxDevCommState { bool hasMulticast; void *devComm; };
+struct Comm {
+  int rank, nranks, round, creates;
+  bool nativeDestroyFinalize, internalBuffersNeedPeerClose, nativeCloseNeedsAgreement;
+  bool initRollbackPending, initRollbackNeedsAgreement;
+  void *heteroComm, *hostComm, *homoComm;
+  Comm *bootstrap;
+};
+using flagcxComm_t = Comm *;
+enum Case { Ready, Disabled, NoKernel, BadReqs, Fallback, NoMemory, CreateFailed };
+static thread_local Case mode;
+static thread_local void *flagcxCustomAllReduceImpl;
+static thread_local int live;
+bool flagcxParamCustomOpEnable() { return mode != Disabled; }
+struct Adaptor {
+  flagcxResult_t (*devCommReqsInit)(void *, flagcxDevCommRequirements *);
+  int (*symMulticastSupported)(int *);
+} sdk = {[](void *, flagcxDevCommRequirements *r) {
+  r->intraBarrierCount = 3;
+  return mode == BadReqs ? flagcxSystemError :
+         mode == Fallback ? flagcxNotSupported : flagcxSuccess;
+}, nullptr};
+Adaptor *cclAdaptors[] = {&sdk}, *deviceAdaptor = &sdk;
+constexpr int flagcxCCLAdaptorDevice = 0;
+bool builtinCompatFinalize(Adaptor *) { return false; }
+template<class T> flagcxResult_t flagcxCalloc(T **p, int n) {
+  *p = static_cast<T *>(calloc(n, sizeof(T)));
+  assert(*p);
+  ++live;
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxCalloc(flagcxDevCommState **p, int n) {
+  if (mode == NoMemory) return flagcxSystemError;
+  return flagcxCalloc<flagcxDevCommState>(p, n);
+}
+void release(void *p) { if (p) --live; std::free(p); }
+#define free release
+// Match collectives by sequence, including the outer initialization vote.
+enum Op { Status, Policy, Create };
+using Message = std::pair<Op, int>;
+static std::promise<Message> (*mailbox)[5];
+int exchange(Comm *c, Op op, int value) {
+  int i = c->round++;
+  assert(i < 5);
+  mailbox[c->rank][i].set_value({op, value});
+  auto peer = mailbox[1-c->rank][i].get_future();
+  assert(peer.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  auto msg = peer.get();
+  assert(msg.first == op);
+  return msg.second;
+}
+flagcxResult_t bootstrapCollAllGather(Comm *c, int *flags, size_t bytes) {
+  assert(bytes == sizeof(int));
+  flags[1-c->rank] = exchange(c, Policy, flags[c->rank]);
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *c, flagcxResult_t local,
+                                             flagcxResult_t *common) {
+  auto peer = static_cast<flagcxResult_t>(exchange(c, Status, local));
+  *common = local == flagcxSuccess ? peer : local;
+  return flagcxSuccess;
+}
+flagcxResult_t flagcxDevCommCreate(Comm *c, const flagcxDevCommRequirements *r, void **) {
+  ++c->creates;
+  assert(r->intraBarrierCount == (mode == Fallback ? FLAGCX_DEVICE_CTA_COUNT : 3));
+  int peerFailed = exchange(c, Create, mode == CreateFailed);
+  return peerFailed || mode == CreateFailed ? flagcxSystemError : flagcxSuccess;
+}
+flagcxResult_t flagcxDevCommStateInitStaging(Comm *, flagcxDevCommState *s) {
+  assert(!s->hasMulticast && live == 1);
+  free(s);
+  return flagcxSuccess;
+}
+""" + "\n".join(function(source, name) for name in (
+            "flagcxCustomOpRequirements", "flagcxCommInitPolicy",
+            "flagcxDevCommStateInit")) + r"""
+flagcxResult_t initRank(Comm **comm) {
+""" + dispatch + r"""
+int main() {
+  for (Case scenario : {Ready, Disabled, NoKernel, BadReqs, Fallback, NoMemory, CreateFailed}) {
+    std::promise<Message> messages[2][5];
+    mailbox = messages;
+    auto run = [&](int rank) {
+      Comm c{};
+      Comm *comm = &c;
+      c.rank = rank;
+      c.nranks = 2;
+      c.bootstrap = &c;
+      // Keep failure cases homogeneous. Exercise both existing policy bits
+      // alongside the new opt-out bit when the peer disables custom ops.
+      if (scenario == Disabled) {
+        c.heteroComm = rank ? &c : nullptr;
+        c.hostComm = rank ? nullptr : &c;
+      }
+      mode = rank ? scenario : Ready;
+      flagcxCustomAllReduceImpl = mode == NoKernel ? nullptr : &c;
+      bool skip = scenario == Disabled || scenario == NoKernel || scenario == BadReqs;
+      bool failed = scenario == NoMemory;
+      assert(initRank(&comm) == (failed ? flagcxSystemError : flagcxSuccess));
+      assert(c.initRollbackPending == failed && c.initRollbackNeedsAgreement);
+      assert(c.internalBuffersNeedPeerClose == (scenario == Disabled));
+      assert(c.nativeCloseNeedsAgreement == (scenario == Disabled));
+      assert(c.creates == (!skip && !failed) && !live);
+      assert(c.round == (skip ? 3 : failed ? 4 : 5));
+    };
+    std::thread peer(run, 1);
+    run(0);
+    peer.join();
+  }
+}
+""")
+
     def test_gda_finalize_retries_retire_qps_before_local_cleanup(self):
         lifecycle = (ROOT / "flagcx/adaptor/flagcx_device.cc").read_text()
         source = (ROOT / "flagcx/flagcx.cc").read_text()

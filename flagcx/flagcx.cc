@@ -3494,61 +3494,44 @@ static flagcxResult_t flagcxDevCommStatePublishWindow(flagcxComm_t comm,
   return flagcxSuccess;
 }
 
-static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
-  if (!flagcxParamCustomOpEnable() || flagcxCustomAllReduceImpl == nullptr) {
-    comm->devCommState = nullptr;
-    return flagcxSuccess;
-  }
+// Probe local capabilities only. The init policy exchange decides whether
+// every rank can enter the collective DevComm creation path.
+static bool flagcxCustomOpRequirements(flagcxComm_t comm,
+                                       flagcxDevCommRequirements &reqs) {
+  if (!flagcxParamCustomOpEnable() || flagcxCustomAllReduceImpl == nullptr)
+    return false;
 
-  flagcxDevCommState *state;
-  FLAGCXCHECK(flagcxCalloc(&state, 1));
-
-  // 1. Auto-detect requirements via adaptor; fall back to Default path if
-  //    adaptor doesn't support DevComm (e.g. NCCL < 2.28).
-  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  bool vendorReqs = false;
-  flagcxResult_t res = flagcxSuccess;
 #ifdef FLAGCX_DEVICE_API_VENDOR
-  if (cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit != NULL) {
-    res = cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit(comm->homoComm,
-                                                               &reqs);
-    if (res == flagcxSuccess) {
-      vendorReqs = true;
-    } else if (res != flagcxNotSupported) {
-      free(state);
-      comm->devCommState = nullptr;
+  auto init = cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit;
+  if (init != nullptr) {
+    const auto result = init(comm->homoComm, &reqs);
+    if (result == flagcxSuccess)
+      return true;
+    if (result != flagcxNotSupported) {
       INFO(FLAGCX_INIT, "Custom allreduce: DevComm requirements init failed, "
                         "disabled");
-      return flagcxSuccess; // non-fatal
+      return false;
     }
   }
+#else
+  (void)comm;
 #endif
-  if (!vendorReqs) {
-    // Default path: IPC barriers are sufficient for LSA allreduce
-    reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
-    // Check if multicast (NVLS) is available via adaptor
-    int mcSupported = 0;
-    if (deviceAdaptor->symMulticastSupported)
-      deviceAdaptor->symMulticastSupported(&mcSupported);
-    if (mcSupported)
-      reqs.intraMulticast = true;
-    INFO(FLAGCX_INIT, "Custom allreduce: using Default path (%s)",
-         reqs.intraMulticast ? "multicast + LSA" : "LSA only");
-  }
+  // Default requirements also apply when the adaptor lacks DevComm support.
+  reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
+  int mcSupported = 0;
+  if (deviceAdaptor->symMulticastSupported)
+    deviceAdaptor->symMulticastSupported(&mcSupported);
+  reqs.intraMulticast = mcSupported != 0;
+  INFO(FLAGCX_INIT, "Custom allreduce: using Default path (%s)",
+       reqs.intraMulticast ? "multicast + LSA" : "LSA only");
+  return true;
+}
 
-  // Record capability flags
-  state->hasMulticast = reqs.intraMulticast;
-
-  // 2. Create DevComm
-  res = flagcxDevCommCreate(comm, &reqs, &state->devComm);
-  if (res != flagcxSuccess) {
-    free(state);
-    comm->devCommState = nullptr;
-    INFO(FLAGCX_INIT, "Custom allreduce: DevComm creation failed, disabled");
-    return flagcxSuccess; // non-fatal
-  }
-
-  // 3. Allocate staged buffers
+static flagcxResult_t flagcxDevCommStateInitStaging(flagcxComm_t comm,
+                                                    flagcxDevCommState *state) {
+  flagcxResult_t res = flagcxSuccess;
+  // Allocate staged buffers
   state->stagedBuffSize = FLAGCX_CUSTOM_OP_STAGED_BUFFER_SIZE;
 
   // On the default path with multicast, allocate through the native GDR
@@ -3586,7 +3569,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
   }
 
 #ifdef FLAGCX_DEVICE_API_VENDOR
-  // 4. Register windows (symmetric) — skip if adaptor doesn't support it
+  // Register windows (symmetric) — skip if adaptor doesn't support it
   if (cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister != NULL) {
     FLAGCXCHECKGOTO(flagcxCalloc(&state->sendStagedWin, 1), res, fail);
     res = cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister(
@@ -3645,7 +3628,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     }
   }
 
-  // 5. Create DevMem (for kernel parameters)
+  // Create DevMem (for kernel parameters)
   res = flagcxDevCommStateCreateStagedView(
       comm, state->sendStagedBuff, state->stagedBuffSize, state->sendStagedWin,
       &state->sendStagedMem);
@@ -3706,7 +3689,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     }
   }
 
-  // 6. Register custom op
+  // Register custom op
   state->customAllReduce = flagcxCustomAllReduceImpl;
   state->initialized = true;
   comm->devCommState = state;
@@ -3764,6 +3747,32 @@ fail:
   comm->devCommState = nullptr;
   INFO(FLAGCX_INIT, "Custom allreduce: init failed, disabled");
   return flagcxSuccess; // non-fatal
+}
+
+static flagcxResult_t
+flagcxDevCommStateInit(flagcxComm_t comm,
+                       const flagcxDevCommRequirements &reqs) {
+  // A local allocation failure must not skip a collective that peers enter.
+  flagcxDevCommState *state = nullptr;
+  const auto local = flagcxCalloc(&state, 1);
+  flagcxResult_t common = local;
+  if (comm->nranks > 1) {
+    const auto status = flagcxConvergeBootstrapStatus(comm, local, &common);
+    if (status != flagcxSuccess)
+      common = status;
+  }
+  if (common != flagcxSuccess) {
+    free(state);
+    return common;
+  }
+
+  state->hasMulticast = reqs.intraMulticast;
+  if (flagcxDevCommCreate(comm, &reqs, &state->devComm) != flagcxSuccess) {
+    free(state);
+    INFO(FLAGCX_INIT, "Custom allreduce: DevComm creation failed, disabled");
+    return flagcxSuccess; // non-fatal
+  }
+  return flagcxDevCommStateInitStaging(comm, state);
 }
 
 static flagcxResult_t flagcxDevCommStateDestroy(flagcxComm_t comm) {
@@ -4008,9 +4017,10 @@ static bool builtinCompatFinalize(flagcxCCLAdaptor *adaptor) {
 #endif
 }
 
-// Agree the IPC participation bit before any optional Device API initialization
-// can fail. Empty ranks must join the same close protocol as allocation owners.
-static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
+// All ranks must agree on close participation and optional DevComm creation.
+// Reuse the IPC policy exchange even when only some ranks enable custom ops.
+static flagcxResult_t flagcxCommInitPolicy(flagcxComm_t comm, bool &customOp) {
+  constexpr int peerClose = 1, nativeClose = 2, skipCustomOp = 4;
   comm->nativeDestroyFinalize =
       builtinCompatFinalize(cclAdaptors[flagcxCCLAdaptorDevice]);
   if (comm->nranks <= 1)
@@ -4021,16 +4031,21 @@ static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
   if (result == flagcxSuccess)
     result = common;
   if (result == flagcxSuccess) {
-    required[comm->rank] =
-        (comm->internalBuffersNeedPeerClose || comm->heteroComm != NULL ? 1
-                                                                        : 0) |
-        (comm->nativeDestroyFinalize || comm->hostComm != NULL ? 2 : 0);
+    int &flags = required[comm->rank];
+    if (comm->internalBuffersNeedPeerClose || comm->heteroComm != NULL)
+      flags |= peerClose;
+    if (comm->nativeDestroyFinalize || comm->hostComm != NULL)
+      flags |= nativeClose;
+    if (!customOp)
+      flags |= skipCustomOp;
     result = bootstrapCollAllGather(comm->bootstrap, required, sizeof(int));
   }
   if (result == flagcxSuccess) {
     for (int i = 0; i < comm->nranks; ++i) {
-      comm->internalBuffersNeedPeerClose |= (required[i] & 1) != 0;
-      comm->nativeCloseNeedsAgreement |= (required[i] & 2) != 0;
+      comm->internalBuffersNeedPeerClose |= (required[i] & peerClose) != 0;
+      comm->nativeCloseNeedsAgreement |= (required[i] & nativeClose) != 0;
+      if (required[i] & skipCustomOp)
+        customOp = false;
     }
   }
   free(required);
@@ -4530,13 +4545,16 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
 
   free(clusterInterRankData);
   free(vendorData);
-  flagcxResult_t policy = flagcxCommInitIpcPolicy(*comm);
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  bool customOp = flagcxCustomOpRequirements(*comm, reqs);
+  flagcxResult_t policy = flagcxCommInitPolicy(*comm, customOp);
   if (policy != flagcxSuccess) {
     (*comm)->initRollbackPending = true;
     return policy;
   }
   (*comm)->initRollbackNeedsAgreement = true;
-  flagcxResult_t custom = flagcxDevCommStateInit(*comm);
+  flagcxResult_t custom =
+      customOp ? flagcxDevCommStateInit(*comm, reqs) : flagcxSuccess;
   flagcxResult_t commonCustom = custom;
   flagcxResult_t agreement =
       flagcxConvergeBootstrapStatus(*comm, custom, &commonCustom);
