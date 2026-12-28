@@ -143,6 +143,8 @@ TEST(CompletionDomainTest, ThirtyTwoBitDomainRejectsSixtyFourBitRequests) {
   using Storage = DefaultCompletionStorage<uint32_t>;
 
   EXPECT_DEATH_IF_SUPPORTED(Storage::validateBits(64), "");
+  EXPECT_DEATH_IF_SUPPORTED(Storage::waitBefore(0, UINT32_C(0x80000000)), "");
+  EXPECT_DEATH_IF_SUPPORTED(Storage::advance(1, UINT32_C(0x80000000)), "");
 }
 
 TEST(CompletionDomainTest, ThirtyTwoBitDirectAndProxySumInDomain) {
@@ -1078,12 +1080,14 @@ flagcxResult_t failDevCommCreate(flagcxComm_t,
   return flagcxSystemError;
 }
 
+int capturedContexts = 0;
 size_t capturedRequirementsSize = 0;
 size_t capturedScratchBytes = 0;
 
 flagcxResult_t captureDevCommCreate(flagcxComm_t,
                                     const flagcxDevCommRequirements *reqs,
                                     size_t reqsSize, flagcxDevComm_t) {
+  capturedContexts = reqs->interContextCount;
   capturedRequirementsSize = reqsSize;
   capturedScratchBytes = 0;
   if (reqsSize >= offsetof(flagcxDevCommRequirements, intraScratchBytes) +
@@ -1244,6 +1248,39 @@ TEST(DevCommRequirementsTest, RejectsAnIncompleteLegacyPrefix) {
                                      &devComm),
             flagcxInvalidArgument);
   EXPECT_EQ(devComm, nullptr);
+}
+
+TEST(DevCommRequirementsTest, ShmemUsesGrantedCapacityAndRejectsOverflow) {
+  flagcxDevApiBackend backend = {};
+  backend.name = "dushmem";
+  backend.kind = flagcxDevApiShmem;
+  backend.devCommCreate = captureDevCommCreate;
+  backend.devCommDestroy = captureDevCommDestroy;
+  DevApiBackendGuard guard(&backend);
+  flagcxComm comm = {};
+  comm.nranks = comm.localRanks = 1;
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  reqs.interContextCount = FLAGCX_DEVICE_CTA_COUNT + 1;
+  reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
+  flagcxDevComm_t owner = nullptr;
+  ASSERT_EQ(flagcxDevCommCreateSized(&comm, &reqs, sizeof(reqs), &owner),
+            flagcxSuccess);
+  ASSERT_NE(owner, nullptr);
+  EXPECT_EQ(owner->contextCount, FLAGCX_DEVICE_CTA_COUNT);
+  EXPECT_EQ(capturedContexts, owner->contextCount);
+  EXPECT_EQ(reqs.interContextCount, FLAGCX_DEVICE_CTA_COUNT + 1);
+  ASSERT_EQ(flagcxDevCommDestroy(&comm, owner), flagcxSuccess);
+  capturedContexts = -1;
+  ++reqs.intraBarrierCount;
+  EXPECT_EQ(flagcxDevCommCreateSized(&comm, &reqs, sizeof(reqs), &owner),
+            flagcxInvalidArgument);
+  EXPECT_EQ(owner, nullptr);
+  reqs.intraBarrierCount = 0;
+  reqs.interSignalCount = INT32_MAX;
+  EXPECT_EQ(flagcxDevCommCreateSized(&comm, &reqs, sizeof(reqs), &owner),
+            flagcxInvalidArgument);
+  EXPECT_EQ(owner, nullptr);
+  EXPECT_EQ(capturedContexts, -1);
 }
 
 TEST(DevCommRequirementsTest, SizedEntryAcceptsFutureTail) {

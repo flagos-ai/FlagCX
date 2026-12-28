@@ -11,6 +11,7 @@
 #include "device_api/aclshmem_state_layout.h"
 #include "shmem_adaptor.h"
 
+#include "device_api/shmem_init.h"
 #include "flagcx_kernel_internal.h"
 #include "global_comm.h"
 
@@ -133,8 +134,6 @@ static flagcxResult_t aclshmemAdaptorFree(void *ptr) {
 // ============================================================
 // Device Comm Create
 // ============================================================
-static flagcxResult_t aclshmemAdaptorDevCommDestroy(flagcxShmemComm_t comm);
-
 static flagcxResult_t
 aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
                              const struct flagcxDevCommRequirements *reqs,
@@ -154,7 +153,12 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
       reqs->interBarrierCount < 0)
     return flagcxInvalidArgument;
 
-  auto *sc = new flagcxShmemCommInternal();
+  auto *sc = new (std::nothrow) flagcxShmemCommInternal();
+  auto status = flagcxShmemStatus(comm, sc ? flagcxSuccess : flagcxSystemError);
+  if (status != flagcxSuccess) {
+    delete sc;
+    return status;
+  }
   memset(sc, 0, sizeof(*sc));
   sc->rank = comm->rank;
   sc->nRanks = comm->nranks;
@@ -177,106 +181,139 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // All state words are 32-bit: that is the only ordered read/write channel
   // measured on this soc (asc_dcci + __gm__ uint32), so no 64-bit word is
   // assumed anywhere below.
-  if (sc->signalCount > 0) {
-    size_t signalWords = (size_t)contextCount * (size_t)sc->signalCount *
-                         (size_t)FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
-    size_t signalBytes = signalWords * sizeof(uint32_t);
-    sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
-    if (sc->signalBuffer == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->signalBuffer, signalBytes, 0, signalBytes) !=
-        ACL_SUCCESS)
-      goto fail;
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    if (sc->signalCount > 0) {
+      size_t signalWords = (size_t)contextCount * (size_t)sc->signalCount *
+                           (size_t)FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
+      size_t signalBytes = signalWords * sizeof(uint32_t);
+      sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
+      if (sc->signalBuffer == nullptr)
+        return flagcxSystemError;
+      if (aclrtMemset(sc->signalBuffer, signalBytes, 0, signalBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
 
-    size_t shadowBytes = (size_t)contextCount *
-                         (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->signalCount) *
-                         sizeof(uint32_t);
-    void *shadow = nullptr;
-    if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
-        ACL_SUCCESS)
-      goto fail;
-    sc->shadowBuffer = (uint64_t *)shadow;
-    if (aclrtMemset(shadow, shadowBytes, 0, shadowBytes) != ACL_SUCCESS)
-      goto fail;
-  }
+      size_t shadowBytes = (size_t)contextCount *
+                           (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->signalCount) *
+                           sizeof(uint32_t);
+      void *shadow = nullptr;
+      if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+      sc->shadowBuffer = (uint64_t *)shadow;
+      if (aclrtMemset(shadow, shadowBytes, 0, shadowBytes) != ACL_SUCCESS)
+        return flagcxSystemError;
+    }
 
-  if (sc->counterCount > 0) {
-    size_t counterBytes = (size_t)contextCount *
-                          (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->counterCount) *
-                          sizeof(uint32_t);
-    void *counter = nullptr;
-    if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
-        ACL_SUCCESS)
-      goto fail;
-    sc->counterBuffer = (uint64_t *)counter;
-    if (aclrtMemset(counter, counterBytes, 0, counterBytes) != ACL_SUCCESS)
-      goto fail;
-  }
-
-  // Barrier tickets are written into each peer's copy of this state, so it
-  // must live in the symmetric heap.
-  {
-    size_t gridWords = (size_t)FLAGCX_ACLSHMEM_BARRIER_KINDS *
-                       (size_t)sc->barrierCapacity *
-                       (size_t)FLAGCX_ACLSHMEM_BARRIER_SLOTS;
-    size_t gridBytes = gridWords * sizeof(uint32_t);
-    sc->gridSyncState = (uint64_t *)aclshmem_malloc(gridBytes);
-    if (sc->gridSyncState == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->gridSyncState, gridBytes, 0, gridBytes) != ACL_SUCCESS)
-      goto fail;
-  }
-
-  // putValue staging: MTE sources sit in GM, never on the stack, and the
-  // engine translates a symmetric address, so every calling block gets its
-  // own line-padded slot in the symmetric heap. A peer core's writeback can
-  // drop a neighbouring core's words in a shared line (bip3/bip4), so blocks
-  // sharing a context must not share a staging line (MC952 review P1). The
-  // pool is the wider of the barrier channels and the requested contexts -
-  // the two caller dimensions granted at creation - and the device traps
-  // beyond it instead of aliasing another block's in-flight value.
-  {
-    int stagingChannels = barrierChannels;
-    if (contextCount > stagingChannels)
-      stagingChannels = contextCount;
-    sc->stagingCapacity = stagingChannels;
-    size_t scratchBytes = (size_t)sc->stagingCapacity *
-                          FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
-    sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
-    if (sc->scratchBuffer == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->scratchBuffer, scratchBytes, 0, scratchBytes) !=
-        ACL_SUCCESS)
-      goto fail;
-  }
-
-  if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
-    WARN("aclshmem devCommCreate: nRanks (%d) not divisible by intraSize (%d)",
-         sc->nRanks, sc->intraSize);
+    if (sc->counterCount > 0) {
+      size_t counterBytes = (size_t)contextCount *
+                            (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->counterCount) *
+                            sizeof(uint32_t);
+      void *counter = nullptr;
+      if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+      sc->counterBuffer = (uint64_t *)counter;
+      if (aclrtMemset(counter, counterBytes, 0, counterBytes) != ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
     goto fail;
-  }
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // Barrier tickets are written into each peer's copy of this state, so it
+    // must live in the symmetric heap.
+    {
+      size_t gridWords = (size_t)FLAGCX_ACLSHMEM_BARRIER_KINDS *
+                         (size_t)sc->barrierCapacity *
+                         (size_t)FLAGCX_ACLSHMEM_BARRIER_SLOTS;
+      size_t gridBytes = gridWords * sizeof(uint32_t);
+      sc->gridSyncState = (uint64_t *)aclshmem_malloc(gridBytes);
+      if (sc->gridSyncState == nullptr)
+        return flagcxSystemError;
+      if (aclrtMemset(sc->gridSyncState, gridBytes, 0, gridBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // putValue staging: MTE sources sit in GM, never on the stack, and the
+    // engine translates a symmetric address, so every calling block gets its
+    // own line-padded slot in the symmetric heap. A peer core's writeback can
+    // drop a neighbouring core's words in a shared line (bip3/bip4), so blocks
+    // sharing a context must not share a staging line (MC952 review P1). The
+    // pool is the wider of the barrier channels and the requested contexts -
+    // the two caller dimensions granted at creation - and the device traps
+    // beyond it instead of aliasing another block's in-flight value.
+    {
+      int stagingChannels = barrierChannels;
+      if (contextCount > stagingChannels)
+        stagingChannels = contextCount;
+      sc->stagingCapacity = stagingChannels;
+      size_t scratchBytes = (size_t)sc->stagingCapacity *
+                            FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
+      sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
+      if (sc->scratchBuffer == nullptr)
+        return flagcxSystemError;
+      if (aclrtMemset(sc->scratchBuffer, scratchBytes, 0, scratchBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+
+    if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
+      WARN(
+          "aclshmem devCommCreate: nRanks (%d) not divisible by intraSize (%d)",
+          sc->nRanks, sc->intraSize);
+      return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
   *shmemComm = sc;
   return flagcxSuccess;
 
 fail:
-  aclshmemAdaptorDevCommDestroy(sc);
-  return flagcxSystemError;
+  // Return ownership only to the internal backend. Common creation rolls
+  // back on every rank and retains incomplete cleanup for a later retry.
+  *shmemComm = sc;
+  return status;
 }
 
 static flagcxResult_t aclshmemAdaptorDevCommDestroy(flagcxShmemComm_t comm) {
   if (comm == nullptr)
     return flagcxSuccess;
-  if (comm->signalBuffer)
-    aclshmem_free(comm->signalBuffer);
-  if (comm->counterBuffer)
-    aclrtFree(comm->counterBuffer);
-  if (comm->shadowBuffer)
-    aclrtFree(comm->shadowBuffer);
-  if (comm->gridSyncState)
-    aclshmem_free(comm->gridSyncState);
-  if (comm->scratchBuffer)
+
+  // Finish collective releases before any retryable local free.
+  if (comm->scratchBuffer) {
     aclshmem_free(comm->scratchBuffer);
+    comm->scratchBuffer = nullptr;
+  }
+  if (comm->gridSyncState) {
+    aclshmem_free(comm->gridSyncState);
+    comm->gridSyncState = nullptr;
+  }
+  if (comm->signalBuffer) {
+    aclshmem_free(comm->signalBuffer);
+    comm->signalBuffer = nullptr;
+  }
+  if (comm->shadowBuffer) {
+    if (aclrtFree(comm->shadowBuffer) != ACL_SUCCESS)
+      return flagcxUnhandledDeviceError;
+    comm->shadowBuffer = nullptr;
+  }
+  if (comm->counterBuffer) {
+    if (aclrtFree(comm->counterBuffer) != ACL_SUCCESS)
+      return flagcxUnhandledDeviceError;
+    comm->counterBuffer = nullptr;
+  }
   delete comm;
   return flagcxSuccess;
 }

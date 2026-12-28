@@ -199,11 +199,7 @@ flagcxResult_t launchKernelIntraAllReduce(flagcxDevMem_t devMem, size_t count,
       deviceComm._commBase.scratchBytes <
           (uint64_t)scratchSlots * count * sizeof(float))
     return flagcxInvalidArgument;
-  // One net context per cluster: two clusters sharing a context would race on
-  // the same per-source signal slot. The count must also stay the same for
-  // every launch on a given DevComm — the grid barrier keeps a per-cluster
-  // generation counter in the symmetric heap, so a launch with more clusters
-  // than an earlier one would wait forever on the lagging counters.
+  // Each cluster owns a separate signal and barrier channel.
   int clusternum = devComm->contextCount < 12 ? devComm->contextCount : 12;
   int kernelCount = (int)count;
   flagcxXshmemIntraAllReduceKernel<float><<<clusternum, klxCorenum(), cs>>>(
@@ -227,7 +223,10 @@ __global__ void flagcxXshmemOneSidedAlltoAllKernel(flagcxDevMem sendMem,
   int rank = devComm.getRank();
   int nRanks = devComm.getSize();
   size_t bytes = count * sizeof(float);
-  uint64_t baseline = net.readSignal(0);
+  // All senders use channel rank % cluster_num() for this destination.
+  // Only its owner may take the baseline before releasing those senders.
+  const bool receiver = cluster_id() == rank % cluster_num();
+  uint64_t baseline = receiver ? net.readSignal(0) : 0;
 
   bar.sync(flagcxDeviceMemoryOrderRelaxed);
 
@@ -239,7 +238,8 @@ __global__ void flagcxXshmemOneSidedAlltoAllKernel(flagcxDevMem sendMem,
             flagcxDevNet_SignalInc{0}, flagcxDevNet_None{}, coop);
   }
 
-  net.waitSignal(coop, 0, baseline + (uint64_t)nRanks);
+  if (receiver)
+    net.waitSignal(coop, 0, baseline + (uint64_t)nRanks);
   net.flush(coop);
 
   bar.sync(flagcxDeviceMemoryOrderRelaxed);

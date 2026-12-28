@@ -44,10 +44,7 @@ static_assert(!flagcxAtomic::Capabilities<KunlunxinPlatform>::supports(
                   AtomicOp::FetchAdd, 8, flagcxDeviceScopeSystem),
               "no C2C RMW");
 
-// The suites check result[0..3], one slot per CTA, so the grid width is part of
-// the contract. It must also stay constant for every launch on one DevComm:
-// the xshmem grid barrier keeps a per-cluster generation counter in the
-// symmetric heap.
+// S16 reserves one result and one independent channel per cluster.
 #define FLAGCX_IR_CLUSTERS 4
 // 16 cores == one full cluster == CoopWarp, see the file header.
 #define FLAGCX_IR_CORES FLAGCX_SIMT_WIDTH
@@ -140,16 +137,17 @@ static flagcxResult_t irWait(XPUStream cs, const char *where) {
 __global__ void kernelDevBarrierUnifiedS(const flagcxDevComm *gComm,
                                          int *result, bool useInter, bool world,
                                          int selected) {
-  // The xSHMEM grid advances every physical cluster in lockstep even
-  // when probing one logical index. Only cluster zero publishes that slot.
   const uint32_t index = selected < 0 ? cluster_id() : selected;
   FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
+  // Every channel has one writer, including a single-index probe.
+  if (selected >= 0 && cluster_id() != 0)
+    return;
   const IrPrimaryTeam primary = irPrimaryTeam(comm, useInter);
   flagcxDevBarrierSync(&comm, world ? FLAGCX_TEAM_WORLD : primary.kind, index,
                        contextId, FLAGCX_COOP_BLOCK,
                        flagcxDeviceMemoryOrderAcqRel, flagcxDeviceScopeSystem);
 
-  if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
+  if (core_id() == 0)
     result[index] = 1;
 }
 
@@ -180,10 +178,11 @@ flagcxResult_t launchKernelDevBarrierInterWorldS(const void *devCommPtr,
 // ---------------------------------------------------------------------------
 __global__ void kernelDevBarrierArriveWaitUnifiedS(const flagcxDevComm *gComm,
                                                    int *result, int selected) {
-  // The xSHMEM grid advances every physical cluster in lockstep even
-  // when probing one logical index. Only cluster zero publishes that slot.
   const uint32_t index = selected < 0 ? cluster_id() : selected;
   FLAGCX_IR_PROLOGUE_INDEX(gComm, index);
+  // Every channel has one writer, including a single-index probe.
+  if (selected >= 0 && cluster_id() != 0)
+    return;
 
   flagcxDevBarrierArrive(&comm, FLAGCX_TEAM_INTRA, index, contextId,
                          FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelease,
@@ -192,7 +191,7 @@ __global__ void kernelDevBarrierArriveWaitUnifiedS(const flagcxDevComm *gComm,
                        FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderAcquire,
                        flagcxDeviceScopeSystem);
 
-  if (core_id() == 0 && (selected < 0 || cluster_id() == 0))
+  if (core_id() == 0)
     result[index] = 1;
 }
 

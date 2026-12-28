@@ -167,6 +167,7 @@ struct flagcxDevCommInternal {
                                   // cachedNetContextsPtr
   bool cleanupStarted, retired;
   struct flagcxDevCommInternal *retiredNext;
+  bool shmemInitHeld;    // Finalize only after every rank releases local state
   bool backendDestroyed; // Retry cached frees without calling backend twice
 };
 

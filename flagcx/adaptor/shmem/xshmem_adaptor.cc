@@ -9,6 +9,7 @@
 #include "xshmem_adaptor.h"
 #include "shmem_adaptor.h"
 
+#include "device_api/shmem_init.h"
 #include "device_api/xshmem_state_layout.h"
 #include "flagcx_kernel_internal.h"
 #include "global_comm.h"
@@ -112,8 +113,6 @@ static flagcxResult_t xshmemAdaptorFree(void *ptr) {
 // ============================================================
 // Device Comm Create
 // ============================================================
-static flagcxResult_t xshmemAdaptorDevCommDestroy(flagcxShmemComm_t shmemComm);
-
 static flagcxResult_t
 xshmemAdaptorDevCommCreate(flagcxComm_t comm,
                            const struct flagcxDevCommRequirements *reqs,
@@ -123,9 +122,19 @@ xshmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   *shmemComm = nullptr;
 
+  if (reqs->barrierCount < 0 || reqs->intraBarrierCount < 0 ||
+      reqs->interBarrierCount < 0 ||
+      reqs->barrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+      reqs->intraBarrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+      reqs->interBarrierCount > FLAGCX_DEVICE_CTA_COUNT)
+    return flagcxInvalidArgument;
+
   auto *sc = new (std::nothrow) flagcxShmemCommInternal();
-  if (sc == nullptr)
-    return flagcxSystemError;
+  auto status = flagcxShmemStatus(comm, sc ? flagcxSuccess : flagcxSystemError);
+  if (status != flagcxSuccess) {
+    delete sc;
+    return status;
+  }
   memset(sc, 0, sizeof(*sc));
   sc->intraTeam = XSHMEM_TEAM_INVALID;
   sc->interTeam = XSHMEM_TEAM_INVALID;
@@ -142,82 +151,98 @@ xshmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   }
 
-  // Declared before any goto so error paths never jump over its
-  // initialization.
   int contextCount = reqs->interContextCount > 0 ? reqs->interContextCount : 1;
   // P800 has no remote atomic, so each (context, signal) is fanned out into
   // one receive slot per source PE, one sent-ticket per destination, and one
   // local-action slot plus a reset baseline. See xshmem_state_layout.h.
   int slotsPerSignal = FLAGCX_XSHMEM_SIGNAL_SLOTS(sc->nRanks);
 
-  // FlagCX communicator ranks are not required to be grouped by host. Keep
-  // the exact local-rank -> XSHMEM PE mapping in device memory rather than
-  // deriving peers from rank-localRank.
-  if (sc->intraSize > 0) {
-    size_t bytes = (size_t)sc->intraSize * sizeof(int);
-    if (comm->localRankToRank == nullptr ||
-        cudaMalloc(&sc->intraPeMap, bytes) != cudaSuccess)
-      goto fail;
-    if (cudaMemcpy(sc->intraPeMap, comm->localRankToRank, bytes,
-                   cudaMemcpyHostToDevice) != cudaSuccess)
-      goto fail;
-  }
-
-  sc->signalCount = reqs->interSignalCount;
-  sc->counterCount = reqs->interCounterCount;
-
-  // Signal buffer (symmetric heap, remote-writable)
-  if (sc->signalCount > 0) {
-    size_t bytes = (size_t)contextCount * sc->signalCount *
-                   (size_t)slotsPerSignal * sizeof(uint64_t);
-    sc->signalBuffer = (uint64_t *)xshmem_malloc(bytes);
-    if (!sc->signalBuffer)
-      goto fail;
-    if (cudaMemset(sc->signalBuffer, 0, bytes) != cudaSuccess)
-      goto fail;
-  }
-
-  // Counter buffer is symmetric because CounterInc can be a remote action.
-  if (sc->counterCount > 0) {
-    size_t bytes = (size_t)contextCount * sc->counterCount *
-                   (size_t)slotsPerSignal * sizeof(uint64_t);
-    sc->counterBuffer = (uint64_t *)xshmem_malloc(bytes);
-    if (sc->counterBuffer == nullptr)
-      goto fail;
-    if (cudaMemset(sc->counterBuffer, 0, bytes) != cudaSuccess)
-      goto fail;
-  }
-
-  // Shadow buffer (local device memory, one aggregate per context/signal)
-  if (sc->signalCount > 0) {
-    size_t bytes = (size_t)contextCount * sc->signalCount * sizeof(uint64_t);
-    if (cudaMalloc(&sc->shadowBuffer, bytes) != cudaSuccess) {
-      goto fail;
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // FlagCX communicator ranks are not required to be grouped by host. Keep
+    // the exact local-rank -> XSHMEM PE mapping in device memory rather than
+    // deriving peers from rank-localRank.
+    if (sc->intraSize > 0) {
+      size_t bytes = (size_t)sc->intraSize * sizeof(int);
+      if (comm->localRankToRank == nullptr ||
+          cudaMalloc(&sc->intraPeMap, bytes) != cudaSuccess)
+        return flagcxSystemError;
+      if (cudaMemcpy(sc->intraPeMap, comm->localRankToRank, bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess)
+        return flagcxSystemError;
     }
-    if (cudaMemset(sc->shadowBuffer, 0, bytes) != cudaSuccess)
-      goto fail;
-  }
 
-  // Validate topology
-  {
+    sc->signalCount = reqs->interSignalCount;
+    sc->counterCount = reqs->interCounterCount;
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // Signal buffer (symmetric heap, remote-writable)
+    if (sc->signalCount > 0) {
+      size_t bytes = (size_t)contextCount * sc->signalCount *
+                     (size_t)slotsPerSignal * sizeof(uint64_t);
+      sc->signalBuffer = (uint64_t *)xshmem_malloc(bytes);
+      if (!sc->signalBuffer)
+        return flagcxSystemError;
+      if (cudaMemset(sc->signalBuffer, 0, bytes) != cudaSuccess)
+        return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // Counter buffer is symmetric because CounterInc can be a remote action.
+    if (sc->counterCount > 0) {
+      size_t bytes = (size_t)contextCount * sc->counterCount *
+                     (size_t)slotsPerSignal * sizeof(uint64_t);
+      sc->counterBuffer = (uint64_t *)xshmem_malloc(bytes);
+      if (sc->counterBuffer == nullptr)
+        return flagcxSystemError;
+      if (cudaMemset(sc->counterBuffer, 0, bytes) != cudaSuccess)
+        return flagcxSystemError;
+    }
+
+    // Shadow buffer (local device memory, one aggregate per context/signal)
+    if (sc->signalCount > 0) {
+      size_t bytes = (size_t)contextCount * sc->signalCount * sizeof(uint64_t);
+      if (cudaMalloc(&sc->shadowBuffer, bytes) != cudaSuccess) {
+        return flagcxSystemError;
+      }
+      if (cudaMemset(sc->shadowBuffer, 0, bytes) != cudaSuccess)
+        return flagcxSystemError;
+    }
+
     if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
       WARN("xshmem devCommCreate: nRanks (%d) not divisible by intraSize (%d); "
            "non-uniform topologies are not supported",
            sc->nRanks, sc->intraSize);
-      goto fail;
+      return flagcxSystemError;
     }
-    int interSize = (sc->intraSize > 0) ? sc->nRanks / sc->intraSize : 1;
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     // Symmetric state lets each team implement a scoped barrier with remote
     // signal increments instead of over-synchronizing XSHMEM_TEAM_WORLD.
     size_t gridSyncSize = FLAGCX_XSHMEM_BARRIER_STATE_WORDS * sizeof(uint64_t);
     sc->gridSyncState = (uint64_t *)xshmem_malloc(gridSyncSize);
     if (sc->gridSyncState == nullptr) {
-      goto fail;
+      return flagcxSystemError;
     }
     if (cudaMemset(sc->gridSyncState, 0, gridSyncSize) != cudaSuccess)
-      goto fail;
+      return flagcxSystemError;
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     // Staging area for push-based collectives: P800 cannot read a peer's
     // memory, so a reduction receives its inputs here through put.
     size_t intraScratchBytes = 0;
@@ -232,14 +257,13 @@ xshmemAdaptorDevCommCreate(flagcxComm_t comm,
         WARN("xshmem devCommCreate: cannot allocate %zu bytes of symmetric "
              "scratch",
              intraScratchBytes);
-        goto fail;
+        return flagcxSystemError;
       }
       if (cudaMemset(sc->scratchBuffer, 0, intraScratchBytes) != cudaSuccess)
-        goto fail;
+        return flagcxSystemError;
       sc->scratchBytes = intraScratchBytes;
     }
 
-    (void)interSize;
     sc->intraTeam = XSHMEMX_TEAM_NODE;
     sc->interTeam = XSHMEM_TEAM_INVALID;
 
@@ -247,16 +271,21 @@ xshmemAdaptorDevCommCreate(flagcxComm_t comm,
     sc->devStateHandle = xshmem_get_xshmemi_device_state_h();
     if (sc->devStateHandle == nullptr) {
       WARN("xshmem devCommCreate: device state handle is null after init");
-      goto fail;
+      return flagcxSystemError;
     }
-  }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
   *shmemComm = sc;
   return flagcxSuccess;
 
 fail:
-  xshmemAdaptorDevCommDestroy(sc);
-  return flagcxSystemError;
+  // Return ownership only to the internal backend. Common creation rolls
+  // back on every rank and retains incomplete cleanup for a later retry.
+  *shmemComm = sc;
+  return status;
 }
 
 // ============================================================
@@ -266,21 +295,33 @@ static flagcxResult_t xshmemAdaptorDevCommDestroy(flagcxShmemComm_t shmemComm) {
   if (shmemComm == nullptr)
     return flagcxSuccess;
 
-  // Symmetric allocations are released in reverse allocation order.
-  if (shmemComm->scratchBuffer)
+  // Finish collective releases before any retryable local free.
+  if (shmemComm->scratchBuffer) {
     xshmem_free(shmemComm->scratchBuffer);
-  if (shmemComm->gridSyncState)
+    shmemComm->scratchBuffer = nullptr;
+  }
+  if (shmemComm->gridSyncState) {
     xshmem_free(shmemComm->gridSyncState);
-  if (shmemComm->counterBuffer)
+    shmemComm->gridSyncState = nullptr;
+  }
+  if (shmemComm->counterBuffer) {
     xshmem_free(shmemComm->counterBuffer);
-  if (shmemComm->signalBuffer)
+    shmemComm->counterBuffer = nullptr;
+  }
+  if (shmemComm->signalBuffer) {
     xshmem_free(shmemComm->signalBuffer);
-
-  if (shmemComm->shadowBuffer)
-    cudaFree(shmemComm->shadowBuffer);
-  if (shmemComm->intraPeMap)
-    cudaFree(shmemComm->intraPeMap);
-
+    shmemComm->signalBuffer = nullptr;
+  }
+  if (shmemComm->shadowBuffer) {
+    if (cudaFree(shmemComm->shadowBuffer) != cudaSuccess)
+      return flagcxUnhandledDeviceError;
+    shmemComm->shadowBuffer = nullptr;
+  }
+  if (shmemComm->intraPeMap) {
+    if (cudaFree(shmemComm->intraPeMap) != cudaSuccess)
+      return flagcxUnhandledDeviceError;
+    shmemComm->intraPeMap = nullptr;
+  }
   delete shmemComm;
   return flagcxSuccess;
 }

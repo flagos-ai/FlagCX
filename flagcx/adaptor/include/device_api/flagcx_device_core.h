@@ -585,16 +585,27 @@ struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
 
   FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
+        unsigned(order) > flagcxDeviceMemoryOrderAcqRel ||
+        order == flagcxDeviceMemoryOrderAcquire)
+      return flagcxRejectDeviceOperation();
     _impl.arrive(order);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
+        unsigned(order) > flagcxDeviceMemoryOrderAcqRel ||
+        order == flagcxDeviceMemoryOrderRelease)
+      return flagcxRejectDeviceOperation();
     _impl.wait(order);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
+        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+      return flagcxRejectDeviceOperation();
     _impl.sync(order);
   }
 };
@@ -898,6 +909,12 @@ struct flagcxDevNet : DeviceAPI::Net {
 
   // The default allows all callers on this device to share the Net resources.
   // Block/Thread are caller ownership promises and do not select an owner.
+  // Logical IDs wrapping to the same physical context share all slots.
+  // A SET ticket has one ordered writer per (context, slot, source, target).
+  // Only one consumer group advances a shadow. Before resetting, stop and
+  // drain old submissions and wait for consumption (ACK, returned credit or
+  // a phase barrier after consumption). Local completion alone is insufficient.
+  // Only the owner resets. Release the next generation after that reset.
   FLAGCX_DEVICE_INLINE_FUNC
   flagcxDevNet(const flagcxDevComm &devComm, int idx,
                flagcxDevNetResourceSharingMode_t sharingMode =
@@ -1000,6 +1017,9 @@ struct flagcxDevNet : DeviceAPI::Net {
     DeviceAPI::Net::waitSignalMeetShadow(coop._base, signalId, bits, order);
   }
 
+  // One cooperative group owns (effective context, signal) until return.
+  // Follow advances to the observed value, including excess arrivals. Each
+  // participant can request its own copy of the old shadow and actual delta.
   template <typename Coop, typename Uint>
   FLAGCX_DEVICE_INLINE_FUNC void waitSignalFollowShadow(
       Coop coop, flagcxDevSignal_t signalId, Uint leastDelta, Uint *before,
@@ -1216,6 +1236,9 @@ struct flagcxDevBarrier<flagcxTeamTagInter, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
+        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+      return flagcxRejectDeviceOperation();
     _impl.sync(order, fence);
   }
 };
@@ -1248,6 +1271,9 @@ struct flagcxDevBarrier<flagcxTeamTagWorld, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    if (unsigned(order) < flagcxDeviceMemoryOrderRelaxed ||
+        unsigned(order) > flagcxDeviceMemoryOrderAcqRel)
+      return flagcxRejectDeviceOperation();
     _impl.sync(order, fence);
   }
 };

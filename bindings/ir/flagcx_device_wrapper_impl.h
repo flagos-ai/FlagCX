@@ -48,63 +48,71 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxIntraBarrierArriveS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                           flagcxCoopKind_t coopKind, uint32_t index,
                           bool multimem, flagcxDeviceMemoryOrder_t order) {
-  (void)index;
   (void)multimem;
-  (void)order;
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  KlxCommView{static_cast<KlxCommPtr>(opaque)}.arrive(coop);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}
+      .barrier(coop, index)
+      .arrive(order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxIntraBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order) {
-  (void)index;
   (void)multimem;
-  (void)order;
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  KlxCommView{static_cast<KlxCommPtr>(opaque)}.wait(coop);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).wait(order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
                         flagcxCoopKind_t coopKind, uint32_t index,
                         bool multimem, flagcxDeviceMemoryOrder_t order) {
-  (void)index;
   (void)multimem;
-  (void)order;
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  KlxCommView{static_cast<KlxCommPtr>(opaque)}.sync(coop);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).sync(order);
 }
 
-// XSHMEM uses the communicator's grid barrier for INTRA, just like the
+// XSHMEM uses the communicator's indexed barrier for INTRA, just like the
 // scalar entries above. Keep the standalone ABI definitions non-inline.
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierArrive(
     const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevTeamKind_t teamKind,
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
-  (void)index;
   (void)contextId;
-  (void)order;
-  (void)scope;
+  // Barrier visibility is at team scope. A narrower request does not
+  // weaken it or imply a separate network completion fence.
+  if (!opaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
+      unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
+      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
+      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
+      order == FLAGCX_MEMORY_ORDER_ACQUIRE)
+    return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  KlxCommView{static_cast<KlxCommPtr>(opaque)}.arrive(coop);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}
+      .barrier(coop, index)
+      .arrive(order);
 }
 
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierWait(
     const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevTeamKind_t teamKind,
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
-  (void)index;
   (void)contextId;
-  (void)order;
-  (void)scope;
+  // Barrier visibility is at team scope. A narrower request does not
+  // weaken it or imply a separate network completion fence.
+  if (!opaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
+      unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
+      unsigned(order) < FLAGCX_MEMORY_ORDER_RELAXED ||
+      unsigned(order) > FLAGCX_MEMORY_ORDER_ACQ_REL ||
+      order == FLAGCX_MEMORY_ORDER_RELEASE)
+    return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
-  KlxCommView{static_cast<KlxCommPtr>(opaque)}.wait(coop);
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).wait(order);
 }
 
 #elif FLAGCX_CHECK_DEVICE_CC

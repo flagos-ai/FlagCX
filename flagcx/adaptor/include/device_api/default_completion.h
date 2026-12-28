@@ -7,6 +7,7 @@
 #ifndef FLAGCX_DEFAULT_COMPLETION_H_
 #define FLAGCX_DEFAULT_COMPLETION_H_
 
+#include "completion_sequence.h"
 #include "flagcx_device_enums.h"
 #include "flagcx_kernel_core.h"
 
@@ -58,7 +59,7 @@ struct DefaultCompletionStorage {
 
   FLAGCX_DEVICE_INLINE_FUNC static Word advance(uint64_t current,
                                                 uint64_t delta) {
-    return static_cast<Word>(current + delta);
+    return flagcxCompletion::advance(Word(current), Word(delta));
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
@@ -132,15 +133,17 @@ struct DefaultCompletionStorage<Word, true> {
 
   FLAGCX_DEVICE_INLINE_FUNC static Word advance(uint64_t current,
                                                 uint64_t delta) {
-    validate(delta);
-    return static_cast<Word>(static_cast<Word>(current) +
-                             static_cast<Word>(delta));
+    if (delta > flagcxCompletion::maxOutstanding32)
+      __builtin_trap();
+    return flagcxCompletion::advance(Word(current), Word(delta));
   }
 
   // 32-bit completion values are circular sequence numbers. Comparisons are
   // well-defined while the outstanding distance stays below 2^31.
   FLAGCX_DEVICE_INLINE_FUNC static bool waitBefore(Word current, Word target) {
-    return static_cast<int32_t>(current - target) < 0;
+    if (flagcxCompletion::ambiguous32(current, target))
+      __builtin_trap();
+    return flagcxCompletion::before32(current, target);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static bool before(Word lhs, Word rhs) {

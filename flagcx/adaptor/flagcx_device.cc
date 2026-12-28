@@ -10,7 +10,9 @@
 #include "alloc.h"
 #include "bootstrap_status.h"
 #include "comm.h"
+#include "device_api/aclshmem_state_layout.h"
 #include "device_api/devnet/flagcx_dev_net_adaptor.h"
+#include "device_api/xshmem_state_layout.h"
 #include "flagcx_hetero.h"
 #include "flagcx_kernel_internal.h"
 #include "mem_alloc_registry.h"
@@ -23,6 +25,7 @@
 #include <sched.h>
 
 #include "dev_api_backend.h"
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 
@@ -170,6 +173,60 @@ flagcxCheckDeviceRequirements(flagcxComm_t comm,
   return flagcxSuccess;
 }
 
+// Compare only dimensions that change a symmetric allocation or its
+// collective order. Counter storage is local except on XSHMEM.
+static flagcxResult_t
+flagcxCheckShmemLayout(flagcxComm_t comm, const flagcxDevCommRequirements *reqs,
+                       size_t reqsSize, int contexts) {
+  struct Layout {
+    uint64_t scratch;
+    int contexts, signals, counters, channels, localRanks;
+  };
+  const bool xpu = !strcmp(devApiBackend->name, "xshmem");
+  const bool acl = !strcmp(devApiBackend->name, "aclshmem");
+  Layout local{};
+  local.localRanks = comm->localRanks;
+  local.signals = reqs->interSignalCount;
+  local.counters = xpu ? reqs->interCounterCount : 0;
+  local.contexts = (local.signals || local.counters || acl) ? contexts : 0;
+  if (acl) {
+    local.channels = std::max(
+        FLAGCX_ACLSHMEM_BARRIER_INDICES,
+        std::max(reqs->barrierCount,
+                 std::max(reqs->intraBarrierCount, reqs->interBarrierCount)));
+  }
+  if (xpu &&
+      reqsSize >= offsetof(flagcxDevCommRequirements, intraScratchBytes) +
+                      sizeof(reqs->intraScratchBytes))
+    local.scratch = reqs->intraScratchBytes;
+  if (comm->nranks <= 1)
+    return flagcxSuccess;
+  if (!comm->bootstrap || comm->rank < 0 || comm->rank >= comm->nranks)
+    return flagcxInvalidArgument;
+  auto *all = static_cast<Layout *>(calloc(comm->nranks, sizeof(Layout)));
+  flagcxResult_t common = flagcxSuccess;
+  flagcxResult_t status = flagcxConvergeBootstrapStatus(
+      comm, all ? flagcxSuccess : flagcxSystemError, &common);
+  if (status == flagcxSuccess && common == flagcxSuccess) {
+    all[comm->rank] = local;
+    status = bootstrapCollAllGather(comm->bootstrap, all, sizeof(Layout));
+    if (status == flagcxSuccess) {
+      for (int i = 0; i < comm->nranks; ++i) {
+        const auto &peer = all[i];
+        if (peer.contexts != local.contexts || peer.signals != local.signals ||
+            peer.counters != local.counters ||
+            peer.channels != local.channels || peer.scratch != local.scratch ||
+            peer.localRanks != local.localRanks) {
+          common = flagcxInvalidUsage;
+          break;
+        }
+      }
+    }
+  }
+  free(all);
+  return status == flagcxSuccess ? common : status;
+}
+
 static flagcxResult_t
 flagcxDevCommCreateInternal(flagcxComm_t comm,
                             const struct flagcxDevCommRequirements *reqs,
@@ -190,23 +247,73 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
     comm->internalBuffersNeedPeerClose = true;
   if (preflight == flagcxSuccess)
     preflight = flagcxDevCommRetryPendingCleanup(comm);
-  if (comm->internalBuffersNeedPeerClose && comm->bootstrap != nullptr) {
-    flagcxResult_t common = flagcxSuccess;
-    FLAGCXCHECK(flagcxConvergeBootstrapStatus(comm, preflight, &common));
-    preflight = common;
+  if (preflight == flagcxSuccess && comm->devCommCount == INT_MAX)
+    preflight = flagcxInvalidUsage;
+  const bool shmem = devApiBackend->kind == flagcxDevApiShmem;
+  if (preflight == flagcxSuccess &&
+      (reqs->interSignalCount < 0 || reqs->interCounterCount < 0 ||
+       reqs->barrierCount < 0 || reqs->intraBarrierCount < 0 ||
+       reqs->interBarrierCount < 0 || reqs->interContextCount < 0))
+    preflight = flagcxInvalidArgument;
+  int ctxCount = (reqs->interContextCount > 0) ? reqs->interContextCount : 1;
+  if (comm->heteroComm != nullptr && comm->heteroComm->proxyState != nullptr) {
+    int available = comm->heteroComm->proxyState->kernelState.contextCount;
+    if (available > 0 && ctxCount > available)
+      ctxCount = available;
   }
-  if (preflight != flagcxSuccess)
-    return preflight;
-  if (comm->devCommCount == INT_MAX)
-    return flagcxInvalidUsage;
+  if (ctxCount > FLAGCX_DEVICE_CTA_COUNT)
+    ctxCount = FLAGCX_DEVICE_CTA_COUNT;
+  if (preflight == flagcxSuccess && shmem) {
+    const bool acl = !strcmp(devApiBackend->name, "aclshmem");
+    const bool xpu = !strcmp(devApiBackend->name, "xshmem");
+    // ACL pads local rows to cache lines. NV/DU use int context offsets.
+    // XSHMEM forms the complete GM offset in uint64_t.
+    const int limit = acl   ? INT_MAX - (FLAGCX_ACLSHMEM_LINE_WORDS - 1)
+                      : xpu ? INT_MAX
+                            : INT_MAX / ctxCount;
+    const int maxChannels = acl ? INT_MAX / (FLAGCX_ACLSHMEM_BARRIER_KINDS *
+                                             FLAGCX_ACLSHMEM_BARRIER_SLOTS)
+                                : FLAGCX_DEVICE_CTA_COUNT;
+    if (comm->localRanks <= 0 || comm->nranks <= 0 ||
+        comm->nranks % comm->localRanks != 0 ||
+        (acl && comm->nranks > FLAGCX_ACLSHMEM_MAX_PES) ||
+        (xpu && comm->nranks > FLAGCX_XSHMEM_MAX_PES) ||
+        reqs->interSignalCount > limit || reqs->interCounterCount > limit ||
+        reqs->barrierCount > maxChannels ||
+        reqs->intraBarrierCount > maxChannels ||
+        reqs->interBarrierCount > maxChannels)
+      preflight = flagcxInvalidArgument;
+  }
+  if (preflight == flagcxSuccess &&
+      devApiBackend->kind == flagcxDevApiDefault &&
+      (reqs->barrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+       reqs->intraBarrierCount > FLAGCX_DEVICE_CTA_COUNT ||
+       reqs->interBarrierCount > FLAGCX_DEVICE_CTA_COUNT))
+    preflight = flagcxInvalidArgument;
 
-  flagcxDevComm_t handle =
-      (flagcxDevComm_t)malloc(sizeof(struct flagcxDevCommInternal));
-  if (handle == nullptr) {
-    return flagcxSystemError;
+  // Include the handle and mutex in the existing agreement. A rank that
+  // cannot allocate them must not strand a peer inside backend creation.
+  flagcxDevComm_t handle = nullptr;
+  if (preflight == flagcxSuccess) {
+    handle = static_cast<flagcxDevComm_t>(calloc(1, sizeof(*handle)));
+    if (!handle || pthread_mutex_init(&handle->cachedPtrMutex, nullptr) != 0) {
+      free(handle);
+      handle = nullptr;
+      preflight = flagcxSystemError;
+    }
   }
-  memset(handle, 0, sizeof(struct flagcxDevCommInternal));
-  pthread_mutex_init(&handle->cachedPtrMutex, NULL);
+  if (comm->bootstrap && (comm->internalBuffersNeedPeerClose ||
+                          devApiBackend->kind != flagcxDevApiDefault)) {
+    flagcxResult_t common = flagcxSuccess;
+    const auto status = flagcxConvergeBootstrapStatus(comm, preflight, &common);
+    preflight = status == flagcxSuccess ? common : status;
+  }
+  if (preflight != flagcxSuccess) {
+    if (handle)
+      pthread_mutex_destroy(&handle->cachedPtrMutex);
+    free(handle);
+    return preflight;
+  }
   handle->barrierIpcIndex = -1;
   handle->signalIpcSlot = -1;
 
@@ -216,15 +323,6 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
   handle->intraRank = comm->localRank;
   handle->intraSize = comm->localRanks;
   {
-    int ctxCount = (reqs->interContextCount > 0) ? reqs->interContextCount : 1;
-    if (comm->heteroComm != nullptr &&
-        comm->heteroComm->proxyState != nullptr) {
-      int available = comm->heteroComm->proxyState->kernelState.contextCount;
-      if (available > 0 && ctxCount > available)
-        ctxCount = available;
-    }
-    if (ctxCount > FLAGCX_DEVICE_CTA_COUNT)
-      ctxCount = FLAGCX_DEVICE_CTA_COUNT;
     handle->contextCount = ctxCount;
     for (int i = 0; i < ctxCount; i++) {
       handle->fifoBuffers[i] = (comm->heteroComm != nullptr)
@@ -235,8 +333,23 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
 
   // Backend-specific creation
   {
-    flagcxResult_t ret =
-        devApiBackend->devCommCreate(comm, reqs, reqsSize, handle);
+    flagcxResult_t ret = shmem ? flagcxCheckShmemLayout(comm, reqs, reqsSize,
+                                                        handle->contextCount)
+                               : flagcxSuccess;
+    if (ret == flagcxSuccess) {
+      // Forward the original sized request, including future fields. Only
+      // native GIN and SHMEM need a private, adjusted prefix on clamping.
+      flagcxDevCommRequirements effective =
+          FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+      if (devApiBackend->kind != flagcxDevApiDefault &&
+          reqs->interContextCount != handle->contextCount) {
+        reqsSize = std::min(reqsSize, sizeof(effective));
+        memcpy(&effective, reqs, reqsSize);
+        effective.interContextCount = handle->contextCount;
+        reqs = &effective;
+      }
+      ret = devApiBackend->devCommCreate(comm, reqs, reqsSize, handle);
+    }
     if (ret != flagcxSuccess) {
       WARN("flagcxDevCommCreate: %s backend failed (%d)", devApiBackend->name,
            ret);
@@ -755,6 +868,8 @@ extern "C" flagcxResult_t flagcxDevMemDestroy(flagcxComm_t comm,
 
 extern "C" flagcxResult_t flagcxDevCommGetDevicePtr(flagcxDevComm_t devComm,
                                                     void **devPtr) {
+  if (devPtr)
+    *devPtr = nullptr;
   if (devComm == nullptr || devComm->cleanupStarted)
     return flagcxInvalidUsage;
   return devApiBackend->devCommGetDevicePtr(devComm, devPtr);
@@ -766,6 +881,8 @@ extern "C" flagcxResult_t flagcxDevCommFreeDevicePtr(flagcxDevComm_t devComm) {
 
 extern "C" flagcxResult_t flagcxDevMemGetDevicePtr(flagcxDevMem_t devMem,
                                                    void **devPtr) {
+  if (devPtr)
+    *devPtr = nullptr;
   if (devMem == nullptr || devMem->cleanupStarted)
     return flagcxInvalidUsage;
   return devApiBackend->devMemGetDevicePtr(devMem, devPtr);

@@ -13,11 +13,12 @@
 #include "bootstrap.h"
 #include "comm.h"
 #include "dev_api_backend.h"
+#include "device_api/dev_api_cache.h"
 #include "device_api/dushmem_comm_traits.h"
 #include "device_api/flagcx_device.h"
+#include "device_api/shmem_backend.h"
 #include "dushmem_adaptor.h"
 #include "global_comm.h"
-#include "shmem_adaptor.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -74,41 +75,24 @@ dushmemDevApiCommCreate(flagcxComm_t comm,
   }
   dushmemx_uniqueid_t uid;
   memset(&uid, 0, sizeof(uid));
-  if (comm->homoRank == 0) {
-    if (dushmemx_get_uniqueid(&uid) != 0) {
-      WARN("dushmemx_get_uniqueid failed");
-      return flagcxInternalError;
-    }
-  }
-  if (bootstrapCollBroadcast(comm->bootstrap, comm->homoRank, comm->homoRanks,
-                             0, &uid, sizeof(uid)) != flagcxSuccess) {
-    WARN("broadcasting the dushmem unique id failed");
-    return flagcxInternalError;
-  }
+  auto status = flagcxShmemStatus(comm, comm->homoRank == 0 &&
+                                                dushmemx_get_uniqueid(&uid) != 0
+                                            ? flagcxInternalError
+                                            : flagcxSuccess);
+  if (status != flagcxSuccess)
+    return status;
+  status = flagcxShmemStatus(
+      comm, bootstrapCollBroadcast(comm->bootstrap, comm->homoRank,
+                                   comm->homoRanks, 0, &uid, sizeof(uid)));
+  if (status != flagcxSuccess)
+    return status;
   flagcxResult_t ret =
       shmemAdaptor->init(comm->homoRank, comm->homoRanks, &uid);
-  if (ret != flagcxSuccess) {
-    return ret;
-  }
-
-  // DUSHMEM has no user-visible transport-context API, but FlagCX logical
-  // contexts still require disjoint signal/counter/shadow namespaces. Pass
-  // the context count selected by the common Device API layer to the SHMEM
-  // adaptor so its metadata allocation matches the device-visible Net array.
-  flagcxDevCommRequirements shmemReqs =
-      FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  size_t copySize = reqsSize < sizeof(shmemReqs) ? reqsSize : sizeof(shmemReqs);
-  memcpy(&shmemReqs, reqs, copySize);
-  shmemReqs.interContextCount = devComm->contextCount;
-
   flagcxShmemComm_t shmemComm = nullptr;
-  ret = shmemAdaptor->devCommCreate(comm, &shmemReqs, copySize, &shmemComm);
-  if (ret != flagcxSuccess) {
-    shmemAdaptor->finalize();
+  ret = flagcxCreateShmemState(comm, reqs, reqsSize, devComm, ret, &shmemComm);
+  if (ret != flagcxSuccess)
     return ret;
-  }
 
-  devComm->devComm = (flagcxInnerDevComm_t)shmemComm;
   devComm->signalBuffer = shmemComm->signalBuffer;
   devComm->shadowBuffer = shmemComm->shadowBuffer;
   devComm->counterBuffer = shmemComm->counterBuffer;
@@ -124,17 +108,6 @@ dushmemDevApiCommCreate(flagcxComm_t comm,
                       : 1;
   devComm->nInterPeers = (interSize > 1) ? (interSize - 1) : 0;
 
-  return flagcxSuccess;
-}
-
-static flagcxResult_t dushmemDevApiCommDestroy(flagcxComm_t comm,
-                                               flagcxDevComm_t devComm) {
-  (void)comm;
-  if (shmemAdaptor != nullptr && devComm->devComm != nullptr) {
-    shmemAdaptor->devCommDestroy((flagcxShmemComm_t)devComm->devComm);
-    devComm->devComm = nullptr;
-    shmemAdaptor->finalize();
-  }
   return flagcxSuccess;
 }
 
@@ -186,12 +159,18 @@ static flagcxResult_t dushmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
   if (!devComm || !devPtr)
     return flagcxInvalidArgument;
 
+  *devPtr = nullptr;
   pthread_mutex_lock(&devComm->cachedPtrMutex);
 
-  if (devComm->cachedDevicePtr) {
+  if (devComm->cachedDevicePtrReady) {
     *devPtr = devComm->cachedDevicePtr;
     pthread_mutex_unlock(&devComm->cachedPtrMutex);
     return flagcxSuccess;
+  }
+  flagcxResult_t cleanup = flagcxFreeCommCacheLocked(devComm);
+  if (cleanup != flagcxSuccess) {
+    pthread_mutex_unlock(&devComm->cachedPtrMutex);
+    return cleanup;
   }
 
   // Construct value struct on host stack, then copy to device.
@@ -267,15 +246,15 @@ static flagcxResult_t dushmemDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
 
   devComm->cachedDevicePtr = dPtr;
   devComm->cachedNetContextsPtr = netDevPtr;
+  devComm->cachedDevicePtrReady = true;
   *devPtr = dPtr;
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
   return flagcxSuccess;
 
 fail:
-  if (netDevPtr)
-    deviceAdaptor->deviceFree(netDevPtr, flagcxMemDevice, NULL);
-  if (dPtr)
-    deviceAdaptor->deviceFree(dPtr, flagcxMemDevice, NULL);
+  devComm->cachedDevicePtr = dPtr;
+  devComm->cachedNetContextsPtr = netDevPtr;
+  flagcxFreeCommCacheLocked(devComm);
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
   return res;
 }
@@ -284,17 +263,9 @@ static flagcxResult_t dushmemDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
   if (!devComm)
     return flagcxSuccess;
   pthread_mutex_lock(&devComm->cachedPtrMutex);
-  if (devComm->cachedNetContextsPtr) {
-    deviceAdaptor->deviceFree(devComm->cachedNetContextsPtr, flagcxMemDevice,
-                              NULL);
-    devComm->cachedNetContextsPtr = nullptr;
-  }
-  if (devComm->cachedDevicePtr) {
-    deviceAdaptor->deviceFree(devComm->cachedDevicePtr, flagcxMemDevice, NULL);
-    devComm->cachedDevicePtr = nullptr;
-  }
+  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  return flagcxSuccess;
+  return result;
 }
 
 static flagcxResult_t dushmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
@@ -302,12 +273,18 @@ static flagcxResult_t dushmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
   if (!devMem || !devPtr)
     return flagcxInvalidArgument;
 
+  *devPtr = nullptr;
   pthread_mutex_lock(&devMem->cachedPtrMutex);
 
-  if (devMem->cachedDevicePtr) {
+  if (devMem->cachedDevicePtrReady) {
     *devPtr = devMem->cachedDevicePtr;
     pthread_mutex_unlock(&devMem->cachedPtrMutex);
     return flagcxSuccess;
+  }
+  flagcxResult_t cleanup = flagcxFreeMemCacheLocked(devMem);
+  if (cleanup != flagcxSuccess) {
+    pthread_mutex_unlock(&devMem->cachedPtrMutex);
+    return cleanup;
   }
 
   flagcxDevMem hostCopy(*devMem);
@@ -324,13 +301,14 @@ static flagcxResult_t dushmemDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
   FLAGCXCHECKGOTO(deviceAdaptor->deviceSynchronize(), res, fail);
 
   devMem->cachedDevicePtr = dPtr;
+  devMem->cachedDevicePtrReady = true;
   *devPtr = dPtr;
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
   return flagcxSuccess;
 
 fail:
-  if (dPtr)
-    deviceAdaptor->deviceFree(dPtr, flagcxMemDevice, NULL);
+  devMem->cachedDevicePtr = dPtr;
+  flagcxFreeMemCacheLocked(devMem);
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
   return res;
 }
@@ -339,12 +317,9 @@ static flagcxResult_t dushmemDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
   if (!devMem)
     return flagcxSuccess;
   pthread_mutex_lock(&devMem->cachedPtrMutex);
-  if (devMem->cachedDevicePtr) {
-    deviceAdaptor->deviceFree(devMem->cachedDevicePtr, flagcxMemDevice, NULL);
-    devMem->cachedDevicePtr = nullptr;
-  }
+  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  return flagcxSuccess;
+  return result;
 }
 
 static flagcxResult_t dushmemDevApiCommCleanup(flagcxComm_t comm) {
@@ -355,7 +330,7 @@ static flagcxResult_t dushmemDevApiCommCleanup(flagcxComm_t comm) {
 static struct flagcxDevApiBackend dushmemBackend = {
     .name = "dushmem",
     .devCommCreate = dushmemDevApiCommCreate,
-    .devCommDestroy = dushmemDevApiCommDestroy,
+    .devCommDestroy = flagcxDestroyShmemState,
     .devMemCreate = dushmemDevApiMemCreate,
     .devMemDestroy = dushmemDevApiMemDestroy,
     .devCommGetDevicePtr = dushmemDevApiCommGetDevicePtr,

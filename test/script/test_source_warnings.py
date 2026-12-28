@@ -15,7 +15,8 @@ def function(source, name):
     start = source.index(name + "(")
     start = source.rfind("\n", 0, start) + 1
     previous = source.rfind("\n", 0, start - 1) + 1
-    if source[previous:start].strip() in ("flagcxResult_t", "static flagcxResult_t"):
+    if source[previous:start].strip() in ("flagcxResult_t", "static flagcxResult_t",
+                                          "static inline flagcxResult_t"):
         start = previous
     opening = source.index("{", start)
     depth = 1
@@ -1293,7 +1294,13 @@ int main() {
 #define FLAGCX_IR_EXTERN_C
 #define FLAGCX_DEVICE_INLINE_FUNC
 #define FLAGCX_IR_GLOBAL_PTR
-void flagcxRejectDeviceOperation() { assert(false); }
+int rejected;
+bool ready = true;
+bool flagcxValidCompletionContext(const void *) { return ready; }
+void flagcxRejectDeviceOperation() { ++rejected; }
+enum { FLAGCX_COOP_BLOCK = 2, FLAGCX_MEMORY_SCOPE_THREAD = 3,
+       FLAGCX_MEMORY_ORDER_RELAXED = 1, FLAGCX_MEMORY_ORDER_ACQUIRE,
+       FLAGCX_MEMORY_ORDER_RELEASE, FLAGCX_MEMORY_ORDER_ACQ_REL };
 using flagcxDevTeamKind_t = int;
 using flagcxDevContext_t = int;
 using flagcxDevCoopKind_t = int;
@@ -1377,6 +1384,17 @@ template <typename Coop> struct flagcxDevBarrier<flagcxTeamTagIntra, Coop> {
         main = r"""
 int main() {
   flagcxDevComm comm;
+  flagcxDevBarrierSync(nullptr, 0, 0, 0, 2, 4, 0);
+  flagcxDevBarrierSync(&comm, 0, 0, 0, 3, 4, 0);
+  flagcxDevBarrierSync(&comm, 0, 0, 0, 2, 4, 4);
+  flagcxDevBarrierSync(&comm, 0, 0, 0, 2, 5, 0);
+  flagcxDevBarrierArrive(&comm, 0, 0, 0, 2, 2, 0);
+  flagcxDevBarrierWait(&comm, 0, 0, 0, 2, 3, 0);
+  ready = false;
+  flagcxDevBarrierSync(&comm, 1, 0, 0, 2, 4, 0);
+  flagcxDevBarrierSync(&comm, 2, 0, 0, 2, 4, 0);
+  ready = true;
+  assert(rejected == 8 && seen.count == 0);
   for (int team = 0; team < 3; ++team)
     for (int op = team == FLAGCX_TEAM_INTRA ? 0 : 2; op < 3; ++op)
     for (int coop = 0; coop < 3; ++coop) for (int scope = 0; scope < 4; ++scope) {
@@ -1644,10 +1662,263 @@ int main() {
 """
         self.compile_run(harness)
 
+    def test_dushmem_strided_barrier_channel(self):
+        src = (ROOT / "flagcx/adaptor/include/device_api/dushmem_comm_traits.h").read_text()
+        body = src[src.index("// Base of one barrier kind"):src.rindex("#endif")]
+        self.compile_run(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstddef>
+#define __HIPCC__ 1
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_HOST_DEVICE_INLINE_FUNC inline
+#define FLAGCX_DEVICE_CTA_COUNT 2
+#define FLAGCX_DEVICE_TRAP() throw 1
+enum flagcxDeviceMemoryOrder_t { flagcxDeviceMemoryOrderAcqRel };
+enum class flagcxDevNetFenceLevel { Relaxed, Get };
+struct DushmemBackend {};
+struct flagcxTeamTagIntra {};
+struct flagcxTeamTagInter {};
+struct flagcxTeamTagWorld {};
+struct Group {
+  void sync() {}
+  int threadRank() { return 0; }
+  int size() { return 1; }
+};
+template<class> struct CommTraits {
+  struct Comm { uint64_t *gridSyncState; int nRanks, rank, intraSize, intraRank; };
+  struct Team { int nRanks, rank, stride; };
+  struct Net {};
+  struct Multimem {};
+};
+template<class, class, class> struct Barrier;
+enum { DUSHMEM_SIGNAL_ADD = 1 };
+int mask;
+void dushmemx_signal_op(uint64_t *, int, int, int pe) { mask |= 1 << pe; }
+void dushmem_quiet() {}
+""" + body + r"""
+int main() {
+  uint64_t storage[3 * 5 * 2] = {};
+  CommTraits<DushmemBackend>::Comm dc{storage,4,2,2,1};
+  using Inter = Barrier<DushmemBackend,flagcxTeamTagInter,Group>;
+  using World = Barrier<DushmemBackend,flagcxTeamTagWorld,Group>;
+  Inter inter({}, {}, dc, {2,1,2}, 1);
+  World partial({}, flagcxTeamTagInter{}, {}, dc, 1, false, 0);
+  assert(inter._base == 0 && partial._base == 0);
+  assert(inter._counter == storage+10 && partial._counter == inter._counter);
+  for (int pe=0; pe<4; ++pe) inter._counter[2*pe+1] = 3;
+  inter.sync();
+  assert(mask == 5 && inter._epoch[1] == 1 && !inter._epoch[0]);
+  mask = 0;
+  partial.sync();
+  assert(mask == 5 && inter._epoch[1] == 2 && !inter._epoch[0]);
+  mask = 0;
+  try { inter.sync(flagcxDeviceMemoryOrderAcqRel, flagcxDevNetFenceLevel::Get); assert(false); }
+  catch (int) {}
+  try { Inter({}, {}, dc, {2,1,2}, 2); assert(false); }
+  catch (int) {}
+  assert(!mask && inter._epoch[1] == 2);
+}
+""", flags=("-Wno-unused-parameter",))
+
+    def test_nvshmem_grid_release_can_precede_the_wait(self):
+        src = (ROOT / "flagcx/adaptor/include/device_api/nvshmem_comm_traits.h").read_text()
+        body = function(src, "nvshmemGridSync")
+        self.compile_run(r"""
+#include <cassert>
+#include <cstdint>
+#define __CUDACC__ 1
+#define FLAGCX_DEVICE_INLINE_FUNC inline
+#define FLAGCX_DEVICE_CTA_COUNT 2
+#define FLAGCX_GRID_DIM_X 2
+#define FLAGCX_BLOCK_IDX_X (::block)
+#define FLAGCX_BLOCK_DIM_X 1
+#define FLAGCX_DEVICE_TRAP() throw 1
+using nvshmem_team_t = int;
+enum { NVSHMEM_TEAM_INVALID = -1, flagcxDeviceMemoryOrderRelaxed,
+       flagcxDeviceMemoryOrderRelease, flagcxDeviceMemoryOrderAcquire };
+int block, reads, native;
+uint64_t words[4] = {};
+struct NvidiaPlatform {};
+template<class> struct PlatformTraits {
+  struct Atomic {
+    static uint64_t load(uint64_t *p, int) {
+      assert(++reads < 32);
+      return *p;
+    }
+    static void store(uint64_t *p, uint64_t v, int) {
+      *p = v;
+      // Block 0 releases the delayed CTA before its first load.
+      if (block == 1 && p == words + 1) words[3] = v;
+    }
+  };
+};
+struct Group { void sync() {} int threadRank() {return 0;} int size() {return 1;} };
+void nvshmemx_barrier_block(int) { ++native; }
+template<class Coop>
+""" + body + r"""
+int main() {
+  Group group;
+  block = 1;
+  nvshmemGridSync(group, 1, words);
+  assert(!native && words[1] == 1 && words[3] == 1);
+  // Different CTAs can have different generations after a smaller launch.
+  block = 0;
+  words[0] = words[2] = 7;
+  words[1] = 2;
+  nvshmemGridSync(group, 1, words);
+  assert(native == 1 && words[2] == 8 && words[3] == 2);
+  try { nvshmemGridSync(group, NVSHMEM_TEAM_INVALID, words); assert(false); }
+  catch (int) {}
+  assert(native == 1 && words[0] == 8);
+}
+""")
+
+    def test_shmem_collective_allocation_and_cleanup_retry(self):
+        root = ROOT / "flagcx/adaptor"
+        api = root / "include/device_api"
+        common = (root / "flagcx_device.cc").read_text()
+        xpu = (root / "shmem/xshmem_adaptor.cc").read_text()
+        backend = (api / "shmem_backend.h").read_text()
+        self.compile_run(r"""
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include "device_api/xshmem_state_layout.h"
+#include "device_api/aclshmem_state_layout.h"
+#define FLAGCX_DEVICE_CTA_COUNT 4
+#define WARN(...) ((void)0)
+#define FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER {}
+#define FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE offsetof(flagcxDevCommRequirements, intraScratchBytes)
+enum flagcxResult_t { flagcxSuccess, flagcxInvalidArgument, flagcxInvalidUsage,
+                      flagcxSystemError, flagcxInternalError, flagcxUnhandledDeviceError };
+struct flagcxDevCommRequirements {
+  int barrierCount, intraBarrierCount, interBarrierCount, interContextCount,
+      interSignalCount, interCounterCount;
+  size_t intraScratchBytes;
+};
+struct Comm {
+  int rank, nranks, homoRank, homoRanks, localRank, localRanks;
+  int *localRankToRank;
+  void *bootstrap;
+};
+using flagcxComm_t = Comm *;
+struct Backend {const char *name;} config, *devApiBackend = &config;
+static int phase, peerFailure, calls, failure, symmetric, local, finalized;
+static bool failFree;
+static flagcxDevCommRequirements remote;
+static int remoteContexts;
+flagcxResult_t flagcxConvergeBootstrapStatus(Comm *, flagcxResult_t result, flagcxResult_t *out) {
+  *out = ++phase == peerFailure ? flagcxSystemError : result;
+  return flagcxSuccess;
+}
+template<typename Layout>
+flagcxResult_t bootstrapCollAllGather(void *, Layout *layouts, size_t) {
+  layouts[1] = layouts[0];
+  layouts[1].scratch = remote.intraScratchBytes;
+  layouts[1].counters = remote.interCounterCount;
+  layouts[1].contexts = remoteContexts;
+  return flagcxSuccess;
+}
+""" + function(common, "flagcxCheckShmemLayout") + "\n" + function(
+            (api / "shmem_init.h").read_text(), "flagcxShmemStatus") + r"""
+enum { XSHMEM_TEAM_INVALID = -1, XSHMEMX_TEAM_NODE, XSHMEM_TEAM_WORLD,
+       cudaSuccess = 0, cudaMemcpyHostToDevice };
+#include "xshmem_adaptor.h"
+using flagcxShmemComm_t = flagcxShmemCommInternal *;
+using flagcxInnerDevComm_t = void *;
+struct Handle { int contextCount; bool shmemInitHeld; void *devComm; };
+using flagcxDevComm_t = Handle *;
+void *xshmem_malloc(size_t bytes) {
+  if (++calls == failure) return nullptr;
+  ++symmetric;
+  return malloc(bytes);
+}
+void xshmem_free(void *p) { assert(symmetric-- > 0); free(p); }
+template<class T> int cudaMalloc(T **p, size_t bytes) {
+  if (++calls == failure) return 1;
+  ++local;
+  *p = static_cast<T *>(malloc(bytes));
+  return 0;
+}
+int cudaFree(void *p) {
+  if (failFree) return 1;
+  assert(local-- > 0); free(p); return 0;
+}
+int cudaMemcpy(void *, void *, size_t, int) { return ++calls == failure; }
+int cudaMemset(void *, int, size_t) { return ++calls == failure; }
+void *xshmem_get_xshmemi_device_state_h() { return ++calls == failure ? nullptr : &phase; }
+""" + function(xpu, "xshmemAdaptorDevCommCreate") + "\n" + function(
+            xpu, "xshmemAdaptorDevCommDestroy") + r"""
+struct Adaptor {
+  decltype(&xshmemAdaptorDevCommCreate) devCommCreate;
+  decltype(&xshmemAdaptorDevCommDestroy) devCommDestroy;
+  flagcxResult_t finalize() { ++finalized; return flagcxSuccess; }
+} adaptor{ xshmemAdaptorDevCommCreate, xshmemAdaptorDevCommDestroy }, *shmemAdaptor = &adaptor;
+""" + function(backend, "flagcxCreateShmemState") + "\n" + function(
+            backend, "flagcxDestroyShmemState") + r"""
+int main() {
+  int map[] = {0,1};
+  Comm comm{0,2,0,2,0,2,map,map};
+  flagcxDevCommRequirements r{1,2,3,2,3,2,128};
+  config.name = "xshmem";
+  remoteContexts = 2;
+  remote = r;
+  auto layout = [&] { return flagcxCheckShmemLayout(&comm,&r,sizeof(r),2); };
+  assert(layout() == flagcxSuccess);
+  ++remoteContexts;
+  assert(layout() == flagcxInvalidUsage);
+  --remoteContexts;
+  remote.intraScratchBytes = 0;
+  assert(layout() == flagcxInvalidUsage);
+  assert(flagcxCheckShmemLayout(&comm,&r,FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE,2)
+         == flagcxSuccess);
+  remote.interCounterCount = 0;
+  assert(layout() == flagcxInvalidUsage);
+  config.name = "dushmem";
+  assert(layout() == flagcxSuccess); // local counter
+  // Sweep every allocation, copy, clear and the device-state lookup.
+  int stages = 0, agreements = 0;
+  auto run = [&](int fail, int peer) {
+    calls = phase = finalized = 0;
+    failure = fail;
+    peerFailure = peer;
+    Handle owner{2,false,nullptr};
+    flagcxShmemComm_t state = nullptr;
+    auto result = flagcxCreateShmemState(&comm,&r,sizeof(r),&owner,flagcxSuccess,&state);
+    if (fail || peer) assert(result == flagcxSystemError);
+    else {
+      assert(result == flagcxSuccess && symmetric == 4 && local == 2);
+      stages = calls; agreements = phase;
+    }
+    peerFailure = 0;
+    failFree = true;
+    if (local) {
+      assert(flagcxDestroyShmemState(&comm,&owner) == flagcxUnhandledDeviceError);
+      assert(!symmetric && owner.devComm && owner.shmemInitHeld && !finalized);
+    }
+    failFree = false;
+    assert(flagcxDestroyShmemState(&comm,&owner) == flagcxSuccess);
+    assert(flagcxDestroyShmemState(&comm,&owner) == flagcxSuccess);
+    assert(!owner.devComm && !owner.shmemInitHeld && !symmetric && !local && finalized == 1);
+  };
+  run(0,0);
+  for (int stage=1; stage<=stages; ++stage) run(stage,0);
+  for (int n=1; n<=agreements; ++n) run(0,n);
+  run(0,0);
+}
+""", headers={"xshmem/xshmem.h": "using xshmem_team_t = int;\n"},
+                         flags=("-I" + str(root / "include"), "-I" + str(root / "shmem")))
+
     def test_device_comm_copy_initializes_net_contexts_and_rolls_back(self):
         source = (ROOT / "flagcx/adaptor/device_api/default_dev_api_backend.cc").read_text()
         self.compile_run(r"""
 #include <pthread.h>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <cassert>
@@ -1661,6 +1932,7 @@ struct flagcxDevCommInternal {
   pthread_mutex_t cachedPtrMutex;
   void *cachedDevicePtr, *cachedNetContextsPtr, *cachedGridBarrierPtr;
   int contexts, gdaDraining;
+  bool cachedDevicePtrReady;
 };
 using flagcxDevComm_t = flagcxDevCommInternal *;
 struct flagcxDevComm {
@@ -1723,7 +1995,7 @@ void flagcxDevNetLaunchConstruct(void *net, void *comm, int count, void *) {
 }
 #define FLAGCXCHECKGOTO(call, result, label) \
   do { result = (call); if (result != flagcxSuccess) goto label; } while (0)
-""" + function(source, "defaultDevApiCommGetDevicePtr") + r"""
+""" + function((ROOT / "flagcx/adaptor/include/device_api/dev_api_cache.h").read_text(), "flagcxFreeCommCacheLocked") + function(source, "defaultDevApiCommGetDevicePtr") + r"""
 int main() {
   for (int scenario = 0; scenario < 8; ++scenario) {
     flagcxDevCommInternal di = {}; di.contexts = scenario == 7 ? 0 : 2;
@@ -1759,6 +2031,22 @@ int main() {
     assert(liveCount == 0);
     pthread_mutex_destroy(&di.cachedPtrMutex);
   }
+  flagcxDevCommInternal shared = {};
+  shared.contexts = 2;
+  pthread_mutex_init(&shared.cachedPtrMutex, nullptr);
+  allocationCount = constructCalls = 0;
+  std::thread workers[8];
+  void *copies[8] = {};
+  for (int i = 0; i < 8; ++i)
+    workers[i] = std::thread([&, i] {
+      assert(defaultDevApiCommGetDevicePtr(&shared, &copies[i]) == flagcxSuccess);
+    });
+  for (auto &worker : workers) worker.join();
+  assert(allocationCount == 3 && constructCalls == 1 && shared.cachedDevicePtrReady);
+  for (auto copy : copies) assert(copy == shared.cachedDevicePtr);
+  assert(flagcxFreeCommCacheLocked(&shared) == flagcxSuccess && liveCount == 0);
+  pthread_mutex_destroy(&shared.cachedPtrMutex);
+
   flagcxDevCommInternal draining = {};
   draining.contexts = 2;
   draining.gdaDraining = 1;

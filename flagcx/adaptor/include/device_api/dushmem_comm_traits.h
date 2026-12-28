@@ -15,6 +15,7 @@
 #ifndef FLAGCX_DUSHMEM_COMM_TRAITS_H_
 #define FLAGCX_DUSHMEM_COMM_TRAITS_H_
 
+#include "completion_sequence.h"
 #include "du_platform_traits.h"
 #include "flagcx_kernel_core.h"
 #include <dushmem.h>
@@ -448,20 +449,10 @@ struct CommTraits<DushmemBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      (void)bits;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        uint64_t shadow = *getSignalShadowPtr(signalId);
-        uint64_t target = shadow + (uint64_t)leastDelta;
-        uint64_t *addr = getSignalPtr(signalId);
-        dushmem_uint64_wait_until(addr, DUSHMEM_CMP_GE, target);
-        uint64_t cur = Atomic::load(addr, order);
-        if (before)
-          *before = (Uint)shadow;
-        if (delta)
-          *delta = (Uint)(cur - shadow);
-      }
-      coop.sync();
+      volatile uint64_t *shadow = getSignalShadowPtr(signalId);
+      flagcxCompletion::follow<uint64_t>(*this, coop, signalId, shadow,
+                                         leastDelta, before, delta, bits,
+                                         order);
     }
 
     // ---- Shadow access ----
@@ -669,8 +660,10 @@ struct CommTraits<DushmemBackend> {
 // Base of one barrier kind's region inside the symmetric gridSyncState.
 FLAGCX_HOST_DEVICE_INLINE_FUNC uint64_t *
 dushmemBarrierGroup(uint64_t *gridSyncState, int nRanks, int group) {
+  if (!gridSyncState || nRanks <= 0)
+    FLAGCX_DEVICE_TRAP();
   return gridSyncState +
-         (size_t)group * (size_t)(nRanks + 1) * FLAGCX_DEVICE_CTA_COUNT;
+         (size_t)group * ((size_t)nRanks + 1) * FLAGCX_DEVICE_CTA_COUNT;
 }
 
 // Arrive: publish this PE's arrival into every participating PE's
@@ -745,8 +738,12 @@ struct Barrier<DushmemBackend, flagcxTeamTagIntra, Coop> {
     // The supplied team may be a subset of the node (e.g. flagcxTeam(1, 0, 1)
     // while another PE does unrelated work). Derive the participating world
     // PEs from the team instead of always waiting for the whole node.
-    // Defaults/invalid teams fall back to the full intra-node team.
-    if (team.nRanks > 0 && team.stride > 0) {
+    if (team.nRanks <= 0 || team.stride <= 0 || team.rank < 0 ||
+        team.rank >= team.nRanks || team.rank > dc.intraRank / team.stride ||
+        team.nRanks - team.rank - 1 >
+            (dc.intraSize - dc.intraRank - 1) / team.stride)
+      FLAGCX_DEVICE_TRAP();
+    {
       _base = dc.rank - team.rank * team.stride;
       _stride = team.stride;
       _nPes = team.nRanks;
@@ -795,13 +792,19 @@ struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
         _base(0), _stride(1), _nPes(1) {}
 
   FLAGCX_DEVICE_INLINE_FUNC
-  Barrier(Coop coop, const Net &, const Comm &dc, Team, uint32_t index, int = 0)
+  Barrier(Coop coop, const Net &, const Comm &dc, Team team, uint32_t index,
+          int = 0)
       : _coop(coop),
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 1)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
-        _channel(index), _myPE(dc.rank), _base(dc.intraRank),
+        _channel(index), _myPE(dc.rank),
+        _base(dc.intraSize > 0 ? dc.rank % dc.intraSize : -1),
         _stride(dc.intraSize),
-        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
+        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 0) {
+    if (_nPes <= 0 || dc.nRanks % dc.intraSize != 0 || dc.rank < 0 ||
+        dc.rank >= dc.nRanks || team.nRanks != _nPes ||
+        team.stride != _stride || team.rank != dc.rank / _stride)
+      FLAGCX_DEVICE_TRAP();
     // DevComm allocates CTA_COUNT channels; a larger index would alias
     // channel 0. Trap instead of reusing another channel's counters.
     if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
@@ -810,7 +813,11 @@ struct Barrier<DushmemBackend, flagcxTeamTagInter, Coop> {
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    // quiet publishes this channel's tickets. It cannot establish a
+    // network fence for transfers issued by other participants.
+    if (fence != flagcxDevNetFenceLevel::Relaxed)
+      FLAGCX_DEVICE_TRAP();
     dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
                          _nPes);
     dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,
@@ -870,9 +877,13 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
       : _coop(coop),
         _counter(dushmemBarrierGroup(dc.gridSyncState, dc.nRanks, 1)),
         _epoch(_counter + (size_t)dc.nRanks * FLAGCX_DEVICE_CTA_COUNT),
-        _channel(index), _myPE(dc.rank), _base(dc.intraRank),
+        _channel(index), _myPE(dc.rank),
+        _base(dc.intraSize > 0 ? dc.rank % dc.intraSize : -1),
         _stride(dc.intraSize),
-        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1) {
+        _nPes((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 0) {
+    if (_nPes <= 0 || dc.nRanks % dc.intraSize != 0 || dc.rank < 0 ||
+        dc.rank >= dc.nRanks)
+      FLAGCX_DEVICE_TRAP();
     // DevComm allocates CTA_COUNT channels; a larger index would alias
     // channel 0. Trap instead of reusing another channel's counters.
     if (_channel >= (uint32_t)FLAGCX_DEVICE_CTA_COUNT)
@@ -881,7 +892,11 @@ struct Barrier<DushmemBackend, flagcxTeamTagWorld, Coop> {
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel,
-       flagcxDevNetFenceLevel = flagcxDevNetFenceLevel::Relaxed) {
+       flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    // quiet publishes this channel's tickets. It cannot establish a
+    // network fence for transfers issued by other participants.
+    if (fence != flagcxDevNetFenceLevel::Relaxed)
+      FLAGCX_DEVICE_TRAP();
     dushmemChannelArrive(_coop, _counter, _channel, _myPE, _base, _stride,
                          _nPes);
     dushmemChannelWait(_coop, _counter, _epoch, _channel, _base, _stride,

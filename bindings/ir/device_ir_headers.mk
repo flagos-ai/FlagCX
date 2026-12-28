@@ -21,6 +21,7 @@ IR_COMMON_HEADERS := \
 	atomic_ops.h \
 	default_comm_traits.h \
 	default_completion.h \
+	completion_sequence.h \
 	fifo_producer_gate.h \
 	device_utils.h \
 	flagcx.h \

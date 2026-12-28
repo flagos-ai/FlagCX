@@ -1027,7 +1027,8 @@ static size_t flagcxDevNetSizeOf() { return 8; }
 static void flagcxDevNetLaunchConstruct(void *, void *, int, void *) {}
 #define FLAGCXCHECKGOTO(call, result, label) do { result = (call); if (result != flagcxSuccess) goto label; } while (0)
 '''
-        for name in ('pcclFreeCommCacheLocked', 'pcclFreeMemCacheLocked',
+        backend += (INCLUDE / 'device_api/dev_api_cache.h').read_text()
+        for name in ('flagcxFreeCommCacheLocked', 'flagcxFreeMemCacheLocked',
                      'pcclDevApiCommGetDevicePtr', 'pcclDevApiCommFreeDevicePtr',
                      'pcclDevApiMemGetDevicePtr', 'pcclDevApiMemFreeDevicePtr'):
             source += production_function(backend, name) + '\n'

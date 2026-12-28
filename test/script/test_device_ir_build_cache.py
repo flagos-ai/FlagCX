@@ -476,13 +476,17 @@ struct KlxCommView {
   KlxCommPtr p;
   int intraRank() const { return 0; }
   int intraSize() const { return 1; }
-  void arrive(flagcxCoopAny &coop) const {
-    phase = p == &token && coop == FLAGCX_COOP_BLOCK && phase == 0 ? 1 : -1;
+  KlxCommView barrier(flagcxCoopAny coop, unsigned index) const {
+    if (coop != FLAGCX_COOP_BLOCK || index != 3) phase = -1;
+    return *this;
   }
-  void wait(flagcxCoopAny &coop) const {
-    phase = p == &token && coop == FLAGCX_COOP_BLOCK && phase == 1 ? 2 : -1;
+  void arrive(int order) const {
+    phase = p == &token && order == FLAGCX_MEMORY_ORDER_RELEASE && phase == 0 ? 1 : -1;
   }
-  void sync(flagcxCoopAny &) const { phase = -1; }
+  void wait(int order) const {
+    phase = p == &token && order == FLAGCX_MEMORY_ORDER_ACQUIRE && phase == 1 ? 2 : -1;
+  }
+  void sync(int) const { phase = -1; }
 };
 struct KlxMemView {
   KlxMemPtr p;

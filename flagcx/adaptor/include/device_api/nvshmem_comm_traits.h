@@ -11,6 +11,7 @@
 #ifndef FLAGCX_NVSHMEM_COMM_TRAITS_H_
 #define FLAGCX_NVSHMEM_COMM_TRAITS_H_
 
+#include "completion_sequence.h"
 #include "flagcx_kernel_core.h"
 #include <nvshmem.h>
 #include <nvshmemx.h>
@@ -391,20 +392,10 @@ struct CommTraits<NvshmemBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      (void)bits;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        uint64_t shadow = *getSignalShadowPtr(signalId);
-        uint64_t target = shadow + (uint64_t)leastDelta;
-        uint64_t *addr = getSignalPtr(signalId);
-        nvshmem_uint64_wait_until(addr, NVSHMEM_CMP_GE, target);
-        uint64_t cur = Atomic::load(addr, order);
-        if (before)
-          *before = (Uint)shadow;
-        if (delta)
-          *delta = (Uint)(cur - shadow);
-      }
-      coop.sync();
+      volatile uint64_t *shadow = getSignalShadowPtr(signalId);
+      flagcxCompletion::follow<uint64_t>(*this, coop, signalId, shadow,
+                                         leastDelta, before, delta, bits,
+                                         order);
     }
 
     // ---- Shadow access ----
@@ -603,58 +594,61 @@ flagcxNvshmemRequireRelaxedFence(flagcxDevNetFenceLevel fence) {
     FLAGCX_DEVICE_TRAP();
 }
 
+// One grid-wide collective per team. All blocks must be resident and enter
+// together. The caller index does not select an independent PE barrier.
+// A CTA owns its arrival word. Only block zero publishes releases.
 template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC void
-nvshmemGridArrive(Coop &coop, nvshmem_team_t team, volatile uint64_t *arrive,
-                  volatile uint64_t *release) {
+FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridSync(Coop &coop, nvshmem_team_t team,
+                                               uint64_t *state) {
 #ifdef __CUDACC__
-  int numBlocks = FLAGCX_GRID_DIM_X;
+  using Atomic = PlatformTraits<NvidiaPlatform>::Atomic;
+  const int blocks = FLAGCX_GRID_DIM_X;
+  const int block = FLAGCX_BLOCK_IDX_X;
+  if (!state || team == NVSHMEM_TEAM_INVALID ||
+      blocks > FLAGCX_DEVICE_CTA_COUNT || coop.size() != FLAGCX_BLOCK_DIM_X)
+    FLAGCX_DEVICE_TRAP();
+  auto *release = state + FLAGCX_DEVICE_CTA_COUNT;
   coop.sync();
   if (coop.threadRank() == 0) {
-    arrive[FLAGCX_BLOCK_IDX_X]++;
-  }
-  if (FLAGCX_BLOCK_IDX_X == 0) {
-    coop.sync();
-    uint64_t expected = arrive[0];
-    for (int i = coop.threadRank(); i < numBlocks; i += FLAGCX_BLOCK_DIM_X) {
-      if (i == 0)
-        continue;
-      while (arrive[i] < expected) {
+    const uint64_t next =
+        Atomic::load(state + block, flagcxDeviceMemoryOrderRelaxed) + 1;
+    Atomic::store(state + block, next, flagcxDeviceMemoryOrderRelease);
+    if (block != 0) {
+      // The release may already have arrived. Waiting for another change
+      // would lose that wakeup. A later launch may use a smaller grid.
+      while (Atomic::load(release + block, flagcxDeviceMemoryOrderAcquire) !=
+             next) {
       }
     }
-    coop.sync();
   }
-#endif
-}
-
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC void nvshmemGridWait(Coop &coop, nvshmem_team_t team,
-                                               volatile uint64_t *arrive,
-                                               volatile uint64_t *release) {
-#ifdef __CUDACC__
-  int numBlocks = FLAGCX_GRID_DIM_X;
-  if (FLAGCX_BLOCK_IDX_X == 0) {
+  if (block == 0) {
+    coop.sync();
+    for (int i = coop.threadRank(); i < blocks; i += coop.size()) {
+      const uint64_t previous =
+          Atomic::load(release + i, flagcxDeviceMemoryOrderRelaxed);
+      while (Atomic::load(state + i, flagcxDeviceMemoryOrderAcquire) ==
+             previous) {
+      }
+    }
     coop.sync();
     nvshmemx_barrier_block(team);
     coop.sync();
-    for (int i = coop.threadRank(); i < numBlocks; i += FLAGCX_BLOCK_DIM_X) {
-      release[i]++;
-    }
-  } else {
-    if (coop.threadRank() == 0) {
-      uint64_t cur = release[FLAGCX_BLOCK_IDX_X];
-      while (release[FLAGCX_BLOCK_IDX_X] == cur) {
-      }
+    for (int i = coop.threadRank(); i < blocks; i += coop.size()) {
+      const uint64_t generation =
+          Atomic::load(state + i, flagcxDeviceMemoryOrderRelaxed);
+      Atomic::store(release + i, generation, flagcxDeviceMemoryOrderRelease);
     }
   }
   coop.sync();
 #endif
 }
 
-// ============================================================
-// Grid-wide rendezvous. INTRA arrive collects local CTAs only. The PE
-// barrier runs in wait, so arrive cannot independently notify a peer.
-// ============================================================
+FLAGCX_DEVICE_INLINE_FUNC uint64_t *nvshmemGridState(uint64_t *state, int kind,
+                                                     uint32_t index) {
+  if (!state || index >= FLAGCX_DEVICE_CTA_COUNT)
+    FLAGCX_DEVICE_TRAP();
+  return state + 2 * kind * FLAGCX_DEVICE_CTA_COUNT;
+}
 
 // ---- Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> ----
 template <typename Coop>
@@ -668,7 +662,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> {
   Coop _coop;
   nvshmem_team_t _team;
   int _teamSize, _teamRank;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
@@ -679,26 +673,22 @@ struct Barrier<NvshmemBackend, flagcxTeamTagIntra, Coop> {
           const Multimem & = {})
       : _coop(coop), _team(dc.intraTeam), _teamSize(dc.intraSize),
         _teamRank(dc.intraRank),
-        _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
+        _gridSyncState(nvshmemGridState(dc.gridSyncState, 0, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
-  arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+  arrive(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel) {
+    // The native PE barrier cannot publish an independent arrival.
+    FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
-  wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+  wait(flagcxDeviceMemoryOrder_t = flagcxDeviceMemoryOrderAcqRel) {
+    FLAGCX_DEVICE_TRAP();
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    nvshmemGridSync(_coop, _team, _gridSyncState);
   }
 };
 
@@ -715,7 +705,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
   Coop _coop;
   nvshmem_team_t _team;
   int _teamSize, _teamRank;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _teamSize(0), _teamRank(0),
@@ -726,17 +716,13 @@ struct Barrier<NvshmemBackend, flagcxTeamTagInter, Coop> {
       : _coop(coop), _team(dc.interTeam),
         _teamSize((dc.intraSize > 0) ? dc.nRanks / dc.intraSize : 1),
         _teamRank((dc.intraSize > 0) ? dc.rank / dc.intraSize : 0),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             2 * FLAGCX_DEVICE_CTA_COUNT)) {}
+        _gridSyncState(nvshmemGridState(dc.gridSyncState, 1, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    nvshmemGridSync(_coop, _team, _gridSyncState);
   }
 };
 
@@ -752,7 +738,7 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
 
   Coop _coop;
   nvshmem_team_t _team;
-  volatile uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
+  uint64_t *_gridSyncState; // arrive[CTA_COUNT] + release[CTA_COUNT]
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier()
       : _coop(), _team(NVSHMEM_TEAM_INVALID), _gridSyncState(nullptr) {}
@@ -762,32 +748,27 @@ struct Barrier<NvshmemBackend, flagcxTeamTagWorld, Coop> {
   Barrier(Coop coop, flagcxTeamTagWorld, const Net &net, const Comm &dc,
           uint32_t index, bool multimem, int nInterPeers)
       : _coop(coop), _team(dc.worldTeam),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             4 * FLAGCX_DEVICE_CTA_COUNT)) {}
+        _gridSyncState(nvshmemGridState(dc.gridSyncState, 2, index)) {}
 
   // Intra-only barrier
   FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagIntra, const Net &, const Comm &dc,
           uint32_t index, bool, int)
       : _coop(coop), _team(dc.intraTeam),
-        _gridSyncState((volatile uint64_t *)dc.gridSyncState) {}
+        _gridSyncState(nvshmemGridState(dc.gridSyncState, 0, index)) {}
 
   // Inter-only barrier
   FLAGCX_DEVICE_INLINE_FUNC
   Barrier(Coop coop, flagcxTeamTagInter, const Net &net, const Comm &dc,
           uint32_t index, bool, int nInterPeers)
       : _coop(coop), _team(dc.interTeam),
-        _gridSyncState((volatile uint64_t *)(dc.gridSyncState +
-                                             2 * FLAGCX_DEVICE_CTA_COUNT)) {}
+        _gridSyncState(nvshmemGridState(dc.gridSyncState, 1, index)) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     flagcxNvshmemRequireRelaxedFence(fence);
-    nvshmemGridArrive(_coop, _team, _gridSyncState,
-                      _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
-    nvshmemGridWait(_coop, _team, _gridSyncState,
-                    _gridSyncState + FLAGCX_DEVICE_CTA_COUNT);
+    nvshmemGridSync(_coop, _team, _gridSyncState);
   }
 };
 

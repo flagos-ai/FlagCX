@@ -85,6 +85,46 @@ void checkHostNetLayout(const flagcxDevComm &comm) {
 }
 int main() {
   flagcxDevComm comm;
+  // Drive the actual 32-bit device algorithm through its host GM accessors.
+  alignas(8) uint32_t slots[2 * FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = {};
+  alignas(8) uint32_t shadows[2 * FLAGCX_ACLSHMEM_LINE_WORDS] = {};
+  Comm dc{};
+  dc.signalBuffer = reinterpret_cast<uint64_t *>(slots);
+  dc.shadowBuffer = reinterpret_cast<uint64_t *>(shadows);
+  dc.nRanks = 2;
+  dc.signalCount = 1;
+  DeviceAPI::Net n(dc, 1);
+  auto *tickets = slots + FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
+  const auto acquire = flagcxDeviceMemoryOrderAcquire;
+  tickets[0] = UINT32_MAX - 2;
+  tickets[1] = 1;
+  for (int round = 0; round < 4; ++round) {
+    n.resetSignal(0);
+    assert(n.readSignal(0, 32, acquire) == 0);
+    tickets[0] += 3;
+    tickets[1] += 5;
+    assert(n.readSignal(0, 32, acquire) == 8);
+    uint64_t before, delta;
+    n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(2),
+                             &before, &delta, 32, acquire);
+    assert(before == 0 && delta == 8 && shadows[FLAGCX_ACLSHMEM_LINE_WORDS] == 8);
+    n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 0, uint64_t(0),
+                             &before, &delta, 32, acquire);
+    assert(before == 8 && delta == 0 && !shadows[0] && !slots[0]);
+  }
+  uint64_t storage[3 * FLAGCX_ACLSHMEM_BARRIER_SLOTS] = {};
+  dc.gridSyncState = storage;
+  dc.barrierCapacity = 1;
+  dc.nRanks = 4;
+  dc.intraSize = 2;
+  dc.rank = 2;
+  dc.intraRank = 1;
+  using Inter = DeviceAPI::Barrier<flagcxTeamTagInter, DeviceAPI::CoopThread>;
+  using World = DeviceAPI::Barrier<flagcxTeamTagWorld, DeviceAPI::CoopThread>;
+  Inter inter({}, n, dc, DeviceAPI::Team{2,1,2}, 0);
+  World partial({}, flagcxTeamTagInter{}, n, dc, 0, false, 0);
+  assert(inter._base == 0 && partial._base == inter._base);
+  assert(inter._state == partial._state && partial._teamRank == 1);
   checkHostNetLayout<nvshmemHostNet>(comm);
   checkHostNetLayout<aclshmemHostNet>(comm);
   checkHostNetLayout<xshmemHostNet>(comm);
