@@ -1,0 +1,131 @@
+--- a/flagcx/core/proxy.cc
++++ b/flagcx/core/proxy.cc
+@@ -708,6 +708,25 @@
+   return flagcxSuccess;
+ }
+
++// Only present in the disposable Iluvatar diagnostic build. Never query an
++// event or poll a semaphore a second time for logging.
++static void traceRetirement(flagcxProxyOp *op, const char *stage,
++                            int notification = -1, int gpuDone = -1,
++                            int retired = -1, int cleanup = -1) {
++  if (!op->connection || op->connection->transport != TRANSPORT_P2P)
++    return;
++  TRACE(FLAGCX_PROXY,
++        "IPROXY rank=%d op=%p stage=%s peer=%d dir=%s channel=%d id=%d step=%d "
++        "conn=%p sem=%p done=%d copied=%d transmitted=%d notification=%d gpuDone=%d "
++        "retired=%d cleanup=%d",
++        op->rank, static_cast<void *>(op), stage, op->root,
++        op->connection->send ? "send" : "recv", op->channelId, op->args.opId,
++        op->args.step, static_cast<void *>(op->connection),
++        static_cast<void *>(op->args.semaphore.get()),
++        op->args.done, op->args.copied, op->args.transmitted, notification,
++        gpuDone, retired, cleanup);
++}
++
+ static flagcxResult_t SaveProxy(struct flagcxHeteroComm *comm,
+                                 struct flagcxChannel *channel, int type,
+                                 int peer, struct flagcxProxyOp *op,
+@@ -737,6 +756,7 @@
+     __atomic_fetch_add(&comm->proxyState->pendingTransportOps, 1,
+                        __ATOMIC_RELEASE);
+     flagcxIntruQueueEnqueue(queue, op);
++    traceRetirement(op, "queued");
+     pthread_cond_signal(&comm->proxyState->cond);
+     pthread_mutex_unlock(&comm->proxyState->mutex);
+   }
+@@ -832,7 +852,8 @@
+
+ // Poll both completion sources on each visit. Queue ownership and one-time
+ // accounting stay with the caller, including when retirement is deferred.
+-static bool proxyTryRetireOp(flagcxProxyState *state, flagcxProxyOp *op) {
++static bool proxyTryRetireOp(flagcxProxyState *state, flagcxProxyOp *op,
++                             bool sample = true) {
+   auto &semaphore = op->args.semaphore;
+   const flagcxResult_t notification =
+       semaphore ? semaphore->drainNotifications() : flagcxSuccess;
+@@ -844,10 +865,18 @@
+   flagcxResult_t cleanup = proxyRetireAccepted(
+       op->connection, &op->args, &retired,
+       __atomic_load_n(&state->asyncResult, __ATOMIC_ACQUIRE));
++  if (sample)
++    traceRetirement(op, "check", notification, gpuDone, retired, cleanup);
+   if (gpuDone && retired && cleanup == flagcxSuccess) {
+     cleanup = flagcxNetCancelRelaySendOp(op);
+-    if (cleanup == flagcxSuccess)
++    if (cleanup == flagcxSuccess) {
++      if (sample)
++        traceRetirement(op, "release-enter");
+       cleanup = flagcxReleaseSemaphore(&semaphore);
++      if (sample || cleanup == flagcxSuccess)
++        traceRetirement(op, "release-return", notification, gpuDone, retired,
++                        cleanup);
++    }
+   }
+   if (notification != flagcxSuccess && notification != flagcxInProgress)
+     cleanup = notification;
+@@ -862,6 +891,7 @@
+     struct flagcxProxyState *proxyState,
+     struct flagcxIntruQueue<struct flagcxProxyOp, &flagcxProxyOp::next> *queue,
+     struct flagcxProxyOp *op) {
++  traceRetirement(op, "retire-enter");
+   if (op->args.done == 0) {
+     if (op->args.semaphore != nullptr)
+       op->args.semaphore->subCounter(op->args.opId);
+@@ -869,12 +899,15 @@
+   }
+   const bool retired = proxyTryRetireOp(proxyState, op);
+   flagcxIntruQueueDelete(queue, op);
++  traceRetirement(op, "unlinked");
+   if (!retired) {
+     op->next = proxyState->deferredRelayOps;
+     proxyState->deferredRelayOps = op;
++    traceRetirement(op, "deferred");
+     return;
+   }
+
++  traceRetirement(op, "retired");
+   proxyTransportRetired(proxyState, op);
+   delete op;
+ }
+@@ -895,6 +928,14 @@
+ static void flagcxProxyDrainDeferredRelayOps(struct flagcxProxyState *state,
+                                              int *idle) {
+   flagcxProxyOp **link = &state->deferredRelayOps;
++  if (!*link)
++    return;
++  static thread_local time_t lastSample = 0;
++  struct timespec now = {};
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  const bool sample = now.tv_sec - lastSample >= 5;
++  if (sample)
++    lastSample = now.tv_sec;
+   while (*link != NULL) {
+     flagcxProxyOp *op = *link;
+     const flagcxResult_t asyncResult =
+@@ -902,13 +943,16 @@
+     if (asyncResult != flagcxSuccess && asyncResult != flagcxInProgress &&
+         op->args.semaphore != nullptr)
+       op->args.semaphore->cancelNotifications(asyncResult);
+-    if (!proxyTryRetireOp(state, op)) {
++    if (sample)
++      traceRetirement(op, "retry");
++    if (!proxyTryRetireOp(state, op, sample)) {
+       *idle = 0;
+       link = &op->next;
+       continue;
+     }
+     *link = op->next;
+
++    traceRetirement(op, "retired");
+     proxyTransportRetired(state, op);
+     delete op;
+   }
+@@ -942,6 +986,7 @@
+   if (result != flagcxSuccess && result != flagcxInProgress)
+     return result;
+   if (retired) {
++    traceRetirement(op, "ready");
+     *ready = true;
+     return flagcxSuccess;
+   }

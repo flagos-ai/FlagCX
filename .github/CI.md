@@ -216,6 +216,62 @@ Perf, Torch and PXN use the same four-device selection. Torch also sets
 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`. Its four processes still use logical devices
 `0..3`.
 
+## Iluvatar Torch Hybrid proxy diagnostics
+
+For PRs matching the repository and branch in
+`platforms.iluvatar.proxy_diagnostics_source` in `configs/platforms.yml`,
+FlagCX CI automatically runs `iluvatar-proxy.yml` whenever routing selects
+Iluvatar at L1–L3. It omits Iluvatar from the regular unit, performance and
+Torch API jobs. Other platforms, L0, main pushes and nightly runs keep their
+usual coverage. Remove the key to restore regular Iluvatar jobs for the PR.
+
+The diagnostic workflow runs `sendrecv` and `alltoall` in separate containers,
+one at a time. A failure leaves the other job eligible to run. Both must
+succeed for `ci-complete` to pass. Each uses four ranks split 2+2 and the
+regular Iluvatar Torch image. A separate manual dispatch with `full_sequence`
+runs the original `-o all` order in a single process group.
+
+For local reproduction, use a standalone
+checkout with submodules on the Iluvatar runner. Run this Bash snippet from
+the repository root with `op=sendrecv`, `op=alltoall` or `op=all`.
+
+```bash
+op=sendrecv
+cfg=$(ruby .github/scripts/ci/load_platform_config.rb iluvatar)
+export FLAGCX_CI_IMAGE=$(jq -r .ci_image <<<"$cfg")
+export FLAGCX_CI_SET_ENV=$(jq -r .set_env <<<"$cfg")
+export FLAGCX_CI_DOCKER_ARGS="$(jq -r .docker_args <<<"$cfg")
+--env=FLAGCX_CI_ILUVATAR_PROXY_CASE=$op"
+export FLAGCX_CI_LOG_DIR=$(mktemp -d)
+echo "$FLAGCX_CI_LOG_DIR"
+rc=0
+bash .github/scripts/ci/run_hardware_container.sh iluvatar torch-api || rc=$?
+python3 .github/scripts/ci/summarize_iluvatar_proxy.py "$FLAGCX_CI_LOG_DIR" && test "$rc" = 0
+```
+
+The build applies `iluvatar_proxy_trace.patch` only in the disposable container.
+It logs the existing completion decisions without changing queue order or
+adding device synchronization. The workload has the usual 20-minute mode
+timeout. Stack collection starts after 90 seconds if the test is still running.
+
+Open the job summary and the `iluvatar-proxy-<operation>-<attempt>` artifact.
+Each `proxy-<pid>.log` contains P2P progress and `IPROXY` records. Follow one
+operation from `queued` to `retired` within a process. Addresses can be reused.
+
+- **P0** Check `ready` and `retire-enter`. For pending operations the summary
+  also shows the last stage of the preceding operation on the same connection.
+- **P1** Compare `release-enter` and `release-return` with `unlinked`.
+  A successful return releases the operation's semaphore reference. Other
+  owners can still hold the semaphore.
+- **P2** Check `deferred` and sampled `retry` records. The `check` stage
+  reports `notification`, `gpuDone`, `retired` (transport), and `cleanup`.
+  A field set to -1 was not sampled at that stage. A healthy run can have
+  zero deferred operations.
+
+The diagnostic job fails on a workload failure, missing four-rank evidence
+or incomplete retirement. Tracing can affect timing. Confirm suspected hangs
+against the original Torch job logs before drawing conclusions.
+
 ## Regular host API performance tests
 
 At L2 and L3, each selected platform builds once and reports five groups.

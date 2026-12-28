@@ -155,6 +155,16 @@ if active && level == "L3" && selection != platform_names
 end
 
 selected = platforms.select { |entry| selection.include?(entry.fetch("platform")) }
+# Split after label/path and L3 selection so every regular matrix and its gate
+# receive the same list. A fork with the same branch name must not opt in.
+source = "#{context["repository"]}:#{context["head_ref"]}"
+iluvatar_proxy = active && level != "L0" && selection.include?("iluvatar") &&
+                 %w[pull_request issue_comment].include?(event_name) &&
+                 settings.dig("iluvatar", "proxy_diagnostics_source") == source
+if iluvatar_proxy
+  selected.reject! { |entry| entry["platform"] == "iluvatar" }
+  routing_reason << "Iluvatar runs only Hybrid proxy diagnostics (SendRecv, AlltoAll) on #{source}"
+end
 ignore_entries = selected.flat_map do |entry|
   entry.fetch("ignore_test").flat_map do |section, value|
     (value.is_a?(Array) ? value : [value]).map do |item|
@@ -174,7 +184,8 @@ unit_suites = selected.to_h do |entry|
   [entry.fetch("platform"), config.fetch("unit_test_suites", [])]
 end
 planned_groups = []
-planned_groups << "unit suites" unless level == "L0"
+planned_groups << "Iluvatar Hybrid proxy diagnostics" if iluvatar_proxy
+planned_groups << "unit suites" if level != "L0" && !selected.empty?
 planned_groups.concat(["performance", "Torch API"]) if %w[L2 L3].include?(level) && !selected.empty?
 plan = {
   "schema_version" => 1,
@@ -187,6 +198,7 @@ plan = {
   end,
   "platforms" => selected.map { |entry| entry.fetch("platform") },
   "unit_suites" => unit_suites,
+  "iluvatar_proxy" => iluvatar_proxy,
   "planned_groups" => planned_groups,
   "routing_reason" => routing_reason,
   "changed_files" => files,
@@ -208,7 +220,9 @@ if summary_path && !summary_path.empty?
     summary.puts
     summary.puts "### Platform selection"
     summary.puts
-    summary.puts "- Selected: **#{plan["platforms"].empty? ? "(none)" : plan["platforms"].join(", ")}**"
+    displayed = plan["platforms"].dup
+    displayed << "iluvatar (proxy only)" if iluvatar_proxy
+    summary.puts "- Selected: **#{displayed.empty? ? "(none)" : displayed.join(", ")}**"
     routing_reason.each { |reason| summary.puts "- #{reason}" }
     summary.puts
     summary.puts "### Test plan"
@@ -250,6 +264,7 @@ outputs = {
   "platforms" => JSON.generate(selected.map { |entry| entry.fetch("platform") }),
   "platform_csv" => selected.map { |entry| entry.fetch("platform") }.join(","),
   "has_platforms" => (!selected.empty?).to_s,
+  "iluvatar_proxy" => iluvatar_proxy.to_s,
   "repository" => context.fetch("repository", ""),
   "ref" => context.fetch("ref", ""),
   "level" => level,

@@ -34,6 +34,16 @@ if [[ "$workload" == torch-api ]]; then
   FLAGCX_CI_TEST_LABEL="Iluvatar Torch preflight" \
     flagcx_ci_run preflight "$PYTHON_BIN" \
       "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar
+  proxy_case=${FLAGCX_CI_ILUVATAR_PROXY_CASE:-}
+  if [[ -n "$proxy_case" ]]; then
+    case "$proxy_case" in
+      sendrecv|alltoall|all) ;;
+      *) echo "Unknown Iluvatar proxy case: $proxy_case" >&2; exit 2 ;;
+    esac
+    # Instrument only the disposable build copy made by run_hardware_container.sh.
+    [[ "$project_root" == /workspace && -d /workspace-src ]] || exit 2
+    git -C "$project_root" apply .github/scripts/ci/iluvatar_proxy_trace.patch
+  fi
 fi
 
 # Build failures are deterministic; retain logs without rebuilding on retry.
@@ -66,6 +76,21 @@ case "$workload" in
       FLAGCX_CI_TEST_LABEL="Iluvatar import Torch extension" \
         flagcx_ci_run import "$PYTHON_BIN" \
         "$project_root/.github/scripts/ci/torch_runtime_preflight.py" --adaptor iluvatar --extension --devices-already-checked
+    fi
+    if [[ -n "$proxy_case" ]]; then
+      source "$project_root/.github/scripts/ci/local_torchrun.sh"
+      local_torchrun "$PYTHON_BIN" 4
+      echo "Tracing Iluvatar Hybrid $proxy_case on four ranks (2+2)"
+      FLAGCX_CI_TEST_LABEL="Iluvatar Hybrid proxy $proxy_case" \
+      FLAGCX_CI_TEST_TIMEOUT="$FLAGCX_CI_TORCH_MODE_TIMEOUT" \
+      FLAGCX_CI_TEST_DIAGNOSTICS_AFTER=90 \
+        exec bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
+        env -u UCX_HOME -u FLAGCX_P2P_DISABLE -u FLAGCX_P2P_TRANSPORT -u FLAGCX_TORCH_SKIP_OPS \
+        FLAGCX_USE_HOST_COMM=0 FLAGCX_USE_HETERO_COMM=0 FLAGCX_CLUSTER_SPLIT_LIST=2 \
+        FLAGCX_MEM_ENABLE=1 FLAGCX_BLOCKING_WAIT=0 PYTHONUNBUFFERED=1 \
+        FLAGCX_DEBUG=TRACE FLAGCX_DEBUG_SUBSYS=INIT,P2P,PROXY \
+        FLAGCX_DEBUG_FILE="$FLAGCX_CI_LOG_DIR/proxy-%p.log" \
+        "${torchrun[@]}" "$project_root/plugin/torch/example/example.py" -o "$proxy_case"
     fi
     result=0
     bash "$project_root/test/script/torch_api_test.sh" || result=$?

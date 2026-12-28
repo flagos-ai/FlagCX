@@ -1,0 +1,80 @@
+name: Iluvatar Torch Hybrid proxy diagnostics
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      full_sequence:
+        description: Run the full Hybrid example instead of isolated SendRecv and AlltoAll jobs
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      runs_on: ${{ steps.config.outputs.runs_on }}
+      ci_image: ${{ steps.config.outputs.ci_image }}
+      docker_args: ${{ steps.config.outputs.docker_args }}
+      set_env: ${{ steps.config.outputs.set_env }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Check diagnostic patch against this revision
+        run: git apply --check .github/scripts/ci/iluvatar_proxy_trace.patch
+      - id: config
+        run: ruby .github/scripts/ci/load_platform_config.rb iluvatar
+
+  iluvatar-proxy:
+    name: Iluvatar Hybrid proxy / ${{ matrix.operation }}
+    needs: config
+    runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        operation: ${{ fromJSON(inputs.full_sequence && '["all"]' || '["sendrecv","alltoall"]') }}
+    env:
+      FLAGCX_CI_LOG_DIR: ${{ github.workspace }}/.ci-logs
+      FLAGCX_CI_CONTAINER_NAME: flagcx-iluvatar-proxy-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.operation }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Trace Hybrid P2P operations and retirement
+        id: trace
+        env:
+          FLAGCX_CI_IMAGE: ${{ needs.config.outputs.ci_image }}
+          FLAGCX_CI_SET_ENV: ${{ needs.config.outputs.set_env }}
+          FLAGCX_CI_DOCKER_ARGS: |
+            ${{ needs.config.outputs.docker_args }}
+            --env=FLAGCX_CI_ILUVATAR_PROXY_CASE=${{ matrix.operation }}
+        run: bash .github/scripts/ci/run_hardware_container.sh iluvatar torch-api
+      - name: Summarize completed and pending operations
+        if: always() && steps.trace.outcome != 'skipped'
+        shell: bash
+        run: |
+          python3 .github/scripts/ci/summarize_iluvatar_proxy.py "$FLAGCX_CI_LOG_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: iluvatar-proxy-${{ matrix.operation }}-${{ github.run_attempt }}
+          path: ${{ env.FLAGCX_CI_LOG_DIR }}/
+          if-no-files-found: error

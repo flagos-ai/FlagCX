@@ -164,6 +164,39 @@ printf '[  SKIPPED ] FlagCXCollTest.SendRecv\n'
             self.assertIn("exited successfully without a passing GTest case",
                           result.stderr)
 
+    def test_proxy_summary_tracks_reuse_delayed_release_and_missing_ranks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def report():
+                return subprocess.run(
+                    [sys.executable, str(CI / "summarize_iluvatar_proxy.py"), directory],
+                    capture_output=True, text=True,
+                )
+
+            def write(rank, stages):
+                trace = Path(directory) / f"proxy-{rank}.log"
+                trace.write_text("".join(
+                    f"IPROXY rank={rank} op=0xf conn=0xa stage={stage} cleanup=0\n"
+                    for stage in stages
+                ))
+
+            immediate = ["queued", "ready", "retire-enter", "check", "release-enter",
+                         "release-return", "unlinked", "retired"]
+            delayed = ["queued", "ready", "retire-enter", "check", "unlinked",
+                       "deferred", "retry", "release-return", "retired"]
+            for rank in range(3):
+                write(rank, immediate)
+            self.assertNotEqual(report().returncode, 0)
+            write(3, immediate + delayed)
+            result = report()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("| 3 | proxy-3.log | 2 | 2 | 1 | 1 | 2 | 0 |", result.stdout)
+            for stages in (["queued"], delayed[:-2]):
+                write(3, immediate + stages)
+                result = report()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("previous rank=3 op=0xf conn=0xa stage=retired", result.stdout)
+                self.assertIn(f"pending  rank=3 op=0xf conn=0xa stage={stages[-1]}", result.stdout)
+
     def test_platform_has_no_runner_quarantine(self):
         platform = (ROOT / ".github/scripts/set_env/iluvatar.sh").read_text()
         runner = (CI / "run_runner_mpi.sh").read_text()

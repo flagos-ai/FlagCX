@@ -44,6 +44,7 @@ jobs:
       matrix: ${{ steps.resolve.outputs.matrix }}
       platforms: ${{ steps.resolve.outputs.platforms }}
       has_platforms: ${{ steps.resolve.outputs.has_platforms }}
+      iluvatar_proxy: ${{ steps.resolve.outputs.iluvatar_proxy }}
       repository: ${{ steps.resolve.outputs.repository }}
       ref: ${{ steps.resolve.outputs.ref }}
       level: ${{ steps.resolve.outputs.level }}
@@ -118,6 +119,10 @@ jobs:
               ;;
           esac
 
+          head_ref=''
+          if [[ "$is_pull_request" == true ]]; then
+            head_ref=$(jq -r '.head.ref' <<< "$pr")
+          fi
           files_json=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$files_file")
           jq -n \
             --arg event_name "$EVENT_NAME" \
@@ -128,11 +133,11 @@ jobs:
             --argjson is_pull_request "$is_pull_request" \
             --arg selection "$selection" \
             --arg level "$EVENT_LEVEL" \
-            --arg repository "$repository" \
+            --arg head_ref "$head_ref" --arg repository "$repository" \
             --arg ref "$ref" \
             '{event_name:$event_name, labels:$labels, files:$files, permission:$permission,
               comment:$comment, is_pull_request:$is_pull_request, selection:$selection,
-              repository:$repository, ref:$ref, level:$level}' > "$context_file"
+              repository:$repository, head_ref:$head_ref, ref:$ref, level:$level}' > "$context_file"
 
           ruby .github/scripts/ci/resolve_ci_matrix.rb \
             .github/configs "$context_file"
@@ -162,7 +167,7 @@ jobs:
   performance_tests:
     name: Platform performance tests
     needs: prepare
-    if: needs.prepare.outputs.active == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_platforms == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
     uses: ./.github/workflows/test.yml
     with:
       platforms: ${{ needs.prepare.outputs.platforms }}
@@ -172,7 +177,7 @@ jobs:
   torch_api_tests:
     name: Platform Torch API tests
     needs: prepare
-    if: needs.prepare.outputs.active == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
+    if: needs.prepare.outputs.active == 'true' && needs.prepare.outputs.has_platforms == 'true' && (needs.prepare.outputs.level == 'L2' || needs.prepare.outputs.level == 'L3')
     uses: ./.github/workflows/torch-api-test.yml
     with:
       platforms: ${{ needs.prepare.outputs.platforms }}
@@ -180,6 +185,15 @@ jobs:
       ref: ${{ needs.prepare.outputs.ref }}
     secrets:
       FLAGCICD_API_TOKEN: ${{ needs.prepare.outputs.repository == github.repository && secrets.FLAGCICD_API_TOKEN || '' }}
+
+  iluvatar_proxy:
+    name: Iluvatar proxy diagnostics
+    needs: prepare
+    if: needs.prepare.outputs.iluvatar_proxy == 'true'
+    uses: ./.github/workflows/iluvatar-proxy.yml
+    with:
+      repository: ${{ needs.prepare.outputs.repository }}
+      ref: ${{ needs.prepare.outputs.ref }}
 
   format-check:
     name: Common checks
@@ -193,7 +207,7 @@ jobs:
   ci_complete:
     name: ci-complete
     if: always() && (github.event_name != 'issue_comment' || needs.prepare.outputs.active == 'true')
-    needs: [prepare, unit_tests, performance_tests, torch_api_tests, format-check]
+    needs: [prepare, unit_tests, performance_tests, torch_api_tests, iluvatar_proxy, format-check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -207,6 +221,8 @@ jobs:
           UNIT_RESULT: ${{ needs.unit_tests.result }}
           PERF_RESULT: ${{ needs.performance_tests.result }}
           TORCH_RESULT: ${{ needs.torch_api_tests.result }}
+          ILUVATAR_PROXY_REQUIRED: ${{ needs.prepare.outputs.iluvatar_proxy }}
+          ILUVATAR_PROXY_RESULT: ${{ needs.iluvatar_proxy.result }}
           FORMAT_RESULT: ${{ needs.format-check.result }}
           LEVEL: ${{ needs.prepare.outputs.level }}
         shell: bash
