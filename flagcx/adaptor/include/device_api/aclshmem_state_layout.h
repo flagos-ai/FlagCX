@@ -6,24 +6,22 @@
  * measured on this soc is asc_dcci plus __gm__ uint32_t, so no wider word
  * is assumed.  Host allocations use the same 4-byte element size.
  *
- * Ascend launches the unified IR kernels with one block per context (four
- * by default), one AI core each, so unlike XSHMEM there is no cross-block
- * coordination array - but different blocks must never write one 64B line:
- * a peer core's cache writeback can drop another core's words (bip3/bip4
- * measured it).  Per-context strides below are padded to whole lines.  The
- * state peers write through the MTE engine and poll locally is:
+ * Different AI cores may share a context. A core writing back a 64-byte
+ * cache line can overwrite another core's words (bip3/bip4). Concurrent writers
+ * must own disjoint cache lines.
  *
  *   signal:  per (context, signal), 2*MAX_PES+2 words
  *              [0, nRanks)            received tickets, one per source PE
  *              [MAX_PES, MAX_PES+n)   tickets already sent, one per dest PE
- *              [2*MAX_PES]            local-action counter
+ *              [2*MAX_PES]            reserved (counters live separately)
  *              [2*MAX_PES+1]          reset baseline (received snapshot)
  *            The cann-shmem signal API is int32-only; this backend keeps the
  *            proven XSHMEM ticket scheme instead and writes tickets with MTE
  *            puts, so neither 64-bit signals nor ADD-atomicity is assumed.
  *
- *   shadow: one cache line per (context, signal). Independent cores may
- *           advance different shadows in the same effective context.
+ *   shadow: one cache line per (context, signal).
+ *   local counter: one word per ID in a line-aligned context row.
+ *   All words in a line belong to one writer, including during reset.
  *
  *   barrier: per (kind, index), 1 local generation + one arrival slot per
  *            source PE (the same single-writer ticket idea).  The index is

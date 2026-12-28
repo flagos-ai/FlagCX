@@ -11,8 +11,8 @@ They do not select a new allocation or uniformly mask the stored value.
 - Iluvatar Default combines its 32-bit device contribution and the low
   32 bits of the 64-bit proxy contribution modulo 2^32. Both defaults are 32.
 - ACLSHMEM uses 32-bit tickets and a separate local 32-bit Counter. Its
-  default and required width for both operations is 32. Each shadow uses
-  one 64-byte cache line per effective context and Signal ID.
+  default and required width for both operations is 32. Each shadow occupies
+  a 64-byte line. Counter rows start on line boundaries.
 - XSHMEM uses 64-bit per-source tickets and a local contribution. NVSHMEM
   and DUSHMEM use 64-bit completion slots. These backends compare full
   numeric values even with the default Counter argument of 56.
@@ -51,6 +51,23 @@ barrier after consumption. The owner may then reset locally and release the
 next generation. A local Counter or flush alone does not establish remote
 consumption. Ticket reset snapshots the received sum and preserves sender
 history. There is no implicit cross-rank reset or wire generation tag.
+
+### Sharing an ACLSHMEM Counter context
+
+Each effective context has a compact array of 32-bit Counters. A single AI
+core must own all increments and resets in each 64-byte cache line during
+a phase. Concurrent writers to different IDs in the same line can lose
+updates during cache writeback. Other cores may read or wait on those IDs.
+Before transferring ownership, quiesce the old writer, finish its writeback,
+synchronize the participants and invalidate stale copies on the new writer.
+
+Use `flagcx_ascend_counter.h` when assigning IDs. For example, four writers
+with 18 Counters each use `FLAGCX_ACLSHMEM_COUNTER_STRIDE(18)` (32 IDs)
+per writer. Reserve 128 IDs per context in `interCounterCount` and use
+`writer * 32 + slot` for both writers and readers. Readers use the producer's
+ID even when they run on a different block. Include padding in the request
+and check that the total fits in `int`. The runtime checks the ID range,
+but cannot infer which cores will update a line. Keep Signal IDs independent.
 
 ## Barrier participation
 

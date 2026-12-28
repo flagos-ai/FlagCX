@@ -40,6 +40,7 @@ class CommTraitsSelectionTest(unittest.TestCase):
             source = root / "test.cpp"
             source.write_text("""
 #include "device_api/flagcx_device.h"
+#include "device_signal_test_layout.h"
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
@@ -126,6 +127,74 @@ int main() {
   n.waitSignalFollowShadow(DeviceAPI::CoopThread{}, 1, uint64_t(0),
                            &before, &delta, 32, acquire);
   assert(before == 5 && !delta);
+  constexpr int line = FLAGCX_ACLSHMEM_LINE_WORDS;
+  static_assert(FLAGCX_ACLSHMEM_COUNTER_STRIDE(INT32_MAX) == (1ull << 31),
+                "round up before narrowing");
+  alignas(64) uint32_t counters[2 * 128] = {};
+  dc.counterBuffer = reinterpret_cast<uint64_t *>(counters);
+  for (int count : {0, 1, 2, 15, 16, 17, 31, 32, 33, 72, 128}) {
+    const int row = (count + line - 1) / line * line;
+    assert(FLAGCX_ACLSHMEM_COUNTER_STRIDE(count) == uint64_t(row));
+    dc.counterCount = count;
+    memset(counters, 0, sizeof(counters));
+    for (int ctx = 0; ctx < 2; ++ctx) {
+      DeviceAPI::Net writer(dc, ctx);
+      assert(reinterpret_cast<uintptr_t>(counters + ctx * row) % 64 == 0);
+      for (int id = 0; id < count; ++id)
+        writer.completeCounter(id, ctx * row + id + 1);
+    }
+    for (int ctx = 0; ctx < 2; ++ctx) {
+      DeviceAPI::Net reader(dc, ctx);
+      for (int id = 0; id < row; ++id) {
+        const int word = ctx * row + id;
+        assert(counters[word] == (id < count ? uint32_t(word+1) : 0u));
+        if (id < count)
+          assert(reader.readCounter(id, 32, acquire) == uint32_t(word+1));
+      }
+    }
+  }
+  dc.counterCount = 2;
+  memset(counters, 0, sizeof(counters));
+  DeviceAPI::Net c0(dc, 0), c1(dc, 1);
+  c0.completeCounter(1, 3);
+  c1.completeCounter(0, 4);
+  c1.completeCounter(1, 5);
+  c1.resetCounter(0);
+  assert(!counters[0] && counters[1] == 3 && !counters[line] &&
+         counters[line+1] == 5);
+  // Four CTA writers share a context. Only Counters have gaps between IDs.
+  constexpr int count = kFlagcxTestUnifiedCompletionCount;
+  alignas(64) static uint32_t seen[count * line];
+  alignas(64) static uint32_t recv[count * FLAGCX_ACLSHMEM_SIGNAL_SLOTS];
+  Comm shared = dc;
+  shared.signalCount = count;
+  shared.counterCount = kFlagcxTestUnifiedCounterCount;
+  shared.shadowBuffer = reinterpret_cast<uint64_t *>(seen);
+  shared.signalBuffer = reinterpret_cast<uint64_t *>(recv);
+  memset(counters, 0xff, sizeof(counters));
+  DeviceAPI::Net writer(shared, 0), reader(shared, 0);
+  for (int slot = 0; slot < kFlagcxTestUnifiedSlots; ++slot)
+    for (int block = 0; block < kFlagcxTestUnifiedCtas; ++block) {
+      const int id = unifiedCompletionId(block, slot);
+      const int ctr = unifiedCounterId(block, slot);
+      writer.resetCounter(ctr);
+      writer.completeCounter(ctr, id + 1);
+      recv[id * FLAGCX_ACLSHMEM_SIGNAL_SLOTS] = id + 2;
+      writer.waitSignalFollowShadow(DeviceAPI::CoopThread{}, id, uint64_t(1),
+                                   &before, &delta, 32, acquire);
+      reader.waitCounter(DeviceAPI::CoopThread{}, ctr, id + 1, 32, acquire);
+    }
+  for (int block = 0; block < kFlagcxTestUnifiedCtas; ++block)
+    for (int slot = 0; slot < kFlagcxTestUnifiedCounterStride; ++slot) {
+      const int ctr = block * kFlagcxTestUnifiedCounterStride + slot;
+      if (slot >= kFlagcxTestUnifiedSlots) {
+        assert(counters[ctr] == UINT32_MAX);
+        continue;
+      }
+      const int id = unifiedCompletionId(block, slot);
+      assert(counters[ctr] == uint32_t(id + 1));
+      assert(seen[id * line] == uint32_t(id + 2));
+    }
   uint64_t storage[3 * FLAGCX_ACLSHMEM_BARRIER_SLOTS] = {};
   dc.gridSyncState = storage;
   dc.barrierCapacity = 1;
@@ -174,6 +243,7 @@ int main() {
                  "-D__clang_llvm_bitcode_lib__", "-I" + str(root),
                  "-I" + str(repo / "flagcx/include"),
                  "-I" + str(repo / "flagcx/adaptor/include"),
+                 "-I" + str(repo / "test/kernel/include"),
                  str(source), "-o", str(root / "test")],
                 capture_output=True, text=True,
             )

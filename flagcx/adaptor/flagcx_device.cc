@@ -275,11 +275,8 @@ flagcxDevCommCreateInternal(flagcxComm_t comm,
   if (preflight == flagcxSuccess && shmem) {
     const bool acl = !strcmp(devApiBackend->name, "aclshmem");
     const bool xpu = !strcmp(devApiBackend->name, "xshmem");
-    // ACL pads local rows to cache lines. NV/DU use int context offsets.
-    // XSHMEM forms the complete GM offset in uint64_t.
-    const int limit = acl   ? INT_MAX - (FLAGCX_ACLSHMEM_LINE_WORDS - 1)
-                      : xpu ? INT_MAX
-                            : INT_MAX / ctxCount;
+    // NV/DU use int context offsets. ACL and XSHMEM compute 64-bit offsets.
+    const int limit = (acl || xpu) ? INT_MAX : INT_MAX / ctxCount;
     const int maxChannels = acl ? INT_MAX / (FLAGCX_ACLSHMEM_BARRIER_KINDS *
                                              FLAGCX_ACLSHMEM_BARRIER_SLOTS)
                                 : FLAGCX_DEVICE_CTA_COUNT;

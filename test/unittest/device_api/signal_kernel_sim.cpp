@@ -497,7 +497,7 @@ void runIrTests(flagcxDevComm &dc, flagcxDevMem send, flagcxDevMem recv) {
                                                          : 3;
                       assert(signals[r][ctx][id] == expected);
                       if (test == 23)
-                        assert(counters[r][ctx][id] ==
+                        assert(counters[r][ctx][unifiedCounterId(b, combo)] ==
                                (klx ? 1 : expectedS23Count));
                     }
                   }

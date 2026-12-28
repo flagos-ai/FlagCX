@@ -312,6 +312,9 @@ PUBLIC_HEADERS := \
 	flagcx/include/flagcx_kernel_core.h \
 	flagcx/adaptor/include/device_utils.h \
 	flagcx/include/flagcx_p2p.h
+ifeq ($(USE_ASCEND),1)
+PUBLIC_HEADERS += flagcx/include/flagcx_ascend_counter.h
+endif
 BUILD_PUBLIC_HEADERS := $(addprefix $(BUILD_INCDIR)/,$(notdir $(PUBLIC_HEADERS)))
 
 INCLUDEDIR := \

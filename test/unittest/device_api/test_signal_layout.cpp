@@ -15,12 +15,25 @@ int main() {
   };
   static_assert(kFlagcxTestUnifiedCtas == 4 && kFlagcxTestUnifiedSlots == 18,
                 "four blocks with 18 logical completion slots each");
-#ifdef FLAGCX_ACLSHMEM_LINE_WORDS
-  static_assert(kFlagcxTestUnifiedCompletionCount == 128,
-                "align Ascend counter and shadow partitions");
-#else
   static_assert(kFlagcxTestUnifiedCompletionCount == 72,
                 "preserve the compact completion layout");
+#ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
+  static_assert(kFlagcxTestUnifiedCounterCount == 128,
+                "four aligned Counter ranges");
+  constexpr int lineWords = FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT;
+  const auto claimLine = [](std::vector<int> &owners, int index, int writer) {
+    int &owner = owners.at(index / lineWords);
+    if (owner != -1 && owner != writer)
+      return false;
+    owner = writer;
+    return true;
+  };
+  std::vector<int> conflict(1, -1);
+  assert(claimLine(conflict, 0, 0));
+  assert(!claimLine(conflict, 1, 1));
+  assert(claimLine(conflict, 1, 0));
+#else
+  static_assert(kFlagcxTestUnifiedCounterCount == 72, "compact Counter layout");
 #endif
   const size_t oneGiB = size_t(1) << 30;
   assert(2 * kFlagcxTestPayloadGroups * unifiedPayloadBytes(oneGiB) ==
@@ -103,24 +116,25 @@ int main() {
       order[b] = b;
     do {
       std::set<std::pair<int, int>> owners;
+#ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
+      std::vector<int> lines(
+          contexts * kFlagcxTestUnifiedCounterCount / lineWords, -1);
+#endif
       for (int b : order)
-        for (int combo = 0; combo < 18; ++combo)
+        for (int combo = 0; combo < kFlagcxTestUnifiedSlots; ++combo) {
           assert(owners.emplace(b % contexts, unifiedCompletionId(b, combo))
                      .second);
-      std::vector<int> signal(contexts * kFlagcxTestUnifiedCompletionCount, -1);
-#ifdef FLAGCX_ACLSHMEM_LINE_WORDS
-      std::vector<int> lineOwner(signal.size() / FLAGCX_ACLSHMEM_LINE_WORDS,
-                                 -1);
-      for (int b : order) {
-        const int base = (b % contexts) * kFlagcxTestUnifiedCompletionCount;
-        for (int slot = 0; slot < kFlagcxTestUnifiedSlots; ++slot) {
-          const int id = base + unifiedCompletionId(b, slot);
-          int &owner = lineOwner.at(id / FLAGCX_ACLSHMEM_LINE_WORDS);
-          assert(owner == -1 || owner == b);
-          owner = b;
-        }
-      }
+          const int counter = unifiedCounterId(b, combo);
+#ifdef FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT
+          assert(counter == b * 32 + combo);
+          assert(claimLine(
+              lines, (b % contexts) * kFlagcxTestUnifiedCounterCount + counter,
+              b));
+#else
+          assert(counter == unifiedCompletionId(b, combo));
 #endif
+        }
+      std::vector<int> signal(contexts * kFlagcxTestUnifiedCompletionCount, -1);
       for (int round = 0; round < 100; ++round)
         for (int b : order)
           for (int combo = 0; combo < 18; ++combo) {

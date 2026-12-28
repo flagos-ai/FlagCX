@@ -1813,6 +1813,82 @@ int main() {
 }
 """, flags=("-Wno-unused-parameter",))
 
+    def test_aclshmem_counter_capacity_and_failure_cleanup(self):
+        src = (ROOT / "flagcx/adaptor/shmem/aclshmem_adaptor.cc").read_text()
+        self.compile_run(r"""
+#include "aclshmem_adaptor.h"
+#include "flagcx_ascend_counter.h"
+#include "device_api/aclshmem_state_layout.h"
+#include <cassert>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <climits>
+#include <new>
+#define WARN(...) ((void)0)
+enum flagcxResult_t {flagcxSuccess,flagcxInvalidArgument,flagcxSystemError,flagcxUnhandledDeviceError};
+struct Comm { int rank,nranks,localRank,localRanks; };
+using flagcxComm_t = Comm *;
+using flagcxShmemComm_t = flagcxShmemCommInternal *;
+struct flagcxDevCommRequirements { int barrierCount,intraBarrierCount,interBarrierCount,interSignalCount,interCounterCount,interContextCount; };
+#define FLAGCX_DEV_COMM_REQUIREMENTS_LEGACY_SIZE sizeof(flagcxDevCommRequirements)
+enum { ACL_SUCCESS, ACL_MEM_MALLOC_HUGE_FIRST };
+flagcxResult_t flagcxShmemStatus(Comm *,flagcxResult_t r){return r;}
+alignas(64) unsigned char storage[3*128*4 + 8];
+size_t bytes;
+int failure;
+bool live;
+void *aclshmem_malloc(size_t n) {return malloc(n);}
+void aclshmem_free(void *p) {free(p);}
+int aclrtMalloc(void **p,size_t n,int) {
+  bytes=n;
+  if (failure == 1 || n > sizeof(storage)) return 1;
+  assert(!live);
+  live=true;
+  *p=storage+(failure == 2 ? 8 : 0);
+  return 0;
+}
+int aclrtMemset(void *p,size_t n,int value,size_t count) {
+  if (p == storage && failure == 3) return 1;
+  assert(n == count);
+  memset(p,value,n);
+  return 0;
+}
+int aclrtFree(void *p) {
+  assert(live && (p == storage || p == storage+8));
+  live=false;
+  return 0;
+}
+""" + function(src, "aclshmemAdaptorDevCommCreate") + "\n" + function(src, "aclshmemAdaptorDevCommDestroy") + r"""
+int main() {
+  Comm c{0,2,0,2};
+  flagcxShmemComm_t sc = nullptr;
+  flagcxDevCommRequirements r{};
+  r.interContextCount=3;
+  const int counts[] = {0,1,15,16,17,31,32,33,72,128};
+  for (int n : counts) {
+    bytes=0;
+    r.interCounterCount=n;
+    memset(storage,7,sizeof(storage));
+    assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSuccess);
+    assert(sc->counterCount == n && bytes == size_t((n+15)/16)*3*64);
+    assert(live == (n != 0));
+    for (size_t i=0;i<sizeof(storage);++i) assert(storage[i] == (i<bytes ? 0 : 7));
+    assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess && !live);
+  }
+  for (failure=1; failure<=3; ++failure) {
+    assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSystemError);
+    assert(sc && aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess && !live);
+  }
+  r.interCounterCount=INT_MAX;
+  assert(aclshmemAdaptorDevCommCreate(&c,&r,sizeof(r),&sc)==flagcxSystemError);
+  assert(bytes == (uint64_t{1}<<31)*3*4 && !sc->counterBuffer);
+  assert(aclshmemAdaptorDevCommDestroy(sc)==flagcxSuccess);
+}
+""", flags=("-I" + str(ROOT / "flagcx/adaptor/shmem"),
+            "-I" + str(ROOT / "flagcx/adaptor/include"),
+            "-I" + str(ROOT / "flagcx/include")))
+
     def test_shmem_collective_allocation_and_cleanup_retry(self):
         root = ROOT / "flagcx/adaptor"
         api = root / "include/device_api"

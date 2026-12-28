@@ -28,6 +28,7 @@
 
 #include "aclshmem_state_layout.h"
 #include "completion_sequence.h"
+#include "flagcx_ascend_counter.h"
 #include "flagcx_kernel_core.h"
 #include "platform_traits.h"
 
@@ -829,7 +830,7 @@ struct CommTraits<AclshmemBackend> {
       aclshmemGmStore32(counterWord(counterId), 0u);
     }
 
-    // Only the designated writer may update this (context, counter) slot.
+    // Increment and reset must use the same writer for the entire line.
     FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t counterId,
                                                    uint64_t delta) const {
       FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *p = counterWord(counterId);
@@ -883,10 +884,9 @@ struct CommTraits<AclshmemBackend> {
     }
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *
     counterWord(flagcxDevCounter_t counterId) const {
-      // Counter rows retain their per-context padding.
-      size_t idx = (size_t)_contextId *
-                       (size_t)FLAGCX_ACLSHMEM_PAD_LINE(_dc.counterCount) +
-                   (size_t)counterId;
+      const auto idx = flagcxCompletion::offset(
+          _contextId, FLAGCX_ACLSHMEM_COUNTER_STRIDE(_dc.counterCount),
+          counterId);
       return (FLAGCX_DEVICE_GLOBAL_PTR volatile uint32_t *)_dc.counterBuffer +
              idx;
     }

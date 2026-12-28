@@ -30,18 +30,20 @@ constexpr int kFlagcxTestTeamResults = kFlagcxTestUnifiedCtas * 16;
 #else
 constexpr int kFlagcxTestTeamResults = 1;
 #endif
+// Signals keep dense IDs on every backend. ACLSHMEM Counters need a
+// separate cache-line-aligned range for each concurrently writing CTA.
 #if defined(USE_ASCEND_ADAPTOR) && (defined(FLAGCX_TEST_ALLOCATOR_SHMEM) ||    \
                                     defined(FLAGCX_COMM_TRAITS_SHMEM))
-#include "device_api/aclshmem_state_layout.h"
-// Counter and shadow words belonging to different AICores must not share
-// a writeback line, even with only one granted context.
-constexpr int kFlagcxTestUnifiedStride =
-    FLAGCX_ACLSHMEM_PAD_LINE(kFlagcxTestUnifiedSlots);
+#include "flagcx_ascend_counter.h"
+constexpr int kFlagcxTestUnifiedCounterStride =
+    FLAGCX_ACLSHMEM_COUNTER_STRIDE(kFlagcxTestUnifiedSlots);
 #else
-constexpr int kFlagcxTestUnifiedStride = kFlagcxTestUnifiedSlots;
+constexpr int kFlagcxTestUnifiedCounterStride = kFlagcxTestUnifiedSlots;
 #endif
+constexpr int kFlagcxTestUnifiedCounterCount =
+    kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedCounterStride;
 constexpr int kFlagcxTestUnifiedCompletionCount =
-    kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedStride;
+    kFlagcxTestUnifiedCtas * kFlagcxTestUnifiedSlots;
 // Payload groups are independent of completion slots. Variants reuse these
 // three coop kinds x two teams only after the host has checked the last round.
 constexpr int kFlagcxTestPayloadGroups = 6;
@@ -81,7 +83,10 @@ FLAGCX_TEST_HD int countInterPeersAssignedTo(int cta, int ctas, int threads,
   return count;
 }
 FLAGCX_TEST_HD int unifiedCompletionId(int cta, int combo) {
-  return cta * kFlagcxTestUnifiedStride + combo;
+  return cta * kFlagcxTestUnifiedSlots + combo;
+}
+FLAGCX_TEST_HD int unifiedCounterId(int cta, int combo) {
+  return cta * kFlagcxTestUnifiedCounterStride + combo;
 }
 FLAGCX_TEST_HD int unifiedPayloadCombo(int group, int variant, int variants) {
   return (group / 2 * variants + variant) * 2 + group % 2;

@@ -4,11 +4,12 @@
  * ACLSHMEM Adaptor — implementation of flagcxShmemAdaptor_t for cann-shmem
  * on Ascend (910B/910C).  Manages the aclshmem lifecycle, the symmetric
  * heap used by flagcxMemAlloc(..., flagcxMemSHMEM), and device comm state
- * (signals, counters, barrier tickets) that peers update with MTE puts.
+ * (symmetric signals and barrier tickets, local counters and shadows).
  ************************************************************************/
 
 #include "aclshmem_adaptor.h"
 #include "device_api/aclshmem_state_layout.h"
+#include "flagcx_ascend_counter.h"
 #include "shmem_adaptor.h"
 
 #include "device_api/shmem_init.h"
@@ -213,14 +214,23 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
     }
 
     if (sc->counterCount > 0) {
-      size_t counterBytes = (size_t)contextCount *
-                            (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->counterCount) *
-                            sizeof(uint32_t);
+      static_assert(FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT ==
+                        FLAGCX_ACLSHMEM_LINE_WORDS,
+                    "Counter partitions must match the cache line size");
+      const uint64_t stride = FLAGCX_ACLSHMEM_COUNTER_STRIDE(sc->counterCount);
+      if (stride > SIZE_MAX / sizeof(uint32_t) / (size_t)contextCount)
+        return flagcxInvalidArgument;
+      const size_t counterBytes =
+          (size_t)contextCount * (size_t)stride * sizeof(uint32_t);
       void *counter = nullptr;
       if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
           ACL_SUCCESS)
         return flagcxSystemError;
       sc->counterBuffer = (uint64_t *)counter;
+      // Register the allocation before validation so rollback can free it.
+      if (reinterpret_cast<uintptr_t>(counter) %
+          (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
+        return flagcxSystemError;
       if (aclrtMemset(counter, counterBytes, 0, counterBytes) != ACL_SUCCESS)
         return flagcxSystemError;
     }

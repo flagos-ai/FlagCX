@@ -112,7 +112,7 @@ static int runDeviceApiTest(int argc, char *argv[],
   reqs.interBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
   reqs.interContextCount = signalOptions.contexts;
   reqs.interSignalCount = kFlagcxTestUnifiedCompletionCount;
-  reqs.interCounterCount = kFlagcxTestUnifiedCompletionCount;
+  reqs.interCounterCount = kFlagcxTestUnifiedCounterCount;
 
   auto &devComm = resources.devComm;
   resources.check(flagcxDevCommCreate(comm, &reqs, &devComm));

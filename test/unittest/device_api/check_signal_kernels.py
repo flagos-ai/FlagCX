@@ -306,6 +306,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
     binary = temporary / 'ascend_signal_kernel_sim'
     subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
                     '-DUSE_ASCEND_ADAPTOR', '-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE',
+                    '-DFLAGCX_TEST_ALLOCATOR_SHMEM', '-I' + str(root / 'flagcx/include'),
                     '-I' + str(temporary),
                     '-I' + str(root / 'test/kernel/include'),
                     '-I' + str(root / 'flagcx/adaptor/include'),
