@@ -265,10 +265,11 @@ class FusedComm:
         self.flags: Optional[torch.Tensor] = None
         self.peer_addrs: Optional[torch.Tensor] = None
         self.bitcode_path = device_bitcode_path()
+        self._agreed_failure = False
         try:
             self._init_flagcx()
         except Exception:
-            self._release(sync=False)
+            self._release(sync=self._agreed_failure)
             raise
 
     def _init_flagcx(self) -> None:
@@ -327,6 +328,7 @@ class FusedComm:
         failed = torch.tensor([int(bool(missing))], dtype=torch.int32, device=self.device)
         dist.all_reduce(failed, group=self.group)
         if int(failed.item()):
+            self._agreed_failure = True
             detail = f"FlagCX maps no peer memory for ranks {missing}" if missing else \
                 "another rank of the group could not map its peers"
             raise RuntimeError(
@@ -394,12 +396,12 @@ class FusedComm:
         if lib is None:
             return
         if self.dev_mem is not None:
-            # every access to the peer views ends before the views go
+            dev_mem, self.dev_mem = self.dev_mem, None
             if sync:
                 dist.barrier(group=self.group)
-                lib.flagcxDevMemDestroy(self.comm, self.dev_mem)
-            lib.flagcxDevMemFreeDevicePtr(self.dev_mem)
-            self.dev_mem = None
+                lib.flagcxDevMemDestroy(self.comm, dev_mem)
+            else:
+                lib.flagcxDevMemFreeDevicePtr(dev_mem)
         if self.win is not None and sync:
             lib.flagcxCommWindowDeregister(self.comm, self.win)
         self.win = None

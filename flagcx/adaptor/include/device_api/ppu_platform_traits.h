@@ -254,7 +254,7 @@ struct PlatformTraits<PpuPlatform> {
     }
 #endif // __CUDACC__
 
-static constexpr size_t bulkGranularity = 512;
+    static constexpr size_t bulkGranularity = 512;
 
     // One full warp, one common 512B-aligned base. Word j of lane l is
     // word 32*j+l in memory. No implicit signal, fence or completion.

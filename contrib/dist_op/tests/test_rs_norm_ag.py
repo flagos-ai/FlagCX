@@ -280,7 +280,7 @@ def main():
 
     # odd sizes cover empty trailing ranks; growing then shrinking T changes the grid between
     # calls; the ops interleave on the shared buffer, parity and flags
-    sizes = sorted({1, W - 1, W + 1, 37, 513, T_max} - {0})
+    sizes = sorted(s for s in {1, W - 1, W + 1, 37, 513, T_max} if 0 < s <= T_max)
     for T in sizes + sizes[::-1]:
         _check_rs(rs, T, weight, eps, gather=True, seed=1)
         _check_qkv(qkv, T, qw, kvw, eps, seed=2)

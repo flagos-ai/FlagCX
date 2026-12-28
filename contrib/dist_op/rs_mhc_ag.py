@@ -1265,6 +1265,11 @@ class fused_rs_mhc_prenorm_ag(FusedComm):
                 raise ValueError("tensors must be contiguous")
         if post.dtype != torch.float32 or comb.dtype != torch.float32:
             raise ValueError("post / comb must be fp32")
+        if dump is not None and (dump.dtype != torch.float32 or dump.device != x.device
+                                 or not dump.is_contiguous() or dump.ndim != 2
+                                 or dump.shape[0] < Tl or dump.shape[1] != MIX + 1):
+            raise ValueError(f"dump must be a contiguous [>={Tl}, {MIX + 1}] float32 on {x.device}, "
+                             f"got {tuple(dump.shape)} {dump.dtype} on {dump.device}")
         if T == 0:
             return out
         if dump is None:

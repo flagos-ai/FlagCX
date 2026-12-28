@@ -693,8 +693,13 @@ class fused_rs_add_rms_norm_ag:
             raise ValueError(f"expected [*, {self.hidden_size}] {self.dtype}, got {tuple(x.shape)} {x.dtype}")
         if T > self.max_tokens:
             raise ValueError(f"{T} tokens > max_tokens {self.max_tokens}")
-        if tuple(residual.shape) != (e - b, H):
-            raise ValueError(f"residual must hold rows [{b}, {e}), got {tuple(residual.shape)}")
+        if (tuple(residual.shape) != (e - b, H) or residual.dtype != self.dtype
+                or residual.device != x.device):
+            raise ValueError(f"residual must hold rows [{b}, {e}) of {self.dtype} on {x.device}, "
+                             f"got {tuple(residual.shape)} {residual.dtype}")
+        if (tuple(weight.shape) != (H,) or weight.dtype != self.dtype or weight.device != x.device):
+            raise ValueError(f"weight must be [{H}] {self.dtype} on {x.device}, "
+                             f"got {tuple(weight.shape)} {weight.dtype}")
         if not (x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()):
             raise ValueError("tensors must be contiguous")
         if quant and not comm.platform.fp8_supported:
@@ -705,14 +710,19 @@ class fused_rs_add_rms_norm_ag:
         full = gather and not quant
         if out is None:
             out = x if full else x[b:e]
-        elif tuple(out.shape) != ((T, H) if full else (e - b, H)) or not out.is_contiguous():
-            raise ValueError(f"bad out shape {tuple(out.shape)}")
+        elif (tuple(out.shape) != ((T, H) if full else (e - b, H)) or out.dtype != self.dtype
+              or out.device != x.device or not out.is_contiguous()):
+            raise ValueError(f"bad out {tuple(out.shape)} {out.dtype} on {out.device}")
         if quant:
             rows = T if gather else e - b
             q = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=x.device) if q is None else q
             scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device) if scale is None else scale
-            if q.dtype != torch.float8_e4m3fn:
-                raise ValueError(f"q must be float8_e4m3fn, got {q.dtype}")
+            if (tuple(q.shape) != (rows, H) or q.dtype != torch.float8_e4m3fn or q.device != x.device
+                    or not q.is_contiguous()):
+                raise ValueError(f"q must be a contiguous [{rows}, {H}] float8_e4m3fn on {x.device}")
+            if (tuple(scale.shape) != (rows, 1) or scale.dtype != torch.float32 or scale.device != x.device
+                    or not scale.is_contiguous()):
+                raise ValueError(f"scale must be a contiguous [{rows}, 1] float32 on {x.device}")
         if T == 0:
             return (out, q, scale) if quant else out
 
@@ -809,8 +819,9 @@ class fused_qkv_norm_ag:
             raise ValueError("weights do not match q_dim / kv_dim")
         if out is None:
             out = torch.empty((T, D), dtype=self.dtype, device=x.device)
-        elif tuple(out.shape) != (T, D) or not out.is_contiguous():
-            raise ValueError(f"out must be a contiguous [{T}, {D}]")
+        elif (out.dtype != self.dtype or out.device != x.device
+              or tuple(out.shape) != (T, D) or not out.is_contiguous()):
+            raise ValueError(f"out must be a contiguous [{T}, {D}] {self.dtype} on {x.device}")
         if not (x.is_contiguous() and q_weight.is_contiguous() and kv_weight.is_contiguous()):
             raise ValueError("tensors must be contiguous")
         if T == 0:
@@ -935,6 +946,15 @@ class fused_qkv_norm_fp8_ag:
         kv_out = torch.empty((T, self.kv_dim), dtype=self.dtype, device=dev) if kv_out is None else kv_out
         kpe_out = torch.empty((T, self.kpe_dim), dtype=self.dtype, device=dev) if kpe_out is None else kpe_out
         kw_out = (torch.empty((T, self.kw_dim), dtype=self.dtype, device=dev) if kw_out is None else kw_out) if has_kw else None
+        outs = [("q_fp8", q_fp8, (T, self.q_dim), torch.float8_e4m3fn),
+                ("q_scale", q_scale, (T, 1), torch.float32),
+                ("kv_out", kv_out, (T, self.kv_dim), self.dtype),
+                ("kpe_out", kpe_out, (T, self.kpe_dim), self.dtype)]
+        if has_kw:
+            outs.append(("kw_out", kw_out, (T, self.kw_dim), self.dtype))
+        for name, t, shape, dt in outs:
+            if tuple(t.shape) != shape or t.dtype != dt or t.device != dev or not t.is_contiguous():
+                raise ValueError(f"{name} must be contiguous {shape} {dt} on {dev}, got {tuple(t.shape)} {t.dtype} on {t.device}")
         if T == 0:
             return q_fp8, q_scale, kv_out, kpe_out, kw_out
 
