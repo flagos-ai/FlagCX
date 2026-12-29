@@ -508,11 +508,13 @@ private:
     if (coop.threadRank() == 0) {
       const int idx = net.getSignalIdx(action);
       if (!net.isSignal(action) || idx < 0 ||
-          static_cast<uint32_t>(idx) >= state.userSignalCount)
-        fail(state, XPU_NETIO_INVALID_ARGUMENT);
-      else
+          static_cast<uint32_t>(idx) >= state.userSignalCount) {
+        if (ready(state))
+          fail(state, XPU_NETIO_INVALID_ARGUMENT);
+      } else {
         postSignal(ctx, state, net.teamRankToWorld(team, peer), idx,
                    net.getSignalValue(action));
+      }
     }
     coop.sync();
   }
@@ -562,7 +564,8 @@ private:
       if ((polls++ & 31u) == 0 && !ready(state))
         return;
       if (Clock::elapsedNs(start, Clock::now()) >= state.timeoutNs) {
-        fail(state, XPU_NETIO_TIMEOUT);
+        if (ready(state))
+          fail(state, XPU_NETIO_TIMEOUT);
         return;
       }
       PlatformTraits<NvidiaPlatform>::Intrin::spinBackoff(0);

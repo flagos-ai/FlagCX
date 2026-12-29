@@ -136,7 +136,11 @@ template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform>
 #include "device_api/comm_traits.h"
 #include "device_api/devnet/default_net_gda_policy.h"
 template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
-template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {};
+template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static void spinBackoff(int) {}
+  };
+};
 enum xpu_netio_status_t { XPU_NETIO_INVALID_ARGUMENT = 1, XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT };
 struct flagcxXpuNetioDeviceContext {
   unsigned userSignalCount, signalCount;
@@ -145,14 +149,22 @@ struct flagcxXpuNetioDeviceContext {
   void *contexts;
 };
 static int posts;
+static uint64_t clockTick;
+static uint32_t *abortAtDeadline;
 template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
   using Api = CommTraits<DefaultBackend<MusaPlatform>>;
   using Net = Api::Net;
   using Team = Api::Team;
   using Atomic = PlatformTraits<MusaPlatform>::Atomic;
   struct Clock {
-    static uint64_t now() { return 0; }
-    static uint64_t elapsedNs(uint64_t, uint64_t) { return UINT64_MAX; }
+    static uint64_t now() {
+      if (clockTick == 2 && abortAtDeadline)
+        *abortAtDeadline = 1;
+      return clockTick++;
+    }
+    static uint64_t elapsedNs(uint64_t start, uint64_t end) {
+      return end - start;
+    }
   };
   static constexpr bool isGda = true;
   template<class N> static bool isValid(DefaultNetContext ctx, const N &, bool) {
@@ -224,12 +236,32 @@ int main() {
   }
   uint32_t aborted = 1;
   state.abortFlag = &aborted;
+  state.timeoutNs = 2;
   for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    aborted = 1;
     for (uint64_t wanted : {7u, 8u}) {
       error = 0;
       flagcxDevWaitSignal(&dc, 0, wanted, 64, 0, kind, acquire);
       assert(error == XPU_NETIO_ABORTED);
     }
+    posts = error = 0;
+    flagcxDevSignalInc(&dc, FLAGCX_TEAM_WORLD, 1, 1, 0, kind,
+                       flagcxDeviceScopeSystem);
+    assert(error == XPU_NETIO_ABORTED && posts == 0);
+    error = 0;
+    flagcxDevSignalAdd(&dc, FLAGCX_TEAM_WORLD, 1, 1, 5, 0, kind,
+                       flagcxDeviceScopeSystem);
+    assert(error == XPU_NETIO_ABORTED && posts == 0);
+
+    // The deadline and optional abort arrive on the second missed poll.
+    for (bool raiseAbort : {false, true}) {
+      aborted = error = 0;
+      clockTick = 0;
+      abortAtDeadline = raiseAbort ? &aborted : nullptr;
+      flagcxDevWaitSignal(&dc, 0, 8, 64, 0, kind, acquire);
+      assert(error == (raiseAbort ? XPU_NETIO_ABORTED : XPU_NETIO_TIMEOUT));
+    }
+    abortAtDeadline = nullptr;
   }
   state.abortFlag = nullptr;
   // Release is invalid for a load, even with provider-owned width checks.
