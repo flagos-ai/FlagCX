@@ -42,6 +42,20 @@ flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
          mode == flagcxDevNetResourceSharingThread;
 }
 
+// Keep CTA synchronization inline. CoreX 5.0.1 can stall a barrier after
+// an out-of-line device call, but also fails CFG annotation if it folds the
+// preflight branches into the synchronization loops. Materialize only the
+// per-thread predicate in native CoreX kernels. This is not a memory fence.
+static FLAGCX_DEVICE_INLINE_FUNC bool flagcxBarrierCheck(bool valid) {
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE) &&                                 \
+    !defined(__clang_llvm_bitcode_lib__)
+  const volatile bool result = valid;
+  return result;
+#else
+  return valid;
+#endif
+}
+
 static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
 flagcxValidBarrierSyncOrder(flagcxMemoryOrder_t order) {
   return unsigned(order) >= FLAGCX_MEMORY_ORDER_RELAXED &&

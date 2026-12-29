@@ -462,8 +462,9 @@ exec "{shutil.which(command)}" "$@"
         # the wrapper's real order checks, including their dependency on Sync.
         traits = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
         validators = []
-        for op in ("Sync", "Arrive", "Wait"):
-            name = traits.index(f"flagcxValidBarrier{op}Order(")
+        for check in ("flagcxBarrierCheck", "flagcxValidBarrierSyncOrder",
+                      "flagcxValidBarrierArriveOrder", "flagcxValidBarrierWaitOrder"):
+            name = traits.index(check + "(")
             start = traits.rindex("static ", 0, name)
             validators.append(traits[start:traits.index("\n}", name) + 2])
         provider = self.directory / "provider.cpp"

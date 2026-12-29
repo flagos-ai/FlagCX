@@ -372,8 +372,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierSync(
       unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
       !flagcxValidBarrierSyncOrder(order))
     return flagcxRejectDeviceOperation();
-  if (teamKind != FLAGCX_TEAM_INTRA &&
-      !flagcxValidCompletionContext(commOpaque))
+  if (!flagcxBarrierCheck(teamKind == FLAGCX_TEAM_INTRA ||
+                          flagcxValidCompletionContext(commOpaque)))
     return flagcxRejectDeviceOperation();
   switch (teamKind) {
     case FLAGCX_TEAM_INTRA: {

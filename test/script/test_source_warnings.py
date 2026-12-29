@@ -1685,6 +1685,7 @@ int main() {
 """
         traits = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
         self_source += "using flagcxMemoryOrder_t = int;\n"
+        self_source += function(traits, "flagcxBarrierCheck") + "\n"
         for op in ("Sync", "Arrive", "Wait"):
             self_source += "constexpr bool " + function(traits, f"flagcxValidBarrier{op}Order") + "\n"
         # A long IR signature can wrap immediately after its return type.

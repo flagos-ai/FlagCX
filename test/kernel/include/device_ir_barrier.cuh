@@ -13,6 +13,8 @@
 FLAGCX_GLOBAL_FUNC void
 kernelDevBarrierS(const void FLAGCX_IR_GLOBAL_PTR *commPtr, int *results,
                   flagcxDevTeamKind_t team, bool split, int selected) {
+  if (!commPtr)
+    return;
   const auto *comm = (const flagcxDevComm *)commPtr;
   const int contexts = comm->getContextCount();
   const uint32_t index = selected < 0 ? FLAGCX_BLOCK_IDX_X : selected;

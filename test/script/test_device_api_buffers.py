@@ -274,6 +274,7 @@ int main() {
   assert(launchBarrierS(&comm, results, -1, false, 0, nullptr) == flagcxInvalidArgument);
   // Bypass the launcher to exercise each device guard independently.
   block = 0;
+  kernelDevBarrierS(nullptr, results, FLAGCX_TEAM_INTRA, false, 0);
   kernelDevBarrierS(&comm, results, FLAGCX_TEAM_INTER, true, 0);
   kernelDevBarrierS(&comm, results, FLAGCX_TEAM_WORLD, true, 0);
   kernelDevBarrierS(&comm, results, -1, false, 0);

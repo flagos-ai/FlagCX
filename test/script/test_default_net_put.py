@@ -261,6 +261,25 @@ int main() {
   flagcxDevComm dc;
   auto &c = dc._commBase;
   c.rank = 5; c.nRanks = 8; c.intraSize = 4; c.intraRank = 1;
+  {
+    // A missing last peer must reject the whole arrival before any publication.
+    auto local = dc;
+    uint64_t epoch = 0, inboxes[4][4] = {};
+    uint64_t *peers[] = {inboxes[0], inboxes[1], inboxes[2], nullptr};
+    local._commBase.nBarriers = 1;
+    local._commBase.epochBuffer = &epoch;
+    local._commBase.barrierPeers = peers;
+    auto arrive = [&] {
+      flagcxDevBarrierArrive(&local, FLAGCX_TEAM_INTRA, 0, 0, FLAGCX_COOP_THREAD,
+                             flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem);
+    };
+    arrive();
+    assert(!inboxes[0][1] && !inboxes[2][1] && !epoch);
+    peers[3] = inboxes[3];
+    arrive();
+    assert(inboxes[0][1] == 1 && inboxes[2][1] == 1 && inboxes[3][1] == 1);
+    assert(!inboxes[1][1] && !epoch);
+  }
   assert(flagcxTeamRankToWorld(dc, flagcxTeamInter(dc), 0) == 1);
   assert(flagcxTeamRankToWorld(dc, flagcxTeamIntra(dc), 2) == 6);
   c.teamRank = -1;

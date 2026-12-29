@@ -1826,17 +1826,6 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 // of member templates inside a partial class specialization).
 // ============================================================
 
-// CoreX 5.0.1 cannot annotate the combined control flow when both
-// pre/post barriers and the caller's transport loops are force-inlined.
-// Keep one device call per sync in native kernels. The bitcode library
-// retains its usual inlining and export rules.
-#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE) &&                                 \
-    !defined(__clang_llvm_bitcode_lib__)
-#define FLAGCX_DEFAULT_BARRIER_SYNC FLAGCX_DEVICE_FUNC __attribute__((noinline))
-#else
-#define FLAGCX_DEFAULT_BARRIER_SYNC FLAGCX_DEVICE_INLINE_FUNC
-#endif
-
 // ---- Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> ----
 // Thread-striped per-peer inbox barrier using IPC-mapped atomics.
 template <typename P, typename Coop>
@@ -1870,7 +1859,8 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> {
         _myRank(team.rank), _nBarriers(dc.nBarriers), _ctaIndex(index),
         _epochBuffer(dc.epochBuffer), _epoch(0),
         _netContext(DefaultNetProviderPolicy<P>::makeContext(dc, nullptr, 0)) {
-    if (!valid() || (dc.intraSize > 0 && _nRanks > dc.intraSize)) {
+    if (!flagcxBarrierCheck(valid() &&
+                            (dc.intraSize <= 0 || _nRanks <= dc.intraSize))) {
       _epochBuffer = nullptr;
       flagcxRejectDeviceOperation();
       return;
@@ -1952,7 +1942,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> {
   }
 
   // sync = arrive + wait
-  FLAGCX_DEFAULT_BARRIER_SYNC void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
     arrive(order);
     wait(order);
@@ -2141,7 +2131,7 @@ private:
 
 public:
   // Strong fences apply to this barrier's one selected Net context.
-  FLAGCX_DEFAULT_BARRIER_SYNC void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if (_barrierSignal0 < 0 || _nTeamRanks <= 0 ||
@@ -2193,7 +2183,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
         _inter(coop, net, dc, Team{}, index, nInterPeers),
         _nInterPeers(nInterPeers) {}
 
-  FLAGCX_DEFAULT_BARRIER_SYNC void
+  FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
     if ((_intra._nRanks != 0 && !_intra.valid()) ||
@@ -2218,7 +2208,5 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
     }
   }
 };
-
-#undef FLAGCX_DEFAULT_BARRIER_SYNC
 
 #endif // FLAGCX_FALLBACK_DEVICE_TRAITS_H_
