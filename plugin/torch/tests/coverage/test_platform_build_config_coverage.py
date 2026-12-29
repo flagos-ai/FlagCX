@@ -86,7 +86,7 @@ class PlatformBuildConfigCoverageTest(unittest.TestCase):
                 ["cnrt", "cncl", "torch_mlu"],
             ),
             "metax": (
-                ["/opt/maca/include"],
+                ["/opt/maca/include", "/opt/cuda/include"],
                 ["/opt/maca/lib64", "/opt/torch/lib/python/torch/lib"],
                 ["c10_cuda", "torch_cuda"],
             ),
