@@ -166,6 +166,10 @@ elif [[ -z "$vmm_skip_reason" && -n "${FLAGCX_ADAPTOR:-}" &&
     -x FLAGCX_CI_REQUIRE_PROVIDER_VMM=1 || untracked_status=$?
   if ((untracked_status != 0)); then
     if [[ "$FLAGCX_ADAPTOR" == nvidia ]]; then
+      if [[ -n "${FLAGCX_CI_SUITE_CONTROL:-}" ]]; then
+        source "$PROJECT_ROOT/.github/scripts/ci/timeouts.sh"
+        flagcx_ci_check_suite
+      fi
       bash "$PROJECT_ROOT/.github/scripts/ci/run_ipc_vmm_diagnostics.sh" \
         "$BUILD_BIN/ipc_vmm_repro" \
         "${FLAGCX_CI_LOG_DIR:-$SYMMEM_DIR/build/results}/ipc-vmm-diagnostics" || \

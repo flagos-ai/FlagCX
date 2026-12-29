@@ -34,10 +34,8 @@ case "$workload" in
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
       USE_NVIDIA=1 COMPILE_KERNEL=1 DEVICE_API_BACKEND=default
 
-    export FLAGCX_CI_PERF_PLATFORM=CUDA
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    "$project_root/.github/scripts/ci/run_host_perf_suite.sh" homogeneous "$perf_bin"
-    "$project_root/.github/scripts/ci/run_host_perf_suite.sh" heterogeneous "$perf_bin"
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     export FLAGCX_ADAPTOR=nvidia
