@@ -116,6 +116,7 @@ touch "$2"
             method("ready(const flagcxXpuNetioDeviceContext"),
             method("signal(DefaultNetContext ctx, const Net &net", True),
             method("waitSignal(DefaultNetContext ctx, const Net &", True),
+            method("pollSignal(const flagcxXpuNetioDeviceContext"),
             method("readSignal(DefaultNetContext ctx, const Net &"),
             *(method(f"dispatch(Net::{op}Op *", True)
               for op in ("Signal", "WaitSignal", "ReadSignal")),

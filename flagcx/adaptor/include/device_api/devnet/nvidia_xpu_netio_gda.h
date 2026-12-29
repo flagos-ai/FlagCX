@@ -339,8 +339,16 @@ private:
       if (isWarp)
         warpMask = __ballot_sync(0xffffffffu, true);
       xpu_netio_write_op_t write{};
+      // The group shares a context. Fold the leader's readiness into the
+      // existing vote while each thread still validates its own descriptor.
+      const unsigned linearThread =
+          threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+      const bool leader =
+          isThread ||
+          (isWarp ? (linearThread & 31u) == unsigned(__ffs(warpMask) - 1)
+                  : linearThread == 0);
       const bool valid =
-          ready(state) &&
+          (!leader || ready(state)) &&
           prepareWrite(ctx, net, team, peer, dst, dstOff, src, srcOff, bytes,
                        remoteAction, localAction, write);
       bool allValid = valid;
@@ -496,7 +504,8 @@ private:
          Coop coop, Desc, flagcxDeviceScope_t, flagcxDeviceScope_t) {
     const auto &state = view(ctx);
     coop.sync();
-    if (coop.threadRank() == 0 && ready(state)) {
+    // postSignal checks readiness before posting.
+    if (coop.threadRank() == 0) {
       const int idx = net.getSignalIdx(action);
       if (!net.isSignal(action) || idx < 0 ||
           static_cast<uint32_t>(idx) >= state.userSignalCount)
@@ -521,17 +530,7 @@ private:
       fail(state, XPU_NETIO_INVALID_ARGUMENT);
       return;
     }
-    uint64_t *slot = &barrier._signalBuffer[signalId];
-    const uint64_t start = Clock::now();
-    while (Atomic::load(slot, flagcxDeviceMemoryOrderAcquire) < expected) {
-      if (!ready(state))
-        return;
-      if (Clock::elapsedNs(start, Clock::now()) >= state.timeoutNs) {
-        fail(state, XPU_NETIO_TIMEOUT);
-        return;
-      }
-      PlatformTraits<NvidiaPlatform>::Intrin::spinBackoff(0);
-    }
+    pollSignal(state, &barrier._signalBuffer[signalId], expected);
   }
 
   template <typename Coop>
@@ -545,20 +544,28 @@ private:
       if (bits != 64 ||
           static_cast<uint32_t>(signalId) >= state.userSignalCount)
         fail(state, XPU_NETIO_INVALID_ARGUMENT);
-      else {
-        const uint64_t start = Clock::now();
-        while (ready(state) &&
-               Atomic::load(&state.signalBuffer[signalId],
-                            flagcxDeviceMemoryOrderAcquire) < expected) {
-          if (Clock::elapsedNs(start, Clock::now()) >= state.timeoutNs) {
-            fail(state, XPU_NETIO_TIMEOUT);
-            break;
-          }
-          PlatformTraits<NvidiaPlatform>::Intrin::spinBackoff(0);
-        }
-      }
+      else
+        pollSignal(state, &state.signalBuffer[signalId], expected);
     }
     coop.sync();
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC static void
+  pollSignal(const flagcxXpuNetioDeviceContext &state, uint64_t *slot,
+             uint64_t expected) {
+    const uint64_t start = Clock::now();
+    unsigned polls = 0;
+    while (Atomic::load(slot, flagcxDeviceMemoryOrderAcquire) < expected) {
+      // Check the mapped host flags on the first miss and every 32 misses
+      // thereafter. The deadline still applies to every unsuccessful poll.
+      if ((polls++ & 31u) == 0 && !ready(state))
+        return;
+      if (Clock::elapsedNs(start, Clock::now()) >= state.timeoutNs) {
+        fail(state, XPU_NETIO_TIMEOUT);
+        return;
+      }
+      PlatformTraits<NvidiaPlatform>::Intrin::spinBackoff(0);
+    }
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static uint64_t

@@ -1876,6 +1876,16 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> {
   // wait: thread-striped spin on own inbox slots from each peer
   FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    // A single local rank has no IPC peer. Advance the local epoch and
+    // synchronize the group without polling remote state.
+    if (_nRanks == 1) {
+      ++_epoch;
+      if (_coop.threadRank() == 0)
+        Atomic::store(&_epochBuffer[_ctaIndex], _epoch,
+                      flagcxDeviceMemoryOrderRelease);
+      _coop.sync();
+      return;
+    }
     const uint64_t start = DefaultNetDispatch<P>::beginBarrierWait(_netContext);
     for (int i = _coop.threadRank(); i < _nRanks - 1; i += _coop.size()) {
       int peer = 1 + _myRank + i;

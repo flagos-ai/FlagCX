@@ -156,6 +156,10 @@ struct Group {
 };
 thread_local Group *group = nullptr;
 thread_local unsigned lane = 0;
+struct Dim3 { unsigned x, y, z; };
+thread_local Dim3 threadIdx{0, 0, 0};
+constexpr Dim3 blockDim{512, 1, 1};
+int __ffs(unsigned value) { return __builtin_ffs(static_cast<int>(value)); }
 unsigned warpMembership() {
   return group->count == 32 ? ~0u : (1u << group->count) - 1;
 }
@@ -311,7 +315,11 @@ struct Fixture {
     Group coop(count);
     std::vector<std::thread> threads;
     for (unsigned i = 0; i < count; ++i)
-      threads.emplace_back([&, i] { group = &coop; lane = i; call(i); });
+      threads.emplace_back([&, i] {
+        group = &coop;
+        lane = threadIdx.x = i;
+        call(i);
+      });
     for (auto &thread : threads) thread.join();
   }
   template<class Coop = CoopBlock, class RA = flagcxDevNet_SignalInc,
