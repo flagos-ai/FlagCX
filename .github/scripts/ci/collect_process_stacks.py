@@ -51,7 +51,7 @@ def capture(root_pid):
     debugger = shutil.which("gdb")
     if debugger is None:
         print("gdb unavailable; collecting /proc thread states and kernel stacks", flush=True)
-    for pid in sorted(descendants):
+    for pid in sorted(descendants - {root_pid}):
         process = Path("/proc") / str(pid)
         if not process.exists():
             continue
@@ -61,6 +61,14 @@ def capture(root_pid):
             executable = Path(os.readlink(process / "exe")).name
         except OSError:
             executable = ""
+        if executable.startswith("python"):
+            try:
+                argv = (process / "cmdline").read_bytes().split(b"\0")[1:]
+            except OSError:
+                continue
+            script = next((arg for arg in argv if not arg.startswith(b"-") or arg in (b"-c", b"-m")), b"")
+            if os.path.basename(script) in (b"timeout_helper.py", b"collect_process_stacks.py"):
+                continue
         print(f"\nPID {pid} PPID {processes.get(pid)} name={name}", flush=True)
         try:
             environment = (process / "environ").read_bytes().split(b"\0")

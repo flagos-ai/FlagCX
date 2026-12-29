@@ -468,8 +468,9 @@ protected:
   };
 
   BatchKind batchKind_ = BatchKind::None;
-  bool isHeterogeneousP2PBatch() const {
-    return batchKind_ == BatchKind::P2P && !usePairComm_;
+  bool isHeterogeneousP2P(OpType type) const {
+    return !usePairComm_ && (type == OpType::SEND || type == OpType::RECV ||
+                             batchKind_ == BatchKind::P2P);
   }
   bool collectiveGroupOpen_ = false;
   std::vector<std::function<void()>> collectivePostCopies_;

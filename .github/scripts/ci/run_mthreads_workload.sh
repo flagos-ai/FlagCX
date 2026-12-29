@@ -12,7 +12,6 @@ case "$workload" in
 esac
 project_root=${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}
 source "$project_root/.github/scripts/ci/timeouts.sh"
-perf_runner="$project_root/.github/scripts/ci/run_host_perf_suite.sh"
 : "${FLAGCX_CI_SET_ENV:?The platform configuration must provide set_env}"
 # shellcheck source=/dev/null
 source "$project_root/$FLAGCX_CI_SET_ENV"
@@ -33,10 +32,8 @@ case "$workload" in
     flagcx_ci_run build-tests make -C "$project_root/test/perf" --jobs="$(nproc)" \
       "${FLAGCX_CI_TEST_MAKE_ARGS[@]}"
 
-    export FLAGCX_CI_PERF_PLATFORM=Mthreads
-    perf_bin="$project_root/test/perf/host_api/build/bin"
-    "$perf_runner" homogeneous "$perf_bin"
-    "$perf_runner" heterogeneous "$perf_bin"
+    bash "$project_root/.github/scripts/ci/run_perf_modes.sh" \
+      "$project_root/test/perf/host_api/build/bin"
     ;;
   torch-api)
     # Use the existing Torch API suite so registering MUSA cannot silently

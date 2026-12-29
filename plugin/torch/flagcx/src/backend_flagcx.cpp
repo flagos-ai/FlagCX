@@ -2030,8 +2030,8 @@ flagcxBackend::makeWork(OpType type, inflightTensorIter batch) {
   auto state = batch->state;
   auto work = c10::make_intrusive<flagcxWork>(type, state, workCompletion_);
   // A default-stream host read can stall heterogeneous P2P progress.
-  // Wait for this batch's fence on consumption, never during submission.
-  if (isHeterogeneousP2PBatch())
+  // Wait for completion on consumption, while keeping submission asynchronous.
+  if (isHeterogeneousP2P(type))
     work->blockingWait_ = true;
   state->isBarrier |= type == OpType::BARRIER;
   work->isBarrierOp_ = state->isBarrier;
