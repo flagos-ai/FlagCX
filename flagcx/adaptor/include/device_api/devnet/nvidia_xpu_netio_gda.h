@@ -545,14 +545,15 @@ private:
           static_cast<uint32_t>(signalId) >= state.userSignalCount)
         fail(state, XPU_NETIO_INVALID_ARGUMENT);
       else
-        pollSignal(state, &state.signalBuffer[signalId], expected);
+        pollSignal(state, &state.signalBuffer[signalId], expected,
+                   /*userWait=*/true);
     }
     coop.sync();
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static void
   pollSignal(const flagcxXpuNetioDeviceContext &state, uint64_t *slot,
-             uint64_t expected) {
+             uint64_t expected, bool userWait = false) {
     const uint64_t start = Clock::now();
     unsigned polls = 0;
     while (Atomic::load(slot, flagcxDeviceMemoryOrderAcquire) < expected) {
@@ -566,6 +567,9 @@ private:
       }
       PlatformTraits<NvidiaPlatform>::Intrin::spinBackoff(0);
     }
+    // User waits report abort even when the signal was already satisfied.
+    if (userWait)
+      ready(state);
   }
 
   FLAGCX_DEVICE_INLINE_FUNC static uint64_t

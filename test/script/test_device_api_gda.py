@@ -222,6 +222,16 @@ int main() {
       }
     }
   }
+  uint32_t aborted = 1;
+  state.abortFlag = &aborted;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    for (uint64_t wanted : {7u, 8u}) {
+      error = 0;
+      flagcxDevWaitSignal(&dc, 0, wanted, 64, 0, kind, acquire);
+      assert(error == XPU_NETIO_ABORTED);
+    }
+  }
+  state.abortFlag = nullptr;
   // Release is invalid for a load, even with provider-owned width checks.
   error = 0;
   assert(!flagcxDevReadSignal(&dc,0,64,0,flagcxDeviceMemoryOrderRelease));
