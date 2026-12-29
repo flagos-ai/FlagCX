@@ -599,7 +599,7 @@ struct CommTraits<XshmemBackend> {
     // write target, which is exactly the per-source slot this PE owns there.
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getSignalPtr(flagcxDevSignal_t signalId) const {
-      auto slot = signalTicket(signalId);
+      auto slot = this->signalTicket(signalId);
       return slot.base ? slot.base + slot.rank : nullptr;
     }
 
@@ -610,7 +610,7 @@ struct CommTraits<XshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getCounterPtr(flagcxDevCounter_t counterId) const {
-      auto slot = counterTicket(counterId);
+      auto slot = this->counterTicket(counterId);
       return slot.base ? slot.base + slot.rank : nullptr;
     }
 
@@ -779,7 +779,7 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevNetSignal_t signalId, uint64_t least,
                int bits, flagcxDeviceMemoryOrder_t order) const {
-      signalTicket(signalId).wait(coop, least, bits, order);
+      this->signalTicket(signalId).wait(coop, least, bits, order);
     }
 
     // ---- Wait: waitSignalMeetShadow ----
@@ -787,7 +787,7 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      signalState(signalId).meet(coop, bits, order);
+      this->signalState(signalId).meet(coop, bits, order);
     }
 
     // ---- Wait: waitSignalFollowShadow ----
@@ -796,7 +796,7 @@ struct CommTraits<XshmemBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      auto state = signalState(signalId);
+      auto state = this->signalState(signalId);
       if (!state.shadow || !state.ticket.validWait(bits, order))
         return flagcxRejectDeviceOperation();
       flagcxCompletion::follow<uint64_t>(*this, coop, signalId,
@@ -807,12 +807,12 @@ struct CommTraits<XshmemBackend> {
     // ---- Shadow access ----
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
-      return signalState(signalId).shadow;
+      return this->signalState(signalId).shadow;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      auto state = signalState(signalId);
+      auto state = this->signalState(signalId);
       if (!state.shadow)
         return flagcxRejectDeviceOperation();
       state.progress().increase(delta);
@@ -823,7 +823,7 @@ struct CommTraits<XshmemBackend> {
                flagcxDeviceMemoryOrder_t order) const {
       // FollowShadow can observe more tickets than the preceding wait.
       // Acquire the payloads covered by this sample before publishing it.
-      const uint64_t observed = signalTicket(signalId).value();
+      const uint64_t observed = this->signalTicket(signalId).value();
       if (order != flagcxDeviceMemoryOrderRelaxed)
         flagcxXshmemDevice::threadFence();
       return observed;
@@ -831,7 +831,7 @@ struct CommTraits<XshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
-      signalState(signalId).reset();
+      this->signalState(signalId).reset();
     }
 
     // ---- Local signal write ----
@@ -839,7 +839,7 @@ struct CommTraits<XshmemBackend> {
     // their senders, so an absolute value can only be published locally.
     FLAGCX_DEVICE_INLINE_FUNC void setSignal(flagcxDevSignal_t signalId,
                                              uint64_t value) const {
-      auto slot = signalTicket(signalId);
+      auto slot = this->signalTicket(signalId);
       if (!slot.base)
         return flagcxRejectDeviceOperation();
       *slot.local() = value;
@@ -850,17 +850,17 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitCounter(Coop coop, flagcxDevCounter_t counterId, uint64_t least,
                 int bits, flagcxDeviceMemoryOrder_t order) const {
-      counterTicket(counterId).wait(coop, least, bits, order);
+      this->counterTicket(counterId).wait(coop, least, bits, order);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t readCounter(
         flagcxDevCounter_t counterId, int, flagcxDeviceMemoryOrder_t) const {
-      return counterTicket(counterId).value();
+      return this->counterTicket(counterId).value();
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counterId) const {
-      counterTicket(counterId).resetValue();
+      this->counterTicket(counterId).resetValue();
       flagcxXshmemDevice::threadFence();
     }
 
@@ -990,15 +990,15 @@ struct CommTraits<XshmemBackend> {
     // PE's private slot inside the peer (see xshmem_state_layout.h).
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_SignalInc action) const {
-      signalTicket(action.signal).publish(pe, (uint64_t)1);
+      this->signalTicket(action.signal).publish(pe, (uint64_t)1);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_SignalAdd action) const {
-      signalTicket(action.signal).publish(pe, action.value);
+      this->signalTicket(action.signal).publish(pe, action.value);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_CounterInc action) const {
-      counterTicket(action.counter).publish(pe, (uint64_t)1);
+      this->counterTicket(action.counter).publish(pe, (uint64_t)1);
     }
     template <typename Action>
     FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, Action) const {}
@@ -1007,15 +1007,15 @@ struct CommTraits<XshmemBackend> {
     // They land in a slot no remote PE writes, so this PE is the sole writer.
     FLAGCX_DEVICE_INLINE_FUNC void
     localActionImpl(flagcxDevNet_SignalInc action) const {
-      this->bumpLocal(signalTicket(action.signal).local(), (uint64_t)1);
+      this->bumpLocal(this->signalTicket(action.signal).local(), (uint64_t)1);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     localActionImpl(flagcxDevNet_SignalAdd action) const {
-      this->bumpLocal(signalTicket(action.signal).local(), action.value);
+      this->bumpLocal(this->signalTicket(action.signal).local(), action.value);
     }
     FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t id,
                                                    uint64_t delta) const {
-      this->bumpLocal(counterTicket(id).local(), delta);
+      this->bumpLocal(this->counterTicket(id).local(), delta);
     }
     template <typename Action>
     FLAGCX_DEVICE_INLINE_FUNC void localActionImpl(Action) const {}
