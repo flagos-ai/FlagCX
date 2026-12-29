@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <type_traits>
 #include <unistd.h>
 
 char flagcxIbIfName[MAX_IF_NAME_SIZE + 1];
@@ -184,6 +185,41 @@ static enum ibv_mtu flagcxIbConnectionMtuCap(void) {
     default:
       return IBV_MTU_4096;
   }
+}
+
+static bool flagcxIbReadValidMtu(const enum ibv_mtu *mtuPtr,
+                                 enum ibv_mtu *outMtu) {
+  if (mtuPtr == NULL)
+    return false;
+  typename std::underlying_type<enum ibv_mtu>::type rawMtu = 0;
+  memcpy(&rawMtu, mtuPtr, sizeof(rawMtu));
+  if (rawMtu < static_cast<decltype(rawMtu)>(IBV_MTU_256) ||
+      rawMtu > static_cast<decltype(rawMtu)>(IBV_MTU_4096))
+    return false;
+  if (outMtu != NULL)
+    *outMtu = static_cast<enum ibv_mtu>(rawMtu);
+  return true;
+}
+
+static flagcxResult_t
+flagcxIbValidateRemoteMetadata(const struct flagcxIbConnectionMetadata *remMeta,
+                               int expectedNqps) {
+  if (remMeta == NULL || remMeta->ndevs <= 0 ||
+      remMeta->ndevs > FLAGCX_IB_MAX_DEVS_PER_NIC)
+    return flagcxInvalidUsage;
+  if (expectedNqps <= 0 || expectedNqps > FLAGCX_IB_MAX_QPS ||
+      remMeta->nqps != expectedNqps)
+    return flagcxInvalidUsage;
+  for (int i = 0; i < remMeta->ndevs; i++) {
+    if (!flagcxIbReadValidMtu(&remMeta->devs[i].mtu, NULL))
+      return flagcxInvalidUsage;
+  }
+  for (int q = 0; q < expectedNqps; q++) {
+    if (remMeta->qpInfo[q].devIndex < 0 ||
+        remMeta->qpInfo[q].devIndex >= remMeta->ndevs)
+      return flagcxInvalidUsage;
+  }
+  return flagcxSuccess;
 }
 
 int flagcxNMergedIbDevs = -1;
@@ -1174,12 +1210,17 @@ flagcxResult_t flagcxIbRtrQp(struct ibv_qp *qp,
                              const struct flagcxIbDevInfo *info) {
   if (qp == NULL || localDev == NULL || localGidInfo == NULL || info == NULL)
     return flagcxInvalidArgument;
+  enum ibv_mtu remoteMtu;
+  enum ibv_mtu localMtu;
+  if (!flagcxIbReadValidMtu(&info->mtu, &remoteMtu) ||
+      !flagcxIbReadValidMtu(&localDev->portAttr.active_mtu, &localMtu))
+    return flagcxInvalidArgument;
 
   struct ibv_qp_attr qpAttr;
   memset(&qpAttr, 0, sizeof(struct ibv_qp_attr));
   qpAttr.qp_state = IBV_QPS_RTR;
-  qpAttr.path_mtu = (enum ibv_mtu)std::min((int)info->mtu,
-                                           (int)localDev->portAttr.active_mtu);
+  qpAttr.path_mtu = (enum ibv_mtu)std::min(
+      std::min((int)remoteMtu, (int)localMtu), (int)flagcxIbConnectionMtuCap());
   qpAttr.dest_qp_num = dest_qp_num;
   qpAttr.rq_psn = 0;
   qpAttr.max_dest_rd_atomic = flagcxIbResponderAtomicDepth(
@@ -1478,6 +1519,12 @@ ib_connect:
          remMeta.splitDataOnQps);
     return flagcxInvalidUsage;
   }
+  if (flagcxIbValidateRemoteMetadata(&remMeta, comm->base.nqps) !=
+      flagcxSuccess) {
+    WARN("NET/IB : invalid remote connection metadata ndevs=%d nqps=%d",
+         remMeta.ndevs, remMeta.nqps);
+    return flagcxInvalidUsage;
+  }
 
   comm->base.nRemDevs = remMeta.ndevs;
   if (comm->base.nRemDevs != comm->base.ndevs) {
@@ -1724,6 +1771,12 @@ ib_recv:
          remMeta.splitDataOnQps);
     return flagcxInvalidUsage;
   }
+  if (flagcxIbValidateRemoteMetadata(&remMeta, rComm->base.nqps) !=
+      flagcxSuccess) {
+    WARN("NET/IB : invalid remote connection metadata ndevs=%d nqps=%d",
+         remMeta.ndevs, remMeta.nqps);
+    return flagcxInvalidUsage;
+  }
 
   rComm->base.nRemDevs = remMeta.ndevs;
   if (rComm->base.nRemDevs != rComm->base.ndevs) {
@@ -1780,6 +1833,12 @@ ib_recv:
   // Make sure to get correct remote peer dev and QP info
   int remDevIdx;
   int devIndex;
+  int peerMtuByLocalDev[FLAGCX_IB_MAX_DEVS_PER_NIC];
+  bool peerMtuUniform[FLAGCX_IB_MAX_DEVS_PER_NIC];
+  for (int i = 0; i < FLAGCX_IB_MAX_DEVS_PER_NIC; i++) {
+    peerMtuByLocalDev[i] = 0;
+    peerMtuUniform[i] = true;
+  }
   devIndex = 0;
   for (int q = 0; q < rComm->base.nqps; q++) {
     remDevIdx = remMeta.qpInfo[q].devIndex;
@@ -1797,6 +1856,11 @@ ib_recv:
                                      IBV_ACCESS_REMOTE_READ,
                                  qp));
     qp->devIndex = devIndex;
+    if (peerMtuByLocalDev[devIndex] == 0) {
+      peerMtuByLocalDev[devIndex] = (int)remDevInfo->mtu;
+    } else if (peerMtuByLocalDev[devIndex] != (int)remDevInfo->mtu) {
+      peerMtuUniform[devIndex] = false;
+    }
     devIndex = (devIndex + 1) % rComm->base.ndevs;
 
     // Set the ece (enhanced connection establishment) on this QP before RTR
@@ -1826,9 +1890,10 @@ ib_recv:
     rCommDev = rComm->devs + i;
     ibDevN = rCommDev->base.ibDevN;
     ibDev = flagcxIbDevs + ibDevN;
+    const int peerDevIdx = i < remMeta.ndevs ? i : i % remMeta.ndevs;
 
     // Retain remote fifo info and prepare my RDMA ops
-    rCommDev->fifoRkey = remMeta.devs[i].fifoRkey;
+    rCommDev->fifoRkey = remMeta.devs[peerDevIdx].fifoRkey;
     rComm->remFifo.addr = remMeta.fifoAddr;
     FLAGCXCHECK(flagcxWrapIbvRegMr(
         &rCommDev->fifoMr, rCommDev->base.pd, &rComm->remFifo.elems,
@@ -1850,11 +1915,17 @@ ib_recv:
     meta.devs[i].maxDestRdAtomic = flagcxIbResponderAtomicDepth(
         flagcxParamIbRdAtomicDepth(), ibDev->maxQpRdAtomic);
 
-    // Adjust the MTU
-    remMeta.devs[i].mtu = (enum ibv_mtu)std::min(
-        std::min((int)remMeta.devs[i].mtu, (int)ibDev->portAttr.active_mtu),
-        (int)flagcxIbConnectionMtuCap());
-    meta.devs[i].mtu = remMeta.devs[i].mtu;
+    // Advertise the negotiated MTU without mutating remMeta.devs in place.
+    // When every QP on local device i sees the same remote MTU, clamp to it
+    // for backward compatibility with older peers; when QPs on local device i
+    // pair with heterogeneous remote MTUs, advertise this local port's capped
+    // active MTU so both sides converge to the identical per-QP minimum.
+    const int localCappedMtu = std::min((int)ibDev->portAttr.active_mtu,
+                                        (int)flagcxIbConnectionMtuCap());
+    meta.devs[i].mtu =
+        (enum ibv_mtu)(peerMtuUniform[i] && peerMtuByLocalDev[i] > 0
+                           ? std::min(peerMtuByLocalDev[i], localCappedMtu)
+                           : localCappedMtu);
 
     // Prepare sizes fifo
     FLAGCXCHECK(flagcxWrapIbvRegMr(
@@ -2650,9 +2721,9 @@ flagcxResult_t flagcxIbMultiSend(struct flagcxIbSendComm *comm, int slot) {
     }
 
     if (nreqs > 1) {
-      // Also make sure lastWr writes remote sizes using the right lkey
+      // Also make sure lastWr writes remote sizes using the right lkey/rkey
       comm->remSizesFifo.sge.lkey = comm->remSizesFifo.mrs[devIndex]->lkey;
-      lastWr->wr.rdma.rkey = comm->remSizesFifo.rkeys[devIndex];
+      lastWr->wr.rdma.rkey = comm->remSizesFifo.rkeys[qp->remDevIdx];
     }
 
     for (int r = 0; r < nreqs; r++) {

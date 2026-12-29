@@ -6,14 +6,17 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -23,11 +26,15 @@
 #include "flagcx_net.h"
 #include "flagcx_net_adaptor.h"
 #include "ib_common.h"
+#include "ib_gid.h"
 #include "ib_retrans.h"
 #include "ibvsymbols.h"
 #include "net.h"
 #include "net_test_utils.h"
 #include "onesided.h"
+
+extern int64_t flagcxParamIbGidIndex(void);
+extern int64_t flagcxParamIbSplitDataOnQps(void);
 
 namespace {
 
@@ -1774,6 +1781,439 @@ TEST(IbEngineFlushQuiesceTest, RetainsFailedQpForRetry) {
   EXPECT_EQ(flagcxIbEngineQuiesceRecvFlush(comm.get()), flagcxSuccess);
   EXPECT_EQ(comm->devs[1].gpuFlush.qp.qp, nullptr);
   EXPECT_EQ(flushDestroyCalls, 3);
+}
+
+struct FakeIbrcHarness {
+  decltype(ibvSymbols.ibv_internal_get_device_name) savedGetDevName;
+  decltype(ibvSymbols.ibv_internal_alloc_pd) savedAllocPd;
+  decltype(ibvSymbols.ibv_internal_dealloc_pd) savedDeallocPd;
+  decltype(ibvSymbols.ibv_internal_create_cq) savedCreateCq;
+  decltype(ibvSymbols.ibv_internal_destroy_cq) savedDestroyCq;
+  decltype(ibvSymbols.ibv_internal_create_qp) savedCreateQp;
+  decltype(ibvSymbols.ibv_internal_destroy_qp) savedDestroyQp;
+  decltype(ibvSymbols.ibv_internal_modify_qp) savedModifyQp;
+  decltype(ibvSymbols.ibv_internal_reg_mr) savedRegMr;
+  decltype(ibvSymbols.ibv_internal_dereg_mr) savedDeregMr;
+  decltype(ibvSymbols.ibv_internal_query_gid) savedQueryGid;
+  decltype(ibvSymbols.ibv_internal_query_gid_ex) savedQueryGidEx;
+  int savedNIbDevs;
+  int savedNMergedIbDevs;
+  int devBase = 0;
+  int mergedDevIdx = 0;
+  int numDevs = 0;
+  bool ready = false;
+  ibv_pd fakePd = {};
+  ibv_cq fakeCq = {};
+  ibv_context fakeCtx = {};
+  std::vector<std::unique_ptr<ibv_qp>> qps;
+  std::vector<std::unique_ptr<ibv_mr>> mrs;
+  std::vector<enum ibv_mtu> recordedRtrMtus;
+  uint32_t nextQpn = 100;
+  uint32_t nextKey = 0x5000;
+
+  static FakeIbrcHarness *&active() {
+    static FakeIbrcHarness *instance = nullptr;
+    return instance;
+  }
+
+  static const char *fakeGetDeviceName(struct ibv_device *) { return "mlx5_0"; }
+  static struct ibv_pd *fakeAllocPd(struct ibv_context *) {
+    return &active()->fakePd;
+  }
+  static int fakeDeallocPd(struct ibv_pd *) { return 0; }
+  static struct ibv_cq *fakeCreateCq(struct ibv_context *, int, void *,
+                                     struct ibv_comp_channel *, int) {
+    return &active()->fakeCq;
+  }
+  static int fakeDestroyCq(struct ibv_cq *) { return 0; }
+  static struct ibv_qp *fakeCreateQp(struct ibv_pd *,
+                                     struct ibv_qp_init_attr *) {
+    auto qp = std::make_unique<ibv_qp>();
+    memset(qp.get(), 0, sizeof(*qp));
+    qp->qp_num = active()->nextQpn++;
+    ibv_qp *raw = qp.get();
+    active()->qps.push_back(std::move(qp));
+    return raw;
+  }
+  static int fakeDestroyQp(struct ibv_qp *) { return 0; }
+  static int fakeModifyQp(struct ibv_qp *, struct ibv_qp_attr *attr,
+                          int attrMask) {
+    if (attrMask & IBV_QP_PATH_MTU)
+      active()->recordedRtrMtus.push_back(attr->path_mtu);
+    return 0;
+  }
+  static struct ibv_mr *fakeRegMr(struct ibv_pd *, void *, size_t, int) {
+    auto mr = std::make_unique<ibv_mr>();
+    memset(mr.get(), 0, sizeof(*mr));
+    mr->lkey = active()->nextKey++;
+    mr->rkey = active()->nextKey++;
+    ibv_mr *raw = mr.get();
+    active()->mrs.push_back(std::move(mr));
+    return raw;
+  }
+  static int fakeDeregMr(struct ibv_mr *) { return 0; }
+  static int fakeQueryGid(struct ibv_context *, uint8_t, int,
+                          union ibv_gid *gid) {
+    memset(gid, 0, sizeof(*gid));
+    gid->raw[10] = 0xff;
+    gid->raw[11] = 0xff;
+    gid->raw[12] = 10;
+    gid->raw[15] = 1;
+    return 0;
+  }
+  static int fakeQueryGidEx(struct ibv_context *, uint32_t portNum,
+                            uint32_t gidIndex, struct flagcxIbGidEntry *entry,
+                            uint32_t, size_t) {
+    memset(entry, 0, sizeof(*entry));
+    entry->gid.raw[10] = 0xff;
+    entry->gid.raw[11] = 0xff;
+    entry->gid.raw[12] = 10;
+    entry->gid.raw[15] = 1;
+    entry->gidIndex = gidIndex;
+    entry->portNum = portNum;
+    entry->gidType = FLAGCX_IB_GID_TYPE_ROCE_V2;
+    entry->ndevIfindex = 1;
+    return 0;
+  }
+
+  FakeIbrcHarness(int localDevs, enum ibv_mtu mtu0, enum ibv_mtu mtu1)
+      : savedGetDevName(ibvSymbols.ibv_internal_get_device_name),
+        savedAllocPd(ibvSymbols.ibv_internal_alloc_pd),
+        savedDeallocPd(ibvSymbols.ibv_internal_dealloc_pd),
+        savedCreateCq(ibvSymbols.ibv_internal_create_cq),
+        savedDestroyCq(ibvSymbols.ibv_internal_destroy_cq),
+        savedCreateQp(ibvSymbols.ibv_internal_create_qp),
+        savedDestroyQp(ibvSymbols.ibv_internal_destroy_qp),
+        savedModifyQp(ibvSymbols.ibv_internal_modify_qp),
+        savedRegMr(ibvSymbols.ibv_internal_reg_mr),
+        savedDeregMr(ibvSymbols.ibv_internal_dereg_mr),
+        savedQueryGid(ibvSymbols.ibv_internal_query_gid),
+        savedQueryGidEx(ibvSymbols.ibv_internal_query_gid_ex),
+        savedNIbDevs(flagcxNIbDevs), savedNMergedIbDevs(flagcxNMergedIbDevs),
+        devBase(std::max(flagcxNIbDevs, 0)),
+        mergedDevIdx(std::max(flagcxNMergedIbDevs, 0)), numDevs(localDevs) {
+    if (devBase + localDevs > MAX_IB_DEVS || mergedDevIdx >= MAX_IB_VDEVS)
+      return;
+    ready = true;
+    active() = this;
+    // Patch only handshake verbs; leave async-event verbs untouched for any
+    // background flagcxIbAsyncThreadMain threads spawned by earlier tests.
+    ibvSymbols.ibv_internal_get_device_name = fakeGetDeviceName;
+    ibvSymbols.ibv_internal_alloc_pd = fakeAllocPd;
+    ibvSymbols.ibv_internal_dealloc_pd = fakeDeallocPd;
+    ibvSymbols.ibv_internal_create_cq = fakeCreateCq;
+    ibvSymbols.ibv_internal_destroy_cq = fakeDestroyCq;
+    ibvSymbols.ibv_internal_create_qp = fakeCreateQp;
+    ibvSymbols.ibv_internal_destroy_qp = fakeDestroyQp;
+    ibvSymbols.ibv_internal_modify_qp = fakeModifyQp;
+    ibvSymbols.ibv_internal_reg_mr = fakeRegMr;
+    ibvSymbols.ibv_internal_dereg_mr = fakeDeregMr;
+    ibvSymbols.ibv_internal_query_gid = fakeQueryGid;
+    ibvSymbols.ibv_internal_query_gid_ex = fakeQueryGidEx;
+
+    const int64_t envGid = flagcxParamIbGidIndex();
+    const int gidTblLen =
+        (envGid >= 0 && envGid < INT_MAX) ? static_cast<int>(envGid) + 1 : 1;
+    flagcxNIbDevs = devBase + localDevs;
+    flagcxNMergedIbDevs = mergedDevIdx + 1;
+    for (int i = 0; i < localDevs; i++) {
+      flagcxIbDev &dev = flagcxIbDevs[devBase + i];
+      memset(&dev, 0, sizeof(dev));
+      pthread_mutex_init(&dev.lock, nullptr);
+      snprintf(dev.devName, sizeof(dev.devName), "mlx5_mock_%d", i);
+      dev.context = &fakeCtx;
+      dev.pd = &fakePd;
+      dev.portNum = 1;
+      dev.lid = static_cast<uint16_t>(10 + i);
+      dev.portAttr.active_mtu = (i == 0 ? mtu0 : mtu1);
+      dev.portAttr.link_layer = IBV_LINK_LAYER_INFINIBAND;
+      dev.portAttr.gid_tbl_len = gidTblLen;
+      dev.maxQpRdAtomic = 16;
+    }
+    flagcxIbMergedDev &merged = flagcxIbMergedDevs[mergedDevIdx];
+    memset(&merged, 0, sizeof(merged));
+    merged.ndevs = localDevs;
+    for (int i = 0; i < localDevs; i++)
+      merged.devs[i] = devBase + i;
+    snprintf(merged.devName, sizeof(merged.devName), "mlx5_mock_merged");
+  }
+
+  ~FakeIbrcHarness() {
+    flagcxIbEngineClearConnectionConfig();
+    if (!ready)
+      return;
+    ibvSymbols.ibv_internal_get_device_name = savedGetDevName;
+    ibvSymbols.ibv_internal_alloc_pd = savedAllocPd;
+    ibvSymbols.ibv_internal_dealloc_pd = savedDeallocPd;
+    ibvSymbols.ibv_internal_create_cq = savedCreateCq;
+    ibvSymbols.ibv_internal_destroy_cq = savedDestroyCq;
+    ibvSymbols.ibv_internal_create_qp = savedCreateQp;
+    ibvSymbols.ibv_internal_destroy_qp = savedDestroyQp;
+    ibvSymbols.ibv_internal_modify_qp = savedModifyQp;
+    ibvSymbols.ibv_internal_reg_mr = savedRegMr;
+    ibvSymbols.ibv_internal_dereg_mr = savedDeregMr;
+    ibvSymbols.ibv_internal_query_gid = savedQueryGid;
+    ibvSymbols.ibv_internal_query_gid_ex = savedQueryGidEx;
+    for (int i = 0; i < numDevs; i++) {
+      pthread_mutex_destroy(&flagcxIbDevs[devBase + i].lock);
+      memset(&flagcxIbDevs[devBase + i], 0, sizeof(flagcxIbDevs[devBase + i]));
+    }
+    memset(&flagcxIbMergedDevs[mergedDevIdx], 0,
+           sizeof(flagcxIbMergedDevs[mergedDevIdx]));
+    flagcxNIbDevs = savedNIbDevs;
+    flagcxNMergedIbDevs = savedNMergedIbDevs;
+    active() = nullptr;
+  }
+
+  void runAcceptHandshake(const flagcxIbConnectionMetadata &peerMeta,
+                          flagcxIbConnectionMetadata *replyMeta,
+                          flagcxIbRecvComm *rComm) {
+    struct ScopedFd {
+      int fd = -1;
+      ~ScopedFd() {
+        if (fd >= 0)
+          close(fd);
+      }
+    };
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    ScopedFd localSock{sv[0]};
+    ScopedFd peerSock{sv[1]};
+    ASSERT_EQ(fcntl(localSock.fd, F_SETFL, O_NONBLOCK), 0);
+
+    struct ScopedStageBuf {
+      void *&ptr;
+      ~ScopedStageBuf() { free(ptr); }
+    };
+    flagcxIbListenComm lComm = {};
+    lComm.dev = mergedDevIdx;
+    memset(rComm, 0, sizeof(*rComm));
+    rComm->base.sock.fd = localSock.fd;
+    rComm->base.sock.state = flagcxSocketStateReady;
+    lComm.stage.comm = rComm;
+    lComm.stage.state = flagcxIbCommStateRecv;
+    lComm.stage.buffer = calloc(1, sizeof(flagcxIbConnectionMetadata));
+    ScopedStageBuf stageBufGuard{lComm.stage.buffer};
+    ASSERT_NE(lComm.stage.buffer, nullptr);
+
+    bool peerOk = false;
+    std::thread peer([&]() {
+      if (write(peerSock.fd, &peerMeta, sizeof(peerMeta)) !=
+          static_cast<ssize_t>(sizeof(peerMeta)))
+        return;
+      size_t got = 0;
+      while (got < sizeof(*replyMeta)) {
+        ssize_t n = read(peerSock.fd, reinterpret_cast<char *>(replyMeta) + got,
+                         sizeof(*replyMeta) - got);
+        if (n <= 0)
+          return;
+        got += static_cast<size_t>(n);
+      }
+      int readyVal = 1;
+      peerOk = write(peerSock.fd, &readyVal, sizeof(readyVal)) ==
+               static_cast<ssize_t>(sizeof(readyVal));
+    });
+
+    void *recvComm = nullptr;
+    flagcxResult_t acceptRes = flagcxSuccess;
+    for (int iter = 0; iter < 2000 && recvComm == nullptr; ++iter) {
+      acceptRes = flagcxNetIb.accept(&lComm, &recvComm);
+      if (acceptRes != flagcxSuccess)
+        break;
+      if (recvComm == nullptr)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (acceptRes != flagcxSuccess || recvComm == nullptr)
+      shutdown(localSock.fd, SHUT_RDWR);
+    peer.join();
+    ASSERT_EQ(acceptRes, flagcxSuccess);
+    ASSERT_TRUE(peerOk);
+    ASSERT_EQ(recvComm, rComm);
+  }
+};
+
+TEST(IbrcConnectionMetadataTest, RtrQpHonorsEngineMtuCapAndRejectsInvalidMtu) {
+  FakeIbrcHarness harness(1, IBV_MTU_4096, IBV_MTU_4096);
+  if (!harness.ready)
+    GTEST_SKIP() << "No spare IB device slot available for mock harness";
+  const struct flagcxIbEngineConnectionConfig cfg = {
+      FLAGCX_IB_ENGINE_CONFIG_INHERIT, FLAGCX_IB_ENGINE_CONFIG_INHERIT, 1024,
+      FLAGCX_IB_ENGINE_CONFIG_INHERIT, FLAGCX_IB_ENGINE_CONFIG_INHERIT};
+  ASSERT_EQ(flagcxIbEngineSetConnectionConfig(&cfg), flagcxSuccess);
+
+  flagcxIbDev &localDev = flagcxIbDevs[harness.devBase];
+  flagcxIbGidInfo gidInfo = {};
+  flagcxIbDevInfo remoteInfo = {};
+  remoteInfo.mtu = IBV_MTU_4096;
+  remoteInfo.linkLayer = IBV_LINK_LAYER_INFINIBAND;
+  remoteInfo.lid = 1;
+  ibv_qp dummyQp = {};
+
+  ASSERT_EQ(flagcxIbRtrQp(&dummyQp, &localDev, &gidInfo, 42, &remoteInfo),
+            flagcxSuccess);
+  ASSERT_EQ(harness.recordedRtrMtus.size(), 1u);
+  EXPECT_EQ(harness.recordedRtrMtus[0], IBV_MTU_1024);
+
+  int rawMtu = 0;
+  memcpy(&remoteInfo.mtu, &rawMtu, sizeof(rawMtu));
+  EXPECT_EQ(flagcxIbRtrQp(&dummyQp, &localDev, &gidInfo, 42, &remoteInfo),
+            flagcxInvalidArgument);
+  rawMtu = 99;
+  memcpy(&remoteInfo.mtu, &rawMtu, sizeof(rawMtu));
+  EXPECT_EQ(flagcxIbRtrQp(&dummyQp, &localDev, &gidInfo, 42, &remoteInfo),
+            flagcxInvalidArgument);
+  remoteInfo.mtu = IBV_MTU_4096;
+  rawMtu = 0;
+  memcpy(&localDev.portAttr.active_mtu, &rawMtu, sizeof(rawMtu));
+  EXPECT_EQ(flagcxIbRtrQp(&dummyQp, &localDev, &gidInfo, 42, &remoteInfo),
+            flagcxInvalidArgument);
+  EXPECT_EQ(harness.recordedRtrMtus.size(), 1u);
+}
+
+TEST(IbrcConnectionMetadataTest,
+     AcceptClampsBothLocalRtrQpAndReplyMetaUnderMtuCap) {
+  FakeIbrcHarness harness(1, IBV_MTU_4096, IBV_MTU_4096);
+  if (!harness.ready)
+    GTEST_SKIP() << "No spare IB device slot available for mock harness";
+  const struct flagcxIbEngineConnectionConfig cfg = {
+      1, 0, 1024, FLAGCX_IB_ENGINE_CONFIG_INHERIT,
+      FLAGCX_IB_ENGINE_CONFIG_INHERIT};
+  ASSERT_EQ(flagcxIbEngineSetConnectionConfig(&cfg), flagcxSuccess);
+
+  flagcxIbConnectionMetadata peerMeta = {};
+  peerMeta.ndevs = 1;
+  peerMeta.nqps = 1;
+  peerMeta.splitDataOnQps = flagcxParamIbSplitDataOnQps() ? 1 : 0;
+  peerMeta.devs[0].mtu = IBV_MTU_4096;
+  peerMeta.devs[0].linkLayer = IBV_LINK_LAYER_INFINIBAND;
+  peerMeta.devs[0].lid = 1;
+  peerMeta.devs[0].fifoRkey = 0x11223344;
+  peerMeta.qpInfo[0].qpn = 200;
+  peerMeta.qpInfo[0].devIndex = 0;
+
+  flagcxIbConnectionMetadata replyMeta = {};
+  auto rComm = std::make_unique<flagcxIbRecvComm>();
+  harness.runAcceptHandshake(peerMeta, &replyMeta, rComm.get());
+  ASSERT_EQ(harness.recordedRtrMtus.size(), 1u);
+  EXPECT_EQ(harness.recordedRtrMtus[0], IBV_MTU_1024);
+  EXPECT_EQ(replyMeta.devs[0].mtu, IBV_MTU_1024);
+}
+
+TEST(IbrcConnectionMetadataTest,
+     AcceptAsymmetricDeviceCountsPreservesValidPerPortMtuAndFifoRkey) {
+  const int64_t qpsPerConn = flagcxParamIbQpsPerConn();
+  if (qpsPerConn <= 0 || qpsPerConn > FLAGCX_IB_MAX_QPS / 2)
+    GTEST_SKIP() << "Unsupported FLAGCX_IB_QPS_PER_CONNECTION for 2-dev test";
+  FakeIbrcHarness harness(2, IBV_MTU_4096, IBV_MTU_2048);
+  if (!harness.ready)
+    GTEST_SKIP() << "No spare IB device slots available for mock harness";
+
+  flagcxIbConnectionMetadata peerMeta = {};
+  peerMeta.ndevs = 1;
+  peerMeta.nqps = static_cast<int>(2 * qpsPerConn);
+  peerMeta.splitDataOnQps = flagcxParamIbSplitDataOnQps() ? 1 : 0;
+  peerMeta.devs[0].mtu = IBV_MTU_4096;
+  peerMeta.devs[0].linkLayer = IBV_LINK_LAYER_INFINIBAND;
+  peerMeta.devs[0].lid = 1;
+  peerMeta.devs[0].fifoRkey = 0x12345678;
+  for (int q = 0; q < peerMeta.nqps; q++) {
+    peerMeta.qpInfo[q].qpn = static_cast<uint32_t>(300 + q);
+    peerMeta.qpInfo[q].devIndex = 0;
+  }
+
+  flagcxIbConnectionMetadata replyMeta = {};
+  auto rComm = std::make_unique<flagcxIbRecvComm>();
+  harness.runAcceptHandshake(peerMeta, &replyMeta, rComm.get());
+  EXPECT_EQ(replyMeta.devs[0].mtu, IBV_MTU_4096);
+  EXPECT_EQ(replyMeta.devs[1].mtu, IBV_MTU_2048);
+  EXPECT_EQ(rComm->devs[0].fifoRkey, 0x12345678u);
+  EXPECT_EQ(rComm->devs[1].fifoRkey, 0x12345678u);
+}
+
+TEST(IbrcConnectionMetadataTest,
+     AcceptAndConnectRejectOutOfBoundsRemoteMetadata) {
+  FakeIbrcHarness harness(1, IBV_MTU_4096, IBV_MTU_4096);
+  if (!harness.ready)
+    GTEST_SKIP() << "No spare IB device slot available for mock harness";
+  const struct flagcxIbEngineConnectionConfig cfg = {
+      1, 0, FLAGCX_IB_ENGINE_CONFIG_INHERIT, FLAGCX_IB_ENGINE_CONFIG_INHERIT,
+      FLAGCX_IB_ENGINE_CONFIG_INHERIT};
+  ASSERT_EQ(flagcxIbEngineSetConnectionConfig(&cfg), flagcxSuccess);
+
+  struct BadCase {
+    int ndevs;
+    int qpDevIndex;
+    int rawMtu0;
+    int rawMtu1;
+  };
+  const int kMtu4096 = static_cast<int>(IBV_MTU_4096);
+  const BadCase cases[] = {
+      {0, 0, kMtu4096, kMtu4096},
+      {FLAGCX_IB_MAX_DEVS_PER_NIC + 1, 0, kMtu4096, kMtu4096},
+      {1, -1, kMtu4096, kMtu4096},
+      {1, 1, kMtu4096, kMtu4096},
+      {1, 0, 0, kMtu4096},
+      {1, 0, 99, kMtu4096},
+      {2, 0, kMtu4096, 0},
+  };
+
+  for (const auto &bad : cases) {
+    flagcxIbConnectionMetadata peerMeta = {};
+    peerMeta.ndevs = bad.ndevs;
+    peerMeta.nqps = 1;
+    peerMeta.splitDataOnQps = flagcxParamIbSplitDataOnQps() ? 1 : 0;
+    memcpy(&peerMeta.devs[0].mtu, &bad.rawMtu0, sizeof(bad.rawMtu0));
+    memcpy(&peerMeta.devs[1].mtu, &bad.rawMtu1, sizeof(bad.rawMtu1));
+    peerMeta.devs[0].linkLayer = IBV_LINK_LAYER_INFINIBAND;
+    peerMeta.devs[1].linkLayer = IBV_LINK_LAYER_INFINIBAND;
+    peerMeta.qpInfo[0].qpn = 400;
+    peerMeta.qpInfo[0].devIndex = bad.qpDevIndex;
+
+    auto sendBadMeta = [&](int *sv) -> bool {
+      if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return false;
+      if (fcntl(sv[0], F_SETFL, O_NONBLOCK) != 0)
+        return false;
+      return write(sv[1], &peerMeta, sizeof(peerMeta)) ==
+             static_cast<ssize_t>(sizeof(peerMeta));
+    };
+
+    int sv[2] = {-1, -1};
+    ASSERT_TRUE(sendBadMeta(sv));
+    flagcxIbListenComm lComm = {};
+    lComm.dev = harness.mergedDevIdx;
+    auto rComm = std::make_unique<flagcxIbRecvComm>();
+    memset(rComm.get(), 0, sizeof(*rComm));
+    rComm->base.sock.fd = sv[0];
+    rComm->base.sock.state = flagcxSocketStateReady;
+    lComm.stage.comm = rComm.get();
+    lComm.stage.state = flagcxIbCommStateRecv;
+    lComm.stage.buffer = calloc(1, sizeof(flagcxIbConnectionMetadata));
+    void *outComm = nullptr;
+    EXPECT_EQ(flagcxNetIb.accept(&lComm, &outComm), flagcxInvalidUsage);
+    EXPECT_EQ(outComm, nullptr);
+    free(lComm.stage.buffer);
+    close(sv[0]);
+    close(sv[1]);
+
+    ASSERT_TRUE(sendBadMeta(sv));
+    flagcxIbHandle handle = {};
+    auto sComm = std::make_unique<flagcxIbSendComm>();
+    memset(sComm.get(), 0, sizeof(*sComm));
+    sComm->base.ndevs = 1;
+    sComm->base.nqps = 1;
+    sComm->base.sock.fd = sv[0];
+    sComm->base.sock.state = flagcxSocketStateReady;
+    handle.stage.comm = sComm.get();
+    handle.stage.state = flagcxIbCommStateConnecting;
+    handle.stage.buffer = calloc(1, sizeof(flagcxIbConnectionMetadata));
+    EXPECT_EQ(flagcxNetIb.connect(harness.mergedDevIdx, &handle, &outComm),
+              flagcxInvalidUsage);
+    EXPECT_EQ(outComm, nullptr);
+    free(handle.stage.buffer);
+    close(sv[0]);
+    close(sv[1]);
+  }
 }
 
 TEST_F(NetAdaptorLoopback, IbucGpuSendRecvAndFlush) {
