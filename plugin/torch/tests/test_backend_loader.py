@@ -42,7 +42,9 @@ class BackendLoaderTest(unittest.TestCase):
         def import_package(package):
             if package == "torch_gcu":
                 return mock.sentinel.torch_gcu
-            raise ImportError(package)
+            raise ModuleNotFoundError(
+                f"No module named {package!r}", name=package
+            )
 
         with self.backend_environment("vendor"), mock.patch.object(
             backend_loader.importlib,
