@@ -95,6 +95,16 @@ The benchmark probes peer mappings before making remote writes.
 - On fully connected ranks, `direct` launches a device barrier, a push
   kernel and a second barrier. For up to 256 KiB of input per rank,
   `fused` executes both barriers and all stores in one single-CTA kernel.
+- On two directly connected ranks, `--autotune` also tests `split` for
+  128 KiB through 8 MiB of input per rank. A single push kernel runs
+  one local and one remote CTA per stripe. Each remote CTA uses its
+  own FlagCX barrier channel to rendezvous with the same stripe on the
+  peer before and after copying. Local CTAs write only the self shard.
+  Kernel completion joins both sets of CTAs before the next stream
+  operation. The grid is `(2, 1)` or, from 256 KiB, also `(2, 2)`.
+  Both ranks must launch the same grid and reserve the same channels.
+  To exercise both grids with a partial last block, add
+  `--autotune --dtype float16 --shapes 258x1025 4104x1025` to the two-rank run.
 - For two fully connected groups of four with a link between each rank
   and rank `rank ^ 4`, `paired` first exchanges shards across groups and
   then distributes both shards within each group. Three one-word XCCL

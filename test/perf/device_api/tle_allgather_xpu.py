@@ -22,7 +22,8 @@ GUARD = 8192
 # Adapted from FlagTree's python/tutorials/tle/05-intra-node-allgather.py.
 @triton.jit
 def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
-          COUNT: tl.constexpr, BLOCK: tl.constexpr):
+          COUNT: tl.constexpr, BLOCK: tl.constexpr, CHANNELS: tl.constexpr = 0):
+    tl.static_assert(CHANNELS == 0 or WORLD == 2)
     rank = tle.shard_id(mesh, "device", device_dptr=ctx)
     peer = (tl.program_id(0) + rank + 1) % WORLD
     base = rank * COUNT
@@ -31,11 +32,23 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
                          dtype=out.dtype.element_ty, offset=base)
     else:
         dst = out + base
+    # On two ranks the remote CTAs own disjoint stripes. Match each stripe
+    # with its peer using a separate FlagCX channel. Local CTAs only touch
+    # the self shard and join at kernel completion. The XPU backend needs
+    # a compile-time barrier_index, so unroll the channel dispatch.
+    for channel in tl.static_range(CHANNELS):
+        if (peer != rank) & (tl.program_id(1) == channel):
+            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                    barrier_index=channel)
     for tile in range(tl.program_id(1), tl.cdiv(COUNT, BLOCK), tl.num_programs(1)):
         offsets = tile * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < COUNT
         values = tl.load(src + offsets, mask=mask, other=0.0)
         tl.store(dst + offsets, values, mask=mask)
+    for channel in tl.static_range(CHANNELS):
+        if (peer != rank) & (tl.program_id(1) == channel):
+            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                    barrier_index=channel)
 
 
 @triton.jit
@@ -130,6 +143,8 @@ def all_gather(src, out, ctx, mesh, world, config, token):
     opts = dict(num_warps=4, buffer_size_limit=limit)
     if mode == "fused":
         _fused[(1,)](src, out, ctx, mesh, world, count, block, **opts)
+    elif mode == "split":
+        _push[(world, ctas)](src, out, ctx, mesh, world, count, block, ctas, **opts)
     elif mode == "paired":
         # A device-wide TLE barrier needs all-to-all peer mappings. XCCL
         # orders a one-word collective on the current stream at each boundary
@@ -161,6 +176,12 @@ def candidates(route, world, count, itemsize, ctas):
         yield route, large, 2048, min(12 // fanout, triton.cdiv(count, large))
     if route == "direct" and count * itemsize <= 256 * 1024:
         yield "fused", min(triton.next_power_of_2(count), 131072 // itemsize), 2048, 1
+
+    # Two to four CTAs total. Larger messages favor the wider direct grid.
+    if route == "direct" and world == 2 and large <= count <= 64 * large:
+        for channels in (1, 2):
+            if channels * large <= count:
+                yield "split", large, 2048, channels
 
 
 def check(out, guard, expected, us=0.0):
