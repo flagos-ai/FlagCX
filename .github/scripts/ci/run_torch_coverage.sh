@@ -40,11 +40,14 @@ cd "$project_root"
 # The focused coverage tests live outside unittest's default discovery tree.
 if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
   export PYTHONPATH="$project_root/plugin/torch/tests/coverage:$PYTHONPATH"
-  FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
-    FLAGCX_CI_TEST_LABEL="FlagCX Python coverage unit tests" \
-    bash .github/scripts/ci/run_with_timeout.sh \
-    "$python_bin" -m coverage run --append -m unittest \
-    test_api_coverage test_api_runtime_coverage test_platform_build_config_coverage || status=$?
+  (
+    cd "$project_root/plugin/torch/tests/coverage"
+    FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
+      FLAGCX_CI_TEST_LABEL="FlagCX Python coverage unit tests" \
+      bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
+      "$python_bin" -m coverage run --append -m unittest \
+      test_api_coverage test_api_runtime_coverage test_platform_build_config_coverage
+  ) || status=$?
 fi
 
 # Preserve failure coverage without changing the test's exit status.
