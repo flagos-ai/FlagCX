@@ -12,6 +12,7 @@
 #ifndef FLAGCX_DEVICE_UNIFIED_IR_IMPL_H_
 #define FLAGCX_DEVICE_UNIFIED_IR_IMPL_H_
 
+#include "comm_traits.h"
 #include "flagcx_device_unified_ir.h"
 #include <stdint.h> // For uint64_t, uint32_t, uint16_t
 #include <type_traits>

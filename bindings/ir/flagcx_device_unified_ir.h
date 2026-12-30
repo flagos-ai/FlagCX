@@ -6,8 +6,9 @@
  * These functions auto-dispatch between P2P (NVLink/IPC direct stores)
  * and Net (FIFO/GIN/RDMA) paths based on peer reachability.
  *
- * All functions are extern "C", using only void* and scalar parameters.
+ * Device IR uses C linkage with opaque handles, scalars and register values.
  * Naming: flagcxDev* (no "Net" — transport-transparent).
+ * U9 and U10 are declarations only, not yet exported by the device library.
  *
  * Design:
  *   - Transport dispatch: flagcxGetPeerPointer() != null → P2P, else → Net
@@ -18,9 +19,9 @@
 #ifndef FLAGCX_DEVICE_UNIFIED_IR_H_
 #define FLAGCX_DEVICE_UNIFIED_IR_H_
 
-#include "comm_traits.h"
 #include "device_utils.h"
 #include "flagcx_device_enums.h"
+#include <stddef.h>
 
 /* ================================================================
  * Category U1: Unified Put (6)
@@ -126,39 +127,6 @@ flagcxDevGet(const void FLAGCX_IR_GLOBAL_PTR *comm,
              size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
              flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
              flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
-
-// Reserved for TLE copy lowering; declarations only, not published ABI symbols.
-// Only the peer operand is a DevMem. Offsets and extents are in bytes.
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
-flagcxDevPutFromPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                    const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
-                    const void FLAGCX_IR_GLOBAL_PTR *src, size_t bytes,
-                    flagcxDevTeamKind_t teamKind, int peer,
-                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                    flagcxDevMemoryOrder_t order);
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
-flagcxDevGetToPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                  const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
-                  void FLAGCX_IR_GLOBAL_PTR *dst, size_t bytes,
-                  flagcxDevTeamKind_t teamKind, int peer,
-                  flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                  flagcxDevMemoryOrder_t order);
-
-#ifdef __cplusplus
-// One payload per lane. The group shares the tile base and valid byte count.
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC Bulk16
-flagcxDevLoadReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                 const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
-                 size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
-                 flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                 flagcxDevMemoryOrder_t order);
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
-flagcxDevStoreReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                  const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
-                  Bulk16 value, size_t bytes, flagcxDevTeamKind_t teamKind,
-                  int peer, flagcxDevCoopKind_t coopKind,
-                  flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
-#endif
 
 /* ================================================================
  * Category U3: Unified PutValue (3)
@@ -361,5 +329,79 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierSync(
     const void FLAGCX_IR_GLOBAL_PTR *comm, flagcxDevTeamKind_t teamKind,
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope);
+
+/* ================================================================
+ * Category U9: Unified Pointer Transfers (2)
+ *
+ * Only the peer operand is a registered window. The local operand is
+ * a device pointer that already includes its byte offset.
+ *
+ * @param comm      Opaque pointer to flagcxDevComm.
+ * @param dst       Destination flagcxDevMem (Put) or local pointer (Get).
+ * @param dstOffset Byte offset into the destination window (Put only).
+ * @param src       Local pointer (Put) or source flagcxDevMem (Get).
+ * @param srcOffset Byte offset into the source window (Get only).
+ * @param bytes     Number of bytes to transfer.
+ * @param teamKind  Team topology selector.
+ * @param peer      Peer rank within the team.
+ * @param coopKind  Cooperation level (THREAD/WARP/BLOCK).
+ * @param scope     Memory fence scope.
+ * @param order     Memory ordering semantics.
+ * ================================================================ */
+
+/** @brief Put data from a local device pointer into a peer window. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevPutFromPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                    const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
+                    const void FLAGCX_IR_GLOBAL_PTR *src, size_t bytes,
+                    flagcxDevTeamKind_t teamKind, int peer,
+                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                    flagcxDevMemoryOrder_t order);
+
+/** @brief Get data from a peer window into a local device pointer. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevGetToPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                  const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
+                  void FLAGCX_IR_GLOBAL_PTR *dst, size_t bytes,
+                  flagcxDevTeamKind_t teamKind, int peer,
+                  flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                  flagcxDevMemoryOrder_t order);
+
+/* ================================================================
+ * Category U10: Unified Register Transfers (2)
+ *
+ * Each lane supplies or receives one 16-byte value. All lanes in the
+ * cooperative group share the window offset and valid byte count.
+ *
+ * @param comm      Opaque pointer to flagcxDevComm.
+ * @param src       Opaque pointer to source flagcxDevMem (Load only).
+ * @param srcOffset Byte offset into the source window (Load only).
+ * @param dst       Opaque pointer to destination flagcxDevMem (Store only).
+ * @param dstOffset Byte offset into the destination window (Store only).
+ * @param value     Register value supplied by this lane (Store only).
+ * @param bytes     Number of valid bytes in the entire group transfer.
+ * @param teamKind  Team topology selector.
+ * @param peer      Peer rank within the team.
+ * @param coopKind  Cooperation level (THREAD/WARP/BLOCK).
+ * @param scope     Memory fence scope.
+ * @param order     Memory ordering semantics.
+ * @return          Register value for this lane (Load only).
+ * ================================================================ */
+
+/** @brief Load a per-lane register value from a peer window. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC Bulk16
+flagcxDevLoadReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                 const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
+                 size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
+                 flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                 flagcxDevMemoryOrder_t order);
+
+/** @brief Store a per-lane register value into a peer window. */
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevStoreReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                  const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
+                  Bulk16 value, size_t bytes, flagcxDevTeamKind_t teamKind,
+                  int peer, flagcxDevCoopKind_t coopKind,
+                  flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
 
 #endif // FLAGCX_DEVICE_UNIFIED_IR_H_

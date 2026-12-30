@@ -14,11 +14,6 @@ backend="$(python3 -c 'from triton._flagtree_backend import FLAGTREE_BACKEND; pr
 if [[ "$backend" == ppu ]]; then
     export FLAGCX_VMM_ENABLE="0"
     export FLAGCX_PPU_WINDOW_FLAGS="0"
-    if [[ -z "${FLAGCX_PPU_IR_FORMATTER-}" ]]; then
-        formatter="$(python3 -c 'from triton.backends.ppu.compiler import get_irformatter; print(get_irformatter())')" || return 1
-        export FLAGCX_PPU_IR_FORMATTER="$formatter"
-    fi
-    export TRITON_IR_FORMATTER_PATH="$root/bindings/ir/ppu/irformatter.py"
 else
     export FLAGCX_VMM_ENABLE="1"
 fi

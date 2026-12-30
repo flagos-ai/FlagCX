@@ -6,6 +6,13 @@
 #define FLAGCX_ADAPTOR_DEVICE_UTILS_H_
 
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdalign.h>
+#endif
+
+typedef struct Bulk16 {
+  alignas(16) uint32_t words[4];
+} Bulk16;
 
 #if defined(__cplusplus)
 // Register operand shapes for one complete value. For example, Vector4 on
@@ -14,10 +21,6 @@ struct Scalar {};
 struct Vector2 {};
 struct Vector4 {};
 struct Vector8 {};
-
-struct alignas(16) Bulk16 {
-  uint32_t words[4];
-};
 
 struct alignas(32) Bulk32 {
   uint32_t words[8];
@@ -193,7 +196,7 @@ static_assert(sizeof(Bulk32) == 32 && alignof(Bulk32) == 32,
 #endif
 
 // IR extern "C" linkage — active only when building LLVM bitcode with clang
-#ifdef __clang_llvm_bitcode_lib__
+#if defined(__cplusplus) && defined(__clang_llvm_bitcode_lib__)
 #define FLAGCX_IR_EXTERN_C extern "C"
 #else
 #define FLAGCX_IR_EXTERN_C
