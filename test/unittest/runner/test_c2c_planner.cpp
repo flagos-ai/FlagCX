@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -50,9 +51,9 @@ private:
 
 class ScopedC2cEnv {
 public:
-  explicit ScopedC2cEnv(const char *algo)
+  explicit ScopedC2cEnv(const char *algo, const char *granularity = nullptr)
       : algo_("FLAGCX_C2C_ALGO", algo),
-        granularity_("FLAGCX_C2C_SEARCH_GRANULARITY", nullptr),
+        granularity_("FLAGCX_C2C_SEARCH_GRANULARITY", granularity),
         exportPrefix_("FLAGCX_C2C_ALGO_EXPORT_PREFIX", nullptr),
         exportPath_("FLAGCX_C2C_ALGO_EXPORT_PATH", nullptr),
         importPrefix_("FLAGCX_C2C_ALGO_IMPORT_PREFIX", nullptr),
@@ -417,9 +418,10 @@ void verifyHeteroStepSymmetry(const std::vector<ParsedPlan> &plans,
 }
 
 // ============================================================================
-// Deterministic multi-rank execution simulator mirroring flagcxC2cPlanner::execute
-// with poisoned buffers, strict element-range bounds checks, stream-concurrency
-// race detection (userStream vs hetStream), and exact output-value checks.
+// Deterministic multi-rank execution simulator mirroring
+// flagcxC2cPlanner::execute with poisoned buffers, strict element-range bounds
+// checks, stream-concurrency race detection (userStream vs hetStream), and
+// exact output-value checks.
 // ============================================================================
 struct AccessKey {
   int rank;
@@ -486,13 +488,19 @@ struct SimConfig {
   flagcxCommOp_t commOp = flagcxCommOpAllReduce;
   flagcxRedOp_t redOp = flagcxRedNoOp;
   const char *algoEnv = nullptr;
+  const char *granularityEnv = nullptr;
   bool inPlace = false;
+  bool nullNonRootRecv = false;
+  bool useCustomInput = false;
+  int64_t customInputVal = 0;
+  bool zeroInitRecv = false;
   std::string label;
 };
 
 struct SimResult {
   std::vector<ParsedPlan> plans;
   std::vector<std::vector<int64_t>> recvBufs;
+  std::vector<std::vector<std::string>> clusterTrace;
 };
 
 void computeTopoFlags(const SimConfig &cfg, int rank, bool &multiNic,
@@ -618,15 +626,16 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       off += cfg.sizes[c];
     }
   }
-  const int homoRoot =
-      (cfg.rootRank >= 0 && cfg.rootRank < nranks) ? homoRankOf[cfg.rootRank]
-                                                   : -1;
+  const int homoRoot = (cfg.rootRank >= 0 && cfg.rootRank < nranks)
+                           ? homoRankOf[cfg.rootRank]
+                           : -1;
 
   struct RankState {
     std::vector<int64_t> sendBuf;
     std::vector<int64_t> recvBuf;
     std::vector<int64_t> scratchBuf;
     bool hasScratch = false;
+    bool nullRecv = false;
     bool multiNic = false;
     bool eachNicPerRank = false;
     bool isRootCluster = false;
@@ -646,29 +655,35 @@ void simulatePlansAndVerify(const SimConfig &cfg,
                      st.clusterOffset, st.homoInterMyRank);
     st.sendBuf.resize(cfg.sendCount);
     for (size_t k = 0; k < cfg.sendCount; ++k) {
-      if (isReduction) {
+      if (cfg.useCustomInput) {
+        st.sendBuf[k] = cfg.customInputVal;
+      } else if (isReduction) {
         st.sendBuf[k] = static_cast<int64_t>(clusterOf[r] + 1) * 1000000LL +
                         static_cast<int64_t>(r + 1) * 1000LL +
                         static_cast<int64_t>(k + 1) * 7LL;
       } else {
-        st.sendBuf[k] = static_cast<int64_t>(r + 1) * 10000LL +
-                        static_cast<int64_t>(k + 1);
+        st.sendBuf[k] =
+            static_cast<int64_t>(r + 1) * 10000LL + static_cast<int64_t>(k + 1);
       }
     }
-    if (cfg.inPlace) {
+    st.nullRecv = cfg.nullNonRootRecv && (r != cfg.rootRank);
+    if (st.nullRecv) {
+      ASSERT_FALSE(cfg.inPlace);
+      st.recvBuf.clear();
+    } else if (cfg.inPlace) {
       ASSERT_EQ(cfg.sendCount, cfg.recvCount);
       st.recvBuf = st.sendBuf;
     } else {
-      st.recvBuf.assign(cfg.recvCount, kPoisonRecv);
+      st.recvBuf.assign(cfg.recvCount, cfg.zeroInitRecv ? 0LL : kPoisonRecv);
     }
 
-    st.hasScratch =
-        (cfg.commOp == flagcxCommOpReduceScatter ||
-         (cfg.commOp == flagcxCommOpScatter &&
-          (st.isRootCluster || !st.eachNicPerRank)) ||
-         (cfg.commOp == flagcxCommOpGather &&
-          ((st.eachNicPerRank && st.isRootCluster) ||
-           (!st.eachNicPerRank && r != cfg.rootRank))));
+    st.hasScratch = (cfg.commOp == flagcxCommOpReduceScatter ||
+                     (cfg.commOp == flagcxCommOpReduce && nclusters > 1) ||
+                     (cfg.commOp == flagcxCommOpScatter &&
+                      (st.isRootCluster || !st.eachNicPerRank)) ||
+                     (cfg.commOp == flagcxCommOpGather &&
+                      ((st.eachNicPerRank && st.isRootCluster) ||
+                       (!st.eachNicPerRank && r != cfg.rootRank))));
     if (st.hasScratch) {
       st.scratchBuf.assign(totalCount, kPoisonScratch);
     }
@@ -685,15 +700,15 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     ASSERT_EQ(st.plan.preHomoSteps.size(),
               static_cast<size_t>(st.plan.nSeqPreSteps + st.plan.nPipePreSteps))
         << cfg.label << " rank=" << r;
-    ASSERT_EQ(
-        st.plan.heteroSteps.size(),
-        static_cast<size_t>(st.plan.nSeqInterSteps + st.plan.nPipePreSteps +
-                            st.plan.nPipePostSteps))
+    ASSERT_EQ(st.plan.heteroSteps.size(),
+              static_cast<size_t>(st.plan.nSeqInterSteps +
+                                  st.plan.nPipePreSteps +
+                                  st.plan.nPipePostSteps))
         << cfg.label << " rank=" << r;
-    ASSERT_EQ(
-        st.plan.homoInterSteps.size(),
-        static_cast<size_t>(st.plan.nSeqInterSteps + st.plan.nPipePreSteps +
-                            st.plan.nPipePostSteps))
+    ASSERT_EQ(st.plan.homoInterSteps.size(),
+              static_cast<size_t>(st.plan.nSeqInterSteps +
+                                  st.plan.nPipePreSteps +
+                                  st.plan.nPipePostSteps))
         << cfg.label << " rank=" << r;
     ASSERT_EQ(
         st.plan.postHomoSteps.size(),
@@ -706,6 +721,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       return cfg.inPlace ? ranks[r].recvBuf : ranks[r].sendBuf;
     }
     if (bufType == 1) {
+      EXPECT_FALSE(ranks[r].nullRecv)
+          << cfg.label << " rank=" << r << " accessed NULL recvbuff";
       return ranks[r].recvBuf;
     }
     EXPECT_TRUE(ranks[r].hasScratch)
@@ -731,22 +748,33 @@ void simulatePlansAndVerify(const SimConfig &cfg,
 
   auto runRefresh = [&](int r, StreamAccessLog &log) {
     auto &rf = ranks[r].plan.refreshFunc;
-    if (rf.redOp != static_cast<int>(flagcxSum)) {
+    int64_t identityVal = 0;
+    if (rf.redOp == static_cast<int>(flagcxSum)) {
+      identityVal = 0;
+    } else if (rf.redOp == static_cast<int>(flagcxMin)) {
+      identityVal = std::numeric_limits<int64_t>::max();
+    } else if (rf.redOp == static_cast<int>(flagcxMax)) {
+      identityVal = std::numeric_limits<int64_t>::min();
+    } else {
       return;
     }
-    const int bt = (rf.buffType == 1) ? 1 : 2;
-    auto &buf = getBuf(r, bt);
-    ASSERT_LE(rf.start, buf.size()) << cfg.label << " refresh start OOB rank=" << r;
-    ASSERT_LE(rf.totalCount, buf.size() - rf.start)
-        << cfg.label << " refresh range OOB rank=" << r << " start=" << rf.start
-        << " total=" << rf.totalCount << " cap=" << buf.size();
     ASSERT_LE(rf.offset, rf.totalCount)
         << cfg.label << " refresh offset OOB rank=" << r;
     ASSERT_LE(rf.count, rf.totalCount - rf.offset)
         << cfg.label << " refresh count OOB rank=" << r;
+    if (rf.offset == 0 && rf.count == rf.totalCount) {
+      return;
+    }
+    const int bt = (rf.buffType == 1) ? 1 : 2;
+    auto &buf = getBuf(r, bt);
+    ASSERT_LE(rf.start, buf.size())
+        << cfg.label << " refresh start OOB rank=" << r;
+    ASSERT_LE(rf.totalCount, buf.size() - rf.start)
+        << cfg.label << " refresh range OOB rank=" << r << " start=" << rf.start
+        << " total=" << rf.totalCount << " cap=" << buf.size();
     if (rf.offset > 0) {
       for (size_t i = 0; i < rf.offset; ++i) {
-        buf[rf.start + i] = 0;
+        buf[rf.start + i] = identityVal;
       }
       log.recordWrite(r, effectiveBufKind(bt), rf.start, rf.offset);
     }
@@ -754,7 +782,7 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     if (tailOff < rf.totalCount) {
       const size_t tailLen = rf.totalCount - tailOff;
       for (size_t i = 0; i < tailLen; ++i) {
-        buf[rf.start + tailOff + i] = 0;
+        buf[rf.start + tailOff + i] = identityVal;
       }
       log.recordWrite(r, effectiveBufKind(bt), rf.start + tailOff, tailLen);
     }
@@ -769,8 +797,7 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     }
     const int commOp = ops[0].commOp;
     const size_t count = ops[0].count;
-    const int rootHomo =
-        (ops[0].rootRank == -1) ? homoRoot : ops[0].rootRank;
+    const int rootHomo = (ops[0].rootRank == -1) ? homoRoot : ops[0].rootRank;
     for (size_t i = 0; i < members.size(); ++i) {
       ASSERT_EQ(ops[i].commOp, commOp)
           << cfg.label << " " << stage << " commOp mismatch in collective";
@@ -826,7 +853,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       int rootMember = members[rootHomo];
       auto &rb = getBuf(rootMember, ops[rootHomo].recvType);
       ASSERT_LE(ops[rootHomo].recvOffset + count, rb.size())
-          << cfg.label << " " << stage << " Reduce recv OOB rank=" << rootMember;
+          << cfg.label << " " << stage
+          << " Reduce recv OOB rank=" << rootMember;
       for (size_t k = 0; k < count; ++k) {
         rb[ops[rootHomo].recvOffset + k] = acc[k];
       }
@@ -902,7 +930,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       int rootMember = members[rootHomo];
       auto &rb = getBuf(rootMember, ops[rootHomo].recvType);
       ASSERT_LE(ops[rootHomo].recvOffset + count * n, rb.size())
-          << cfg.label << " " << stage << " Gather recv OOB rank=" << rootMember;
+          << cfg.label << " " << stage
+          << " Gather recv OOB rank=" << rootMember;
       for (size_t k = 0; k < count * n; ++k) {
         rb[ops[rootHomo].recvOffset + k] = gathered[k];
       }
@@ -996,18 +1025,16 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     const auto &members = clusterMembers[c];
     size_t maxOps = 0;
     for (int r : members) {
-      const auto &vec =
-          isPost ? ranks[r].plan.postHomoSteps[stepIdx]
-                 : ranks[r].plan.preHomoSteps[stepIdx];
+      const auto &vec = isPost ? ranks[r].plan.postHomoSteps[stepIdx]
+                               : ranks[r].plan.preHomoSteps[stepIdx];
       maxOps = std::max(maxOps, vec.size());
     }
     for (size_t opIdx = 0; opIdx < maxOps; ++opIdx) {
       std::vector<ParsedHomoOp> ops;
       ops.reserve(members.size());
       for (int r : members) {
-        const auto &vec =
-            isPost ? ranks[r].plan.postHomoSteps[stepIdx]
-                   : ranks[r].plan.preHomoSteps[stepIdx];
+        const auto &vec = isPost ? ranks[r].plan.postHomoSteps[stepIdx]
+                                 : ranks[r].plan.preHomoSteps[stepIdx];
         ASSERT_LT(opIdx, vec.size())
             << cfg.label << " " << stage
             << " mismatched homo op count within cluster " << c;
@@ -1017,16 +1044,23 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     }
   };
 
-  // Cooperative per-cluster execution engine mirroring flagcxC2cPlanner::execute
-  // on each cluster independently, connected by ordered per-(src,dst) P2P
-  // channels. This accurately simulates BOTH symmetric schedules (AllReduce,
-  // ReduceScatter, AllGather) AND asymmetric root/non-root schedules (Scatter,
-  // Gather), while detecting deadlocks, unmatched P2P ops, OOB accesses, and
-  // userStream vs hetStream hazards within every cluster.
+  // Cooperative per-cluster execution engine mirroring
+  // flagcxC2cPlanner::execute on each cluster independently, connected by
+  // ordered per-(src,dst) P2P channels. This accurately simulates BOTH
+  // symmetric schedules (AllReduce, ReduceScatter, AllGather) AND asymmetric
+  // root/non-root schedules (Scatter, Gather), while detecting deadlocks,
+  // unmatched P2P ops, OOB accesses, and userStream vs hetStream hazards within
+  // every cluster.
   struct WireMsg {
     std::vector<int64_t> data;
   };
+  struct PendingWireSend {
+    int srcRank = 0;
+    int dstRank = 0;
+    WireMsg msg;
+  };
   std::map<std::pair<int, int>, std::deque<WireMsg>> wire;
+  std::vector<std::vector<std::string>> clusterTrace(nclusters);
 
   struct ClusterCursor {
     int stage = 0; // 0:seqPre, 1:initRefresh, 2:pipePre, 3:seqInter,
@@ -1036,10 +1070,26 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     bool pipePreUserRan = false;
     bool pipePostUserRan = false;
     bool sendsPosted = false;
+    int heteroGroupDepth = 0;
+    std::vector<PendingWireSend> pendingHeteroSends;
     StreamAccessLog pipeUserLog;
     StreamAccessLog pipeHetLog;
   };
   std::vector<ClusterCursor> cursors(nclusters);
+
+  auto heteroGroupStart = [&](int c) { cursors[c].heteroGroupDepth++; };
+  auto heteroGroupEnd = [&](int c, int stepIdx, size_t idx) {
+    ASSERT_GT(cursors[c].heteroGroupDepth, 0);
+    cursors[c].heteroGroupDepth--;
+    if (cursors[c].heteroGroupDepth == 0) {
+      for (auto &ps : cursors[c].pendingHeteroSends) {
+        wire[{ps.srcRank, ps.dstRank}].push_back(std::move(ps.msg));
+      }
+      cursors[c].pendingHeteroSends.clear();
+      clusterTrace[c].push_back("heteroGroupLaunch(" + std::to_string(stepIdx) +
+                                "," + std::to_string(idx) + ")");
+    }
+  };
 
   auto isPipeAlgoForCluster = [&](int c) -> bool {
     int r0 = clusterMembers[c][0];
@@ -1057,6 +1107,9 @@ void simulatePlansAndVerify(const SimConfig &cfg,
 
   auto postClusterHeteroSends = [&](int c, int stepIdx, size_t idx,
                                     StreamAccessLog &log) {
+    // Mirrors flagcxC2cHeteroFunc::run(): opens a hetero group, queues P2P
+    // sends, and flushes them onto the wire ONLY when group depth reaches 0.
+    heteroGroupStart(c);
     for (int r : clusterMembers[c]) {
       if (stepIdx >= static_cast<int>(ranks[r].plan.heteroSteps.size()) ||
           idx >= ranks[r].plan.heteroSteps[stepIdx].size()) {
@@ -1073,14 +1126,21 @@ void simulatePlansAndVerify(const SimConfig &cfg,
           WireMsg msg;
           msg.data.assign(sb.begin() + op.offset,
                           sb.begin() + op.offset + op.count);
-          wire[{op.rank, op.peerRank}].push_back(std::move(msg));
+          cursors[c].pendingHeteroSends.push_back(
+              {op.rank, op.peerRank, std::move(msg)});
         }
       }
     }
+    heteroGroupEnd(c, stepIdx, idx);
   };
 
   auto canCompleteClusterHeteroRecvs = [&](int c, int stepIdx,
                                            size_t idx) -> bool {
+    // Deferred launch (flagcx/core/group.cc): P2P ops cannot complete while an
+    // enclosing hetero group is still open.
+    if (cursors[c].heteroGroupDepth != 0) {
+      return false;
+    }
     std::map<std::pair<int, int>, size_t> needed;
     for (int r : clusterMembers[c]) {
       if (stepIdx >= static_cast<int>(ranks[r].plan.heteroSteps.size()) ||
@@ -1105,6 +1165,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
   auto finishClusterHeteroRecvsAndInter = [&](int c, int stepIdx, size_t idx,
                                               StreamAccessLog &log,
                                               bool runPostRefresh) {
+    ASSERT_EQ(cursors[c].heteroGroupDepth, 0)
+        << cfg.label << " hetero group still open before consuming transfers";
     for (int r : clusterMembers[c]) {
       if (stepIdx >= static_cast<int>(ranks[r].plan.heteroSteps.size()) ||
           idx >= ranks[r].plan.heteroSteps[stepIdx].size()) {
@@ -1143,6 +1205,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       }
     }
     if (anyPresent) {
+      clusterTrace[c].push_back("hetStreamSync(" + std::to_string(stepIdx) +
+                                "," + std::to_string(idx) + ")");
       if (homoType == 1) {
         const auto &irMembers = cfg.interRanks[c];
         std::vector<ParsedHomoOp> ops;
@@ -1161,12 +1225,16 @@ void simulatePlansAndVerify(const SimConfig &cfg,
         runHomoOpGroup(members, ops, log,
                        "homoInter[" + std::to_string(stepIdx) + "]");
       }
+      clusterTrace[c].push_back("homoInter(" + std::to_string(stepIdx) + "," +
+                                std::to_string(idx) + ")");
       if (runPostRefresh) {
         for (int r : members) {
           if (ranks[r].plan.homoInterSteps[stepIdx].size() > idx) {
             runRefresh(r, log);
           }
         }
+        clusterTrace[c].push_back("refresh(" + std::to_string(stepIdx) + "," +
+                                  std::to_string(idx) + ")");
       }
     }
   };
@@ -1216,8 +1284,7 @@ void simulatePlansAndVerify(const SimConfig &cfg,
                                      : (totalCount / nranks);
               rf.start =
                   static_cast<size_t>(ranks[r].clusterOffset) * rankCount;
-              size_t localLen =
-                  static_cast<size_t>(cfg.sizes[c]) * rankCount;
+              size_t localLen = static_cast<size_t>(cfg.sizes[c]) * rankCount;
               if ((rf.offset == 0 && rf.count == 0) ||
                   rf.start + rf.totalCount > totalCount) {
                 rf.totalCount = localLen;
@@ -1253,10 +1320,9 @@ void simulatePlansAndVerify(const SimConfig &cfg,
         }
         size_t maxH = clusterMaxHeteroAt(c, cur.s);
         if (cur.idx >= maxH) {
-          assertNoStreamHazard(
-              cur.pipeUserLog, cur.pipeHetLog,
-              cfg.label + " cluster=" + std::to_string(c) + " pipePre step " +
-                  std::to_string(cur.s));
+          assertNoStreamHazard(cur.pipeUserLog, cur.pipeHetLog,
+                               cfg.label + " cluster=" + std::to_string(c) +
+                                   " pipePre step " + std::to_string(cur.s));
           cur.s++;
           cur.pipePreUserRan = false;
           cur.idx = 0;
@@ -1312,9 +1378,8 @@ void simulatePlansAndVerify(const SimConfig &cfg,
         if (canCompleteClusterHeteroRecvs(c, step, cur.idx)) {
           finishClusterHeteroRecvsAndInter(
               c, step, cur.idx, log,
-              /*runPostRefresh=*/(isPipe &&
-                                  (p0.nPipePreSteps > 0 ||
-                                   p0.nPipePostSteps > 0)));
+              /*runPostRefresh=*/
+              (isPipe && (p0.nPipePreSteps > 0 || p0.nPipePostSteps > 0)));
           cur.idx++;
           cur.sendsPosted = false;
           progressed = true;
@@ -1340,10 +1405,9 @@ void simulatePlansAndVerify(const SimConfig &cfg,
         const int step = p0.nPipePreSteps + p0.nSeqInterSteps + cur.s;
         size_t maxH = clusterMaxHeteroAt(c, step);
         if (cur.idx >= maxH) {
-          assertNoStreamHazard(
-              cur.pipeUserLog, cur.pipeHetLog,
-              cfg.label + " cluster=" + std::to_string(c) + " pipePost step " +
-                  std::to_string(cur.s));
+          assertNoStreamHazard(cur.pipeUserLog, cur.pipeHetLog,
+                               cfg.label + " cluster=" + std::to_string(c) +
+                                   " pipePost step " + std::to_string(cur.s));
           cur.s++;
           cur.pipePostUserRan = false;
           cur.idx = 0;
@@ -1420,9 +1484,9 @@ void simulatePlansAndVerify(const SimConfig &cfg,
     std::vector<int64_t> full(totalCount, 0);
     for (size_t k = 0; k < totalCount; ++k) {
       for (int r = 0; r < nranks; ++r) {
-        full[k] = (r == 0) ? ranks[r].sendBuf[k]
-                           : reduceCombine(full[k], ranks[r].sendBuf[k],
-                                           cfg.redOp);
+        full[k] = (r == 0)
+                      ? ranks[r].sendBuf[k]
+                      : reduceCombine(full[k], ranks[r].sendBuf[k], cfg.redOp);
       }
     }
     for (int r = 0; r < nranks; ++r) {
@@ -1484,11 +1548,12 @@ void simulatePlansAndVerify(const SimConfig &cfg,
       outResult->plans[r] = ranks[r].plan;
       outResult->recvBufs[r] = ranks[r].recvBuf;
     }
+    outResult->clusterTrace = std::move(clusterTrace);
   }
 }
 
 SimResult planAndSimulate(const SimConfig &cfg) {
-  ScopedC2cEnv envGuard(cfg.algoEnv);
+  ScopedC2cEnv envGuard(cfg.algoEnv, cfg.granularityEnv);
   int nranks = 0;
   for (int s : cfg.sizes) {
     nranks += s;
@@ -1521,6 +1586,11 @@ public:
     size_t byteLen = 0;
     bool inBounds = false;
   };
+  struct ExecTraceEvent {
+    std::string kind;
+    int groupDepth = 0;
+    bool isHetStream = false;
+  };
 
   ScopedDirectExecuteMock() {
     active_ = this;
@@ -1550,15 +1620,18 @@ public:
       return flagcxSuccess;
     };
     device_.deviceMemset = [](void *ptr, int value, size_t size,
-                              flagcxMemType_t, flagcxStream_t) {
+                              flagcxMemType_t, flagcxStream_t stream) {
       if (size == 0) {
         return flagcxSuccess;
       }
+      active_->trace_.push_back(
+          {"deviceMemset", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
       const auto *target = static_cast<const unsigned char *>(ptr);
       bool found = false;
       for (const auto &kv : active_->allocations_) {
         const auto *base = static_cast<const unsigned char *>(kv.first);
-        if (target >= base && target <= base + kv.second) {
+        if (target >= base && target < base + kv.second) {
           size_t off = static_cast<size_t>(target - base);
           bool ok = (off <= kv.second && size <= kv.second - off);
           active_->memsets_.push_back({kv.first, off, size, ok});
@@ -1576,34 +1649,74 @@ public:
       return found ? flagcxSuccess : flagcxInvalidArgument;
     };
     device_.deviceMemcpy = [](void *dst, void *src, size_t size,
-                              flagcxMemcpyType_t, flagcxStream_t, void *) {
-      if (size > 0) {
-        std::memcpy(dst, src, size);
+                              flagcxMemcpyType_t, flagcxStream_t stream,
+                              void *) {
+      if (size == 0) {
+        return flagcxSuccess;
       }
+      active_->trace_.push_back(
+          {"deviceMemcpy", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
+      const auto *target = static_cast<const unsigned char *>(dst);
+      bool found = false;
+      for (const auto &kv : active_->allocations_) {
+        const auto *base = static_cast<const unsigned char *>(kv.first);
+        if (target >= base && target < base + kv.second) {
+          size_t off = static_cast<size_t>(target - base);
+          bool ok = (off <= kv.second && size <= kv.second - off);
+          EXPECT_TRUE(ok) << "OOB deviceMemcpy dst: offset=" << off
+                          << " size=" << size << " cap=" << kv.second;
+          if (!ok) {
+            return flagcxInvalidArgument;
+          }
+          found = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(found) << "deviceMemcpy dst on unregistered pointer";
+      if (!found) {
+        return flagcxInvalidArgument;
+      }
+      std::memcpy(dst, src, size);
       return flagcxSuccess;
     };
     device_.streamCreate = [](flagcxStream_t *stream) {
       *stream = reinterpret_cast<flagcxStream_t>(0x2000);
       return flagcxSuccess;
     };
-    device_.streamSynchronize = [](flagcxStream_t) { return flagcxSuccess; };
+    device_.streamSynchronize = [](flagcxStream_t stream) {
+      active_->trace_.push_back(
+          {"streamSynchronize", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
+      return flagcxSuccess;
+    };
     device_.streamDestroy = [](flagcxStream_t) { return flagcxSuccess; };
 
     ccl_.groupStart = []() { return flagcxSuccess; };
     ccl_.groupEnd = []() { return flagcxSuccess; };
     ccl_.reduce = [](const void *sb, void *rb, size_t count,
-                     flagcxDataType_t dtype, flagcxRedOp_t, int,
-                     flagcxInnerComm_t, flagcxStream_t) {
+                     flagcxDataType_t dtype, flagcxRedOp_t, int root,
+                     flagcxInnerComm_t, flagcxStream_t stream) {
       ++active_->reduceCalls_;
-      if (active_->copyOnLocalCollective_ && count > 0 && sb != rb) {
+      active_->trace_.push_back(
+          {"ccl.reduce", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
+      if (active_->copyOnLocalCollective_ && count > 0 && sb != rb &&
+          rb != nullptr) {
         std::memcpy(rb, sb, count * getFlagcxDataTypeSize(dtype));
+      }
+      if (active_->expectNonNullRootRecv_ && root == active_->myHomoRank_) {
+        EXPECT_NE(rb, nullptr) << "Reduce wrote through NULL root recvbuff";
       }
       return flagcxSuccess;
     };
     ccl_.allReduce = [](const void *sb, void *rb, size_t count,
                         flagcxDataType_t dtype, flagcxRedOp_t,
-                        flagcxInnerComm_t, flagcxStream_t) {
+                        flagcxInnerComm_t, flagcxStream_t stream) {
       ++active_->allReduceCalls_;
+      active_->trace_.push_back(
+          {"ccl.allReduce", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
       if (active_->copyOnLocalCollective_ && count > 0 && sb != rb) {
         std::memcpy(rb, sb, count * getFlagcxDataTypeSize(dtype));
       }
@@ -1611,16 +1724,22 @@ public:
     };
     ccl_.reduceScatter = [](const void *sb, void *rb, size_t count,
                             flagcxDataType_t dtype, flagcxRedOp_t,
-                            flagcxInnerComm_t, flagcxStream_t) {
+                            flagcxInnerComm_t, flagcxStream_t stream) {
       ++active_->reduceScatterCalls_;
+      active_->trace_.push_back(
+          {"ccl.reduceScatter", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
       if (active_->copyOnLocalCollective_ && count > 0 && sb != rb) {
         std::memcpy(rb, sb, count * getFlagcxDataTypeSize(dtype));
       }
       return flagcxSuccess;
     };
     ccl_.broadcast = [](const void *, void *, size_t, flagcxDataType_t, int,
-                        flagcxInnerComm_t, flagcxStream_t) {
+                        flagcxInnerComm_t, flagcxStream_t stream) {
       ++active_->broadcastCalls_;
+      active_->trace_.push_back(
+          {"ccl.broadcast", flagcxGetGroupDepth(),
+           stream == reinterpret_cast<flagcxStream_t>(0x2000)});
       return flagcxSuccess;
     };
 
@@ -1635,9 +1754,18 @@ public:
   }
 
   void registerBuffer(void *ptr, size_t bytes) { allocations_[ptr] = bytes; }
-  void setCopyOnLocalCollective(bool enable) { copyOnLocalCollective_ = enable; }
+  void unregisterBuffer(const void *ptr) { allocations_.erase(ptr); }
+  void setCopyOnLocalCollective(bool enable) {
+    copyOnLocalCollective_ = enable;
+  }
+  void setNonNullRootRecvCheck(int myHomoRank, bool expectNonNullRoot) {
+    myHomoRank_ = myHomoRank;
+    expectNonNullRootRecv_ = expectNonNullRoot;
+  }
   const std::vector<MemsetRecord> &memsets() const { return memsets_; }
+  const std::vector<ExecTraceEvent> &trace() const { return trace_; }
   void clearMemsets() { memsets_.clear(); }
+  void clearTrace() { trace_.clear(); }
   int reduceCalls() const { return reduceCalls_; }
   int allReduceCalls() const { return allReduceCalls_; }
   int reduceScatterCalls() const { return reduceScatterCalls_; }
@@ -1650,7 +1778,10 @@ private:
   flagcxCCLAdaptor *savedCcl_ = nullptr;
   std::map<const void *, size_t> allocations_;
   std::vector<MemsetRecord> memsets_;
+  std::vector<ExecTraceEvent> trace_;
   bool copyOnLocalCollective_ = false;
+  int myHomoRank_ = -1;
+  bool expectNonNullRootRecv_ = false;
   int reduceCalls_ = 0;
   int allReduceCalls_ = 0;
   int reduceScatterCalls_ = 0;
@@ -1814,7 +1945,8 @@ TEST(C2cPlanner, PipelinedMultiNicAllGatherBothEachNicAndGeneralMultiNic) {
 
 // Regression for Finding 3: non-divisible counts (e.g. 4 and 9 across 8 ranks)
 // must never drop payload elements, while divisible hetero-NIC counts (8 across
-// 8 ranks with 3+2 NICs => minCount == 0) still run pipelined with exact output.
+// 8 ranks with 3+2 NICs => minCount == 0) still run pipelined with exact
+// output.
 TEST(C2cPlanner, AllReduceArbitraryCountsAndHeteroNicFullCoverageAndValues) {
   // 8 ranks with eachNicPerRank_ == 1 and general multi-NIC under
   // RING_PIPELINED for counts 1, 3, 4, 9, 10 (all non-divisible by 8).
@@ -1830,23 +1962,60 @@ TEST(C2cPlanner, AllReduceArbitraryCountsAndHeteroNicFullCoverageAndValues) {
   };
 
   for (const auto &t : topos) {
-    for (size_t count : {1u, 3u, 4u, 9u, 10u}) {
-      SimConfig cfg;
-      cfg.sizes = t.sizes;
-      cfg.interRanks = t.interRanks;
-      cfg.sendCount = count;
-      cfg.recvCount = count;
-      cfg.rootRank = -1;
-      cfg.commOp = flagcxCommOpAllReduce;
-      cfg.redOp = flagcxSum;
-      cfg.algoEnv = "RING_PIPELINED";
-      cfg.label = std::string("ar_arb_") + t.name + "_" + std::to_string(count);
-      planAndSimulate(cfg);
+    for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+      for (size_t count : {1u, 3u, 4u, 9u, 10u}) {
+        SimConfig cfg;
+        cfg.sizes = t.sizes;
+        cfg.interRanks = t.interRanks;
+        cfg.sendCount = count;
+        cfg.recvCount = count;
+        cfg.rootRank = -1;
+        cfg.commOp = flagcxCommOpAllReduce;
+        cfg.redOp = redOp;
+        cfg.algoEnv = "RING_PIPELINED";
+        cfg.label = std::string("ar_arb_") + t.name + "_op" +
+                    std::to_string(static_cast<int>(redOp)) + "_" +
+                    std::to_string(count);
+        planAndSimulate(cfg);
+      }
     }
   }
 
-  // Non-divisible Reduce with eachNicPerRank_ == 1 (count = 9 across 4 NICs).
-  {
+  // Regression for zero-filled output + constant 1 (Min) and -1 (Max) on
+  // 8-rank count-9 eachNicPerRank_ AllReduce: untouched reduction slots MUST
+  // be initialized to the operation identity so Min returns 1 (not 0) and Max
+  // returns -1 (not 0).
+  for (auto [redOp, inputVal, tag] :
+       std::vector<std::tuple<flagcxRedOp_t, int64_t, const char *>>{
+           {flagcxMin, 1LL, "ar_count9_min_ones"},
+           {flagcxMax, -1LL, "ar_count9_max_negones"},
+       }) {
+    for (bool inPlace : {false, true}) {
+      SimConfig cfg;
+      cfg.sizes = {4, 4};
+      cfg.interRanks = {{0, 1, 2, 3}, {4, 5, 6, 7}};
+      cfg.sendCount = 9;
+      cfg.recvCount = 9;
+      cfg.rootRank = -1;
+      cfg.commOp = flagcxCommOpAllReduce;
+      cfg.redOp = redOp;
+      cfg.algoEnv = "RING_PIPELINED";
+      cfg.inPlace = inPlace;
+      cfg.useCustomInput = true;
+      cfg.customInputVal = inputVal;
+      cfg.zeroInitRecv = true;
+      cfg.label = std::string(tag) + (inPlace ? "_inplace" : "");
+      SimResult res = planAndSimulate(cfg);
+      for (int r = 0; r < 8; ++r) {
+        EXPECT_EQ(res.recvBufs[r], std::vector<int64_t>(9, inputVal))
+            << cfg.label << " rank=" << r;
+      }
+    }
+  }
+
+  // Non-divisible Reduce with eachNicPerRank_ == 1 (count = 9 across 4 NICs)
+  // with NULL recvbuff on every non-root rank across Sum, Min, and Max.
+  for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
     SimConfig cfg;
     cfg.sizes = {4, 4};
     cfg.interRanks = {{0, 1, 2, 3}, {4, 5, 6, 7}};
@@ -1854,9 +2023,10 @@ TEST(C2cPlanner, AllReduceArbitraryCountsAndHeteroNicFullCoverageAndValues) {
     cfg.recvCount = 9;
     cfg.rootRank = 5;
     cfg.commOp = flagcxCommOpReduce;
-    cfg.redOp = flagcxSum;
+    cfg.redOp = redOp;
     cfg.algoEnv = nullptr;
-    cfg.label = "reduce_eachnic_9";
+    cfg.nullNonRootRecv = true;
+    cfg.label = "reduce_eachnic_9_op" + std::to_string(static_cast<int>(redOp));
     planAndSimulate(cfg);
   }
 
@@ -2106,15 +2276,14 @@ TEST(C2cPlanner,
     size_t rfEnd = content.find("</RefreshFunc>");
     ASSERT_NE(rfBegin, std::string::npos);
     ASSERT_NE(rfEnd, std::string::npos);
-    std::string legacyRf =
-        "<RefreshFunc>\n"
-        "    <buffType>-1</buffType>\n"
-        "    <start>0</start>\n"
-        "    <offset>0</offset>\n"
-        "    <count>0</count>\n"
-        "    <totalCount>36</totalCount>\n"
-        "    <redOp>0</redOp>\n"
-        "  ";
+    std::string legacyRf = "<RefreshFunc>\n"
+                           "    <buffType>-1</buffType>\n"
+                           "    <start>0</start>\n"
+                           "    <offset>0</offset>\n"
+                           "    <count>0</count>\n"
+                           "    <totalCount>36</totalCount>\n"
+                           "    <redOp>0</redOp>\n"
+                           "  ";
     content.replace(rfBegin, rfEnd - rfBegin, legacyRf);
     // Replace nChunks with 36 so totalCount=36 chunks == 72 elements.
     size_t ncBegin = content.find("<nChunks>");
@@ -2122,8 +2291,8 @@ TEST(C2cPlanner,
     ASSERT_NE(ncBegin, std::string::npos);
     ASSERT_NE(ncEnd, std::string::npos);
     // Re-read actual nChunks so legacy totalCount equals full nChunks.
-    size_t actualChunks = parseTagSize(
-        content.substr(ncBegin, ncEnd - ncBegin + 10), "nChunks");
+    size_t actualChunks =
+        parseTagSize(content.substr(ncBegin, ncEnd - ncBegin + 10), "nChunks");
     size_t tcPos = content.find("<totalCount>36</totalCount>", rfBegin);
     ASSERT_NE(tcPos, std::string::npos);
     content.replace(tcPos, strlen("<totalCount>36</totalCount>"),
@@ -2346,26 +2515,32 @@ TEST(C2cPlanner, ImportXmlRejectsIncompatibleChunkCountsAndValidatesZeroCount) {
       {"neg_step",
        "<FlagcxC2cPlanner>\n  <nChunks>4</nChunks>\n"
        "  <nSeqPreSteps>-1</nSeqPreSteps>\n  <nPipePreSteps>0</nPipePreSteps>\n"
-       "  <nSeqInterSteps>1</nSeqInterSteps>\n  <nPipePostSteps>0</nPipePostSteps>\n"
+       "  <nSeqInterSteps>1</nSeqInterSteps>\n  "
+       "<nPipePostSteps>0</nPipePostSteps>\n"
        "  <nSeqPostSteps>1</nSeqPostSteps>\n"
        "  <RefreshFunc>\n    <buffType>1</buffType>\n    <start>0</start>\n"
-       "    <offset>0</offset>\n    <count>4</count>\n    <totalCount>4</totalCount>\n"
+       "    <offset>0</offset>\n    <count>4</count>\n    "
+       "<totalCount>4</totalCount>\n"
        "    <redOp>0</redOp>\n  </RefreshFunc>\n</FlagcxC2cPlanner>\n"},
       {"oob_refresh",
        "<FlagcxC2cPlanner>\n  <nChunks>4</nChunks>\n"
        "  <nSeqPreSteps>1</nSeqPreSteps>\n  <nPipePreSteps>0</nPipePreSteps>\n"
-       "  <nSeqInterSteps>1</nSeqInterSteps>\n  <nPipePostSteps>0</nPipePostSteps>\n"
+       "  <nSeqInterSteps>1</nSeqInterSteps>\n  "
+       "<nPipePostSteps>0</nPipePostSteps>\n"
        "  <nSeqPostSteps>1</nSeqPostSteps>\n"
        "  <RefreshFunc>\n    <buffType>1</buffType>\n    <start>2</start>\n"
-       "    <offset>0</offset>\n    <count>0</count>\n    <totalCount>4</totalCount>\n"
+       "    <offset>0</offset>\n    <count>0</count>\n    "
+       "<totalCount>4</totalCount>\n"
        "    <redOp>0</redOp>\n  </RefreshFunc>\n</FlagcxC2cPlanner>\n"},
       {"step_mismatch",
        "<FlagcxC2cPlanner>\n  <nChunks>4</nChunks>\n"
        "  <nSeqPreSteps>2</nSeqPreSteps>\n  <nPipePreSteps>0</nPipePreSteps>\n"
-       "  <nSeqInterSteps>1</nSeqInterSteps>\n  <nPipePostSteps>0</nPipePostSteps>\n"
+       "  <nSeqInterSteps>1</nSeqInterSteps>\n  "
+       "<nPipePostSteps>0</nPipePostSteps>\n"
        "  <nSeqPostSteps>1</nSeqPostSteps>\n"
        "  <RefreshFunc>\n    <buffType>1</buffType>\n    <start>0</start>\n"
-       "    <offset>0</offset>\n    <count>4</count>\n    <totalCount>4</totalCount>\n"
+       "    <offset>0</offset>\n    <count>4</count>\n    "
+       "<totalCount>4</totalCount>\n"
        "    <redOp>0</redOp>\n  </RefreshFunc>\n"
        "  <PreHomoFuncSteps>\n    <Step/>\n  </PreHomoFuncSteps>\n"
        "  <HeteroFuncSteps>\n    <Step/>\n  </HeteroFuncSteps>\n"
@@ -2419,8 +2594,7 @@ TEST(C2cPlanner, SingleClusterReductionsPreserveInputAndProduceExactOutputs) {
           cfg.interRanks = t.interRanks;
           cfg.sendCount = 4 * n;
           cfg.recvCount = (op == flagcxCommOpReduceScatter) ? 4u : (4 * n);
-          cfg.rootRank =
-              (op == flagcxCommOpReduce) ? (n > 2 ? 2 : 0) : -1;
+          cfg.rootRank = (op == flagcxCommOpReduce) ? (n > 2 ? 2 : 0) : -1;
           cfg.commOp = op;
           cfg.redOp = redOp;
           cfg.algoEnv = algo;
@@ -2464,9 +2638,9 @@ TEST(C2cPlanner, SingleClusterReductionsPreserveInputAndProduceExactOutputs) {
     // 3. Non-reduction 1-cluster ops remain safe.
     ScopedC2cEnv envGuard(algo);
     TestComm tc(0, {1}, {{0}});
-    for (auto op : {flagcxCommOpAllGather, flagcxCommOpBroadcast,
-                    flagcxCommOpScatter, flagcxCommOpGather,
-                    flagcxCommOpAlltoAll}) {
+    for (auto op :
+         {flagcxCommOpAllGather, flagcxCommOpBroadcast, flagcxCommOpScatter,
+          flagcxCommOpGather, flagcxCommOpAlltoAll}) {
       int root = (op == flagcxCommOpBroadcast || op == flagcxCommOpScatter ||
                   op == flagcxCommOpGather)
                      ? 0
@@ -2474,6 +2648,575 @@ TEST(C2cPlanner, SingleClusterReductionsPreserveInputAndProduceExactOutputs) {
       flagcxC2cPlanner planner(4, 4, root, tc.get(), op, flagcxRedNoOp);
       EXPECT_EQ(planner.findStrategy(), flagcxSuccess)
           << "Failed for op=" << op << " algo=" << (algo ? algo : "SEQ");
+    }
+  }
+}
+
+// Regression: Unequal cluster sizes ({2, 3} with inter-ranks {{0, 1}, {2, 3,
+// 4}} and {2, 3, 4} with {{0, 1}, {2, 3, 4}, {5, 6, 7, 8}}) force single-NIC
+// AllGather. Only clusterInterRankList_[clusterId_][0] may post hetero P2P
+// ops so every send/recv pairs cleanly in both sequential and pipelined modes.
+TEST(C2cPlanner, UnequalClusterSingleNicAllGatherPairingAndValues) {
+  struct Topo {
+    std::vector<int> sizes;
+    std::vector<std::vector<int>> interRanks;
+    const char *name;
+  };
+  const std::vector<Topo> topos = {
+      {{2, 3}, {{0, 1}, {2, 3, 4}}, "unequal_2_3"},
+      {{2, 3, 4}, {{0, 1}, {2, 3, 4}, {5, 6, 7, 8}}, "unequal_2_3_4"},
+  };
+  for (const auto &t : topos) {
+    int nranks = 0;
+    for (int s : t.sizes) {
+      nranks += s;
+    }
+    std::set<int> reps;
+    for (const auto &ir : t.interRanks) {
+      reps.insert(ir[0]);
+    }
+    std::vector<int> allRanks;
+    for (int r = 0; r < nranks; ++r) {
+      allRanks.push_back(r);
+    }
+    for (const char *algo :
+         {static_cast<const char *>(nullptr), "RING_PIPELINED"}) {
+      for (const char *gran : {"COARSE", "FINE"}) {
+        SimConfig cfg;
+        cfg.sizes = t.sizes;
+        cfg.interRanks = t.interRanks;
+        cfg.sendCount = 4;
+        cfg.recvCount = static_cast<size_t>(nranks) * 4u;
+        cfg.rootRank = -1;
+        cfg.commOp = flagcxCommOpAllGather;
+        cfg.redOp = flagcxRedNoOp;
+        cfg.algoEnv = algo;
+        cfg.granularityEnv = gran;
+        cfg.label =
+            std::string(t.name) + "_" + (algo ? "pipe_" : "seq_") + gran;
+        SimResult res = planAndSimulate(cfg);
+        ASSERT_EQ(res.plans.size(), static_cast<size_t>(nranks));
+        // confirm non-representative inter-ranks (e.g. 1, 3, 4) emit 0 P2P ops.
+        verifyHeteroStepSymmetry(res.plans, allRanks,
+                                 res.plans[0].heteroSteps.size(), cfg.label);
+        for (int r = 0; r < nranks; ++r) {
+          size_t totalOps = 0;
+          for (const auto &step : res.plans[r].heteroSteps) {
+            for (const auto &hf : step) {
+              totalOps += hf.p2pOps.size();
+            }
+          }
+          if (reps.count(r) == 0) {
+            EXPECT_EQ(totalOps, 0u)
+                << cfg.label << " non-rep rank=" << r
+                << " must not post single-NIC AllGather P2P ops";
+          } else {
+            EXPECT_GT(totalOps, 0u)
+                << cfg.label << " rep rank=" << r
+                << " must post single-NIC AllGather P2P ops";
+          }
+        }
+      }
+    }
+  }
+}
+
+// Regression: flagcxReduce permits recvbuff == nullptr on every non-root rank
+// (flagcx.h). Multi-cluster Reduce (eachNicPerRank_, general multi-NIC, and
+// single-NIC) must stage intermediate results in scratch on non-root ranks,
+// use scratch for refresh and P2P, and direct only the final root-cluster
+// reduction to recvbuff on the global root.
+TEST(C2cPlanner, ReduceWithNullNonRootRecvBuffStagesInScratch) {
+  struct Topo {
+    std::vector<int> sizes;
+    std::vector<std::vector<int>> interRanks;
+    size_t count;
+    int rootRank;
+    const char *name;
+  };
+  const std::vector<Topo> topos = {
+      {{4, 4}, {{0, 1, 2, 3}, {4, 5, 6, 7}}, 9, 5, "eachnic_count9_r5"},
+      {{4, 4}, {{0, 1, 2, 3}, {4, 5, 6, 7}}, 8, 5, "eachnic_count8_r5"},
+      {{4, 4}, {{0, 1}, {4, 5}}, 9, 6, "genmnic_count9_r6"},
+      {{2, 2}, {{0}, {2}}, 5, 3, "singlenic_count5_r3"},
+      {{3, 3, 3}, {{0}, {3}, {6}}, 5, 8, "singlenic_3c_count5_r8"},
+      {{4}, {{0, 1, 2, 3}}, 9, 2, "singlecluster_count9_r2"},
+  };
+  for (const auto &t : topos) {
+    for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+      SimConfig cfg;
+      cfg.sizes = t.sizes;
+      cfg.interRanks = t.interRanks;
+      cfg.sendCount = t.count;
+      cfg.recvCount = t.count;
+      cfg.rootRank = t.rootRank;
+      cfg.commOp = flagcxCommOpReduce;
+      cfg.redOp = redOp;
+      cfg.algoEnv = nullptr;
+      cfg.nullNonRootRecv = true;
+      cfg.label = std::string("reduce_null_nonroot_") + t.name + "_op" +
+                  std::to_string(static_cast<int>(redOp));
+      SimResult res = planAndSimulate(cfg);
+      if (t.sizes.size() > 1) {
+        int nranks = 0;
+        for (int s : t.sizes) {
+          nranks += s;
+        }
+        ASSERT_EQ(res.plans.size(), static_cast<size_t>(nranks));
+        for (int r = 0; r < nranks; ++r) {
+          EXPECT_EQ(res.plans[r].refreshFunc.buffType, 2)
+              << cfg.label << " rank=" << r;
+          for (const auto &op : res.plans[r].preHomoSteps[0]) {
+            EXPECT_EQ(op.recvType, 2) << cfg.label << " rank=" << r;
+          }
+          if (!res.plans[r].homoInterSteps[0].empty() &&
+              res.plans[r].homoInterSteps[0][0].commOp ==
+                  static_cast<int>(flagcxCommOpReduce)) {
+            EXPECT_EQ(res.plans[r].homoInterSteps[0][0].sendType, 2)
+                << cfg.label << " rank=" << r;
+            EXPECT_EQ(res.plans[r].homoInterSteps[0][0].recvType, 1)
+                << cfg.label << " rank=" << r;
+          }
+        }
+      }
+    }
+  }
+
+  // Direct real execute() on non-root ranks with recvbuff == nullptr and on
+  // root rank (both out-of-place and in-place, including XML reuse with a
+  // different root inside the same rootClusterId_):
+  for (int nonRootRank : {2, 6}) {
+    ScopedC2cEnv envGuard(nullptr);
+    ScopedDirectExecuteMock mock;
+    TestComm tc(nonRootRank, {4, 4}, {{0, 1}, {4, 5}});
+    const int myHomoRank = nonRootRank % 4;
+    mock.setNonNullRootRecvCheck(myHomoRank, /*expectNonNullRoot=*/true);
+    std::vector<float> sendBuf(9, 3.0f);
+    mock.registerBuffer(sendBuf.data(), sendBuf.size() * sizeof(float));
+
+    for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+      flagcxC2cPlanner planner(9, 9, 5, tc.get(), flagcxCommOpReduce, redOp);
+      ASSERT_EQ(
+          planner.execute(sendBuf.data(), nullptr, flagcxFloat, 5, nullptr),
+          flagcxSuccess)
+          << "nonRootRank=" << nonRootRank << " redOp=" << redOp;
+    }
+  }
+  {
+    // Global root rank 7 (non-inter-rank in root cluster {4,5,6,7} with
+    // inter-ranks {4,5}): exercises root == myHomoRank writing directly to
+    // non-null recvbuff (both out-of-place and in-place), as well as reusing a
+    // planner built for rootRank=5 with runtime root=7 in the same cluster.
+    ScopedC2cEnv envGuard(nullptr);
+    ScopedDirectExecuteMock mock;
+    TestComm tc(7, {4, 4}, {{0, 1}, {4, 5}});
+    mock.setNonNullRootRecvCheck(/*myHomoRank=*/3, /*expectNonNullRoot=*/true);
+    std::vector<float> sendBuf(9, 3.0f);
+    std::vector<float> recvBuf(9, 0.0f);
+    mock.registerBuffer(sendBuf.data(), sendBuf.size() * sizeof(float));
+    mock.registerBuffer(recvBuf.data(), recvBuf.size() * sizeof(float));
+    for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+      flagcxC2cPlanner planner(9, 9, 5, tc.get(), flagcxCommOpReduce, redOp);
+      ASSERT_EQ(planner.execute(sendBuf.data(), recvBuf.data(), flagcxFloat, 7,
+                                nullptr),
+                flagcxSuccess);
+      ASSERT_EQ(planner.execute(sendBuf.data(), sendBuf.data(), flagcxFloat, 7,
+                                nullptr),
+                flagcxSuccess);
+    }
+  }
+}
+
+// Regression: flagcxC2cRefreshFunc::run must initialize unused prefix/suffix
+// slots with the exact mathematical identity for all datatypes under Sum, Min,
+// and Max (including large ranges > 4096 bytes exercising D2D doubling) while
+// leaving the owned [offset, offset + count) slice untouched.
+TEST(C2cPlanner, RefreshFuncInitializesExactIdentityForAllDataTypesAndRedOps) {
+  ScopedDirectExecuteMock mock;
+
+  auto checkPattern = [&](flagcxDataType_t dtype, flagcxRedOp_t redOp,
+                          const std::vector<unsigned char> &expectedElem,
+                          size_t totalElems, size_t keepOff, size_t keepCnt) {
+    const size_t elemSize = expectedElem.size();
+    ASSERT_EQ(getFlagcxDataTypeSize(dtype), elemSize);
+    std::vector<unsigned char> buf(totalElems * elemSize, 0x5A);
+    mock.registerBuffer(buf.data(), buf.size());
+
+    flagcxC2cRefreshFunc rf(1, 0, keepOff, keepCnt, totalElems, redOp);
+    const flagcxResult_t rc = rf.run(buf.data(), nullptr, dtype, nullptr);
+    mock.unregisterBuffer(buf.data());
+    ASSERT_EQ(rc, flagcxSuccess) << "dtype=" << dtype << " redOp=" << redOp;
+
+    for (size_t i = 0; i < totalElems; ++i) {
+      const bool kept = (i >= keepOff && i < keepOff + keepCnt);
+      for (size_t b = 0; b < elemSize; ++b) {
+        unsigned char want =
+            kept ? static_cast<unsigned char>(0x5A) : expectedElem[b];
+        ASSERT_EQ(buf[i * elemSize + b], want)
+            << "mismatch dtype=" << dtype << " redOp=" << redOp << " elem=" << i
+            << " byte=" << b;
+      }
+    }
+  };
+
+  auto toBytes = [](auto val) {
+    std::vector<unsigned char> out(sizeof(val));
+    std::memcpy(out.data(), &val, sizeof(val));
+    return out;
+  };
+
+  // Small slice (prefix + kept + suffix) across all 10 datatypes.
+  const size_t kSmallN = 9;
+  const size_t kKeepOff = 2;
+  const size_t kKeepCnt = 3;
+  checkPattern(flagcxInt8, flagcxSum, toBytes(int8_t{0}), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxInt8, flagcxMin,
+               toBytes(std::numeric_limits<int8_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxInt8, flagcxMax,
+               toBytes(std::numeric_limits<int8_t>::min()), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxUint8, flagcxMin,
+               toBytes(std::numeric_limits<uint8_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxUint8, flagcxMax, toBytes(uint8_t{0}), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxInt32, flagcxMin,
+               toBytes(std::numeric_limits<int32_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxInt32, flagcxMax,
+               toBytes(std::numeric_limits<int32_t>::min()), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxUint32, flagcxMin,
+               toBytes(std::numeric_limits<uint32_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxUint32, flagcxMax, toBytes(uint32_t{0}), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxInt64, flagcxMin,
+               toBytes(std::numeric_limits<int64_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxInt64, flagcxMax,
+               toBytes(std::numeric_limits<int64_t>::min()), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxUint64, flagcxMin,
+               toBytes(std::numeric_limits<uint64_t>::max()), kSmallN, kKeepOff,
+               kKeepCnt);
+  checkPattern(flagcxUint64, flagcxMax, toBytes(uint64_t{0}), kSmallN, kKeepOff,
+               kKeepCnt);
+
+  checkPattern(flagcxFloat16, flagcxMin, toBytes(uint16_t{0x7C00}), kSmallN,
+               kKeepOff, kKeepCnt);
+  checkPattern(flagcxFloat16, flagcxMax, toBytes(uint16_t{0xFC00}), kSmallN,
+               kKeepOff, kKeepCnt);
+
+  checkPattern(flagcxBfloat16, flagcxMin, toBytes(uint16_t{0x7F80}), kSmallN,
+               kKeepOff, kKeepCnt);
+  checkPattern(flagcxBfloat16, flagcxMax, toBytes(uint16_t{0xFF80}), kSmallN,
+               kKeepOff, kKeepCnt);
+
+  checkPattern(flagcxFloat32, flagcxMin,
+               toBytes(std::numeric_limits<float>::infinity()), kSmallN,
+               kKeepOff, kKeepCnt);
+  checkPattern(flagcxFloat32, flagcxMax,
+               toBytes(-std::numeric_limits<float>::infinity()), kSmallN,
+               kKeepOff, kKeepCnt);
+
+  checkPattern(flagcxFloat64, flagcxMin,
+               toBytes(std::numeric_limits<double>::infinity()), kSmallN,
+               kKeepOff, kKeepCnt);
+  checkPattern(flagcxFloat64, flagcxMax,
+               toBytes(-std::numeric_limits<double>::infinity()), kSmallN,
+               kKeepOff, kKeepCnt);
+
+  // Large range (> 4096 bytes) exercising D2D doubling for multi-byte identity.
+  checkPattern(flagcxFloat32, flagcxMin,
+               toBytes(std::numeric_limits<float>::infinity()), 3000, 1200,
+               250);
+  checkPattern(flagcxInt64, flagcxMax,
+               toBytes(std::numeric_limits<int64_t>::min()), 1600, 700, 100);
+}
+
+// Regression: FLAGCX_C2C_SEARCH_GRANULARITY=FINE with mixed NIC counts
+// ({2, 2}, inter-ranks {{0}, {2, 3}}, AllReduce count 5) forces single-NIC
+// while inter-rank LCM is 2. Local preHomo reduction MUST cover all 5 elements
+// rather than only bufferList.front() ([0, 2)).
+TEST(C2cPlanner, FineGranularityMixedNicCountsReducesFullRangeAndValues) {
+  // Exact reviewer repro: {2, 2}, {{0}, {2, 3}}, count 5, FINE granularity.
+  for (const char *algo :
+       {static_cast<const char *>(nullptr), "RING_PIPELINED"}) {
+    for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+      for (bool inPlace : {false, true}) {
+        SimConfig cfg;
+        cfg.sizes = {2, 2};
+        cfg.interRanks = {{0}, {2, 3}};
+        cfg.sendCount = 5;
+        cfg.recvCount = 5;
+        cfg.rootRank = -1;
+        cfg.commOp = flagcxCommOpAllReduce;
+        cfg.redOp = redOp;
+        cfg.algoEnv = algo;
+        cfg.granularityEnv = "FINE";
+        cfg.inPlace = inPlace;
+        cfg.label =
+            std::string("fine_mixed_nic_ar5_") + (algo ? "pipe_" : "seq_") +
+            std::to_string(static_cast<int>(redOp)) + (inPlace ? "_ip" : "");
+        SimResult res = planAndSimulate(cfg);
+        ASSERT_EQ(res.plans.size(), 4u);
+
+        // Verify local preHomo Reduce covers the full [0, 5) range on all
+        // ranks in both clusters.
+        for (int r = 0; r < 4; ++r) {
+          ASSERT_EQ(res.plans[r].preHomoSteps[0].size(), 1u) << "rank=" << r;
+          EXPECT_EQ(res.plans[r].preHomoSteps[0][0].commOp,
+                    static_cast<int>(flagcxCommOpReduce));
+          EXPECT_EQ(res.plans[r].preHomoSteps[0][0].sendOffset, 0u);
+          EXPECT_EQ(res.plans[r].preHomoSteps[0][0].recvOffset, 0u);
+          EXPECT_EQ(res.plans[r].preHomoSteps[0][0].count, 5u);
+        }
+      }
+    }
+  }
+
+  // Mixed NIC FINE Reduce (with NULL non-root recvbuff), ReduceScatter, and
+  // 3-cluster mixed NIC AllReduce.
+  {
+    SimConfig cfg;
+    cfg.sizes = {2, 2};
+    cfg.interRanks = {{0}, {2, 3}};
+    cfg.sendCount = 5;
+    cfg.recvCount = 5;
+    cfg.rootRank = 3;
+    cfg.commOp = flagcxCommOpReduce;
+    cfg.redOp = flagcxSum;
+    cfg.granularityEnv = "FINE";
+    cfg.nullNonRootRecv = true;
+    cfg.label = "fine_mixed_nic_reduce5";
+    planAndSimulate(cfg);
+  }
+  {
+    SimConfig cfg;
+    cfg.sizes = {2, 2};
+    cfg.interRanks = {{0}, {2, 3}};
+    cfg.sendCount = 8;
+    cfg.recvCount = 2;
+    cfg.rootRank = -1;
+    cfg.commOp = flagcxCommOpReduceScatter;
+    cfg.redOp = flagcxMax;
+    cfg.granularityEnv = "FINE";
+    cfg.label = "fine_mixed_nic_rs8_max";
+    planAndSimulate(cfg);
+  }
+  {
+    SimConfig cfg;
+    cfg.sizes = {3, 3, 3};
+    cfg.interRanks = {{0}, {3, 4}, {6}};
+    cfg.sendCount = 5;
+    cfg.recvCount = 5;
+    cfg.rootRank = -1;
+    cfg.commOp = flagcxCommOpAllReduce;
+    cfg.redOp = flagcxMin;
+    cfg.granularityEnv = "FINE";
+    cfg.label = "fine_mixed_nic_3c_ar5_min";
+    planAndSimulate(cfg);
+  }
+  {
+    SimConfig cfg;
+    cfg.sizes = {4, 4};
+    cfg.interRanks = {{0, 1, 2}, {4, 5}};
+    cfg.sendCount = 9;
+    cfg.recvCount = 9;
+    cfg.rootRank = -1;
+    cfg.commOp = flagcxCommOpAllReduce;
+    cfg.redOp = flagcxSum;
+    cfg.granularityEnv = "FINE";
+    cfg.label = "fine_multinic_ar9";
+    planAndSimulate(cfg);
+  }
+}
+
+// Regression: execute() must close each hetero P2P group BEFORE calling
+// streamSynchronize(hetStream), homoInterFunc, or refreshFunc_ in both
+// pipePre and pipePost (so deferred groupLaunch actually runs before consumers
+// synchronize or reduce), and the simulator's deferred-launch execution trace
+// must verify this exact ordering on 3-cluster eachNicPerRank_ collectives.
+TEST(C2cPlanner,
+     ExecutorClosesHeteroGroupBeforeConsumingTransfersAndTraceOrder) {
+  // 1. Direct real execute() execution-trace test: import a 3-cluster
+  //    pipelined schedule with nPipePreSteps=1 and nPipePostSteps=1 where both
+  //    pipePre[0] and pipePost[0] run heteroFunc -> streamSync(hetStream) ->
+  //    homoInterFunc (-> refreshFunc_ in pipePre). Every streamSynchronize,
+  //    homoInter collective, and refresh call MUST observe
+  //    flagcxGetGroupDepth() == 0 (never 1 from an outer hetero group).
+  {
+    std::ostringstream prefix;
+    prefix << "/tmp/flagcx_c2c_group_order_" << getpid();
+    std::string xmlPath = prefix.str() + "_0.xml";
+    ScopedFileRemover rmXml(xmlPath);
+
+    std::ofstream out(xmlPath, std::ios::trunc);
+    out << "<FlagcxC2cPlanner>\n"
+        << "  <nChunks>27</nChunks>\n"
+        << "  <nSeqPreSteps>1</nSeqPreSteps>\n"
+        << "  <nPipePreSteps>1</nPipePreSteps>\n"
+        << "  <nSeqInterSteps>1</nSeqInterSteps>\n"
+        << "  <nPipePostSteps>1</nPipePostSteps>\n"
+        << "  <nSeqPostSteps>1</nSeqPostSteps>\n"
+        << "  <RefreshFunc>\n"
+        << "    <buffType>1</buffType>\n"
+        << "    <start>0</start>\n"
+        << "    <offset>0</offset>\n"
+        << "    <count>3</count>\n"
+        << "    <totalCount>9</totalCount>\n"
+        << "    <redOp>0</redOp>\n"
+        << "  </RefreshFunc>\n"
+        << "  <PreHomoFuncSteps>\n"
+        << "    <Step>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "    </Step>\n"
+        << "  </PreHomoFuncSteps>\n"
+        << "  <HeteroFuncSteps>\n"
+        << "    <Step>\n"
+        << "      <HeteroFunc>\n"
+        << "      </HeteroFunc>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "      <HeteroFunc>\n"
+        << "      </HeteroFunc>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "      <HeteroFunc>\n"
+        << "      </HeteroFunc>\n"
+        << "    </Step>\n"
+        << "  </HeteroFuncSteps>\n"
+        << "  <HomoInterFuncSteps>\n"
+        << "    <Step>\n"
+        << "      <HomoFunc>\n"
+        << "        <rootRank>-1</rootRank>\n"
+        << "        <sendType>1</sendType>\n"
+        << "        <recvType>1</recvType>\n"
+        << "        <sendOffset>0</sendOffset>\n"
+        << "        <recvOffset>0</recvOffset>\n"
+        << "        <count>3</count>\n"
+        << "        <homoType>0</homoType>\n"
+        << "        <commOp>" << static_cast<int>(flagcxCommOpReduceScatter)
+        << "</commOp>\n"
+        << "      </HomoFunc>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "      <HomoFunc>\n"
+        << "        <rootRank>-1</rootRank>\n"
+        << "        <sendType>1</sendType>\n"
+        << "        <recvType>1</recvType>\n"
+        << "        <sendOffset>0</sendOffset>\n"
+        << "        <recvOffset>0</recvOffset>\n"
+        << "        <count>9</count>\n"
+        << "        <homoType>0</homoType>\n"
+        << "        <commOp>" << static_cast<int>(flagcxCommOpAllReduce)
+        << "</commOp>\n"
+        << "      </HomoFunc>\n"
+        << "    </Step>\n"
+        << "  </HomoInterFuncSteps>\n"
+        << "  <PostHomoFuncSteps>\n"
+        << "    <Step>\n"
+        << "    </Step>\n"
+        << "    <Step>\n"
+        << "    </Step>\n"
+        << "  </PostHomoFuncSteps>\n"
+        << "</FlagcxC2cPlanner>\n";
+    out.close();
+
+    ScopedC2cEnv envGuard("XML_INPUT");
+    ScopedEnvVar importPrefix("FLAGCX_C2C_ALGO_IMPORT_PREFIX",
+                              prefix.str().c_str());
+    ScopedDirectExecuteMock mock;
+    TestComm tc(0, {3, 3, 3}, {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}});
+    std::vector<float> sendBuf(27, 1.0f);
+    std::vector<float> recvBuf(27, 0.0f);
+    mock.registerBuffer(sendBuf.data(), sendBuf.size() * sizeof(float));
+    mock.registerBuffer(recvBuf.data(), recvBuf.size() * sizeof(float));
+
+    flagcxC2cPlanner planner(27, 27, -1, tc.get(), flagcxCommOpAllReduce,
+                             flagcxSum);
+    ASSERT_EQ(planner.execute(sendBuf.data(), recvBuf.data(), flagcxFloat, -1,
+                              nullptr),
+              flagcxSuccess);
+
+    // Every single device/CCL call executed on hetStream MUST observe
+    // groupDepth == 0 (proving heteroFunc's group already closed and launched).
+    std::vector<std::string> hetEvents;
+    for (const auto &ev : mock.trace()) {
+      EXPECT_EQ(ev.groupDepth, 0)
+          << "Event " << ev.kind << " ran while hetero group was still open "
+          << "(depth=" << ev.groupDepth << ")";
+      if (ev.isHetStream) {
+        hetEvents.push_back(ev.kind);
+      }
+    }
+    // Expected exact hetStream order:
+    //   pipePre[0]: streamSynchronize (post-hetero) -> ccl.reduceScatter ->
+    //               deviceMemset (refresh) -> streamSynchronize (end pipePre)
+    //   pipePost[0]: streamSynchronize (post-hetero) -> ccl.allReduce ->
+    //                streamSynchronize (end pipePost)
+    const std::vector<std::string> expectedHetEvents = {
+        "streamSynchronize", "ccl.reduceScatter", "deviceMemset",
+        "streamSynchronize", "streamSynchronize", "ccl.allReduce",
+        "streamSynchronize",
+    };
+    EXPECT_EQ(hetEvents, expectedHetEvents);
+  }
+
+  // 2. Multi-rank deferred-launch simulation trace for 3-cluster
+  //    eachNicPerRank_ pipelined AllReduce & ReduceScatter across Sum/Min/Max.
+  for (flagcxRedOp_t redOp : {flagcxSum, flagcxMin, flagcxMax}) {
+    for (auto op : {flagcxCommOpAllReduce, flagcxCommOpReduceScatter}) {
+      SimConfig cfg;
+      cfg.sizes = {3, 3, 3};
+      cfg.interRanks = {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}};
+      cfg.sendCount = 27;
+      cfg.recvCount = (op == flagcxCommOpReduceScatter) ? 3u : 27u;
+      cfg.rootRank = -1;
+      cfg.commOp = op;
+      cfg.redOp = redOp;
+      cfg.algoEnv = "RING_PIPELINED";
+      cfg.label = std::string("trace_3c_eachnic_") +
+                  std::to_string(static_cast<int>(op)) + "_" +
+                  std::to_string(static_cast<int>(redOp));
+      SimResult res = planAndSimulate(cfg);
+
+      ASSERT_EQ(res.clusterTrace.size(), 3u);
+      for (int c = 0; c < 3; ++c) {
+        const auto &tr = res.clusterTrace[c];
+        auto pos = [&](const std::string &ev) -> size_t {
+          auto it = std::find(tr.begin(), tr.end(), ev);
+          return it == tr.end() ? tr.size()
+                                : static_cast<size_t>(it - tr.begin());
+        };
+        // Step 0 (pipePre): heteroGroupLaunch MUST precede hetStreamSync,
+        // homoInter, and refresh; and all of step 0 MUST precede step 1.
+        size_t pLaunch0 = pos("heteroGroupLaunch(0,0)");
+        size_t pSync0 = pos("hetStreamSync(0,0)");
+        size_t pInter0 = pos("homoInter(0,0)");
+        size_t pRef0 = pos("refresh(0,0)");
+        size_t pLaunch1 = pos("heteroGroupLaunch(1,0)");
+        size_t pSync1 = pos("hetStreamSync(1,0)");
+        size_t pInter1 = pos("homoInter(1,0)");
+        EXPECT_LT(pLaunch0, pSync0) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pSync0, pInter0) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pInter0, pRef0) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pRef0, pLaunch1) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pLaunch1, pSync1) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pSync1, pInter1) << cfg.label << " cluster=" << c;
+        EXPECT_LT(pInter1, tr.size()) << cfg.label << " cluster=" << c;
+      }
     }
   }
 }
