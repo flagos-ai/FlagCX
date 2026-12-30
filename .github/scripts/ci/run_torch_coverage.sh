@@ -7,6 +7,7 @@ report_path=${FLAGCX_CI_COVERAGE_REPORT:-coverage-${FLAGCX_CI_PLATFORM:-cuda}-gp
 cd "$project_root"
 export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$PYTHONPATH}"
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
+export COVERAGE_FILE="${COVERAGE_FILE:-$project_root/.coverage}"
 
 # These CPU tests import Torch after unittest discovery. Autoloading the MUSA
 # profiler here reimports distutils through setuptools during Torch startup.
@@ -27,10 +28,14 @@ if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]
 fi
 
 status=0
+if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]; then
+  cd "$project_root/plugin/torch/tests"
+fi
 FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
   FLAGCX_CI_TEST_LABEL="Python Torch unit tests" \
-  bash .github/scripts/ci/run_with_timeout.sh \
+  bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
   "$python_bin" -m coverage run -m unittest "${tests[@]}" || status=$?
+cd "$project_root"
 
 # The focused coverage tests live outside unittest's default discovery tree.
 if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
