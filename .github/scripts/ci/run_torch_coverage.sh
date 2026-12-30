@@ -7,7 +7,7 @@ report_path=${FLAGCX_CI_COVERAGE_REPORT:-coverage-${FLAGCX_CI_PLATFORM:-cuda}-gp
 cd "$project_root"
 export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$PYTHONPATH}"
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
-export COVERAGE_FILE="${COVERAGE_FILE:-$project_root/.coverage}"
+export COVERAGE_FILE="${COVERAGE_FILE:-$project_root/.coverage.${FLAGCX_CI_PLATFORM:-local}}"
 
 # These CPU tests import Torch after unittest discovery. Autoloading the MUSA
 # profiler here reimports distutils through setuptools during Torch startup.
