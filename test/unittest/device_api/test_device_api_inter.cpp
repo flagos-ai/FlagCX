@@ -572,7 +572,8 @@ static int runDeviceApiTest(int argc, char *argv[],
     resources.check(devHandle->streamSynchronize(stream));
     bool k10aOk = hResultBuf[0] == 0 && hResultBuf[1] == 0 &&
                   hResultBuf[2] == uint64_t(totalProcs - 1) &&
-                  hResultBuf[3] == uint64_t(totalProcs - 1);
+                  hResultBuf[3] == uint64_t(totalProcs - 1) &&
+                  hResultBuf[4] == hResultBuf[3] && hResultBuf[5] == 0;
     printResult("K10a FollowShadow", k10aOk, proc);
     allPass &= k10aOk;
     MPI_Barrier(MPI_COMM_WORLD);

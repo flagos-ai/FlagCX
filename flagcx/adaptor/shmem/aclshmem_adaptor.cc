@@ -4,13 +4,15 @@
  * ACLSHMEM Adaptor — implementation of flagcxShmemAdaptor_t for cann-shmem
  * on Ascend (910B/910C).  Manages the aclshmem lifecycle, the symmetric
  * heap used by flagcxMemAlloc(..., flagcxMemSHMEM), and device comm state
- * (signals, counters, barrier tickets) that peers update with MTE puts.
+ * (symmetric signals and barrier tickets, local counters).
  ************************************************************************/
 
 #include "aclshmem_adaptor.h"
 #include "device_api/aclshmem_state_layout.h"
+#include "flagcx_ascend_counter.h"
 #include "shmem_adaptor.h"
 
+#include "device_api/shmem_init.h"
 #include "flagcx_kernel_internal.h"
 #include "global_comm.h"
 
@@ -26,8 +28,7 @@
 // ============================================================
 // Lifecycle: reference-counted init/finalize
 // ============================================================
-static int shmemInitRefCount = 0;
-static bool shmemInitialized = false;
+static flagcxShmemRuntime shmemRuntime{};
 
 static void aclshmemDefaultIpPort(char *out, size_t capacity) {
   const char *env = getenv("FLAGCX_ASCEND_SHMEM_IP_PORT");
@@ -57,15 +58,11 @@ static uint64_t aclshmemLocalHeapBytes() {
 }
 
 static flagcxResult_t aclshmemAdaptorInit(int rank, int nranks, void *handle) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
   (void)handle;
-  if (shmemInitialized) {
-    if (aclshmem_my_pe() != rank || aclshmem_n_pes() != nranks) {
-      WARN("aclshmem is already initialized for a different rank layout "
-           "(my_pe=%d n_pes=%d, requested %d/%d)",
-           aclshmem_my_pe(), aclshmem_n_pes(), rank, nranks);
-      return flagcxInternalError;
-    }
-    shmemInitRefCount++;
+  if (shmemRuntime.refs > 0) {
+    shmemRuntime.refs++;
     return flagcxSuccess;
   }
 
@@ -92,21 +89,13 @@ static flagcxResult_t aclshmemAdaptorInit(int rank, int nranks, void *handle) {
          ret, attr.ip_port, (unsigned long long)attr.local_mem_size);
     return flagcxSystemError;
   }
-  if (aclshmem_my_pe() != rank || aclshmem_n_pes() != nranks) {
-    WARN("aclshmem PE layout mismatch: my_pe=%d n_pes=%d expected %d/%d",
-         aclshmem_my_pe(), aclshmem_n_pes(), rank, nranks);
-    aclshmem_finalize();
-    return flagcxInternalError;
-  }
-  shmemInitialized = true;
-  shmemInitRefCount++;
+  shmemRuntime.refs++;
   return flagcxSuccess;
 }
 
 static flagcxResult_t aclshmemAdaptorFinalize() {
-  if (shmemInitRefCount > 0 && --shmemInitRefCount == 0) {
+  if (shmemRuntime.refs > 0 && --shmemRuntime.refs == 0) {
     aclshmem_finalize();
-    shmemInitialized = false;
   }
   return flagcxSuccess;
 }
@@ -115,7 +104,7 @@ static flagcxResult_t aclshmemAdaptorFinalize() {
 // Symmetric memory management
 // ============================================================
 static flagcxResult_t aclshmemAdaptorMalloc(void **ptr, size_t size) {
-  if (!shmemInitialized)
+  if (shmemRuntime.refs == 0 || shmemRuntime.failed)
     return flagcxInternalError;
   *ptr = aclshmem_malloc(size);
   if (*ptr == nullptr)
@@ -133,8 +122,6 @@ static flagcxResult_t aclshmemAdaptorFree(void *ptr) {
 // ============================================================
 // Device Comm Create
 // ============================================================
-static flagcxResult_t aclshmemAdaptorDevCommDestroy(flagcxShmemComm_t comm);
-
 static flagcxResult_t
 aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
                              const struct flagcxDevCommRequirements *reqs,
@@ -147,15 +134,19 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // Barrier channels: each count is the channel count of its kind
   // (barrierCount = World, intraBarrierCount = Intra, interBarrierCount =
   // Inter).  The device-side (kind, index) planes are sized from the largest
-  // request at creation and the device constructor traps beyond that capacity,
+  // request at creation and the device rejects indices beyond that capacity,
   // so the reservation is honored rather than silently over-allocated; the
   // unified IR's four indices are the floor (MC952 review P1).
   if (reqs->barrierCount < 0 || reqs->intraBarrierCount < 0 ||
       reqs->interBarrierCount < 0)
     return flagcxInvalidArgument;
 
-  auto *sc = new flagcxShmemCommInternal();
-  memset(sc, 0, sizeof(*sc));
+  flagcxShmemComm_t sc = nullptr;
+  auto status = flagcxShmemAllocHostState(comm, comm->rank, comm->nranks,
+                                          aclshmem_my_pe(), aclshmem_n_pes(),
+                                          flagcxInternalError, sc);
+  if (status != flagcxSuccess)
+    return status;
   sc->rank = comm->rank;
   sc->nRanks = comm->nranks;
   sc->intraRank = comm->localRank;
@@ -177,106 +168,151 @@ aclshmemAdaptorDevCommCreate(flagcxComm_t comm,
   // All state words are 32-bit: that is the only ordered read/write channel
   // measured on this soc (asc_dcci + __gm__ uint32), so no 64-bit word is
   // assumed anywhere below.
-  if (sc->signalCount > 0) {
-    size_t signalWords = (size_t)contextCount * (size_t)sc->signalCount *
-                         (size_t)FLAGCX_ACLSHMEM_SIGNAL_SLOTS;
-    size_t signalBytes = signalWords * sizeof(uint32_t);
-    sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
-    if (sc->signalBuffer == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->signalBuffer, signalBytes, 0, signalBytes) !=
-        ACL_SUCCESS)
-      goto fail;
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    if (sc->signalCount > 0) {
+      // One local owner writes the final line. Neither incoming tickets
+      // nor the next Signal may overlap it.
+      static_assert(
+          FLAGCX_ACLSHMEM_SIGNAL_SHADOW >= 2 * FLAGCX_ACLSHMEM_MAX_PES &&
+              FLAGCX_ACLSHMEM_SIGNAL_SHADOW % FLAGCX_ACLSHMEM_LINE_WORDS == 0 &&
+              FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE ==
+                  FLAGCX_ACLSHMEM_SIGNAL_SHADOW + 1 &&
+              FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE <
+                  FLAGCX_ACLSHMEM_SIGNAL_SLOTS &&
+              FLAGCX_ACLSHMEM_SIGNAL_SLOTS % FLAGCX_ACLSHMEM_LINE_WORDS == 0,
+          "Signal consumer state must own an aligned cache line");
+      if ((size_t)contextCount > SIZE_MAX / sizeof(uint32_t) /
+                                     FLAGCX_ACLSHMEM_SIGNAL_SLOTS /
+                                     sc->signalCount)
+        return flagcxInvalidArgument;
+      const size_t slots = (size_t)contextCount * sc->signalCount;
+      const size_t signalBytes =
+          slots * FLAGCX_ACLSHMEM_SIGNAL_SLOTS * sizeof(uint32_t);
+      sc->signalBuffer = (uint64_t *)aclshmem_malloc(signalBytes);
+      if (!sc->signalBuffer ||
+          reinterpret_cast<uintptr_t>(sc->signalBuffer) %
+              (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
+        return flagcxSystemError;
+      if (aclrtMemset(sc->signalBuffer, signalBytes, 0, signalBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+    }
 
-    size_t shadowBytes = (size_t)contextCount *
-                         (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->signalCount) *
-                         sizeof(uint32_t);
-    void *shadow = nullptr;
-    if (aclrtMalloc(&shadow, shadowBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
-        ACL_SUCCESS)
-      goto fail;
-    sc->shadowBuffer = (uint64_t *)shadow;
-    if (aclrtMemset(shadow, shadowBytes, 0, shadowBytes) != ACL_SUCCESS)
-      goto fail;
-  }
-
-  if (sc->counterCount > 0) {
-    size_t counterBytes = (size_t)contextCount *
-                          (size_t)FLAGCX_ACLSHMEM_PAD_LINE(sc->counterCount) *
-                          sizeof(uint32_t);
-    void *counter = nullptr;
-    if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
-        ACL_SUCCESS)
-      goto fail;
-    sc->counterBuffer = (uint64_t *)counter;
-    if (aclrtMemset(counter, counterBytes, 0, counterBytes) != ACL_SUCCESS)
-      goto fail;
-  }
-
-  // Barrier tickets are written into each peer's copy of this state, so it
-  // must live in the symmetric heap.
-  {
-    size_t gridWords = (size_t)FLAGCX_ACLSHMEM_BARRIER_KINDS *
-                       (size_t)sc->barrierCapacity *
-                       (size_t)FLAGCX_ACLSHMEM_BARRIER_SLOTS;
-    size_t gridBytes = gridWords * sizeof(uint32_t);
-    sc->gridSyncState = (uint64_t *)aclshmem_malloc(gridBytes);
-    if (sc->gridSyncState == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->gridSyncState, gridBytes, 0, gridBytes) != ACL_SUCCESS)
-      goto fail;
-  }
-
-  // putValue staging: MTE sources sit in GM, never on the stack, and the
-  // engine translates a symmetric address, so every calling block gets its
-  // own line-padded slot in the symmetric heap. A peer core's writeback can
-  // drop a neighbouring core's words in a shared line (bip3/bip4), so blocks
-  // sharing a context must not share a staging line (MC952 review P1). The
-  // pool is the wider of the barrier channels and the requested contexts -
-  // the two caller dimensions granted at creation - and the device traps
-  // beyond it instead of aliasing another block's in-flight value.
-  {
-    int stagingChannels = barrierChannels;
-    if (contextCount > stagingChannels)
-      stagingChannels = contextCount;
-    sc->stagingCapacity = stagingChannels;
-    size_t scratchBytes = (size_t)sc->stagingCapacity *
-                          FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
-    sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
-    if (sc->scratchBuffer == nullptr)
-      goto fail;
-    if (aclrtMemset(sc->scratchBuffer, scratchBytes, 0, scratchBytes) !=
-        ACL_SUCCESS)
-      goto fail;
-  }
-
-  if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
-    WARN("aclshmem devCommCreate: nRanks (%d) not divisible by intraSize (%d)",
-         sc->nRanks, sc->intraSize);
+    if (sc->counterCount > 0) {
+      static_assert(FLAGCX_ACLSHMEM_COUNTER_ALIGNMENT ==
+                        FLAGCX_ACLSHMEM_LINE_WORDS,
+                    "Counter partitions must match the cache line size");
+      const uint64_t stride = FLAGCX_ACLSHMEM_COUNTER_STRIDE(sc->counterCount);
+      if (stride > SIZE_MAX / sizeof(uint32_t) / (size_t)contextCount)
+        return flagcxInvalidArgument;
+      const size_t counterBytes =
+          (size_t)contextCount * (size_t)stride * sizeof(uint32_t);
+      void *counter = nullptr;
+      if (aclrtMalloc(&counter, counterBytes, ACL_MEM_MALLOC_HUGE_FIRST) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+      sc->counterBuffer = (uint64_t *)counter;
+      // Register the allocation before validation so rollback can free it.
+      if (reinterpret_cast<uintptr_t>(counter) %
+          (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
+        return flagcxSystemError;
+      if (aclrtMemset(counter, counterBytes, 0, counterBytes) != ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
     goto fail;
-  }
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // Peers poll the owner's barrier tickets through the symmetric heap.
+    {
+      size_t gridWords = (size_t)FLAGCX_ACLSHMEM_BARRIER_KINDS *
+                         (size_t)sc->barrierCapacity *
+                         (size_t)FLAGCX_ACLSHMEM_BARRIER_SLOTS;
+      size_t gridBytes = gridWords * sizeof(uint32_t);
+      sc->gridSyncState = (uint64_t *)aclshmem_malloc(gridBytes);
+      // Whole-line channel strides require a line-aligned base as well.
+      if (!sc->gridSyncState ||
+          reinterpret_cast<uintptr_t>(sc->gridSyncState) %
+              (FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t)))
+        return flagcxSystemError;
+      if (aclrtMemset(sc->gridSyncState, gridBytes, 0, gridBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
+
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // putValue staging: MTE sources sit in GM, never on the stack, and the
+    // engine translates a symmetric address, so every calling block gets its
+    // own line-padded slot in the symmetric heap. A peer core's writeback can
+    // drop a neighbouring core's words in a shared line (bip3/bip4), so blocks
+    // sharing a context must not share a staging line (MC952 review P1). The
+    // pool is the wider of the barrier channels and the requested contexts -
+    // the two caller dimensions granted at creation - and the device traps
+    // beyond it instead of aliasing another block's in-flight value.
+    {
+      int stagingChannels = barrierChannels;
+      if (contextCount > stagingChannels)
+        stagingChannels = contextCount;
+      sc->stagingCapacity = stagingChannels;
+      size_t scratchBytes = (size_t)sc->stagingCapacity *
+                            FLAGCX_ACLSHMEM_LINE_WORDS * sizeof(uint32_t);
+      sc->scratchBuffer = (uint64_t *)aclshmem_malloc(scratchBytes);
+      if (sc->scratchBuffer == nullptr)
+        return flagcxSystemError;
+      if (aclrtMemset(sc->scratchBuffer, scratchBytes, 0, scratchBytes) !=
+          ACL_SUCCESS)
+        return flagcxSystemError;
+    }
+
+    if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
+      WARN(
+          "aclshmem devCommCreate: nRanks (%d) not divisible by intraSize (%d)",
+          sc->nRanks, sc->intraSize);
+      return flagcxSystemError;
+    }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
   *shmemComm = sc;
   return flagcxSuccess;
 
 fail:
-  aclshmemAdaptorDevCommDestroy(sc);
-  return flagcxSystemError;
+  // Return ownership only to the internal backend. Common creation rolls
+  // back on every rank and retains incomplete cleanup for a later retry.
+  *shmemComm = sc;
+  return status;
 }
 
 static flagcxResult_t aclshmemAdaptorDevCommDestroy(flagcxShmemComm_t comm) {
   if (comm == nullptr)
     return flagcxSuccess;
-  if (comm->signalBuffer)
-    aclshmem_free(comm->signalBuffer);
-  if (comm->counterBuffer)
-    aclrtFree(comm->counterBuffer);
-  if (comm->shadowBuffer)
-    aclrtFree(comm->shadowBuffer);
-  if (comm->gridSyncState)
-    aclshmem_free(comm->gridSyncState);
-  if (comm->scratchBuffer)
+
+  // Finish collective releases before any retryable local free.
+  if (comm->scratchBuffer) {
     aclshmem_free(comm->scratchBuffer);
+    comm->scratchBuffer = nullptr;
+  }
+  if (comm->gridSyncState) {
+    aclshmem_free(comm->gridSyncState);
+    comm->gridSyncState = nullptr;
+  }
+  if (comm->signalBuffer) {
+    aclshmem_free(comm->signalBuffer);
+    comm->signalBuffer = nullptr;
+  }
+  if (comm->counterBuffer) {
+    if (aclrtFree(comm->counterBuffer) != ACL_SUCCESS)
+      return flagcxUnhandledDeviceError;
+    comm->counterBuffer = nullptr;
+  }
   delete comm;
   return flagcxSuccess;
 }
@@ -292,6 +328,7 @@ static flagcxShmemAdaptor_t aclshmemAdaptorInstance = {
     .free = aclshmemAdaptorFree,
     .devCommCreate = aclshmemAdaptorDevCommCreate,
     .devCommDestroy = aclshmemAdaptorDevCommDestroy,
+    .runtime = &shmemRuntime,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &aclshmemAdaptorInstance;

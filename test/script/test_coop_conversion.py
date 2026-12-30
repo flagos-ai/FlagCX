@@ -184,11 +184,19 @@ int main() {
 """)
 
     def test_xpu_cluster_membership_before_put_and_quiet(self):
+        views = (API.parents[3] / "bindings/ir/kunlunxin/ir_views.h").read_text()
+        # The SDK init intrinsic is kernel-only. Compile the two real adapter
+        # paths side by side, sharing the same host memory and mock SDK.
+        adapters = views[views.index("using KlxCommPtr"):views.index("// One bind per kernel")]
+        wrapper = (API.parents[3] / "bindings/ir/flagcx_device_wrapper_impl.h").read_text()
+        adapters += wrapper[wrapper.index("FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void\nflagcxIntraBarrierArriveS"):
+                            wrapper.index("#elif FLAGCX_CHECK_DEVICE_CC")]
         self.run_xshmem(r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <sys/mman.h>
+#include <initializer_list>
 #include "device_utils.h"
 #undef FLAGCX_CHECK_DEVICE_CC
 #define FLAGCX_CHECK_DEVICE_CC 1
@@ -228,13 +236,32 @@ void *get_xshmemi_local_buf() { return nullptr; }
 int xshmem_my_pe() { return 0; }
 int xshmem_n_pes() { return 2; }
 void GM2LM(char *src, void *dst, size_t n) { ++lookups; memcpy(dst, src, n); }
-void mfence() { fenced = true; }
+uint64_t *lateTicket, *watchedShadow;
+int acquired;
+void mfence() {
+  fenced = true;
+  if (watchedShadow) {
+    assert(*watchedShadow == 0);
+    if (++acquired == 1) ++*lateTicket;
+  }
+}
 template<int Scope> void xshmemi_quiet(int) {
   if (pending) assert(fenced && *localCounter == beforeQuiet);
   pending = false;
   ++(Scope == XSHMEMI_THREADGROUP_CLUSTER ? clusterQuiet : coreQuiet);
 }
-void xshmemx_signal_op(uint64_t *, uint64_t ticket, int op, int pe) {
+uint64_t *barrierState;
+long barrierWords;
+unsigned notified;
+void xshmemx_signal_op(uint64_t *ptr, uint64_t ticket, int op, int pe) {
+  if (barrierState) {
+    assert(op == XSHMEM_SIGNAL_SET);
+    const auto offset = ptr - barrierState;
+    assert(offset > 0 && offset < barrierWords);
+    notified |= 1u << pe;
+    if (pe == 0) *ptr = ticket;
+    return;
+  }
   assert(!pending && pe == 1 && op == XSHMEM_SIGNAL_SET);
   remote = ticket;
 }
@@ -249,6 +276,11 @@ void xshmem_barrier_all() { assert(false); }
 using P = PlatformTraits<KunlunxinPlatform>;
 using flagcxXshmemDevice::quietForCoop;
 using Window = DeviceAPI::Window;
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C
+namespace ir {
+""" + adapters + r"""
+}
 int main() {
   // Exercise the real Unified IR dispatch for unaligned 4-byte multiples too.
   alignas(8) unsigned char source[72], dest[72];
@@ -326,7 +358,7 @@ int main() {
   reject([&] { store(P::CoopTile<32>{}, 4); });
   assert(!dst[1] && !remote && !local && !collective && !syncs);
   store(P::CoopThread{}, 4);
-  assert(dst[1] == 7 && coreQuiet == 17 && remote == 1 && local == 1);
+  assert(dst[1] == 7 && coreQuiet == 18 && remote == 1 && local == 1);
   dst[1] = 0;
   store(P::CoopBlock{}, 4);
   assert(collective == 1 && !dst[1]);
@@ -386,7 +418,7 @@ int main() {
         core = 0;
         assert(!pending && fenced && remote == r + (actions & 1));
         assert(local == l + (actions >> 1));
-        assert(coreQuiet == c + !block && clusterQuiet == b + (block ? cores : 0));
+        assert(coreQuiet == c + !block + (actions & 1) && clusterQuiet == b + (block ? cores : 0));
       }
     }
   }
@@ -429,6 +461,233 @@ int main() {
   net.get(team,0,from,0,to,0,4,P::CoopThread{});
   assert(dst[0] == src[0]);
   assert(munmap(heap, limit + 128) == 0);
+
+  // A receiver reset snapshots arrivals, leaving the sender's ticket intact.
+  auto ticket = XshmemTicket::at(&dc, 0, 0);
+  assert(ticket.base == signals && net.getSignalShadowPtr(0) == &shadow);
+  assert(!XshmemTicket::at(&dc, 0, 1).base);
+  const auto acquire = flagcxDeviceMemoryOrderAcquire;
+  auto read = [&] { return net.readSignal(0, 64, acquire); };
+  for (int generation = 0; generation < 4; ++generation) {
+    const auto sent = signals[3];
+    net.resetSignal(0);
+    assert(!read() && !shadow && signals[3] == sent);
+    ticket.publish(1, 1);
+    ticket.publish(1, 1);
+    assert(remote == sent + 2);
+    ticket.publish(1, 3);
+    ticket.publish(1, 3);
+    assert(remote == sent + 8);
+    signals[0] += 3;
+    const auto replay = signals[1] + 5;
+    signals[1] = replay;
+    assert(read() == 8);
+    signals[1] = replay;
+    assert(read() == 8);
+    uint64_t before = 0, delta = 0;
+    net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(2), &before, &delta, 64, acquire);
+    assert(before == 0 && delta == 8 && shadow == 8);
+    net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(0), &before, &delta, 64, acquire);
+    assert(before == 8 && delta == 0);
+    net.resetCounter(0);
+    assert(net.readCounter(0, 56, acquire) == 0 && read() == 8);
+    net.resetSignal(0);
+    signals[1] = replay;
+    assert(read() == 0);
+  }
+  // The first acquire belongs to wait. A ticket arriving just afterwards
+  // can only be included if the new snapshot is acquired before publication.
+  ++signals[0];
+  lateTicket = signals + 1;
+  watchedShadow = &shadow;
+  uint64_t oldShadow, arrived;
+  net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(1), &oldShadow,
+                             &arrived, 64, acquire);
+  watchedShadow = nullptr;
+  assert(acquired == 2 && !oldShadow && arrived == 2 && shadow == 2);
+  fenced = false;
+  net.waitSignalFollowShadow(P::CoopThread{}, 0, uint64_t(0), &oldShadow,
+                             &arrived, 64, flagcxDeviceMemoryOrderRelaxed);
+  assert(!fenced && oldShadow == 2 && !arrived);
+  net.resetSignal(0);
+  flagcxDevComm descriptor;
+  descriptor._commBase = dc;
+  descriptor._contextCount = 1;
+  const auto sentBefore = signals[3];
+  ir::flagcxDevSignalInc(&descriptor, FLAGCX_TEAM_INTRA, 1, 0, 3,
+                          FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);
+  assert(remote == sentBefore + 1);
+  ticket.publish(1, 3);
+  ir::flagcxDevSignalAdd(&descriptor, FLAGCX_TEAM_WORLD, 1, 0, 3, 0,
+                          FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);
+  assert(remote == sentBefore + 7);
+  signals[1] += 4;
+  ir::flagcxDevWaitSignal(&descriptor, 0, 4, 64, 0, FLAGCX_COOP_THREAD, acquire);
+  assert(read() == 4 && ir::klxSignalState(&descriptor, 3, 0).ticket.value() == 4);
+  net.increaseSignalShadow(0, 4);
+  net.waitSignalMeetShadow(P::CoopThread{}, 0, 64, acquire);
+  fenced = false;
+  ir::flagcxDevWaitSignalMeetShadow(&descriptor, 3, 0, 64, FLAGCX_COOP_THREAD, acquire);
+  assert(fenced && shadow == 4);
+  net.resetCounter(0);
+  assert(shadow == 4 && read() == 4);
+  descriptor._commBase.shadowBuffer = nullptr;
+  DeviceAPI::Net missing(descriptor._commBase, 0);
+  reject([&] { missing.resetSignal(0); });
+  reject([&] { ir::flagcxDevWaitSignalMeetShadow(&descriptor, 0, 0, 64,
+                                                 FLAGCX_COOP_THREAD, acquire); });
+  assert(shadow == 4 && read() == 4);
+  reject([&] { ir::flagcxDevSignalInc(&descriptor, FLAGCX_TEAM_INTRA, 1, 1, 0,
+                                       FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem); });
+  reject([&] { ir::flagcxDevWaitSignal(&descriptor, 0, 4, 64, 0, FLAGCX_COOP_THREAD,
+                                       flagcxDeviceMemoryOrderRelease); });
+  assert(remote == sentBefore + 7 && read() == 4);
+  for (int ranks : {1,2,FLAGCX_XSHMEM_MAX_PES}) {
+    const int words = 2*ranks + 2;
+    static uint64_t samples[4*3*(2*FLAGCX_XSHMEM_MAX_PES+2)+2] = {};
+    static uint64_t mirrors[4*3] = {};
+    auto &c = descriptor._commBase;
+    c.nRanks = ranks;
+    c.signalCount = 3;
+    c.signalBuffer = samples+1;
+    c.shadowBuffer = mirrors;
+    for (int contexts = 1; contexts <= 4; ++contexts) {
+      descriptor._contextCount = contexts;
+      for (int ctx = 0; ctx < contexts; ++ctx) {
+        for (unsigned slot : {0u,2u}) {
+          auto view = ir::klxSignalState(&descriptor, ctx+contexts, slot);
+          DeviceAPI::Net native(c, ctx);
+          const int idx = ctx*3 + slot;
+          assert(view.ticket.base == samples+1+idx*words);
+          assert(view.shadow == mirrors+idx && view.shadow == native.getSignalShadowPtr(slot));
+          assert(view.ticket.baseline() == view.ticket.base + words-1);
+          *view.shadow = 0;
+          native.increaseSignalShadow(slot, 3);
+          assert(view.progress().loadShadow() == 3);
+        }
+      }
+    }
+  }
+  static uint64_t planes[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
+  barrierState = dc.gridSyncState = planes;
+  constexpr auto arrivedOffset = FLAGCX_XSHMEM_BARRIER_ARRIVED;
+  auto *arrivals = planes + arrivedOffset;
+  barrierWords = sizeof(planes) / sizeof(planes[0]);
+  using Bar = DeviceAPI::Barrier<flagcxTeamTagIntra, P::CoopThread>;
+  const unsigned last = FLAGCX_DEVICE_CTA_COUNT - 1;
+  const unsigned base = last * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  for (unsigned generation = 1; generation <= 4; ++generation) {
+    Bar(P::CoopThread{}, dc, team, last).arrive(flagcxDeviceMemoryOrderRelease);
+    assert(planes[base] == generation && arrivals[base] == generation);
+    assert(planes[0] == 0 && arrivals[base+1] == generation - 1);
+    arrivals[base+1] = generation;
+    Bar(P::CoopThread{}, dc, team, last).wait(flagcxDeviceMemoryOrderAcquire);
+  }
+  Bar(P::CoopThread{}, dc, team, 0).arrive(flagcxDeviceMemoryOrderRelease);
+  assert(planes[0] == 1 && planes[base] == 4);
+  arrivals[1] = 1;
+  Bar(P::CoopThread{}, dc, team, 0).wait(flagcxDeviceMemoryOrderAcquire);
+  for (unsigned index : {last+1, UINT32_MAX})
+    reject([&] { Bar(P::CoopThread{}, dc, team, index).sync(flagcxDeviceMemoryOrderAcqRel); });
+  // The local pair is PE 0 and 2. World and local channel 0 must not
+  // touch each other's generation even when reusing the same storage.
+  dc.nRanks = 4;
+  map[1] = 2;
+  notified = 0;
+  Bar(P::CoopThread{}, dc, team, 0).arrive(flagcxDeviceMemoryOrderRelease);
+  assert(notified == 5 && planes[0] == 2);
+  arrivals[2] = 1;
+  Bar(P::CoopThread{}, dc, team, 0).wait(flagcxDeviceMemoryOrderAcquire);
+  using World = DeviceAPI::Barrier<flagcxTeamTagWorld, P::CoopThread>;
+  const auto world = 2 * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE;
+  arrivals[world+1] = arrivals[world+2] = arrivals[world+3] = 1;
+  notified = 0;
+  World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc, 0, false, 0).sync();
+  assert(notified == 15 && planes[world] == 1 && planes[0] == 2);
+  // PE 2 is local rank 1, but its strided INTER team starts at PE 0.
+  dc.rank = 2;
+  dc.intraRank = 1;
+  using Inter = DeviceAPI::Barrier<flagcxTeamTagInter, P::CoopThread>;
+  const auto inter = FLAGCX_XSHMEM_BARRIER_STATE_STRIDE;
+  DeviceAPI::Team strided{2,1,2};
+  arrivals[inter] = arrivals[inter+2] = 1;
+  notified = 0;
+  Inter(P::CoopThread{}, net, dc, strided, 0).sync();
+  assert(notified == 5 && planes[inter] == 1 && planes[world] == 1);
+  arrivals[inter] = arrivals[inter+2] = 2;
+  notified = 0;
+  World(P::CoopThread{}, flagcxTeamTagInter{}, net, dc, 0, false, 0).sync();
+  assert(notified == 5 && planes[inter] == 2 && planes[0] == 2);
+  dc.rank = dc.intraRank = 0;
+
+  // The XPU bitcode view must use the same PE map and channel as the C++ path.
+  descriptor._commBase = dc;
+  notified = 0;
+  const unsigned idx = 3;
+  const auto off = idx * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  reject([&] { ir::flagcxIntraBarrierArriveS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                             false, flagcxDeviceMemoryOrderAcquire); });
+  reject([&] { ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                           false, flagcxDeviceMemoryOrderSeqCst); });
+  assert(!notified && !planes[off]);
+  ir::flagcxDevBarrierArrive(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
+                             flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem);
+  assert(notified == 5 && planes[off] == 1 && planes[0] == 2);
+  arrivals[off+2] = 1;
+  reject([&] { ir::flagcxIntraBarrierWaitS(&descriptor, FLAGCX_COOP_THREAD, idx,
+                                           false, flagcxDeviceMemoryOrderRelease); });
+  ir::flagcxDevBarrierWait(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
+                           flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
+
+  // Non-contiguous world PEs. Both inner factors and the strided outer
+  // factor must address only their own members, in team-relative order.
+  auto sub = dc;
+  int permuted[] = {4, 0, 6, 2};
+  sub.intraSize = 4;
+  sub.nRanks = 8;
+  sub.intraPeMap = permuted;
+  for (int group : {0,1}) {
+    sub.intraRank = group * 2 + 1;
+    sub.rank = permuted[sub.intraRank];
+    DeviceAPI::Team pair{2,1,1};
+    const int channel = group + 1;
+    uint64_t *row = planes + channel * FLAGCX_XSHMEM_BARRIER_SLOTS;
+    notified = 0;
+    Bar bar({}, sub, pair, channel);
+    assert(bar.state && bar.pe(0) == permuted[group*2] && bar.pe(1) == sub.rank);
+    bar.arrive(flagcxDeviceMemoryOrderRelease);
+    assert(notified == (group ? 68u : 17u) && row[sub.rank] == 1);
+    row[arrivedOffset+bar.pe(0)] = row[arrivedOffset+sub.rank] = 1;
+    Bar({}, sub, pair, channel).wait(flagcxDeviceMemoryOrderAcquire);
+  }
+  Bar outer({}, sub, DeviceAPI::Team{2,1,2}, 3);
+  assert(outer.state && outer.pe(0) == 0 && outer.pe(1) == 2);
+  Bar reversed({}, sub, DeviceAPI::Team{2,0,-1}, 3);
+  assert(reversed.state && reversed.pe(0) == 2 && reversed.pe(1) == 6);
+  notified = 0;
+  for (auto bad : {DeviceAPI::Team{2,0,1}, DeviceAPI::Team{2,1,0},
+                   DeviceAPI::Team{3,2,INT32_MAX}})
+    reject([&] { Bar({}, sub, bad, 3).arrive(flagcxDeviceMemoryOrderRelease); });
+  assert(!notified && planes[off] == 1);
+  sub.intraSize = 2;
+  sub.rank = 6;
+  const auto channel = inter + FLAGCX_XSHMEM_BARRIER_SLOTS;
+  arrivals[channel+4] = arrivals[channel+6] = 1;
+  Inter({}, net, sub, DeviceAPI::Team{2,1,2}, 1).sync();
+  assert(notified == 80 && planes[channel+6] == 1);
+  notified = 0;
+  reject([&] { Inter({}, net, sub, DeviceAPI::Team{2,1,1}, 1).sync(); });
+  assert(!notified && planes[channel+6] == 1);
+  auto strong = [&](flagcxDevNetFenceLevel f) {
+    reject([&] { World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc,
+                       0, false, 0).sync(flagcxDeviceMemoryOrderAcqRel, f); });
+    assert(planes[world] == 1);
+  };
+  strong(flagcxDevNetFenceLevel::Put);
+  strong(flagcxDevNetFenceLevel::Get);
+  strong(flagcxDevNetFenceLevel::Put | flagcxDevNetFenceLevel::Get);
+  dc.gridSyncState = nullptr;
+  reject([&] { Bar(P::CoopThread{}, dc, team, 0).sync(flagcxDeviceMemoryOrderAcqRel); });
 }
 """)
 

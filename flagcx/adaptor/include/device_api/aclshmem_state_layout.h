@@ -6,26 +6,26 @@
  * measured on this soc is asc_dcci plus __gm__ uint32_t, so no wider word
  * is assumed.  Host allocations use the same 4-byte element size.
  *
- * Ascend launches the unified IR kernels with one block per context (four
- * by default), one AI core each, so unlike XSHMEM there is no cross-block
- * coordination array - but different blocks must never write one 64B line:
- * a peer core's cache writeback can drop another core's words (bip3/bip4
- * measured it).  Per-context strides below are padded to whole lines.  The
- * state peers write through the MTE engine and poll locally is:
+ * Different AI cores may share a context. A core writing back a 64-byte
+ * cache line can overwrite another core's words (bip3/bip4). Concurrent writers
+ * must own disjoint cache lines.
  *
- *   signal:  per (context, signal), 2*MAX_PES+2 words
+ *   signal:  per (context, signal), 2*MAX_PES+2 words padded to whole lines
  *              [0, nRanks)            received tickets, one per source PE
  *              [MAX_PES, MAX_PES+n)   tickets already sent, one per dest PE
- *              [2*MAX_PES]            local-action counter
+ *              [2*MAX_PES]            local Signal shadow
  *              [2*MAX_PES+1]          reset baseline (received snapshot)
  *            The cann-shmem signal API is int32-only; this backend keeps the
  *            proven XSHMEM ticket scheme instead and writes tickets with MTE
  *            puts, so neither 64-bit signals nor ADD-atomicity is assumed.
  *
- *   barrier: per (kind, index), 1 local generation + one arrival slot per
- *            source PE (the same single-writer ticket idea).  The index is
- *            the channel dimension, so concurrent indices never share a
- *            generation plane.
+ *   Each source uses MTE to update its slot on the receiver. On the sender,
+ *   one AI core owns each line of sent tickets through delivery and retries.
+ *   Shadow and reset baseline share the final line, owned by the local
+ *   consumer. Remote publications never write this line.
+ *
+ *   local counter: one word per ID in a line-aligned context row.
+ *   All words in a line belong to one writer, including during reset.
  ************************************************************************/
 
 #ifndef FLAGCX_ACLSHMEM_STATE_LAYOUT_H_
@@ -45,17 +45,18 @@
 // to whole lines so adjacent (context, signal) blocks never share one.
 #define FLAGCX_ACLSHMEM_SIGNAL_SLOTS                                           \
   FLAGCX_ACLSHMEM_PAD_LINE(2 * FLAGCX_ACLSHMEM_MAX_PES + 2)
+#define FLAGCX_ACLSHMEM_SIGNAL_SHADOW (2 * FLAGCX_ACLSHMEM_MAX_PES)
 #define FLAGCX_ACLSHMEM_SIGNAL_RESET_BASELINE (2 * FLAGCX_ACLSHMEM_MAX_PES + 1)
 
-// Per barrier (kind, index): [0] local generation, [1, MAX_PES] arrival
-// slots.  The index names an independent channel - concurrent Coop groups
-// use different indices (flagcx_device_core.h, flagcxDevBarrier) - so every
-// index owns its own block instead of sharing one generation plane.  The
-// plane width per kind is granted at communicator creation from the largest
-// requested barrier count, with FLAGCX_ACLSHMEM_BARRIER_INDICES as the floor
-// (it covers the unified IR's per-block indices, S16 runs b = 0..3); an index
-// beyond the granted capacity traps in the Barrier constructor, never aliased.
-#define FLAGCX_ACLSHMEM_BARRIER_SLOTS (1 + FLAGCX_ACLSHMEM_MAX_PES)
+static_assert(FLAGCX_ACLSHMEM_MAX_PES % FLAGCX_ACLSHMEM_LINE_WORDS == 0,
+              "ACLSHMEM sent tickets must start on a cache line");
+
+// Each barrier (kind, index) owns two local arrays on separate cache lines.
+// Peers pull published[destination PE]. Only the local owner writes
+// published[] and consumed[source PE], including across team changes.
+#define FLAGCX_ACLSHMEM_BARRIER_CONSUMED                                       \
+  FLAGCX_ACLSHMEM_PAD_LINE(FLAGCX_ACLSHMEM_MAX_PES)
+#define FLAGCX_ACLSHMEM_BARRIER_SLOTS (2 * FLAGCX_ACLSHMEM_BARRIER_CONSUMED)
 #define FLAGCX_ACLSHMEM_BARRIER_KINDS 3
 #define FLAGCX_ACLSHMEM_BARRIER_INDICES 4
 

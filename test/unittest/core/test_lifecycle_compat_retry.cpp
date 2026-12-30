@@ -171,6 +171,48 @@ TEST_F(IpcLifecycleMock, LocalAbortDoesNotInventPeerImportClosePermission) {
   comm->nranks = 1;
 }
 
+class ShmemLocalAbort : public IpcLifecycleMock,
+                        public ::testing::WithParamInterface<flagcxShmemClose> {
+};
+
+TEST_P(ShmemLocalAbort, DefersCollectiveCloseAcrossRetries) {
+  // No bootstrap peer. Entering close agreement would return invalid usage.
+  comm->nranks = 2;
+  comm->closeProgress.shmem = GetParam();
+  comm->homoComm = (flagcxInnerComm_t)0x9000;
+  sdk.commAbort = [](flagcxInnerComm_t) {
+    ++active->backendCleanups;
+    return flagcxSuccess;
+  };
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    EXPECT_EQ(flagcxCommAbort(comm), flagcxInProgress);
+    EXPECT_EQ(backendCleanups, 1);
+    EXPECT_EQ(destroyCalls, 0);
+    EXPECT_TRUE(comm->closing);
+    EXPECT_FALSE(comm->ipcClosingImports);
+    EXPECT_FALSE(comm->internalImportsConfirmed);
+    EXPECT_EQ(comm->closeProgress.shmem, GetParam());
+    EXPECT_EQ(comm->lastResult, flagcxInProgress);
+    EXPECT_EQ(comm->lifecycleRunning, 0);
+  }
+  // Allow the fixture to finish cleanup without a bootstrap peer.
+  comm->nranks = 1;
+}
+
+INSTANTIATE_TEST_SUITE_P(PendingClose, ShmemLocalAbort,
+                         ::testing::Values(flagcxShmemClose::Prepare,
+                                           flagcxShmemClose::Drain,
+                                           flagcxShmemClose::Finish));
+
+TEST_F(IpcLifecycleMock, LocalAbortCompletesWithoutPeerCloseRequirements) {
+  comm->nranks = 2;
+  comm->homoComm = (flagcxInnerComm_t)0x9000;
+  sdk.commAbort = [](flagcxInnerComm_t) { return flagcxSuccess; };
+  ASSERT_EQ(flagcxCommAbort(comm), flagcxSuccess);
+  comm = nullptr;
+  EXPECT_EQ(destroyCalls, 1);
+}
+
 TEST_F(IpcLifecycleMock, ClosedDiagnosticsNeverTouchRetiredNativeState) {
   comm->homoComm = (flagcxInnerComm_t)0x9000;
   comm->closing = true;

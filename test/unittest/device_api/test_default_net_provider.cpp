@@ -343,6 +343,13 @@ int main() {
   assert(mockBarrierCallCount == 3);
   mockBarrierCallCount = 0;
   MockGdaApi::Net barrierNet(barrierComm, 1);
+  for (unsigned bad : {3u, UINT32_MAX}) {
+    MockGdaApi::Barrier<flagcxTeamTagInter, MockGdaApi::CoopThread> invalid(
+        MockGdaApi::CoopThread{}, barrierNet, barrierComm,
+        MockGdaApi::Team{2, 0, 1}, bad, 1);
+    invalid.sync();
+    assert(mockBarrierCallCount == 0);
+  }
   MockGdaApi::Comm gdaWorldComm = barrierComm;
   gdaWorldComm.rank = 1;
   gdaWorldComm.nRanks = 4;

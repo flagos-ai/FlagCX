@@ -3494,61 +3494,44 @@ static flagcxResult_t flagcxDevCommStatePublishWindow(flagcxComm_t comm,
   return flagcxSuccess;
 }
 
-static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
-  if (!flagcxParamCustomOpEnable() || flagcxCustomAllReduceImpl == nullptr) {
-    comm->devCommState = nullptr;
-    return flagcxSuccess;
-  }
+// Probe local capabilities only. The init policy exchange decides whether
+// every rank can enter the collective DevComm creation path.
+static bool flagcxCustomOpRequirements(flagcxComm_t comm,
+                                       flagcxDevCommRequirements &reqs) {
+  if (!flagcxParamCustomOpEnable() || flagcxCustomAllReduceImpl == nullptr)
+    return false;
 
-  flagcxDevCommState *state;
-  FLAGCXCHECK(flagcxCalloc(&state, 1));
-
-  // 1. Auto-detect requirements via adaptor; fall back to Default path if
-  //    adaptor doesn't support DevComm (e.g. NCCL < 2.28).
-  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  bool vendorReqs = false;
-  flagcxResult_t res = flagcxSuccess;
 #ifdef FLAGCX_DEVICE_API_VENDOR
-  if (cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit != NULL) {
-    res = cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit(comm->homoComm,
-                                                               &reqs);
-    if (res == flagcxSuccess) {
-      vendorReqs = true;
-    } else if (res != flagcxNotSupported) {
-      free(state);
-      comm->devCommState = nullptr;
+  auto init = cclAdaptors[flagcxCCLAdaptorDevice]->devCommReqsInit;
+  if (init != nullptr) {
+    const auto result = init(comm->homoComm, &reqs);
+    if (result == flagcxSuccess)
+      return true;
+    if (result != flagcxNotSupported) {
       INFO(FLAGCX_INIT, "Custom allreduce: DevComm requirements init failed, "
                         "disabled");
-      return flagcxSuccess; // non-fatal
+      return false;
     }
   }
+#else
+  (void)comm;
 #endif
-  if (!vendorReqs) {
-    // Default path: IPC barriers are sufficient for LSA allreduce
-    reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
-    // Check if multicast (NVLS) is available via adaptor
-    int mcSupported = 0;
-    if (deviceAdaptor->symMulticastSupported)
-      deviceAdaptor->symMulticastSupported(&mcSupported);
-    if (mcSupported)
-      reqs.intraMulticast = true;
-    INFO(FLAGCX_INIT, "Custom allreduce: using Default path (%s)",
-         reqs.intraMulticast ? "multicast + LSA" : "LSA only");
-  }
+  // Default requirements also apply when the adaptor lacks DevComm support.
+  reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  reqs.intraBarrierCount = FLAGCX_DEVICE_CTA_COUNT;
+  int mcSupported = 0;
+  if (deviceAdaptor->symMulticastSupported)
+    deviceAdaptor->symMulticastSupported(&mcSupported);
+  reqs.intraMulticast = mcSupported != 0;
+  INFO(FLAGCX_INIT, "Custom allreduce: using Default path (%s)",
+       reqs.intraMulticast ? "multicast + LSA" : "LSA only");
+  return true;
+}
 
-  // Record capability flags
-  state->hasMulticast = reqs.intraMulticast;
-
-  // 2. Create DevComm
-  res = flagcxDevCommCreate(comm, &reqs, &state->devComm);
-  if (res != flagcxSuccess) {
-    free(state);
-    comm->devCommState = nullptr;
-    INFO(FLAGCX_INIT, "Custom allreduce: DevComm creation failed, disabled");
-    return flagcxSuccess; // non-fatal
-  }
-
-  // 3. Allocate staged buffers
+static flagcxResult_t flagcxDevCommStateInitStaging(flagcxComm_t comm,
+                                                    flagcxDevCommState *state) {
+  flagcxResult_t res = flagcxSuccess;
+  // Allocate staged buffers
   state->stagedBuffSize = FLAGCX_CUSTOM_OP_STAGED_BUFFER_SIZE;
 
   // On the default path with multicast, allocate through the native GDR
@@ -3586,7 +3569,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
   }
 
 #ifdef FLAGCX_DEVICE_API_VENDOR
-  // 4. Register windows (symmetric) — skip if adaptor doesn't support it
+  // Register windows (symmetric) — skip if adaptor doesn't support it
   if (cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister != NULL) {
     FLAGCXCHECKGOTO(flagcxCalloc(&state->sendStagedWin, 1), res, fail);
     res = cclAdaptors[flagcxCCLAdaptorDevice]->commWindowRegister(
@@ -3645,7 +3628,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     }
   }
 
-  // 5. Create DevMem (for kernel parameters)
+  // Create DevMem (for kernel parameters)
   res = flagcxDevCommStateCreateStagedView(
       comm, state->sendStagedBuff, state->stagedBuffSize, state->sendStagedWin,
       &state->sendStagedMem);
@@ -3706,7 +3689,7 @@ static flagcxResult_t flagcxDevCommStateInit(flagcxComm_t comm) {
     }
   }
 
-  // 6. Register custom op
+  // Register custom op
   state->customAllReduce = flagcxCustomAllReduceImpl;
   state->initialized = true;
   comm->devCommState = state;
@@ -3764,6 +3747,32 @@ fail:
   comm->devCommState = nullptr;
   INFO(FLAGCX_INIT, "Custom allreduce: init failed, disabled");
   return flagcxSuccess; // non-fatal
+}
+
+static flagcxResult_t
+flagcxDevCommStateInit(flagcxComm_t comm,
+                       const flagcxDevCommRequirements &reqs) {
+  // A local allocation failure must not skip a collective that peers enter.
+  flagcxDevCommState *state = nullptr;
+  const auto local = flagcxCalloc(&state, 1);
+  flagcxResult_t common = local;
+  if (comm->nranks > 1) {
+    const auto status = flagcxConvergeBootstrapStatus(comm, local, &common);
+    if (status != flagcxSuccess)
+      common = status;
+  }
+  if (common != flagcxSuccess) {
+    free(state);
+    return common;
+  }
+
+  state->hasMulticast = reqs.intraMulticast;
+  if (flagcxDevCommCreate(comm, &reqs, &state->devComm) != flagcxSuccess) {
+    free(state);
+    INFO(FLAGCX_INIT, "Custom allreduce: DevComm creation failed, disabled");
+    return flagcxSuccess; // non-fatal
+  }
+  return flagcxDevCommStateInitStaging(comm, state);
 }
 
 static flagcxResult_t flagcxDevCommStateDestroy(flagcxComm_t comm) {
@@ -4008,9 +4017,10 @@ static bool builtinCompatFinalize(flagcxCCLAdaptor *adaptor) {
 #endif
 }
 
-// Agree the IPC participation bit before any optional Device API initialization
-// can fail. Empty ranks must join the same close protocol as allocation owners.
-static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
+// All ranks must agree on close participation and optional DevComm creation.
+// Reuse the IPC policy exchange even when only some ranks enable custom ops.
+static flagcxResult_t flagcxCommInitPolicy(flagcxComm_t comm, bool &customOp) {
+  constexpr int peerClose = 1, nativeClose = 2, skipCustomOp = 4;
   comm->nativeDestroyFinalize =
       builtinCompatFinalize(cclAdaptors[flagcxCCLAdaptorDevice]);
   if (comm->nranks <= 1)
@@ -4021,16 +4031,21 @@ static flagcxResult_t flagcxCommInitIpcPolicy(flagcxComm_t comm) {
   if (result == flagcxSuccess)
     result = common;
   if (result == flagcxSuccess) {
-    required[comm->rank] =
-        (comm->internalBuffersNeedPeerClose || comm->heteroComm != NULL ? 1
-                                                                        : 0) |
-        (comm->nativeDestroyFinalize || comm->hostComm != NULL ? 2 : 0);
+    int &flags = required[comm->rank];
+    if (comm->internalBuffersNeedPeerClose || comm->heteroComm != NULL)
+      flags |= peerClose;
+    if (comm->nativeDestroyFinalize || comm->hostComm != NULL)
+      flags |= nativeClose;
+    if (!customOp)
+      flags |= skipCustomOp;
     result = bootstrapCollAllGather(comm->bootstrap, required, sizeof(int));
   }
   if (result == flagcxSuccess) {
     for (int i = 0; i < comm->nranks; ++i) {
-      comm->internalBuffersNeedPeerClose |= (required[i] & 1) != 0;
-      comm->nativeCloseNeedsAgreement |= (required[i] & 2) != 0;
+      comm->internalBuffersNeedPeerClose |= (required[i] & peerClose) != 0;
+      comm->nativeCloseNeedsAgreement |= (required[i] & nativeClose) != 0;
+      if (required[i] & skipCustomOp)
+        customOp = false;
     }
   }
   free(required);
@@ -4530,13 +4545,16 @@ static flagcxResult_t flagcxCommInitRankInternal(flagcxComm_t *comm, int nranks,
 
   free(clusterInterRankData);
   free(vendorData);
-  flagcxResult_t policy = flagcxCommInitIpcPolicy(*comm);
+  flagcxDevCommRequirements reqs = FLAGCX_DEV_COMM_REQUIREMENTS_INITIALIZER;
+  bool customOp = flagcxCustomOpRequirements(*comm, reqs);
+  flagcxResult_t policy = flagcxCommInitPolicy(*comm, customOp);
   if (policy != flagcxSuccess) {
     (*comm)->initRollbackPending = true;
     return policy;
   }
   (*comm)->initRollbackNeedsAgreement = true;
-  flagcxResult_t custom = flagcxDevCommStateInit(*comm);
+  flagcxResult_t custom =
+      customOp ? flagcxDevCommStateInit(*comm, reqs) : flagcxSuccess;
   flagcxResult_t commonCustom = custom;
   flagcxResult_t agreement =
       flagcxConvergeBootstrapStatus(*comm, custom, &commonCustom);
@@ -4571,7 +4589,7 @@ flagcxResult_t flagcxCommInitRank(flagcxComm_t *comm, int nranks,
   return result;
 }
 
-static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
+static flagcxResult_t flagcxCommPrepareLocalOwners(flagcxComm_t comm) {
   {
     flagcxResult_t cleanupStatus =
         (flagcxProxyTransportReady(comm->heteroComm));
@@ -4593,6 +4611,68 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
     if (cleanupStatus == flagcxInProgress)
       return cleanupStatus;
   }
+  return flagcxSuccess;
+}
+
+static flagcxResult_t flagcxCommCloseLocalDevMems(flagcxComm_t comm) {
+  // Public Windows must have no remaining device views or borrowed IPC
+  // references before their local mappings are released. UniRunner-owned
+  // views are destroyed later by its own state cleanup.
+  // Staged views must outlive the custom-op DevComm.
+  const auto *state = comm->devCommState;
+  for (flagcxDevMem_t mem = comm->activeDevMems; mem != nullptr;) {
+    flagcxDevMem_t next = mem->activeNext;
+    if (!mem->runnerOwned && !(state && (mem == state->sendStagedMem ||
+                                         mem == state->recvStagedMem))) {
+      auto result = flagcxDevMemDestroy(comm, mem);
+      if (result != flagcxSuccess)
+        return result;
+    }
+    mem = next;
+  }
+  return flagcxSuccess;
+}
+
+// Never enter a second collective destroy before voting on this owner's
+// local cleanup. A peer that already succeeded will skip the retry.
+static flagcxResult_t flagcxCommCloseShmemOwners(flagcxComm_t comm) {
+  bool drain = comm->closeProgress.shmem == flagcxShmemClose::Drain;
+  if (!drain) {
+    auto result = flagcxCommCloseLocalDevMems(comm);
+    if (result != flagcxSuccess)
+      return result;
+  } else if (comm->pendingDevCommCleanup) {
+    return flagcxDevCommRetryPendingCleanup(comm);
+  }
+
+  // An earlier explicit destroy may have released the backend collectively
+  // but retained a local cache on just one rank. Drain such handles locally.
+  while (auto *owner = comm->activeDevComms) {
+    if (!drain && !owner->backendDestroyed)
+      break;
+    const bool staged =
+        comm->devCommState && comm->devCommState->devComm == owner;
+    auto result = flagcxDevCommDestroy(comm, owner);
+    if (result != flagcxSuccess)
+      return result;
+    if (staged)
+      comm->devCommState->devComm = nullptr;
+    drain = false;
+  }
+  return flagcxSuccess;
+}
+
+static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
+  const auto shmem = comm->closeProgress.shmem;
+  if (shmem == flagcxShmemClose::Inactive ||
+      shmem == flagcxShmemClose::Prepare) {
+    auto result = flagcxCommPrepareLocalOwners(comm);
+    if (result != flagcxSuccess)
+      return result;
+  }
+  if (shmem == flagcxShmemClose::Prepare || shmem == flagcxShmemClose::Drain)
+    return flagcxCommCloseShmemOwners(comm);
+
   // A failed create rollback can exist for any Device API backend. Retry it
   // while the outer communicator and its vendor communicator are still live.
   {
@@ -4629,18 +4709,10 @@ static flagcxResult_t flagcxCommCloseLocalOwners(flagcxComm_t comm) {
   }
   TRACE(FLAGCX_INIT, "flagcxCommFinalize custom-op cleanup end comm=%p", comm);
 
-  // Public Windows must have no remaining device views or borrowed IPC
-  // references before their local mappings are released. UniRunner-owned
-  // views are destroyed later by its own state cleanup.
-  for (flagcxDevMem_t mem = comm->activeDevMems; mem != nullptr;) {
-    flagcxDevMem_t next = mem->activeNext;
-    if (!mem->runnerOwned) {
-      flagcxResult_t cleanupStatus = (flagcxDevMemDestroy(comm, mem));
-      FLAGCXCHECK(cleanupStatus);
-      if (cleanupStatus == flagcxInProgress)
-        return cleanupStatus;
-    }
-    mem = next;
+  {
+    auto result = flagcxCommCloseLocalDevMems(comm);
+    if (result != flagcxSuccess)
+      return result;
   }
   while (comm->activeDevComms != nullptr) {
     flagcxResult_t cleanupStatus =
@@ -5020,19 +5092,30 @@ static flagcxResult_t flagcxCommProgressClose(flagcxComm_t comm,
   return p->result;
 }
 
-enum { flagcxRelayCleanupPhase = 1, flagcxNativeFinalizePhase = 7 };
+enum {
+  flagcxRelayCleanupPhase = 1,
+  flagcxLocalOwnersPhase = 2,
+  flagcxNativeFinalizePhase = 7
+};
+
+// A blocking collective under the Torch Core lock needs a common decision
+// even when one rank has already completed its local part on a prior retry.
+// Use the agreed phase, never the local list of remaining owners.
+static bool flagcxCommNeedsCloseDecision(flagcxComm_t comm) {
+  const auto &progress = comm->closeProgress;
+  return progress.managed && comm->nranks > 1 &&
+         (comm->finalizePhase == flagcxNativeFinalizePhase ||
+          (comm->finalizePhase == flagcxLocalOwnersPhase &&
+           progress.shmem == flagcxShmemClose::Drain));
+}
 
 static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
                                               flagcxResult_t local) {
-  // A blocking SDK Finalize can wait for a late peer while holding the Torch
-  // Core lock, even on homogeneous communicators without IPC buffers. Use
-  // the existing pre/post votes only at this phase for those communicators.
-  // The post vote keeps peers in the same round on an async Finalize retry.
-  const bool managedFinalize = comm->closeProgress.managed &&
-                               comm->finalizePhase == flagcxNativeFinalizePhase;
+  const bool needsDecision = flagcxCommNeedsCloseDecision(comm);
+  const bool shmem = comm->closeProgress.shmem != flagcxShmemClose::Inactive;
   if (comm->nranks <= 1 ||
       (!comm->internalBuffersNeedPeerClose &&
-       !comm->nativeCloseNeedsAgreement && !managedFinalize))
+       !comm->nativeCloseNeedsAgreement && !needsDecision && !shmem))
     return local;
   if (!comm->bootstrap)
     return flagcxInvalidUsage;
@@ -5047,7 +5130,7 @@ static flagcxResult_t flagcxCommAgreeIpcClose(flagcxComm_t comm,
       progress.relayCleanupAgreed = true;
     // A peer may have sent its vote and then exhausted its local deadline.
     // Complete the ring first, then let Torch arbitrate outside the Core lock.
-    if (managedFinalize && !progress.postPending && status == flagcxSuccess) {
+    if (needsDecision && !progress.postPending && status == flagcxSuccess) {
       progress.awaitingDecision = true;
       return flagcxInProgress;
     }
@@ -5179,7 +5262,7 @@ static flagcxResult_t flagcxCommFinalizePhase(flagcxComm_t comm, int phase) {
       comm->closeProgress.relayCleanupAgreed = false;
       return status;
     }
-    case 2:
+    case flagcxLocalOwnersPhase:
       return flagcxCommCloseLocalOwners(comm);
     case 3:
       return comm->heteroComm
@@ -5224,7 +5307,8 @@ static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
         if (status != flagcxSuccess)
           return status;
         // Retirement is collective even if local cleanup already succeeded.
-        if (comm->finalizePhase == 2) {
+        if (comm->finalizePhase == flagcxLocalOwnersPhase &&
+            progress.shmem == flagcxShmemClose::Inactive) {
           status = flagcxCommPrepareGdaDestroy(comm);
           if (status != flagcxSuccess)
             return status;
@@ -5245,7 +5329,19 @@ static flagcxResult_t flagcxCommRunClosePhases(flagcxComm_t comm, int end) {
     progress.postPending = progress.active;
     if (status != flagcxSuccess)
       return status;
-    ++comm->finalizePhase;
+    // Only inspect the remaining owners after unanimous success. On a
+    // failed vote finalizeLocalDone keeps successful ranks at this owner.
+    if (comm->finalizePhase == flagcxLocalOwnersPhase &&
+        (progress.shmem == flagcxShmemClose::Prepare ||
+         progress.shmem == flagcxShmemClose::Drain)) {
+      progress.shmem = comm->pendingDevCommCleanup || comm->activeDevComms
+                           ? flagcxShmemClose::Drain
+                           : flagcxShmemClose::Finish;
+    } else {
+      if (comm->finalizePhase == flagcxLocalOwnersPhase)
+        progress.shmem = flagcxShmemClose::Inactive;
+      ++comm->finalizePhase;
+    }
     comm->finalizeLocalDone = false;
     // Yield only after the complete vote. A rank that has voted to enter
     // a collective phase must finish it even if its local budget expired.
@@ -5411,7 +5507,7 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
         step->round + 1 == round &&
         (step->gate == flagcxCloseCommit || step->gate == flagcxCloseCancel)) {
       // A cancelled vote consumed its whole round. Start a fresh pre-vote.
-      // A committed vote resumes at the native owner, without voting twice.
+      // A committed vote resumes at the owner without voting twice.
       ring.awaitingDecision = false;
       ring.ownerPending = step->gate == flagcxCloseCommit;
     }
@@ -5431,8 +5527,7 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
                        ring.hop != hop || ring.sent != sent ||
                        ring.received != received ||
                        ring.postPending != postPending;
-      if (comm->finalizePhase == flagcxNativeFinalizePhase &&
-          !ring.postPending) {
+      if (flagcxCommNeedsCloseDecision(comm) && !ring.postPending) {
         step->phase = comm->finalizePhase;
         // Completing the last ring hop increments round before we yield.
         step->round = ring.awaitingDecision ? ring.round - 1 : ring.round;
@@ -5440,7 +5535,8 @@ static flagcxResult_t flagcxCommDestroyImpl(flagcxComm_t comm,
           step->gate = flagcxCloseReady;
         else if (ring.active)
           step->gate = flagcxCloseVoting;
-        else if (ring.ownerPending) {
+        else if (ring.ownerPending &&
+                 comm->finalizePhase == flagcxNativeFinalizePhase) {
           // A peer can already be inside the next device collective. A
           // trailing Host owner only drains local staging, so polling the
           // last device owner can still yield to the caller's deadline.
@@ -5548,9 +5644,12 @@ flagcxResult_t flagcxCommAbort(flagcxComm_t comm) {
     }
     ++comm->abortIndex;
   }
+  // Abort is local. SHMEM close still requires peer agreement even after the
+  // last local device communicator has been released.
   if (!comm->internalImportsConfirmed && comm->nranks > 1 &&
       (comm->internalBuffersNeedPeerClose || comm->nativeCloseNeedsAgreement ||
-       comm->hostComm != NULL))
+       comm->hostComm != NULL ||
+       comm->closeProgress.shmem != flagcxShmemClose::Inactive))
     result = flagcxInProgress;
 exit:
   if (result == flagcxNotSupported && !comm->abortStarted) {

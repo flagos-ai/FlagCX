@@ -33,7 +33,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
         self.assertIn("ignore_test:", config)
         self.assertTrue(load_kunlunxin_ignore_config()["phases"])
 
-    def test_unified_ir_ignore_test_only_matches_s16(self):
+    def test_unified_ir_includes_s16(self):
         config = load_kunlunxin_ignore_config()
         env = {
             **os.environ,
@@ -48,7 +48,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             [sys.executable, str(helper), "case", "device_api_unified_ir", "S17"],
             env=env, check=True, capture_output=True, text=True,
         )
-        self.assertIn("timed out twice", s16.stdout)
+        self.assertEqual(s16.stdout, "\n")
         self.assertEqual(s17.stdout, "\n")
         self.assertFalse(any(
             entry.get("suite") == "device_api_unified_ir"
@@ -194,7 +194,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         self.assertEqual(args[args.index('-np') + 1], '4')
                         self.assertIn('XPU_VISIBLE_DEVICES=0,1,2,3', args)
                         self.assertIn('XSHMEM_SYMMETRIC_SIZE', args)
-                        self.assertIn('FLAGCX_CI_UNIFIED_IR_SKIP_S16', args)
+                        self.assertFalse(any(arg.startswith('FLAGCX_CI_UNIFIED_IR_SKIP_S16')
+                                             for arg in args))
                         self.assertEqual(args[-8:], ['-b', '1M', '-e', '4M', '-f', '2', '-R', '1'])
                     self.assertEqual('FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1' in args,
                                      'forced fallback' in label)

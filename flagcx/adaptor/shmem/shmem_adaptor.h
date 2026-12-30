@@ -22,6 +22,13 @@ typedef struct flagcxShmemCommInternal *flagcxShmemComm_t;
 // fields can be consumed without changing this adaptor callback again.
 struct flagcxDevCommRequirements;
 
+// Host-only state for runtimes whose last release is collective. A partial
+// first initialization cannot be finalized or retried by individual PEs.
+struct flagcxShmemRuntime {
+  int refs;
+  int failed;
+};
+
 struct flagcxShmemAdaptor {
   const char *name;
 
@@ -40,6 +47,9 @@ struct flagcxShmemAdaptor {
                                   size_t reqsSize,
                                   flagcxShmemComm_t *shmemComm);
   flagcxResult_t (*devCommDestroy)(flagcxShmemComm_t shmemComm);
+
+  // Null for XSHMEM, where release only drops a local reference.
+  struct flagcxShmemRuntime *runtime;
 };
 
 typedef struct flagcxShmemAdaptor flagcxShmemAdaptor_t;

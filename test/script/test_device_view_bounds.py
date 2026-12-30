@@ -96,6 +96,9 @@ int main() {
             traits = (API / (tag + "_comm_traits.h")).read_text()
             net = definition(traits, r"struct\s+Net\s*\{")
             resolver = definition(net, r"(?:static\s+)?FLAGCX_DEVICE_INLINE_FUNC\s+int\s+resolvePE\s*\(")
+            if tag == "xshmem":
+                resolve = definition(traits, r"template <class Ptr, class Team>\s+static FLAGCX_DEVICE_INLINE_FUNC int resolve\(")
+                resolver = "struct XshmemTicket {" + resolve + "};" + resolver
             signal = definition(net, r"template\s*<[^>]+>\s*FLAGCX_DEVICE_INLINE_FUNC\s+void\s+signal\s*\(")
             with self.subTest(backend=tag):
                 self.run_cpp(r"""

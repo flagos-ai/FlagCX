@@ -27,24 +27,41 @@
 namespace flagcxTestCompletion {
 using M = CompletionMechanism;
 using Actual = DeviceAPI::Net::Completion;
+using flagcxCompletion::PullSingleWriter;
+using flagcxCompletion::PushAtomic;
+using flagcxCompletion::PushSingleWriter;
+using flagcxCompletion::VendorNotification;
+
+template <class Signal, M Counter, class Arrival>
+struct Matches {
+  static constexpr bool value =
+      std::is_same<Actual::Signal, Signal>::value &&
+      Actual::localCounter == Counter &&
+      std::is_same<DeviceAPI::BarrierNotification, Arrival>::value;
+};
+
 #if defined(FLAGCX_COMM_TRAITS_SHMEM)
-#if defined(USE_ASCEND_ADAPTOR) || defined(USE_KUNLUNXIN_ADAPTOR)
-static_assert(Actual::remoteSignal == M::SingleWriter &&
-                  Actual::localCounter == M::SingleWriter,
-              "ACLShmem and XSHMEM require exclusive slot ownership");
+#if defined(USE_ASCEND_ADAPTOR)
+static_assert(
+    Matches<PushSingleWriter, M::SingleWriter, PullSingleWriter>::value,
+    "ACLSHMEM pushes signals and pulls barrier tickets");
+#elif defined(USE_KUNLUNXIN_ADAPTOR)
+static_assert(
+    Matches<PushSingleWriter, M::SingleWriter, PushSingleWriter>::value,
+    "XSHMEM pushes signal and barrier tickets");
+#elif defined(USE_DU_ADAPTOR)
+static_assert(Matches<VendorNotification, M::Atomic, PushAtomic>::value,
+              "DUSHMEM pushes barrier arrivals with atomic add");
 #else
-static_assert(Actual::remoteSignal == M::Vendor &&
-                  Actual::localCounter == M::Atomic,
-              "NVSHMEM and DUSHMEM use vendor signals and atomic counters");
+static_assert(Matches<VendorNotification, M::Atomic, VendorNotification>::value,
+              "NVSHMEM owns signals and PE barriers");
 #endif
 #elif defined(FLAGCX_DEVICE_API_VENDOR)
-static_assert(Actual::remoteSignal == M::Vendor &&
-                  Actual::localCounter == M::Vendor,
-              "GIN owns both completion actions");
+static_assert(Matches<VendorNotification, M::Vendor, VendorNotification>::value,
+              "GIN owns completion and the SDK owns barrier delivery");
 #else
-static_assert(Actual::remoteSignal == M::Atomic &&
-                  Actual::localCounter == M::Atomic,
-              "Default uses atomic signals and counters");
+static_assert(Matches<PushAtomic, M::Atomic, PushAtomic>::value,
+              "Default pushes atomic signals and barrier arrivals");
 #endif
 } // namespace flagcxTestCompletion
 #endif

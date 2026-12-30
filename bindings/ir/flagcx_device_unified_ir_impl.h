@@ -325,7 +325,12 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierArrive(
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
   (void)contextId;
-  (void)scope;
+  // Barrier visibility is at team scope. A narrower request does not
+  // weaken it or imply a separate network completion fence.
+  if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
+      unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
+      !flagcxValidBarrierArriveOrder(order))
+    return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
@@ -341,7 +346,12 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierWait(
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
   (void)contextId;
-  (void)scope;
+  // Barrier visibility is at team scope. A narrower request does not
+  // weaken it or imply a separate network completion fence.
+  if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
+      unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
+      !flagcxValidBarrierWaitOrder(order))
+    return flagcxRejectDeviceOperation();
   if (teamKind != FLAGCX_TEAM_INTRA)
     return flagcxRejectDeviceOperation();
   const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
@@ -356,7 +366,15 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierSync(
     const void FLAGCX_IR_GLOBAL_PTR *commOpaque, flagcxDevTeamKind_t teamKind,
     uint32_t index, flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
     flagcxDevMemoryOrder_t order, flagcxDevMemoryScope_t scope) {
-  (void)scope;
+  // Barrier visibility is at team scope. A narrower request does not
+  // weaken it or imply a separate network completion fence.
+  if (!commOpaque || unsigned(coopKind) > FLAGCX_COOP_BLOCK ||
+      unsigned(scope) > FLAGCX_MEMORY_SCOPE_THREAD ||
+      !flagcxValidBarrierSyncOrder(order))
+    return flagcxRejectDeviceOperation();
+  if (!flagcxBarrierCheck(teamKind == FLAGCX_TEAM_INTRA ||
+                          flagcxValidCompletionContext(commOpaque)))
+    return flagcxRejectDeviceOperation();
   switch (teamKind) {
     case FLAGCX_TEAM_INTRA: {
       const flagcxDevComm *comm = (const flagcxDevComm *)commOpaque;
