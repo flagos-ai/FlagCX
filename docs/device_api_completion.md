@@ -214,9 +214,60 @@ library and device code together when upgrading the barrier layouts.
   reads the ticket addressed to it from each peer and advances its own
   consumption count for that source. Neither array uses team-relative
   ranks. The same half-range bound applies to each pair of PEs.
-- XSHMEM publishes a SET for each destination and keeps separate arrival
-  and consumption slots per source. All members of the selected group
-  must enter. An unrelated cluster need not enter the channel.
+- XSHMEM issues one ticket per destination. The owner stores its self
+  ticket locally, publishes a SET to every remote member and drains each
+  remote SET before reuse. Arrival and consumption slots are per source.
+  All members of the selected group must enter. An unrelated cluster
+  need not enter the channel. Release orders work before publication.
+  Acquire orders subsequent reads. Channel state still needs publication
+  and consumption fences even with relaxed ordering.
+  Ordinary barriers retain the full team quiet for every memory order.
+  The XPU scalar IR additionally supports three explicit INTRA operations
+  for callers that can restrict the set of pending transfers.
+
+  | TLE kind | Required caller guarantee | Completion before arrival |
+  | --- | --- | --- |
+  | `rendezvous` | No outstanding transfers from this group | Arrival exchange and wait only |
+  | `rendezvous_arrive` | Same, with a matching `wait` on the same channel | Arrival only |
+  | `sync_remote` | No outstanding self transfer from this group | Quiet all remote team members, then exchange arrivals and wait |
+
+  All three retain ticket ordering and cooperative synchronization.
+  The legacy scalar sync and wait wrappers conservatively strengthen
+  ambiguous order codes from older XPU compilers. New TLE code must
+  translate orders 0 through 3 to FlagCX orders 1 through 4.
+
+  **Directed XPU exchanges.** A cyclic permutation can use a matched
+  `peer_ready` and `peer_done` pair when a group writes to exactly one
+  destination. Each rank r uses the same distance d in [1, team size)
+  and the same channel for that permutation. Compute ranks modulo the
+  INTRA size before translating through the PE map.
+
+  | Phase | Notify | Wait for | Transfers to drain |
+  | --- | --- | --- | --- |
+  | `peer_ready` | r − d | r + d | None outstanding |
+  | `peer_done` | r + d | r − d | All writes to r + d |
+
+  These exchanges provide acquire-release ordering along the two edges.
+  They do not synchronize unrelated ranks. A receiver must finish consuming
+  the previous buffer before sending Ready. A sender may write only after
+  receiving Ready and must finish its stores before Done. The sender core
+  drains each remote ticket store while the last core polls its incoming ticket.
+  A singleton performs both actions in sequence. The group synchronizes
+  before reusing cursors. Each directed pair advances matching per-PE
+  counters, including when source and target are the same PE. Complete
+  the pair before changing the distance or reusing the channel for a
+  full barrier. Other outstanding transfers require separate completion.
+
+  On P800, the leader resolves the write-only remote inbox and reserves
+  a ticket in its private sent cursor before the first group sync of each
+  phase. The mapping must exist and the inbox must be 8-byte aligned.
+  The reservation has no remote effect. All writers fence and join before
+  the leader issues the target PE system fence for Done. Only then does
+  the leader publish the 64-bit ticket and drain that notification.
+  The final sync joins publication with consumption. This uses the two
+  existing group syncs around the leader's work instead of a second pair
+  inside cluster quiet. Ready and Done each resolve their own destination.
+
 - DUSHMEM increments remote arrival counters with atomic add. Each barrier
   kind uses two `uint64_t` arrays indexed by source PE and channel. INTRA
   supports signed strides within a node. An INTER team must cover its

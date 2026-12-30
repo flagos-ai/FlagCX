@@ -495,6 +495,9 @@ struct KlxCommView {
   void wait(int order) const {
     phase = p == &token && order == FLAGCX_MEMORY_ORDER_ACQUIRE && phase == 1 ? 2 : -1;
   }
+  void rendezvousArrive(int) const { phase = -1; }
+  void syncRemote(int) const { phase = -1; }
+  void peerExchange(int, int, bool) const { phase = -1; }
   void sync(int) const { phase = -1; }
 };
 struct KlxMemView {

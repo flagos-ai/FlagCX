@@ -224,7 +224,7 @@ int main() {
         wrapper = (API.parents[3] / "bindings/ir/flagcx_device_wrapper_impl.h").read_text()
         adapters += wrapper[wrapper.index("FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void\nflagcxIntraBarrierArriveS"):
                             wrapper.index("#elif FLAGCX_CHECK_DEVICE_CC")]
-        self.run_xshmem(r"""
+        source = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -267,7 +267,8 @@ struct xshmemi_device_host_state_t {
 auto get_xshmemi_device_state() { ++translations; return &state; }
 void *get_xshmemi_local_buf() { return nullptr; }
 int xshmem_my_pe() { return 0; }
-int xshmem_n_pes() { return 2; }
+int nPes = 2;
+int xshmem_n_pes() { return nPes; }
 void GM2LM(char *src, void *dst, size_t n) { ++lookups; memcpy(dst, src, n); }
 uint64_t *lateTicket, *watchedShadow;
 int acquired;
@@ -278,7 +279,15 @@ void mfence() {
     if (++acquired == 1) ++*lateTicket;
   }
 }
-template<int Scope> void xshmemi_quiet(int) {
+unsigned quietPeers;
+uint64_t *watchedTicket, quietSnapshots[2];
+unsigned numSnapshots;
+template<int Scope> void xshmemi_quiet(int pe) {
+  if (watchedTicket) {
+    assert(numSnapshots < 2);
+    quietSnapshots[numSnapshots++] = *watchedTicket;
+  }
+  if (pe >= 0 && pe < 32) quietPeers |= 1u << pe;
   if (pending) assert(fenced && *localCounter == beforeQuiet);
   pending = false;
   ++(Scope == XSHMEMI_THREADGROUP_CLUSTER ? clusterQuiet : coreQuiet);
@@ -645,7 +654,7 @@ int main() {
   map[1] = 2;
   notified = 0;
   Bar(P::CoopThread{}, dc, team, 0).arrive(flagcxDeviceMemoryOrderRelease);
-  assert(notified == 5 && planes[0] == 2);
+  assert(notified == 4 && planes[0] == 2 && arrivals[0] == 2);
   arrivals[2] = 1;
   Bar(P::CoopThread{}, dc, team, 0).wait(flagcxDeviceMemoryOrderAcquire);
   using World = DeviceAPI::Barrier<flagcxTeamTagWorld, P::CoopThread>;
@@ -653,7 +662,7 @@ int main() {
   arrivals[world+1] = arrivals[world+2] = arrivals[world+3] = 1;
   notified = 0;
   World(P::CoopThread{}, flagcxTeamTagWorld{}, net, dc, 0, false, 0).sync();
-  assert(notified == 15 && planes[world] == 1 && planes[0] == 2);
+  assert(notified == 14 && arrivals[world] == 1 && planes[world] == 1 && planes[0] == 2);
   // PE 2 is local rank 1, but its strided INTER team starts at PE 0.
   dc.rank = 2;
   dc.intraRank = 1;
@@ -663,11 +672,11 @@ int main() {
   arrivals[inter] = arrivals[inter+2] = 1;
   notified = 0;
   Inter(P::CoopThread{}, net, dc, strided, 0).sync();
-  assert(notified == 5 && planes[inter] == 1 && planes[world] == 1);
+  assert(notified == 1 && planes[inter] == 1 && planes[world] == 1);
   arrivals[inter] = arrivals[inter+2] = 2;
   notified = 0;
   World(P::CoopThread{}, flagcxTeamTagInter{}, net, dc, 0, false, 0).sync();
-  assert(notified == 5 && planes[inter] == 2 && planes[0] == 2);
+  assert(notified == 1 && planes[inter] == 2 && planes[0] == 2);
   dc.rank = dc.intraRank = 0;
 
   // The XPU bitcode view must use the same PE map and channel as the C++ path.
@@ -682,12 +691,28 @@ int main() {
   assert(!notified && !planes[off]);
   ir::flagcxDevBarrierArrive(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
                              flagcxDeviceMemoryOrderRelease, flagcxDeviceScopeSystem);
-  assert(notified == 5 && planes[off] == 1 && planes[0] == 2);
+  assert(notified == 4 && arrivals[off] == 1 && planes[off] == 1 && planes[0] == 2);
   arrivals[off+2] = 1;
   reject([&] { ir::flagcxIntraBarrierWaitS(&descriptor, FLAGCX_COOP_THREAD, idx,
                                            false, flagcxDeviceMemoryOrderRelease); });
   ir::flagcxDevBarrierWait(&descriptor, FLAGCX_TEAM_INTRA, idx, 0, FLAGCX_COOP_THREAD,
                            flagcxDeviceMemoryOrderAcquire, flagcxDeviceScopeSystem);
+
+  // The only remote member is PE 2. Count data quiet separately from
+  // the one mandatory quiet following the remote ticket SET.
+  const auto initialQuiet = coreQuiet;
+  arrivals[off+2] = 2;
+  ir::flagcxIntraRendezvousS(&descriptor, FLAGCX_COOP_THREAD, idx, false,
+                              flagcxDeviceMemoryOrderAcqRel);
+  assert(coreQuiet == initialQuiet + 1 && arrivals[off] == 2);
+  arrivals[off+2] = 3;
+  ir::flagcxIntraBarrierRemoteSyncS(&descriptor, FLAGCX_COOP_THREAD, idx, false,
+                                    flagcxDeviceMemoryOrderAcqRel);
+  assert(coreQuiet == initialQuiet + 3 && arrivals[off] == 3);
+  arrivals[off+2] = 4;
+  ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_THREAD, idx, false,
+                              flagcxDeviceMemoryOrderRelaxed);
+  assert(coreQuiet == initialQuiet + 6 && arrivals[off] == 4);
 
   // Non-contiguous world PEs. Both inner factors and the strided outer
   // factor must address only their own members, in team-relative order.
@@ -696,6 +721,86 @@ int main() {
   sub.intraSize = 4;
   sub.nRanks = 8;
   sub.intraPeMap = permuted;
+  // INTRA rank 1 is PE 0. For distance 1 its target is PE 6 and
+  // its incoming writer is PE 4. Ready and Done travel opposite ways.
+  sub.intraRank = 1;
+  sub.rank = 0;
+  descriptor._commBase = sub;
+  const unsigned stripe = 4;
+  const auto stripeBase = stripe * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  const auto consumed = stripeBase + FLAGCX_XSHMEM_BARRIER_CONSUMED;
+  auto exchange = [&](int distance, unsigned done) {
+    ir::flagcxIntraPeerExchangeS(&descriptor, FLAGCX_COOP_THREAD, stripe,
+                                 distance, done);
+  };
+  notified = quietPeers = 0;
+  reject([&] { exchange(0, 0); });
+  reject([&] { exchange(4, 0); });
+  reject([&] { exchange(1, 2); });
+  assert(!notified && !quietPeers);
+#if defined(__arch_xpu3__)
+  // Only PE 4 and PE 6 are remote partners. A missing mapping must
+  // reject the phase before reserving a ticket or issuing a quiet.
+  static uint64_t writer[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
+  static uint64_t target[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
+  char *remoteHeaps[8] = {};
+  nPes = 8;
+  state.heap_base = reinterpret_cast<char *>(planes);
+  state.peer_heap_base_remote_p2p = remoteHeaps;
+  reject([&] { exchange(1, 0); });
+  assert(!planes[stripeBase+4] && !quietPeers);
+  remoteHeaps[4] = reinterpret_cast<char *>(writer);
+  remoteHeaps[6] = reinterpret_cast<char *>(target);
+  const uint64_t epoch = uint64_t(1) << 32;
+  planes[stripeBase+4] = planes[stripeBase+6] = epoch;
+  const auto inbox = stripeBase + arrivedOffset;
+  watchedTicket = writer + inbox;
+#endif
+  const int priorQuiet = coreQuiet;
+  arrivals[stripeBase+6] = 1;
+  exchange(1, 0);
+#if defined(__arch_xpu3__)
+  assert(!notified && quietPeers == (1u << 4));
+  assert(numSnapshots == 1 && quietSnapshots[0] == epoch+1);
+  assert(writer[inbox] == epoch+1 && !target[inbox]);
+  numSnapshots = 0;
+  watchedTicket = target + inbox;
+#else
+  assert(notified == (1u << 4) && quietPeers == notified);
+#endif
+  assert(coreQuiet == priorQuiet + 1 && planes[consumed+6] == 1);
+  notified = quietPeers = 0;
+  arrivals[stripeBase+4] = 1;
+  exchange(1, 1);
+#if defined(__arch_xpu3__)
+  assert(!notified && quietPeers == (1u << 6));
+  // Data quiet must precede Done. The second quiet drains the new ticket.
+  assert(numSnapshots == 2 && !quietSnapshots[0] && quietSnapshots[1] == epoch+1);
+  assert(target[inbox] == epoch+1 && writer[inbox] == epoch+1);
+  watchedTicket = nullptr;
+#else
+  assert(notified == (1u << 6) && quietPeers == notified);
+#endif
+  assert(coreQuiet == priorQuiet + 3 && planes[consumed+4] == 1);
+  assert(!planes[stripeBase] && !planes[stripeBase+2]);
+#if defined(__arch_xpu3__)
+  // Simulate all block members and check that only the leader drains
+  // the target. The last member consumes exactly one incoming ticket.
+  const int priorClusterQuiet = clusterQuiet, priorSyncs = syncs;
+  for (int done : {0, 1}) {
+    arrivals[stripeBase+(done ? 4 : 6)] = 2;
+    for (core = 0; core < cores; ++core)
+      ir::flagcxIntraPeerExchangeS(&descriptor, FLAGCX_COOP_BLOCK, stripe,
+                                   1, done);
+    core = 0;
+  }
+  assert(syncs == priorSyncs + 4 * cores && clusterQuiet == priorClusterQuiet);
+  assert(coreQuiet == priorQuiet + 6 && !notified);
+  assert(writer[inbox] == epoch+2 && target[inbox] == epoch+2);
+  assert(planes[consumed+4] == 2 && planes[consumed+6] == 2);
+#endif
+  descriptor._commBase = dc;
+
   for (int group : {0,1}) {
     sub.intraRank = group * 2 + 1;
     sub.rank = permuted[sub.intraRank];
@@ -706,8 +811,9 @@ int main() {
     Bar bar({}, sub, pair, channel);
     assert(bar.state && bar.pe(0) == permuted[group*2] && bar.pe(1) == sub.rank);
     bar.arrive(flagcxDeviceMemoryOrderRelease);
-    assert(notified == (group ? 68u : 17u) && row[sub.rank] == 1);
-    row[arrivedOffset+bar.pe(0)] = row[arrivedOffset+sub.rank] = 1;
+    assert(notified == (1u << bar.pe(0)) && row[sub.rank] == 1);
+    assert(row[arrivedOffset+sub.rank] == 1);
+    row[arrivedOffset+bar.pe(0)] = 1;
     Bar({}, sub, pair, channel).wait(flagcxDeviceMemoryOrderAcquire);
   }
   Bar outer({}, sub, DeviceAPI::Team{2,1,2}, 3);
@@ -718,13 +824,13 @@ int main() {
   for (auto bad : {DeviceAPI::Team{2,0,1}, DeviceAPI::Team{2,1,0},
                    DeviceAPI::Team{3,2,INT32_MAX}})
     reject([&] { Bar({}, sub, bad, 3).arrive(flagcxDeviceMemoryOrderRelease); });
-  assert(!notified && planes[off] == 1);
+  assert(!notified && planes[off] == 4);
   sub.intraSize = 2;
   sub.rank = 6;
   const auto channel = inter + FLAGCX_XSHMEM_BARRIER_SLOTS;
   arrivals[channel+4] = arrivals[channel+6] = 1;
   Inter({}, net, sub, DeviceAPI::Team{2,1,2}, 1).sync();
-  assert(notified == 80 && planes[channel+6] == 1);
+  assert(notified == 16 && planes[channel+6] == 1);
   notified = 0;
   reject([&] { Inter({}, net, sub, DeviceAPI::Team{2,1,1}, 1).sync(); });
   assert(!notified && planes[channel+6] == 1);
@@ -739,7 +845,9 @@ int main() {
   dc.gridSyncState = nullptr;
   reject([&] { Bar(P::CoopThread{}, dc, team, 0).sync(flagcxDeviceMemoryOrderAcqRel); });
 }
-""")
+"""
+        self.run_xshmem(source)
+        self.run_xshmem("#define __arch_xpu3__ 1\n" + source)
 
     @unittest.skipUnless("clang" in str(CXX), "Clang address spaces required")
     def test_directional_windows_and_xpu_ir_offset(self):

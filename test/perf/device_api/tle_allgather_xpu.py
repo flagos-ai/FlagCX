@@ -22,33 +22,59 @@ GUARD = 8192
 # Adapted from FlagTree's python/tutorials/tle/05-intra-node-allgather.py.
 @triton.jit
 def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
-          COUNT: tl.constexpr, BLOCK: tl.constexpr, CHANNELS: tl.constexpr = 0):
-    tl.static_assert(CHANNELS == 0 or WORLD == 2)
+          COUNT: tl.constexpr, BLOCK: tl.constexpr, STRIPES: tl.constexpr = 0,
+          PRE: tl.constexpr = "sync", POST: tl.constexpr = "sync"):
+    CHANNELS: tl.constexpr = (WORLD - 1) * STRIPES
+    tl.static_assert(CHANNELS <= 8)
     rank = tle.shard_id(mesh, "device", device_dptr=ctx)
     peer = (tl.program_id(0) + rank + 1) % WORLD
     base = rank * COUNT
+    # Each (peer distance, stripe) forms a permutation across the team.
+    # Local programs have the last distance and never enter these channels.
+    # Each channel has one participant per rank and a constant barrier index.
+    index = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
+    # Pipeline the address lookup with arrival. Wait before the first store.
+    if PRE == "rendezvous_arrive":
+        for channel in tl.static_range(CHANNELS):
+            if index == channel:
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind=PRE,
+                                        order="release")
     if peer != rank:
         dst = tle.remote(ctx, shard_id=peer, space="device",
                          dtype=out.dtype.element_ty, offset=base)
     else:
         dst = out + base
-    # On two ranks the remote CTAs own disjoint stripes. Match each stripe
-    # with its peer using a separate FlagCX channel. Local CTAs only touch
-    # the self shard and join at kernel completion. The XPU backend needs
-    # a compile-time barrier_index, so unroll the channel dispatch.
+    start = tl.program_id(1)
     for channel in tl.static_range(CHANNELS):
-        if (peer != rank) & (tl.program_id(1) == channel):
-            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                    barrier_index=channel)
-    for tile in range(tl.program_id(1), tl.cdiv(COUNT, BLOCK), tl.num_programs(1)):
+        if index == channel:
+            if PRE == "rendezvous_arrive":
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind="wait",
+                                        order="acquire")
+            elif PRE == "peer_ready":
+                # Reverse edge: tell our writer this stripe is available.
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind=PRE,
+                                        peer_distance=channel // STRIPES + 1)
+            else:
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind=PRE)
+    for tile in range(start, tl.cdiv(COUNT, BLOCK), tl.num_programs(1)):
         offsets = tile * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < COUNT
         values = tl.load(src + offsets, mask=mask, other=0.0)
         tl.store(dst + offsets, values, mask=mask)
     for channel in tl.static_range(CHANNELS):
-        if (peer != rank) & (tl.program_id(1) == channel):
-            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                    barrier_index=channel)
+        if index == channel:
+            if POST == "peer_done":
+                # Forward edge: drain our target and wait for our own writer.
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind=POST,
+                                        peer_distance=channel // STRIPES + 1)
+            else:
+                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                        barrier_index=channel, barrier_kind=POST)
 
 
 @triton.jit
@@ -143,8 +169,19 @@ def all_gather(src, out, ctx, mesh, world, config, token):
     opts = dict(num_warps=4, buffer_size_limit=limit)
     if mode == "fused":
         _fused[(1,)](src, out, ctx, mesh, world, count, block, **opts)
-    elif mode == "split":
-        _push[(world, ctas)](src, out, ctx, mesh, world, count, block, ctas, **opts)
+    elif mode in ("split", "ready", "pipeline", "peer"):
+        pre, post = {
+            "split": ("sync", "sync"),
+            "ready": ("rendezvous", "sync_remote"),
+            "pipeline": ("rendezvous_arrive", "sync_remote"),
+            "peer": ("peer_ready", "peer_done"),
+        }[mode]
+        # Only remote programs enter Post. They never issue a self transfer.
+        channels = (world - 1) * ctas
+        if channels > 8 or world * ctas > 12:
+            raise ValueError("stripe barriers require independent channels in one wave")
+        _push[(world, ctas)](src, out, ctx, mesh, world, count, block,
+                             ctas, pre, post, **opts)
     elif mode == "paired":
         # A device-wide TLE barrier needs all-to-all peer mappings. XCCL
         # orders a one-word collective on the current stream at each boundary
@@ -160,7 +197,7 @@ def all_gather(src, out, ctx, mesh, world, config, token):
         _barrier[(1,)](ctx, mesh, num_warps=4)
 
 
-def candidates(route, world, count, itemsize, ctas):
+def candidates(route, world, count, itemsize, ctas, rendezvous=False):
     # The XPU compiler tiles a block across 64 cores. Fill each per-core
     # buffer with one contiguous segment, up to 2 KiB per core.
     yield route, 8192, 512, ctas
@@ -177,11 +214,16 @@ def candidates(route, world, count, itemsize, ctas):
     if route == "direct" and count * itemsize <= 256 * 1024:
         yield "fused", min(triton.next_power_of_2(count), 131072 // itemsize), 2048, 1
 
-    # Two to four CTAs total. Larger messages favor the wider direct grid.
-    if route == "direct" and world == 2 and large <= count <= 64 * large:
-        for channels in (1, 2):
-            if channels * large <= count:
-                yield "split", large, 2048, channels
+    # All remote participants must fit in one wave and use distinct slots.
+    if route == "direct" and large <= count <= 64 * large:
+        for stripes in (1, 2):
+            if stripes * large > count or stripes * world > 12 or stripes * (world - 1) > 8:
+                continue
+            yield "split", large, 2048, stripes
+            if rendezvous:
+                yield "ready", large, 2048, stripes
+                yield "pipeline", large, 2048, stripes
+                yield "peer", large, 2048, stripes
 
 
 def check(out, guard, expected, us=0.0):
@@ -268,7 +310,8 @@ def benchmark(pool, args):
         out = buf[:total].view(rows, cols)
         golden = ref[:total].view(rows, cols)
         guard = buf[total:total + GUARD]
-        configs = list(dict.fromkeys(candidates(route, world, count, buf.element_size(), ctas)))
+        configs = list(dict.fromkeys(candidates(
+            route, world, count, buf.element_size(), ctas, args.rendezvous)))
         methods = {"baseline": configs[0]}
 
         def gather(src, config):
@@ -308,9 +351,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--autotune", action="store_true")
+    parser.add_argument("--rendezvous", action="store_true",
+                        help="also tune Ready, pipelined Pre and directed peer exchange (requires matching FlagTree and IR)")
     parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default="float16")
     parser.add_argument("--shapes", type=shape, nargs="+", metavar="MxN")
     args = parser.parse_args()
+    if args.rendezvous and not args.autotune:
+        parser.error("--rendezvous requires --autotune")
     if min(args.rounds, args.iters) < 1:
         parser.error("rounds and iters must be positive")
     world = int(os.environ["WORLD_SIZE"])

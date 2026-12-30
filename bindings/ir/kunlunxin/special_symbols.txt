@@ -1,1 +1,5 @@
 flagcxDevInit
+flagcxIntraRendezvousArriveS
+flagcxIntraRendezvousS
+flagcxIntraBarrierRemoteSyncS
+flagcxIntraPeerExchangeS

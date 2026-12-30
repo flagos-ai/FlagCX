@@ -65,6 +65,9 @@ flagcxIntraBarrierWaitS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   if (!flagcxValidBarrierWaitOrder(order))
     return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
+  // Older XPU kernels encode acquire as 1 (FlagCX relaxed).
+  if (order == flagcxDeviceMemoryOrderRelaxed)
+    order = flagcxDeviceMemoryOrderAcquire;
   KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).wait(order);
 }
 
@@ -76,7 +79,64 @@ flagcxIntraBarrierSyncS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   if (!flagcxValidBarrierSyncOrder(order))
     return flagcxRejectDeviceOperation();
   flagcxCoopAny coop = klxMakeCoopFromKind(coopKind);
+  // PR 2070 kernels passed TLE codes 1/2/3 for acquire/release/acq_rel.
+  // These overlap three valid FlagCX orders. Preserve both interpretations
+  // at this legacy entry point, even when linking previously compiled IR.
+  if (order == flagcxDeviceMemoryOrderRelaxed)
+    order = flagcxDeviceMemoryOrderAcquire;
+  else if (order == flagcxDeviceMemoryOrderAcquire ||
+           order == flagcxDeviceMemoryOrderRelease)
+    order = flagcxDeviceMemoryOrderAcqRel;
   KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(coop, index).sync(order);
+}
+
+// The two rendezvous entries require no outstanding peer writes.
+// The matching wait uses the normal INTRA channel and consumption cursor.
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxIntraRendezvousArriveS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+                             flagcxCoopKind_t coopKind, uint32_t index,
+                             bool multimem, flagcxDeviceMemoryOrder_t order) {
+  if (!opaque || multimem || !flagcxValidBarrierArriveOrder(order))
+    return flagcxRejectDeviceOperation();
+  KlxCommView{static_cast<KlxCommPtr>(opaque)}
+      .barrier(klxMakeCoopFromKind(coopKind), index)
+      .rendezvousArrive(order);
+}
+
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxIntraRendezvousS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+                       flagcxCoopKind_t coopKind, uint32_t index, bool multimem,
+                       flagcxDeviceMemoryOrder_t order) {
+  if (!opaque || multimem || !flagcxValidBarrierSyncOrder(order))
+    return flagcxRejectDeviceOperation();
+  auto bar = KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(
+      klxMakeCoopFromKind(coopKind), index);
+  bar.rendezvousArrive(order);
+  bar.wait(order);
+}
+
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxIntraBarrierRemoteSyncS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+                              flagcxCoopKind_t coopKind, uint32_t index,
+                              bool multimem, flagcxDeviceMemoryOrder_t order) {
+  if (!opaque || multimem || !flagcxValidBarrierSyncOrder(order))
+    return flagcxRejectDeviceOperation();
+  auto bar = KlxCommView{static_cast<KlxCommPtr>(opaque)}.barrier(
+      klxMakeCoopFromKind(coopKind), index);
+  bar.syncRemote(order);
+}
+
+// This operation exchanges one dependency in each direction. The caller
+// supplies the same positive cyclic distance on every INTRA rank.
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxIntraPeerExchangeS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
+                         flagcxCoopKind_t coopKind, uint32_t index,
+                         int32_t distance, uint32_t done) {
+  if (!opaque || done > 1)
+    return flagcxRejectDeviceOperation();
+  KlxCommView comm{static_cast<KlxCommPtr>(opaque)};
+  comm.barrier(klxMakeCoopFromKind(coopKind), index)
+      .peerExchange(comm.intraRank(), distance, done != 0);
 }
 
 // XSHMEM uses the communicator's indexed barrier for INTRA, just like the

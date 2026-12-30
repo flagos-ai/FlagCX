@@ -95,16 +95,27 @@ The benchmark probes peer mappings before making remote writes.
 - On fully connected ranks, `direct` launches a device barrier, a push
   kernel and a second barrier. For up to 256 KiB of input per rank,
   `fused` executes both barriers and all stores in one single-CTA kernel.
-- On two directly connected ranks, `--autotune` also tests `split` for
-  128 KiB through 8 MiB of input per rank. A single push kernel runs
-  one local and one remote CTA per stripe. Each remote CTA uses its
-  own FlagCX barrier channel to rendezvous with the same stripe on the
-  peer before and after copying. Local CTAs write only the self shard.
-  Kernel completion joins both sets of CTAs before the next stream
-  operation. The grid is `(2, 1)` or, from 256 KiB, also `(2, 2)`.
-  Both ranks must launch the same grid and reserve the same channels.
-  To exercise both grids with a partial last block, add
-  `--autotune --dtype float16 --shapes 258x1025 4104x1025` to the two-rank run.
+- For 128 KiB through 8 MiB per rank on a fully connected team,
+  `--autotune` also tests `split`. Each remote CTA uses a distinct
+  channel for its destination distance and stripe. All ranks launch
+  the same grid `(world, stripes)` with one or two stripes. The grid
+  must fit in 12 clusters and use at most eight channels. Local CTAs
+  only write the self shard. Kernel completion joins the local copies
+  with the remote transfers.
+- Add `--rendezvous` to tune three additional configurations on these
+  same grids. This requires the XPU barrier extensions in both FlagTree
+  and the FlagCX device bitcode. Unmodified PR 2070 can run the regular
+  benchmark without this option. `ready` uses a transfer-free Pre and
+  `sync_remote` for Post. `pipeline` splits Pre into a release arrival
+  and an acquire wait around destination address resolution.
+  `peer` uses directed Ready/Done exchanges. For each stripe the remote
+  program sends Ready to its writer and waits for its target. After the
+  copy it drains only that target, sends Done and waits for its writer.
+  Kernel completion joins all stripes. The algorithm uses the same cyclic
+  distance calculation on every directly connected team.
+  Each CTA waits before storing. The input must be disjoint from the symmetric
+  output and previous consumers must complete on the launch stream or
+  through an event dependency. See the [completion contract](../../../docs/device_api_completion.md).
 - For two fully connected groups of four with a link between each rank
   and rank `rank ^ 4`, `paired` first exchanges shards across groups and
   then distributes both shards within each group. Three one-word XCCL
@@ -129,3 +140,16 @@ completion. Every method checks its last result against a host reference
 and verifies an 8192-element guard outside the timed region. Reported
 times are the median of the slowest rank per round over `--rounds`
 rounds (default 6).
+
+For 256 KiB of FP16 input per rank on two P800s, run the commands below
+with the extended FlagTree and FlagCX builds. For four ranks use
+`--nproc-per-node=4`, four connected devices and `--shapes 512x1024`.
+The second command rotates eight configurations with changing input,
+a partial final block and both same-stream and event-ordered consumers.
+
+```sh
+export XPU_VISIBLE_DEVICES=2,3 CUDA_VISIBLE_DEVICES=2,3
+torchrun --standalone --nproc-per-node=2 test/perf/device_api/tle_allgather_xpu.py \
+  --autotune --rendezvous --shapes 256x1024 --rounds 10 --iters 100
+torchrun --standalone --nproc-per-node=2 test/perf/device_api/check_tle_allgather_xpu.py
+```
