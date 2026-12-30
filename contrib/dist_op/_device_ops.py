@@ -67,4 +67,11 @@ def _wait(flag, target, err_ptr, max_spin):
 @triton.jit
 def _remote_data(ctx: tl.constexpr, peer, dtype: tl.constexpr):
     # Data uses transfer markers; atomics require actual device pointers.
+    # TODO(FlagCX): Implement and export these Device IR calls through CoopOps:
+    #   flagcxDevStoreReg: registers -> peer DevMem; flagcxDevLoadReg: peer DevMem -> registers.
+    #   flagcxDevPutFromPtr: local tensor -> peer DevMem; flagcxDevGetToPtr: peer DevMem -> local tensor.
+    # TODO(FlagTree): Extend device copy matching and LLVM lowering without a new Python API.
+    #   Pass ordinary local pointers directly instead of treating them as registered windows.
+    #   Lower each register load/store in place, even with intervening math or multiple uses of a load.
+    #   Preserve prefix masks, other and .cg; use Bulk16 per lane with WarpStriped4x32 at the target warp width.
     return tle.remote(ctx, shard_id=peer, space="device", dtype=dtype, mode="copy", coopkind="block")
