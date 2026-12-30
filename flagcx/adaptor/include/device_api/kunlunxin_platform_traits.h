@@ -96,19 +96,31 @@ struct PlatformTraits<KunlunxinPlatform> {
       FLAGCX_DEVICE_THREAD_FENCE();
     }
 
+    // Interleaved stores from different cores can leave stale words in peer
+    // memory on P800. Give each core one contiguous range, with the first
+    // remainder cores taking one extra element.
     template <typename DstPtr, typename SrcPtr>
     FLAGCX_DEVICE_INLINE_FUNC static void
-    coopCopyUnaligned(DstPtr dst, SrcPtr src, size_t bytes, int rank,
-                      int size) {
+    coopCopyContiguous(DstPtr dst, SrcPtr src, size_t count, size_t rank,
+                       size_t size) {
+      const size_t chunk = count / size;
+      const size_t remainder = count % size;
+      const size_t begin = rank * chunk + (rank < remainder ? rank : remainder);
+      const size_t end = begin + chunk + (rank < remainder);
+      for (size_t i = begin; i < end; ++i)
+        dst[i] = src[i];
+    }
+
+    template <typename DstPtr, typename SrcPtr>
+    FLAGCX_DEVICE_INLINE_FUNC static void
+    coopCopyUnaligned(DstPtr dst, SrcPtr src, size_t bytes, int rank, int) {
+      // Even contiguous byte stores from multiple cores can lose data on
+      // P800. Use one writer and leave group completion to the caller.
+      if (rank != 0)
+        return;
       auto db = FLAGCX_DEVICE_GLOBAL_PTR_CAST(char, dst);
       auto sb = FLAGCX_DEVICE_GLOBAL_PTR_CAST(const char, src);
-      const size_t stride = (size_t)size;
-      for (size_t i = (size_t)rank; i < bytes; i += stride) {
-        db[i] = sb[i];
-        // xpu3 has a 32-bit size_t. Stop before the final increment can wrap.
-        if (bytes - i <= stride)
-          break;
-      }
+      coopCopyContiguous(db, sb, bytes, 0, 1);
     }
 
     // Callers with unaligned views use coopCopyUnaligned directly. The xpu3
@@ -119,9 +131,7 @@ struct PlatformTraits<KunlunxinPlatform> {
       if ((bytes & 3u) == 0) {
         auto dw = FLAGCX_DEVICE_GLOBAL_PTR_CAST(uint32_t, dst);
         auto sw = FLAGCX_DEVICE_GLOBAL_PTR_CAST(const uint32_t, src);
-        size_t nwords = bytes / 4;
-        for (size_t i = (size_t)rank; i < nwords; i += (size_t)size)
-          dw[i] = sw[i];
+        coopCopyContiguous(dw, sw, bytes / 4, rank, size);
         return;
       }
       coopCopyUnaligned(dst, src, bytes, rank, size);

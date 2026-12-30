@@ -139,7 +139,7 @@ int main() {
                  "-x", "c++", "-", "-o", str(exe)], input=source, text=True, check=True)
             subprocess.run([str(exe)], check=True, timeout=15)
 
-    def test_xpu_byte_copy_terminates_at_32_bit_limit(self):
+    def test_xpu_contiguous_copy_and_32_bit_limit(self):
         self.compile_and_run(r"""
 #include <cstddef>
 #define FLAGCX_SIMT_WIDTH 16
@@ -147,38 +147,71 @@ int main() {
 #define FLAGCX_DEVICE_GLOBAL_PTR
 #define FLAGCX_ADAPTOR_DEVICE_UTILS_H_
 #include "atomic_traits.h"
-#define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) (ptr)
+#define FLAGCX_DEVICE_GLOBAL_PTR_CAST(T, ptr) ((T *)(ptr))
 // Model the xpu3 device ABI without allocating a multi-GiB buffer.
 namespace xpu3 {
 using size_t = uint32_t;
 template<class> struct PlatformTraits;
 #include "kunlunxin_platform_traits.h"
 }
+using Intrin = xpu3::PlatformTraits<xpu3::KunlunxinPlatform>::Intrin;
 struct Source { char operator[](uint64_t) const { return 1; } };
 struct Sink {
   uint64_t *next;
-  int stride;
   char value;
   char &operator[](uint64_t i) {
     assert(i == *next);
-    *next += stride;
+    ++*next;
     return value;
   }
 };
 int main() {
-  auto check = [](uint32_t bytes, int rank, int stride) {
-    uint64_t next = rank;
-    xpu3::PlatformTraits<xpu3::KunlunxinPlatform>::Intrin::coopCopyUnaligned(
-        Sink{&next, stride, 0}, Source{}, bytes, rank, stride);
-    assert(next >= bytes && (next == uint64_t(rank) || next - stride < bytes));
-  };
-  for (int rank = 0; rank < 16; ++rank) {
-    check(0, rank, 16);
-    check(16, rank, 16);
-    check(17, rank, 16);
-    // Reach the final 32-bit increment in four iterations.
-    check(0xfffffffcu, rank, 1 << 30);
-    check(UINT32_MAX, rank, 1 << 30);
+  uint32_t src[65];
+  for (unsigned i = 0; i < 65; ++i) src[i] = 0x12340000u + i;
+  for (int size = 1; size <= 16; ++size) {
+    for (uint32_t count = 0; count <= 65; ++count) {
+      uint32_t dst[67] = {};
+      uint32_t next = 0;
+      for (int rank = 0; rank < size; ++rank) {
+        Intrin::coopCopyBytes(dst + 1, src, count * 4, rank, size);
+        next += count / size + (uint32_t(rank) < count % size);
+        // Each core extends the copied prefix and leaves the guards alone.
+        assert(dst[0] == 0);
+        for (unsigned i = 0; i <= count; ++i)
+          assert(dst[i + 1] == (i < next ? src[i] : 0));
+      }
+      assert(next == count);
+    }
+  }
+  // Run the non-writers first so duplicate byte stores cannot go unnoticed.
+  alignas(4) char input[72];
+  for (int i = 0; i < 72; ++i) input[i] = char(i + 1);
+  for (int s = 0; s < 4; ++s) {
+    for (int d = 0; d < 4; ++d) {
+      for (int n = 0; n <= 65; ++n) {
+        alignas(4) char output[76] = {};
+        for (int rank = 15; rank >= 0; --rank) {
+          char *out = output + 4 + d;
+          if (s == 0 && d == 0 && n % 4)
+            Intrin::coopCopyBytes(out, input, n, rank, 16);
+          else
+            Intrin::coopCopyUnaligned(out, input + s, n, rank, 16);
+          for (int i = 0; i < 76; ++i) {
+            int j = i - 4 - d;
+            bool copied = rank == 0 && j >= 0 && j < n;
+            assert(output[i] == (copied ? input[s + j] : 0));
+          }
+        }
+      }
+    }
+  }
+  // Exercise the last few cores without allocating or walking 4 GiB.
+  const int size = 1 << 30;
+  for (uint64_t count = 0xfffffffcu; count <= UINT32_MAX; ++count) {
+    uint64_t next = uint64_t(size - 4) * 4;
+    for (int rank = size - 4; rank < size; ++rank)
+      Intrin::coopCopyContiguous(Sink{&next, 0}, Source{}, count, rank, size);
+    assert(next == count);
   }
 }
 """)
@@ -460,6 +493,23 @@ int main() {
   reject([&] { net.get(team,0,from,12,to,0,1,P::CoopThread{}); });
   net.get(team,0,from,0,to,0,4,P::CoopThread{});
   assert(dst[0] == src[0]);
+  // Cross 2 GiB with two words per core. The store fallback must use
+  // contiguous ranges too, even when both addresses are word aligned.
+  setOffset(limit - 4);
+  cores = 4;
+  auto in = dst + 16;
+  for (int i = 0; i < 8; ++i) { dst[i] = 0; in[i] = i + 1; }
+  Window outWin = window(dst), inWin = window(in);
+  outWin.allocSize = inWin.allocSize = 32;
+  for (core = 0; core < cores; ++core) {
+    net.put(team,1,outWin,0,inWin,0,32,none,none,P::CoopBlock{},0,
+            flagcxDeviceScopeSystem,flagcxDeviceScopeSystem);
+    for (int i = 0; i < 8; ++i)
+      assert(dst[i] == (i < 2 * (core + 1) ? in[i] : 0));
+  }
+  assert(collective == 2);
+  cores = 16;
+  core = 0;
   assert(munmap(heap, limit + 128) == 0);
 
   // A receiver reset snapshots arrivals, leaving the sender's ticket intact.
