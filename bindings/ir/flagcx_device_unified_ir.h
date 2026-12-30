@@ -350,22 +350,18 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevBarrierSync(
  * ================================================================ */
 
 /** @brief Put data from a local device pointer into a peer window. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
-flagcxDevPutFromPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                    const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
-                    const void FLAGCX_IR_GLOBAL_PTR *src, size_t bytes,
-                    flagcxDevTeamKind_t teamKind, int peer,
-                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                    flagcxDevMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevPutFromPtr(
+    const void FLAGCX_IR_GLOBAL_PTR *comm, const void FLAGCX_IR_GLOBAL_PTR *dst,
+    size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src, size_t bytes,
+    flagcxDevTeamKind_t teamKind, int peer, flagcxDevCoopKind_t coopKind,
+    flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
 
 /** @brief Get data from a peer window into a local device pointer. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
-flagcxDevGetToPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                  const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
-                  void FLAGCX_IR_GLOBAL_PTR *dst, size_t bytes,
-                  flagcxDevTeamKind_t teamKind, int peer,
-                  flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                  flagcxDevMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void flagcxDevGetToPtr(
+    const void FLAGCX_IR_GLOBAL_PTR *comm, const void FLAGCX_IR_GLOBAL_PTR *src,
+    size_t srcOffset, void FLAGCX_IR_GLOBAL_PTR *dst, size_t bytes,
+    flagcxDevTeamKind_t teamKind, int peer, flagcxDevCoopKind_t coopKind,
+    flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
 
 /* ================================================================
  * Category U10: Unified Register Transfers (2)
@@ -389,12 +385,11 @@ flagcxDevGetToPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
  * ================================================================ */
 
 /** @brief Load a per-lane register value from a peer window. */
-FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC Bulk16
-flagcxDevLoadReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
-                 const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
-                 size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
-                 flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
-                 flagcxDevMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC Bulk16 flagcxDevLoadReg(
+    const void FLAGCX_IR_GLOBAL_PTR *comm, const void FLAGCX_IR_GLOBAL_PTR *src,
+    size_t srcOffset, size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
+    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+    flagcxDevMemoryOrder_t order);
 
 /** @brief Store a per-lane register value into a peer window. */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void

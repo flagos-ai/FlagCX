@@ -7,7 +7,8 @@ cd "$project_root"
 
 safe_git=(git -c "safe.directory=$project_root"
   -c "safe.directory=$project_root/third-party/googletest"
-  -c "safe.directory=$project_root/third-party/json")
+  -c "safe.directory=$project_root/third-party/json"
+  -c "safe.directory=$project_root/third-party/FlagTree")
 
 network_git=("${safe_git[@]}" -c http.version=HTTP/1.1
   -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60)

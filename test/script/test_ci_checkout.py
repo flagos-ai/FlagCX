@@ -23,6 +23,15 @@ def checkout_jobs():
 
 
 class CheckoutWorkflowTest(unittest.TestCase):
+    def test_submodule_trust_is_scoped_to_declared_paths(self):
+        helper = HELPER.read_text()
+        safe_git = helper.split("safe_git=(", 1)[1].split(")", 1)[0]
+        for line in (REPO_ROOT / ".gitmodules").read_text().splitlines():
+            if line.strip().startswith("path = "):
+                path = line.split("=", 1)[1].strip()
+                self.assertIn(f'"safe.directory=$project_root/{path}"', safe_git)
+        self.assertNotIn("*", safe_git)
+
     def test_hardware_checkouts_reuse_workspace_and_keep_failure_logs(self):
         jobs = list(checkout_jobs())
         self.assertSetEqual(

@@ -792,14 +792,9 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
         return self._projection
 
     def _launch_three_stage(
-        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, check_errors=None
+        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, *, dump_on, check_errors=None
     ):
         T, H = x.shape
-        if (fn.shape != (MIX, HC * H) or fn.dtype != torch.float32 or not fn.is_contiguous()
-                or scale.numel() != 3 or base.numel() != MIX or w.numel() != H):
-            raise ValueError("invalid HCU three-stage projection weights")
-        if any(t.device != x.device or not t.is_contiguous() for t in (fn, scale, base, w, post, comb, res, dump)):
-            raise ValueError("HCU three-stage operands must be contiguous and on the input device")
         if any(t.data_ptr() % 16 for t in (x, res, w, out)):
             raise ValueError("x, residual, weight and output require 16-byte alignment")
         with self.platform.api.device(x.device):
@@ -812,7 +807,6 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
             # Coordinate cold compilation of AITER TileLang + both Triton stages once per
             # rank-uniform shape/config key before launching rs_post so no rank compiles between
             # stages while peers spin.
-            dump_on = dump.numel() > 1
             chunk = triton.cdiv(T, self.world_size)
             rem = T - (T // chunk) * chunk
             row_buckets = (triton.cdiv(chunk, 32), triton.cdiv(max(1, rem), 32))
@@ -869,7 +863,7 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
         return grid, ring_args, tile, fbase
 
     def _launch_ppu(
-        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only, check_errors=None
+        self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, *, d_only, dump_on, check_errors=None
     ):
         T, H = x.shape
         W = self.world_size
@@ -878,7 +872,6 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
         if grid > self.max_programs:
             raise ValueError(f"grid={grid} exceeds allocated ring flags ({self.max_programs})")
         post_ready, mix_ready = self._ready_by_splits[splits]
-        dump_on = dump.numel() > 1
         key = ("mhc_ppu", W, H, splits, block_m, num_warps, self.block_k, self.gemm_stages,
                repeat, d_only, dump_on)
         with self.platform.api.device(x.device):
@@ -909,8 +902,8 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
 
     def _check(self, x, out):
         T, H = x.shape
-        if H != self.hidden_size or x.dtype != torch.bfloat16 or not x.is_contiguous():
-            raise ValueError(f"x must be contiguous [T, {self.hidden_size}] bf16")
+        if x.device != self.device or H != self.hidden_size or x.dtype != torch.bfloat16 or not x.is_contiguous():
+            raise ValueError(f"x must be contiguous [T, {self.hidden_size}] bf16 on {self.device}")
         if T > self.max_tokens:
             raise ValueError(f"{T} tokens > max_tokens {self.max_tokens}")
         if out is None:
@@ -942,7 +935,8 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
                 )
             return out
         z = torch.zeros(1, device=x.device, dtype=torch.float32)
-        return self._launch_ppu(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1, True, check_errors=check_errors)
+        return self._launch_ppu(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1,
+                                d_only=True, dump_on=False, check_errors=check_errors)
 
     def __call__(
         self,
@@ -966,7 +960,8 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
     ) -> torch.Tensor:
         """x: [T, H] partial sums. residual [Tl, 4, H] bf16, post [Tl, 4] / comb [Tl, 4, 4]
         fp32 are this rank's rows and get the new values in place. Returns BF16 y [T, H].
-        dump: optional [Tl, 25] fp32 receiving the raw GEMM mix (24) and sq."""
+        dump: optional [Tl, 25] fp32 receiving the raw GEMM mix (24) and sq.
+        All ranks must request dump together, using [0, 25] for empty shards."""
         out = self._check(x, out)
         T, H = x.shape
         b, e = self.row_range(T)
@@ -975,9 +970,14 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
             raise ValueError(f"residual must be [{Tl}, 4, {H}] bf16, got {tuple(residual.shape)}")
         if tuple(post.shape) != (Tl, HC) or tuple(comb.shape) != (Tl, HC, HC):
             raise ValueError(f"post must be [{Tl}, 4], comb [{Tl}, 4, 4]")
-        for t in (residual, post, comb, norm_weight):
-            if not t.is_contiguous():
-                raise ValueError("tensors must be contiguous")
+        if fn.shape != (MIX, HC * H) or fn.dtype != torch.float32:
+            raise ValueError(f"fn must be [{MIX}, {HC * H}] fp32")
+        if hc_scale.numel() != 3 or hc_base.numel() != MIX or norm_weight.numel() != H:
+            raise ValueError(f"expected hc_scale, hc_base and norm_weight with 3, {MIX} and {H} elements respectively")
+        for name, t in (("residual", residual), ("post", post), ("comb", comb), ("fn", fn),
+                        ("hc_scale", hc_scale), ("hc_base", hc_base), ("norm_weight", norm_weight)):
+            if t.device != self.device or not t.is_contiguous():
+                raise ValueError(f"{name} must be contiguous and on {self.device}")
         if post.dtype != torch.float32 or comb.dtype != torch.float32:
             raise ValueError("post / comb must be fp32")
         if dump is not None and (dump.dtype != torch.float32 or dump.device != x.device
@@ -987,17 +987,19 @@ class fused_rs_mhc_prenorm_ag(_RingWorkspace):
                              f"got {tuple(dump.shape)} {dump.dtype} on {dump.device}")
         if T == 0:
             return out
-        if dump is None:
-            dump = torch.zeros(1, device=x.device, dtype=torch.float32)
+        # Empty shards must still join the same DUMP specialization's warmup barrier.
+        dump_on = dump is not None
+        if dump is None or dump.numel() == 0:
+            dump = torch.empty(1, device=x.device, dtype=torch.float32)
         if Tl == 0:  # zero-row owner: any valid addresses, never touched
             residual, post, comb = x, dump, dump
         eps = (rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps)
         if isinstance(self.platform, MhcHcuPlatform):
             return self._launch_three_stage(
                 x, out, residual, post, comb, fn, hc_scale.float(), hc_base.float(), norm_weight.bfloat16(),
-                dump, eps, sinkhorn_repeat, check_errors=check_errors,
+                dump, eps, sinkhorn_repeat, dump_on=dump_on, check_errors=check_errors,
             )
         return self._launch_ppu(
             x, out, residual, post, comb, self._fn(fn), hc_scale.float(), hc_base.float(),
-            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False, check_errors=check_errors,
+            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, d_only=False, dump_on=dump_on, check_errors=check_errors,
         )

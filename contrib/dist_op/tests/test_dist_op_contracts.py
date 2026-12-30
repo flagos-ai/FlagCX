@@ -163,9 +163,75 @@ class DistOpHotPathAndInferenceTests(unittest.TestCase):
             with patch("torch.distributed.barrier", side_effect=lambda **kw: events.append("barrier")):
                 for _ in range(2):
                     mhc._launch_three_stage(x, x, res, x, x, fn, torch.ones(3), torch.ones(24), x,
-                                            torch.ones(1), (0.0,) * 5, 1)
+                                            torch.ones(1), (0.0,) * 5, 1, dump_on=False)
             projection = ["gemm"] if rank == 0 else []
             self.assertEqual(events, projection + ["barrier"] + (["rs"] + projection + ["ag"]) * 2)
+
+    def test_mhc_empty_rank_joins_dump_warmup(self):
+        h = 4096
+        x, fn = torch.empty(1, h, dtype=BF), torch.empty(24, 4 * h)
+        for platform in (ops.rs_mhc_ag.MhcPpuPlatform(), ops.rs_mhc_ag.MhcHcuPlatform()):
+            platform.device_type = "cpu"
+            for rank in (0, 1):
+                with self.subTest(platform=platform.name, rank=rank):
+                    mhc = object.__new__(ops.fused_rs_mhc_prenorm_ag)
+                    mhc.__dict__.update(vars(_fake_rs(rank)))
+                    api = mhc.platform.api
+                    api.device.return_value = nullcontext()
+                    mhc.platform, mhc.hidden_size = platform, h
+                    mhc.block_m, mhc.num_warps, mhc.pre_buf = 16, 4, None
+                    mhc.launch_shape = Mock(return_value=(1, 1))
+                    kernel = MagicMock()
+                    if isinstance(platform, ops.rs_mhc_ag.MhcHcuPlatform):
+                        mhc.rs_post, mhc.norm_ag = MagicMock(), kernel
+                        mhc._prepare_three_stage = Mock(return_value=(Mock(), torch.empty(1, 1, 24), torch.empty(1, 1)))
+                    else:
+                        mhc.kernel, mhc.partial, mhc.parity_bytes = kernel, None, 512
+                        mhc.block_k, mhc.gemm_stages = 32, 4
+                        mhc.tile_config = Mock(return_value=(1, 16, 4, 1))
+                        mhc._ready_by_splits = {1: (None, None)}
+                        mhc._fn = Mock(return_value=fn)
+                    rows = 1 - rank
+                    args = (x, torch.empty(rows, 4, h, dtype=BF), torch.empty(rows, 4), torch.empty(rows, 4, 4),
+                            fn, torch.empty(3), torch.empty(24), torch.empty(h, dtype=BF), 1e-6, 1e-6, 1e-6, 2., 20, 1e-6)
+                    dump = torch.empty(rows, 25)
+                    with patch.object(torch, "cpu", api), patch("torch.distributed.barrier") as barrier:
+                        mhc(*args)
+                        mhc(*args, dump=dump)
+                        mhc(*args, dump=dump)
+                    self.assertEqual(barrier.call_count, 2)
+                    self.assertEqual([c.kwargs["DUMP"] for c in kernel.warmup.call_args_list], [False, True])
+                    launches = kernel.__getitem__.return_value.call_args_list
+                    self.assertEqual([c.kwargs["DUMP"] for c in launches], [False, True, True])
+                    self.assertGreater(launches[1].args[9].numel(), 0)
+
+    def test_mhc_rejects_invalid_inputs_before_packing_or_launch(self):
+        mhc = object.__new__(ops.fused_rs_mhc_prenorm_ag)
+        mhc.__dict__.update(vars(_fake_rs()))
+        mhc._fn = Mock()
+        mhc._launch_three_stage = Mock()
+        mhc._launch_ppu = Mock()
+        h = mhc.hidden_size = 4096
+        args = dict(x=torch.empty(2, h, dtype=BF), residual=torch.empty(1, 4, h, dtype=BF),
+                    post=torch.empty(1, 4), comb=torch.empty(1, 4, 4), fn=torch.empty(24, 4 * h),
+                    hc_scale=torch.empty(3), hc_base=torch.empty(24), norm_weight=torch.empty(h, dtype=BF),
+                    rms_eps=1e-6, hc_pre_eps=1e-6, hc_sinkhorn_eps=1e-6, hc_post_mult_value=2.0,
+                    sinkhorn_repeat=20, norm_eps=1e-6)
+        invalid = [("fn", torch.empty(24, 8192)), ("fn", torch.empty(24, 4 * h, dtype=BF)),
+                   ("fn", torch.empty(4 * h, 24).T), ("norm_weight", torch.empty(h - 1)),
+                   ("hc_scale", torch.empty(2)), ("hc_base", torch.empty(23)),
+                   ("hc_scale", torch.empty(6)[::2]), ("hc_base", torch.empty(48)[::2])]
+        invalid.extend((name, torch.empty_like(t, device="meta")) for name, t in args.items()
+                       if isinstance(t, torch.Tensor))
+        for platform in (ops.rs_mhc_ag.MhcPpuPlatform(), ops.rs_mhc_ag.MhcHcuPlatform()):
+            mhc.platform = platform
+            for name, value in invalid:
+                with self.subTest(platform=platform.name, operand=name, shape=value.shape, device=value.device):
+                    with self.assertRaisesRegex(ValueError, name):
+                        mhc(**{**args, name: value})
+        mhc._fn.assert_not_called()
+        mhc._launch_three_stage.assert_not_called()
+        mhc._launch_ppu.assert_not_called()
 
     def test_inference_mode_fn_caches_and_invalidates_explicitly(self):
         mhc = object.__new__(ops.fused_rs_mhc_prenorm_ag)

@@ -121,7 +121,10 @@ def _run(mhc, T, iters, baseline=False):
         mhc(x, *local, fn, scale, base, w, eps, eps, eps, 2.0, repeat, eps, out=y, dump=dump)
 
     d = mhc.ring_d(x)
-    dump = torch.empty((max(1, e - b), MIX + 1), device=device, dtype=torch.float32)
+    if T < W:
+        fused()
+        reset()
+    dump = torch.empty((e - b, MIX + 1), device=device, dtype=torch.float32)
     fused(dump)
     ref_d = _ref_ring_d(mhc, xs)
     res, po, cm, ref_y, mix, sq = _ref_mhc(ref_d, residual, post, comb, fn, scale, base, w, eps, repeat)
