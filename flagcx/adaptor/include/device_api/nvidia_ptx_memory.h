@@ -529,7 +529,7 @@ FCX_ST_SC(16, "st.global.release.mmio.sys", uint64_t, "l", 8, 64, uint64_t, "l")
 
 #if defined(__CUDA_ARCH__)
 // CUDA 13.0 can emit invalid NVVM IR for __isGlobal on inlined CQE pointers.
-static FLAGCX_DEVICE_INLINE_FUNC bool fcxIsGlobalAddress(const void *ptr) {
+static FLAGCX_DEVICE_INLINE_FUNC bool isGlobalAddress(const void *ptr) {
 #if __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 0
   unsigned result;
   asm("{ .reg .pred p; isspacep.global p, %1; selp.u32 %0, 1, 0, p; }"
@@ -549,7 +549,7 @@ struct Address<flagcxDeviceMemoryGlobal> {
   typedef uint64_t type;
   static FLAGCX_DEVICE_INLINE_FUNC type get(const void *p) {
 #if defined(__CUDA_ARCH__)
-    if (!fcxIsGlobalAddress(p))
+    if (!isGlobalAddress(p))
       __trap();
 #endif
     return static_cast<type>(reinterpret_cast<uintptr_t>(p));
@@ -636,7 +636,7 @@ spaceOf(const void *ptr) {
     return flagcxDeviceMemoryScratchpad;
   if (__isLocal(ptr))
     return flagcxDeviceMemoryLocal;
-  if (fcxIsGlobalAddress(ptr))
+  if (isGlobalAddress(ptr))
     return flagcxDeviceMemoryGlobal;
   __trap();
 #else

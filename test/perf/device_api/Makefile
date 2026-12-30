@@ -67,8 +67,6 @@ $(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) 
 	    $(ALL_INCLUDES) $(FIXTURE_INCLUDE) $(ALL_LINK)
 	@$(call test_config_save,$(PERF_LINK_CONFIG))
 
--include $(GDA_PROXY_OBJ).d
-
 gda_proxy: require-compile-kernel $(BINDIR)/perf_internode_gda_proxy
 else
 gda_proxy:

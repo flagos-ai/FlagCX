@@ -13,6 +13,7 @@
 #include "device_api/devnet/xpu_netio_gda_view.h"
 #include "device_api/flagcx_device.h"
 #include "flagcx_kernel_internal.h"
+#include "ib_common.h"
 #include "sym_heap.h"
 #include "utils.h"
 
@@ -20,7 +21,6 @@
 #include <xpu_netio/runtime.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -387,6 +387,23 @@ bool sameProvider(const xpu_netio_abi_header_t &a,
                      XPU_NETIO_PROVIDER_UUID_SIZE) == 0;
 }
 
+flagcxResult_t initQpAttr(const xpu_netio_caps_t &caps, int64_t gidIndex,
+                          xpu_netio_qp_attr_t &attr) {
+  if (gidIndex < -1 || gidIndex > UINT8_MAX)
+    return flagcxInvalidArgument;
+  xpu_netio_qp_attr_init(&attr);
+  // Keep the SDK's automatic path selection for the IB default of -1.
+  if (gidIndex >= 0)
+    attr.path_index = static_cast<uint32_t>(gidIndex);
+  attr.queue_depth =
+      std::max(caps.min_queue_depth, std::min(1024u, caps.max_queue_depth));
+  attr.traffic_class = -1;
+  attr.ack_timeout = 20;
+  attr.retry_count = 7;
+  attr.service_level = 5;
+  return flagcxSuccess;
+}
+
 } // namespace
 
 flagcxResult_t createCommAttempt(flagcxComm_t comm, flagcxDevComm_t devComm,
@@ -491,6 +508,9 @@ flagcxResult_t createCommAttempt(flagcxComm_t comm, flagcxDevComm_t devComm,
             INT_MAX / static_cast<int>(sizeof(xpu_netio_connect_blob_t)))
       local = flagcxNotSupported;
   }
+  xpu_netio_qp_attr_t qpAttr{};
+  if (local == flagcxSuccess)
+    local = initQpAttr(owner->caps, flagcxParamIbGidIndex(), qpAttr);
   flagcxResult_t common = stage(comm, local);
   if (common != flagcxSuccess)
     return common;
@@ -560,27 +580,6 @@ flagcxResult_t createCommAttempt(flagcxComm_t comm, flagcxDevComm_t devComm,
   if (common != flagcxSuccess)
     return common;
   for (int peer = 0; peer < comm->nranks && local == flagcxSuccess; ++peer) {
-    xpu_netio_qp_attr_t qpAttr{};
-    xpu_netio_qp_attr_init(&qpAttr);
-    qpAttr.queue_depth = std::max(owner->caps.min_queue_depth,
-                                  std::min(1024u, owner->caps.max_queue_depth));
-    // Match the IB transport on multi-GID RoCE ports. Keep SDK auto
-    // selection for an unset index or FlagCX's default of -1.
-    const char *gid = std::getenv("FLAGCX_IB_GID_INDEX");
-    if (gid && std::strcmp(gid, "-1") != 0) {
-      char *end = nullptr;
-      errno = 0;
-      const long index = std::strtol(gid, &end, 10);
-      if (errno || end == gid || *end || index < 0 || index > UINT8_MAX) {
-        local = flagcxInvalidArgument;
-        break;
-      }
-      qpAttr.path_index = static_cast<uint32_t>(index);
-    }
-    qpAttr.traffic_class = -1;
-    qpAttr.ack_timeout = 20;
-    qpAttr.retry_count = 7;
-    qpAttr.service_level = 5;
     local = result(xpu_netio_create_qp_retryable(owner->context, &qpAttr,
                                                  &owner->qps[peer]));
     if (local == flagcxSuccess)
