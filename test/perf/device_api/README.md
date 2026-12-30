@@ -61,3 +61,28 @@ measures remote puts, `waitSignal` and `flush`, excluding self copy, payload
 validation and the first/last rank barriers. `KernelTime` includes the complete
 kernel. `NetBW` uses only bytes sent to remote peers. Chunk signaling sends one
 notification per put; batch signaling sends one final notification per peer.
+
+## KunlunXin TLE AllGather
+
+Run [tle_allgather_xpu.py](tle_allgather_xpu.py) from the repository root in
+a FlagTree XPU environment with FlagCX enabled. Tested with [FlagTree PR
+2070](https://github.com/flagos-ai/FlagTree/pull/2070) at `04cd5948`, XCCL
+and two peer-connected P800s. Set `FLAGCX_LIB_PATH`, `FLAGCX_INCLUDE_PATH`
+and `FLAGCX_BITCODE_PATH` to the matching host library, headers and XPU
+device bitcode. The KunlunXin PyTorch plugin registers XCCL as `kccl`.
+
+```sh
+XPU_VISIBLE_DEVICES=2,3 CUDA_VISIBLE_DEVICES=2,3 \
+  FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 \
+  torchrun --standalone --nproc-per-node=2 test/perf/device_api/tle_allgather_xpu.py
+```
+
+Shapes describe the FP16 output. Each rank contributes half the rows.
+The configuration tuple gives the block size in elements, XPU buffer limit
+in bytes and CTAs per destination. For at least 65536 elements per rank,
+the benchmark compares the default 8192/512 with 65536/2048. Both keep
+the pre-copy and post-copy device barriers. Each round warms up five times
+and times `--iters` calls (default 10), including final device completion.
+It checks the last result and guard against the host reference outside the
+timed region. Reported times are the median of the slowest rank per round
+over `--rounds` rounds (default 6).
