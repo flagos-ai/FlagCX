@@ -20,6 +20,7 @@
 #include <xpu_netio/runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -563,6 +564,19 @@ flagcxResult_t createCommAttempt(flagcxComm_t comm, flagcxDevComm_t devComm,
     xpu_netio_qp_attr_init(&qpAttr);
     qpAttr.queue_depth = std::max(owner->caps.min_queue_depth,
                                   std::min(1024u, owner->caps.max_queue_depth));
+    // Match the IB transport on multi-GID RoCE ports. Keep SDK auto
+    // selection for an unset index or FlagCX's default of -1.
+    const char *gid = std::getenv("FLAGCX_IB_GID_INDEX");
+    if (gid && std::strcmp(gid, "-1") != 0) {
+      char *end = nullptr;
+      errno = 0;
+      const long index = std::strtol(gid, &end, 10);
+      if (errno || end == gid || *end || index < 0 || index > UINT8_MAX) {
+        local = flagcxInvalidArgument;
+        break;
+      }
+      qpAttr.path_index = static_cast<uint32_t>(index);
+    }
     qpAttr.traffic_class = -1;
     qpAttr.ack_timeout = 20;
     qpAttr.retry_count = 7;

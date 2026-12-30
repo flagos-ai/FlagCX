@@ -52,10 +52,10 @@ endif
 
 ifeq ($(USE_XPUNETIO)$(USE_NVIDIA),11)
 GDA_PROXY_OBJ := $(KERNEL_OBJ_DIR)/gda_proxy_benchmark.o
-.PHONY: perf-gda-check
-perf-gda-check: | require-compile-kernel
+# Run the recursive build as the object's recipe. Make then rechecks its
+# timestamp before deciding whether the benchmark needs to be relinked.
+$(GDA_PROXY_OBJ): perf-config-force | require-compile-kernel
 	@$(MAKE) -C $(KERNEL_DIR)/nvidia BUILDDIR=$(PERF_KERNEL_BUILD) gda_proxy_benchmark.o
-$(GDA_PROXY_OBJ): perf-gda-check
 
 $(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
     $(KERNEL_DIR)/include/gda_proxy_benchmark.h \
