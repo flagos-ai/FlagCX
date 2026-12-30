@@ -15,7 +15,7 @@ Run from the FlagCX root on one node::
     NPROC_PER_NODE=8 bash contrib/dist_op/tests/test_rs_mhc_ag.sh
 
 Env: TOKENS (comma list), ITERS, NCHANNELS, RS_NORM_AG_PLATFORM (auto / ppu / hcu / cuda),
-RS_MHC_PPU_BULK (auto / 0 / 1), BLOCK_M, NUM_WARPS, and on PPU SPLITS, BLOCK_K, GEMM_STAGES,
+BLOCK_M, NUM_WARPS, and on PPU SPLITS, BLOCK_K, GEMM_STAGES,
 MAX_GROUPS; NATIVE_BASELINE=1 also times the unfused pipeline; DIST_OP_DIST_BACKEND (nccl).
 """
 
@@ -30,20 +30,22 @@ import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 import triton  # noqa: E402
 
+from triton.experimental.tle import language as tle  # noqa: E402
+
 from dist_op import HC, MIX, fused_rs_mhc_prenorm_ag  # noqa: E402
 from dist_op.rs_mhc_ag import MhcHcuPlatform, MhcPpuPlatform, detect_mhc_platform  # noqa: E402
 
 
-def _ref_ring_d(comm, xs):
+def _ref_ring_d(mhc, xs):
     # Each row starts at its owner's successor, rounding to BF16 at every hop.
     W, T, _ = xs.shape
-    bm = comm.tile_config(T)[1] if isinstance(comm.platform, MhcPpuPlatform) else comm.block_m
-    nchan, grid = comm.launch_shape(T)
+    bm = mhc.tile_config(T)[1] if isinstance(mhc.platform, MhcPpuPlatform) else mhc.block_m
+    nchan, grid = mhc.launch_shape(T)
     rows = torch.arange(T, device=xs.device)
     chunk = triton.cdiv(T, W)
     owner = rows // chunk
     channel = (rows % chunk // bm % grid) % nchan
-    order = comm.order[channel].long()
+    order = mhc.order[channel].long()
     pos = order.argsort(1)[rows, owner]
     d = xs[order[rows, (pos + 1) % W], rows]
     for s in range(2, W + 1):
@@ -69,9 +71,9 @@ def _ref_mhc(d, residual, post, comb, fn, scale, base, w, eps, repeat):
     return new, post, cm, (z.bfloat16().float() * inv * w.float()).bfloat16(), mix, sq
 
 
-def _time(comm, fn, iters, reset=None):
+def _time(mhc, fn, iters, reset=None):
     # Match the original benchmark: reset outside the window, then median of per-step rank maxima.
-    api = comm.platform.api
+    api = mhc.platform.api
     times = []
     for i in range(5 + iters):
         if reset is not None:
@@ -85,16 +87,16 @@ def _time(comm, fn, iters, reset=None):
         api.synchronize()
         if i >= 5:
             times.append(a.elapsed_time(b) * 1e3)
-    times = torch.tensor(times, device=comm.device)
+    times = torch.tensor(times, device=mhc.device)
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     return statistics.median(times.tolist())
 
 
-def _run(comm, T, iters, baseline=False):
-    W, H, device = comm.world_size, comm.hidden_size, comm.device
-    b, e = comm.row_range(T)
+def _run(mhc, T, iters, baseline=False):
+    W, H, device = mhc.world_size, mhc.hidden_size, mhc.device
+    b, e = mhc.row_range(T)
     eps, repeat = 1e-6, 20
-    gx = torch.Generator(device=device).manual_seed(123 + comm.rank)
+    gx = torch.Generator(device=device).manual_seed(123 + mhc.rank)
     x = torch.randn(T, H, generator=gx, device=device).bfloat16()
     xs = [torch.empty_like(x) for _ in range(W)]
     dist.all_gather(xs, x)
@@ -116,12 +118,12 @@ def _run(comm, T, iters, baseline=False):
             dst.copy_(src)
 
     def fused(dump=None):
-        comm(x, *local, fn, scale, base, w, eps, eps, eps, 2.0, repeat, eps, out=y, dump=dump)
+        mhc(x, *local, fn, scale, base, w, eps, eps, eps, 2.0, repeat, eps, out=y, dump=dump)
 
-    d = comm.ring_d(x)
+    d = mhc.ring_d(x)
     dump = torch.empty((max(1, e - b), MIX + 1), device=device, dtype=torch.float32)
     fused(dump)
-    ref_d = _ref_ring_d(comm, xs)
+    ref_d = _ref_ring_d(mhc, xs)
     res, po, cm, ref_y, mix, sq = _ref_mhc(ref_d, residual, post, comb, fn, scale, base, w, eps, repeat)
     bad = [(d != ref_d).any()]
     for actual, expected, atol, rtol in (
@@ -130,12 +132,12 @@ def _run(comm, T, iters, baseline=False):
         (dump[:e - b, :MIX], mix[b:e], 0.02, 0.01), (dump[:e - b, MIX], sq[b:e], 0.01, 1e-4),
     ):
         bad.append((~torch.isclose(actual.float(), expected.float(), atol=atol, rtol=rtol)).any())
-    failures = torch.stack(bad + [comm.err[0] != 0]).int()
+    failures = torch.stack(bad + [mhc.err[0] != 0]).int()
     dist.all_reduce(failures, op=dist.ReduceOp.MAX)
     if failures.any():
         raise AssertionError(f"T={T} failed [ring_d, residual, post, comb, y, mix, sq, timeout]: {failures.tolist()}")
-    ring_us = _time(comm, lambda: comm.ring_d(x, out=d), iters)
-    fused_us = _time(comm, fused, iters, reset)
+    ring_us = _time(mhc, lambda: mhc.ring_d(x, out=d), iters)
+    fused_us = _time(mhc, fused, iters, reset)
     native_us = None
     if baseline:
         # Native pipeline: all_reduce the full [T, H] partial sum, then every rank runs
@@ -156,23 +158,23 @@ def _run(comm, T, iters, baseline=False):
             dist.all_reduce(nat_x)
             _ref_mhc(nat_x, nat_res, nat_post, nat_comb, fn, scale, base, w, eps, repeat)
 
-        native_us = _time(comm, native, iters, nat_reset)
-    dist.all_reduce(comm.err)
-    if comm.errors():
-        raise RuntimeError(f"T={T} ring timeouts: {comm.errors()}")
-    if comm.rank == 0:
+        native_us = _time(mhc, native, iters, nat_reset)
+    dist.all_reduce(mhc.err)
+    if mhc.errors():
+        raise RuntimeError(f"T={T} ring timeouts: {mhc.errors()}")
+    if mhc.rank == 0:
         extra = f" native={native_us:.1f} us" if native_us is not None else ""
-        if isinstance(comm.platform, MhcHcuPlatform):
-            tile = f"three_stage BM={comm.block_m} AITER_splits={comm._projection[1].shape[0]}"
+        if isinstance(mhc.platform, MhcHcuPlatform):
+            tile = f"three_stage BM={mhc.block_m} AITER_splits={mhc._projection[1].shape[0]}"
         else:
-            tile = f"tile={comm.tile_config(T)}"
-        print(f"T={T} PASS {tile} channels/grid={comm.launch_shape(T)} "
+            tile = f"tile={mhc.tile_config(T)}"
+        print(f"T={T} PASS {tile} channels/grid={mhc.launch_shape(T)} "
               f"ring_d={ring_us:.1f} us fused={fused_us:.1f} us{extra}", flush=True)
 
 
 def main():
     platform = detect_mhc_platform(os.environ.get("RS_NORM_AG_PLATFORM", "auto"))
-    if not platform.ipc_supported:
+    if not platform.ring_supported:
         raise NotImplementedError(f"{platform.name}: peer memory access is unavailable")
     if os.environ["WORLD_SIZE"] != os.environ["LOCAL_WORLD_SIZE"]:
         raise ValueError("requires a single node")
@@ -187,32 +189,31 @@ def main():
     def env_int(name):
         return int(os.environ[name]) if name in os.environ else None
 
-    dist.init_process_group(os.environ.get("DIST_OP_DIST_BACKEND", "nccl"), device_id=device)
+    if not tle.communication.enabled:
+        raise RuntimeError("FlagTree TLE requires an installed FlagCX runtime")
+    tle.init_communicator(backend=os.environ.get("DIST_OP_DIST_BACKEND", "nccl"))
     try:
         ppu_options = {}
         if isinstance(platform, MhcPpuPlatform):
             ppu_options = dict(splits=env_int("SPLITS"), block_k=env_int("BLOCK_K"),
                                gemm_stages=env_int("GEMM_STAGES"), max_groups=env_int("MAX_GROUPS"))
-        comm = fused_rs_mhc_prenorm_ag(
-            dist.group.WORLD, device, max(tokens), platform=platform,
+        mhc = fused_rs_mhc_prenorm_ag(
+            device, max(tokens), platform=platform,
             nchannels=env_int("NCHANNELS"),
             block_m=env_int("BLOCK_M"),
             num_warps=env_int("NUM_WARPS"),
             **ppu_options,
         )
-        try:
-            if comm.rank == 0:
-                detail = ("AITER" if isinstance(platform, MhcHcuPlatform)
-                          else f"bulk={bool(comm.bulk_lib)} bk={comm.block_k} stages={comm.gemm_stages}")
-                print(f"{platform.name} W={comm.world_size} mode=ring peer=flagcx {detail} rings={comm.rings}",
-                      flush=True)
-            baseline = os.environ.get("NATIVE_BASELINE", "0").lower() in ("1", "true", "yes")
-            for T in tokens:
-                _run(comm, T, iters, baseline)
-        finally:
-            comm.close()
+        if mhc.rank == 0:
+            detail = ("AITER" if isinstance(platform, MhcHcuPlatform)
+                      else f"bk={mhc.block_k} stages={mhc.gemm_stages}")
+            print(f"{platform.name} W={mhc.world_size} mode=ring peer=tle "
+                  f"{detail} rings={mhc.rings}", flush=True)
+        baseline = os.environ.get("NATIVE_BASELINE", "0").lower() in ("1", "true", "yes")
+        for T in tokens:
+            _run(mhc, T, iters, baseline)
     finally:
-        dist.destroy_process_group()
+        tle.cleanup_communicator()
 
 
 if __name__ == "__main__":

@@ -10,13 +10,9 @@ set -euo pipefail
 #
 # MASTER_ADDR defaults to localhost; MASTER_PORT defaults to 29501.
 
-# FlagCX's Default Device API reaches peers through IPC of ordinary device memory. A
-# heterogeneous communicator and non-VMM memory are both selected when the first FlagCX
-# communicator of the process is created, so they are exported before torchrun starts.
-export FLAGCX_USE_HETERO_COMM=1
-export FLAGCX_VMM_ENABLE=0
-
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=contrib/dist_op/env.sh
+source "$script_dir/../env.sh"
 
 exec torchrun \
     --nproc-per-node="${NPROC_PER_NODE:-4}" \

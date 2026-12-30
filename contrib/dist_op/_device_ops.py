@@ -1,77 +1,11 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device side of the fused ops: FlagCX peer pointers, the ring flag protocol and the PPU bulk I/O.
-
-Ported from FlagTree ``python/tutorials/tle/10-intra-node-rs-norm-ag.py`` and
-``12-intra-node-rs-mhc-prenorm-big-ag.py``. The kernels reach peer memory through
-one hook, ``PEER_PTR(dev_mem, rank, dtype, offset)``. It resolves inside the
-kernel through FlagCX Device IR ``flagcxGetIntraPointerC`` from the
-``flagcxDevMem`` descriptor of the registered workspace, so no peer address
-table, IPC handle or TLE context is passed to the kernel any more. A launch
-links the FlagCX device bitcode::
-
-    kernel[grid](..., extern_libs={"flagcx": "<libflagcx_device.bc>"})
-
-Flags keep the protocol of the tutorials: one int32 per program in the tail of
-the same registered workspace, reachable through the same hook.
-
-The PPU 810E warp bulk loads and stores are FlagCX's own device bitcode,
-``libflagcx_ppu_bulk.bc``: one warp, one common 512B-aligned base, 16B per lane
-as two int64. A launch that uses it links it next to the device bitcode.
-"""
+"""TLE data windows, ring epochs and bounded per-program flags."""
 
 import triton
 import triton.language as tl
-from triton.language import core
-
-# Keys of libflagcx_device.bc and libflagcx_ppu_bulk.bc in the launch-time extern_libs.
-FLAGCX_LIB = "flagcx"
-PPU_BULK_LIB = "flagcx_ppu_bulk"
-
-
-@core.extern
-def flagcx_intra_pointer(dev_mem, byte_offset, peer, _semantic=None):
-    """FlagCX Device IR ``flagcxGetIntraPointerC(mem, offset, peer)``: byte `offset` of
-    `peer`'s view of the DevMem at the int64 address `dev_mem`, as an int64 address, 0
-    when `peer` is not reachable.
-
-    The IR takes and returns generic pointers, ``(ptr, i64, i32) -> ptr``, so the call is
-    built with exactly these operand types. A device pointer of another address space, or
-    an int32 offset, leaves the call on a same-named declaration whose body is never
-    linked in: PPU's compiler stops at ``callee should have been handled before caller``.
-    """
-    ptr = core.pointer_type(core.int8, 0)
-    mem = core.cast(dev_mem, ptr, _semantic=_semantic)
-    byte_offset = core.cast(byte_offset, core.int64, _semantic=_semantic)
-    peer = core.cast(peer, core.int32, _semantic=_semantic)
-    out = core.tensor(
-        _semantic.builder.create_extern_elementwise(
-            FLAGCX_LIB, "", "flagcxGetIntraPointerC",
-            [mem.handle, byte_offset.handle, peer.handle], ptr.to_ir(_semantic.builder), True),
-        ptr)
-    return _semantic.cast(out, core.int64, None)
-
-
-@triton.jit
-def dev_mem_view(dev_mem_ptr):
-    # int64 kernel argument: the address of the workspace's flagcxDevMem descriptor
-    return tl.cast(dev_mem_ptr, tl.int64)
-
-
-@triton.jit
-def peer_ptr(dev_mem, rank, dtype: tl.constexpr, offset):
-    # element `offset` of `rank`'s registered workspace, as a `dtype` pointer
-    addr = flagcx_intra_pointer(dev_mem, tl.cast(offset, tl.int64) * (dtype.primitive_bitwidth // 8),
-                                tl.cast(rank, tl.int32))
-    return addr.to(tl.pointer_type(dtype))
-
-
-@triton.jit
-def peer_addr(dev_mem, rank, byte_offset):
-    # byte address of `byte_offset` in `rank`'s registered workspace, for the kernels
-    # that work on int64 addresses
-    return flagcx_intra_pointer(dev_mem, tl.cast(byte_offset, tl.int64), tl.cast(rank, tl.int32))
+from triton.experimental.tle import language as tle
 
 
 @triton.jit
@@ -131,70 +65,6 @@ def _wait(flag, target, err_ptr, max_spin):
 
 
 @triton.jit
-def _recv_load(ptr, mask):
-    return tl.load(ptr, mask=mask, other=0.0, cache_modifier=".cg")
-
-
-@triton.jit
-def _remote_store(ptr, value, mask):
-    tl.store(ptr, value, mask=mask)
-
-
-# ---- Cooperative striped I/O: FlagCX libflagcx_ppu_bulk.bc ----
-# A full warp supplies one common base and one uint4 payload per lane,
-# passed as the two int64 lo and hi. Word j of lane l is word 32*j + l in memory.
-
-def _ext(name, args, ret, _semantic):
-    # is_pure=False: stores have no used result, peer-slot loads must stay after the wait
-    sig = (core.int64,) * len(args)
-    return core.extern_elementwise("", "", args, {sig: (name, ret)}, is_pure=False, _semantic=_semantic)
-
-
-@core.extern
-def _rbulk_st(p, lo, hi, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedStoreRemote", [p, lo, hi], core.int32, _semantic)
-
-
-@core.extern
-def _bulk_st(p, lo, hi, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedStore", [p, lo, hi], core.int32, _semantic)
-
-
-@core.extern
-def _ld_lo(p, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedLoadLo", [p], core.int64, _semantic)
-
-
-@core.extern
-def _ld_hi(p, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedLoadHi", [p], core.int64, _semantic)
-
-
-@core.extern
-def _ldv_lo(p, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedLoadRecvLo", [p], core.int64, _semantic)
-
-
-@core.extern
-def _ldv_hi(p, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedLoadRecvHi", [p], core.int64, _semantic)
-
-
-@core.extern
-def _warp_copy(dst, src, _semantic=None):
-    return _ext("flagcxCoopWarpCopy", [dst, src], core.int32, _semantic)
-
-
-@core.extern
-def _warp_copy_recv(dst, src, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedCopyRecv", [dst, src], core.int32, _semantic)
-
-
-@core.extern
-def _warp_copy_remote(dst, src, _semantic=None):
-    return _ext("flagcxCoopWarpAlignedCopyRemote", [dst, src], core.int32, _semantic)
-
-
-@core.extern
-def _warp_copy_recv_remote(dst, src, _semantic=None):
-    return _ext("flagcxCoopWarpCopyRecvRemote", [dst, src], core.int32, _semantic)
+def _remote_data(ctx: tl.constexpr, peer, dtype: tl.constexpr):
+    # Data uses transfer markers; atomics require actual device pointers.
+    return tle.remote(ctx, shard_id=peer, space="device", dtype=dtype, mode="copy", coopkind="block")

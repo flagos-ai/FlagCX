@@ -27,7 +27,7 @@ SPECS = {
     "du": ("HIP_CLANG", "BITCODE_LIB_ARCH", "gfx906", "gfx928"),
     "iluvatar": ("COREX_CLANG", "BITCODE_LIB_ARCH", "ivcore11", None),
     "musa": ("MCC", "MUSA_ARCH", "mp_31", "mp_32"),
-    "ppu": ("PPU_CLANG", "BITCODE_LIB_ARCH", "ppu001", None),
+    "ppu": ("HGGC_BIN", "BITCODE_LIB_ARCH", "ppu001", "ppu0015"),
     "metax": ("MXCC", "BITCODE_LIB_ARCH", "xcore1000", "xcore2000"),
     "kunlunxin": ("XPU_CLANG", "XPU_ARCH", "xpu3", None),
     "ascend": ("BISHENG", "ASCEND_SOC", "Ascend910_9382", "Ascend910B1"),
@@ -44,7 +44,8 @@ if '-print-resource-dir' in a:
     print('/fixture/resource'); sys.exit(0)
 if Path(sys.argv[0]).name == 'nm':
     sys.exit(0)
-compile_step = any('flagcx_device_wrapper_impl.h' in v for v in a)
+compile_step = any('flagcx_device_wrapper_impl.h' in v for v in a) or (
+    os.environ['TEST_PLATFORM'] == 'ppu' and '-keep-dir' in a)
 verify = '--passes=verify' in a
 optimize = any(v.startswith('--passes=') for v in a) and not verify
 kind = 'compile' if compile_step else 'verify' if verify else 'opt' if optimize else 'convert'
@@ -56,6 +57,9 @@ if compile_step:
     arch = next((v.split('=',1)[1] for v in a if v.startswith(('--cuda-gpu-arch=', '--offload-arch=', '--ppu-arch=', '-offload-arch=', '--xpu-arch=', '--npu-soc='))), None)
     if '-arch' in a:
         arch = a[a.index('-arch') + 1]
+    if os.environ['TEST_PLATFORM'] == 'ppu':
+        target = next(v.split('=', 1)[1] for v in a if v.startswith('-arch='))
+        arch = {'ppu_10': 'ppu001', 'ppu_15': 'ppu0015'}[target]
     metadata = {'arch': arch, 'args': a}
     platform = os.environ['TEST_PLATFORM']
     if dependency_cpp:
@@ -112,7 +116,9 @@ if compile_step:
         if core:
             text += '; __init_kfc_workspace_addr.' + core + '\n'
         return text
-    if '-o' in a:
+    if platform == 'ppu':
+        outputs = [(Path(a[a.index('-keep-dir')+1]) / ('device-opt-' + arch + '.bc'), '')]
+    elif '-o' in a:
         outputs = [(Path(a[a.index('-o')+1]), '')]
     elif platform == 'musa':
         outputs = [(Path('flagcx_device_wrapper_impl-musa-mtgpu-mt-musa-' + arch + '.bc'), '')]

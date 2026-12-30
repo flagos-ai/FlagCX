@@ -1,55 +1,33 @@
 # Copyright (c) 2026 BAAI. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Intra-node distributed fused operators of FlagCX.
+"""Intra-node fused operators for a single FlagTree TLE world.
 
-The operators run Triton kernels in which communication is a direct read or write of a
-peer's registered workspace, through FlagCX Device API (``flagcxCommWindowRegister`` +
-``flagcxDevMemCreate`` + Device IR ``flagcxGetIntraPointerC``). They stand beside the collectives
-of ``flagcx.h``: an explicit entry per operator, not a hook inside a standard collective.
+The kernels target TLE copy lowering for ordinary tensor pointers and register
+values. These Device IR extensions are declarations only in this revision.
 
-Usage, on one node, with the ranks of the group on one device each::
+In a dedicated vendor PyTorch environment (also AITER TileLang for HCU mHC),
+use ``bash contrib/dist_op/install.sh hcu`` on BW1101 or ``ppu`` on PPU 810E.
+Run the two torchrun examples under ``contrib/dist_op/tests``. For an application,
+source ``contrib/dist_op/env.sh`` first and put ``contrib`` on PYTHONPATH::
 
-    export FLAGCX_USE_HETERO_COMM=1
-    export FLAGCX_VMM_ENABLE=0
-    PYTHONPATH=<FlagCX>/contrib python ...
+    from triton.experimental.tle import language as tle
+    from dist_op import fused_rs_add_rms_norm_ag, fused_rs_mhc_prenorm_ag
 
-    import dist_op
-    with dist_op.FusedComm(parity_bytes, group=tp_group) as comm:
-        rs_norm = dist_op.fused_rs_add_rms_norm_ag(comm, max_tokens, hidden_size)
-        y = rs_norm(x, residual, weight, eps)   # all_reduce(x) + fused_add_rms_norm
+    tle.init_communicator()
+    try:
+        rs = fused_rs_add_rms_norm_ag(max_tokens, hidden_size)
+        mhc = fused_rs_mhc_prenorm_ag(device, max_tokens)
+        y = rs(x, residual, weight, eps)
+    finally:
+        tle.cleanup_communicator()
 
-``parity_bytes`` is the largest ``<op>.parity_bytes(...)`` of the operators sharing the
-communicator. Every rank of the group must make the same calls in the same order.
-
-The mHC operator is the exception: ``fused_rs_mhc_prenorm_ag`` owns its communicator, with
-the slots and the channels of its own ring::
-
-    with dist_op.fused_rs_mhc_prenorm_ag(tp_group, device, max_tokens) as mhc:
-        y = mhc(x, residual, post, comb, fn, hc_scale, hc_base, norm_weight, *eps_and_factors)
-
-The device bitcode is built for the platform, ``make <platform>=1 device_bitcode
-DEVICE_BITCODE_ARCH=<arch>``. On BW1101 the arch has to be ``gfx938:xnack-``: the plain
-``gfx938`` build carries ``sramecc+``, and the HCU Triton backend assembles with
-``-mcpu=gfx938:xnack-`` and rejects it.
+TLE owns the default process group and all registered windows. Construct operators
+once in the same order on every rank, then reuse them. Do not initialize a second
+process group, pass a TP subgroup, or clean up TLE between operator calls.
 """
 
-from .comm import FusedComm
-from .platform import HcuPlatform, Platform, PpuPlatform, detect_platform
 from .rs_mhc_ag import HC, MIX, fused_rs_mhc_prenorm_ag, pad_fn
-from .rs_norm_ag import fused_qkv_norm_ag, fused_qkv_norm_fp8_ag, fused_rs_add_rms_norm_ag
+from .rs_norm_ag import fused_rs_add_rms_norm_ag
 
-__all__ = [
-    "FusedComm",
-    "Platform",
-    "PpuPlatform",
-    "HcuPlatform",
-    "detect_platform",
-    "fused_rs_add_rms_norm_ag",
-    "fused_qkv_norm_ag",
-    "fused_qkv_norm_fp8_ag",
-    "fused_rs_mhc_prenorm_ag",
-    "pad_fn",
-    "HC",
-    "MIX",
-]
+__all__ = ["fused_rs_add_rms_norm_ag", "fused_rs_mhc_prenorm_ag", "pad_fn", "HC", "MIX"]

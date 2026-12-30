@@ -127,6 +127,39 @@ flagcxDevGet(const void FLAGCX_IR_GLOBAL_PTR *comm,
              flagcxDevContext_t contextId, flagcxDevCoopKind_t coopKind,
              flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
 
+// Reserved for TLE copy lowering; declarations only, not published ABI symbols.
+// Only the peer operand is a DevMem. Offsets and extents are in bytes.
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevPutFromPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                    const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
+                    const void FLAGCX_IR_GLOBAL_PTR *src, size_t bytes,
+                    flagcxDevTeamKind_t teamKind, int peer,
+                    flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                    flagcxDevMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevGetToPtr(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                  const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
+                  void FLAGCX_IR_GLOBAL_PTR *dst, size_t bytes,
+                  flagcxDevTeamKind_t teamKind, int peer,
+                  flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                  flagcxDevMemoryOrder_t order);
+
+#ifdef __cplusplus
+// One payload per lane. The group shares the tile base and valid byte count.
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC Bulk16
+flagcxDevLoadReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                 const void FLAGCX_IR_GLOBAL_PTR *src, size_t srcOffset,
+                 size_t bytes, flagcxDevTeamKind_t teamKind, int peer,
+                 flagcxDevCoopKind_t coopKind, flagcxDevMemoryScope_t scope,
+                 flagcxDevMemoryOrder_t order);
+FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_FUNC void
+flagcxDevStoreReg(const void FLAGCX_IR_GLOBAL_PTR *comm,
+                  const void FLAGCX_IR_GLOBAL_PTR *dst, size_t dstOffset,
+                  Bulk16 value, size_t bytes, flagcxDevTeamKind_t teamKind,
+                  int peer, flagcxDevCoopKind_t coopKind,
+                  flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order);
+#endif
+
 /* ================================================================
  * Category U3: Unified PutValue (3)
  *

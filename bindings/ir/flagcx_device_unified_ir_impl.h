@@ -125,6 +125,11 @@ flagcxCoopMemcpy(flagcxDevCoopKind_t coopKind, DstPtr dst, SrcPtr src,
 #else
   (void)byteCopy;
 #endif
+#if defined(USE_PPU_ADAPTOR)
+  if (coopKind == FLAGCX_COOP_BLOCK)
+    return DeviceAPI::CoopOps::copyBlockBytes(
+        PlatformTraits<PpuPlatform>::CoopBlock{}, dst, src, bytes, peerDst);
+#endif
   if (coopKind == FLAGCX_COOP_WARP)
     return flagcxCopyWarp<DeviceAPI::CoopOps>(flagcxCoopWarp{}, dst, src, bytes,
                                               peerDst, 0);

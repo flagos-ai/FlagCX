@@ -257,8 +257,7 @@ struct PlatformTraits<PpuPlatform> {
     static constexpr size_t bulkGranularity = 512;
 
     static FLAGCX_DEVICE_INLINE_FUNC bool warpUniform(uint64_t value) {
-#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__) &&            \
-    !defined(FLAGCX_PPU_CLANG_IR)
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
       const uint32_t lo = shuffle(fullMask(), uint32_t(value), 0);
       const uint32_t hi = shuffle(fullMask(), uint32_t(value >> 32), 0);
       return __all_sync(static_cast<uint32_t>(fullMask()),
@@ -835,6 +834,35 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
     Platform::Intrin::template bulkCopy<Receive, Remote>(dst, src);
   }
 
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  copyBlockBytes(Platform::CoopBlock block, void *dstIn, const void *srcIn,
+                 size_t bytes, bool peerDst) {
+    using Intrin = Platform::Intrin;
+    constexpr size_t chunk = Intrin::bulkGranularity;
+    constexpr int width = Intrin::simtWidth;
+    const int rank = block.threadRank(), size = block.size();
+    auto *dst = static_cast<unsigned char *>(dstIn);
+    auto *src = static_cast<const unsigned char *>(srcIn);
+    if (bytes >= chunk && size % width == 0 && canUseBulk(dst) &&
+        canUseBulk(src) && Intrin::warpUniform(bytes)) {
+      // The whole block receives one range. Each warp owns disjoint tiles.
+      const size_t tiles = bytes / chunk;
+      for (size_t i = rank / width; i < tiles; i += size / width) {
+        if (peerDst)
+          copy<false, true>(Platform::CoopWarp{}, dst + i * chunk,
+                            src + i * chunk, AlignedWarp512{});
+        else
+          copy<false, false>(Platform::CoopWarp{}, dst + i * chunk,
+                             src + i * chunk, AlignedWarp512{});
+      }
+      dst += tiles * chunk;
+      src += tiles * chunk;
+      bytes %= chunk;
+    }
+    if (bytes)
+      Intrin::copyBytesStridedImpl(dst, src, bytes, rank, size);
+  }
+
   // Opt in to a shared base and a striped register layout, never reinterpret
   // ordinary per-thread pointers as a collective access.
   template <bool Receive = false, typename Coop>
@@ -1096,8 +1124,7 @@ private:
   }
 
   static FLAGCX_DEVICE_INLINE_FUNC bool canUseBulk(const void *base) {
-#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__) &&            \
-    !defined(FLAGCX_PPU_CLANG_IR)
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
     using Intrin = Platform::Intrin;
     uintptr_t addr = reinterpret_cast<uintptr_t>(base);
     return Intrin::activemask() == Intrin::fullMask() &&
