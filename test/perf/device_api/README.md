@@ -67,22 +67,55 @@ notification per put; batch signaling sends one final notification per peer.
 Run [tle_allgather_xpu.py](tle_allgather_xpu.py) from the repository root in
 a FlagTree XPU environment with FlagCX enabled. Tested with [FlagTree PR
 2070](https://github.com/flagos-ai/FlagTree/pull/2070) at `04cd5948`, XCCL
-and two peer-connected P800s. Set `FLAGCX_LIB_PATH`, `FLAGCX_INCLUDE_PATH`
+and 2, 4 or 8 P800s on one node. Set `FLAGCX_LIB_PATH`, `FLAGCX_INCLUDE_PATH`
 and `FLAGCX_BITCODE_PATH` to the matching host library, headers and XPU
 device bitcode. The KunlunXin PyTorch plugin registers XCCL as `kccl`.
 
 ```sh
+export FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 FLAGCX_P2P_DISABLE=0
 XPU_VISIBLE_DEVICES=2,3 CUDA_VISIBLE_DEVICES=2,3 \
-  FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 \
-  torchrun --standalone --nproc-per-node=2 test/perf/device_api/tle_allgather_xpu.py
+  torchrun --standalone --nproc-per-node=2 test/perf/device_api/tle_allgather_xpu.py --autotune
+
+for dtype in float16 bfloat16 float32
+do
+  XPU_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    torchrun --standalone --nproc-per-node=8 test/perf/device_api/tle_allgather_xpu.py \
+      --autotune --dtype "$dtype" --rounds 3 --iters 5
+done
 ```
 
-Shapes describe the FP16 output. Each rank contributes half the rows.
-The configuration tuple gives the block size in elements, XPU buffer limit
-in bytes and CTAs per destination. For at least 65536 elements per rank,
-the benchmark compares the default 8192/512 with 65536/2048. Both keep
-the pre-copy and post-copy device barriers. Each round warms up five times
-and times `--iters` calls (default 10), including final device completion.
-It checks the last result and guard against the host reference outside the
-timed region. Reported times are the median of the slowest rank per round
-over `--rounds` rounds (default 6).
+For four ranks, set both device lists to `4,5,6,7` and pass
+`--nproc-per-node=4`. Each rank contributes an equal number of rows to
+the output. Use `--shapes 64x64 4096x4096` to override the five default
+output shapes and derive CTA counts from the number of output elements.
+TLE transports BF16 as 16-bit words. PyTorch uses the requested dtype.
+
+The benchmark probes peer mappings before making remote writes.
+
+- On fully connected ranks, `direct` launches a device barrier, a push
+  kernel and a second barrier. For up to 256 KiB of input per rank,
+  `fused` executes both barriers and all stores in one single-CTA kernel.
+- For two fully connected groups of four with a link between each rank
+  and rank `rank ^ 4`, `paired` first exchanges shards across groups and
+  then distributes both shards within each group. Three one-word XCCL
+  AllReduces order these two TLE kernels and count toward latency.
+  Unsupported peer mappings stop the benchmark.
+
+Each configuration lists the mode, block size in elements, per-core
+`buffer_size_limit` in bytes and CTAs per destination. The fixed run
+compares 8192/512 to a 128 KiB block with a 2048-byte limit for inputs
+of at least 128 KiB per rank. With `--autotune`, all ranks test the same
+ordered candidates for each shape, including 512, 1024 and 2048-byte
+limits, blocks up to 65536 FP16/BF16 or 32768 FP32 elements, and a
+reduced CTA count for grids larger than 12 P800 clusters. Each candidate
+must pass a back-to-back buffer reuse test with different inputs. The
+winner minimizes the median of three slowest-rank timings, each with two
+warmups and five timed calls. Selection applies to the current run only.
+
+The final comparison uses PyTorch `all_gather_into_tensor` as the XCCL
+reference and alternates measurement order. Each round warms up five
+times and times `--iters` calls (default 10), including final device
+completion. Every method checks its last result against a host reference
+and verifies an 8192-element guard outside the timed region. Reported
+times are the median of the slowest rank per round over `--rounds`
+rounds (default 6).
