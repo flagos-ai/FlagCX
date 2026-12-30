@@ -681,13 +681,8 @@ struct CommTraits<XshmemBackend> {
           return;
         }
         if (aligned) {
-          FLAGCX_DEVICE_GLOBAL_PTR uint32_t *rw =
-              (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)remote;
-          FLAGCX_DEVICE_GLOBAL_PTR uint32_t *lw =
-              (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)local;
-          for (size_t i = (size_t)coop.threadRank(); i < bytes / 4;
-               i += (size_t)coop.size())
-            rw[i] = lw[i];
+          Intrin::coopCopyBytes(remote, local, bytes, coop.threadRank(),
+                                coop.size());
         } else {
           Intrin::coopCopyUnaligned(remote, local, bytes, coop.threadRank(),
                                     coop.size());
