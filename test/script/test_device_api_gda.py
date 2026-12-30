@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -302,6 +303,49 @@ int main() {
                 self.assertIn("FLAGCX_GDA_ENABLE=0", launch)
                 self.assertNotIn("FLAGCX_GDA_ENABLE=1", launch)
                 self.assertNotIn("device_api_gda", output)
+
+    def test_gda_relinks_after_device_header_change(self):
+        # Exercise the real recursive make. Mirror a device-only dependency
+        # in the leaf's depfile and copy its value through the simulated link.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            header = root / "provider.cuh"
+            obj = root / "kernel/obj/gda_proxy_benchmark.o"
+            binary = root / "bin/perf_internode_gda_proxy"
+            compiler = root / "compiler"
+            compiler.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+case "$2" in
+  *.o) echo "$2: $HEADER" > "$2.d"; cp "$HEADER" "$2" ;;
+  *) cp "$OBJECT" "$2" ;;
+esac
+echo "$2" >> "$LOG"
+""")
+            compiler.chmod(0o755)
+            log = root / "build.log"
+
+            def build():
+                log.write_text("")
+                result = subprocess.run(
+                    ["make", "-j4", "gda_proxy", "USE_NVIDIA=1", "USE_XPUNETIO=1",
+                     "DEVICE_API_BACKEND=default", "COMPILE_KERNEL=1",
+                     f"BUILDDIR={root}", f"KERNEL_OBJ_DIR={obj.parent}",
+                     f"DEVICE_COMPILER={compiler}", f"CXX={compiler}"],
+                    cwd=ROOT / "test/perf/device_api", text=True, capture_output=True,
+                    env=dict(os.environ, HEADER=str(header), OBJECT=str(obj),
+                             LOG=str(log)), timeout=45)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return log.read_text().splitlines()
+
+            header.write_text("v1")
+            self.assertEqual(build(), [str(obj), str(binary)])
+            self.assertEqual(build(), [])
+            time.sleep(1.05)  # Older Make versions compare whole seconds.
+            header.write_text("v2")
+            self.assertEqual(build(), [str(obj), str(binary)])
+            self.assertEqual(binary.read_text(), "v2")
+            self.assertEqual(build(), [])
 
     def test_gda_benchmark_requires_nvidia_and_xpu_netio(self):
         for platform in (

@@ -118,6 +118,20 @@ protected:
   }
 };
 
+TEST(GdaQpAttr, PreservesAutoSelectionAndChecksExplicitGidIndex) {
+  xpu_netio_caps_t caps{};
+  xpu_netio_qp_attr_t attr{};
+  ASSERT_EQ(XpuNetioGda::initQpAttr(caps, -1, attr), flagcxSuccess);
+  EXPECT_EQ(attr.path_index, XPU_NETIO_PATH_INDEX_AUTO);
+  for (int index : {0, 3, 255}) {
+    ASSERT_EQ(XpuNetioGda::initQpAttr(caps, index, attr), flagcxSuccess);
+    EXPECT_EQ(attr.path_index, static_cast<uint32_t>(index));
+  }
+  for (int index : {-2, 256})
+    EXPECT_EQ(XpuNetioGda::initQpAttr(caps, index, attr),
+              flagcxInvalidArgument);
+}
+
 TEST_F(GdaHostControl, PublicAsyncErrorObservesGdaAndRetainsFirstFailure) {
   flagcxResult_t error = flagcxInternalError;
   ASSERT_EQ(flagcxCommGetAsyncError(&comm, &error), flagcxSuccess);
