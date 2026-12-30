@@ -457,10 +457,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevBarrierSync(
 // fall through to Net, even if the provider is otherwise ready.
 enum class flagcxTransferRoute { Reject, Direct, Net };
 
-struct flagcxTransfer {
+struct flagcxTransfer : flagcxTransferPeers {
   flagcxTeam team;
-  int worldPeer;
-  int intraPeer;
   decltype(flagcxGetPeerPointerWithAccess(
       flagcxDevMem{}, 0, flagcxTeam{}, 0,
       flagcxDeviceMemoryAccessIntentWriteOnly)) remote;
@@ -476,23 +474,18 @@ static FLAGCX_DEVICE_INLINE_FUNC flagcxTransferRoute flagcxResolveTransfer(
     size_t bytes, flagcxDeviceMemoryAccessIntent_t intent,
     flagcxDevMemoryScope_t scope, flagcxDevMemoryOrder_t order) {
   using Route = flagcxTransferRoute;
-  if (!flagcxValidTeamKind(kind) || comm.getIntraSize() <= 0 ||
-      comm.getIntraRank() < 0 || comm.getIntraRank() >= comm.getIntraSize() ||
+  if (!flagcxValidTeamKind(kind) ||
       unsigned(scope) > unsigned(flagcxDeviceScopeThread) ||
       unsigned(order) > unsigned(flagcxDeviceMemoryOrderSeqCst))
     return Route::Reject;
   transfer.team = flagcxMakeTeamFromKind(comm, kind);
-  transfer.worldPeer = flagcxTeamRankToWorld(comm, transfer.team, peer);
-  if (transfer.worldPeer < 0)
+  if (!transfer.resolve(comm, transfer.team, peer, local, localOffset, bytes))
     return Route::Reject;
-  transfer.intraPeer = flagcxTeamRankToIntra(comm, transfer.team, peer);
   const bool intra = transfer.intraPeer >= 0;
   transfer.peerDst = intent == flagcxDeviceMemoryAccessIntentWriteOnly &&
                      intra && transfer.intraPeer != comm.getIntraRank();
   if ((kind == FLAGCX_TEAM_INTRA && !intra) ||
-      (kind == FLAGCX_TEAM_INTER && intra) ||
-      (local &&
-       !local->_winBase.validRange(localOffset, bytes, comm.getIntraRank())))
+      (kind == FLAGCX_TEAM_INTER && intra))
     return Route::Reject;
 #if defined(FLAGCX_USE_XPU_NETIO) && !defined(FLAGCX_DEVICE_API_VENDOR)
   if (intent == flagcxDeviceMemoryAccessIntentWriteOnly &&

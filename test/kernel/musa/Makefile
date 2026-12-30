@@ -38,51 +38,35 @@ all: device_api.o device_ir.o
 device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 
-# A missing probe image must be rebuilt even if the host object still exists.
-.SECONDARY: $(filter-out %/device_atomic_traits.device.o,$(DEVICE_OBJECTS)) \
-	$(filter-out %/device_atomic_traits.mubin,$(DEVICE_IMAGES))
-
 MUSA_COMPILE := $(DEVICE_COMPILER) $(MUSA_KERNEL_FLAGS) $(ALL_INCLUDES)
 MUSA_LINK_IMAGE := $(MUSA_DEVICE_LD) -flavor gnu --no-undefined \
 	-plugin $(MUSA_LTO_PLUGIN) -plugin-opt=mcpu=$(MUSA_ARCH) -plugin-opt=O2
-MUSA_PROBE := $(OBJDIR)/device_atomic_traits
-MUSA_PROBE_OUTPUTS := $(MUSA_PROBE).device.o $(MUSA_PROBE).mubin $(MUSA_PROBE).o
 # Both compiler passes use MUSA_COMPILE. The embedded image also depends on
 # the device linker, plugin, target architecture and trap handler.
-ATOMIC_COMPILE := $(MUSA_COMPILE) $(MUSA_LINK_IMAGE) $(MUSA_TRAP_HANDLER)
 include ../include/device_atomic_traits.mk
 
-# Propagate changes explicitly even if the stages share a timestamp.
-ifneq ($(call atomic_changed,$(MUSA_PROBE).device.o,$(MUSA_COMPILE)),)
-$(MUSA_PROBE_OUTPUTS) $(ATOMIC_PROBE): atomic_config_force
-else ifneq ($(call atomic_changed,$(MUSA_PROBE).mubin,$(ATOMIC_COMPILE)),)
-$(MUSA_PROBE).mubin $(ATOMIC_OBJ) $(ATOMIC_PROBE): atomic_config_force
-else ifneq ($(call atomic_changed,$(ATOMIC_OBJ),$(ATOMIC_COMPILE)),)
-$(ATOMIC_OBJ) $(ATOMIC_PROBE): atomic_config_force
+# Each downstream stage consumes the generation of the actual input.
+device_changed := $(call test_config_changed,$(DEVICE_OBJECTS),$(MUSA_COMPILE))
+ifneq ($(device_changed),)
+$(device_changed): atomic_config_force
 endif
-
-probe_config_begin = $(if $(filter $(MUSA_PROBE_OUTPUTS),$@),$(RM) $@.config)
-probe_config_end = $(if $(filter $(MUSA_PROBE_OUTPUTS),$@),$(call test_config_save,$(1)))
+.PHONY: config_check
+image_command = $(MUSA_LINK_IMAGE) $< $(MUSA_TRAP_HANDLER) -o $@
+embed_command = $(MUSA_COMPILE) --cuda-host-only -Wno-deprecated-declarations \
+	-Xclang -fcuda-include-gpubinary -Xclang $(OBJDIR)/$*.mubin -o $@ $<
 
 $(DEVICE_OBJECTS): $(OBJDIR)/%.device.o: %.$(DEVICE_FILE_EXTENSION) Makefile $(PROJECT_ROOT)/makefiles/musa.mk
 	@mkdir -p $(OBJDIR)
-	@$(probe_config_begin)
+	@$(RM) $@.config
 	$(MUSA_COMPILE) \
 		--cuda-device-only -Wno-deprecated-declarations -o $@ $<
-	@$(call probe_config_end,$(MUSA_COMPILE))
+	@$(call test_config_save,$(MUSA_COMPILE))
 
-$(DEVICE_IMAGES): $(OBJDIR)/%.mubin: $(OBJDIR)/%.device.o $(MUSA_TRAP_HANDLER) Makefile
-	@$(probe_config_begin)
-	$(MUSA_LINK_IMAGE) $< $(MUSA_TRAP_HANDLER) -o $@
-	@$(call probe_config_end,$(ATOMIC_COMPILE))
+$(DEVICE_IMAGES): $(OBJDIR)/%.mubin: $(OBJDIR)/%.device.o $(MUSA_TRAP_HANDLER) Makefile config_check
+	$(call test_cached_step,$(image_command) $(call test_generations,$<),$(image_command))
 
-$(KERNEL_OBJECTS): $(OBJDIR)/%.o: %.$(DEVICE_FILE_EXTENSION) $(OBJDIR)/%.mubin Makefile $(PROJECT_ROOT)/makefiles/musa.mk
-	@$(probe_config_begin)
-	$(MUSA_COMPILE) \
-		--cuda-host-only -Wno-deprecated-declarations \
-		-Xclang -fcuda-include-gpubinary -Xclang $(OBJDIR)/$*.mubin \
-		-o $@ $<
-	@$(call probe_config_end,$(ATOMIC_COMPILE))
+$(KERNEL_OBJECTS): $(OBJDIR)/%.o: %.$(DEVICE_FILE_EXTENSION) $(OBJDIR)/%.mubin Makefile $(PROJECT_ROOT)/makefiles/musa.mk config_check
+	$(call test_cached_step,$(embed_command) $(call test_generations,$(OBJDIR)/$*.mubin),$(embed_command))
 
 # Each final host object embeds its explicitly linked device image.
 # The public test driver therefore needs no additional nvcc-style dlink object.
@@ -104,7 +88,7 @@ clean:
 	$(RM) $(KERNEL_OBJECTS) $(DEVICE_OBJECTS) $(DEVICE_IMAGES) \
 		$(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d) \
 		$(OBJDIR)/gdr_visibility.o $(ATOMIC_PROBE) \
-		$(addsuffix .config,$(MUSA_PROBE_OUTPUTS) $(ATOMIC_PROBE))
+		$(addsuffix .config,$(DEVICE_OBJECTS) $(DEVICE_IMAGES) $(KERNEL_OBJECTS) $(ATOMIC_PROBE))
 
 -include $(KERNEL_OBJECTS:.o=.d) $(DEVICE_OBJECTS:.o=.d)
 

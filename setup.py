@@ -180,11 +180,12 @@ if BuildExtension is not None:
                         f"{bitcode_bc}"
                     )
                 import sys
+                backend = os.environ.get("DEVICE_API_BACKEND", "").strip()
                 subprocess.check_call([
                     sys.executable, os.path.join(ROOT_DIR, "tools", "device_ir_build_state.py"),
                     "verify", f"--build-dir={build_dir}",
                     f"--platform={bitcode_platforms[adaptor]}", f"--arch={bitcode_arch}",
-                ])
+                ] + ([f"--backend={backend}"] if backend else []))
                 import json
                 with open(os.path.join(lib_dir, ".flagcx_device_build.json"), encoding="utf-8") as file:
                     bitcode_manifest = json.load(file)

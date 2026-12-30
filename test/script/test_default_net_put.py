@@ -10,6 +10,50 @@ ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
 
 
+HOST_PLATFORM = r"""
+#include "flagcx.h"
+#include "device_api/platform_traits.h"
+#include "flagcx_kernel_core.h"
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+static int copies;
+struct MusaPlatform {};
+template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static void threadfenceSystem() {}
+    static void threadfenceDevice() {}
+    static void coopCopyBytes(void *dst, const void *src, size_t n, int, int) {
+      ++copies;
+      std::memcpy(dst, src, n);
+    }
+  };
+};
+#define USE_MUSA_ADAPTOR
+#define __device__
+#define __global__
+#include "device_api/comm_traits.h"
+// Model the GDA Window layout without requiring a CUDA SDK.
+#include "device_api/devnet/default_net_gda_policy.h"
+template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
+template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
+  static bool validDestination(const void *handle, int rank, uint32_t nranks,
+                               size_t off, size_t bytes) {
+    return rank >= 0 && unsigned(rank) < nranks && handle &&
+        flagcxValidRange(off,bytes,static_cast<const size_t *>(handle)[rank]);
+  }
+};
+#define FLAGCX_USE_XPU_NETIO
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C extern "C"
+#undef FLAGCX_CHECK_DEVICE_CC
+#define FLAGCX_CHECK_DEVICE_CC 1
+#undef FLAGCX_DEVICE_TRAP
+#define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
+#define FLAGCX_DEPRECATED(msg)
+"""
+
+
 @unittest.skipUnless(CXX, "C++ compiler required")
 class DefaultNetPut(unittest.TestCase):
     def test_thread_callers_keep_their_requests_and_actions(self):
@@ -187,47 +231,7 @@ int main() {
     def test_unified_window_and_completion_preflight(self):
         # The MUSA rejection path returns to the caller, so the test can
         # observe data, notifications and provider submissions after rejection.
-        harness = r"""
-#include "flagcx.h"
-#include "device_api/platform_traits.h"
-#include "flagcx_kernel_core.h"
-#include <cassert>
-#include <cstring>
-#include <initializer_list>
-static int copies;
-struct MusaPlatform {};
-template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform> {
-  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
-    static void threadfenceSystem() {}
-    static void threadfenceDevice() {}
-    static void coopCopyBytes(void *dst, const void *src, size_t n, int, int) {
-      ++copies;
-      std::memcpy(dst, src, n);
-    }
-  };
-};
-#define USE_MUSA_ADAPTOR
-#define __device__
-#define __global__
-#include "device_api/comm_traits.h"
-// Model the GDA Window layout without requiring a CUDA SDK.
-#include "device_api/devnet/default_net_gda_policy.h"
-template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
-template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
-  static bool validDestination(const void *handle, int rank, uint32_t nranks,
-                               size_t off, size_t bytes) {
-    return rank >= 0 && unsigned(rank) < nranks && handle &&
-        flagcxValidRange(off,bytes,static_cast<const size_t *>(handle)[rank]);
-  }
-};
-#define FLAGCX_USE_XPU_NETIO
-#undef FLAGCX_IR_EXTERN_C
-#define FLAGCX_IR_EXTERN_C
-#undef FLAGCX_CHECK_DEVICE_CC
-#define FLAGCX_CHECK_DEVICE_CC 1
-#undef FLAGCX_DEVICE_TRAP
-#define FLAGCX_DEVICE_TRAP() __builtin_unreachable()
-#define FLAGCX_DEPRECATED(msg)
+        harness = HOST_PLATFORM + r"""
 #include "flagcx_device_wrapper_impl.h"
 #include "device_ir.h"
 
@@ -937,6 +941,20 @@ int main() {
   // The Proxy has a fixed eight-byte wire payload, even for a narrow T.
   // Neither data nor the trailing Signal may be queued on rejection.
   auto world = flagcxTeamWorld(dc);
+  assert(!flagcxDevNetGetFromCommS(nullptr,0));
+  assert(!flagcxDevNetReadCounterS(nullptr,0,32,flagcxDeviceMemoryOrderRelaxed));
+  assert(!flagcxDevNetReadSignal(nullptr,0,32,flagcxDeviceMemoryOrderRelaxed));
+  flagcxDevNetWaitCounterS(nullptr,FLAGCX_COOP_THREAD,0,1,32,flagcxDeviceMemoryOrderRelaxed);
+  flagcxDevNetIncreaseSignalShadow(nullptr,0,1);
+  flagcxDevNetGetS(&ctx,&dc,FLAGCX_TEAM_WORLD,1,nullptr,0,&mem,0,8,FLAGCX_COOP_THREAD);
+  flagcxDevNetSignalSigIncS(&ctx,nullptr,FLAGCX_TEAM_WORLD,1,FLAGCX_COOP_THREAD,0);
+  flagcxDevNetPutValueS_RSigInc(&ctx,&dc,FLAGCX_TEAM_WORLD,1,nullptr,0,77,FLAGCX_COOP_THREAD,0);
+  flagcxDevNetPutValueS(&ctx,&dc,FLAGCX_TEAM_WORLD,1,&mem,0,77,FLAGCX_COOP_LANES);
+  flagcxDevNetPutValueS(&ctx,&dc,(flagcxTeamKind_t)3,1,&mem,0,77,FLAGCX_COOP_THREAD);
+  flagcxDevNetPut(&ctx,&world,1,&mem,0,&mem,0,8,nullptr);
+  flagcxDevNetGet(&ctx,&world,1,&mem,0,&mem,0,8,nullptr);
+  flagcxDevNetPutValue(&ctx,nullptr,1,&mem,0,77,nullptr);
+  assert(!queue[flagcxFifoIdxProduced]);
   ctx.putValue(world,1,mem,4,uint32_t{17},flagcxDevNet_SignalInc{0});
   ctx.putValue(world,1,mem,0,uint32_t{42});
   ctx.proxyPutValue(world._teamBase,1,mem._winBase,0,uint32_t{42},

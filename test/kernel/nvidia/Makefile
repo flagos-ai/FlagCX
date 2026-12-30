@@ -125,6 +125,7 @@ ifeq ($(USE_XPUNETIO),1)
 gda_proxy_benchmark.o: $(OBJDIR)/gda_proxy_benchmark.o
 $(OBJDIR)/gda_proxy_benchmark.o: gda_proxy_benchmark.cu ../include/gda_proxy_benchmark.h
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $(abspath $<) \
 	    -MMD -MP -MF $@.d -MT $@ \
 	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
@@ -132,6 +133,7 @@ $(OBJDIR)/gda_proxy_benchmark.o: gda_proxy_benchmark.cu ../include/gda_proxy_ben
 device_api_gda.o: $(OBJDIR)/device_api_gda.o
 $(OBJDIR)/device_api_gda.o: device_api_gda.cu ../include/net_gda_test.h
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) -c -o $@ $(abspath $<) \
 	    -MMD -MP -MF $@.d -MT $@ \
 	    $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
@@ -152,6 +154,7 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 
 $(OBJDIR)/device_api.o: device_api.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_api.cu (CUDA)"
 	@rm -f $@.d $@.d.tmp
 	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) \
@@ -170,10 +173,13 @@ endif
 
 $(OBJDIR)/device_ir.o: device_ir.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_ir.cu (CUDA)"
-	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) -o $@ $< \
+	@$(DEVICE_COMPILER) -std=c++17 $(DEVICE_COMPILER_GENCODE) $(NVCC_RDC_FLAG) -MMD -MP -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
 	@$(call test_config_save,$(DEVICE_CONFIG))
+
+-include $(OBJDIR)/device_ir.d
 
 # Each target may be rebuilt independently by a performance or unit test.
 .PHONY: device_config_force
@@ -182,6 +188,7 @@ DEVICE_OBJECTS := $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
 ifeq ($(USE_XPUNETIO),1)
 DEVICE_OBJECTS += $(OBJDIR)/device_api_gda.o $(OBJDIR)/gda_proxy_benchmark.o
 endif
+$(DEVICE_OBJECTS): $(filter-out %.d,$(MAKEFILE_LIST))
 DEVICE_CHANGED := $(call test_config_changed,$(DEVICE_OBJECTS),$(DEVICE_CONFIG))
 ifneq ($(DEVICE_CHANGED),)
 $(DEVICE_CHANGED): device_config_force
@@ -197,26 +204,16 @@ $(OBJDIR)/nvshmem_adaptor_kernel.o: nvshmem_adaptor_kernel.cu
 ifeq ($(DEVICE_API_BACKEND),shmem)
 SHMEM_DEVICE_LIB := $(SHMEM_HOME)/lib/libnvshmem_device.a
 
-DLINK_CONFIG := $(DEVICE_CONFIG) $(SHMEM_DEVICE_LIB)
 DLINK_OBJECTS := $(OBJDIR)/dlink_api.o $(OBJDIR)/dlink_ir.o $(OBJDIR)/dlink.o
-DLINK_CHANGED := $(call test_config_changed,$(DLINK_OBJECTS),$(DLINK_CONFIG))
-ifneq ($(DLINK_CHANGED),)
-$(DLINK_CHANGED): device_config_force
-endif
-ifneq ($(filter $(OBJDIR)/device_api.o,$(DEVICE_CHANGED)),)
-$(OBJDIR)/dlink_api.o $(OBJDIR)/dlink.o: device_config_force
-endif
-ifneq ($(filter $(OBJDIR)/device_ir.o,$(DEVICE_CHANGED)),)
-$(OBJDIR)/dlink_ir.o $(OBJDIR)/dlink.o: device_config_force
-endif
+.PHONY: config_check
+dlink_inputs = $(filter %.o,$^)
+dlink_command = $(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE) -dlink -o $@ $(dlink_inputs) \
+	$(SHMEM_DEVICE_LIB) -lcudart -lcudadevrt
 $(OBJDIR)/dlink_api.o: $(OBJDIR)/device_api.o
 $(OBJDIR)/dlink_ir.o: $(OBJDIR)/device_ir.o
 $(OBJDIR)/dlink.o: $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o
-$(DLINK_OBJECTS):
-	@echo "Device-linking $(@F) (NVSHMEM)"
-	@$(DEVICE_COMPILER) $(DEVICE_COMPILER_GENCODE) -dlink -o $@ $(filter-out device_config_force,$^) \
-		$(SHMEM_DEVICE_LIB) -lcudart -lcudadevrt
-	@$(call test_config_save,$(DLINK_CONFIG))
+$(DLINK_OBJECTS): $(wildcard $(SHMEM_DEVICE_LIB)) config_check
+	@$(call test_cached_step,$(dlink_command) $(call test_generations,$(dlink_inputs)),$(dlink_command))
 
 $(OBJDIR)/dlink_shmem_test.o: $(OBJDIR)/nvshmem_adaptor_kernel.o
 	@echo "Device-linking nvshmem_adaptor_kernel (NVSHMEM)"

@@ -66,15 +66,11 @@ TRAITS_HEADERS := $(wildcard $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/*
     $(PROJECT_ROOT)/flagcx/core/include/mem_alloc_provenance.h \
     $(PROJECT_ROOT)/flagcx/service/include/shmutils.h \
     $(wildcard $(PROJECT_ROOT)/flagcx/include/flagcx*.h)
-ifneq ($(call test_config_changed,$(BINDIR)/test_device_api_traits,$(TRAITS_CONFIG)),)
-$(BINDIR)/test_device_api_traits: ascend_config_force
-endif
+.PHONY: config_check
 $(TRAITS_OBJ): $(TRAITS_HEADERS)
-$(BINDIR)/test_device_api_traits: $(TRAITS_OBJ) $(MAKEFILE_LIST)
+$(BINDIR)/test_device_api_traits: $(TRAITS_OBJ) $(MAKEFILE_LIST) config_check
 	@mkdir -p $(BINDIR)
-	@rm -f $@.config
-	@$(CXX) $(CXXFLAGS) $< -o $@ $(DEVICE_LINK)
-	@$(call test_config_save,$(TRAITS_CONFIG))
+	@$(call test_cached_step,$(TRAITS_CONFIG) $(call test_generations,$<),$(CXX) $(CXXFLAGS) $< -o $@ $(DEVICE_LINK))
 
 # The IPC and SHMEM passes share filenames. Each object can be requested
 # independently, so compare it against its own last successful build.
@@ -117,3 +113,5 @@ dlink.o dlink_api.o dlink_ir.o:
 
 clean:
 	@rm -rf $(BUILDDIR)
+
+include ../include/device_ir_headers.mk

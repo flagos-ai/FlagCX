@@ -34,6 +34,7 @@ device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 $(OBJDIR)/device_api.o: device_api.hip $(KERNEL_BUILD_DEPS)
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_api.hip (DU)"
 	@$(DEVICE_COMPILER) -std=c++17 $(DU_HIP_COMPILE_FLAGS) -o $@ $(abspath $<) \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
@@ -41,6 +42,7 @@ $(OBJDIR)/device_api.o: device_api.hip $(KERNEL_BUILD_DEPS)
 
 $(OBJDIR)/device_ir.o: device_ir.hip $(KERNEL_BUILD_DEPS)
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_ir.hip (DU)"
 	@$(DEVICE_COMPILER) -std=c++17 $(DU_HIP_COMPILE_FLAGS) -o $@ $(abspath $<) \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
@@ -59,10 +61,17 @@ endif
 dlink.o: $(OBJDIR)/dlink.o
 dlink_api.o: $(OBJDIR)/dlink_api.o
 dlink_ir.o: $(OBJDIR)/dlink_ir.o
-$(OBJDIR)/dlink.o $(OBJDIR)/dlink_api.o $(OBJDIR)/dlink_ir.o:
+DU_PLACEHOLDERS := $(OBJDIR)/dlink.o $(OBJDIR)/dlink_api.o $(OBJDIR)/dlink_ir.o
+DU_LINK_CHANGED := $(call test_config_changed,$(DU_PLACEHOLDERS),$(DEVICE_COMPILER))
+ifneq ($(DU_LINK_CHANGED),)
+$(DU_LINK_CHANGED): kernel_config_force
+endif
+$(DU_PLACEHOLDERS):
+	@$(RM) $@.config
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling empty dlink placeholder (DU, no device-link step)"
 	@echo "" | $(DEVICE_COMPILER) -x c -c - -o $@
+	@$(call test_config_save,$(DEVICE_COMPILER))
 
 clean:
 	@rm -rf $(BUILDDIR)

@@ -719,7 +719,9 @@ class GdaAdapterRegression(unittest.TestCase):
         source = directory / "adapter.cpp"
         scalar = (ROOT / "bindings/ir/flagcx_device_scalar_ir_impl.h").read_text()
         start = scalar.index("// A non-Ex transfer has no mask")
-        put = scalar[start:scalar.rindex("/* ===", start, scalar.index("Category 13:"))]
+        put = scalar[start:scalar.index("\n}", start) + 2] + "\n"
+        start = scalar.index("template <typename RA", scalar.index("Category 12:"))
+        put += scalar[start:scalar.rindex("/* ===", start, scalar.index("Category 13:"))]
         common = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
         start = common.index("flagcxValidRange(")
         bounds = "bool " + common[start:common.index("\n}", start) + 2]

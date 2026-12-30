@@ -61,3 +61,26 @@ measures remote puts, `waitSignal` and `flush`, excluding self copy, payload
 validation and the first/last rank barriers. `KernelTime` includes the complete
 kernel. `NetBW` uses only bytes sent to remote peers. Chunk signaling sends one
 notification per put; batch signaling sends one final notification per peer.
+
+## Comparing repeated runs
+
+Keep one successful benchmark invocation per file, including its result rows.
+Alternate baseline and candidate on the same devices. Keep ranks, topology,
+backend, provider, window mode, CTA count, warmup, repetitions and completion
+point fixed. For a vendor comparison use an equivalent operation and the same
+completion point. Preserve the launch command and environment with the logs.
+
+```sh
+python3 test/perf/device_api/compare.py \
+  --baseline before-1.log before-2.log before-3.log \
+  --candidate after-1.log after-2.log after-3.log > comparison.json
+```
+
+The comparison keeps FIFO and Window modes, contexts, GDA chunk size, producer
+count and scope separate. It checks the case set and rejects failed or duplicate
+results. Check the external launch settings separately. Output includes the raw
+samples, median, nearest-rank p95, median absolute deviation and percentage
+change of the median. The percent change is undefined for a zero baseline.
+These statistics describe repeated benchmark averages. Per-operation tail
+latency, completion throughput and synchronization counts require separate
+instrumentation.

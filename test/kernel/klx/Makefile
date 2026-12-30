@@ -46,16 +46,20 @@ device_ir.o: $(OBJDIR)/device_ir.o
 
 $(OBJDIR)/device_api.o: device_api.xpu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_api.xpu (KLX / FlagCX xshmem Device API)"
 	@$(XPU_CLANG) $(XPU_CFLAGS) $(EXTRA_XPU_FLAGS) $(ALL_INCLUDES) $(XPU_DEVLINK) -c -o $@ $<
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 # The IR entry points are inline in bindings/ir, and several of them are marked
 # deprecated in favour of the unified spelling while still being the layer the
 # unified implementation calls. Silence only that diagnostic.
 $(OBJDIR)/device_ir.o: device_ir.xpu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_ir.xpu (KLX / FlagCX Device IR over xshmem)"
 	@$(XPU_CLANG) $(XPU_CFLAGS) -Wno-deprecated-declarations $(EXTRA_XPU_FLAGS) $(ALL_INCLUDES) $(XPU_DEVLINK) -c -o $@ $<
+	@$(call test_config_save,$(KERNEL_CONFIG))
 endif
 
 # The xshmem device library is device-linked inline into each object above, so
@@ -72,3 +76,9 @@ clean:
 
 $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
     ../include/device_signal_test_layout.h ../include/device_api.h ../include/device_ir.h
+
+KERNEL_CONFIG := $(XPU_CLANG) $(XPU_CFLAGS) $(EXTRA_XPU_FLAGS) $(ALL_INCLUDES) $(XPU_DEVLINK)
+include ../include/device_kernel_config.mk
+$(native_objects): $(wildcard $(XCCL_HOME)/lib/libxshmem_device.a)
+
+include ../include/device_ir_headers.mk

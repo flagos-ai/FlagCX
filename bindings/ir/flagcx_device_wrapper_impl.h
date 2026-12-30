@@ -463,6 +463,10 @@ flagcxDevNetInitC(void FLAGCX_IR_GLOBAL_PTR *transOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxDevNetReadSignal(
     const void FLAGCX_IR_GLOBAL_PTR *transOpaque, flagcxDevSignal_t signalId,
     int bits, flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque) {
+    flagcxRejectDeviceOperation();
+    return 0;
+  }
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   return trans->readSignal(signalId, bits, order);
 }
@@ -472,6 +476,8 @@ flagcxDevNetWaitSignal(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                        const void *coopOpaque, flagcxDevSignal_t signalId,
                        uint64_t least, int bits,
                        flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
   trans->waitSignal(*coop, signalId, least, bits, order);
@@ -482,6 +488,8 @@ flagcxDevNetWaitSignalMeetShadow(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                                  const void *coopOpaque,
                                  flagcxDevSignal_t signalId, int bits,
                                  flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
   trans->waitSignalMeetShadow(*coop, signalId, bits, order);
@@ -490,6 +498,10 @@ flagcxDevNetWaitSignalMeetShadow(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC uint64_t flagcxDevNetReadCounter(
     const void FLAGCX_IR_GLOBAL_PTR *transOpaque, flagcxDevCounter_t counterId,
     int bits, flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque) {
+    flagcxRejectDeviceOperation();
+    return 0;
+  }
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   return trans->readCounter(counterId, bits, order);
 }
@@ -499,6 +511,8 @@ flagcxDevNetWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                         const void *coopOpaque, flagcxDevCounter_t counterId,
                         uint64_t least, int bits,
                         flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
   trans->waitCounter(*coop, counterId, least, bits, order);
@@ -507,6 +521,8 @@ flagcxDevNetWaitCounter(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetFlush(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                   const void *coopOpaque, flagcxDeviceMemoryOrder_t order) {
+  if (!transOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
   trans->flush(*coop, order);
@@ -519,6 +535,8 @@ flagcxDevNetFlush(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetResetSignal(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                         flagcxDevSignal_t slot) {
+  if (!netOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   net->resetSignal(slot);
 }
@@ -526,6 +544,8 @@ flagcxDevNetResetSignal(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetResetCounter(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                          flagcxDevCounter_t slot) {
+  if (!netOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   net->resetCounter(slot);
 }
@@ -533,6 +553,8 @@ flagcxDevNetResetCounter(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetIncreaseSignalShadow(const void FLAGCX_IR_GLOBAL_PTR *netOpaque,
                                  flagcxDevSignal_t slot, uint64_t delta) {
+  if (!netOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *net = (const flagcxDevNet *)netOpaque;
   net->increaseSignalShadow(slot, delta);
 }
@@ -584,6 +606,34 @@ flagcxDevNetTerm(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
  * (6 supported + 10 deprecated compatibility variants)
  * ================================================================ */
 
+template <class RA, class LA>
+static FLAGCX_DEVICE_INLINE_FUNC void
+flagcxWrapperPut(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
+                 int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
+                 size_t dstOffset, const void FLAGCX_IR_GLOBAL_PTR *src,
+                 size_t srcOffset, size_t bytes, const void *coop, RA ra,
+                 LA la) {
+  if (!net || !team || !dst || !src || !coop)
+    return flagcxRejectDeviceOperation();
+  ((const flagcxDevNet *)net)
+      ->put(*(const flagcxTeam *)team, peer, *(const flagcxDevMem *)dst,
+            dstOffset, *(const flagcxDevMem *)src, srcOffset, bytes, ra, la,
+            *(const flagcxCoopAny *)coop);
+}
+
+template <class RA>
+static FLAGCX_DEVICE_INLINE_FUNC void
+flagcxWrapperPutValue(const void FLAGCX_IR_GLOBAL_PTR *net, const void *team,
+                      int peer, const void FLAGCX_IR_GLOBAL_PTR *dst,
+                      size_t dstOffset, uint64_t value, const void *coop,
+                      RA ra) {
+  if (!net || !team || !dst || !coop)
+    return flagcxRejectDeviceOperation();
+  ((const flagcxDevNet *)net)
+      ->putValue(*(const flagcxTeam *)team, peer, *(const flagcxDevMem *)dst,
+                 dstOffset, value, ra, *(const flagcxCoopAny *)coop);
+}
+
 /* (None, None) */
 FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetPut(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
@@ -591,13 +641,9 @@ flagcxDevNetPut(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                 const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
                 const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset,
                 size_t bytes, const void *coopOpaque) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_None{}, flagcxDevNet_None{}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque, flagcxDevNet_None{},
+                   flagcxDevNet_None{});
 }
 
 /* (SigInc, None) */
@@ -606,13 +652,9 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPut_RSigInc(
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     const void *coopOpaque, flagcxDevSignal_t remoteSignal) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_SignalInc{remoteSignal}, flagcxDevNet_None{}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque,
+                   flagcxDevNet_SignalInc{remoteSignal}, flagcxDevNet_None{});
 }
 
 /* (SigAdd, None) */
@@ -622,14 +664,10 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPut_RSigAdd(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     const void *coopOpaque, flagcxDevSignal_t remoteSignal,
     uint64_t remoteValue) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
-             flagcxDevNet_None{}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque,
+                   flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
+                   flagcxDevNet_None{});
 }
 
 /* (None, CtrInc) */
@@ -638,13 +676,9 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPut_LCtrInc(
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     const void *coopOpaque, flagcxDevCounter_t localCounter) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_None{}, flagcxDevNet_CounterInc{localCounter}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque, flagcxDevNet_None{},
+                   flagcxDevNet_CounterInc{localCounter});
 }
 
 /* (SigInc, CtrInc) */
@@ -655,14 +689,10 @@ flagcxDevNetPut_RSigInc_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     const void *coopOpaque, flagcxDevSignal_t remoteSignal,
     flagcxDevCounter_t localCounter) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_SignalInc{remoteSignal},
-             flagcxDevNet_CounterInc{localCounter}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque,
+                   flagcxDevNet_SignalInc{remoteSignal},
+                   flagcxDevNet_CounterInc{localCounter});
 }
 
 /* (SigAdd, CtrInc) */
@@ -673,14 +703,10 @@ flagcxDevNetPut_RSigAdd_LCtrInc(
     const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset, size_t bytes,
     const void *coopOpaque, flagcxDevSignal_t remoteSignal,
     uint64_t remoteValue, flagcxDevCounter_t localCounter) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->put(*team, peer, *dst, dstOffset, *src, srcOffset, bytes,
-             flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
-             flagcxDevNet_CounterInc{localCounter}, *coop);
+  flagcxWrapperPut(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                   srcOpaque, srcOffset, bytes, coopOpaque,
+                   flagcxDevNet_SignalAdd{remoteSignal, remoteValue},
+                   flagcxDevNet_CounterInc{localCounter});
 }
 
 /* ================================================================
@@ -691,6 +717,8 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void
 flagcxDevNetSignalSigInc(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                          const void *teamOpaque, int peer,
                          const void *coopOpaque, flagcxDevSignal_t signal) {
+  if (!transOpaque || !teamOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
@@ -702,6 +730,8 @@ flagcxDevNetSignalSigAdd(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                          const void *teamOpaque, int peer,
                          const void *coopOpaque, flagcxDevSignal_t signal,
                          uint64_t value) {
+  if (!transOpaque || !teamOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
   const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
@@ -718,12 +748,8 @@ flagcxDevNetPutValue(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                      const void *teamOpaque, int peer,
                      const void FLAGCX_IR_GLOBAL_PTR *dstOpaque,
                      size_t dstOffset, uint64_t value, const void *coopOpaque) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->putValue(*team, peer, *dst, dstOffset, value, flagcxDevNet_None{},
-                  *coop);
+  flagcxWrapperPutValue(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                        value, coopOpaque, flagcxDevNet_None{});
 }
 
 /* (SigInc, None) */
@@ -731,12 +757,9 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutValue_RSigInc(
     const void FLAGCX_IR_GLOBAL_PTR *transOpaque, const void *teamOpaque,
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     uint64_t value, const void *coopOpaque, flagcxDevSignal_t remoteSignal) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->putValue(*team, peer, *dst, dstOffset, value,
-                  flagcxDevNet_SignalInc{remoteSignal}, *coop);
+  flagcxWrapperPutValue(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                        value, coopOpaque,
+                        flagcxDevNet_SignalInc{remoteSignal});
 }
 
 /* (SigAdd, None) */
@@ -745,12 +768,9 @@ FLAGCX_IR_EXTERN_C FLAGCX_DEVICE_INLINE_FUNC void flagcxDevNetPutValue_RSigAdd(
     int peer, const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
     uint64_t value, const void *coopOpaque, flagcxDevSignal_t remoteSignal,
     uint64_t remoteAddValue) {
-  const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
-  const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
-  const flagcxDevMem *dst = (const flagcxDevMem *)dstOpaque;
-  const flagcxCoopAny *coop = (const flagcxCoopAny *)coopOpaque;
-  trans->putValue(*team, peer, *dst, dstOffset, value,
-                  flagcxDevNet_SignalAdd{remoteSignal, remoteAddValue}, *coop);
+  flagcxWrapperPutValue(transOpaque, teamOpaque, peer, dstOpaque, dstOffset,
+                        value, coopOpaque,
+                        flagcxDevNet_SignalAdd{remoteSignal, remoteAddValue});
 }
 
 /* ================================================================
@@ -763,6 +783,8 @@ flagcxDevNetGet(const void FLAGCX_IR_GLOBAL_PTR *transOpaque,
                 const void FLAGCX_IR_GLOBAL_PTR *srcOpaque, size_t srcOffset,
                 const void FLAGCX_IR_GLOBAL_PTR *dstOpaque, size_t dstOffset,
                 size_t bytes, const void *coopOpaque) {
+  if (!transOpaque || !teamOpaque || !srcOpaque || !dstOpaque || !coopOpaque)
+    return flagcxRejectDeviceOperation();
   const flagcxDevNet *trans = (const flagcxDevNet *)transOpaque;
   const flagcxTeam *team = (const flagcxTeam *)teamOpaque;
   const flagcxDevMem *src = (const flagcxDevMem *)srcOpaque;

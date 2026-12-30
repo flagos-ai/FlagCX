@@ -3,16 +3,17 @@
 GPU intrinsics and memory visibility are exercised by device_api_traits.cu on
 PPU CI. These host shims cannot validate HGGC lowering or device execution.
 """
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
-from collections import Counter
+if __package__:
+    from .device_build_fixture import KernelBuildCase
+else:
+    from device_build_fixture import KernelBuildCase
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -931,7 +932,7 @@ int main() {
             self.assertIn(case, result.stdout)
 
 
-class PpuKernelBuildRegressionTest(unittest.TestCase):
+class PpuKernelBuildRegressionTest(KernelBuildCase):
     """真实 Makefile 配合伪编译器验证增量构建，不依赖 PPU SDK。"""
 
     launchers = (
@@ -939,147 +940,6 @@ class PpuKernelBuildRegressionTest(unittest.TestCase):
         "test_device_ir_intra", "test_device_ir_inter",
         "test_device_ir_unified_intra", "test_device_ir_unified_inter",
     )
-
-    def setUp(self):
-        self.maxDiff = None
-        self.make = shutil.which("make")
-        if not self.make:
-            self.skipTest("需要 GNU Make")
-        version = subprocess.check_output([self.make, "--version"], universal_newlines=True)
-        if "GNU Make" not in version:
-            self.skipTest("需要 GNU Make")
-        # Make 3.81 使用秒级时间戳，普通源码更新需要隔开时间窗口。
-        self.clock_delay = 1.05 if "GNU Make 3.81" in version else 0
-        build = ROOT / "build"
-        build.mkdir(exist_ok=True)
-        self.sandbox = tempfile.TemporaryDirectory(
-            prefix="ppu-make-check-", dir=os.environ.get("PPU_MAKE_TEST_TMPDIR", str(build))
-        )
-        self.addCleanup(self.sandbox.cleanup)
-        self.root = Path(self.sandbox.name)
-        self.project = self.root / "project"
-        for name in (
-            "test/make.inc", "makefiles/ppu.mk", "makefiles/device_api_backend.mk",
-            "makefiles/device_api_backend_compat.mk", "test/kernel/Makefile",
-            "test/kernel/ppu/Makefile", "test/unittest/device_api/Makefile",
-            "test/kernel/include/device_kernel_dependencies.mk",
-        ):
-            target = self.project / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text((ROOT / name).read_text())
-        sources = [
-            "test/tools.cc", "test/kernel/ppu/device_api.cu",
-            "test/kernel/ppu/device_ir.cu", "test/kernel/ppu/device_api_traits.cu",
-            "test/kernel/ppu/gdr_visibility.cu",
-            "test/kernel/include/device_api.h", "test/kernel/include/device_ir.h",
-            "test/kernel/include/device_signal_test_layout.h",
-            "test/kernel/include/flush_completion.h",
-            "test/kernel/include/flush_completion_kernel.h",
-            "flagcx/include/flagcx_kernel_core.h",
-            "flagcx/core/include/global_comm.h",
-            "flagcx/core/include/dev_comm_state.h",
-            "flagcx/adaptor/include/device_api/flagcx_device_internal.h",
-            "test/kernel/include/device_barrier_probe.h",
-            "test/kernel/include/device_coop_test.h",
-            "test/kernel/include/device_atomic_probe.h",
-            "test/kernel/include/device_launch_status.h",
-            "test/kernel/include/device_ir_barrier.cuh",
-            "test/fixtures/device_api_test_session.hpp",
-            "test/unittest/device_api/device_api_barrier.h",
-            "test/unittest/device_api/device_api_inter_topology.h",
-            "test/kernel/include/gdr_visibility_test.h",
-            "test/kernel/include/gdr_visibility_test_kernel.cuh",
-            "test/include/device_signal_test.h",
-            "test/unittest/device_api/device_api_report.h",
-            "test/unittest/device_api/device_api_test_buffer.h",
-            "test/unittest/device_api/flush_completion.hpp",
-            "flagcx/adaptor/include/device_utils.h",
-        ] + ["test/unittest/device_api/" + name + ".cpp" for name in self.launchers]
-        for name in sources:
-            path = self.project / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-        include = self.root / "pccl/include"
-        include.mkdir(parents=True)
-        (include / "pccl_device.h").touch()
-        self.log = self.root / "compiler.jsonl"
-        self.compiler = self.root / "fake-compiler"
-        self.alternate_compiler = self.root / "fake-compiler-alt"
-        compiler_source = f"#!{sys.executable}\n" + '''\
-import json
-import os
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-output = Path(args[args.index("-o") + 1]).resolve()
-entry = {"output": str(output), "args": args}
-fd = os.open(os.environ["PPU_FAKE_COMPILER_LOG"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-os.write(fd, (json.dumps(entry) + "\\n").encode())
-os.close(fd)
-if os.environ.get("PPU_FAKE_COMPILER_FAIL") == output.name:
-    sys.exit(1)
-if "-c" in args:
-    assert any(Path(arg).suffix in (".cu", ".cpp", ".cc") for arg in args), args
-else:
-    for arg in args:
-        assert not arg.endswith(".config") and "config_force" not in arg, args
-        if arg.endswith(".o"):
-            assert Path(arg).is_file(), args
-output.parent.mkdir(parents=True, exist_ok=True)
-output.write_text(json.dumps(entry))
-'''
-        for compiler in (self.compiler, self.alternate_compiler):
-            compiler.write_text(compiler_source)
-            compiler.chmod(0o700)
-        self.env = {
-            key: value for key, value in os.environ.items()
-            if not key.startswith("USE_") and key not in (
-                "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "DEVICE_API_BACKEND",
-                "PPU_HGCC_ARCH", "DEVICE_BITCODE_ARCH", "FORCE_DEFAULT_PATH",
-            )
-        }
-        self.env["PPU_FAKE_COMPILER_LOG"] = str(self.log)
-
-    def _entries(self):
-        if not self.log.exists():
-            return []
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
-
-    def _build(self, scope, config=None, targets=None, success=True, delay=True):
-        if delay:
-            time.sleep(self.clock_delay)
-        parent = scope == "parent"
-        directory = "test/unittest/device_api" if parent else "test/kernel/ppu"
-        # 父级自定义 BUILDDIR 不得泄漏到共享 kernel 的输出路径。
-        kernel_build = self.project / "test/kernel/ppu/build"
-        values = {
-            "USE_PPU": "1", "COMPILE_KERNEL": "1", "DEVICE_API_BACKEND": "default",
-            "PPU_HGCC_ARCH": "ppu_10", "HGGC_BIN": str(self.compiler),
-            "CXX": str(self.compiler), "PCCL_HOME": str(self.root / "pccl"),
-            "PPU_SDK_ROOT": str(self.root / "sdk"),
-            "MPI_HOME": str(self.root / "mpi"),
-            "BUILDDIR": str(self.root / "host" if parent else kernel_build),
-        }
-        values.update(config or {})
-        before = len(self._entries())
-        result = subprocess.run(
-            [self.make, "--no-print-directory", "-j4", "-C", str(self.project / directory)]
-            + [f"{key}={value}" for key, value in values.items()]
-            + (targets if targets is not None else ["mpi" if parent else "all"]),
-            env=self.env, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=60,
-        )
-        self.last_output = result.stdout
-        if success:
-            self.assertEqual(result.returncode, 0, result.stdout)
-        else:
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-        return self._entries()[before:]
-
-    def _assert_outputs(self, entries, names):
-        outputs = Counter(Path(entry["output"]).name for entry in entries)
-        self.assertEqual(outputs, Counter(names), f"实际输出：{dict(outputs)}\n{self.last_output}")
 
     def _assert_backend(self, entries, vendor):
         wanted = "-DFLAGCX_COMM_TRAITS_CCL" if vendor else "-DFLAGCX_COMM_TRAITS_DEFAULT"
@@ -1190,47 +1050,47 @@ output.write_text(json.dumps(entry))
 
     def test_parent_detects_kernel_source_change(self):
         self._build("parent")
-        time.sleep(self.clock_delay)
+        time.sleep(1.05)
         (self.project / "test/kernel/ppu/device_api.cu").write_text("// 触发源码更新\n")
         self._assert_outputs(self._build("parent"),
                              ["device_api.o", "test_device_api_intra", "test_device_api_inter"])
         self.assertEqual(self._build("parent"), [])
 
     def test_failed_kernel_compilation_is_retried_without_delay(self):
-        self._build("leaf", delay=False)
+        self._build("leaf")
         config = {"DEVICE_API_BACKEND": "ccl"}
-        self.env["PPU_FAKE_COMPILER_FAIL"] = "device_api.o"
-        self._build("leaf", config, success=False, delay=False)
-        self.env.pop("PPU_FAKE_COMPILER_FAIL")
-        self._assert_outputs(self._build("leaf", config, delay=False), ["device_api.o"])
-        self.assertEqual(self._build("leaf", config, delay=False), [])
+        self.env["FAIL_OUTPUT"] = "device_api.o"
+        self._build("leaf", config, success=False)
+        self.env.pop("FAIL_OUTPUT")
+        self._assert_outputs(self._build("leaf", config), ["device_api.o"])
+        self.assertEqual(self._build("leaf", config), [])
 
     def test_failed_traits_build_is_retried_without_delay(self):
         targets = [self._traits_target()]
-        self._build("leaf", targets=targets, delay=False)
+        self._build("leaf", targets=targets)
         config = {"DEVICE_API_BACKEND": "ccl"}
-        self.env["PPU_FAKE_COMPILER_FAIL"] = "test_device_api_traits"
-        self._build("leaf", config, targets, success=False, delay=False)
-        self.env.pop("PPU_FAKE_COMPILER_FAIL")
-        self._assert_outputs(self._build("leaf", config, targets, delay=False), ["test_device_api_traits"])
-        self.assertEqual(self._build("leaf", config, targets, delay=False), [])
+        self.env["FAIL_OUTPUT"] = "test_device_api_traits"
+        self._build("leaf", config, targets, success=False)
+        self.env.pop("FAIL_OUTPUT")
+        self._assert_outputs(self._build("leaf", config, targets), ["test_device_api_traits"])
+        self.assertEqual(self._build("leaf", config, targets), [])
 
     def test_failed_configuration_switch_can_return_to_previous_backend(self):
         for target, name in (("device_api.o", "device_api.o"),
                              (self._traits_target(), "test_device_api_traits")):
             with self.subTest(target=target):
-                self._build("leaf", targets=[target], delay=False)
-                self.env["PPU_FAKE_COMPILER_FAIL"] = name
+                self._build("leaf", targets=[target])
+                self.env["FAIL_OUTPUT"] = name
                 self._build("leaf", {"DEVICE_API_BACKEND": "ccl"}, [target],
-                            success=False, delay=False)
-                self.env.pop("PPU_FAKE_COMPILER_FAIL")
-                self._assert_outputs(self._build("leaf", targets=[target], delay=False), [name])
-                self.assertEqual(self._build("leaf", targets=[target], delay=False), [])
+                            success=False)
+                self.env.pop("FAIL_OUTPUT")
+                self._assert_outputs(self._build("leaf", targets=[target]), [name])
+                self.assertEqual(self._build("leaf", targets=[target]), [])
 
     def test_makefile_changes_invalidate_outputs(self):
         targets = ["all", self._traits_target()]
         self._build("leaf", targets=targets)
-        time.sleep(self.clock_delay)
+        time.sleep(1.05)
         path = self.project / "test/kernel/ppu/Makefile"
         path.write_text(path.read_text() + "\n# 模拟构建规则更新\n")
         self._assert_outputs(self._build("leaf", targets=targets),
@@ -1240,10 +1100,10 @@ output.write_text(json.dumps(entry))
     def test_parent_fast_backend_switch_relinks_without_config_inputs(self):
         for vendor in (0, 1, 0):
             config = {"DEVICE_API_BACKEND": "ccl" if vendor else "default"}
-            entries = self._build("parent", config, delay=False)
+            entries = self._build("parent", config)
             self._assert_outputs(entries, self._parent_outputs())
             self._assert_backend(entries, vendor)
-            self.assertEqual(self._build("parent", config, delay=False), [])
+            self.assertEqual(self._build("parent", config), [])
 
 
 if __name__ == "__main__":
