@@ -273,17 +273,32 @@ def check_grouped_barriers(torch, dist, device, world):
                 raise AssertionError("Grouped barrier Future must return an empty TensorList")
         manager.wait()
         if order != "barrier-only":
+            rank = dist.get_rank()
             for peer, output in enumerate(outputs):
-                if not torch.all(output.cpu() == peer + 1):
-                    raise AssertionError(f"Grouped barrier failed: {order}")
+                observed = output.detach().cpu()
+                if not torch.all(observed == peer + 1):
+                    sample = observed.reshape(-1)[:8].tolist()
+                    raise AssertionError(
+                        "Grouped barrier failed: "
+                        f"order={order}, rank={rank}, peer={peer}, "
+                        f"expected={peer + 1}, sample={sample}, "
+                        f"numel={observed.numel()}"
+                    )
 
     outputs = [torch.empty_like(source) for _ in range(world)]
     with dist._coalescing_manager(device=device):
         dist.all_gather(outputs, source)
         dist.barrier()
+    rank = dist.get_rank()
     for peer, output in enumerate(outputs):
-        if not torch.all(output.cpu() == peer + 1):
-            raise AssertionError("Synchronous grouped all_gather produced incorrect output")
+        observed = output.detach().cpu()
+        if not torch.all(observed == peer + 1):
+            sample = observed.reshape(-1)[:8].tolist()
+            raise AssertionError(
+                "Synchronous grouped all_gather produced incorrect output: "
+                f"rank={rank}, peer={peer}, expected={peer + 1}, "
+                f"sample={sample}, numel={observed.numel()}"
+            )
 
 
 def verify_single_cluster(path, rank, world, runner):
