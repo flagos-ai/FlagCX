@@ -58,7 +58,8 @@ report_status=0
 COVERAGE_FILE="$coverage_file" "$python_bin" -m coverage combine "$project_root" || report_status=$?
 # Preserve failure coverage without changing the test's exit status.
 if ((report_status == 0)); then
-  "$python_bin" -m coverage json -o "$report_path" || report_status=$?
+  COVERAGE_FILE="$coverage_file" \
+    "$python_bin" -m coverage json -o "$report_path" || report_status=$?
 fi
 if ((status != 0)); then
   exit "$status"
