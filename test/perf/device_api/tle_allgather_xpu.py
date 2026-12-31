@@ -2,16 +2,23 @@
 """Compare a FlagCX TLE push AllGather with PyTorch XCCL on peer-connected P800s."""
 
 import argparse
+import json
 import os
 import statistics
 import time
 from functools import partial
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
+
+from tle_allgather_tuning import (
+    CONFIRM_ITERS, CONFIRM_ROUNDS, SCREEN_ITERS, SCREEN_ROUNDS,
+    rotated, select_config, striped_configs,
+)
 
 # Output rows, columns and CTAs per destination.
 CASES = [(64, 64, 1), (256, 1024, 2), (4096, 1024, 4),
@@ -62,9 +69,14 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
                                         barrier_index=channel, barrier_kind=PRE)
     for tile in range(start, tl.cdiv(COUNT, BLOCK), tl.num_programs(1)):
         offsets = tile * BLOCK + tl.arange(0, BLOCK)
-        mask = offsets < COUNT
-        values = tl.load(src + offsets, mask=mask, other=0.0)
-        tl.store(dst + offsets, values, mask=mask)
+        # Both bounds are constexpr. Avoid masked XPU transfers when
+        # every tile is full, including the last tile of each stripe.
+        if COUNT % BLOCK == 0:
+            tl.store(dst + offsets, tl.load(src + offsets))
+        else:
+            mask = offsets < COUNT
+            values = tl.load(src + offsets, mask=mask, other=0.0)
+            tl.store(dst + offsets, values, mask=mask)
     for channel in tl.static_range(CHANNELS):
         if index == channel:
             if POST == "peer_done":
@@ -159,7 +171,10 @@ def sync():
     torch.cuda.synchronize()
 
 
-def all_gather(src, out, ctx, mesh, world, config, token):
+def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
+    """Launch once, or bind a striped push to these exact tensors for replay."""
+    if prepare and config[0] not in ("split", "ready", "pipeline", "peer"):
+        return partial(all_gather, src, out, ctx, mesh, world, config, token)
     mode, block, limit, ctas = config
     # Transport BF16 as opaque 16-bit words and avoid any numeric conversion.
     if src.dtype == torch.bfloat16:
@@ -180,8 +195,15 @@ def all_gather(src, out, ctx, mesh, world, config, token):
         channels = (world - 1) * ctas
         if channels > 8 or world * ctas > 12:
             raise ValueError("stripe barriers require independent channels in one wave")
-        _push[(world, ctas)](src, out, ctx, mesh, world, count, block,
-                             ctas, pre, post, **opts)
+        args = (src, out, ctx, mesh, world, count, block, ctas, pre, post)
+        grid = (world, ctas)
+        if prepare:
+            # Keep the full ABI (including constexpr positions and the
+            # distributed context). The runner resolves the current stream
+            # on each call. Never cache this callable across input changes.
+            kernel = _push.warmup(*args, grid=grid, **opts)
+            return partial(kernel[(world, ctas, 1)], *args)
+        _push[grid](*args, **opts)
     elif mode == "paired":
         # A device-wide TLE barrier needs all-to-all peer mappings. XCCL
         # orders a one-word collective on the current stream at each boundary
@@ -214,16 +236,8 @@ def candidates(route, world, count, itemsize, ctas, rendezvous=False):
     if route == "direct" and count * itemsize <= 256 * 1024:
         yield "fused", min(triton.next_power_of_2(count), 131072 // itemsize), 2048, 1
 
-    # All remote participants must fit in one wave and use distinct slots.
-    if route == "direct" and large <= count <= 64 * large:
-        for stripes in (1, 2):
-            if stripes * large > count or stripes * world > 12 or stripes * (world - 1) > 8:
-                continue
-            yield "split", large, 2048, stripes
-            if rendezvous:
-                yield "ready", large, 2048, stripes
-                yield "pipeline", large, 2048, stripes
-                yield "peer", large, 2048, stripes
+    if route == "direct":
+        yield from striped_configs(world, count, itemsize, rendezvous)
 
 
 def check(out, guard, expected, us=0.0):
@@ -264,30 +278,28 @@ def sample(rows, cols, dtype, seed):
     return expected.chunk(dist.get_world_size())[dist.get_rank()].cuda(), expected
 
 
-def tune(configs, gather, out, guard):
+def tune(configs, bind, out, guard):
     rows, cols = out.shape
     src, expected = sample(rows, cols, out.dtype, 101)
     other, changed = sample(rows, cols, out.dtype, 102)
-    scores = {}
-    for config in configs:
+    def validate(config):
         # Queue a consumer and reuse the output with different data. Do not
         # insert host synchronization between the two collective calls.
+        first = bind(src, config)
+        second = bind(other, config)
         out.fill_(-1)
         guard.fill_(-1)
-        gather(src, config)
+        first()
         snapshot = out.clone()
-        gather(other, config)
+        second()
         sync()
         check(snapshot, guard, expected)
         check(out, guard, changed)
-        fn = partial(gather, src, config)
-        scores[config] = statistics.median(
-            measure(fn, out, guard, expected, 5, 2) for _ in range(3)
-        )
-        if dist.get_rank() == 0:
-            print(f"candidate {rows}x{cols} {config} {scores[config]:.2f} us", flush=True)
-    # measure() has already reduced every timing across the entire group.
-    return min(scores, key=scores.get)
+
+    def time_config(config, iters, warmup):
+        return measure(bind(src, config), out, guard, expected, iters, warmup)
+
+    return select_config(configs, validate, time_config)
 
 
 def benchmark(pool, args):
@@ -304,6 +316,14 @@ def benchmark(pool, args):
     ref = torch.empty_like(buf)
     if rank == 0:
         print(f"world={world} dtype={dtype} route={route}", flush=True)
+    # One communicator, mapping, dtype and device group per invocation.
+    # Every rank sees the same reduced samples and visits the same cache keys.
+    cache = {}
+    report = {"world": world, "route": route, "dtype": args.dtype, "warps": 4,
+              "rounds": args.rounds, "iters": args.iters, "warmup": 5,
+              "prepare": args.prepare,
+              "screen": [SCREEN_ROUNDS, SCREEN_ITERS], "confirm": [CONFIRM_ROUNDS, CONFIRM_ITERS],
+              "cases": []}
     for rows, cols, ctas in cases:
         total = rows * cols
         count = total // world
@@ -314,35 +334,66 @@ def benchmark(pool, args):
             route, world, count, buf.element_size(), ctas, args.rendezvous)))
         methods = {"baseline": configs[0]}
 
-        def gather(src, config):
-            all_gather(src, out, ctx, mesh, world, config, token)
+        def bind(src, config):
+            if args.prepare:
+                return all_gather(src, out, ctx, mesh, world, config, token, prepare=True)
+            return partial(all_gather, src, out, ctx, mesh, world, config, token)
 
+        record = {"shape": [rows, cols], "input_bytes": count * buf.element_size()}
         if args.autotune:
-            methods["selected"] = tune(configs, gather, out, guard)
+            cache_key = (rows, cols, ctas)
+            record["cache_hit"] = cache_key in cache
+            if cache_key not in cache:
+                start = time.perf_counter()
+                selected, details = tune(configs, bind, out, guard)
+                record["search_seconds"] = time.perf_counter() - start
+                record["candidates"] = details
+                cache[cache_key] = selected
+                if rank == 0:
+                    for item in details:
+                        score = statistics.median(item["screen_us"])
+                        print(f"candidate {rows}x{cols} {item['config']} {score:.2f} us", flush=True)
+                        if item["confirm_us"]:
+                            score = statistics.median(item["confirm_us"])
+                            print(f"confirm {rows}x{cols} {item['config']} {score:.2f} us", flush=True)
+                if args.verify_tuning:
+                    for item in details:
+                        if item["confirm_us"] and item["config"] != selected:
+                            methods[f"alternate{len(methods)}"] = item["config"]
+            methods["selected"] = cache[cache_key]
         elif count * buf.element_size() >= 131072:
             methods["large"] = (route, 131072 // buf.element_size(), 2048, ctas)
         times = {key: [] for key in ["xccl", *methods]}
+        orders = []
         for rnd in range(args.rounds):
             src, expected = sample(rows, cols, dtype, rnd)
-            order = list(times)
-            for key in order if rnd % 2 == 0 else reversed(order):
+            order = rotated(list(times), rnd)
+            orders.append(order)
+            for key in order:
                 if key == "xccl":
                     fn = partial(dist.all_gather_into_tensor, golden, src)
                     target, tail = golden, ref[total:total + GUARD]
                 else:
-                    fn = partial(gather, src, methods[key])
+                    fn = bind(src, methods[key])
                     target, tail = out, guard
                 times[key].append(measure(fn, target, tail, expected, args.iters, 5))
         if rank == 0:
+            record.update(configs=methods, samples_us=times, order=orders)
+            report["cases"].append(record)
             for key, samples in times.items():
                 print(f"{rows}x{cols} {key} {methods.get(key, '')} "
                       f"{statistics.median(samples):.2f} us", flush=True)
+    return report if rank == 0 else None
 
 
 def shape(value):
     rows, cols = map(int, value.split("x"))
     if min(rows, cols) < 1 or rows * cols >= 2**31:
         raise argparse.ArgumentTypeError("expected positive MxN with fewer than 2^31 elements")
+    # A filtered run must retain the same baseline grid as the full suite.
+    for case in CASES:
+        if case[:2] == (rows, cols):
+            return case
     return rows, cols, min(6, max(1, triton.cdiv(rows * cols, 65536)))
 
 
@@ -353,9 +404,16 @@ def main():
     parser.add_argument("--autotune", action="store_true")
     parser.add_argument("--rendezvous", action="store_true",
                         help="also tune Ready, pipelined Pre and directed peer exchange (requires matching FlagTree and IR)")
+    parser.add_argument("--prepare", action="store_true",
+                        help="bind striped kernels to each batch before timing repeated calls")
+    parser.add_argument("--verify-tuning", action="store_true",
+                        help="also measure other finalists in the independent comparison")
+    parser.add_argument("--json-output", type=Path, help="save candidates, batch samples and timing order on rank 0")
     parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default="float16")
     parser.add_argument("--shapes", type=shape, nargs="+", metavar="MxN")
     args = parser.parse_args()
+    if args.verify_tuning and not args.autotune:
+        parser.error("--verify-tuning requires --autotune")
     if args.rendezvous and not args.autotune:
         parser.error("--rendezvous requires --autotune")
     if min(args.rounds, args.iters) < 1:
@@ -369,9 +427,13 @@ def main():
     pool = tle.get_mem_pool(backend="kccl")
     if pool is None:
         raise RuntimeError("FlagCX memory pool unavailable")
-    benchmark(pool, args)
-    torch.cuda.synchronize()
-    tle.cleanup_communicator()
+    try:
+        report = benchmark(pool, args)
+    finally:
+        del pool
+        tle.cleanup_communicator()
+    if report is not None and args.json_output:
+        args.json_output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

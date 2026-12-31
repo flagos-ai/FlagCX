@@ -87,10 +87,14 @@ done
 For four ranks, set both device lists to `4,5,6,7` and pass
 `--nproc-per-node=4`. Each rank contributes an equal number of rows to
 the output. Use `--shapes 64x64 4096x4096` to override the five default
-output shapes and derive CTA counts from the number of output elements.
+output shapes. Explicitly naming a default shape preserves its original
+grid. Other shapes derive CTA counts from the number of output elements.
 TLE transports BF16 as 16-bit words. PyTorch uses the requested dtype.
 
 The benchmark probes peer mappings before making remote writes.
+The push kernel checks divisibility at compile time. Full tiles use
+unmasked transfers when the input count is a multiple of the block
+size. All other shapes keep bounds checks on loads and stores.
 
 - On fully connected ranks, `direct` launches a device barrier, a push
   kernel and a second barrier. For up to 256 KiB of input per rank,
@@ -102,15 +106,19 @@ The benchmark probes peer mappings before making remote writes.
   must fit in 12 clusters and use at most eight channels. Local CTAs
   only write the self shard. Kernel completion joins the local copies
   with the remote transfers.
-- Add `--rendezvous` to tune three additional configurations on these
-  same grids. This requires the XPU barrier extensions in both FlagTree
-  and the FlagCX device bitcode. Unmodified PR 2070 can run the regular
-  benchmark without this option. `ready` uses a transfer-free Pre and
+- Add `--rendezvous` to tune three additional synchronization modes.
+  This requires the XPU barrier extensions in both FlagTree and the
+  FlagCX device bitcode. The earlier FlagTree commit `04cd5948` can
+  run the regular benchmark without this option.
+  `ready` uses a transfer-free Pre and
   `sync_remote` for Post. `pipeline` splits Pre into a release arrival
   and an acquire wait around destination address resolution.
   `peer` uses directed Ready/Done exchanges. For each stripe the remote
   program sends Ready to its writer and waits for its target. After the
   copy it drains only that target, sends Done and waits for its writer.
+  For `peer`, try 1, 2, 3, 4 and 6 stripes at each of the three buffer
+  limits. Only include grids with at least one full block per stripe,
+  at most 12 CTAs and at most eight remote channels.
   Kernel completion joins all stripes. The algorithm uses the same cyclic
   distance calculation on every directly connected team.
   Each CTA waits before storing. The input must be disjoint from the symmetric
@@ -129,27 +137,76 @@ of at least 128 KiB per rank. With `--autotune`, all ranks test the same
 ordered candidates for each shape, including 512, 1024 and 2048-byte
 limits, blocks up to 65536 FP16/BF16 or 32768 FP32 elements, and a
 reduced CTA count for grids larger than 12 P800 clusters. Each candidate
-must pass a back-to-back buffer reuse test with different inputs. The
-winner minimizes the median of three slowest-rank timings, each with two
-warmups and five timed calls. Selection applies to the current run only.
+must pass a back-to-back buffer reuse test with different inputs.
+
+1. Screen each candidate with three batches of two warmups and five
+   timed calls. Rank candidates by median slowest-rank time.
+2. Retest the top two and all candidates within 5% of the fastest
+   screening time, rotating the order for six batches of five warmups
+   and 40 timed calls. Within 1% of the best confirmation median,
+   prefer fewer CTAs per destination, then larger blocks.
+3. Cache the winner for identical shapes and baseline grids within
+   the current invocation. Each fresh job searches independently.
+
+Add `--prepare` to bind each striped kernel to the exact tensors and
+configuration before the warmup loop. A prepared launch still resolves
+the current stream on each call. Rebind whenever the input, output,
+device, context, or configuration changes. The callable retains its
+tensors, so release it before communicator teardown. This measures
+repeated calls with fixed buffers and excludes the cost of binding.
+It applies to both tuning and final timing. Other routes retain the
+ordinary launch path. Omit this option to measure normal JIT dispatch.
+
+Pass `--json-output run.json` to record the configuration, per-batch
+slowest-rank averages in microseconds, order, cache hits and rank-zero
+search time (including validation and any JIT work). The search is
+outside the final comparison. Add `--verify-tuning` to include the
+other finalists in a separate measurement on the first occurrence of
+each shape. Use identical batch lengths for latency comparisons.
+Keep a copy of `tle_allgather_tuning.py` next to the benchmark when
+running outside the checkout.
 
 The final comparison uses PyTorch `all_gather_into_tensor` as the XCCL
-reference and alternates measurement order. Each round warms up five
+reference and rotates measurement order. Each round warms up five
 times and times `--iters` calls (default 10), including final device
 completion. Every method checks its last result against a host reference
 and verifies an 8192-element guard outside the timed region. Reported
 times are the median of the slowest rank per round over `--rounds`
 rounds (default 6).
 
+Use a FlagTree build that releases its XPU memory pool before tearing
+down XSHMEM. Release user references to the pool, symmetric tensors and
+their contexts before calling `tle.cleanup_communicator()`. The XSHMEM
+backend supports one world per process. Use fresh torchrun workers for
+independent launches.
+
+To repeat the FP16 selection on the five standard shapes plus four
+intermediate sizes, launch multiple independent jobs. The verification
+job retimes the finalists and reuses the selected configuration on the
+second occurrence of the same shape.
+
+```sh
+export XPU_VISIBLE_DEVICES=0,1 CUDA_VISIBLE_DEVICES=0,1
+bench=test/perf/device_api/tle_allgather_xpu.py
+for i in 1 2 3
+do
+  torchrun --standalone --nproc-per-node=2 "$bench" --autotune --rendezvous \
+    --rounds 6 --iters 10 --json-output "sweep$i.json" \
+    --shapes 64x64 256x1024 4096x1024 4096x4096 8192x12288 510x512 514x512 512x1024 1024x1024
+done
+torchrun --standalone --nproc-per-node=2 "$bench" --autotune --rendezvous \
+  --verify-tuning --rounds 6 --iters 40 --json-output verify.json --shapes 256x1024 256x1024
+```
+
 For 256 KiB of FP16 input per rank on two P800s, run the commands below
 with the extended FlagTree and FlagCX builds. For four ranks use
 `--nproc-per-node=4`, four connected devices and `--shapes 512x1024`.
-The second command rotates eight configurations with changing input,
+The second command rotates stripe configurations with changing input,
 a partial final block and both same-stream and event-ordered consumers.
 
 ```sh
 export XPU_VISIBLE_DEVICES=2,3 CUDA_VISIBLE_DEVICES=2,3
 torchrun --standalone --nproc-per-node=2 test/perf/device_api/tle_allgather_xpu.py \
-  --autotune --rendezvous --shapes 256x1024 --rounds 10 --iters 100
+  --autotune --rendezvous --shapes 256x1024 --rounds 10 --iters 100 --json-output run.json
 torchrun --standalone --nproc-per-node=2 test/perf/device_api/check_tle_allgather_xpu.py
 ```

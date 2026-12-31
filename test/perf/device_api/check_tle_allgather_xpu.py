@@ -10,11 +10,11 @@ import torch.distributed as dist
 import tle_allgather_xpu as ag
 
 
-def stress(pool):
+def stress(pool, *, aligned=False):
     rank, world = dist.get_rank(), dist.get_world_size()
     mesh = ag.tle.device_mesh(ag.tle.MeshConfig(device=world))
-    # Per rank: two full tiles and a partial tile. Alternate one and two stripes.
-    rows, cols = 129 * world, 1025
+    # Exercise both full transfers and the masked tail with one and two stripes.
+    rows, cols = (256 * world, 1024) if aligned else (129 * world, 1025)
     size = rows * cols
     with torch.cuda.use_mem_pool(pool):
         buf = torch.empty(size + ag.GUARD, device="cuda", dtype=torch.float16)
@@ -25,12 +25,21 @@ def stress(pool):
     configs = [cfg for cfg in ag.candidates("direct", world, size // world, 2, 2, True)
                if cfg[0] in ("split", "ready", "pipeline", "peer")]
     peers = [cfg for cfg in configs if cfg[0] == "peer"]
-    assert len(configs) == 8 and len(peers) == 2
+    assert {1, 2} <= {cfg[3] for cfg in peers} and len(configs) > len(peers)
     samples = [ag.sample(rows, cols, out.dtype, 300 + i) for i in range(16)]
     snapshots = [torch.empty_like(out) for _ in samples]
     main = torch.cuda.current_stream()
     consumer = torch.cuda.Stream()
     guard.fill_(-1)
+
+    # Bind before timing-sensitive reuse. Each replay must retain its own
+    # input and follow the current stream, even if that stream changes.
+    def select(i, mixed):
+        return configs[i % len(configs)] if mixed else peers[i % len(peers)]
+
+    prepared = {(i, mixed): ag.all_gather(src, out, ctx, mesh, world, select(i, mixed),
+                                          None, prepare=True)
+                for i, (src, _) in enumerate(samples) for mixed in (False, True)}
     for rnd in range(16):
         ag.sync()
         if rnd % world == rank:
@@ -38,11 +47,16 @@ def stress(pool):
         for i, (src, _) in enumerate(samples):
             out.fill_(-1)
             # Alternate peer-only runs with channel reuse by full barriers.
-            if rnd % 4 < 2:
-                config = peers[i % len(peers)]
+            mixed = rnd % 4 >= 2
+            if rnd % 8 < 4:
+                ag.all_gather(src, out, ctx, mesh, world, select(i, mixed), None)
+            elif rnd >= 12:
+                consumer.wait_stream(main)
+                with torch.cuda.stream(consumer):
+                    prepared[i, mixed]()
+                main.wait_stream(consumer)
             else:
-                config = configs[(rnd + i) % len(configs)]
-            ag.all_gather(src, out, ctx, mesh, world, config, None)
+                prepared[i, mixed]()
             if rnd % 2:
                 consumer.wait_stream(main)
                 with torch.cuda.stream(consumer):
@@ -54,10 +68,13 @@ def stress(pool):
         for (_, expected), snapshot in zip(samples, snapshots):
             ag.check(snapshot, guard, expected)
     if rank == 0:
-        print(f"PASS {world} ranks, 256 snapshots, same and event-ordered streams", flush=True)
+        print(f"PASS {world} ranks, aligned={aligned}, 256 snapshots, same and event-ordered streams", flush=True)
 
 
 if __name__ == "__main__":
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    stress(ag.tle.get_mem_pool(backend="kccl"))
-    ag.tle.cleanup_communicator()
+    try:
+        stress(ag.tle.get_mem_pool(backend="kccl"))
+        stress(ag.tle.get_mem_pool(backend="kccl"), aligned=True)
+    finally:
+        ag.tle.cleanup_communicator()
