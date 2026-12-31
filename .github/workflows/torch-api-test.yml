@@ -36,12 +36,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install CPU test runtime
@@ -108,7 +108,7 @@ jobs:
       kunlunxin_runs_on: ${{ steps.kunlunxin.outputs.runs_on }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -161,7 +161,7 @@ jobs:
     steps:
       - &torch-checkout
         name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -217,7 +217,7 @@ jobs:
       - &torch-coverage-archive
         name: Archive Python coverage report
         if: ${{ !cancelled() && hashFiles(env.COVERAGE_REPORT) != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.COVERAGE_ARTIFACT }}
           path: ${{ env.COVERAGE_REPORT }}
@@ -226,7 +226,7 @@ jobs:
       - &torch-attempts
         name: Upload test attempt logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: attempts-${{ github.job }}-${{ github.run_attempt }}
           path: ${{ env.FLAGCX_CI_LOG_DIR }}/
@@ -281,7 +281,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -360,7 +360,7 @@ jobs:
     steps:
       - name: Checkout Code
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -403,7 +403,7 @@ jobs:
 
       - name: Upload PPU checkout diagnostics
         if: failure() && steps.checkout.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ppu-checkout-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ppu-checkout/workspace.log
@@ -518,7 +518,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
 
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
@@ -580,7 +580,7 @@ jobs:
           CONTRACT_RESULT: ${{ needs['torch-lifecycle-contracts'].result }}
         run: test "$CONTRACT_RESULT" = success
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
