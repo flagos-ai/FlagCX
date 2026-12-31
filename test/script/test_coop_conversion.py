@@ -269,7 +269,12 @@ void *get_xshmemi_local_buf() { return nullptr; }
 int xshmem_my_pe() { return 0; }
 int nPes = 2;
 int xshmem_n_pes() { return nPes; }
-void GM2LM(char *src, void *dst, size_t n) { ++lookups; memcpy(dst, src, n); }
+int mapCopies;
+void GM2LM(const void *src, void *dst, size_t n) {
+  ++lookups;
+  if (n == 4 * sizeof(int)) ++mapCopies;
+  memcpy(dst, src, n);
+}
 uint64_t *lateTicket, *watchedShadow;
 int acquired;
 void mfence() {
@@ -280,11 +285,12 @@ void mfence() {
   }
 }
 unsigned quietPeers;
-uint64_t *watchedTicket, quietSnapshots[2];
+uint64_t *watchedTicket, quietSnapshots[2], *sentCursor, sentSnapshots[2];
 unsigned numSnapshots;
 template<int Scope> void xshmemi_quiet(int pe) {
   if (watchedTicket) {
     assert(numSnapshots < 2);
+    sentSnapshots[numSnapshots] = *sentCursor;
     quietSnapshots[numSnapshots++] = *watchedTicket;
   }
   if (pe >= 0 && pe < 32) quietPeers |= 1u << pe;
@@ -743,7 +749,7 @@ int main() {
   // reject the phase before reserving a ticket or issuing a quiet.
   static uint64_t writer[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
   static uint64_t target[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
-  char *remoteHeaps[8] = {};
+  char *remoteHeaps[9] = {};
   nPes = 8;
   state.heap_base = reinterpret_cast<char *>(planes);
   state.peer_heap_base_remote_p2p = remoteHeaps;
@@ -754,6 +760,15 @@ int main() {
   const uint64_t epoch = uint64_t(1) << 32;
   planes[stripeBase+4] = planes[stripeBase+6] = epoch;
   const auto inbox = stripeBase + arrivedOffset;
+  // Validate even an unrelated PE before sending. A fresh map is read
+  // for each phase and a bad descriptor cannot consume a ticket.
+  int invalidMap[4] = {4, 0, 6, 8};
+  descriptor._commBase.intraPeMap = invalidMap;
+  reject([&] { exchange(1, 0); });
+  descriptor._commBase = sub;
+  assert(planes[stripeBase+4] == epoch && !quietPeers);
+  const int priorCopies = mapCopies;
+  sentCursor = planes + stripeBase + 4;
   watchedTicket = writer + inbox;
 #endif
   const int priorQuiet = coreQuiet;
@@ -761,9 +776,12 @@ int main() {
   exchange(1, 0);
 #if defined(__arch_xpu3__)
   assert(!notified && quietPeers == (1u << 4));
+  assert(mapCopies == priorCopies + 1 && planes[stripeBase+4] == epoch+1);
   assert(numSnapshots == 1 && quietSnapshots[0] == epoch+1);
   assert(writer[inbox] == epoch+1 && !target[inbox]);
   numSnapshots = 0;
+  assert(sentSnapshots[0] == epoch+1);
+  sentCursor = planes + stripeBase + 6;
   watchedTicket = target + inbox;
 #else
   assert(notified == (1u << 4) && quietPeers == notified);
@@ -775,7 +793,9 @@ int main() {
 #if defined(__arch_xpu3__)
   assert(!notified && quietPeers == (1u << 6));
   // Data quiet must precede Done. The second quiet drains the new ticket.
+  assert(mapCopies == priorCopies + 2 && planes[stripeBase+6] == epoch+1);
   assert(numSnapshots == 2 && !quietSnapshots[0] && quietSnapshots[1] == epoch+1);
+  assert(sentSnapshots[0] == epoch && sentSnapshots[1] == epoch+1);
   assert(target[inbox] == epoch+1 && writer[inbox] == epoch+1);
   watchedTicket = nullptr;
 #else
@@ -798,6 +818,19 @@ int main() {
   assert(coreQuiet == priorQuiet + 6 && !notified);
   assert(writer[inbox] == epoch+2 && target[inbox] == epoch+2);
   assert(planes[consumed+4] == 2 && planes[consumed+6] == 2);
+
+  // Larger teams retain the global map and validate the last member too.
+  int largeMap[] = {4, 0, 6, 2, 1, 3, 5, 7, 9};
+  descriptor._commBase.intraPeMap = largeMap;
+  descriptor._commBase.nRanks = descriptor._commBase.intraSize = nPes = 9;
+  const int beforeLarge = mapCopies;
+  reject([&] { exchange(1, 0); });
+  largeMap[8] = 8;
+  arrivals[stripeBase+6] = 3;
+  exchange(1, 0);
+  assert(writer[inbox] == epoch+3 && planes[consumed+6] == 3);
+  assert(mapCopies == beforeLarge);
+  nPes = 8;
 #endif
   descriptor._commBase = dc;
 

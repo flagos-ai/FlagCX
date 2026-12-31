@@ -1025,12 +1025,12 @@ struct CommTraits<XshmemBackend> {
 
 // One cooperative group owns each channel. Its symmetric state outlives
 // split IR calls, which reconstruct the session between arrive and wait.
-template <typename Coop>
+template <typename Coop, typename PeMap = FLAGCX_DEVICE_GLOBAL_PTR const int *>
 struct XshmemBarrierBase {
   Coop coop;
   XshmemGMWord *state;
   int memberBase, teamSize, teamStride, myPE;
-  FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap;
+  PeMap teamPeMap;
 
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase()
       : coop(), state(nullptr), memberBase(0), teamSize(0), teamStride(1),
@@ -1041,6 +1041,13 @@ struct XshmemBarrierBase {
   template <class CommPtr>
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
                                               uint32_t index, Team team)
+      : XshmemBarrierBase(c, dc, kind, index, team,
+                          dc && kind == 0 ? dc->intraPeMap : nullptr) {}
+
+  template <class CommPtr>
+  FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
+                                              uint32_t index, Team team,
+                                              PeMap map)
       : coop(c), state(nullptr), memberBase(0), teamSize(team.nRanks),
         teamStride(team.stride), myPE(0), teamPeMap(nullptr) {
     if (!dc || !dc->gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
@@ -1059,7 +1066,7 @@ struct XshmemBarrierBase {
         flagcxResolvePeer(team, teamSize - 1, self, limit) < 0)
       return;
     if (kind == 0) {
-      teamPeMap = dc->intraPeMap;
+      teamPeMap = map;
       if (!teamPeMap || pe(team.rank) != dc->rank)
         return;
       for (int m = 0; m < teamSize; ++m) {
@@ -1148,8 +1155,9 @@ struct XshmemBarrierBase {
           flagcxXshmemDevice::peerWritePtr(inbox, dst));
       if (!outbox)
         return flagcxRejectDeviceOperation();
-      // The sent cursor is private to this group. Publish only after quiet.
-      ticket = XshmemTickets::issue(state + dst, 1);
+      // Only the leader advances this channel's sent cursor. Compute the
+      // ticket now but defer the private write until after publication.
+      ticket = flagcxCompletion::advance(state[dst], uint64_t(1));
     }
 #else
     if (done)
@@ -1165,8 +1173,10 @@ struct XshmemBarrierBase {
       // two syncs. Use the same fence here with our existing syncs.
       if (done)
         flagcxXshmemDevice::quietCore(target);
-      // Match XSHMEM SET's aligned 64-bit store. Drain before slot reuse.
+      // Publish only after the data drain. Overlap the private cursor
+      // update with the remote store, then drain before channel reuse.
       *outbox = ticket;
+      state[dst] = ticket;
       flagcxXshmemDevice::quietCore(dst);
 #else
       using Arrival = flagcxCompletion::NotificationOps<

@@ -497,7 +497,11 @@ struct KlxCommView {
   }
   void rendezvousArrive(int) const { phase = -1; }
   void syncRemote(int) const { phase = -1; }
-  void peerExchange(int, int, bool) const { phase = -1; }
+  void peerExchange(flagcxCoopAny coop, uint32_t index, int distance, bool done) const {
+    if (p != &token || coop != FLAGCX_COOP_BLOCK || index != 3 || distance != 1 ||
+        phase != (done ? 3 : 2)) phase = -1;
+    else ++phase;
+  }
   void sync(int) const { phase = -1; }
 };
 struct KlxMemView {
@@ -512,13 +516,19 @@ struct KlxMemView {
 #include "flagcx_device_unified_ir.h"
 int phase;
 int FLAGCX_IR_GLOBAL_PTR token;
+extern "C" void flagcxIntraPeerExchangeS(const void FLAGCX_IR_GLOBAL_PTR *,
+                                        flagcxCoopKind_t, uint32_t, int32_t, uint32_t);
 int main() {
   flagcxDevBarrierArrive(&token, FLAGCX_TEAM_INTRA, 3, 1, FLAGCX_COOP_BLOCK,
                               FLAGCX_MEMORY_ORDER_RELEASE, FLAGCX_MEMORY_SCOPE_SYSTEM);
   if (phase != 1) return 1;
   flagcxDevBarrierWait(&token, FLAGCX_TEAM_INTRA, 3, 1, FLAGCX_COOP_BLOCK,
                             FLAGCX_MEMORY_ORDER_ACQUIRE, FLAGCX_MEMORY_SCOPE_SYSTEM);
-  return phase == 2 ? 0 : 2;
+  if (phase != 2) return 2;
+  flagcxIntraPeerExchangeS(&token, FLAGCX_COOP_BLOCK, 3, 1, 0);
+  if (phase != 3) return 3;
+  flagcxIntraPeerExchangeS(&token, FLAGCX_COOP_BLOCK, 3, 1, 1);
+  return phase == 4 ? 0 : 4;
 }
 ''')
         binary = self.directory / "consumer"

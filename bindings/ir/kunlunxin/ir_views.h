@@ -42,6 +42,33 @@ struct KlxCommView {
             index,
             {p->_commBase.intraSize, p->_commBase.intraRank, 1}};
   }
+
+  FLAGCX_DEVICE_INLINE_FUNC void peerExchange(flagcxCoopAny coop,
+                                              uint32_t index, int distance,
+                                              bool done) const {
+#if defined(__arch_xpu3__)
+    // Read the immutable descriptor in one transfer. This snapshot is
+    // private to this invocation and never survives a channel exchange.
+    DeviceAPI::Comm dc;
+    GM2LM(&p->_commBase, &dc, sizeof(dc));
+    const auto team =
+        CommTraits<XshmemBackend>::Team{dc.intraSize, dc.intraRank, 1};
+    // Bound the LM footprint. Larger teams use the original GM view.
+    constexpr int inlinePeers = 8;
+    if (dc.intraPeMap && dc.intraSize > 0 && dc.intraSize <= inlinePeers &&
+        dc.intraSize <= dc.nRanks && dc.nRanks <= FLAGCX_XSHMEM_MAX_PES) {
+      int peers[inlinePeers];
+      GM2LM(dc.intraPeMap, peers, dc.intraSize * sizeof(int));
+      XshmemBarrierBase<flagcxCoopAny, const int *> bar(coop, &dc, 0, index,
+                                                        team, peers);
+      return bar.peerExchange(dc.intraRank, distance, done);
+    }
+    XshmemBarrierBase<flagcxCoopAny> bar(coop, &dc, 0, index, team);
+    bar.peerExchange(dc.intraRank, distance, done);
+#else
+    barrier(coop, index).peerExchange(intraRank(), distance, done);
+#endif
+  }
 };
 
 struct KlxMemView {

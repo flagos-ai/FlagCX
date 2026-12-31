@@ -135,8 +135,7 @@ flagcxIntraPeerExchangeS(const void FLAGCX_IR_GLOBAL_PTR *opaque,
   if (!opaque || done > 1)
     return flagcxRejectDeviceOperation();
   KlxCommView comm{static_cast<KlxCommPtr>(opaque)};
-  comm.barrier(klxMakeCoopFromKind(coopKind), index)
-      .peerExchange(comm.intraRank(), distance, done != 0);
+  comm.peerExchange(klxMakeCoopFromKind(coopKind), index, distance, done != 0);
 }
 
 // XSHMEM uses the communicator's indexed barrier for INTRA, just like the
