@@ -25,5 +25,6 @@ class LocalTorchrunTest(unittest.TestCase):
             subprocess.run(
                 ["bash", "-ec", 'source "$1"; local_torchrun "$2" 2; exec "${torchrun[@]}" "$3"',
                  "local-torchrun", str(launcher), sys.executable, str(worker)],
-                env={**os.environ, "OMP_NUM_THREADS": "1"}, check=True, timeout=90,
+                env={**os.environ, "GLOO_SOCKET_IFNAME": "lo", "OMP_NUM_THREADS": "1"},
+                check=True, timeout=90,
             )
