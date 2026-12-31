@@ -7,8 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake git pkg-config ninja-build \
     libnuma-dev libibverbs-dev ibverbs-providers librdmacm-dev rdma-core \
     openmpi-bin libopenmpi-dev \
-    cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 cuda-cccl-13-0 \
+    cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 cuda-cccl-13-0 \
     libnccl-dev=2.28.3-1+cuda13.0 \
+    && /usr/local/cuda/bin/cuobjdump --version \
     && rm -rf /var/lib/apt/lists/*
 # Match the MPI layout used by the CI scripts, using the distribution launcher.
 RUN mkdir -p /usr/local/mpi/bin \

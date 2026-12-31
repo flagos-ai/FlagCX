@@ -37,6 +37,7 @@ $(error NVIDIA traits tests require DEVICE_API_BACKEND=default)
 endif
 endif
 TRAITS_CXX_STD ?= c++17
+CUOBJDUMP ?= $(or $(wildcard $(DEVICE_HOME)/bin/cuobjdump),cuobjdump)
 TRAITS_FLAGS := -std=$(TRAITS_CXX_STD) -rdc=false $(DEVICE_COMPILER_GENCODE) \
     $(ALL_INCLUDES) $(ADAPTOR_DEFINE) -DCOMPILE_KERNEL
 ifeq ($(TRAITS_CXX_STD),c++11)
@@ -97,7 +98,7 @@ device_api_traits_local_rejection: $(BINDIR)/test_device_api_traits
 
 device_api_traits_run: $(BINDIR)/test_device_api_traits
 ifeq ($(TRAITS_FORCE_JIT),1)
-	@$(DEVICE_HOME)/bin/cuobjdump -lptx $< | grep -q '^PTX file'
+	@ptx=$$("$(CUOBJDUMP)" -lptx "$<") && printf '%s\n' "$$ptx" | grep -q '^PTX file'
 	@CUDA_FORCE_PTX_JIT=1 $< $(EXPECT_ARCH)
 else
 	@$< $(EXPECT_ARCH)

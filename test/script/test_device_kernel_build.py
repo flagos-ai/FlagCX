@@ -146,6 +146,33 @@ class NativeBuildTest(KernelBuildCase):
                 self._assert_outputs(changed, [Path(e["output"]).name for e in initial])
                 self.assertEqual(self._build("leaf", cfg, targets), [])
 
+    def test_cuda_traits_cuobjdump_selection(self):
+        self.platform = "nvidia"
+        sdk = self.root / "sdk"
+        cfg = {"DEVICE_HOME": sdk, "TRAITS_FORCE_JIT": 1, "EXPECT_ARCH": 800}
+        binary = self.kernel / "build/bin/test_device_api_traits"
+        self._build("leaf", cfg, [str(binary)])
+        binary.write_text('#!/bin/sh\ntest "$CUDA_FORCE_PTX_JIT:$1" = 1:800 && echo JIT_OK\n')
+        binary.chmod(0o700)
+        self.env.pop("CUOBJDUMP", None)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
+        target = ["device_api_traits_run"]
+        for tool in (self.root / "cuobjdump", sdk / "bin/cuobjdump", self.root / "override"):
+            tool.parent.mkdir(exist_ok=True)
+            tool.write_text('#!/bin/sh\ntest "$1" = -lptx || exit 1\necho "PTX file 1"\n')
+            tool.chmod(0o700)
+            if tool.name == "override":
+                cfg["CUOBJDUMP"] = tool
+            self._build("leaf", cfg, target)
+            self.assertIn("JIT_OK", self.last_output)
+            # Leave a failing lower-priority tool in place for the next run.
+            tool.write_text('#!/bin/sh\necho "PTX file 1"\nexit 1\n')
+            self._build("leaf", cfg, target, success=False)
+            self.assertNotIn("JIT_OK", self.last_output)
+        tool.write_text('#!/bin/sh\necho "no PTX"\n')
+        self._build("leaf", cfg, target, success=False)
+        self.assertNotIn("JIT_OK", self.last_output)
+
     def test_parent_build_rechecks_kernel_header_dependencies(self):
         for self.platform in ("nvidia", "du", "musa", "metax", "iluvatar", "enflame"):
             with self.subTest(platform=self.platform):
