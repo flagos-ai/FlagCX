@@ -356,12 +356,14 @@ def main():
                 for team in ['Intra', 'Inter']
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
     # Compare S21-S24 kernels within each implementation (loop or macro).
-    # Only HIP loops over S20 and S25. Compare its per-lane protocol with
+    # Only HIP loops over S5, S20 and S25. Compare its per-lane protocol with
     # the expanded NVIDIA kernels in addition to the concurrent rank model.
     shadow_kernels = [f'kernelDevSignalShadowFlush{team}WorldS'
                       for team in ['Intra', 'Inter']]
     signal_kernels = [f'kernelDevSignalStandalone{team}WorldS'
                       for team in ['Intra', 'Inter']] + shadow_kernels
+    pipeline = 'kernelNetCounterPipelineS'
+    signal_kernels.append(pipeline)
     signal_sources = []
     loop_platforms = ('nvidia', 'ppu', 'du', 'maca')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
@@ -412,7 +414,7 @@ def main():
             signal_sources.append(f'namespace {platform} {{')
             signal_sources.append('bool ' + definition(source, 'flagcxUnifiedIrTestCoopActive'))
             if platform == 'du':
-                for name in ('runSignalStandalone', *shadow_kernels):
+                for name in (pipeline, 'runSignalStandalone', *shadow_kernels):
                     if not re.search(r'#pragma\s+unroll\s+1\s+for\s*\(', bodies[name]):
                         raise ValueError(f'du: {name} must limit loop unrolling')
                 signal_sources.extend(bodies[name] for _, name in slot_helpers)

@@ -1107,62 +1107,40 @@ kernelNetCounterPipelineS(const void FLAGCX_IR_GLOBAL_PTR *devCommPtr,
                           flagcxDevNetFenceLevel::Relaxed);
 
 
-  // Round 1: Put with SignalInc + CounterInc (aligned with K5:529-536)
-  for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetPutS_RSigInc_LCtrInc(
-        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
-        (size_t)myRank * chunkBytes, sendMemPtr, (size_t)peer * chunkBytes,
-        chunkBytes, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig,
-        (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X);
+  // On BW1000 (DTK 26.04), two expanded copies of this sequence can
+  // fault in S5. Keep the rounds in a loop, with the stamp between them.
+#pragma unroll 1
+  for (int round = 1; round <= 2; ++round) {
+    for (int peer = tid; peer < nRanks; peer += nthreads) {
+      if (peer >= intraBase && peer < intraBase + intraSize)
+        continue;
+      flagcxDevNetPutS_RSigInc_LCtrInc(
+          net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
+          (size_t)myRank * chunkBytes, sendMemPtr, (size_t)peer * chunkBytes,
+          chunkBytes, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig,
+          (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X);
+    }
+    flagcxDevNetWaitCounterS(
+        net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
+        c0 + round * sent, kCompletionBits, flagcxDeviceMemoryOrderAcquire);
+    if (receives)
+      flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
+                              s0 + round * (uint64_t)nInterRanks,
+                              kCompletionBits, flagcxDeviceMemoryOrderAcquire);
+    if (round == 1) {
+      flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
+      for (int peer = tid; peer < nRanks; peer += nthreads) {
+        float *slot = (float *)flagcxGetLocalPointerS(
+            sendMemPtr, (size_t)peer * chunkBytes);
+        *slot = 999.0f;
+      }
+      flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
+                              flagcxDeviceMemoryOrderRelaxed,
+                              flagcxDevNetFenceLevel::Relaxed);
+    }
   }
 
-
-  // WaitCounter (aligned with K5:537)
-  flagcxDevNetWaitCounterS(net, FLAGCX_COOP_BLOCK,
-                           (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X, c0 + sent,
-                           kCompletionBits, flagcxDeviceMemoryOrderAcquire);
-
-  if (receives)
-    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
-                            s0 + (uint64_t)nInterRanks, kCompletionBits,
-                            flagcxDeviceMemoryOrderAcquire);
-  flagcxCoopSyncS(FLAGCX_COOP_BLOCK);
-  // Stamp sentinel (aligned with K5:540-541)
-  for (int peer = tid; peer < nRanks; peer += nthreads) {
-    float *slot = (float *)flagcxGetLocalPointerS(sendMemPtr, (size_t)peer * chunkBytes);
-    *slot = 999.0f;
-  }
-
-  // Barrier between rounds (aligned with K5:542)
-  flagcxWorldBarrierSyncS(net, FLAGCX_COOP_BLOCK, FLAGCX_BLOCK_IDX_X, false,
-                          flagcxDeviceMemoryOrderRelaxed,
-                          flagcxDevNetFenceLevel::Relaxed);
-
-
-  // Round 2: Put with SignalInc + CounterInc again (aligned with K5:546-553)
-  for (int peer = tid; peer < nRanks; peer += nthreads) {
-    if (peer >= intraBase && peer < intraBase + intraSize) continue;
-    flagcxDevNetPutS_RSigInc_LCtrInc(
-        net, devCommPtr, FLAGCX_TEAM_WORLD, peer, recvMemPtr,
-        (size_t)myRank * chunkBytes, sendMemPtr, (size_t)peer * chunkBytes,
-        chunkBytes, FLAGCX_COOP_THREAD, (flagcxDevSignal_t)sig,
-        (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X);
-  }
-
-
-  // WaitCounter for c0 + 2*nInterRanks (aligned with K5:554)
-  flagcxDevNetWaitCounterS(
-      net, FLAGCX_COOP_BLOCK, (flagcxDevCounter_t)FLAGCX_BLOCK_IDX_X,
-      c0 + 2 * sent, kCompletionBits, flagcxDeviceMemoryOrderAcquire);
-
-  // WaitSignal for s0 + 2*nInterRanks (aligned with K5:555)
-  if (receives)
-    flagcxDevNetWaitSignalS(net, FLAGCX_COOP_BLOCK, (flagcxDevSignal_t)sig,
-                            s0 + 2 * (uint64_t)nInterRanks, kCompletionBits,
-                            flagcxDeviceMemoryOrderAcquire);
-
-  // Flush (aligned with K5:556)
+  // Flush after both rounds.
   flagcxDevNetFlushS(net, FLAGCX_COOP_BLOCK, flagcxDeviceMemoryOrderRelaxed);
 
   if (FLAGCX_THREAD_IDX_X == 0) {
