@@ -28,12 +28,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
           driver-opts: |
             image=harbor.baai.ac.cn/flagos-dev/flagcx/buildkit:buildx-stable-1
@@ -42,7 +42,7 @@ jobs:
         run: ./packaging/debian/build-helpers/build-flagcx.sh ${{ matrix.backend }}
 
       - name: Upload ${{ matrix.backend }} packages
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flagcx-${{ matrix.backend }}-packages
           path: debian-packages/${{ matrix.backend }}/*.deb
