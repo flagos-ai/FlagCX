@@ -6,10 +6,12 @@
 
 #include "perf_ci.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 [[noreturn]] void perfAbort(const char *message, const char *file, int line) {
   fprintf(stderr, "Perf test failure at %s:%d: %s\n", file, line, message);
@@ -565,7 +567,34 @@ void perfTeardown(PerfContext &ctx) {
   }
   free(ctx.hello);
   PERF_CHECK(ctx.devHandle->streamDestroy(ctx.stream));
-  PERF_CHECK(flagcxCommDestroy(ctx.comm));
+  // Keep ranks in lockstep; a successful rank must not poll a freed Comm.
+  bool commDestroyed = false;
+  const double destroyDeadline = MPI_Wtime() + 30.0;
+  while (true) {
+    flagcxResult_t localResult =
+        commDestroyed ? flagcxSuccess : flagcxCommDestroy(ctx.comm);
+    if (localResult == flagcxSuccess)
+      commDestroyed = true;
+    if (localResult == flagcxInProgress && MPI_Wtime() >= destroyDeadline)
+      localResult = flagcxSystemError;
+
+    int localStatus[2] = {localResult != flagcxSuccess &&
+                                  localResult != flagcxInProgress
+                              ? static_cast<int>(localResult)
+                              : 0,
+                          localResult == flagcxInProgress};
+    int commonStatus[2] = {};
+    if (MPI_Allreduce(localStatus, commonStatus, 2, MPI_INT, MPI_MAX,
+                      MPI_COMM_WORLD) != MPI_SUCCESS)
+      perfAbort("MPI_Allreduce failed during communicator destroy", __FILE__,
+                __LINE__);
+    if (commonStatus[0] != 0)
+      perfCheck(static_cast<flagcxResult_t>(commonStatus[0]),
+                "flagcxCommDestroy", __FILE__, __LINE__);
+    if (commonStatus[1] == 0)
+      break;
+    std::this_thread::yield();
+  }
   PERF_CHECK(flagcxDeviceHandleFree(ctx.devHandle));
   delete ctx.args;
 
