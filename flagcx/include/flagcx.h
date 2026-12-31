@@ -313,7 +313,10 @@ flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo);
  * Capacity includes the terminating NUL. A short buffer returns
  * flagcxInvalidArgument. Unsupported routes or adaptors return
  * flagcxNotSupported. Keep the communicator alive until all operations
- * using its name have completed. */
+ * using its name have completed.
+ * Lookup only copies the name. Callers must order external operations
+ * consistently with FlagCX collectives across ranks and establish any
+ * required cross-stream dependencies themselves. */
 flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
                                  size_t capacity);
 

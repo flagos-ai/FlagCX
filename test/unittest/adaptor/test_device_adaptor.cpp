@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <unistd.h>
 
 #include "adaptor.h"
@@ -1214,10 +1215,20 @@ TEST(CommNameTest, RejectsClosingCommunicator) {
 TEST(CommNameTest, ValidatesNativeRankSizeAndResult) {
   flagcxCCLAdaptor mock{};
   auto &device = cclAdaptors[flagcxCCLAdaptorDevice];
+  static constexpr char kHeteroEnv[] = "FLAGCX_USE_HETERO_COMM";
+  const char *previous = std::getenv(kHeteroEnv);
   struct Restore {
     flagcxCCLAdaptor *saved;
-    ~Restore() { cclAdaptors[flagcxCCLAdaptorDevice] = saved; }
-  } restore{device};
+    bool hadHetero;
+    std::string oldHetero;
+    ~Restore() {
+      cclAdaptors[flagcxCCLAdaptorDevice] = saved;
+      EXPECT_EQ(hadHetero ? setenv(kHeteroEnv, oldHetero.c_str(), 1)
+                          : unsetenv(kHeteroEnv),
+                0);
+    }
+  } restore{device, previous != nullptr, previous ? previous : ""};
+  ASSERT_EQ(setenv(kHeteroEnv, "0", 1), 0);
   device = &mock;
 
   flagcxComm comm{};
@@ -1251,6 +1262,10 @@ TEST(CommNameTest, ValidatesNativeRankSizeAndResult) {
     *size = 4;
     return flagcxSuccess;
   };
+  check(flagcxSuccess);
+  ASSERT_EQ(setenv(kHeteroEnv, "1", 1), 0);
+  check(flagcxNotSupported);
+  ASSERT_EQ(setenv(kHeteroEnv, "0", 1), 0);
   check(flagcxSuccess);
   EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name) - 1),
             flagcxInvalidArgument);
