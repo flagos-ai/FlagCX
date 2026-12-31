@@ -7,7 +7,12 @@ report_path=${FLAGCX_CI_COVERAGE_REPORT:-coverage-${FLAGCX_CI_PLATFORM:-cuda}-gp
 cd "$project_root"
 export PYTHONPATH="$project_root/src:$project_root/plugin/torch${PYTHONPATH:+:$PYTHONPATH}"
 export COVERAGE_RCFILE="$project_root/.github/configs/coverage.ini"
-export COVERAGE_FILE="${COVERAGE_FILE:-$project_root/.coverage.${FLAGCX_CI_PLATFORM:-local}}"
+coverage_file="${COVERAGE_FILE:-$project_root/.coverage.${FLAGCX_CI_PLATFORM:-local}}"
+unit_coverage_file="${coverage_file}.unit"
+focused_coverage_file="${coverage_file}.focused"
+
+# Each pytest invocation writes a separate data file for coverage combine.
+rm -f "$coverage_file" "$unit_coverage_file" "$focused_coverage_file"
 
 # These CPU tests import Torch after unittest discovery. Autoloading the MUSA
 # profiler here reimports distutils through setuptools during Torch startup.
@@ -26,9 +31,10 @@ if [[ "${FLAGCX_CI_TORCH_LIFECYCLE:-0}" == 1 || -n "${FLAGCX_EXPECT_TORCH:-}" ]]
   done
 fi
 
-coverage_args=(--cov=src/flagcx --cov=plugin/torch --cov-append --cov-report=)
+coverage_args=(--cov=src/flagcx --cov=plugin/torch --cov-report=)
 
 status=0
+COVERAGE_FILE="$unit_coverage_file" \
 FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
   FLAGCX_CI_TEST_LABEL="Python Torch unit tests" \
   bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
@@ -36,7 +42,8 @@ FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
 
 # The focused coverage tests live outside unittest's default discovery tree.
 if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
-  FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
+  COVERAGE_FILE="$focused_coverage_file" \
+    FLAGCX_CI_TEST_TIMEOUT="${FLAGCX_CI_TORCH_COVERAGE_TIMEOUT:-20m}" \
     FLAGCX_CI_TEST_LABEL="FlagCX Python coverage unit tests" \
     bash "$project_root/.github/scripts/ci/run_with_timeout.sh" \
     "$python_bin" -m pytest "${coverage_args[@]}" \
@@ -45,17 +52,10 @@ if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
     plugin/torch/tests/coverage/test_platform_build_config_coverage.py || status=$?
 fi
 
-# pytest-cov with --cov-append writes each sequential batch to COVERAGE_FILE.
-# Only parallel coverage runs produce suffixed shards that need combining.
-shopt -s nullglob
-coverage_shards=("${COVERAGE_FILE}".*)
-shopt -u nullglob
+# Each pytest-cov batch has its own COVERAGE_FILE. Merge the resulting shards
+# into the platform data file before generating the report.
 report_status=0
-if ((${#coverage_shards[@]} > 0)); then
-  "$python_bin" -m coverage combine || report_status=$?
-else
-  report_status=0
-fi
+COVERAGE_FILE="$coverage_file" "$python_bin" -m coverage combine "$project_root" || report_status=$?
 # Preserve failure coverage without changing the test's exit status.
 if ((report_status == 0)); then
   "$python_bin" -m coverage json -o "$report_path" || report_status=$?
