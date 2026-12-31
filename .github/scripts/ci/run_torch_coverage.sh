@@ -45,9 +45,18 @@ if ((status == 0)) && [[ -d plugin/torch/tests/coverage ]]; then
     plugin/torch/tests/coverage/test_platform_build_config_coverage.py || status=$?
 fi
 
-# Preserve failure coverage without changing the test's exit status.
+# pytest-cov with --cov-append writes each sequential batch to COVERAGE_FILE.
+# Only parallel coverage runs produce suffixed shards that need combining.
+shopt -s nullglob
+coverage_shards=("${COVERAGE_FILE}".*)
+shopt -u nullglob
 report_status=0
-"$python_bin" -m coverage combine || report_status=$?
+if ((${#coverage_shards[@]} > 0)); then
+  "$python_bin" -m coverage combine || report_status=$?
+else
+  report_status=0
+fi
+# Preserve failure coverage without changing the test's exit status.
 if ((report_status == 0)); then
   "$python_bin" -m coverage json -o "$report_path" || report_status=$?
 fi

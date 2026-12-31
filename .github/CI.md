@@ -743,9 +743,10 @@ also fails an otherwise successful job.
 
 Platform Torch coverage jobs measure Python code in `src/flagcx` and the Torch
 build helpers. The suite includes the regular Python Torch tests and focused cases under
-`plugin/torch/tests/coverage`. `pytest-cov` collects each batch into separate
-`.coverage.*` data files; `coverage combine` merges them before `coverage json`
-writes the report. The measured scope is Python code in `src/flagcx` and the
+`plugin/torch/tests/coverage`. `pytest-cov` appends both sequential test batches
+to the platform's coverage data file. If parallel coverage shards are present,
+`coverage combine` merges them before `coverage json` writes the report. The
+measured scope is Python code in `src/flagcx` and the
 Torch build helpers; it does not include C++ or MPI code, or the Torch API
 example that runs before coverage starts. Each platform produces a separate
 `coverage-<platform>-gpu-torch.json` report and artifact. Coverage runs inside
