@@ -44,6 +44,9 @@ if "-MMD" in args or "-MD" in args:
     dep = Path(args[args.index("-MF")+1]) if "-MF" in args else out.with_suffix(".d")
     dep.write_text(str(out) + ": " + str(inputs[0]) + " " + os.getenv("EXTRA_DEP", "") + "\n")
 out.write_text(json.dumps(entry))
+if "FLAGCX_TEST_MTIME_NS" in os.environ:
+    stamp = int(os.environ["FLAGCX_TEST_MTIME_NS"])
+    os.utime(out, ns=(stamp, stamp))
 '''
 
 

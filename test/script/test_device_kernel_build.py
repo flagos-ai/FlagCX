@@ -70,6 +70,9 @@ class NativeBuildTest(KernelBuildCase):
                                                  success=False), [])
 
     def test_parent_relinks_only_affected_consumers(self):
+        # Simulate one filesystem tick, including the parent's recursive rebuild.
+        # Backdating just the executables can make unrelated objects look newer.
+        self.env["FLAGCX_TEST_MTIME_NS"] = str(time.time_ns())
         for self.platform, spec in NATIVE.items():
             if self.platform == "ppu":
                 continue  # The original PPU suite checks all six launchers.
@@ -85,18 +88,15 @@ class NativeBuildTest(KernelBuildCase):
                         obj = "device_ir.o" if "device_ir" in program.name else "device_api.o"
                         self.assertIn(str(self.kernel / "build/obj" / obj),
                                       json.loads(program.read_text())["args"])
-                    # Force equal timestamps for an independent leaf configuration change.
                     self._build("leaf", dict(cfg, **{spec.compiler: self.alternate_compiler}),
                                 ["device_ir.o"])
-                    stamp = int(time.time())
-                    for path in programs + [self.kernel / "build/obj/device_ir.o"]:
-                        os.utime(path, (stamp, stamp))
                     result = self._build("parent", cfg)
                     self.assertCountEqual([Path(e["output"]) for e in result if "/bin/" in e["output"]],
                                           [p for p in programs if "device_ir" in p.name])
                     self.assertEqual(self._build("parent", cfg), [])
 
     def test_fast_backend_switch_and_partial_build(self):
+        self.env["FLAGCX_TEST_MTIME_NS"] = str(time.time_ns())
         for self.platform in ("nvidia", "du", "ascend"):
             backends = NATIVE[self.platform].backends
             for source in backends:
@@ -106,9 +106,6 @@ class NativeBuildTest(KernelBuildCase):
                     with self.subTest(platform=self.platform, old=source, new=target):
                         cfg = {"DEVICE_API_BACKEND": target}
                         self._build("leaf", {"DEVICE_API_BACKEND": source})
-                        stamp = int(time.time())
-                        for path in (self.kernel / "build/obj").iterdir():
-                            os.utime(path, (stamp, stamp))
                         self._assert_outputs(self._build("leaf", cfg, ["device_api.o"]), ["device_api.o"])
                         self._assert_outputs(self._build("leaf", cfg), self.outputs(target, "device_ir"))
                         self.assertEqual(self._build("leaf", cfg), [])
