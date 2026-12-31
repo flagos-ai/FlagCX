@@ -148,10 +148,7 @@ static_assert(!FLAGCX_DEVICE_HAS_NET_TRANSPORT, "expected IPC only");
 int main() {}
 ''', "-DFLAGCX_COMM_TRAITS_DEFAULT")
 
-    def test_ascend_unified_intra_requirements(self):
-        host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
-        setup = host[host.index("  flagcxDevCommRequirements reqs ="):
-                     host.index("  auto &devComm = resources.devComm;")]
+    def test_ascend_unified_requirements(self):
         source = r'''
 #include <cassert>
 #include "device_ir.h"
@@ -160,7 +157,7 @@ int main() {}
 int main() {
   struct { int contexts; } signalOptions{3};
   (void)signalOptions;
-''' + setup + r'''
+// INSERT_SETUP
 #ifdef FLAGCX_TEST_NO_CROSS_RANK_COMM
   assert(!reqs.barrierCount && !reqs.intraBarrierCount && !reqs.interBarrierCount);
   assert(!reqs.interSignalCount && !reqs.interCounterCount && !reqs.interForceEnable);
@@ -169,14 +166,19 @@ int main() {
   assert(reqs.intraBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
   assert(reqs.interBarrierCount == FLAGCX_DEVICE_CTA_COUNT);
   assert(reqs.interContextCount == signalOptions.contexts);
-  assert(reqs.interSignalCount == kFlagcxTestUnifiedCompletionCount);
-  assert(reqs.interCounterCount == kFlagcxTestUnifiedCompletionCount);
+  assert(reqs.interSignalCount == 72);
+  assert(reqs.interCounterCount == 128);
 #endif
 }
 '''
-        for mode in ("FLAGCX_TEST_NO_CROSS_RANK_COMM", "FLAGCX_TEST_ALLOCATOR_SHMEM"):
-            with self.subTest(mode=mode):
-                self.compile_ascend(source, "-D" + mode)
+        for team, mode in (("intra", "FLAGCX_TEST_NO_CROSS_RANK_COMM"),
+                           ("intra", "FLAGCX_TEST_ALLOCATOR_SHMEM"),
+                           ("inter", "FLAGCX_TEST_ALLOCATOR_SHMEM")):
+            with self.subTest(team=team, mode=mode):
+                host = (TESTS / f"test_device_ir_unified_{team}.cpp").read_text()
+                setup = host[host.index("  flagcxDevCommRequirements reqs ="):
+                             host.index("  auto &devComm = resources.devComm;")]
+                self.compile_ascend(source.replace("// INSERT_SETUP", setup), "-D" + mode)
 
     def test_ascend_shmem_s16_dispatches_world(self):
         host = (TESTS / "test_device_ir_unified_intra.cpp").read_text()
@@ -272,6 +274,7 @@ int main() {
   assert(launchBarrierS(&comm, results, -1, false, 0, nullptr) == flagcxInvalidArgument);
   // Bypass the launcher to exercise each device guard independently.
   block = 0;
+  kernelDevBarrierS(nullptr, results, FLAGCX_TEAM_INTRA, false, 0);
   kernelDevBarrierS(&comm, results, FLAGCX_TEAM_INTER, true, 0);
   kernelDevBarrierS(&comm, results, FLAGCX_TEAM_WORLD, true, 0);
   kernelDevBarrierS(&comm, results, -1, false, 0);

@@ -13,6 +13,7 @@
 #include "bootstrap.h"
 #include "dev_api_backend.h"
 #include "device_api/completion_word.h"
+#include "device_api/dev_api_cache.h"
 #include "device_api/devnet/flagcx_dev_net_adaptor.h"
 #include "device_api/flagcx_device.h"
 #include "flagcx_hetero.h"
@@ -1550,10 +1551,15 @@ static flagcxResult_t defaultDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
 
   pthread_mutex_lock(&devComm->cachedPtrMutex);
 
-  if (devComm->cachedDevicePtr) {
+  if (devComm->cachedDevicePtrReady) {
     *devPtr = devComm->cachedDevicePtr;
     pthread_mutex_unlock(&devComm->cachedPtrMutex);
     return flagcxSuccess;
+  }
+  flagcxResult_t cleanup = flagcxFreeCommCacheLocked(devComm);
+  if (cleanup != flagcxSuccess) {
+    pthread_mutex_unlock(&devComm->cachedPtrMutex);
+    return cleanup;
   }
 
   // Construct value struct on host stack
@@ -1605,21 +1611,17 @@ static flagcxResult_t defaultDevApiCommGetDevicePtr(flagcxDevComm_t devComm,
   devComm->cachedDevicePtr = dPtr;
   devComm->cachedNetContextsPtr = netDevPtr;
   devComm->cachedGridBarrierPtr = gridSyncPtr;
+  devComm->cachedDevicePtrReady = true;
   *devPtr = dPtr;
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
   return flagcxSuccess;
 
 fail:
+  devComm->cachedDevicePtr = dPtr;
+  devComm->cachedNetContextsPtr = netDevPtr;
+  devComm->cachedGridBarrierPtr = gridSyncPtr;
+  flagcxFreeCommCacheLocked(devComm);
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
-  if (gridSyncPtr) {
-    deviceAdaptor->deviceFree(gridSyncPtr, flagcxMemDevice, NULL);
-  }
-  if (netDevPtr) {
-    deviceAdaptor->deviceFree(netDevPtr, flagcxMemDevice, NULL);
-  }
-  if (dPtr) {
-    deviceAdaptor->deviceFree(dPtr, flagcxMemDevice, NULL);
-  }
   return res;
 }
 
@@ -1628,24 +1630,9 @@ static flagcxResult_t defaultDevApiCommFreeDevicePtr(flagcxDevComm_t devComm) {
     return flagcxInvalidArgument;
 
   pthread_mutex_lock(&devComm->cachedPtrMutex);
-  void *ptr = devComm->cachedDevicePtr;
-  void *netPtr = devComm->cachedNetContextsPtr;
-  void *gridPtr = devComm->cachedGridBarrierPtr;
-  devComm->cachedDevicePtr = nullptr;
-  devComm->cachedNetContextsPtr = nullptr;
-  devComm->cachedGridBarrierPtr = nullptr;
+  flagcxResult_t result = flagcxFreeCommCacheLocked(devComm);
   pthread_mutex_unlock(&devComm->cachedPtrMutex);
-
-  if (gridPtr) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(gridPtr, flagcxMemDevice, NULL));
-  }
-  if (netPtr) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(netPtr, flagcxMemDevice, NULL));
-  }
-  if (ptr) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(ptr, flagcxMemDevice, NULL));
-  }
-  return flagcxSuccess;
+  return result;
 }
 
 static flagcxResult_t defaultDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
@@ -1660,10 +1647,15 @@ static flagcxResult_t defaultDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
 
   pthread_mutex_lock(&devMem->cachedPtrMutex);
 
-  if (devMem->cachedDevicePtr) {
+  if (devMem->cachedDevicePtrReady) {
     *devPtr = devMem->cachedDevicePtr;
     pthread_mutex_unlock(&devMem->cachedPtrMutex);
     return flagcxSuccess;
+  }
+  flagcxResult_t cleanup = flagcxFreeMemCacheLocked(devMem);
+  if (cleanup != flagcxSuccess) {
+    pthread_mutex_unlock(&devMem->cachedPtrMutex);
+    return cleanup;
   }
 
   flagcxDevMem hostCopy(*devMem);
@@ -1679,15 +1671,15 @@ static flagcxResult_t defaultDevApiMemGetDevicePtr(flagcxDevMem_t devMem,
       res, fail);
 
   devMem->cachedDevicePtr = dPtr;
+  devMem->cachedDevicePtrReady = true;
   *devPtr = dPtr;
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
   return flagcxSuccess;
 
 fail:
+  devMem->cachedDevicePtr = dPtr;
+  flagcxFreeMemCacheLocked(devMem);
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
-  if (dPtr) {
-    deviceAdaptor->deviceFree(dPtr, flagcxMemDevice, NULL);
-  }
   return res;
 }
 
@@ -1696,14 +1688,9 @@ static flagcxResult_t defaultDevApiMemFreeDevicePtr(flagcxDevMem_t devMem) {
     return flagcxInvalidArgument;
 
   pthread_mutex_lock(&devMem->cachedPtrMutex);
-  void *ptr = devMem->cachedDevicePtr;
-  devMem->cachedDevicePtr = nullptr;
+  flagcxResult_t result = flagcxFreeMemCacheLocked(devMem);
   pthread_mutex_unlock(&devMem->cachedPtrMutex);
-
-  if (ptr) {
-    FLAGCXCHECK(deviceAdaptor->deviceFree(ptr, flagcxMemDevice, NULL));
-  }
-  return flagcxSuccess;
+  return result;
 }
 
 // ==========================================================================

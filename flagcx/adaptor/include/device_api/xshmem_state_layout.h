@@ -31,13 +31,14 @@
 // the device pass can fold the per-barrier-kind stride into a constant.
 #define FLAGCX_XSHMEM_MAX_PES 256
 
-// Per barrier kind:
-//   local arrivals [CTA_COUNT]
-//   arrive releases [CTA_COUNT]
-//   remote arrival tickets [MAX_PES]  (one slot per source PE, SET remotely)
-//   wait releases [CTA_COUNT]
+// One owning group per (kind, channel). Index by physical PE so changing
+// the order or membership of a subteam cannot reassign another PE's slot.
+// Each row holds sent[destination], arrived[source] and consumed[source].
+#define FLAGCX_XSHMEM_BARRIER_ARRIVED FLAGCX_XSHMEM_MAX_PES
+#define FLAGCX_XSHMEM_BARRIER_CONSUMED (2 * FLAGCX_XSHMEM_MAX_PES)
+#define FLAGCX_XSHMEM_BARRIER_SLOTS (3 * FLAGCX_XSHMEM_MAX_PES)
 #define FLAGCX_XSHMEM_BARRIER_STATE_STRIDE                                     \
-  (3 * FLAGCX_DEVICE_CTA_COUNT + FLAGCX_XSHMEM_MAX_PES)
+  (FLAGCX_DEVICE_CTA_COUNT * FLAGCX_XSHMEM_BARRIER_SLOTS)
 #define FLAGCX_XSHMEM_BARRIER_STATE_WORDS                                      \
   (3 * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE)
 

@@ -51,7 +51,7 @@ override DEVICE_API_IR := 1
 include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
 IR_PLATFORM_HEADERS := ascend_platform_traits.h ascend_comm_traits.h
 ifneq ($(findstring -DFLAGCX_COMM_TRAITS_SHMEM,$(ADAPTOR_FLAG)),)
-IR_PLATFORM_HEADERS += aclshmem_comm_traits.h aclshmem_state_layout.h
+IR_PLATFORM_HEADERS += aclshmem_comm_traits.h aclshmem_state_layout.h flagcx_ascend_counter.h
 endif
 include ../device_ir_headers.mk
 

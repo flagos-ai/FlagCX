@@ -98,9 +98,6 @@ ignore_test:
     name: p2p-engine-perf
     reason: IBRC cannot register P800 device memory on the current runner. Restore after XDR mapping
       and device memory registration are validated.
-  - suite: perf
-    name: heterogeneous
-    reason: XRE cudaLaunchHostFunc is unsupported
   - suite: rma
     name: gdr-visibility
     reason: No validated KunlunXin XPU consumer route for GDR visibility
@@ -125,20 +122,25 @@ ignore_test:
     name: runner-mpi
     reason: KunlunXin Runner MPI modes (default, heterogeneous, forced NET, multi-QP and PXN) exit unsuccessfully;
       restore after mode-specific transport failures are diagnosed.
-  cases:
-  - suite: device_api_unified_ir
-    tests:
-    - S16
-    reason: P800 four-rank unified IR intra timed out twice after 20m (exit=124) before any S16 result
-      in run 44002251935, artifact 14297650820. Barrier/PE mapping/state lifecycle diagnosis is pending;
-      no runtime stack was captured. This is skipped coverage, not a passing test.
   perf:
-    operations:
-    - gather
-    modes:
-    - homogeneous
-    - heterogeneous
-    reason: XCCL Gather adaptor returns flagcxNotSupported
+    - mode: homo
+      operations: [gather]
+      status: UNSUPPORTED
+      reason: XCCL Gather adaptor returns flagcxNotSupported
+      evidence: flagcx/adaptor/ccl/xccl_adaptor.cc#L207
+      restore_when: XCCL implements Gather and four-rank verification passes
+    - mode: hybrid
+      operations: ["*"]
+      status: BLOCKED
+      reason: Four-rank split Hybrid communication requires cudaLaunchHostFunc, unsupported by XRE
+      evidence: "flagcx/core/group.cc#L733, makefiles/kunlunxin.mk#L53"
+      restore_when: Four-rank Hybrid passes with host callbacks or a supported completion mechanism
+    - mode: unirunner
+      operations: ["*"]
+      status: BLOCKED
+      reason: XRE cudaLaunchHostFunc is unsupported
+      evidence: "Existing KunlunXin heterogeneous perf phase (1bfb9eb6, kunlunxin.yml)"
+      restore_when: XRE supports host callbacks or UniRunner runs without them
   torch:
     operations:
     - gather

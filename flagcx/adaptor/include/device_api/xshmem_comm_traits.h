@@ -1,6 +1,7 @@
 #ifndef FLAGCX_XSHMEM_COMM_TRAITS_H_
 #define FLAGCX_XSHMEM_COMM_TRAITS_H_
 
+#include "completion_sequence.h"
 #include "flagcx_kernel_core.h"
 #include "xshmem_state_layout.h"
 #include <cstddef>
@@ -155,6 +156,146 @@ FLAGCX_DEVICE_INLINE_FUNC void quietForCoop(Coop coop, int pe) {
 // construction (see xshmem_state_layout.h), so a plain volatile access is both
 // correct and the only thing the hardware offers.
 typedef volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t XshmemGMWord;
+using XshmemCompletion = PutCompletion<CompletionMechanism::SingleWriter,
+                                       CompletionMechanism::SingleWriter>;
+using XshmemTickets = flagcxCompletion::TicketOps<
+    flagcxCompletion::VolatileTicketAccess<uint64_t, XshmemGMWord *>>;
+
+struct XshmemTransport {
+  using Tickets = XshmemTickets;
+  using Ptr = XshmemGMWord *;
+  static FLAGCX_DEVICE_INLINE_FUNC void set(Ptr inbox, Ptr, uint64_t ticket,
+                                            int pe) {
+    auto *slot = const_cast<FLAGCX_DEVICE_GLOBAL_PTR uint64_t *>(inbox);
+    flagcxXshmemDevice::signalOp(slot, ticket, XSHMEM_SIGNAL_SET, pe);
+    // Drain this SET before the same owner can replace it with a newer ticket.
+    flagcxXshmemDevice::quietCore(pe);
+  }
+};
+
+// An ephemeral view of one physical slot. Access the descriptor through
+// its original pointer type (local C++ Comm or XTDK address space 1).
+// Keep the publication protocol here, including for FlagTree bitcode.
+struct XshmemTicket {
+  FLAGCX_DEVICE_GLOBAL_PTR uint64_t *base;
+  int rank, ranks;
+
+  template <class Ptr>
+  static FLAGCX_DEVICE_INLINE_FUNC XshmemTicket at(Ptr dc, int context,
+                                                   unsigned id,
+                                                   bool counter = false) {
+    const int count = counter ? dc->counterCount : dc->signalCount;
+    auto *buffer = counter ? dc->counterBuffer : dc->signalBuffer;
+    const int n = dc->nRanks;
+    if (!buffer || count <= 0 || id >= unsigned(count) || context < 0 ||
+        n <= 0 || n > FLAGCX_XSHMEM_MAX_PES || dc->rank < 0 || dc->rank >= n)
+      return {};
+    const auto slot = flagcxCompletion::offset(context, count, id);
+    return {buffer + slot * FLAGCX_XSHMEM_SIGNAL_SLOTS(n), dc->rank, n};
+  }
+
+  template <class Ptr, class Team>
+  static FLAGCX_DEVICE_INLINE_FUNC int resolve(Ptr dc, Team team, int peer) {
+    if (!flagcxValidTeamPeer(team, peer))
+      return -1;
+    if (dc->intraPeMap && team.nRanks == dc->intraSize &&
+        team.rank == dc->intraRank && team.stride == 1)
+      return dc->intraPeMap[peer];
+    return flagcxResolvePeer(team, peer, dc->rank, dc->nRanks);
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC XshmemGMWord *local() const {
+    return (XshmemGMWord *)(base + 2 * ranks);
+  }
+  FLAGCX_DEVICE_INLINE_FUNC XshmemGMWord *baseline() const {
+    return (XshmemGMWord *)(base + FLAGCX_XSHMEM_RESET_BASELINE_INDEX(ranks));
+  }
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t value() const {
+    if (!base) {
+      flagcxRejectDeviceOperation();
+      return 0;
+    }
+    return XshmemTickets::value(base, ranks, baseline()) + *local();
+  }
+  FLAGCX_DEVICE_INLINE_FUNC void resetValue() const {
+    if (!base)
+      return flagcxRejectDeviceOperation();
+    XshmemTickets::reset(base, ranks, baseline());
+    *local() = 0;
+  }
+  FLAGCX_DEVICE_INLINE_FUNC void publish(int pe, uint64_t delta) const {
+    if (!base || pe < 0 || pe >= ranks)
+      return flagcxRejectDeviceOperation();
+    using Signal = flagcxCompletion::NotificationOps<XshmemCompletion::Signal,
+                                                     XshmemTransport>;
+    Signal::publish(base + ranks + pe, base + rank, delta, pe);
+  }
+  FLAGCX_DEVICE_INLINE_FUNC uint64_t spin(uint64_t least) const {
+    int iter = 0;
+    uint64_t now = value();
+    while (now < least) {
+      PlatformTraits<KunlunxinPlatform>::Intrin::spinBackoff(iter++);
+      now = value();
+    }
+    return now;
+  }
+  FLAGCX_DEVICE_INLINE_FUNC bool
+  validWait(int bits, flagcxDeviceMemoryOrder_t order) const {
+    return base && bits > 0 && bits <= 64 &&
+           flagcxAtomic::validOrder(AtomicOp::Load, order);
+  }
+  template <class Coop>
+  FLAGCX_DEVICE_INLINE_FUNC void wait(Coop coop, uint64_t least, int bits,
+                                      flagcxDeviceMemoryOrder_t order) const {
+    if (!validWait(bits, order))
+      return flagcxRejectDeviceOperation();
+    coop.sync();
+    if (coop.threadRank() == 0)
+      spin(least);
+    coop.sync();
+    if (order != flagcxDeviceMemoryOrderRelaxed)
+      flagcxXshmemDevice::threadFence();
+  }
+};
+
+// Both LM and AS1 descriptors project the same receiver-local Signal state.
+// Counters share the ticket algorithm but have no consumption cursor.
+struct XshmemSignal {
+  XshmemTicket ticket;
+  FLAGCX_DEVICE_GLOBAL_PTR uint64_t *shadow;
+
+  template <class Ptr>
+  static FLAGCX_DEVICE_INLINE_FUNC XshmemSignal at(Ptr dc, int context,
+                                                   unsigned id) {
+    auto ticket = XshmemTicket::at(dc, context, id);
+    if (!ticket.base || !dc->shadowBuffer)
+      return {ticket, nullptr};
+    return {ticket, dc->shadowBuffer +
+                        flagcxCompletion::offset(context, dc->signalCount, id)};
+  }
+
+  using Progress = flagcxCompletion::SignalShadow<uint64_t, XshmemGMWord *>;
+  FLAGCX_DEVICE_INLINE_FUNC Progress progress() const { return {shadow}; }
+
+  template <class Coop>
+  FLAGCX_DEVICE_INLINE_FUNC void meet(Coop coop, int bits,
+                                      flagcxDeviceMemoryOrder_t order) const {
+    if (!shadow || !ticket.validWait(bits, order))
+      return flagcxRejectDeviceOperation();
+    flagcxCompletion::meet(coop, progress(),
+                           [&](uint64_t target) { ticket.spin(target); });
+    if (order != flagcxDeviceMemoryOrderRelaxed)
+      flagcxXshmemDevice::threadFence();
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void reset() const {
+    if (!shadow)
+      return flagcxRejectDeviceOperation();
+    ticket.resetValue();
+    progress().storeShadow(0);
+    flagcxXshmemDevice::threadFence();
+  }
+};
 
 struct XshmemBackend {};
 
@@ -404,13 +545,13 @@ struct CommTraits<XshmemBackend> {
   struct DescriptorSmem {};
 
   // ---- Barrier alias ----
+  using BarrierNotification = flagcxCompletion::PushSingleWriter;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<XshmemBackend, Tag, Coop>;
 
   // ---- Net ----
   struct Net {
-    using Completion = PutCompletion<CompletionMechanism::SingleWriter,
-                                     CompletionMechanism::SingleWriter>;
+    using Completion = XshmemCompletion;
     friend struct flagcxPutActions;
     Comm _dc;
     int _contextId;
@@ -458,7 +599,8 @@ struct CommTraits<XshmemBackend> {
     // write target, which is exactly the per-source slot this PE owns there.
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getSignalPtr(flagcxDevSignal_t signalId) const {
-      return &_dc.signalBuffer[this->signalBase(signalId) + _dc.rank];
+      auto slot = this->signalTicket(signalId);
+      return slot.base ? slot.base + slot.rank : nullptr;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
@@ -468,18 +610,14 @@ struct CommTraits<XshmemBackend> {
 
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getCounterPtr(flagcxDevCounter_t counterId) const {
-      return &_dc.counterBuffer[this->counterBase(counterId) + _dc.rank];
+      auto slot = this->counterTicket(counterId);
+      return slot.base ? slot.base + slot.rank : nullptr;
     }
 
     // ---- Helper: resolve PE from team + peer index ----
     static FLAGCX_DEVICE_INLINE_FUNC int resolvePE(const Comm &dc, Team team,
                                                    int peer) {
-      if (!flagcxValidTeamPeer(team, peer))
-        return -1;
-      if (dc.intraPeMap != nullptr && team.nRanks == dc.intraSize &&
-          team.rank == dc.intraRank && team.stride == 1)
-        return dc.intraPeMap[peer];
-      return flagcxResolvePeer(team, peer, dc.rank, dc.nRanks);
+      return XshmemTicket::resolve(&dc, team, peer);
     }
 
     // ---- One-sided: put ----
@@ -543,13 +681,8 @@ struct CommTraits<XshmemBackend> {
           return;
         }
         if (aligned) {
-          FLAGCX_DEVICE_GLOBAL_PTR uint32_t *rw =
-              (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)remote;
-          FLAGCX_DEVICE_GLOBAL_PTR uint32_t *lw =
-              (FLAGCX_DEVICE_GLOBAL_PTR uint32_t *)local;
-          for (size_t i = (size_t)coop.threadRank(); i < bytes / 4;
-               i += (size_t)coop.size())
-            rw[i] = lw[i];
+          Intrin::coopCopyBytes(remote, local, bytes, coop.threadRank(),
+                                coop.size());
         } else {
           Intrin::coopCopyUnaligned(remote, local, bytes, coop.threadRank(),
                                     coop.size());
@@ -641,12 +774,7 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignal(Coop coop, flagcxDevNetSignal_t signalId, uint64_t least,
                int bits, flagcxDeviceMemoryOrder_t order) const {
-      (void)bits;
-      (void)order;
-      coop.sync();
-      if (coop.threadRank() == 0)
-        this->spinSignal(signalId, least);
-      coop.sync();
+      this->signalTicket(signalId).wait(coop, least, bits, order);
     }
 
     // ---- Wait: waitSignalMeetShadow ----
@@ -654,13 +782,7 @@ struct CommTraits<XshmemBackend> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      (void)bits;
-      (void)order;
-      coop.sync();
-      if (coop.threadRank() == 0)
-        this->spinSignal(signalId,
-                         *(XshmemGMWord *)this->getSignalShadowPtr(signalId));
-      coop.sync();
+      this->signalState(signalId).meet(coop, bits, order);
     }
 
     // ---- Wait: waitSignalFollowShadow ----
@@ -669,45 +791,42 @@ struct CommTraits<XshmemBackend> {
     waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
                            Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      (void)bits;
-      (void)order;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        uint64_t shadow = *(XshmemGMWord *)this->getSignalShadowPtr(signalId);
-        uint64_t current =
-            this->spinSignal(signalId, shadow + (uint64_t)leastDelta);
-        if (before)
-          *before = (Uint)shadow;
-        if (delta)
-          *delta = (Uint)(current - shadow);
-      }
-      coop.sync();
+      auto state = this->signalState(signalId);
+      if (!state.shadow || !state.ticket.validWait(bits, order))
+        return flagcxRejectDeviceOperation();
+      flagcxCompletion::follow<uint64_t>(*this, coop, signalId,
+                                         state.progress(), leastDelta, before,
+                                         delta, bits, order);
     }
 
     // ---- Shadow access ----
     FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
-      return &_dc.shadowBuffer[this->shadowIndex(signalId)];
+      return this->signalState(signalId).shadow;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      XshmemGMWord *shadow = (XshmemGMWord *)this->getSignalShadowPtr(signalId);
-      *shadow = *shadow + delta;
+      auto state = this->signalState(signalId);
+      if (!state.shadow)
+        return flagcxRejectDeviceOperation();
+      state.progress().increase(delta);
     }
 
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t readSignal(
-        flagcxDevSignal_t signalId, int, flagcxDeviceMemoryOrder_t) const {
-      return this->sumSignal(signalId);
+    FLAGCX_DEVICE_INLINE_FUNC uint64_t
+    readSignal(flagcxDevSignal_t signalId, int,
+               flagcxDeviceMemoryOrder_t order) const {
+      // FollowShadow can observe more tickets than the preceding wait.
+      // Acquire the payloads covered by this sample before publishing it.
+      const uint64_t observed = this->signalTicket(signalId).value();
+      if (order != flagcxDeviceMemoryOrderRelaxed)
+        flagcxXshmemDevice::threadFence();
+      return observed;
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetSignal(flagcxDevSignal_t signalId) const {
-      *(XshmemGMWord *)this->getSignalResetBaselinePtr(signalId) =
-          this->sumSignalRemote(signalId);
-      *(XshmemGMWord *)this->getSignalLocalPtr(signalId) = (uint64_t)0;
-      *(XshmemGMWord *)this->getSignalShadowPtr(signalId) = (uint64_t)0;
-      flagcxXshmemDevice::threadFence();
+      this->signalState(signalId).reset();
     }
 
     // ---- Local signal write ----
@@ -715,34 +834,28 @@ struct CommTraits<XshmemBackend> {
     // their senders, so an absolute value can only be published locally.
     FLAGCX_DEVICE_INLINE_FUNC void setSignal(flagcxDevSignal_t signalId,
                                              uint64_t value) const {
-      *(XshmemGMWord *)this->getSignalLocalPtr(signalId) = value;
+      auto slot = this->signalTicket(signalId);
+      if (!slot.base)
+        return flagcxRejectDeviceOperation();
+      *slot.local() = value;
     }
 
     // ---- Counter interfaces ----
     template <typename Coop>
     FLAGCX_DEVICE_INLINE_FUNC void
-    waitCounter(Coop coop, flagcxDevCounter_t counterId, uint64_t least, int,
-                flagcxDeviceMemoryOrder_t order) const {
-      (void)order;
-      coop.sync();
-      if (coop.threadRank() == 0) {
-        int iter = 0;
-        while (this->sumCounter(counterId) < least)
-          Intrin::spinBackoff(iter++);
-      }
-      coop.sync();
+    waitCounter(Coop coop, flagcxDevCounter_t counterId, uint64_t least,
+                int bits, flagcxDeviceMemoryOrder_t order) const {
+      this->counterTicket(counterId).wait(coop, least, bits, order);
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t readCounter(
         flagcxDevCounter_t counterId, int, flagcxDeviceMemoryOrder_t) const {
-      return this->sumCounter(counterId);
+      return this->counterTicket(counterId).value();
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     resetCounter(flagcxDevCounter_t counterId) const {
-      *(XshmemGMWord *)this->getCounterResetBaselinePtr(counterId) =
-          this->sumCounterRemote(counterId);
-      *(XshmemGMWord *)this->getCounterLocalPtr(counterId) = (uint64_t)0;
+      this->counterTicket(counterId).resetValue();
       flagcxXshmemDevice::threadFence();
     }
 
@@ -835,131 +948,14 @@ struct CommTraits<XshmemBackend> {
       return false;
     }
 
-    // Base word index of the fan-out block owned by one (context, signal).
-    // Layout is described in xshmem_state_layout.h.
-    FLAGCX_DEVICE_INLINE_FUNC int signalBase(flagcxDevSignal_t signalId) const {
-      return (_contextId * _dc.signalCount + (int)signalId) *
-             FLAGCX_XSHMEM_SIGNAL_SLOTS(_dc.nRanks);
+    FLAGCX_DEVICE_INLINE_FUNC XshmemSignal signalState(unsigned id) const {
+      return XshmemSignal::at(&_dc, _contextId, id);
     }
-
-    FLAGCX_DEVICE_INLINE_FUNC int
-    counterBase(flagcxDevCounter_t counterId) const {
-      return (_contextId * _dc.counterCount + (int)counterId) *
-             FLAGCX_XSHMEM_SIGNAL_SLOTS(_dc.nRanks);
+    FLAGCX_DEVICE_INLINE_FUNC XshmemTicket signalTicket(unsigned id) const {
+      return XshmemTicket::at(&_dc, _contextId, id);
     }
-
-    // The shadow buffer is local and holds one aggregate per (context, signal),
-    // so it keeps the original flat indexing.
-    FLAGCX_DEVICE_INLINE_FUNC int
-    shadowIndex(flagcxDevSignal_t signalId) const {
-      return _contextId * _dc.signalCount + (int)signalId;
-    }
-
-    // Ticket this PE has already sent to `dst` for one signal/counter. Written
-    // only by this PE, so the plain read-add-write below has a single writer.
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getSignalSentPtr(flagcxDevSignal_t signalId, int dst) const {
-      return &_dc.signalBuffer[this->signalBase(signalId) + _dc.nRanks + dst];
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getCounterSentPtr(flagcxDevCounter_t counterId, int dst) const {
-      return &_dc.counterBuffer[this->counterBase(counterId) + _dc.nRanks +
-                                dst];
-    }
-
-    // Slot for increments published by this PE to itself. Kept apart from the
-    // per-source receive slots so a self-directed remote action (peer == rank,
-    // which happens in AlltoAll) cannot clobber a local action's count.
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getSignalLocalPtr(flagcxDevSignal_t signalId) const {
-      return &_dc.signalBuffer[this->signalBase(signalId) + 2 * _dc.nRanks];
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getCounterLocalPtr(flagcxDevCounter_t counterId) const {
-      return &_dc.counterBuffer[this->counterBase(counterId) + 2 * _dc.nRanks];
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getSignalResetBaselinePtr(flagcxDevSignal_t signalId) const {
-      return &_dc.signalBuffer[this->signalBase(signalId) +
-                               FLAGCX_XSHMEM_RESET_BASELINE_INDEX(_dc.nRanks)];
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC FLAGCX_DEVICE_GLOBAL_PTR uint64_t *
-    getCounterResetBaselinePtr(flagcxDevCounter_t counterId) const {
-      return &_dc.counterBuffer[this->counterBase(counterId) +
-                                FLAGCX_XSHMEM_RESET_BASELINE_INDEX(_dc.nRanks)];
-    }
-
-    // Remote aggregate: every source's monotonic ticket. This is the portion
-    // that a receiver-side reset cannot clear at its source.
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t
-    sumSignalRemote(flagcxDevSignal_t signalId) const {
-      int base = this->signalBase(signalId);
-      uint64_t total = 0;
-      for (int src = 0; src < _dc.nRanks; ++src)
-        total += *(XshmemGMWord *)&_dc.signalBuffer[base + src];
-      return total;
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t
-    sumCounterRemote(flagcxDevCounter_t counterId) const {
-      int base = this->counterBase(counterId);
-      uint64_t total = 0;
-      for (int src = 0; src < _dc.nRanks; ++src)
-        total += *(XshmemGMWord *)&_dc.counterBuffer[base + src];
-      return total;
-    }
-
-    // Logical values include actions since the most recent local reset.
-    // Sender-side ticket state is excluded from reset and remains monotonic.
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t
-    sumSignal(flagcxDevSignal_t signalId) const {
-      return this->sumSignalRemote(signalId) -
-             *(XshmemGMWord *)this->getSignalResetBaselinePtr(signalId) +
-             *(XshmemGMWord *)this->getSignalLocalPtr(signalId);
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t
-    sumCounter(flagcxDevCounter_t counterId) const {
-      return this->sumCounterRemote(counterId) -
-             *(XshmemGMWord *)this->getCounterResetBaselinePtr(counterId) +
-             *(XshmemGMWord *)this->getCounterLocalPtr(counterId);
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC uint64_t spinSignal(flagcxDevSignal_t signalId,
-                                                  uint64_t least) const {
-      int iter = 0;
-      uint64_t current = this->sumSignal(signalId);
-      while (current < least) {
-        Intrin::spinBackoff(iter++);
-        current = this->sumSignal(signalId);
-      }
-      return current;
-    }
-
-    // Publish an increment of `delta` to `pe`. SET is the only signal op P800
-    // implements, so send the running total this PE owes that destination.
-    FLAGCX_DEVICE_INLINE_FUNC void
-    sendSignalTicket(int pe, flagcxDevSignal_t signalId, uint64_t delta) const {
-      XshmemGMWord *sent = (XshmemGMWord *)this->getSignalSentPtr(signalId, pe);
-      uint64_t ticket = *sent + delta;
-      *sent = ticket;
-      flagcxXshmemDevice::signalOp(this->getSignalPtr(signalId), ticket,
-                                   XSHMEM_SIGNAL_SET, pe);
-    }
-
-    FLAGCX_DEVICE_INLINE_FUNC void
-    sendCounterTicket(int pe, flagcxDevCounter_t counterId,
-                      uint64_t delta) const {
-      XshmemGMWord *sent =
-          (XshmemGMWord *)this->getCounterSentPtr(counterId, pe);
-      uint64_t ticket = *sent + delta;
-      *sent = ticket;
-      flagcxXshmemDevice::signalOp(this->getCounterPtr(counterId), ticket,
-                                   XSHMEM_SIGNAL_SET, pe);
+    FLAGCX_DEVICE_INLINE_FUNC XshmemTicket counterTicket(unsigned id) const {
+      return XshmemTicket::at(&_dc, _contextId, id, true);
     }
 
     // ---- Cooperative data put (all cores issue one non-blocking call) ----
@@ -989,15 +985,15 @@ struct CommTraits<XshmemBackend> {
     // PE's private slot inside the peer (see xshmem_state_layout.h).
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_SignalInc action) const {
-      this->sendSignalTicket(pe, action.signal, (uint64_t)1);
+      this->signalTicket(action.signal).publish(pe, (uint64_t)1);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_SignalAdd action) const {
-      this->sendSignalTicket(pe, action.signal, action.value);
+      this->signalTicket(action.signal).publish(pe, action.value);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     publishSignal(int pe, flagcxDevNet_CounterInc action) const {
-      this->sendCounterTicket(pe, action.counter, (uint64_t)1);
+      this->counterTicket(action.counter).publish(pe, (uint64_t)1);
     }
     template <typename Action>
     FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, Action) const {}
@@ -1006,148 +1002,116 @@ struct CommTraits<XshmemBackend> {
     // They land in a slot no remote PE writes, so this PE is the sole writer.
     FLAGCX_DEVICE_INLINE_FUNC void
     localActionImpl(flagcxDevNet_SignalInc action) const {
-      this->bumpLocal(this->getSignalLocalPtr(action.signal), (uint64_t)1);
+      this->bumpLocal(this->signalTicket(action.signal).local(), (uint64_t)1);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
     localActionImpl(flagcxDevNet_SignalAdd action) const {
-      this->bumpLocal(this->getSignalLocalPtr(action.signal), action.value);
+      this->bumpLocal(this->signalTicket(action.signal).local(), action.value);
     }
     FLAGCX_DEVICE_INLINE_FUNC void completeCounter(flagcxDevCounter_t id,
                                                    uint64_t delta) const {
-      this->bumpLocal(this->getCounterLocalPtr(id), delta);
+      this->bumpLocal(this->counterTicket(id).local(), delta);
     }
     template <typename Action>
     FLAGCX_DEVICE_INLINE_FUNC void localActionImpl(Action) const {}
 
-    static FLAGCX_DEVICE_INLINE_FUNC void
-    bumpLocal(FLAGCX_DEVICE_GLOBAL_PTR uint64_t *slot, uint64_t delta) {
+    static FLAGCX_DEVICE_INLINE_FUNC void bumpLocal(XshmemGMWord *slot,
+                                                    uint64_t delta) {
       XshmemGMWord *w = (XshmemGMWord *)slot;
       *w = *w + delta;
     }
   };
 };
 
-// XSHMEM's installed device API only implements a barrier over
-// XSHMEM_TEAM_WORLD (non_abi/device/coll/barrier.h asserts on any other team),
-// so a team-scoped barrier is built here. Every local cluster arrives first,
-// then cluster 0 publishes this PE's arrival ticket into the slot it owns
-// inside each team member — the same single-writer + SET scheme xshmem's own
-// barrier uses, because P800 has no remote atomic to accumulate with.
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC void
-xshmemGridArrive(Coop &coop, volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *state,
-                 int worldBase, int teamSize, int teamStride, int teamRank,
-                 FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap) {
-  int nclusters = FLAGCX_GRID_DIM_X;
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *localArrive = state;
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *arriveRelease =
-      state + FLAGCX_DEVICE_CTA_COUNT;
-  // This PE's own slot; its symmetric offset selects the same slot in the peer.
-  FLAGCX_DEVICE_GLOBAL_PTR uint64_t *myArriveSlot =
-      (FLAGCX_DEVICE_GLOBAL_PTR uint64_t *)(state +
-                                            2 * FLAGCX_DEVICE_CTA_COUNT +
-                                            teamRank);
-
-  // Complete operations issued by this cluster before publishing arrival.
-  for (int member = 0; member < teamSize; ++member) {
-    int pe = teamPeMap ? teamPeMap[member] : worldBase + member * teamStride;
-    flagcxXshmemDevice::quietForCoop(coop, pe);
-  }
-  coop.sync();
-  if (coop.threadRank() == 0)
-    localArrive[FLAGCX_BLOCK_IDX_X]++;
-  flagcxXshmemDevice::threadFence();
-  coop.sync();
-
-  uint64_t expected = localArrive[FLAGCX_BLOCK_IDX_X];
-  if (FLAGCX_BLOCK_IDX_X == 0) {
-    for (int i = coop.threadRank(); i < nclusters; i += coop.size()) {
-      while (localArrive[i] < expected) {
-      }
-    }
-    coop.sync();
-    if (coop.threadRank() == 0) {
-      for (int member = 0; member < teamSize; ++member) {
-        int pe =
-            teamPeMap ? teamPeMap[member] : worldBase + member * teamStride;
-        flagcxXshmemDevice::signalOp(myArriveSlot, expected, XSHMEM_SIGNAL_SET,
-                                     pe);
-      }
-    }
-    coop.sync();
-    for (int i = coop.threadRank(); i < nclusters; i += coop.size())
-      arriveRelease[i] = expected;
-    flagcxXshmemDevice::threadFence();
-  } else if (coop.threadRank() == 0) {
-    while (arriveRelease[FLAGCX_BLOCK_IDX_X] < expected) {
-    }
-  }
-  coop.sync();
-}
-
-template <typename Coop>
-FLAGCX_DEVICE_INLINE_FUNC void
-xshmemGridWait(Coop &coop, volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *state,
-               int teamSize) {
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *localArrive = state;
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *arriveSlots =
-      state + 2 * FLAGCX_DEVICE_CTA_COUNT;
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *waitRelease =
-      state + 2 * FLAGCX_DEVICE_CTA_COUNT + FLAGCX_XSHMEM_MAX_PES;
-  uint64_t expected = localArrive[FLAGCX_BLOCK_IDX_X];
-
-  if (FLAGCX_BLOCK_IDX_X == 0) {
-    // Each member owns one slot, so the barrier completes when every slot has
-    // caught up to this generation instead of when one counter reaches N.
-    for (int member = coop.threadRank(); member < teamSize;
-         member += coop.size()) {
-      while (arriveSlots[member] < expected) {
-      }
-    }
-    coop.sync();
-    if (coop.threadRank() == 0)
-      flagcxXshmemDevice::threadFence();
-    coop.sync();
-    for (int i = coop.threadRank(); i < FLAGCX_GRID_DIM_X; i += coop.size())
-      waitRelease[i] = expected;
-    flagcxXshmemDevice::threadFence();
-  } else if (coop.threadRank() == 0) {
-    while (waitRelease[FLAGCX_BLOCK_IDX_X] < expected) {
-    }
-  }
-  coop.sync();
-}
-
+// One cooperative group owns each channel. Its symmetric state outlives
+// split IR calls, which reconstruct the session between arrive and wait.
 template <typename Coop>
 struct XshmemBarrierBase {
   Coop coop;
-  volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *state;
-  int worldBase;
-  int teamSize;
-  int teamStride;
-  int teamRank;
+  XshmemGMWord *state;
+  int memberBase, teamSize, teamStride, myPE;
   FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap;
 
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase()
-      : coop(), state(nullptr), worldBase(0), teamSize(0), teamStride(1),
-        teamRank(0), teamPeMap(nullptr) {}
-  FLAGCX_DEVICE_INLINE_FUNC
-  XshmemBarrierBase(Coop c, FLAGCX_DEVICE_GLOBAL_PTR uint64_t *s, int base,
-                    int size, int stride, int rank,
-                    FLAGCX_DEVICE_GLOBAL_PTR const int *peMap = nullptr)
-      : coop(c), state((volatile FLAGCX_DEVICE_GLOBAL_PTR uint64_t *)s),
-        worldBase(base), teamSize(size), teamStride(stride), teamRank(rank),
-        teamPeMap(peMap) {}
+      : coop(), state(nullptr), memberBase(0), teamSize(0), teamStride(1),
+        myPE(0), teamPeMap(nullptr) {}
+  using Team = CommTraits<XshmemBackend>::Team;
+  // INTRA team arithmetic is node-local. Translate through the PE map
+  // only after validating the selected subteam in that coordinate space.
+  template <class CommPtr>
+  FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
+                                              uint32_t index, Team team)
+      : coop(c), state(nullptr), memberBase(0), teamSize(team.nRanks),
+        teamStride(team.stride), myPE(0), teamPeMap(nullptr) {
+    if (!dc || !dc->gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
+        dc->nRanks <= 0 || dc->nRanks > FLAGCX_XSHMEM_MAX_PES || dc->rank < 0 ||
+        dc->rank >= dc->nRanks || kind < 0 || kind >= 3)
+      return;
+    const int limit = kind == 0 ? dc->intraSize : dc->nRanks;
+    const int self = kind == 0 ? dc->intraRank : dc->rank;
+    if (limit <= 0 || limit > dc->nRanks || teamSize <= 0 || teamSize > limit)
+      return;
+    if (kind == 1 && (dc->intraSize <= 0 || dc->nRanks % dc->intraSize ||
+                      (teamSize > 1 && teamStride % dc->intraSize)))
+      return;
+    memberBase = flagcxResolvePeer(team, 0, self, limit);
+    if (memberBase < 0 ||
+        flagcxResolvePeer(team, teamSize - 1, self, limit) < 0)
+      return;
+    if (kind == 0) {
+      teamPeMap = dc->intraPeMap;
+      if (!teamPeMap || pe(team.rank) != dc->rank)
+        return;
+      for (int m = 0; m < teamSize; ++m) {
+        const int target = pe(m);
+        if (target < 0 || target >= dc->nRanks)
+          return;
+      }
+    }
+    myPE = dc->rank;
+    state = dc->gridSyncState + kind * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE +
+            index * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC int pe(int member) const {
+    const int pos = memberBase + member * teamStride;
+    return teamPeMap ? teamPeMap[pos] : pos;
+  }
 
   FLAGCX_DEVICE_INLINE_FUNC void arrive(flagcxDeviceMemoryOrder_t) {
-    if (state && teamSize > 0)
-      xshmemGridArrive(coop, state, worldBase, teamSize, teamStride, teamRank,
-                       teamPeMap);
+    if (!state)
+      return flagcxRejectDeviceOperation();
+    for (int member = 0; member < teamSize; ++member)
+      flagcxXshmemDevice::quietForCoop(coop, pe(member));
+    flagcxXshmemDevice::threadFence();
+    coop.sync();
+    if (coop.threadRank() == 0) {
+      using Arrival = flagcxCompletion::NotificationOps<
+          CommTraits<XshmemBackend>::BarrierNotification, XshmemTransport>;
+      auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+      for (int member = 0; member < teamSize; ++member) {
+        const int dst = pe(member);
+        Arrival::publish(state + dst, slot, 1, dst);
+      }
+      flagcxXshmemDevice::threadFence();
+    }
+    coop.sync();
   }
+
   FLAGCX_DEVICE_INLINE_FUNC void wait(flagcxDeviceMemoryOrder_t) {
-    if (state && teamSize > 0)
-      xshmemGridWait(coop, state, teamSize);
+    if (!state || !state[myPE])
+      return flagcxRejectDeviceOperation();
+    for (int member = coop.threadRank(); member < teamSize;
+         member += coop.size()) {
+      const int src = pe(member);
+      XshmemTickets::consume(state + FLAGCX_XSHMEM_BARRIER_ARRIVED + src,
+                             state + FLAGCX_XSHMEM_BARRIER_CONSUMED + src);
+    }
+    coop.sync();
+    flagcxXshmemDevice::threadFence();
+    coop.sync();
   }
+
   FLAGCX_DEVICE_INLINE_FUNC void sync(flagcxDeviceMemoryOrder_t order) {
     arrive(order);
     wait(order);
@@ -1172,10 +1136,9 @@ struct Barrier<XshmemBackend, flagcxTeamTagIntra, Coop>
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier() : Base() {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, const Comm &dc, Team team,
-                                    uint32_t, bool = false,
+                                    uint32_t index, bool = false,
                                     const Multimem & = {})
-      : Base(coop, dc.gridSyncState, 0, team.nRanks, 1, team.rank,
-             dc.intraPeMap) {}
+      : Base(coop, &dc, 0, index, team) {}
 };
 
 template <typename Coop>
@@ -1188,13 +1151,8 @@ struct Barrier<XshmemBackend, flagcxTeamTagInter, Coop>
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier() : Base() {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, const Net &, const Comm &dc,
-                                    Team team, uint32_t, int = 0)
-      : Base(coop,
-             dc.gridSyncState
-                 ? dc.gridSyncState + FLAGCX_XSHMEM_BARRIER_STATE_STRIDE
-                 : nullptr,
-             dc.rank - team.rank * team.stride, team.nRanks, team.stride,
-             team.rank) {}
+                                    Team team, uint32_t index, int = 0)
+      : Base(coop, &dc, 1, index, team) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
@@ -1213,25 +1171,16 @@ struct Barrier<XshmemBackend, flagcxTeamTagWorld, Coop>
 
   FLAGCX_DEVICE_INLINE_FUNC Barrier() : Base() {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagWorld, const Net &,
-                                    const Comm &dc, uint32_t, bool, int)
-      : Base(coop,
-             dc.gridSyncState
-                 ? dc.gridSyncState + 2 * FLAGCX_XSHMEM_BARRIER_STATE_STRIDE
-                 : nullptr,
-             0, dc.nRanks, 1, dc.rank) {}
+                                    const Comm &dc, uint32_t index, bool, int)
+      : Base(coop, &dc, 2, index, {dc.nRanks, dc.rank, 1}) {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagIntra, const Net &,
-                                    const Comm &dc, uint32_t, bool, int)
-      : Base(coop, dc.gridSyncState, 0, dc.intraSize, 1, dc.intraRank,
-             dc.intraPeMap) {}
+                                    const Comm &dc, uint32_t index, bool, int)
+      : Base(coop, &dc, 0, index, {dc.intraSize, dc.intraRank, 1}) {}
   FLAGCX_DEVICE_INLINE_FUNC Barrier(Coop coop, flagcxTeamTagInter, const Net &,
-                                    const Comm &dc, uint32_t, bool, int)
-      : Base(coop,
-             dc.gridSyncState
-                 ? dc.gridSyncState + FLAGCX_XSHMEM_BARRIER_STATE_STRIDE
-                 : nullptr,
-             dc.intraRank, dc.intraSize > 0 ? dc.nRanks / dc.intraSize : 1,
-             dc.intraSize > 0 ? dc.intraSize : 1,
-             dc.intraSize > 0 ? (dc.rank - dc.intraRank) / dc.intraSize : 0) {}
+                                    const Comm &dc, uint32_t index, bool, int)
+      : Base(coop, &dc, 1, index,
+             {dc.intraSize > 0 ? dc.nRanks / dc.intraSize : 0,
+              dc.intraSize > 0 ? dc.rank / dc.intraSize : 0, dc.intraSize}) {}
 
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,

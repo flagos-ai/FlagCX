@@ -1,4 +1,4 @@
-// Compare the expanded and looped S20 kernels at HIP wave width. The
+// Compare the expanded and looped S20 and S25 kernels at HIP wave width. The
 // concurrent rank model exercises delivery, but only runs thread zero.
 #include "device_api/flagcx_device_enums.h"
 #include "device_signal_test_layout.h"
@@ -21,7 +21,19 @@ int flagcxDevCommGetSize(const void *) { return 8; }
 int flagcxDevCommGetIntraRank(const void *) { return rank % 2; }
 int flagcxDevCommGetIntraSize(const void *) { return 2; }
 
-enum Op { Delay, Sync, Reset, Read, Barrier, Inc, Add, Wait };
+enum Op {
+  Delay,
+  Sync,
+  Reset,
+  Read,
+  Barrier,
+  Inc,
+  Add,
+  Wait,
+  IncreaseShadow,
+  WaitShadow,
+  Flush
+};
 static std::vector<uint64_t> trace;
 template <class... Args>
 void record(Op op, Args... args) {
@@ -31,10 +43,11 @@ void flagcxTestSignalDelay(int r, int block, unsigned skew) {
   record(Delay, r, block, skew);
 }
 void flagcxCoopSyncS(int coop) { record(Sync, coop); }
-static uint64_t received;
+static uint64_t received, shadow;
 void flagcxDevResetSignal(const void *, int ctx, unsigned id) {
   record(Reset, ctx, id);
   received = 0;
+  shadow = 0;
 }
 uint64_t flagcxDevReadSignal(const void *, unsigned id, int bits, int ctx,
                              int order) {
@@ -58,16 +71,39 @@ void flagcxDevWaitSignal(const void *, unsigned id, uint64_t target, int bits,
   record(Wait, id, target, bits, ctx, coop, order);
   received = target;
 }
+void flagcxDevIncreaseSignalShadow(const void *, int ctx, unsigned id,
+                                   uint64_t delta) {
+  record(IncreaseShadow, ctx, id, delta);
+  shadow += delta;
+}
+void flagcxDevWaitSignalMeetShadow(const void *, int ctx, unsigned id, int bits,
+                                   int coop, int order) {
+  record(WaitShadow, ctx, id, bits, coop, order);
+  received = shadow;
+}
+void flagcxDevFlush(const void *, int ctx, int coop, int order) {
+  record(Flush, ctx, coop, order);
+}
 
 #include "standalone_kernels.inc"
 
 int main() {
   flagcxDevComm comm;
-  for (bool inter : {false, true}) {
-    auto expanded = inter ? nvidia::kernelDevSignalStandaloneInterWorldS
-                          : nvidia::kernelDevSignalStandaloneIntraWorldS;
-    auto looped = inter ? du::kernelDevSignalStandaloneInterWorldS
-                        : du::kernelDevSignalStandaloneIntraWorldS;
+  using Kernel = void (*)(const void *, int *, unsigned);
+  const struct {
+    const char *name;
+    Kernel expanded, looped;
+  } cases[] = {
+      {"S20 INTRA", nvidia::kernelDevSignalStandaloneIntraWorldS,
+       du::kernelDevSignalStandaloneIntraWorldS},
+      {"S20 INTER", nvidia::kernelDevSignalStandaloneInterWorldS,
+       du::kernelDevSignalStandaloneInterWorldS},
+      {"S25 INTRA", nvidia::kernelDevSignalShadowFlushIntraWorldS,
+       du::kernelDevSignalShadowFlushIntraWorldS},
+      {"S25 INTER", nvidia::kernelDevSignalShadowFlushInterWorldS,
+       du::kernelDevSignalShadowFlushInterWorldS},
+  };
+  for (const auto &test : cases) {
     for (contexts = 1; contexts <= 4; ++contexts)
       for (rank = 0; rank < flagcxDevCommGetSize(&comm); ++rank)
         for (cta = 0; cta < kFlagcxTestUnifiedCtas; ++cta)
@@ -75,15 +111,14 @@ int main() {
             int baseline[kFlagcxTestUnifiedCtas] = {};
             int result[kFlagcxTestUnifiedCtas] = {};
             trace.clear();
-            expanded(&comm, baseline, 100);
+            test.expanded(&comm, baseline, 100);
             const auto expected = trace;
             trace.clear();
-            looped(&comm, result, 100);
+            test.looped(&comm, result, 100);
             if (trace != expected) {
-              std::fprintf(
-                  stderr,
-                  "S20 %s mismatch: contexts=%d rank=%d CTA=%d lane=%d\n",
-                  inter ? "INTER" : "INTRA", contexts, rank, cta, lane);
+              std::fprintf(stderr,
+                           "%s mismatch: contexts=%d rank=%d CTA=%d lane=%d\n",
+                           test.name, contexts, rank, cta, lane);
               return 1;
             }
             for (int i = 0; i < kFlagcxTestUnifiedCtas; ++i) {
@@ -92,6 +127,6 @@ int main() {
             }
           }
   }
-  std::puts(
-      "HIP S20 matches expanded kernels (both teams, all slots and lanes)");
+  std::puts("HIP S20 and S25 match expanded kernels (INTRA/INTER, all slots "
+            "and lanes)");
 }

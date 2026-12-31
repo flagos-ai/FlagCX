@@ -12,6 +12,11 @@ import unittest
 import yaml
 from unittest.mock import patch
 
+if __package__:
+    from .test_iluvatar_runner_ci import timeout_wrapper_unsupported
+else:
+    from test_iluvatar_runner_ci import timeout_wrapper_unsupported
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HANDLER = REPO_ROOT / ".github/scripts/ci/run_kunlunxin_workload.sh"
 
@@ -28,7 +33,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
         self.assertIn("ignore_test:", config)
         self.assertTrue(load_kunlunxin_ignore_config()["phases"])
 
-    def test_unified_ir_ignore_test_only_matches_s16(self):
+    def test_unified_ir_includes_s16(self):
         config = load_kunlunxin_ignore_config()
         env = {
             **os.environ,
@@ -43,7 +48,7 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
             [sys.executable, str(helper), "case", "device_api_unified_ir", "S17"],
             env=env, check=True, capture_output=True, text=True,
         )
-        self.assertIn("timed out twice", s16.stdout)
+        self.assertEqual(s16.stdout, "\n")
         self.assertEqual(s17.stdout, "\n")
         self.assertFalse(any(
             entry.get("suite") == "device_api_unified_ir"
@@ -189,7 +194,8 @@ class KunlunXinUnitDispatchTest(unittest.TestCase):
                         self.assertEqual(args[args.index('-np') + 1], '4')
                         self.assertIn('XPU_VISIBLE_DEVICES=0,1,2,3', args)
                         self.assertIn('XSHMEM_SYMMETRIC_SIZE', args)
-                        self.assertIn('FLAGCX_CI_UNIFIED_IR_SKIP_S16', args)
+                        self.assertFalse(any(arg.startswith('FLAGCX_CI_UNIFIED_IR_SKIP_S16')
+                                             for arg in args))
                         self.assertEqual(args[-8:], ['-b', '1M', '-e', '4M', '-f', '2', '-R', '1'])
                     self.assertEqual('FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1' in args,
                                      'forced fallback' in label)
@@ -500,10 +506,8 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             )
             # Deliberately provide no XTDK compiler or toolchain finder.
             # These host workloads must reach their build/test commands.
-            (scripts / "run_host_perf_suite.sh").write_text(
-                '#!/bin/bash\nprintf "perf %s\\n" "$1" >> "$CALL_LOG"\n'
-            )
-            (scripts / "run_host_perf_suite.sh").chmod(0o755)
+            for name in ("run_perf_modes.sh", "perf_plan.py", "perf_execution.py", "timeout_helper.py"):
+                shutil.copyfile(REPO_ROOT / ".github/scripts/ci" / name, scripts / name)
             (scripts / "run_mpi_with_timeout.sh").write_text(
                 '#!/bin/bash\nprintf "mpi %s\\n" "$*" >> "$CALL_LOG"\n'
             )
@@ -528,6 +532,8 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             (binaries / "python3").write_text(
                 '#!/bin/bash\n'
                 f'if [[ "${{1:-}}" == */ignore_test.py ]]; then exec "{sys.executable}" "$@"; fi\n'
+                f'if [[ "$1" == -c || "$2" == */perf_plan.py || "$2" == */timeout_helper.py ]]; then exec "{sys.executable}" "$@"; fi\n'
+                'if [[ "$2" == */run_perf.py ]]; then echo "perf $3 $4" >> "$CALL_LOG"; exit 0; fi\n'
                 'printf "python %s\\n" "$*" >> "$CALL_LOG"\n'
                 'printf "CPATH=%s\\nLIBRARY_PATH=%s\\nHOST_CXXFLAGS=%s\\n" '
                 '"${CPATH:-}" "${LIBRARY_PATH:-}" "${HOST_CXXFLAGS:-}" '
@@ -547,7 +553,7 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 GITHUB_WORKSPACE=str(root),
-                FLAGCX_CI_SET_ENV="platform.sh",
+                FLAGCX_CI_SET_ENV="platform.sh", FLAGCX_CI_PLATFORM="kunlunxin",
                 CUDA_HOME=str(root / "cuda"),
                 PATH=f"{binaries}:{env['PATH']}",
                 CALL_LOG=str(log),
@@ -574,17 +580,24 @@ class KunlunXinWorkloadTest(unittest.TestCase):
             return result, log.read_text() if log.exists() else "", str(root)
 
     def test_host_perf_does_not_require_xtdk(self):
+        reason = timeout_wrapper_unsupported()
+        if reason:
+            self.skipTest(reason)
+
         result, calls, _ = self.run_workload("perf", sdk=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.count("make "), 2)
-        self.assertIn("perf homogeneous\n", calls)
-        self.assertNotIn("perf heterogeneous", calls)
-        self.assertIn("heterogeneous perf skipped", result.stdout)
+        builds = [line for line in calls.splitlines() if line.startswith("make ")]
+        self.assertEqual(len(builds), 2)
+        for build in builds:
+            self.assertIn("DEVICE_API_BACKEND=shmem", build.split())
+        self.assertEqual([line for line in calls.splitlines() if line.startswith("perf ")],
+                         ["perf homo default", "perf hybrid default", "perf hybrid forced-net",
+                          "perf unirunner default", "perf unirunner forced-net"])
 
     def test_perf_build_failure_is_not_hidden(self):
         result, calls, _ = self.run_workload("perf", make_status=23)
         self.assertEqual(result.returncode, 23)
-        self.assertNotIn("perf homogeneous", calls)
+        self.assertNotIn("perf homo", calls)
 
     def test_torch_build_uses_sdk_and_compatibility_runtime_without_xtdk(self):
         result, calls, root = self.run_workload("torch-api")

@@ -1655,6 +1655,12 @@ void flagcxBackend::initComm(at::Device dev) {
   }
   if (coalescingActive_ && batchKind_ == BatchKind::None) {
     batchKind_ = BatchKind::Collective;
+    // On Iluvatar CoreX 5.0.1, an AllGather followed by the barrier's
+    // single-element AllReduce in one native group can return incorrect
+    // data or hang. We cannot know the next operation when the batch opens,
+    // so submit collectives individually and keep one aggregate Work/Future.
+    // P2P batches use a separate path and still use native grouping.
+#if !defined(USE_ILUVATAR_ADAPTOR)
     int isHomo = 0;
     C10D_FLAGCX_CHECK(flagcxIsHomoComm(comm_, &isHomo), std::nullopt);
     // Heterogeneous DAG/C2C runners reject collectives inside native groups.
@@ -1664,6 +1670,7 @@ void flagcxBackend::initComm(at::Device dev) {
       nativeGroupOwner = this;
       collectiveGroupOpen_ = true;
     }
+#endif
   }
 }
 
@@ -2030,8 +2037,8 @@ flagcxBackend::makeWork(OpType type, inflightTensorIter batch) {
   auto state = batch->state;
   auto work = c10::make_intrusive<flagcxWork>(type, state, workCompletion_);
   // A default-stream host read can stall heterogeneous P2P progress.
-  // Wait for this batch's fence on consumption, never during submission.
-  if (isHeterogeneousP2PBatch())
+  // Wait for completion on consumption, while keeping submission asynchronous.
+  if (isHeterogeneousP2P(type))
     work->blockingWait_ = true;
   state->isBarrier |= type == OpType::BARRIER;
   work->isBarrierOp_ = state->isBarrier;

@@ -624,6 +624,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
   // ---- Barrier alias: delegates to standalone Barrier<Backend, Tag>
   // ----
+  using BarrierNotification = flagcxCompletion::PushAtomic;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<DefaultBackend<PlatformTag>, Tag, Coop>;
 
@@ -1659,48 +1660,51 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
     FLAGCX_DEVICE_INLINE_FUNC void
     waitSignalMeetShadow(Coop coop, flagcxDevSignal_t signalId, int bits,
                          flagcxDeviceMemoryOrder_t order) const {
-      if (!validUserSignal(signalId))
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
         return flagcxRejectDeviceOperation();
-      int idx = _contextId * signalCount + (int)signalId;
-      uint64_t shadow = ((volatile uint64_t *)shadowBuffer)[idx];
-      waitSignal(coop, signalId, shadow, bits, order);
+      // The provider owns the collective wait. Make the leader's preceding
+      // Increase visible before taking the group's target snapshot.
+      coop.sync();
+      waitSignal(coop, signalId, shadow.loadShadow(), bits, order);
     }
 
     template <typename Coop, typename Uint>
     FLAGCX_DEVICE_INLINE_FUNC void
-    waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId, Uint delta,
-                           Uint *outSignalValue, Uint *outShadowValue, int bits,
+    waitSignalFollowShadow(Coop coop, flagcxDevSignal_t signalId,
+                           Uint leastDelta, Uint *before, Uint *delta, int bits,
                            flagcxDeviceMemoryOrder_t order) const {
-      if (!validUserSignal(signalId))
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr ||
+          (sizeof(CompletionWord) == 4 &&
+           uint64_t(leastDelta) > flagcxCompletion::maxOutstanding32))
         return flagcxRejectDeviceOperation();
-      int idx = _contextId * signalCount + (int)signalId;
-      uint64_t shadow = ((volatile uint64_t *)shadowBuffer)[idx];
-      CompletionWord target =
-          CompletionStorage::advance(shadow, static_cast<uint64_t>(delta));
-      waitSignal(coop, signalId, static_cast<uint64_t>(target), bits, order);
-      shadowBuffer[idx] = static_cast<uint64_t>(target);
-      if (outSignalValue)
-        *outSignalValue = (Uint)target;
-      if (outShadowValue)
-        *outShadowValue = (Uint)target;
+      flagcxCompletion::follow<CompletionWord>(*this, coop, signalId, shadow,
+                                               leastDelta, before, delta, bits,
+                                               order);
     }
 
     // ---- Shadow manipulation ----
     FLAGCX_DEVICE_INLINE_FUNC uint64_t *
     getSignalShadowPtr(flagcxDevSignal_t signalId) const {
-      if (!validUserSignal(signalId))
+      if (!validUserSignal(signalId) || !shadowBuffer)
         return nullptr;
-      return &shadowBuffer[_contextId * signalCount + (int)signalId];
+      return shadowBuffer +
+             flagcxCompletion::offset(_contextId, signalCount, signalId);
+    }
+
+    FLAGCX_DEVICE_INLINE_FUNC flagcxCompletion::SignalShadow<CompletionWord>
+    signalShadow(flagcxDevSignal_t id) const {
+      return {getSignalShadowPtr(id)};
     }
 
     FLAGCX_DEVICE_INLINE_FUNC void
     increaseSignalShadow(flagcxDevSignal_t signalId, uint64_t delta) const {
-      if (!validUserSignal(signalId))
+      auto shadow = signalShadow(signalId);
+      if (!shadow.ptr)
         return flagcxRejectDeviceOperation();
-      int idx = _contextId * signalCount + (int)signalId;
-      CompletionWord next =
-          CompletionStorage::advance(shadowBuffer[idx], delta);
-      shadowBuffer[idx] = static_cast<uint64_t>(next);
+      shadow.storeShadow(
+          CompletionStorage::advance(shadow.loadShadow(), delta));
     }
 
     FLAGCX_DEVICE_INLINE_FUNC uint64_t
@@ -1730,7 +1734,7 @@ struct CommTraits<DefaultBackend<PlatformTag>> {
 
     FLAGCX_DEVICE_INLINE_FUNC void
     proxyResetSignal(flagcxDevSignal_t signalId) const {
-      if (!validUserSignal(signalId))
+      if (!getSignalShadowPtr(signalId))
         return flagcxRejectDeviceOperation();
       int idx = _contextId * signalCount + (int)signalId;
       Atomic::store(&_dc.getCompletionSignalBuffer()[idx], CompletionWord{0},
@@ -1853,22 +1857,43 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> {
           const Multimem & = {})
       : _coop(coop), _peerBuffers(dc.barrierPeers), _nRanks(team.nRanks),
         _myRank(team.rank), _nBarriers(dc.nBarriers), _ctaIndex(index),
-        _epochBuffer(dc.epochBuffer),
-        _epoch(Atomic::load(&dc.epochBuffer[index],
-                            flagcxDeviceMemoryOrderAcquire)),
+        _epochBuffer(dc.epochBuffer), _epoch(0),
         _netContext(DefaultNetProviderPolicy<P>::makeContext(dc, nullptr, 0)) {
-    assert(index < FLAGCX_DEVICE_CTA_COUNT);
+    if (!flagcxBarrierCheck(valid() &&
+                            (dc.intraSize <= 0 || _nRanks <= dc.intraSize))) {
+      _epochBuffer = nullptr;
+      flagcxRejectDeviceOperation();
+      return;
+    }
+    for (int peer = 0; peer < _nRanks; ++peer) {
+      if (!_peerBuffers[peer]) {
+        _epochBuffer = nullptr;
+        flagcxRejectDeviceOperation();
+        return;
+      }
+    }
+    _epoch = Atomic::load(&_epochBuffer[index], flagcxDeviceMemoryOrderAcquire);
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC bool valid() const {
+    return _epochBuffer && _peerBuffers && _nRanks > 0 && _myRank >= 0 &&
+           _myRank < _nRanks && _nBarriers > 0 &&
+           _ctaIndex < unsigned(_nBarriers) &&
+           _ctaIndex < FLAGCX_DEVICE_CTA_COUNT;
   }
 
   // arrive: thread-striped store epoch+1 to each peer's inbox slot for me
   FLAGCX_DEVICE_INLINE_FUNC void
   arrive(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    if (!valid())
+      return flagcxRejectDeviceOperation();
     _coop.sync();
     for (int i = _coop.threadRank(); i < _nRanks - 1; i += _coop.size()) {
       int peer = 1 + _myRank + i;
       if (peer >= _nRanks)
         peer -= _nRanks;
-      uint64_t *slot = &_peerBuffers[peer][_myRank * _nBarriers + _ctaIndex];
+      uint64_t *slot =
+          &_peerBuffers[peer][size_t(_myRank) * _nBarriers + _ctaIndex];
       Atomic::store(slot, _epoch + 1, flagcxDeviceMemoryOrderRelease);
     }
   }
@@ -1876,12 +1901,25 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagIntra, Coop> {
   // wait: thread-striped spin on own inbox slots from each peer
   FLAGCX_DEVICE_INLINE_FUNC void
   wait(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel) {
+    if (!valid())
+      return flagcxRejectDeviceOperation();
+    // A single local rank has no IPC peer. Advance the local epoch and
+    // synchronize the group without polling remote state.
+    if (_nRanks == 1) {
+      ++_epoch;
+      if (_coop.threadRank() == 0)
+        Atomic::store(&_epochBuffer[_ctaIndex], _epoch,
+                      flagcxDeviceMemoryOrderRelease);
+      _coop.sync();
+      return;
+    }
     const uint64_t start = DefaultNetDispatch<P>::beginBarrierWait(_netContext);
     for (int i = _coop.threadRank(); i < _nRanks - 1; i += _coop.size()) {
       int peer = 1 + _myRank + i;
       if (peer >= _nRanks)
         peer -= _nRanks;
-      uint64_t *slot = &_peerBuffers[_myRank][peer * _nBarriers + _ctaIndex];
+      uint64_t *slot =
+          &_peerBuffers[_myRank][size_t(peer) * _nBarriers + _ctaIndex];
       int iter = 0;
       uint64_t current = Atomic::load(slot, flagcxDeviceMemoryOrderAcquire);
       while (current < _epoch + 1) {
@@ -1958,11 +1996,28 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagInter, Coop>
         _signalBuffer(net.signalBuffer), _shadowBuffer(net.shadowBuffer),
         _signalCount(net.signalCount), _contextId(net.getContextId()),
         _teamRank(net.teamRank), _nTeamRanks(net.nTeamRanks),
-        _barrierSignal0(net.barrierSignalBase + (int)index * net.nTeamRanks),
-        _stride(dc.intraSize), _localRank(dc.intraRank),
+        _barrierSignal0(-1), _stride(dc.intraSize), _localRank(dc.intraRank),
         _sharingMode(net.getResourceSharingMode()) {
     DefaultNetProviderPolicy<P>::initBarrier(*this, net.context());
-    assert(index < FLAGCX_DEVICE_CTA_COUNT);
+    // A WORLD session also constructs this half on a single node.
+    // Validate the complete reservation before multiplying by the channel.
+    if (_teamRank < 0 || _teamRank >= _nTeamRanks ||
+        index >= FLAGCX_DEVICE_CTA_COUNT || _contextId < 0 ||
+        _contextId >= dc.contextCount)
+      return;
+    if (_nTeamRanks == 1) {
+      _barrierSignal0 = 0;
+      return;
+    }
+    const int base = net.barrierSignalBase;
+    if (nInterPeers <= 0 || !_shadowBuffer || !_signalBuffer ||
+        !net.context().handle || _stride <= 0 || _localRank < 0 ||
+        _localRank >= _stride || dc.interBarrierCount <= 0 ||
+        index >= unsigned(dc.interBarrierCount) || base < 0 ||
+        base > _signalCount ||
+        index >= unsigned((_signalCount - base) / _nTeamRanks))
+      return;
+    _barrierSignal0 = base + int(index) * _nTeamRanks;
   }
 
   FLAGCX_DEVICE_INLINE_FUNC DefaultNetContext context() const {
@@ -2079,12 +2134,10 @@ public:
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
-    if (!flagcxDevNetFenceValid(fence))
-      FLAGCX_DEVICE_TRAP();
-    if (_teamRank < 0)
+    if (_barrierSignal0 < 0 || _nTeamRanks <= 0 ||
+        !flagcxDevNetFenceValid(fence) ||
+        !DefaultNetDispatch<P>::supportsBarrierFence(context(), fence))
       return flagcxRejectDeviceOperation();
-    if (!DefaultNetDispatch<P>::supportsBarrierFence(context(), fence))
-      FLAGCX_DEVICE_TRAP();
     arriveImpl(order, fence);
     waitImpl(order, fence);
   }
@@ -2133,7 +2186,14 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    if ((_intra._nRanks != 0 && !_intra.valid()) ||
+        (_nInterPeers > 0 && _inter._nTeamRanks <= 1) ||
+        (_nInterPeers <= 0 && _inter._nTeamRanks > 1))
+      return flagcxRejectDeviceOperation();
     if (_nInterPeers > 0) {
+      if (_inter._barrierSignal0 < 0 || !flagcxDevNetFenceValid(fence) ||
+          !DefaultNetDispatch<P>::supportsBarrierFence(_inter.context(), fence))
+        return flagcxRejectDeviceOperation();
       // Phase 1: inter signal+wait (rank-to-rank across nodes)
       _inter.sync(order, fence);
       // Phase 2: intra sync (broadcast inter completion to local ranks)
@@ -2142,7 +2202,7 @@ struct Barrier<DefaultBackend<P>, flagcxTeamTagWorld, Coop> {
     } else {
       // Single-node: one intra sync
       if (fence != flagcxDevNetFenceLevel::Relaxed)
-        FLAGCX_DEVICE_TRAP();
+        return flagcxRejectDeviceOperation();
       if (_intra._nRanks > 0)
         _intra.sync(order);
     }

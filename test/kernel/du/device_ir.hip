@@ -2171,24 +2171,18 @@ __global__ void kernelDevSignalShadowFlushIntraWorldS(
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
   } while (0)
 
-  // combo 0: THREAD + INTRA
-  S25_INTRA_COMBO(0, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_THREAD);
-  // combo 1: THREAD + WORLD
-  S25_INTRA_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD);
-  // combo 2: WARP + INTRA
-  S25_INTRA_COMBO(2, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_WARP);
-  // combo 3: WARP + WORLD
-  S25_INTRA_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP);
-  // combo 4: BLOCK + INTRA
-  S25_INTRA_COMBO(4, FLAGCX_TEAM_INTRA, (intraRank + 1) % intraSize,
-                  FLAGCX_COOP_BLOCK);
-  // combo 5: BLOCK + WORLD
-  S25_INTRA_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK);
+  // Expanding all six constant combinations triggers a VMFault on BW1000.
+  // Keep all lanes in the loop for the block synchronizations.
+#pragma unroll 1
+  for (int slot = 0; slot < 6; ++slot) {
+    auto team = (slot & 1) ? FLAGCX_TEAM_WORLD : FLAGCX_TEAM_INTRA;
+    int peer =
+        (slot & 1) ? (worldRank + 1) % nRanks : (intraRank + 1) % intraSize;
+    auto coop = slot < 2   ? FLAGCX_COOP_THREAD
+                : slot < 4 ? FLAGCX_COOP_WARP
+                           : FLAGCX_COOP_BLOCK;
+    S25_INTRA_COMBO(slot, team, peer, coop);
+  }
 
 #undef S25_INTRA_COMBO
 
@@ -2784,24 +2778,16 @@ __global__ void kernelDevSignalShadowFlushInterWorldS(
     flagcxCoopSyncS(FLAGCX_COOP_BLOCK);                                        \
   } while (0)
 
-  // combo 0: THREAD + INTER
-  S25_INTER_COMBO(0, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_THREAD);
-  // combo 1: THREAD + WORLD
-  S25_INTER_COMBO(1, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_THREAD);
-  // combo 2: WARP + INTER
-  S25_INTER_COMBO(2, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_WARP);
-  // combo 3: WARP + WORLD
-  S25_INTER_COMBO(3, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_WARP);
-  // combo 4: BLOCK + INTER
-  S25_INTER_COMBO(4, FLAGCX_TEAM_INTER, (nodeIdx + 1) % nNodes,
-                  FLAGCX_COOP_BLOCK);
-  // combo 5: BLOCK + WORLD
-  S25_INTER_COMBO(5, FLAGCX_TEAM_WORLD, (worldRank + 1) % nRanks,
-                  FLAGCX_COOP_BLOCK);
+  // Match the INTRA loop, using node indices for INTER peers.
+#pragma unroll 1
+  for (int slot = 0; slot < 6; ++slot) {
+    auto team = (slot & 1) ? FLAGCX_TEAM_WORLD : FLAGCX_TEAM_INTER;
+    int peer = (slot & 1) ? (worldRank + 1) % nRanks : (nodeIdx + 1) % nNodes;
+    auto coop = slot < 2   ? FLAGCX_COOP_THREAD
+                : slot < 4 ? FLAGCX_COOP_WARP
+                           : FLAGCX_COOP_BLOCK;
+    S25_INTER_COMBO(slot, team, peer, coop);
+  }
 
 #undef S25_INTER_COMBO
 

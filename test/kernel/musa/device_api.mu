@@ -836,9 +836,12 @@ FLAGCX_GLOBAL_FUNC void __launch_bounds__(FLAGCX_DEVICE_THREADS_PER_CTA)
     for (int peer = tid; peer < nRanks; peer += nthreads)
       net.signal(flagcxTeamWorld(devComm), peer, flagcxDevNet_SignalInc{2},
                  flagcxCoopThread{});
-    uint64_t before, delta;
-    net.waitSignalFollowShadow(flagcxCoopBlock{}, (flagcxDevSignal_t)2,
-                               (uint64_t)nRanks, &before, &delta);
+    // All CTAs issue signals, but context 0 has only one shadow for slot 2.
+    if (FLAGCX_BLOCK_IDX_X == 0) {
+      uint64_t before, delta;
+      net.waitSignalFollowShadow(flagcxCoopBlock{}, (flagcxDevSignal_t)2,
+                                 (uint64_t)nRanks, &before, &delta);
+    }
     bar.sync(flagcxDeviceMemoryOrderRelaxed);
   } else {
     flagcxDevNet net(devComm, FLAGCX_BLOCK_IDX_X);

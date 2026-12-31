@@ -1178,7 +1178,8 @@ flagcxResult_t flagcxIbRtrQp(struct ibv_qp *qp,
   struct ibv_qp_attr qpAttr;
   memset(&qpAttr, 0, sizeof(struct ibv_qp_attr));
   qpAttr.qp_state = IBV_QPS_RTR;
-  qpAttr.path_mtu = info->mtu;
+  qpAttr.path_mtu = (enum ibv_mtu)std::min((int)info->mtu,
+                                           (int)localDev->portAttr.active_mtu);
   qpAttr.dest_qp_num = dest_qp_num;
   qpAttr.rq_psn = 0;
   qpAttr.max_dest_rd_atomic = flagcxIbResponderAtomicDepth(

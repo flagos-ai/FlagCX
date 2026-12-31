@@ -91,7 +91,9 @@ endif
 # undefined trap reference fails HERE, not at test link.
 $(OBJDIR)/device_ir.o: ../include/device_signal_test_layout.h
 ifeq ($(DEVICE_API_BACKEND),shmem)
-$(OBJDIR)/device_ir.o: $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h
+$(ASCEND_OBJECTS): $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_state_layout.h \
+    $(PROJECT_ROOT)/flagcx/adaptor/include/device_api/aclshmem_comm_traits.h \
+    $(PROJECT_ROOT)/flagcx/include/flagcx_ascend_counter.h
 endif
 
 $(ASCEND_OBJECTS) $(TRAITS_OBJ): $(OBJDIR)/%.o: %.asc Makefile ../../make.inc $(PROJECT_ROOT)/makefiles/ascend.mk

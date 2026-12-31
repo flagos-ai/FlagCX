@@ -30,6 +30,7 @@
 #endif
 
 #include "flagcx_device_enums.h"
+#include "notification.h"
 #include "platform_traits.h"
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,38 @@ flagcxDevNetResourceSharingModeValid(flagcxDevNetResourceSharingMode_t mode) {
   return mode == flagcxDevNetResourceSharingDevice ||
          mode == flagcxDevNetResourceSharingBlock ||
          mode == flagcxDevNetResourceSharingThread;
+}
+
+// Keep CTA synchronization inline. CoreX 5.0.1 can stall a barrier after
+// an out-of-line device call, but also fails CFG annotation if it folds the
+// preflight branches into the synchronization loops. Materialize only the
+// per-thread predicate in native CoreX kernels. This is not a memory fence.
+static FLAGCX_DEVICE_INLINE_FUNC bool flagcxBarrierCheck(bool valid) {
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE) &&                                 \
+    !defined(__clang_llvm_bitcode_lib__)
+  const volatile bool result = valid;
+  return result;
+#else
+  return valid;
+#endif
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierSyncOrder(flagcxMemoryOrder_t order) {
+  return unsigned(order) >= FLAGCX_MEMORY_ORDER_RELAXED &&
+         unsigned(order) <= FLAGCX_MEMORY_ORDER_ACQ_REL;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierArriveOrder(flagcxMemoryOrder_t order) {
+  return flagcxValidBarrierSyncOrder(order) &&
+         order != FLAGCX_MEMORY_ORDER_ACQUIRE;
+}
+
+static FLAGCX_HOST_DEVICE_INLINE_FUNC constexpr bool
+flagcxValidBarrierWaitOrder(flagcxMemoryOrder_t order) {
+  return flagcxValidBarrierSyncOrder(order) &&
+         order != FLAGCX_MEMORY_ORDER_RELEASE;
 }
 
 // CCE and MUSA define their trap as unreachable. Invalid input is
@@ -187,17 +220,6 @@ validPutAction(int signals, int counters, int bits,
                         flagcxDevNet_SignalInc{action.signal}) &&
          (bits > 32 || action.value <= UINT32_MAX);
 }
-
-// A mechanism describes one action, independently of the agent (e.g. CPU
-// proxy) that executes it. SingleWriter requires exclusive ownership of the
-// physical slot across all concurrent groups, including groups on one rank.
-enum class CompletionMechanism { Atomic, SingleWriter, Vendor };
-
-template <CompletionMechanism RemoteSignal, CompletionMechanism LocalCounter>
-struct PutCompletion {
-  static constexpr CompletionMechanism remoteSignal = RemoteSignal;
-  static constexpr CompletionMechanism localCounter = LocalCounter;
-};
 
 // Called once at the backend's publication point, after the required
 // collective/quiet. Fused actions are passed as None, which never references

@@ -458,13 +458,22 @@ exec "{shutil.which(command)}" "$@"
     @unittest.skipUnless(shutil.which("clang++"), "Clang address spaces required")
     def test_kunlunxin_intra_barrier_consumer(self):
         # Compile the bitcode-only wrapper branch and link a separate consumer.
-        # Stub XTDK views, keeping the actual IR declarations and AS1 qualifiers.
+        # The fixture suppresses CommTraits to avoid XTDK dependencies. Keep
+        # the wrapper's real order checks, including their dependency on Sync.
+        traits = (ROOT / "flagcx/adaptor/include/device_api/comm_traits.h").read_text()
+        validators = []
+        for check in ("flagcxBarrierCheck", "flagcxValidBarrierSyncOrder",
+                      "flagcxValidBarrierArriveOrder", "flagcxValidBarrierWaitOrder"):
+            name = traits.index(check + "(")
+            start = traits.rindex("static ", 0, name)
+            validators.append(traits[start:traits.index("\n}", name) + 2])
         provider = self.directory / "provider.cpp"
         provider.write_text('''
 #include <cstddef>
 #include "flagcx_device_unified_ir.h"
 #define FLAGCX_DEVICE_WRAPPER_H_
 #define FLAGCX_KUNLUNXIN_IR_VIEWS_H_
+''' + "\n".join(validators) + '''
 void flagcxRejectDeviceOperation() { __builtin_trap(); }
 using KlxCommPtr = const void FLAGCX_IR_GLOBAL_PTR *;
 using KlxMemPtr = KlxCommPtr;
@@ -476,13 +485,17 @@ struct KlxCommView {
   KlxCommPtr p;
   int intraRank() const { return 0; }
   int intraSize() const { return 1; }
-  void arrive(flagcxCoopAny &coop) const {
-    phase = p == &token && coop == FLAGCX_COOP_BLOCK && phase == 0 ? 1 : -1;
+  KlxCommView barrier(flagcxCoopAny coop, unsigned index) const {
+    if (coop != FLAGCX_COOP_BLOCK || index != 3) phase = -1;
+    return *this;
   }
-  void wait(flagcxCoopAny &coop) const {
-    phase = p == &token && coop == FLAGCX_COOP_BLOCK && phase == 1 ? 2 : -1;
+  void arrive(int order) const {
+    phase = p == &token && order == FLAGCX_MEMORY_ORDER_RELEASE && phase == 0 ? 1 : -1;
   }
-  void sync(flagcxCoopAny &) const { phase = -1; }
+  void wait(int order) const {
+    phase = p == &token && order == FLAGCX_MEMORY_ORDER_ACQUIRE && phase == 1 ? 2 : -1;
+  }
+  void sync(int) const { phase = -1; }
 };
 struct KlxMemView {
   KlxMemPtr p;

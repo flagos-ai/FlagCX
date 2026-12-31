@@ -346,6 +346,7 @@ struct CommTraits<EcclBackend> {
 
 #if FLAGCX_CHECK_DEVICE_CC
   // ---- Barrier alias: delegates to standalone Barrier<Backend, Tag> ----
+  using BarrierNotification = flagcxCompletion::VendorNotification;
   template <typename Tag, typename Coop>
   using Barrier = ::Barrier<EcclBackend, Tag, Coop>;
 
@@ -380,7 +381,9 @@ struct CommTraits<EcclBackend> {
     return {};
   }
   // GCU400 does not support cross-NIC RDMA atomics (AMO_SIGNAL_ADD).
-  // Map SignalInc to SignalSet (write-value) for hardware compatibility.
+  // Treat both notifications as writes on this platform, even though the
+  // SDK action type below is named SignalAdd. Reusing a slot requires the
+  // previous value to have been consumed and the slot rearmed.
   // The signal slot will be set to 1 instead of atomically incremented.
   // Callers must use per-sender slots and wait on each slot individually.
   FLAGCX_DEVICE_INLINE_FUNC static ecclGin_SignalSet
@@ -643,14 +646,6 @@ struct CommTraits<EcclBackend> {
 // ============================================================
 #if FLAGCX_CHECK_DEVICE_CC
 
-// ---- Fence level translation (flagcx -> ECCL) ----
-FLAGCX_DEVICE_INLINE_FUNC static ecclGinFenceLevel
-flagcxToEcclGinFenceLevel(flagcxDevNetFenceLevel fence) {
-  // ECCL only has Relaxed fence level, so all flagcx levels map to Relaxed
-  (void)fence;
-  return ecclGinFenceLevel::Relaxed;
-}
-
 // ---- Barrier<EcclBackend, flagcxTeamTagIntra, Coop> ----
 // Wraps ecclLsaBarrierSession<ecclCoopCta> via placement new. The session reads
 // the epoch out of the resource buffer on construction and writes it back in
@@ -744,10 +739,12 @@ struct Barrier<EcclBackend, flagcxTeamTagInter, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    if (fence != flagcxDevNetFenceLevel::Relaxed)
+      FLAGCX_DEVICE_TRAP();
     if (_nInterPeers > 0) {
       reinterpret_cast<ecclGinBarrierSession<ecclCoopCta> *>(_implStorage)
           ->sync(ecclCoopCta(), CommTraits<EcclBackend>::toEccl(order),
-                 flagcxToEcclGinFenceLevel(fence));
+                 ecclGinFenceLevel::Relaxed);
     }
   }
 };
@@ -825,13 +822,15 @@ struct Barrier<EcclBackend, flagcxTeamTagWorld, Coop> {
   FLAGCX_DEVICE_INLINE_FUNC void
   sync(flagcxDeviceMemoryOrder_t order = flagcxDeviceMemoryOrderAcqRel,
        flagcxDevNetFenceLevel fence = flagcxDevNetFenceLevel::Relaxed) {
+    if (fence != flagcxDevNetFenceLevel::Relaxed)
+      FLAGCX_DEVICE_TRAP();
     if (_intraOnly) {
       reinterpret_cast<ecclLsaBarrierSession<ecclCoopCta> *>(_implStorage)
           ->sync(ecclCoopCta(), ecclLsaBarrierFenceRelease);
     } else {
       reinterpret_cast<ecclBarrierSession<ecclCoopCta> *>(_implStorage)
           ->sync(ecclCoopCta(), CommTraits<EcclBackend>::toEccl(order),
-                 flagcxToEcclGinFenceLevel(fence));
+                 ecclGinFenceLevel::Relaxed);
     }
   }
 };

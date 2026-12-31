@@ -1027,12 +1027,14 @@ static size_t flagcxDevNetSizeOf() { return 8; }
 static void flagcxDevNetLaunchConstruct(void *, void *, int, void *) {}
 #define FLAGCXCHECKGOTO(call, result, label) do { result = (call); if (result != flagcxSuccess) goto label; } while (0)
 '''
-        for name in ('pcclFreeCommCacheLocked', 'pcclFreeMemCacheLocked',
-                     'pcclDevApiCommGetDevicePtr', 'pcclDevApiCommFreeDevicePtr',
-                     'pcclDevApiMemGetDevicePtr', 'pcclDevApiMemFreeDevicePtr'):
+        backend += (INCLUDE / 'device_api/dev_api_cache.h').read_text()
+        backend += (INCLUDE / 'device_api/gin_dev_api_cache.h').read_text()
+        for name in ('flagcxFreeCommCacheLocked', 'flagcxFreeMemCacheLocked',
+                     'pcclDevApiCommGetDevicePtr', 'flagcxGetGinCommCache', 'flagcxFreeCommCache',
+                     'pcclDevApiMemGetDevicePtr', 'flagcxGetMemCache', 'flagcxFreeMemCache'):
             source += production_function(backend, name) + '\n'
         source += r'''
-int main() {
+static void checkComm(decltype(&flagcxGetGinCommCache) getComm) {
   // Inject failures in grid initialization, host copy, net pointer patching,
   // and synchronization.
   for (int stage = 0; stage < 4; ++stage) {
@@ -1041,41 +1043,51 @@ int main() {
     copies = 0; failSet = stage == 0; failCopy = stage == 1 ? 1 : stage == 2 ? 2 : 0;
     failSync = stage == 3; failFree = true;
     void *out = (void *)1;
-    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxSystemError);
+    assert(getComm(&dev, &out) == flagcxSystemError);
     assert(out == nullptr && !dev.cachedDevicePtrReady && !live.empty());
     int before = allocs;
-    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxRemoteError);
+    assert(getComm(&dev, &out) == flagcxRemoteError);
     assert(out == nullptr && allocs == before && !dev.cachedDevicePtrReady);
     failSet = failFree = failSync = false; failCopy = 0;
-    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxSuccess);
+    assert(getComm(&dev, &out) == flagcxSuccess);
     assert(out != nullptr && dev.cachedDevicePtrReady && live.size() == 3);
     before = allocs;
     void *again = nullptr;
-    assert(pcclDevApiCommGetDevicePtr(&dev, &again) == flagcxSuccess);
+    assert(getComm(&dev, &again) == flagcxSuccess);
     assert(again == out && allocs == before);
     failFree = true;
-    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxRemoteError);
+    assert(flagcxFreeCommCache(&dev) == flagcxRemoteError);
     assert(!dev.cachedDevicePtrReady);
-    assert(pcclDevApiCommGetDevicePtr(&dev, &out) == flagcxRemoteError && out == nullptr);
+    assert(getComm(&dev, &out) == flagcxRemoteError && out == nullptr);
     failFree = false;
-    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxSuccess && live.empty());
-    assert(pcclDevApiCommFreeDevicePtr(&dev) == flagcxSuccess);
+    assert(flagcxFreeCommCache(&dev) == flagcxSuccess && live.empty());
+    assert(flagcxFreeCommCache(&dev) == flagcxSuccess);
     pthread_mutex_destroy(&dev.cachedPtrMutex);
   }
+}
+static void checkMem(decltype(&flagcxGetMemCache) getMem) {
   flagcxDevMemInternal mem{};
   assert(pthread_mutex_init(&mem.cachedPtrMutex, nullptr) == 0);
   copies = 0; failCopy = 1; failFree = true;
   void *out = (void *)1;
-  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxSystemError);
+  assert(getMem(&mem, &out) == flagcxSystemError);
   assert(out == nullptr && mem.cachedDevicePtr && !mem.cachedDevicePtrReady && live.size() == 1);
   int before = allocs;
-  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxRemoteError && allocs == before);
+  assert(getMem(&mem, &out) == flagcxRemoteError && allocs == before);
   failFree = false; failCopy = 0;
-  assert(pcclDevApiMemGetDevicePtr(&mem, &out) == flagcxSuccess && mem.cachedDevicePtrReady);
+  assert(getMem(&mem, &out) == flagcxSuccess && mem.cachedDevicePtrReady);
   assert(live.size() == 1 && out == mem.cachedDevicePtr);
-  assert(pcclDevApiMemFreeDevicePtr(&mem) == flagcxSuccess && live.empty());
-  assert(pcclDevApiMemFreeDevicePtr(&mem) == flagcxSuccess);
+  assert(flagcxFreeMemCache(&mem) == flagcxSuccess && live.empty());
+  assert(flagcxFreeMemCache(&mem) == flagcxSuccess);
   pthread_mutex_destroy(&mem.cachedPtrMutex);
+}
+int main() {
+  assert(flagcxFreeCommCache(nullptr) == flagcxSuccess);
+  assert(flagcxFreeMemCache(nullptr) == flagcxSuccess);
+  checkComm(pcclDevApiCommGetDevicePtr);
+  checkComm(flagcxGetGinCommCache);
+  checkMem(pcclDevApiMemGetDevicePtr);
+  checkMem(flagcxGetMemCache);
 }
 '''
         with tempfile.TemporaryDirectory() as folder:

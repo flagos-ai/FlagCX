@@ -17,6 +17,7 @@
 #include "dushmem_adaptor.h"
 #include "shmem_adaptor.h"
 
+#include "device_api/shmem_init.h"
 #include "flagcx_kernel_internal.h"
 #include "global_comm.h"
 
@@ -29,18 +30,14 @@
 // ============================================================
 // Lifecycle: reference-counted init/finalize
 // ============================================================
-static int shmemInitRefCount = 0;
+static flagcxShmemRuntime shmemRuntime{};
 
 static flagcxResult_t dushmemAdaptorInit(int rank, int nranks, void *handle) {
-  if (shmemInitRefCount > 0) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
+  if (shmemRuntime.refs > 0) {
     // DUSHMEM has no re-init: additional devComms join the existing world.
-    if (dushmem_my_pe() != rank || dushmem_n_pes() != nranks) {
-      WARN("dushmem init: already initialized with a different world "
-           "(caller %d/%d, dushmem %d/%d)",
-           rank, nranks, dushmem_my_pe(), dushmem_n_pes());
-      return flagcxInvalidUsage;
-    }
-    shmemInitRefCount++;
+    shmemRuntime.refs++;
     return flagcxSuccess;
   }
   if (handle != nullptr) {
@@ -64,35 +61,13 @@ static flagcxResult_t dushmemAdaptorInit(int rank, int nranks, void *handle) {
   // initialized.
   if (dushmemx_init_status() == DUSHMEM_STATUS_NOT_INITIALIZED)
     return flagcxInternalError;
-  // DUSHMEM bootstraps in two stages: init returns with IS_BOOTSTRAPPED and
-  // the runtime deliberately defers common_init (get_cucontext reports
-  // GPU_NOT_SELECTED on the first pass), completing it lazily inside the
-  // next collective call. team_split does not trigger that lazy path and
-  // would fail with "called before DUSHMEM initialization has completed",
-  // so finish the second stage eagerly with the same barrier the DUSHMEM
-  // init-status unit test uses.
-  if (dushmemx_init_status() < DUSHMEM_STATUS_IS_INITIALIZED) {
-    dushmem_barrier_all();
-  }
-  if (dushmemx_init_status() < DUSHMEM_STATUS_IS_INITIALIZED) {
-    WARN("dushmem init: runtime stuck at status %d (expected >= %d)",
-         dushmemx_init_status(), DUSHMEM_STATUS_IS_INITIALIZED);
-    dushmem_finalize();
-    return flagcxInternalError;
-  }
-  if (dushmem_my_pe() != rank || dushmem_n_pes() != nranks) {
-    WARN("dushmem init: caller (rank %d/%d) does not match the initialized "
-         "dushmem world (pe %d/%d)",
-         rank, nranks, dushmem_my_pe(), dushmem_n_pes());
-    dushmem_finalize();
-    return flagcxInternalError;
-  }
-  shmemInitRefCount++;
+  shmemRuntime.refs++;
   return flagcxSuccess;
 }
 
 static flagcxResult_t dushmemAdaptorFinalize() {
-  if (shmemInitRefCount > 0 && --shmemInitRefCount == 0) {
+  if (shmemRuntime.refs > 0 && --shmemRuntime.refs == 0 &&
+      !shmemRuntime.failed) {
     dushmem_finalize();
   }
   return flagcxSuccess;
@@ -102,6 +77,8 @@ static flagcxResult_t dushmemAdaptorFinalize() {
 // Symmetric memory management
 // ============================================================
 static flagcxResult_t dushmemAdaptorMalloc(void **ptr, size_t size) {
+  if (shmemRuntime.failed)
+    return flagcxInternalError;
   *ptr = dushmem_malloc(size);
   if (*ptr == nullptr)
     return flagcxSystemError;
@@ -117,8 +94,6 @@ static flagcxResult_t dushmemAdaptorFree(void *ptr) {
 // ============================================================
 // Device Comm Create
 // ============================================================
-static flagcxResult_t dushmemAdaptorDevCommDestroy(flagcxShmemComm_t shmemComm);
-
 static flagcxResult_t
 dushmemAdaptorDevCommCreate(flagcxComm_t comm,
                             const struct flagcxDevCommRequirements *reqs,
@@ -143,8 +118,29 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     return flagcxInvalidArgument;
   }
 
-  auto *sc = new flagcxShmemCommInternal();
-  memset(sc, 0, sizeof(*sc));
+  // Every PE has now acquired the bootstrap reference. Some installations
+  // defer device initialization until a collective. All first-time PEs must
+  // enter it, even if one PE already reports IS_INITIALIZED.
+  if (shmemRuntime.refs == 1) {
+    dushmem_barrier_all();
+    const auto ready = flagcxShmemStatus(
+        comm, dushmemx_init_status() >= DUSHMEM_STATUS_IS_INITIALIZED
+                  ? flagcxSuccess
+                  : flagcxInternalError);
+    if (ready != flagcxSuccess) {
+      shmemRuntime.failed = true;
+      WARN(
+          "DUSHMEM device initialization incomplete, restart the worker group");
+      return ready;
+    }
+  }
+
+  flagcxShmemComm_t sc = nullptr;
+  auto status = flagcxShmemAllocHostState(
+      comm, comm->homoRank, comm->homoRanks, dushmem_my_pe(), dushmem_n_pes(),
+      shmemRuntime.refs > 1 ? flagcxInvalidUsage : flagcxInternalError, sc);
+  if (status != flagcxSuccess)
+    return status;
   sc->intraTeam = DUSHMEM_TEAM_INVALID;
   sc->interTeam = DUSHMEM_TEAM_INVALID;
 
@@ -158,72 +154,82 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
   int contextCount =
       (reqs->interContextCount > 0) ? reqs->interContextCount : 1;
 
-  // Signal buffer (symmetric heap, remote-writable), partitioned by logical
-  // context as [contextCount][signalCount].
-  if (sc->signalCount > 0) {
-    size_t signalEntries = (size_t)contextCount * (size_t)sc->signalCount;
-    size_t signalBytes = signalEntries * sizeof(uint64_t);
-    sc->signalBuffer = (uint64_t *)dushmem_malloc(signalBytes);
-    if (!sc->signalBuffer) {
-      delete sc;
-      return flagcxSystemError;
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // Signal buffer (symmetric heap, remote-writable), partitioned by logical
+    // context as [contextCount][signalCount].
+    if (sc->signalCount > 0) {
+      size_t signalEntries = (size_t)contextCount * (size_t)sc->signalCount;
+      size_t signalBytes = signalEntries * sizeof(uint64_t);
+      sc->signalBuffer = (uint64_t *)dushmem_malloc(signalBytes);
+      if (!sc->signalBuffer) {
+        return flagcxSystemError;
+      }
+      if (hipMemset(sc->signalBuffer, 0, signalBytes) != hipSuccess)
+        return flagcxSystemError;
     }
-    hipMemset(sc->signalBuffer, 0, signalBytes);
-  }
 
-  // Counter buffer (local device memory), partitioned by logical context.
-  // CounterInc is issued with a device-side atomic fetch-add, so the buffer
-  // does not need to be symmetric.
-  if (sc->counterCount > 0) {
-    size_t counterEntries = (size_t)contextCount * (size_t)sc->counterCount;
-    size_t counterBytes = counterEntries * sizeof(uint64_t);
-    if (hipMalloc(&sc->counterBuffer, counterBytes) != hipSuccess) {
-      goto fail;
+    // Counter buffer (local device memory), partitioned by logical context.
+    // CounterInc is issued with a device-side atomic fetch-add, so the buffer
+    // does not need to be symmetric.
+    if (sc->counterCount > 0) {
+      size_t counterEntries = (size_t)contextCount * (size_t)sc->counterCount;
+      size_t counterBytes = counterEntries * sizeof(uint64_t);
+      if (hipMalloc(&sc->counterBuffer, counterBytes) != hipSuccess) {
+        return flagcxSystemError;
+      }
+      if (hipMemset(sc->counterBuffer, 0, counterBytes) != hipSuccess)
+        return flagcxSystemError;
     }
-    hipMemset(sc->counterBuffer, 0, counterBytes);
-  }
 
-  // Shadow buffer (local device memory), partitioned by logical context.
-  if (sc->signalCount > 0) {
-    size_t shadowEntries = (size_t)contextCount * (size_t)sc->signalCount;
-    size_t shadowBytes = shadowEntries * sizeof(uint64_t);
-    if (hipMalloc(&sc->shadowBuffer, shadowBytes) != hipSuccess) {
-      goto fail;
+    // Shadow buffer (local device memory), partitioned by logical context.
+    if (sc->signalCount > 0) {
+      size_t shadowEntries = (size_t)contextCount * (size_t)sc->signalCount;
+      size_t shadowBytes = shadowEntries * sizeof(uint64_t);
+      if (hipMalloc(&sc->shadowBuffer, shadowBytes) != hipSuccess) {
+        return flagcxSystemError;
+      }
+      if (hipMemset(sc->shadowBuffer, 0, shadowBytes) != hipSuccess)
+        return flagcxSystemError;
     }
-    hipMemset(sc->shadowBuffer, 0, shadowBytes);
-  }
 
-  // Validate topology
-  {
     if (sc->intraSize > 0 && sc->nRanks % sc->intraSize != 0) {
       WARN(
           "dushmem devCommCreate: nRanks (%d) not divisible by intraSize (%d); "
           "non-uniform topologies are not supported",
           sc->nRanks, sc->intraSize);
-      goto fail;
+      return flagcxSystemError;
     }
-    int interSize = (sc->intraSize > 0) ? sc->nRanks / sc->intraSize : 1;
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
-    // Per-channel CTA barrier state for intra/inter/world barriers.
-    // This buffer must live on the DUSHMEM symmetric heap because the
-    // implementation publishes arrivals with remote dushmemx_signal_op().
-    // Layout per barrier kind:
-    //   counter[nRanks][CTA_COUNT] + epoch[CTA_COUNT]
-    // Keep the epoch row in the same allocation so group stride stays
-    // (nRanks + 1) * CTA_COUNT on both host and device sides.
-    size_t gridSyncEntries =
-        3 * (size_t)(sc->nRanks + 1) * (size_t)FLAGCX_DEVICE_CTA_COUNT;
-    size_t gridSyncSize = gridSyncEntries * sizeof(uint64_t);
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
+    // INTRA, INTER and WORLD each have an arrival and a consumed count
+    // per source PE and channel. Keep this stride in sync with
+    // dushmemBarrierGroup.
+    constexpr size_t bytesPerRank =
+        3 * 2 * FLAGCX_DEVICE_CTA_COUNT * sizeof(uint64_t);
+    if (sc->nRanks <= 0 ||
+        static_cast<size_t>(sc->nRanks) > SIZE_MAX / bytesPerRank)
+      return flagcxInvalidArgument;
+    const size_t gridSyncSize = static_cast<size_t>(sc->nRanks) * bytesPerRank;
     sc->gridSyncState = (uint64_t *)dushmem_malloc(gridSyncSize);
     if (!sc->gridSyncState) {
       WARN("dushmem devCommCreate: cannot allocate %zu bytes of symmetric "
            "heap for barrier state (nRanks=%d, CTA_COUNT=%d); consider "
            "increasing the DUSHMEM symmetric heap size",
            gridSyncSize, sc->nRanks, FLAGCX_DEVICE_CTA_COUNT);
-      goto fail;
+      return flagcxSystemError;
     }
-    hipMemset(sc->gridSyncState, 0, gridSyncSize);
+    if (hipMemset(sc->gridSyncState, 0, gridSyncSize) != hipSuccess)
+      return flagcxSystemError;
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     // Team creation: intra-node
     // NOTE: assumes uniform intra-node GPU count across all nodes.
     // Heterogeneous topologies are not supported by this strided team-split.
@@ -231,29 +237,40 @@ dushmemAdaptorDevCommCreate(flagcxComm_t comm,
     if (dushmem_team_split_strided(DUSHMEM_TEAM_WORLD, nodeId * sc->intraSize,
                                    1, sc->intraSize, NULL, 0,
                                    &sc->intraTeam) != 0) {
-      goto fail;
+      return flagcxSystemError;
     }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
+  status = flagcxShmemStatus(comm, [&]() -> flagcxResult_t {
     // Team creation: inter-node
+    int interSize = sc->nRanks / sc->intraSize;
     if (interSize > 1) {
       if (dushmem_team_split_strided(DUSHMEM_TEAM_WORLD, sc->intraRank,
                                      sc->intraSize, interSize, NULL, 0,
                                      &sc->interTeam) != 0) {
-        goto fail;
+        return flagcxSystemError;
       }
     } else {
       sc->interTeam = DUSHMEM_TEAM_INVALID;
     }
 
     sc->worldTeam = DUSHMEM_TEAM_WORLD;
-  }
+    return flagcxSuccess;
+  }());
+  if (status != flagcxSuccess)
+    goto fail;
 
   *shmemComm = sc;
   return flagcxSuccess;
 
 fail:
-  dushmemAdaptorDevCommDestroy(sc);
-  return flagcxSystemError;
+  // Return ownership only to the internal backend. Common creation rolls
+  // back on every rank and retains incomplete cleanup for a later retry.
+  *shmemComm = sc;
+  return status;
 }
 
 // ============================================================
@@ -264,24 +281,33 @@ dushmemAdaptorDevCommDestroy(flagcxShmemComm_t shmemComm) {
   if (shmemComm == nullptr)
     return flagcxSuccess;
 
-  // Free symmetric heap allocations
-  if (shmemComm->signalBuffer)
-    dushmem_free(shmemComm->signalBuffer);
-  if (shmemComm->gridSyncState)
-    dushmem_free(shmemComm->gridSyncState);
-
-  // Free local device allocations
-  if (shmemComm->counterBuffer)
-    hipFree(shmemComm->counterBuffer);
-  if (shmemComm->shadowBuffer)
-    hipFree(shmemComm->shadowBuffer);
-
-  // Destroy teams
-  if (shmemComm->intraTeam != DUSHMEM_TEAM_INVALID)
-    dushmem_team_destroy(shmemComm->intraTeam);
-  if (shmemComm->interTeam != DUSHMEM_TEAM_INVALID)
+  // Finish collective releases before any retryable local free.
+  if (shmemComm->interTeam != DUSHMEM_TEAM_INVALID) {
     dushmem_team_destroy(shmemComm->interTeam);
-
+    shmemComm->interTeam = DUSHMEM_TEAM_INVALID;
+  }
+  if (shmemComm->intraTeam != DUSHMEM_TEAM_INVALID) {
+    dushmem_team_destroy(shmemComm->intraTeam);
+    shmemComm->intraTeam = DUSHMEM_TEAM_INVALID;
+  }
+  if (shmemComm->gridSyncState) {
+    dushmem_free(shmemComm->gridSyncState);
+    shmemComm->gridSyncState = nullptr;
+  }
+  if (shmemComm->signalBuffer) {
+    dushmem_free(shmemComm->signalBuffer);
+    shmemComm->signalBuffer = nullptr;
+  }
+  if (shmemComm->shadowBuffer) {
+    if (hipFree(shmemComm->shadowBuffer) != hipSuccess)
+      return flagcxUnhandledDeviceError;
+    shmemComm->shadowBuffer = nullptr;
+  }
+  if (shmemComm->counterBuffer) {
+    if (hipFree(shmemComm->counterBuffer) != hipSuccess)
+      return flagcxUnhandledDeviceError;
+    shmemComm->counterBuffer = nullptr;
+  }
   delete shmemComm;
   return flagcxSuccess;
 }
@@ -297,6 +323,7 @@ static flagcxShmemAdaptor_t dushmemAdaptorInstance = {
     .free = dushmemAdaptorFree,
     .devCommCreate = dushmemAdaptorDevCommCreate,
     .devCommDestroy = dushmemAdaptorDevCommDestroy,
+    .runtime = &shmemRuntime,
 };
 
 flagcxShmemAdaptor_t *shmemAdaptor = &dushmemAdaptorInstance;

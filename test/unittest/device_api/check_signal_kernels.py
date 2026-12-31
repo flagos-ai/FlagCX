@@ -306,6 +306,7 @@ def check_ascend(root, temporary, reference, args, sanitizer):
     binary = temporary / 'ascend_signal_kernel_sim'
     subprocess.run([args.cxx, '-std=c++14', '-pthread', '-O1', *sanitizer,
                     '-DUSE_ASCEND_ADAPTOR', '-DFLAGCX_ASCEND_PUTVALUE_LINE_STRIDE',
+                    '-DFLAGCX_TEST_ALLOCATOR_SHMEM', '-I' + str(root / 'flagcx/include'),
                     '-I' + str(temporary),
                     '-I' + str(root / 'test/kernel/include'),
                     '-I' + str(root / 'flagcx/adaptor/include'),
@@ -355,10 +356,12 @@ def main():
                 for team in ['Intra', 'Inter']
                 for variant in ['PutSignalWait', 'PutRSig', 'PutCounter']]
     # Compare S21-S24 kernels within each implementation (loop or macro).
-    # Only HIP loops over S20. Compare its per-lane protocol with the
-    # expanded NVIDIA kernels in addition to the concurrent rank model.
-    signal_kernels = [f'kernelDevSignalStandalone{team}WorldS'
+    # Only HIP loops over S20 and S25. Compare its per-lane protocol with
+    # the expanded NVIDIA kernels in addition to the concurrent rank model.
+    shadow_kernels = [f'kernelDevSignalShadowFlush{team}WorldS'
                       for team in ['Intra', 'Inter']]
+    signal_kernels = [f'kernelDevSignalStandalone{team}WorldS'
+                      for team in ['Intra', 'Inter']] + shadow_kernels
     signal_sources = []
     loop_platforms = ('nvidia', 'ppu', 'du', 'maca')
     loop_kernels = {f'kernelDev{variant}{team}WorldS'
@@ -409,11 +412,11 @@ def main():
             signal_sources.append(f'namespace {platform} {{')
             signal_sources.append('bool ' + definition(source, 'flagcxUnifiedIrTestCoopActive'))
             if platform == 'du':
-                standalone = bodies['runSignalStandalone']
-                if not re.search(r'#pragma\s+unroll\s+1\s+for\s*\(', standalone):
-                    raise ValueError('du: S20 must limit loop unrolling')
+                for name in ('runSignalStandalone', *shadow_kernels):
+                    if not re.search(r'#pragma\s+unroll\s+1\s+for\s*\(', bodies[name]):
+                        raise ValueError(f'du: {name} must limit loop unrolling')
                 signal_sources.extend(bodies[name] for _, name in slot_helpers)
-                signal_sources.append(standalone)
+                signal_sources.append(bodies['runSignalStandalone'])
             signal_sources.extend(bodies[name] for name in signal_kernels)
             signal_sources.append('}')
         if uses_loops or platform == 'musa':

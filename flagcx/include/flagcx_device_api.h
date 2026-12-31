@@ -46,7 +46,11 @@ typedef struct flagcxDevCommRequirements {
 
   bool interForceEnable;
   int interContextCount;
+  // On ACLSHMEM, reserve separate Signal IDs for concurrent sending cores
+  // sharing an effective context unless their sent ticket lines are disjoint.
   int interSignalCount;
+  // ACLSHMEM writers sharing a context must reserve disjoint cache lines
+  // for increments and resets. Include ID padding from flagcx_ascend_counter.h.
   int interCounterCount;
 
   // Symmetric scratch bytes per rank, reachable by every intra-node peer.

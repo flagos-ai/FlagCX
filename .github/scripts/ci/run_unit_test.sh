@@ -51,8 +51,50 @@ fi
 suite_log_dir="${FLAGCX_CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flagcx-ci-attempts}/suites"
 mkdir -p "$suite_log_dir"
 safe_suite=$(printf '%s' "$SUITE" | tr -c 'A-Za-z0-9_.-' '_')
-exec > >(tee -a "$suite_log_dir/$safe_suite.log") \
-  2> >(tee -a "$suite_log_dir/$safe_suite.log" >&2)
+# Bash does not wait for process substitutions. Own both writers until the
+# coverage report is complete, before the outer supervisor reaps descendants.
+suite_pipes=$(mktemp -d)
+mkfifo "$suite_pipes/out" "$suite_pipes/err"
+# Reserve two descriptors for the original streams, including on Bash 3.2.
+exec 7>&1 8>&2
+tee -a "$suite_log_dir/$safe_suite.log" <"$suite_pipes/out" &
+suite_out_pid=$!
+tee -a "$suite_log_dir/$safe_suite.log" <"$suite_pipes/err" >&2 &
+suite_err_pid=$!
+exec >"$suite_pipes/out" 2>"$suite_pipes/err"
+suite_started=0
+finish_suite() {
+  local status=$? report_status=0 writer drain_deadline= log_status=0
+  trap - EXIT
+  # Diagnostics and supplemental tests share the main suite's stop state.
+  if ((suite_started)); then
+    if ! flagcx_ci_end_suite; then
+      echo "Could not remove suite control directory" >&2
+      if ((status == 0)); then status=125; fi
+    fi
+  fi
+  if declare -F collect_cpp_coverage_on_exit >/dev/null; then
+    collect_cpp_coverage_on_exit || report_status=$?
+    if ((status == 0)); then status=$report_status; fi
+  fi
+  exec >&7 2>&8 7>&- 8>&-
+  flagcx_ci_start_budget drain_deadline "$FLAGCX_CI_TEST_KILL_AFTER"
+  for writer in "$suite_out_pid" "$suite_err_pid"; do
+    if ! flagcx_ci_child_exited "$writer" "$drain_deadline"; then
+      kill -KILL "$writer" 2>/dev/null || true
+      log_status=1
+    fi
+    wait "$writer" || log_status=1
+  done
+  if ((log_status)); then
+    echo "Failed to drain suite log for $SUITE" >&2
+    if ((status == 0)); then status=1; fi
+  fi
+  exit "$status"
+}
+trap finish_suite EXIT
+rm -- "$suite_pipes/out" "$suite_pipes/err"
+rmdir "$suite_pipes"
 
 if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
   coverage_build_dir="$PROJECT_ROOT"
@@ -71,11 +113,8 @@ if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
   export PYTHONPATH="$coverage_python_dir${PYTHONPATH:+:$PYTHONPATH}"
 
   collect_cpp_coverage_on_exit() {
-    local command_status=$?
-    local report_status=0
     local -a skip_args=()
-    trap - EXIT
-    mkdir -p "$report_dir"
+    mkdir -p "$report_dir" || return "$?"
     if [[ -n "${FLAGCX_CI_COVERAGE_SKIP_REASON:-}" ]]; then
       skip_args+=(--skip-reason "$FLAGCX_CI_COVERAGE_SKIP_REASON")
     fi
@@ -84,13 +123,8 @@ if [[ "${FLAGCX_CI_COVERAGE:-0}" == 1 ]]; then
       --build-dir "$coverage_build_dir" \
       --output-dir "$report_dir" \
       --platform "$(basename "$SET_ENV_SCRIPT" .sh)/$SUITE" \
-      "${skip_args[@]}" || report_status=$?
-    if ((command_status == 0 && report_status != 0)); then
-      command_status=$report_status
-    fi
-    exit "$command_status"
+      "${skip_args[@]}"
   }
-  trap collect_cpp_coverage_on_exit EXIT
 fi
 
 if declare -F flagcx_ci_configure_suite >/dev/null; then
@@ -769,6 +803,11 @@ run_device_api_unified_ir_shmem() {
 }
 
 run_suite() {
+  record_phase_failure() {
+    local rc=$?
+    if [[ -n "${FLAGCX_CI_SUITE_CONTROL:-}" ]]; then flagcx_ci_check_suite; fi
+    printf -v "$1" '%s' "$rc"
+  }
   local suite_dir="$PROJECT_ROOT/test/unittest/$SUITE"
   if [[ "$SUITE" == device_api_host ||
         "$SUITE" == device_api_shmem ||
@@ -824,7 +863,7 @@ run_suite() {
         GTEST_OUTPUT="xml:$gpu_result_xml" \
         FLAGCX_CI_TEST_LABEL="$SUITE unit tests" \
         "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || \
-        unit_status=$?
+        record_phase_failure unit_status
       if ((unit_status == 0 && check_gpu_tests != 0)) &&
          [[ "${FLAGCX_CI_REQUIRE_ADAPTOR_GPU_TESTS:-1}" == 1 ]]; then
         python3 "$PROJECT_ROOT/.github/scripts/ci/check_adaptor_gpu_tests.py" \
@@ -864,10 +903,10 @@ run_suite() {
           FLAGCX_LIB="$ibuc_project_build/lib"
         )
         flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
-          "${ibuc_project_args[@]}" || ibuc_status=$?
+          "${ibuc_project_args[@]}" || record_phase_failure ibuc_status
         if ((ibuc_status == 0)); then
           flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
-            "${ibuc_test_args[@]}" || ibuc_status=$?
+            "${ibuc_test_args[@]}" || record_phase_failure ibuc_status
         fi
         if ((ibuc_status == 0)); then
           env "${FLAGCX_CI_IBUC_ENV[@]}" \
@@ -878,7 +917,7 @@ run_suite() {
             GTEST_FILTER="NetAdaptorInterface.IbucAdvertisesTwoSidedContract:NetAdaptorLoopback.SendRecv:NetAdaptorLoopback.RegisterGpuMr:NetAdaptorLoopback.Ibuc*:IbucOwnershipTest.*:IbucRetransmissionTest.*" \
             FLAGCX_CI_TEST_LABEL="IBUC net adaptor tests" \
             "$TEST_RUNNER" make -C "$suite_dir" run-unit \
-              "${ibuc_test_args[@]}" || ibuc_status=$?
+              "${ibuc_test_args[@]}" || record_phase_failure ibuc_status
         fi
       fi
       # Exercise device IPC handles across processes and physical devices. Use
@@ -911,7 +950,7 @@ run_suite() {
       FLAGCX_CI_MPI_LABEL="$SUITE IPC MPI tests" \
         make -C "$suite_dir" run-mpi "${args[@]}" \
         MPIRUN="$MPI_RUNNER" MPI_NP=2 MPI_XML_DIR="$ipc_xml_dir" \
-        MPI_ENV="$ipc_mpi_env" || ipc_status=$?
+        MPI_ENV="$ipc_mpi_env" || record_phase_failure ipc_status
       if ((ipc_status == 0)) && [[ "$platform_name" == mthreads ]]; then
         python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
           --case IpcMemHandleMpiTest.CrossProcessLifecycle \
@@ -949,7 +988,7 @@ run_suite() {
           -x FLAGCX_IB_QPS_PER_CONNECTION=2 \
           -x FLAGCX_IB_SPLIT_DATA_ON_QPS=0 \
           "$suite_dir/build/bin/adaptor_mpi_tests" \
-          --gtest_filter="$geometry_filter" || geometry_status=$?
+          --gtest_filter="$geometry_filter" || record_phase_failure geometry_status
 
         FLAGCX_CI_MPI_LABEL="IBRC split-data mismatch" \
           "$MPI_RUNNER" --allow-run-as-root \
@@ -964,7 +1003,7 @@ run_suite() {
           -x FLAGCX_IB_QPS_PER_CONNECTION=2 \
           -x FLAGCX_IB_SPLIT_DATA_ON_QPS=1 \
           "$suite_dir/build/bin/adaptor_mpi_tests" \
-          --gtest_filter="$geometry_filter" || geometry_status=$?
+          --gtest_filter="$geometry_filter" || record_phase_failure geometry_status
       fi
       bash "$PROJECT_ROOT/test/script/host_mpi_cleanup_test.sh" || host_cleanup_status=$?
       if ((unit_status != 0 || ibuc_status != 0 || ipc_status != 0 ||
@@ -998,14 +1037,14 @@ run_suite() {
           FLAGCX_USE_HETERO_COMM=1 FLAGCX_MEM_ENABLE=1 FLAGCX_VMM_ENABLE=0 \
           FLAGCX_CI_TEST_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine unit tests" \
           "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || \
-          unit_status=$?
+          record_phase_failure unit_status
       fi
       if flagcx_ci_phase_supported p2p-write-mpi; then
         FLAGCX_P2P_QPS_PER_CONN=2 FLAGCX_IB_QPS_PER_CONNECTION=2 \
           FLAGCX_CI_MPI_LABEL="p2p ${FLAGCX_CI_P2P_LABEL}-engine WRITE MPI tests" \
           make -C "$suite_dir" run-mpi "${args[@]}" \
           MPIRUN="$MPI_RUNNER" \
-          MPI_ENV="$p2p_mpi_env" || mpi_status=$?
+          MPI_ENV="$p2p_mpi_env" || record_phase_failure mpi_status
       fi
       # Keep the v3 compatibility build isolated from the default v5 library.
       if ((FLAGCX_CI_TEST_BOTH_P2P_ENGINES != 0)); then
@@ -1024,10 +1063,10 @@ run_suite() {
         )
 
         flagcx_ci_run build make -C "$PROJECT_ROOT" --jobs="$(nproc)" \
-          "${legacy_project_args[@]}" || legacy_status=$?
+          "${legacy_project_args[@]}" || record_phase_failure legacy_status
         if ((legacy_status == 0)); then
           flagcx_ci_run build-tests make -C "$suite_dir" --jobs="$(nproc)" \
-            "${legacy_test_args[@]}" || legacy_status=$?
+            "${legacy_test_args[@]}" || record_phase_failure legacy_status
         fi
         if ((legacy_status == 0)); then
           legacy_built=1
@@ -1038,7 +1077,7 @@ run_suite() {
               FLAGCX_VMM_ENABLE=0 \
               FLAGCX_CI_TEST_LABEL="p2p legacy-engine unit tests" \
               "$TEST_RUNNER" make -C "$suite_dir" run-unit \
-                "${legacy_test_args[@]}" || legacy_status=$?
+                "${legacy_test_args[@]}" || record_phase_failure legacy_status
           fi
         fi
         if ((legacy_built != 0)) && flagcx_ci_phase_supported p2p-write-mpi; then
@@ -1047,7 +1086,7 @@ run_suite() {
             FLAGCX_CI_MPI_LABEL="p2p legacy-engine WRITE MPI tests" \
             make -C "$suite_dir" run-mpi \
               "${legacy_test_args[@]}" MPIRUN="$MPI_RUNNER" \
-              MPI_ENV="$p2p_mpi_env" || legacy_mpi_status=$?
+              MPI_ENV="$p2p_mpi_env" || record_phase_failure legacy_mpi_status
         fi
       fi
 
@@ -1066,9 +1105,9 @@ run_suite() {
             primary_build=build/p2p-compare/shared
             legacy_build=build/p2p-compare/legacy
           fi
-          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" "$primary_build" || perf_status=$?
+          flagcx_ci_run_p2p_perf "$FLAGCX_CI_P2P_LABEL" "$primary_build" || record_phase_failure perf_status
           if ((legacy_built)); then
-            flagcx_ci_run_p2p_perf legacy "$legacy_build" || legacy_perf_status=$?
+            flagcx_ci_run_p2p_perf legacy "$legacy_build" || record_phase_failure legacy_perf_status
           fi
         fi
       fi
@@ -1092,7 +1131,7 @@ run_suite() {
         ipc_xml_dir=$(mktemp -d "$suite_dir/build/rma-ipc-required.XXXXXX")
       fi
       FLAGCX_CI_TEST_LABEL="rma unit tests" \
-        "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || unit_status=$?
+        "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || record_phase_failure unit_status
       if ! flagcx_ci_phase_supported rma-mpi; then
         return "$unit_status"
       fi
@@ -1117,7 +1156,7 @@ run_suite() {
           make -C "$suite_dir" run-mpi-ipc "${args[@]}" \
           MPIRUN="$MPI_RUNNER" \
           IPC_XML_DIR="$ipc_xml_dir" \
-          IPC_FILTER="$ipc_filter" || ipc_status=$?
+          IPC_FILTER="$ipc_filter" || record_phase_failure ipc_status
       fi
       if ((ipc_status == 0)) && [[ "$rma_platform_name" == iluvatar ]]; then
         python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
@@ -1143,7 +1182,7 @@ run_suite() {
       elif flagcx_ci_require_rdma "$SUITE"; then
         FLAGCX_CI_MPI_LABEL="rma network MPI tests" \
           make -C "$suite_dir" run-mpi-net "${args[@]}" \
-          MPIRUN="$MPI_RUNNER" || network_status=$?
+          MPIRUN="$MPI_RUNNER" || record_phase_failure network_status
 
         # Visibility conformance is deliberately a separate process from the
         # general RMA suite: requirement overrides and VMM route selection are
@@ -1248,7 +1287,7 @@ run_suite() {
             NET_XML_DIR="$visibility_xml_dir" \
             RMA_VMM_ENABLE=0 \
             RMA_PLATFORM_ENV="$base_rma_platform_env ${visibility_common_env[*]} -x FLAGCX_DMABUF_ENABLE=0" || \
-            visibility_status=$?
+            record_phase_failure visibility_status
           if ((visibility_status == 0)) && [[ "$platform_name" == mthreads ]]; then
             python3 "$PROJECT_ROOT/.github/scripts/ci/check_required_gtests.py" \
               --case RmaTest.DirectConsumerReadVisibility \
@@ -1283,7 +1322,7 @@ run_suite() {
               MPIRUN="$MPI_RUNNER" NET_FILTER="$visibility_filter" \
               RMA_VMM_ENABLE=1 \
               RMA_PLATFORM_ENV="$base_rma_platform_env ${cuda_vmm_env[*]}" || \
-              visibility_status=$?
+              record_phase_failure visibility_status
           done
         elif ((run_visibility != 0)) && [[ "$platform_name" == "hygon" ]]; then
           # SHCA VMM VA must fail closed. If DMA-BUF is available, GetSmall
@@ -1309,7 +1348,7 @@ run_suite() {
               MPIRUN="$MPI_RUNNER" NET_FILTER="RmaTest.GetSmall" \
               RMA_VMM_ENABLE=1 \
               RMA_PLATFORM_ENV="$base_rma_platform_env ${hygon_vmm_env[*]}" || \
-              visibility_status=$?
+              record_phase_failure visibility_status
           done
         elif ((run_visibility != 0)) && [[ "$platform_name" == "ppu" ]]; then
           # Forcing READ turns the temporary NONE policy into a hard contract.
@@ -1333,7 +1372,7 @@ run_suite() {
             NET_FILTER="RmaTest.DirectConsumerReadVisibility" \
             RMA_VMM_ENABLE=0 \
             RMA_PLATFORM_ENV="$base_rma_platform_env ${ppu_forced_read_env[*]}" || \
-            visibility_status=$?
+            record_phase_failure visibility_status
         fi
         fi
       else
@@ -1383,7 +1422,7 @@ run_suite() {
         )
       fi
       FLAGCX_CI_TEST_LABEL="runner unit tests" \
-        "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || unit_status=$?
+        "$TEST_RUNNER" make -C "$suite_dir" run-unit "${args[@]}" || record_phase_failure unit_status
       if ! flagcx_ci_phase_supported runner-mpi; then
         return "$unit_status"
       fi
@@ -1391,7 +1430,7 @@ run_suite() {
       FLAGCX_CI_MPI_LABEL="runner default" \
         "$runner_mpi_runner" -np "$FLAGCX_CI_RUNNER_NP" --allow-run-as-root \
         -x FLAGCX_CI_EXPECT_RUNNER_MODE=HOMO \
-        ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || default_status=$?
+        ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || record_phase_failure default_status
       if flagcx_ci_phase_supported runner-heterogeneous; then
         if [[ "${FLAGCX_CI_SKIP_RUNNER_HYBRID:-0}" == "1" ]]; then
           echo "Skipping runner heterogeneous: platform capability flag FLAGCX_CI_SKIP_RUNNER_HYBRID=1"
@@ -1403,7 +1442,7 @@ run_suite() {
           -x FLAGCX_P2P_DISABLE=0 \
           -x FLAGCX_CI_EXPECT_RUNNER_MODE=HYBRID \
           -x FLAGCX_CI_EXPECT_PEER_TRANSPORT=P2P \
-          ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || hybrid_status=$?
+          ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || record_phase_failure hybrid_status
         fi
       fi
       if [[ "${FLAGCX_CI_HAS_RDMA:-1}" == "1" ]]; then
@@ -1423,7 +1462,7 @@ run_suite() {
           -x FLAGCX_CI_EXPECT_COLL_MULTICHANNEL=1 \
           -x FLAGCX_CI_EXPECT_PXN=0 \
           "${runner_net_platform_env[@]}" \
-          ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || net_status=$?
+          ./build/bin/runner_mpi_tests "${runner_filter_args[@]}" || record_phase_failure net_status
       else
         echo "Skipping runner forced NET: FLAGCX_CI_HAS_RDMA=0 (no RDMA device available)"
       fi
@@ -1437,7 +1476,7 @@ run_suite() {
           -x FLAGCX_CI_EXPECT_PEER_TRANSPORT=P2P \
           -x FLAGCX_CI_RUNNER_BYTES=1048576 \
           ./build/bin/runner_mpi_tests \
-          --gtest_filter=FlagCXCollTest.SendRecv || p2p_1m_status=$?
+          --gtest_filter=FlagCXCollTest.SendRecv || record_phase_failure p2p_1m_status
         if [[ "${FLAGCX_CI_HAS_RDMA:-1}" == "1" ]]; then
           FLAGCX_CI_MPI_LABEL="runner forced NET SendRecv 1 MiB" \
             "$runner_mpi_runner" -np "$FLAGCX_CI_RUNNER_NP" --allow-run-as-root \
@@ -1457,7 +1496,7 @@ run_suite() {
             -x FLAGCX_CI_RUNNER_BYTES=1048576 \
             "${runner_net_platform_env[@]}" \
             ./build/bin/runner_mpi_tests \
-            --gtest_filter=FlagCXCollTest.SendRecv || net_1m_status=$?
+            --gtest_filter=FlagCXCollTest.SendRecv || record_phase_failure net_1m_status
         fi
       fi
       if [[ "${FLAGCX_CI_HAS_RDMA:-1}" == "1" ]]; then
@@ -1479,7 +1518,7 @@ run_suite() {
           -x FLAGCX_CI_RUNNER_BYTES=67108864 \
           "${runner_net_platform_env[@]}" \
           ./build/bin/runner_mpi_tests \
-          --gtest_filter=FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || stripe_status=$?
+          --gtest_filter=FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || record_phase_failure stripe_status
       else
         echo "Skipping runner forced NET multi-QP striping: FLAGCX_CI_HAS_RDMA=0 (no RDMA device available)"
       fi
@@ -1524,7 +1563,7 @@ run_suite() {
           "${pxn_platform_env[@]}" \
           "${runner_net_platform_env[@]}" \
           ./build/bin/runner_mpi_tests \
-          --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || pxn_status=$?
+          --gtest_filter=FlagCXCollTest.SendRecv:FlagCXCollTest.AllReduce:FlagCXCollTest.AlltoAll:FlagCXCollTest.FinalizeThenDestroy || record_phase_failure pxn_status
       elif [[ "${FLAGCX_CI_HAS_RDMA:-1}" != "1" && "${FLAGCX_CI_ENABLE_PXN:-1}" == "1" ]]; then
         echo "Skipping runner PXN: FLAGCX_CI_HAS_RDMA=0 (no RDMA device available)"
       fi
@@ -1542,7 +1581,7 @@ run_suite() {
         return
       fi
       local symmem_status=0
-      bash "$PROJECT_ROOT/test/script/symmem_test.sh" || symmem_status=$?
+      bash "$PROJECT_ROOT/test/script/symmem_test.sh" || record_phase_failure symmem_status
       : "${FLAGCX_CI_SYMMEM_NODE_NP:=2}"
       declare -p FLAGCX_CI_NODE1_MPI_ARGS >/dev/null 2>&1 || {
         echo "symmem NET tests require FLAGCX_CI_NODE1_MPI_ARGS" >&2
@@ -1616,7 +1655,7 @@ run_suite() {
           -x LD_LIBRARY_PATH \
           "${symmem_platform_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
           "$symmem_bin" \
-          --gtest_filter=SymMemTest.RemotePeersWithoutNetworkDoNotPublishWindow || symmem_status=$?
+          --gtest_filter=SymMemTest.RemotePeersWithoutNetworkDoNotPublishWindow || record_phase_failure symmem_status
       else
         local vmm_local_reason
         vmm_local_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
@@ -1635,7 +1674,7 @@ run_suite() {
           -x FLAGCX_CI_REQUIRE_LOCAL_IPC_NET_FALLBACK=1 \
           "${symmem_platform_env[@]}" "${FLAGCX_CI_NODE1_MPI_ARGS[@]}" \
           "$symmem_bin" \
-          --gtest_filter=SymMemTest.RankLocalIpcFailureUsesNetworkMrFallback:SymMemTest.P2pDisabledLocalWindowAcquiresNetworkMrBeforePublish || symmem_status=$?
+          --gtest_filter=SymMemTest.RankLocalIpcFailureUsesNetworkMrFallback:SymMemTest.P2pDisabledLocalWindowAcquiresNetworkMrBeforePublish || record_phase_failure symmem_status
       else
         flagcx_ci_report_skipped_suite "symmem local IPC + NET fallback" \
           "$local_ipc_net_reason"
@@ -1656,7 +1695,7 @@ run_suite() {
           "${symmem_common_env[@]}" -x FLAGCX_VMM_ENABLE=0 \
           -x FLAGCX_DMABUF_ENABLE="$symmem_dmabuf_enable" \
           "${symmem_platform_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-          "$symmem_bin" "$symmem_filter" || symmem_status=$?
+          "$symmem_bin" "$symmem_filter" || record_phase_failure symmem_status
       else
         flagcx_ci_report_skipped_suite "symmem IPC + NET" "$ipc_net_reason"
       fi
@@ -1679,7 +1718,7 @@ run_suite() {
           -x FLAGCX_CI_CHECK_SEGMENTED_NET_FALLBACK=1 \
           -x FLAGCX_CI_REQUIRE_MIXED_NODE_VMM=1 \
           "${symmem_platform_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
-          "$symmem_bin" "$symmem_filter" || symmem_status=$?
+          "$symmem_bin" "$symmem_filter" || record_phase_failure symmem_status
       else
         local vmm_net_reason
         vmm_net_reason=$(python3 "$PROJECT_ROOT/.github/scripts/ci/ignore_test.py" \
@@ -1714,7 +1753,7 @@ run_suite() {
           "${symmem_route_union_env[@]}" \
           "${symmem_platform_env[@]}" "${FLAGCX_CI_NODE2_MPI_ARGS[@]}" \
           "$symmem_bin" \
-          --gtest_filter=SymMemTest.VmmNetRouteCapabilityUnion || symmem_status=$?
+          --gtest_filter=SymMemTest.VmmNetRouteCapabilityUnion || record_phase_failure symmem_status
       else
         flagcx_ci_report_skipped_suite "symmem VMM + NET route union" \
           "$route_union_reason"
@@ -1808,6 +1847,8 @@ fi
 build_project
 build_suite
 flagcx_ci_start_budget FLAGCX_CI_TEST_DEADLINE "$FLAGCX_CI_SUITE_TEST_BUDGET"
+flagcx_ci_start_suite
+suite_started=1
 set +e
 (
   set -e
@@ -1815,6 +1856,7 @@ set +e
 )
 suite_status=$?
 set -e
+flagcx_ci_check_suite
 if ((suite_status != 0)); then
   if [[ "$(basename "$SET_ENV_SCRIPT" .sh)" == ascend &&
         "$suite_status" != 130 && "$suite_status" != 143 ]]; then

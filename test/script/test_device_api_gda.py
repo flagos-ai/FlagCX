@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +117,7 @@ touch "$2"
             method("ready(const flagcxXpuNetioDeviceContext"),
             method("signal(DefaultNetContext ctx, const Net &net", True),
             method("waitSignal(DefaultNetContext ctx, const Net &", True),
+            method("pollSignal(const flagcxXpuNetioDeviceContext"),
             method("readSignal(DefaultNetContext ctx, const Net &"),
             *(method(f"dispatch(Net::{op}Op *", True)
               for op in ("Signal", "WaitSignal", "ReadSignal")),
@@ -135,7 +137,11 @@ template<> struct PlatformTraits<MusaPlatform> : PlatformTraits<DefaultPlatform>
 #include "device_api/comm_traits.h"
 #include "device_api/devnet/default_net_gda_policy.h"
 template<> struct DefaultNetProviderPolicy<MusaPlatform> : DefaultNetGdaPolicy {};
-template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {};
+template<> struct PlatformTraits<NvidiaPlatform> : PlatformTraits<DefaultPlatform> {
+  struct Intrin : PlatformTraits<DefaultPlatform>::Intrin {
+    static void spinBackoff(int) {}
+  };
+};
 enum xpu_netio_status_t { XPU_NETIO_INVALID_ARGUMENT = 1, XPU_NETIO_ABORTED, XPU_NETIO_TIMEOUT };
 struct flagcxXpuNetioDeviceContext {
   unsigned userSignalCount, signalCount;
@@ -144,14 +150,22 @@ struct flagcxXpuNetioDeviceContext {
   void *contexts;
 };
 static int posts;
+static uint64_t clockTick;
+static uint32_t *abortAtDeadline;
 template<> struct DefaultNetProvider<MusaPlatform> : DefaultNetProvider<DefaultPlatform> {
   using Api = CommTraits<DefaultBackend<MusaPlatform>>;
   using Net = Api::Net;
   using Team = Api::Team;
   using Atomic = PlatformTraits<MusaPlatform>::Atomic;
   struct Clock {
-    static uint64_t now() { return 0; }
-    static uint64_t elapsedNs(uint64_t, uint64_t) { return UINT64_MAX; }
+    static uint64_t now() {
+      if (clockTick == 2 && abortAtDeadline)
+        *abortAtDeadline = 1;
+      return clockTick++;
+    }
+    static uint64_t elapsedNs(uint64_t start, uint64_t end) {
+      return end - start;
+    }
   };
   static constexpr bool isGda = true;
   template<class N> static bool isValid(DefaultNetContext ctx, const N &, bool) {
@@ -221,6 +235,36 @@ int main() {
       }
     }
   }
+  uint32_t aborted = 1;
+  state.abortFlag = &aborted;
+  state.timeoutNs = 2;
+  for (auto kind : {FLAGCX_COOP_THREAD, FLAGCX_COOP_WARP, FLAGCX_COOP_BLOCK}) {
+    aborted = 1;
+    for (uint64_t wanted : {7u, 8u}) {
+      error = 0;
+      flagcxDevWaitSignal(&dc, 0, wanted, 64, 0, kind, acquire);
+      assert(error == XPU_NETIO_ABORTED);
+    }
+    posts = error = 0;
+    flagcxDevSignalInc(&dc, FLAGCX_TEAM_WORLD, 1, 1, 0, kind,
+                       flagcxDeviceScopeSystem);
+    assert(error == XPU_NETIO_ABORTED && posts == 0);
+    error = 0;
+    flagcxDevSignalAdd(&dc, FLAGCX_TEAM_WORLD, 1, 1, 5, 0, kind,
+                       flagcxDeviceScopeSystem);
+    assert(error == XPU_NETIO_ABORTED && posts == 0);
+
+    // The deadline and optional abort arrive on the second missed poll.
+    for (bool raiseAbort : {false, true}) {
+      aborted = error = 0;
+      clockTick = 0;
+      abortAtDeadline = raiseAbort ? &aborted : nullptr;
+      flagcxDevWaitSignal(&dc, 0, 8, 64, 0, kind, acquire);
+      assert(error == (raiseAbort ? XPU_NETIO_ABORTED : XPU_NETIO_TIMEOUT));
+    }
+    abortAtDeadline = nullptr;
+  }
+  state.abortFlag = nullptr;
   // Release is invalid for a load, even with provider-owned width checks.
   error = 0;
   assert(!flagcxDevReadSignal(&dc,0,64,0,flagcxDeviceMemoryOrderRelease));
@@ -259,6 +303,49 @@ int main() {
                 self.assertIn("FLAGCX_GDA_ENABLE=0", launch)
                 self.assertNotIn("FLAGCX_GDA_ENABLE=1", launch)
                 self.assertNotIn("device_api_gda", output)
+
+    def test_gda_relinks_after_device_header_change(self):
+        # Exercise the real recursive make. Mirror a device-only dependency
+        # in the leaf's depfile and copy its value through the simulated link.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            header = root / "provider.cuh"
+            obj = root / "kernel/obj/gda_proxy_benchmark.o"
+            binary = root / "bin/perf_internode_gda_proxy"
+            compiler = root / "compiler"
+            compiler.write_text("""#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+case "$2" in
+  *.o) echo "$2: $HEADER" > "$2.d"; cp "$HEADER" "$2" ;;
+  *) cp "$OBJECT" "$2" ;;
+esac
+echo "$2" >> "$LOG"
+""")
+            compiler.chmod(0o755)
+            log = root / "build.log"
+
+            def build():
+                log.write_text("")
+                result = subprocess.run(
+                    ["make", "-j4", "gda_proxy", "USE_NVIDIA=1", "USE_XPUNETIO=1",
+                     "DEVICE_API_BACKEND=default", "COMPILE_KERNEL=1",
+                     f"BUILDDIR={root}", f"KERNEL_OBJ_DIR={obj.parent}",
+                     f"DEVICE_COMPILER={compiler}", f"CXX={compiler}"],
+                    cwd=ROOT / "test/perf/device_api", text=True, capture_output=True,
+                    env=dict(os.environ, HEADER=str(header), OBJECT=str(obj),
+                             LOG=str(log)), timeout=45)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return log.read_text().splitlines()
+
+            header.write_text("v1")
+            self.assertEqual(build(), [str(obj), str(binary)])
+            self.assertEqual(build(), [])
+            time.sleep(1.05)  # Older Make versions compare whole seconds.
+            header.write_text("v2")
+            self.assertEqual(build(), [str(obj), str(binary)])
+            self.assertEqual(binary.read_text(), "v2")
+            self.assertEqual(build(), [])
 
     def test_gda_benchmark_requires_nvidia_and_xpu_netio(self):
         for platform in (

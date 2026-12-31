@@ -107,7 +107,12 @@ struct flagcxCloseFrame {
   uint64_t round;
 };
 
+// Multi-rank SHMEM teardown reuses the local-owner phase's pre/post votes.
+// Zero-initialized for communicators that never entered SHMEM creation.
+enum class flagcxShmemClose { Inactive, Prepare, Drain, Finish };
+
 struct flagcxCloseProgress {
+  flagcxShmemClose shmem;
   bool managed, active, postPending, ownerPending, awaitingDecision;
   bool relayCleanupAgreed;
   int sent, received, hop, failedRank;
