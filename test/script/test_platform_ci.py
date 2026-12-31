@@ -946,6 +946,39 @@ if run_failed_suite; then exit 99; else test "$?" = 7; fi
         self.assertIn("flagcxIbUseGlobalRoute(devInfo->linkLayer)", ibrc)
         self.assertIn("flagcxIbRtrQp(qp->qp", ibrc)
 
+    def test_hygon_device_api_mlx5_uses_one_port_for_both_nodes(self):
+        script = r'''
+            SUITE=$2
+            source "$1"
+            flagcx_ci_configure_suite "$SUITE"
+            printf '%s\n' "${FLAGCX_CI_PROJECT_MAKE_ARGS[*]}" "${FLAGCX_CI_TEST_MAKE_ARGS[*]}"
+            printf '%s\n' "${FLAGCX_CI_NODE1_MPI_ARGS[*]}" "${FLAGCX_CI_NODE2_MPI_ARGS[*]}"
+            printf '%s\n' "$FLAGCX_IB_HCA ${NCCL_IB_HCA:-} ${NCCL_IB_GID_INDEX:-}"
+        '''
+
+        def configure(suite, hca="mlx5_101", gid="3"):
+            return subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", str(HYGON_ENV), suite],
+                env={**os.environ, "FLAGCX_CI_HYGON_MLX5_HCA": hca,
+                     "FLAGCX_IB_GID_INDEX": gid, "NCCL_IB_HCA": "shca_0",
+                     "NCCL_IB_GID_INDEX": "1"},
+                text=True, capture_output=True,
+            )
+
+        for suite in ("device_api", "device_api_unified_ir"):
+            result = configure(suite)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("USE_SHCA=0"), 2)
+            self.assertEqual(result.stdout.count("FLAGCX_IB_HCA==mlx5_101:1"), 2)
+            self.assertIn("=mlx5_101:1 =mlx5_101:1 3", result.stdout)
+        for suite in ("device_api_shmem", "rma"):
+            result = configure(suite)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("USE_SHCA=1"), 2)
+            self.assertIn("shca_0,shca_3 shca_0 1", result.stdout)
+        self.assertNotEqual(configure("device_api", hca="mlx5_101,mlx5_108").returncode, 0)
+        self.assertNotEqual(configure("device_api", gid="").returncode, 0)
+
     def test_hygon_rdma_suites_use_connected_shca_fabric(self):
         hygon_env = HYGON_ENV.read_text()
 
