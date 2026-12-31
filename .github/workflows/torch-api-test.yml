@@ -469,6 +469,9 @@ jobs:
     timeout-minutes: 65
 
     env:
+      FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
+      COVERAGE_REPORT: coverage-ascend-gpu-torch.json
+      COVERAGE_ARTIFACT: coverage-ascend-gpu-torch
       FLAGCX_CI_CONTAINER_NAME: flagcx-ascend-torch_api-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
@@ -477,6 +480,7 @@ jobs:
       - name: Run torch-api-test (ascend) in configured container
         shell: bash
         env:
+          FLAGCX_CI_TORCH_COVERAGE: '1'
           FLAGCX_CI_DOCKER_ARGS: ${{ needs.load-hardware-container-configs.outputs.ascend_docker_args }}
           FLAGCX_CI_IMAGE: ${{ needs.load-hardware-container-configs.outputs.ascend_ci_image }}
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.ascend_set_env }}
@@ -486,6 +490,9 @@ jobs:
           ascend torch-api
 
       - *torch-cleanup
+      - *torch-coverage-collect
+      - *torch-coverage-upload
+      - *torch-coverage-archive
       - *torch-attempts
 
   torch-api-test-kunlunxin:
@@ -494,6 +501,10 @@ jobs:
     needs: load-hardware-container-configs
     runs-on: ${{ fromJSON(needs.load-hardware-container-configs.outputs.kunlunxin_runs_on) }}
     timeout-minutes: 65
+    env:
+      FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
+      COVERAGE_REPORT: coverage-kunlunxin-gpu-torch.json
+      COVERAGE_ARTIFACT: coverage-kunlunxin-gpu-torch
     container:
       image: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ci_image }}
       options: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_container_options }}
@@ -518,6 +529,8 @@ jobs:
       - name: Run torch-api-test (kunlunxin) in job container
         shell: bash
         env:
+          FLAGCX_CI_TORCH_COVERAGE: '1'
+          FLAGCX_CI_COVERAGE_REPORT: ${{ github.workspace }}/.ci-logs/coverage-kunlunxin-gpu-torch.json
           FLAGCX_CI_SET_ENV: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_set_env }}
           FLAGCX_CI_IGNORE_TEST: ${{ needs.load-hardware-container-configs.outputs.kunlunxin_ignore_test }}
         run: |
@@ -528,6 +541,9 @@ jobs:
           bash .github/scripts/ci/run_in_host_network.sh \
             bash .github/scripts/ci/run_hardware_workload.sh kunlunxin torch-api "$FLAGCX_CI_SET_ENV" '' 2>&1 | tee "$FLAGCX_CI_LOG_DIR/torch-api.log"
 
+      - *torch-coverage-collect
+      - *torch-coverage-upload
+      - *torch-coverage-archive
       - *torch-attempts
 
   torch_api_complete:

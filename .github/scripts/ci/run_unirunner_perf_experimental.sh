@@ -55,7 +55,9 @@ flagcx_ci_unirunner_perf GroupedAG 7 perf_allgather \
 unirunner_perf_args=(
   -v 1 -d float32 -o sum -b 64K
   -e "${FLAGCX_CI_UNIRUNNER_SLICED_AR_MAX_BYTES:-${unirunner_sliced_ar_max_bytes:-64M}}"
-  -f 2 -w 20 -n 200
+  -f 2
+  -w "${unirunner_sliced_ar_warmup:-20}"
+  -n "${unirunner_sliced_ar_iterations:-200}"
 )
 flagcx_ci_unirunner_perf SlicedAR 6 perf_allreduce \
   ${unirunner_sliced_env[@]+"${unirunner_sliced_env[@]}"} \

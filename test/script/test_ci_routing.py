@@ -1312,7 +1312,9 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         caller = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())
         token = caller["jobs"]["torch_api_tests"]["secrets"]["FLAGCICD_API_TOKEN"]
         self.assertIn("needs.prepare.outputs.repository == github.repository", token)
-        for platform in ("cuda", "hygon", "metax", "ppu", "iluvatar", "mthreads"):
+        for platform in (
+            "cuda", "hygon", "metax", "ppu", "iluvatar", "mthreads", "ascend", "kunlunxin"
+        ):
             with self.subTest(platform=platform):
                 job = workflow["jobs"][f"torch-api-test-{platform}"]
                 steps = {step.get("name"): step for step in job["steps"]}
@@ -1331,13 +1333,15 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
                 self.assertIn("FLAGCICD_TOKEN_SET == 'true'", upload["if"])
                 self.assertIn("hashFiles(env.COVERAGE_REPORT)", upload["if"])
                 self.assertIn("github.event.issue.number", upload["with"]["pr_id"])
-                self.assertNotIn("container", job)
+                if platform != "kunlunxin":
+                    self.assertNotIn("container", job)
                 self.assertIn("Collect Python coverage report", steps)
                 self.assertIn('cp "$FLAGCX_CI_LOG_DIR/$COVERAGE_REPORT" "$COVERAGE_REPORT"',
                               steps["Collect Python coverage report"]["run"])
                 self.assertEqual(archive["path"], upload["with"]["report_path"])
                 display = "musa" if platform == "mthreads" else platform
-                workload = steps[f"Run torch-api-test ({display}) in configured container"]
+                suffix = "in job container" if platform == "kunlunxin" else "in configured container"
+                workload = steps[f"Run torch-api-test ({display}) {suffix}"]
                 self.assertEqual(workload["env"]["FLAGCX_CI_TORCH_COVERAGE"], "1")
                 runner = (REPO_ROOT / f".github/scripts/ci/run_{platform}_workload.sh").read_text()
                 self.assertIn('bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"', runner)
@@ -1345,7 +1349,11 @@ flagcx_ci_limit_timeout "$FLAGCX_CI_MPI_TIMEOUT" details
         container_runner = (REPO_ROOT / ".github/scripts/ci/run_hardware_container.sh").read_text()
         self.assertIn('coverage-${platform}-gpu-torch.json', container_runner)
         runner = (REPO_ROOT / ".github/scripts/ci/run_torch_coverage.sh").read_text()
-        self.assertIn('-m coverage run -m unittest "${tests[@]}"', runner)
+        self.assertIn("--cov=src/flagcx --cov=plugin/torch --cov-report=", runner)
+        self.assertIn('COVERAGE_FILE="$unit_coverage_file"', runner)
+        self.assertIn('COVERAGE_FILE="$focused_coverage_file"', runner)
+        self.assertIn('coverage combine "$project_root"', runner)
+        self.assertIn('coverage json -o "$report_path"', runner)
 
     def test_ordinary_comments_cannot_cancel_pr_ci(self):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/unit-test.yml").read_text())

@@ -39,4 +39,6 @@ common_env=(
 
 unirunner_platform=MetaX
 unirunner_sliced_ar_max_bytes=${FLAGCX_CI_METAX_SLICED_AR_MAX_BYTES:-64M}
+unirunner_sliced_ar_warmup=2
+unirunner_sliced_ar_iterations=5
 source "$project_root/.github/scripts/ci/run_unirunner_perf_experimental.sh" || exit $?

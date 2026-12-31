@@ -139,6 +139,10 @@ case "$workload" in
       report_torch_hccl_failure
       exit "$status"
     }
+    if [[ "${FLAGCX_CI_TORCH_COVERAGE:-0}" == 1 ]]; then
+      flagcx_ci_run torch-build "$PYTHON_BIN" -m pip install --quiet coverage==7.10.7 pytest-cov==7.1.0
+      bash "$project_root/.github/scripts/ci/run_torch_coverage.sh"
+    fi
     ;;
   *)
     echo "Unknown Ascend workload: $workload" >&2

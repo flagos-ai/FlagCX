@@ -35,7 +35,7 @@ jobs:
 
       - name: Run CI script unit tests
         run: |
-          python3 -m pip install --quiet setuptools wheel pyyaml==6.0.2 coverage==7.10.7 gcovr==8.2
+          python3 -m pip install --quiet setuptools wheel pyyaml==6.0.2 coverage==7.10.7 pytest-cov==7.1.0 gcovr==8.2
 
           # The watchdog relies on GNU timeout to terminate the whole process group.
           # Ubuntu 26.04 ships the Rust implementation as timeout by default.
