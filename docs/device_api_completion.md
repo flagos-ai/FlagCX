@@ -227,10 +227,12 @@ library and device code together when upgrading the barrier layouts.
   Acquire orders subsequent reads. Channel state still needs publication
   and consumption fences even with relaxed ordering.
   Ordinary barriers retain the full team quiet for every memory order.
-  On XPU3, combined INTRA cluster sync joins all writers before the
-  leader drains each member including self. Other cores can poll the
-  incoming slots concurrently. Publication follows the last drain.
-  A final group sync joins publication and consumption before reuse.
+  On XPU3, combined INTRA cluster sync can use three cores per team
+  member. After all writers join, one core drains each destination
+  including self while another resolves its inbox. A second group sync
+  ensures every drain has completed before publication. A third core
+  waits for that source. The final group sync joins publication and
+  consumption before reuse. Smaller clusters use ordinary arrive and wait.
   TLE AllGather uses a full team barrier before and after stores on
   every active channel, including channels used for local copies.
   The XPU scalar IR additionally supports three explicit INTRA operations

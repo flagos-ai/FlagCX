@@ -129,7 +129,10 @@ compares 8192/512 to a 128 KiB block with a 2048-byte limit for inputs
 of at least 128 KiB per rank. With `--autotune`, all ranks test the same
 ordered candidates for each shape, including 512, 1024 and 2048-byte
 limits, blocks up to 65536 FP16/BF16 or 32768 FP32 elements, and a
-reduced CTA count for grids larger than 12 P800 clusters. Each candidate
+reduced CTA count for grids larger than 12 P800 clusters. For striped
+transfers consisting of full 128 KiB tiles the search also tries a
+4096-byte per-core limit at the same block size and stripe counts.
+Each candidate
 must pass a back-to-back buffer reuse test with different inputs.
 
 1. Screen each candidate with three batches of two warmups and five

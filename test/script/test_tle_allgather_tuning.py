@@ -98,6 +98,17 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(selected, b)
         self.assertEqual(details[-1]["confirm_us"], [])
 
+    def test_independent_buffer_limit_for_full_tiles(self):
+        for itemsize in (2, 4):
+            tile = 131072 // itemsize
+            for count in (tile, 4 * tile, 128 * tile):
+                configs = list(policy.striped_configs(4, count, itemsize, False))
+                for stripes in range(1, min(count // tile, 2) + 1):
+                    for limit in (2048, 4096):
+                        self.assertIn(("split", tile, limit, stripes), configs)
+                self.assertFalse(any(c[2] == 4096 for c in
+                                     policy.striped_configs(4, count - 1, itemsize, True)))
+
     def test_legal_grids_and_modes(self):
         for size in (2, 4):
             for world in (2, 4, 8):
@@ -113,7 +124,7 @@ class TuningTest(unittest.TestCase):
                     self.assertEqual(max(c[3] for c in configs), min(8 // world, max(count // c[1] for c in configs)))
         grids = [(b, l, s) for m, b, l, s in policy.striped_configs(2, 2**20, 2, True) if m == "split"]
         self.assertEqual({s for _, _, s in grids}, {1, 2, 3, 4})
-        self.assertEqual({l for _, l, _ in grids}, {512, 1024, 2048})
+        self.assertEqual({l for _, l, _ in grids}, {512, 1024, 2048, 4096})
         self.assertEqual({c[0] for c in policy.striped_configs(2, 2**20, 2, False)}, {"split"})
 
 

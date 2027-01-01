@@ -863,13 +863,28 @@ int main() {
     ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_BLOCK, 6, false,
                                  flagcxDeviceMemoryOrderAcqRel);
   core = 0;
-  assert(coreQuiet == startQuiet + 4 + 3 && syncs == startSync + 2 * cores);
+  assert(coreQuiet == startQuiet + 4 + 3 && syncs == startSync + 3 * cores);
   assert(notified == (1u << 2));
   assert(quietPeers == ((1u << 0) | (1u << 2) | (1u << 4) | (1u << 6)));
   assert(writer[fullBlock+arrivedOffset] == 1 && target[fullBlock+arrivedOffset] == 1);
   for (int pe : permuted)
     assert(planes[fullBlock+FLAGCX_XSHMEM_BARRIER_CONSUMED+pe] == 1);
   assert(shadow == initialShadow && read() == initialValue);
+
+  // One core short of three per member must fall back to the full
+  // cluster quiet, without losing any cursor on the same channel.
+  const int savedCores = cores, fallbackQuiet = clusterQuiet;
+  cores = 3 * sub.intraSize - 1;
+  arrivals[fullBlock+6] = arrivals[fullBlock+2] = 2;
+  for (core = 0; core < cores; ++core)
+    ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_BLOCK, 6, false,
+                                 flagcxDeviceMemoryOrderAcqRel);
+  assert(clusterQuiet == fallbackQuiet + cores * sub.intraSize);
+  for (int pe : permuted)
+    assert(planes[fullBlock+FLAGCX_XSHMEM_BARRIER_CONSUMED+pe] == 2);
+  assert(writer[fullBlock+arrivedOffset] == 2 && target[fullBlock+arrivedOffset] == 2);
+  core = 0;
+  cores = savedCores;
 
   // Larger teams retain the global map and validate the last member too.
   int largeMap[] = {4, 0, 6, 2, 1, 3, 5, 7, 9};

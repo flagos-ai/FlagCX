@@ -54,6 +54,10 @@ def striped_configs(world, count, itemsize, rendezvous):
     else:
         limits = (2048, 1024, 512) if count <= 64 * large else (2048,)
         blocks = [(64 * limit // itemsize, limit) for limit in limits]
+        # Decouple per-core buffer capacity from the transfer size. The
+        # 128 KiB tile can use a larger buffer without doubling the tile.
+        if count % large == 0:
+            blocks.append((large, 4096))
     for block, limit in blocks:
         for stripes in range(1, min(count // block, 8 // world) + 1):
             yield "split", block, limit, stripes

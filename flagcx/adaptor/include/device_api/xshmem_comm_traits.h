@@ -1267,22 +1267,36 @@ struct XshmemBarrierBase {
 
   FLAGCX_DEVICE_INLINE_FUNC void sync(flagcxDeviceMemoryOrder_t order) {
 #if defined(__arch_xpu3__)
-    // A combined INTRA sync owns both phases. All writers join before
-    // core zero runs the same per-PE system fences as cluster quiet.
-    // The remaining cores can already poll independent incoming tickets.
-    // No arrival is sent until every target (including self) is drained.
-    if (state && teamPeMap && coop.size() > 1 &&
+    // A cluster can dedicate three cores to each member: drain, publish
+    // and wait. Keep the ordinary implementation for smaller groups.
+    if (state && teamPeMap && coop.size() >= 3 * teamSize &&
         flagcxXshmemDevice::usesCluster(coop)) {
       const int tid = coop.threadRank();
+      const bool sender = tid >= teamSize && tid < 2 * teamSize;
+      const int dst = sender ? pe(tid - teamSize) : -1;
+      auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+      XshmemTransport::MappedSignal pending{};
+
+      // Join every writer before issuing one system fence per PE, including
+      // self. Preparing an inbox has no effect on the remote PE or cursor.
       flagcxXshmemDevice::threadFence();
       coop.sync();
-      if (tid == 0) {
-        for (int member = 0; member < teamSize; ++member)
-          flagcxXshmemDevice::quietCore(pe(member));
-        publishArrivals();
-      } else {
-        for (int member = tid - 1; member < teamSize; member += coop.size() - 1)
-          waitSource(pe(member));
+      if (tid < teamSize)
+        flagcxXshmemDevice::quietCore(pe(tid));
+      else if (sender && dst != myPE)
+        pending = XshmemTransport::prepareSignal(state + dst, slot, dst, 1);
+
+      // No sender can publish until ALL destinations have drained.
+      coop.sync();
+      if (sender) {
+        if (dst == myPE)
+          *slot = XshmemTickets::issue(state + dst, 1);
+        else if (pending.outbox)
+          pending.publish(state + dst, dst);
+        else
+          XshmemTransport::signal(state + dst, slot, dst, 1, false);
+      } else if (tid >= 2 * teamSize && tid < 3 * teamSize) {
+        waitSource(pe(tid - 2 * teamSize));
       }
       // Publish both sent and consumed cursors before channel reuse.
       flagcxXshmemDevice::threadFence();
