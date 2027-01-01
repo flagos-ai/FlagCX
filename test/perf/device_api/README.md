@@ -109,6 +109,11 @@ size. All other shapes keep bounds checks on loads and stores.
   Different channels can progress independently. Kernel completion joins
   all stripes. The input must be disjoint from the symmetric output.
   Order previous consumers on the launch stream or by event dependency.
+- For inputs above 8 MiB per rank, `asymmetric` assigns one CTA to the
+  entire local shard and two to four stripes to each remote destination.
+  The grid uses `(world - 1) * stripes + 1` channels. It is eligible
+  only when this fits within eight channels. Each channel uses the same
+  full-team Pre and Post barriers as `split`.
 - The optional `--rendezvous` adds `pipeline` with split-phase Pre.
   A release arrival and an acquire wait surround the address lookup.
   This requires the XPU barrier extensions in FlagTree and FlagCX and
@@ -132,15 +137,22 @@ limits, blocks up to 65536 FP16/BF16 or 32768 FP32 elements, and a
 reduced CTA count for grids larger than 12 P800 clusters. For striped
 transfers consisting of full 128 KiB tiles the search also tries a
 4096-byte per-core limit at the same block size and stripe counts.
-Each candidate
-must pass a back-to-back buffer reuse test with different inputs.
+Every measured candidate must pass a back-to-back buffer reuse test
+with different inputs.
 
-1. Screen each candidate with three batches of two warmups and five
-   timed calls. Rank candidates by median slowest-rank time.
+1. Screen each striped grid using the largest available block and the
+   lowest limit for that block. For each striped mode, test the remaining
+   block and limit combinations for the two fastest stripe counts.
+   Screen all non-striped configurations. Each screening uses three
+   batches of two warmups and five timed calls. Rank candidates by
+   median slowest-rank time.
 2. Retest the top two and candidates within both 5% and 8 µs of the
    fastest screening time. Rotate the order for six batches of five
    warmups and 40 timed calls. Within both 1% and 0.5 µs of the best
-   confirmation median, prefer fewer CTAs per destination, then larger blocks.
+   confirmation median, keep candidates whose median absolute deviation
+   is within both 0.5% of the best latency and 0.25 µs of the lowest
+   deviation in this group. Prefer fewer stripes, then larger blocks,
+   smaller buffers and lower median latency.
 3. Cache the winner for identical shapes and baseline grids within
    the current invocation. By default each fresh job searches independently.
 
@@ -176,9 +188,11 @@ ordinary launch path. Omit this option to measure normal JIT dispatch.
 Pass `--json-output run.json` to record the configuration, per-batch
 slowest-rank averages in microseconds, order, cache hits and rank-zero
 search time (including validation and any JIT work). The search is
-outside the final comparison. Add `--verify-tuning` to include the
-other finalists in a separate measurement on the first occurrence of
-each shape. Use identical batch lengths for latency comparisons.
+outside the final comparison. The report includes omitted configurations
+in `skipped` and confirmation variability in `mad_us`. Add
+`--verify-tuning` to screen every legal candidate and retime all
+finalists independently on the first search for each shape. Use
+identical batch lengths for latency comparisons.
 Keep a copy of `tle_allgather_tuning.py` next to the benchmark when
 running outside the checkout.
 

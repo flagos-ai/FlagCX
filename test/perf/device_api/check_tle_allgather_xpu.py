@@ -54,6 +54,8 @@ def check_arrival(pool):
 
     configs = [("split", 65536, 2048, 2), ("pipeline", 65536, 2048, 2),
                ("direct", 65536, 2048, 2), ("fused", 65536, 2048, 1)]
+    if (world - 1) * 2 + 1 <= 8:
+        configs.append(("asymmetric", 65536, 2048, 2))
     for cfg in configs:
         ag.all_gather(src, out, ctx, mesh, world, cfg, None)
         ag.sync()
@@ -116,6 +118,9 @@ def stress(pool, *, aligned=False):
     out, guard = buf[:size].view(rows, cols), buf[size:]
     configs = [cfg for cfg in ag.candidates("direct", world, size // world, 2, 2, True)
                if cfg[0] in ("split", "pipeline")]
+    # Also exercise a masked final tile on the single-local grid.
+    if (world - 1) * 2 + 1 <= 8:
+        configs.insert(0, ("asymmetric", 65536, 2048, 2))
     teams = [cfg for cfg in configs if cfg[0] == "split"]
     assert {1, 2} <= {cfg[3] for cfg in teams} and len(configs) > len(teams)
     samples = [ag.sample(rows, cols, out.dtype, 300 + i) for i in range(16)]

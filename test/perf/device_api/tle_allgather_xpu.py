@@ -31,16 +31,26 @@ GUARD = 8192
 @triton.jit
 def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
           COUNT: tl.constexpr, BLOCK: tl.constexpr, STRIPES: tl.constexpr = 0,
-          PRE: tl.constexpr = "sync"):
-    CHANNELS: tl.constexpr = WORLD * STRIPES
+          PRE: tl.constexpr = "sync", SINGLE_LOCAL: tl.constexpr = False):
+    CHANNELS: tl.constexpr = (WORLD - 1) * STRIPES + 1 if SINGLE_LOCAL else WORLD * STRIPES
     tl.static_assert(CHANNELS <= 8)
     rank = tle.shard_id(mesh, "device", device_dptr=ctx)
-    peer = (tl.program_id(0) + rank + 1) % WORLD
+    if SINGLE_LOCAL:
+        # The final channel owns the complete local shard. Each remote
+        # destination has STRIPES channels in a contiguous range.
+        index = tl.program_id(0)
+        peer = (index // STRIPES + rank + 1) % WORLD
+        start = index % STRIPES
+        step = tl.where(index == CHANNELS - 1, 1, STRIPES)
+    else:
+        index = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
+        peer = (tl.program_id(0) + rank + 1) % WORLD
+        start = tl.program_id(1)
+        step = tl.num_programs(1)
     base = rank * COUNT
     # Each (distance, stripe) has one CTA on EVERY rank, including the
     # local copy. No CTA may store until its entire team has arrived.
     # STRIPES=0 is reserved for the separate pre/post kernel launches.
-    index = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
     # Pipeline the address lookup with arrival. Wait before the first store.
     if PRE == "rendezvous_arrive":
         for channel in tl.static_range(CHANNELS):
@@ -53,7 +63,6 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
                          dtype=out.dtype.element_ty, offset=base)
     else:
         dst = out + base
-    start = tl.program_id(1)
     for channel in tl.static_range(CHANNELS):
         if index == channel:
             if PRE == "rendezvous_arrive":
@@ -63,7 +72,7 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
             else:
                 tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
                                         barrier_index=channel, barrier_kind=PRE)
-    for tile in range(start, tl.cdiv(COUNT, BLOCK), tl.num_programs(1)):
+    for tile in range(start, tl.cdiv(COUNT, BLOCK), step):
         offsets = tile * BLOCK + tl.arange(0, BLOCK)
         # Both bounds are constexpr. Avoid masked XPU transfers when
         # every tile is full, including the last tile of each stripe.
@@ -174,9 +183,9 @@ def sync():
 def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
     """Launch once, or bind a striped push to these exact tensors for replay."""
     mode, block, limit, ctas = config
-    if mode not in ("direct", "paired", "fused", "split", "pipeline"):
+    if mode not in ("direct", "paired", "fused", "split", "pipeline", "asymmetric"):
         raise ValueError(f"unsupported AllGather mode: {mode}")
-    if prepare and mode not in ("split", "pipeline"):
+    if prepare and mode not in ("split", "pipeline", "asymmetric"):
         return partial(all_gather, src, out, ctx, mesh, world, config, token)
     # Transport BF16 as opaque 16-bit words and avoid any numeric conversion.
     if src.dtype == torch.bfloat16:
@@ -186,20 +195,22 @@ def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
     opts = dict(num_warps=4, buffer_size_limit=limit)
     if mode == "fused":
         _fused[(1,)](src, out, ctx, mesh, world, count, block, **opts)
-    elif mode in ("split", "pipeline"):
+    elif mode in ("split", "pipeline", "asymmetric"):
         # All CTAs participate. Channel count also bounds the grid to one
         # resident wave on P800 (8 channels, 12 clusters).
-        if ctas < 1 or world * ctas > 8:
+        single = mode == "asymmetric"
+        channels = (world - 1) * ctas + 1 if single else world * ctas
+        if ctas < 1 or channels > 8:
             raise ValueError("every CTA needs a distinct team barrier channel")
         pre = "rendezvous_arrive" if mode == "pipeline" else "sync"
-        args = (src, out, ctx, mesh, world, count, block, ctas, pre)
-        grid = (world, ctas)
+        args = (src, out, ctx, mesh, world, count, block, ctas, pre, single)
+        grid = (channels, 1) if single else (world, ctas)
         if prepare:
             # Keep the full ABI (including constexpr positions and the
             # distributed context). The runner resolves the current stream
             # on each call. Never cache this callable across input changes.
             kernel = _push.warmup(*args, grid=grid, **opts)
-            return partial(kernel[(world, ctas, 1)], *args)
+            return partial(kernel[(*grid, 1)], *args)
         _push[grid](*args, **opts)
     elif mode == "paired":
         # A device-wide TLE barrier needs all-to-all peer mappings. XCCL
@@ -241,7 +252,7 @@ def candidates(route, world, count, itemsize, ctas, rendezvous=False):
 
 
 def check(out, guard, expected, us=0.0):
-    invalid = not torch.equal(out.cpu(), expected) or not guard.cpu().eq(-1).all().item()
+    invalid = not torch.equal(out.to(expected.device), expected) or not guard.cpu().eq(-1).all().item()
     # All ranks must agree on both correctness and the slowest rank's time.
     result = torch.tensor([us, float(invalid)], dtype=torch.float32).cuda()
     dist.all_reduce(result, op=dist.ReduceOp.MAX)
@@ -278,7 +289,7 @@ def sample(rows, cols, dtype, seed):
     return expected.chunk(dist.get_world_size())[dist.get_rank()].cuda(), expected
 
 
-def tune(configs, bind, out, guard):
+def tune(configs, bind, out, guard, *, exhaustive=False):
     rows, cols = out.shape
     src, expected = sample(rows, cols, out.dtype, 101)
     other, changed = sample(rows, cols, out.dtype, 102)
@@ -296,10 +307,14 @@ def tune(configs, bind, out, guard):
         check(snapshot, guard, expected)
         check(out, guard, changed)
 
-    def time_config(config, iters, warmup):
-        return measure(bind(src, config), out, guard, expected, iters, warmup)
+    # Avoid copying a full output to the CPU on every tuning batch.
+    # validate() above and the final benchmark still use CPU references.
+    device_expected = expected.to(out.device)
 
-    return select_config(configs, validate, time_config)
+    def time_config(config, iters, warmup):
+        return measure(bind(src, config), out, guard, device_expected, iters, warmup)
+
+    return select_config(configs, validate, time_config, exhaustive=exhaustive)
 
 
 def benchmark(pool, args):
@@ -372,7 +387,9 @@ def benchmark(pool, args):
             record["cache_hit"] = cache_key in cache
             if cache_key not in cache:
                 start = time.perf_counter()
-                selected, details = tune(configs, bind, out, guard)
+                selected, details = tune(configs, bind, out, guard, exhaustive=args.verify_tuning)
+                tested = {item["config"] for item in details}
+                record["skipped"] = [c for c in configs if c not in tested]
                 record["search_seconds"] = time.perf_counter() - start
                 record["candidates"] = details
                 cache[cache_key] = selected
@@ -434,7 +451,7 @@ def main():
     parser.add_argument("--prepare", action="store_true",
                         help="bind striped kernels to each batch before timing repeated calls")
     parser.add_argument("--verify-tuning", action="store_true",
-                        help="also measure other finalists in the independent comparison")
+                        help="screen every grid and buffer combination, then independently retime finalists")
     parser.add_argument("--reuse-tuning", type=Path, help="reuse compatible winners from a prior JSON report")
     parser.add_argument("--json-output", type=Path, help="save candidates, batch samples and timing order on rank 0")
     parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default="float16")

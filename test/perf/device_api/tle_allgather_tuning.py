@@ -63,6 +63,11 @@ def striped_configs(world, count, itemsize, rendezvous):
             yield "split", block, limit, stripes
             if rendezvous:
                 yield "pipeline", block, limit, stripes
+        # One local CTA can keep up with multiple remote writers on large
+        # transfers. The local copy still owns a full-team channel.
+        if count > 64 * large:
+            for stripes in range(2, min(4, 7 // (world - 1)) + 1):
+                yield "asymmetric", block, limit, stripes
 
 
 def rotated(items, rnd):
@@ -72,15 +77,46 @@ def rotated(items, rnd):
     return order if (rnd // len(items)) % 2 == 0 else order[::-1]
 
 
-def select_config(configs, validate, measure):
-    """Callbacks must check data and reduce timings across all ranks."""
-    screen = {}
-    for config in configs:
-        validate(config)
-        screen[config] = [measure(config, SCREEN_ITERS, 2) for _ in range(SCREEN_ROUNDS)]
+def grid_probes(configs):
+    """Start each striped grid with its largest tile at the lower buffer limit."""
+    probes = {}
+    for c in configs:
+        mode, block, limit, stripes = c
+        if mode in ("split", "pipeline", "asymmetric"):
+            grid = mode, stripes
+            old = probes.get(grid)
+            if old is None or (block, -limit) > (old[1], -old[2]):
+                probes[grid] = c
+    return probes
 
-    scores = {c: statistics.median(v) for c, v in screen.items()}
-    ranked = sorted(configs, key=scores.get)
+
+def select_config(configs, validate, measure, *, exhaustive=False):
+    """All decisions use reduced samples so ranks launch the same grids."""
+    screen = {}
+    scores = {}
+
+    def probe(c):
+        validate(c)
+        screen[c] = [measure(c, SCREEN_ITERS, 2) for _ in range(SCREEN_ROUNDS)]
+        scores[c] = statistics.median(screen[c])
+
+    grids = {} if exhaustive else grid_probes(configs)
+    for c in configs:
+        if c == grids.get((c[0], c[3]), c):
+            probe(c)
+
+    # Refine the two best stripe counts per mode. Other grids keep their
+    # first measurement and can still win confirmation. Small search spaces
+    # and non-striped routes incur no pruning.
+    refine = set()
+    for mode in {m for m, _ in grids}:
+        keys = [key for key in grids if key[0] == mode]
+        refine.update(sorted(keys, key=lambda key: scores[grids[key]])[:2])
+    for c in configs:
+        if c not in screen and (c[0], c[3]) in refine:
+            probe(c)
+
+    ranked = sorted(screen, key=scores.get)
     best = scores[ranked[0]]
     # A relative-only margin would recheck nearly every multi-ms transfer.
     cutoff = best + min(best * 0.05, 8.0)
@@ -91,10 +127,16 @@ def select_config(configs, validate, measure):
             confirm[config].append(measure(config, CONFIRM_ITERS, 5))
 
     medians = {c: statistics.median(v) for c, v in confirm.items()}
+    jitter = {c: statistics.median(abs(t - medians[c]) for t in v) for c, v in confirm.items()}
     # A 1% tie on a large message can hide tens of microseconds.
     best = min(medians.values())
     close = best + min(best * 0.01, 0.5)
-    winner = min((c for c in finalists if medians[c] <= close),
-                 key=lambda c: (c[3], -c[1], medians[c]))
-    details = [{"config": c, "screen_us": screen[c], "confirm_us": confirm.get(c, [])} for c in configs]
+    tied = [c for c in finalists if medians[c] <= close]
+    # Penalize high variability only within the latency tie window.
+    # Prefer fewer stripes, then larger tiles and smaller buffers.
+    stable = min(jitter[c] for c in tied) + min(best * 0.005, 0.25)
+    winner = min((c for c in tied if jitter[c] <= stable),
+                 key=lambda c: (c[3], -c[1], c[2], medians[c]))
+    details = [{"config": c, "screen_us": screen[c], "confirm_us": confirm.get(c, []),
+                "mad_us": jitter.get(c)} for c in configs if c in screen]
     return winner, details
