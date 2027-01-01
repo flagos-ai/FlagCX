@@ -117,7 +117,9 @@ def stress(pool, *, aligned=False):
         raise RuntimeError("this test requires full peer mappings")
     out, guard = buf[:size].view(rows, cols), buf[size:]
     configs = [cfg for cfg in ag.candidates("direct", world, size // world, 2, 2, True)
-               if cfg[0] in ("split", "pipeline")]
+               if cfg[0] in ("split", "pipeline", "split32")]
+    if aligned:
+        assert any(cfg[0] == "split32" for cfg in configs) == ag.supports_core_selection()
     # Also exercise a masked final tile on the single-local grid.
     if (world - 1) * 2 + 1 <= 8:
         configs.insert(0, ("asymmetric", 65536, 2048, 2))

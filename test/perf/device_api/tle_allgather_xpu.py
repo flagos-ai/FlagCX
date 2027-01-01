@@ -31,10 +31,15 @@ GUARD = 8192
 @triton.jit
 def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
           COUNT: tl.constexpr, BLOCK: tl.constexpr, STRIPES: tl.constexpr = 0,
-          PRE: tl.constexpr = "sync", SINGLE_LOCAL: tl.constexpr = False):
+          PRE: tl.constexpr = "sync", SINGLE_LOCAL: tl.constexpr = False,
+          INTRA_RANK: tl.constexpr = -1):
     CHANNELS: tl.constexpr = (WORLD - 1) * STRIPES + 1 if SINGLE_LOCAL else WORLD * STRIPES
     tl.static_assert(CHANNELS <= 8)
-    rank = tle.shard_id(mesh, "device", device_dptr=ctx)
+    if INTRA_RANK < 0:
+        rank = tle.shard_id(mesh, "device", device_dptr=ctx)
+    else:
+        tl.static_assert(INTRA_RANK < WORLD)
+        rank = INTRA_RANK
     if SINGLE_LOCAL:
         # The final channel owns the complete local shard. Each remote
         # destination has STRIPES channels in a contiguous range.
@@ -125,18 +130,27 @@ def _fused(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
 
 
 @triton.jit
-def _mapped(flags, ctx):
+def _mapped(flags, ctx, mesh: tl.constexpr, WORLD: tl.constexpr):
     peer = tl.program_id(0)
+    if peer == 0:
+        rank = tle.shard_id(mesh, "device", device_dptr=ctx)
+        tl.store(flags + WORLD, rank)
     ptr = tle.remote(ctx, space="device", shard_id=peer, dtype=tl.float16, offset=0)
     tl.store(flags + peer, tl.cast(tl.cast(ptr, tl.uint64) != 0, tl.int32))
 
 
 def select_route(ctx, world):
-    flags = torch.zeros(world, dtype=torch.int32, device="cuda")
-    _mapped[(world,)](flags, ctx, num_warps=4)
-    matrix = torch.empty(world * world, dtype=torch.int32, device="cuda")
+    # Capture the device's intra-node coordinate during the existing mapping
+    # probe. It is invariant for the lifetime of this distributed context.
+    mesh = tle.device_mesh(tle.MeshConfig(device=world))
+    flags = torch.empty(world + 1, dtype=torch.int32, device="cuda")
+    _mapped[(world,)](flags, ctx, mesh, world, num_warps=4)
+    matrix = torch.empty(world * (world + 1), dtype=torch.int32, device="cuda")
     dist.all_gather_into_tensor(matrix, flags)
-    links = matrix.cpu().view(world, world).tolist()
+    rows = matrix.cpu().view(world, world + 1).tolist()
+    links = [row[:-1] for row in rows]
+    ranks = [row[-1] for row in rows]
+    ctx._ag_intra_rank = ranks[dist.get_rank()] if sorted(ranks) == list(range(world)) else -1
     if all(value == 1 for row in links for value in row):
         return "direct"
     # Two 4-rank cliques with a one-to-one bridge. Never issue a store
@@ -180,9 +194,19 @@ def sync():
     torch.cuda.synchronize()
 
 
+def supports_core_selection():
+    # Older XPU launchers ignore core_num, which can overrun the last tile.
+    return getattr(triton.runtime.driver.active, "supports_cluster_core_num", False)
+
+
 def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
     """Launch once, or bind a striped push to these exact tensors for replay."""
     mode, block, limit, ctas = config
+    narrow = mode == "split32"
+    if narrow:
+        if not supports_core_selection():
+            raise ValueError("split32 requires a launcher that honors core_num")
+        mode = "split"
     if mode not in ("direct", "paired", "fused", "split", "pipeline", "asymmetric"):
         raise ValueError(f"unsupported AllGather mode: {mode}")
     if prepare and mode not in ("split", "pipeline", "asymmetric"):
@@ -193,6 +217,8 @@ def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
         out = out.view(torch.float16)
     count = src.numel()
     opts = dict(num_warps=4, buffer_size_limit=limit)
+    if narrow:
+        opts["core_num"] = 32
     if mode == "fused":
         _fused[(1,)](src, out, ctx, mesh, world, count, block, **opts)
     elif mode in ("split", "pipeline", "asymmetric"):
@@ -203,7 +229,8 @@ def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
         if ctas < 1 or channels > 8:
             raise ValueError("every CTA needs a distinct team barrier channel")
         pre = "rendezvous_arrive" if mode == "pipeline" else "sync"
-        args = (src, out, ctx, mesh, world, count, block, ctas, pre, single)
+        rank = getattr(ctx, "_ag_intra_rank", -1)
+        args = (src, out, ctx, mesh, world, count, block, ctas, pre, single, rank)
         grid = (channels, 1) if single else (world, ctas)
         if prepare:
             # Keep the full ABI (including constexpr positions and the
@@ -249,6 +276,12 @@ def candidates(route, world, count, itemsize, ctas, rendezvous=False):
             for stripes in range(1, 12 // world + 1):
                 yield route, large, 2048, stripes
         yield from striped_configs(world, count, itemsize, rendezvous)
+        # Use the same 2 KiB per core on a smaller cluster. For full tiles
+        # below the multi-stripe regime, try one team channel per rank.
+        tile = 65536 // itemsize
+        if (world <= 8 and tile <= count <= 64 * large and count % tile == 0
+                and supports_core_selection()):
+            yield "split32", tile, 2048, 1
 
 
 def check(out, guard, expected, us=0.0):
@@ -348,6 +381,7 @@ def benchmark(pool, args):
             "visible": os.getenv("XPU_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES")),
             "world": world, "route": route, "dtype": args.dtype,
             "prepare": args.prepare, "rendezvous": args.rendezvous,
+            "cluster_core_num": supports_core_selection(),
             "torch": str(torch.__version__), "triton": triton.__version__,
             "build": fingerprint([__file__, Path(__file__).with_name("tle_allgather_tuning.py"),
                                   libtriton.__file__, os.getenv("FLAGCX_BITCODE_PATH"),

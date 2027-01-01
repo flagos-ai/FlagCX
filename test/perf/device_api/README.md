@@ -93,6 +93,10 @@ grid. Other shapes derive CTA counts from the number of output elements.
 TLE transports BF16 as 16-bit words. PyTorch uses the requested dtype.
 
 The benchmark probes peer mappings before making remote writes.
+The same probe reads each device's intra-node rank. If the ranks form
+a permutation of the team, the striped push uses the local rank as a
+compile-time constant for this context. Without a valid probe it looks
+up the rank on the device. Neither path binds input or output tensors.
 The push kernel checks divisibility at compile time. Full tiles use
 unmasked transfers when the input count is a multiple of the block
 size. All other shapes keep bounds checks on loads and stores.
@@ -109,6 +113,12 @@ size. All other shapes keep bounds checks on loads and stores.
   Different channels can progress independently. Kernel completion joins
   all stripes. The input must be disjoint from the symmetric output.
   Order previous consumers on the launch stream or by event dependency.
+- If the XPU launcher advertises `supports_cluster_core_num`, autotuning
+  also tests `split32` for whole 64 KiB tiles up to 8 MiB per rank on
+  fully connected teams. It uses the same barriers and one stripe with
+  32 cores per cluster and 2 KiB per core. Older launchers always start
+  64 cores, so they must skip this candidate. The tuning cache records
+  the capability.
 - For inputs above 8 MiB per rank, `asymmetric` assigns one CTA to the
   entire local shard and two to four stripes to each remote destination.
   The grid uses `(world - 1) * stripes + 1` channels. It is eligible
