@@ -324,6 +324,8 @@ os.makedirs(os.path.join(ROOT_DIR, "build"), exist_ok=True)
 
 setup(
     name="flagcx",
+    author="The FlagOS contributors",
+    author_email="contact@flagos.io",
     use_scm_version={
         "version_scheme": version_scheme,
         "local_scheme": "no-local-version",
