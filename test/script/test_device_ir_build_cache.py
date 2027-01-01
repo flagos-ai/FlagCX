@@ -1384,17 +1384,26 @@ define void @caller() {{
         tool.write_text(r'''#!/bin/sh
 set -eu
 case "${0##*/}" in shell-nm) exit 0;; esac
-output= arch= previous= compile=0
+output= arch= keep_dir= previous= compile=0
 for argument do
-    case "$previous" in -o) output=$argument;; -arch) arch=$argument;; esac
+    case "$previous" in
+        -o) output=$argument;;
+        -arch) arch=$argument;;
+        -keep-dir) keep_dir=$argument;;
+    esac
     case "$argument" in
         --version) printf 'shell fixture 1\n'; exit 0;;
         -print-resource-dir) printf '/fixture/resource\n'; exit 0;;
         *flagcx_device_wrapper_impl.h) compile=1;;
         --offload-arch=*) arch=${argument#*=};;
+        -arch=ppu_10) arch=ppu001;;
+        -arch=ppu_15) arch=ppu0015;;
     esac
     previous=$argument
 done
+if [ -n "$keep_dir" ] && [ "$TEST_PLATFORM" = ppu ]; then
+    cp "$SHELL_MODULE" "$keep_dir/device-opt-$arch.bc"
+fi
 if [ -n "$output" ]; then
     cp "$SHELL_MODULE" "$output"
 elif [ "$compile" = 1 ]; then

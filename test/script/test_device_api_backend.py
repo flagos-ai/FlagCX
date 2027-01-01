@@ -143,7 +143,7 @@ class BackendSelection(unittest.TestCase):
                 text = self.query("PPU", "ADAPTOR_FLAG=-DOTHER=42 " + local,
                                   cwd=cwd, target="headers")
                 flags = next(line for line in text.splitlines()
-                             if line.startswith("COMMON_CLANG_FLAGS :=")).split()
+                             if line.startswith("IR_COMPILE_FLAGS :=")).split()
                 self.assertEqual([f for f in flags if f.startswith("-DUSE_PPU_ADAPTOR")],
                                  [local])
                 self.assertIn("-DOTHER=42", flags)
