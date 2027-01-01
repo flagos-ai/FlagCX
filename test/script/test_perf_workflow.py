@@ -43,7 +43,7 @@ class PerfWorkflowTest(PerfTestCase):
                 job = jobs[name]
                 steps = job["steps"]
                 capture = next(i for i, step in enumerate(steps) if step.get("name") == "Record perf checkout")
-                self.assertEqual(steps[capture - 1]["uses"], "actions/checkout@v7")
+                self.assertRegex(steps[capture - 1]["uses"], r"^actions/checkout@[0-9a-f]{40}\Z")
                 git = 'git -c "safe.directory=$GITHUB_WORKSPACE"'
                 self.assertIn(f"{git} rev-parse --verify HEAD", steps[capture]["run"])
                 self.assertEqual(job["timeout-minutes"], 140 if platform in ("kunlunxin", "enflame") else 190)

@@ -79,6 +79,11 @@ class PlatformCiRegressionTest(unittest.TestCase):
                 self.assertIn("third-party/json", commands)
 
     def test_kunlunxin_checkout_trusts_workspace_before_checkout(self):
+        paths = [""] + [
+            "/" + line.split("=", 1)[1].strip()
+            for line in (REPO_ROOT / ".gitmodules").read_text().splitlines()
+            if line.strip().startswith("path = ")
+        ]
         for filename, job in (
             ("unit_tests_common.yml", "kunlunxin_unit_test"),
             ("test.yml", "perf-test-kunlunxin"),
@@ -98,7 +103,7 @@ class PlatformCiRegressionTest(unittest.TestCase):
                     if step.get("uses", "").startswith("actions/checkout@")
                 )
                 self.assertLess(trust_index, checkout_index)
-                for path in ("", "/third-party/googletest", "/third-party/json"):
+                for path in paths:
                     self.assertIn(
                         f'git config --global --add safe.directory "$GITHUB_WORKSPACE{path}"',
                         steps[trust_index]["run"],

@@ -681,6 +681,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/googletest"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/json"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/third-party/FlagTree"
 
       - *perf_checkout
 
