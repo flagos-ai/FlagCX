@@ -525,6 +525,7 @@ int main() {
   assert(collective == 2);
   cores = 16;
   core = 0;
+  state.peer_heap_base_remote_p2p = nullptr;
   assert(munmap(heap, limit + 128) == 0);
 
   // A receiver reset snapshots arrivals, leaving the sender's ticket intact.
@@ -634,6 +635,24 @@ int main() {
     }
   }
   static uint64_t planes[FLAGCX_XSHMEM_BARRIER_STATE_WORDS] = {};
+#if defined(__arch_xpu3__)
+  // The same mapped transport must cover public INTRA Signal and its IR
+  // entry without altering the local receive value or Shadow.
+  uint64_t destSignals[FLAGCX_XSHMEM_SIGNAL_SLOTS(2)] = {};
+  char *signalHeaps[] = {reinterpret_cast<char *>(signals),
+                         reinterpret_cast<char *>(destSignals)};
+  state.heap_base = signalHeaps[0];
+  state.peer_heap_base_remote_p2p = signalHeaps;
+  descriptor._commBase = dc;
+  const auto initialSent = signals[3], initialValue = read(), initialShadow = shadow;
+  net.signal(team, 1, signal, P::CoopThread{}, 0,
+             flagcxDeviceScopeSystem, flagcxDeviceScopeSystem);
+  ir::flagcxDevSignalAdd(&descriptor, FLAGCX_TEAM_INTRA, 1, 0, 3, 0,
+                          FLAGCX_COOP_THREAD, flagcxDeviceScopeSystem);
+  assert(destSignals[0] == initialSent + 4 && signals[3] == initialSent + 4);
+  assert(read() == initialValue && shadow == initialShadow);
+  state.peer_heap_base_remote_p2p = nullptr;
+#endif
   barrierState = dc.gridSyncState = planes;
   constexpr auto arrivedOffset = FLAGCX_XSHMEM_BARRIER_ARRIVED;
   auto *arrivals = planes + arrivedOffset;
@@ -819,6 +838,39 @@ int main() {
   assert(writer[inbox] == epoch+2 && target[inbox] == epoch+2);
   assert(planes[consumed+4] == 2 && planes[consumed+6] == 2);
 
+  // A full INTRA rendezvous must publish to both mapped peers and use
+  // the SET fallback for PE 2. A second arrival from 4 cannot replace 6.
+  const unsigned full = 5 * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  arrivals[full+4] = 2;
+  arrivals[full+6] = arrivals[full+2] = 1;
+  notified = quietPeers = 0;
+  ir::flagcxIntraRendezvousS(&descriptor, FLAGCX_COOP_THREAD, 5, false,
+                              flagcxDeviceMemoryOrderAcqRel);
+  assert(notified == (1u << 2));
+  assert(quietPeers == ((1u << 2) | (1u << 4) | (1u << 6)));
+  assert(writer[full+arrivedOffset] == 1 && target[full+arrivedOffset] == 1);
+  for (int pe : permuted)
+    assert(planes[full+FLAGCX_XSHMEM_BARRIER_CONSUMED+pe] == 1);
+
+  // Full cluster sync drains all four destinations before any arrival,
+  // including the self copy. No caller can spend a future round's ticket.
+  const auto startQuiet = coreQuiet, startSync = syncs;
+  const unsigned fullBlock = 6 * FLAGCX_XSHMEM_BARRIER_SLOTS;
+  notified = quietPeers = 0;
+  arrivals[fullBlock+4] = 2;
+  arrivals[fullBlock+6] = arrivals[fullBlock+2] = 1;
+  for (core = 0; core < cores; ++core)
+    ir::flagcxIntraBarrierSyncS(&descriptor, FLAGCX_COOP_BLOCK, 6, false,
+                                 flagcxDeviceMemoryOrderAcqRel);
+  core = 0;
+  assert(coreQuiet == startQuiet + 4 + 3 && syncs == startSync + 2 * cores);
+  assert(notified == (1u << 2));
+  assert(quietPeers == ((1u << 0) | (1u << 2) | (1u << 4) | (1u << 6)));
+  assert(writer[fullBlock+arrivedOffset] == 1 && target[fullBlock+arrivedOffset] == 1);
+  for (int pe : permuted)
+    assert(planes[fullBlock+FLAGCX_XSHMEM_BARRIER_CONSUMED+pe] == 1);
+  assert(shadow == initialShadow && read() == initialValue);
+
   // Larger teams retain the global map and validate the last member too.
   int largeMap[] = {4, 0, 6, 2, 1, 3, 5, 7, 9};
   descriptor._commBase.intraPeMap = largeMap;
@@ -830,6 +882,7 @@ int main() {
   exchange(1, 0);
   assert(writer[inbox] == epoch+3 && planes[consumed+6] == 3);
   assert(mapCopies == beforeLarge);
+  state.peer_heap_base_remote_p2p = nullptr;
   nPes = 8;
 #endif
   descriptor._commBase = dc;

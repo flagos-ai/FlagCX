@@ -215,13 +215,24 @@ library and device code together when upgrading the barrier layouts.
   consumption count for that source. Neither array uses team-relative
   ranks. The same half-range bound applies to each pair of PEs.
 - XSHMEM issues one ticket per destination. The owner stores its self
-  ticket locally, publishes a SET to every remote member and drains each
-  remote SET before reuse. Arrival and consumption slots are per source.
+  ticket locally and signals every remote member. Barrier and public
+  signals share the transport and polling logic. XPU3 can write an aligned
+  mapped inbox directly and falls back to XSHMEM SET when unavailable.
+  Both paths drain the notification before reuse. Public waits observe
+  the cumulative signal value. A barrier uses separate storage and
+  consumes one ticket per source, so extra arrivals from a faster peer
+  cannot replace a missing member.
   All members of the selected group must enter. An unrelated cluster
   need not enter the channel. Release orders work before publication.
   Acquire orders subsequent reads. Channel state still needs publication
   and consumption fences even with relaxed ordering.
   Ordinary barriers retain the full team quiet for every memory order.
+  On XPU3, combined INTRA cluster sync joins all writers before the
+  leader drains each member including self. Other cores can poll the
+  incoming slots concurrently. Publication follows the last drain.
+  A final group sync joins publication and consumption before reuse.
+  TLE AllGather uses a full team barrier before and after stores on
+  every active channel, including channels used for local copies.
   The XPU scalar IR additionally supports three explicit INTRA operations
   for callers that can restrict the set of pending transfers.
 
@@ -236,7 +247,9 @@ library and device code together when upgrading the barrier layouts.
   ambiguous order codes from older XPU compilers. New TLE code must
   translate orders 0 through 3 to FlagCX orders 1 through 4.
 
-  **Directed XPU exchanges.** A cyclic permutation can use a matched
+  **Directed XPU exchanges (compatibility).** These operations do not
+  provide the team arrival required by TLE AllGather. Existing callers
+  that only need a cyclic permutation can use a matched
   `peer_ready` and `peer_done` pair when a group writes to exactly one
   destination. Each rank r uses the same distance d in [1, team size)
   and the same channel for that permutation. Compute ranks modulo the

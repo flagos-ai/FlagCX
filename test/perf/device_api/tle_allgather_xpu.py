@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import socket
 import statistics
 import time
 from functools import partial
@@ -17,12 +18,12 @@ import triton.language as tl
 
 from tle_allgather_tuning import (
     CONFIRM_ITERS, CONFIRM_ROUNDS, SCREEN_ITERS, SCREEN_ROUNDS,
-    rotated, select_config, striped_configs,
+    fingerprint, read_winners, rotated, select_config, striped_configs,
 )
 
 # Output rows, columns and CTAs per destination.
-CASES = [(64, 64, 1), (256, 1024, 2), (4096, 1024, 4),
-         (4096, 4096, 4), (8192, 12288, 6)]
+CASES = [(64, 64, 1), (256, 1024, 2), (512, 1024, 6), (1024, 1024, 6),
+         (4096, 1024, 4), (4096, 4096, 4), (8192, 12288, 6)]
 GUARD = 8192
 
 
@@ -30,15 +31,15 @@ GUARD = 8192
 @triton.jit
 def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
           COUNT: tl.constexpr, BLOCK: tl.constexpr, STRIPES: tl.constexpr = 0,
-          PRE: tl.constexpr = "sync", POST: tl.constexpr = "sync"):
-    CHANNELS: tl.constexpr = (WORLD - 1) * STRIPES
+          PRE: tl.constexpr = "sync"):
+    CHANNELS: tl.constexpr = WORLD * STRIPES
     tl.static_assert(CHANNELS <= 8)
     rank = tle.shard_id(mesh, "device", device_dptr=ctx)
     peer = (tl.program_id(0) + rank + 1) % WORLD
     base = rank * COUNT
-    # Each (peer distance, stripe) forms a permutation across the team.
-    # Local programs have the last distance and never enter these channels.
-    # Each channel has one participant per rank and a constant barrier index.
+    # Each (distance, stripe) has one CTA on EVERY rank, including the
+    # local copy. No CTA may store until its entire team has arrived.
+    # STRIPES=0 is reserved for the separate pre/post kernel launches.
     index = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
     # Pipeline the address lookup with arrival. Wait before the first store.
     if PRE == "rendezvous_arrive":
@@ -59,11 +60,6 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
                 tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
                                         barrier_index=channel, barrier_kind="wait",
                                         order="acquire")
-            elif PRE == "peer_ready":
-                # Reverse edge: tell our writer this stripe is available.
-                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                        barrier_index=channel, barrier_kind=PRE,
-                                        peer_distance=channel // STRIPES + 1)
             else:
                 tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
                                         barrier_index=channel, barrier_kind=PRE)
@@ -79,14 +75,9 @@ def _push(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
             tl.store(dst + offsets, values, mask=mask)
     for channel in tl.static_range(CHANNELS):
         if index == channel:
-            if POST == "peer_done":
-                # Forward edge: drain our target and wait for our own writer.
-                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                        barrier_index=channel, barrier_kind=POST,
-                                        peer_distance=channel // STRIPES + 1)
-            else:
-                tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
-                                        barrier_index=channel, barrier_kind=POST)
+            # Drain all writes before any rank can leave this channel.
+            tle.distributed_barrier(mesh, device_dptr=ctx, space="device",
+                                    barrier_index=channel)
 
 
 @triton.jit
@@ -104,14 +95,23 @@ def _fused(src, out, ctx, mesh: tl.constexpr, WORLD: tl.constexpr,
     tle.distributed_barrier(mesh, device_dptr=ctx, space="device")
     for tile in range(tl.cdiv(COUNT, BLOCK)):
         offsets = tile * BLOCK + tl.arange(0, BLOCK)
-        mask = offsets < COUNT
-        values = tl.load(src + offsets, mask=mask, other=0.0)
+        if COUNT % BLOCK == 0:
+            values = tl.load(src + offsets)
+        else:
+            mask = offsets < COUNT
+            values = tl.load(src + offsets, mask=mask, other=0.0)
         for step in tl.static_range(1, WORLD):
             peer = (rank + step) % WORLD
             dst = tle.remote(ctx, shard_id=peer, space="device",
                              dtype=out.dtype.element_ty, offset=base)
-            tl.store(dst + offsets, values, mask=mask)
-        tl.store(out + base + offsets, values, mask=mask)
+            if COUNT % BLOCK == 0:
+                tl.store(dst + offsets, values)
+            else:
+                tl.store(dst + offsets, values, mask=mask)
+        if COUNT % BLOCK == 0:
+            tl.store(out + base + offsets, values)
+        else:
+            tl.store(out + base + offsets, values, mask=mask)
     tle.distributed_barrier(mesh, device_dptr=ctx, space="device")
 
 
@@ -173,9 +173,11 @@ def sync():
 
 def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
     """Launch once, or bind a striped push to these exact tensors for replay."""
-    if prepare and config[0] not in ("split", "ready", "pipeline", "peer"):
-        return partial(all_gather, src, out, ctx, mesh, world, config, token)
     mode, block, limit, ctas = config
+    if mode not in ("direct", "paired", "fused", "split", "pipeline"):
+        raise ValueError(f"unsupported AllGather mode: {mode}")
+    if prepare and mode not in ("split", "pipeline"):
+        return partial(all_gather, src, out, ctx, mesh, world, config, token)
     # Transport BF16 as opaque 16-bit words and avoid any numeric conversion.
     if src.dtype == torch.bfloat16:
         src = src.view(torch.float16)
@@ -184,18 +186,13 @@ def all_gather(src, out, ctx, mesh, world, config, token, *, prepare=False):
     opts = dict(num_warps=4, buffer_size_limit=limit)
     if mode == "fused":
         _fused[(1,)](src, out, ctx, mesh, world, count, block, **opts)
-    elif mode in ("split", "ready", "pipeline", "peer"):
-        pre, post = {
-            "split": ("sync", "sync"),
-            "ready": ("rendezvous", "sync_remote"),
-            "pipeline": ("rendezvous_arrive", "sync_remote"),
-            "peer": ("peer_ready", "peer_done"),
-        }[mode]
-        # Only remote programs enter Post. They never issue a self transfer.
-        channels = (world - 1) * ctas
-        if channels > 8 or world * ctas > 12:
-            raise ValueError("stripe barriers require independent channels in one wave")
-        args = (src, out, ctx, mesh, world, count, block, ctas, pre, post)
+    elif mode in ("split", "pipeline"):
+        # All CTAs participate. Channel count also bounds the grid to one
+        # resident wave on P800 (8 channels, 12 clusters).
+        if ctas < 1 or world * ctas > 8:
+            raise ValueError("every CTA needs a distinct team barrier channel")
+        pre = "rendezvous_arrive" if mode == "pipeline" else "sync"
+        args = (src, out, ctx, mesh, world, count, block, ctas, pre)
         grid = (world, ctas)
         if prepare:
             # Keep the full ABI (including constexpr positions and the
@@ -237,6 +234,9 @@ def candidates(route, world, count, itemsize, ctas, rendezvous=False):
         yield "fused", min(triton.next_power_of_2(count), 131072 // itemsize), 2048, 1
 
     if route == "direct":
+        if count > 64 * large:
+            for stripes in range(1, 12 // world + 1):
+                yield route, large, 2048, stripes
         yield from striped_configs(world, count, itemsize, rendezvous)
 
 
@@ -324,6 +324,22 @@ def benchmark(pool, args):
               "prepare": args.prepare,
               "screen": [SCREEN_ROUNDS, SCREEN_ITERS], "confirm": [CONFIRM_ROUNDS, CONFIRM_ITERS],
               "cases": []}
+    saved = {}
+    if args.autotune and (args.json_output or args.reuse_tuning):
+        from triton._C import libtriton
+        report["environment"] = {
+            "host": socket.gethostname(),
+            "device": torch.cuda.get_device_name(),
+            "visible": os.getenv("XPU_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES")),
+            "world": world, "route": route, "dtype": args.dtype,
+            "prepare": args.prepare, "rendezvous": args.rendezvous,
+            "torch": str(torch.__version__), "triton": triton.__version__,
+            "build": fingerprint([__file__, Path(__file__).with_name("tle_allgather_tuning.py"),
+                                  libtriton.__file__, os.getenv("FLAGCX_BITCODE_PATH"),
+                                  os.getenv("FLAGCX_LIB_PATH")]),
+        }
+        if args.reuse_tuning and rank == 0:
+            saved = read_winners(args.reuse_tuning, report["environment"])
     for rows, cols, ctas in cases:
         total = rows * cols
         count = total // world
@@ -342,6 +358,17 @@ def benchmark(pool, args):
         record = {"shape": [rows, cols], "input_bytes": count * buf.element_size()}
         if args.autotune:
             cache_key = (rows, cols, ctas)
+            if args.reuse_tuning and cache_key not in cache:
+                # Only rank zero reads the file. Broadcast an index into the
+                # current legal candidates so no rank launches a stale grid.
+                prior = saved.get((rows, cols))
+                index = configs.index(prior) if prior in configs else -1
+                choice = torch.tensor([index], dtype=torch.int32, device="cuda")
+                dist.broadcast(choice, src=0)
+                index = choice.item()
+                if index >= 0:
+                    cache[cache_key] = configs[index]
+                    record["reused"] = True
             record["cache_hit"] = cache_key in cache
             if cache_key not in cache:
                 start = time.perf_counter()
@@ -403,15 +430,18 @@ def main():
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--autotune", action="store_true")
     parser.add_argument("--rendezvous", action="store_true",
-                        help="also tune Ready, pipelined Pre and directed peer exchange (requires matching FlagTree and IR)")
+                        help="also tune team arrival/wait when there are no outstanding transfers on entry")
     parser.add_argument("--prepare", action="store_true",
                         help="bind striped kernels to each batch before timing repeated calls")
     parser.add_argument("--verify-tuning", action="store_true",
                         help="also measure other finalists in the independent comparison")
+    parser.add_argument("--reuse-tuning", type=Path, help="reuse compatible winners from a prior JSON report")
     parser.add_argument("--json-output", type=Path, help="save candidates, batch samples and timing order on rank 0")
     parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default="float16")
     parser.add_argument("--shapes", type=shape, nargs="+", metavar="MxN")
     args = parser.parse_args()
+    if args.reuse_tuning and (not args.autotune or args.verify_tuning):
+        parser.error("--reuse-tuning requires --autotune without --verify-tuning")
     if args.verify_tuning and not args.autotune:
         parser.error("--verify-tuning requires --autotune")
     if args.rendezvous and not args.autotune:
