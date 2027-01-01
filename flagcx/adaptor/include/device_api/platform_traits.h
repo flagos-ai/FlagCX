@@ -177,6 +177,9 @@ FLAGCX_DEVICE_INLINE_FUNC int platformSpanId(int first, int count, int id) {
 }
 #endif
 
+// A common global base; lane l owns uint32 words l + j * warpSize, j = 0..3.
+struct WarpStriped4x32 {};
+
 // Only exact, contiguous tile types specialize this width. Other groups
 // must use their actual mask, even if they inherit from a tile.
 template <typename Coop>

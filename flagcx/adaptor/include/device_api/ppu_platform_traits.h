@@ -254,6 +254,98 @@ struct PlatformTraits<PpuPlatform> {
     }
 #endif // __CUDACC__
 
+    static constexpr size_t bulkGranularity = 512;
+
+    static FLAGCX_DEVICE_INLINE_FUNC bool warpUniform(uint64_t value) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+      const uint32_t lo = shuffle(fullMask(), uint32_t(value), 0);
+      const uint32_t hi = shuffle(fullMask(), uint32_t(value >> 32), 0);
+      return __all_sync(static_cast<uint32_t>(fullMask()),
+                        value == (uint64_t(hi) << 32 | lo));
+#else
+      (void)value;
+      return false;
+#endif
+    }
+
+    // One full warp, one common 512B-aligned base. Word j of lane l is
+    // word 32*j+l in memory. No implicit signal, fence or completion.
+    // Receive selects a local slot written by a peer, after an acquire.
+    template <bool Receive = false>
+    static FLAGCX_DEVICE_INLINE_FUNC Bulk16 bulkLoad(const void *base) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+      const uint4 v = Receive ? __ppu_global_ldcv_bulk_b32x4(base)
+                              : __ppu_global_ldcg_bulk_b32x4(base);
+      return Bulk16{{ v.x, v.y, v.z, v.w }};
+#else
+      (void)base;
+#if defined(FLAGCX_PPU_DEVICE_COMPILE)
+      FLAGCX_DEVICE_TRAP();
+#else
+      assert(false && "bulkLoad() called outside HGGC device pass");
+#endif
+      return Bulk16{{0, 0, 0, 0}};
+#endif
+    }
+
+    static FLAGCX_DEVICE_INLINE_FUNC void bulkStore(void *base, Bulk16 data) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+      __ppu_global_stcg_bulk_b32x4(base,
+                                   make_uint4(data.words[0], data.words[1],
+                                              data.words[2], data.words[3]));
+#else
+      (void)base;
+      (void)data;
+#if defined(FLAGCX_PPU_DEVICE_COMPILE)
+      FLAGCX_DEVICE_TRAP();
+#else
+      assert(false && "bulkStore() called outside HGGC device pass");
+#endif
+#endif
+    }
+
+    static FLAGCX_DEVICE_INLINE_FUNC void remoteBulkStore(void *peerBase,
+                                                          Bulk16 data) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+      const uint4 v = make_uint4(data.words[0], data.words[1], data.words[2],
+                                 data.words[3]);
+#if __HGGC_ARCH__ < 150
+      __ppu_remote_store_bulk_ncp_b32x4(peerBase, v);
+#else
+      __ppu_remote_store_bulk_ncp_b32x4(peerBase, v, 0);
+#endif
+#else
+      (void)peerBase;
+      (void)data;
+#if defined(FLAGCX_PPU_DEVICE_COMPILE)
+      FLAGCX_DEVICE_TRAP();
+#else
+      assert(false && "remoteBulkStore() called outside HGGC device pass");
+#endif
+#endif
+    }
+
+    // One full warp copies 512B between 512B-aligned global addresses.
+    // Receive bypasses L1 on load (peer-written local slot); Remote emits
+    // the cross-device NCP bulk store.
+    template <bool Receive = false, bool Remote = false>
+    static FLAGCX_DEVICE_INLINE_FUNC void bulkCopy(void *dst, const void *src) {
+      bulkStoreSelect(dst, bulkLoad<Receive>(src),
+                      std::integral_constant<bool, Remote>{});
+    }
+
+  private:
+    static FLAGCX_DEVICE_INLINE_FUNC void
+    bulkStoreSelect(void *dst, Bulk16 data, std::false_type) {
+      bulkStore(dst, data);
+    }
+
+    static FLAGCX_DEVICE_INLINE_FUNC void
+    bulkStoreSelect(void *dst, Bulk16 data, std::true_type) {
+      remoteBulkStore(dst, data);
+    }
+
+  public:
     template <typename T, typename Shape, flagcxDeviceMemorySpace_t Space,
               flagcxDeviceMemoryOrder_t Order = flagcxDeviceMemoryOrderWeak,
               flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem,
@@ -717,7 +809,134 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
                                      CacheHint>(dst, value);
   }
 
-  // Count is a number of T values. Each rank copies its own strided subset.
+  // For callers that guarantee a full warp and one common 512B-aligned
+  // global base per operand before entering the loop.
+  struct AlignedWarp512 {};
+
+  template <bool Receive = false>
+  static FLAGCX_DEVICE_INLINE_FUNC Bulk16 load(Platform::CoopWarp,
+                                               const void *base,
+                                               AlignedWarp512) {
+    return Platform::Intrin::template bulkLoad<Receive>(base);
+  }
+
+  template <bool Remote = false>
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Platform::CoopWarp, void *base,
+                                              Bulk16 value, AlignedWarp512) {
+    if (Remote)
+      return Platform::Intrin::remoteBulkStore(base, value);
+    return Platform::Intrin::bulkStore(base, value);
+  }
+
+  template <bool Receive, bool Remote>
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Platform::CoopWarp, void *dst,
+                                             const void *src, AlignedWarp512) {
+    Platform::Intrin::template bulkCopy<Receive, Remote>(dst, src);
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  copyBlockBytes(Platform::CoopBlock block, void *dstIn, const void *srcIn,
+                 size_t bytes, bool peerDst) {
+    using Intrin = Platform::Intrin;
+    constexpr size_t chunk = Intrin::bulkGranularity;
+    constexpr int width = Intrin::simtWidth;
+    const int rank = block.threadRank(), size = block.size();
+    auto *dst = static_cast<unsigned char *>(dstIn);
+    auto *src = static_cast<const unsigned char *>(srcIn);
+    if (bytes >= chunk && size % width == 0 && canUseBulk(dst) &&
+        canUseBulk(src) && Intrin::warpUniform(bytes)) {
+      // The whole block receives one range. Each warp owns disjoint tiles.
+      const size_t tiles = bytes / chunk;
+      for (size_t i = rank / width; i < tiles; i += size / width) {
+        if (peerDst)
+          copy<false, true>(Platform::CoopWarp{}, dst + i * chunk,
+                            src + i * chunk, AlignedWarp512{});
+        else
+          copy<false, false>(Platform::CoopWarp{}, dst + i * chunk,
+                             src + i * chunk, AlignedWarp512{});
+      }
+      dst += tiles * chunk;
+      src += tiles * chunk;
+      bytes %= chunk;
+    }
+    if (bytes)
+      Intrin::copyBytesStridedImpl(dst, src, bytes, rank, size);
+  }
+
+  // Opt in to a shared base and a striped register layout, never reinterpret
+  // ordinary per-thread pointers as a collective access.
+  template <bool Receive = false, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC Bulk16 load(Coop coop, const void *base,
+                                               WarpStriped4x32) {
+    static_assert(PlatformTileWidth<Coop>::value == Platform::Intrin::simtWidth,
+                  "striped global load requires CoopWarp");
+    if (canUseBulk(base))
+      return Platform::Intrin::template bulkLoad<Receive>(base);
+    Bulk16 value;
+    auto src = static_cast<const unsigned char *>(base);
+    for (int j = 0; j < 4; ++j) {
+      const auto *word = src + (j * coop.size() + coop.threadRank()) * 4;
+      if (Receive) {
+        auto *dst = reinterpret_cast<unsigned char *>(&value.words[j]);
+        for (int k = 0; k < 4; ++k)
+          dst[k] = static_cast<const volatile unsigned char *>(word)[k];
+      } else {
+        __builtin_memcpy(&value.words[j], word, 4);
+      }
+    }
+    return value;
+  }
+
+  template <bool Remote = false, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC void store(Coop coop, void *base,
+                                              Bulk16 value, WarpStriped4x32) {
+    static_assert(PlatformTileWidth<Coop>::value == Platform::Intrin::simtWidth,
+                  "striped global store requires CoopWarp");
+    if (canUseBulk(base)) {
+      if (Remote)
+        return Platform::Intrin::remoteBulkStore(base, value);
+      return Platform::Intrin::bulkStore(base, value);
+    }
+    auto dst = static_cast<unsigned char *>(base);
+    for (int j = 0; j < 4; ++j)
+      __builtin_memcpy(dst + (j * coop.size() + coop.threadRank()) * 4,
+                       &value.words[j], 4);
+  }
+
+  // Cooperative byte copy between the selected address spaces.
+  // For a full warp copying Global -> Global with 512B-aligned addresses,
+  // 512B chunks use Intrin::bulkCopy and any tail or unaligned range falls
+  // back to copyBytesStridedImpl.
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, bool Receive = false,
+            bool Remote = false, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  copyBytes(Coop coop, void *dstIn, const void *srcIn, size_t bytes) {
+    static_assert(SrcSpace >= flagcxDeviceMemoryLocal &&
+                      SrcSpace <= flagcxDeviceMemoryGlobal &&
+                      DstSpace >= flagcxDeviceMemoryLocal &&
+                      DstSpace <= flagcxDeviceMemoryGlobal,
+                  "invalid PPU memory space");
+    static_assert((SrcSpace != flagcxDeviceMemoryLocal &&
+                   DstSpace != flagcxDeviceMemoryLocal) ||
+                      std::is_same<Coop, Platform::CoopThread>::value,
+                  "Local cooperative copy requires CoopThread");
+    static_assert(
+        (!Receive && !Remote) ||
+            (SrcSpace == flagcxDeviceMemoryGlobal &&
+             DstSpace == flagcxDeviceMemoryGlobal &&
+             PlatformTileWidth<Coop>::value == Platform::Intrin::simtWidth),
+        "PPU Receive/Remote bulk copy requires CoopWarp and Global memory");
+    constexpr bool kUseWarpBulk =
+        SrcSpace == flagcxDeviceMemoryGlobal &&
+        DstSpace == flagcxDeviceMemoryGlobal &&
+        PlatformTileWidth<Coop>::value == Platform::Intrin::simtWidth;
+    copyBytesDispatch<Receive, Remote>(coop, dstIn, srcIn, bytes, kUseWarpBulk);
+  }
+
+  // Count is a number of T values. Full-warp Global -> Global copies use the
+  // 512B bulk path when aligned; all other cases copy strided elements via
+  // Intrin::copy.
   template <typename T, typename SrcShape, typename DstShape,
             flagcxDeviceMemorySpace_t SrcSpace,
             flagcxDeviceMemorySpace_t DstSpace,
@@ -735,60 +954,73 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
             typename Coop, typename Count>
   static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, T *dst, const T *src,
                                              Count count) {
+    static_assert(std::is_trivially_copyable<T>::value,
+                  "PPU copy requires a trivially copyable value");
     static_assert(std::is_integral<Count>::value, "count must be integral");
+    static_assert(SrcSpace >= flagcxDeviceMemoryLocal &&
+                      SrcSpace <= flagcxDeviceMemoryGlobal &&
+                      DstSpace >= flagcxDeviceMemoryLocal &&
+                      DstSpace <= flagcxDeviceMemoryGlobal,
+                  "invalid PPU memory space");
+    static_assert(SrcKind == flagcxDeviceMemoryAccessKindNormal &&
+                      DstKind == flagcxDeviceMemoryAccessKindNormal &&
+                      SrcCacheHint == flagcxDeviceCacheHintNone &&
+                      DstCacheHint == flagcxDeviceCacheHintNone &&
+                      SrcIntent == flagcxDeviceLoadIntentOrdinary,
+                  "PPU copy has no verified MMIO, cache-hint or "
+                  "immutable-load contract");
+    static_assert(SrcOrder == flagcxDeviceMemoryOrderWeak &&
+                      DstOrder == flagcxDeviceMemoryOrderWeak,
+                  "use PPU Atomic ops for ordered accesses");
     static_assert((SrcSpace != flagcxDeviceMemoryLocal &&
                    DstSpace != flagcxDeviceMemoryLocal) ||
                       std::is_same<Coop, Platform::CoopThread>::value,
                   "Local cooperative copy requires CoopThread");
+    (void)sizeof(SrcShape);
+    (void)sizeof(DstShape);
+    (void)SrcScope;
+    (void)DstScope;
     if (negativeCount(count, typename std::is_signed<Count>::type()))
       reject();
     const size_t n = static_cast<size_t>(count);
-    if (n > SIZE_MAX / sizeof(T) || coop.size() <= 0 || coop.threadRank() < 0 ||
-        coop.threadRank() >= coop.size())
+    if (n > SIZE_MAX / sizeof(T))
       reject();
-    const size_t step = static_cast<size_t>(coop.size());
-    for (size_t i = static_cast<size_t>(coop.threadRank()); i < n;) {
-      Platform::Intrin::template copy<T, SrcShape, DstShape, SrcSpace, DstSpace,
-                                      SrcOrder, DstOrder, SrcScope, DstScope,
-                                      SrcKind, DstKind, SrcIntent, SrcCacheHint,
-                                      DstCacheHint>(dst + i, src + i);
-      if (n - i <= step)
-        break;
-      i += step;
-    }
+    constexpr bool kUseWarpBulk =
+        SrcSpace == flagcxDeviceMemoryGlobal &&
+        DstSpace == flagcxDeviceMemoryGlobal &&
+        PlatformTileWidth<Coop>::value == Platform::Intrin::simtWidth;
+    typedCopyDispatch<T, SrcShape, DstShape, SrcSpace, DstSpace, SrcOrder,
+                      DstOrder, SrcScope, DstScope, SrcKind, DstKind, SrcIntent,
+                      SrcCacheHint, DstCacheHint>(
+        coop, dst, src, n, std::integral_constant<bool, kUseWarpBulk>{});
+  }
+
+  // Element-count convenience form with explicit address spaces. Full-warp
+  // Global -> Global copies dispatch to the 512B bulk path when aligned.
+  template <flagcxDeviceMemorySpace_t SrcSpace,
+            flagcxDeviceMemorySpace_t DstSpace, bool Receive = false,
+            bool Remote = false, typename Coop, typename DstPtr,
+            typename SrcPtr, typename Count>
+  static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, DstPtr dst, SrcPtr src,
+                                             Count count) {
+    copyBytes<SrcSpace, DstSpace, Receive, Remote>(
+        coop, dst, src, copySize<DstPtr, SrcPtr>(count));
   }
 
   // Preserve the existing arbitrary-size byte-copy form for callers that do
-  // not select an operand shape. Typed copies use Intrin::copy above.
+  // not specify address spaces. Without a runtime address-space query, PPU
+  // cannot assume pointers are Global here, so this stays on strided copy.
   template <typename Coop, typename DstPtr, typename SrcPtr, typename Count>
   static FLAGCX_DEVICE_INLINE_FUNC void copy(Coop coop, DstPtr dst, SrcPtr src,
                                              Count count) {
-    static_assert(std::is_pointer<DstPtr>::value &&
-                      std::is_pointer<SrcPtr>::value,
-                  "copy requires typed source and destination pointers");
-    using Dst = typename std::remove_cv<
-        typename std::remove_pointer<DstPtr>::type>::type;
-    using Src = typename std::remove_cv<
-        typename std::remove_pointer<SrcPtr>::type>::type;
-    static_assert(std::is_same<Dst, Src>::value &&
-                      std::is_trivially_copyable<Dst>::value,
-                  "copy requires equal, trivially copyable element types");
-    static_assert(std::is_integral<Count>::value, "count must be integral");
-    static_assert(
-        !std::is_const<typename std::remove_pointer<DstPtr>::type>::value &&
-            !std::is_volatile<
-                typename std::remove_pointer<DstPtr>::type>::value &&
-            !std::is_volatile<
-                typename std::remove_pointer<SrcPtr>::type>::value,
-        "copy requires non-const, non-volatile destination and source");
-    if (negativeCount(count, typename std::is_signed<Count>::type()))
+    const size_t bytes = copySize<DstPtr, SrcPtr>(count);
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
       reject();
-    const size_t n = static_cast<size_t>(count);
-    if (n > SIZE_MAX / sizeof(Dst) || coop.size() <= 0 ||
-        coop.threadRank() < 0 || coop.threadRank() >= coop.size())
-      reject();
-    Platform::Intrin::copyBytesStridedImpl(dst, src, n * sizeof(Dst),
-                                           coop.threadRank(), coop.size());
+    if (bytes == 0)
+      return;
+    Platform::Intrin::copyBytesStridedImpl(dst, src, bytes, coop.threadRank(),
+                                           coop.size());
   }
 
   template <typename Coop, typename T>
@@ -863,6 +1095,126 @@ struct PlatformTraits<PpuPlatform>::CoopOps {
   }
 
 private:
+  template <typename DstPtr, typename SrcPtr, typename Count>
+  static FLAGCX_DEVICE_INLINE_FUNC size_t copySize(Count count) {
+    static_assert(std::is_pointer<DstPtr>::value &&
+                      std::is_pointer<SrcPtr>::value,
+                  "copy requires typed source and destination pointers");
+    using Dst = typename std::remove_cv<
+        typename std::remove_pointer<DstPtr>::type>::type;
+    using Src = typename std::remove_cv<
+        typename std::remove_pointer<SrcPtr>::type>::type;
+    static_assert(std::is_same<Dst, Src>::value &&
+                      std::is_trivially_copyable<Dst>::value,
+                  "copy requires equal, trivially copyable element types");
+    static_assert(std::is_integral<Count>::value, "count must be integral");
+    static_assert(
+        !std::is_const<typename std::remove_pointer<DstPtr>::type>::value &&
+            !std::is_volatile<
+                typename std::remove_pointer<DstPtr>::type>::value &&
+            !std::is_volatile<
+                typename std::remove_pointer<SrcPtr>::type>::value,
+        "copy requires non-const, non-volatile destination and source");
+    if (negativeCount(count, typename std::is_signed<Count>::type()))
+      reject();
+    const size_t n = static_cast<size_t>(count);
+    if (n > SIZE_MAX / sizeof(Dst))
+      reject();
+    return n * sizeof(Dst);
+  }
+
+  static FLAGCX_DEVICE_INLINE_FUNC bool canUseBulk(const void *base) {
+#if defined(FLAGCX_PPU_DEVICE_COMPILE) && defined(__HGGC_ARCH__)
+    using Intrin = Platform::Intrin;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+    return Intrin::activemask() == Intrin::fullMask() &&
+           Intrin::warpUniform(addr) && (addr % Intrin::bulkGranularity == 0);
+#else
+    (void)base;
+    return false;
+#endif
+  }
+
+  template <bool Receive, bool Remote, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  copyBytesDispatch(Coop coop, void *dstIn, const void *srcIn, size_t bytes,
+                    bool warpGlobal) {
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
+      reject();
+    if (bytes == 0)
+      return;
+    auto dst = static_cast<unsigned char *>(dstIn);
+    auto src = static_cast<const unsigned char *>(srcIn);
+    constexpr size_t chunk = Platform::Intrin::bulkGranularity;
+    if (warpGlobal && bytes >= chunk && canUseBulk(dst) && canUseBulk(src) &&
+        Platform::Intrin::warpUniform(bytes)) {
+      do {
+        Platform::Intrin::template bulkCopy<Receive, Remote>(dst, src);
+        bytes -= chunk;
+        dst += chunk;
+        src += chunk;
+      } while (bytes >= chunk);
+    }
+    if (!bytes)
+      return;
+    int rank = coop.threadRank(), size = coop.size();
+    if (warpGlobal) {
+      const auto active = Platform::Intrin::activemask();
+      rank = Platform::Intrin::popc(active & Platform::Intrin::lanemaskLt());
+      size = Platform::Intrin::popc(active);
+    }
+    if (Receive) {
+      for (size_t i = rank; i < bytes; i += size)
+        dst[i] = static_cast<const volatile unsigned char *>(src)[i];
+    } else {
+      Platform::Intrin::copyBytesStridedImpl(dst, src, bytes, rank, size);
+    }
+  }
+
+  template <
+      typename T, typename SrcShape, typename DstShape,
+      flagcxDeviceMemorySpace_t SrcSpace, flagcxDeviceMemorySpace_t DstSpace,
+      flagcxDeviceMemoryOrder_t SrcOrder, flagcxDeviceMemoryOrder_t DstOrder,
+      flagcxDeviceScope_t SrcScope, flagcxDeviceScope_t DstScope,
+      flagcxDeviceMemoryAccessKind_t SrcKind,
+      flagcxDeviceMemoryAccessKind_t DstKind,
+      flagcxDeviceLoadIntent_t SrcIntent, flagcxDeviceCacheHint_t SrcCacheHint,
+      flagcxDeviceCacheHint_t DstCacheHint, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  typedCopyDispatch(Coop coop, T *dst, const T *src, size_t n,
+                    std::false_type) {
+    if (coop.size() <= 0 || coop.threadRank() < 0 ||
+        coop.threadRank() >= coop.size())
+      reject();
+    if (n == 0)
+      return;
+    const size_t step = static_cast<size_t>(coop.size());
+    for (size_t i = static_cast<size_t>(coop.threadRank()); i < n;) {
+      Platform::Intrin::template copy<T, SrcShape, DstShape, SrcSpace, DstSpace,
+                                      SrcOrder, DstOrder, SrcScope, DstScope,
+                                      SrcKind, DstKind, SrcIntent, SrcCacheHint,
+                                      DstCacheHint>(dst + i, src + i);
+      if (n - i <= step)
+        break;
+      i += step;
+    }
+  }
+
+  template <
+      typename T, typename SrcShape, typename DstShape,
+      flagcxDeviceMemorySpace_t SrcSpace, flagcxDeviceMemorySpace_t DstSpace,
+      flagcxDeviceMemoryOrder_t SrcOrder, flagcxDeviceMemoryOrder_t DstOrder,
+      flagcxDeviceScope_t SrcScope, flagcxDeviceScope_t DstScope,
+      flagcxDeviceMemoryAccessKind_t SrcKind,
+      flagcxDeviceMemoryAccessKind_t DstKind,
+      flagcxDeviceLoadIntent_t SrcIntent, flagcxDeviceCacheHint_t SrcCacheHint,
+      flagcxDeviceCacheHint_t DstCacheHint, typename Coop>
+  static FLAGCX_DEVICE_INLINE_FUNC void
+  typedCopyDispatch(Coop coop, T *dst, const T *src, size_t n, std::true_type) {
+    copyBytes<SrcSpace, DstSpace>(coop, dst, src, n * sizeof(T));
+  }
+
   static FLAGCX_DEVICE_INLINE_FUNC void reject() {
 #if defined(FLAGCX_PPU_DEVICE_COMPILE)
     FLAGCX_DEVICE_TRAP();

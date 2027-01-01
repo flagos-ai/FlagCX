@@ -12,6 +12,7 @@ PCCL_HOME ?= /usr/local/pccl
 CCL_HOME ?= $(PCCL_HOME)
 BITCODE_LIB_ARCH ?= ppu001
 PPU_BITCODE_ARCH := $(if $(filter ppu_10,$(BITCODE_LIB_ARCH)),ppu001,$(if $(filter ppu_15,$(BITCODE_LIB_ARCH)),ppu0015,$(BITCODE_LIB_ARCH)))
+HGGC_ARCH := $(if $(filter ppu001,$(PPU_BITCODE_ARCH)),ppu_10,$(if $(filter ppu0015,$(PPU_BITCODE_ARCH)),ppu_15,$(BITCODE_LIB_ARCH)))
 BITCODE_CXX_STD ?= c++17
 
 OBJDIR := $(BUILDDIR)/obj/llvm_ir
@@ -36,6 +37,7 @@ include ../device_ir_headers.mk
 # Use the SDK's HGGC Clang frontend and matching LLVM tools. Override the
 # directory or individual tools when the SDK installs them elsewhere.
 PPU_LLVM_BIN ?= $(DEVICE_HOME)/bin
+HGGC_BIN ?= $(PPU_LLVM_BIN)/hgcc
 PPU_CLANG ?= $(PPU_LLVM_BIN)/clang
 # Some SDKs mix LLVM 13/18 in unversioned tools; prefer the frontend's version.
 PPU_LLVM_MAJOR := $(shell $(PPU_CLANG) --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
@@ -61,12 +63,8 @@ ADAPTOR_FLAG ?= -DUSE_PPU_ADAPTOR
 override DEVICE_API_PLATFORM := PPU
 override DEVICE_API_IR := 1
 include $(FLAGCX_ROOT)/makefiles/device_api_backend.mk
-COMMON_CLANG_FLAGS := \
-	-std=$(BITCODE_CXX_STD) -x hggc --hggc-device-only \
-	--ppu-arch=$(PPU_BITCODE_ARCH) -fgpu-rdc \
-	-D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG)
-CLANG_FLAGS := -c -emit-llvm -O1 $(COMMON_CLANG_FLAGS) \
-	$(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES)
+HGGC_FLAGS := -x hg -arch=$(HGGC_ARCH) -std=$(BITCODE_CXX_STD) -rdc=true -c \
+	-D__clang_llvm_bitcode_lib__ $(ADAPTOR_FLAG) $(FLAGCX_INCLUDES) $(PPU_SDK_INCLUDES)
 OPT_PASSES := --passes=internalize,inline,globaldce \
 	-internalize-public-api-file=$(SYMBOLS_FILE)
 IR_INPUT_BC := $(UNOPTIMIZED_BC)
@@ -79,8 +77,8 @@ PPU_IR_CONFIG_FILE := $(OBJDIR)/.ppu-ir-config
 PPU_IR_CONFIG_SIGNATURE = \
 	DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) \
 	PPU_BITCODE_ARCH=$(PPU_BITCODE_ARCH) \
-	PPU_CLANG=$(PPU_CLANG) \
-	CLANG_FLAGS=$(CLANG_FLAGS) \
+	HGGC_BIN=$(HGGC_BIN) \
+	HGGC_FLAGS=$(HGGC_FLAGS) \
 	OPT=$(OPT) \
 	OPT_PASSES=$(OPT_PASSES) \
 	LLVM_DIS=$(LLVM_DIS) \
@@ -101,9 +99,16 @@ $(PPU_IR_CONFIG_FILE): ppu_ir_config_force
 $(UNOPTIMIZED_BC): ppu_ir_config_force
 endif
 
-$(UNOPTIMIZED_BC): $(LLVM_SRC) $(LLVM_COMPAT_IMPL) $(PPU_IR_CONFIG_FILE)
+# The driver resolves the device builtins before writing the optimized module.
+$(OBJDIR)/device.cu: Makefile
 	@mkdir -p $(OBJDIR)
-	$(IR_RUN) $(PPU_CLANG) $(CLANG_FLAGS) $(IR_DEPFLAGS) $(LLVM_SRC) -o $@
+	@printf '%s\n' '#if defined(__HGGC_ARCH__)' '#include "flagcx_device_wrapper_impl.h"' '#endif' > $@
+
+$(UNOPTIMIZED_BC): $(OBJDIR)/device.cu $(LLVM_SRC) $(LLVM_COMPAT_IMPL) $(PPU_IR_CONFIG_FILE)
+	@set -e; tmp=$$(mktemp -d "$(OBJDIR)/.hggc.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(HGGC_BIN) $(HGGC_FLAGS) $(IR_DEPFLAGS) $< -keep -keep-dir "$$tmp" -o "$$tmp/device.o"; \
+	mv "$$tmp"/*-opt-$(PPU_BITCODE_ARCH).bc "$@"
 
 # Match the other platforms: release compiler retention lists before
 # internalizing, while preserving every entry in the common public API list.
@@ -155,7 +160,7 @@ clean:
 .PHONY: all build llvm_ir check_public_symbols check_ir clean
 IR_PLATFORM := ppu
 IR_ARCH := $(BITCODE_LIB_ARCH)
-IR_COMPILER := $(PPU_CLANG)
-IR_COMPILE_FLAGS := $(CLANG_FLAGS)
+IR_COMPILER := $(HGGC_BIN)
+IR_COMPILE_FLAGS := $(HGGC_FLAGS)
 IR_CHECK_TARGETS := check_ir
 include ../device_ir_dependencies.mk

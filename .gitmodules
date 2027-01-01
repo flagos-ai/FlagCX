@@ -8,3 +8,7 @@
 	url = https://github.com/nlohmann/json.git
     shallow = true
     depth = 1
+[submodule "third-party/FlagTree"]
+	path = third-party/FlagTree
+	url = https://github.com/flagos-ai/FlagTree.git
+	shallow = true

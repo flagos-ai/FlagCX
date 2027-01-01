@@ -30,12 +30,56 @@ RUNTIME = r"""
 struct Dim { unsigned x; Dim(unsigned value = 0) : x(value) {} };
 static Dim threadIdx, blockIdx, blockDim{128}, gridDim{1};
 struct alignas(16) int4 { int x, y, z, w; };
+struct alignas(16) uint4 { unsigned x, y, z, w; };
+inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) {
+  return uint4{x, y, z, w};
+}
 inline unsigned __ppu_read_laneid() { return threadIdx.x % 32; }
 inline unsigned __ppu_read_lanemask_lt() { return (1u << __ppu_read_laneid()) - 1; }
-inline unsigned __activemask() { return 0xffffffffu; }
+static unsigned activeLanes = 0xffffffffu;
+static bool uniform = true;
+inline unsigned __activemask() { return activeLanes; }
+inline bool __all_sync(unsigned mask, bool value) {
+  if (mask != activeLanes) __builtin_trap();
+  return uniform && value;
+}
 inline unsigned __popc(unsigned x) { return __builtin_popcount(x); }
 static unsigned warpSyncCalls, blockSyncCalls, namedSyncCalls, lastWarpMask;
 static int lastBarrierId, lastBarrierCount;
+static unsigned bulkLoadCgCalls, bulkLoadCvCalls, bulkStoreCalls, remoteBulkStoreCalls;
+inline uint4 __ppu_global_ldcg_bulk_b32x4(const void *base) {
+  ++bulkLoadCgCalls;
+  const unsigned *p = static_cast<const unsigned *>(base);
+  const unsigned lane = __ppu_read_laneid();
+  return make_uint4(p[lane], p[32 + lane], p[64 + lane], p[96 + lane]);
+}
+inline uint4 __ppu_global_ldcv_bulk_b32x4(const void *base) {
+  ++bulkLoadCvCalls;
+  const unsigned *p = static_cast<const unsigned *>(base);
+  const unsigned lane = __ppu_read_laneid();
+  return make_uint4(p[lane], p[32 + lane], p[64 + lane], p[96 + lane]);
+}
+inline void __ppu_global_stcg_bulk_b32x4(void *base, uint4 v) {
+  ++bulkStoreCalls;
+  unsigned *p = static_cast<unsigned *>(base);
+  const unsigned lane = __ppu_read_laneid();
+  p[lane] = v.x;
+  p[32 + lane] = v.y;
+  p[64 + lane] = v.z;
+  p[96 + lane] = v.w;
+}
+inline void __ppu_remote_store_bulk_ncp_b32x4(void *base, uint4 v) {
+  ++remoteBulkStoreCalls;
+  unsigned *p = static_cast<unsigned *>(base);
+  const unsigned lane = __ppu_read_laneid();
+  p[lane] = v.x;
+  p[32 + lane] = v.y;
+  p[64 + lane] = v.z;
+  p[96 + lane] = v.w;
+}
+inline void __ppu_remote_store_bulk_ncp_b32x4(void *base, uint4 v, int) {
+  __ppu_remote_store_bulk_ncp_b32x4(base, v);
+}
 inline void __syncwarp(unsigned mask = 0xffffffffu) {
   ++warpSyncCalls; lastWarpMask = mask;
 }
@@ -133,7 +177,7 @@ static_assert(sizeof(PlatformCompletionWord<PpuPlatform>::type) == 8, "completio
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class PpuPlatformTraitsTest(unittest.TestCase):
-    def compile_source(self, source, *, native=False, run=True, expect_success=True):
+    def compile_source(self, source, *, native=False, run=True, expect_success=True, extra_flags=()):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "hggc.h").write_text("")
@@ -149,6 +193,7 @@ class PpuPlatformTraitsTest(unittest.TestCase):
                    f"-I{ROOT / 'flagcx/adaptor/include'}",
                    f"-I{ROOT / 'flagcx/include'}",
                    f"-I{ROOT / 'flagcx/core/include'}",
+                   *extra_flags,
                    str(cpp), "-o", str(tmp / "test")]
             if native:
                 # Native HGGC marker without __CUDACC__: test detection of the
@@ -638,11 +683,234 @@ template <typename T> void checkRetry() {
 int main() { checkRetry<uint32_t>(); checkRetry<uint64_t>(); }
 """, native=True)
 
+    def test_bulk_coop_ops_and_unified_device_ir(self):
+        self.compile_source(r"""
+#undef FLAGCX_IR_EXTERN_C
+#define FLAGCX_IR_EXTERN_C extern "C"
+#define __clang_llvm_bitcode_lib__
+#include <initializer_list>
+#include "flagcx_device_wrapper_impl.h"
+static void resetBulkCounts() {
+  bulkLoadCgCalls = bulkLoadCvCalls = bulkStoreCalls = remoteBulkStoreCalls = 0;
+}
+template <typename F>
+static void runWarp(F fn) {
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    threadIdx.x = lane;
+    fn();
+  }
+}
+int main() {
+  alignas(512) unsigned char src[1200];
+  alignas(512) unsigned char dst[1200];
+  for (size_t i = 0; i < sizeof(src); ++i)
+    src[i] = static_cast<unsigned char>((i * 37u + 11u) & 0xffu);
+
+  // 1. Exact 512B multiple via CoopOps::copy<Global, Global>(CoopWarp): bulk only.
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, dst, src, 1024);
+  });
+  assert(bulkLoadCgCalls == 64 && bulkLoadCvCalls == 0 &&
+         bulkStoreCalls == 64 && remoteBulkStoreCalls == 0);
+  for (size_t i = 0; i < 1024; ++i) assert(dst[i] == src[i]);
+  assert(dst[1024] == 0);
+
+  // 2. 512B aligned + 47B tail: 1 bulk chunk + strided tail fallback.
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, dst, src, 559);
+  });
+  assert(bulkLoadCgCalls == 32 && bulkStoreCalls == 32);
+  for (size_t i = 0; i < 559; ++i) assert(dst[i] == src[i]);
+  assert(dst[559] == 0);
+
+  // 3. Receive + Remote via CoopOps::copy<Global, Global, true, true>(CoopWarp).
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal, true, true>(
+        P::CoopWarp{}, dst, src, 512);
+  });
+  assert(bulkLoadCgCalls == 0 && bulkLoadCvCalls == 32 &&
+         bulkStoreCalls == 0 && remoteBulkStoreCalls == 32);
+  for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  // 4. Typed CoopOps::copy<uint32_t, Scalar, Scalar, Global, Global>(CoopWarp).
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copy<uint32_t, Scalar, Scalar, flagcxDeviceMemoryGlobal,
+                     flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, reinterpret_cast<uint32_t *>(dst),
+        reinterpret_cast<const uint32_t *>(src), 128);
+  });
+  assert(bulkLoadCgCalls == 32 && bulkStoreCalls == 32);
+  for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  // 5. Unaligned Global pointers, non-warp Coop, and Scratchpad fall back cleanly.
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, dst + 16, src + 16, 512);
+  });
+  assert(bulkLoadCgCalls == 0 && bulkStoreCalls == 0);
+  for (size_t i = 0; i < 512; ++i) assert(dst[16 + i] == src[16 + i]);
+  assert(dst[0] == 0 && dst[528] == 0);
+
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  for (unsigned tid = 0; tid < 128; ++tid) {
+    threadIdx.x = tid;
+    P::CoopOps::copy<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+        P::CoopBlock{}, dst, src, 512);
+  }
+  assert(bulkLoadCgCalls == 0 && bulkStoreCalls == 0);
+  for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  for (auto &b : dst) b = 0;
+  resetBulkCounts();
+  runWarp([&] {
+    P::CoopOps::copy<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, dst, src, 512);
+  });
+  assert(bulkLoadCgCalls == 0 && bulkStoreCalls == 0);
+  for (size_t i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  // A load followed by computation and two stores is not a memcpy.
+  for (unsigned offset : {0u, 1u, 16u}) {
+    for (auto &b : dst) b = 0;
+    resetBulkCounts();
+    runWarp([&] {
+      auto value = P::CoopOps::load<true>(P::CoopWarp{}, src + offset, WarpStriped4x32{});
+      P::CoopOps::store<true>(P::CoopWarp{}, dst + offset + 512, value, WarpStriped4x32{});
+      value.words[0] ^= threadIdx.x + 1;
+      value.words[3] ^= threadIdx.x + 1;
+      P::CoopOps::store(P::CoopWarp{}, dst + offset, value, WarpStriped4x32{});
+    });
+    assert(bulkLoadCvCalls == (offset ? 0 : 32));
+    assert(bulkStoreCalls == (offset ? 0 : 32));
+    assert(remoteBulkStoreCalls == (offset ? 0 : 32));
+    for (unsigned i = 0; i < 512; ++i) {
+      const unsigned word = i / 4, j = word / 32;
+      const unsigned mask = i % 4 == 0 && (j == 0 || j == 3) ? word % 32 + 1 : 0;
+      assert(dst[offset+i] == (src[offset+i] ^ mask));
+      assert(dst[offset+512+i] == src[offset+i]);
+    }
+  }
+  for (int mode = 0; mode < 2; ++mode) {
+    uniform = mode != 0;
+    activeLanes = mode ? 0xffffu : 0xffffffffu;
+    resetBulkCounts();
+    for (auto &b : dst) b = 0;
+    runWarp([&] {
+      if (!(activeLanes & (1u << threadIdx.x))) return;
+      auto value = P::CoopOps::load(P::CoopWarp{}, src, WarpStriped4x32{});
+      P::CoopOps::store<true>(P::CoopWarp{}, dst, value, WarpStriped4x32{});
+      P::CoopOps::copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal>(
+          P::CoopWarp{}, dst + 512, src, 512);
+    });
+    assert(!bulkLoadCgCalls && !remoteBulkStoreCalls && !bulkStoreCalls);
+    for (unsigned i = 0; i < 512; ++i) {
+      const bool present = activeLanes & (1u << ((i / 4) % 32));
+      assert(dst[i] == (present ? src[i] : 0));
+      assert(dst[i+512] == src[i]);
+    }
+  }
+  activeLanes = 0xffffffffu;
+  resetBulkCounts();
+  runWarp([&] {
+    const auto v = P::CoopOps::load<Bulk16, Vector4, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, reinterpret_cast<const Bulk16 *>(src) + threadIdx.x);
+    P::CoopOps::store<Bulk16, Vector4, flagcxDeviceMemoryGlobal>(
+        P::CoopWarp{}, reinterpret_cast<Bulk16 *>(dst) + threadIdx.x, v);
+  });
+  assert(!bulkLoadCgCalls && !bulkStoreCalls);
+  for (unsigned i = 0; i < 512; ++i) assert(dst[i] == src[i]);
+
+  flagcxDevComm comm;
+  comm._commBase.rank = comm._commBase.intraRank = 0;
+  comm._commBase.nRanks = comm._commBase.intraSize = 2;
+  flagcxDevMem mem{};
+  void *peers[] = {src, dst};
+  DeviceAPI::SymPeerLayout layout[] = {{0,1024}, {0,1024}};
+  auto &window = mem._winBase;
+  window.mode = DeviceAPI::ASYMMETRIC;
+  window.intraSize = 2;
+  window.intraRank = 0;
+  window.ipcBasePtrs = peers;
+  window.symPeerLayouts = layout;
+  window.viewSize = 1024;
+  for (int peer : {0, 1}) {
+    auto target = peer ? dst + 512 : src + 512;
+    for (unsigned i = 0; i < 512; ++i) target[i] = 0;
+    resetBulkCounts();
+    runWarp([&] {
+      flagcxDevPut(&comm, &mem, 512, &mem, 0, 512, FLAGCX_TEAM_INTRA, peer, 0,
+                   FLAGCX_COOP_WARP, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelaxed);
+    });
+    assert(bulkLoadCgCalls == 32 && bulkStoreCalls == (peer ? 0 : 32));
+    assert(remoteBulkStoreCalls == (peer ? 32 : 0));
+    for (unsigned i = 0; i < 512; ++i) assert(target[i] == src[i]);
+  }
+  resetBulkCounts();
+  runWarp([&] {
+    flagcxDevGet(&comm, &mem, 512, &mem, 512, 512, FLAGCX_TEAM_INTRA, 1, 0,
+                 FLAGCX_COOP_WARP, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelaxed);
+  });
+  assert(bulkLoadCgCalls == 32 && bulkStoreCalls == 32 && !remoteBulkStoreCalls);
+  alignas(512) unsigned char local[8192], remote[8192];
+  peers[0] = local;
+  peers[1] = remote;
+  layout[0] = layout[1] = {0, sizeof(local)};
+  window.viewSize = sizeof(local);
+  for (unsigned threads : {16u, 32u, 48u, 128u}) {
+    blockDim.x = threads;
+    for (unsigned n : {0u, 31u, 511u, 512u, 1024u, 2607u}) {
+      for (unsigned offset : {0u, 1u, 16u}) {
+        for (int direction : {0, 1, 2}) { // self put, peer put, peer get
+          auto *from = direction == 2 ? remote : local;
+          auto *to = direction == 1 ? remote : local;
+          for (unsigned i = 0; i < 4096; ++i) {
+            from[i] = (i * 37 + i / 512 + 11) & 255;
+            to[4096 + i] = 0xa5;
+          }
+          resetBulkCounts();
+          for (unsigned tid = 0; tid < threads; ++tid) {
+            threadIdx.x = tid;
+            if (direction == 2)
+              flagcxDevGet(&comm, &mem, offset, &mem, 4096, n, FLAGCX_TEAM_INTRA, 1, 0,
+                           FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderAcquire);
+            else
+              flagcxDevPut(&comm, &mem, 4096, &mem, offset, n, FLAGCX_TEAM_INTRA, direction, 0,
+                           FLAGCX_COOP_BLOCK, flagcxDeviceScopeSystem, flagcxDeviceMemoryOrderRelease);
+          }
+          const unsigned calls = (threads % 32 || offset) ? 0 : n / 512 * 32;
+          assert(bulkLoadCgCalls == calls && bulkLoadCvCalls == 0);
+          assert(remoteBulkStoreCalls == (direction == 1 ? calls : 0));
+          assert(bulkStoreCalls == (direction == 1 ? 0 : calls));
+          for (unsigned i = 0; i < 4096; ++i)
+            assert(to[4096 + i] == (i < n ? from[i + offset] : 0xa5));
+        }
+      }
+    }
+  }
+}
+""", native=True, extra_flags=("-D__HGGC_ARCH__=100", f"-I{ROOT / 'bindings/ir'}",
+                             f"-I{ROOT / 'flagcx/adaptor/include/device_api'}"))
+
     def test_unsupported_contracts_fail_to_compile(self):
         cases = [
             ("int main() { return P::Clock::elapsedNs(0, 10); }", "deleted"),
             ("int main() { unsigned x = 0; P::Intrin::load<unsigned, Scalar, flagcxDeviceMemoryGlobal, flagcxDeviceMemoryOrderWeak, flagcxDeviceScopeSystem, flagcxDeviceMemoryAccessKindMmio>(&x); }", "MMIO"),
             ("int main() { P::CoopOps::AsyncCopyBatch b; P::CoopOps::copyAsync(P::CoopThread{}, b, (int*)0, (int*)0, 1); }", "not supported"),
+            ("int main() { unsigned char a[512], b[512]; P::CoopOps::copyBytes<flagcxDeviceMemoryGlobal, flagcxDeviceMemoryGlobal, false, true>(P::CoopBlock{}, b, a, 512); }", "CoopWarp"),
+            ("int main() { unsigned char a[512], b[512]; P::CoopOps::copyBytes<flagcxDeviceMemoryScratchpad, flagcxDeviceMemoryGlobal, true, false>(P::CoopWarp{}, b, a, 512); }", "Global"),
         ]
         for source, diagnostic in cases:
             with self.subTest(diagnostic=diagnostic):
