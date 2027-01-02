@@ -7,7 +7,7 @@
 /* FlagCX API version — compile-time checks for consumers.
  * Bump MAJOR for breaking changes, MINOR for new APIs, PATCH for fixes. */
 #define FLAGCX_VERSION_MAJOR 0
-#define FLAGCX_VERSION_MINOR 14
+#define FLAGCX_VERSION_MINOR 15
 #define FLAGCX_VERSION_PATCH 0
 #define FLAGCX_VERSION_CODE                                                    \
   (FLAGCX_VERSION_MAJOR * 10000 + FLAGCX_VERSION_MINOR * 100 +                 \
@@ -308,6 +308,17 @@ flagcxResult_t flagcxOneSideRegister(flagcxComm_t comm, void *buff,
 
 /* Check if the FlagCX communicator type is homogeneous or heterogeneous */
 flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo);
+
+/* Copy the native communicator name for use by external operations.
+ * Capacity includes the terminating NUL. A short buffer returns
+ * flagcxInvalidArgument. Unsupported routes or adaptors return
+ * flagcxNotSupported. Keep the communicator alive until all operations
+ * using its name have completed.
+ * Lookup only copies the name. Callers must order external operations
+ * consistently with FlagCX collectives across ranks and establish any
+ * required cross-stream dependencies themselves. */
+flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
+                                 size_t capacity);
 
 /* Return the version of the FlagCX library in the supplied integer.
  * It contains the underlying adaptor library version and FlagCX core version

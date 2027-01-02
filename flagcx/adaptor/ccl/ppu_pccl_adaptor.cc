@@ -1011,6 +1011,8 @@ struct flagcxCCLAdaptor ppuPcclAdaptor = {
     ppuPcclAdaptorGroupStart, ppuPcclAdaptorGroupEnd,
     // Device API
     ppuPcclAdaptorDevCommReqsInit, ppuPcclAdaptorDevCommCreate,
-    ppuPcclAdaptorDevCommDestroy};
+    ppuPcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_PPU_ADAPTOR

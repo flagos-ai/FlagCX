@@ -10,10 +10,13 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <unistd.h>
 
 #include "adaptor.h"
 #include "flagcx.h"
+#include "flagcx_tuner.h"
+#include "global_comm.h"
 #include "topo.h"
 
 TEST(DeviceAdaptorCompatibilityTest, V1UpgradePreservesSignalAcquire) {
@@ -1133,6 +1136,158 @@ TEST_F(DeviceAdaptorTest, IpcMemHandleClose) {
     GTEST_SKIP() << "IPC memory handles are not supported";
   }
   EXPECT_EQ(result, flagcxInvalidArgument);
+}
+
+TEST(CCLAdaptorCompatibilityTest, V1UpgradeDisablesNameQuery) {
+  static_assert(sizeof(flagcxCCLAdaptor_v1) == 35 * sizeof(void *),
+                "flagcxCCLAdaptor_v1 ABI changed");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, devCommReqsInit) ==
+                    sizeof(flagcxCCLAdaptor_v1),
+                "latest adaptor no longer preserves the v1 prefix");
+  static_assert(offsetof(flagcxCCLAdaptor_latest, commGetName) ==
+                    offsetof(flagcxCCLAdaptor_latest, devCommDestroy) +
+                        sizeof(void *),
+                "commGetName must follow devCommDestroy in latest");
+  flagcxCCLAdaptor_v1 v1{};
+  v1.name = "legacy";
+  flagcxCCLAdaptor latest{};
+  latest.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  flagcxCCLAdaptorUpgradeV1(&v1, &latest);
+  EXPECT_EQ(std::memcmp(&v1, &latest, sizeof(v1)), 0);
+  EXPECT_EQ(latest.devCommReqsInit, nullptr);
+  EXPECT_EQ(latest.devCommCreate, nullptr);
+  EXPECT_EQ(latest.devCommDestroy, nullptr);
+  EXPECT_EQ(latest.commGetName, nullptr);
+}
+
+TEST(CommNameTest, BuiltInAdaptorsWireExplicitCallback) {
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorDevice], nullptr);
+  ASSERT_NE(cclAdaptors[flagcxCCLAdaptorHost], nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorDevice]->commGetName, nullptr);
+  EXPECT_NE(cclAdaptors[flagcxCCLAdaptorHost]->commGetName, nullptr);
+  char name[32] = "unchanged";
+  EXPECT_EQ(cclAdaptors[flagcxCCLAdaptorHost]->commGetName(nullptr, name,
+                                                           sizeof(name)),
+            flagcxNotSupported);
+  EXPECT_EQ(flagcxCCLAdaptorUnsupportedCommGetName(nullptr, name, sizeof(name)),
+            flagcxNotSupported);
+}
+
+TEST(CommNameTest, RejectsInvalidArguments) {
+  flagcxComm comm{};
+  char name[128];
+  EXPECT_EQ(flagcxCommGetName(nullptr, name, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, nullptr, sizeof(name)),
+            flagcxInvalidArgument);
+  EXPECT_EQ(flagcxCommGetName(&comm, name, 0), flagcxInvalidArgument);
+}
+
+TEST(CommNameTest, RejectsHybridCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHybrid;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsTunedCommunicator) {
+  flagcxComm comm{};
+  flagcxTuner_t tuner{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.tuner = &tuner;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxNotSupported);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, RejectsClosingCommunicator) {
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.closing = true;
+  char name[128] = "stale";
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), flagcxInvalidUsage);
+  EXPECT_EQ(name[0], '\0');
+}
+
+TEST(CommNameTest, ValidatesNativeRankSizeAndResult) {
+  flagcxCCLAdaptor mock{};
+  auto &device = cclAdaptors[flagcxCCLAdaptorDevice];
+  static constexpr char kHeteroEnv[] = "FLAGCX_USE_HETERO_COMM";
+  const char *previous = std::getenv(kHeteroEnv);
+  struct Restore {
+    flagcxCCLAdaptor *saved;
+    bool hadHetero;
+    std::string oldHetero;
+    ~Restore() {
+      cclAdaptors[flagcxCCLAdaptorDevice] = saved;
+      EXPECT_EQ(hadHetero ? setenv(kHeteroEnv, oldHetero.c_str(), 1)
+                          : unsetenv(kHeteroEnv),
+                0);
+    }
+  } restore{device, previous != nullptr, previous ? previous : ""};
+  ASSERT_EQ(setenv(kHeteroEnv, "0", 1), 0);
+  device = &mock;
+
+  flagcxComm comm{};
+  comm.commType = flagcxCommunicatorHomo;
+  comm.homoComm = reinterpret_cast<flagcxInnerComm_t>(&comm);
+  comm.rank = 1;
+  comm.nranks = 4;
+  char name[sizeof("group")];
+  auto check = [&](flagcxResult_t expected) {
+    std::strcpy(name, "stale");
+    EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name)), expected);
+    EXPECT_STREQ(name, expected == flagcxSuccess ? "group" : "");
+  };
+
+  check(flagcxNotSupported); // Upgraded v1 plugin without a callback.
+  mock.commGetName = [](flagcxInnerComm_t, char *buf, size_t capacity) {
+    if (capacity < sizeof("group"))
+      return flagcxInvalidArgument;
+    std::memcpy(buf, "group", sizeof("group"));
+    return flagcxSuccess;
+  };
+  mock.commUserRank = [](flagcxInnerComm_t, int *) { return flagcxInProgress; };
+  mock.commCount = [](flagcxInnerComm_t, int *) { return flagcxRemoteError; };
+  check(flagcxInProgress);
+  mock.commUserRank = [](flagcxInnerComm_t, int *rank) {
+    *rank = 1;
+    return flagcxSuccess;
+  };
+  check(flagcxRemoteError);
+  mock.commCount = [](flagcxInnerComm_t, int *size) {
+    *size = 4;
+    return flagcxSuccess;
+  };
+  check(flagcxSuccess);
+  ASSERT_EQ(setenv(kHeteroEnv, "1", 1), 0);
+  check(flagcxNotSupported);
+  ASSERT_EQ(setenv(kHeteroEnv, "0", 1), 0);
+  check(flagcxSuccess);
+  EXPECT_EQ(flagcxCommGetName(&comm, name, sizeof(name) - 1),
+            flagcxInvalidArgument);
+  EXPECT_EQ(name[0], '\0');
+  comm.rank = 2;
+  check(flagcxNotSupported);
+  comm.rank = 1;
+  comm.nranks = 2;
+  check(flagcxNotSupported);
+  comm.nranks = 4;
+
+  mock.commGetName = flagcxCCLAdaptorUnsupportedCommGetName;
+  check(flagcxNotSupported);
+  mock.commGetName = [](flagcxInnerComm_t, char *, size_t) {
+    return flagcxSuccess;
+  };
+  check(flagcxInternalError); // Empty name.
+  mock.commGetName = [](flagcxInnerComm_t, char *buf, size_t capacity) {
+    std::memset(buf, 'X', capacity);
+    return flagcxSuccess;
+  };
+  check(flagcxInternalError); // Missing NUL.
 }
 
 int main(int argc, char **argv) {

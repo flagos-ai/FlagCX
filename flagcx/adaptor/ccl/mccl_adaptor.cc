@@ -391,6 +391,8 @@ struct flagcxCCLAdaptor mcclAdaptor = {
     mcclAdaptorGroupStart, mcclAdaptorGroupEnd,
     // Device API
     mcclAdaptorDevCommReqsInit, mcclAdaptorDevCommCreate,
-    mcclAdaptorDevCommDestroy};
+    mcclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_METAX_ADAPTOR

@@ -1225,6 +1225,87 @@ int main() {
                 result = subprocess.run([str(tmp / 'test')], text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_builtin_comm_name_callbacks(self):
+        paths = sorted((ROOT / "flagcx/adaptor/ccl").glob("*_adaptor.cc"))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(adaptor=path.stem):
+                source = re.sub(r"//[^\n]*", "", path.read_text())
+                table = re.search(r"struct flagcxCCLAdaptor\s+\w+\s*=\s*\{(.*?)\};",
+                                  source, re.DOTALL)
+                self.assertIsNotNone(table)
+                expected = ("hcclAdaptorCommGetName" if path.stem == "hccl_adaptor"
+                            else "flagcxCCLAdaptorUnsupportedCommGetName")
+                self.assertIn(expected, [entry.strip() for entry in table[1].split(",")])
+
+    def test_hccl_comm_name_with_and_without_sdk_symbol(self):
+        hccl = (ROOT / "flagcx/adaptor/ccl/hccl_adaptor.cc").read_text()
+        pragma = re.search(r"(?m)^#pragma[ \t]+weak[ \t]+HcclGetCommName[ \t]*$", hccl)
+        self.assertIsNotNone(pragma, "HcclGetCommName must be optional in the production adaptor")
+        source = r'''
+#include "flagcx.h"
+#include <cassert>
+#include <cstring>
+#include <map>
+using HcclResult = int;
+using HcclComm = void *;
+constexpr HcclResult HCCL_SUCCESS = 0;
+constexpr size_t COMM_NAME_MAX_LENGTH = 128;
+struct flagcxInnerComm { HcclComm base; };
+using flagcxInnerComm_t = flagcxInnerComm *;
+std::map<HcclResult, flagcxResult_t> h2f_ret_map = {{1, flagcxInvalidArgument}};
+extern "C" HcclResult HcclGetCommName(HcclComm, char *);
+''' + pragma[0] + "\n" + production_function(hccl, "hcclResultToFlagcx") + "\n"
+        source += production_function(hccl, "hcclAdaptorCommGetName") + r'''
+static int handle;
+#ifdef WITH_COMM_NAME
+static HcclResult sdkResult = HCCL_SUCCESS;
+static char sdkName[COMM_NAME_MAX_LENGTH] = "group";
+extern "C" HcclResult HcclGetCommName(HcclComm comm, char *name) {
+  assert(comm == &handle);
+  std::memcpy(name, sdkName, sizeof(sdkName));
+  return sdkResult;
+}
+#endif
+int main() {
+  flagcxInnerComm comm{&handle}, empty{nullptr};
+  char name[sizeof("group")] = {};
+  assert(hcclAdaptorCommGetName(nullptr, name, sizeof(name)) == flagcxInvalidArgument);
+  assert(hcclAdaptorCommGetName(&empty, name, sizeof(name)) == flagcxInvalidArgument);
+  assert(hcclAdaptorCommGetName(&comm, nullptr, sizeof(name)) == flagcxInvalidArgument);
+  assert(hcclAdaptorCommGetName(&comm, name, 0) == flagcxInvalidArgument);
+#ifdef WITH_COMM_NAME
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxSuccess);
+  assert(std::strcmp(name, "group") == 0);
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name) - 1) == flagcxInvalidArgument);
+  sdkName[0] = '\0';
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxInternalError);
+  std::memset(sdkName, 'X', sizeof(sdkName));
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxInternalError);
+  sdkResult = 1;
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxInvalidArgument);
+  sdkResult = 1041;
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxUnhandledCCLError);
+#else
+  assert(hcclAdaptorCommGetName(&comm, name, sizeof(name)) == flagcxNotSupported);
+#endif
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "comm_name.cc"
+            path.write_text(source)
+            binary = path.with_suffix("")
+            for present in (False, True):
+                with self.subTest(sdk_symbol=present):
+                    flags = ["-DWITH_COMM_NAME"] if present else []
+                    if not present and os.sys.platform == "darwin":
+                        flags.append("-Wl,-U,_HcclGetCommName")
+                    cmd = [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags,
+                           f"-I{ROOT / 'flagcx/include'}", str(path), "-o", str(binary)]
+                    result = subprocess.run(cmd, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    subprocess.run([str(binary)], check=True)
+
 
 @unittest.skipUnless(CXX, "C++ compiler required")
 class PpuAdaptorTest(unittest.TestCase):

@@ -400,6 +400,8 @@ struct flagcxCCLAdaptor cnclAdaptor = {
     cnclAdaptorGroupStart, cnclAdaptorGroupEnd,
     // Device API
     cnclAdaptorDevCommReqsInit, cnclAdaptorDevCommCreate,
-    cnclAdaptorDevCommDestroy};
+    cnclAdaptorDevCommDestroy,
+    // Native communicator name
+    flagcxCCLAdaptorUnsupportedCommGetName};
 
 #endif // USE_CAMBRICON_ADAPTOR

@@ -3349,6 +3349,37 @@ flagcxResult_t flagcxIsHomoComm(flagcxComm_t comm, int *isHomo) {
   return flagcxSuccess;
 }
 
+flagcxResult_t flagcxCommGetName(flagcxComm_t comm, char *name,
+                                 size_t capacity) {
+  if (!comm || !name || !capacity)
+    return flagcxInvalidArgument;
+  name[0] = '\0';
+  FLAGCXCHECK(flagcxCommCheckSubmission(comm));
+  FLAGCXCHECK(flagcxEnsureCommReady(comm));
+  if (useHeteroComm() || !useHomoComm(comm) || comm->tuner)
+    return flagcxNotSupported;
+  auto *adaptor = cclAdaptors[flagcxCCLAdaptorDevice];
+  if (!adaptor || !adaptor->commGetName)
+    return flagcxNotSupported;
+  if (!comm->homoComm || !adaptor->commUserRank || !adaptor->commCount)
+    return flagcxInternalError;
+  int rank = -1, size = 0;
+  auto result = adaptor->commUserRank(comm->homoComm, &rank);
+  if (result != flagcxSuccess)
+    return result;
+  result = adaptor->commCount(comm->homoComm, &size);
+  if (result != flagcxSuccess)
+    return result;
+  if (rank != comm->rank || size != comm->nranks)
+    return flagcxNotSupported;
+  result = adaptor->commGetName(comm->homoComm, name, capacity);
+  if (result == flagcxSuccess && (!name[0] || !memchr(name, '\0', capacity)))
+    result = flagcxInternalError;
+  if (result != flagcxSuccess)
+    name[0] = '\0';
+  return result;
+}
+
 flagcxResult_t flagcxGetVersion(int *version) {
   // TODO: implement a method to retrieve global verison
   return flagcxHeteroGetVersion(version);

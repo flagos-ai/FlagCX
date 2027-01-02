@@ -7,11 +7,15 @@
 #include "comm.h"
 #include "debug.h"
 #include <climits>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <new>
 #include <stdint.h>
 #include <vector>
+
+// Keep communicator-name lookup optional even with non-weak SDK declarations.
+#pragma weak HcclGetCommName
 
 static_assert(sizeof(HcclRootInfo) <= sizeof(flagcxInnerUniqueId),
               "HcclRootInfo does not fit inside flagcxInnerUniqueId");
@@ -174,9 +178,17 @@ flagcxResult_t hcclAdaptorCommSuspend(flagcxInnerComm_t comm) {
   return flagcxUnhandledDeviceError;
 }
 
+static flagcxResult_t hcclResultToFlagcx(HcclResult result) {
+  if (result == HCCL_SUCCESS)
+    return flagcxSuccess;
+  auto it = h2f_ret_map.find(result);
+  return it != h2f_ret_map.end() && it->second != flagcxSuccess
+             ? it->second
+             : flagcxUnhandledCCLError;
+}
+
 flagcxResult_t hcclAdaptorCommCount(const flagcxInnerComm_t comm, int *count) {
-  return (flagcxResult_t)
-      h2f_ret_map[HcclGetRankSize(comm->base, (uint32_t *)count)];
+  return hcclResultToFlagcx(HcclGetRankSize(comm->base, (uint32_t *)count));
 }
 
 // TODO: unsupported
@@ -187,8 +199,7 @@ flagcxResult_t hcclAdaptorCommCuDevice(const flagcxInnerComm_t comm,
 
 flagcxResult_t hcclAdaptorCommUserRank(const flagcxInnerComm_t comm,
                                        int *rank) {
-  return (
-      flagcxResult_t)h2f_ret_map[HcclGetRankId(comm->base, (uint32_t *)rank)];
+  return hcclResultToFlagcx(HcclGetRankId(comm->base, (uint32_t *)rank));
 }
 
 flagcxResult_t hcclAdaptorCommGetAsyncError(flagcxInnerComm_t comm,
@@ -478,6 +489,28 @@ flagcxResult_t hcclAdaptorDevCommDestroy(flagcxInnerComm_t /*comm*/,
   return flagcxNotSupported;
 }
 
+flagcxResult_t hcclAdaptorCommGetName(flagcxInnerComm_t comm, char *name,
+                                      size_t capacity) {
+  if (comm == nullptr || comm->base == nullptr || name == nullptr ||
+      capacity == 0)
+    return flagcxInvalidArgument;
+  if (HcclGetCommName == nullptr)
+    return flagcxNotSupported;
+  char commName[COMM_NAME_MAX_LENGTH] = {};
+  auto result = hcclResultToFlagcx(HcclGetCommName(comm->base, commName));
+  if (result != flagcxSuccess)
+    return result;
+  auto end =
+      static_cast<const char *>(std::memchr(commName, '\0', sizeof(commName)));
+  if (end == nullptr || end == commName)
+    return flagcxInternalError;
+  const size_t needed = static_cast<size_t>(end - commName) + 1;
+  if (capacity < needed)
+    return flagcxInvalidArgument;
+  std::memcpy(name, commName, needed);
+  return flagcxSuccess;
+}
+
 struct flagcxCCLAdaptor hcclAdaptor = {
     "HCCL",
     // Basic functions
@@ -500,6 +533,8 @@ struct flagcxCCLAdaptor hcclAdaptor = {
     hcclAdaptorGroupStart, hcclAdaptorGroupEnd,
     // Device API
     hcclAdaptorDevCommReqsInit, hcclAdaptorDevCommCreate,
-    hcclAdaptorDevCommDestroy};
+    hcclAdaptorDevCommDestroy,
+    // Native communicator name
+    hcclAdaptorCommGetName};
 
 #endif // USE_ASCEND_ADAPTOR
