@@ -4,8 +4,11 @@
 #include "proxy.h"
 #include "runner.h"
 #include "runner_result.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <sched.h>
 #include <stdlib.h>
 
@@ -420,6 +423,14 @@ flagcxResult_t flagcxC2cHomoFunc::run(const void *sendbuff, void *recvbuff,
                              ? const_cast<void *>(sendbuff)
                              : (sendType_ == 1 ? recvbuff : scratchbuff);
   void *actualRecvbuff = recvType_ == 1 ? recvbuff : scratchbuff;
+  const size_t elemSize = getFlagcxDataTypeSize(datatype);
+  auto offsetPtr = [elemSize](void *base, size_t elemOffset) -> void * {
+    if (base == nullptr) {
+      return nullptr;
+    }
+    return static_cast<void *>(static_cast<char *>(base) +
+                               elemOffset * elemSize);
+  };
 
   TRACE_CALL("flagcxC2cHomoFunc run: rank = %d, rootRank = %d, sendType = %d, "
              "recvType = %d, sendOffset = %lu, "
@@ -431,12 +442,9 @@ flagcxResult_t flagcxC2cHomoFunc::run(const void *sendbuff, void *recvbuff,
   switch (commOp_) {
     case flagcxCommOpReduce:
       return cclAdaptors[flagcxCCLAdaptorDevice]->reduce(
-          const_cast<const void *>(static_cast<void *>(
-              static_cast<char *>(actualSendbuff) +
-              sendOffset_ * getFlagcxDataTypeSize(datatype))),
-          static_cast<void *>(static_cast<char *>(actualRecvbuff) +
-                              recvOffset_ * getFlagcxDataTypeSize(datatype)),
-          count_, datatype, redOp, (rootRank_ == -1) ? root : rootRank_,
+          const_cast<const void *>(offsetPtr(actualSendbuff, sendOffset_)),
+          offsetPtr(actualRecvbuff, recvOffset_), count_, datatype, redOp,
+          (rootRank_ == -1) ? root : rootRank_,
           homoType_ == 1 ? comm->homoInterComm : comm->homoComm, stream);
     case flagcxCommOpAllReduce:
       return cclAdaptors[flagcxCCLAdaptorDevice]->allReduce(
@@ -467,21 +475,15 @@ flagcxResult_t flagcxC2cHomoFunc::run(const void *sendbuff, void *recvbuff,
           homoType_ == 1 ? comm->homoInterComm : comm->homoComm, stream);
     case flagcxCommOpGather:
       return cclAdaptors[flagcxCCLAdaptorDevice]->gather(
-          const_cast<const void *>(static_cast<void *>(
-              static_cast<char *>(actualSendbuff) +
-              sendOffset_ * getFlagcxDataTypeSize(datatype))),
-          static_cast<void *>(static_cast<char *>(actualRecvbuff) +
-                              recvOffset_ * getFlagcxDataTypeSize(datatype)),
-          count_, datatype, (rootRank_ == -1) ? root : rootRank_,
+          const_cast<const void *>(offsetPtr(actualSendbuff, sendOffset_)),
+          offsetPtr(actualRecvbuff, recvOffset_), count_, datatype,
+          (rootRank_ == -1) ? root : rootRank_,
           homoType_ == 1 ? comm->homoInterComm : comm->homoComm, stream);
     case flagcxCommOpScatter:
       return cclAdaptors[flagcxCCLAdaptorDevice]->scatter(
-          const_cast<const void *>(static_cast<void *>(
-              static_cast<char *>(actualSendbuff) +
-              sendOffset_ * getFlagcxDataTypeSize(datatype))),
-          static_cast<void *>(static_cast<char *>(actualRecvbuff) +
-                              recvOffset_ * getFlagcxDataTypeSize(datatype)),
-          count_, datatype, (rootRank_ == -1) ? root : rootRank_,
+          const_cast<const void *>(offsetPtr(actualSendbuff, sendOffset_)),
+          offsetPtr(actualRecvbuff, recvOffset_), count_, datatype,
+          (rootRank_ == -1) ? root : rootRank_,
           homoType_ == 1 ? comm->homoInterComm : comm->homoComm, stream);
     case flagcxCommOpSend:
       return flagcxRunnerRunGroup(
@@ -736,26 +738,217 @@ flagcxC2cRefreshFunc::flagcxC2cRefreshFunc(int bufftype, size_t start,
       totalCount_(totalCount), redOp_(redOp) {}
 flagcxC2cRefreshFunc::~flagcxC2cRefreshFunc() {}
 
+static bool getReductionIdentity(flagcxDataType_t datatype, flagcxRedOp_t redOp,
+                                 unsigned char pattern[8], size_t *elemSizeOut,
+                                 bool *uniformByteOut,
+                                 unsigned char *byteValOut) {
+  const size_t elemSize = getFlagcxDataTypeSize(datatype);
+  if (elemSize == 0 || elemSize > 8) {
+    return false;
+  }
+  *elemSizeOut = elemSize;
+  if (redOp == flagcxSum) {
+    std::memset(pattern, 0, elemSize);
+    *uniformByteOut = true;
+    *byteValOut = 0;
+    return true;
+  }
+  if (redOp != flagcxMin && redOp != flagcxMax) {
+    return false;
+  }
+  const bool isMin = (redOp == flagcxMin);
+  switch (datatype) {
+    case flagcxInt8: {
+      int8_t v = isMin ? std::numeric_limits<int8_t>::max()
+                       : std::numeric_limits<int8_t>::min();
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxUint8: {
+      uint8_t v = isMin ? std::numeric_limits<uint8_t>::max() : uint8_t{0};
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxInt32: {
+      int32_t v = isMin ? std::numeric_limits<int32_t>::max()
+                        : std::numeric_limits<int32_t>::min();
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxUint32: {
+      uint32_t v = isMin ? std::numeric_limits<uint32_t>::max() : uint32_t{0};
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxInt64: {
+      int64_t v = isMin ? std::numeric_limits<int64_t>::max()
+                        : std::numeric_limits<int64_t>::min();
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxUint64: {
+      uint64_t v = isMin ? std::numeric_limits<uint64_t>::max() : uint64_t{0};
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxFloat16: {
+      // IEEE-754 binary16: +inf (0x7C00) for Min identity, -inf (0xFC00) for
+      // Max.
+      uint16_t v = isMin ? uint16_t{0x7C00} : uint16_t{0xFC00};
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxFloat32: {
+      float v = isMin ? std::numeric_limits<float>::infinity()
+                      : -std::numeric_limits<float>::infinity();
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxFloat64: {
+      double v = isMin ? std::numeric_limits<double>::infinity()
+                       : -std::numeric_limits<double>::infinity();
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    case flagcxBfloat16: {
+      // IEEE-754 bfloat16: +inf (0x7F80) for Min identity, -inf (0xFF80) for
+      // Max.
+      uint16_t v = isMin ? uint16_t{0x7F80} : uint16_t{0xFF80};
+      std::memcpy(pattern, &v, sizeof(v));
+      break;
+    }
+    default:
+      return false;
+  }
+  bool uniform = true;
+  for (size_t i = 1; i < elemSize; ++i) {
+    if (pattern[i] != pattern[0]) {
+      uniform = false;
+      break;
+    }
+  }
+  *uniformByteOut = uniform;
+  *byteValOut = pattern[0];
+  return true;
+}
+
+static const unsigned char *getReductionIdentityTile(flagcxDataType_t datatype,
+                                                     flagcxRedOp_t redOp,
+                                                     size_t *tileBytesOut) {
+  constexpr size_t kTileBytes = 4096;
+  struct IdentityTileTable {
+    alignas(64) unsigned char tiles[flagcxNumTypes][2][kTileBytes];
+    IdentityTileTable() {
+      std::memset(tiles, 0, sizeof(tiles));
+      for (int dt = 0; dt < flagcxNumTypes; ++dt) {
+        for (int opIdx = 0; opIdx < 2; ++opIdx) {
+          flagcxRedOp_t op = (opIdx == 0) ? flagcxMax : flagcxMin;
+          unsigned char pat[8] = {};
+          size_t sz = 0;
+          bool uniform = false;
+          unsigned char byteVal = 0;
+          if (getReductionIdentity(static_cast<flagcxDataType_t>(dt), op, pat,
+                                   &sz, &uniform, &byteVal) &&
+              sz > 0) {
+            for (size_t off = 0; off < kTileBytes; off += sz) {
+              std::memcpy(&tiles[dt][opIdx][off], pat, sz);
+            }
+          }
+        }
+      }
+    }
+  };
+  static const IdentityTileTable table;
+  const int opIdx = (redOp == flagcxMax) ? 0 : 1;
+  *tileBytesOut = kTileBytes;
+  return table.tiles[static_cast<int>(datatype)][opIdx];
+}
+
+static flagcxResult_t fillReductionIdentityRange(void *dst, size_t elemCount,
+                                                 flagcxDataType_t datatype,
+                                                 flagcxRedOp_t redOp,
+                                                 flagcxStream_t stream) {
+  if (elemCount == 0) {
+    return flagcxSuccess;
+  }
+  unsigned char pat[8] = {};
+  size_t elemSize = 0;
+  bool uniform = false;
+  unsigned char byteVal = 0;
+  if (!getReductionIdentity(datatype, redOp, pat, &elemSize, &uniform,
+                            &byteVal)) {
+    return flagcxNotSupported;
+  }
+  if (elemCount > std::numeric_limits<size_t>::max() / elemSize) {
+    return flagcxInvalidArgument;
+  }
+  const size_t totalBytes = elemCount * elemSize;
+  if (uniform) {
+    return deviceAdaptor->deviceMemset(dst, static_cast<int>(byteVal),
+                                       totalBytes, flagcxMemDevice, stream);
+  }
+  size_t tileBytes = 0;
+  const unsigned char *tile =
+      getReductionIdentityTile(datatype, redOp, &tileBytes);
+  const size_t initBytes = std::min(totalBytes, tileBytes);
+  FLAGCXCHECK(deviceAdaptor->deviceMemcpy(
+      dst, const_cast<unsigned char *>(tile), initBytes,
+      flagcxMemcpyHostToDevice, stream, nullptr));
+  size_t filled = initBytes;
+  while (filled < totalBytes) {
+    const size_t copyBytes = std::min(filled, totalBytes - filled);
+    FLAGCXCHECK(deviceAdaptor->deviceMemcpy(
+        static_cast<char *>(dst) + filled, dst, copyBytes,
+        flagcxMemcpyDeviceToDevice, stream, nullptr));
+    filled += copyBytes;
+  }
+  return flagcxSuccess;
+}
+
 flagcxResult_t flagcxC2cRefreshFunc::run(void *recvbuff, void *scratchbuff,
                                          flagcxDataType_t datatype,
                                          flagcxStream_t stream) {
-  void *refreshbuff = bufftype_ == 1 ? recvbuff : scratchbuff;
-  refreshbuff = static_cast<void *>(static_cast<char *>(refreshbuff) +
-                                    start_ * getFlagcxDataTypeSize(datatype));
   TRACE_CALL(
       "flagcxC2cRefreshFunc run: offset = %lu, count = %lu, totalCount = %lu, "
       "datatype = %d, redOp = %d",
       offset_, count_, totalCount_, datatype, redOp_);
-  if (redOp_ == flagcxSum) {
-    FLAGCXCHECK(deviceAdaptor->deviceMemset(
-        refreshbuff, 0, offset_ * getFlagcxDataTypeSize(datatype),
-        flagcxMemDevice, stream));
-    FLAGCXCHECK(deviceAdaptor->deviceMemset(
-        static_cast<void *>(static_cast<char *>(refreshbuff) +
-                            (offset_ + count_) *
-                                getFlagcxDataTypeSize(datatype)),
-        0, (totalCount_ - offset_ - count_) * getFlagcxDataTypeSize(datatype),
-        flagcxMemDevice, stream));
+  if (redOp_ == flagcxRedNoOp) {
+    return flagcxSuccess;
+  }
+  if (offset_ > totalCount_ || count_ > totalCount_ - offset_) {
+    WARN("flagcxC2cRefreshFunc out-of-range: offset=%lu count=%lu "
+         "totalCount=%lu",
+         offset_, count_, totalCount_);
+    return flagcxInvalidArgument;
+  }
+  const size_t prefixCount = offset_;
+  const size_t suffixStart = offset_ + count_;
+  const size_t suffixCount = totalCount_ - suffixStart;
+  if (prefixCount == 0 && suffixCount == 0) {
+    return flagcxSuccess;
+  }
+  void *base = (bufftype_ == 1) ? recvbuff : scratchbuff;
+  if (base == nullptr) {
+    WARN("flagcxC2cRefreshFunc null buffer for bufftype=%d", bufftype_);
+    return flagcxInvalidArgument;
+  }
+  const size_t elemSize = getFlagcxDataTypeSize(datatype);
+  if (elemSize == 0) {
+    return flagcxNotSupported;
+  }
+  if (start_ > std::numeric_limits<size_t>::max() / elemSize ||
+      suffixStart > std::numeric_limits<size_t>::max() / elemSize) {
+    return flagcxInvalidArgument;
+  }
+  char *refreshbuff = static_cast<char *>(base) + start_ * elemSize;
+  if (prefixCount > 0) {
+    FLAGCXCHECK(fillReductionIdentityRange(refreshbuff, prefixCount, datatype,
+                                           redOp_, stream));
+  }
+  if (suffixCount > 0) {
+    FLAGCXCHECK(fillReductionIdentityRange(refreshbuff + suffixStart * elemSize,
+                                           suffixCount, datatype, redOp_,
+                                           stream));
   }
   return flagcxSuccess;
 }
@@ -777,8 +970,11 @@ flagcxC2cPlanner::flagcxC2cPlanner(size_t sendCount, size_t recvCount,
   nchunks_ = totalCount_;
 
   // set rootClusterId_ and isRootCluster_
-  rootClusterId_ = comm_->clusterIds[rootRank_];
-  isRootCluster_ = (rootClusterId_ == clusterId_) ? 1 : 0;
+  rootClusterId_ = (rootRank_ >= 0 && rootRank_ < comm_->nranks)
+                       ? comm_->clusterIds[rootRank_]
+                       : -1;
+  isRootCluster_ =
+      (rootClusterId_ >= 0 && rootClusterId_ == clusterId_) ? 1 : 0;
 
   // calculate clusterOffset_ and clusterCount_
   clusterOffset_ = 0;
@@ -841,14 +1037,17 @@ flagcxC2cPlanner::flagcxC2cPlanner(size_t sendCount, size_t recvCount,
   nSeqInterSteps_ = 1;
   nPipePostSteps_ = 0;
   nSeqPostSteps_ = 1;
-  // use ring pipeline algo if FLAGCX_C2C_ALGO=RING_PIPELINED
+  // use ring pipeline algo if FLAGCX_C2C_ALGO=RING_PIPELINED (requires >= 2
+  // clusters; single-cluster communicators have no inter-cluster hops to
+  // pipeline and would otherwise produce negative nPipe*Steps_).
   const char *algorithm = getenv("FLAGCX_C2C_ALGO");
-  if (algorithm != NULL && (strcmp(algorithm, "RING_PIPELINED") == 0 ||
-                            strcmp(algorithm, "Ring_pipelined") == 0)) {
+  if (comm_->nclusters > 1 && algorithm != NULL &&
+      (strcmp(algorithm, "RING_PIPELINED") == 0 ||
+       strcmp(algorithm, "Ring_pipelined") == 0)) {
     // pipeline optimizations for AllGather
     if (commOp_ == flagcxCommOpAllGather) {
       algorithm_ = flagcxAlgoPipeline;
-      if (eachNicPerRank_) { // rank_local
+      if (eachNicPerRank_ && multiNic_) { // rank_local
         nSeqPreSteps_ = 0;
         nPipePreSteps_ = 1;
         nSeqInterSteps_ = 0;
@@ -864,16 +1063,19 @@ flagcxC2cPlanner::flagcxC2cPlanner(size_t sendCount, size_t recvCount,
         nSeqInterSteps_ = 0;
         nPipePostSteps_ = comm_->nclusters - 1;
       }
-    } else if (commOp_ == flagcxCommOpReduceScatter && multiNic_) {
+    } else if (commOp_ == flagcxCommOpReduceScatter && multiNic_ &&
+               totalCount_ > 0 && totalCount_ % comm_->nranks == 0) {
       algorithm_ = flagcxAlgoPipeline;
       nPipePreSteps_ = comm_->nclusters - 2;
       nSeqInterSteps_ = 1;
-    } else if (commOp_ == flagcxCommOpAllReduce && multiNic_) {
+    } else if (commOp_ == flagcxCommOpAllReduce && multiNic_ &&
+               totalCount_ > 0 && totalCount_ % comm_->nranks == 0) {
       algorithm_ = flagcxAlgoPipeline;
       nPipePreSteps_ = comm_->nclusters - 2;
       nSeqInterSteps_ = 1;
       nPipePostSteps_ = comm_->nclusters - 1;
-    } else if (commOp_ == flagcxCommOpScatter && eachNicPerRank_) {
+    } else if (commOp_ == flagcxCommOpScatter && eachNicPerRank_ &&
+               totalCount_ > 0 && totalCount_ % comm_->nranks == 0) {
       algorithm_ = flagcxAlgoPipeline;
       if (isRootCluster_) {
         nSeqPreSteps_ = 1;
@@ -1206,9 +1408,13 @@ flagcxCommOp_t flagcxC2cPlanner::getC2cHomoCommOp(int homoType, int mode) {
 }
 
 flagcxResult_t flagcxC2cPlanner::importXml(const char *prefix) {
-  algorithm_ = flagcxAlgoInput;
-  char filename[128];
-  sprintf(filename, "%s_%d.xml", prefix, rank_);
+  if (prefix == nullptr)
+    return flagcxInvalidArgument;
+  char filename[512];
+  int pathLen =
+      snprintf(filename, sizeof(filename), "%s_%d.xml", prefix, rank_);
+  if (pathLen < 0 || static_cast<size_t>(pathLen) >= sizeof(filename))
+    return flagcxInvalidArgument;
   TRACE_CALL("rank %d algo input set to %s", rank_, filename);
   FILE *file = fopen(filename, "r");
   if (!file)
@@ -1216,42 +1422,94 @@ flagcxResult_t flagcxC2cPlanner::importXml(const char *prefix) {
 
   // primitive fields
   char line[LINE_LEN];
+  bool foundChunks = false;
   while (fgets(line, sizeof(line), file)) {
-    if (strstr(line, "<nChunks>"))
+    if (strstr(line, "<nChunks>")) {
+      foundChunks = true;
       break;
+    }
   }
-  nchunks_ = readSizeTag(line, "nChunks");
-  size_t chunksize = totalCount_ / nchunks_;
+  if (!foundChunks) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  const size_t parsedChunks = readSizeTag(line, "nChunks");
+  size_t chunksize = 0;
+  if (totalCount_ == 0) {
+    if (parsedChunks != 0) {
+      WARN("importXml: incompatible nChunks=%zu for zero totalCount",
+           parsedChunks);
+      fclose(file);
+      return flagcxInvalidArgument;
+    }
+    chunksize = 0;
+  } else {
+    if (parsedChunks == 0 || parsedChunks > totalCount_ ||
+        totalCount_ % parsedChunks != 0) {
+      WARN("importXml: incompatible nChunks=%zu for totalCount=%zu",
+           parsedChunks, totalCount_);
+      fclose(file);
+      return flagcxInvalidArgument;
+    }
+    chunksize = totalCount_ / parsedChunks;
+  }
 
+  bool foundSteps = false;
   while (fgets(line, sizeof(line), file)) {
-    if (strstr(line, "<nSeqPreSteps>"))
+    if (strstr(line, "<nSeqPreSteps>")) {
+      foundSteps = true;
       break;
+    }
   }
-  nSeqPreSteps_ = readIntTag(line, "nSeqPreSteps");
-  fgets(line, sizeof(line), file);
-  nPipePreSteps_ = readIntTag(line, "nPipePreSteps");
-  fgets(line, sizeof(line), file);
-  nSeqInterSteps_ = readIntTag(line, "nSeqInterSteps");
-  fgets(line, sizeof(line), file);
-  nPipePostSteps_ = readIntTag(line, "nPipePostSteps");
-  fgets(line, sizeof(line), file);
-  nSeqPostSteps_ = readIntTag(line, "nSeqPostSteps");
+  if (!foundSteps) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  int seqPreSteps = readIntTag(line, "nSeqPreSteps");
+  if (!fgets(line, sizeof(line), file)) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  int pipePreSteps = readIntTag(line, "nPipePreSteps");
+  if (!fgets(line, sizeof(line), file)) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  int seqInterSteps = readIntTag(line, "nSeqInterSteps");
+  if (!fgets(line, sizeof(line), file)) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  int pipePostSteps = readIntTag(line, "nPipePostSteps");
+  if (!fgets(line, sizeof(line), file)) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  int seqPostSteps = readIntTag(line, "nSeqPostSteps");
+  if (seqPreSteps < 0 || pipePreSteps < 0 || seqInterSteps < 0 ||
+      pipePostSteps < 0 || seqPostSteps < 0) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
   TRACE_CALL("flagcxC2cPlanner import from xml: (nSeqPreSteps, nPipePreSteps, "
              "nSeqInterSteps, "
              "nPipePostSteps, nSeqPostSteps) = (%d, %d, %d, %d, %d)",
-             nSeqPreSteps_, nPipePreSteps_, nSeqInterSteps_, nPipePostSteps_,
-             nSeqPostSteps_);
+             seqPreSteps, pipePreSteps, seqInterSteps, pipePostSteps,
+             seqPostSteps);
 
   // load refreshFunc
-  int buffType;
-  size_t startOffset;
-  size_t offset;
-  size_t count;
-  size_t totalCount;
-  flagcxRedOp_t redOp;
+  int buffType = -1;
+  size_t startOffset = 0;
+  size_t offset = 0;
+  size_t count = 0;
+  size_t refreshTotalCount = 0;
+  flagcxRedOp_t redOp = flagcxRedNoOp;
+  bool foundRefreshEnd = false;
   while (fgets(line, sizeof(line), file)) {
-    if (strstr(line, "</RefreshFunc>"))
+    if (strstr(line, "</RefreshFunc>")) {
+      foundRefreshEnd = true;
       break;
+    }
     if (strstr(line, "<buffType>"))
       buffType = readIntTag(line, "buffType");
     if (strstr(line, "<start>"))
@@ -1261,42 +1519,100 @@ flagcxResult_t flagcxC2cPlanner::importXml(const char *prefix) {
     if (strstr(line, "<count>"))
       count = readSizeTag(line, "count");
     if (strstr(line, "<totalCount>"))
-      totalCount = readSizeTag(line, "totalCount");
+      refreshTotalCount = readSizeTag(line, "totalCount");
     if (strstr(line, "<redOp>"))
       redOp = static_cast<flagcxRedOp_t>(readIntTag(line, "redOp"));
+  }
+  if (!foundRefreshEnd) {
+    fclose(file);
+    return flagcxInvalidArgument;
+  }
+  if (totalCount_ == 0) {
+    if (startOffset != 0 || offset != 0 || count != 0 ||
+        refreshTotalCount != 0) {
+      fclose(file);
+      return flagcxInvalidArgument;
+    }
+  } else {
+    if (offset > refreshTotalCount || count > refreshTotalCount - offset ||
+        startOffset > parsedChunks ||
+        refreshTotalCount > parsedChunks - startOffset) {
+      WARN("importXml: refresh range out of bounds (start=%zu offset=%zu "
+           "count=%zu total=%zu nChunks=%zu)",
+           startOffset, offset, count, refreshTotalCount, parsedChunks);
+      fclose(file);
+      return flagcxInvalidArgument;
+    }
   }
   TRACE_CALL(
       "init refreshFunc with: offset = %lu, count = %lu, totalCount = %lu, "
       "redOp = %d",
-      offset, count, totalCount, redOp);
-  refreshFunc_ = flagcxC2cRefreshFunc(buffType, startOffset * chunksize,
-                                      offset * chunksize, count * chunksize,
-                                      totalCount * chunksize, redOp);
+      offset, count, refreshTotalCount, redOp);
+  flagcxC2cRefreshFunc parsedRefresh(buffType, startOffset * chunksize,
+                                     offset * chunksize, count * chunksize,
+                                     refreshTotalCount * chunksize, redOp);
 
   // function sequences
-  preHomoFuncSteps_ =
+  auto parsedPre =
       readFunc2DVector<flagcxC2cHomoFunc>(file, chunksize, "PreHomoFuncSteps");
-  heteroFuncSteps_ =
+  auto parsedHetero =
       readFunc2DVector<flagcxC2cHeteroFunc>(file, chunksize, "HeteroFuncSteps");
-  homoInterFuncSteps_ = readFunc2DVector<flagcxC2cHomoFunc>(
-      file, chunksize, "HomoInterFuncSteps");
-  postHomoFuncSteps_ =
+  auto parsedInter = readFunc2DVector<flagcxC2cHomoFunc>(file, chunksize,
+                                                         "HomoInterFuncSteps");
+  auto parsedPost =
       readFunc2DVector<flagcxC2cHomoFunc>(file, chunksize, "PostHomoFuncSteps");
 
   fclose(file);
+
+  const size_t expectedPreSteps =
+      static_cast<size_t>(seqPreSteps) + static_cast<size_t>(pipePreSteps);
+  const size_t expectedHeteroSteps = static_cast<size_t>(seqInterSteps) +
+                                     static_cast<size_t>(pipePreSteps) +
+                                     static_cast<size_t>(pipePostSteps);
+  const size_t expectedPostSteps =
+      static_cast<size_t>(pipePostSteps) + static_cast<size_t>(seqPostSteps);
+  if (parsedPre.size() != expectedPreSteps ||
+      parsedHetero.size() != expectedHeteroSteps ||
+      parsedInter.size() != expectedHeteroSteps ||
+      parsedPost.size() != expectedPostSteps) {
+    WARN("importXml: step table sizes do not match step header counts");
+    return flagcxInvalidArgument;
+  }
+
+  algorithm_ = flagcxAlgoInput;
+  nchunks_ = parsedChunks;
+  nSeqPreSteps_ = seqPreSteps;
+  nPipePreSteps_ = pipePreSteps;
+  nSeqInterSteps_ = seqInterSteps;
+  nPipePostSteps_ = pipePostSteps;
+  nSeqPostSteps_ = seqPostSteps;
+  refreshFunc_ = parsedRefresh;
+  preHomoFuncSteps_ = std::move(parsedPre);
+  heteroFuncSteps_ = std::move(parsedHetero);
+  homoInterFuncSteps_ = std::move(parsedInter);
+  postHomoFuncSteps_ = std::move(parsedPost);
   return flagcxSuccess;
 }
 
 flagcxResult_t flagcxC2cPlanner::exportXml(const char *prefix) {
-  char filename[128];
-  sprintf(filename, "%s_%d.xml", prefix, rank_);
+  if (prefix == nullptr)
+    return flagcxInvalidArgument;
+  char filename[512];
+  int pathLen =
+      snprintf(filename, sizeof(filename), "%s_%d.xml", prefix, rank_);
+  if (pathLen < 0 || static_cast<size_t>(pathLen) >= sizeof(filename))
+    return flagcxInvalidArgument;
   FILE *file = fopen(filename, "w");
   if (!file)
     return flagcxInternalError;
 
   fprintf(file, "<FlagcxC2cPlanner>\n");
-  fprintf(file, "  <nChunks>%ld</nChunks>\n", nchunks_);
-  size_t chunksize = totalCount_ / nchunks_;
+  size_t exportChunks =
+      (nchunks_ > 0 && nchunks_ <= totalCount_ && totalCount_ % nchunks_ == 0)
+          ? nchunks_
+          : totalCount_;
+  fprintf(file, "  <nChunks>%zu</nChunks>\n", exportChunks);
+  size_t chunksize = (exportChunks > 0) ? (totalCount_ / exportChunks) : 1;
 
   // Serialize primitive members
   fprintf(file, "  <nSeqPreSteps>%d</nSeqPreSteps>\n", nSeqPreSteps_);
@@ -1342,7 +1658,7 @@ flagcxResult_t flagcxC2cPlanner::refresh(int isSendRecv) {
     interRankBufferInfoManager_.printBufferInfo(1);
   } else if (isSendRecv) {
     int clusterOffset = 0;
-    int lcm = getLcmOfInterRankList(clusterInterRankList_);
+    int lcm = multiNic_ ? getLcmOfInterRankList(clusterInterRankList_) : 1;
     // we use fine-grained granularity to search for balanced hetero-send/recv
     // workloads
     std::string searchGranularity;
@@ -1396,20 +1712,34 @@ flagcxResult_t flagcxC2cPlanner::refresh(int isSendRecv) {
                commOp_ == flagcxCommOpAllReduce) &&
               algorithm_ == flagcxAlgoPipeline) {
             size_t rankCount = totalCount_ / comm_->nranks;
-            myCount = rankCount * comm_->clusterSizes[z] / nClusterInterRanks;
-            myRes = rankCount * comm_->clusterSizes[z] % nClusterInterRanks;
-            minCount = rankCount * comm_->clusterSizes[z] / lcm;
-            for (int k = 0; k < myCount / minCount; ++k) {
-              interRankBufferInfoManager_.pushBackBufferInfo(
-                  i, clusterInterRankList_[i][j],
-                  clusterdataoffset * rankCount + myCount * j + minCount * k,
-                  minCount, z, 0, (isScheduled || i == z), -1, -1);
+            size_t clusterData = rankCount * comm_->clusterSizes[z];
+            myCount = clusterData / nClusterInterRanks;
+            myRes = clusterData % nClusterInterRanks;
+            minCount = clusterData / lcm;
+            size_t chunkCount = (minCount > 0) ? minCount : myCount;
+            if (chunkCount > 0) {
+              size_t numChunks = myCount / chunkCount;
+              for (size_t k = 0; k < numChunks; ++k) {
+                interRankBufferInfoManager_.pushBackBufferInfo(
+                    i, clusterInterRankList_[i][j],
+                    clusterdataoffset * rankCount + myCount * j +
+                        chunkCount * k,
+                    chunkCount, z, 0, (isScheduled || i == z), -1, -1);
+              }
+              size_t chunkTail = myCount % chunkCount;
+              if (chunkTail > 0) {
+                interRankBufferInfoManager_.pushBackBufferInfo(
+                    i, clusterInterRankList_[i][j],
+                    clusterdataoffset * rankCount + myCount * j +
+                        chunkCount * numChunks,
+                    chunkTail, z, 0, (isScheduled || i == z), -1, -1);
+              }
             }
             if (j == nClusterInterRanks - 1 && myRes > 0) {
               interRankBufferInfoManager_.pushBackBufferInfo(
                   i, clusterInterRankList_[i][j],
-                  clusterdataoffset * rankCount + myCount * j, myRes, z, 0,
-                  (isScheduled || i == z), -1, -1);
+                  clusterdataoffset * rankCount + myCount * (j + 1), myRes, z,
+                  0, (isScheduled || i == z), -1, -1);
             }
             clusterdataoffset += comm_->clusterSizes[z];
           } else if (i != z) {
@@ -1426,17 +1756,28 @@ flagcxResult_t flagcxC2cPlanner::refresh(int isSendRecv) {
                 rankOffset = myCount * (nClusterInterRanks - myRes) +
                              (myCount + 1) * (j - (nClusterInterRanks - myRes));
               }
-              size_t rankMinCount =
-                  (searchGranularity == "COARSE") ? rankCount : minCount;
-              for (size_t k = 0;
-                   k < (rankMinCount > 0 ? rankCount / rankMinCount : 0); ++k) {
-                interRankBufferInfoManager_.pushBackBufferInfo(
-                    i, clusterInterRankList_[i][j],
+              size_t chunkCount =
+                  (searchGranularity == "COARSE" || minCount == 0) ? rankCount
+                                                                   : minCount;
+              if (chunkCount > 0) {
+                size_t baseOffset =
                     (sendCount_ >= recvCount_)
-                        ? rankOffset + rankMinCount * k
-                        : clusterOffset * sendCount_ + rankOffset +
-                              rankMinCount * k,
-                    rankMinCount, z, 0, isScheduled, -1, -1);
+                        ? rankOffset
+                        : clusterOffset * sendCount_ + rankOffset;
+                size_t numChunks = rankCount / chunkCount;
+                for (size_t k = 0; k < numChunks; ++k) {
+                  interRankBufferInfoManager_.pushBackBufferInfo(
+                      i, clusterInterRankList_[i][j],
+                      baseOffset + chunkCount * k, chunkCount, z, 0,
+                      isScheduled, -1, -1);
+                }
+                size_t chunkTail = rankCount % chunkCount;
+                if (chunkTail > 0) {
+                  interRankBufferInfoManager_.pushBackBufferInfo(
+                      i, clusterInterRankList_[i][j],
+                      baseOffset + chunkCount * numChunks, chunkTail, z, 0,
+                      isScheduled, -1, -1);
+                }
               }
             }
           }
@@ -1638,64 +1979,110 @@ flagcxResult_t flagcxC2cPlanner::searchHeteroSendRecvOps(int searchMethod,
 
 flagcxResult_t flagcxC2cPlanner::findStrategy() {
   if (algorithm_ == flagcxAlgoPipeline) {
-    nchunks_ = comm_->nranks;
-    for (int i = 0; i < comm_->nclusters; ++i) {
-      nchunks_ = lcm(nchunks_, lcm(comm_->clusterSizes[i],
-                                   comm_->clusterInterRankList[i].size()));
+    auto gcdSize = [](size_t a, size_t b) {
+      while (b != 0) {
+        size_t tmp = b;
+        b = a % b;
+        a = tmp;
+      }
+      return a;
+    };
+    auto foldLcm = [&](size_t &acc, size_t val) {
+      if (totalCount_ == 0 || acc == 0 || val == 0) {
+        acc = totalCount_;
+        return false;
+      }
+      size_t factor = val / gcdSize(acc, val);
+      if (acc > totalCount_ / factor) {
+        acc = totalCount_;
+        return false;
+      }
+      acc *= factor;
+      return true;
+    };
+
+    size_t interRankLcm = 1;
+    bool ok = (totalCount_ > 0 && comm_->nranks > 0);
+    for (int i = 0; ok && i < comm_->nclusters; ++i) {
+      ok = foldLcm(interRankLcm, clusterInterRankList_[i].size());
     }
+    const size_t nranks = static_cast<size_t>(comm_->nranks);
+    nchunks_ = ok ? nranks : totalCount_;
+    for (int i = 0; ok && i < comm_->nclusters; ++i) {
+      size_t cSize = static_cast<size_t>(comm_->clusterSizes[i]);
+      size_t cInter = clusterInterRankList_[i].size();
+      size_t scaled = interRankLcm / gcdSize(cSize, interRankLcm);
+      if (scaled > totalCount_ / nranks) {
+        ok = false;
+        break;
+      }
+      ok = foldLcm(nchunks_, cSize) && foldLcm(nchunks_, cInter) &&
+           foldLcm(nchunks_, scaled * nranks);
+    }
+    if (!ok || nchunks_ == 0 || nchunks_ > totalCount_ ||
+        totalCount_ % nchunks_ != 0) {
+      nchunks_ = totalCount_;
+    }
+  }
+  if ((commOp_ == flagcxCommOpBroadcast || commOp_ == flagcxCommOpReduce ||
+       commOp_ == flagcxCommOpGather || commOp_ == flagcxCommOpScatter) &&
+      rootClusterId_ < 0) {
+    WARN("C2C planner invalid rootRank=%d for rooted op=%d", rootRank_,
+         commOp_);
+    return flagcxInvalidArgument;
   }
   refresh(1);
   // setup refreshFunc
-  int bufftype = 1;
-  int startoffset = 0;
-  if (commOp_ == flagcxCommOpReduceScatter || commOp_ == flagcxCommOpScatter ||
-      (commOp_ == flagcxCommOpGather && rank_ != rootRank_)) {
-    bufftype = 2;
+  const bool usesScratch =
+      commOp_ == flagcxCommOpReduceScatter ||
+      (commOp_ == flagcxCommOpReduce && comm_->nclusters > 1) ||
+      (commOp_ == flagcxCommOpScatter &&
+       (isRootCluster_ || !eachNicPerRank_)) ||
+      (commOp_ == flagcxCommOpGather &&
+       ((eachNicPerRank_ && isRootCluster_) ||
+        (!eachNicPerRank_ && rank_ != rootRank_)));
+  int bufftype = usesScratch ? 2 : 1;
+  const bool isPipelinedRed = (commOp_ == flagcxCommOpReduceScatter ||
+                               commOp_ == flagcxCommOpAllReduce) &&
+                              algorithm_ == flagcxAlgoPipeline;
+  size_t localSliceStart = 0;
+  size_t localSliceLen = totalCount_;
+  if (isPipelinedRed) {
+    size_t rankCount = (commOp_ == flagcxCommOpReduceScatter)
+                           ? recvCount_
+                           : (totalCount_ / comm_->nranks);
+    localSliceStart = static_cast<size_t>(clusterOffset_) * rankCount;
+    localSliceLen =
+        static_cast<size_t>(comm_->clusterSizes[clusterId_]) * rankCount;
   }
-  if ((commOp_ == flagcxCommOpReduceScatter ||
-       commOp_ == flagcxCommOpAllReduce) &&
-      algorithm_ == flagcxAlgoPipeline) {
-    startoffset = clusterOffset_ * totalCount_ / comm_->nranks;
-  }
-  if (!interRankBufferInfoManager_.getBufferInfoList(clusterId_, rank_)
-           .empty()) {
-    auto &bufferList =
-        interRankBufferInfoManager_.getBufferInfoList(clusterId_, rank_);
-    size_t offset = 0;
-    size_t count = 0;
-    size_t totalCount = 0;
-    int counter = 0;
-    for (auto it = bufferList.begin(); it != bufferList.end(); ++it) {
-      if ((commOp_ == flagcxCommOpReduceScatter ||
-           commOp_ == flagcxCommOpAllReduce) &&
-          !(it->isScheduled_) && algorithm_ == flagcxAlgoPipeline) {
-        continue;
-      }
-      if (algorithm_ == flagcxAlgoPipeline) {
-        offset = it->offset_;
-        count = it->count_;
-        totalCount = totalCount_;
-        if (commOp_ == flagcxCommOpReduceScatter) {
-          offset -= clusterOffset_ * recvCount_;
-          totalCount = comm_->clusterSizes[clusterId_] * recvCount_;
-        } else if (commOp_ == flagcxCommOpAllReduce) {
-          offset -= clusterOffset_ * totalCount_ / comm_->nranks;
-          totalCount =
-              comm_->clusterSizes[clusterId_] * totalCount_ / comm_->nranks;
-        }
-        break;
-      }
-      if (counter == 0) {
-        offset = it->offset_;
-        totalCount = totalCount_;
-      }
-      count += it->count_;
-      counter++;
+  auto &selfBufferList =
+      interRankBufferInfoManager_.getBufferInfoList(clusterId_, rank_);
+  size_t minOffset = std::numeric_limits<size_t>::max();
+  size_t maxEnd = 0;
+  for (auto it = selfBufferList.begin(); it != selfBufferList.end(); ++it) {
+    if (isPipelinedRed && !(it->isScheduled_)) {
+      continue;
     }
-    refreshFunc_ = flagcxC2cRefreshFunc(bufftype, startoffset, offset, count,
-                                        totalCount, redOp_);
+    if (algorithm_ == flagcxAlgoPipeline && !isPipelinedRed) {
+      if (it->count_ > 0) {
+        minOffset = it->offset_;
+        maxEnd = it->offset_ + it->count_;
+      }
+      break;
+    }
+    if (it->count_ > 0) {
+      minOffset = std::min(minOffset, it->offset_);
+      maxEnd = std::max(maxEnd, it->offset_ + it->count_);
+    }
+  }
+  if (minOffset < maxEnd && minOffset >= localSliceStart &&
+      maxEnd <= localSliceStart + localSliceLen) {
+    refreshFunc_ = flagcxC2cRefreshFunc(
+        bufftype, localSliceStart, minOffset - localSliceStart,
+        maxEnd - minOffset, localSliceLen, redOp_);
   } else {
-    refreshFunc_ = flagcxC2cRefreshFunc(0, 0, totalCount_, redOp_);
+    refreshFunc_ = flagcxC2cRefreshFunc(bufftype, localSliceStart, 0, 0,
+                                        localSliceLen, redOp_);
   }
 
   // reset multiNic_ based on comm op type
@@ -1718,6 +2105,7 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
   int recvType = 1;
   // if scratch buffer is needed
   if (commOp_ == flagcxCommOpReduceScatter ||
+      (commOp_ == flagcxCommOpReduce && comm_->nclusters > 1) ||
       (commOp_ == flagcxCommOpScatter &&
        (!eachNicPerRank_ || isRootCluster_)) ||
       (commOp_ == flagcxCommOpGather && rank_ != rootRank_)) {
@@ -1731,22 +2119,58 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
           ? 0
           : recvType;
 
-  if (multiNic_) {
+  if (comm_->nclusters == 1 &&
+      (commOp_ == flagcxCommOpAllReduce ||
+       commOp_ == flagcxCommOpReduceScatter || commOp_ == flagcxCommOpReduce)) {
+    // Single-cluster communicator: execute the reduction locally on homoComm
+    // without clearing input/output buffers via refreshFunc_.
+    refreshFunc_ =
+        flagcxC2cRefreshFunc(bufftype, 0, 0, totalCount_, totalCount_, redOp_);
+    heteroFuncSteps_[0].emplace_back();
+    if (commOp_ == flagcxCommOpAllReduce) {
+      preHomoFuncSteps_[0].emplace_back(-1, 0, 1, 0, 0, totalCount_, 0,
+                                        flagcxCommOpAllReduce);
+    } else if (commOp_ == flagcxCommOpReduce) {
+      preHomoFuncSteps_[0].emplace_back(-1, 0, 1, 0, 0, totalCount_, 0,
+                                        flagcxCommOpReduce);
+    } else {
+      postHomoFuncSteps_[0].emplace_back(-1, 0, 1, 0, 0, recvCount_, 2,
+                                         flagcxCommOpReduceScatter);
+    }
+  } else if (multiNic_) {
     // multi-nic
     // setup preHomoFuncs
     if (eachNicPerRank_) {
       // inter ranks equaling to homo ranks
       // setup preHomoFuncs
       flagcxCommOp_t preHomoFuncCommOp = getC2cHomoCommOp(0, 0);
-      auto &buffer =
-          interRankBufferInfoManager_.getBufferInfoList(clusterId_, rank_)
-              .front();
       if (preHomoFuncCommOp == flagcxCommOpReduceScatter) {
         if (commOp_ == flagcxCommOpReduce ||
             algorithm_ == flagcxAlgoSequential) {
-          preHomoFuncSteps_[0].emplace_back(
-              -1, 0, recvType, 0, homoMyRank_ * buffer.count_, buffer.count_, 0,
-              preHomoFuncCommOp);
+          size_t nInter = clusterInterRankList_[clusterId_].size();
+          size_t myCount = totalCount_ / nInter;
+          size_t myRes = totalCount_ % nInter;
+          if (myRes == 0) {
+            if (myCount > 0) {
+              preHomoFuncSteps_[0].emplace_back(-1, 0, recvType, 0,
+                                                homoMyRank_ * myCount, myCount,
+                                                0, flagcxCommOpReduceScatter);
+            }
+          } else {
+            size_t offset = 0;
+            for (size_t i = 0; i < nInter; ++i) {
+              size_t cnt = myCount + (i >= nInter - myRes ? 1 : 0);
+              if (cnt > 0) {
+                int dstHomoRank =
+                    comm_->globalRank2HomoRank[clusterInterRankList_[clusterId_]
+                                                                    [i]];
+                preHomoFuncSteps_[0].emplace_back(dstHomoRank, 0, recvType,
+                                                  offset, offset, cnt, 0,
+                                                  flagcxCommOpReduce);
+              }
+              offset += cnt;
+            }
+          }
         } else {
           size_t dataoffset = 0;
           size_t rankCount = totalCount_ / comm_->nranks;
@@ -1834,16 +2258,23 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
       flagcxCommOp_t preHomoFuncCommOp = getC2cHomoCommOp(0, 1);
       if (preHomoFuncCommOp == flagcxCommOpReduce) {
         for (int i = 0; i < clusterInterRankList_[clusterId_].size(); ++i) {
+          int firstDestCluster = -1;
           for (auto &buffer : interRankBufferInfoManager_.getBufferInfoList(
                    clusterId_, clusterInterRankList_[clusterId_][i])) {
             int step = 0;
             if (commOp_ != flagcxCommOpReduce &&
                 algorithm_ == flagcxAlgoPipeline) {
               step = (clusterId_ + comm_->nclusters - 1 -
-                      comm_->clusterIds[buffer.clusterIdToSend_]) %
+                      buffer.clusterIdToSend_) %
                      comm_->nclusters;
               if (step == comm_->nclusters - 1) {
                 step = 0;
+              }
+            } else {
+              if (firstDestCluster == -1) {
+                firstDestCluster = buffer.clusterIdToSend_;
+              } else if (buffer.clusterIdToSend_ != firstDestCluster) {
+                continue;
               }
             }
             preHomoFuncSteps_[step].emplace_back(
@@ -1931,8 +2362,7 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
                             1);
         heteroFuncStep.push_back(std::move(heteroFunc));
       }
-      for (size_t s = 0; s < nPipePreSteps_ + nSeqInterSteps_ + nPipePostSteps_;
-           ++s) {
+      for (size_t s = 0; s < heteroFuncStep.size(); ++s) {
         if (algorithm_ == flagcxAlgoSequential) {
           heteroFuncSteps_[0].push_back(std::move(heteroFuncStep[s]));
         } else {
@@ -1956,9 +2386,10 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
       if (isRootCluster_) {
         for (int c = 0; c < comm_->nclusters; ++c) {
           if (c != clusterId_) {
+            const size_t scratchOffset = static_cast<size_t>(c) * sendCount_;
             flagcxC2cHeteroFunc heteroFunc = flagcxC2cHeteroFunc();
-            heteroFunc.addP2pOp(rank_, clusterOffset + homoMyRank_, 0,
-                                sendCount_, 1);
+            heteroFunc.addP2pOp(rank_, clusterOffset + homoMyRank_,
+                                scratchOffset, sendCount_, 1);
             heteroFuncStep.push_back(std::move(heteroFunc));
           }
           clusterOffset += comm_->clusterSizes[c];
@@ -1975,8 +2406,7 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
                             0);
         heteroFuncStep.push_back(std::move(heteroFunc));
       }
-      for (size_t s = 0; s < nPipePreSteps_ + nSeqInterSteps_ + nPipePostSteps_;
-           ++s) {
+      for (size_t s = 0; s < heteroFuncStep.size(); ++s) {
         if (algorithm_ == flagcxAlgoSequential) {
           heteroFuncSteps_[0].push_back(std::move(heteroFuncStep[s]));
         } else {
@@ -2059,7 +2489,6 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
         if (commOp_ == flagcxCommOpAllReduce &&
             algorithm_ == flagcxAlgoPipeline) {
           refresh(2);
-          size_t clusterOffset = 0;
           for (size_t i = 0; i < clusterInterRankList_.size(); ++i) {
             for (size_t j = 0; j < clusterInterRankList_[i].size(); ++j) {
               auto &rankList = interRankBufferInfoManager_.getBufferInfoList(
@@ -2079,8 +2508,8 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
                       continue;
                     }
                     interRankBufferInfoManager_.pushBackBufferInfo(
-                        i, j + clusterOffset, it->offset_, it->count_, c, 0, 0,
-                        -1, -1);
+                        i, clusterInterRankList_[i][j], it->offset_, it->count_,
+                        c, 0, 0, -1, -1);
                   }
                   it = rankList.erase(it);
                 } else if (it->isScheduled_) {
@@ -2090,7 +2519,6 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
                 }
               }
             }
-            clusterOffset += comm_->clusterSizes[i];
           }
           interRankBufferInfoManager_.printBufferInfo(0);
           searchHeteroSendRecvOps(1, 0);
@@ -2133,11 +2561,26 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
         flagcxCommOp_t homoInterFuncCommOp =
             eachNicPerRank_ ? getC2cHomoCommOp(1, 0) : getC2cHomoCommOp(1, 1);
         if (homoInterFuncCommOp == flagcxCommOpAllReduce) {
-          homoInterFuncSteps_[0].emplace_back(-1, sendType, recvType, 0, 0,
-                                              totalCount_, 1,
-                                              homoInterFuncCommOp);
+          if ((commOp_ == flagcxCommOpAllReduce ||
+               commOp_ == flagcxCommOpReduceScatter) &&
+              algorithm_ == flagcxAlgoPipeline) {
+            size_t rankCount = (commOp_ == flagcxCommOpReduceScatter)
+                                   ? recvCount_
+                                   : (totalCount_ / comm_->nranks);
+            size_t localStart = static_cast<size_t>(clusterOffset_) * rankCount;
+            size_t localCount =
+                static_cast<size_t>(comm_->clusterSizes[clusterId_]) *
+                rankCount;
+            homoInterFuncSteps_[nPipePreSteps_].emplace_back(
+                -1, sendType, recvType, localStart, localStart, localCount, 1,
+                homoInterFuncCommOp);
+          } else {
+            homoInterFuncSteps_[0].emplace_back(-1, sendType, recvType, 0, 0,
+                                                totalCount_, 1,
+                                                homoInterFuncCommOp);
+          }
         } else if (homoInterFuncCommOp == flagcxCommOpReduce) {
-          homoInterFuncSteps_[0].emplace_back(-1, sendType, recvType, 0, 0,
+          homoInterFuncSteps_[0].emplace_back(-1, sendType, 1, 0, 0,
                                               totalCount_,
                                               0, // use homoComm
                                               homoInterFuncCommOp);
@@ -2198,17 +2641,23 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
         auto &buffList = interRankBufferInfoManager_.getBufferInfoList(
             clusterId_, clusterInterRankList_[clusterId_][i]);
         for (auto it = buffList.begin(); it != buffList.end(); it++) {
-          if (it->isRecv_) {
-            if (commOp_ == flagcxCommOpAllGather && eachNicPerRank_) {
-              size_t step = (comm_->clusterIds[it->peerRank_] +
-                             comm_->nclusters - 1 - clusterId_) %
-                            comm_->nclusters;
-              if (algorithm_ == flagcxAlgoPipeline) {
-                step = 0;
+          if (it->isRecv_ && it->peerRank_ >= 0 &&
+              it->peerRank_ < comm_->nranks) {
+            if (commOp_ == flagcxCommOpAllGather) {
+              size_t step = 0;
+              if (algorithm_ == flagcxAlgoPipeline &&
+                  nPipePostSteps_ + nSeqPostSteps_ > 1) {
+                step = (comm_->clusterIds[it->peerRank_] + comm_->nclusters -
+                        1 - clusterId_) %
+                       comm_->nclusters;
               }
+              int bcastSendType =
+                  (eachNicPerRank_ || nPipePostSteps_ + nSeqPostSteps_ > 1)
+                      ? 1
+                      : sendType;
               postHomoFuncSteps_[step].emplace_back(
                   clusterInterRankList_[clusterId_][i] - (rank_ - homoMyRank_),
-                  1, 1, it->offset_, it->offset_, it->count_, 2,
+                  bcastSendType, 1, it->offset_, it->offset_, it->count_, 2,
                   postHomoFuncCommOp);
             } else if (nPipePostSteps_ + nSeqPostSteps_ > 1) {
               size_t step = (comm_->clusterIds[it->peerRank_] +
@@ -2246,13 +2695,14 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
       int clusterOffset = 0;
       for (int c = 0; c < comm_->nclusters; ++c) {
         if (c != clusterId_) {
+          const size_t scratchOffset = static_cast<size_t>(c) * sendCount_;
           if (algorithm_ == flagcxAlgoSequential) {
             postHomoFuncSteps_[0].emplace_back(
-                comm_->globalRank2HomoRank[rootRank_], 2, 1, 0,
+                comm_->globalRank2HomoRank[rootRank_], 2, 1, scratchOffset,
                 clusterOffset * sendCount_, sendCount_, 2, postHomoFuncCommOp);
           } else {
             postHomoFuncSteps_[step].emplace_back(
-                comm_->globalRank2HomoRank[rootRank_], 2, 1, 0,
+                comm_->globalRank2HomoRank[rootRank_], 2, 1, scratchOffset,
                 clusterOffset * sendCount_, sendCount_, 2, postHomoFuncCommOp);
             step++;
           }
@@ -2288,15 +2738,12 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
 
     // setup preHomoFuncs
     flagcxCommOp_t preHomoFuncCommOp = getC2cHomoCommOp(0, 2);
-    auto &buffer =
-        interRankBufferInfoManager_
-            .getBufferInfoList(clusterId_, clusterInterRankList_[clusterId_][0])
-            .front();
     if (preHomoFuncCommOp == flagcxCommOpReduce) {
-      preHomoFuncSteps_[0].emplace_back(
-          clusterInterRankList_[clusterId_][0] - (rank_ - homoMyRank_), 0,
-          recvType, buffer.offset_, buffer.offset_, buffer.count_, 0,
-          preHomoFuncCommOp);
+      if (totalCount_ > 0) {
+        preHomoFuncSteps_[0].emplace_back(
+            clusterInterRankList_[clusterId_][0] - (rank_ - homoMyRank_), 0,
+            recvType, 0, 0, totalCount_, 0, preHomoFuncCommOp);
+      }
     } else if (preHomoFuncCommOp == flagcxCommOpGather) {
       preHomoFuncSteps_[0].emplace_back(
           clusterInterRankList_[clusterId_][0] - (rank_ - homoMyRank_), 0,
@@ -2371,14 +2818,16 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
           recvOffset += comm_->clusterSizes[i];
           continue;
         }
-        if (homoInterMyRank_ != -1) {
+        if (!clusterInterRankList_[clusterId_].empty() &&
+            rank_ == clusterInterRankList_[clusterId_][0]) {
           if (algorithm_ == flagcxAlgoPipeline) {
             size_t step =
                 (clusterId_ + comm_->nclusters - 1 - i) % comm_->nclusters;
+            size_t recvStep = comm_->nclusters - 2 - step;
             heteroFuncStep[step].addP2pOp(rank_, clusterInterRankList_[i][0],
                                           clusterOffset_ * sendCount_,
                                           clusterCount_ * sendCount_, 0);
-            heteroFuncStep[comm_->nclusters - 1 - step].addP2pOp(
+            heteroFuncStep[recvStep].addP2pOp(
                 rank_, clusterInterRankList_[i][0], recvOffset * sendCount_,
                 comm_->clusterSizes[i] * sendCount_, 1);
           } else if (algorithm_ == flagcxAlgoSequential) {
@@ -2405,8 +2854,7 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
                                           0, // use homoComm
                                           homoInterFuncCommOp);
     } else if (homoInterFuncCommOp == flagcxCommOpReduce) {
-      homoInterFuncSteps_[0].emplace_back(-1, sendType, recvType, 0, 0,
-                                          totalCount_,
+      homoInterFuncSteps_[0].emplace_back(-1, sendType, 1, 0, 0, totalCount_,
                                           0, // use homoComm
                                           homoInterFuncCommOp);
     } else if (homoInterFuncCommOp == flagcxCommNoOp) {
@@ -2423,7 +2871,7 @@ flagcxResult_t flagcxC2cPlanner::findStrategy() {
     } else if (postHomoFuncCommOp == flagcxCommOpBroadcast) {
       size_t clusterOffset = 0;
       for (size_t i = 0; i < clusterInterRankList_.size(); ++i) {
-        if (nPipePreSteps_ + nSeqInterSteps_ + nPipePostSteps_ > 1) {
+        if (nPipePostSteps_ + nSeqPostSteps_ > 1) {
           size_t step = (i + comm_->nclusters - clusterId_) % comm_->nclusters;
           postHomoFuncSteps_[step].emplace_back(
               clusterInterRankList_[clusterId_][0] - (rank_ - homoMyRank_),
@@ -2475,9 +2923,10 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
   }
 
   // root validation
-  if (root != -1 && comm_->clusterIds[root] != rootClusterId_) {
-    WARN("Sorry, the input root cluster id is not valid %d[%d]",
-         comm_->clusterIds[root], rootClusterId_);
+  if (root != -1 && (root < 0 || root >= comm_->nranks ||
+                     comm_->clusterIds[root] != rootClusterId_)) {
+    WARN("Sorry, the input root rank is not valid: root=%d rootClusterId=%d",
+         root, rootClusterId_);
     return flagcxInvalidArgument;
   }
 
@@ -2555,6 +3004,7 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
   flagcxResult_t result = [&]() -> flagcxResult_t {
     // init scratch buffer if need
     if (commOp_ == flagcxCommOpReduceScatter ||
+        (commOp_ == flagcxCommOpReduce && comm_->nclusters > 1) ||
         (commOp_ == flagcxCommOpScatter &&
          (isRootCluster_ || !eachNicPerRank_)) ||
         (commOp_ == flagcxCommOpGather &&
@@ -2613,8 +3063,29 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
       refreshFunc_.bufftype_ = scratchBuffer_ == nullptr ? 1 : 2;
       if ((commOp_ == flagcxCommOpReduceScatter ||
            commOp_ == flagcxCommOpAllReduce) &&
-          algorithm_ == flagcxAlgoPipeline) {
-        refreshFunc_.start_ = clusterOffset_ * totalCount_ / comm_->nranks;
+          (algorithm_ == flagcxAlgoPipeline ||
+           (algorithm_ == flagcxAlgoInput &&
+            (nPipePreSteps_ > 0 || nPipePostSteps_ > 0)))) {
+        size_t rankCount = (commOp_ == flagcxCommOpReduceScatter)
+                               ? recvCount_
+                               : (totalCount_ / comm_->nranks);
+        size_t localSliceStart =
+            static_cast<size_t>(clusterOffset_) * rankCount;
+        size_t localSliceLen =
+            static_cast<size_t>(comm_->clusterSizes[clusterId_]) * rankCount;
+        refreshFunc_.start_ = localSliceStart;
+        if ((refreshFunc_.offset_ == 0 && refreshFunc_.count_ == 0) ||
+            refreshFunc_.start_ > totalCount_ ||
+            refreshFunc_.totalCount_ > totalCount_ - refreshFunc_.start_) {
+          refreshFunc_.totalCount_ = localSliceLen;
+          if (refreshFunc_.offset_ > localSliceLen) {
+            refreshFunc_.offset_ = 0;
+            refreshFunc_.count_ = 0;
+          } else if (refreshFunc_.count_ >
+                     localSliceLen - refreshFunc_.offset_) {
+            refreshFunc_.count_ = localSliceLen - refreshFunc_.offset_;
+          }
+        }
       }
     }
     FLAGCXCHECK(refreshFunc_.run(recvbuff, scratchBuffer_, datatype, stream));
@@ -2639,33 +3110,27 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
           },
           [&]() { return finishC2cNativeGroup(owner, comm_); }));
 
-      FLAGCXCHECK(flagcxRunnerRunGroup(
-          []() { return flagcxHeteroGroupStart(); },
-          [&]() {
-            for (size_t i = 0; i < heteroFuncSteps_[s].size(); ++i) {
-              flagcxResult_t stepResult = heteroFuncSteps_[s][i].run(
-                  sendTmpBuff, recvTmpBuff, datatype, comm_, hetStream);
-              if (!flagcxRunnerResultAccepted(stepResult))
-                return stepResult;
+      for (size_t i = 0; i < heteroFuncSteps_[s].size(); ++i) {
+        flagcxResult_t stepResult = heteroFuncSteps_[s][i].run(
+            sendTmpBuff, recvTmpBuff, datatype, comm_, hetStream);
+        if (!flagcxRunnerResultAccepted(stepResult))
+          return stepResult;
 
-              if (homoInterFuncSteps_[s].size() > i) {
-                stepResult = deviceAdaptor->streamSynchronize(hetStream);
-                if (stepResult != flagcxSuccess)
-                  return stepResult;
-                stepResult = homoInterFuncSteps_[s][i].run(
-                    sendbuff, recvbuff, scratchBuffer_, datatype, redOp_,
-                    homoRoot, comm_, hetStream);
-                if (!flagcxRunnerResultAccepted(stepResult))
-                  return stepResult;
-                stepResult = refreshFunc_.run(recvbuff, scratchBuffer_,
-                                              datatype, stream);
-                if (stepResult != flagcxSuccess)
-                  return stepResult;
-              }
-            }
-            return flagcxSuccess;
-          },
-          []() { return flagcxHeteroGroupEnd(); }));
+        if (homoInterFuncSteps_[s].size() > i) {
+          stepResult = deviceAdaptor->streamSynchronize(hetStream);
+          if (stepResult != flagcxSuccess)
+            return stepResult;
+          stepResult = homoInterFuncSteps_[s][i].run(
+              sendbuff, recvbuff, scratchBuffer_, datatype, redOp_, homoRoot,
+              comm_, hetStream);
+          if (!flagcxRunnerResultAccepted(stepResult))
+            return stepResult;
+          stepResult =
+              refreshFunc_.run(recvbuff, scratchBuffer_, datatype, hetStream);
+          if (stepResult != flagcxSuccess)
+            return stepResult;
+        }
+      }
       FLAGCXCHECK(deviceAdaptor->streamSynchronize(stream));
       FLAGCXCHECK(deviceAdaptor->streamSynchronize(hetStream));
     }
@@ -2687,7 +3152,8 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
           FLAGCXCHECK(homoInterFuncSteps_[nPipePreSteps_ + s][i].run(
               sendbuff, recvbuff, scratchBuffer_, datatype, redOp_, homoRoot,
               comm_, stream));
-          if (algorithm_ == flagcxAlgoPipeline &&
+          if ((algorithm_ == flagcxAlgoPipeline ||
+               algorithm_ == flagcxAlgoInput) &&
               (nPipePreSteps_ > 0 || nPipePostSteps_ > 0)) {
             FLAGCXCHECK(
                 refreshFunc_.run(recvbuff, scratchBuffer_, datatype, stream));
@@ -2714,28 +3180,22 @@ flagcxResult_t flagcxC2cPlanner::execute(const void *sendbuff, void *recvbuff,
           [&]() { return finishC2cNativeGroup(owner, comm_); }));
 
       const int step = nPipePreSteps_ + nSeqInterSteps_ + s;
-      FLAGCXCHECK(flagcxRunnerRunGroup(
-          []() { return flagcxHeteroGroupStart(); },
-          [&]() {
-            for (size_t i = 0; i < heteroFuncSteps_[step].size(); ++i) {
-              flagcxResult_t stepResult = heteroFuncSteps_[step][i].run(
-                  sendTmpBuff, recvTmpBuff, datatype, comm_, hetStream);
-              if (!flagcxRunnerResultAccepted(stepResult))
-                return stepResult;
-              if (homoInterFuncSteps_[step].size() > i) {
-                stepResult = deviceAdaptor->streamSynchronize(hetStream);
-                if (stepResult != flagcxSuccess)
-                  return stepResult;
-                stepResult = homoInterFuncSteps_[step][i].run(
-                    sendbuff, recvbuff, scratchBuffer_, datatype, redOp_,
-                    homoRoot, comm_, hetStream);
-                if (!flagcxRunnerResultAccepted(stepResult))
-                  return stepResult;
-              }
-            }
-            return flagcxSuccess;
-          },
-          []() { return flagcxHeteroGroupEnd(); }));
+      for (size_t i = 0; i < heteroFuncSteps_[step].size(); ++i) {
+        flagcxResult_t stepResult = heteroFuncSteps_[step][i].run(
+            sendTmpBuff, recvTmpBuff, datatype, comm_, hetStream);
+        if (!flagcxRunnerResultAccepted(stepResult))
+          return stepResult;
+        if (homoInterFuncSteps_[step].size() > i) {
+          stepResult = deviceAdaptor->streamSynchronize(hetStream);
+          if (stepResult != flagcxSuccess)
+            return stepResult;
+          stepResult = homoInterFuncSteps_[step][i].run(
+              sendbuff, recvbuff, scratchBuffer_, datatype, redOp_, homoRoot,
+              comm_, hetStream);
+          if (!flagcxRunnerResultAccepted(stepResult))
+            return stepResult;
+        }
+      }
 
       FLAGCXCHECK(deviceAdaptor->streamSynchronize(stream));
       FLAGCXCHECK(deviceAdaptor->streamSynchronize(hetStream));
