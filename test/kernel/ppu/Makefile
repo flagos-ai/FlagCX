@@ -24,47 +24,42 @@ PPU_KERNEL_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) $(HGGC_COMPILE_FLAG
 PPU_TRAITS_CONFIG = $(DEVICE_API_BACKEND) $(DEVICE_COMPILER) -x hg -std=c++17 \
     $(DEVICE_COMPILER_GENCODE) $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) \
     -L$(DEVICE_LIB) $(DEVICE_LINK)
-ppu_config_quote = '$(subst ','"'"',$(1))'
-PPU_KERNEL_CONFIG_CHANGED := $(foreach output,$(PPU_KERNEL_OBJECTS),$(shell \
-    printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) | cmp -s - \
-    $(call ppu_config_quote,$(output).config) || printf '%s\n' $(call ppu_config_quote,$(output))))
-PPU_TRAITS_CONFIG_CHANGED := $(shell printf '%s\n' \
-    $(call ppu_config_quote,$(PPU_TRAITS_CONFIG)) | cmp -s - \
-    $(call ppu_config_quote,$(BINDIR)/test_device_api_traits.config) || echo 1)
+PPU_KERNEL_CONFIG_CHANGED := $(call test_config_changed,$(PPU_KERNEL_OBJECTS),$(PPU_KERNEL_CONFIG))
+PPU_TRAITS_CONFIG_CHANGED := $(call test_config_changed,$(BINDIR)/test_device_api_traits,$(PPU_TRAITS_CONFIG))
 
 device_api.o: $(OBJDIR)/device_api.o
 device_ir.o: $(OBJDIR)/device_ir.o
 gdr_visibility.o: $(OBJDIR)/gdr_visibility.o
 
-$(OBJDIR)/device_api.o: device_api.cu ../include/device_coop_test.h $(PPU_TRAITS_HEADERS)
+$(OBJDIR)/device_api.o: device_api.cu ../include/device_coop_test.h
 	@mkdir -p $(OBJDIR)
-	@printf '\n' > $@.config
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) -o $@ $< $(ALL_INCLUDES) \
 		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
-	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
+	@$(call test_config_save,$(PPU_KERNEL_CONFIG))
 
-$(OBJDIR)/device_ir.o: device_ir.cu $(PPU_TRAITS_HEADERS)
+$(OBJDIR)/device_ir.o: device_ir.cu
 	@mkdir -p $(OBJDIR)
-	@printf '\n' > $@.config
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) -o $@ $< $(ALL_INCLUDES) \
 		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
-	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
+	@$(call test_config_save,$(PPU_KERNEL_CONFIG))
 
 $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
     ../include/gdr_visibility_test.h \
     ../include/gdr_visibility_test_kernel.cuh
 	@mkdir -p $(OBJDIR)
-	@printf '\n' > $@.config
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) $(HGGC_COMPILE_FLAGS) -o $@ $< $(ALL_INCLUDES) \
 		$(ADAPTOR_DEFINE)
-	@printf '%s\n' $(call ppu_config_quote,$(PPU_KERNEL_CONFIG)) > $@.config
+	@$(call test_config_save,$(PPU_KERNEL_CONFIG))
 
 $(BINDIR)/test_device_api_traits: device_api_traits.cu ../include/device_atomic_probe.h $(PPU_TRAITS_HEADERS)
 	@mkdir -p $(BINDIR)
-	@printf '\n' > $@.config
+	@$(RM) $@.config
 	@$(DEVICE_COMPILER) -x hg -std=c++17 $(DEVICE_COMPILER_GENCODE) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE) -L$(DEVICE_LIB) $(DEVICE_LINK)
-	@printf '%s\n' $(call ppu_config_quote,$(PPU_TRAITS_CONFIG)) > $@.config
+	@$(call test_config_save,$(PPU_TRAITS_CONFIG))
 
 ifneq ($(filter device_api_traits_build device_api_traits_run,$(MAKECMDGOALS)),)
 ifneq ($(DEVICE_API_BACKEND),default)
@@ -143,3 +138,5 @@ endif
 
 $(OBJDIR)/device_api.o: $(PROJECT_ROOT)/flagcx/include/flagcx_kernel_core.h
 include ../include/device_kernel_dependencies.mk
+
+include ../include/device_ir_headers.mk

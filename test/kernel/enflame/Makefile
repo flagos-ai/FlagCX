@@ -43,15 +43,19 @@ device_ir.o: $(OBJDIR)/device_ir.o
 # being spelled out per rule as on CUDA.
 $(OBJDIR)/device_api.o: device_api.tops
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_api.tops (Enflame/TOPS)"
 	@$(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) -Wno-deprecated-declarations -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 $(OBJDIR)/device_ir.o: device_ir.tops
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_ir.tops (Enflame/TOPS)"
 	@$(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) -Wno-deprecated-declarations -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 # Not available on Enflame:
 #   * dlink*      — device code is self-contained in device_api.o / device_ir.o
@@ -64,12 +68,6 @@ dlink.o dlink_api.o dlink_ir.o dlink_shmem_test.o nvshmem_adaptor_kernel.o:
 	@echo "Enflame: '$@' is not available (device code is self-contained in device_api.o / device_ir.o; shmem is unsupported)." >&2
 	@false
 
-# Consume the -MMD output. DEVICE_COMPILE_FLAG already asks topscc for -MMD -MP,
-# but nothing was reading the files, so editing any header left stale objects
-# behind and the next `make` reported success without compiling anything.
-# nvidia/Makefile has the same gap; this is a deliberate improvement, not a
-# deviation in spelling. The leading `-` keeps the first build quiet, when no
-# .d exists yet.
 -include $(OBJDIR)/device_api.d
 -include $(OBJDIR)/device_ir.d
 
@@ -77,3 +75,6 @@ clean:
 	@rm -rf $(BUILDDIR)
 
 $(OBJDIR)/device_ir.o: ../include/device_ir_barrier.cuh
+
+KERNEL_CONFIG := $(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) $(ALL_INCLUDES) $(ADAPTOR_DEFINE)
+include ../include/device_kernel_config.mk

@@ -15,49 +15,31 @@ TESTS = ROOT / "test/unittest/device_api"
 CXX = shutil.which(os.environ.get("CXX", "c++"))
 
 
-@unittest.skipUnless(shutil.which("make"), "GNU make is required")
-class DeviceIrBuildTest(unittest.TestCase):
-    def test_barrier_headers_recompile_and_relink_host_tests(self):
-        for platform, suffix in (("NVIDIA", ""), ("ENFLAME", "_enflame")):
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
-                build = Path(tmp).resolve()
-                obj, bin_dir = build / "obj", build / "bin"
-                obj.mkdir()
-                bin_dir.mkdir()
-                unified = ["test_device_ir_unified_" + team + suffix
-                           for team in ("inter", "intra")]
-                names = ["test_device_ir_inter" + suffix, *unified]
-                # Hold the device submake, tools and configuration fixed. Only
-                # host header changes should trigger compilation and linking.
-                cmd = ["make", "-n", "--no-print-directory", f"USE_{platform}=1",
-                       "DEVICE_API_BACKEND=" + ("ccl" if suffix else "default"), "COMPILE_KERNEL=1", "CXX=host-cxx",
-                       f"BUILDDIR={build}", f"KERNEL_OBJ_DIR={obj}"]
-                for dep in (".device_test_config", "device_ir.o", "tools.o"):
-                    (obj / dep).touch()
-                    cmd.extend(["-o", str(obj / dep)])
-                for name in names:
-                    (obj / (name + ".o")).touch()
-                    (bin_dir / name).touch()
-                    cmd.append(str(bin_dir / name))
+if __package__:
+    from .device_build_fixture import KernelBuildCase
+else:
+    from device_build_fixture import KernelBuildCase
 
-                for header, affected in (
-                    (None, []),
-                    ("device_api_barrier.h", unified if platform == "ENFLAME" else names),
-                    (ROOT / "test/kernel/include/device_ir.h", names),
-                ):
-                    with self.subTest(header=header):
-                        flags = ["-W", str(header)] if header else []
-                        # Do not inherit the runner's platform selection or MAKEFLAGS.
-                        result = subprocess.run(cmd + flags, cwd=TESTS, text=True,
-                                                env={"PATH": os.environ["PATH"]},
-                                                capture_output=True, timeout=15)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        commands = [line.split() for line in result.stdout.splitlines()
-                                    if line.startswith("host-cxx ")]
-                        outputs = [args[args.index("-o") + 1] for args in commands]
-                        expected = [str(obj / (name + ".o")) for name in affected]
-                        expected += [str(bin_dir / name) for name in affected]
-                        self.assertCountEqual(outputs, expected, result.stdout)
+
+class DeviceIrBuildTest(KernelBuildCase):
+    def test_barrier_headers_recompile_and_relink_host_tests(self):
+        for self.platform, suffix in (("nvidia", ""), ("enflame", "_enflame")):
+            unified = ["test_device_ir_unified_" + team + suffix
+                       for team in ("inter", "intra")]
+            names = ["test_device_ir_inter" + suffix, *unified]
+            build = self.project / "test/unittest/device_api/build"
+            targets = [str(build / "bin" / name) for name in names]
+            self._build("parent", targets=targets)
+            for header, affected in (
+                (None, []),
+                ("device_api_barrier.h", unified if suffix else names),
+                (self.project / "test/kernel/include/device_ir.h", names),
+            ):
+                with self.subTest(platform=self.platform, header=header):
+                    flags = ["-W", str(header)] if header else []
+                    calls = self._build("parent", targets=flags + targets)
+                    expected = [name + ".o" for name in affected] + affected
+                    self._assert_outputs(calls, expected)
 
 
 @unittest.skipUnless(CXX, "A host C++ compiler is required")

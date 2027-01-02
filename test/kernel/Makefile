@@ -9,10 +9,14 @@ KERNEL_PLATFORM_DIR := $(CURDIR)/$(KERNEL_PLATFORM)
 FORWARD_TARGETS := device_api.o device_ir.o nvshmem_adaptor_kernel.o \
     gdr_visibility.o dlink.o dlink_api.o dlink_ir.o dlink_shmem_test.o
 
-.PHONY: all clean $(FORWARD_TARGETS)
-
-all:
-	@$(MAKE) -C $(KERNEL_PLATFORM_DIR) all \
+# Forward a multi-goal request once. Separate submakes cannot see that
+# device_api.o and dlink_api.o share a producer and can race under -j.
+.DEFAULT_GOAL := all
+.PHONY: all clean $(FORWARD_TARGETS) dispatch
+requested := $(filter all $(FORWARD_TARGETS),$(MAKECMDGOALS))
+all $(FORWARD_TARGETS): dispatch
+dispatch:
+	@$(MAKE) -C $(KERNEL_PLATFORM_DIR) $(if $(requested),$(requested),all) \
 		DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) SHMEM_HOME=$(SHMEM_HOME)
 
 ifeq ($(strip $(KERNEL_PLATFORM)),)
@@ -23,7 +27,3 @@ else
 clean:
 	@$(MAKE) -C $(KERNEL_PLATFORM_DIR) clean
 endif
-
-$(FORWARD_TARGETS):
-	@$(MAKE) -C $(KERNEL_PLATFORM_DIR) $@ \
-		DEVICE_API_BACKEND=$(DEVICE_API_BACKEND) SHMEM_HOME=$(SHMEM_HOME)

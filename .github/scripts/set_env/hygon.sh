@@ -44,12 +44,31 @@ export USE_DU=1
 export USE_SHCA=1
 export FLAGCX_CI_RMA_GDR_VISIBILITY_CONSUMER_SUPPORTED=0
 
+# Only opt in on a standard verbs image. On multi-subnet RoCE hosts the
+# nearest NIC for each logical node may not be reachable from the other.
+# Pin both FlagCX and RCCL to one verified port and its local GID.
+FLAGCX_CI_HYGON_HOME=$HIP_PATH
+FLAGCX_CI_HYGON_CONNECTED_HCAS=shca_0,shca_3
+if [[ ${SUITE:-} == device_api || ${SUITE:-} == device_api_unified_ir ]] &&
+   [[ -n ${FLAGCX_CI_HYGON_MLX5_HCA:-} ]]; then
+  if [[ ! $FLAGCX_CI_HYGON_MLX5_HCA =~ ^mlx5_[[:alnum:]_]+$ ||
+        ! ${FLAGCX_IB_GID_INDEX:-} =~ ^[0-9]+$ ]]; then
+    echo "Specify one mlx5 HCA and a numeric FLAGCX_IB_GID_INDEX." >&2
+    return 1
+  fi
+  export USE_SHCA=0
+  FLAGCX_CI_HYGON_HOME=${DTKROOT:-/opt/dtk}
+  FLAGCX_CI_HYGON_CONNECTED_HCAS="=$FLAGCX_CI_HYGON_MLX5_HCA:1"
+  unset NCCL_NET_PLUGIN NCCL_TOPO_FILE
+  export NCCL_IB_HCA="$FLAGCX_CI_HYGON_CONNECTED_HCAS"
+  export NCCL_IB_GID_INDEX="$FLAGCX_IB_GID_INDEX"
+fi
 
 FLAGCX_CI_COMMON_MAKE_ARGS=(
   USE_DU=1
-  USE_SHCA=1
-  DEVICE_HOME="$HIP_PATH"
-  CCL_HOME="$HIP_PATH"
+  USE_SHCA="$USE_SHCA"
+  DEVICE_HOME="$FLAGCX_CI_HYGON_HOME"
+  CCL_HOME="$FLAGCX_CI_HYGON_HOME"
 )
 
 FLAGCX_CI_PROJECT_MAKE_ARGS=("${FLAGCX_CI_COMMON_MAKE_ARGS[@]}")
@@ -65,7 +84,6 @@ export NP=4
 # integration suites on the verified shca_0 <-> shca_3 fabric until runtime
 # peer-compatible rail selection is available. Physical GPUs 0/7 are directly
 # adjacent to those HCAs; runner also uses the next-nearest GPU on each side.
-FLAGCX_CI_HYGON_CONNECTED_HCAS=shca_0,shca_3
 FLAGCX_CI_HYGON_TWO_GPU_DEVICES=0,7
 FLAGCX_CI_HYGON_FOUR_GPU_DEVICES=0,1,6,7
 # Put the NIC-distant GPUs at ranks 0 and 2, with their local relay GPUs at
@@ -77,13 +95,13 @@ FLAGCX_CI_NODE1_MPI_ARGS=(
   -x HIP_VISIBLE_DEVICES=0,1
   -x FLAGCX_HOSTID=node0
   -x NCCL_HOSTID=node0
-  -x FLAGCX_IB_HCA=shca_0
+  -x FLAGCX_IB_HCA="${FLAGCX_CI_HYGON_CONNECTED_HCAS%,*}"
 )
 FLAGCX_CI_NODE2_MPI_ARGS=(
   -x HIP_VISIBLE_DEVICES=6,7
   -x FLAGCX_HOSTID=node1
   -x NCCL_HOSTID=node1
-  -x FLAGCX_IB_HCA=shca_3
+  -x FLAGCX_IB_HCA="${FLAGCX_CI_HYGON_CONNECTED_HCAS#*,}"
 )
 
 flagcx_ci_configure_suite() {
@@ -107,7 +125,7 @@ flagcx_ci_configure_suite() {
         FLAGCX_CI_DEVICE_API_BACKEND=default
       fi
       FLAGCX_CI_INTRA_NP=4
-      # Each logical node sees two GPUs next to its SHCA rail.
+      # Each logical node sees two GPUs.
       FLAGCX_CI_NODE_NP=2
       ;;
     device_api_shmem|device_api_unified_ir_shmem)
@@ -150,6 +168,22 @@ flagcx_ci_prepare() {
 
 flagcx_ci_validate_rdma() {
   local suite=$1
+  if [[ $USE_SHCA == 0 ]]; then
+    local hca=$FLAGCX_CI_HYGON_MLX5_HCA
+    local port="/sys/class/infiniband/$hca/ports/1"
+    flagcx_ci_validate_rdma_static Hygon "$suite" "/sys/class/infiniband/$hca" || return
+    # sysfs can report ACTIVE even if the image has an incompatible provider.
+    if ! ibv_devinfo -d "$hca" -i 1 | grep -E 'state:[[:space:]]+PORT_ACTIVE' >/dev/null; then
+      echo "Hygon $suite requires an active verbs port on $hca:1." >&2
+      return 1
+    fi
+    local gid
+    if ! read -r gid < "$port/gids/$FLAGCX_IB_GID_INDEX" || [[ -z ${gid//[0:]/} ]]; then
+      echo "Hygon $suite requires a populated GID $FLAGCX_IB_GID_INDEX on $hca:1." >&2
+      return 1
+    fi
+    return 0
+  fi
   flagcx_ci_validate_rdma_static Hygon "$suite" \
     "/sys/class/infiniband/shca_*" || return
   if [[ ! -e /dev/shca-ioctl ]]; then

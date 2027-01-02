@@ -272,10 +272,26 @@ endif
 # Compare each output with the arguments of its last successful build.
 # A shared stamp can hide a partial build or two switches in the same second.
 test_config_quote = '$(subst ','"'"',$(1))'
-test_config_changed = $(strip $(foreach out,$(1),$(shell \
-    printf '%s\n' $(call test_config_quote,$(2)) | cmp -s - \
-    $(call test_config_quote,$(out).config) || printf '%s\n' $(call test_config_quote,$(out)))))
-test_config_save = printf '%s\n' $(call test_config_quote,$(1)) > $@.config
+test_config_changed = $(strip $(shell for out in $(1); do \
+    { test -f "$$out" && test -f "$$out.config" && \
+      IFS= read -r saved < "$$out.config" && test "$$saved" = $(call test_config_quote,$(2)); } \
+    || printf '%s\n' "$$out"; done))
+
+# Publish only after success. The temporary file's unique suffix identifies
+# this generation even when a rebuilt object has exactly the old timestamp.
+test_config_save = test -f "$@" && tmp=$$(mktemp "$@.config.XXXXXXXX") && \
+    printf '%s\n%s\n' $(call test_config_quote,$(1)) "$$tmp" > "$$tmp" && \
+    mv -f "$$tmp" "$@.config"
+
+# Evaluate in the consumer recipe, after any recursive builds. Read only
+# small sidecars, never the (potentially very large) device objects.
+test_generations = $(shell for obj in $(1); do \
+    if test -f "$$obj.config"; then tail -n 1 "$$obj.config"; fi; done)
+define test_cached_step
+$(if $(strip $(filter-out config_check,$?) $(call test_config_changed,$@,$(1))),@$(RM) "$@.config"
+$(2)
+@$(call test_config_save,$(1)))
+endef
 
 # Debug helper — use 'make print-config' to verify paths.
 # NOTE: Do NOT define targets in make.inc (would override default target

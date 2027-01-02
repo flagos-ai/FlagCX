@@ -17,23 +17,16 @@ import unittest
 from unittest import mock
 import zipfile
 
+if __package__:
+    from .device_build_matrix import NATIVE, SPECS
+else:
+    from device_build_matrix import NATIVE, SPECS
+
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / "tools/device_ir_build_state.py"
 RETIRED_BARRIERS = ("flagcxInterBarrierArriveS", "flagcxInterBarrierWaitS",
                     "flagcxWorldBarrierArriveS", "flagcxWorldBarrierWaitS",
                     "flagcxDevIntraBarrierArrive", "flagcxDevIntraBarrierWait")
-SPECS = {
-    "nvidia": ("CLANG", "BITCODE_LIB_ARCH", "sm_80", "sm_90"),
-    "du": ("HIP_CLANG", "BITCODE_LIB_ARCH", "gfx906", "gfx928"),
-    "iluvatar": ("COREX_CLANG", "BITCODE_LIB_ARCH", "ivcore11", None),
-    "musa": ("MCC", "MUSA_ARCH", "mp_31", "mp_32"),
-    "ppu": ("HGGC_BIN", "BITCODE_LIB_ARCH", "ppu001", "ppu0015"),
-    "metax": ("MXCC", "BITCODE_LIB_ARCH", "xcore1000", "xcore2000"),
-    "kunlunxin": ("XPU_CLANG", "XPU_ARCH", "xpu3", None),
-    "ascend": ("BISHENG", "ASCEND_SOC", "Ascend910_9382", "Ascend910B1"),
-    "enflame": ("TOPSCC", "BITCODE_LIB_ARCH", "gcu400", "gcu410"),
-}
-
 TOOL = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
@@ -331,31 +324,44 @@ class DeviceIrCacheTest(unittest.TestCase):
         # sub-second filesystem timestamps (not supported by older Make).
         self.make("metax", newer=self.header)
         self.assertEqual(len(self.calls("compile")), 2)
-        for index, failure in enumerate(("compile", "opt", "convert", "verify")):
-            with self.subTest(failure=failure):
-                changes = {"DEVICE_IR_SDK_REVISION": str(index)}
-                result = self.make("metax", changes, failure=failure, check=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.manifest().exists())
-                count = len(self.calls("compile"))
-                self.make("metax", changes)
-                self.assertEqual(len(self.calls("compile")), count + 1)
-                self.verify("metax", "xcore1000")
+
+    def test_platform_pipeline_failure_retry(self):
+        for platform, (_, _, arch, _) in SPECS.items():
+            # CCE publishes the pair of compiler outputs directly. XPU uses
+            # opt for disassembly without a separate verify pass.
+            stages = ["compile", "convert"]
+            if platform != "ascend":
+                stages.append("opt")
+            if platform not in ("ascend", "kunlunxin"):
+                stages.append("verify")
+            self.make(platform)
+            for stage in stages:
+                with self.subTest(platform=platform, stage=stage):
+                    changes = {"DEVICE_IR_SDK_REVISION": "fail-" + stage}
+                    before = len(self.calls(stage))
+                    result = self.make(platform, changes, failure=stage, check=False)
+                    self.assertGreater(len(self.calls(stage)), before, result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(self.manifest().exists())
+                    count = len(self.calls("compile"))
+                    self.make(platform, changes)
+                    self.assertEqual(len(self.calls("compile")), count + 1)
+                    self.verify(platform, arch)
 
     @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
     def test_ir_v2_barrier_consumer(self):
         self.make("nvidia", target="headers")
         self.check_ir_v2_barrier_consumer()
 
-    def check_ir_v2_barrier_consumer(self):
+    def check_ir_v2_barrier_consumer(self, include=None):
         # Supply only the host platform stub in place of a vendor SDK.
         # All IR declarations must resolve from the exported include tree.
         shutil.copy(ROOT / "flagcx/adaptor/include/device_api/default_platform_traits.h",
                     self.directory)
+        include = include or self.build / "include"
+        probe = ROOT / "test/unittest/device_api/ir_v2_consumer.cpp"
         source = self.directory / "barrier-consumer.cpp"
-        source.write_text('''
-#include "flagcx_device_unified_ir.h"
-#include "flagcx_device_scalar_ir.h"
+        source.write_text(probe.read_text() + '''
 #include <type_traits>
 // These declarations must not collide with retired C entry points.
 constexpr int flagcxDevIntraBarrierArrive = 0, flagcxDevIntraBarrierWait = 0;
@@ -370,7 +376,7 @@ static_assert(std::is_same<decltype(&flagcxDevBarrierWait), Split>::value, "wait
         result = subprocess.run(
             ["c++", "-std=c++17", "-fsyntax-only", "-DFLAGCX_DEVICE_COMPILE=1",
              "-D__clang_llvm_bitcode_lib__", "-DFLAGCX_COMM_TRAITS_DEFAULT",
-             "-I" + str(self.build / "include"), "-I" + str(self.directory), str(source)],
+             "-I" + str(include), "-I" + str(self.directory), str(source)],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         exports = (ROOT / "bindings/ir/public_symbols.txt").read_text().splitlines()
@@ -1539,7 +1545,7 @@ fi
                 arch = SPECS[platform][2]
                 # Existing Make rules provide the payload while the root call
                 # is recorded to test argument forwarding independently.
-                self.make(platform)
+                self.make(platform, {"DEVICE_API_BACKEND": "shmem"})
                 (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
                 with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch,
                                      XTDK_HOME="/fixture/xtdk", SHMEM_HOME="/fixture/shmem",
@@ -1597,6 +1603,39 @@ fi
                     headers = {Path(name).name for name in metadata["files"] if name.startswith("include/")}
                 self.assertEqual({path.name for path in (package / "lib").iterdir()}, expected)
                 self.assertEqual({path.name for path in (package / "include").iterdir()}, headers)
+
+    def test_wheel_rejects_previous_backend_before_copy(self):
+        self.make("nvidia")
+        (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+        builder = self.wheel_builder()
+        with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH="sm_80", DEVICE_API_BACKEND="ccl"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError):
+                builder.build_extensions()
+        self.assertFalse((self.directory / "wheel/flagcx/lib/libflagcx_device.bc").exists())
+
+    def test_wheel_backend_and_sdk_matrix(self):
+        for platform, (_, _, arch, _) in SPECS.items():
+            adaptor = "klx" if platform == "kunlunxin" else platform
+            for backend in NATIVE[platform].backends:
+                with self.subTest(platform=platform, backend=backend):
+                    builder = self.wheel_builder(adaptor)
+                    self.make(platform, {"DEVICE_API_BACKEND": backend})
+                    self.make(platform, {"DEVICE_API_BACKEND": backend, "DEVICE_IR_SDK_REVISION": "next"})
+                    (self.build / "lib/libflagcx.so").write_bytes(b"native library fixture")
+                    with mock.patch.dict(os.environ, FLAGCX_BITCODE_ARCH=arch, DEVICE_API_BACKEND=backend), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        builder.build_extensions()
+                    for base in ("src", "wheel"):
+                        package = self.directory / base / "flagcx"
+                        manifest = json.loads((package / "lib/.flagcx_device_build.json").read_text())
+                        self.assertEqual(manifest["signature"], (self.build / "obj/llvm_ir/.config").read_text().strip())
+                        actual = {str(p.relative_to(package)) for folder in ("lib", "include")
+                                  for p in (package / folder).rglob("*") if p.is_file()}
+                        self.assertEqual(actual, set(manifest["files"]) |
+                                         {"lib/libflagcx.so", "lib/.flagcx_device_build.json"})
+                        for name, expected in manifest["files"].items():
+                            self.assertEqual(hashlib.sha256((package / name).read_bytes()).hexdigest(), expected)
 
     def test_wheel_rejects_invalid_ascend_payload_before_copy(self):
         self.make("ascend")
@@ -1709,6 +1748,7 @@ fi
                 if "FLAGCX_USE_XPU_NETIO" in flags:
                     installed = self.install_fixture_wheel()
                     include = installed / "flagcx/include"
+                    self.check_ir_v2_barrier_consumer(include)
                     result = self.nvidia_consumer(include, flags)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     (include / "device_api/devnet/nvidia_xpu_netio_platform.cuh").unlink()

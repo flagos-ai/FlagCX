@@ -29,12 +29,14 @@ $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 
 $(OBJDIR)/device_api.o: device_api.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_api.cu (Iluvatar/CoreX)"
 	@rm -f $@.d $@.d.tmp
 	@$(DEVICE_COMPILER) $(COREX_TEST_FLAGS) \
 		-MF $@.d.tmp -MT $@ -o $@ $< $(ALL_INCLUDES) \
 		-DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
 	@mv -f $@.d.tmp $@.d
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 # Also upgrade objects built before depfile tracking. Failed compiles leave
 # the depfile absent, so the next invocation retries the producer.
@@ -44,11 +46,14 @@ $(OBJDIR)/device_api.o: device_api_dep_force
 endif
 -include $(OBJDIR)/device_api.o.d
 
+-include $(OBJDIR)/device_ir.d
 $(OBJDIR)/device_ir.o: device_ir.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@echo "Compiling device_ir.cu (Iluvatar/CoreX)"
 	@$(DEVICE_COMPILER) $(COREX_TEST_FLAGS) -Wno-deprecated-declarations \
 		-o $@ $< $(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 dlink.o dlink_api.o dlink_ir.o:
 	@echo "Iluvatar/CoreX embeds the device image in each object; no dlink object is needed"
@@ -62,3 +67,6 @@ $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: \
 include ../include/device_kernel_dependencies.mk
 
 include ../include/device_atomic_traits.mk
+
+KERNEL_CONFIG := $(DEVICE_COMPILER) $(COREX_TEST_FLAGS) $(ALL_INCLUDES) $(ADAPTOR_DEFINE)
+include ../include/device_kernel_config.mk

@@ -19,13 +19,17 @@ gdr_visibility.o: $(OBJDIR)/gdr_visibility.o
 
 $(OBJDIR)/device_api.o: device_api.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	$(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 $(OBJDIR)/device_ir.o: device_ir.cu
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	$(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) -o $@ $< \
 		$(ALL_INCLUDES) -DCOMPILE_KERNEL $(ADAPTOR_DEFINE)
+	@$(call test_config_save,$(KERNEL_CONFIG))
 
 $(OBJDIR)/gdr_visibility.o: gdr_visibility.cu \
 	../include/gdr_visibility_test.h \
@@ -45,3 +49,6 @@ $(OBJDIR)/device_api.o $(OBJDIR)/device_ir.o: ../include/device_signal_test_layo
 include ../include/device_kernel_dependencies.mk
 
 include ../include/device_atomic_traits.mk
+
+KERNEL_CONFIG := $(DEVICE_COMPILER) $(DEVICE_COMPILE_FLAG) $(ALL_INCLUDES) $(ADAPTOR_DEFINE)
+include ../include/device_kernel_config.mk

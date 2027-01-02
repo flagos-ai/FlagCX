@@ -279,3 +279,44 @@ K11 and S11 WaitSignalComposite validate the wait results where available.
 WaitSignalFlushSmoke checks termination only. S25 SignalShadowWithFlush
 grades the shadow and signal before Flush. None of these cases independently
 establishes completion at the first Flush.
+
+## Integration checks
+
+* The C++ facade and explicit Net wrappers use transport even when the peer is
+  mapped. Unified IR may use a direct mapping. Both resolve ranks in the same
+  world and local coordinates and validate ranges before submitting work.
+  Zero-byte writes may carry completion actions. GDA keeps its collective
+  checks. A missing mapping may fall back to Net. Invalid input must leave
+  payload, Signal, Counter and Shadow unchanged.
+* `test/script/test_device_kernel_build.py` exercises native leaf, dispatcher,
+  consumer, Traits and GDA builds with substituted tools. The bitcode and wheel
+  tests use the same platform matrix. The build records beside objects identify
+  successful producer generations. Keep them with the objects when caching.
+  For simultaneous jobs using different configurations set both
+  `BUILDDIR=/absolute/job/host` and `KERNEL_OBJ_DIR=/absolute/job/kernel/obj`
+  on the unit-test make command. Use a separate job directory for each writer.
+* `ir_v2_abi.txt` freezes 148 LP64 host-model signatures from a00e0806.
+  `test/script/test_device_ir_abi.py` checks declarations, implementation,
+  descriptor layout and an independent consumer. The host model uses generic
+  pointers. Validate target-specific address spaces with the matching SDK.
+* `ir_v2_consumer.cpp` is a link-only probe. Compile with the matching
+  device-only flags and the exported include directory. Use the SDK's
+  LLVM tools. Check that both operations retain the offset 4294967313 and
+  that the linked module has no unresolved public Device API calls.
+  For example, with CoreX 5.0.1 set `package` to the absolute build directory
+  or the installed `flagcx` package directory and run the following from this
+  directory.
+
+```sh
+export PATH=/usr/local/corex/bin:$PATH
+clang -c -emit-llvm -O1 -std=c++17 -x ivcore --cuda-path=/usr/local/corex \
+  --cuda-device-only --cuda-gpu-arch=ivcore11 -I"$package/include" \
+  -I/usr/local/corex/include -D__clang_llvm_bitcode_lib__ -DNDEBUG \
+  -DUSE_ILUVATAR_ADAPTOR -DFLAGCX_COMM_TRAITS_DEFAULT \
+  -DFLAGCX_ILUVATAR_DEVICE_COMPILE=1 ir_v2_consumer.cpp -o consumer.bc
+llvm-dis consumer.bc -o - | grep 'call .*@flagcxDev'
+llvm-link consumer.bc "$package/lib/libflagcx_device.bc" -o linked.bc
+opt --passes=verify linked.bc -disable-output
+llvm-dis linked.bc -o linked.ll
+if grep '^declare .*@flagcx' linked.ll; then exit 1; fi
+```

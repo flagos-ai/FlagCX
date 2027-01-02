@@ -123,6 +123,8 @@ struct flagcxCoopAny {
 Team flagcxMakeTeamFromKind(Comm c, int) { return {c.intraSize,c.intraRank,1}; }
 flagcxCoopAny flagcxMakeCoopFromKind(int) { return {}; }
 void flagcxRejectDeviceOperation() { ++rejected; }
+bool flagcxValidTeamKind(int k) { return k == 0; }
+bool flagcxValidateTransferKind(int k) { return k == 0; }
 struct Net {
   Comm _dc;
   // Model the transport at its call boundary, including the XSHMEM

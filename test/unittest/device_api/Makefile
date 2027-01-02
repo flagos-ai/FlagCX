@@ -87,7 +87,7 @@ ifeq ($(USE_METAX),1)
 DEVICE_TEST_LINKER = $(DEVICE_COMPILER)
 DEVICE_TEST_LINK_FLAGS = $(DEVICE_LINK_FLAG)
 endif
-DEVICE_TEST_LINK_INPUTS_BASE = $(filter-out $(TEST_LINK_DEPS),$(DEVICE_TEST_LINK_PREREQS))
+DEVICE_TEST_LINK_INPUTS_BASE = $(filter-out $(TEST_LINK_DEPS) config_check,$(DEVICE_TEST_LINK_PREREQS))
 DEVICE_TEST_LINK_INPUTS = $(DEVICE_TEST_LINK_INPUTS_BASE)
 ifeq ($(USE_METAX),1)
 # Iterate the same filtered list so rebuild-only deps never reach mxcc;
@@ -419,31 +419,25 @@ ppu_kernel_check: | require-compile-kernel
 $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): ppu_kernel_check
 	@test -f $@
 
-PPU_HOST_OBJECTS := $(TOOLS_OBJ) $(MPI_TARGETS:$(BINDIR)/%=$(OBJDIR)/%.o)
-DEVICE_TEST_LINK_INPUTS = $(filter-out $(TEST_LINK_DEPS) ppu_test_config_force,$^)
-device_test_config_quote = '$(subst ','"'"',$(1))'
-PPU_TEST_CONFIG_CHANGED := $(shell printf '%s\n' \
-    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - \
-    $(call device_test_config_quote,$(DEVICE_TEST_CONFIG_STAMP)) || echo 1)
 else
 .PHONY: kernel-api-check kernel-ir-check
 kernel-api-check: $(KERNEL_API_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
-	@$(MAKE) -C $(KERNEL_DIR) device_api.o
+	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) device_api.o
 ifneq ($(DLINK_API_OBJ),)
-	@$(MAKE) -C $(KERNEL_DIR) dlink_api.o
+	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) dlink_api.o
 endif
 
 kernel-ir-check: $(KERNEL_IR_SRCS) $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
-	@$(MAKE) -C $(KERNEL_DIR) device_ir.o
+	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) device_ir.o
 ifneq ($(DLINK_IR_OBJ),)
-	@$(MAKE) -C $(KERNEL_DIR) dlink_ir.o
+	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) dlink_ir.o
 endif
 
 $(DEVICE_API_OBJ) $(DLINK_API_OBJ): kernel-api-check
 $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ): kernel-ir-check
 # Give Make a recipe so it re-stats the submake's outputs before deciding
 # whether to relink consumers, including when only the IR device link ran.
-$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ):
+$(DEVICE_API_OBJ) $(DEVICE_IR_OBJ) $(DLINK_API_OBJ) $(DLINK_IR_OBJ):
 	@test -f $@
 endif
 
@@ -455,28 +449,27 @@ $(DEVICE_API_OBJ) $(DEVICE_IR_OBJ): $(KERNEL_DIR)/du/Makefile \
 -include $(DEVICE_API_OBJ:.o=.d) $(DEVICE_IR_OBJ:.o=.d)
 endif
 
-$(TOOLS_OBJ): $(TOOLS_SRC) $(DEVICE_TEST_CONFIG_STAMP)
+$(TOOLS_OBJ): $(TOOLS_SRC)
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling tools.cc"
+	@$(RM) $@.config
 	@$(CXX) $< -o $@ -c $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 ifneq ($(SHMEM_SYNC_OBJ),)
 $(SHMEM_SYNC_OBJ): $(SHMEM_SYNC_SRC)
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $(notdir $<)"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(SHMEM_INCLUDE) $(DEVICE_INCLUDE)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 endif
 
 .PHONY: unit_config_force
 $(DEVICE_TEST_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
-ifeq ($(KERNEL_PLATFORM),ppu)
-	@printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - $@ || \
-	  printf '%s\n' $(call device_test_config_quote,$(DEVICE_TEST_CONFIG)) > $@
-else
-	@printf '%s\n' '$(DEVICE_TEST_CONFIG)' | cmp -s - $@ || \
-	  printf '%s\n' '$(DEVICE_TEST_CONFIG)' > $@
-endif
+	@printf '%s\n' $(call test_config_quote,$(DEVICE_TEST_CONFIG)) | cmp -s - $@ || \
+	  printf '%s\n' $(call test_config_quote,$(DEVICE_TEST_CONFIG)) > $@
 
 $(UNIT_CONFIG_STAMP): unit_config_force
 	@mkdir -p $(OBJDIR)
@@ -513,102 +506,89 @@ $(OBJDIR)/test_device_api_intra.o $(OBJDIR)/test_device_ir_inter.o \
 # HIPCC treats object files as HIP source when a .cpp input is present in the
 # same link invocation. Compile each test entry point first so links receive
 # object files only. This also keeps the host sources out of device linking.
-$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h ../../fixtures/device_api_test_session.hpp $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
+$(OBJDIR)/test_device_%.o: test_device_%.cpp device_api_report.h ../../fixtures/device_api_test_session.hpp | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
+
+# Read the actual producer generations after the submakes. Rebuilding an
+# object in another configuration can leave its timestamp unchanged.
+device_link_command = $(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
+device_link_config = $(device_link_command) $(call test_generations,$(DEVICE_TEST_LINK_INPUTS_BASE))
+.PHONY: config_check
+$(ALL_DEVICE_TEST_TARGETS): config_check
+	@mkdir -p $(BINDIR)
+	@$(call test_cached_step,$(device_link_config),$(device_link_command))
 
 $(BINDIR)/test_device_ir_intra: $(OBJDIR)/test_device_ir_intra.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_inter: $(OBJDIR)/test_device_ir_inter.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_unified_intra: $(OBJDIR)/test_device_ir_unified_intra.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_unified_inter: $(OBJDIR)/test_device_ir_unified_inter.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_api_intra: $(OBJDIR)/test_device_api_intra.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_api_inter: $(OBJDIR)/test_device_api_inter.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 # Enflame-specific test targets (dual-buffer pattern)
 $(OBJDIR)/test_device_api_intra_enflame.o: enflame/test_device_api_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(OBJDIR)/test_device_ir_intra_enflame.o: enflame/test_device_ir_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(BINDIR)/test_device_api_intra_enflame: $(OBJDIR)/test_device_api_intra_enflame.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_intra_enflame: $(OBJDIR)/test_device_ir_intra_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(DEVICE_TEST_LINKER) $(DEVICE_TEST_LINK_FLAGS) -o $@ $(DEVICE_TEST_LINK_INPUTS) $(ALL_LINK)
 
 $(OBJDIR)/test_device_api_inter_enflame.o: enflame/test_device_api_inter.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(OBJDIR)/test_device_ir_inter_enflame.o: enflame/test_device_ir_inter.cpp \
     device_api_report.h $(KERNEL_DIR)/include/device_ir.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(BINDIR)/test_device_api_inter_enflame: $(OBJDIR)/test_device_api_inter_enflame.o $(DEVICE_API_OBJ) $(DLINK_API_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_inter_enflame: $(OBJDIR)/test_device_ir_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(OBJDIR)/test_device_ir_unified_intra_enflame.o: enflame/test_device_ir_unified_intra.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(OBJDIR)/test_device_ir_unified_inter_enflame.o: enflame/test_device_ir_unified_inter.cpp device_api_report.h | require-compile-kernel
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling $<"
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -I. -c -o $@ $< $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 
 $(BINDIR)/test_device_ir_unified_intra_enflame: $(OBJDIR)/test_device_ir_unified_intra_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 $(BINDIR)/test_device_ir_unified_inter_enflame: $(OBJDIR)/test_device_ir_unified_inter_enflame.o $(DEVICE_IR_OBJ) $(DLINK_IR_OBJ) $(TOOLS_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking   $@"
-	@$(CXX) $(CXXFLAGS) -o $@ $(filter-out $(TEST_LINK_DEPS),$^) $(ALL_LINK)
 
 clean:
 	@rm -rf $(BUILDDIR)
@@ -790,7 +770,7 @@ GDA_DEVICE_OBJ := $(KERNEL_OBJ_DIR)/device_api_gda.o
 GDA_TARGET := $(BINDIR)/test_device_api_gda
 .PHONY: kernel-gda-check
 kernel-gda-check: $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
-	@$(MAKE) -C $(KERNEL_DIR)/nvidia device_api_gda.o
+	@$(MAKE) -C $(KERNEL_DIR)/nvidia BUILDDIR=$(abspath $(KERNEL_OBJ_DIR)/..) device_api_gda.o
 
 $(GDA_DEVICE_OBJ): kernel-gda-check
 	@test -f $@
@@ -798,12 +778,14 @@ $(GDA_DEVICE_OBJ): kernel-gda-check
 $(OBJDIR)/test_device_api_gda.o: test_device_api_gda.cpp \
     $(KERNEL_DIR)/include/net_gda_test.h $(DEVICE_TEST_CONFIG_STAMP) | require-compile-kernel
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< \
 	    -MMD -MP -MF $@.d -MT $@ $(ALL_INCLUDES)
+	@$(call test_config_save,$(DEVICE_TEST_CONFIG))
 -include $(OBJDIR)/test_device_api_gda.o.d
-$(GDA_TARGET): $(OBJDIR)/test_device_api_gda.o $(GDA_DEVICE_OBJ) $(TOOLS_OBJ)
+$(GDA_TARGET): $(OBJDIR)/test_device_api_gda.o $(GDA_DEVICE_OBJ) $(TOOLS_OBJ) config_check
 	@mkdir -p $(BINDIR)
-	@$(CXX) $(CXXFLAGS) -o $@ $^ $(ALL_LINK)
+	@$(call test_cached_step,$(device_link_config),$(device_link_command))
 
 gda: require-compile-kernel $(GDA_TARGET) $(GDA_HOST_TARGET)
 gda-device-tests: gda
@@ -839,11 +821,12 @@ $(OBJDIR)/test_device_ir_unified_intra.o $(OBJDIR)/test_device_ir_unified_inter.
     $(PROJECT_ROOT)/flagcx/include/flagcx_ascend_counter.h
 endif
 
-ifeq ($(KERNEL_PLATFORM),ppu)
-$(PPU_HOST_OBJECTS): $(MAKEFILE_LIST)
-.PHONY: ppu_test_config_force
-ifneq ($(PPU_TEST_CONFIG_CHANGED),)
-# 显式重编译和重链接，避免快速配置切换被低精度时间戳遗漏。
-$(PPU_HOST_OBJECTS) $(MPI_TARGETS): ppu_test_config_force
-endif
+# A partial build must not mark other consumers up to date. Compare each
+# host object with its own last successful invocation, even on coarse clocks.
+DEVICE_HOST_OBJECTS := $(TOOLS_OBJ) $(SHMEM_SYNC_OBJ) \
+    $(patsubst $(BINDIR)/%,$(OBJDIR)/%.o,$(ALL_DEVICE_TEST_TARGETS) $(GDA_TARGET))
+DEVICE_HOST_CHANGED := $(call test_config_changed,$(DEVICE_HOST_OBJECTS),$(DEVICE_TEST_CONFIG))
+$(DEVICE_HOST_OBJECTS): $(filter-out %.d,$(MAKEFILE_LIST))
+ifneq ($(DEVICE_HOST_CHANGED),)
+$(DEVICE_HOST_CHANGED): unit_config_force
 endif

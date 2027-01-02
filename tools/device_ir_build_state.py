@@ -53,6 +53,10 @@ def verify(args):
     fields = details.get("field", {})
     if fields.get("platform") != args.platform or fields.get("arch") != args.arch:
         raise ValueError("Device IR payload does not match the requested platform/architecture")
+    if args.backend:
+        expected_trait = "-DFLAGCX_COMM_TRAITS_" + args.backend.upper()
+        if expected_trait not in fields.get("backend", "").split():
+            raise ValueError("Device IR payload does not match the requested backend")
     state = (build / "obj/llvm_ir/.config").read_text().strip()
     if state != signature:
         raise ValueError("Device IR payload has an outdated configuration")
@@ -96,6 +100,7 @@ def main():
     parser.add_argument("--build-dir", required=True)
     parser.add_argument("--platform", required=True)
     parser.add_argument("--arch", required=True)
+    parser.add_argument("--backend", choices=("default", "ccl", "shmem"))
     verify(parser.parse_args())
 
 

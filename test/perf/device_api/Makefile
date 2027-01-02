@@ -62,10 +62,8 @@ $(BINDIR)/perf_internode_gda_proxy: test_internode_gda_proxy.cpp $(COMMON_SRCS) 
     $(PROJECT_ROOT)/test/fixtures/device_api_test_session.hpp \
     $(PROJECT_ROOT)/test/include/device_api_window.h
 	@mkdir -p $(BINDIR)
-	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ \
-	    $< $(COMMON_SRCS) $(GDA_PROXY_OBJ) \
-	    $(ALL_INCLUDES) $(FIXTURE_INCLUDE) $(ALL_LINK)
-	@$(call test_config_save,$(PERF_LINK_CONFIG))
+	@$(call test_cached_step,$(perf_link_key),$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ \
+	    $< $(COMMON_SRCS) $(GDA_PROXY_OBJ) $(ALL_INCLUDES) $(FIXTURE_INCLUDE) $(ALL_LINK))
 
 gda_proxy: require-compile-kernel $(BINDIR)/perf_internode_gda_proxy
 else
@@ -88,6 +86,11 @@ perf-kernel-check: | require-compile-kernel
 	@$(MAKE) -C $(KERNEL_DIR) BUILDDIR=$(PERF_KERNEL_BUILD) $(if $(DLINK_OBJ),dlink_api.o,device_api.o)
 
 $(DEVICE_API_OBJ) $(DLINK_OBJ): perf-kernel-check
+	@test -f $@
+
+.PHONY: config_check
+$(BINS): config_check
+perf_link_key = $(PERF_LINK_CONFIG) $(call test_generations,$(filter %.o,$^))
 
 # Command changes do not affect source timestamps. Keep link-only changes
 # separate so that DU host objects and the NVSHMEM helper can be reused.
@@ -102,6 +105,7 @@ ifneq ($(SHMEM_SYNC_OBJ),)
 $(SHMEM_SYNC_OBJ): $(SHMEM_ADAPTOR_DIR)/nvshmem_state_sync.cc
 	@mkdir -p $(OBJDIR)
 	@echo "Compiling nvshmem_state_sync.cc"
+	@$(RM) $@.config
 	@$(CXX) -std=c++17 -c -o $@ $< \
 		$(SHMEM_INCLUDE) $(FLAGCX_INCLUDES) \
 		-I$(PROJECT_ROOT)/flagcx/adaptor/include/device_api $(DEVICE_INCLUDE)
@@ -116,29 +120,28 @@ PERF_HOST_OBJS := $(SRCS:test_%.cpp=$(OBJDIR)/perf_%.o) $(TOOLS_OBJ)
 
 $(TOOLS_OBJ): $(TOOLS_SRC)
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
 	@$(call test_config_save,$(PERF_COMPILE_CONFIG))
 
 $(OBJDIR)/perf_%.o: test_%.cpp | require-compile-kernel
 	@mkdir -p $(OBJDIR)
+	@$(RM) $@.config
 	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -c -o $@ $< $(ALL_INCLUDES)
 	@$(call test_config_save,$(PERF_COMPILE_CONFIG))
 
+perf_inputs = $(OBJDIR)/perf_$*.o $(TOOLS_OBJ) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ)
+perf_command = $(DEVICE_COMPILER) -fgpu-rdc -no-pie -o $@ $(perf_inputs) $(ALL_LINK)
 $(BINDIR)/perf_%: $(OBJDIR)/perf_%.o $(TOOLS_OBJ) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Linking $@"
-	@$(DEVICE_COMPILER) -fgpu-rdc -no-pie -o $@ $(filter-out perf-config-force,$^) $(ALL_LINK)
-	@$(call test_config_save,$(PERF_LINK_CONFIG))
 else
+perf_command = $(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ test_$*.cpp $(COMMON_SRCS) \
+    $(DEVICE_API_OBJ) $(SHMEM_SYNC_OBJ) $(DLINK_OBJ) $(ALL_INCLUDES) $(ALL_LINK)
 $(BINDIR)/perf_%: test_%.cpp $(COMMON_SRCS) $(DEVICE_API_OBJ) $(DLINK_OBJ) $(SHMEM_SYNC_OBJ)
-	@mkdir -p $(BINDIR)
-	@echo "Compiling $@"
-	@$(CXX) $(CXXFLAGS) $(HOST_ADAPTOR_DEFINE) -o $@ $< $(COMMON_SRCS) $(DEVICE_API_OBJ) $(SHMEM_SYNC_OBJ) $(DLINK_OBJ) $(ALL_INCLUDES) $(ALL_LINK)
-	@$(call test_config_save,$(PERF_LINK_CONFIG))
 endif
+	@mkdir -p $(BINDIR)
+	@$(call test_cached_step,$(perf_link_key),$(perf_command))
 
-PERF_CHANGED := $(strip $(call test_config_changed,$(BINS),$(PERF_LINK_CONFIG)) \
-    $(call test_config_changed,$(PERF_HOST_OBJS) $(SHMEM_SYNC_OBJ),$(PERF_COMPILE_CONFIG)))
+PERF_CHANGED := $(call test_config_changed,$(PERF_HOST_OBJS) $(SHMEM_SYNC_OBJ),$(PERF_COMPILE_CONFIG))
 ifneq ($(PERF_CHANGED),)
 $(PERF_CHANGED): perf-config-force
 endif

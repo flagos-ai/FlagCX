@@ -1,15 +1,19 @@
-// Compare the expanded and looped S20 and S25 kernels at HIP wave width. The
-// concurrent rank model exercises delivery, but only runs thread zero.
+// Compare the expanded and looped S5, S20 and S25 kernels at HIP wave width.
+// The concurrent rank model exercises delivery, but only runs thread zero.
 #include "device_api/flagcx_device_enums.h"
 #include "device_signal_test_layout.h"
+#include <array>
 #include <cassert>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #define FLAGCX_IR_GLOBAL_PTR
 #define FLAGCX_BLOCK_IDX_X cta
 #define FLAGCX_THREAD_IDX_X lane
 #define FLAGCX_SIMT_WIDTH 64
+#define FLAGCX_BLOCK_DIM_X 128
+#define FLAGCX_GRID_DIM_X 36
 constexpr int kCompletionBits = 64;
 enum { FLAGCX_UNIFIED_IR_SIGNAL_INC = 0, FLAGCX_UNIFIED_IR_SIGNAL_ADD = 1 };
 static int cta, lane, rank, contexts;
@@ -17,7 +21,7 @@ struct flagcxDevComm {
   int getContextCount() const { return contexts; }
 };
 int flagcxDevCommGetRank(const void *) { return rank; }
-int flagcxDevCommGetSize(const void *) { return 8; }
+constexpr int flagcxDevCommGetSize(const void *) { return 8; }
 int flagcxDevCommGetIntraRank(const void *) { return rank % 2; }
 int flagcxDevCommGetIntraSize(const void *) { return 2; }
 
@@ -32,7 +36,11 @@ enum Op {
   Wait,
   IncreaseShadow,
   WaitShadow,
-  Flush
+  Flush,
+  ReadCounter,
+  WaitCounter,
+  Put,
+  Stamp
 };
 static std::vector<uint64_t> trace;
 template <class... Args>
@@ -85,10 +93,75 @@ void flagcxDevFlush(const void *, int ctx, int coop, int order) {
   record(Flush, ctx, coop, order);
 }
 
+// S5 uses a single Net context. Distinct nonzero baselines make swapped
+// Signal and Counter targets visible in the per-lane trace.
+enum class flagcxDevNetFenceLevel { Relaxed };
+const void *flagcxDevNetGetFromCommS(const void *comm, int ctx) {
+  assert(ctx == 0);
+  return comm;
+}
+void flagcxWorldBarrierSyncS(const void *, int coop, int block, bool split,
+                             int order, flagcxDevNetFenceLevel fence) {
+  record(Barrier, coop, block, split, order, fence);
+}
+uint64_t flagcxDevNetReadSignalS(const void *, unsigned id, int bits,
+                                 int order) {
+  record(Read, id, bits, order);
+  return 7;
+}
+uint64_t flagcxDevNetReadCounterS(const void *, unsigned id, int bits,
+                                  int order) {
+  record(ReadCounter, id, bits, order);
+  return 13;
+}
+void flagcxDevNetPutS_RSigInc_LCtrInc(const void *, const void *, int team,
+                                      int peer, const void *, size_t dst,
+                                      const void *, size_t src, size_t bytes,
+                                      int coop, unsigned sig, unsigned ctr) {
+  record(Put, team, peer, dst, src, bytes, coop, sig, ctr);
+}
+void flagcxDevNetWaitCounterS(const void *, int coop, unsigned id,
+                              uint64_t target, int bits, int order) {
+  record(WaitCounter, coop, id, target, bits, order);
+}
+void flagcxDevNetWaitSignalS(const void *, int coop, unsigned id,
+                             uint64_t target, int bits, int order) {
+  record(Wait, coop, id, target, bits, order);
+}
+void *flagcxGetLocalPointerS(const void *mem, size_t offset) {
+  record(Stamp, offset);
+  return static_cast<char *>(const_cast<void *>(mem)) + offset;
+}
+void flagcxDevNetFlushS(const void *, int coop, int order) {
+  record(Flush, coop, order);
+}
+
 #include "standalone_kernels.inc"
 
 int main() {
   flagcxDevComm comm;
+  constexpr int words = 8;
+  auto pipeline = [&](auto kernel) {
+    std::array<float, flagcxDevCommGetSize(nullptr) *words> send = {},
+                                                            recv = {};
+    std::array<uint64_t, FLAGCX_GRID_DIM_X *kFlagcxTestPipelineResultWords>
+        results = {};
+    trace.clear();
+    kernel(&comm, send.data(), recv.data(), words, results.data(), 100);
+    return std::make_pair(send, results);
+  };
+  for (rank = 0; rank < flagcxDevCommGetSize(&comm); ++rank)
+    for (cta = 0; cta < FLAGCX_GRID_DIM_X; ++cta)
+      for (lane = 0; lane < FLAGCX_BLOCK_DIM_X; ++lane) {
+        const auto baseline = pipeline(nvidia::kernelNetCounterPipelineS);
+        const auto expected = trace;
+        const auto result = pipeline(du::kernelNetCounterPipelineS);
+        if (trace != expected || result != baseline) {
+          std::fprintf(stderr, "S5 mismatch: rank=%d CTA=%d lane=%d\n", rank,
+                       cta, lane);
+          return 1;
+        }
+      }
   using Kernel = void (*)(const void *, int *, unsigned);
   const struct {
     const char *name;
@@ -127,6 +200,7 @@ int main() {
             }
           }
   }
-  std::puts("HIP S20 and S25 match expanded kernels (INTRA/INTER, all slots "
-            "and lanes)");
+  std::puts(
+      "HIP S5, S20 and S25 match expanded kernels (INTRA/INTER, all slots "
+      "and lanes)");
 }

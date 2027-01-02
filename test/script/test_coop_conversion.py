@@ -752,6 +752,8 @@ int main() {
                                 "struct Window {", "struct Comm {")
 
         ir = API.parents[3] / "bindings/ir"
+        peers = declarations(API / "flagcx_device_core.h", "struct flagcxTransferPeers {",
+                             "// =====")
         route = declarations(ir / "flagcx_device_unified_ir_impl.h",
                              "enum class flagcxTransferRoute",
                              "template <class Action>\nstatic FLAGCX_DEVICE_INLINE_FUNC bool flagcxValidAction")
@@ -788,22 +790,22 @@ using KlxMemPtr = const Mem FLAGCX_DEVICE_GLOBAL_PTR *;
 #define __xpu__
 #define FLAGCX_COMM_TRAITS_SHMEM
 using flagcxDevMem = Mem;
-using flagcxTeam = Team;
+struct flagcxTeam { Team _teamBase; };
 struct flagcxDevComm {
+  int getRank() const { return 1; }
+  int getSize() const { return 3; }
   int getIntraRank() const { return 1; }
   int getIntraSize() const { return 3; }
 };
 bool flagcxDevCommHasNetContexts(flagcxDevComm) { return false; }
 bool flagcxValidTeamKind(flagcxDevTeamKind_t kind) { return kind == FLAGCX_TEAM_INTRA; }
-Team flagcxMakeTeamFromKind(flagcxDevComm,flagcxDevTeamKind_t) { return {3,1,1}; }
-int flagcxTeamRankToWorld(flagcxDevComm,Team,int p) { return p; }
-int flagcxTeamRankToIntra(flagcxDevComm,Team,int p) { return p; }
-Global flagcxGetPeerPointerWithAccess(Mem m,size_t d,Team t,int p,
+flagcxTeam flagcxMakeTeamFromKind(flagcxDevComm,flagcxDevTeamKind_t) { return {{3,1,1}}; }
+Global flagcxGetPeerPointerWithAccess(Mem m,size_t d,flagcxTeam t,int p,
                                       flagcxDeviceMemoryAccessIntent_t intent) {
-  return m._winBase.getPeerPointer(d,t,p,intent);
+  return m._winBase.getPeerPointer(d,t._teamBase,p,intent);
 }
 Global flagcxGetLocalPointer(Mem m,size_t d) { return m._winBase.getLocalPointer(d); }
-""" + route + r"""
+""" + peers + route + r"""
 int main() {
   FLAGCX_DEVICE_GLOBAL_PTR char *base = (FLAGCX_DEVICE_GLOBAL_PTR char *)0x100000000ull;
   const auto ro = flagcxDeviceMemoryAccessIntentReadOnly;
