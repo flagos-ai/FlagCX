@@ -164,6 +164,49 @@ using XshmemTickets = flagcxCompletion::TicketOps<
 struct XshmemTransport {
   using Tickets = XshmemTickets;
   using Ptr = XshmemGMWord *;
+#if defined(__arch_xpu3__)
+  // Reserve once per single-writer destination. Legacy split-phase callers
+  // can resolve the address before draining outstanding payload stores.
+  struct MappedSignal {
+    XshmemGMWord *outbox;
+    uint64_t ticket;
+
+    FLAGCX_DEVICE_INLINE_FUNC void publish(XshmemGMWord *sent, int dst) const {
+      *outbox = ticket;
+      *sent = ticket;
+      flagcxXshmemDevice::quietCore(dst);
+    }
+  };
+
+  static FLAGCX_DEVICE_INLINE_FUNC MappedSignal prepareSignal(Ptr sent,
+                                                              Ptr slot, int dst,
+                                                              uint64_t delta) {
+    auto *inbox = const_cast<FLAGCX_DEVICE_GLOBAL_PTR uint64_t *>(slot);
+    auto *outbox = static_cast<XshmemGMWord *>(
+        flagcxXshmemDevice::peerWritePtr(inbox, dst));
+    // Reserve without advancing the private cursor until publication.
+    return {outbox, outbox ? flagcxCompletion::advance(*sent, delta) : 0};
+  }
+#endif
+
+  // Both public Signals and internal barrier arrivals publish absolute
+  // tickets. Barrier slots are reserved separately from user signal IDs.
+  static FLAGCX_DEVICE_INLINE_FUNC void signal(Ptr sent, Ptr inbox, int pe,
+                                               uint64_t delta, bool mapped) {
+#if defined(__arch_xpu3__)
+    if (mapped) {
+      auto pending = prepareSignal(sent, inbox, pe, delta);
+      if (pending.outbox)
+        return pending.publish(sent, pe);
+    }
+#else
+    (void)mapped;
+#endif
+    using Signal = flagcxCompletion::NotificationOps<XshmemCompletion::Signal,
+                                                     XshmemTransport>;
+    Signal::publish(sent, inbox, delta, pe);
+  }
+
   static FLAGCX_DEVICE_INLINE_FUNC void set(Ptr inbox, Ptr, uint64_t ticket,
                                             int pe) {
     auto *slot = const_cast<FLAGCX_DEVICE_GLOBAL_PTR uint64_t *>(inbox);
@@ -223,21 +266,15 @@ struct XshmemTicket {
     XshmemTickets::reset(base, ranks, baseline());
     *local() = 0;
   }
-  FLAGCX_DEVICE_INLINE_FUNC void publish(int pe, uint64_t delta) const {
+  FLAGCX_DEVICE_INLINE_FUNC void publish(int pe, uint64_t delta,
+                                         bool mapped = false) const {
     if (!base || pe < 0 || pe >= ranks)
       return flagcxRejectDeviceOperation();
-    using Signal = flagcxCompletion::NotificationOps<XshmemCompletion::Signal,
-                                                     XshmemTransport>;
-    Signal::publish(base + ranks + pe, base + rank, delta, pe);
+    XshmemTransport::signal(base + ranks + pe, base + rank, pe, delta,
+                            mapped && rank != pe);
   }
   FLAGCX_DEVICE_INLINE_FUNC uint64_t spin(uint64_t least) const {
-    int iter = 0;
-    uint64_t now = value();
-    while (now < least) {
-      PlatformTraits<KunlunxinPlatform>::Intrin::spinBackoff(iter++);
-      now = value();
-    }
-    return now;
+    return XshmemTickets::waitSignal([&]() { return value(); }, least);
   }
   FLAGCX_DEVICE_INLINE_FUNC bool
   validWait(int bits, flagcxDeviceMemoryOrder_t order) const {
@@ -748,7 +785,9 @@ struct CommTraits<XshmemBackend> {
         return flagcxRejectDeviceOperation();
       coop.sync();
       if (coop.threadRank() == 0) {
-        this->publishSignal(pe, ra);
+        this->publishSignal(pe, ra,
+                            team.nRanks == _dc.intraSize &&
+                                team.rank == _dc.intraRank && team.stride == 1);
       }
       coop.sync();
     }
@@ -983,20 +1022,23 @@ struct CommTraits<XshmemBackend> {
     // Remote actions target the peer's symmetric signal/counter allocation.
     // P800 has no C2C atomic, so an increment is published as a SET of this
     // PE's private slot inside the peer (see xshmem_state_layout.h).
-    FLAGCX_DEVICE_INLINE_FUNC void
-    publishSignal(int pe, flagcxDevNet_SignalInc action) const {
-      this->signalTicket(action.signal).publish(pe, (uint64_t)1);
+    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int pe,
+                                                 flagcxDevNet_SignalInc action,
+                                                 bool mapped = false) const {
+      this->signalTicket(action.signal).publish(pe, (uint64_t)1, mapped);
+    }
+    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int pe,
+                                                 flagcxDevNet_SignalAdd action,
+                                                 bool mapped = false) const {
+      this->signalTicket(action.signal).publish(pe, action.value, mapped);
     }
     FLAGCX_DEVICE_INLINE_FUNC void
-    publishSignal(int pe, flagcxDevNet_SignalAdd action) const {
-      this->signalTicket(action.signal).publish(pe, action.value);
-    }
-    FLAGCX_DEVICE_INLINE_FUNC void
-    publishSignal(int pe, flagcxDevNet_CounterInc action) const {
+    publishSignal(int pe, flagcxDevNet_CounterInc action, bool = false) const {
       this->counterTicket(action.counter).publish(pe, (uint64_t)1);
     }
     template <typename Action>
-    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, Action) const {}
+    FLAGCX_DEVICE_INLINE_FUNC void publishSignal(int, Action,
+                                                 bool = false) const {}
 
     // Local actions are published only after the put has completed locally.
     // They land in a slot no remote PE writes, so this PE is the sole writer.
@@ -1025,12 +1067,12 @@ struct CommTraits<XshmemBackend> {
 
 // One cooperative group owns each channel. Its symmetric state outlives
 // split IR calls, which reconstruct the session between arrive and wait.
-template <typename Coop>
+template <typename Coop, typename PeMap = FLAGCX_DEVICE_GLOBAL_PTR const int *>
 struct XshmemBarrierBase {
   Coop coop;
   XshmemGMWord *state;
   int memberBase, teamSize, teamStride, myPE;
-  FLAGCX_DEVICE_GLOBAL_PTR const int *teamPeMap;
+  PeMap teamPeMap;
 
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase()
       : coop(), state(nullptr), memberBase(0), teamSize(0), teamStride(1),
@@ -1041,6 +1083,13 @@ struct XshmemBarrierBase {
   template <class CommPtr>
   FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
                                               uint32_t index, Team team)
+      : XshmemBarrierBase(c, dc, kind, index, team,
+                          dc && kind == 0 ? dc->intraPeMap : nullptr) {}
+
+  template <class CommPtr>
+  FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase(Coop c, CommPtr dc, int kind,
+                                              uint32_t index, Team team,
+                                              PeMap map)
       : coop(c), state(nullptr), memberBase(0), teamSize(team.nRanks),
         teamStride(team.stride), myPE(0), teamPeMap(nullptr) {
     if (!dc || !dc->gridSyncState || index >= FLAGCX_DEVICE_CTA_COUNT ||
@@ -1059,7 +1108,7 @@ struct XshmemBarrierBase {
         flagcxResolvePeer(team, teamSize - 1, self, limit) < 0)
       return;
     if (kind == 0) {
-      teamPeMap = dc->intraPeMap;
+      teamPeMap = map;
       if (!teamPeMap || pe(team.rank) != dc->rank)
         return;
       for (int m = 0; m < teamSize; ++m) {
@@ -1078,41 +1127,186 @@ struct XshmemBarrierBase {
     return teamPeMap ? teamPeMap[pos] : pos;
   }
 
-  FLAGCX_DEVICE_INLINE_FUNC void arrive(flagcxDeviceMemoryOrder_t) {
+  // The caller must opt into arrival-only synchronization explicitly.
+  // Ordering alone says nothing about outstanding peer transfers.
+  enum class Completion { DrainTeam, DrainRemote, AlreadyComplete };
+
+  FLAGCX_DEVICE_INLINE_FUNC void waitSource(int src) const {
+    XshmemTickets::consume(state + FLAGCX_XSHMEM_BARRIER_ARRIVED + src,
+                           state + FLAGCX_XSHMEM_BARRIER_CONSUMED + src);
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void publishArrivals() {
+    auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+    for (int member = 0; member < teamSize; ++member) {
+      const int dst = pe(member);
+      if (dst == myPE)
+        *slot = XshmemTickets::issue(state + dst, 1);
+      else
+        XshmemTransport::signal(state + dst, slot, dst, 1, bool(teamPeMap));
+    }
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void arriveImpl(flagcxDeviceMemoryOrder_t order,
+                                            Completion completion) {
     if (!state)
       return flagcxRejectDeviceOperation();
-    for (int member = 0; member < teamSize; ++member)
-      flagcxXshmemDevice::quietForCoop(coop, pe(member));
-    flagcxXshmemDevice::threadFence();
-    coop.sync();
-    if (coop.threadRank() == 0) {
-      using Arrival = flagcxCompletion::NotificationOps<
-          CommTraits<XshmemBackend>::BarrierNotification, XshmemTransport>;
-      auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+    // Validate the scope even if there are no transfers to complete.
+    (void)flagcxXshmemDevice::usesCluster(coop);
+    if (completion != Completion::AlreadyComplete) {
       for (int member = 0; member < teamSize; ++member) {
         const int dst = pe(member);
-        Arrival::publish(state + dst, slot, 1, dst);
+        if (completion == Completion::DrainTeam || dst != myPE)
+          flagcxXshmemDevice::quietForCoop(coop, dst);
       }
+    }
+    if (order == flagcxDeviceMemoryOrderRelease ||
+        order == flagcxDeviceMemoryOrderAcqRel)
+      flagcxXshmemDevice::threadFence();
+    coop.sync();
+    if (coop.threadRank() == 0) {
+      publishArrivals();
+      // Publish the local ticket even for a relaxed rendezvous.
       flagcxXshmemDevice::threadFence();
     }
     coop.sync();
   }
 
-  FLAGCX_DEVICE_INLINE_FUNC void wait(flagcxDeviceMemoryOrder_t) {
-    if (!state || !state[myPE])
+  FLAGCX_DEVICE_INLINE_FUNC void arrive(flagcxDeviceMemoryOrder_t order) {
+    arriveImpl(order, Completion::DrainTeam);
+  }
+
+  // Cyclic, directed exchange on a full INTRA team. Each group writes to
+  // rank + distance and receives from rank - distance. Ready travels in
+  // reverse, Done follows the data. This is not a team-wide barrier.
+  FLAGCX_DEVICE_INLINE_FUNC void peerExchange(int rank, int distance,
+                                              bool done) {
+    if (!state || rank < 0 || rank >= teamSize || distance <= 0 ||
+        distance >= teamSize || pe(rank) != myPE)
       return flagcxRejectDeviceOperation();
-    for (int member = coop.threadRank(); member < teamSize;
-         member += coop.size()) {
-      const int src = pe(member);
-      XshmemTickets::consume(state + FLAGCX_XSHMEM_BARRIER_ARRIVED + src,
-                             state + FLAGCX_XSHMEM_BARRIER_CONSUMED + src);
+    const int next = rank + distance;
+    const int prev = rank - distance;
+    const int target = pe(next >= teamSize ? next - teamSize : next);
+    const int source = pe(prev < 0 ? prev + teamSize : prev);
+    if (target == myPE || source == myPE)
+      return flagcxRejectDeviceOperation();
+    (void)flagcxXshmemDevice::usesCluster(coop);
+    const int tid = coop.threadRank();
+    const int dst = done ? target : source;
+#if defined(__arch_xpu3__)
+    XshmemTransport::MappedSignal signal{};
+    if (tid == 0) {
+      signal = XshmemTransport::prepareSignal(
+          state + dst, state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE, dst, 1);
+      if (!signal.outbox)
+        return flagcxRejectDeviceOperation();
+    }
+#else
+    if (done)
+      flagcxXshmemDevice::quietForCoop(coop, target);
+#endif
+    // Release every writer before the leader drains the target. The
+    // receiver can poll independently until the final group rendezvous.
+    flagcxXshmemDevice::threadFence();
+    coop.sync();
+    if (tid == 0) {
+#if defined(__arch_xpu3__)
+      // P800 cluster quiet runs the PE system fence on core 0 between
+      // two syncs. Use the same fence here with our existing syncs.
+      if (done)
+        flagcxXshmemDevice::quietCore(target);
+      // Publish only after the data drain. Overlap the private cursor
+      // update with the remote store, then drain before channel reuse.
+      signal.publish(state + dst, dst);
+#else
+      XshmemTransport::signal(state + dst,
+                              state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE, dst,
+                              1, false);
+#endif
+      flagcxXshmemDevice::threadFence();
+    }
+    // A different core polls while the sender drains its notification.
+    // For a singleton the same core publishes before entering the wait.
+    if (tid == coop.size() - 1) {
+      const int src = done ? source : target;
+      waitSource(src);
+      flagcxXshmemDevice::threadFence();
     }
     coop.sync();
     flagcxXshmemDevice::threadFence();
+  }
+
+  // For groups issuing only remote transfers. Other groups writing local
+  // memory independently must be joined separately by the caller.
+  FLAGCX_DEVICE_INLINE_FUNC void syncRemote(flagcxDeviceMemoryOrder_t order) {
+    arriveImpl(order, Completion::DrainRemote);
+    wait(order);
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void
+  rendezvousArrive(flagcxDeviceMemoryOrder_t order) {
+    arriveImpl(order, Completion::AlreadyComplete);
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void wait(flagcxDeviceMemoryOrder_t order) {
+    if (!state || !state[myPE])
+      return flagcxRejectDeviceOperation();
+    const int tid = coop.threadRank();
+    for (int member = tid; member < teamSize; member += coop.size()) {
+      const int src = pe(member);
+      waitSource(src);
+    }
+    coop.sync();
+    // Owners must finish writing the consumption cursor before channel
+    // reuse. Acquire also orders subsequent reads by the other cores.
+    if (tid < teamSize || order == flagcxDeviceMemoryOrderAcquire ||
+        order == flagcxDeviceMemoryOrderAcqRel)
+      flagcxXshmemDevice::threadFence();
     coop.sync();
   }
 
   FLAGCX_DEVICE_INLINE_FUNC void sync(flagcxDeviceMemoryOrder_t order) {
+#if defined(__arch_xpu3__)
+    // A cluster can dedicate three cores to each member: drain, publish
+    // and wait. Keep the ordinary implementation for smaller groups.
+    if (state && teamPeMap && coop.size() >= 3 * teamSize &&
+        flagcxXshmemDevice::usesCluster(coop)) {
+      const int tid = coop.threadRank();
+      const bool sender = tid >= teamSize && tid < 2 * teamSize;
+      const int dst = sender ? pe(tid - teamSize) : -1;
+      auto *slot = state + FLAGCX_XSHMEM_BARRIER_ARRIVED + myPE;
+      XshmemTransport::MappedSignal pending{};
+
+      // Join every writer before issuing one system fence per PE, including
+      // self. Preparing an inbox has no effect on the remote PE or cursor.
+      flagcxXshmemDevice::threadFence();
+      coop.sync();
+      if (tid < teamSize)
+        flagcxXshmemDevice::quietCore(pe(tid));
+      else if (sender && dst != myPE)
+        pending = XshmemTransport::prepareSignal(state + dst, slot, dst, 1);
+
+      // No sender can publish until ALL destinations have drained.
+      coop.sync();
+      if (sender) {
+        if (dst == myPE)
+          *slot = XshmemTickets::issue(state + dst, 1);
+        else if (pending.outbox)
+          pending.publish(state + dst, dst);
+        else
+          XshmemTransport::signal(state + dst, slot, dst, 1, false);
+      } else if (tid >= 2 * teamSize && tid < 3 * teamSize) {
+        waitSource(pe(tid - 2 * teamSize));
+      }
+      // Publish both sent and consumed cursors before channel reuse.
+      flagcxXshmemDevice::threadFence();
+      coop.sync();
+      if (order == flagcxDeviceMemoryOrderAcquire ||
+          order == flagcxDeviceMemoryOrderAcqRel)
+        flagcxXshmemDevice::threadFence();
+      return;
+    }
+#endif
     arrive(order);
     wait(order);
   }

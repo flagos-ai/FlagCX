@@ -74,13 +74,24 @@ struct TicketOps {
     return next;
   }
 
+  // A public Signal may aggregate sources. A barrier polls one source at
+  // a time. Reading the target never consumes or resets a Signal.
+  template <class Read>
+  static FLAGCX_DEVICE_INLINE_FUNC Word waitSignal(Read read, Word target) {
+    int iter = 0;
+    Word observed = read();
+    while (!reached(observed, target)) {
+      Access::backoff(iter);
+      observed = read();
+    }
+    return observed;
+  }
+
   // Consume exactly one arrival from one physical source, even when a
   // subsequent round is already visible. Only 32-bit sequences wrap.
   static FLAGCX_DEVICE_INLINE_FUNC void consume(Ptr arrival, Ptr consumed) {
     const Word target = advance(Access::load(consumed), Word(1));
-    int iter = 0;
-    while (!reached(Access::load(arrival), target))
-      Access::backoff(iter);
+    waitSignal([&]() { return Access::load(arrival); }, target);
     Access::store(consumed, target);
   }
 

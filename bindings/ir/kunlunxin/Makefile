@@ -41,6 +41,10 @@ KLX_PUBLIC_SYMBOLS := \
 	flagcxGetIntraPointerWithAccessC \
 	flagcxIntraBarrierArriveS \
 	flagcxIntraBarrierWaitS \
+	flagcxIntraRendezvousArriveS \
+	flagcxIntraRendezvousS \
+	flagcxIntraBarrierRemoteSyncS \
+	flagcxIntraPeerExchangeS \
 	flagcxIntraBarrierSyncS \
 	flagcxDevBarrierArrive \
 	flagcxDevBarrierWait \

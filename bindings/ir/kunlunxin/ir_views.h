@@ -21,6 +21,33 @@ klxMakeCoopFromKind(flagcxCoopKind_t kind) {
   }
 }
 
+// Keep short INTRA maps in the returned barrier by value. No pointer may
+// outlive the device function that loaded a local descriptor.
+#if defined(__arch_xpu3__)
+struct KlxPeMap {
+  static constexpr int capacity = 8;
+  FLAGCX_DEVICE_GLOBAL_PTR const int *global;
+  int entries[capacity];
+  bool cached;
+
+  FLAGCX_DEVICE_INLINE_FUNC KlxPeMap(FLAGCX_DEVICE_GLOBAL_PTR const int *map,
+                                     int count = 0)
+      : global(map), cached(map && count > 0 && count <= capacity) {
+    if (cached)
+      GM2LM(map, entries, count * sizeof(int));
+  }
+  FLAGCX_DEVICE_INLINE_FUNC explicit operator bool() const {
+    return global != nullptr;
+  }
+  FLAGCX_DEVICE_INLINE_FUNC int operator[](int pos) const {
+    return cached ? entries[pos] : global[pos];
+  }
+};
+using KlxBarrier = XshmemBarrierBase<flagcxCoopAny, KlxPeMap>;
+#else
+using KlxBarrier = XshmemBarrierBase<flagcxCoopAny>;
+#endif
+
 struct KlxCommView {
   KlxCommPtr p;
 
@@ -32,15 +59,34 @@ struct KlxCommView {
     return p->_commBase.intraSize;
   }
 
-  FLAGCX_DEVICE_INLINE_FUNC XshmemBarrierBase<flagcxCoopAny>
-  barrier(flagcxCoopAny coop, uint32_t index) const {
+  FLAGCX_DEVICE_INLINE_FUNC KlxBarrier barrier(flagcxCoopAny coop,
+                                               uint32_t index) const {
     if (!p)
       return {};
+#if defined(__arch_xpu3__)
+    DeviceAPI::Comm dc;
+    GM2LM(&p->_commBase, &dc, sizeof(dc));
+    const int count =
+        dc.intraSize <= dc.nRanks && dc.nRanks <= FLAGCX_XSHMEM_MAX_PES
+            ? dc.intraSize
+            : 0;
     return {coop,
-            &p->_commBase,
+            &dc,
             0,
             index,
-            {p->_commBase.intraSize, p->_commBase.intraRank, 1}};
+            {dc.intraSize, dc.intraRank, 1},
+            KlxPeMap(dc.intraPeMap, count)};
+#else
+    const auto &dc = p->_commBase;
+    return {coop, &dc, 0, index, {dc.intraSize, dc.intraRank, 1}};
+#endif
+  }
+
+  FLAGCX_DEVICE_INLINE_FUNC void peerExchange(flagcxCoopAny coop,
+                                              uint32_t index, int distance,
+                                              bool done) const {
+    // Compatibility entry for previously compiled directed exchanges.
+    barrier(coop, index).peerExchange(intraRank(), distance, done);
   }
 };
 
@@ -49,14 +95,23 @@ struct KlxMemView {
 
   FLAGCX_DEVICE_INLINE_FUNC FLAGCX_IR_GLOBAL_RETURN_PTR void *
   intraPointer(FLAGCX_IR_OFFSET_TYPE offset, int peer) const {
+    if (!p || peer < 0)
+      return nullptr;
+#if defined(__arch_xpu3__)
+    // Fetch the immutable window in one GM transfer. Scalar field reads
+    // otherwise serialize the checked address calculation on XPU3.
+    DeviceAPI::Window window;
+    GM2LM(&p->_winBase, &window, sizeof(window));
+#else
+    const auto &window = p->_winBase;
+#endif
     // Do not pass the i64 byte offset through xpu3's 32-bit size_t.
-    if (!p || !p->_winBase.symBase || !p->_winBase.intraPeMap || peer < 0 ||
-        peer >= p->_winBase.intraSize ||
-        static_cast<uint64_t>(offset) >= p->_winBase.allocSize)
+    if (!window.symBase || !window.intraPeMap || peer >= window.intraSize ||
+        static_cast<uint64_t>(offset) >= window.allocSize)
       return nullptr;
     return flagcxXshmemDevice::peerWritePtr(
-        (FLAGCX_DEVICE_GLOBAL_PTR char *)p->_winBase.symBase + offset,
-        p->_winBase.intraPeMap[peer]);
+        (FLAGCX_DEVICE_GLOBAL_PTR char *)window.symBase + offset,
+        window.intraPeMap[peer]);
   }
 };
 
@@ -127,7 +182,7 @@ klxSignal(const void FLAGCX_IR_GLOBAL_PTR *opaque, flagcxDevTeamKind_t kind,
   auto coop = klxMakeCoopFromKind(coopKind);
   coop.sync();
   if (coop.threadRank() == 0)
-    slot.publish(pe, delta);
+    slot.publish(pe, delta, kind == FLAGCX_TEAM_INTRA);
   coop.sync();
 }
 
